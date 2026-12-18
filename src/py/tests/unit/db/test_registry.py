@@ -596,8 +596,10 @@ def test_mongodb_registry_url_dispatch(
         adapter_mod = importlib.import_module("vertebra.db.adapters.mongodb")
         assert adapter_mod.__all__ == (
             "AsyncMongoDBDriver",
+            "AsyncMongoDBPipeline",
             "MongoDBConfig",
             "SyncMongoDBDriver",
+            "SyncMongoDBPipeline",
             "bson_size",
             "bson_type_name",
             "decode_bson",
@@ -652,10 +654,12 @@ def test_db2_registry_url_dispatch(
             "DB2_DIALECT_TAG",
             "ArrowCursor",
             "AsyncDB2Driver",
+            "AsyncDB2Pipeline",
             "AsyncDB2Pool",
             "DB2Config",
             "DB2Core",
             "SyncDB2Driver",
+            "SyncDB2Pipeline",
             "SyncDB2Pool",
         )
         assert SCHEME_REGISTRY["db2"] is DB2Config

@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 __all__ = (
     "MongoDBConfig",
     "is_documentdb_host",
+    "normalize_gssapi_canonicalize_host_name",
     "redact_mongodb_url",
 )
 
@@ -48,6 +49,9 @@ class MongoDBConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
     password: str | None = None
     auth_source: str | None = None
     auth_mechanism: str | None = None
+    gssapi_service_name: str | None = None
+    gssapi_service_realm: str | None = None
+    gssapi_canonicalize_host_name: str | bool | None = None
     oidc_callback: "Callable[[dict[str, Any]], Any] | Callable[[], Any] | None" = None
     token_provider: "DatabaseTokenProvider | None" = None
     server_selection_timeout_ms: int = 5000
@@ -146,6 +150,9 @@ class MongoDBConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
             password_digest,
             self.auth_source or "",
             self.auth_mechanism or "",
+            self.gssapi_service_name or "",
+            self.gssapi_service_realm or "",
+            normalize_gssapi_canonicalize_host_name(self.gssapi_canonicalize_host_name) or "",
             self.server_selection_timeout_ms,
             self.connect_timeout_ms,
             self.socket_timeout_ms,
@@ -214,9 +221,22 @@ class MongoDBConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
             msg = f"Invalid uuid_representation {raw_uuid_rep!r}; expected 'standard' or 'unspecified'"
             raise ImproperConfigurationError(msg)
 
-        if self.auth_mechanism is not None and self.auth_mechanism.strip().upper() == "GSSAPI":
-            msg = "MongoDB GSSAPI authentication is not supported in vertebra-mongodb"
-            raise NotSupportedError(msg)
+        if self.gssapi_service_name is not None:
+            _validate_non_empty_no_nul("gssapi_service_name", self.gssapi_service_name)
+        if self.gssapi_service_realm is not None:
+            _validate_non_empty_no_nul("gssapi_service_realm", self.gssapi_service_realm)
+        if self.gssapi_canonicalize_host_name is not None:
+            normalize_gssapi_canonicalize_host_name(self.gssapi_canonicalize_host_name)
+
+        has_gssapi_options = (
+            self.gssapi_service_name is not None
+            or self.gssapi_service_realm is not None
+            or self.gssapi_canonicalize_host_name is not None
+        )
+        if has_gssapi_options and self.auth_mechanism is not None and self.auth_mechanism.strip().upper() != "GSSAPI":
+            msg = 'gssapi_* options require auth_mechanism to be None or "GSSAPI"'
+            raise ImproperConfigurationError(msg)
+
         if self.tls_allow_invalid_hostnames:
             msg = "tls_allow_invalid_hostnames=True is not supported in vertebra-mongodb"
             raise NotSupportedError(msg)
@@ -251,11 +271,37 @@ def redact_mongodb_url(url: str) -> str:
     return urlunsplit((parsed.scheme, redacted_netloc, parsed.path, parsed.query, parsed.fragment))
 
 
+def normalize_gssapi_canonicalize_host_name(value: str | bool | None) -> str | None:
+    """Normalize ``gssapi_canonicalize_host_name`` into the string form accepted by Rust."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "forwardAndReverse" if value else "none"
+    if "\x00" in value:
+        msg = "gssapi_canonicalize_host_name must not contain NUL bytes"
+        raise ImproperConfigurationError(msg)
+    normalized = _CANONICALIZE_HOST_NAME_MAP.get(value.strip().lower())
+    if normalized is None:
+        msg = (
+            f"Invalid gssapi_canonicalize_host_name {value!r}; "
+            "expected 'none', 'forward', 'forwardAndReverse', or a bool"
+        )
+        raise ImproperConfigurationError(msg)
+    return normalized
+
+
 _DOCUMENTDB_SUFFIXES: Final[tuple[str, ...]] = (
     ".docdb.amazonaws.com",
     ".docdb.amazonaws.com.cn",
 )
 _VALID_UUID_REPRESENTATIONS: Final[frozenset[str]] = frozenset({"standard", "unspecified"})
+_CANONICALIZE_HOST_NAME_MAP: Final[dict[str, str]] = {
+    "none": "none",
+    "forward": "forward",
+    "forwardandreverse": "forwardAndReverse",
+    "true": "forwardAndReverse",
+    "false": "none",
+}
 _BOOL_TRUE_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes"})
 _BOOL_FALSE_VALUES: Final[frozenset[str]] = frozenset({"0", "false", "no"})
 _STR_QUERY_FIELDS: Final[tuple[tuple[str, str], ...]] = (
@@ -314,6 +360,16 @@ def _validate_optional_callable(field_name: str, value: object) -> None:
         raise ImproperConfigurationError(msg)
 
 
+def _validate_non_empty_no_nul(field_name: str, value: str) -> None:
+    """Validate that ``value`` is non-empty and free of NUL bytes."""
+    if "\x00" in value:
+        msg = f"{field_name} must not contain NUL bytes"
+        raise ImproperConfigurationError(msg)
+    if not value.strip():
+        msg = f"{field_name} must not be empty"
+        raise ImproperConfigurationError(msg)
+
+
 def _parse_bool_query_param(key: str, raw: str) -> bool:
     """Parse a boolean MongoDB URI query parameter."""
     normalized = raw.strip().lower()
@@ -334,6 +390,31 @@ def _parse_int_query_param(key: str, raw: str) -> int:
         raise ImproperConfigurationError(msg) from exc
 
 
+def _apply_auth_mechanism_properties(kwargs: dict[str, Any], raw_props: str) -> None:
+    """Parse ``authMechanismProperties`` entries into ``MongoDBConfig`` keyword arguments."""
+    for raw_entry in raw_props.split(","):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        if ":" not in entry:
+            msg = f"Invalid authMechanismProperties entry {entry!r}; expected 'KEY:VALUE'"
+            raise ImproperConfigurationError(msg)
+        prop_key, _, prop_val = entry.partition(":")
+        normalized_key = prop_key.strip().upper()
+        if normalized_key == "SERVICE_NAME":
+            kwargs["gssapi_service_name"] = prop_val
+        elif normalized_key == "SERVICE_REALM":
+            kwargs["gssapi_service_realm"] = prop_val
+        elif normalized_key == "CANONICALIZE_HOST_NAME":
+            lowered = prop_val.strip().lower()
+            if lowered == "true":
+                kwargs["gssapi_canonicalize_host_name"] = True
+            elif lowered == "false":
+                kwargs["gssapi_canonicalize_host_name"] = False
+            else:
+                kwargs["gssapi_canonicalize_host_name"] = prop_val
+
+
 def _apply_url_query_params(kwargs: dict[str, Any], query_params: dict[str, list[str]]) -> None:
     """Populate ``MongoDBConfig`` keyword arguments from parsed MongoDB URI query parameters."""
     for query_key, field_name in _STR_QUERY_FIELDS:
@@ -345,6 +426,8 @@ def _apply_url_query_params(kwargs: dict[str, Any], query_params: dict[str, list
     for query_key, field_name in _INT_QUERY_FIELDS:
         if query_key in query_params:
             kwargs[field_name] = _parse_int_query_param(query_key, query_params[query_key][-1])
+    if "authMechanismProperties" in query_params:
+        _apply_auth_mechanism_properties(kwargs, query_params["authMechanismProperties"][-1])
 
 
 def _extract_url_retry_writes(url: str) -> bool | None:

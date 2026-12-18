@@ -132,7 +132,8 @@ impl ThriftHttpClient {
         &self.config
     }
 
-    async fn call_with_timeout(
+    /// Execute one raw `TBinaryProtocol` RPC over HTTP `POST` with an optional per-request timeout.
+    pub async fn call_with_timeout(
         &self,
         body: Vec<u8>,
         timeout: Option<Duration>,
@@ -157,11 +158,10 @@ impl ThriftHttpClient {
                 req = req.timeout(dur);
             }
 
-            let resp = req.send().await.map_err(|err| {
-                DatabricksError::Http(sanitize_secret_text(&format!(
-                    "Databricks Thrift HTTP request failed: {err}"
-                )))
-            })?;
+            let resp = req
+                .send()
+                .await
+                .map_err(|err| Self::map_reqwest_error("Databricks Thrift HTTP request", err))?;
 
             let status = resp.status().as_u16();
             let thrift_err_header = resp
@@ -173,9 +173,7 @@ impl ThriftHttpClient {
                 .map(str::to_string);
 
             let resp_bytes = resp.bytes().await.map_err(|err| {
-                DatabricksError::Http(sanitize_secret_text(&format!(
-                    "failed reading Databricks Thrift HTTP response body: {err}"
-                )))
+                Self::map_reqwest_error("reading Databricks Thrift HTTP response body", err)
             })?;
 
             if status == 401 && !retried_401 && self.token_source.is_refreshable() {
@@ -234,7 +232,7 @@ impl ThriftHttpClient {
             return Ok(existing.clone());
         }
 
-        let req = encode_open_session_req(self.next_seq(), catalog, schema);
+        let req = encode_open_session_req(self.next_seq(), catalog, schema)?;
         let resp_bytes = self.call(req).await?;
         let resp = decode_open_session_resp(&resp_bytes)?;
         resp.status.check()?;
@@ -246,35 +244,52 @@ impl ThriftHttpClient {
     }
 
     async fn best_effort_cancel(&self, op: &TOperationHandle) {
-        let req = encode_cancel_operation_req(self.next_seq(), op);
-        let _ = self
-            .call_with_timeout(req, Some(CANCEL_CLOSE_TIMEOUT))
-            .await;
+        if let Ok(req) = encode_cancel_operation_req(self.next_seq(), op) {
+            let _ = self
+                .call_with_timeout(req, Some(CANCEL_CLOSE_TIMEOUT))
+                .await;
+        }
     }
 
     async fn best_effort_close(&self, op: &TOperationHandle, closed_by_server: bool) {
         if closed_by_server {
             return;
         }
-        let req = encode_close_operation_req(self.next_seq(), op);
-        let _ = self
-            .call_with_timeout(req, Some(CANCEL_CLOSE_TIMEOUT))
-            .await;
+        if let Ok(req) = encode_close_operation_req(self.next_seq(), op) {
+            let _ = self
+                .call_with_timeout(req, Some(CANCEL_CLOSE_TIMEOUT))
+                .await;
+        }
     }
 
-    fn operation_state_error(op_status: &OperationStatus, default_msg: &str) -> DatabricksError {
-        let message = op_status
+    fn map_reqwest_error(context: &str, err: reqwest::Error) -> DatabricksError {
+        if err.is_timeout() {
+            DatabricksError::Timeout(sanitize_secret_text(&format!("{context} timed out: {err}")))
+        } else {
+            DatabricksError::Http(sanitize_secret_text(&format!("{context} failed: {err}")))
+        }
+    }
+
+    fn operation_status_message(op_status: &OperationStatus, default_msg: &str) -> String {
+        op_status
             .error_message
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(sanitize_secret_text)
-            .unwrap_or_else(|| default_msg.to_string());
+            .unwrap_or_else(|| default_msg.to_string())
+    }
+
+    fn operation_state_error(op_status: &OperationStatus, default_msg: &str) -> DatabricksError {
         DatabricksError::Thrift {
-            message,
+            message: Self::operation_status_message(op_status, default_msg),
             sqlstate: op_status.sql_state.clone(),
             error_code: op_status.error_code,
         }
+    }
+
+    fn operation_timeout_error(op_status: &OperationStatus, default_msg: &str) -> DatabricksError {
+        DatabricksError::Timeout(Self::operation_status_message(op_status, default_msg))
     }
 
     /// Execute a SQL statement over Thrift-over-HTTP, handling `directResults`, polling,
@@ -326,7 +341,7 @@ impl ThriftHttpClient {
             query_timeout_secs,
             direct,
             &params,
-        );
+        )?;
 
         let exec_bytes = if let Some(dl) = deadline {
             match tokio::time::timeout_at(dl, self.call(exec_req)).await {
@@ -403,7 +418,7 @@ impl ThriftHttpClient {
                     }
                     Some(TOperationState::TimedOut) => {
                         self.best_effort_close(&op_handle, direct_closed).await;
-                        return Err(Self::operation_state_error(
+                        return Err(Self::operation_timeout_error(
                             &op_status,
                             "Databricks Thrift statement timed out",
                         ));
@@ -448,7 +463,7 @@ impl ThriftHttpClient {
             }
             first_poll = false;
 
-            let status_req = encode_get_operation_status_req(self.next_seq(), &op_handle);
+            let status_req = encode_get_operation_status_req(self.next_seq(), &op_handle)?;
             let status_bytes = if let Some(dl) = deadline {
                 match tokio::time::timeout_at(dl, self.call(status_req)).await {
                     Ok(Ok(bytes)) => bytes,
@@ -499,7 +514,7 @@ impl ThriftHttpClient {
                             closed_by_server,
                         });
                     }
-                    let meta_req = encode_get_result_set_metadata_req(self.next_seq(), &op_handle);
+                    let meta_req = encode_get_result_set_metadata_req(self.next_seq(), &op_handle)?;
                     let meta_bytes = if let Some(dl) = deadline {
                         match tokio::time::timeout_at(dl, self.call(meta_req)).await {
                             Ok(Ok(bytes)) => bytes,
@@ -558,7 +573,7 @@ impl ThriftHttpClient {
                 }
                 Some(TOperationState::TimedOut) => {
                     self.best_effort_close(&op_handle, closed_by_server).await;
-                    return Err(Self::operation_state_error(
+                    return Err(Self::operation_timeout_error(
                         &op_status,
                         "Databricks Thrift statement timed out",
                     ));
@@ -576,7 +591,7 @@ impl ThriftHttpClient {
 
     /// Send `CancelOperation` for an active Thrift operation handle.
     pub async fn cancel_operation(&self, op: &TOperationHandle) -> Result<(), DatabricksError> {
-        let req = encode_cancel_operation_req(self.next_seq(), op);
+        let req = encode_cancel_operation_req(self.next_seq(), op)?;
         let resp_bytes = self.call(req).await?;
         let status = decode_status_only_resp(&resp_bytes)?;
         self.handle_status_check(&status).await
@@ -584,7 +599,7 @@ impl ThriftHttpClient {
 
     /// Send `CloseOperation` for a Thrift operation handle.
     pub async fn close_operation(&self, op: &TOperationHandle) -> Result<(), DatabricksError> {
-        let req = encode_close_operation_req(self.next_seq(), op);
+        let req = encode_close_operation_req(self.next_seq(), op)?;
         let resp_bytes = self.call(req).await?;
         let status = decode_status_only_resp(&resp_bytes)?;
         self.handle_status_check(&status).await
@@ -597,7 +612,7 @@ impl ThriftHttpClient {
             guard.take()
         };
         if let Some(session_handle) = handle {
-            let req = encode_close_session_req(self.next_seq(), &session_handle);
+            let req = encode_close_session_req(self.next_seq(), &session_handle)?;
             let resp_bytes = self
                 .call_with_timeout(req, Some(CANCEL_CLOSE_TIMEOUT))
                 .await?;

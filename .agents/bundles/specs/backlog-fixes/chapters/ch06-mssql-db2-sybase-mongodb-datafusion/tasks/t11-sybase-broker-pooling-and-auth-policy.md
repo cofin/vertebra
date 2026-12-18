@@ -6,7 +6,7 @@ title: "Sybase broker pooling, ] validation test, and opt-in plaintext retry (#5
 description: "Add bounded connection pooling honoring max_size in SybaseBrokerBackend, require explicit opt-in before SybasePasswordEncryption::Auto falls back to plaintext login, and verify ] database-name rejection."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on: []
@@ -27,7 +27,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b663cba5b
 sources:
   - id: sybase-broker
     resource: "repo:src/rs/vertebra-sybase/src/broker.rs::SybaseBrokerBackend"
@@ -40,6 +40,8 @@ tags:
   - broker
   - pooling
   - security
+completed_at: 2026-12-16T15:45:32Z
+blocked_reason: null
 ---
 
 # Task ch06:t11 — Sybase broker pooling, ] validation test, and opt-in plaintext retry (#542)
@@ -83,3 +85,8 @@ Add bounded multi-connection pooling honoring `max_size` to `SybaseBrokerBackend
 - `SybaseBrokerBackend` pools up to `max_size` concurrent clients cleanly.
 - `SybasePasswordEncryption::Auto` never downgrades to plaintext login without explicit `allow_plaintext_login` opt-in.
 - `]` in database names is rejected and tested in both Rust and Python.
+
+## Notes & Discoveries
+
+- `allow_plaintext_login` is added on `SybaseClientConfig` (default `false`) and parsed from DSN query strings (`allow_plaintext_login`); `py_sync.rs`, `py_async.rs`, and `src/py/vertebra/db/adapters/sybase/config.py` keyword surfaces were outside `ch06:t11` owned files and left untouched.
+- Verification ran scoped Rust and Python checks rather than global `make lint` (`_lint-fix`) to avoid modifying files owned by concurrent `ch06` workers; `UV_CACHE_DIR=/tmp/uv-cache` was used in the sandbox.

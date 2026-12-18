@@ -236,6 +236,14 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
         if not self._closed and self._client is not None:
             self._client.cancel()
 
+    def reset_session(self) -> None:
+        """Reset TDS session state (`RESETCONNECTION` on the next query) and clear transaction tracking."""
+        client = self._ensure_open()
+        try:
+            client.reset_session()
+        finally:
+            self._in_transaction = False
+
     def close(self) -> None:
         """Close the pooled TDS sessions and release driver resources."""
         self._closed = True
@@ -613,6 +621,14 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
         if not self._closed and self._client is not None:
             await self._client.cancel()
 
+    async def reset_session(self) -> None:
+        """Reset TDS session state (`RESETCONNECTION` on the next query) and clear transaction tracking."""
+        client = self._ensure_open()
+        try:
+            await client.reset_session()
+        finally:
+            self._in_transaction = False
+
     async def close(self) -> None:
         """Close the pooled TDS sessions and release driver resources."""
         self._closed = True
@@ -929,6 +945,10 @@ class _AsyncMSSQLTokenCursor:
     async def fetchall(self) -> list[tuple[Any, ...]]:
         """Fetch all remaining rows from the underlying cursor."""
         return await self._cursor.fetchall()
+
+    async def nextset(self) -> bool:
+        """Advance to the next result set from the underlying cursor."""
+        return await self._cursor.nextset()
 
     async def close(self) -> None:
         """Close the underlying native cursor."""

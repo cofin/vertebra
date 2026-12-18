@@ -50,7 +50,12 @@ class MSSQLCore:
     ) -> "SyncMSSQLClient":
         """Instantiate the native Rust `SyncMSSQLClient` from `config` and optional `dialer`."""
         mssql_mod = cls.require_native_module()
-        resolved_token = aad_token if aad_token is not None else config.resolve_aad_token_sync()
+        if aad_token is not None:
+            resolved_token: str | None = aad_token
+        elif config.aad_token is not None:
+            resolved_token = config.aad_token
+        else:
+            resolved_token = config.resolve_aad_token_sync()
         kwargs = cls._build_rust_client_kwargs(config, dialer=dialer, aad_token=resolved_token)
         client: SyncMSSQLClient = mssql_mod.SyncMSSQLClient(cls._resolve_effective_dsn(config), **kwargs)
         return client
@@ -68,6 +73,8 @@ class MSSQLCore:
         mssql_mod = cls.require_native_module()
         if aad_token is not None:
             resolved_token: str | None = aad_token
+        elif config.aad_token is not None:
+            resolved_token = config.aad_token
         elif resolve_token:
             resolved_token = config.resolve_aad_token_sync()
         else:
@@ -198,7 +205,7 @@ class MSSQLCore:
             "cloudsql_ip_type": cloudsql_ip_type,
             "cloudsql_auth_type": cloudsql_auth_type,
             "cloudsql_proxy_addr": config.cloudsql_proxy_addr,
-            "aad_token": aad_token,
+            "aad_token": aad_token if aad_token is not None else config.aad_token,
         }
 
     @staticmethod
@@ -210,7 +217,7 @@ class MSSQLCore:
         cloudsql_instance = config.cloud_sql_instance
         cloudsql_ip_type = config.cloudsql_ip_type
         cloudsql_auth_type = config.cloudsql_auth_type
-        ca_pem = config.ca_pem
+        ca_pem = config.ca_pem.encode("utf-8") if isinstance(config.ca_pem, str) else config.ca_pem
         client_cert_pem = config.client_cert_pem
         client_key_pem = config.client_key_pem
 

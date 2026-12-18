@@ -517,6 +517,12 @@ impl SyncMSSQLClient {
             .map_err(|e| mssql_error_to_py(py, e))
     }
 
+    fn reset_session(&self, py: Python<'_>) -> PyResult<()> {
+        let client = Arc::clone(&self.inner);
+        run_sync_with_completion_queue(py, async move { client.reset_session().await })
+            .map_err(|e| mssql_error_to_py(py, e))
+    }
+
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         let client = Arc::clone(&self.inner);
         let res = run_sync_with_completion_queue(py, async move { client.close().await })
@@ -962,6 +968,17 @@ impl AsyncMSSQLClient {
             py,
             async move { client.ping().await },
             |py, ok| Ok(ok.into_pyobject(py)?.to_owned().into_any().unbind()),
+            mssql_error_to_py,
+            MSSQL_COMPLETION_DRAINER_ATTR,
+        )
+    }
+
+    fn reset_session(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+        let client = Arc::clone(&self.inner);
+        spawn_rust_db_task_with_attr(
+            py,
+            async move { client.reset_session().await },
+            |py, ()| Ok(py.None()),
             mssql_error_to_py,
             MSSQL_COMPLETION_DRAINER_ATTR,
         )

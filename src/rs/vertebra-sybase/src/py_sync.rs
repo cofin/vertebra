@@ -73,6 +73,7 @@ pub(crate) fn build_client_config(
     query_timeout_ms: Option<i64>,
     statement_cache_capacity: usize,
     enable_lowercase_column_names: Option<bool>,
+    allow_plaintext_login: Option<bool>,
 ) -> PyResult<SybaseClientConfig> {
     let outcome: Result<SybaseClientConfig, SybaseError> = (|| {
         let mut cfg = if dsn.trim().is_empty() {
@@ -151,6 +152,9 @@ pub(crate) fn build_client_config(
         cfg.statement_cache_capacity = statement_cache_capacity;
         if let Some(enabled) = enable_lowercase_column_names {
             cfg.enable_lowercase_column_names = enabled;
+        }
+        if let Some(allow_plaintext) = allow_plaintext_login {
+            cfg.allow_plaintext_login = allow_plaintext;
         }
 
         cfg.validate()?;
@@ -315,7 +319,8 @@ impl SyncSybaseClient {
         connect_timeout_ms = None,
         query_timeout_ms = None,
         statement_cache_capacity = 128,
-        enable_lowercase_column_names = None
+        enable_lowercase_column_names = None,
+        allow_plaintext_login = None
     ))]
     #[allow(
         clippy::too_many_arguments,
@@ -343,6 +348,7 @@ impl SyncSybaseClient {
         query_timeout_ms: Option<i64>,
         statement_cache_capacity: usize,
         enable_lowercase_column_names: Option<bool>,
+        allow_plaintext_login: Option<bool>,
     ) -> PyResult<Self> {
         let cfg = build_client_config(
             py,
@@ -366,6 +372,7 @@ impl SyncSybaseClient {
             query_timeout_ms,
             statement_cache_capacity,
             enable_lowercase_column_names,
+            allow_plaintext_login,
         )?;
         let inner = SybaseClient::new(cfg).map_err(|e| sybase_error_to_py(py, e))?;
         Ok(Self {
@@ -451,6 +458,11 @@ impl SyncSybaseClient {
     #[getter]
     fn enable_lowercase_column_names(&self) -> bool {
         self.inner.config().enable_lowercase_column_names
+    }
+
+    #[getter]
+    fn allow_plaintext_login(&self) -> bool {
+        self.inner.config().allow_plaintext_login
     }
 
     #[getter]
@@ -721,6 +733,7 @@ mod tests {
                 None,
                 128,
                 None,
+                None,
             )
             .expect("client");
             let repr = client.__repr__();
@@ -755,6 +768,7 @@ mod tests {
                 None,
                 128,
                 None,
+                None,
             )
             .expect("client");
             assert_eq!(client.port(), 5002);
@@ -787,6 +801,7 @@ mod tests {
                 None,
                 None,
                 128,
+                None,
                 None,
             )
             .err()

@@ -64,6 +64,7 @@ pub struct MssqlQueryResult {
     pub columns: Vec<MssqlColumnMeta>,
     pub rows: Vec<Vec<MssqlCellValue>>,
     pub rows_affected: u64,
+    pub extra_sets: Vec<MssqlQueryResult>,
 }
 
 impl MssqlQueryResult {

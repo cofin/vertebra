@@ -2,8 +2,10 @@
 
 import asyncio
 import gc
+import socket
+import struct
 import sys
-from typing import Any, Literal, cast
+from typing import Any, Literal, Self, cast
 from unittest.mock import AsyncMock, Mock
 
 import msgspec
@@ -674,3 +676,102 @@ def test_mssql_tds_framing_and_placeholder_rewriter() -> None:
         "WHERE a = @P1 AND b = @P2 -- ? $3 comment\n AND /* ? $4 */ c = @P3"
     )
     assert count == 3
+
+
+class _HeaderTrackingSocket:
+    """Socket proxy recording TDS 8-byte packet headers read by `_LoopbackTdsServer`."""
+
+    def __init__(self, conn: socket.socket, headers: list[tuple[int, int]]) -> None:
+        self._conn = conn
+        self._headers = headers
+        self._header_buf = bytearray()
+        self._body_remaining = 0
+
+    def recv(self, bufsize: int) -> bytes:
+        chunk = self._conn.recv(bufsize)
+        if not chunk:
+            return chunk
+        idx = 0
+        while idx < len(chunk):
+            if self._body_remaining > 0:
+                take = min(self._body_remaining, len(chunk) - idx)
+                self._body_remaining -= take
+                idx += take
+            else:
+                need = 8 - len(self._header_buf)
+                take = min(need, len(chunk) - idx)
+                self._header_buf.extend(chunk[idx : idx + take])
+                idx += take
+                if len(self._header_buf) == 8:
+                    pkt_type, status, total_len = struct.unpack(">BBH", self._header_buf[:4])
+                    self._headers.append((pkt_type, status))
+                    self._body_remaining = max(0, total_len - 8)
+                    self._header_buf.clear()
+        return chunk
+
+    def sendall(self, data: bytes) -> None:
+        self._conn.sendall(data)
+
+    def __enter__(self) -> Self:
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self._conn.__exit__(exc_type, exc_val, exc_tb)
+
+
+class _HeaderRecordingLoopbackTdsServer(_LoopbackTdsServer):
+    """Loopback TDS server recording `(pkt_type, status)` headers for every incoming packet."""
+
+    def __init__(self) -> None:
+        self.received_packet_headers: list[tuple[int, int]] = []
+        super().__init__()
+
+    def _handle_client(self, conn: socket.socket) -> None:
+        proxy = _HeaderTrackingSocket(conn, self.received_packet_headers)
+        super()._handle_client(cast("socket.socket", proxy))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mssql_client_reset_session_arms_tds_resetconnection_bit(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify `reset_session()` arms `RESETCONNECTION` (`0x08`) on the next query packet and clears it afterward."""
+    server = _HeaderRecordingLoopbackTdsServer()
+    client: mssql_native.SyncMSSQLClient | mssql_native.AsyncMSSQLClient = (
+        mssql_native.SyncMSSQLClient(server.dsn) if mode == "sync" else mssql_native.AsyncMSSQLClient(server.dsn)
+    )
+
+    def _tx_active() -> bool:
+        return bool(client.in_transaction)
+
+    try:
+        await settle(mode, client.reset_session())
+        assert _tx_active() is False
+
+        await settle(mode, client.connect())
+        assert await settle(mode, client.execute("SELECT 1")) == 1
+
+        await settle(mode, client.begin())
+        assert _tx_active() is True
+        await settle(mode, client.reset_session())
+        assert _tx_active() is False
+
+        assert await settle(mode, client.execute("SELECT 1")) == 1
+        assert _tx_active() is False
+        assert await settle(mode, client.execute("SELECT 1")) == 1
+
+        query_headers = [
+            (pkt_type, status) for pkt_type, status in server.received_packet_headers if pkt_type in (0x01, 0x03)
+        ]
+        assert len(query_headers) == 3
+        assert (query_headers[0][1] & 0x08) == 0
+        assert (query_headers[1][1] & 0x08) == 0x08
+        assert (query_headers[2][1] & 0x08) == 0
+    finally:
+        await settle(mode, client.close())
+        server.close()
+
+    with pytest.raises(DatabaseError, match="closed"):
+        await settle(mode, client.reset_session())

@@ -8,8 +8,10 @@ from vertebra._vertebra import NotSupportedError
 from vertebra.db.adapters.mongodb.config import (
     MongoDBConfig,
     is_documentdb_host,
+    normalize_gssapi_canonicalize_host_name,
     redact_mongodb_url,
 )
+from vertebra.db.adapters.mongodb.core import build_mongodb_client_kwargs
 from vertebra.db.driver import MONGODB_DIALECT_TAG as DRIVER_INIT_MONGODB_TAG
 from vertebra.db.driver._common import MONGODB_DIALECT_TAG as DRIVER_COMMON_MONGODB_TAG
 from vertebra.typing import ImproperConfigurationError
@@ -166,8 +168,6 @@ def test_mongodb_config_documentdb_elastic_has_no_automatic_defaults() -> None:
         ({"tls_profile": "unknown"}, ImproperConfigurationError),
         ({"tls_ca_file": "/tmp/ca.pem", "tls_ca_pem": "PEM"}, ImproperConfigurationError),
         ({"oidc_callback": lambda _ctx: "tok", "token_provider": _StubTokenProvider()}, ImproperConfigurationError),
-        ({"auth_mechanism": "GSSAPI"}, NotSupportedError),
-        ({"auth_mechanism": "gssapi"}, NotSupportedError),
         ({"tls_allow_invalid_hostnames": True}, NotSupportedError),
     ],
     ids=[
@@ -181,8 +181,6 @@ def test_mongodb_config_documentdb_elastic_has_no_automatic_defaults() -> None:
         "tls-profile-unknown",
         "dual-ca",
         "dual-oidc",
-        "gssapi-upper",
-        "gssapi-lower",
         "invalid-hostnames",
     ],
 )
@@ -224,3 +222,155 @@ def test_mongodb_config_pool_key_stability_and_callable_unshareable() -> None:
 
     assert MongoDBConfig(oidc_callback=lambda _ctx: "tok").pool_key() is None
     assert MongoDBConfig(token_provider=_StubTokenProvider()).pool_key() is None
+
+
+@pytest.mark.parametrize(
+    ("config_factory", "expected_service", "expected_realm", "expected_canonicalize"),
+    [
+        (
+            lambda: MongoDBConfig(
+                auth_mechanism="GSSAPI",
+                gssapi_service_name="mongodb",
+                gssapi_service_realm="EXAMPLE.COM",
+                gssapi_canonicalize_host_name="forward",
+            ),
+            "mongodb",
+            "EXAMPLE.COM",
+            "forward",
+        ),
+        (
+            lambda: MongoDBConfig.from_url(
+                "mongodb://user@db.example/?authMechanism=GSSAPI&authMechanismProperties=SERVICE_NAME:custom,SERVICE_REALM:CORP.NET,CANONICALIZE_HOST_NAME:true"
+            ),
+            "custom",
+            "CORP.NET",
+            "forwardAndReverse",
+        ),
+        (
+            lambda: MongoDBConfig(
+                auth_mechanism="gssapi",
+                gssapi_canonicalize_host_name=False,
+            ),
+            None,
+            None,
+            "none",
+        ),
+        (
+            lambda: MongoDBConfig.from_url(
+                "mongodb://user@db.example/?authMechanism=GSSAPI&authMechanismProperties=CANONICALIZE_HOST_NAME:forwardAndReverse"
+            ),
+            None,
+            None,
+            "forwardAndReverse",
+        ),
+    ],
+    ids=["direct-forward", "url-bool-true", "direct-bool-false", "url-forward-and-reverse"],
+)
+def test_mongodb_config_gssapi_options_pool_key_and_kwargs(
+    config_factory: Any,
+    expected_service: str | None,
+    expected_realm: str | None,
+    expected_canonicalize: str,
+) -> None:
+    """GSSAPI config and URL authMechanismProperties validate, affect pool_key(), and forward to client kwargs."""
+    cfg = config_factory()
+    base_cfg = MongoDBConfig(url=cfg.url, auth_mechanism="GSSAPI")
+
+    key = cfg.pool_key()
+    assert key is not None
+    assert key != base_cfg.pool_key()
+
+    kwargs = build_mongodb_client_kwargs(cfg)
+    assert kwargs["auth_mechanism"] == cfg.auth_mechanism
+    assert kwargs["gssapi_service_name"] == expected_service
+    assert kwargs["gssapi_service_realm"] == expected_realm
+    assert kwargs["gssapi_canonicalize_host_name"] == expected_canonicalize
+
+
+def test_mongodb_config_gssapi_canonicalize_pool_key_equivalence() -> None:
+    """Equivalent boolean and string canonicalization modes share a pool_key."""
+    bool_true = MongoDBConfig(auth_mechanism="GSSAPI", gssapi_canonicalize_host_name=True)
+    str_true = MongoDBConfig(auth_mechanism="GSSAPI", gssapi_canonicalize_host_name="true")
+    str_forward = MongoDBConfig(auth_mechanism="GSSAPI", gssapi_canonicalize_host_name="forward")
+    str_forward_reverse = MongoDBConfig(
+        auth_mechanism="GSSAPI",
+        gssapi_canonicalize_host_name="forwardAndReverse",
+    )
+    bool_false = MongoDBConfig(auth_mechanism="GSSAPI", gssapi_canonicalize_host_name=False)
+    str_false = MongoDBConfig(auth_mechanism="GSSAPI", gssapi_canonicalize_host_name="false")
+    str_none = MongoDBConfig(auth_mechanism="GSSAPI", gssapi_canonicalize_host_name="none")
+
+    assert bool_true.pool_key() == str_forward_reverse.pool_key()
+    assert str_true.pool_key() == str_forward_reverse.pool_key()
+    assert bool_true.pool_key() != str_forward.pool_key()
+    assert bool_false.pool_key() == str_none.pool_key()
+    assert str_false.pool_key() == str_none.pool_key()
+    assert bool_true.pool_key() != bool_false.pool_key()
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        (None, None),
+        (True, "forwardAndReverse"),
+        ("true", "forwardAndReverse"),
+        ("TRUE", "forwardAndReverse"),
+        ("forward", "forward"),
+        ("FORWARD", "forward"),
+        ("forwardAndReverse", "forwardAndReverse"),
+        ("forwardandreverse", "forwardAndReverse"),
+        (False, "none"),
+        ("false", "none"),
+        ("FALSE", "none"),
+        ("none", "none"),
+        ("NONE", "none"),
+    ],
+)
+def test_normalize_gssapi_canonicalize_host_name_contract(
+    raw_value: str | bool | None,
+    expected: str | None,
+) -> None:
+    """Boolean true and string 'true' map to 'forwardAndReverse' while preserving explicit modes."""
+    assert normalize_gssapi_canonicalize_host_name(raw_value) == expected
+    cfg = MongoDBConfig(auth_mechanism="GSSAPI", gssapi_canonicalize_host_name=raw_value)
+    kwargs = build_mongodb_client_kwargs(cfg)
+    assert kwargs["gssapi_canonicalize_host_name"] == expected
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda: MongoDBConfig(auth_mechanism="GSSAPI", gssapi_service_name=""),
+        lambda: MongoDBConfig(auth_mechanism="GSSAPI", gssapi_service_name="   "),
+        lambda: MongoDBConfig(auth_mechanism="GSSAPI", gssapi_service_name="mongo\x00db"),
+        lambda: MongoDBConfig(auth_mechanism="GSSAPI", gssapi_service_realm=""),
+        lambda: MongoDBConfig(auth_mechanism="GSSAPI", gssapi_service_realm="CORP\x00.NET"),
+        lambda: MongoDBConfig(auth_mechanism="GSSAPI", gssapi_canonicalize_host_name="invalid"),
+        lambda: MongoDBConfig(auth_mechanism="GSSAPI", gssapi_canonicalize_host_name=""),
+        lambda: MongoDBConfig(auth_mechanism="GSSAPI", gssapi_canonicalize_host_name="forward\x00"),
+        lambda: MongoDBConfig(auth_mechanism="SCRAM-SHA-256", gssapi_service_name="mongodb"),
+        lambda: MongoDBConfig.from_url(
+            "mongodb://user@db.example/?authMechanism=GSSAPI&authMechanismProperties=MALFORMED"
+        ),
+        lambda: MongoDBConfig.from_url(
+            "mongodb://user@db.example/?authMechanism=GSSAPI&authMechanismProperties=CANONICALIZE_HOST_NAME:bogus"
+        ),
+    ],
+    ids=[
+        "empty-service-name",
+        "blank-service-name",
+        "nul-service-name",
+        "empty-service-realm",
+        "nul-service-realm",
+        "invalid-canonicalize",
+        "empty-canonicalize",
+        "nul-canonicalize",
+        "non-gssapi-mechanism",
+        "malformed-auth-properties",
+        "url-invalid-canonicalize",
+    ],
+)
+def test_mongodb_config_gssapi_validation_errors(factory: Any) -> None:
+    """Invalid GSSAPI properties and canonicalization modes raise ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError):
+        factory()

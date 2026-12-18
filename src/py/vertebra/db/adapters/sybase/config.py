@@ -68,6 +68,8 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True):
     """Maximum number of prepared statements cached per session."""
     enable_lowercase_column_names: bool = False
     """Lowercase result column names returned by queries (opt-in; defaults to ``False``)."""
+    allow_plaintext_login: bool = False
+    """Allow plaintext TDS 5.0 password fallback when ``password_encryption='auto'`` (opt-in; defaults to ``False``)."""
     broker: "DriverBroker | None" = None
     """Optional shared-memory ``LeaseBroker``, transport, or typed broker lease source."""
 
@@ -101,6 +103,10 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True):
         if not isinstance(raw_lowercase, bool):
             msg = f"SybaseConfig.enable_lowercase_column_names must be a bool (got {raw_lowercase!r})"
             raise ImproperConfigurationError(msg)
+        raw_allow_plaintext: Any = self.allow_plaintext_login
+        if not isinstance(raw_allow_plaintext, bool):
+            msg = f"SybaseConfig.allow_plaintext_login must be a bool (got {raw_allow_plaintext!r})"
+            raise ImproperConfigurationError(msg)
 
         normalized_tls_mode = self._normalize_tls_mode(self.tls_mode)
         normalized_tls_profile = normalize_tls_profile(self.tls_profile)
@@ -133,7 +139,8 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True):
             f"charset={self.charset!r}, packet_size={self.packet_size!r}, "
             f"tls_mode={self.tls_mode!r}, tls_profile={self.tls_profile!r}, "
             f"password_encryption={self.password_encryption!r}, "
-            f"enable_lowercase_column_names={self.enable_lowercase_column_names!r})"
+            f"enable_lowercase_column_names={self.enable_lowercase_column_names!r}, "
+            f"allow_plaintext_login={self.allow_plaintext_login!r})"
         )
 
     @classmethod
@@ -192,11 +199,9 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True):
         for int_key in ("packet_size", "connect_timeout_ms", "query_timeout_ms", "statement_cache_capacity"):
             if int_key in query_params:
                 kwargs[int_key] = cls._parse_int_query(query_params[int_key], int_key)
-        if "enable_lowercase_column_names" in query_params:
-            kwargs["enable_lowercase_column_names"] = cls._parse_bool_query(
-                query_params["enable_lowercase_column_names"],
-                "enable_lowercase_column_names",
-            )
+        for bool_key in ("enable_lowercase_column_names", "allow_plaintext_login"):
+            if bool_key in query_params:
+                kwargs[bool_key] = cls._parse_bool_query(query_params[bool_key], bool_key)
 
         kwargs.update(overrides)
         return cls(**kwargs)
@@ -224,6 +229,7 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True):
             self.charset.lower(),
             int(self.packet_size),
             self.enable_lowercase_column_names,
+            self.allow_plaintext_login,
         )
 
     def for_database(self, database: str) -> Self:

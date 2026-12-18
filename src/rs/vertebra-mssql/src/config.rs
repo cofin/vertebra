@@ -69,6 +69,19 @@ impl MssqlEncryptionMode {
         }
     }
 
+    /// Return `true` when `tiberius` negotiates and owns TLS above
+    /// [`crate::transport::ResettableTdsStream`] for post-login TDS traffic.
+    ///
+    /// When `pre_encrypted_stream` is `true` (TDS 8.0 `Strict` or Cloud SQL `:3307` mTLS),
+    /// [`vertebra_db::TransportStream`] owns TLS below the stream wrapper, so `tiberius` writes
+    /// plaintext TDS frames into the wrapper and TDS header patching remains valid. When
+    /// `pre_encrypted_stream` is `false` and `self` is [`Self::Required`] or [`Self::Strict`],
+    /// `tiberius` layers TLS above the stream wrapper for the full session, so the wrapper sees
+    /// ciphertext and must pass bytes through verbatim.
+    pub const fn tiberius_owns_tls(self, pre_encrypted_stream: bool) -> bool {
+        !pre_encrypted_stream && matches!(self, Self::Required | Self::Strict)
+    }
+
     /// Canonical string representation of this encryption mode.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -971,5 +984,44 @@ mod tests {
             .validate()
             .expect_err("missing port without instance_name or cloudsql must fail");
         assert_eq!(err.kind, MssqlErrorKind::Interface);
+    }
+
+    #[test]
+    fn encryption_mode_tiberius_owns_tls_and_level_mapping() {
+        assert!(MssqlEncryptionMode::Required.tiberius_owns_tls(false));
+        assert_eq!(
+            MssqlEncryptionMode::Required.to_tiberius_level(false),
+            EncryptionLevel::Required
+        );
+
+        assert!(!MssqlEncryptionMode::Required.tiberius_owns_tls(true));
+        assert_eq!(
+            MssqlEncryptionMode::Required.to_tiberius_level(true),
+            EncryptionLevel::NotSupported
+        );
+
+        assert!(!MssqlEncryptionMode::Strict.tiberius_owns_tls(true));
+        assert_eq!(
+            MssqlEncryptionMode::Strict.to_tiberius_level(true),
+            EncryptionLevel::NotSupported
+        );
+
+        assert!(MssqlEncryptionMode::Strict.tiberius_owns_tls(false));
+        assert_eq!(
+            MssqlEncryptionMode::Strict.to_tiberius_level(false),
+            EncryptionLevel::Required
+        );
+
+        assert!(!MssqlEncryptionMode::LoginOnly.tiberius_owns_tls(false));
+        assert_eq!(
+            MssqlEncryptionMode::LoginOnly.to_tiberius_level(false),
+            EncryptionLevel::Off
+        );
+
+        assert!(!MssqlEncryptionMode::Disabled.tiberius_owns_tls(false));
+        assert_eq!(
+            MssqlEncryptionMode::Disabled.to_tiberius_level(false),
+            EncryptionLevel::NotSupported
+        );
     }
 }

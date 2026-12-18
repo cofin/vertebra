@@ -1,13 +1,17 @@
 """Unit tests for MSSQL configuration, URLs, TLS profiles, and Azure Entra authentication."""
 
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import quote
 
 import msgspec
 import pytest
 
 import vertebra._mssql as mssql_native
+from tests.unit.db._doubles import settle
+from tests.unit.db.adapters.mssql._doubles import _LoopbackTdsServer
 from vertebra._vertebra import (
     InterfaceError,
+    OperationalError,
 )
 from vertebra.db import (
     AsyncCloudSQLDialer,
@@ -517,3 +521,327 @@ async def test_mssql_core_creates_native_clients_for_named_instances(cfg: MSSQLC
         assert async_client.port is None
     finally:
         await async_client.close()
+
+
+_SAMPLE_CA_PEM_STR = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n"
+_SAMPLE_CA_PEM_BYTES = _SAMPLE_CA_PEM_STR.encode("utf-8")
+
+
+@pytest.mark.parametrize("source", ["ctor_str", "ctor_bytes", "url_query", "url_override", "resolve_replace"])
+def test_mssql_config_ca_pem_accepts_str_and_bytes(source: str) -> None:
+    """Verify `MSSQLConfig` normalizes `str` and `bytes` `ca_pem` across constructor, URL, and overrides."""
+    if source == "ctor_str":
+        cfg = MSSQLConfig(ca_pem=_SAMPLE_CA_PEM_STR)
+    elif source == "ctor_bytes":
+        cfg = MSSQLConfig(ca_pem=_SAMPLE_CA_PEM_BYTES)
+    elif source == "url_query":
+        encoded = quote(_SAMPLE_CA_PEM_STR, safe="")
+        cfg = MSSQLConfig.from_url(f"mssql://sa:pw@127.0.0.1:1433/master?ca_pem={encoded}")
+    elif source == "url_override":
+        cfg = MSSQLConfig.from_url("mssql://sa:pw@127.0.0.1:1433/master", ca_pem=_SAMPLE_CA_PEM_STR)
+    else:
+        base = MSSQLConfig()
+        cfg = MSSQLConfig._resolve_driver_config(base, {"ca_pem": _SAMPLE_CA_PEM_STR})
+
+    assert isinstance(cfg.ca_pem, bytes)
+    assert cfg.ca_pem == _SAMPLE_CA_PEM_BYTES
+    kwargs = MSSQLCore._build_rust_client_kwargs(cfg)
+    assert kwargs["ca_pem"] == _SAMPLE_CA_PEM_BYTES
+
+
+@pytest.mark.parametrize(
+    ("bad_ca_pem", "source"),
+    [
+        ("", "ctor"),
+        ("   \t\n ", "ctor"),
+        (b"", "ctor"),
+        (b"   ", "ctor"),
+        ("-----BEGIN CERTIFICATE-----\x00\n-----END CERTIFICATE-----", "ctor"),
+        (b"-----BEGIN CERTIFICATE-----\x00\n-----END CERTIFICATE-----", "ctor"),
+        ("not-a-valid-pem", "ctor"),
+        (b"not-a-valid-pem", "ctor"),
+        ("-----BEGIN CERTIFICATE-----", "ctor"),
+        (12345, "ctor"),
+        ("", "url_query"),
+        ("not-a-valid-pem", "url_query"),
+        ("not-a-valid-pem", "url_override"),
+        ("not-a-valid-pem", "resolve_replace"),
+    ],
+)
+def test_mssql_config_ca_pem_rejects_invalid_inputs(bad_ca_pem: Any, source: str) -> None:
+    """Verify `MSSQLConfig` rejects empty, NUL, non-PEM, and non-string/bytes `ca_pem` values."""
+    with pytest.raises(ImproperConfigurationError, match="PEM"):
+        if source == "ctor":
+            MSSQLConfig(ca_pem=bad_ca_pem)
+        elif source == "url_query":
+            MSSQLConfig.from_url(f"mssql://sa:pw@127.0.0.1:1433/master?ca_pem={quote(str(bad_ca_pem), safe='')}")
+        elif source == "url_override":
+            MSSQLConfig.from_url("mssql://sa:pw@127.0.0.1:1433/master", ca_pem=bad_ca_pem)
+        else:
+            MSSQLConfig._resolve_driver_config(MSSQLConfig(), {"ca_pem": bad_ca_pem})
+
+
+@pytest.mark.parametrize(
+    "bad_token",
+    [
+        "",
+        "   ",
+        "\t\n",
+        "bad\x00token",
+    ],
+)
+@pytest.mark.parametrize("source", ["ctor", "url_query", "resolve_replace"])
+def test_mssql_config_aad_token_rejects_empty_blank_and_nul(bad_token: str, source: str) -> None:
+    """Verify `MSSQLConfig.aad_token` rejects empty, blank, and NUL-containing tokens."""
+    with pytest.raises(ImproperConfigurationError, match="aad_token"):
+        if source == "ctor":
+            MSSQLConfig(aad_token=bad_token)
+        elif source == "url_query":
+            MSSQLConfig.from_url(f"mssql://127.0.0.1:1433/master?aad_token={quote(bad_token, safe='')}")
+        else:
+            MSSQLConfig._resolve_driver_config(MSSQLConfig(), {"aad_token": bad_token})
+
+
+def test_mssql_config_pool_key_isolates_distinct_aad_tokens() -> None:
+    """Verify `MSSQLConfig.pool_key()` digests static `aad_token` values and isolates distinct tokens."""
+    tok_a = "test-token-placeholder-alpha"
+    tok_b = "test-token-placeholder-beta"
+    cfg_none = MSSQLConfig(host="127.0.0.1")
+    cfg_a1 = MSSQLConfig(host="127.0.0.1", aad_token=tok_a)
+    cfg_a2 = MSSQLConfig(host="127.0.0.1", aad_token=f"  {tok_a}  ")
+    cfg_b = MSSQLConfig(host="127.0.0.1", aad_token=tok_b)
+
+    assert cfg_a1.aad_token == tok_a
+    assert cfg_a2.aad_token == tok_a
+    assert cfg_a1.pool_key() == cfg_a2.pool_key()
+    assert cfg_a1.pool_key() != cfg_b.pool_key()
+    assert cfg_a1.pool_key() != cfg_none.pool_key()
+    assert tok_a not in repr(cfg_a1.pool_key())
+    assert tok_a not in repr(cfg_a1)
+
+
+@pytest.mark.parametrize(
+    ("source", "entra_kwargs", "expected_fields"),
+    [
+        (
+            "url_query",
+            {
+                "fedauth": "ActiveDirectoryServicePrincipal",
+                "tenant_id": "contoso.onmicrosoft.com",
+                "client_id": "mssql-client",
+                "client_secret": "test-client-secret-placeholder",
+                "authority_host": "https://login.microsoftonline.com",
+                "scope": "https://custom.database.windows.net/.default",
+            },
+            {
+                "tenant_id": "contoso.onmicrosoft.com",
+                "client_id": "mssql-client",
+                "authority_host": "https://login.microsoftonline.com",
+                "scope": "https://custom.database.windows.net/.default",
+            },
+        ),
+        (
+            "from_url_overrides",
+            {
+                "authentication": "ActiveDirectoryWorkloadIdentity",
+                "tenant_id": "contoso.onmicrosoft.com",
+                "client_id": "wi-client",
+                "federated_token_file": "/var/run/secrets/azure/tokens/azure-identity-token",
+            },
+            {
+                "tenant_id": "contoso.onmicrosoft.com",
+                "client_id": "wi-client",
+                "federated_token_file": "/var/run/secrets/azure/tokens/azure-identity-token",
+                "scope": AZURE_MSSQL_SCOPE,
+            },
+        ),
+        (
+            "resolve_config_replace",
+            {
+                "fedauth": "ActiveDirectoryManagedIdentity",
+                "client_id": "uami-client",
+                "imds_endpoint": "http://169.254.169.254/metadata/identity/oauth2/token",
+            },
+            {
+                "client_id": "uami-client",
+                "imds_endpoint": "http://169.254.169.254/metadata/identity/oauth2/token",
+                "scope": AZURE_MSSQL_SCOPE,
+            },
+        ),
+        (
+            "resolve_none",
+            {
+                "fedauth": "ActiveDirectoryDefault",
+            },
+            {
+                "scope": AZURE_MSSQL_SCOPE,
+            },
+        ),
+        (
+            "resolve_none_dsn",
+            {
+                "dsn": "mssql://127.0.0.1:1433/appdb",
+                "authentication": "ActiveDirectoryServicePrincipal",
+                "tenant_id": "contoso.onmicrosoft.com",
+                "client_id": "sp-client",
+                "client_secret": "test-client-secret-placeholder",
+                "token_endpoint": "https://login.microsoftonline.com/contoso/oauth2/v2.0/token",
+            },
+            {
+                "tenant_id": "contoso.onmicrosoft.com",
+                "client_id": "sp-client",
+                "token_endpoint": "https://login.microsoftonline.com/contoso/oauth2/v2.0/token",
+                "scope": AZURE_MSSQL_SCOPE,
+            },
+        ),
+    ],
+)
+def test_mssql_config_entra_param_forwarding_synthesizes_provider(
+    source: str,
+    entra_kwargs: dict[str, Any],
+    expected_fields: dict[str, Any],
+) -> None:
+    """Verify Entra parameters in URL query or overrides synthesize `AzureEntraTokenProvider`."""
+    if source == "url_query":
+        query = "&".join(f"{k}={quote(str(v), safe='')}" for k, v in entra_kwargs.items())
+        cfg = MSSQLConfig.from_url(f"mssql://127.0.0.1:1433/appdb?{query}")
+    elif source == "from_url_overrides":
+        cfg = MSSQLConfig.from_url("mssql://127.0.0.1:1433/appdb", **entra_kwargs)
+    elif source == "resolve_config_replace":
+        cfg = MSSQLConfig._resolve_driver_config(MSSQLConfig(host="127.0.0.1"), entra_kwargs)
+    elif source == "resolve_none":
+        cfg = MSSQLConfig._resolve_driver_config(None, {"host": "127.0.0.1", **entra_kwargs})
+    else:
+        cfg = MSSQLConfig._resolve_driver_config(None, entra_kwargs)
+
+    assert isinstance(cfg.token_provider, AzureEntraTokenProvider)
+    for field_name, expected_val in expected_fields.items():
+        assert getattr(cfg.token_provider, field_name) == expected_val
+    assert "test-client-secret-placeholder" not in repr(cfg)
+
+
+@pytest.mark.parametrize("param_key", ["authentication", "fedauth"])
+@pytest.mark.parametrize(
+    "source",
+    ["url_query", "from_url_override", "resolve_replace", "resolve_none"],
+)
+def test_mssql_config_rejects_active_directory_password_ropc(param_key: str, source: str) -> None:
+    """Verify `ActiveDirectoryPassword` (ROPC) continues raising `ImproperConfigurationError` across all entry points."""
+    with pytest.raises(ImproperConfigurationError, match="ActiveDirectoryPassword"):
+        if source == "url_query":
+            MSSQLConfig.from_url(f"mssql://127.0.0.1:1433/appdb?{param_key}=ActiveDirectoryPassword")
+        elif source == "from_url_override":
+            MSSQLConfig.from_url("mssql://127.0.0.1:1433/appdb", **{param_key: "ActiveDirectoryPassword"})
+        elif source == "resolve_replace":
+            MSSQLConfig._resolve_driver_config(MSSQLConfig(), {param_key: "ActiveDirectoryPassword"})
+        else:
+            MSSQLConfig._resolve_driver_config(None, {"host": "127.0.0.1", param_key: "ActiveDirectoryPassword"})
+
+
+@pytest.mark.parametrize(
+    ("bad_tls_kwargs", "match_pattern"),
+    [
+        ({"encryption": "not_supported"}, "encryption"),
+        ({"encryption": "optional"}, "encryption"),
+        ({"trust_server_certificate": True}, "trust_server_certificate"),
+    ],
+)
+@pytest.mark.parametrize("auth_mode", ["aad_token_field", "aad_token_url", "entra_url_params"])
+def test_mssql_entra_and_aad_token_enforce_remote_transport_security(
+    bad_tls_kwargs: dict[str, Any],
+    match_pattern: str,
+    auth_mode: str,
+) -> None:
+    """Verify static `aad_token` and synthesized Entra providers enforce remote host TLS checks."""
+    with pytest.raises(ImproperConfigurationError, match=match_pattern):
+        if auth_mode == "aad_token_field":
+            MSSQLConfig(host="sql.remote.example", aad_token="test-token-placeholder", **bad_tls_kwargs)
+        elif auth_mode == "aad_token_url":
+            MSSQLConfig.from_url(
+                "mssql://sql.remote.example:1433/appdb?aad_token=test-token-placeholder",
+                **bad_tls_kwargs,
+            )
+        else:
+            MSSQLConfig.from_url(
+                "mssql://sql.remote.example:1433/appdb?fedauth=ActiveDirectoryDefault",
+                **bad_tls_kwargs,
+            )
+
+
+@pytest.mark.anyio
+async def test_mssql_core_forwards_static_aad_token_to_native_clients() -> None:
+    """Verify `MSSQLCore` forwards `config.aad_token` to both `SyncMSSQLClient` and `AsyncMSSQLClient`."""
+    token = "test-token-placeholder-static-aad"
+    cfg = MSSQLConfig.from_url(f"mssql://127.0.0.1:1433/appdb?aad_token={token}")
+    assert cfg.aad_token == token
+    assert token not in repr(cfg)
+
+    kwargs = MSSQLCore._build_rust_client_kwargs(cfg)
+    assert kwargs["aad_token"] == token
+
+    sync_client = MSSQLCore.create_sync_rust_client(cfg)
+    try:
+        assert 'aad_token=Some("[REDACTED]")' in repr(sync_client)
+        assert token not in repr(sync_client)
+    finally:
+        sync_client.close()
+
+    async_client = MSSQLCore.create_async_rust_client(cfg)
+    try:
+        assert 'aad_token=Some("[REDACTED]")' in repr(async_client)
+        assert token not in repr(async_client)
+    finally:
+        await async_client.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mssql_driver_reset_session_clears_transaction_and_requires_open(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify `SyncMSSQLDriver.reset_session()` and `AsyncMSSQLDriver.reset_session()` reset state and fail when closed."""
+    server = _LoopbackTdsServer()
+    driver: Any = SyncMSSQLDriver(server.dsn) if mode == "sync" else AsyncMSSQLDriver(server.dsn)
+
+    def _tx_active() -> bool:
+        return bool(driver.in_transaction)
+
+    try:
+        await settle(mode, driver.connect())
+        await settle(mode, driver.begin())
+        assert _tx_active() is True
+
+        await settle(mode, driver.reset_session())
+        assert _tx_active() is False
+        assert await settle(mode, driver.select_value("SELECT 1")) == 1
+    finally:
+        await settle(mode, driver.close())
+        server.close()
+
+    with pytest.raises(OperationalError, match="closed"):
+        await settle(mode, driver.reset_session())
+
+
+@pytest.mark.anyio
+async def test_async_mssql_token_cursor_nextset_advances_result_sets() -> None:
+    """Verify `_AsyncMSSQLTokenCursor.nextset()` delegates to `AsyncMSSQLCursor.nextset()`."""
+    server = _LoopbackTdsServer()
+    seen_scopes: list[str] = []
+
+    def _fetch(scope: str) -> tuple[str, float]:
+        seen_scopes.append(scope)
+        return ("test-token-placeholder-cursor-nextset", 5000.0)
+
+    provider = AzureEntraTokenProvider(fetcher=_fetch, clock=lambda: 1000.0)
+    driver = AsyncMSSQLDriver(server.dsn, token_provider=provider)
+    try:
+        cur = driver.cursor()
+        await cur.execute("SELECT_MULTI")
+        assert await cur.fetchall() == [(10,), (20,)]
+        assert await cur.nextset() is True
+        assert await cur.fetchall() == [(99,)]
+        assert await cur.nextset() is False
+        assert seen_scopes == [AZURE_MSSQL_SCOPE]
+    finally:
+        await driver.close()
+        server.close()

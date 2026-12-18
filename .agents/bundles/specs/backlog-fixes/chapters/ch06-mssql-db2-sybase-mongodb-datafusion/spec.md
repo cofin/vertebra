@@ -5,12 +5,12 @@ chapter_id: ch06-mssql-db2-sybase-mongodb-datafusion
 title: "SQL Server, Db2, Sybase, MongoDB, and DataFusion Backlog Fixes"
 description: "Resolve 8 backlog issues (#473, #474, #478, #479, #481, #482, #483, #542) across MSSQL, Databricks Thrift, Db2, Sybase, MongoDB, and DataFusion in one stacked PR."
 status: draft
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters:
   - ch05-duckdb-sqlite-bigquery-spanner-databricks
 replan_trigger: null
-current_task: ch06:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -18,7 +18,7 @@ parent_prd: null
 plan_revision: 1
 plan_commit: "468b320"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: b663cba5b
 created_at: "2026-12-15T22:33:21Z"
 tags:
   - mssql
@@ -177,23 +177,23 @@ Checklist status: `[0/3 deferred to ch12]`
 
 ### Tasks
 
-- [ ] `ch06:t01` — MSSQL Rust TDS `RESETCONNECTION` stream flag and `nextset()` multi-result buffering (`#473`)
-- [ ] `ch06:t02` — MSSQL Rust client `reset_session()` hook and `_mssql.pyi` stubs (`#473`)
-- [ ] `ch06:t03` — MSSQL Python `ca_pem` normalization, Entra URL/config forwarding, and `_AsyncMSSQLTokenCursor.nextset()` (`#473`)
-- [ ] `ch06:t04` — SQLSpec MSSQL `ca_pem` and Entra parameter forwarding (`#473`)
-- [ ] `ch06:t05` — SQLSpec MSSQL `SESSION_CONTEXT` tenant enforcement (`#474`)
-- [ ] `ch06:t06` — SQLSpec MSSQL 2025 `VECTOR(N)` and `VECTOR_DISTANCE` ADK memory search (`#474`)
-- [ ] `ch06:t07` — Databricks Thrift `i32` overflow error handling and orientation encoding (`#542`)
-- [ ] `ch06:t08` — Databricks Thrift Cloud Fetch presigned URL refresh and transient timeout classification (`#542`)
-- [ ] `ch06:t09` — Db2 broker `DbRpcOp::Cancel` and progressive LOB value handling (`#542`)
-- [ ] `ch06:t10` — IBM Db2 sync and async `pipeline()` transactional batching (`#478`)
-- [ ] `ch06:t11` — Sybase broker connection pooling (`max_size`), `]` database validation test, and opt-in plaintext retry (`#542`)
-- [ ] `ch06:t12` — SAP ASE / Sybase `pipeline()` and `load_from_arrow` bulk ingestion (`#479`)
-- [ ] `ch06:t13` — MongoDB Rust `gssapi-auth` Cargo feature and credential config (`#482`)
-- [ ] `ch06:t14` — MongoDB PyO3 GSSAPI client arguments and constructors (`#482`)
-- [ ] `ch06:t15` — MongoDB Python `GSSAPI` configuration, kwargs forwarding, and `_mongodb.pyi` (`#482`)
-- [ ] `ch06:t16` — MongoDB sync and async `pipeline()` batched command and operation execution (`#481`)
-- [ ] `ch06:t17` — DataFusion remote `s3://`, `gs://`, `az://`, `r2://`, `oci://` and `SyncObjectStore` sources (`#483`)
+- [x] [b663cba] `ch06:t01` — MSSQL Rust TDS `RESETCONNECTION` stream flag and `nextset()` multi-result buffering (`#473`)
+- [x] [b663cba] `ch06:t02` — MSSQL Rust client `reset_session()` hook and `_mssql.pyi` stubs (`#473`)
+- [x] [b663cba] `ch06:t03` — MSSQL Python `ca_pem` normalization, Entra URL/config forwarding, and `_AsyncMSSQLTokenCursor.nextset()` (`#473`)
+- [x] [b663cba] `ch06:t04` — SQLSpec MSSQL `ca_pem` and Entra parameter forwarding (`#473`)
+- [x] [b663cba] `ch06:t05` — SQLSpec MSSQL `SESSION_CONTEXT` tenant enforcement (`#474`)
+- [x] [b663cba] `ch06:t06` — SQLSpec MSSQL 2025 `VECTOR(N)` and `VECTOR_DISTANCE` ADK memory search (`#474`)
+- [x] [b663cba] `ch06:t07` — Databricks Thrift `i32` overflow error handling and orientation encoding (`#542`)
+- [x] [b663cba] `ch06:t08` — Databricks Thrift Cloud Fetch presigned URL refresh and transient timeout classification (`#542`)
+- [x] [b663cba] `ch06:t09` — Db2 broker `DbRpcOp::Cancel` and progressive LOB value handling (`#542`)
+- [x] [b663cba] `ch06:t10` — IBM Db2 sync and async `pipeline()` transactional batching (`#478`)
+- [x] [b663cba] `ch06:t11` — Sybase broker connection pooling (`max_size`), `]` database validation test, and opt-in plaintext retry (`#542`)
+- [x] [b663cba] `ch06:t12` — SAP ASE / Sybase `pipeline()` and `load_from_arrow` bulk ingestion (`#479`)
+- [x] [b663cba] `ch06:t13` — MongoDB Rust `gssapi-auth` Cargo feature and credential config (`#482`)
+- [x] [b663cba] `ch06:t14` — MongoDB PyO3 GSSAPI client arguments and constructors (`#482`)
+- [x] [b663cba] `ch06:t15` — MongoDB Python `GSSAPI` configuration, kwargs forwarding, and `_mongodb.pyi` (`#482`)
+- [x] [b663cba] `ch06:t16` — MongoDB sync and async `pipeline()` batched command and operation execution (`#481`)
+- [x] [b663cba] `ch06:t17` — DataFusion remote `s3://`, `gs://`, `az://`, `r2://`, `oci://` and `SyncObjectStore` sources (`#483`)
 
 ### Chapter Verification Checkpoint
 

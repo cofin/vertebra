@@ -213,7 +213,10 @@ async fn connect_attempt(
             (first.packet_size, first.database, first.in_transaction)
         }
         Some(TDS_LOG_FAIL) => {
-            if request_encryption && config.password_encryption == SybasePasswordEncryption::Auto {
+            if request_encryption
+                && config.password_encryption == SybasePasswordEncryption::Auto
+                && config.allow_plaintext_login
+            {
                 drop(stream);
                 return Ok(LoginAttemptOutcome::RetryPlain);
             }
@@ -281,6 +284,13 @@ impl SybaseSession {
         match connect_attempt(config, Arc::clone(&cancel), request_encryption).await? {
             LoginAttemptOutcome::Connected(session) => Ok(*session),
             LoginAttemptOutcome::RetryPlain => {
+                if !(config.password_encryption == SybasePasswordEncryption::Auto
+                    && config.allow_plaintext_login)
+                {
+                    return Err(SybaseError::auth(
+                        "Sybase plaintext login fallback requires allow_plaintext_login",
+                    ));
+                }
                 match connect_attempt(config, cancel, false).await? {
                     LoginAttemptOutcome::Connected(session) => Ok(*session),
                     LoginAttemptOutcome::RetryPlain => {
@@ -743,5 +753,133 @@ mod tests {
             .err()
             .expect("must fail validation");
         assert_eq!(err.kind, SybaseErrorKind::Interface);
+    }
+
+    #[tokio::test]
+    async fn auto_policy_rejects_plaintext_fallback_without_opt_in() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            attempts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut pkt = TdsPacketStream::new();
+            let (pt, _, login_body) = pkt
+                .read_full_message(&mut sock, DEFAULT_MAX_MESSAGE_BYTES)
+                .await
+                .expect("login");
+            assert_eq!(pt, PacketType::Login);
+            assert!(
+                !login_body
+                    .windows(b"SecretPlainTest".len())
+                    .any(|w| w == b"SecretPlainTest")
+            );
+            let mut reply = Vec::new();
+            push_loginack(&mut reply, TDS_LOG_FAIL);
+            push_done(&mut reply, 0, 0);
+            write_tds_message(&mut sock, PacketType::Reply, &reply, 512)
+                .await
+                .expect("write fail");
+        });
+
+        let cfg = SybaseClientConfig {
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            password: "SecretPlainTest".to_string(),
+            password_encryption: SybasePasswordEncryption::Auto,
+            allow_plaintext_login: false,
+            ..SybaseClientConfig::default()
+        };
+        let err = SybaseSession::connect(&cfg, Arc::new(SybaseCancelState::new()))
+            .await
+            .err()
+            .expect("auto without allow_plaintext_login must fail");
+        assert_eq!(err.kind, SybaseErrorKind::Operational);
+        server.await.expect("server join");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn auto_policy_retries_plaintext_when_opt_in_enabled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+
+        let server = tokio::spawn(async move {
+            let (mut sock1, _) = listener.accept().await.expect("accept first");
+            attempts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut pkt1 = TdsPacketStream::new();
+            let (pt1, _, body1) = pkt1
+                .read_full_message(&mut sock1, DEFAULT_MAX_MESSAGE_BYTES)
+                .await
+                .expect("first login");
+            assert_eq!(pt1, PacketType::Login);
+            assert!(
+                !body1
+                    .windows(b"SecretPlainTest".len())
+                    .any(|w| w == b"SecretPlainTest")
+            );
+            let mut fail_reply = Vec::new();
+            push_loginack(&mut fail_reply, TDS_LOG_FAIL);
+            push_done(&mut fail_reply, 0, 0);
+            write_tds_message(&mut sock1, PacketType::Reply, &fail_reply, 512)
+                .await
+                .expect("write fail");
+            drop(sock1);
+
+            let (mut sock2, _) = listener.accept().await.expect("accept second");
+            attempts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut pkt2 = TdsPacketStream::new();
+            let (pt2, _, body2) = pkt2
+                .read_full_message(&mut sock2, DEFAULT_MAX_MESSAGE_BYTES)
+                .await
+                .expect("second login");
+            assert_eq!(pt2, PacketType::Login);
+            assert!(
+                body2
+                    .windows(b"SecretPlainTest".len())
+                    .any(|w| w == b"SecretPlainTest")
+            );
+            let mut ok_reply = Vec::new();
+            push_envchange(&mut ok_reply, 1, "master", "");
+            push_envchange(&mut ok_reply, 4, "4096", "512");
+            push_loginack(&mut ok_reply, TDS_LOG_SUCCEED);
+            push_done(&mut ok_reply, 0, 0);
+            write_tds_message(&mut sock2, PacketType::Reply, &ok_reply, 512)
+                .await
+                .expect("write ok");
+
+            let _ = pkt2
+                .read_full_message(&mut sock2, DEFAULT_MAX_MESSAGE_BYTES)
+                .await
+                .expect("bootstrap");
+            let mut done = Vec::new();
+            push_done(&mut done, 0, 0);
+            write_tds_message(&mut sock2, PacketType::Reply, &done, 4096)
+                .await
+                .expect("write done");
+        });
+
+        let cfg = SybaseClientConfig {
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            password: "SecretPlainTest".to_string(),
+            password_encryption: SybasePasswordEncryption::Auto,
+            allow_plaintext_login: true,
+            ..SybaseClientConfig::default()
+        };
+        let session = SybaseSession::connect(&cfg, Arc::new(SybaseCancelState::new()))
+            .await
+            .expect("auto with allow_plaintext_login=true retries plaintext and connects");
+        assert_eq!(session.database(), "master");
+        server.await.expect("server join");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 }

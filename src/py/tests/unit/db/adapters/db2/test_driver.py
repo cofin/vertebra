@@ -11,11 +11,12 @@ import msgspec
 import pytest
 from anyio import Event, create_task_group
 
-from vertebra._vertebra import InterfaceError, LeaseBroker, NotSupportedError
-from vertebra.db.adapters.db2 import AsyncDB2Driver, SyncDB2Driver
+from vertebra._vertebra import InterfaceError, LeaseBroker, NotSupportedError, OperationalError
+from vertebra.db.adapters.db2 import AsyncDB2Driver, AsyncDB2Pipeline, SyncDB2Driver, SyncDB2Pipeline
 from vertebra.db.adapters.db2.config import DB2Config
 from vertebra.db.adapters.db2.driver import AsyncDB2Pool, SyncDB2Pool, _DB2DriverBase
 from vertebra.db.arrow import ArrowCursor
+from vertebra.db.driver.capabilities import AsyncPipeline, AsyncPipelineCapable, SyncPipeline, SyncPipelineCapable
 
 type _Mode = Literal["sync", "async"]
 
@@ -223,12 +224,14 @@ class _FakeNativeClient:
         async_mode: bool = False,
         pool: "_FakeNativePool | None" = None,
         fail_connect: bool = False,
+        fail_sql: str | None = None,
         cancel_supported: bool = True,
         rollback_hook: Callable[[], Any] | None = None,
     ) -> None:
         self.async_mode = async_mode
         self._pool = pool
         self._fail_connect = fail_connect
+        self._fail_sql = fail_sql
         self._rollback_hook = rollback_hook
         self.closed = False
         self.in_transaction = False
@@ -294,6 +297,16 @@ class _FakeNativeClient:
 
     def execute(self, sql: str, parameters: Any = None) -> Any:
         self.calls.append(("execute", (sql, parameters)))
+        if self._fail_sql is not None and sql == self._fail_sql:
+            if self.async_mode:
+
+                async def _fail_exec() -> Any:
+                    msg = "simulated statement failure"
+                    raise OperationalError(msg)
+
+                return _fail_exec()
+            msg = "simulated statement failure"
+            raise OperationalError(msg)
         return self._wrap(2)
 
     def execute_dml(self, sql: str, params: Any = None) -> Any:
@@ -310,6 +323,16 @@ class _FakeNativeClient:
 
     def fetch_dicts(self, sql: str, params: Any = None) -> Any:
         self.calls.append(("fetch_dicts", (sql, params)))
+        if self._fail_sql is not None and sql == self._fail_sql:
+            if self.async_mode:
+
+                async def _fail_fetch() -> Any:
+                    msg = "simulated query failure"
+                    raise OperationalError(msg)
+
+                return _fail_fetch()
+            msg = "simulated query failure"
+            raise OperationalError(msg)
         return self._wrap([{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}])
 
     def fetch_value(self, sql: str, params: Any = None) -> Any:
@@ -468,6 +491,7 @@ def _build_driver(
     *,
     broker: Any = None,
     fail_connect: bool = False,
+    fail_sql: str | None = None,
     cancel_supported: bool = True,
     rollback_hook: Callable[[], Any] | None = None,
 ) -> tuple[SyncDB2Driver | AsyncDB2Driver, _FakeNativeClient]:
@@ -476,6 +500,7 @@ def _build_driver(
     fake = _FakeNativeClient(
         async_mode=(mode == "async"),
         fail_connect=fail_connect,
+        fail_sql=fail_sql,
         cancel_supported=cancel_supported,
         rollback_hook=rollback_hook,
     )
@@ -627,7 +652,8 @@ async def test_driver_transaction_rolls_back_on_base_exception(mode: _Mode) -> N
                 await async_drv.release_savepoint("sp_one")
                 raise KeyboardInterrupt
 
-    assert driver.in_transaction is False
+    in_tx = driver.in_transaction
+    assert in_tx is False
     method_names = [name for name, _ in fake.calls]
     assert "begin" in method_names
     assert "rollback" in method_names
@@ -659,7 +685,8 @@ async def test_async_driver_transaction_rollback_shielded_on_cancellation() -> N
         tg.cancel_scope.cancel()
 
     assert rollback_completed is True
-    assert driver.in_transaction is False
+    in_tx = driver.in_transaction
+    assert in_tx is False
 
 
 @pytest.mark.anyio
@@ -812,7 +839,16 @@ def test_db2_adapter_package_exports_stay_lazy() -> None:
         mod = importlib.import_module("vertebra.db.adapters.db2")
         assert "vertebra._db2" not in sys.modules
         exported = set(dir(mod))
-        assert {"DB2Config", "DB2Core", "SyncDB2Driver", "AsyncDB2Driver", "SyncDB2Pool", "AsyncDB2Pool"} <= exported
+        assert {
+            "DB2Config",
+            "DB2Core",
+            "SyncDB2Driver",
+            "AsyncDB2Driver",
+            "SyncDB2Pipeline",
+            "AsyncDB2Pipeline",
+            "SyncDB2Pool",
+            "AsyncDB2Pool",
+        } <= exported
         assert mod.DB2_DIALECT_TAG == 15
         assert "vertebra._db2" not in sys.modules
     finally:
@@ -881,3 +917,215 @@ def test_native_enable_lowercase_column_names_property() -> None:
         enable_lowercase_column_names=False,
     )
     assert async_disabled.enable_lowercase_column_names is False
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_driver_pipeline_satisfies_protocol_and_commits_owned_transaction(mode: _Mode) -> None:
+    """``pipeline()`` performs zero I/O until flush, returns ordered results, and commits owned transactions."""
+    driver, fake = _build_driver(mode)
+
+    if mode == "sync":
+        sync_drv = cast("SyncDB2Driver", driver)
+        assert isinstance(sync_drv, SyncPipelineCapable)
+        with sync_drv.pipeline() as empty_pipe:
+            assert isinstance(empty_pipe, SyncPipeline)
+            assert isinstance(empty_pipe, SyncDB2Pipeline)
+            assert empty_pipe.results() == []
+        assert fake.calls == []
+
+        with sync_drv.pipeline() as pipe:
+            pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (1, "alpha"))
+            pipe.select("SELECT id, label FROM items", ())
+            assert fake.calls == []
+            out = pipe.results()
+            assert out == [2, [{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}]]
+            in_tx = sync_drv.in_transaction
+            assert in_tx is True
+            pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (3, "gamma"))
+            assert pipe.results() == [2]
+            pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (4, "tail"))
+    else:
+        async_drv = cast("AsyncDB2Driver", driver)
+        assert isinstance(async_drv, AsyncPipelineCapable)
+        async with async_drv.pipeline() as empty_pipe:
+            assert isinstance(empty_pipe, AsyncPipeline)
+            assert isinstance(empty_pipe, AsyncDB2Pipeline)
+            assert await empty_pipe.results() == []
+        assert fake.calls == []
+
+        async with async_drv.pipeline() as pipe:
+            pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (1, "alpha"))
+            pipe.select("SELECT id, label FROM items", ())
+            assert fake.calls == []
+            out = await pipe.results()
+            assert out == [2, [{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}]]
+            in_tx = async_drv.in_transaction
+            assert in_tx is True
+            pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (3, "gamma"))
+            assert await pipe.results() == [2]
+            pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (4, "tail"))
+
+    in_tx = driver.in_transaction
+    assert in_tx is False
+    assert fake.calls == [
+        ("begin", None),
+        ("execute", ("INSERT INTO items (id, label) VALUES (?, ?)", (1, "alpha"))),
+        ("fetch_dicts", ("SELECT id, label FROM items", ())),
+        ("execute", ("INSERT INTO items (id, label) VALUES (?, ?)", (3, "gamma"))),
+        ("execute", ("INSERT INTO items (id, label) VALUES (?, ?)", (4, "tail"))),
+        ("commit", None),
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_driver_pipeline_savepoints_and_error_rollback_clear_queue(mode: _Mode) -> None:
+    """Nested pipelines use savepoints/release_savepoint and roll back on error while clearing queued ops."""
+    driver, fake = _build_driver(mode, fail_sql="BAD_SQL")
+
+    await _maybe_await(driver.begin())
+    in_tx = driver.in_transaction
+    assert in_tx is True
+    fake.calls.clear()
+
+    if mode == "sync":
+        sync_drv = cast("SyncDB2Driver", driver)
+        with sync_drv.pipeline() as sync_nested_ok:
+            sync_nested_ok.execute("INSERT INTO items VALUES (?)", (1,))
+            assert sync_nested_ok.results() == [2]
+            sync_nested_ok.select("SELECT id, label FROM items")
+    else:
+        async_drv = cast("AsyncDB2Driver", driver)
+        async with async_drv.pipeline() as async_nested_ok:
+            async_nested_ok.execute("INSERT INTO items VALUES (?)", (1,))
+            assert await async_nested_ok.results() == [2]
+            async_nested_ok.select("SELECT id, label FROM items")
+
+    in_tx = driver.in_transaction
+    assert in_tx is True
+    assert fake.calls == [
+        ("savepoint", "_vtb_pipe_1"),
+        ("execute", ("INSERT INTO items VALUES (?)", (1,))),
+        ("fetch_dicts", ("SELECT id, label FROM items", None)),
+        ("release_savepoint", "_vtb_pipe_1"),
+    ]
+
+    fake.calls.clear()
+    if mode == "sync":
+        sync_drv = cast("SyncDB2Driver", driver)
+        with (
+            pytest.raises(OperationalError, match="simulated statement failure"),
+            sync_drv.pipeline() as sync_nested_fail,
+        ):
+            sync_nested_fail.execute("INSERT INTO items VALUES (?)", (2,))
+            sync_nested_fail.execute("BAD_SQL")
+            sync_nested_fail.execute("INSERT INTO items VALUES (?)", (99,))
+            sync_nested_fail.results()
+        assert sync_nested_fail.results() == []
+    else:
+        async_drv = cast("AsyncDB2Driver", driver)
+        with pytest.raises(OperationalError, match="simulated statement failure"):
+            async with async_drv.pipeline() as async_nested_fail:
+                async_nested_fail.execute("INSERT INTO items VALUES (?)", (2,))
+                async_nested_fail.execute("BAD_SQL")
+                async_nested_fail.execute("INSERT INTO items VALUES (?)", (99,))
+                await async_nested_fail.results()
+        assert await async_nested_fail.results() == []
+
+    in_tx = driver.in_transaction
+    assert in_tx is True
+    assert fake.calls == [
+        ("savepoint", "_vtb_pipe_1"),
+        ("execute", ("INSERT INTO items VALUES (?)", (2,))),
+        ("execute", ("BAD_SQL", None)),
+        ("rollback_to_savepoint", "_vtb_pipe_1"),
+    ]
+    await _maybe_await(driver.rollback())
+    in_tx = driver.in_transaction
+    assert in_tx is False
+
+    fake.calls.clear()
+    if mode == "sync":
+        sync_drv = cast("SyncDB2Driver", driver)
+        with (
+            pytest.raises(OperationalError, match="simulated statement failure"),
+            sync_drv.pipeline() as sync_exit_fail,
+        ):
+            sync_exit_fail.execute("INSERT INTO items VALUES (?)", (3,))
+            sync_exit_fail.execute("BAD_SQL")
+    else:
+        async_drv = cast("AsyncDB2Driver", driver)
+        with pytest.raises(OperationalError, match="simulated statement failure"):
+            async with async_drv.pipeline() as async_exit_fail:
+                async_exit_fail.execute("INSERT INTO items VALUES (?)", (3,))
+                async_exit_fail.execute("BAD_SQL")
+
+    in_tx = driver.in_transaction
+    assert in_tx is False
+    assert fake.calls == [
+        ("begin", None),
+        ("execute", ("INSERT INTO items VALUES (?)", (3,))),
+        ("execute", ("BAD_SQL", None)),
+        ("rollback", None),
+    ]
+
+    fake.calls.clear()
+    if mode == "sync":
+        sync_drv = cast("SyncDB2Driver", driver)
+        with pytest.raises(RuntimeError, match="body abort"), sync_drv.pipeline() as sync_body_abort:
+            sync_body_abort.execute("INSERT INTO items VALUES (?)", (4,))
+            assert sync_body_abort.results() == [2]
+            sync_body_abort.execute("INSERT INTO items VALUES (?)", (5,))
+            msg = "body abort"
+            raise RuntimeError(msg)
+        assert sync_body_abort.results() == []
+    else:
+        async_drv = cast("AsyncDB2Driver", driver)
+        with pytest.raises(RuntimeError, match="body abort"):
+            async with async_drv.pipeline() as async_body_abort:
+                async_body_abort.execute("INSERT INTO items VALUES (?)", (4,))
+                assert await async_body_abort.results() == [2]
+                async_body_abort.execute("INSERT INTO items VALUES (?)", (5,))
+                msg = "body abort"
+                raise RuntimeError(msg)
+        assert await async_body_abort.results() == []
+
+    in_tx = driver.in_transaction
+    assert in_tx is False
+    assert fake.calls == [
+        ("begin", None),
+        ("execute", ("INSERT INTO items VALUES (?)", (4,))),
+        ("rollback", None),
+    ]
+
+
+@pytest.mark.anyio
+async def test_async_driver_pipeline_rollback_shielded_on_cancellation() -> None:
+    """Cancelling an AnyIO cancel scope still runs async pipeline rollback under ``shield=True``."""
+    entered = Event()
+    rollback_completed = False
+
+    async def _slow_rollback() -> None:
+        nonlocal rollback_completed
+        await asyncio.sleep(0)
+        rollback_completed = True
+
+    driver_raw, _ = _build_driver("async", rollback_hook=_slow_rollback)
+    driver = cast("AsyncDB2Driver", driver_raw)
+
+    async def _worker() -> None:
+        async with driver.pipeline() as pipe:
+            pipe.execute("INSERT INTO items VALUES (?)", (1,))
+            await pipe.results()
+            entered.set()
+            await Event().wait()
+
+    async with create_task_group() as tg:
+        tg.start_soon(_worker)
+        await entered.wait()
+        tg.cancel_scope.cancel()
+
+    assert rollback_completed is True
+    in_tx = driver.in_transaction
+    assert in_tx is False

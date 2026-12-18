@@ -1,8 +1,9 @@
 """SQL Server (TDS 7.4) configuration."""
 
+import hashlib
 from collections.abc import Awaitable, Callable
 from typing import Any, ClassVar, Final, Self
-from urllib.parse import parse_qsl, unquote, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
 
 import msgspec
 
@@ -144,8 +145,8 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
     """TDS encryption mode (`required`, `optional`, `not_supported`, or `strict`)."""
     trust_server_certificate: bool = False
     """When True, skip X.509 hostname and CA chain verification during TDS Pre-Login TLS negotiation."""
-    ca_pem: bytes | None = None
-    """Optional custom root CA certificate bundle in PEM format."""
+    ca_pem: bytes | str | None = None
+    """Optional custom root CA certificate bundle in PEM format (`bytes` or UTF-8 `str`)."""
     client_cert_pem: bytes | None = None
     """Optional mTLS client leaf certificate in PEM format."""
     client_key_pem: bytes | None = None
@@ -174,6 +175,8 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
     """Upper bound in seconds on exponential backoff between dialer retry attempts (defaults to `5.0`)."""
     token_provider: Any = None
     """Optional cloud database token provider (`AzureEntraTokenProvider`) for TDS `FEDAUTH` authentication."""
+    aad_token: str | None = None
+    """Optional static Azure Entra ID bearer token for TDS `FEDAUTH` authentication."""
     pool_min_size: int = 1
     """Minimum number of pooled TDS sessions per worker."""
     pool_max_size: int = 10
@@ -227,7 +230,9 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
             raise ImproperConfigurationError(msg)
         msgspec.structs.force_setattr(self, "tls_profile", MSSQLCore.normalize_tls_profile(self.tls_profile))
         self._validate_tls_profile_encryption()
-        self._validate_pem_bytes(self.ca_pem, "ca_pem")
+        normalized_ca = self._normalize_pem_bytes(self.ca_pem, "ca_pem")
+        if normalized_ca is not None and (type(self.ca_pem) is not bytes or normalized_ca != self.ca_pem):
+            msgspec.structs.force_setattr(self, "ca_pem", normalized_ca)
         self._validate_pem_bytes(self.client_cert_pem, "client_cert_pem")
         self._validate_pem_bytes(self.client_key_pem, "client_key_pem")
         validate_connector_retry_config(
@@ -235,8 +240,20 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
             self.connector_retry_delay,
             self.connector_retry_max_delay,
         )
-        if isinstance(self.token_provider, AzureEntraTokenProvider):
+        if self.aad_token is not None:
+            if "\x00" in self.aad_token:
+                msg = "MSSQLConfig.aad_token must not contain NUL bytes"
+                raise ImproperConfigurationError(msg)
+            trimmed_token = self.aad_token.strip()
+            if not trimmed_token:
+                msg = "MSSQLConfig.aad_token must not be empty or whitespace"
+                raise ImproperConfigurationError(msg)
+            if trimmed_token != self.aad_token:
+                msgspec.structs.force_setattr(self, "aad_token", trimmed_token)
+        has_entra_provider = isinstance(self.token_provider, AzureEntraTokenProvider)
+        if self.aad_token is not None or has_entra_provider:
             self._validate_entra_transport_security()
+        if has_entra_provider:
             msgspec.structs.force_setattr(
                 self,
                 "token_provider",
@@ -279,7 +296,7 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
     def from_url(cls, url: str, **overrides: Any) -> Self:
         """Construct an `MSSQLConfig` from an `mssql://` or `sqlserver://` URI."""
         parsed = urlparse(url)
-        query_params = dict(parse_qsl(parsed.query)) if parsed.query else {}
+        query_params = dict(parse_qsl(parsed.query, keep_blank_values=True)) if parsed.query else {}
         kwargs: dict[str, Any] = {"dsn": url}
         parsed_host, authority_instance, explicit_port = _parse_authority_host_port(parsed.netloc, url)
         if parsed_host:
@@ -319,17 +336,31 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
             kwargs["user"] = parsed.username
         if parsed.password is not None:
             kwargs["password"] = parsed.password
-        if "application_name" in query_params or "appname" in query_params:
-            kwargs["application_name"] = query_params.get("application_name") or query_params["appname"]
-        if "encrypt" in query_params or "encryption" in query_params:
-            kwargs["encryption"] = query_params.get("encryption") or query_params["encrypt"]
-        if "trust_server_certificate" in query_params or "TrustServerCertificate" in query_params:
-            raw_trust = (query_params.get("trust_server_certificate") or query_params["TrustServerCertificate"]).lower()
+        if "application_name" in query_params:
+            kwargs["application_name"] = query_params["application_name"]
+        elif "appname" in query_params:
+            kwargs["application_name"] = query_params["appname"]
+        if "encryption" in query_params:
+            kwargs["encryption"] = query_params["encryption"]
+        elif "encrypt" in query_params:
+            kwargs["encryption"] = query_params["encrypt"]
+        if "trust_server_certificate" in query_params:
+            raw_trust = query_params["trust_server_certificate"].lower()
+            kwargs["trust_server_certificate"] = raw_trust in {"1", "true", "yes"}
+        elif "TrustServerCertificate" in query_params:
+            raw_trust = query_params["TrustServerCertificate"].lower()
             kwargs["trust_server_certificate"] = raw_trust in {"1", "true", "yes"}
         if "tls_profile" in query_params:
             kwargs["tls_profile"] = query_params["tls_profile"]
-        if "application_intent" in query_params or "ApplicationIntent" in query_params:
-            raw_intent = (query_params.get("application_intent") or query_params["ApplicationIntent"]).lower()
+        if "ca_pem" in query_params:
+            kwargs["ca_pem"] = query_params["ca_pem"]
+        if "aad_token" in query_params:
+            kwargs["aad_token"] = query_params["aad_token"]
+        if "application_intent" in query_params:
+            raw_intent = query_params["application_intent"].lower()
+            kwargs["read_only_intent"] = raw_intent in {"readonly", "read_only"}
+        elif "ApplicationIntent" in query_params:
+            raw_intent = query_params["ApplicationIntent"].lower()
             kwargs["read_only_intent"] = raw_intent in {"readonly", "read_only"}
         if "connect_timeout_ms" in query_params:
             kwargs["connect_timeout_ms"] = int(query_params["connect_timeout_ms"])
@@ -355,7 +386,16 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
             kwargs["connector_retry_max_delay"] = parse_connector_retry_delay(
                 query_params["connector_retry_max_delay"], field_name="connector_retry_max_delay"
             )
-        kwargs.update(overrides)
+        url_provider_kwargs, url_auth_modes = cls._extract_url_entra_params(query_params)
+        clean_overrides = dict(overrides)
+        synthesized_provider = cls._resolve_entra_token_provider(
+            clean_overrides,
+            base_provider_kwargs=url_provider_kwargs,
+            base_auth_modes=url_auth_modes,
+        )
+        if synthesized_provider is not None and "token_provider" not in clean_overrides:
+            kwargs["token_provider"] = synthesized_provider
+        kwargs.update(clean_overrides)
         return cls(**kwargs)
 
     @classmethod
@@ -365,6 +405,7 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
 
     def pool_key(self) -> tuple[Any, ...]:
         """Return the canonical shared-pool fingerprint tuple."""
+        token_digest = hashlib.sha256(self.aad_token.encode("utf-8")).hexdigest() if self.aad_token is not None else ""
         base_key = (
             "mssql",
             self.host.lower(),
@@ -373,6 +414,7 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
             self.database,
             self.user,
             self.cloud_sql_instance or "",
+            token_digest,
         )
         if self.token_provider is None:
             return base_key
@@ -432,15 +474,23 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
 
     @staticmethod
     def _redact_dsn(dsn: str) -> str:
-        """Return `dsn` with any embedded URI password replaced by `[REDACTED]`."""
+        """Return `dsn` with any embedded URI password or secret query parameter replaced by `[REDACTED]`."""
         parsed = urlparse(dsn)
+        redacted_query = parsed.query
+        if parsed.query:
+            pairs = parse_qsl(parsed.query, keep_blank_values=True)
+            if any(k.lower() in _REDACTED_QUERY_KEYS for k, _ in pairs):
+                redacted_pairs = [(k, "[REDACTED]" if k.lower() in _REDACTED_QUERY_KEYS else v) for k, v in pairs]
+                redacted_query = urlencode(redacted_pairs)
         if parsed.password is None:
-            return dsn
+            if redacted_query == parsed.query:
+                return dsn
+            return urlunparse(parsed._replace(query=redacted_query))
         host_part = f"[{parsed.hostname}]" if parsed.hostname and ":" in parsed.hostname else (parsed.hostname or "")
         if parsed.port is not None:
             host_part = f"{host_part}:{parsed.port}"
         user_part = f"{parsed.username}:[REDACTED]@" if parsed.username is not None else ":[REDACTED]@"
-        return urlunparse(parsed._replace(netloc=f"{user_part}{host_part}"))
+        return urlunparse(parsed._replace(netloc=f"{user_part}{host_part}", query=redacted_query))
 
     def _validate_tls_profile_encryption(self) -> None:
         """Reject the strict TLS profile unless TLS is established before the TDS handshake.
@@ -484,6 +534,35 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
             raise ImproperConfigurationError(msg)
 
     @staticmethod
+    def _normalize_pem_bytes(pem: object, field_name: str) -> bytes | None:
+        """Normalize an optional PEM `bytes` or UTF-8 `str` into validated PEM bytes."""
+        if pem is None:
+            return None
+        if isinstance(pem, str):
+            if "\x00" in pem:
+                msg = f"Invalid PEM bundle in MSSQLConfig.{field_name}: must not contain NUL bytes"
+                raise ImproperConfigurationError(msg)
+            if not pem.strip():
+                msg = f"Invalid PEM bundle in MSSQLConfig.{field_name}: must not be empty"
+                raise ImproperConfigurationError(msg)
+            pem_bytes = pem.encode("utf-8")
+        elif isinstance(pem, (bytes, bytearray, memoryview)):
+            pem_bytes = bytes(pem)
+            if b"\x00" in pem_bytes:
+                msg = f"Invalid PEM bundle in MSSQLConfig.{field_name}: must not contain NUL bytes"
+                raise ImproperConfigurationError(msg)
+            if not pem_bytes.strip():
+                msg = f"Invalid PEM bundle in MSSQLConfig.{field_name}: must not be empty"
+                raise ImproperConfigurationError(msg)
+        else:
+            msg = f"Invalid PEM bundle in MSSQLConfig.{field_name}: expected bytes or str, got {type(pem).__name__}"
+            raise ImproperConfigurationError(msg)
+        if b"-----BEGIN " not in pem_bytes or b"-----END " not in pem_bytes:
+            msg = f"Invalid PEM bundle in MSSQLConfig.{field_name}: missing PEM header/footer"
+            raise ImproperConfigurationError(msg)
+        return pem_bytes
+
+    @staticmethod
     def _validate_pem_bytes(pem: object, field_name: str) -> None:
         """Validate that optional PEM bytes contain PEM header and footer markers."""
         if pem is None:
@@ -491,6 +570,100 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
         if not isinstance(pem, (bytes, bytearray, memoryview)) or b"-----BEGIN " not in pem or b"-----END " not in pem:
             msg = f"Invalid PEM bundle in MSSQLConfig.{field_name}: missing PEM header/footer"
             raise ImproperConfigurationError(msg)
+
+    @staticmethod
+    def _extract_url_entra_params(query_params: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Extract Entra provider arguments and `fedauth`/`authentication` modes from URL query params."""
+        provider_kwargs: dict[str, Any] = {}
+        for key in _ENTRA_PROVIDER_FIELD_KEYS:
+            if key in query_params:
+                provider_kwargs[key] = query_params[key]
+        auth_modes: dict[str, Any] = {}
+        if "fedauth" in query_params:
+            auth_modes["fedauth"] = query_params["fedauth"]
+        elif "FedAuth" in query_params:
+            auth_modes["fedauth"] = query_params["FedAuth"]
+        if "authentication" in query_params:
+            auth_modes["authentication"] = query_params["authentication"]
+        elif "Authentication" in query_params:
+            auth_modes["authentication"] = query_params["Authentication"]
+        return provider_kwargs, auth_modes
+
+    @staticmethod
+    def _resolve_entra_token_provider(
+        overrides: dict[str, Any],
+        *,
+        base_provider_kwargs: dict[str, Any] | None = None,
+        base_auth_modes: dict[str, Any] | None = None,
+        existing_provider: Any = None,
+    ) -> AzureEntraTokenProvider | None:
+        """Pop Entra keys from `overrides` and synthesize an `AzureEntraTokenProvider` when requested."""
+        provider_kwargs: dict[str, Any] = dict(base_provider_kwargs or {})
+        for key in _ENTRA_PROVIDER_FIELD_KEYS:
+            if key in overrides:
+                popped = overrides.pop(key)
+                if popped is not None:
+                    provider_kwargs[key] = popped
+                else:
+                    provider_kwargs.pop(key, None)
+
+        auth_modes: dict[str, Any] = dict(base_auth_modes or {})
+        for key in _ENTRA_AUTH_MODE_KEYS:
+            if key in overrides:
+                popped_mode = overrides.pop(key)
+                if popped_mode is not None:
+                    auth_modes[key] = popped_mode
+                else:
+                    auth_modes.pop(key, None)
+
+        normalized_modes: dict[str, str] = {}
+        entra_auth_requested = False
+        sql_password_requested = False
+        for key, raw_mode in auth_modes.items():
+            if not isinstance(raw_mode, str):
+                msg = f"MSSQL {key} must be a string, got {raw_mode!r}"
+                raise ImproperConfigurationError(msg)
+            normalized = raw_mode.strip().lower().replace("_", "").replace("-", "").replace(" ", "")
+            if normalized == "activedirectorypassword":
+                msg = (
+                    "MSSQL authentication='ActiveDirectoryPassword' (Microsoft Entra ID ROPC username/password "
+                    "grant) is unsupported. Pass AzureEntraTokenProvider via token_provider= using client "
+                    "credentials, Workload Identity, Managed Identity/IMDS, or a custom fetcher instead."
+                )
+                raise ImproperConfigurationError(msg)
+            if key == "authentication" and normalized == "sqlpassword":
+                sql_password_requested = True
+            elif normalized in _SUPPORTED_ENTRA_AUTH_MODES:
+                entra_auth_requested = True
+            else:
+                msg = (
+                    f"Unsupported MSSQL {key}={raw_mode!r}; expected ActiveDirectoryServicePrincipal, "
+                    "ActiveDirectoryWorkloadIdentity, ActiveDirectoryManagedIdentity, or "
+                    "ActiveDirectoryDefault (ActiveDirectoryPassword ROPC is unsupported)"
+                )
+                raise ImproperConfigurationError(msg)
+            normalized_modes[key] = normalized
+
+        if len(set(normalized_modes.values())) > 1:
+            msg = f"Conflicting MSSQL authentication and fedauth modes: {auth_modes!r}"
+            raise ImproperConfigurationError(msg)
+
+        filtered_provider_kwargs = {k: v for k, v in provider_kwargs.items() if v is not None}
+        if sql_password_requested and filtered_provider_kwargs:
+            msg = "MSSQL authentication='SqlPassword' cannot be combined with Microsoft Entra credential parameters"
+            raise ImproperConfigurationError(msg)
+
+        if "token_provider" in overrides:
+            return None
+        if isinstance(existing_provider, AzureEntraTokenProvider):
+            if filtered_provider_kwargs:
+                return msgspec.structs.replace(existing_provider, **filtered_provider_kwargs)
+            return None
+        if existing_provider is not None:
+            return None
+        if entra_auth_requested or filtered_provider_kwargs:
+            return AzureEntraTokenProvider(**filtered_provider_kwargs)
+        return None
 
     @classmethod
     def _resolve_driver_config(
@@ -500,18 +673,28 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
         dialer: Any = None,
     ) -> "MSSQLConfig":
         """Resolve `config`, keyword `overrides`, and optional `dialer` into an `MSSQLConfig` instance."""
+        clean_overrides = dict(overrides)
         if isinstance(config, str):
-            resolved = cls.from_url(config, **overrides)
+            resolved = cls.from_url(config, **clean_overrides)
         elif isinstance(config, MSSQLConfig):
-            resolved = msgspec.structs.replace(config, **overrides) if overrides else config
+            synthesized = cls._resolve_entra_token_provider(
+                clean_overrides,
+                existing_provider=config.token_provider,
+            )
+            if synthesized is not None and "token_provider" not in clean_overrides:
+                clean_overrides["token_provider"] = synthesized
+            resolved = msgspec.structs.replace(config, **clean_overrides) if clean_overrides else config
         else:
-            dsn = overrides.pop("dsn", None)
+            dsn = clean_overrides.pop("dsn", None)
             if isinstance(dsn, str) and dsn.startswith(("mssql://", "sqlserver://")):
-                resolved = cls.from_url(dsn, **overrides)
+                resolved = cls.from_url(dsn, **clean_overrides)
             else:
                 if dsn is not None:
-                    overrides["dsn"] = dsn
-                resolved = cls(**overrides)
+                    clean_overrides["dsn"] = dsn
+                synthesized = cls._resolve_entra_token_provider(clean_overrides)
+                if synthesized is not None and "token_provider" not in clean_overrides:
+                    clean_overrides["token_provider"] = synthesized
+                resolved = cls(**clean_overrides)
 
         if dialer is not None and not resolved.cloud_sql_instance:
             dialer_cfg = getattr(dialer, "config", None)
@@ -569,5 +752,35 @@ _VERIFIED_SESSION_ENCRYPTION_MODES: Final[frozenset[str]] = frozenset(
         "verify_full",
         "verify-ca",
         "verify_ca",
+    }
+)
+_ENTRA_PROVIDER_FIELD_KEYS: Final[tuple[str, ...]] = (
+    "tenant_id",
+    "client_id",
+    "client_secret",
+    "federated_token_file",
+    "authority_host",
+    "token_endpoint",
+    "imds_endpoint",
+    "scope",
+)
+_ENTRA_AUTH_MODE_KEYS: Final[tuple[str, ...]] = (
+    "fedauth",
+    "authentication",
+)
+_SUPPORTED_ENTRA_AUTH_MODES: Final[frozenset[str]] = frozenset(
+    {
+        "activedirectoryserviceprincipal",
+        "activedirectoryworkloadidentity",
+        "activedirectorymanagedidentity",
+        "activedirectorymsi",
+        "activedirectorydefault",
+    }
+)
+_REDACTED_QUERY_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "aad_token",
+        "client_secret",
+        "password",
     }
 )

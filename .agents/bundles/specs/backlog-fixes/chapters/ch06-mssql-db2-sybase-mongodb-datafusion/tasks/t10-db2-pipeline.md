@@ -6,7 +6,7 @@ title: "IBM Db2 sync and async pipeline() transactional batching (#478)"
 description: "Implement SyncDB2Pipeline and AsyncDB2Pipeline matching the driver pipeline contract and expose pipeline() on SyncDB2Driver and AsyncDB2Driver."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b663cba5b
 sources:
   - id: db2-driver
     resource: "repo:src/py/vertebra/db/adapters/db2/driver.py::SyncDB2Driver"
@@ -39,6 +39,8 @@ tags:
   - pipeline
   - driver
   - python
+completed_at: 2026-12-16T19:12:24Z
+blocked_reason: null
 ---
 
 # Task ch06:t10 — IBM Db2 sync and async pipeline() transactional batching (#478)

@@ -6,7 +6,7 @@ title: "SQLSpec MSSQL ca_pem and Entra parameter forwarding (#473)"
 description: "Accept ca_pem and non-ROPC Entra credential parameters in MSSQLConnectionParams and SQLSpec build_connection_config, constructing AzureEntraTokenProvider while keeping ROPC rejected."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b663cba5b
 sources:
   - id: sqlspec-mssql-core
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/mssql/core.py::build_connection_config"
@@ -38,6 +38,8 @@ tags:
   - sqlspec
   - entra
   - tls
+completed_at: 2026-12-16T19:27:52Z
+blocked_reason: null
 ---
 
 # Task ch06:t04 — SQLSpec MSSQL ca_pem and Entra parameter forwarding (#473)
@@ -82,3 +84,9 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/mssql/_t
 - SQLSpec MSSQL configs forward `ca_pem` and non-ROPC Entra credentials cleanly to `MSSQLConfig`.
 - `ActiveDirectoryPassword` ROPC remains fail-closed with `ImproperConfigurationError`.
 - `ruff`, `mypy`, and `test_mssql.py` pass with zero errors.
+
+## Notes & Discoveries
+
+- Full-repo `make lint` was skipped to avoid touching concurrent working-tree files owned by other `ch06` tasks; scoped `ruff check`, `ruff format --check`, `mypy`, `pyright` (on owned production files), and `pytest` (`test_mssql.py`, 146 passed) ran and passed.
+- `src/py/vertebra/extensions/sqlspec/adapters/mssql/config.py` (`_INHERITED_ENDPOINT_FIELDS` / `_ENDPOINT_KEYS`) was outside `ch06:t04` file ownership; `ca_pem` and `aad_token` forward cleanly through `build_connection_config` and `MSSQLSyncConfig` / `MSSQLAsyncConfig`, while `derive_pool` endpoint inheritance in `config.py` was not modified.
+- Live SQL Server / Azure Entra network authentication was not exercised; verification covered unit tests only.

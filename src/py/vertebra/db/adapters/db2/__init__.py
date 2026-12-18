@@ -13,16 +13,19 @@ if TYPE_CHECKING:
         SyncDB2Driver,
         SyncDB2Pool,
     )
+    from vertebra.db.adapters.db2.pipeline import AsyncDB2Pipeline, SyncDB2Pipeline
     from vertebra.db.arrow import ArrowCursor
 
 __all__ = (
     "DB2_DIALECT_TAG",
     "ArrowCursor",
     "AsyncDB2Driver",
+    "AsyncDB2Pipeline",
     "AsyncDB2Pool",
     "DB2Config",
     "DB2Core",
     "SyncDB2Driver",
+    "SyncDB2Pipeline",
     "SyncDB2Pool",
 )
 
@@ -30,6 +33,7 @@ __lazy_modules__ = [
     "vertebra.db.adapters.db2.config",
     "vertebra.db.adapters.db2.core",
     "vertebra.db.adapters.db2.driver",
+    "vertebra.db.adapters.db2.pipeline",
     "vertebra.db.arrow",
 ]
 
@@ -37,10 +41,12 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "DB2_DIALECT_TAG": ("vertebra.db.adapters.db2.core", "DB2_DIALECT_TAG"),
     "ArrowCursor": ("vertebra.db.arrow", "ArrowCursor"),
     "AsyncDB2Driver": ("vertebra.db.adapters.db2.driver", "AsyncDB2Driver"),
+    "AsyncDB2Pipeline": ("vertebra.db.adapters.db2.pipeline", "AsyncDB2Pipeline"),
     "AsyncDB2Pool": ("vertebra.db.adapters.db2.driver", "AsyncDB2Pool"),
     "DB2Config": ("vertebra.db.adapters.db2.config", "DB2Config"),
     "DB2Core": ("vertebra.db.adapters.db2.core", "DB2Core"),
     "SyncDB2Driver": ("vertebra.db.adapters.db2.driver", "SyncDB2Driver"),
+    "SyncDB2Pipeline": ("vertebra.db.adapters.db2.pipeline", "SyncDB2Pipeline"),
     "SyncDB2Pool": ("vertebra.db.adapters.db2.driver", "SyncDB2Pool"),
 }
 

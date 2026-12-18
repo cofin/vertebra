@@ -6,7 +6,7 @@ title: "MongoDB Python GSSAPI configuration, kwargs forwarding, and _mongodb.pyi
 description: "Support auth_mechanism='GSSAPI', authMechanismProperties URL parsing, and GSSAPI fields in MongoDBConfig, build_mongodb_client_kwargs, and _mongodb.pyi."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -33,7 +33,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b663cba5b
 sources:
   - id: mongo-config-rs
     resource: "repo:src/rs/vertebra-mongodb/src/config.rs::MongoClientConfig"
@@ -43,6 +43,8 @@ tags:
   - gssapi
   - config
   - stubs
+completed_at: 2026-12-16T19:22:39Z
+blocked_reason: null
 ---
 
 # Task ch06:t15 — MongoDB Python GSSAPI configuration, kwargs forwarding, and _mongodb.pyi (#482)

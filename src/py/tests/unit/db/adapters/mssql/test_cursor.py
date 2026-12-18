@@ -618,3 +618,43 @@ def test_mssql_native_clients_and_cursors_support_weakref() -> None:
     assert weakref.ref(async_cursor)() is async_cursor
     sync_cursor.close()
     sync_client.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mssql_cursor_nextset_advances_multi_result_sets(mode: Literal["sync", "async"]) -> None:
+    """Verify `nextset()` steps through buffered `SELECT_MULTI` result sets and clears state when exhausted."""
+    client_cls: Any = {"sync": mssql_native.SyncMSSQLClient, "async": mssql_native.AsyncMSSQLClient}[mode]
+    server = _LoopbackTdsServer()
+    client = client_cls(server.dsn)
+    try:
+        cur: Any = client.cursor()
+        await settle(mode, cur.execute("SELECT_MULTI"))
+        desc = cur.description
+        assert desc == (("first_id", "int", None, None, None, None, None),)
+        assert cur.rowcount == 2
+        assert await settle(mode, cur.fetchall()) == [(10,), (20,)]
+
+        assert await settle(mode, cur.nextset()) is True
+        desc = cur.description
+        assert desc == (("second_id", "int", None, None, None, None, None),)
+        assert cur.rowcount == 1
+        assert await settle(mode, cur.fetchall()) == [(99,)]
+
+        assert await settle(mode, cur.nextset()) is False
+        desc = cur.description
+        assert desc is None
+        assert cur.rowcount == -1
+        assert await settle(mode, cur.fetchall()) == []
+
+        await settle(mode, cur.execute("SELECT_MULTI"))
+        await settle(mode, cur.execute("SELECT 1 AS a"))
+        assert await settle(mode, cur.fetchall()) == [(1,)]
+        assert await settle(mode, cur.nextset()) is False
+
+        await settle(mode, cur.close())
+        with pytest.raises(InterfaceError):
+            await settle(mode, cur.nextset())
+    finally:
+        await settle(mode, client.close())
+        server.close()

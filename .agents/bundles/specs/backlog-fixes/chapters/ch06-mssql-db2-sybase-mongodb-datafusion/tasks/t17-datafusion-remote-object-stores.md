@@ -6,7 +6,7 @@ title: "DataFusion remote and object-store sources via vertebra.storage (#483)"
 description: "Enable DataFusionEngine and DataFusionCore to register and query remote s3://, gs://, az://, r2://, and oci:// Parquet, CSV, and NDJSON sources via vertebra.storage."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -28,7 +28,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b663cba5b
 sources:
   - id: datafusion-core
     resource: "repo:src/py/vertebra/db/adapters/datafusion/core.py::DataFusionCore"
@@ -38,6 +38,8 @@ tags:
   - storage
   - arrow
   - python
+completed_at: 2026-12-16T15:54:57Z
+blocked_reason: null
 ---
 
 # Task ch06:t17 — DataFusion remote and object-store sources via vertebra.storage (#483)
@@ -81,3 +83,9 @@ uv run --no-sync ruff check src/py/vertebra/db/adapters/datafusion/core.py src/p
 
 - `DataFusionEngine` registers and queries `s3://`, `gs://`, `az://`, `r2://`, and `oci://` Parquet, CSV, and NDJSON sources via `vertebra.storage`.
 - `ruff`, `mypy`, and `test_datafusion.py` pass with zero errors.
+
+## Notes & Discoveries
+
+- `datafusion.SessionContext.register_object_store` only accepts `datafusion.object_store` native Rust store classes (`AmazonS3`, `GoogleCloud`, `MicrosoftAzure`, `LocalFileSystem`, `HTTP`) and rejects `vertebra.storage.SyncObjectStore`, so remote URIs route through `DataFusionCore.resolve_remote_store` + `DataFusionCore.register_store_source` (loading Parquet via `read_table_sync` / `pq.read_table`, CSV via `pa_csv.read_csv`, and NDJSON via `pa_json.read_json`, and closing ephemeral stores in `finally:`).
+- Live cloud object-store buckets (`s3://`, `gs://`, `az://`, `r2://`, `oci://`) were not queried over the network; unit tests verify all 5 schemes and 3 formats against `MemoryConfig`, `LocalConfig`, and store doubles.
+- Standalone `uv` commands in the sandbox required `UV_CACHE_DIR=/tmp/uv-cache` due to read-only `/home` cache lock; `make lint` was not run repo-wide because parallel workers (`ch06:t09`, `ch06:t12`) have active edits in other areas.

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bson::Bson;
 use mongodb::options::{AuthMechanism, ClientOptions, Credential, Tls, TlsOptions};
 use pyo3::prelude::*;
 
@@ -31,6 +32,9 @@ pub struct MongoClientConfig {
     pub password: Option<String>,
     pub auth_source: Option<String>,
     pub auth_mechanism: Option<String>,
+    pub gssapi_service_name: Option<String>,
+    pub gssapi_service_realm: Option<String>,
+    pub gssapi_canonicalize_host_name: Option<String>,
     pub oidc_callback: Option<Arc<Py<PyAny>>>,
     pub server_selection_timeout_ms: u64,
     pub connect_timeout_ms: Option<u64>,
@@ -62,6 +66,9 @@ impl Default for MongoClientConfig {
             password: None,
             auth_source: None,
             auth_mechanism: None,
+            gssapi_service_name: None,
+            gssapi_service_realm: None,
+            gssapi_canonicalize_host_name: None,
             oidc_callback: None,
             server_selection_timeout_ms: DEFAULT_SERVER_SELECTION_TIMEOUT_MS,
             connect_timeout_ms: Some(DEFAULT_CONNECT_TIMEOUT_MS),
@@ -95,6 +102,12 @@ impl fmt::Debug for MongoClientConfig {
             .field("password", &self.password.as_ref().map(|_| "***"))
             .field("auth_source", &self.auth_source)
             .field("auth_mechanism", &self.auth_mechanism)
+            .field("gssapi_service_name", &self.gssapi_service_name)
+            .field("gssapi_service_realm", &self.gssapi_service_realm)
+            .field(
+                "gssapi_canonicalize_host_name",
+                &self.gssapi_canonicalize_host_name,
+            )
             .field("has_oidc_callback", &self.oidc_callback.is_some())
             .field(
                 "server_selection_timeout_ms",
@@ -181,9 +194,18 @@ fn parse_auth_mechanism(raw: &str) -> Result<AuthMechanism, MongoError> {
         "MONGODB-X509" => Ok(AuthMechanism::MongoDbX509),
         "PLAIN" => Ok(AuthMechanism::Plain),
         "MONGODB-OIDC" => Ok(AuthMechanism::MongoDbOidc),
-        "GSSAPI" => Err(MongoError::not_supported(
-            "GSSAPI authentication is not supported in vertebra-mongodb",
-        )),
+        "GSSAPI" => {
+            #[cfg(feature = "gssapi-auth")]
+            {
+                Ok(AuthMechanism::Gssapi)
+            }
+            #[cfg(not(feature = "gssapi-auth"))]
+            {
+                Err(MongoError::not_supported(
+                    "GSSAPI authentication requires building vertebra-mongodb with the `gssapi-auth` Cargo feature",
+                ))
+            }
+        }
         "MONGODB-AWS" => {
             #[cfg(feature = "aws-auth")]
             {
@@ -197,7 +219,44 @@ fn parse_auth_mechanism(raw: &str) -> Result<AuthMechanism, MongoError> {
             }
         }
         _ => Err(MongoError::config(format!(
-            "unsupported auth_mechanism {raw:?}; expected SCRAM-SHA-256, SCRAM-SHA-1, MONGODB-X509, PLAIN, MONGODB-OIDC, or MONGODB-AWS"
+            "unsupported auth_mechanism {raw:?}; expected SCRAM-SHA-256, SCRAM-SHA-1, MONGODB-X509, PLAIN, MONGODB-OIDC, GSSAPI, or MONGODB-AWS"
+        ))),
+    }
+}
+
+fn is_gssapi_mechanism(mech: &AuthMechanism) -> bool {
+    #[cfg(feature = "gssapi-auth")]
+    {
+        *mech == AuthMechanism::Gssapi
+    }
+    #[cfg(not(feature = "gssapi-auth"))]
+    {
+        let _ = mech;
+        false
+    }
+}
+
+fn validate_non_empty_no_nul(field: &str, value: &str) -> Result<(), MongoError> {
+    if value.contains('\0') {
+        return Err(MongoError::config(format!(
+            "{field} must not contain NUL bytes"
+        )));
+    }
+    if value.trim().is_empty() {
+        return Err(MongoError::config(format!("{field} must not be empty")));
+    }
+    Ok(())
+}
+
+fn normalize_canonicalize_host_name(raw: &str) -> Result<Bson, MongoError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(Bson::String("none".to_string())),
+        "forward" => Ok(Bson::String("forward".to_string())),
+        "forwardandreverse" => Ok(Bson::String("forwardAndReverse".to_string())),
+        "true" => Ok(Bson::Boolean(true)),
+        "false" => Ok(Bson::Boolean(false)),
+        _ => Err(MongoError::config(format!(
+            "unsupported gssapi_canonicalize_host_name {raw:?}; expected \"none\", \"forward\", \"forwardAndReverse\", \"true\", or \"false\""
         ))),
     }
 }
@@ -279,6 +338,16 @@ impl MongoClientConfig {
             ));
         }
 
+        if let Some(ref service_name) = self.gssapi_service_name {
+            validate_non_empty_no_nul("gssapi_service_name", service_name)?;
+        }
+        if let Some(ref service_realm) = self.gssapi_service_realm {
+            validate_non_empty_no_nul("gssapi_service_realm", service_realm)?;
+        }
+        if let Some(ref canonicalize) = self.gssapi_canonicalize_host_name {
+            normalize_canonicalize_host_name(canonicalize)?;
+        }
+
         let parsed_mech = match self.auth_mechanism.as_deref() {
             Some(raw) => Some(parse_auth_mechanism(raw)?),
             None => None,
@@ -289,6 +358,17 @@ impl MongoClientConfig {
         {
             return Err(MongoError::config(
                 "oidc_callback requires auth_mechanism to be None or \"MONGODB-OIDC\"",
+            ));
+        }
+        let has_gssapi_options = self.gssapi_service_name.is_some()
+            || self.gssapi_service_realm.is_some()
+            || self.gssapi_canonicalize_host_name.is_some();
+        if has_gssapi_options
+            && let Some(ref mech) = parsed_mech
+            && !is_gssapi_mechanism(mech)
+        {
+            return Err(MongoError::config(
+                "gssapi_* options require auth_mechanism to be None or \"GSSAPI\"",
             ));
         }
 
@@ -344,11 +424,21 @@ impl MongoClientConfig {
             options.load_balanced = Some(lb);
         }
 
+        let has_gssapi_options = self.gssapi_service_name.is_some()
+            || self.gssapi_service_realm.is_some()
+            || self.gssapi_canonicalize_host_name.is_some();
+        let uri_uses_gssapi = options
+            .credential
+            .as_ref()
+            .and_then(|cred| cred.mechanism.as_ref())
+            .is_some_and(is_gssapi_mechanism);
         let has_cred_override = self.username.is_some()
             || self.password.is_some()
             || self.auth_source.is_some()
             || self.auth_mechanism.is_some()
-            || self.oidc_callback.is_some();
+            || self.oidc_callback.is_some()
+            || has_gssapi_options
+            || uri_uses_gssapi;
         if has_cred_override {
             let mut cred: Credential = options.credential.take().unwrap_or_default();
             if let Some(ref u) = self.username {
@@ -366,6 +456,32 @@ impl MongoClientConfig {
             if let Some(ref cb) = self.oidc_callback {
                 cred.mechanism = Some(AuthMechanism::MongoDbOidc);
                 cred.oidc_callback = build_machine_callback(Arc::clone(cb));
+            }
+            if has_gssapi_options {
+                if let Some(ref mech) = cred.mechanism
+                    && !is_gssapi_mechanism(mech)
+                {
+                    return Err(MongoError::config(
+                        "gssapi_* options require auth_mechanism to be None or \"GSSAPI\"",
+                    ));
+                }
+                let mut props = cred.mechanism_properties.take().unwrap_or_default();
+                if let Some(ref service_name) = self.gssapi_service_name {
+                    props.insert("SERVICE_NAME", service_name.as_str());
+                }
+                if let Some(ref service_realm) = self.gssapi_service_realm {
+                    props.insert("SERVICE_REALM", service_realm.as_str());
+                }
+                if let Some(ref canonicalize) = self.gssapi_canonicalize_host_name {
+                    props.insert(
+                        "CANONICALIZE_HOST_NAME",
+                        normalize_canonicalize_host_name(canonicalize)?,
+                    );
+                }
+                cred.mechanism_properties = Some(props);
+            }
+            if cred.mechanism.as_ref().is_some_and(is_gssapi_mechanism) && cred.source.is_none() {
+                cred.source = Some("$external".to_string());
             }
             options.credential = Some(cred);
         }
@@ -470,10 +586,16 @@ mod tests {
 
         let mut gssapi = test_config("mongodb://127.0.0.1:27017");
         gssapi.auth_mechanism = Some("gssapi".to_string());
-        assert!(matches!(
-            gssapi.validate(),
-            Err(MongoError::NotSupported { .. })
-        ));
+        #[cfg(not(feature = "gssapi-auth"))]
+        {
+            let err = gssapi
+                .validate()
+                .expect_err("GSSAPI without feature must fail");
+            assert!(matches!(err, MongoError::NotSupported { .. }));
+            assert!(err.to_string().contains("gssapi-auth"));
+        }
+        #[cfg(feature = "gssapi-auth")]
+        assert!(gssapi.validate().is_ok());
 
         let mut aws = test_config("mongodb://127.0.0.1:27017");
         aws.auth_mechanism = Some("MONGODB-AWS".to_string());
@@ -627,6 +749,152 @@ mod tests {
                 assert_eq!(tls_opts.ca_file_path.as_deref(), Some(guard.path()));
             }
             other => panic!("expected Tls::Enabled with ca_file_path, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_gssapi_property_validation_and_rejections() {
+        for mode in [
+            "none",
+            "NONE",
+            "forward",
+            "Forward",
+            "forwardAndReverse",
+            "forwardandreverse",
+            "true",
+            "TRUE",
+            "false",
+            "FALSE",
+        ] {
+            let mut cfg = test_config("mongodb://127.0.0.1:27017");
+            cfg.gssapi_service_name = Some("mongodb".to_string());
+            cfg.gssapi_service_realm = Some("EXAMPLE.COM".to_string());
+            cfg.gssapi_canonicalize_host_name = Some(mode.to_string());
+            assert!(cfg.validate().is_ok(), "mode {mode} should validate");
+        }
+
+        for bad in ["", "   ", "bad\0value"] {
+            let mut bad_service = test_config("mongodb://127.0.0.1:27017");
+            bad_service.gssapi_service_name = Some(bad.to_string());
+            assert!(matches!(
+                bad_service.validate(),
+                Err(MongoError::ImproperConfiguration { .. })
+            ));
+
+            let mut bad_realm = test_config("mongodb://127.0.0.1:27017");
+            bad_realm.gssapi_service_realm = Some(bad.to_string());
+            assert!(matches!(
+                bad_realm.validate(),
+                Err(MongoError::ImproperConfiguration { .. })
+            ));
+        }
+
+        for bad_mode in ["", "reverse", "yes", "forward\0"] {
+            let mut cfg = test_config("mongodb://127.0.0.1:27017");
+            cfg.gssapi_canonicalize_host_name = Some(bad_mode.to_string());
+            assert!(matches!(
+                cfg.validate(),
+                Err(MongoError::ImproperConfiguration { .. })
+            ));
+        }
+
+        for mech in ["SCRAM-SHA-256", "MONGODB-OIDC"] {
+            let mut cfg = test_config("mongodb://127.0.0.1:27017");
+            cfg.auth_mechanism = Some(mech.to_string());
+            cfg.gssapi_service_name = Some("mongodb".to_string());
+            assert!(matches!(
+                cfg.validate(),
+                Err(MongoError::ImproperConfiguration { .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_build_client_options_gssapi_properties() {
+        let mut cfg = test_config("mongodb://127.0.0.1:27017/app");
+        cfg.gssapi_service_name = Some("custom_mongo".to_string());
+        cfg.gssapi_service_realm = Some("CORP.EXAMPLE.COM".to_string());
+        cfg.gssapi_canonicalize_host_name = Some("forwardandreverse".to_string());
+
+        let (opts, _) = cfg
+            .build_client_options()
+            .await
+            .expect("build options with gssapi properties");
+        let cred = opts.credential.expect("credential must be present");
+        let props = cred
+            .mechanism_properties
+            .expect("mechanism_properties must be populated");
+        assert_eq!(props.get_str("SERVICE_NAME").ok(), Some("custom_mongo"));
+        assert_eq!(
+            props.get_str("SERVICE_REALM").ok(),
+            Some("CORP.EXAMPLE.COM")
+        );
+        assert_eq!(
+            props.get_str("CANONICALIZE_HOST_NAME").ok(),
+            Some("forwardAndReverse")
+        );
+
+        let mut bool_cfg = test_config("mongodb://127.0.0.1:27017/app");
+        bool_cfg.gssapi_canonicalize_host_name = Some("TRUE".to_string());
+        let (bool_opts, _) = bool_cfg
+            .build_client_options()
+            .await
+            .expect("build options with boolean canonicalize");
+        let bool_props = bool_opts
+            .credential
+            .expect("credential")
+            .mechanism_properties
+            .expect("mechanism_properties");
+        assert_eq!(
+            bool_props.get_bool("CANONICALIZE_HOST_NAME").ok(),
+            Some(true)
+        );
+
+        let mut uri_mismatch =
+            test_config("mongodb://user:pass@127.0.0.1:27017/app?authMechanism=SCRAM-SHA-256");
+        uri_mismatch.gssapi_service_name = Some("custom_mongo".to_string());
+        assert!(matches!(
+            uri_mismatch.build_client_options().await,
+            Err(MongoError::ImproperConfiguration { .. })
+        ));
+
+        let mut gssapi_cfg = test_config("mongodb://user%40EXAMPLE.COM@127.0.0.1:27017/app");
+        gssapi_cfg.auth_mechanism = Some("GSSAPI".to_string());
+        gssapi_cfg.gssapi_service_name = Some("mongodb".to_string());
+        #[cfg(not(feature = "gssapi-auth"))]
+        {
+            let err = gssapi_cfg
+                .build_client_options()
+                .await
+                .expect_err("GSSAPI without feature must fail");
+            assert!(matches!(err, MongoError::NotSupported { .. }));
+            assert!(err.to_string().contains("gssapi-auth"));
+        }
+        #[cfg(feature = "gssapi-auth")]
+        {
+            let (gssapi_opts, _) = gssapi_cfg
+                .build_client_options()
+                .await
+                .expect("GSSAPI with feature must build");
+            let gssapi_cred = gssapi_opts.credential.expect("GSSAPI credential");
+            assert_eq!(gssapi_cred.mechanism, Some(AuthMechanism::Gssapi));
+            assert_eq!(gssapi_cred.source.as_deref(), Some("$external"));
+            let gssapi_props = gssapi_cred
+                .mechanism_properties
+                .expect("GSSAPI mechanism_properties");
+            assert_eq!(gssapi_props.get_str("SERVICE_NAME").ok(), Some("mongodb"));
+
+            let mut explicit_source = test_config("mongodb://user@127.0.0.1:27017/app");
+            explicit_source.auth_mechanism = Some("GSSAPI".to_string());
+            explicit_source.auth_source = Some("kerberos".to_string());
+            let (explicit_opts, _) = explicit_source
+                .build_client_options()
+                .await
+                .expect("GSSAPI with explicit source");
+            assert_eq!(
+                explicit_opts.credential.expect("cred").source.as_deref(),
+                Some("kerberos")
+            );
         }
     }
 }

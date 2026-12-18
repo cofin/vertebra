@@ -151,6 +151,7 @@ pub struct SybaseClientConfig {
     pub query_timeout: Duration,
     pub statement_cache_capacity: usize,
     pub enable_lowercase_column_names: bool,
+    pub allow_plaintext_login: bool,
 }
 
 impl Default for SybaseClientConfig {
@@ -176,6 +177,7 @@ impl Default for SybaseClientConfig {
             query_timeout: Duration::from_millis(DEFAULT_QUERY_TIMEOUT_MS),
             statement_cache_capacity: 128,
             enable_lowercase_column_names: false,
+            allow_plaintext_login: false,
         }
     }
 }
@@ -204,6 +206,7 @@ impl fmt::Debug for SybaseClientConfig {
                 "enable_lowercase_column_names",
                 &self.enable_lowercase_column_names,
             )
+            .field("allow_plaintext_login", &self.allow_plaintext_login)
             .finish()
     }
 }
@@ -262,12 +265,12 @@ fn hex_nibble(byte: u8) -> Result<u8, SybaseError> {
     }
 }
 
-fn parse_dsn_bool(raw: &str) -> Result<bool, SybaseError> {
+fn parse_dsn_bool(key: &str, raw: &str) -> Result<bool, SybaseError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
         "false" | "0" | "no" | "off" => Ok(false),
         _ => Err(SybaseError::config(format!(
-            "invalid enable_lowercase_column_names value `{raw}`: expected true/false, 1/0, yes/no, or on/off"
+            "invalid {key} value `{raw}`: expected true/false, 1/0, yes/no, or on/off"
         ))),
     }
 }
@@ -358,7 +361,11 @@ impl SybaseClientConfig {
                     cfg.query_timeout = Duration::from_millis(ms);
                 }
                 "enable_lowercase_column_names" => {
-                    cfg.enable_lowercase_column_names = parse_dsn_bool(&value)?;
+                    cfg.enable_lowercase_column_names =
+                        parse_dsn_bool("enable_lowercase_column_names", &value)?;
+                }
+                "allow_plaintext_login" => {
+                    cfg.allow_plaintext_login = parse_dsn_bool("allow_plaintext_login", &value)?;
                 }
                 _ => {}
             }
@@ -588,6 +595,70 @@ mod tests {
                 err.message
                     .contains("invalid enable_lowercase_column_names value")
             );
+        }
+    }
+
+    #[test]
+    fn allow_plaintext_login_defaults_to_false_and_parses_dsn_variants() {
+        assert!(!SybaseClientConfig::default().allow_plaintext_login);
+        let default_cfg = SybaseClientConfig::from_dsn("sybase://sa@db.local/master").unwrap();
+        assert!(!default_cfg.allow_plaintext_login);
+
+        for raw in ["true", "1", "yes", "on", "TRUE", "On"] {
+            let cfg = SybaseClientConfig::from_dsn(&format!(
+                "sybase://sa@db.local/master?allow_plaintext_login={raw}"
+            ))
+            .unwrap();
+            assert!(
+                cfg.allow_plaintext_login,
+                "expected `{raw}` to parse as true"
+            );
+        }
+
+        for raw in ["false", "0", "no", "off", "FALSE", "Off"] {
+            let cfg = SybaseClientConfig::from_dsn(&format!(
+                "sybase://sa@db.local/master?allow_plaintext_login={raw}"
+            ))
+            .unwrap();
+            assert!(
+                !cfg.allow_plaintext_login,
+                "expected `{raw}` to parse as false"
+            );
+        }
+
+        let upper_key =
+            SybaseClientConfig::from_dsn("sybase://sa@db.local/master?ALLOW_PLAINTEXT_LOGIN=yes")
+                .unwrap();
+        assert!(upper_key.allow_plaintext_login);
+        assert!(format!("{upper_key:?}").contains("allow_plaintext_login: true"));
+
+        for bad in ["invalid", "maybe", "2", ""] {
+            let err = SybaseClientConfig::from_dsn(&format!(
+                "sybase://sa@db.local/master?allow_plaintext_login={bad}"
+            ))
+            .unwrap_err();
+            assert_eq!(err.kind, SybaseErrorKind::Interface);
+            assert!(err.message.contains("invalid allow_plaintext_login value"));
+        }
+    }
+
+    #[test]
+    fn validate_database_name_rejects_closing_bracket_across_entry_points() {
+        let base = SybaseClientConfig::from_dsn("sybase://sa:pw@db.local/master").unwrap();
+        for bad_db in ["db]injection", "bad]name", "]leading", "trailing]"] {
+            let direct_err = validate_database_name(bad_db).unwrap_err();
+            assert_eq!(direct_err.kind, SybaseErrorKind::Interface);
+
+            let with_err = base.with_database(bad_db).unwrap_err();
+            assert_eq!(with_err.kind, SybaseErrorKind::Interface);
+
+            let raw_dsn = format!("sybase://sa:pw@db.local/{bad_db}");
+            let dsn_err = SybaseClientConfig::from_dsn(&raw_dsn).unwrap_err();
+            assert_eq!(dsn_err.kind, SybaseErrorKind::Interface);
+
+            let encoded_dsn = format!("sybase://sa:pw@db.local/{}", bad_db.replace(']', "%5D"));
+            let encoded_err = SybaseClientConfig::from_dsn(&encoded_dsn).unwrap_err();
+            assert_eq!(encoded_err.kind, SybaseErrorKind::Interface);
         }
     }
 }

@@ -97,6 +97,8 @@ def test_from_url_parses_query_options_and_applies_overrides() -> None:
         "sybase://sa:pw@db/app?password_encryption=plaintext",
         "sybase://sa:pw@db/app?enable_lowercase_column_names=maybe",
         "sybase://sa:pw@db/app?enable_lowercase_column_names=invalid",
+        "sybase://sa:pw@db/app?allow_plaintext_login=maybe",
+        "sybase://sa:pw@db/app?allow_plaintext_login=invalid",
     ],
 )
 def test_from_url_rejects_unknown_schemes_and_invalid_options(bad_url: str) -> None:
@@ -133,6 +135,8 @@ def test_from_url_rejects_unknown_schemes_and_invalid_options(bad_url: str) -> N
         {"database": "a" * 256},
         {"enable_lowercase_column_names": "true"},
         {"enable_lowercase_column_names": 1},
+        {"allow_plaintext_login": "true"},
+        {"allow_plaintext_login": 1},
     ],
 )
 def test_sybase_config_validation_rejects_invalid_fields(kwargs: dict[str, Any]) -> None:
@@ -182,11 +186,14 @@ def test_pool_key_covers_protocol_and_tls_fields_and_repr_redacts_password() -> 
         SybaseConfig.from_url("sybases://sa:topsecret@db.local:5000/app?tls_profile=strict"),
         SybaseConfig.from_url("sybase://sa:topsecret@db.local:5000/app"),
         SybaseConfig.from_url("sybases://sa:topsecret@db.local:5000/app?enable_lowercase_column_names=true"),
+        SybaseConfig.from_url("sybases://sa:topsecret@db.local:5000/app?allow_plaintext_login=true"),
     )
     for variant in variants:
         assert variant.pool_key() != base.pool_key()
     assert "enable_lowercase_column_names=False" in repr(base)
-    assert "enable_lowercase_column_names=True" in repr(variants[-1])
+    assert "enable_lowercase_column_names=True" in repr(variants[-2])
+    assert "allow_plaintext_login=False" in repr(base)
+    assert "allow_plaintext_login=True" in repr(variants[-1])
 
 
 def test_enable_lowercase_column_names_default_and_for_database() -> None:
@@ -234,6 +241,55 @@ def test_from_url_parses_enable_lowercase_column_names_variants_and_override(
     assert overridden.enable_lowercase_column_names is (not expected)
 
 
+def test_allow_plaintext_login_default_and_for_database() -> None:
+    """allow_plaintext_login defaults to False and is preserved across for_database."""
+    default_cfg = SybaseConfig()
+    assert default_cfg.allow_plaintext_login is False
+    assert "allow_plaintext_login=False" in repr(default_cfg)
+
+    enabled = SybaseConfig.from_url("sybase://sa@127.0.0.1:5000/master?allow_plaintext_login=true")
+    assert enabled.allow_plaintext_login is True
+    assert "allow_plaintext_login=True" in repr(enabled)
+    assert enabled.pool_key() != SybaseConfig.from_url("sybase://sa@127.0.0.1:5000/master").pool_key()
+
+    other = enabled.for_database("other")
+    assert other.allow_plaintext_login is True
+    assert other.pool_key() != enabled.pool_key()
+    assert other.pool_key() != SybaseConfig.from_url("sybase://sa@127.0.0.1:5000/other").pool_key()
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        ("true", True),
+        ("TRUE", True),
+        ("1", True),
+        ("yes", True),
+        (" Yes ", True),
+        ("on", True),
+        ("ON", True),
+        ("false", False),
+        ("FALSE", False),
+        ("0", False),
+        ("no", False),
+        (" No ", False),
+        ("off", False),
+        ("OFF", False),
+    ],
+)
+def test_from_url_parses_allow_plaintext_login_variants_and_override(
+    raw_value: str,
+    expected: bool,
+) -> None:
+    """from_url parses boolean query variants for allow_plaintext_login and honors overrides."""
+    url = f"sybase://sa@127.0.0.1:5000/master?allow_plaintext_login={raw_value}"
+    cfg = SybaseConfig.from_url(url)
+    assert cfg.allow_plaintext_login is expected
+
+    overridden = SybaseConfig.from_url(url, allow_plaintext_login=not expected)
+    assert overridden.allow_plaintext_login is (not expected)
+
+
 def test_sybase_config_accepts_broker_with_zero_upward_imports() -> None:
     """SybaseConfig accepts a LeaseBroker and imports nothing upward from vertebra.extensions."""
     broker = LeaseBroker(pool_size=2, max_overflow=0)
@@ -246,3 +302,29 @@ def test_sybase_config_accepts_broker_with_zero_upward_imports() -> None:
         node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module is not None
     ] + [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names]
     assert not any(mod.startswith("vertebra.extensions") for mod in imports)
+
+
+@pytest.mark.parametrize(
+    "bad_database",
+    [
+        "db]injection",
+        "bad]db",
+        "]leading",
+        "trailing]",
+    ],
+)
+def test_sybase_config_rejects_closing_bracket_across_entry_points(bad_database: str) -> None:
+    """SybaseConfig rejects closing brackets in database names across constructor, from_url, and for_database."""
+    with pytest.raises(ImproperConfigurationError):
+        SybaseConfig(database=bad_database)
+
+    with pytest.raises(ImproperConfigurationError):
+        SybaseConfig.from_url(f"sybase://sa:pw@db.local/{bad_database}")
+
+    encoded_db = bad_database.replace("]", "%5D")
+    with pytest.raises(ImproperConfigurationError):
+        SybaseConfig.from_url(f"sybase://sa:pw@db.local/{encoded_db}")
+
+    base = SybaseConfig.from_url("sybase://sa:pw@db.local/master")
+    with pytest.raises(ImproperConfigurationError):
+        base.for_database(bad_database)

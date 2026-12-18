@@ -27,12 +27,14 @@ def test_module_flags_and_all_exports_resolve() -> None:
     assert _mongodb.GIL_USED is False
     assert isinstance(_mongodb.FREE_THREADED, bool)
     assert _mongodb.AWS_AUTH_COMPILED is False
+    assert isinstance(_mongodb.GSSAPI_AUTH_COMPILED, bool)
     assert isinstance(_mongodb.__version__, str)
     assert len(_mongodb.__version__) > 0
 
     exports = list(_mongodb.__all__)
     assert exports == sorted(exports)
-    assert len(exports) == 26
+    assert "GSSAPI_AUTH_COMPILED" in exports
+    assert len(exports) == 27
     for name in exports:
         assert hasattr(_mongodb, name)
         assert getattr(_mongodb, name) is not None

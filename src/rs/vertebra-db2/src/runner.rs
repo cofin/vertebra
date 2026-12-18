@@ -7,8 +7,8 @@ use std::time::Duration;
 use vertebra_db::py_cursor::PlanLruCache;
 
 use crate::codecs::{
-    Db2CellValue, Db2ColumnMeta, Db2Param, cell_from_upstream, count_qmark_placeholders,
-    param_to_upstream,
+    Db2CellValue, Db2ColumnMeta, Db2Param, Db2SqlType, cell_from_upstream,
+    count_qmark_placeholders, param_to_upstream,
 };
 use crate::connection::{Db2Connection, PreparedPlanEntry};
 use crate::errors::Db2Error;
@@ -261,6 +261,106 @@ async fn read_identity_val_local(conn: &mut Db2Connection) -> Result<Option<i64>
     }
 }
 
+fn decode_utf16be_to_string(bytes: &[u8], col_name: &str) -> Result<String, Db2Error> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(Db2Error::data(format!(
+            "Db2 DBCLOB column `{col_name}` has odd byte length {}",
+            bytes.len()
+        )));
+    }
+    let (chunks, _) = bytes.as_chunks::<2>();
+    let units: Vec<u16> = chunks
+        .iter()
+        .map(|pair| u16::from_be_bytes(*pair))
+        .collect();
+    String::from_utf16(&units).map_err(|err| {
+        Db2Error::data(format!(
+            "Db2 DBCLOB column `{col_name}` contains invalid UTF-16: {err}"
+        ))
+    })
+}
+
+trait LobChunkSource {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, Db2Error>;
+    async fn close(self) -> Result<(), Db2Error>;
+}
+
+impl LobChunkSource for justybase_db2::Db2LobReader<'_, '_> {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, Db2Error> {
+        justybase_db2::Db2LobReader::next_chunk(self)
+            .await
+            .map_err(Db2Error::from)
+    }
+
+    async fn close(self) -> Result<(), Db2Error> {
+        justybase_db2::Db2LobReader::close(self)
+            .await
+            .map_err(Db2Error::from)
+    }
+}
+
+async fn read_bounded_lob_bytes<R: LobChunkSource>(
+    mut lob_reader: R,
+    capacity: usize,
+    col_name: &str,
+    max_lob_bytes: usize,
+) -> Result<Vec<u8>, Db2Error> {
+    let mut raw = Vec::with_capacity(capacity);
+    loop {
+        match lob_reader.next_chunk().await {
+            Ok(Some(chunk)) => {
+                if raw.len().saturating_add(chunk.len()) > max_lob_bytes {
+                    let _ = lob_reader.close().await;
+                    return Err(Db2Error::data(format!(
+                        "Db2 progressive LOB in column `{col_name}` exceeded broker cap ({max_lob_bytes} bytes)"
+                    )));
+                }
+                raw.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                let _ = lob_reader.close().await;
+                return Err(err);
+            }
+        }
+    }
+    lob_reader.close().await?;
+    Ok(raw)
+}
+
+async fn materialize_lob_cell(
+    reader: &mut justybase_db2::Db2RowReader<'_>,
+    lob: &justybase_db2::Db2LobValue,
+    col_name: &str,
+    max_lob_bytes: usize,
+) -> Result<Db2CellValue, Db2Error> {
+    if lob.byte_length > max_lob_bytes as u64 {
+        return Err(Db2Error::data(format!(
+            "Db2 progressive LOB in column `{col_name}` ({} bytes) exceeds broker cap ({max_lob_bytes} bytes)",
+            lob.byte_length
+        )));
+    }
+    let capacity = usize::try_from(lob.byte_length).unwrap_or(max_lob_bytes);
+    let lob_reader = reader.open_lob(lob).await.map_err(Db2Error::from)?;
+    let raw = read_bounded_lob_bytes(lob_reader, capacity, col_name, max_lob_bytes).await?;
+    match lob.encoding {
+        justybase_db2::Db2LobEncoding::Binary => Ok(Db2CellValue::Bytes(raw)),
+        justybase_db2::Db2LobEncoding::Utf8 => {
+            let text = String::from_utf8(raw).map_err(|err| {
+                Db2Error::data(format!(
+                    "Db2 CLOB/XML column `{col_name}` contains invalid UTF-8: {err}"
+                ))
+            })?;
+            Ok(Db2CellValue::String(text))
+        }
+        justybase_db2::Db2LobEncoding::Utf16Be => {
+            let text = decode_utf16be_to_string(&raw, col_name)?;
+            Ok(Db2CellValue::String(text))
+        }
+        _ => Ok(Db2CellValue::Bytes(raw)),
+    }
+}
+
 /// Single shared execution entry point for cursors, single-call methods, and broker RPCs.
 pub struct Db2StatementRunner;
 
@@ -271,6 +371,26 @@ impl Db2StatementRunner {
         sql: &str,
         params: &[Db2Param],
         lazy_begin: bool,
+    ) -> Result<Db2StatementOutcome, Db2Error> {
+        Self::run_statement_inner(conn, sql, params, lazy_begin, false).await
+    }
+
+    /// Execute a SQL statement and materialize progressive LOB cells within `config.lob_chunk_size`.
+    pub async fn run_statement_materializing_lobs(
+        conn: &mut Db2Connection,
+        sql: &str,
+        params: &[Db2Param],
+        lazy_begin: bool,
+    ) -> Result<Db2StatementOutcome, Db2Error> {
+        Self::run_statement_inner(conn, sql, params, lazy_begin, true).await
+    }
+
+    async fn run_statement_inner(
+        conn: &mut Db2Connection,
+        sql: &str,
+        params: &[Db2Param],
+        lazy_begin: bool,
+        materialize_lobs: bool,
     ) -> Result<Db2StatementOutcome, Db2Error> {
         validate_and_plan(conn, sql, params)?;
         if lazy_begin && !conn.in_transaction {
@@ -290,6 +410,7 @@ impl Db2StatementRunner {
 
         let values: Vec<justybase_db2::Db2Value> = params.iter().map(param_to_upstream).collect();
         let lowercase_columns = conn.config.enable_lowercase_column_names;
+        let max_lob_bytes = conn.config.lob_chunk_size;
         let timeout = Duration::from_millis(conn.config.query_timeout_ms);
         let cancel = conn.cancel.clone();
 
@@ -319,60 +440,110 @@ impl Db2StatementRunner {
                             .collect();
                         let mut rows = Vec::new();
                         let fetch_res: Result<(), Db2Error> = async {
-                            while let Some(row_ref) =
-                                reader.next_ref().await.map_err(Db2Error::from)?
-                            {
-                                if columns.is_empty() && !row_ref.is_empty() {
-                                    let owned: Vec<justybase_db2::Db2Value> = row_ref
-                                        .iter()
-                                        .map(|v| {
-                                            match v {
-                                            justybase_db2::Db2ValueRef::Null => {
-                                                justybase_db2::Db2Value::Null
+                            loop {
+                                let mut row = {
+                                    let Some(row_ref) =
+                                        reader.next_ref().await.map_err(Db2Error::from)?
+                                    else {
+                                        break;
+                                    };
+                                    if columns.is_empty() && !row_ref.is_empty() {
+                                        let owned: Vec<justybase_db2::Db2Value> = row_ref
+                                            .iter()
+                                            .map(|v| match v {
+                                                justybase_db2::Db2ValueRef::Null => {
+                                                    justybase_db2::Db2Value::Null
+                                                }
+                                                justybase_db2::Db2ValueRef::Boolean(b) => {
+                                                    justybase_db2::Db2Value::Boolean(b)
+                                                }
+                                                justybase_db2::Db2ValueRef::Integer(i) => {
+                                                    justybase_db2::Db2Value::Integer(i)
+                                                }
+                                                justybase_db2::Db2ValueRef::Float(f) => {
+                                                    justybase_db2::Db2Value::Float(f)
+                                                }
+                                                justybase_db2::Db2ValueRef::Decimal(s) => {
+                                                    justybase_db2::Db2Value::Decimal(s.to_string())
+                                                }
+                                                justybase_db2::Db2ValueRef::Text(s) => {
+                                                    justybase_db2::Db2Value::Text(s.to_string())
+                                                }
+                                                justybase_db2::Db2ValueRef::Bytes(b) => {
+                                                    justybase_db2::Db2Value::Bytes(b.to_vec())
+                                                }
+                                                justybase_db2::Db2ValueRef::Lob(l) => {
+                                                    justybase_db2::Db2Value::Lob(l)
+                                                }
+                                                justybase_db2::Db2ValueRef::ProgressiveLobReference {
+                                                    length,
+                                                    reference,
+                                                } => justybase_db2::Db2Value::ProgressiveLobReference {
+                                                    length,
+                                                    reference,
+                                                },
+                                            })
+                                            .collect();
+                                        columns = infer_columns_from_values(&owned);
+                                    }
+                                    if row_ref.len() != columns.len() {
+                                        return Err(Db2Error::data(format!(
+                                            "row width {} does not match column count {}",
+                                            row_ref.len(),
+                                            columns.len()
+                                        )));
+                                    }
+                                    let mut row = Vec::with_capacity(columns.len());
+                                    for (col, val_ref) in columns.iter().zip(row_ref.iter()) {
+                                        row.push(cell_from_upstream(&val_ref, col)?);
+                                    }
+                                    row
+                                };
+                                if materialize_lobs {
+                                    for (col, cell) in columns.iter().zip(row.iter_mut()) {
+                                        match cell {
+                                            Db2CellValue::Lob(lob) => {
+                                                let lob_val = *lob;
+                                                *cell = materialize_lob_cell(
+                                                    &mut reader,
+                                                    &lob_val,
+                                                    &col.name,
+                                                    max_lob_bytes,
+                                                )
+                                                .await?;
                                             }
-                                            justybase_db2::Db2ValueRef::Boolean(b) => {
-                                                justybase_db2::Db2Value::Boolean(b)
+                                            Db2CellValue::Bytes(bytes)
+                                                if matches!(
+                                                    col.sql_type,
+                                                    Db2SqlType::Blob
+                                                        | Db2SqlType::Clob
+                                                        | Db2SqlType::DbClob
+                                                        | Db2SqlType::Xml
+                                                ) && bytes.len() > max_lob_bytes =>
+                                            {
+                                                return Err(Db2Error::data(format!(
+                                                    "Db2 inline LOB in column `{}` ({} bytes) exceeds broker cap ({max_lob_bytes} bytes)",
+                                                    col.name,
+                                                    bytes.len()
+                                                )));
                                             }
-                                            justybase_db2::Db2ValueRef::Integer(i) => {
-                                                justybase_db2::Db2Value::Integer(i)
+                                            Db2CellValue::String(text)
+                                                if matches!(
+                                                    col.sql_type,
+                                                    Db2SqlType::Clob
+                                                        | Db2SqlType::DbClob
+                                                        | Db2SqlType::Xml
+                                                ) && text.len() > max_lob_bytes =>
+                                            {
+                                                return Err(Db2Error::data(format!(
+                                                    "Db2 inline LOB in column `{}` ({} bytes) exceeds broker cap ({max_lob_bytes} bytes)",
+                                                    col.name,
+                                                    text.len()
+                                                )));
                                             }
-                                            justybase_db2::Db2ValueRef::Float(f) => {
-                                                justybase_db2::Db2Value::Float(f)
-                                            }
-                                            justybase_db2::Db2ValueRef::Decimal(s) => {
-                                                justybase_db2::Db2Value::Decimal(s.to_string())
-                                            }
-                                            justybase_db2::Db2ValueRef::Text(s) => {
-                                                justybase_db2::Db2Value::Text(s.to_string())
-                                            }
-                                            justybase_db2::Db2ValueRef::Bytes(b) => {
-                                                justybase_db2::Db2Value::Bytes(b.to_vec())
-                                            }
-                                            justybase_db2::Db2ValueRef::Lob(l) => {
-                                                justybase_db2::Db2Value::Lob(l)
-                                            }
-                                            justybase_db2::Db2ValueRef::ProgressiveLobReference {
-                                                length,
-                                                reference,
-                                            } => justybase_db2::Db2Value::ProgressiveLobReference {
-                                                length,
-                                                reference,
-                                            },
+                                            _ => {}
                                         }
-                                        })
-                                        .collect();
-                                    columns = infer_columns_from_values(&owned);
-                                }
-                                if row_ref.len() != columns.len() {
-                                    return Err(Db2Error::data(format!(
-                                        "row width {} does not match column count {}",
-                                        row_ref.len(),
-                                        columns.len()
-                                    )));
-                                }
-                                let mut row = Vec::with_capacity(columns.len());
-                                for (col, val_ref) in columns.iter().zip(row_ref.iter()) {
-                                    row.push(cell_from_upstream(&val_ref, col)?);
+                                    }
                                 }
                                 rows.push(row);
                             }
@@ -683,5 +854,91 @@ mod tests {
             .expect_err("should time out");
         assert_eq!(err.kind, Db2ErrorKind::QueryCancelled);
         assert_eq!(err.sqlstate.as_deref(), Some("57014"));
+    }
+
+    #[test]
+    fn test_decode_utf16be_to_string_valid_and_invalid() {
+        let mut utf16be = Vec::new();
+        for unit in "hi 🌍".encode_utf16() {
+            utf16be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(
+            decode_utf16be_to_string(&utf16be, "doc").expect("valid utf16be"),
+            "hi 🌍"
+        );
+        assert_eq!(
+            decode_utf16be_to_string(&[0x00], "doc")
+                .expect_err("odd bytes")
+                .kind,
+            Db2ErrorKind::Data
+        );
+        assert_eq!(
+            decode_utf16be_to_string(&[0xd8, 0x00], "doc")
+                .expect_err("unpaired surrogate")
+                .kind,
+            Db2ErrorKind::Data
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_bounded_lob_bytes_closes_reader_on_oversized_chunk_and_error() {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FakeLobReader {
+            chunks: VecDeque<Result<Option<Vec<u8>>, Db2Error>>,
+            closed: Arc<AtomicBool>,
+            close_result: Result<(), Db2Error>,
+        }
+
+        impl LobChunkSource for FakeLobReader {
+            async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, Db2Error> {
+                self.chunks.pop_front().unwrap_or(Ok(None))
+            }
+
+            async fn close(self) -> Result<(), Db2Error> {
+                self.closed.store(true, Ordering::Release);
+                self.close_result
+            }
+        }
+
+        let oversized_closed = Arc::new(AtomicBool::new(false));
+        let oversized = FakeLobReader {
+            chunks: VecDeque::from([Ok(Some(vec![1, 2, 3])), Ok(Some(vec![4, 5, 6]))]),
+            closed: Arc::clone(&oversized_closed),
+            close_result: Ok(()),
+        };
+        let err = read_bounded_lob_bytes(oversized, 4, "payload", 4)
+            .await
+            .expect_err("oversized LOB must fail");
+        assert_eq!(err.kind, Db2ErrorKind::Data);
+        assert!(oversized_closed.load(Ordering::Acquire));
+
+        let next_err_closed = Arc::new(AtomicBool::new(false));
+        let next_err = FakeLobReader {
+            chunks: VecDeque::from([
+                Ok(Some(vec![1, 2])),
+                Err(Db2Error::internal("chunk stream failed")),
+            ]),
+            closed: Arc::clone(&next_err_closed),
+            close_result: Ok(()),
+        };
+        let err = read_bounded_lob_bytes(next_err, 4, "payload", 8)
+            .await
+            .expect_err("next_chunk error must propagate");
+        assert_eq!(err.kind, Db2ErrorKind::Internal);
+        assert!(next_err_closed.load(Ordering::Acquire));
+
+        let ok_closed = Arc::new(AtomicBool::new(false));
+        let ok_reader = FakeLobReader {
+            chunks: VecDeque::from([Ok(Some(vec![1, 2])), Ok(Some(vec![3, 4])), Ok(None)]),
+            closed: Arc::clone(&ok_closed),
+            close_result: Ok(()),
+        };
+        let bytes = read_bounded_lob_bytes(ok_reader, 4, "payload", 4)
+            .await
+            .expect("bounded LOB succeeds");
+        assert_eq!(bytes, vec![1, 2, 3, 4]);
+        assert!(ok_closed.load(Ordering::Acquire));
     }
 }

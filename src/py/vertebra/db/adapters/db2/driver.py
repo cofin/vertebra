@@ -8,6 +8,7 @@ from anyio import CancelScope
 from vertebra._vertebra import InterfaceError
 from vertebra.db.adapters.db2.config import DB2Config, resolve_driver_config
 from vertebra.db.adapters.db2.core import DB2_DIALECT_TAG, DB2Core
+from vertebra.db.adapters.db2.pipeline import AsyncDB2Pipeline, SyncDB2Pipeline
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, _table_to_rows_and_cols
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin
@@ -360,6 +361,10 @@ class SyncDB2Driver(_DB2DriverBase["SyncDB2Client"], SyncDatabaseDriver[DB2Confi
     def cursor(self, *, lazy_begin: bool = False) -> "SyncDB2Cursor":
         """Return a native PEP 249 ``SyncDB2Cursor`` bound to this driver's client."""
         return self._ensure_client().cursor(lazy_begin=lazy_begin)
+
+    def pipeline(self) -> SyncDB2Pipeline:
+        """Create a synchronous transactional query pipeline bound to this driver."""
+        return SyncDB2Pipeline(self)
 
     def execute(
         self,
@@ -754,6 +759,10 @@ class AsyncDB2Driver(_DB2DriverBase["AsyncDB2Client"], AsyncDatabaseDriver[DB2Co
     def cursor(self, *, lazy_begin: bool = False) -> "AsyncDB2Cursor":
         """Return a native PEP 249 ``AsyncDB2Cursor`` bound to this driver's client."""
         return self._ensure_client_sync().cursor(lazy_begin=lazy_begin)
+
+    def pipeline(self) -> AsyncDB2Pipeline:
+        """Create an asynchronous transactional query pipeline bound to this driver."""
+        return AsyncDB2Pipeline(self)
 
     async def execute(
         self,

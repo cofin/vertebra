@@ -5,6 +5,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Final, Literal
+from urllib.parse import parse_qsl, urlparse
 
 from sqlspec.core import (
     DriverParameterProfile,
@@ -35,15 +36,20 @@ from sqlspec.utils.type_converters import build_uuid_coercions
 
 from vertebra.db.adapters.mssql.config import MSSQLConfig
 from vertebra.db.adapters.mssql.core import MSSQLCore
+from vertebra.db.cloud import AzureEntraTokenProvider
+from vertebra.db.rls import TenantPredicate, TenantScopeConfig
 from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
+from vertebra.utils.text import validate_identifier
 
 __all__ = (
     "MSSQL_TABLE_NOT_FOUND_ERROR",
     "build_connection_config",
     "build_mssql_scope_where",
+    "build_session_context_sql",
     "build_statement_config",
+    "build_tenant_predicate_sql",
     "cosine_similarity",
     "default_statement_config",
     "driver_profile",
@@ -58,12 +64,17 @@ __all__ = (
     "mssql_json_dict",
     "mssql_row_value",
     "mssql_table_ref",
+    "mssql_vector_distance_sql",
+    "mssql_vector_literal",
     "quote_bracket_identifier",
     "rewrite_mssql_placeholders",
     "split_schema_and_table",
 )
 
 MSSQL_TABLE_NOT_FOUND_ERROR: Final[int] = 208
+_MAX_SESSION_CONTEXT_KEY_LEN: Final[int] = 128
+_VECTOR_DISTANCE_METRICS: Final[frozenset[str]] = frozenset({"cosine", "euclidean", "dot"})
+_DEFAULT_TENANT_SCOPE: Final[TenantScopeConfig] = TenantScopeConfig()
 
 
 def driver_profile() -> DriverParameterProfile:
@@ -304,6 +315,110 @@ def escape_mssql_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_").replace("[", "\\[")
 
 
+def _validate_session_context_key(setting_name: str) -> str:
+    """Validate a SQL Server ``sp_set_session_context`` key against length, emptiness, and NUL bytes."""
+    if (
+        not setting_name
+        or not setting_name.strip()
+        or len(setting_name) > _MAX_SESSION_CONTEXT_KEY_LEN
+        or "\x00" in setting_name
+    ):
+        msg = "MSSQL session context setting_name must be a non-empty string <= 128 chars without NUL bytes"
+        raise ImproperConfigurationError(msg)
+    return setting_name
+
+
+def build_session_context_sql(
+    tenant_value: str,
+    config: TenantScopeConfig = _DEFAULT_TENANT_SCOPE,
+    *,
+    read_only: bool = True,
+) -> tuple[str, tuple[str, str, int]]:
+    """Build a bound ``EXEC sys.sp_set_session_context`` statement for MSSQL tenant isolation."""
+    key = _validate_session_context_key(config.setting_name)
+    return (
+        "EXEC sys.sp_set_session_context @key = ?, @value = ?, @read_only = ?",
+        (key, tenant_value, 1 if read_only else 0),
+    )
+
+
+def build_tenant_predicate_sql(
+    predicate: TenantPredicate,
+    *,
+    placeholder: str = "?",
+    use_session_context: bool = False,
+) -> str:
+    """Render a validated T-SQL tenant predicate using a bind placeholder or ``SESSION_CONTEXT``."""
+    if not use_session_context:
+        return predicate.to_sql_fragment(placeholder=placeholder)
+    key = _validate_session_context_key(predicate.config.setting_name)
+    session_expr = f"SESSION_CONTEXT(N'{escape_sql_literal(key)}')"
+    if predicate.config.parameter_cast:
+        session_expr = f"CAST({session_expr} AS {predicate.config.parameter_cast})"
+    return f"{predicate.column_reference()} = {session_expr}"
+
+
+def mssql_vector_literal(embedding: Sequence[float]) -> str:
+    """Format a finite numeric float sequence as a SQL Server ``VECTOR`` JSON array literal."""
+    if isinstance(embedding, (str, bytes, bytearray)) or len(embedding) == 0:
+        msg = "MSSQL vector embedding must be a non-empty sequence of finite numbers"
+        raise ImproperConfigurationError(msg)
+    values: list[float] = []
+    for raw in embedding:
+        if isinstance(raw, bool):
+            msg = f"MSSQL vector embedding element must be a finite number, got {raw!r}"
+            raise ImproperConfigurationError(msg)
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            msg = f"MSSQL vector embedding element must be a finite number, got {raw!r}"
+            raise ImproperConfigurationError(msg) from exc
+        if not math.isfinite(val):
+            msg = f"MSSQL vector embedding element must be finite, got {raw!r}"
+            raise ImproperConfigurationError(msg)
+        values.append(val)
+    return encode_json(values)
+
+
+def mssql_vector_distance_sql(
+    column: str,
+    placeholder: str = "?",
+    *,
+    metric: Literal["cosine", "euclidean", "dot"] = "cosine",
+    dimensions: int | None = None,
+) -> str:
+    """Build a SQL Server 2025 ``VECTOR_DISTANCE`` expression with validated column, metric, and type."""
+    cleaned_col = column.strip()
+    parts = split_qualified_identifier(cleaned_col, quote_chars='"', allow_bracket_quotes=True) if cleaned_col else []
+    if not parts or any(not part for part in parts):
+        msg = f"Invalid SQL Server vector column identifier: {column!r}"
+        raise ImproperConfigurationError(msg)
+    for part in parts:
+        try:
+            validate_identifier(part, "column", allow_dots=False)
+        except ValueError as exc:
+            raise ImproperConfigurationError(str(exc)) from exc
+
+    cleaned_placeholder = placeholder.strip()
+    if not cleaned_placeholder:
+        msg = "MSSQL vector distance placeholder must not be empty"
+        raise ImproperConfigurationError(msg)
+
+    normalized_metric = metric.strip().lower()
+    if normalized_metric not in _VECTOR_DISTANCE_METRICS:
+        msg = f"Unsupported SQL Server vector distance metric: {metric!r}; expected 'cosine', 'euclidean', or 'dot'"
+        raise ImproperConfigurationError(msg)
+
+    if dimensions is not None:
+        if isinstance(dimensions, bool) or dimensions <= 0:
+            msg = f"SQL Server vector dimensions must be a positive integer, got {dimensions!r}"
+            raise ImproperConfigurationError(msg)
+        vector_type = f"VECTOR({dimensions})"
+    else:
+        vector_type = "VECTOR"
+    return f"VECTOR_DISTANCE('{normalized_metric}', {cleaned_col}, CAST({cleaned_placeholder} AS {vector_type}))"
+
+
 def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
     """Compute cosine similarity between two equal-length float vectors."""
     if len(left) != len(right) or not left:
@@ -341,12 +456,14 @@ def build_connection_config(
             for extra_key, extra_val in raw_extra.items():
                 merged.setdefault(str(extra_key), extra_val)
 
-    _merge_odbc_connection_string(merged)
-    _reject_entra_auth_params(merged)
+    odbc_parsed = _merge_odbc_connection_string(merged)
 
     raw_url = merged.pop("url", None)
     raw_dsn = merged.pop("dsn", None)
     url = raw_url or raw_dsn
+    url_query_params = _parse_url_query_params(url)
+
+    _extract_entra_auth_config(merged, odbc_parsed, url_query_params)
 
     _normalize_mssql_aliases_and_timeouts(merged)
     _apply_mssql_driver_features(merged, driver_features)
@@ -415,18 +532,25 @@ _ERROR_CODE_MAP: Final[dict[int, tuple[type[SQLSpecError], str]]] = {
     20009: (DatabaseConnectionError, "unable to connect: host unreachable or server down"),
     20047: (DatabaseConnectionError, "connection closed or broken"),
 }
-_ENTRA_AUTH_PARAM_KEYS: Final[frozenset[str]] = frozenset(
+_ENTRA_PROVIDER_FIELD_KEYS: Final[tuple[str, ...]] = (
+    "tenant_id",
+    "client_id",
+    "client_secret",
+    "federated_token_file",
+    "authority_host",
+    "token_endpoint",
+    "imds_endpoint",
+    "scope",
+)
+_ENTRA_AUTH_MODE_KEYS: Final[tuple[str, ...]] = ("fedauth", "authentication")
+_SUPPORTED_ENTRA_AUTH_MODES: Final[frozenset[str]] = frozenset(
     {
-        "access_token",
-        "authentication",
-        "authority_host",
-        "client_id",
-        "client_secret",
-        "fedauth",
-        "federated_token_file",
-        "imds_endpoint",
-        "tenant_id",
-        "token_endpoint",
+        "activedirectoryserviceprincipal",
+        "activedirectoryworkloadidentity",
+        "activedirectorymanagedidentity",
+        "activedirectorymsi",
+        "activedirectorydefault",
+        "activedirectoryinteractive",
     }
 )
 _ODBC_KEY_MAP: Final[tuple[tuple[str, str], ...]] = (
@@ -498,15 +622,14 @@ def _parse_server_host_port(server_value: str) -> tuple[str, int | None]:
     return raw, None
 
 
-def _merge_odbc_connection_string(merged: dict[str, Any]) -> None:
-    """Parse an optional ODBC `connection_string` entry and merge defaults into `merged`."""
+def _merge_odbc_connection_string(merged: dict[str, Any]) -> dict[str, str]:
+    """Parse an optional ODBC `connection_string` entry, merge defaults into `merged`, and return parsed keys."""
     odbc_str = merged.pop("connection_string", None)
     if not isinstance(odbc_str, str) or not odbc_str.strip():
-        return
+        return {}
     odbc_parsed: dict[str, str] = {}
     for raw_key, raw_val in parse_odbc_connection_string(odbc_str):
         odbc_parsed[raw_key.strip().lower()] = raw_val
-    _reject_entra_auth_params(odbc_parsed)
     server_raw = odbc_parsed.get("server") or odbc_parsed.get("address") or odbc_parsed.get("addr")
     if server_raw:
         parsed_host, parsed_port = _parse_server_host_port(server_raw)
@@ -527,6 +650,7 @@ def _merge_odbc_connection_string(merged: dict[str, Any]) -> None:
     intent_val = odbc_parsed.get("applicationintent") or odbc_parsed.get("application_intent")
     if intent_val is not None and "read_only_intent" not in merged:
         merged["read_only_intent"] = _parse_application_intent(intent_val)
+    return odbc_parsed
 
 
 def _normalize_mssql_aliases_and_timeouts(merged: dict[str, Any]) -> None:
@@ -609,30 +733,132 @@ def _apply_mssql_driver_features(merged: dict[str, Any], driver_features: Mappin
             merged[retry_key] = driver_features[retry_key]
 
 
-def _reject_entra_auth_params(params: Mapping[str, Any]) -> None:
-    """Raise `ImproperConfigurationError` with `AzureEntraTokenProvider` guidance for raw Entra keys."""
-    lowered_keys = {str(k).strip().lower(): k for k in params}
-    matched = sorted(k for k in lowered_keys if k in _ENTRA_AUTH_PARAM_KEYS)
-    if not matched:
-        return
-    auth_key = lowered_keys.get("authentication")
-    auth_value = params.get(auth_key) if auth_key is not None else None
-    if isinstance(auth_value, str):
-        normalized_auth = auth_value.strip().lower().replace("_", "").replace("-", "").replace(" ", "")
-        if normalized_auth == "activedirectorypassword":
+def _pop_case_insensitive(mapping: dict[str, Any], target_key: str) -> tuple[bool, Any]:
+    """Pop all case-variants of `target_key` from `mapping` and return `(found, value)`."""
+    found = False
+    value: Any = None
+    matching_keys = [k for k in mapping if str(k).strip().lower() == target_key]
+    for key in matching_keys:
+        found = True
+        value = mapping.pop(key)
+    return found, value
+
+
+def _parse_url_query_params(url: Any) -> dict[str, str]:
+    """Extract lowercase-keyed query parameters from a URL or DSN string when present."""
+    if not isinstance(url, str):
+        return {}
+    cleaned = url.strip()
+    if not cleaned:
+        return {}
+    parsed = urlparse(cleaned)
+    if not parsed.query:
+        return {}
+    return {key.strip().lower(): value for key, value in parse_qsl(parsed.query, keep_blank_values=True)}
+
+
+def _extract_entra_auth_config(
+    merged: dict[str, Any],
+    odbc_parsed: Mapping[str, str] | None = None,
+    url_query_params: Mapping[str, str] | None = None,
+) -> None:
+    """Validate Entra modes, reject ROPC, and forward non-ROPC credentials to `aad_token` or `token_provider`."""
+    odbc_map = odbc_parsed or {}
+    url_map = url_query_params or {}
+
+    provider_kwargs: dict[str, Any] = {}
+    for key in _ENTRA_PROVIDER_FIELD_KEYS:
+        if key in odbc_map:
+            provider_kwargs[key] = odbc_map[key]
+        if key in url_map:
+            provider_kwargs[key] = url_map[key]
+        found, val = _pop_case_insensitive(merged, key)
+        if found:
+            if val is not None:
+                provider_kwargs[key] = val
+            else:
+                provider_kwargs.pop(key, None)
+
+    auth_modes: dict[str, Any] = {}
+    for key in _ENTRA_AUTH_MODE_KEYS:
+        if key in odbc_map:
+            auth_modes[key] = odbc_map[key]
+        if key in url_map:
+            auth_modes[key] = url_map[key]
+        found, val = _pop_case_insensitive(merged, key)
+        if found:
+            if val is not None:
+                auth_modes[key] = val
+            else:
+                auth_modes.pop(key, None)
+
+    odbc_aad = odbc_map.get("aad_token")
+    odbc_access = odbc_map.get("access_token")
+    odbc_token = odbc_aad if odbc_aad is not None else odbc_access
+    url_aad = url_map.get("aad_token")
+    url_access = url_map.get("access_token")
+    url_token = url_aad if url_aad is not None else url_access
+    found_aad, merged_aad = _pop_case_insensitive(merged, "aad_token")
+    found_access, merged_access = _pop_case_insensitive(merged, "access_token")
+    if found_aad and merged_aad is not None:
+        resolved_token: Any = merged_aad
+    elif found_access and merged_access is not None:
+        resolved_token = merged_access
+    elif found_aad or found_access:
+        resolved_token = None
+    elif url_token is not None:
+        resolved_token = url_token
+    else:
+        resolved_token = odbc_token
+
+    normalized_modes: dict[str, str] = {}
+    entra_auth_requested = False
+    sql_password_requested = False
+    for key, raw_mode in auth_modes.items():
+        if not isinstance(raw_mode, str):
+            msg = f"MSSQL {key} must be a string, got {raw_mode!r}"
+            raise ImproperConfigurationError(msg)
+        normalized = raw_mode.strip().lower().replace("_", "").replace("-", "").replace(" ", "")
+        if normalized == "activedirectorypassword":
             msg = (
                 "MSSQL authentication='ActiveDirectoryPassword' (Microsoft Entra ID ROPC username/password "
                 "grant) is unsupported. Pass AzureEntraTokenProvider via token_provider= using client "
                 "credentials, Workload Identity, Managed Identity/IMDS, or a custom fetcher instead."
             )
             raise ImproperConfigurationError(msg)
-    joined = ", ".join(matched)
-    msg = (
-        f"Unsupported MSSQL Entra/FEDAUTH parameter(s): {joined}. Configure Microsoft Entra ID "
-        "authentication by passing AzureEntraTokenProvider via token_provider= (Entra ROPC "
-        "ActiveDirectoryPassword is unsupported)."
-    )
-    raise ImproperConfigurationError(msg)
+        if key == "authentication" and normalized == "sqlpassword":
+            sql_password_requested = True
+        elif normalized in _SUPPORTED_ENTRA_AUTH_MODES:
+            entra_auth_requested = True
+        else:
+            msg = (
+                f"Unsupported MSSQL {key}={raw_mode!r}; expected ActiveDirectoryServicePrincipal, "
+                "ActiveDirectoryWorkloadIdentity, ActiveDirectoryManagedIdentity, "
+                "ActiveDirectoryDefault, or ActiveDirectoryInteractive "
+                "(ActiveDirectoryPassword ROPC is unsupported)"
+            )
+            raise ImproperConfigurationError(msg)
+        normalized_modes[key] = normalized
+
+    if len(set(normalized_modes.values())) > 1:
+        msg = f"Conflicting MSSQL authentication and fedauth modes: {auth_modes!r}"
+        raise ImproperConfigurationError(msg)
+
+    if sql_password_requested and (provider_kwargs or resolved_token is not None):
+        msg = "MSSQL authentication='SqlPassword' cannot be combined with Microsoft Entra credential parameters"
+        raise ImproperConfigurationError(msg)
+
+    if resolved_token is not None and not isinstance(resolved_token, str):
+        msg = f"MSSQL aad_token must be a string, got {resolved_token!r}"
+        raise ImproperConfigurationError(msg)
+
+    if merged.get("token_provider") is None:
+        if resolved_token is not None:
+            merged["aad_token"] = resolved_token
+        elif found_aad or found_access:
+            merged["aad_token"] = None
+        if entra_auth_requested or provider_kwargs:
+            merged["token_provider"] = AzureEntraTokenProvider(**provider_kwargs)
 
 
 def _normalize_encryption_option(value: Any) -> str:
