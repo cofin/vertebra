@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #413 (part 4): Implement DatabricksSyncConfig and DatabricksAsyncConfig"
 description: "Create adapters/databricks/config.py implementing _DatabricksConfigMixin, DatabricksSyncConfig, and DatabricksAsyncConfig over SyncAdapterConfig/AsyncAdapterConfig with LazyStoreAttr stores and Unity Catalog/auth inheritance."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: bq-config
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/bigquery/config.py::BigQuerySyncConfig"
@@ -88,8 +88,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/databric
 
 ## Acceptance Criteria
 
-- [ ] `DatabricksSyncConfig` and `DatabricksAsyncConfig` normalize workspace/warehouse/auth settings, derive replicas cleanly, and expose lazy store descriptors.
-- [ ] `ruff`, `mypy`, and `test_databricks.py` pass with zero errors.
+- [x] `DatabricksSyncConfig` and `DatabricksAsyncConfig` normalize workspace/warehouse/auth settings, derive replicas cleanly, and expose lazy store descriptors.
+- [x] `ruff`, `mypy`, and `test_databricks.py` pass with zero errors.
 
 ## Notes & Discoveries
 

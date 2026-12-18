@@ -22,7 +22,7 @@ parent_prd: null
 plan_revision: 2
 plan_commit: "64b3c27"
 state_revision: 1
-last_reviewed_commit: f2ff9008b
+last_reviewed_commit: 9262f376a
 created_at: "2026-12-16T01:20:00Z"
 tags:
   - postgres

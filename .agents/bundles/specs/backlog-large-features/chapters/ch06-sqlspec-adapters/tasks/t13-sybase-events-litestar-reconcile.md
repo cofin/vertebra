@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #411 (part 5): Implement Sybase events, Litestar store, and schema reconciler"
 description: "Create adapters/sybase/events.py (SybaseEventQueueStore), adapters/sybase/litestar.py (SybaseLitestarStore), and adapters/sybase/reconcile.py with ASE-compatible DDL and unit tests in test_sybase_adk_events.py."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: mssql-events
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/mssql/events.py::MSSQLEventQueueStore"
@@ -87,8 +87,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/sybase/e
 
 ## Acceptance Criteria
 
-- [ ] `SybaseEventQueueStore`, `SybaseLitestarStore`, and `reconcile.py` emit valid Sybase ASE DDL/DML and pass schema target and drop contracts.
-- [ ] `ruff`, `mypy`, and `test_sybase_adk_events.py` pass with zero errors.
+- [x] `SybaseEventQueueStore`, `SybaseLitestarStore`, and `reconcile.py` emit valid Sybase ASE DDL/DML and pass schema target and drop contracts.
+- [x] `ruff`, `mypy`, and `test_sybase_adk_events.py` pass with zero errors.
 
 ## Notes & Discoveries
 

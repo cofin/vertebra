@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #411 (part 1): Implement Sybase SQLSpec core helpers and exception mapping"
 description: "Create src/py/vertebra/extensions/sqlspec/adapters/sybase/core.py with DriverParameterProfile, StatementConfig builders, SybaseConfig normalization, rewrite_sybase_placeholders, identifier helpers, and map_sybase_exception, plus unit tests in test_sybase.py."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -28,7 +28,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: sybase-config
     resource: "repo:src/py/vertebra/db/adapters/sybase/config.py::SybaseConfig"
@@ -113,8 +113,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/sybase/c
 
 ## Acceptance Criteria
 
-- [ ] `adapters/sybase/core.py` compiles isolated `StatementConfig` instances, normalizes `SybaseConfig`, rewrites placeholders, and maps Sybase ASE errors.
-- [ ] `ruff`, `mypy`, and `test_sybase.py` pass with zero errors.
+- [x] `adapters/sybase/core.py` compiles isolated `StatementConfig` instances, normalizes `SybaseConfig`, rewrites placeholders, and maps Sybase ASE errors.
+- [x] `ruff`, `mypy`, and `test_sybase.py` pass with zero errors.
 
 ## Notes & Discoveries
 

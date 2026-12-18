@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #413 (part 8): Implement Databricks ADK artifact stores and package lazy exports"
 description: "Create adapters/databricks/adk/artifact.py implementing DatabricksSyncADKArtifactStore and DatabricksAsyncADKArtifactStore, and create adapters/databricks/__init__.py with PEP 562 lazy_exports."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: bq-adk-artifact
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/bigquery/adk/artifact.py::BigQuerySyncADKArtifactStore"
@@ -81,8 +81,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/databric
 
 ## Acceptance Criteria
 
-- [ ] `DatabricksSyncADKArtifactStore`, `DatabricksAsyncADKArtifactStore`, and `adapters/databricks/__init__.py` complete issue `#413`.
-- [ ] All Databricks unit tests, `ruff`, and `mypy` pass with zero errors.
+- [x] `DatabricksSyncADKArtifactStore`, `DatabricksAsyncADKArtifactStore`, and `adapters/databricks/__init__.py` complete issue `#413`.
+- [x] All Databricks unit tests, `ruff`, and `mypy` pass with zero errors.
 
 ## Notes & Discoveries
 

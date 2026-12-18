@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #413 (part 5): Implement Databricks events, Litestar store, and schema reconciler"
 description: "Create adapters/databricks/events.py (DatabricksEventQueueStore), adapters/databricks/litestar.py (DatabricksLitestarStore), and adapters/databricks/reconcile.py with Delta Lake DDL and unit tests in test_databricks_adk_events.py."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: bq-events
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/bigquery/events.py::BigQueryEventQueueStore"
@@ -83,8 +83,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/databric
 
 ## Acceptance Criteria
 
-- [ ] `DatabricksEventQueueStore`, `DatabricksLitestarStore`, and `reconcile.py` generate valid Delta Lake SQL and satisfy `SchemaTarget` / `DropStatement` contracts.
-- [ ] `ruff`, `mypy`, and `test_databricks_adk_events.py` pass with zero errors.
+- [x] `DatabricksEventQueueStore`, `DatabricksLitestarStore`, and `reconcile.py` generate valid Delta Lake SQL and satisfy `SchemaTarget` / `DropStatement` contracts.
+- [x] `ruff`, `mypy`, and `test_databricks_adk_events.py` pass with zero errors.
 
 ## Notes & Discoveries
 

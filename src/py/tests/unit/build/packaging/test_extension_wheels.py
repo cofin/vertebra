@@ -1,5 +1,6 @@
 """Unit tests for companion extension wheel manifests, SQLAlchemy dialect entry points, and relocatable server wheel packaging."""
 
+import fnmatch
 import tomllib
 from pathlib import Path
 
@@ -228,3 +229,62 @@ def test_core_and_server_extension_manifests_partition_all_modules() -> None:
     assert (extensions_root / "storage_common.py").resolve() in core_shipped
     assert (extensions_root / "broker" / "plugin.py").resolve() in server_shipped_via_exclude
     assert (extensions_root / "sqlalchemy" / "store.py").resolve() in server_shipped_via_exclude
+
+
+@pytest.mark.parametrize("engine", ["db2", "sybase", "databricks", "datafusion"])
+def test_server_wheel_excludes_new_sqlspec_adapter_packages(engine: str) -> None:
+    """Verify vertebra-server excludes every module under the new SQLSpec adapter packages."""
+    repo_root = _REPO_ROOT
+    server_pyproject = tomllib.loads(
+        (repo_root / "src" / "rs" / "vertebra-http" / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    excludes: list[str] = [
+        str(entry["path"]) if isinstance(entry, dict) else str(entry)
+        for entry in server_pyproject["tool"]["maturin"]["exclude"]
+    ]
+    adapter_dir = repo_root / "src" / "py" / "vertebra" / "extensions" / "sqlspec" / "adapters" / engine
+    py_files = sorted(adapter_dir.rglob("*.py"))
+    assert py_files
+    for py_file in py_files:
+        rel_posix = py_file.relative_to(repo_root).as_posix()
+        assert any(fnmatch.fnmatch(rel_posix, pattern) for pattern in excludes), (
+            f"{rel_posix} is not matched by vertebra-server tool.maturin.exclude"
+        )
+
+
+def test_server_wheel_keeps_sqlspec_native_and_store() -> None:
+    """Verify vertebra-server keeps sqlspec native.py and store.py un-excluded."""
+    repo_root = _REPO_ROOT
+    server_pyproject = tomllib.loads(
+        (repo_root / "src" / "rs" / "vertebra-http" / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    excludes: list[str] = [
+        str(entry["path"]) if isinstance(entry, dict) else str(entry)
+        for entry in server_pyproject["tool"]["maturin"]["exclude"]
+    ]
+    for rel_posix in (
+        "src/py/vertebra/extensions/sqlspec/native.py",
+        "src/py/vertebra/extensions/sqlspec/store.py",
+    ):
+        assert not any(fnmatch.fnmatch(rel_posix, pattern) for pattern in excludes), (
+            f"{rel_posix} must not be excluded from vertebra-server"
+        )
+
+
+@pytest.mark.parametrize("engine", ["db2", "sybase", "databricks", "datafusion"])
+def test_core_wheel_keeps_new_sqlspec_adapter_packages(engine: str) -> None:
+    """Verify vertebra-core does not exclude any file under the new SQLSpec adapter packages."""
+    repo_root = _REPO_ROOT
+    core_pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    excludes: list[str] = [
+        str(entry["path"]) if isinstance(entry, dict) else str(entry)
+        for entry in core_pyproject["tool"]["maturin"]["exclude"]
+    ]
+    adapter_dir = repo_root / "src" / "py" / "vertebra" / "extensions" / "sqlspec" / "adapters" / engine
+    py_files = sorted(adapter_dir.rglob("*.py"))
+    assert py_files
+    for py_file in py_files:
+        rel_posix = py_file.relative_to(repo_root).as_posix()
+        assert not any(fnmatch.fnmatch(rel_posix, pattern) for pattern in excludes), (
+            f"{rel_posix} must remain in vertebra-core"
+        )

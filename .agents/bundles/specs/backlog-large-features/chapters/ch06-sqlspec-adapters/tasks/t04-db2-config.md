@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #409 (part 4): Implement DB2SyncConfig and DB2AsyncConfig"
 description: "Create adapters/db2/config.py implementing _DB2ConfigMixin, DB2SyncConfig, and DB2AsyncConfig over SyncAdapterConfig/AsyncAdapterConfig with LazyStoreAttr stores, derive_pool, and Kerberos/TLS option preservation."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: mssql-config
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/mssql/config.py::MSSQLSyncConfig"
@@ -89,8 +89,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/db2/conf
 
 ## Acceptance Criteria
 
-- [ ] `DB2SyncConfig` and `DB2AsyncConfig` resolve DSN/ODBC inputs, share pools cleanly, preserve TLS/Kerberos settings on `derive_pool`, and expose lazy store descriptors.
-- [ ] `ruff`, `mypy`, and `test_db2.py` pass with zero errors.
+- [x] `DB2SyncConfig` and `DB2AsyncConfig` resolve DSN/ODBC inputs, share pools cleanly, preserve TLS/Kerberos settings on `derive_pool`, and expose lazy store descriptors.
+- [x] `ruff`, `mypy`, and `test_db2.py` pass with zero errors.
 
 ## Notes & Discoveries
 

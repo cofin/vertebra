@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #413 (part 6): Implement Databricks ADK common helpers and session stores"
 description: "Create adapters/databricks/adk/__init__.py, adapters/databricks/adk/_common.py, and adapters/databricks/adk/session.py implementing DatabricksADKConfig, DatabricksSyncADKStore, and DatabricksAsyncADKStore."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: adk-session-core
     resource: "repo:src/py/vertebra/extensions/sqlspec/adk/session.py::_ADKSessionStoreCore"
@@ -81,8 +81,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/databric
 
 ## Acceptance Criteria
 
-- [ ] `DatabricksSyncADKStore` and `DatabricksAsyncADKStore` implement ADK session/event persistence with Delta Lake DDL and 3-part Unity Catalog names.
-- [ ] `ruff`, `mypy`, and `test_databricks_adk_events.py` pass with zero errors.
+- [x] `DatabricksSyncADKStore` and `DatabricksAsyncADKStore` implement ADK session/event persistence with Delta Lake DDL and 3-part Unity Catalog names.
+- [x] `ruff`, `mypy`, and `test_databricks_adk_events.py` pass with zero errors.
 
 ## Notes & Discoveries
 

@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #413 (part 3): Implement DatabricksSyncDriver and DatabricksAsyncDriver"
 description: "Create adapters/databricks/driver.py with DatabricksSyncDriver and DatabricksAsyncDriver over BaseSyncDriver/BaseAsyncDriver supporting QMARK binds, Arrow projection, data_dictionary, and exception mapping."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -31,7 +31,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: bq-driver
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/bigquery/driver.py::BigQuerySyncDriver"
@@ -93,8 +93,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/databric
 
 ## Acceptance Criteria
 
-- [ ] `DatabricksSyncDriver` and `DatabricksAsyncDriver` execute parameterized queries, materialize Arrow results, expose data dictionaries, and map errors.
-- [ ] `ruff`, `mypy`, and `test_databricks.py` pass with zero errors.
+- [x] `DatabricksSyncDriver` and `DatabricksAsyncDriver` execute parameterized queries, materialize Arrow results, expose data dictionaries, and map errors.
+- [x] `ruff`, `mypy`, and `test_databricks.py` pass with zero errors.
 
 ## Notes & Discoveries
 

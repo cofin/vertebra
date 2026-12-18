@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #414 (part 3): Implement DataFusionSyncDriver and DataFusionAsyncDriver"
 description: "Create adapters/datafusion/driver.py wrapping DataFusionEngine with an adapter-local cursor, $1 param_values binding, zero-copy select_to_arrow, anyio.to_thread async dispatch, and DialectNotSupportedError on begin, commit, and rollback."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -31,7 +31,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: df-engine
     resource: "repo:src/py/vertebra/db/adapters/datafusion/driver.py::DataFusionEngine"
@@ -110,9 +110,9 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/datafusi
 
 ## Acceptance Criteria
 
-- [ ] `DataFusionSyncDriver` and `DataFusionAsyncDriver` execute parameterized SQL and zero-copy Arrow queries against `DataFusionEngine` in sync and async modes.
-- [ ] `ruff`, `mypy`, and `test_datafusion.py` pass with zero errors.
+- [x] `DataFusionSyncDriver` and `DataFusionAsyncDriver` execute parameterized SQL and zero-copy Arrow queries against `DataFusionEngine` in sync and async modes.
+- [x] `ruff`, `mypy`, and `test_datafusion.py` pass with zero errors.
 
 ## Notes & Discoveries
 
-None yet.
+Implemented `adapters/datafusion/driver.py` with `_DataFusionSyncCursor` / `_DataFusionAsyncCursor` (`$1` `param_values` binding, DDL/DML/SELECT classification, `anyio.to_thread.run_sync`), zero-copy `select_to_arrow`, test-double `.cursor()` delegation, and `DialectNotSupportedError` on transactions. Verified with `ruff`, `mypy`, `pyright`, and live sync/async tests in `test_datafusion.py`.

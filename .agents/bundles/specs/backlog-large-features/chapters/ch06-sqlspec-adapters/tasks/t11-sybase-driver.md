@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #411 (part 3): Implement SybaseSyncDriver and SybaseAsyncDriver"
 description: "Create adapters/sybase/driver.py with SybaseSyncDriver and SybaseAsyncDriver over BaseSyncDriver/BaseAsyncDriver supporting QMARK binds, Sybase SAVE TRANSACTION savepoints, data_dictionary, and exception mapping."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: mssql-driver
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/mssql/driver.py::MSSQLSyncDriver"
@@ -90,8 +90,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/sybase/d
 
 ## Acceptance Criteria
 
-- [ ] `SybaseSyncDriver` and `SybaseAsyncDriver` execute parameterized queries, manage ASE savepoints, expose data dictionaries, and map errors.
-- [ ] `ruff`, `mypy`, and `test_sybase.py` pass with zero errors.
+- [x] `SybaseSyncDriver` and `SybaseAsyncDriver` execute parameterized queries, manage ASE savepoints, expose data dictionaries, and map errors.
+- [x] `ruff`, `mypy`, and `test_sybase.py` pass with zero errors.
 
 ## Notes & Discoveries
 

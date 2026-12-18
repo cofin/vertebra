@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #411 (part 2): Implement Sybase typing contexts and data dictionary"
 description: "Create adapters/sybase/_typing.py (parameter TypedDicts and contexts with reset_session_on_release) and adapters/sybase/data_dictionary.py providing SybaseSyncDataDictionary and AsyncDataDictionaryBase-backed SybaseAsyncDataDictionary."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: mssql-typing
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/mssql/_typing.py::MSSQLConnectionParams"
@@ -90,9 +90,9 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/sybase/_
 
 ## Acceptance Criteria
 
-- [ ] `_typing.py` defines schemas and contexts that roll back and reset on release.
-- [ ] `data_dictionary.py` implements both `SybaseSyncDataDictionary` and `SybaseAsyncDataDictionary` using public `sqlspec` APIs only.
-- [ ] `ruff`, `mypy`, and `test_sybase.py` pass with zero errors.
+- [x] `_typing.py` defines schemas and contexts that roll back and reset on release.
+- [x] `data_dictionary.py` implements both `SybaseSyncDataDictionary` and `SybaseAsyncDataDictionary` using public `sqlspec` APIs only.
+- [x] `ruff`, `mypy`, and `test_sybase.py` pass with zero errors.
 
 ## Notes & Discoveries
 

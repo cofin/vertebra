@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #409 (part 5): Implement Db2 events, Litestar store, and schema reconciler"
 description: "Create adapters/db2/events.py (DB2EventQueueStore), adapters/db2/litestar.py (DB2LitestarStore), and adapters/db2/reconcile.py with catalog-checked DDL and unit tests in test_db2_adk_events.py."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: mssql-events
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/mssql/events.py::MSSQLEventQueueStore"
@@ -96,8 +96,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/db2/even
 
 ## Acceptance Criteria
 
-- [ ] `DB2EventQueueStore`, `DB2LitestarStore`, and `reconcile.py` generate valid Db2 DDL/DML and pass schema target and drop contracts.
-- [ ] `ruff`, `mypy`, and `test_db2_adk_events.py` pass with zero errors.
+- [x] `DB2EventQueueStore`, `DB2LitestarStore`, and `reconcile.py` generate valid Db2 DDL/DML and pass schema target and drop contracts.
+- [x] `ruff`, `mypy`, and `test_db2_adk_events.py` pass with zero errors.
 
 ## Notes & Discoveries
 

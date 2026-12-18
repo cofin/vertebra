@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #414 (part 8): Implement DataFusion ADK artifact stores and package lazy exports"
 description: "Create adapters/datafusion/adk/artifact.py implementing DataFusionSyncADKArtifactStore and DataFusionAsyncADKArtifactStore, and create adapters/datafusion/__init__.py with PEP 562 lazy_exports."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: duckdb-adk-artifact
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/duckdb/adk/artifact.py::DuckDBSyncADKArtifactStore"
@@ -80,9 +80,9 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/datafusi
 
 ## Acceptance Criteria
 
-- [ ] `DataFusionSyncADKArtifactStore`, `DataFusionAsyncADKArtifactStore`, and `adapters/datafusion/__init__.py` complete issue `#414`.
-- [ ] All DataFusion unit tests, `ruff`, and `mypy` pass with zero errors.
+- [x] `DataFusionSyncADKArtifactStore`, `DataFusionAsyncADKArtifactStore`, and `adapters/datafusion/__init__.py` complete issue `#414`.
+- [x] All DataFusion unit tests, `ruff`, and `mypy` pass with zero errors.
 
 ## Notes & Discoveries
 
-None yet.
+- Verified all 29 PEP 562 lazy exports in `vertebra.extensions.sqlspec.adapters.datafusion` plus `AttributeError` on unknown symbols.

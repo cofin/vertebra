@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #413 (part 1): Implement Databricks SQLSpec core helpers and exception mapping"
 description: "Create src/py/vertebra/extensions/sqlspec/adapters/databricks/core.py with DriverParameterProfile, StatementConfig builders, DatabricksConfig normalization, 3-part Unity Catalog identifier helpers, and map_databricks_exception."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -29,7 +29,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: dbx-config
     resource: "repo:src/py/vertebra/db/adapters/databricks/config.py::DatabricksConfig"
@@ -103,8 +103,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/databric
 
 ## Acceptance Criteria
 
-- [ ] `adapters/databricks/core.py` compiles isolated `StatementConfig` instances, normalizes `DatabricksConfig`, handles 3-part Unity Catalog names, and maps Databricks REST/Thrift errors.
-- [ ] `ruff`, `mypy`, and `test_databricks.py` pass with zero errors.
+- [x] `adapters/databricks/core.py` compiles isolated `StatementConfig` instances, normalizes `DatabricksConfig`, handles 3-part Unity Catalog names, and maps Databricks REST/Thrift errors.
+- [x] `ruff`, `mypy`, and `test_databricks.py` pass with zero errors.
 
 ## Notes & Discoveries
 

@@ -5,8 +5,8 @@ parent_flow: backlog-large-features
 chapter_id: ch06-sqlspec-adapters
 title: "SQLSpec Adapters for Db2, Sybase, Databricks, and DataFusion"
 description: "Implement self-contained SQLSpec sync and async adapters, data dictionaries, event/Litestar/ADK stores, and contract/import-boundary tests for IBM Db2 (#409), SAP ASE / Sybase (#411), Databricks (#413), and Apache DataFusion (#414)."
-status: draft
-state: planned
+status: implemented
+state: completed
 planning_status: complete
 depends_on_chapters:
   - ch04-sqlalchemy-dialects
@@ -14,7 +14,7 @@ replan_trigger: null
 has_chapters: false
 chapters: []
 current_chapter: ch06-sqlspec-adapters
-current_task: ch06:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -22,7 +22,7 @@ parent_prd: null
 plan_revision: 2
 plan_commit: "64b3c27"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 9262f376a
 created_at: "2026-12-16T01:23:20Z"
 tags:
   - sqlspec
@@ -209,41 +209,41 @@ Shared OKF knowledge and limitation chapters remain untouched during `ch06` [^ro
 
 ## 5. Implementation Plan
 
-- [ ] `"ch06:t01"` — `#409`: Implement Db2 `core.py` statement profiles, connection builders, identifiers, and error mapping (`tasks/t01-db2-core.md`)
-- [ ] `"ch06:t02"` — `#409`: Implement Db2 `_typing.py` contexts/schemas and `data_dictionary.py` (`depends_on: ["ch06:t01"]`, `tasks/t02-db2-typing-and-data-dictionary.md`)
-- [ ] `"ch06:t03"` — `#409`: Implement `DB2SyncDriver` and `DB2AsyncDriver` in `adapters/db2/driver.py` (`depends_on: ["ch06:t02"]`, `tasks/t03-db2-driver.md`)
-- [ ] `"ch06:t04"` — `#409`: Implement `DB2SyncConfig` and `DB2AsyncConfig` in `adapters/db2/config.py` (`depends_on: ["ch06:t03"]`, `tasks/t04-db2-config.md`)
-- [ ] `"ch06:t05"` — `#409`: Implement Db2 `events.py`, `litestar.py`, and `reconcile.py` (`depends_on: ["ch06:t04"]`, `tasks/t05-db2-events-litestar-reconcile.md`)
-- [ ] `"ch06:t06"` — `#409`: Implement Db2 `adk/__init__.py`, `adk/_common.py`, and `adk/session.py` (`depends_on: ["ch06:t05"]`, `tasks/t06-db2-adk-session.md`)
-- [ ] `"ch06:t07"` — `#409`: Implement Db2 `adk/memory.py` (`depends_on: ["ch06:t06"]`, `tasks/t07-db2-adk-memory.md`)
-- [ ] `"ch06:t08"` — `#409`: Implement Db2 `adk/artifact.py` and `adapters/db2/__init__.py` lazy exports (`depends_on: ["ch06:t07"]`, `tasks/t08-db2-adk-artifact-and-init.md`)
-- [ ] `"ch06:t09"` — `#411`: Implement Sybase `core.py` statement profiles, connection builders, identifiers, and error mapping (`tasks/t09-sybase-core.md`)
-- [ ] `"ch06:t10"` — `#411`: Implement Sybase `_typing.py` contexts/schemas and `data_dictionary.py` (`depends_on: ["ch06:t09"]`, `tasks/t10-sybase-typing-and-data-dictionary.md`)
-- [ ] `"ch06:t11"` — `#411`: Implement `SybaseSyncDriver` and `SybaseAsyncDriver` in `adapters/sybase/driver.py` (`depends_on: ["ch06:t10"]`, `tasks/t11-sybase-driver.md`)
-- [ ] `"ch06:t12"` — `#411`: Implement `SybaseSyncConfig` and `SybaseAsyncConfig` in `adapters/sybase/config.py` (`depends_on: ["ch06:t11"]`, `tasks/t12-sybase-config.md`)
-- [ ] `"ch06:t13"` — `#411`: Implement Sybase `events.py`, `litestar.py`, and `reconcile.py` (`depends_on: ["ch06:t12"]`, `tasks/t13-sybase-events-litestar-reconcile.md`)
-- [ ] `"ch06:t14"` — `#411`: Implement Sybase `adk/__init__.py`, `adk/_common.py`, and `adk/session.py` (`depends_on: ["ch06:t13"]`, `tasks/t14-sybase-adk-session.md`)
-- [ ] `"ch06:t15"` — `#411`: Implement Sybase `adk/memory.py` (`depends_on: ["ch06:t14"]`, `tasks/t15-sybase-adk-memory.md`)
-- [ ] `"ch06:t16"` — `#411`: Implement Sybase `adk/artifact.py` and `adapters/sybase/__init__.py` lazy exports (`depends_on: ["ch06:t15"]`, `tasks/t16-sybase-adk-artifact-and-init.md`)
-- [ ] `"ch06:t17"` — `#413`: Implement Databricks `core.py` statement profiles, connection builders, Unity Catalog helpers, and error mapping (`tasks/t17-databricks-core.md`)
-- [ ] `"ch06:t18"` — `#413`: Implement Databricks `_typing.py` contexts/schemas and `data_dictionary.py` (`depends_on: ["ch06:t17"]`, `tasks/t18-databricks-typing-and-data-dictionary.md`)
-- [ ] `"ch06:t19"` — `#413`: Implement `DatabricksSyncDriver` and `DatabricksAsyncDriver` in `adapters/databricks/driver.py` (`depends_on: ["ch06:t18"]`, `tasks/t19-databricks-driver.md`)
-- [ ] `"ch06:t20"` — `#413`: Implement `DatabricksSyncConfig` and `DatabricksAsyncConfig` in `adapters/databricks/config.py` (`depends_on: ["ch06:t19"]`, `tasks/t20-databricks-config.md`)
-- [ ] `"ch06:t21"` — `#413`: Implement Databricks `events.py`, `litestar.py`, and `reconcile.py` (`depends_on: ["ch06:t20"]`, `tasks/t21-databricks-events-litestar-reconcile.md`)
-- [ ] `"ch06:t22"` — `#413`: Implement Databricks `adk/__init__.py`, `adk/_common.py`, and `adk/session.py` (`depends_on: ["ch06:t21"]`, `tasks/t22-databricks-adk-session.md`)
-- [ ] `"ch06:t23"` — `#413`: Implement Databricks `adk/memory.py` (`depends_on: ["ch06:t22"]`, `tasks/t23-databricks-adk-memory.md`)
-- [ ] `"ch06:t24"` — `#413`: Implement Databricks `adk/artifact.py` and `adapters/databricks/__init__.py` lazy exports (`depends_on: ["ch06:t23"]`, `tasks/t24-databricks-adk-artifact-and-init.md`)
-- [ ] `"ch06:t25"` — `#414`: Implement DataFusion `core.py` statement profiles, config builders, identifiers, and error mapping (`tasks/t25-datafusion-core.md`)
-- [ ] `"ch06:t26"` — `#414`: Implement DataFusion `_typing.py` contexts/schemas and `data_dictionary.py` (`depends_on: ["ch06:t25"]`, `tasks/t26-datafusion-typing-and-data-dictionary.md`)
-- [ ] `"ch06:t27"` — `#414`: Implement `DataFusionSyncDriver` and `DataFusionAsyncDriver` in `adapters/datafusion/driver.py` (`depends_on: ["ch06:t26"]`, `tasks/t27-datafusion-driver.md`)
-- [ ] `"ch06:t28"` — `#414`: Implement `DataFusionSyncConfig` and `DataFusionAsyncConfig` in `adapters/datafusion/config.py` (`depends_on: ["ch06:t27"]`, `tasks/t28-datafusion-config.md`)
-- [ ] `"ch06:t29"` — `#414`: Implement DataFusion `events.py`, `litestar.py`, and `reconcile.py` (`depends_on: ["ch06:t28"]`, `tasks/t29-datafusion-events-litestar-reconcile.md`)
-- [ ] `"ch06:t30"` — `#414`: Implement DataFusion `adk/__init__.py`, `adk/_common.py`, and `adk/session.py` (`depends_on: ["ch06:t29"]`, `tasks/t30-datafusion-adk-session.md`)
-- [ ] `"ch06:t31"` — `#414`: Implement DataFusion `adk/memory.py` (`depends_on: ["ch06:t30"]`, `tasks/t31-datafusion-adk-memory.md`)
-- [ ] `"ch06:t32"` — `#414`: Implement DataFusion `adk/artifact.py` and `adapters/datafusion/__init__.py` lazy exports (`depends_on: ["ch06:t31"]`, `tasks/t32-datafusion-adk-artifact-and-init.md`)
-- [ ] `"ch06:t33"` — `#409`, `#411`, `#413`, `#414`: Export new adapters in `adapters/__init__.py` + `sqlspec/__init__.py` and extend `extensions/test_import_boundaries.py` (`depends_on: ["ch06:t08", "ch06:t16", "ch06:t24", "ch06:t32"]`, `tasks/t33-package-exports-and-import-boundaries.md`)
-- [ ] `"ch06:t34"` — `#409`, `#411`, `#413`, `#414`: Register all four engines in `test_adapter_contract.py` and verify contract + import boundaries (`depends_on: ["ch06:t33"]`, `tasks/t34-contract-suite-registration.md`)
-- [ ] `"ch06:t35"` — `#409`, `#411`, `#413`, `#414`: Add the four adapter packages to `src/rs/vertebra-http/pyproject.toml` `[tool.maturin].exclude`, add manifest tests to `test_extension_wheels.py`, and run `make core-wheel-check` and `make server-wheel-check` (`depends_on: ["ch06:t33", "ch06:t34"]`, `tasks/t35-server-wheel-excludes-and-checks.md`)
+- [x] [9262f37] `"ch06:t01"` — `#409`: Implement Db2 `core.py` statement profiles, connection builders, identifiers, and error mapping (`tasks/t01-db2-core.md`)
+- [x] [9262f37] `"ch06:t02"` — `#409`: Implement Db2 `_typing.py` contexts/schemas and `data_dictionary.py` (`depends_on: ["ch06:t01"]`, `tasks/t02-db2-typing-and-data-dictionary.md`)
+- [x] [9262f37] `"ch06:t03"` — `#409`: Implement `DB2SyncDriver` and `DB2AsyncDriver` in `adapters/db2/driver.py` (`depends_on: ["ch06:t02"]`, `tasks/t03-db2-driver.md`)
+- [x] [9262f37] `"ch06:t04"` — `#409`: Implement `DB2SyncConfig` and `DB2AsyncConfig` in `adapters/db2/config.py` (`depends_on: ["ch06:t03"]`, `tasks/t04-db2-config.md`)
+- [x] [9262f37] `"ch06:t05"` — `#409`: Implement Db2 `events.py`, `litestar.py`, and `reconcile.py` (`depends_on: ["ch06:t04"]`, `tasks/t05-db2-events-litestar-reconcile.md`)
+- [x] [9262f37] `"ch06:t06"` — `#409`: Implement Db2 `adk/__init__.py`, `adk/_common.py`, and `adk/session.py` (`depends_on: ["ch06:t05"]`, `tasks/t06-db2-adk-session.md`)
+- [x] [9262f37] `"ch06:t07"` — `#409`: Implement Db2 `adk/memory.py` (`depends_on: ["ch06:t06"]`, `tasks/t07-db2-adk-memory.md`)
+- [x] [9262f37] `"ch06:t08"` — `#409`: Implement Db2 `adk/artifact.py` and `adapters/db2/__init__.py` lazy exports (`depends_on: ["ch06:t07"]`, `tasks/t08-db2-adk-artifact-and-init.md`)
+- [x] [9262f37] `"ch06:t09"` — `#411`: Implement Sybase `core.py` statement profiles, connection builders, identifiers, and error mapping (`tasks/t09-sybase-core.md`)
+- [x] [9262f37] `"ch06:t10"` — `#411`: Implement Sybase `_typing.py` contexts/schemas and `data_dictionary.py` (`depends_on: ["ch06:t09"]`, `tasks/t10-sybase-typing-and-data-dictionary.md`)
+- [x] [9262f37] `"ch06:t11"` — `#411`: Implement `SybaseSyncDriver` and `SybaseAsyncDriver` in `adapters/sybase/driver.py` (`depends_on: ["ch06:t10"]`, `tasks/t11-sybase-driver.md`)
+- [x] [9262f37] `"ch06:t12"` — `#411`: Implement `SybaseSyncConfig` and `SybaseAsyncConfig` in `adapters/sybase/config.py` (`depends_on: ["ch06:t11"]`, `tasks/t12-sybase-config.md`)
+- [x] [9262f37] `"ch06:t13"` — `#411`: Implement Sybase `events.py`, `litestar.py`, and `reconcile.py` (`depends_on: ["ch06:t12"]`, `tasks/t13-sybase-events-litestar-reconcile.md`)
+- [x] [9262f37] `"ch06:t14"` — `#411`: Implement Sybase `adk/__init__.py`, `adk/_common.py`, and `adk/session.py` (`depends_on: ["ch06:t13"]`, `tasks/t14-sybase-adk-session.md`)
+- [x] [9262f37] `"ch06:t15"` — `#411`: Implement Sybase `adk/memory.py` (`depends_on: ["ch06:t14"]`, `tasks/t15-sybase-adk-memory.md`)
+- [x] [9262f37] `"ch06:t16"` — `#411`: Implement Sybase `adk/artifact.py` and `adapters/sybase/__init__.py` lazy exports (`depends_on: ["ch06:t15"]`, `tasks/t16-sybase-adk-artifact-and-init.md`)
+- [x] [9262f37] `"ch06:t17"` — `#413`: Implement Databricks `core.py` statement profiles, connection builders, Unity Catalog helpers, and error mapping (`tasks/t17-databricks-core.md`)
+- [x] [9262f37] `"ch06:t18"` — `#413`: Implement Databricks `_typing.py` contexts/schemas and `data_dictionary.py` (`depends_on: ["ch06:t17"]`, `tasks/t18-databricks-typing-and-data-dictionary.md`)
+- [x] [9262f37] `"ch06:t19"` — `#413`: Implement `DatabricksSyncDriver` and `DatabricksAsyncDriver` in `adapters/databricks/driver.py` (`depends_on: ["ch06:t18"]`, `tasks/t19-databricks-driver.md`)
+- [x] [9262f37] `"ch06:t20"` — `#413`: Implement `DatabricksSyncConfig` and `DatabricksAsyncConfig` in `adapters/databricks/config.py` (`depends_on: ["ch06:t19"]`, `tasks/t20-databricks-config.md`)
+- [x] [9262f37] `"ch06:t21"` — `#413`: Implement Databricks `events.py`, `litestar.py`, and `reconcile.py` (`depends_on: ["ch06:t20"]`, `tasks/t21-databricks-events-litestar-reconcile.md`)
+- [x] [9262f37] `"ch06:t22"` — `#413`: Implement Databricks `adk/__init__.py`, `adk/_common.py`, and `adk/session.py` (`depends_on: ["ch06:t21"]`, `tasks/t22-databricks-adk-session.md`)
+- [x] [9262f37] `"ch06:t23"` — `#413`: Implement Databricks `adk/memory.py` (`depends_on: ["ch06:t22"]`, `tasks/t23-databricks-adk-memory.md`)
+- [x] [9262f37] `"ch06:t24"` — `#413`: Implement Databricks `adk/artifact.py` and `adapters/databricks/__init__.py` lazy exports (`depends_on: ["ch06:t23"]`, `tasks/t24-databricks-adk-artifact-and-init.md`)
+- [x] [9262f37] `"ch06:t25"` — `#414`: Implement DataFusion `core.py` statement profiles, config builders, identifiers, and error mapping (`tasks/t25-datafusion-core.md`)
+- [x] [9262f37] `"ch06:t26"` — `#414`: Implement DataFusion `_typing.py` contexts/schemas and `data_dictionary.py` (`depends_on: ["ch06:t25"]`, `tasks/t26-datafusion-typing-and-data-dictionary.md`)
+- [x] [9262f37] `"ch06:t27"` — `#414`: Implement `DataFusionSyncDriver` and `DataFusionAsyncDriver` in `adapters/datafusion/driver.py` (`depends_on: ["ch06:t26"]`, `tasks/t27-datafusion-driver.md`)
+- [x] [9262f37] `"ch06:t28"` — `#414`: Implement `DataFusionSyncConfig` and `DataFusionAsyncConfig` in `adapters/datafusion/config.py` (`depends_on: ["ch06:t27"]`, `tasks/t28-datafusion-config.md`)
+- [x] [9262f37] `"ch06:t29"` — `#414`: Implement DataFusion `events.py`, `litestar.py`, and `reconcile.py` (`depends_on: ["ch06:t28"]`, `tasks/t29-datafusion-events-litestar-reconcile.md`)
+- [x] [9262f37] `"ch06:t30"` — `#414`: Implement DataFusion `adk/__init__.py`, `adk/_common.py`, and `adk/session.py` (`depends_on: ["ch06:t29"]`, `tasks/t30-datafusion-adk-session.md`)
+- [x] [9262f37] `"ch06:t31"` — `#414`: Implement DataFusion `adk/memory.py` (`depends_on: ["ch06:t30"]`, `tasks/t31-datafusion-adk-memory.md`)
+- [x] [9262f37] `"ch06:t32"` — `#414`: Implement DataFusion `adk/artifact.py` and `adapters/datafusion/__init__.py` lazy exports (`depends_on: ["ch06:t31"]`, `tasks/t32-datafusion-adk-artifact-and-init.md`)
+- [x] [9262f37] `"ch06:t33"` — `#409`, `#411`, `#413`, `#414`: Export new adapters in `adapters/__init__.py` + `sqlspec/__init__.py` and extend `extensions/test_import_boundaries.py` (`depends_on: ["ch06:t08", "ch06:t16", "ch06:t24", "ch06:t32"]`, `tasks/t33-package-exports-and-import-boundaries.md`)
+- [x] [9262f37] `"ch06:t34"` — `#409`, `#411`, `#413`, `#414`: Register all four engines in `test_adapter_contract.py` and verify contract + import boundaries (`depends_on: ["ch06:t33"]`, `tasks/t34-contract-suite-registration.md`)
+- [x] [9262f37] `"ch06:t35"` — `#409`, `#411`, `#413`, `#414`: Add the four adapter packages to `src/rs/vertebra-http/pyproject.toml` `[tool.maturin].exclude`, add manifest tests to `test_extension_wheels.py`, and run `make core-wheel-check` and `make server-wheel-check` (`depends_on: ["ch06:t33", "ch06:t34"]`, `tasks/t35-server-wheel-excludes-and-checks.md`)
 
 ### Chapter Verification Checkpoint
 
@@ -251,4 +251,4 @@ After completing `ch06:t01`–`ch06:t35`, run quiet Ruff (`ruff check` and `ruff
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Chapter `ch06-sqlspec-adapters` is planned (`status: draft`, `state: planned`, `planning_status: complete`, `planning_quality: standard`, `plan_revision: 2`) with 35 task worksheets (`ch06:t01`–`ch06:t35`), ordered after `ch04-sqlalchemy-dialects` to keep `src/rs/vertebra-http/pyproject.toml` single-writer. Four independent per-engine chains (`ch06:t01`–`t08` Db2, `ch06:t09`–`t16` Sybase, `ch06:t17`–`t24` Databricks, `ch06:t25`–`t32` DataFusion) run in parallel across four workers before converging at `ch06:t33`, `ch06:t34`, and `ch06:t35`.
+Chapter `ch06-sqlspec-adapters` is implemented (`status: implemented`, `state: completed`, `planning_status: complete`, `plan_revision: 2`, `plan_commit: "64b3c27"`). All 35 task worksheets (`ch06:t01`–`ch06:t35`) covering `#409`, `#411`, `#413`, and `#414` are complete, independently reviewed, and verified locally.

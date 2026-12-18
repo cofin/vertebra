@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #411 (part 6): Implement Sybase ADK common helpers and session stores"
 description: "Create adapters/sybase/adk/__init__.py, adapters/sybase/adk/_common.py, and adapters/sybase/adk/session.py implementing SybaseADKConfig, SybaseSyncADKStore, and SybaseAsyncADKStore."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: adk-session-core
     resource: "repo:src/py/vertebra/extensions/sqlspec/adk/session.py::_ADKSessionStoreCore"
@@ -88,8 +88,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/sybase/a
 
 ## Acceptance Criteria
 
-- [ ] `SybaseSyncADKStore` and `SybaseAsyncADKStore` implement ADK session/event persistence with valid ASE DDL and queries.
-- [ ] `ruff`, `mypy`, and `test_sybase_adk_events.py` pass with zero errors.
+- [x] `SybaseSyncADKStore` and `SybaseAsyncADKStore` implement ADK session/event persistence with valid ASE DDL and queries.
+- [x] `ruff`, `mypy`, and `test_sybase_adk_events.py` pass with zero errors.
 
 ## Notes & Discoveries
 

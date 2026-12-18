@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #414 (part 6): Implement DataFusion ADK common helpers and session stores"
 description: "Create adapters/datafusion/adk/__init__.py, adapters/datafusion/adk/_common.py, and adapters/datafusion/adk/session.py implementing DataFusionADKConfig, DataFusionSyncADKStore, and DataFusionAsyncADKStore."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: adk-session-core
     resource: "repo:src/py/vertebra/extensions/sqlspec/adk/session.py::_ADKSessionStoreCore"
@@ -81,9 +81,10 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/datafusi
 
 ## Acceptance Criteria
 
-- [ ] `DataFusionSyncADKStore` and `DataFusionAsyncADKStore` implement ADK session/event persistence with DataFusion DDL and `$1` parameter syntax.
-- [ ] `ruff`, `mypy`, and `test_datafusion_adk_events.py` pass with zero errors.
+- [x] `DataFusionSyncADKStore` and `DataFusionAsyncADKStore` implement ADK session/event persistence with DataFusion DDL and `$1` parameter syntax.
+- [x] `ruff`, `mypy`, and `test_datafusion_adk_events.py` pass with zero errors.
 
 ## Notes & Discoveries
 
-None yet.
+- DataFusion treats unquoted `KEY` as a reserved DDL keyword (`CREATE TABLE ... ("key" VARCHAR NOT NULL, ...)`), so `DATAFUSION_ADK_DIALECT` sets `metadata_key_column='"key"'`.
+- `upsert_app_state`, `upsert_user_state`, `set_metadata`, and scoped state delta merges use delete-then-insert because DataFusion `MemTable` does not support `ON CONFLICT` or `MERGE`.
