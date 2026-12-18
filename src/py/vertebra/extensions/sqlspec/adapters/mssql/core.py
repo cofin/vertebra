@@ -260,19 +260,6 @@ def map_mssql_exception(exc: BaseException) -> SQLSpecError | None:
     return None
 
 
-def _validate_session_context_key(setting_name: str) -> str:
-    """Validate a SQL Server ``sp_set_session_context`` key against length, emptiness, and NUL bytes."""
-    if (
-        not setting_name
-        or not setting_name.strip()
-        or len(setting_name) > _MAX_SESSION_CONTEXT_KEY_LEN
-        or "\x00" in setting_name
-    ):
-        msg = "MSSQL session context setting_name must be a non-empty string <= 128 chars without NUL bytes"
-        raise ImproperConfigurationError(msg)
-    return setting_name
-
-
 def build_session_context_sql(
     tenant_value: str,
     config: TenantScopeConfig = _DEFAULT_TENANT_SCOPE,
@@ -453,6 +440,19 @@ _MSSQL_ALIAS_MAP: Final[tuple[tuple[str, str], ...]] = (
     ("min_size", "pool_min_size"),
     ("max_size", "pool_max_size"),
 )
+
+
+def _validate_session_context_key(setting_name: str) -> str:
+    """Validate a SQL Server ``sp_set_session_context`` key against length, emptiness, and NUL bytes."""
+    if (
+        not setting_name
+        or not setting_name.strip()
+        or len(setting_name) > _MAX_SESSION_CONTEXT_KEY_LEN
+        or "\x00" in setting_name
+    ):
+        msg = "MSSQL session context setting_name must be a non-empty string <= 128 chars without NUL bytes"
+        raise ImproperConfigurationError(msg)
+    return setting_name
 
 
 def _parse_bool_option(value: Any) -> bool | None:

@@ -3,6 +3,7 @@
 import asyncio
 import os
 import shutil
+import signal
 import tempfile
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -125,32 +126,6 @@ class AgentEnvironment(Protocol):
         ...
 
 
-class _BoundedPipeCapture:
-    """Bounded in-memory pipe collector that drains excess output without deadlocking."""
-
-    def __init__(self) -> None:
-        self.buffer = bytearray()
-        self.truncated = False
-
-    async def drain(self, stream: asyncio.StreamReader | None, limit: int) -> None:
-        """Read ``stream`` to EOF, keeping at most ``limit`` bytes in ``buffer``."""
-        if stream is None:
-            return
-        while True:
-            chunk = await stream.read(_PIPE_READ_CHUNK_BYTES)
-            if not chunk:
-                break
-            remaining = limit - len(self.buffer)
-            if remaining > 0:
-                if len(chunk) > remaining:
-                    self.buffer.extend(chunk[:remaining])
-                    self.truncated = True
-                else:
-                    self.buffer.extend(chunk)
-            else:
-                self.truncated = True
-
-
 class LocalEnvironment:
     """Workspace-contained local filesystem and subprocess execution environment.
 
@@ -216,59 +191,13 @@ class LocalEnvironment:
         """Return True after ``release()`` has been called."""
         return self._released
 
-    def _ensure_active(self) -> None:
-        if self._released:
-            msg = "LocalEnvironment has already been released"
-            raise RuntimeError(msg)
-
-    def _resolve_path(self, rel_path: str, *, allow_root: bool = False) -> Path:
-        self._ensure_active()
-        if "\x00" in rel_path:
-            msg = "Environment path must not contain NUL bytes"
-            raise EnvironmentPathError(msg)
-        if rel_path.startswith("/") or Path(rel_path).is_absolute():
-            msg = f"Absolute environment paths are rejected: {rel_path!r}"
-            raise EnvironmentPathError(msg)
-        candidate = (self._root / rel_path).resolve(strict=False)
-        if not candidate.is_relative_to(self._root):
-            msg = f"Path escapes environment root: {rel_path!r}"
-            raise EnvironmentPathError(msg)
-        if not allow_root and candidate == self._root:
-            msg = "Path must target an entry inside the environment root"
-            raise EnvironmentPathError(msg)
-        return candidate
-
-    def _build_entry(self, entry_path: Path) -> EnvironmentFileEntry | None:
-        resolved = entry_path.resolve(strict=False)
-        if not resolved.is_relative_to(self._root):
-            return None
-        try:
-            is_dir = resolved.is_dir()
-            size = 0 if is_dir else resolved.stat().st_size
-        except OSError:
-            return None
-        return EnvironmentFileEntry(
-            path=entry_path.relative_to(self._root).as_posix(),
-            size=size,
-            is_dir=is_dir,
-        )
-
-    def _build_child_env(self, env: Mapping[str, str] | None) -> dict[str, str]:
-        if self._base_env is None:
-            merged = {key: value for key in _DEFAULT_ENV_ALLOWLIST if (value := os.environ.get(key)) is not None}
-        else:
-            merged = dict(self._base_env)
-        if env is not None:
-            merged.update({str(key): str(value) for key, value in env.items()})
-        return merged
-
     async def __aenter__(self) -> Self:
         self._ensure_active()
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
         with anyio.CancelScope(shield=True):
-            await self.release()
+            await self.aclose()
 
     async def read_file(self, path: str, *, max_bytes: int | None = None) -> bytes:
         """Read ``path`` as bytes off the event loop, enforcing ``max_bytes``."""
@@ -385,12 +314,16 @@ class LocalEnvironment:
             else require_positive_int(max_output_bytes, "max_output_bytes")
         )
         work_dir = self._resolve_path(cwd, allow_root=True) if cwd is not None else self._root
-        if not work_dir.exists():
-            msg = f"Working directory does not exist: {cwd}"
-            raise FileNotFoundError(msg)
-        if not work_dir.is_dir():
-            msg = f"Working directory is not a directory: {cwd}"
-            raise NotADirectoryError(msg)
+
+        def _validate_work_dir() -> None:
+            if not work_dir.exists():
+                msg = f"Working directory does not exist: {cwd}"
+                raise FileNotFoundError(msg)
+            if not work_dir.is_dir():
+                msg = f"Working directory is not a directory: {cwd}"
+                raise NotADirectoryError(msg)
+
+        await anyio.to_thread.run_sync(_validate_work_dir)
         merged_env = self._build_child_env(env)
         started = time.monotonic()
         proc = await asyncio.create_subprocess_exec(
@@ -399,6 +332,7 @@ class LocalEnvironment:
             env=merged_env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=os.name != "nt",
         )
         stdout_capture = _BoundedPipeCapture()
         stderr_capture = _BoundedPipeCapture()
@@ -412,14 +346,12 @@ class LocalEnvironment:
                 await stderr_task
         except TimeoutError:
             timed_out = True
-            with suppress(ProcessLookupError):
-                proc.kill()
+            _kill_process_tree(proc)
             with anyio.CancelScope(shield=True):
                 await proc.wait()
                 await _finish_pipe_tasks((stdout_task, stderr_task), timeout=_TIMEOUT_DRAIN_SECONDS)
         except asyncio.CancelledError:
-            with suppress(ProcessLookupError):
-                proc.kill()
+            _kill_process_tree(proc)
             with anyio.CancelScope(shield=True):
                 await proc.wait()
                 for task in (stdout_task, stderr_task):
@@ -445,6 +377,94 @@ class LocalEnvironment:
         self._released = True
         if self._owns_root:
             await anyio.to_thread.run_sync(partial(shutil.rmtree, self._root, ignore_errors=True))
+
+    async def aclose(self) -> None:
+        """Close the environment and release any owned workspace resources."""
+        await self.release()
+
+    def _ensure_active(self) -> None:
+        if self._released:
+            msg = "LocalEnvironment has already been released"
+            raise RuntimeError(msg)
+
+    def _resolve_path(self, rel_path: str, *, allow_root: bool = False) -> Path:
+        self._ensure_active()
+        if "\x00" in rel_path:
+            msg = "Environment path must not contain NUL bytes"
+            raise EnvironmentPathError(msg)
+        if rel_path.startswith("/") or Path(rel_path).is_absolute():
+            msg = f"Absolute environment paths are rejected: {rel_path!r}"
+            raise EnvironmentPathError(msg)
+        candidate = (self._root / rel_path).resolve(strict=False)
+        if not candidate.is_relative_to(self._root):
+            msg = f"Path escapes environment root: {rel_path!r}"
+            raise EnvironmentPathError(msg)
+        if not allow_root and candidate == self._root:
+            msg = "Path must target an entry inside the environment root"
+            raise EnvironmentPathError(msg)
+        return candidate
+
+    def _build_entry(self, entry_path: Path) -> EnvironmentFileEntry | None:
+        resolved = entry_path.resolve(strict=False)
+        if not resolved.is_relative_to(self._root):
+            return None
+        try:
+            is_dir = resolved.is_dir()
+            size = 0 if is_dir else resolved.stat().st_size
+        except OSError:
+            return None
+        return EnvironmentFileEntry(
+            path=entry_path.relative_to(self._root).as_posix(),
+            size=size,
+            is_dir=is_dir,
+        )
+
+    def _build_child_env(self, env: Mapping[str, str] | None) -> dict[str, str]:
+        if self._base_env is None:
+            merged = {key: value for key in _DEFAULT_ENV_ALLOWLIST if (value := os.environ.get(key)) is not None}
+        else:
+            merged = dict(self._base_env)
+        if env is not None:
+            merged.update({str(key): str(value) for key, value in env.items()})
+        return merged
+
+
+class _BoundedPipeCapture:
+    """Bounded in-memory pipe collector that drains excess output without deadlocking."""
+
+    def __init__(self) -> None:
+        self.buffer = bytearray()
+        self.truncated = False
+
+    async def drain(self, stream: asyncio.StreamReader | None, limit: int) -> None:
+        """Read ``stream`` to EOF, keeping at most ``limit`` bytes in ``buffer``."""
+        if stream is None:
+            return
+        while True:
+            chunk = await stream.read(_PIPE_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            remaining = limit - len(self.buffer)
+            if remaining > 0:
+                if len(chunk) > remaining:
+                    self.buffer.extend(chunk[:remaining])
+                    self.truncated = True
+                else:
+                    self.buffer.extend(chunk)
+            else:
+                self.truncated = True
+
+
+def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
+    if os.name != "nt":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            with suppress(ProcessLookupError):
+                proc.kill()
+        return
+    with suppress(ProcessLookupError):
+        proc.kill()
 
 
 async def _finish_pipe_tasks(tasks: tuple[asyncio.Task[None], asyncio.Task[None]], *, timeout: float) -> None:

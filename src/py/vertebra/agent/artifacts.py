@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import Final, Self
 from urllib.parse import quote, unquote, urlsplit
 
+import anyio
 import msgspec
 
 from vertebra._vertebra import AsyncGcpTokenCache
@@ -30,6 +31,7 @@ DEFAULT_ARTIFACT_PREFIX: Final[str] = "artifacts"
 
 _MAX_RESERVATION_RETRIES: Final[int] = 8
 _META_SUFFIX: Final[str] = ".meta.json"
+_RESERVED_APP_NAME: Final[str] = "_reservations"
 _VERSION_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^v(0|[1-9][0-9]*)$")
 _S3_SCHEMES: Final[frozenset[str]] = frozenset({"s3", "s3a"})
 _GCS_SCHEMES: Final[frozenset[str]] = frozenset({"gs", "gcs"})
@@ -67,93 +69,6 @@ class ArtifactPayload(msgspec.Struct, frozen=True, kw_only=True):
     """Raw artifact payload bytes."""
     metadata: ArtifactMetadata
     """Metadata describing the loaded artifact version."""
-
-
-def _normalize_prefix(prefix: str) -> str:
-    """Validate and normalize the configured object-key prefix."""
-    if "\\" in prefix or "\x00" in prefix:
-        msg = f"Invalid artifact storage prefix: {prefix!r}"
-        raise ValueError(msg)
-    cleaned = prefix.strip().strip("/")
-    if not cleaned:
-        return ""
-    segments = cleaned.split("/")
-    if any(segment in {"", ".", ".."} for segment in segments):
-        msg = f"Invalid artifact storage prefix: {prefix!r}"
-        raise ValueError(msg)
-    return cleaned
-
-
-def _validate_relative_key(rel_key: str, *, raw_key: str) -> None:
-    """Validate a relative artifact key against empty, traversal, and separator hazards."""
-    if not rel_key or not rel_key.strip():
-        msg = f"Artifact key must not be empty: {raw_key!r}"
-        raise ValueError(msg)
-    if rel_key.startswith("/") or rel_key.endswith("/") or "\\" in rel_key or "\x00" in rel_key:
-        msg = f"Invalid artifact key: {raw_key!r}"
-        raise ValueError(msg)
-    segments = rel_key.split("/")
-    if any(segment in {"", ".", ".."} for segment in segments):
-        msg = f"Invalid path segment in artifact key: {raw_key!r}"
-        raise ValueError(msg)
-
-
-def _parse_artifact_key(key: str) -> tuple[bool, str]:
-    """Parse an artifact key into ``(user_scoped, relative_key)`` with strict path validation."""
-    if not key or not key.strip():
-        msg = f"Artifact key must be a non-empty string: {key!r}"
-        raise ValueError(msg)
-    if key.startswith("/") or key.endswith("/") or "\\" in key or "\x00" in key:
-        msg = f"Invalid artifact key: {key!r}"
-        raise ValueError(msg)
-    if key.startswith(USER_ARTIFACT_PREFIX):
-        rel_key = key[len(USER_ARTIFACT_PREFIX) :]
-        _validate_relative_key(rel_key, raw_key=key)
-        return True, rel_key
-    _validate_relative_key(key, raw_key=key)
-    return False, key
-
-
-def _encode_scope(value: str, field_name: str) -> str:
-    """Validate and percent-encode an isolation scope identifier."""
-    cleaned = value.strip()
-    if not cleaned or cleaned in {".", ".."} or "\x00" in cleaned:
-        msg = f"{field_name} must be a valid non-empty identifier"
-        raise ValueError(msg)
-    return quote(cleaned, safe="")
-
-
-def _snapshot_payload_bytes(data: bytes | bytearray | memoryview | str) -> bytes:
-    """Materialize input artifact content into immutable bytes before any async storage I/O."""
-    if isinstance(data, str):
-        return data.encode("utf-8")
-    if isinstance(data, bytes):
-        return data
-    return bytes(data)
-
-
-def _extract_direct_versions(items: Sequence[ObjectMeta], directory: str, *, require_metadata: bool) -> list[int]:
-    """Extract sorted direct ``v<int>`` version numbers under ``directory``."""
-    prefix_slash = f"{directory}/"
-    direct_names: set[str] = set()
-    for item in items:
-        if not item.path.startswith(prefix_slash):
-            continue
-        remainder = item.path[len(prefix_slash) :]
-        if "/" in remainder:
-            continue
-        direct_names.add(remainder)
-
-    versions: list[int] = []
-    for name in direct_names:
-        matched = _VERSION_NAME_RE.match(name)
-        if matched is None:
-            continue
-        if require_metadata and f"{name}{_META_SUFFIX}" not in direct_names:
-            continue
-        versions.append(int(matched.group(1)))
-    versions.sort()
-    return versions
 
 
 class AgentArtifactService:
@@ -206,62 +121,6 @@ class AgentArtifactService:
             owns_store=True,
             public_base_url=public_base_url,
         )
-
-    def _join_prefix(self, *parts: str) -> str:
-        if self._prefix:
-            return "/".join((self._prefix, *parts))
-        return "/".join(parts)
-
-    def _scope_root(self, *, app_name: str, owner: str, session_id: str | None, user_scoped: bool) -> str:
-        app_seg = _encode_scope(app_name, "app_name")
-        owner_seg = _encode_scope(owner, "owner")
-        if user_scoped:
-            return self._join_prefix(app_seg, owner_seg, "user")
-        if session_id is None:
-            msg = "session_id is required for session-scoped artifacts"
-            raise ValueError(msg)
-        session_seg = _encode_scope(session_id, "session_id")
-        return self._join_prefix(app_seg, owner_seg, "sessions", session_seg)
-
-    def _reservation_root(self, *, app_name: str, owner: str, session_id: str | None, user_scoped: bool) -> str:
-        app_seg = _encode_scope(app_name, "app_name")
-        owner_seg = _encode_scope(owner, "owner")
-        if user_scoped:
-            return self._join_prefix("_reservations", app_seg, owner_seg, "user")
-        if session_id is None:
-            msg = "session_id is required for session-scoped artifacts"
-            raise ValueError(msg)
-        session_seg = _encode_scope(session_id, "session_id")
-        return self._join_prefix("_reservations", app_seg, owner_seg, "sessions", session_seg)
-
-    def _resolve_paths(
-        self,
-        key: str,
-        *,
-        app_name: str,
-        owner: str,
-        session_id: str | None,
-    ) -> tuple[str, str, str, str]:
-        user_scoped, rel_key = _parse_artifact_key(key)
-        logical_key = f"{USER_ARTIFACT_PREFIX}{rel_key}" if user_scoped else rel_key
-        scope_root = self._scope_root(
-            app_name=app_name,
-            owner=owner,
-            session_id=session_id,
-            user_scoped=user_scoped,
-        )
-        res_root = self._reservation_root(
-            app_name=app_name,
-            owner=owner,
-            session_id=session_id,
-            user_scoped=user_scoped,
-        )
-        artifact_dir = f"{scope_root}/{rel_key}"
-        reservation_dir = f"{res_root}/{rel_key}"
-        encoded_scope_root = scope_root
-        encoded_rel_key = quote(rel_key, safe="/")
-        encoded_artifact_dir = f"{encoded_scope_root}/{encoded_rel_key}"
-        return logical_key, artifact_dir, reservation_dir, encoded_artifact_dir
 
     async def save_artifact(
         self,
@@ -340,7 +199,7 @@ class AgentArtifactService:
             )
         except BaseException:
             if payload_written:
-                with contextlib.suppress(Exception):
+                with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
                     await self.store.delete(payload_key)
             raise
         return artifact_meta
@@ -386,24 +245,6 @@ class AgentArtifactService:
         except FileNotFoundError:
             return None
         return ArtifactPayload(data=data, metadata=artifact_meta)
-
-    async def _scan_scope_keys(self, scope_root: str, *, key_prefix: str = "") -> set[str]:
-        scope_slash = f"{scope_root}/"
-        items = await self.store.list(scope_slash)
-        paths = {item.path for item in items}
-        keys: set[str] = set()
-        for path in paths:
-            if not path.startswith(scope_slash):
-                continue
-            rel = path[len(scope_slash) :]
-            if "/" not in rel:
-                continue
-            logical_rel, leaf = rel.rsplit("/", 1)
-            if _VERSION_NAME_RE.match(leaf) is None:
-                continue
-            if f"{path}{_META_SUFFIX}" in paths:
-                keys.add(f"{key_prefix}{logical_rel}")
-        return keys
 
     async def list_artifact_keys(
         self,
@@ -511,6 +352,139 @@ class AgentArtifactService:
             await self.store.delete_many([*meta_keys_to_delete, *payload_keys_to_delete])
         return len(published_versions)
 
+    async def get_signed_url(
+        self,
+        key: str,
+        *,
+        app_name: str,
+        owner: str,
+        session_id: str | None = None,
+        version: int | None = None,
+        expires_in: int = 3600,
+        timestamp: int | None = None,
+    ) -> str:
+        """Generate a presigned GET URL for an existing artifact version via ``AsyncObjectStore.presign_get``."""
+        validated_expiry = require_positive_int(expires_in, "expires_in")
+        payload_key, _ = await self._resolve_existing_version(
+            key,
+            app_name=app_name,
+            owner=owner,
+            session_id=session_id,
+            version=version,
+        )
+        return await self.store.presign_get(
+            payload_key,
+            expires_in_secs=validated_expiry,
+            timestamp=timestamp,
+        )
+
+    async def get_authenticated_url(
+        self,
+        key: str,
+        *,
+        app_name: str,
+        owner: str,
+        session_id: str | None = None,
+        version: int | None = None,
+    ) -> str:
+        """Return the canonical authenticated object URL for an existing artifact version."""
+        payload_key, encoded_payload_key = await self._resolve_existing_version(
+            key,
+            app_name=app_name,
+            owner=owner,
+            session_id=session_id,
+            version=version,
+        )
+        return self._format_authenticated_url(payload_key, encoded_payload_key)
+
+    async def aclose(self) -> None:
+        """Close the backing object store if owned by this service."""
+        if self._owns_store:
+            await self.store.aclose()
+
+    async def __aenter__(self) -> Self:
+        """Enter the async context manager and return self."""
+        return self
+
+    async def __aexit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        """Exit the async context manager and close owned storage resources."""
+        _ = (exc_type, exc_val, exc_tb)
+        await self.aclose()
+
+    def _join_prefix(self, *parts: str) -> str:
+        if self._prefix:
+            return "/".join((self._prefix, *parts))
+        return "/".join(parts)
+
+    def _scope_root(self, *, app_name: str, owner: str, session_id: str | None, user_scoped: bool) -> str:
+        app_seg = _encode_scope(app_name, "app_name")
+        owner_seg = _encode_scope(owner, "owner")
+        if user_scoped:
+            return self._join_prefix(app_seg, owner_seg, "user")
+        if session_id is None:
+            msg = "session_id is required for session-scoped artifacts"
+            raise ValueError(msg)
+        session_seg = _encode_scope(session_id, "session_id")
+        return self._join_prefix(app_seg, owner_seg, "sessions", session_seg)
+
+    def _reservation_root(self, *, app_name: str, owner: str, session_id: str | None, user_scoped: bool) -> str:
+        app_seg = _encode_scope(app_name, "app_name")
+        owner_seg = _encode_scope(owner, "owner")
+        if user_scoped:
+            return self._join_prefix(_RESERVED_APP_NAME, app_seg, owner_seg, "user")
+        if session_id is None:
+            msg = "session_id is required for session-scoped artifacts"
+            raise ValueError(msg)
+        session_seg = _encode_scope(session_id, "session_id")
+        return self._join_prefix(_RESERVED_APP_NAME, app_seg, owner_seg, "sessions", session_seg)
+
+    def _resolve_paths(
+        self,
+        key: str,
+        *,
+        app_name: str,
+        owner: str,
+        session_id: str | None,
+    ) -> tuple[str, str, str, str]:
+        user_scoped, rel_key = _parse_artifact_key(key)
+        logical_key = f"{USER_ARTIFACT_PREFIX}{rel_key}" if user_scoped else rel_key
+        scope_root = self._scope_root(
+            app_name=app_name,
+            owner=owner,
+            session_id=session_id,
+            user_scoped=user_scoped,
+        )
+        res_root = self._reservation_root(
+            app_name=app_name,
+            owner=owner,
+            session_id=session_id,
+            user_scoped=user_scoped,
+        )
+        artifact_dir = f"{scope_root}/{rel_key}"
+        reservation_dir = f"{res_root}/{rel_key}"
+        encoded_scope_root = _encode_url_segments(scope_root)
+        encoded_rel_key = _encode_url_segments(rel_key)
+        encoded_artifact_dir = f"{encoded_scope_root}/{encoded_rel_key}"
+        return logical_key, artifact_dir, reservation_dir, encoded_artifact_dir
+
+    async def _scan_scope_keys(self, scope_root: str, *, key_prefix: str = "") -> set[str]:
+        scope_slash = f"{scope_root}/"
+        items = await self.store.list(scope_slash)
+        paths = {item.path for item in items}
+        keys: set[str] = set()
+        for path in paths:
+            if not path.startswith(scope_slash):
+                continue
+            rel = path[len(scope_slash) :]
+            if "/" not in rel:
+                continue
+            logical_rel, leaf = rel.rsplit("/", 1)
+            if _VERSION_NAME_RE.match(leaf) is None:
+                continue
+            if f"{path}{_META_SUFFIX}" in paths:
+                keys.add(f"{key_prefix}{logical_rel}")
+        return keys
+
     async def _resolve_existing_version(
         self,
         key: str,
@@ -548,33 +522,7 @@ class AgentArtifactService:
         encoded_payload_key = f"{encoded_artifact_dir}/v{target_version}"
         return payload_key, encoded_payload_key
 
-    async def get_signed_url(
-        self,
-        key: str,
-        *,
-        app_name: str,
-        owner: str,
-        session_id: str | None = None,
-        version: int | None = None,
-        expires_in: int = 3600,
-        timestamp: int | None = None,
-    ) -> str:
-        """Generate a presigned GET URL for an existing artifact version via ``AsyncObjectStore.presign_get``."""
-        validated_expiry = require_positive_int(expires_in, "expires_in")
-        payload_key, _ = await self._resolve_existing_version(
-            key,
-            app_name=app_name,
-            owner=owner,
-            session_id=session_id,
-            version=version,
-        )
-        return await self.store.presign_get(
-            payload_key,
-            expires_in_secs=validated_expiry,
-            timestamp=timestamp,
-        )
-
-    def _format_authenticated_url(self, encoded_key: str) -> str:
+    def _format_authenticated_url(self, payload_key: str, encoded_key: str) -> str:
         if self._public_base_url is not None:
             return f"{self._public_base_url}/{encoded_key}"
         parsed = urlsplit(self.store.url)
@@ -629,43 +577,107 @@ class AgentArtifactService:
 
         if scheme in _LOCAL_SCHEMES:
             local_root = unquote(parsed.path).rstrip("/")
-            return f"file://{local_root}/{encoded_key}"
+            return f"file://{local_root}/{payload_key}"
 
         if scheme == "memory":
-            return f"memory://{encoded_key}"
+            return f"memory://{payload_key}"
 
         base = self.store.url.rstrip("/")
         return f"{base}/{encoded_key}"
 
-    async def get_authenticated_url(
-        self,
-        key: str,
-        *,
-        app_name: str,
-        owner: str,
-        session_id: str | None = None,
-        version: int | None = None,
-    ) -> str:
-        """Return the canonical authenticated object URL for an existing artifact version."""
-        _, encoded_payload_key = await self._resolve_existing_version(
-            key,
-            app_name=app_name,
-            owner=owner,
-            session_id=session_id,
-            version=version,
-        )
-        return self._format_authenticated_url(encoded_payload_key)
 
-    async def aclose(self) -> None:
-        """Close the backing object store if owned by this service."""
-        if self._owns_store:
-            await self.store.aclose()
+def _encode_url_segments(path: str) -> str:
+    return "/".join(quote(segment, safe="") for segment in path.split("/"))
 
-    async def __aenter__(self) -> Self:
-        """Enter the async context manager and return self."""
-        return self
 
-    async def __aexit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
-        """Exit the async context manager and close owned storage resources."""
-        _ = (exc_type, exc_val, exc_tb)
-        await self.aclose()
+def _normalize_prefix(prefix: str) -> str:
+    """Validate and normalize the configured object-key prefix."""
+    if "\\" in prefix or "\x00" in prefix:
+        msg = f"Invalid artifact storage prefix: {prefix!r}"
+        raise ValueError(msg)
+    cleaned = prefix.strip().strip("/")
+    if not cleaned:
+        return ""
+    segments = cleaned.split("/")
+    if any(segment in {"", ".", ".."} for segment in segments):
+        msg = f"Invalid artifact storage prefix: {prefix!r}"
+        raise ValueError(msg)
+    return cleaned
+
+
+def _validate_relative_key(rel_key: str, *, raw_key: str) -> None:
+    """Validate a relative artifact key against empty, traversal, reserved version, and separator hazards."""
+    if not rel_key or not rel_key.strip():
+        msg = f"Artifact key must not be empty: {raw_key!r}"
+        raise ValueError(msg)
+    if rel_key.startswith("/") or rel_key.endswith("/") or "\\" in rel_key or "\x00" in rel_key:
+        msg = f"Invalid artifact key: {raw_key!r}"
+        raise ValueError(msg)
+    segments = rel_key.split("/")
+    if any(segment in {"", ".", ".."} for segment in segments):
+        msg = f"Invalid path segment in artifact key: {raw_key!r}"
+        raise ValueError(msg)
+    if any(_VERSION_NAME_RE.match(segment) is not None or segment.endswith(_META_SUFFIX) for segment in segments):
+        msg = f"Artifact key uses a reserved version or metadata path segment: {raw_key!r}"
+        raise ValueError(msg)
+
+
+def _parse_artifact_key(key: str) -> tuple[bool, str]:
+    """Parse an artifact key into ``(user_scoped, relative_key)`` with strict path validation."""
+    if not key or not key.strip():
+        msg = f"Artifact key must be a non-empty string: {key!r}"
+        raise ValueError(msg)
+    if key.startswith("/") or key.endswith("/") or "\\" in key or "\x00" in key:
+        msg = f"Invalid artifact key: {key!r}"
+        raise ValueError(msg)
+    if key.startswith(USER_ARTIFACT_PREFIX):
+        rel_key = key[len(USER_ARTIFACT_PREFIX) :]
+        _validate_relative_key(rel_key, raw_key=key)
+        return True, rel_key
+    _validate_relative_key(key, raw_key=key)
+    return False, key
+
+
+def _encode_scope(value: str, field_name: str) -> str:
+    """Validate and percent-encode an isolation scope identifier."""
+    cleaned = value.strip()
+    if not cleaned or cleaned in {".", ".."} or "\x00" in cleaned:
+        msg = f"{field_name} must be a valid non-empty identifier"
+        raise ValueError(msg)
+    if field_name == "app_name" and cleaned == _RESERVED_APP_NAME:
+        msg = f"{field_name} value {_RESERVED_APP_NAME!r} is reserved"
+        raise ValueError(msg)
+    return quote(cleaned, safe="")
+
+
+def _snapshot_payload_bytes(data: bytes | bytearray | memoryview | str) -> bytes:
+    """Materialize input artifact content into immutable bytes before any async storage I/O."""
+    if isinstance(data, str):
+        return data.encode("utf-8")
+    if isinstance(data, bytes):
+        return data
+    return bytes(data)
+
+
+def _extract_direct_versions(items: Sequence[ObjectMeta], directory: str, *, require_metadata: bool) -> list[int]:
+    """Extract sorted direct ``v<int>`` version numbers under ``directory``."""
+    prefix_slash = f"{directory}/"
+    direct_names: set[str] = set()
+    for item in items:
+        if not item.path.startswith(prefix_slash):
+            continue
+        remainder = item.path[len(prefix_slash) :]
+        if "/" in remainder:
+            continue
+        direct_names.add(remainder)
+
+    versions: list[int] = []
+    for name in direct_names:
+        matched = _VERSION_NAME_RE.match(name)
+        if matched is None:
+            continue
+        if require_metadata and f"{name}{_META_SUFFIX}" not in direct_names:
+            continue
+        versions.append(int(matched.group(1)))
+    versions.sort()
+    return versions

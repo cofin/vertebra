@@ -1,5 +1,6 @@
 """Transactional query pipelining (`SyncDB2Pipeline` and `AsyncDB2Pipeline`) for IBM Db2."""
 
+import itertools
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, Self
 
@@ -37,7 +38,6 @@ class _DB2PipelineBase[DriverT]:
         "_owns_outer_tx",
         "_queue",
         "_savepoint_name",
-        "_savepoint_seq",
         "_tx_active",
     )
 
@@ -48,7 +48,6 @@ class _DB2PipelineBase[DriverT]:
         self._tx_active: bool = False
         self._owns_outer_tx: bool = False
         self._savepoint_name: str | None = None
-        self._savepoint_seq: int = 0
         self._failed: bool = False
 
     def execute(
@@ -127,8 +126,7 @@ class SyncDB2Pipeline(_DB2PipelineBase["SyncDB2Driver"]):
         if self._tx_active:
             return
         if self._driver.in_transaction:
-            self._savepoint_seq += 1
-            sp_name = f"_vtb_pipe_{self._savepoint_seq}"
+            sp_name = f"_vtb_pipe_{next(_PIPELINE_SAVEPOINT_COUNTER)}"
             self._driver.savepoint(sp_name)
             self._savepoint_name = sp_name
             self._owns_outer_tx = False
@@ -159,6 +157,9 @@ class SyncDB2Pipeline(_DB2PipelineBase["SyncDB2Driver"]):
             self._tx_active = False
             self._owns_outer_tx = False
             self._savepoint_name = None
+
+
+_PIPELINE_SAVEPOINT_COUNTER = itertools.count(1)
 
 
 class AsyncDB2Pipeline(_DB2PipelineBase["AsyncDB2Driver"]):
@@ -223,8 +224,7 @@ class AsyncDB2Pipeline(_DB2PipelineBase["AsyncDB2Driver"]):
         if self._tx_active:
             return
         if self._driver.in_transaction:
-            self._savepoint_seq += 1
-            sp_name = f"_vtb_pipe_{self._savepoint_seq}"
+            sp_name = f"_vtb_pipe_{next(_PIPELINE_SAVEPOINT_COUNTER)}"
             await self._driver.savepoint(sp_name)
             self._savepoint_name = sp_name
             self._owns_outer_tx = False
@@ -255,3 +255,6 @@ class AsyncDB2Pipeline(_DB2PipelineBase["AsyncDB2Driver"]):
             self._tx_active = False
             self._owns_outer_tx = False
             self._savepoint_name = None
+
+
+_PIPELINE_SAVEPOINT_COUNTER = itertools.count(1)

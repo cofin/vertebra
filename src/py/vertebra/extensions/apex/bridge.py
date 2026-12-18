@@ -192,13 +192,6 @@ class ApexOfflineSyncEngine:
         self._max_tracked_entries = max_tracked_entries
         self._row_handler = row_handler
 
-    def _record_bounded[T](self, mapping: OrderedDict[str, T], key: str, value: T) -> None:
-        if key in mapping:
-            mapping.move_to_end(key)
-        mapping[key] = value
-        while len(mapping) > self._max_tracked_entries:
-            mapping.popitem(last=False)
-
     @property
     def current_hlc(self) -> int:
         """Current packed 64-bit Hybrid Logical Clock value."""
@@ -303,6 +296,13 @@ class ApexOfflineSyncEngine:
             server_hlc=self._clock.tick(),
             updated_context=new_context,
         )
+
+    def _record_bounded[T](self, mapping: OrderedDict[str, T], key: str, value: T) -> None:
+        if key in mapping:
+            mapping.move_to_end(key)
+        mapping[key] = value
+        while len(mapping) > self._max_tracked_entries:
+            mapping.popitem(last=False)
 
 
 class ApexFederatedSource(msgspec.Struct, frozen=True, gc=False, kw_only=True):

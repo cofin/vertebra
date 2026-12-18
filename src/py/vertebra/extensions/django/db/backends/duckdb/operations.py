@@ -269,14 +269,20 @@ class DuckDBOperations(BaseDatabaseOperations):
         conn_tzname = self.connection.timezone_name
         if tzname == conn_tzname:
             return sql, tuple(params)
-        delta_seconds = _tz_offset_seconds(tzname) - _tz_offset_seconds(conn_tzname)
-        if delta_seconds == 0:
-            return sql, tuple(params)
-        return f"({sql} + (INTERVAL 1 SECOND * %s))", (*params, delta_seconds)
+        tz_fixed = _parse_fixed_tz_offset(tzname)
+        conn_fixed = _parse_fixed_tz_offset(conn_tzname)
+        if tz_fixed is not None and conn_fixed is not None:
+            delta_seconds = tz_fixed - conn_fixed
+            if delta_seconds == 0:
+                return sql, tuple(params)
+            return f"({sql} + (INTERVAL 1 SECOND * %s))", (*params, delta_seconds)
+        validated_conn_tz = _validate_tz_name(conn_tzname)
+        validated_tz = _validate_tz_name(tzname)
+        return f"(({sql} AT TIME ZONE %s) AT TIME ZONE %s)", (*params, validated_conn_tz, validated_tz)
 
 
-def _tz_offset_seconds(tzname: str) -> int:
-    """Resolve the UTC offset in seconds for ``tzname`` without requiring DuckDB's ICU extension."""
+def _parse_fixed_tz_offset(tzname: str) -> int | None:
+    """Return a fixed UTC offset in seconds for ``UTC``/``±HH:MM`` names, or ``None`` for IANA zones."""
     normalized = tzname.strip()
     if normalized.upper() in {"UTC", "GMT", "ETC/UTC", "Z"}:
         return 0
@@ -286,10 +292,17 @@ def _tz_offset_seconds(tzname: str) -> int:
         hours = int(fixed_match.group(2))
         minutes = int(fixed_match.group(3))
         return sign * (hours * 3600 + minutes * 60)
+    return None
+
+
+def _validate_tz_name(tzname: str) -> str:
+    """Validate a fixed-offset or IANA timezone name via ``ZoneInfo`` and return its trimmed name."""
+    normalized = tzname.strip()
+    if _parse_fixed_tz_offset(normalized) is not None:
+        return normalized
     try:
-        tz = ZoneInfo(normalized)
+        ZoneInfo(normalized)
     except ZoneInfoNotFoundError as exc:
         msg = f"Unknown timezone: {tzname!r}"
         raise ValueError(msg) from exc
-    offset = datetime.datetime.now(datetime.UTC).astimezone(tz).utcoffset()
-    return int(offset.total_seconds()) if offset is not None else 0
+    return normalized

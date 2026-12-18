@@ -348,6 +348,7 @@ def test_surface_builder_has_zero_pydantic_dependency() -> None:
         text=True,
         env=env,
         check=True,
+        timeout=60,
     )
 
 

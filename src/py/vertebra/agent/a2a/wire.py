@@ -43,6 +43,7 @@ __all__ = (
     "TaskJson",
     "TaskStatusJson",
     "WireShapeError",
+    "WireStruct",
     "encode_stream_event",
     "event_to_wire",
     "message_from_wire",
@@ -79,7 +80,7 @@ type Metadata = dict[str, Any] | None
 type Parts = Annotated[tuple[PartJson, ...], msgspec.Meta(min_length=1)]
 
 
-class _Wire(
+class WireStruct(
     msgspec.Struct,
     frozen=True,
     kw_only=True,
@@ -90,7 +91,7 @@ class _Wire(
     """Base of every ProtoJSON message: camelCase keys, defaults omitted, unknown keys refused."""
 
 
-class PartJson(_Wire, frozen=True, kw_only=True):
+class PartJson(WireStruct, frozen=True, kw_only=True):
     """Content part holding exactly one of text, raw bytes, a URL, or structured data."""
 
     text: str | UnsetType = UNSET
@@ -102,7 +103,7 @@ class PartJson(_Wire, frozen=True, kw_only=True):
     media_type: str = ""
 
 
-class MessageJson(_Wire, frozen=True, kw_only=True):
+class MessageJson(WireStruct, frozen=True, kw_only=True):
     """Message exchanged between caller and agent."""
 
     message_id: NonEmpty
@@ -115,7 +116,7 @@ class MessageJson(_Wire, frozen=True, kw_only=True):
     reference_task_ids: tuple[str, ...] = ()
 
 
-class TaskStatusJson(_Wire, frozen=True, kw_only=True):
+class TaskStatusJson(WireStruct, frozen=True, kw_only=True):
     """Task state with its optional status message and timestamp."""
 
     state: StateName
@@ -123,7 +124,7 @@ class TaskStatusJson(_Wire, frozen=True, kw_only=True):
     timestamp: str = ""
 
 
-class ArtifactJson(_Wire, frozen=True, kw_only=True):
+class ArtifactJson(WireStruct, frozen=True, kw_only=True):
     """Artifact produced by a task."""
 
     artifact_id: NonEmpty
@@ -134,7 +135,7 @@ class ArtifactJson(_Wire, frozen=True, kw_only=True):
     extensions: tuple[str, ...] = ()
 
 
-class TaskJson(_Wire, frozen=True, kw_only=True):
+class TaskJson(WireStruct, frozen=True, kw_only=True):
     """Task snapshot."""
 
     id: NonEmpty
@@ -145,7 +146,7 @@ class TaskJson(_Wire, frozen=True, kw_only=True):
     metadata: Metadata = None
 
 
-class StatusUpdateJson(_Wire, frozen=True, kw_only=True):
+class StatusUpdateJson(WireStruct, frozen=True, kw_only=True):
     """Task status transition event."""
 
     task_id: NonEmpty
@@ -154,7 +155,7 @@ class StatusUpdateJson(_Wire, frozen=True, kw_only=True):
     metadata: Metadata = None
 
 
-class ArtifactUpdateJson(_Wire, frozen=True, kw_only=True):
+class ArtifactUpdateJson(WireStruct, frozen=True, kw_only=True):
     """Task artifact event."""
 
     task_id: NonEmpty
@@ -165,7 +166,7 @@ class ArtifactUpdateJson(_Wire, frozen=True, kw_only=True):
     metadata: Metadata = None
 
 
-class StreamResponseJson(_Wire, frozen=True, kw_only=True):
+class StreamResponseJson(WireStruct, frozen=True, kw_only=True):
     """One stream event holding a task, a message, or an update."""
 
     task: TaskJson | None = None
@@ -174,21 +175,21 @@ class StreamResponseJson(_Wire, frozen=True, kw_only=True):
     artifact_update: ArtifactUpdateJson | None = None
 
 
-class SendMessageResponseJson(_Wire, frozen=True, kw_only=True):
+class SendMessageResponseJson(WireStruct, frozen=True, kw_only=True):
     """Result of `SendMessage`: a task or a direct message."""
 
     task: TaskJson | None = None
     message: MessageJson | None = None
 
 
-class AuthenticationJson(_Wire, frozen=True, kw_only=True):
+class AuthenticationJson(WireStruct, frozen=True, kw_only=True):
     """Authentication a webhook receiver expects."""
 
     scheme: NonEmpty
     credentials: str = ""
 
 
-class PushConfigJson(_Wire, frozen=True, kw_only=True):
+class PushConfigJson(WireStruct, frozen=True, kw_only=True):
     """Task push notification configuration."""
 
     url: NonEmpty
@@ -199,7 +200,7 @@ class PushConfigJson(_Wire, frozen=True, kw_only=True):
     authentication: AuthenticationJson | None = None
 
 
-class SendConfigurationJson(_Wire, frozen=True, kw_only=True):
+class SendConfigurationJson(WireStruct, frozen=True, kw_only=True):
     """Options of one `SendMessage` or `SendStreamingMessage` call."""
 
     accepted_output_modes: tuple[str, ...] = ()
@@ -208,7 +209,7 @@ class SendConfigurationJson(_Wire, frozen=True, kw_only=True):
     return_immediately: bool = False
 
 
-class SendMessageParams(_Wire, frozen=True, kw_only=True):
+class SendMessageParams(WireStruct, frozen=True, kw_only=True):
     """Params of `SendMessage` and `SendStreamingMessage`."""
 
     message: MessageJson
@@ -217,7 +218,7 @@ class SendMessageParams(_Wire, frozen=True, kw_only=True):
     metadata: Metadata = None
 
 
-class GetTaskParams(_Wire, frozen=True, kw_only=True):
+class GetTaskParams(WireStruct, frozen=True, kw_only=True):
     """Params of `GetTask`."""
 
     id: NonEmpty
@@ -225,7 +226,7 @@ class GetTaskParams(_Wire, frozen=True, kw_only=True):
     history_length: Int32 | None = None
 
 
-class ListTasksParams(_Wire, frozen=True, kw_only=True):
+class ListTasksParams(WireStruct, frozen=True, kw_only=True):
     """Params of `ListTasks`.
 
     `status_timestamp_after` holds the request text. `wire_timestamp` validates it and returns the form
@@ -242,7 +243,7 @@ class ListTasksParams(_Wire, frozen=True, kw_only=True):
     include_artifacts: bool = False
 
 
-class CancelTaskParams(_Wire, frozen=True, kw_only=True):
+class CancelTaskParams(WireStruct, frozen=True, kw_only=True):
     """Params of `CancelTask`."""
 
     id: NonEmpty
@@ -254,14 +255,14 @@ class CancelTaskParams(_Wire, frozen=True, kw_only=True):
         _metadata(self.metadata, _REQUEST_DEPTH)
 
 
-class SubscribeToTaskParams(_Wire, frozen=True, kw_only=True):
+class SubscribeToTaskParams(WireStruct, frozen=True, kw_only=True):
     """Params of `SubscribeToTask`."""
 
     id: NonEmpty
     tenant: str = ""
 
 
-class PushConfigSelector(_Wire, frozen=True, kw_only=True):
+class PushConfigSelector(WireStruct, frozen=True, kw_only=True):
     """Params of `GetTaskPushNotificationConfig` and `DeleteTaskPushNotificationConfig`."""
 
     task_id: NonEmpty
@@ -269,7 +270,7 @@ class PushConfigSelector(_Wire, frozen=True, kw_only=True):
     tenant: str = ""
 
 
-class ListPushConfigsParams(_Wire, frozen=True, kw_only=True):
+class ListPushConfigsParams(WireStruct, frozen=True, kw_only=True):
     """Params of `ListTaskPushNotificationConfigs`."""
 
     task_id: NonEmpty
@@ -278,13 +279,13 @@ class ListPushConfigsParams(_Wire, frozen=True, kw_only=True):
     page_token: str = ""
 
 
-class ExtendedCardParams(_Wire, frozen=True, kw_only=True):
+class ExtendedCardParams(WireStruct, frozen=True, kw_only=True):
     """Params of `GetExtendedAgentCard`."""
 
     tenant: str = ""
 
 
-class ListTasksResponseJson(_Wire, frozen=True, kw_only=True):
+class ListTasksResponseJson(WireStruct, frozen=True, kw_only=True):
     """Result of `ListTasks`."""
 
     tasks: tuple[TaskJson, ...] = ()
@@ -293,7 +294,7 @@ class ListTasksResponseJson(_Wire, frozen=True, kw_only=True):
     total_size: int = 0
 
 
-class ListPushConfigsResponseJson(_Wire, frozen=True, kw_only=True):
+class ListPushConfigsResponseJson(WireStruct, frozen=True, kw_only=True):
     """Result of `ListTaskPushNotificationConfigs`."""
 
     configs: tuple[PushConfigJson, ...] = ()

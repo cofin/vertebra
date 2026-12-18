@@ -5,12 +5,29 @@ use super::{
 use crate::channel::{MpmcSlotView, SlotView};
 use std::sync::Arc;
 
+#[cfg(windows)]
+struct WindowsOverflowUnlinkGuard(String);
+
+#[cfg(windows)]
+impl Drop for WindowsOverflowUnlinkGuard {
+    fn drop(&mut self) {
+        let _ = crate::shm::shm_unlink_named(&self.0);
+    }
+}
+
+#[cfg(any(unix, windows))]
+struct OpenedOverflowRegion {
+    region: crate::shm::ShmRegion,
+    #[cfg(windows)]
+    _unlink_guard: WindowsOverflowUnlinkGuard,
+}
+
 enum ShmSlotHolder {
     Mpmc(MpmcSlotView),
     Spsc(SlotView),
     #[cfg(any(unix, windows))]
     Overflow {
-        region: crate::shm::ShmRegion,
+        overflow: OpenedOverflowRegion,
         len: usize,
     },
 }
@@ -22,9 +39,9 @@ impl ShmSlotHolder {
             Self::Mpmc(view) => view.as_slice(),
             Self::Spsc(view) => view.as_slice(),
             #[cfg(any(unix, windows))]
-            Self::Overflow { region, len } => {
-                // SAFETY: this process owns the unlinked one-shot overflow mapping with no concurrent writers.
-                let slice = unsafe { region.as_slice() };
+            Self::Overflow { overflow, len } => {
+                // SAFETY: this process owns the one-shot overflow mapping with no concurrent writers.
+                let slice = unsafe { overflow.region.as_slice() };
                 slice.get(..*len).unwrap_or(slice)
             }
         }
@@ -176,7 +193,7 @@ impl BatchSnapshot {
                 .to_owned();
             if !(name.starts_with("/vtb-")
                 || name.starts_with("/tmp/vtb-")
-                || Self::is_windows_temp_overflow_path(&name))
+                || crate::shm::is_windows_temp_vtb_path(&name))
             {
                 return Err(TransportError::CorruptSegment("invalid overflow envelope"));
             }
@@ -190,36 +207,15 @@ impl BatchSnapshot {
         }
     }
 
-    #[cfg(windows)]
-    fn is_windows_temp_overflow_path(name: &str) -> bool {
-        if name.contains('\0') {
-            return false;
-        }
-        let path = std::path::Path::new(name);
-        let Some(file_name) = path.file_name().and_then(|f| f.to_str()) else {
-            return false;
-        };
-        let Some(rest) = file_name.strip_prefix("vtb-") else {
-            return false;
-        };
-        if rest.is_empty() || rest.contains('/') || rest.contains('\\') {
-            return false;
-        }
-        path.parent()
-            .is_some_and(|parent| parent == std::env::temp_dir().as_path())
-    }
-
-    #[cfg(not(windows))]
-    fn is_windows_temp_overflow_path(_name: &str) -> bool {
-        false
-    }
-
     #[cfg(any(unix, windows))]
     fn open_overflow_region(
         name: &str,
         total_len: usize,
-    ) -> Result<crate::shm::ShmRegion, TransportError> {
+    ) -> Result<OpenedOverflowRegion, TransportError> {
+        #[cfg(windows)]
+        let unlink_guard = WindowsOverflowUnlinkGuard(name.to_owned());
         let region_res = crate::shm::ShmRegion::open_named(name, total_len);
+        #[cfg(unix)]
         let _ = crate::shm::shm_unlink_named(name);
         let region = region_res.map_err(|err| match err {
             crate::shm::ShmError::InvalidSize => {
@@ -230,7 +226,11 @@ impl BatchSnapshot {
         if total_len > region.len() {
             return Err(TransportError::CorruptSegment("overflow region truncated"));
         }
-        Ok(region)
+        Ok(OpenedOverflowRegion {
+            region,
+            #[cfg(windows)]
+            _unlink_guard: unlink_guard,
+        })
     }
 
     fn decompress_slab(raw_slab: &[u8], flags: u32) -> Result<Vec<u8>, TransportError> {
@@ -262,10 +262,10 @@ impl BatchSnapshot {
             #[cfg(any(unix, windows))]
             {
                 drop(slot);
-                let region = Self::open_overflow_region(&name, total_len)?;
+                let overflow = Self::open_overflow_region(&name, total_len)?;
                 return Self::from_shm_slot_holder_with_depth(
                     ShmSlotHolder::Overflow {
-                        region,
+                        overflow,
                         len: total_len,
                     },
                     depth + 1,
@@ -909,10 +909,10 @@ impl BatchSnapshot {
         if let Some((total_len, name)) = Self::parse_overflow_header(raw, depth)? {
             #[cfg(any(unix, windows))]
             {
-                let region = Self::open_overflow_region(&name, total_len)?;
-                // SAFETY: `open_overflow_region` verified `total_len <= region.len()` for this unlinked one-shot region.
+                let overflow = Self::open_overflow_region(&name, total_len)?;
+                // SAFETY: `open_overflow_region` verified `total_len <= overflow.region.len()` for this one-shot region.
                 return Self::deserialize_from_with_depth(
-                    unsafe { &region.as_slice()[..total_len] },
+                    unsafe { &overflow.region.as_slice()[..total_len] },
                     depth + 1,
                 );
             }

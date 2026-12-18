@@ -4,6 +4,7 @@ import uuid
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
+from vertebra._vertebra import DatabaseError, SerializationFailure
 from vertebra.db.driver.capabilities import (
     AsyncNotificationSource,
     QueueEntry,
@@ -35,6 +36,8 @@ _JOINED_ENTRY_SELECT_COLUMNS = (
     "j.lease_until_ms, j.scheduled_at_ms, j.headers, j.metadata, j.priority, j.expires_at_ms, "
     "j.completed_at_ms, j.worker_id, j.heartbeat_at_ms, j.result, j.error, j.last_error"
 )
+_CLAIM_MAX_RETRIES = 16
+_IDENTITY_MAX_RETRIES = 16
 
 
 class _BaseDuckDBQueueStore(_BaseSqlQueueStore):
@@ -334,23 +337,30 @@ class SyncDuckDBQueueStore(_BaseDuckDBQueueStore, BaseSyncSqlQueueStore):
         validate_positive_limit(limit)
         if not queues:
             return []
-        now_ms = self._now_ms()
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
-        claimed: list[QueueEntry] = []
-        with self._driver.transaction():
-            candidates = self._driver.select(*self._claim_select_sql(queues, now_ms=now_ms, limit=limit))
-            for candidate in candidates:
-                rows = self._driver.select(
-                    *self._claim_update_sql(
-                        str(candidate["job_id"]),
-                        worker_id=worker_id,
-                        lease_until_ms=lease_until_ms,
-                        now_ms=now_ms,
-                    )
-                )
-                if rows:
-                    claimed.append(self._decode_entry(rows[0]))
-        return claimed
+        for attempt in range(_CLAIM_MAX_RETRIES):
+            now_ms = self._now_ms()
+            lease_until_ms = now_ms + int(lease_seconds * 1000)
+            claimed: list[QueueEntry] = []
+            try:
+                with self._driver.transaction():
+                    candidates = self._driver.select(*self._claim_select_sql(queues, now_ms=now_ms, limit=limit))
+                    for candidate in candidates:
+                        rows = self._driver.select(
+                            *self._claim_update_sql(
+                                str(candidate["job_id"]),
+                                worker_id=worker_id,
+                                lease_until_ms=lease_until_ms,
+                                now_ms=now_ms,
+                            )
+                        )
+                        if rows:
+                            claimed.append(self._decode_entry(rows[0]))
+            except Exception as exc:
+                if not _is_duckdb_conflict_error(exc) or attempt + 1 >= _CLAIM_MAX_RETRIES:
+                    raise
+            else:
+                return claimed
+        return []
 
     def claim_job(
         self,
@@ -396,16 +406,23 @@ class SyncDuckDBQueueStore(_BaseDuckDBQueueStore, BaseSyncSqlQueueStore):
         ttl_seconds: float | None = None,
     ) -> QueueReservation | None:
         """Acquire a single-winner reservation, returning None when acquired or the existing owner."""
-        rows = self._driver.select(
-            *self._reserve_identity_sql(
-                key,
-                job_id=job_id,
-                task_name=task_name,
-                ttl_seconds=ttl_seconds,
-                now_ms=self._now_ms(),
+        for _ in range(_IDENTITY_MAX_RETRIES):
+            rows = self._driver.select(
+                *self._reserve_identity_sql(
+                    key,
+                    job_id=job_id,
+                    task_name=task_name,
+                    ttl_seconds=ttl_seconds,
+                    now_ms=self._now_ms(),
+                )
             )
-        )
-        return None if rows else self.get_reservation(key)
+            if rows:
+                return None
+            existing = self.get_reservation(key)
+            if existing is not None:
+                return existing
+        msg = f"Failed to resolve identity reservation for key {key!r} after {_IDENTITY_MAX_RETRIES} attempts"
+        raise RuntimeError(msg)
 
     def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
         """Reserve an idempotency key for ttl_seconds."""
@@ -467,23 +484,30 @@ class AsyncDuckDBQueueStore(_BaseDuckDBQueueStore, BaseAsyncSqlQueueStore):
         validate_positive_limit(limit)
         if not queues:
             return []
-        now_ms = self._now_ms()
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
-        claimed: list[QueueEntry] = []
-        async with self._driver.transaction():
-            candidates = await self._driver.select(*self._claim_select_sql(queues, now_ms=now_ms, limit=limit))
-            for candidate in candidates:
-                rows = await self._driver.select(
-                    *self._claim_update_sql(
-                        str(candidate["job_id"]),
-                        worker_id=worker_id,
-                        lease_until_ms=lease_until_ms,
-                        now_ms=now_ms,
-                    )
-                )
-                if rows:
-                    claimed.append(self._decode_entry(rows[0]))
-        return claimed
+        for attempt in range(_CLAIM_MAX_RETRIES):
+            now_ms = self._now_ms()
+            lease_until_ms = now_ms + int(lease_seconds * 1000)
+            claimed: list[QueueEntry] = []
+            try:
+                async with self._driver.transaction():
+                    candidates = await self._driver.select(*self._claim_select_sql(queues, now_ms=now_ms, limit=limit))
+                    for candidate in candidates:
+                        rows = await self._driver.select(
+                            *self._claim_update_sql(
+                                str(candidate["job_id"]),
+                                worker_id=worker_id,
+                                lease_until_ms=lease_until_ms,
+                                now_ms=now_ms,
+                            )
+                        )
+                        if rows:
+                            claimed.append(self._decode_entry(rows[0]))
+            except Exception as exc:
+                if not _is_duckdb_conflict_error(exc) or attempt + 1 >= _CLAIM_MAX_RETRIES:
+                    raise
+            else:
+                return claimed
+        return []
 
     async def claim_job(
         self,
@@ -529,16 +553,23 @@ class AsyncDuckDBQueueStore(_BaseDuckDBQueueStore, BaseAsyncSqlQueueStore):
         ttl_seconds: float | None = None,
     ) -> QueueReservation | None:
         """Acquire a single-winner reservation, returning None when acquired or the existing owner."""
-        rows = await self._driver.select(
-            *self._reserve_identity_sql(
-                key,
-                job_id=job_id,
-                task_name=task_name,
-                ttl_seconds=ttl_seconds,
-                now_ms=self._now_ms(),
+        for _ in range(_IDENTITY_MAX_RETRIES):
+            rows = await self._driver.select(
+                *self._reserve_identity_sql(
+                    key,
+                    job_id=job_id,
+                    task_name=task_name,
+                    ttl_seconds=ttl_seconds,
+                    now_ms=self._now_ms(),
+                )
             )
-        )
-        return None if rows else await self.get_reservation(key)
+            if rows:
+                return None
+            existing = await self.get_reservation(key)
+            if existing is not None:
+                return existing
+        msg = f"Failed to resolve identity reservation for key {key!r} after {_IDENTITY_MAX_RETRIES} attempts"
+        raise RuntimeError(msg)
 
     async def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
         """Reserve an idempotency key for ttl_seconds."""
@@ -547,3 +578,13 @@ class AsyncDuckDBQueueStore(_BaseDuckDBQueueStore, BaseAsyncSqlQueueStore):
     async def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
         """Attempt to acquire a distributed leader lease for a cron or coordination slot."""
         return len(await self._driver.select(*self._acquire_lease_sql(lease_key, owner_id, ttl_seconds))) > 0
+
+
+def _is_duckdb_conflict_error(exc: BaseException) -> bool:
+    """Return True when a DuckDB exception reflects an MVCC transaction write-write conflict."""
+    if isinstance(exc, SerializationFailure):
+        return True
+    if isinstance(exc, DatabaseError):
+        lowered = str(exc).lower()
+        return "conflict" in lowered or "transactioncontext" in lowered
+    return False

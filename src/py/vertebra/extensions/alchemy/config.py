@@ -61,34 +61,6 @@ _DISABLED_TLS_QUERY_VALUES: dict[str, dict[str, frozenset[str]]] = {
 }
 
 
-def _preserve_implicit_tls_query(lowered_scheme: str, rest: str) -> str:
-    """Append implicit TLS query parameters when rewriting ``db2s://`` or ``sybases://`` URLs."""
-    rule = _IMPLICIT_TLS_DEFAULTS.get(lowered_scheme)
-    if rule is None:
-        return rest
-    guarded_keys, default_param = rule
-    disabled_values = _DISABLED_TLS_QUERY_VALUES.get(lowered_scheme, {})
-    base_and_query, sep_frag, fragment = rest.partition("#")
-    authority_and_path, _, query = base_and_query.partition("?")
-    query_pairs = (
-        [(key.lower(), value.strip().lower()) for key, value in parse_qsl(query, keep_blank_values=True)]
-        if query
-        else []
-    )
-    for key, value in query_pairs:
-        disallowed = disabled_values.get(key)
-        if disallowed is not None and value in disallowed:
-            msg = f"{lowered_scheme}:// URLs require TLS and cannot disable it via {key}={value!r}"
-            raise ImproperConfigurationError(msg)
-    query_keys = {key for key, _ in query_pairs}
-    if not query_keys.isdisjoint(guarded_keys):
-        return rest
-    trimmed_query = query.rstrip("&")
-    updated_query = f"{trimmed_query}&{default_param}" if trimmed_query else default_param
-    fragment_suffix = f"#{fragment}" if sep_frag else ""
-    return f"{authority_and_path}?{updated_query}{fragment_suffix}"
-
-
 def normalize_alchemy_url(connection_string: str, *, is_async: bool = True) -> str:
     """Normalize shorthand URLs across registered database configs into canonical `+vtb` / `+vtb_async` dialect URLs."""
     if "://" not in connection_string:
@@ -486,3 +458,31 @@ def _register_config_storage(
         storages.register_backend(storage_backend)
         return None
     return register_storage_backend(storage_backend, key=storage_key)
+
+
+def _preserve_implicit_tls_query(lowered_scheme: str, rest: str) -> str:
+    """Append implicit TLS query parameters when rewriting ``db2s://`` or ``sybases://`` URLs."""
+    rule = _IMPLICIT_TLS_DEFAULTS.get(lowered_scheme)
+    if rule is None:
+        return rest
+    guarded_keys, default_param = rule
+    disabled_values = _DISABLED_TLS_QUERY_VALUES.get(lowered_scheme, {})
+    base_and_query, sep_frag, fragment = rest.partition("#")
+    authority_and_path, _, query = base_and_query.partition("?")
+    query_pairs = (
+        [(key.lower(), value.strip().lower()) for key, value in parse_qsl(query, keep_blank_values=True)]
+        if query
+        else []
+    )
+    for key, value in query_pairs:
+        disallowed = disabled_values.get(key)
+        if disallowed is not None and value in disallowed:
+            msg = f"{lowered_scheme}:// URLs require TLS and cannot disable it via {key}={value!r}"
+            raise ImproperConfigurationError(msg)
+    query_keys = {key for key, _ in query_pairs}
+    if not query_keys.isdisjoint(guarded_keys):
+        return rest
+    trimmed_query = query.rstrip("&")
+    updated_query = f"{trimmed_query}&{default_param}" if trimmed_query else default_param
+    fragment_suffix = f"#{fragment}" if sep_frag else ""
+    return f"{authority_and_path}?{updated_query}{fragment_suffix}"

@@ -47,55 +47,6 @@ _OPERATION_MAP: Final[dict[str, str]] = {
 }
 
 
-def _validate_log_file(value: str, field_name: str = "log_file") -> str:
-    """Validate a MySQL binary-log filename strictly against ``^[A-Za-z0-9._-]+$``."""
-    if value in {".", ".."} or not _LOG_FILE_PATTERN.fullmatch(value):
-        msg = f"Invalid MySQL binlog {field_name}: {value!r}"
-        raise ImproperConfigurationError(msg)
-    return value
-
-
-def _extract_rotate_log_file(info: Any) -> str:
-    """Extract and validate the target binary-log filename from a ``Rotate`` event ``Info`` string."""
-    if info is None:
-        msg = "Rotate event is missing target log_file in Info"
-        raise ImproperConfigurationError(msg)
-    text = str(info).strip()
-    match = _ROTATE_INFO_PATTERN.fullmatch(text)
-    if match is None:
-        msg = f"Invalid MySQL Rotate event Info: {info!r}"
-        raise ImproperConfigurationError(msg)
-    return _validate_log_file(match.group(1).strip(), "rotated log_file")
-
-
-def _lookup_field(row: Mapping[str, Any], target: str) -> Any:
-    """Fetch a column value from a mapping row with case-insensitive fallback."""
-    if target in row:
-        return row[target]
-    lowered = target.lower()
-    if lowered in row:
-        return row[lowered]
-    uppered = target.upper()
-    if uppered in row:
-        return row[uppered]
-    for key, value in row.items():
-        if str(key).lower() == lowered:
-            return value
-    return None
-
-
-def _is_binary_log_status_unsupported(exc: BaseException) -> bool:
-    """Return whether ``SHOW BINARY LOG STATUS`` failed due to syntax or unknown command error."""
-    if isinstance(exc, ProgrammingError):
-        return True
-    if not isinstance(exc, DatabaseError):
-        return False
-    if getattr(exc, "vendor_code", None) == 1064 or getattr(exc, "sqlstate", None) == "42000":
-        return True
-    message = str(exc).lower()
-    return any(token in message for token in ("syntax", "unknown", "unsupported", "not supported", "binary log status"))
-
-
 class MySQLCheckpointConflictError(SerializationFailure):
     """Raised when optimistic CAS checkpoint persistence detects a stale writer or regression."""
 
@@ -610,12 +561,12 @@ class _BaseMySQLChangeStreamSource[DriverT]:
         end_pos_val = int(raw_end_pos) if raw_end_pos is not None else None
         return row_log_name, pos_val, event_type, server_id, end_pos_val, raw_info, row_dict
 
-    def _process_binlog_rows(
+    def _prepare_binlog_batch(
         self,
         rows: Sequence[Any],
         active_log_file: str,
         active_position: int,
-    ) -> list[ChangeEvent]:
+    ) -> tuple[list[ChangeEvent], str, int, int]:
         pending_events: list[tuple[str, dict[str, Any]]] = []
         current_log_file = active_log_file
         current_pos = active_position
@@ -653,8 +604,7 @@ class _BaseMySQLChangeStreamSource[DriverT]:
         emitted = [self._feed.publish_event(operation, payload)[1] for operation, payload in pending_events]
         with self._feed._id_lock:
             next_event_id = max(1, self._feed._next_id)
-        self._persist_checkpoint(current_log_file, current_pos, next_event_id)
-        return emitted
+        return emitted, current_log_file, current_pos, next_event_id
 
 
 class SyncMySQLChangeStreamSource(_BaseMySQLChangeStreamSource[_SyncMySQLSelectDriver], SyncChangeSource):
@@ -697,21 +647,21 @@ class SyncMySQLChangeStreamSource(_BaseMySQLChangeStreamSource[_SyncMySQLSelectD
 
     def poll_once(self) -> list[ChangeEvent]:
         """Poll ``SHOW BINLOG EVENTS`` once synchronously, publish events, and advance checkpoint."""
+        events, current_log_file, current_pos, next_event_id = self._poll_batch()
         with self._op_lock:
-            self._ensure_open()
-            self._ensure_initialized()
-            log_file, position = self._resolve_initial_cursor()
-            rows = self._driver.select(self.build_binlog_events_query(log_file, position))
-            return self._process_binlog_rows(rows, log_file, position)
+            self._persist_checkpoint(current_log_file, current_pos, next_event_id)
+        return events
 
     def stream(self) -> Iterator[ChangeEvent]:
         """Yield ``ChangeEvent`` items synchronously as MySQL binary-log events arrive."""
         while not self._is_closed():
-            events = self.poll_once()
+            events, current_log_file, current_pos, next_event_id = self._poll_batch()
             for event in events:
-                yield event
                 if self._is_closed():
                     return
+                yield event
+            with self._op_lock:
+                self._persist_checkpoint(current_log_file, current_pos, next_event_id)
             if self._is_closed():
                 return
             if self._config.poll_interval_seconds > 0.0:
@@ -734,6 +684,14 @@ class SyncMySQLChangeStreamSource(_BaseMySQLChangeStreamSource[_SyncMySQLSelectD
     ) -> None:
         """Close the change stream source on context exit."""
         self.close()
+
+    def _poll_batch(self) -> tuple[list[ChangeEvent], str, int, int]:
+        with self._op_lock:
+            self._ensure_open()
+            self._ensure_initialized()
+            log_file, position = self._resolve_initial_cursor()
+            rows = self._driver.select(self.build_binlog_events_query(log_file, position))
+            return self._prepare_binlog_batch(rows, log_file, position)
 
     def _resolve_initial_cursor(self) -> tuple[str, int]:
         if self._cursor_log_file is not None and self._cursor_position is not None:
@@ -790,22 +748,22 @@ class AsyncMySQLChangeStreamSource(_BaseMySQLChangeStreamSource[_AsyncMySQLSelec
 
     async def poll_once(self) -> list[ChangeEvent]:
         """Poll ``SHOW BINLOG EVENTS`` once asynchronously, publish events, and advance checkpoint."""
+        events, current_log_file, current_pos, next_event_id = await self._poll_batch()
         async with self._op_lock:
-            self._ensure_open()
-            self._ensure_initialized()
-            log_file, position = await self._resolve_initial_cursor()
-            rows = await self._driver.select(self.build_binlog_events_query(log_file, position))
-            return self._process_binlog_rows(rows, log_file, position)
+            self._persist_checkpoint(current_log_file, current_pos, next_event_id)
+        return events
 
     async def stream(self) -> AsyncIterator[ChangeEvent]:
         """Yield ``ChangeEvent`` items asynchronously as MySQL binary-log events arrive."""
         stop_event = self._get_stop_event()
         while not self._is_closed():
-            events = await self.poll_once()
+            events, current_log_file, current_pos, next_event_id = await self._poll_batch()
             for event in events:
-                yield event
                 if self._is_closed():
                     return
+                yield event
+            async with self._op_lock:
+                self._persist_checkpoint(current_log_file, current_pos, next_event_id)
             if self._is_closed():
                 return
             if self._config.poll_interval_seconds > 0.0:
@@ -840,6 +798,14 @@ class AsyncMySQLChangeStreamSource(_BaseMySQLChangeStreamSource[_AsyncMySQLSelec
                 self._stop_event.set()
         return self._stop_event
 
+    async def _poll_batch(self) -> tuple[list[ChangeEvent], str, int, int]:
+        async with self._op_lock:
+            self._ensure_open()
+            self._ensure_initialized()
+            log_file, position = await self._resolve_initial_cursor()
+            rows = await self._driver.select(self.build_binlog_events_query(log_file, position))
+            return self._prepare_binlog_batch(rows, log_file, position)
+
     async def _resolve_initial_cursor(self) -> tuple[str, int]:
         if self._cursor_log_file is not None and self._cursor_position is not None:
             return self._cursor_log_file, self._cursor_position
@@ -853,3 +819,52 @@ class AsyncMySQLChangeStreamSource(_BaseMySQLChangeStreamSource[_AsyncMySQLSelec
         self._cursor_log_file = log_file
         self._cursor_position = position
         return log_file, position
+
+
+def _validate_log_file(value: str, field_name: str = "log_file") -> str:
+    """Validate a MySQL binary-log filename strictly against ``^[A-Za-z0-9._-]+$``."""
+    if value in {".", ".."} or not _LOG_FILE_PATTERN.fullmatch(value):
+        msg = f"Invalid MySQL binlog {field_name}: {value!r}"
+        raise ImproperConfigurationError(msg)
+    return value
+
+
+def _extract_rotate_log_file(info: Any) -> str:
+    """Extract and validate the target binary-log filename from a ``Rotate`` event ``Info`` string."""
+    if info is None:
+        msg = "Rotate event is missing target log_file in Info"
+        raise ImproperConfigurationError(msg)
+    text = str(info).strip()
+    match = _ROTATE_INFO_PATTERN.fullmatch(text)
+    if match is None:
+        msg = f"Invalid MySQL Rotate event Info: {info!r}"
+        raise ImproperConfigurationError(msg)
+    return _validate_log_file(match.group(1).strip(), "rotated log_file")
+
+
+def _lookup_field(row: Mapping[str, Any], target: str) -> Any:
+    """Fetch a column value from a mapping row with case-insensitive fallback."""
+    if target in row:
+        return row[target]
+    lowered = target.lower()
+    if lowered in row:
+        return row[lowered]
+    uppered = target.upper()
+    if uppered in row:
+        return row[uppered]
+    for key, value in row.items():
+        if str(key).lower() == lowered:
+            return value
+    return None
+
+
+def _is_binary_log_status_unsupported(exc: BaseException) -> bool:
+    """Return whether ``SHOW BINARY LOG STATUS`` failed due to syntax or unknown command error."""
+    if isinstance(exc, ProgrammingError):
+        return True
+    if not isinstance(exc, DatabaseError):
+        return False
+    if getattr(exc, "vendor_code", None) == 1064 or getattr(exc, "sqlstate", None) == "42000":
+        return True
+    message = str(exc).lower()
+    return any(token in message for token in ("syntax", "unknown", "unsupported", "not supported", "binary log status"))

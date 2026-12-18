@@ -1,6 +1,10 @@
 """Relocatable vertebra-server binary builder and wheel repair helper."""
 
 import argparse
+import base64
+import csv
+import hashlib
+import io
 import json
 import os
 import platform
@@ -22,139 +26,10 @@ __all__ = (
     "ServerBinaryBuilder",
     "ServerBinaryTarget",
     "main",
+    "retag_server_wheel",
 )
 
 _SERVER_FEATURES = "vertebra-http/python,vertebra-http/tls,vertebra-http/compression,vertebra-http/http3"
-
-
-def _normalize_platform(raw_platform: str) -> str:
-    """Normalize a platform identifier into ``linux``, ``darwin``, or ``windows``."""
-    lower = raw_platform.strip().lower()
-    if lower.startswith("linux"):
-        return "linux"
-    if lower in {"darwin", "macos"} or lower.startswith("darwin"):
-        return "darwin"
-    if lower in {"win32", "windows"} or lower.startswith("win"):
-        return "windows"
-    msg = f"Unsupported target platform: {raw_platform}"
-    raise ValueError(msg)
-
-
-def _normalize_python_version(raw_version: str) -> str:
-    """Return canonical ``MAJOR.MINOR`` version text with optional ``t`` stripped."""
-    cleaned = raw_version.strip().rstrip("t")
-    parts = cleaned.split(".")
-    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
-        msg = f"Invalid Python version string: {raw_version!r}"
-        raise ValueError(msg)
-    return f"{parts[0]}.{parts[1]}"
-
-
-def _macos_arches_from_archflags(archflags: str | None) -> tuple[str, ...]:
-    """Extract ordered macOS architecture tokens from an ``ARCHFLAGS`` string."""
-    if not archflags:
-        return ()
-    tokens = shlex.split(archflags)
-    arches: list[str] = []
-    idx = 0
-    while idx < len(tokens):
-        if tokens[idx] == "-arch" and idx + 1 < len(tokens):
-            arch = tokens[idx + 1]
-            if arch not in arches:
-                arches.append(arch)
-            idx += 2
-            continue
-        idx += 1
-    return tuple(arches)
-
-
-def _default_host_arch() -> str:
-    """Return normalized host CPU architecture (``x86_64`` or ``arm64``/``aarch64``)."""
-    raw = platform.machine().strip().lower()
-    if raw in {"amd64", "x86_64"}:
-        return "x86_64"
-    if raw in {"arm64", "aarch64"}:
-        return "arm64"
-    return raw
-
-
-def _default_rust_target(target_platform: str, archflags: str | None, host_arch: str | None = None) -> str:
-    """Resolve the Rust target triple for a platform and optional macOS ``ARCHFLAGS``."""
-    resolved_arch = host_arch or _default_host_arch()
-    if target_platform == "darwin":
-        macos_arches = _macos_arches_from_archflags(archflags)
-        primary = macos_arches[0] if macos_arches else resolved_arch
-        if primary in {"arm64", "aarch64"}:
-            return "aarch64-apple-darwin"
-        if primary == "x86_64":
-            return "x86_64-apple-darwin"
-        msg = f"Unsupported macOS architecture: {primary}"
-        raise ValueError(msg)
-    if target_platform == "linux":
-        rust_arch = "aarch64" if resolved_arch in {"arm64", "aarch64"} else "x86_64"
-        return f"{rust_arch}-unknown-linux-gnu"
-    if target_platform == "windows":
-        rust_arch = "aarch64" if resolved_arch in {"arm64", "aarch64"} else "x86_64"
-        return f"{rust_arch}-pc-windows-msvc"
-    msg = f"Unsupported platform for Rust target: {target_platform}"
-    raise ValueError(msg)
-
-
-def _probe_python_shared_info(python_executable: str | Path) -> tuple[bool, str | None, str | None]:
-    """Inspect a Python executable to determine shared-library availability via ``sysconfig``."""
-    probe_code = (
-        "import json, sys, sysconfig; "
-        "print(json.dumps({"
-        "'enable_shared': sysconfig.get_config_var('ENABLE_SHARED'), "
-        "'libdir': sysconfig.get_config_var('LIBDIR'), "
-        "'ldlibrary': sysconfig.get_config_var('LDLIBRARY'), "
-        "'pythonframework': sysconfig.get_config_var('PYTHONFRAMEWORK'), "
-        "'platform': sys.platform"
-        "}))"
-    )
-    proc = subprocess.run(
-        [str(python_executable), "-c", probe_code],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return False, None, None
-    try:
-        payload = json.loads(proc.stdout.strip())
-    except json.JSONDecodeError:
-        return False, None, None
-    enable_shared = payload.get("enable_shared")
-    libdir = payload.get("libdir")
-    ldlibrary = payload.get("ldlibrary")
-    pythonframework = payload.get("pythonframework")
-    probe_platform = payload.get("platform")
-    if isinstance(ldlibrary, str) and ldlibrary.endswith(".a"):
-        return False, libdir if isinstance(libdir, str) else None, ldlibrary
-    if os.name == "nt":
-        return True, libdir if isinstance(libdir, str) else None, ldlibrary if isinstance(ldlibrary, str) else None
-    is_macos_framework = (
-        isinstance(pythonframework, str)
-        and bool(pythonframework.strip())
-        and (probe_platform == "darwin" or (probe_platform is None and sys.platform == "darwin"))
-    )
-    is_explicit_shared = (
-        enable_shared is True or enable_shared == 1 or str(enable_shared).strip().lower() in {"1", "true"}
-    )
-    is_explicit_static = (
-        enable_shared is False or enable_shared == 0 or str(enable_shared).strip().lower() in {"0", "false"}
-    )
-    has_shared_path = isinstance(libdir, str) and bool(libdir) and isinstance(ldlibrary, str) and bool(ldlibrary)
-    if is_macos_framework and has_shared_path:
-        is_shared = True
-    elif is_explicit_static or not has_shared_path:
-        is_shared = False
-    elif is_explicit_shared:
-        is_shared = True
-    else:
-        assert isinstance(libdir, str) and isinstance(ldlibrary, str)
-        is_shared = (Path(libdir) / ldlibrary).exists()
-    return is_shared, libdir if isinstance(libdir, str) else None, ldlibrary if isinstance(ldlibrary, str) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +81,16 @@ class ServerBinaryTarget:
     def abi_suffix(self) -> str:
         """Return ``'t'`` for free-threaded Python builds or empty string otherwise."""
         return "t" if self.free_threaded else ""
+
+    @property
+    def python_tag(self) -> str:
+        """Return the PEP 425 Python interpreter tag for this target."""
+        return f"cp{self.python_version.replace('.', '')}"
+
+    @property
+    def abi_tag(self) -> str:
+        """Return the PEP 425 ABI tag for this target."""
+        return f"{self.python_tag}{self.abi_suffix}"
 
     @property
     def python_request(self) -> str:
@@ -469,7 +354,8 @@ class ServerBinaryBuilder:
             macho_members = [
                 name
                 for name in archive.namelist()
-                if name == "vertebra/bin/vertebra-server" or name.endswith((".so", ".dylib"))
+                if name == "vertebra/bin/vertebra-server"
+                or name.endswith((".data/scripts/vertebra-server", ".so", ".dylib"))
             ]
             for member in sorted(macho_members):
                 extracted = Path(archive.extract(member, path=tmp_dir))
@@ -486,12 +372,6 @@ class ServerBinaryBuilder:
                     check=True,
                 )
                 self.verify_macos_otool_dependencies(member, libs_proc.stdout, id_output=id_proc.stdout)
-
-    def _resolve_cargo_target_dir(self, env: "Mapping[str, str]") -> Path:
-        """Resolve the Cargo target directory honoring ``CARGO_TARGET_DIR``."""
-        if raw := env.get("CARGO_TARGET_DIR"):
-            return Path(raw).resolve()
-        return (self.repo_root / "src" / "rs" / "target").resolve()
 
     def build(
         self,
@@ -537,36 +417,159 @@ class ServerBinaryBuilder:
             dest.chmod(0o755)
         return dest
 
+    def repair_server_wheel(
+        self,
+        wheel: Path,
+        dest_dir: Path,
+        *,
+        delocate_archs: str | None = None,
+    ) -> Path:
+        """Repair ``vertebra-server`` wheel dependencies and retag to the active Python ABI."""
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        existing_wheels = set(dest_dir.glob("*.whl"))
 
-def _parse_args(argv: "Sequence[str] | None" = None) -> argparse.Namespace:
-    """Parse CLI arguments for building and repairing relocatable ``vertebra-server`` binaries."""
-    parser = argparse.ArgumentParser(description="Build and package relocatable vertebra-server binaries.")
-    subparsers = parser.add_subparsers(dest="command", required=True)
+        with tempfile.TemporaryDirectory(prefix="vertebra-server-repair-") as tmp_dir:
+            work_dir = Path(tmp_dir)
+            working_wheel = wheel
+            if self.target.platform == "darwin":
+                working_wheel = self._patch_macos_wheel_server_binaries(wheel, work_dir)
 
-    build_parser = subparsers.add_parser("build", help="Compile vertebra-server and stage it into vertebra/bin/")
-    build_parser.add_argument("--repo-root", type=Path, default=Path.cwd())
-    build_parser.add_argument("--python-version", default=None)
-    build_parser.add_argument("--free-threaded", action="store_true", default=None)
-    build_parser.add_argument("--platform", default=None)
-    build_parser.add_argument("--rust-target", default=None)
-    build_parser.add_argument("--build-python", type=Path, default=None)
-    build_parser.add_argument("--profile", default="release", help="Cargo profile to build (default: release).")
-    build_parser.add_argument(
-        "--no-target-triple",
-        action="store_true",
-        help="Omit --target from cargo build so host target cache directories are shared.",
-    )
+            if self.target.platform == "linux":
+                subprocess.run(self.repair_command(working_wheel, dest_dir), check=True)
+            elif self.target.platform == "darwin":
+                archs = delocate_archs or self.target.delocate_archs
+                cmd = [
+                    "delocate-wheel",
+                    "--require-archs",
+                    archs,
+                    "-w",
+                    str(dest_dir),
+                    "-v",
+                    "--exclude",
+                    "libpython",
+                    "--ignore-missing-dependencies",
+                    str(working_wheel),
+                ]
+                subprocess.run(cmd, check=True)
+            elif self.target.platform == "windows":
+                with zipfile.ZipFile(working_wheel) as archive:
+                    has_pyd = any(name.endswith(".pyd") for name in archive.namelist())
+                if has_pyd:
+                    cmd = [
+                        "delvewheel",
+                        "repair",
+                        "--namespace-pkg",
+                        "vertebra",
+                        "-w",
+                        str(dest_dir),
+                        "-v",
+                        str(working_wheel),
+                    ]
+                    subprocess.run(cmd, check=True)
+                    if not (set(dest_dir.glob("*.whl")) - existing_wheels):
+                        shutil.copy2(working_wheel, dest_dir / working_wheel.name)
+                else:
+                    shutil.copy2(working_wheel, dest_dir / working_wheel.name)
+            else:
+                shutil.copy2(working_wheel, dest_dir / working_wheel.name)
 
-    repair_parser = subparsers.add_parser("repair", help="Repair a built core wheel excluding libpython")
-    repair_parser.add_argument("wheel", type=Path)
-    repair_parser.add_argument("-w", "--wheel-dir", type=Path, required=True)
-    repair_parser.add_argument("--repo-root", type=Path, default=Path.cwd())
-    repair_parser.add_argument("--python-version", default=None)
-    repair_parser.add_argument("--free-threaded", action="store_true", default=None)
-    repair_parser.add_argument("--platform", default=None)
-    repair_parser.add_argument("--rust-target", default=None)
+        repaired = sorted(set(dest_dir.glob("*.whl")) - existing_wheels)
+        if not repaired:
+            candidate = dest_dir / wheel.name
+            if candidate.is_file():
+                repaired = [candidate]
+        if not repaired:
+            msg = f"No repaired wheel found in {dest_dir} after repairing {wheel}"
+            raise FileNotFoundError(msg)
 
-    return parser.parse_args(argv)
+        retagged: list[Path] = []
+        for repaired_wheel in repaired:
+            if self.target.platform == "darwin":
+                self.verify_macos_wheel_dependencies(repaired_wheel)
+            retagged.append(
+                retag_server_wheel(
+                    repaired_wheel,
+                    python_tag=self.target.python_tag,
+                    abi_tag=self.target.abi_tag,
+                )
+            )
+        return retagged[-1]
+
+    def _resolve_cargo_target_dir(self, env: "Mapping[str, str]") -> Path:
+        """Resolve the Cargo target directory honoring ``CARGO_TARGET_DIR``."""
+        if raw := env.get("CARGO_TARGET_DIR"):
+            return Path(raw).resolve()
+        return (self.repo_root / "src" / "rs" / "target").resolve()
+
+    def _patch_macos_wheel_server_binaries(self, wheel_path: Path, work_dir: Path) -> Path:
+        """Rewrite macOS ``libpython`` load paths on packaged ``vertebra-server`` binaries."""
+        updates: dict[str, bytes] = {}
+        with zipfile.ZipFile(wheel_path) as archive:
+            server_members = [
+                name
+                for name in archive.namelist()
+                if name == "vertebra/bin/vertebra-server" or name.endswith(".data/scripts/vertebra-server")
+            ]
+            for member in sorted(server_members):
+                extracted = Path(archive.extract(member, path=work_dir))
+                commands = self.macos_install_name_changes(extracted)
+                if not commands:
+                    continue
+                for post_cmd in commands:
+                    subprocess.run(post_cmd, check=True)
+                updates[member] = extracted.read_bytes()
+        if not updates:
+            return wheel_path
+        patched_wheel = work_dir / wheel_path.name
+        return _rewrite_wheel_archive(wheel_path, updates, output_path=patched_wheel)
+
+
+def retag_server_wheel(wheel_path: Path, *, python_tag: str, abi_tag: str) -> Path:
+    """Retag a ``vertebra-server`` wheel archive to the target Python interpreter and ABI."""
+    if not wheel_path.name.endswith(".whl"):
+        msg = f"Expected .whl archive path, got {wheel_path.name!r}"
+        raise ValueError(msg)
+    parts = wheel_path.stem.split("-")
+    if len(parts) < 5:
+        msg = f"Unexpected wheel filename format: {wheel_path.name!r}"
+        raise ValueError(msg)
+    parts[-3] = python_tag
+    parts[-2] = abi_tag
+    target_path = wheel_path.parent / f"{'-'.join(parts)}.whl"
+
+    with zipfile.ZipFile(wheel_path) as archive:
+        wheel_meta_name = next((name for name in archive.namelist() if name.endswith(".dist-info/WHEEL")), None)
+        if wheel_meta_name is None:
+            msg = f"Wheel {wheel_path.name} is missing .dist-info/WHEEL"
+            raise RuntimeError(msg)
+        raw_wheel_meta = archive.read(wheel_meta_name).decode("utf-8")
+
+    rewritten_lines: list[str] = []
+    seen_tags: set[str] = set()
+    replaced_tag = False
+    for line in raw_wheel_meta.splitlines():
+        if line.startswith("Tag:"):
+            raw_tag = line.split(":", 1)[1].strip()
+            tag_parts = raw_tag.split("-")
+            if len(tag_parts) < 3:
+                msg = f"Invalid WHEEL Tag entry {raw_tag!r} in {wheel_path.name}"
+                raise RuntimeError(msg)
+            new_tag = f"{python_tag}-{abi_tag}-{'-'.join(tag_parts[2:])}"
+            replaced_tag = True
+            if new_tag not in seen_tags:
+                seen_tags.add(new_tag)
+                rewritten_lines.append(f"Tag: {new_tag}")
+        else:
+            rewritten_lines.append(line)
+    if not replaced_tag:
+        msg = f"Wheel {wheel_path.name} .dist-info/WHEEL is missing Tag entries"
+        raise RuntimeError(msg)
+
+    updated_wheel_meta = ("\n".join(rewritten_lines) + "\n").encode("utf-8")
+    _rewrite_wheel_archive(wheel_path, {wheel_meta_name: updated_wheel_meta}, output_path=target_path)
+    if target_path != wheel_path and wheel_path.exists():
+        wheel_path.unlink()
+    return target_path
 
 
 def main(argv: "Sequence[str] | None" = None) -> int:
@@ -615,7 +618,259 @@ def main(argv: "Sequence[str] | None" = None) -> int:
             shutil.copy2(args.wheel, args.wheel_dir / args.wheel.name)
         return 0
 
+    if args.command == "repair-server-wheel":
+        retagged = builder.repair_server_wheel(
+            args.wheel,
+            args.wheel_dir,
+            delocate_archs=args.delocate_archs,
+        )
+        sys.stdout.write(f"Repaired and retagged server wheel at {retagged}\n")
+        return 0
+
     return 2
+
+
+def _normalize_platform(raw_platform: str) -> str:
+    """Normalize a platform identifier into ``linux``, ``darwin``, or ``windows``."""
+    lower = raw_platform.strip().lower()
+    if lower.startswith("linux"):
+        return "linux"
+    if lower in {"darwin", "macos"} or lower.startswith("darwin"):
+        return "darwin"
+    if lower in {"win32", "windows"} or lower.startswith("win"):
+        return "windows"
+    msg = f"Unsupported target platform: {raw_platform}"
+    raise ValueError(msg)
+
+
+def _normalize_python_version(raw_version: str) -> str:
+    """Return canonical ``MAJOR.MINOR`` version text with optional ``t`` stripped."""
+    cleaned = raw_version.strip().rstrip("t")
+    parts = cleaned.split(".")
+    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        msg = f"Invalid Python version string: {raw_version!r}"
+        raise ValueError(msg)
+    return f"{parts[0]}.{parts[1]}"
+
+
+def _macos_arches_from_archflags(archflags: str | None) -> tuple[str, ...]:
+    """Extract ordered macOS architecture tokens from an ``ARCHFLAGS`` string."""
+    if not archflags:
+        return ()
+    tokens = shlex.split(archflags)
+    arches: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        if tokens[idx] == "-arch" and idx + 1 < len(tokens):
+            arch = tokens[idx + 1]
+            if arch not in arches:
+                arches.append(arch)
+            idx += 2
+            continue
+        idx += 1
+    return tuple(arches)
+
+
+def _default_host_arch() -> str:
+    """Return normalized host CPU architecture (``x86_64`` or ``arm64``/``aarch64``)."""
+    raw = platform.machine().strip().lower()
+    if raw in {"amd64", "x86_64"}:
+        return "x86_64"
+    if raw in {"arm64", "aarch64"}:
+        return "arm64"
+    return raw
+
+
+def _default_rust_target(target_platform: str, archflags: str | None, host_arch: str | None = None) -> str:
+    """Resolve the Rust target triple for a platform and optional macOS ``ARCHFLAGS``."""
+    resolved_arch = host_arch or _default_host_arch()
+    if target_platform == "darwin":
+        macos_arches = _macos_arches_from_archflags(archflags)
+        primary = macos_arches[0] if macos_arches else resolved_arch
+        if primary in {"arm64", "aarch64"}:
+            return "aarch64-apple-darwin"
+        if primary == "x86_64":
+            return "x86_64-apple-darwin"
+        msg = f"Unsupported macOS architecture: {primary}"
+        raise ValueError(msg)
+    if target_platform == "linux":
+        rust_arch = "aarch64" if resolved_arch in {"arm64", "aarch64"} else "x86_64"
+        return f"{rust_arch}-unknown-linux-gnu"
+    if target_platform == "windows":
+        rust_arch = "aarch64" if resolved_arch in {"arm64", "aarch64"} else "x86_64"
+        return f"{rust_arch}-pc-windows-msvc"
+    msg = f"Unsupported platform for Rust target: {target_platform}"
+    raise ValueError(msg)
+
+
+def _probe_python_shared_info(python_executable: str | Path) -> tuple[bool, str | None, str | None]:
+    """Inspect a Python executable to determine shared-library availability via ``sysconfig``."""
+    probe_code = (
+        "import json, sys, sysconfig; "
+        "print(json.dumps({"
+        "'enable_shared': sysconfig.get_config_var('ENABLE_SHARED'), "
+        "'libdir': sysconfig.get_config_var('LIBDIR'), "
+        "'ldlibrary': sysconfig.get_config_var('LDLIBRARY'), "
+        "'pythonframework': sysconfig.get_config_var('PYTHONFRAMEWORK'), "
+        "'platform': sys.platform"
+        "}))"
+    )
+    proc = subprocess.run(
+        [str(python_executable), "-c", probe_code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False, None, None
+    try:
+        payload = json.loads(proc.stdout.strip())
+    except json.JSONDecodeError:
+        return False, None, None
+    enable_shared = payload.get("enable_shared")
+    libdir = payload.get("libdir")
+    ldlibrary = payload.get("ldlibrary")
+    pythonframework = payload.get("pythonframework")
+    probe_platform = payload.get("platform")
+    if isinstance(ldlibrary, str) and ldlibrary.endswith(".a"):
+        return False, libdir if isinstance(libdir, str) else None, ldlibrary
+    if os.name == "nt":
+        return True, libdir if isinstance(libdir, str) else None, ldlibrary if isinstance(ldlibrary, str) else None
+    is_macos_framework = (
+        isinstance(pythonframework, str)
+        and bool(pythonframework.strip())
+        and (probe_platform == "darwin" or (probe_platform is None and sys.platform == "darwin"))
+    )
+    is_explicit_shared = (
+        enable_shared is True or enable_shared == 1 or str(enable_shared).strip().lower() in {"1", "true"}
+    )
+    is_explicit_static = (
+        enable_shared is False or enable_shared == 0 or str(enable_shared).strip().lower() in {"0", "false"}
+    )
+    has_shared_path = isinstance(libdir, str) and bool(libdir) and isinstance(ldlibrary, str) and bool(ldlibrary)
+    if is_macos_framework and has_shared_path:
+        is_shared = True
+    elif is_explicit_static or not has_shared_path:
+        is_shared = False
+    elif is_explicit_shared:
+        is_shared = True
+    else:
+        assert isinstance(libdir, str) and isinstance(ldlibrary, str)
+        is_shared = (Path(libdir) / ldlibrary).exists()
+    return is_shared, libdir if isinstance(libdir, str) else None, ldlibrary if isinstance(ldlibrary, str) else None
+
+
+def _rewrite_wheel_archive(
+    source_wheel: Path,
+    updates: "Mapping[str, bytes]",
+    *,
+    output_path: Path | None = None,
+) -> Path:
+    """Repack a wheel archive applying ``updates`` and refreshing ``.dist-info/RECORD`` digests."""
+    dest_path = output_path or source_wheel
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    entries: list[tuple[zipfile.ZipInfo, bytes]] = []
+    record_name: str | None = None
+    raw_record: str | None = None
+
+    with zipfile.ZipFile(source_wheel) as archive:
+        for info in archive.infolist():
+            if info.filename.endswith(".dist-info/RECORD"):
+                record_name = info.filename
+                raw_record = archive.read(info.filename).decode("utf-8")
+            payload = updates[info.filename] if info.filename in updates else archive.read(info.filename)
+            entries.append((info, payload))
+
+    final_updates = dict(updates)
+    if record_name is not None and raw_record is not None and record_name not in final_updates:
+        record_hashes: dict[str, tuple[str, str]] = {}
+        for member, payload in final_updates.items():
+            digest = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b"=").decode("ascii")
+            record_hashes[member] = (f"sha256={digest}", str(len(payload)))
+
+        new_rows: list[list[str]] = []
+        for row in csv.reader(io.StringIO(raw_record)):
+            if not row:
+                continue
+            member = row[0]
+            if member == record_name:
+                continue
+            if member in record_hashes:
+                digest_str, size_str = record_hashes.pop(member)
+                new_rows.append([member, digest_str, size_str])
+            else:
+                new_rows.append(row)
+        for member, (digest_str, size_str) in record_hashes.items():
+            new_rows.append([member, digest_str, size_str])
+        new_rows.append([record_name, "", ""])
+
+        record_buf = io.StringIO()
+        writer = csv.writer(record_buf, lineterminator="\n")
+        writer.writerows(new_rows)
+        final_updates[record_name] = record_buf.getvalue().encode("utf-8")
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".repack-", suffix=".whl", dir=dest_path.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(tmp_path, "w") as out_archive:
+            for info, payload in entries:
+                out_info = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
+                out_info.compress_type = info.compress_type
+                out_info.external_attr = info.external_attr
+                out_info.create_system = info.create_system
+                out_info.flag_bits = info.flag_bits
+                out_payload = final_updates.get(info.filename, payload)
+                out_archive.writestr(out_info, out_payload)
+        os.replace(tmp_path, dest_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
+    return dest_path
+
+
+def _parse_args(argv: "Sequence[str] | None" = None) -> argparse.Namespace:
+    """Parse CLI arguments for building and repairing relocatable ``vertebra-server`` binaries."""
+    parser = argparse.ArgumentParser(description="Build and package relocatable vertebra-server binaries.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    build_parser = subparsers.add_parser("build", help="Compile vertebra-server and stage it into vertebra/bin/")
+    build_parser.add_argument("--repo-root", type=Path, default=Path.cwd())
+    build_parser.add_argument("--python-version", default=None)
+    build_parser.add_argument("--free-threaded", action="store_true", default=None)
+    build_parser.add_argument("--platform", default=None)
+    build_parser.add_argument("--rust-target", default=None)
+    build_parser.add_argument("--build-python", type=Path, default=None)
+    build_parser.add_argument("--profile", default="release", help="Cargo profile to build (default: release).")
+    build_parser.add_argument(
+        "--no-target-triple",
+        action="store_true",
+        help="Omit --target from cargo build so host target cache directories are shared.",
+    )
+
+    repair_parser = subparsers.add_parser("repair", help="Repair a built core wheel excluding libpython")
+    repair_parser.add_argument("wheel", type=Path)
+    repair_parser.add_argument("-w", "--wheel-dir", type=Path, required=True)
+    repair_parser.add_argument("--repo-root", type=Path, default=Path.cwd())
+    repair_parser.add_argument("--python-version", default=None)
+    repair_parser.add_argument("--free-threaded", action="store_true", default=None)
+    repair_parser.add_argument("--platform", default=None)
+    repair_parser.add_argument("--rust-target", default=None)
+
+    repair_server_parser = subparsers.add_parser(
+        "repair-server-wheel",
+        help="Repair a built vertebra-server wheel and retag it to the active Python ABI",
+    )
+    repair_server_parser.add_argument("wheel", type=Path)
+    repair_server_parser.add_argument("-w", "--wheel-dir", type=Path, required=True)
+    repair_server_parser.add_argument("--repo-root", type=Path, default=Path.cwd())
+    repair_server_parser.add_argument("--python-version", default=None)
+    repair_server_parser.add_argument("--free-threaded", action="store_true", default=None)
+    repair_server_parser.add_argument("--platform", default=None)
+    repair_server_parser.add_argument("--rust-target", default=None)
+    repair_server_parser.add_argument("--delocate-archs", default=None)
+
+    return parser.parse_args(argv)
 
 
 if __name__ == "__main__":

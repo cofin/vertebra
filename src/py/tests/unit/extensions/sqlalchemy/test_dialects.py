@@ -2216,8 +2216,21 @@ async def test_duckdb_sqlalchemy21_real_execution() -> None:
         assert "duck_sync_items" in reflected.tables
         assert "duck_sync_parents" in reflected.tables
 
-        with pytest.raises(NotImplementedError):
-            inspector.get_check_constraints("duck_sync_items")
+        assert inspector.get_check_constraints("duck_sync_items") == []
+
+        checked_tbl = Table(
+            "duck_checked_items",
+            MetaData(),
+            Column("id", Integer, primary_key=True, autoincrement=False),
+            Column("qty", Integer, CheckConstraint("qty >= 0", name="ck_duck_qty_nonneg")),
+        )
+        with sync_engine.begin() as conn:
+            checked_tbl.metadata.create_all(conn)
+        inspector.clear_cache()
+        checks = inspector.get_check_constraints("duck_checked_items")
+        assert len(checks) == 1
+        assert "qty" in checks[0]["sqltext"]
+        assert "0" in checks[0]["sqltext"]
     finally:
         sync_engine.dispose()
 

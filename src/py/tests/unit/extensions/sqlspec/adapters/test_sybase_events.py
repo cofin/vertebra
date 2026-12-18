@@ -315,3 +315,12 @@ def test_sybase_package_lazy_exports_and_unknown_attribute() -> None:
     unknown_name = "NonExistentSybaseSymbol"
     with pytest.raises(AttributeError):
         getattr(sybase_pkg, unknown_name)
+
+
+def test_sybase_litestar_store_delete_all_uses_delete_from() -> None:
+    """SybaseLitestarStore._delete_all_query uses DELETE FROM so transactional deletes succeed on SAP ASE."""
+    store = SybaseLitestarStore(SybaseSyncConfig(connection_instance=RecordingSyncConn()))
+    sql, params = store._delete_all_query()
+    assert sql.startswith("DELETE FROM ")
+    assert "TRUNCATE TABLE" not in sql
+    assert params == ()

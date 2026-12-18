@@ -17,23 +17,7 @@ const SLOT_ACTIVE: u8 = 2;
 const SLOT_UNLINKING: u8 = 3;
 
 #[cfg(windows)]
-fn is_windows_temp_vtb_path(name: &str) -> bool {
-    if name.contains('\0') {
-        return false;
-    }
-    let path = std::path::Path::new(name);
-    let Some(file_name) = path.file_name().and_then(|f| f.to_str()) else {
-        return false;
-    };
-    let Some(rest) = file_name.strip_prefix("vtb-") else {
-        return false;
-    };
-    if rest.is_empty() || rest.contains('/') || rest.contains('\\') {
-        return false;
-    }
-    path.parent()
-        .is_some_and(|parent| parent == std::env::temp_dir().as_path())
-}
+use crate::shm::is_windows_temp_vtb_path;
 
 fn is_valid_owned_name(name: &str) -> bool {
     let raw = name.as_bytes();

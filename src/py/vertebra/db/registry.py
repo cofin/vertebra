@@ -178,19 +178,6 @@ class _RegistryPoolRoute:
         self.cursor = 0
 
 
-def _config_url_hint(
-    raw: AnyDatabaseConfig | BaseDatabaseConfig | str,
-    cfg: AnyDatabaseConfig | BaseDatabaseConfig,
-) -> str:
-    """Extract a stable URL or DSN hint from raw pool input or its parsed config."""
-    if isinstance(raw, str):
-        return raw
-    url = getattr(cfg, "url", None)
-    if url:
-        return str(url)
-    return str(getattr(cfg, "effective_direct_dsn", "") or "")
-
-
 class DatabaseRegistry:
     """Named registry of configured database, cache, analytics, and cloud dialer instances."""
 
@@ -744,6 +731,19 @@ def provide_driver(
         return reg.get_shared_sync_driver(name_or_config) if sync else reg.get_shared_driver(name_or_config)
     msg = f"Unsupported driver target: {type(name_or_config)!r}"
     raise TypeError(msg)
+
+
+def _config_url_hint(
+    raw: AnyDatabaseConfig | BaseDatabaseConfig | str,
+    cfg: AnyDatabaseConfig | BaseDatabaseConfig,
+) -> str:
+    """Extract a stable URL or DSN hint from raw pool input or its parsed config."""
+    if isinstance(raw, str):
+        return raw
+    url = getattr(cfg, "url", None)
+    if url:
+        return str(url)
+    return str(getattr(cfg, "effective_direct_dsn", "") or "")
 
 
 _BROKER_ATTACH_ERRORS: Final = (OSError, RuntimeError, TimeoutError, ValueError)

@@ -5,6 +5,7 @@ import os
 import uuid
 from collections.abc import Mapping
 from typing import Any, cast
+from urllib.parse import quote
 
 import django
 import pytest
@@ -31,23 +32,31 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from vertebra.extensions.django.db.backends.bigquery import DatabaseWrapper as BigQueryDatabaseWrapper
 from vertebra.extensions.django.db.backends.spanner import DatabaseWrapper as SpannerDatabaseWrapper
+from vertebra.extensions.sqlalchemy.dialects import register_sqlalchemy_dialects
 from vertebra.extensions.sqlalchemy.dialects.bigquery import AsyncBigQueryDialect, SyncBigQueryDialect
 from vertebra.extensions.sqlalchemy.dialects.spanner import AsyncSpannerDialect, SyncSpannerDialect
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
 
-if not settings.configured:
-    settings.configure(
-        INSTALLED_APPS=["vertebra.extensions.django"],
-        TASKS={"default": {"BACKEND": "vertebra.extensions.django.tasks.TaskBackend"}},
-    )
-if not apps.ready:
-    django.setup()
-
 _DOCKER_ENV = "VERTEBRA_CONFORMANCE_DOCKER"
 _CONFORMANCE_ENGINES_ENV = "VERTEBRA_CONFORMANCE_ENGINES"
 _LIVE_SPANNER_ENV = "VERTEBRA_LIVE_SPANNER"
 _LIVE_BIGQUERY_ENV = "VERTEBRA_LIVE_BIGQUERY"
+
+
+@pytest.fixture(autouse=True)
+def _ensure_django_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Configure Django with ``USE_TZ=True`` on demand rather than at module import time."""
+    if not settings.configured:
+        settings.configure(
+            INSTALLED_APPS=["vertebra.extensions.django"],
+            TASKS={"default": {"BACKEND": "vertebra.extensions.django.tasks.TaskBackend"}},
+            USE_TZ=True,
+        )
+    if not apps.ready:
+        django.setup()
+    if not settings.USE_TZ:
+        monkeypatch.setattr(settings, "USE_TZ", True)
 
 
 def _requested_conformance_engines(environ: Mapping[str, str] | None = None) -> frozenset[str]:
@@ -403,3 +412,172 @@ def test_bigquery_django_backend_emulator_roundtrip(live_bigquery_service: BigQu
                 cursor.close()
     finally:
         wrapper.close()
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, None),
+        ({"VERTEBRA_LIVE_BIGQUERY": "1"}, None),
+        (
+            {"VERTEBRA_LIVE_BIGQUERY": "1", "VERTEBRA_BIGQUERY_PROJECT": "proj", "VERTEBRA_BIGQUERY_DATASET": "ds"},
+            "bigquery+vtb://proj/ds",
+        ),
+        (
+            {
+                "BIGQUERY_EMULATOR_HOST": "localhost:9050",
+                "VERTEBRA_BIGQUERY_PROJECT": "emu",
+                "VERTEBRA_BIGQUERY_DATASET": "d",
+            },
+            "bigquery+vtb://emu/d?rest_endpoint=http%3A%2F%2Flocalhost%3A9050",
+        ),
+        (
+            {"VERTEBRA_CONFORMANCE_BIGQUERY_DSN": "bigquery://cfg-proj/cfg-ds"},
+            "bigquery+vtb://cfg-proj/cfg-ds",
+        ),
+    ],
+)
+def test_resolve_bigquery_live_url(env: dict[str, str], expected: str | None) -> None:
+    """Verify BigQuery live URL resolver honors conformance DSN, emulator host, and live env vars."""
+    assert _resolve_bigquery_live_url(env) == expected
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, None),
+        ({"VERTEBRA_LIVE_SPANNER": "1", "VERTEBRA_SPANNER_PROJECT": "proj"}, None),
+        (
+            {
+                "VERTEBRA_LIVE_SPANNER": "1",
+                "VERTEBRA_SPANNER_PROJECT": "proj",
+                "VERTEBRA_SPANNER_INSTANCE": "inst",
+                "VERTEBRA_SPANNER_DATABASE": "db",
+            },
+            "spanner+vtb://proj/inst/db",
+        ),
+        (
+            {"SPANNER_EMULATOR_HOST": "localhost:9010"},
+            "spanner+vtb://test-project/test-instance/test-database?endpoint=http%3A%2F%2Flocalhost%3A9010",
+        ),
+        (
+            {"VERTEBRA_CONFORMANCE_SPANNER_DSN": "spanner://cfg-p/cfg-i/cfg-d"},
+            "spanner+vtb://cfg-p/cfg-i/cfg-d",
+        ),
+    ],
+)
+def test_resolve_spanner_live_url(env: dict[str, str], expected: str | None) -> None:
+    """Verify Spanner live URL resolver honors conformance DSN, emulator host, and live env vars."""
+    assert _resolve_spanner_live_url(env) == expected
+
+
+@pytest.mark.live_cloud
+@pytest.mark.driver_engine("bigquery")
+def test_bigquery_live_roundtrip_and_reflection() -> None:
+    """Verify live BigQuery round-trip execution and INFORMATION_SCHEMA reflection when opted in."""
+    dsn = _resolve_bigquery_live_url()
+    if dsn is None:
+        pytest.skip(
+            "Live BigQuery integration test requires VERTEBRA_CONFORMANCE_BIGQUERY_DSN, "
+            "BIGQUERY_EMULATOR_HOST, or VERTEBRA_LIVE_BIGQUERY=1 with VERTEBRA_BIGQUERY_PROJECT"
+        )
+    _ensure_native_extension("vertebra._bigquery", "bigquery", "bigquery")
+    register_sqlalchemy_dialects()
+    engine = create_engine(dsn)
+    try:
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT 1").scalar() == 1
+        inspector = sa_inspect(engine)
+        assert isinstance(inspector.get_schema_names(), list)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.live_cloud
+@pytest.mark.driver_engine("spanner")
+def test_spanner_live_roundtrip_and_reflection() -> None:
+    """Verify live Spanner GoogleSQL round-trip execution and INFORMATION_SCHEMA reflection when opted in."""
+    dsn = _resolve_spanner_live_url()
+    if dsn is None:
+        pytest.skip(
+            "Live Spanner integration test requires VERTEBRA_CONFORMANCE_SPANNER_DSN, "
+            "SPANNER_EMULATOR_HOST, or VERTEBRA_LIVE_SPANNER=1 with project/instance/database env vars"
+        )
+    _ensure_native_extension("vertebra._spanner", "spanner", "spanner")
+    register_sqlalchemy_dialects()
+    engine = create_engine(dsn)
+    try:
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT 1").scalar() == 1
+        inspector = sa_inspect(engine)
+        assert isinstance(inspector.get_table_names(), list)
+    finally:
+        engine.dispose()
+
+
+def _resolve_bigquery_live_url(environ: Mapping[str, str] | None = None) -> str | None:
+    """Resolve the opt-in live or emulator BigQuery SQLAlchemy URL from environment variables."""
+    env = os.environ if environ is None else environ
+    conformance_dsn = env.get("VERTEBRA_CONFORMANCE_BIGQUERY_DSN", "").strip()
+    if conformance_dsn:
+        if conformance_dsn.startswith("bigquery://"):
+            return "bigquery+vtb://" + conformance_dsn[len("bigquery://") :]
+        if conformance_dsn.startswith("bq://"):
+            return "bigquery+vtb://" + conformance_dsn[len("bq://") :]
+        return conformance_dsn
+    emulator_host = env.get("BIGQUERY_EMULATOR_HOST", "").strip()
+    if emulator_host:
+        endpoint = emulator_host if emulator_host.startswith(("http://", "https://")) else f"http://{emulator_host}"
+        project = (
+            env.get("VERTEBRA_BIGQUERY_PROJECT", "").strip()
+            or env.get("GOOGLE_CLOUD_PROJECT", "").strip()
+            or "test-project"
+        )
+        dataset = env.get("VERTEBRA_BIGQUERY_DATASET", "").strip()
+        path = f"{project}/{dataset}" if dataset else project
+        return f"bigquery+vtb://{path}?rest_endpoint={quote(endpoint, safe='')}"
+    if env.get("VERTEBRA_LIVE_BIGQUERY") == "1" and env.get("VERTEBRA_BIGQUERY_PROJECT", "").strip():
+        project = env["VERTEBRA_BIGQUERY_PROJECT"].strip()
+        dataset = env.get("VERTEBRA_BIGQUERY_DATASET", "").strip()
+        return f"bigquery+vtb://{project}/{dataset}" if dataset else f"bigquery+vtb://{project}"
+    return None
+
+
+def _resolve_spanner_live_url(environ: Mapping[str, str] | None = None) -> str | None:
+    """Resolve the opt-in live or emulator Spanner SQLAlchemy URL from environment variables."""
+    env = os.environ if environ is None else environ
+    conformance_dsn = env.get("VERTEBRA_CONFORMANCE_SPANNER_DSN", "").strip()
+    if conformance_dsn:
+        if conformance_dsn.startswith("spanner://"):
+            return "spanner+vtb://" + conformance_dsn[len("spanner://") :]
+        return conformance_dsn
+    emulator_host = env.get("SPANNER_EMULATOR_HOST", "").strip()
+    if emulator_host:
+        endpoint = emulator_host if emulator_host.startswith(("http://", "https://")) else f"http://{emulator_host}"
+        project = (
+            env.get("VERTEBRA_SPANNER_PROJECT", "").strip()
+            or env.get("GOOGLE_CLOUD_PROJECT", "").strip()
+            or "test-project"
+        )
+        instance = (
+            env.get("VERTEBRA_SPANNER_INSTANCE", "").strip()
+            or env.get("SPANNER_INSTANCE_ID", "").strip()
+            or "test-instance"
+        )
+        database = (
+            env.get("VERTEBRA_SPANNER_DATABASE", "").strip()
+            or env.get("SPANNER_DATABASE_ID", "").strip()
+            or "test-database"
+        )
+        return f"spanner+vtb://{project}/{instance}/{database}?endpoint={quote(endpoint, safe='')}"
+    if (
+        env.get("VERTEBRA_LIVE_SPANNER") == "1"
+        and env.get("VERTEBRA_SPANNER_PROJECT", "").strip()
+        and env.get("VERTEBRA_SPANNER_INSTANCE", "").strip()
+        and env.get("VERTEBRA_SPANNER_DATABASE", "").strip()
+    ):
+        project = env["VERTEBRA_SPANNER_PROJECT"].strip()
+        instance = env["VERTEBRA_SPANNER_INSTANCE"].strip()
+        database = env["VERTEBRA_SPANNER_DATABASE"].strip()
+        return f"spanner+vtb://{project}/{instance}/{database}"
+    return None

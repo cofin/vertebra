@@ -834,7 +834,7 @@ fn test_shm_cache_arena_slot_with_out_of_range_ticket_or_length_reads_as_absent(
     assert_eq!(cache.get(b"large").as_deref(), Some(&large[..]));
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn test_shm_cache_named_cross_handle_attach_adopts_creator_limits() {
     let name_large = unique_test_shm_name("test-shm-large");
@@ -858,6 +858,7 @@ fn test_shm_cache_named_cross_handle_attach_adopts_creator_limits() {
         attacher.get(b"shared:large").as_deref(),
         Some(&large_val[..])
     );
+    drop(attacher);
     creator.unlink();
 
     // Reverse direction: inline-only creator, large-value attacher adopts creator's 856B limit.
@@ -877,6 +878,7 @@ fn test_shm_cache_named_cross_handle_attach_adopts_creator_limits() {
     assert_eq!(large_attacher.arena_bytes(), 0);
     assert_eq!(large_attacher.get(b"small").as_deref(), Some(&b"ok"[..]));
     assert!(!large_attacher.set(b"too-big", &vec![1u8; 1024], None));
+    drop(large_attacher);
     inline_creator.unlink();
 }
 
@@ -1173,4 +1175,87 @@ fn test_shm_cache_concurrent_touch_and_arena_reclamation_no_corruption() {
     for h in touchers {
         h.join().expect("toucher thread panicked");
     }
+}
+
+#[test]
+fn test_shm_cache_arena_dead_owner_lock_recovery_and_seq_wrap() {
+    let cap = 64u32;
+    let max_val = 4096usize;
+    let arena_bytes = 16_384usize;
+    let region = ShmRegion::create(SharedCache::required_size(cap, arena_bytes)).unwrap();
+    let cache =
+        SharedCache::from_region_at_offset(Arc::new(region), 0, cap, max_val, arena_bytes, true)
+            .unwrap();
+
+    // Seed arena_lock with a dead PID and verify ArenaLockGuard steals it cleanly.
+    let dead_pid: u32 = 0x3FFF_FFFE;
+    assert!(!crate::shm::is_pid_alive(dead_pid));
+    cache.header().arena_lock.store(dead_pid, Ordering::Release);
+    let payload = vec![0x77u8; 4096];
+    assert!(cache.set(b"recovered:key", &payload, None));
+    assert_eq!(cache.get(b"recovered:key").as_deref(), Some(&payload[..]));
+
+    // Simulate a persistently busy (crashed writer) unrelated slot and verify reclamation skips it.
+    let busy_idx = (0..cache.capacity() as usize)
+        .find(|&i| cache.slot(i).seq.load(Ordering::Acquire) == 0)
+        .unwrap();
+    cache.slot(busy_idx).seq.store(3, Ordering::Release);
+    for i in 0..6u8 {
+        let key = format!("skip-busy:{i}");
+        assert!(cache.set(key.as_bytes(), &vec![i.wrapping_add(1); 4096], None));
+    }
+    cache.slot(busy_idx).seq.store(4, Ordering::Release);
+
+    // Simulate arena_alloc_seq reaching u32::MAX and verify epoch wrap resets cleanly.
+    cache
+        .header()
+        .arena_alloc_seq
+        .store(u64::from(u32::MAX), Ordering::Release);
+    let post_wrap = vec![0x9Au8; 4096];
+    assert!(cache.set(b"post:wrap", &post_wrap, None));
+    assert_eq!(cache.get(b"post:wrap").as_deref(), Some(&post_wrap[..]));
+    assert_eq!(cache.header().arena_alloc_seq.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn test_shm_cache_arena_concurrent_add_duplicate_no_spurious_eviction() {
+    use std::sync::Barrier;
+
+    let cap = 64u32;
+    let max_val = 4096usize;
+    let arena_bytes = 16_384usize;
+    let region = ShmRegion::create(SharedCache::required_size(cap, arena_bytes)).unwrap();
+    let cache = Arc::new(
+        SharedCache::from_region_at_offset(Arc::new(region), 0, cap, max_val, arena_bytes, true)
+            .unwrap(),
+    );
+
+    // Fill the 16 KiB arena with 4 live entries.
+    for i in 0..4u8 {
+        let k = format!("seed:{i}");
+        assert!(cache.set(k.as_bytes(), &vec![i + 1; 4096], None));
+    }
+    assert_eq!(cache.stats().evictions, 0);
+
+    // Four threads race to `add` the same large key with `evict = true`.
+    // Only the single winner may evict one live entry; losers must observe the winner under
+    // `arena_lock` and cause zero extra evictions.
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for tid in 0..4u8 {
+        let c = Arc::clone(&cache);
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let val = vec![0xC0 + tid; 4096];
+            b.wait();
+            c.add(b"race:dup", &val, None, true)
+        }));
+    }
+    let winners: usize = handles
+        .into_iter()
+        .map(|h| usize::from(h.join().unwrap()))
+        .sum();
+    assert_eq!(winners, 1);
+    assert_eq!(cache.stats().evictions, 1);
+    assert!(cache.get(b"race:dup").is_some());
 }

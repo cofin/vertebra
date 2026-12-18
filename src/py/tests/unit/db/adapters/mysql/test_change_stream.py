@@ -803,3 +803,51 @@ def test_mysql_cas_conflict_and_midbatch_error_leave_cursor_and_feed_clean() -> 
         bad_src.poll_once()
     assert bad_src.replay_since(0) == []
     assert bad_src.checkpoint is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mysql_stream_crash_before_ack_preserves_at_least_once_checkpoint(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Consumer exception during stream() must not commit the unconsumed binlog checkpoint."""
+    cfg = MySQLChangeConfig(
+        log_file="mysql-bin.000001",
+        start_position=4,
+        poll_interval_seconds=0.0,
+        stream_key=f"mysql:crash:{mode}",
+    )
+    cp_store = MemoryMySQLCheckpointStore()
+    row = {
+        "Log_name": "mysql-bin.000001",
+        "Pos": 4,
+        "Event_type": "Write_rows",
+        "Server_id": 1,
+        "End_log_pos": 150,
+        "Info": "row 1",
+    }
+
+    if mode == "sync":
+        src = SyncMySQLChangeStreamSource(_RecordingSyncMySQLStandIn([[row]]), cfg, checkpoint_store=cp_store)
+        with pytest.raises(RuntimeError, match="consumer boom"):
+            for _event in src.stream():
+                raise RuntimeError("consumer boom")
+        assert cp_store.load(cfg.stream_key) is None
+        resumed = SyncMySQLChangeStreamSource(_RecordingSyncMySQLStandIn([[row]]), cfg, checkpoint_store=cp_store)
+        replayed = resumed.poll_once()
+        assert len(replayed) == 1
+        saved = cp_store.load(cfg.stream_key)
+        assert saved is not None
+        assert saved.position == 150
+    else:
+        asrc = AsyncMySQLChangeStreamSource(_RecordingAsyncMySQLStandIn([[row]]), cfg, checkpoint_store=cp_store)
+        with pytest.raises(RuntimeError, match="consumer boom"):
+            async for _event in asrc.stream():
+                raise RuntimeError("consumer boom")
+        assert cp_store.load(cfg.stream_key) is None
+        aresumed = AsyncMySQLChangeStreamSource(_RecordingAsyncMySQLStandIn([[row]]), cfg, checkpoint_store=cp_store)
+        replayed = await aresumed.poll_once()
+        assert len(replayed) == 1
+        saved = cp_store.load(cfg.stream_key)
+        assert saved is not None
+        assert saved.position == 150

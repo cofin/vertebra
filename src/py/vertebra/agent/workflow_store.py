@@ -116,13 +116,6 @@ _SUPPORTED_CACHE_SCHEMES = frozenset(
 )
 
 
-def _compute_expires_at_ms(now_ms: int, ttl_seconds: float | None) -> int | None:
-    if ttl_seconds is None:
-        return None
-    validated = require_non_negative_finite(ttl_seconds, "ttl_seconds")
-    return now_ms + int(validated * 1000)
-
-
 class StoredCheckpoint(msgspec.Struct, frozen=True, kw_only=True):
     """One consistent revision of a run: its state document, per-step outputs, and plan document."""
 
@@ -613,6 +606,13 @@ class CacheWorkflowCheckpointStore:
             msg = "Stored checkpoint revision must be >= 1"
             raise msgspec.ValidationError(msg)
         return checkpoint
+
+
+def _compute_expires_at_ms(now_ms: int, ttl_seconds: float | None) -> int | None:
+    if ttl_seconds is None:
+        return None
+    validated = require_non_negative_finite(ttl_seconds, "ttl_seconds")
+    return now_ms + int(validated * 1000)
 
 
 def _validate_cache_scheme(scheme: str) -> None:

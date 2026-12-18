@@ -3,6 +3,7 @@
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from typing import Any
 
+import anyio
 import pytest
 
 from vertebra._vertebra import InterfaceError, OperationalError, SerializationFailure
@@ -733,3 +734,155 @@ async def test_mongodb_async_source_supports_non_coroutine_awaitable_store_and_l
         MongoDBCheckpoint(stream_key="mongodb:appdb:orders", resume_token={}, next_event_id=1)
     with pytest.raises(ValueError, match="next_event_id"):
         MongoDBCheckpoint(stream_key="mongodb:appdb:orders", resume_token={"_data": "t1"}, next_event_id=True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mongodb_stream_crash_before_yield_ack_preserves_checkpoint(mode: str) -> None:
+    """Consumer exception while handling a streamed event must not save its resume token."""
+    doc1 = _make_change_doc("tok-1", "insert", full_document={"_id": "1"})
+    doc2 = _make_change_doc("tok-2", "update", full_document={"_id": "2"})
+    store = MemoryMongoDBCheckpointStore()
+    cfg = MongoDBChangeConfig(
+        collection="orders", database="appdb", reconnect_backoff_seconds=0.0, max_reconnect_backoff_seconds=0.0
+    )
+
+    if mode == "sync":
+        src = SyncMongoDBChangeStreamSource(
+            _FakeSyncAggregateDriver([_FakeSyncCursor([doc1, doc2])]),
+            cfg,
+            checkpoint_store=store,
+        )
+        seen: list[str] = []
+        with pytest.raises(RuntimeError, match="consumer boom"):
+            for evt in src.stream():
+                seen.append(evt.operation)
+                if len(seen) == 2:
+                    raise RuntimeError("consumer boom")
+        saved = store.load(src.stream_key)
+        assert saved is not None
+        assert saved.resume_token == {"_data": "tok-1"}
+        resumed = SyncMongoDBChangeStreamSource(
+            _FakeSyncAggregateDriver([_FakeSyncCursor([doc2])]),
+            cfg,
+            checkpoint_store=store,
+        )
+        assert resumed.build_pipeline()[0]["$changeStream"]["resumeAfter"] == {"_data": "tok-1"}
+    else:
+        asrc = AsyncMongoDBChangeStreamSource(
+            _FakeAsyncAggregateDriver([_FakeAsyncCursor([doc1, doc2])]),
+            cfg,
+            checkpoint_store=store,
+        )
+        seen = []
+        with pytest.raises(RuntimeError, match="consumer boom"):
+            async for evt in asrc.stream():
+                seen.append(evt.operation)
+                if len(seen) == 2:
+                    raise RuntimeError("consumer boom")
+        saved = store.load(asrc.stream_key)
+        assert saved is not None
+        assert saved.resume_token == {"_data": "tok-1"}
+        aresumed_driver = _FakeAsyncAggregateDriver([_FakeAsyncCursor([doc2])])
+        aresumed = AsyncMongoDBChangeStreamSource(
+            aresumed_driver,
+            cfg,
+            checkpoint_store=store,
+        )
+        replayed = await aresumed.poll_once()
+        assert len(replayed) == 1
+        assert aresumed_driver.calls[0]["pipeline"][0]["$changeStream"]["resumeAfter"] == {"_data": "tok-1"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mongodb_invalidate_event_resumes_with_start_after(mode: str) -> None:
+    """Invalidate events switch the next reconnect pipeline from resumeAfter to startAfter."""
+    inv_doc = {"_id": {"_data": "inv-tok"}, "operationType": "invalidate"}
+    next_doc = _make_change_doc("after-tok", "insert", full_document={"_id": "3"})
+    cfg = MongoDBChangeConfig(
+        collection="orders",
+        database="appdb",
+        reconnect=True,
+        max_reconnect_attempts=2,
+        reconnect_backoff_seconds=0.0,
+        max_reconnect_backoff_seconds=0.0,
+    )
+    if mode == "sync":
+        driver = _FakeSyncAggregateDriver(
+            [
+                _FakeSyncCursor([inv_doc, OperationalError("cursor invalidated")]),
+                _FakeSyncCursor([next_doc]),
+            ]
+        )
+        src = SyncMongoDBChangeStreamSource(driver, cfg)
+        events = list(src.stream())
+        calls = driver.calls
+    else:
+        adriver = _FakeAsyncAggregateDriver(
+            [
+                _FakeAsyncCursor([inv_doc, OperationalError("cursor invalidated")]),
+                _FakeAsyncCursor([next_doc]),
+            ]
+        )
+        asrc = AsyncMongoDBChangeStreamSource(adriver, cfg)
+        events = [evt async for evt in asrc.stream()]
+        calls = adriver.calls
+
+    assert [e.operation for e in events] == ["invalidate", "insert"]
+    cs_opt = calls[1]["pipeline"][0]["$changeStream"]
+    assert cs_opt["startAfter"] == {"_data": "inv-tok"}
+    assert "resumeAfter" not in cs_opt
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mongodb_reconnect_exponential_backoff_bounded_and_resets(
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transient reconnects sleep with bounded exponential backoff and reset after a successful event."""
+    delays: list[float] = []
+    cfg = MongoDBChangeConfig(
+        collection="orders",
+        database="appdb",
+        reconnect=True,
+        max_reconnect_attempts=4,
+        reconnect_backoff_seconds=0.1,
+        max_reconnect_backoff_seconds=0.25,
+    )
+    doc1 = _make_change_doc("tok-1", "insert")
+    doc2 = _make_change_doc("tok-2", "update")
+    if mode == "sync":
+        monkeypatch.setattr("vertebra.db.adapters.mongodb.change_stream.time.sleep", lambda d: delays.append(d))
+        driver = _FakeSyncAggregateDriver(
+            [
+                OperationalError("e1"),
+                OperationalError("e2"),
+                OperationalError("e3"),
+                _FakeSyncCursor([doc1, OperationalError("e4")]),
+                _FakeSyncCursor([doc2]),
+            ]
+        )
+        src = SyncMongoDBChangeStreamSource(driver, cfg)
+        events = list(src.stream())
+    else:
+
+        async def _fake_sleep(d: float) -> None:
+            delays.append(d)
+
+        monkeypatch.setattr(anyio, "sleep", _fake_sleep)
+        adriver = _FakeAsyncAggregateDriver(
+            [
+                OperationalError("e1"),
+                OperationalError("e2"),
+                OperationalError("e3"),
+                _FakeAsyncCursor([doc1, OperationalError("e4")]),
+                _FakeAsyncCursor([doc2]),
+            ]
+        )
+        asrc = AsyncMongoDBChangeStreamSource(adriver, cfg)
+        events = [evt async for evt in asrc.stream()]
+
+    assert len(events) == 2
+    assert delays == [0.1, 0.2, 0.25, 0.1]

@@ -4,21 +4,42 @@ Vertebra supports Python 3.12 through 3.15, including free-threaded builds, on L
 
 ## Install the Python Package
 
+`vertebra-core` installs the slim runtime and database base (`anyio>=4.0` and `msgspec>=0.23.0`). Install `vertebra-core[server]` to add `vertebra-server` (the HTTP server binary, web framework, and agent runtime), or `vertebra-core[cli]` to include the `vtb` CLI dependencies (`vertebra-server`, `pyyaml`, `rich`, and `rich-click`).
+
 === "uv"
     ```bash
-    uv add vertebra-core
+    uv add "vertebra-core[server]"
     ```
 === "pip"
     ```bash
-    pip install vertebra-core
+    pip install "vertebra-core[server]"
     ```
 === "pdm"
     ```bash
-    pdm add vertebra-core
+    pdm add "vertebra-core[server]"
     ```
 === "poetry"
     ```bash
-    poetry add vertebra-core
+    poetry add "vertebra-core[server]"
+    ```
+
+For CLI tooling (`vtb`), install the `cli` extra:
+
+=== "uv"
+    ```bash
+    uv add "vertebra-core[cli]"
+    ```
+=== "pip"
+    ```bash
+    pip install "vertebra-core[cli]"
+    ```
+=== "pdm"
+    ```bash
+    pdm add "vertebra-core[cli]"
+    ```
+=== "poetry"
+    ```bash
+    poetry add "vertebra-core[cli]"
     ```
 
 Verify the `vtb` CLI is available:
@@ -27,11 +48,11 @@ Verify the `vtb` CLI is available:
 vtb --help
 ```
 
-Prebuilt wheels include the `vertebra-server` binary. On Linux and macOS, the packaged server requires a shared `libpython` build (provided by `uv python install` and most system Python builds) unless you point `VERTEBRA_SERVER_BINARY` to a custom binary.
+Prebuilt `vertebra-server` wheels include the `vertebra-server` binary. On Linux and macOS, the packaged server requires a shared `libpython` build (provided by `uv python install` and most system Python builds) unless you point `VERTEBRA_SERVER_BINARY` to a custom binary.
 
 ## Optional Extras
 
-The base package keeps dependencies small (`anyio`, `msgspec`, `pyyaml`, `rich`, `rich-click`). Add extras for the drivers and tools Vertebra runs for you.
+The base `vertebra-core` package depends only on `anyio` and `msgspec`. Add `server` or `cli` for the HTTP server, web framework, and CLI, and add extras for the drivers and tools Vertebra runs for you.
 
 ### Databases & Caches
 
@@ -43,6 +64,10 @@ The base package keeps dependencies small (`anyio`, `msgspec`, `pyyaml`, `rich`,
 | `oracle` | Oracle driver (no Instant Client required) |
 | `mssql` | SQL Server driver |
 | `duckdb` | DuckDB driver |
+| `databricks` | Databricks SQL driver |
+| `db2` | IBM Db2 driver |
+| `mongodb` | MongoDB driver |
+| `sybase` | SAP ASE (Sybase) driver |
 | `bigquery` | Google BigQuery driver |
 | `spanner` | Google Cloud Spanner driver |
 | `redis` | Redis RESP3 driver |

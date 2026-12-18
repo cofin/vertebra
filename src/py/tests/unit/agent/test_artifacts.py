@@ -699,3 +699,58 @@ async def test_from_target_preserves_timeout_and_closes_only_owned_store() -> No
     await owned_service.aclose()
     with pytest.raises(RuntimeError, match="closed"):
         await owned_service.store.exists("artifacts/any")
+
+
+@pytest.mark.anyio
+async def test_artifact_percent_encoded_urls_and_reserved_names(tmp_path: Path) -> None:
+    """Percent-encoded scopes are re-encoded for HTTP/cloud URLs, kept raw for file://, and reserved names rejected."""
+    backing = AsyncObjectStore("memory://")
+    gcs_template = AsyncObjectStore(GCSConfig(bucket="bkt-enc"))
+    gcs_service = AgentArtifactService(
+        cast("AsyncObjectStore", _DelegatingSchemeStore(backing, gcs_template)),
+        owns_store=False,
+    )
+    meta = await gcs_service.save_artifact(
+        "report.txt",
+        b"data",
+        app_name="my-app",
+        owner="alice@example.com",
+        session_id="sess/1",
+    )
+    auth_url = await gcs_service.get_authenticated_url(
+        "report.txt",
+        app_name="my-app",
+        owner="alice@example.com",
+        session_id="sess/1",
+    )
+    assert "alice%40example.com" in meta.storage_key
+    assert "alice%2540example.com" in auth_url
+    assert "sess%252F1" in auth_url
+
+    local_store = AsyncObjectStore(LocalConfig(root=str(tmp_path)))
+    local_service = AgentArtifactService(local_store, owns_store=True)
+    try:
+        local_meta = await local_service.save_artifact(
+            "report.txt",
+            b"local-data",
+            app_name="my-app",
+            owner="alice@example.com",
+            session_id="s1",
+        )
+        file_url = await local_service.get_authenticated_url(
+            "report.txt",
+            app_name="my-app",
+            owner="alice@example.com",
+            session_id="s1",
+        )
+        assert file_url.startswith("file://")
+        assert local_meta.storage_key in file_url
+        assert "alice%2540example.com" not in file_url
+
+        with pytest.raises(ValueError, match="reserved"):
+            await local_service.save_artifact("x.txt", b"1", app_name="_reservations", owner="alice", session_id="s1")
+        with pytest.raises(ValueError, match="reserved"):
+            await local_service.save_artifact("foo/v0", b"1", app_name="my-app", owner="alice", session_id="s1")
+    finally:
+        await local_service.aclose()
+        await backing.aclose()

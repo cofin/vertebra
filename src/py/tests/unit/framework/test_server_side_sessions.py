@@ -1,6 +1,7 @@
 """Unit tests for Session, ServerSideSessionConfig, ServerSideSessionMiddleware, and SessionPlugin."""
 
 import asyncio
+import threading
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, cast
 
@@ -1102,3 +1103,86 @@ def test_kv_session_store_rejects_invalid_lease_config(kwargs: dict[str, Any], e
     """KVSessionStore validates lease TTL, retry attempts, and backoff bounds."""
     with pytest.raises(ImproperConfigurationError, match=error_match):
         KVSessionStore(MemoryStore(), **kwargs)
+
+
+@pytest.mark.anyio
+async def test_kv_session_store_read_only_listing_cas_release_and_cross_loop_locks() -> None:
+    """Verify read-only list_for_account skips write leases, lease release uses atomic CAS when available, and locks are loop-scoped."""
+    now = datetime(2026, 12, 17, 0, 0, tzinfo=UTC)
+
+    def clock() -> datetime:
+        return now
+
+    busy_backend = _AlwaysBusyLeaseKVStore()
+    seed_store = KVSessionStore(_YieldingAtomicKVStore(busy_backend._inner), clock=clock)
+    seeded = _make_auth_session("sid-ro-list", "acct-ro-list", now)
+    await seed_store.create(seeded)
+
+    ro_store = KVSessionStore(busy_backend, clock=clock, lease_max_attempts=1)
+    assert [s.session_id for s in await ro_store.list_for_account("acct-ro-list")] == ["sid-ro-list"]
+
+    class _CasLeaseStore:
+        def __init__(self) -> None:
+            self._inner = MemoryStore()
+            self.cas_deletes: list[tuple[str, bytes]] = []
+
+        async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+            return await self._inner.get(key, renew_for=renew_for)
+
+        async def set(
+            self,
+            key: str,
+            value: str | bytes,
+            expires_in: int | timedelta | None = None,
+        ) -> None:
+            await self._inner.set(key, value, expires_in=expires_in)
+
+        async def set_if_absent(
+            self,
+            key: str,
+            value: str | bytes,
+            expires_in: int | timedelta | None = None,
+        ) -> bool:
+            return await self._inner.set_if_absent(key, value, expires_in=expires_in)
+
+        async def delete(self, key: str) -> None:
+            await self._inner.delete(key)
+
+        async def delete_all(self) -> None:
+            await self._inner.delete_all()
+
+        async def exists(self, key: str) -> bool:
+            return await self._inner.exists(key)
+
+        async def expires_in(self, key: str) -> int | None:
+            return await self._inner.expires_in(key)
+
+        async def delete_if_equal(self, key: str, expected: bytes) -> bool:
+            self.cas_deletes.append((key, expected))
+            if await self._inner.get(key) == expected:
+                await self._inner.delete(key)
+                return True
+            return False
+
+    cas_backend = _CasLeaseStore()
+    cas_store = KVSessionStore(cas_backend, clock=clock)
+    await cas_store.create(_make_auth_session("sid-cas", "acct-cas", now))
+    assert len(cas_backend.cas_deletes) == 1
+    assert cas_backend.cas_deletes[0][0] == cas_store._account_lease_key("acct-cas")
+
+    shared_loop_store = KVSessionStore(MemoryStore(), clock=clock)
+
+    def _run_on_fresh_loop(idx: int) -> None:
+        async def _op() -> None:
+            await shared_loop_store.create(_make_auth_session(f"sid-loop-{idx}", "acct-cross-loop", now))
+
+        anyio.run(_op)
+
+    t1 = threading.Thread(target=_run_on_fresh_loop, args=(1,))
+    t2 = threading.Thread(target=_run_on_fresh_loop, args=(2,))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    listed = await shared_loop_store.list_for_account("acct-cross-loop")
+    assert {item.session_id for item in listed} == {"sid-loop-1", "sid-loop-2"}

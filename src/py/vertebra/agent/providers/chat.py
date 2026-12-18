@@ -39,24 +39,6 @@ _OPENAI_CHAT_SERVICE_TIERS: dict[str, str] = {
 }
 
 
-def _encode_chat_part(part: ContentPart, *, supports_cache: bool) -> dict[str, Any]:
-    if isinstance(part, TextPart):
-        block: dict[str, Any] = {"type": "text", "text": part.text}
-        if supports_cache and part.cache_control == "ephemeral":
-            block["cache_control"] = {"type": "ephemeral"}
-        return block
-    if isinstance(part, BinaryPart):
-        mime = part.mime_type.partition(";")[0].strip().lower()
-        data_uri = f"data:{mime};base64,{base64.b64encode(part.data).decode('ascii')}"
-        if mime.startswith("image/"):
-            return {"type": "image_url", "image_url": {"url": data_uri}}
-        file_obj: dict[str, Any] = {"file_data": data_uri}
-        if part.filename is not None:
-            file_obj["filename"] = part.filename
-        return {"type": "file", "file": file_obj}
-    return {"type": "image_url", "image_url": {"url": part.uri}}
-
-
 class OpenAICompatibleProvider(BatchStreamMixin):
     """Configure one Chat Completions endpoint and its supported wire fields."""
 
@@ -333,43 +315,6 @@ def merge_generation_options(
     return resolve_generation_options(context, generation_options, ctx_options)
 
 
-def _apply_chat_generation_options(
-    payload: dict[str, Any],
-    options: GenerationOptions,
-    *,
-    provider_name: str,
-) -> None:
-    if options.temperature is not None:
-        payload["temperature"] = options.temperature
-    if options.max_tokens is not None:
-        payload["max_tokens"] = options.max_tokens
-    if options.top_p is not None:
-        payload["top_p"] = options.top_p
-    if options.stop_sequences is not None:
-        if options.stop_sequences:
-            payload["stop"] = list(options.stop_sequences)
-        else:
-            payload.pop("stop", None)
-    if options.seed is not None:
-        payload["seed"] = options.seed
-    if options.tool_choice:
-        if options.tool_choice in ("auto", "none", "required"):
-            payload["tool_choice"] = options.tool_choice
-        else:
-            payload["tool_choice"] = {"type": "function", "function": {"name": options.tool_choice}}
-    if options.output_schema is not None:
-        schema_name = options.output_schema.get("title")
-        payload["response_format"] = {
-            "type": "json_schema",
-            "json_schema": {
-                "name": schema_name if isinstance(schema_name, str) and schema_name else "output",
-                "schema": dict(options.output_schema),
-            },
-        }
-    if options.prompt_cache_key and provider_name == "openai":
-        payload["prompt_cache_key"] = options.prompt_cache_key
-
-
 def tool_schema(tool: Tool) -> dict[str, Any]:
     """Build an OpenAI-compatible function tool schema dict for ``tool``."""
     return {
@@ -423,3 +368,58 @@ def _alias_key(message: AgentMessage, aliases: Mapping[str, str]) -> tuple[str, 
     if message.role == "tool" and (call_id := message.tool_call_id) is not None:
         return (aliases.get(call_id, call_id),)
     return ()
+
+
+def _encode_chat_part(part: ContentPart, *, supports_cache: bool) -> dict[str, Any]:
+    if isinstance(part, TextPart):
+        block: dict[str, Any] = {"type": "text", "text": part.text}
+        if supports_cache and part.cache_control == "ephemeral":
+            block["cache_control"] = {"type": "ephemeral"}
+        return block
+    if isinstance(part, BinaryPart):
+        mime = part.mime_type.partition(";")[0].strip().lower()
+        data_uri = f"data:{mime};base64,{base64.b64encode(part.data).decode('ascii')}"
+        if mime.startswith("image/"):
+            return {"type": "image_url", "image_url": {"url": data_uri}}
+        file_obj: dict[str, Any] = {"file_data": data_uri}
+        if part.filename is not None:
+            file_obj["filename"] = part.filename
+        return {"type": "file", "file": file_obj}
+    return {"type": "image_url", "image_url": {"url": part.uri}}
+
+
+def _apply_chat_generation_options(
+    payload: dict[str, Any],
+    options: GenerationOptions,
+    *,
+    provider_name: str,
+) -> None:
+    if options.temperature is not None:
+        payload["temperature"] = options.temperature
+    if options.max_tokens is not None:
+        payload["max_tokens"] = options.max_tokens
+    if options.top_p is not None:
+        payload["top_p"] = options.top_p
+    if options.stop_sequences is not None:
+        if options.stop_sequences:
+            payload["stop"] = list(options.stop_sequences)
+        else:
+            payload.pop("stop", None)
+    if options.seed is not None:
+        payload["seed"] = options.seed
+    if options.tool_choice:
+        if options.tool_choice in ("auto", "none", "required"):
+            payload["tool_choice"] = options.tool_choice
+        else:
+            payload["tool_choice"] = {"type": "function", "function": {"name": options.tool_choice}}
+    if options.output_schema is not None:
+        schema_name = options.output_schema.get("title")
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": schema_name if isinstance(schema_name, str) and schema_name else "output",
+                "schema": dict(options.output_schema),
+            },
+        }
+    if options.prompt_cache_key and provider_name == "openai":
+        payload["prompt_cache_key"] = options.prompt_cache_key

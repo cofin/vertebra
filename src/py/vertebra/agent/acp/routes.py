@@ -143,6 +143,22 @@ class ACPMount:
         if scope_type == "lifespan":
             await self._handle_lifespan(receive, send)
 
+    async def aclose(self) -> None:
+        """Close local HTTP sessions and any owned shared cache resources."""
+        with self._http_sessions_lock:
+            sessions = list(self._http_sessions.values())
+            self._http_sessions.clear()
+        delete_shared = self._http_session_store is None
+        for session in sessions:
+            await self._close_http_session(session, delete_shared=delete_shared)
+        if not self._shared_closed:
+            self._shared_closed = True
+            if self._owned_cache_sse_broker is not None:
+                await anyio.to_thread.run_sync(self._owned_cache_sse_broker.close)
+            if self._http_session_store is not None:
+                await self._http_session_store.aclose()
+        await self.service.aclose()
+
     async def _handle_websocket(self, scope: Mapping[str, Any], receive: _ASGIReceive, send: _ASGISend) -> None:
         first_event = await receive()
         if first_event.get("type") != "websocket.connect":
@@ -622,22 +638,6 @@ class ACPMount:
             self._sse_broker.close_session(session_token)
         await self._flush_shared_sse_broker()
         await self._send_empty(send, 204)
-
-    async def aclose(self) -> None:
-        """Close local HTTP sessions and any owned shared cache resources."""
-        with self._http_sessions_lock:
-            sessions = list(self._http_sessions.values())
-            self._http_sessions.clear()
-        delete_shared = self._http_session_store is None
-        for session in sessions:
-            await self._close_http_session(session, delete_shared=delete_shared)
-        if not self._shared_closed:
-            self._shared_closed = True
-            if self._owned_cache_sse_broker is not None:
-                await anyio.to_thread.run_sync(self._owned_cache_sse_broker.close)
-            if self._http_session_store is not None:
-                await self._http_session_store.aclose()
-        await self.service.aclose()
 
     async def _handle_lifespan(self, receive: _ASGIReceive, send: _ASGISend) -> None:
         while True:

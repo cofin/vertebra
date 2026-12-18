@@ -270,54 +270,6 @@ def map_sybase_exception(exc: BaseException) -> Exception | None:
     return None
 
 
-def _parse_server_host_port(server_value: str) -> tuple[str, int | None]:
-    raw = server_value.strip()
-    if raw.startswith("[") and "]:" in raw:
-        host_part, port_part = raw[1:].split("]:", 1)
-        try:
-            return host_part.strip(), int(port_part.strip())
-        except ValueError:
-            return host_part.strip(), None
-    if raw.count(":") == 1:
-        host_part, port_part = raw.split(":", 1)
-        try:
-            return host_part.strip(), int(port_part.strip())
-        except ValueError:
-            return raw, None
-    return raw, None
-
-
-def _normalize_sybase_aliases(merged: dict[str, Any]) -> None:
-    raw_server = merged.pop("server", None)
-    raw_address = merged.pop("address", None)
-    server_val = raw_server if raw_server is not None else raw_address
-    if isinstance(server_val, str) and server_val.strip() and "host" not in merged:
-        parsed_host, parsed_port = _parse_server_host_port(server_val)
-        if parsed_host:
-            merged["host"] = parsed_host
-        if parsed_port is not None and "port" not in merged:
-            merged["port"] = parsed_port
-
-    for alias, target in _SYBASE_ALIAS_MAP:
-        if alias in merged:
-            alias_val = merged.pop(alias)
-            if target not in merged:
-                merged[target] = alias_val
-
-    if "connect_timeout_ms" not in merged:
-        for timeout_key in ("timeout", "connect_timeout"):
-            val = merged.pop(timeout_key, None)
-            if val is not None:
-                merged["connect_timeout_ms"] = max(1, int(float(val) * 1000))
-                break
-    merged.pop("timeout", None)
-    merged.pop("connect_timeout", None)
-
-    raw_ca_pem = merged.get("ca_pem")
-    if isinstance(raw_ca_pem, str):
-        merged["ca_pem"] = raw_ca_pem.encode("utf-8")
-
-
 def build_connection_config(
     connection_config: Mapping[str, Any] | None = None,
     driver_features: Mapping[str, Any] | None = None,
@@ -365,3 +317,51 @@ def build_connection_config(
     if isinstance(url, str) and url.strip():
         return SybaseConfig.from_url(url.strip(), **cfg_kwargs)
     return SybaseConfig(**cfg_kwargs)
+
+
+def _parse_server_host_port(server_value: str) -> tuple[str, int | None]:
+    raw = server_value.strip()
+    if raw.startswith("[") and "]:" in raw:
+        host_part, port_part = raw[1:].split("]:", 1)
+        try:
+            return host_part.strip(), int(port_part.strip())
+        except ValueError:
+            return host_part.strip(), None
+    if raw.count(":") == 1:
+        host_part, port_part = raw.split(":", 1)
+        try:
+            return host_part.strip(), int(port_part.strip())
+        except ValueError:
+            return raw, None
+    return raw, None
+
+
+def _normalize_sybase_aliases(merged: dict[str, Any]) -> None:
+    raw_server = merged.pop("server", None)
+    raw_address = merged.pop("address", None)
+    server_val = raw_server if raw_server is not None else raw_address
+    if isinstance(server_val, str) and server_val.strip() and "host" not in merged:
+        parsed_host, parsed_port = _parse_server_host_port(server_val)
+        if parsed_host:
+            merged["host"] = parsed_host
+        if parsed_port is not None and "port" not in merged:
+            merged["port"] = parsed_port
+
+    for alias, target in _SYBASE_ALIAS_MAP:
+        if alias in merged:
+            alias_val = merged.pop(alias)
+            if target not in merged:
+                merged[target] = alias_val
+
+    if "connect_timeout_ms" not in merged:
+        for timeout_key in ("timeout", "connect_timeout"):
+            val = merged.pop(timeout_key, None)
+            if val is not None:
+                merged["connect_timeout_ms"] = max(1, int(float(val) * 1000))
+                break
+    merged.pop("timeout", None)
+    merged.pop("connect_timeout", None)
+
+    raw_ca_pem = merged.get("ca_pem")
+    if isinstance(raw_ca_pem, str):
+        merged["ca_pem"] = raw_ca_pem.encode("utf-8")

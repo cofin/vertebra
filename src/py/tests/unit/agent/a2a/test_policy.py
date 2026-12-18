@@ -206,3 +206,18 @@ def test_file_uri_policy_enforces_max_depth() -> None:
         nested = {"child": nested}
     with pytest.raises(FileUriPolicyError, match="depth"):
         policy.sanitize_value(nested, max_depth=3)
+
+
+def test_file_uri_policy_double_encoded_dot_segment_and_metadata_depth() -> None:
+    """FileUriPolicy rejects double-encoded traversal segments and enforces max_depth through metadata."""
+    policy = FileUriPolicy.allow_prefixes("https://cdn.example.com")
+    allowed, reason = policy.check_uri("https://cdn.example.com/public/%252e%252e/secret.txt")
+    assert allowed is False
+    assert reason is not None
+
+    deep_meta: dict[str, Any] = {"leaf": "ok"}
+    for _ in range(4):
+        deep_meta = {"nested": deep_meta}
+    part = TextPart(text="hi", metadata=deep_meta)
+    with pytest.raises(FileUriPolicyError, match="depth"):
+        policy.sanitize_value(part, max_depth=3)

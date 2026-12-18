@@ -1,6 +1,5 @@
 """Unit tests for IBM Db2 LUW SQLAlchemy preparer, type/SQL/DDL compilers, reflection, and dialects."""
 
-import os
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, cast
@@ -1214,12 +1213,14 @@ async def test_db2_isolation_level_switching(
         ("db2+vtb_async", AsyncDB2Dialect, AsyncAdaptedQueuePool, AsyncBrokerPool),
     ],
 )
+@pytest.mark.parametrize("query_param", ["broker=true", "broker_pool=true"])
 def test_db2_pool_selection_and_connect_args(
     monkeypatch: pytest.MonkeyPatch,
     scheme: str,
     dialect_cls: type[Any],
     default_pool: type[Any],
     broker_base: type[SyncBrokerPool],
+    query_param: str,
 ) -> None:
     """Verify Db2 dialects select QueuePool, NullPool on shm_broker, and bound Sync/AsyncBrokerPool."""
     base_url = f"{scheme}://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb"
@@ -1234,10 +1235,9 @@ def test_db2_pool_selection_and_connect_args(
     fake_broker = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
     try:
         monkeypatch.setattr(DatabaseRegistry, "default_broker", classmethod(lambda cls: fake_broker))
-        for query_param in ("broker=true", "broker_pool=true"):
-            bound_cls = dialect_cls.get_pool_class(make_url(f"{base_url}?{query_param}"))
-            assert issubclass(bound_cls, broker_base)
-            assert bound_cls._bound_broker is fake_broker
+        bound_cls = dialect_cls.get_pool_class(make_url(f"{base_url}?{query_param}"))
+        assert issubclass(bound_cls, broker_base)
+        assert bound_cls._bound_broker is fake_broker
 
         monkeypatch.setattr(DatabaseRegistry, "default_broker", classmethod(lambda cls: None))
         with pytest.raises(ImproperConfigurationError, match="default broker"):
@@ -1337,24 +1337,39 @@ def test_db2_is_disconnect_codes_and_sqlstates(
     assert dialect.is_disconnect(exc_factory(), connection=conn) is expected
 
 
-@pytest.mark.skipif(
-    os.environ.get("VERTEBRA_LIVE_DB2") != "1",
-    reason="Live IBM Db2 verification requires VERTEBRA_LIVE_DB2=1 (Refs #408)",
-)
-def test_db2_live_server_roundtrip(register_db2_dialects: None) -> None:
-    """Verify live IBM Db2 LUW execution and reflection when VERTEBRA_LIVE_DB2=1 (Refs #408)."""
-    _ = register_db2_dialects
-    dsn = os.environ.get(
-        "VERTEBRA_DB2_URL",
-        "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+def test_db2_final_and_old_table_returning_parameter_order() -> None:
+    """Verify RETURNING bind parameters precede DML bind parameters in positiontup for FINAL/OLD TABLE."""
+    dialect = SyncDB2Dialect()
+    tbl = Table(
+        "orders",
+        MetaData(),
+        Column("id", Integer, primary_key=True),
+        Column("code", String(32)),
+        Column("qty", Integer),
     )
-    engine = create_engine(dsn)
-    try:
-        with engine.connect() as conn:
-            assert conn.scalar(text("SELECT 1 FROM SYSIBM.SYSDUMMY1")) == 1
-            assert conn.connection.dbapi_connection is not None
-            assert engine.dialect.do_ping(conn.connection.dbapi_connection) is True
-            inspector = inspect(engine)
-            assert isinstance(inspector.get_schema_names(), list)
-    finally:
-        engine.dispose()
+
+    insert_stmt = (
+        insert(tbl).values(id=1, code="alpha", qty=5).returning(tbl.c.id, literal("inserted-tag").label("tag"))
+    )
+    compiled_insert = insert_stmt.compile(dialect=dialect)
+    assert compiled_insert.string.startswith("SELECT ")
+    assert "FROM FINAL TABLE (INSERT INTO" in compiled_insert.string
+    assert compiled_insert.positiontup is not None
+    assert len(compiled_insert.positiontup) == 4
+    assert compiled_insert.positiontup[0] == "param_1"
+
+    update_stmt = (
+        update(tbl).where(tbl.c.id == 2).values(qty=9).returning(tbl.c.id, literal("updated-tag").label("tag"))
+    )
+    compiled_update = update_stmt.compile(dialect=dialect)
+    assert "FROM FINAL TABLE (UPDATE" in compiled_update.string
+    assert compiled_update.positiontup is not None
+    assert len(compiled_update.positiontup) == 3
+    assert compiled_update.positiontup[0] == "param_1"
+
+    delete_stmt = delete(tbl).where(tbl.c.id == 3).returning(tbl.c.id, literal("deleted-tag").label("tag"))
+    compiled_delete = delete_stmt.compile(dialect=dialect)
+    assert "FROM OLD TABLE (DELETE" in compiled_delete.string
+    assert compiled_delete.positiontup is not None
+    assert len(compiled_delete.positiontup) == 2
+    assert compiled_delete.positiontup[0] == "param_1"

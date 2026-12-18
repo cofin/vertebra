@@ -242,4 +242,22 @@ describe("Vue adapter", () => {
     mutation.reset();
     expect(mutation.error.value).toBeNull();
   });
+
+  it("closes internally-created HttpClient on scope dispose without closing caller-supplied instances", () => {
+    const ownedScope = effectScope();
+    const ownedClient = ownedScope.run(() => vueAdapter.provideClient({ baseURL: "http://api.test" }));
+    expect(ownedClient).toBeInstanceOf(HttpClient);
+    if (!ownedClient) throw new Error("expected ownedClient");
+    const closeOwnedSpy = vi.spyOn(ownedClient, "close");
+
+    ownedScope.stop();
+    expect(closeOwnedSpy).toHaveBeenCalledTimes(1);
+
+    const externalClient = new HttpClient({ baseURL: "http://api.test" });
+    const closeExternalSpy = vi.spyOn(externalClient, "close");
+    const externalScope = effectScope();
+    externalScope.run(() => vueAdapter.provideClient(externalClient));
+    externalScope.stop();
+    expect(closeExternalSpy).not.toHaveBeenCalled();
+  });
 });

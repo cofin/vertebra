@@ -17,6 +17,7 @@ export class ReconnectScheduler {
 
   /** Schedule `onRetry` after the next backoff delay. Return false once the attempt limit is reached. */
   schedule(onRetry: () => void): boolean {
+    this.clearRetryTimer();
     this.clearStableTimer();
     if (this.attempts >= this.maxAttempts) {
       return false;
@@ -50,12 +51,16 @@ export class ReconnectScheduler {
 
   /** Clear both timers and forget every attempt. */
   cancel(): void {
+    this.clearRetryTimer();
+    this.clearStableTimer();
+    this.attempts = 0;
+  }
+
+  private clearRetryTimer(): void {
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    this.clearStableTimer();
-    this.attempts = 0;
   }
 
   private clearStableTimer(): void {

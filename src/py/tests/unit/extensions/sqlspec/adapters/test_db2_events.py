@@ -209,7 +209,12 @@ def test_db2_litestar_store_ddl_companion_index_drops_and_validation() -> None:
     assert indexes[0].name == "IX_VTB_SESSIONS_EXP"
     assert indexes[0].schema == "APP"
     assert indexes[0].table == "VTB_SESSIONS"
-    assert indexes[0].ddl.startswith("CREATE INDEX IX_VTB_SESSIONS_EXP ON")
+    assert indexes[0].ddl.startswith('CREATE INDEX "APP"."IX_VTB_SESSIONS_EXP" ON')
+
+    unqualified_store = DB2LitestarStore(_sync_cfg(_StubSyncDB2Conn()))
+    unqualified_indexes = unqualified_store.get_companion_indexes()
+    assert unqualified_indexes[0].schema is None
+    assert unqualified_indexes[0].ddl.startswith('CREATE INDEX "IX_LITESTAR_SESSION_EXP" ON')
 
     table_ddl = store._table_ddl()
     assert "BLOB(10M) NOT NULL" in table_ddl

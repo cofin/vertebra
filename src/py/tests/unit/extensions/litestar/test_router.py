@@ -331,3 +331,10 @@ def test_extract_routes_for_generic_litestar_controller() -> None:
     assert isinstance(matched_post, ExtractedRoute)
     assert getattr(matched_post.route_handler.fn, "__self__", None) is not None
     assert isinstance(matched_post.route_handler.fn.__self__, _ConcreteController)
+
+
+def test_substitute_controller_type_params_handles_unhashable_annotations() -> None:
+    """Unhashable type annotations such as generic aliases must not raise or match TypeVar mappings."""
+    param_t = TypeVar("param_t")
+    unhashable_annotation: Any = list[int]
+    assert substitute_controller_type_params(unhashable_annotation, {param_t: str}) is unhashable_annotation

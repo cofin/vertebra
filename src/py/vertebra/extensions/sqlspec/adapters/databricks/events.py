@@ -70,7 +70,7 @@ class DatabricksEventQueueStore(BaseEventQueueStore[Any]):
             "attempts INT NOT NULL DEFAULT 0, "
             "created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP(), "
             "acknowledged_at TIMESTAMP"
-            ")"
+            ") TBLPROPERTIES ('delta.feature.allowColumnDefaults' = 'supported')"
         )
 
     def _index_ddl(self) -> str | None:

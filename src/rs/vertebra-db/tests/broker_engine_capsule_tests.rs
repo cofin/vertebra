@@ -113,7 +113,7 @@ fn capsule_rejects_abi_version_mismatch_without_cloning_context() {
         Ok(_) => panic!("expected ABI mismatch error"),
         Err(err) => err,
     };
-    assert!(err.contains("mismatch_engine"), "got: {err}");
+    assert!(err.contains("ABI version mismatch"), "got: {err}");
     assert!(err.contains("expected 1, got 99"), "got: {err}");
     drop(capsule);
     assert_eq!(drops.load(Ordering::Acquire), 1);

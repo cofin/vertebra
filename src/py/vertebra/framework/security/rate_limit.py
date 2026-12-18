@@ -7,6 +7,7 @@ import ipaddress
 import math
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
@@ -354,7 +355,7 @@ class KVRateLimitStore:
 class CacheRateLimitStore:
     """Fixed-window ``RateLimitStore`` backed by ``AsyncCacheStore`` (``shm://``, ``redis://``, ``valkey://``, or ``memory://``)."""
 
-    __slots__ = ("_cache", "_clock", "_closed", "_key_prefix", "_owns_cache")
+    __slots__ = ("_cache", "_clock", "_closed", "_key_prefix", "_owns_cache", "_ttl_checked", "_ttl_checked_lock")
 
     def __init__(
         self,
@@ -380,6 +381,8 @@ class CacheRateLimitStore:
         self._key_prefix = normalized_prefix
         self._clock: Callable[[], float] = clock or time.time
         self._closed = False
+        self._ttl_checked: OrderedDict[str, None] = OrderedDict()
+        self._ttl_checked_lock = threading.Lock()
 
     @property
     def cache(self) -> AsyncCacheStore:
@@ -407,8 +410,13 @@ class CacheRateLimitStore:
         bucket_key = _hashed_bucket_key(self._key_prefix, slot, key)
         ttl = max(0.001, float(window_seconds))
         count = await self._cache.incr(bucket_key, cost)
-        if count == cost or await self._cache.remaining_ttl(bucket_key) is None:
+        if count <= cost:
             await self._cache.touch(bucket_key, ttl=ttl)
+            self._mark_ttl_checked(bucket_key)
+        elif not self._is_ttl_checked(bucket_key):
+            if await self._cache.remaining_ttl(bucket_key) is None:
+                await self._cache.touch(bucket_key, ttl=ttl)
+            self._mark_ttl_checked(bucket_key)
         if count <= limit:
             return RateLimitDecision(allowed=True)
         retry_after = max(1, math.ceil(expires_at - now))
@@ -419,6 +427,17 @@ class CacheRateLimitStore:
         if self._owns_cache and not self._closed:
             self._closed = True
             await self._cache.aclose()
+
+    def _is_ttl_checked(self, bucket_key: str) -> bool:
+        with self._ttl_checked_lock:
+            return bucket_key in self._ttl_checked
+
+    def _mark_ttl_checked(self, bucket_key: str) -> None:
+        with self._ttl_checked_lock:
+            self._ttl_checked[bucket_key] = None
+            self._ttl_checked.move_to_end(bucket_key)
+            while len(self._ttl_checked) > 4096:
+                self._ttl_checked.popitem(last=False)
 
 
 def resolve_rate_limit_store(config: "RateLimitConfig") -> tuple[RateLimitStore | None, bool]:

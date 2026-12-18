@@ -1,6 +1,7 @@
 """Build, stage, and verify Vertebra wheels and sdists for build-once CI workflows."""
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -12,7 +13,7 @@ from typing import TYPE_CHECKING
 
 from tools.scripts import verify_wheels
 from tools.scripts._wheel_verify import NATIVE_SUFFIXES, build_dist
-from tools.scripts.build_server_binary import ServerBinaryBuilder, ServerBinaryTarget
+from tools.scripts.build_server_binary import ServerBinaryBuilder, ServerBinaryTarget, retag_server_wheel
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -142,7 +143,15 @@ def build_ci_distributions(
         if not matches:
             msg = f"Expected wheel matching {pattern!r} inside {wheel_dir}"
             raise RuntimeError(msg)
-        built_wheels.append(matches[-1])
+        built_wheel = matches[-1]
+        if pkg == "server":
+            server_target = _server_abi_target(py_bin)
+            built_wheel = retag_server_wheel(
+                built_wheel,
+                python_tag=server_target.python_tag,
+                abi_tag=server_target.abi_tag,
+            )
+        built_wheels.append(built_wheel)
 
     if sdist_dir is not None:
         sdist_dir.mkdir(parents=True, exist_ok=True)
@@ -329,6 +338,36 @@ def main(argv: "Sequence[str] | None" = None) -> int:
         return 0
 
     return 2
+
+
+def _server_abi_target(interpreter: Path) -> ServerBinaryTarget:
+    current = Path(sys.executable).resolve()
+    if interpreter == current:
+        return ServerBinaryTarget.from_host()
+    probe = subprocess.run(
+        [
+            str(interpreter),
+            "-c",
+            (
+                "import json, sys, sysconfig; "
+                "print(json.dumps({'version': f'{sys.version_info.major}.{sys.version_info.minor}', "
+                "'ft': bool(sysconfig.get_config_var('Py_GIL_DISABLED'))}))"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode == 0:
+        try:
+            payload = json.loads(probe.stdout.strip())
+            return ServerBinaryTarget.from_host(
+                python_version=str(payload["version"]),
+                free_threaded=bool(payload["ft"]),
+            )
+        except (ValueError, KeyError, TypeError):
+            pass
+    return ServerBinaryTarget.from_host()
 
 
 def _resolve_maturin_executable(interpreter: Path) -> str:

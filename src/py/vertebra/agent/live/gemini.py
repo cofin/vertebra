@@ -13,7 +13,7 @@ import msgspec
 
 from vertebra._vertebra import AsyncGcpTokenCache
 from vertebra.agent.agents import AgentGroup
-from vertebra.agent.confirmation import ConfirmationGate, ConfirmationTicket
+from vertebra.agent.confirmation import AsyncConfirmationGate, ConfirmationTicket
 from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHeaders
 from vertebra.agent.core.guards import (
@@ -80,30 +80,6 @@ _DEV_LIVE_ENDPOINT = (
 
 
 @runtime_checkable
-class _TokenSnapshotProtocol(Protocol):
-    """Minimal token snapshot surface compatible with ``AsyncGcpTokenCache``."""
-
-    @property
-    def access_token(self) -> str:
-        """OAuth2 bearer access token."""
-        ...
-
-    @property
-    def quota_project_id(self) -> str | None:
-        """Optional Google Cloud quota project header value."""
-        ...
-
-
-@runtime_checkable
-class _TokenCacheProtocol(Protocol):
-    """Minimal async token cache surface compatible with ``AsyncGcpTokenCache``."""
-
-    async def get_token(self) -> _TokenSnapshotProtocol:
-        """Fetch or reuse a valid GCP bearer token snapshot."""
-        ...
-
-
-@runtime_checkable
 class GeminiLiveUpstream(Protocol):
     """Bidirectional upstream WebSocket transport connected to Gemini Live API."""
 
@@ -115,7 +91,7 @@ class GeminiLiveUpstream(Protocol):
         """Yield incoming text or binary frames from upstream until close."""
         ...
 
-    async def close(self) -> None:
+    async def aclose(self) -> None:
         """Close the upstream WebSocket connection cleanly."""
         ...
 
@@ -287,7 +263,7 @@ class GeminiLiveBridge:
     WebSocket handshake security prior to accepting inbound connections, sends the initial
     ``setup`` frame with tool declarations from ``ToolRegistry`` or ``AgentRuntime``, and
     intercepts upstream ``toolCall`` frames for server-side execution gated by
-    ``ConfirmationGate``.
+    ``AsyncConfirmationGate``.
     """
 
     def __init__(
@@ -296,10 +272,10 @@ class GeminiLiveBridge:
         *,
         tool_registry: "ToolRegistry | None" = None,
         runtime: "AgentRuntime | None" = None,
-        confirmation_gate: ConfirmationGate | None = None,
+        confirmation_gate: AsyncConfirmationGate | None = None,
         approval_handler: LiveToolApprovalHandler | None = None,
         upstream_factory: GeminiLiveUpstreamFactory | None = None,
-        token_cache: AsyncGcpTokenCache | _TokenCacheProtocol | None = None,
+        token_cache: "AsyncGcpTokenCache | _TokenCacheProtocol | None" = None,
         telemetry: AgentTelemetryRecorder | None = None,
         context_update_provider: _ContextUpdateProvider | None = None,
         on_session_start: _SessionStartHook | None = None,
@@ -314,7 +290,7 @@ class GeminiLiveBridge:
         elif tool_registry is not None and tool_registry.confirmation_gate is not None:
             self.confirmation_gate = tool_registry.confirmation_gate
         else:
-            self.confirmation_gate = ConfirmationGate()
+            self.confirmation_gate = AsyncConfirmationGate()
         self.approval_handler = approval_handler
         self.upstream_factory = upstream_factory
         self._token_cache: AsyncGcpTokenCache | _TokenCacheProtocol | None = token_cache
@@ -402,6 +378,13 @@ class GeminiLiveBridge:
         if isinstance(handle, str) and handle:
             setup["sessionResumption"] = {"handle": handle}
         return {"setup": setup}
+
+    async def aclose(self) -> None:
+        """Close all active upstream WebSocket sessions tracked by this bridge."""
+        sessions = list(self._active_sessions.values())
+        self._active_sessions.clear()
+        for session in sessions:
+            await self._close_upstream(session._upstream)
 
     async def _handle_websocket(self, scope: Mapping[str, Any], receive: _ASGIReceive, send: _ASGISend) -> None:
         first_event = await receive()
@@ -892,7 +875,7 @@ class GeminiLiveBridge:
         needs_confirmation = await target_tool.should_confirm(arguments, context)
         if needs_confirmation:
             owner_id = context.identity.owner_key()
-            ticket = await self.confirmation_gate.arequest_confirmation(
+            ticket = await self.confirmation_gate.request_confirmation(
                 target_tool.name,
                 call_id,
                 arguments,
@@ -919,7 +902,7 @@ class GeminiLiveBridge:
                 )
             )
             if decision != "approve":
-                await self.confirmation_gate.areject(
+                await self.confirmation_gate.reject(
                     ticket.token,
                     owner_id=owner_id,
                     reason=f"Confirmation {decision}",
@@ -933,14 +916,14 @@ class GeminiLiveBridge:
                         "confirmationToken": ticket.token,
                     },
                 }
-            if not await self.confirmation_gate.acan_consume_call_approval(
+            if not await self.confirmation_gate.can_consume_call_approval(
                 ticket.token,
                 tool_name=target_tool.name,
                 arguments=arguments,
                 owner_id=owner_id,
             ):
-                await self.confirmation_gate.aapprove(ticket.token, owner_id=owner_id)
-            consumed = await self.confirmation_gate.aconsume_call_approval(
+                await self.confirmation_gate.approve(ticket.token, owner_id=owner_id)
+            consumed = await self.confirmation_gate.consume_call_approval(
                 ticket.token,
                 tool_name=target_tool.name,
                 arguments=arguments,
@@ -1001,3 +984,27 @@ class GeminiLiveBridge:
         if callable(close_fn):
             with contextlib.suppress(Exception):
                 await maybe_await(close_fn())
+
+
+@runtime_checkable
+class _TokenSnapshotProtocol(Protocol):
+    """Minimal token snapshot surface compatible with ``AsyncGcpTokenCache``."""
+
+    @property
+    def access_token(self) -> str:
+        """OAuth2 bearer access token."""
+        ...
+
+    @property
+    def quota_project_id(self) -> str | None:
+        """Optional Google Cloud quota project header value."""
+        ...
+
+
+@runtime_checkable
+class _TokenCacheProtocol(Protocol):
+    """Minimal async token cache surface compatible with ``AsyncGcpTokenCache``."""
+
+    async def get_token(self) -> _TokenSnapshotProtocol:
+        """Fetch or reuse a valid GCP bearer token snapshot."""
+        ...

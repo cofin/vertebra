@@ -87,7 +87,8 @@ class SyncBigQueryPipeline(_BigQueryPipelineBase["SyncBigQueryDriver"]):
 
     def results(self) -> list[Any]:
         """Execute all queued operations in FIFO order and return their results."""
-        if not self._ops:
+        if self._failed or not self._ops:
+            self._ops.clear()
             return []
         queued = list(self._ops)
         self._ops.clear()
@@ -147,7 +148,8 @@ class AsyncBigQueryPipeline(_BigQueryPipelineBase["AsyncBigQueryDriver"]):
 
     async def results(self) -> list[Any]:
         """Execute all queued operations asynchronously in FIFO order and return their results."""
-        if not self._ops:
+        if self._failed or not self._ops:
+            self._ops.clear()
             return []
         queued = list(self._ops)
         self._ops.clear()

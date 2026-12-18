@@ -37,27 +37,6 @@ _RESPONSES_SERVICE_TIERS: dict[str, str] = {
 }
 
 
-def _encode_responses_part(part: ContentPart, *, text_type: str) -> dict[str, Any]:
-    if isinstance(part, TextPart):
-        return {"type": text_type, "text": part.text}
-    if isinstance(part, BinaryPart):
-        mime = part.mime_type.partition(";")[0].strip().lower()
-        data_uri = f"data:{mime};base64,{base64.b64encode(part.data).decode('ascii')}"
-        if mime.startswith("image/"):
-            return {"type": "input_image", "image_url": data_uri}
-        file_item: dict[str, Any] = {"type": "input_file", "file_data": data_uri}
-        if part.filename is not None:
-            file_item["filename"] = part.filename
-        return file_item
-    mime = part.mime_type.partition(";")[0].strip().lower() if part.mime_type else ""
-    if mime.startswith("image/"):
-        return {"type": "input_image", "image_url": part.uri}
-    file_url_item: dict[str, Any] = {"type": "input_file", "file_url": part.uri}
-    if part.filename is not None:
-        file_url_item["filename"] = part.filename
-    return file_url_item
-
-
 class OpenAIReasoning(TypedDict, total=False):
     """Responses reasoning settings supported by the selected model."""
 
@@ -188,16 +167,16 @@ class OpenAIProvider(BatchStreamMixin):
             async for batch in batches:
                 yield batch
 
+    async def aclose(self) -> None:
+        """Release the internally owned HTTP client."""
+        await self._transport.aclose()
+
     def _generation_options(
         self,
         context: AgentContext | None,
         generation_options: GenerationOptions | None = None,
     ) -> GenerationOptions:
         return resolve_generation_options(context, generation_options, self._generation_defaults)
-
-    async def aclose(self) -> None:
-        """Release the internally owned HTTP client."""
-        await self._transport.aclose()
 
     async def _auth_headers(self) -> dict[str, str]:
         if not self.api_key:
@@ -322,3 +301,24 @@ class AzureOpenAIProvider(OpenAIProvider):
                 return {}
             raise ValueError("Azure OpenAI requires an API key or an access-token provider")
         return {"api-key": self.api_key}
+
+
+def _encode_responses_part(part: ContentPart, *, text_type: str) -> dict[str, Any]:
+    if isinstance(part, TextPart):
+        return {"type": text_type, "text": part.text}
+    if isinstance(part, BinaryPart):
+        mime = part.mime_type.partition(";")[0].strip().lower()
+        data_uri = f"data:{mime};base64,{base64.b64encode(part.data).decode('ascii')}"
+        if mime.startswith("image/"):
+            return {"type": "input_image", "image_url": data_uri}
+        file_item: dict[str, Any] = {"type": "input_file", "file_data": data_uri}
+        if part.filename is not None:
+            file_item["filename"] = part.filename
+        return file_item
+    mime = part.mime_type.partition(";")[0].strip().lower() if part.mime_type else ""
+    if mime.startswith("image/"):
+        return {"type": "input_image", "image_url": part.uri}
+    file_url_item: dict[str, Any] = {"type": "input_file", "file_url": part.uri}
+    if part.filename is not None:
+        file_url_item["filename"] = part.filename
+    return file_url_item

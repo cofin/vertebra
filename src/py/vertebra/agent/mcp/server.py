@@ -48,7 +48,7 @@ from vertebra.framework.app import Vertebra
 from vertebra.utils.module_loader import ensure_module, import_string
 
 if TYPE_CHECKING:
-    from vertebra.agent.confirmation import ConfirmationGate
+    from vertebra.agent.confirmation import AsyncConfirmationGate
     from vertebra.agent.core.context import AgentContext
     from vertebra.agent.mcp.client import MCPMode
     from vertebra.agent.mcp.middleware import MCPMiddleware
@@ -90,7 +90,7 @@ class MCPServer:
         registry: ToolRegistry | None = None,
         telemetry: "AgentTelemetryRecorder | None" = None,
         skill_catalog: "SkillCatalog | MCPSkillsConfig | None" = None,
-        confirmation_gate: "ConfirmationGate | None" = None,
+        confirmation_gate: "AsyncConfirmationGate | None" = None,
         include_tags: Collection[str] | None = None,
         exclude_tags: Collection[str] | None = None,
         transforms: Sequence[ComponentTransform] = (),

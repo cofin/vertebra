@@ -169,11 +169,13 @@ def bot_dev(ctx: click.Context, platform: str | None) -> None:
     console.info(f"Starting bot dev loop for: {platforms_label}")
     try:
         anyio.run(_run_dev_loops, runnable, router)
-    except KeyboardInterrupt:
+    except* KeyboardInterrupt:
         console.info("Bot dev loop stopped.")
-    except (BotError, MissingDependencyError, NotImplementedError, ValueError, RuntimeError, OSError) as exc:
-        msg = f"Bot dev loop failed: {exc}"
-        raise click.ClickException(msg) from exc
+    except* (BotError, MissingDependencyError, NotImplementedError, ValueError, RuntimeError, OSError) as exc_group:
+        leaves = _flatten_exception_leaves(exc_group)
+        detail = "; ".join(str(exc) for exc in leaves)
+        msg = f"Bot dev loop failed: {detail}"
+        raise click.ClickException(msg) from leaves[0]
 
 
 def _resolve_app_bots(ctx: click.Context) -> tuple[tuple[BotAdapter, ...], BotRouter]:
@@ -518,6 +520,15 @@ def _status(
     )
 
 
+def _flatten_exception_leaves(exc: BaseException) -> list[BaseException]:
+    if isinstance(exc, BaseExceptionGroup):
+        leaves: list[BaseException] = []
+        for sub in exc.exceptions:
+            leaves.extend(_flatten_exception_leaves(sub))
+        return leaves
+    return [exc]
+
+
 async def _run_dev_loops(runnable: Sequence[BotAdapter], router: BotRouter) -> None:
     """Run all enabled dev-loop bot adapters concurrently and close them on exit."""
     stop_event = anyio.Event()
@@ -526,6 +537,7 @@ async def _run_dev_loops(runnable: Sequence[BotAdapter], router: BotRouter) -> N
             for adapter in runnable:
                 tg.start_soon(_run_single_dev_loop, adapter, router, stop_event)
     finally:
+        stop_event.set()
         with anyio.CancelScope(shield=True):
             for adapter in runnable:
                 await aclose_quietly(adapter)
@@ -537,4 +549,8 @@ async def _run_single_dev_loop(
     router: BotRouter,
     stop_event: anyio.Event,
 ) -> None:
-    await adapter.run_dev_loop(router, stop_event=stop_event)
+    try:
+        await adapter.run_dev_loop(router, stop_event=stop_event)
+    except BaseException:
+        stop_event.set()
+        raise

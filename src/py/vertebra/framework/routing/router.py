@@ -42,13 +42,17 @@ from vertebra.server.routing.paths import (
     _PARAM_TYPE_RE,
     PARAM_CONVERTERS,
     PathParamConverter,
-    _coerce_path_converter,
     get_path_converter,
     normalize_path,
     register_path_converter,
     unregister_path_converter,
 )
-from vertebra.server.routing.paths import make_handler_id as _make_handler_id
+from vertebra.server.routing.paths import (
+    _coerce_path_converter as _paths_coerce_path_converter,
+)
+from vertebra.server.routing.paths import (
+    make_handler_id as _paths_make_handler_id,
+)
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
@@ -72,11 +76,6 @@ __all__ = (
     "Router",
     "TypeEncodersInput",
     "WebSocketRouteOptions",
-    "_bind_route_path_converters",
-    "_coerce_path_converter",
-    "_compile_path_extractor",
-    "_make_handler_id",
-    "_merge_layer_auth_opt",
     "delete",
     "extract_path_params",
     "get",
@@ -135,53 +134,6 @@ class ResponseSpec(msgspec.Struct, frozen=True):
             msgspec.structs.force_setattr(self, "headers", dict(raw_headers))
 
 
-def _validate_response_key(key: Any) -> str:
-    """Validate an OpenAPI response status key and return its canonical wire string."""
-    if isinstance(key, bool):
-        msg = f"Invalid response status key {key!r}: booleans are not valid HTTP status codes"
-        raise ValueError(msg)
-    if isinstance(key, int):
-        if 100 <= key <= 599:
-            return str(key)
-        msg = f"Invalid response status code {key!r}: expected an integer in 100..599"
-        raise ValueError(msg)
-    if isinstance(key, str):
-        if key == "default" or key in _VALID_RESPONSE_RANGE_KEYS:
-            return key
-        if len(key) == 3 and key.isascii() and key.isdigit() and 100 <= int(key) <= 599:
-            return key
-        msg = f"Invalid response status key {key!r}: expected '100'..'599', '1XX'..'5XX', or 'default'"
-        raise ValueError(msg)
-    msg = f"Response status key must be int or str, got {type(key).__name__}"
-    raise TypeError(msg)
-
-
-def _coerce_responses(responses: ResponsesInput) -> dict[int | str, ResponseSpec]:
-    """Validate and copy a mapping of status codes, ranges, or ``'default'`` to ResponseSpec."""
-    raw_responses: Any = responses
-    if raw_responses is None:
-        return {}
-    if not isinstance(raw_responses, Mapping):
-        msg = f"responses must be a Mapping or None, got {type(raw_responses).__name__}"
-        raise TypeError(msg)
-    if not raw_responses:
-        return {}
-    coerced: dict[int | str, ResponseSpec] = {}
-    seen_wire_keys: set[str] = set()
-    for key, value in raw_responses.items():
-        wire_key = _validate_response_key(key)
-        if wire_key in seen_wire_keys:
-            msg = f"Duplicate equivalent response status key {key!r} (wire key {wire_key!r})"
-            raise ValueError(msg)
-        raw_value: Any = value
-        if not isinstance(raw_value, ResponseSpec):
-            msg = f"Response entry for {key!r} must be a ResponseSpec instance, got {type(raw_value).__name__}"
-            raise TypeError(msg)
-        seen_wire_keys.add(wire_key)
-        coerced[key] = raw_value
-    return coerced
-
-
 class WebSocketRouteOptions(msgspec.Struct, frozen=True, kw_only=True):
     """WebSocket-specific settings carried by a ``WEBSOCKET`` route."""
 
@@ -195,19 +147,6 @@ class WebSocketRouteOptions(msgspec.Struct, frozen=True, kw_only=True):
     """Type of client messages, used by codegen and AsyncAPI."""
     sends: Any = None
     """Type of server messages, used by codegen and AsyncAPI."""
-
-
-class _PathParamConversionError(ValueError):
-    """Internal ValueError carrying converter error-mapping policy ('not_found' vs 'validation_error')."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        on_error: Literal["not_found", "validation_error"] = "not_found",
-    ) -> None:
-        super().__init__(message)
-        self.on_error = on_error
 
 
 class ParamSpec(msgspec.Struct, frozen=True):
@@ -1684,6 +1623,71 @@ _I64_MIN = -(2**63)
 _I64_MAX = 2**63 - 1
 _U64_MAX = 2**64 - 1
 _normalize_path = normalize_path
+_coerce_path_converter = _paths_coerce_path_converter
+
+
+def _make_handler_id(method: str, path: str, name: str | None = None) -> int:
+    return _paths_make_handler_id(method, path, name)
+
+
+class _PathParamConversionError(ValueError):
+    """Internal ValueError carrying converter error-mapping policy ('not_found' vs 'validation_error')."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        on_error: Literal["not_found", "validation_error"] = "not_found",
+    ) -> None:
+        super().__init__(message)
+        self.on_error = on_error
+
+
+def _validate_response_key(key: Any) -> str:
+    """Validate an OpenAPI response status key and return its canonical wire string."""
+    if isinstance(key, bool):
+        msg = f"Invalid response status key {key!r}: booleans are not valid HTTP status codes"
+        raise ValueError(msg)
+    if isinstance(key, int):
+        if 100 <= key <= 599:
+            return str(key)
+        msg = f"Invalid response status code {key!r}: expected an integer in 100..599"
+        raise ValueError(msg)
+    if isinstance(key, str):
+        if key == "default" or key in _VALID_RESPONSE_RANGE_KEYS:
+            return key
+        if len(key) == 3 and key.isascii() and key.isdigit() and 100 <= int(key) <= 599:
+            return key
+        msg = f"Invalid response status key {key!r}: expected '100'..'599', '1XX'..'5XX', or 'default'"
+        raise ValueError(msg)
+    msg = f"Response status key must be int or str, got {type(key).__name__}"
+    raise TypeError(msg)
+
+
+def _coerce_responses(responses: ResponsesInput) -> dict[int | str, ResponseSpec]:
+    """Validate and copy a mapping of status codes, ranges, or ``'default'`` to ResponseSpec."""
+    raw_responses: Any = responses
+    if raw_responses is None:
+        return {}
+    if not isinstance(raw_responses, Mapping):
+        msg = f"responses must be a Mapping or None, got {type(raw_responses).__name__}"
+        raise TypeError(msg)
+    if not raw_responses:
+        return {}
+    coerced: dict[int | str, ResponseSpec] = {}
+    seen_wire_keys: set[str] = set()
+    for key, value in raw_responses.items():
+        wire_key = _validate_response_key(key)
+        if wire_key in seen_wire_keys:
+            msg = f"Duplicate equivalent response status key {key!r} (wire key {wire_key!r})"
+            raise ValueError(msg)
+        raw_value: Any = value
+        if not isinstance(raw_value, ResponseSpec):
+            msg = f"Response entry for {key!r} must be a ResponseSpec instance, got {type(raw_value).__name__}"
+            raise TypeError(msg)
+        seen_wire_keys.add(wire_key)
+        coerced[key] = raw_value
+    return coerced
 
 
 def _merge_layer_auth_opt(
@@ -2318,3 +2322,7 @@ def _specialize_bound_callable(
     wrapper.__annotations__ = new_annotations
     cast("Any", wrapper).__signature__ = new_sig
     return wrapper
+
+
+if TYPE_CHECKING:
+    _ = _compile_path_extractor

@@ -21,42 +21,63 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 const ARENA_UNLOCKED: u32 = 0;
-const ARENA_LOCKED: u32 = 1;
-const ARENA_CONTENDED: u32 = 2;
+const ARENA_CONTENDED_BIT: u32 = 1 << 31;
+const ARENA_PID_MASK: u32 = !ARENA_CONTENDED_BIT;
+const ARENA_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[inline]
+fn current_arena_lock_pid() -> u32 {
+    let pid = std::process::id() & ARENA_PID_MASK;
+    if pid == 0 { 1 } else { pid }
+}
 
 pub(super) struct ArenaLockGuard<'a> {
     lock: &'a AtomicU32,
 }
 
 impl<'a> ArenaLockGuard<'a> {
-    pub(super) fn acquire(lock: &'a AtomicU32) -> Self {
+    pub(super) fn try_acquire(lock: &'a AtomicU32) -> Option<Self> {
+        Self::try_acquire_with_timeout(lock, ARENA_LOCK_TIMEOUT)
+    }
+
+    pub(super) fn try_acquire_with_timeout(
+        lock: &'a AtomicU32,
+        timeout: std::time::Duration,
+    ) -> Option<Self> {
+        let self_pid = current_arena_lock_pid();
         if lock
             .compare_exchange(
                 ARENA_UNLOCKED,
-                ARENA_LOCKED,
+                self_pid,
                 Ordering::Acquire,
                 Ordering::Relaxed,
             )
             .is_ok()
         {
-            return Self { lock };
+            return Some(Self { lock });
         }
-        Self::acquire_slow(lock)
+        Self::acquire_slow(lock, self_pid, timeout)
     }
 
     #[cold]
-    fn acquire_slow(lock: &'a AtomicU32) -> Self {
+    fn acquire_slow(
+        lock: &'a AtomicU32,
+        self_pid: u32,
+        timeout: std::time::Duration,
+    ) -> Option<Self> {
+        let deadline = std::time::Instant::now() + timeout;
+        let contended_self = self_pid | ARENA_CONTENDED_BIT;
         let mut spins = 0u32;
         let mut state = lock.load(Ordering::Relaxed);
         loop {
             if state == ARENA_UNLOCKED {
                 match lock.compare_exchange_weak(
                     ARENA_UNLOCKED,
-                    ARENA_CONTENDED,
+                    contended_self,
                     Ordering::Acquire,
                     Ordering::Relaxed,
                 ) {
-                    Ok(_) => return Self { lock },
+                    Ok(_) => return Some(Self { lock }),
                     Err(observed) => {
                         state = observed;
                         continue;
@@ -69,42 +90,44 @@ impl<'a> ArenaLockGuard<'a> {
                 state = lock.load(Ordering::Relaxed);
                 continue;
             }
-            if state == ARENA_LOCKED {
-                match lock.compare_exchange(
-                    ARENA_LOCKED,
-                    ARENA_CONTENDED,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => state = ARENA_CONTENDED,
+            let holder_pid = state & ARENA_PID_MASK;
+            if holder_pid != 0 && holder_pid != self_pid && !crate::shm::is_pid_alive(holder_pid) {
+                if lock
+                    .compare_exchange(state, contended_self, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return Some(Self { lock });
+                }
+                state = lock.load(Ordering::Relaxed);
+                continue;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            if (state & ARENA_CONTENDED_BIT) == 0 {
+                let marked = state | ARENA_CONTENDED_BIT;
+                match lock.compare_exchange(state, marked, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => state = marked,
                     Err(observed) => {
                         state = observed;
                         continue;
                     }
                 }
             }
-            if state == ARENA_CONTENDED {
-                if crate::sync::wait_on_address_timeout(
-                    lock,
-                    ARENA_CONTENDED,
-                    std::time::Duration::from_millis(5),
-                )
-                .is_err()
-                {
-                    std::thread::yield_now();
-                }
-                state = lock.load(Ordering::Relaxed);
-            } else {
+            let wait_slice = (deadline - now).min(std::time::Duration::from_millis(1));
+            if crate::sync::wait_on_address_timeout(lock, state, wait_slice).is_err() {
                 std::thread::yield_now();
-                state = lock.load(Ordering::Relaxed);
             }
+            state = lock.load(Ordering::Relaxed);
         }
     }
 }
 
 impl Drop for ArenaLockGuard<'_> {
     fn drop(&mut self) {
-        if self.lock.swap(ARENA_UNLOCKED, Ordering::Release) == ARENA_CONTENDED {
+        let prev = self.lock.swap(ARENA_UNLOCKED, Ordering::Release);
+        if (prev & ARENA_CONTENDED_BIT) != 0 {
             let _ = crate::sync::wake_one(self.lock);
         }
     }
@@ -119,6 +142,23 @@ struct LiveArenaEntry {
     alloc_seq: u64,
     expiry_ns: u64,
     has_clock_ref: bool,
+    skipped: bool,
+}
+
+#[derive(Clone, Copy)]
+enum TombstonePolicy {
+    Unconditional,
+    LiveVictim {
+        was_clock_ref: bool,
+        prev_expiry_ns: u64,
+    },
+}
+
+#[inline]
+fn slot_in_clock_arc(hand: usize, target: usize, idx: usize, mask: usize) -> bool {
+    let dist_target = target.wrapping_sub(hand) & mask;
+    let dist_idx = idx.wrapping_sub(hand) & mask;
+    dist_idx <= dist_target
 }
 
 pub struct SharedCache {
@@ -446,7 +486,7 @@ impl SharedCache {
 
     #[cfg(test)]
     fn reserve_and_write_arena(&self, value: &[u8]) -> Option<ArenaEntry> {
-        let guard = ArenaLockGuard::acquire(&self.header().arena_lock);
+        let guard = ArenaLockGuard::try_acquire(&self.header().arena_lock)?;
         let (entry, evicted_live) = self.reserve_and_write_arena_locked(&guard, value, None)?;
         if evicted_live > 0 {
             self.header()
@@ -466,14 +506,16 @@ impl SharedCache {
     }
 
     fn find_next_fit_gap(
-        extents: &[(usize, usize)],
+        live_entries: &[LiveArenaEntry],
         needed: usize,
         cursor_off: usize,
         arena_size: usize,
     ) -> Option<usize> {
         let mut wrap_match: Option<usize> = None;
         let mut pos = 0usize;
-        for &(start, end) in extents {
+        for entry in live_entries {
+            let start = entry.byte_off;
+            let end = start + entry.aligned_len;
             if start > pos {
                 let gap_start = pos;
                 let gap_end = start;
@@ -506,6 +548,7 @@ impl SharedCache {
         slot_idx: usize,
         initial_seq: u64,
         ticket: u64,
+        policy: TombstonePolicy,
     ) -> Option<bool> {
         let slot = self.slot(slot_idx);
         let mut expected_seq = initial_seq;
@@ -521,8 +564,24 @@ impl SharedCache {
             }
             match self.read_slot_snapshot(slot) {
                 CacheSlotSnapshot::Occupied {
-                    seq, arena_ticket, ..
+                    seq,
+                    arena_ticket,
+                    expiry_ns,
+                    clock_and_flags,
+                    ..
                 } if arena_ticket == Some(ticket) => {
+                    if let TombstonePolicy::LiveVictim {
+                        was_clock_ref,
+                        prev_expiry_ns,
+                    } = policy
+                    {
+                        if !was_clock_ref && (clock_and_flags & CLOCK_REF_BIT) != 0 {
+                            return None;
+                        }
+                        if prev_expiry_ns > 0 && (expiry_ns == 0 || expiry_ns > prev_expiry_ns) {
+                            return None;
+                        }
+                    }
                     expected_seq = seq;
                 }
                 CacheSlotSnapshot::Busy => return None,
@@ -533,12 +592,86 @@ impl SharedCache {
     }
 
     fn evict_arena_victim_slot(&self, victim: &LiveArenaEntry) -> Option<bool> {
-        self.tombstone_arena_slot_matching_ticket(victim.slot_idx, victim.seq, victim.ticket)
+        self.tombstone_arena_slot_matching_ticket(
+            victim.slot_idx,
+            victim.seq,
+            victim.ticket,
+            TombstonePolicy::LiveVictim {
+                was_clock_ref: victim.has_clock_ref,
+                prev_expiry_ns: victim.expiry_ns,
+            },
+        )
+    }
+
+    fn reset_arena_epoch_locked(
+        &self,
+        _guard: &ArenaLockGuard<'_>,
+        allow_evict: bool,
+    ) -> Option<u64> {
+        let hdr = self.header();
+        let now = monotonic_now_ns();
+        let mut live_slots: Vec<(usize, u64, u64)> = Vec::new();
+        for idx in 0..self.capacity {
+            let slot = self.slot(idx);
+            for retry in 0..4u32 {
+                match self.read_slot_snapshot(slot) {
+                    CacheSlotSnapshot::Busy => {
+                        if retry == 3 {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                    CacheSlotSnapshot::Occupied {
+                        seq,
+                        expiry_ns,
+                        val_len,
+                        arena_ticket: Some(ticket),
+                        ..
+                    } => {
+                        if !self.is_arena_entry_live(ticket, val_len) {
+                            break;
+                        }
+                        if expiry_ns > 0 && now >= expiry_ns {
+                            if let Some(true) = self.tombstone_arena_slot_matching_ticket(
+                                idx,
+                                seq,
+                                ticket,
+                                TombstonePolicy::Unconditional,
+                            ) {
+                                hdr.expirations.fetch_add(1, Ordering::Relaxed);
+                            }
+                            break;
+                        }
+                        if !allow_evict {
+                            return None;
+                        }
+                        live_slots.push((idx, seq, ticket));
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let mut evicted = 0u64;
+        for (idx, seq, ticket) in live_slots {
+            if let Some(true) = self.tombstone_arena_slot_matching_ticket(
+                idx,
+                seq,
+                ticket,
+                TombstonePolicy::Unconditional,
+            ) {
+                evicted += 1;
+            }
+        }
+        hdr.arena_cursor_off.store(0, Ordering::Relaxed);
+        hdr.arena_write_cursor.store(0, Ordering::Relaxed);
+        hdr.arena_alloc_seq.store(0, Ordering::Release);
+        Some(evicted)
     }
 
     fn reserve_and_write_arena_inner(
         &self,
-        _guard: &ArenaLockGuard<'_>,
+        guard: &ArenaLockGuard<'_>,
         value: &[u8],
         exclude_key_hash: Option<(u64, &[u8])>,
         allow_evict: bool,
@@ -554,9 +687,10 @@ impl SharedCache {
         }
 
         let hdr = self.header();
+        let mut evicted_live_count = 0u64;
         let cur_seq = hdr.arena_alloc_seq.load(Ordering::Relaxed);
         if cur_seq >= u64::from(u32::MAX) {
-            return None;
+            evicted_live_count = self.reset_arena_epoch_locked(guard, allow_evict)?;
         }
 
         let cursor_off = hdr.arena_cursor_off.load(Ordering::Relaxed) as usize;
@@ -573,14 +707,13 @@ impl SharedCache {
                     ticket,
                     digest: Self::arena_payload_digest(ticket, value),
                 },
-                0,
+                evicted_live_count,
             ));
         }
 
         hdr.arena_write_cursor.store(1, Ordering::Relaxed);
         let now = monotonic_now_ns();
         let mut live_entries: Vec<LiveArenaEntry> = Vec::new();
-        let mut extents: Vec<(usize, usize)> = Vec::new();
         let mut excluded_slot: Option<(usize, u64, u64, usize, usize)> = None;
 
         for idx in 0..self.capacity {
@@ -589,8 +722,8 @@ impl SharedCache {
             loop {
                 match self.read_slot_snapshot(slot) {
                     CacheSlotSnapshot::Busy => {
-                        if slot_retries >= 8 {
-                            return None;
+                        if slot_retries >= 4 {
+                            break;
                         }
                         slot_retries += 1;
                         if slot_retries > 2 {
@@ -623,8 +756,8 @@ impl SharedCache {
                                 hdr.expirations.fetch_add(1, Ordering::Relaxed);
                                 break;
                             }
-                            if slot_retries >= 16 {
-                                return None;
+                            if slot_retries >= 8 {
+                                break;
                             }
                             slot_retries += 1;
                             std::hint::spin_loop();
@@ -641,7 +774,6 @@ impl SharedCache {
                                 Some((idx, seq, ticket, byte_off, byte_off + entry_aligned_len));
                             break;
                         }
-                        extents.push((byte_off, byte_off + entry_aligned_len));
                         live_entries.push(LiveArenaEntry {
                             slot_idx: idx,
                             seq,
@@ -651,6 +783,7 @@ impl SharedCache {
                             alloc_seq,
                             expiry_ns,
                             has_clock_ref: (clock_and_flags & CLOCK_REF_BIT) != 0,
+                            skipped: false,
                         });
                         break;
                     }
@@ -659,58 +792,106 @@ impl SharedCache {
             }
         }
 
-        extents.sort_unstable_by_key(|&(start, _)| start);
-        let mut evicted_live_count = 0u64;
+        live_entries.sort_unstable_by_key(|entry| entry.byte_off);
         let alloc_off = if let Some(off) =
-            Self::find_next_fit_gap(&extents, aligned_len, cursor_off, self.arena_size)
+            Self::find_next_fit_gap(&live_entries, aligned_len, cursor_off, self.arena_size)
         {
             off
         } else {
             if !allow_evict {
                 return None;
             }
-            for entry in &live_entries {
-                if entry.has_clock_ref {
-                    self.slot(entry.slot_idx)
-                        .clock_and_flags
-                        .fetch_and(!CLOCK_REF_BIT, Ordering::Relaxed);
-                }
-            }
-            live_entries.sort_unstable_by_key(|entry| {
-                let expiry_sort_key = if entry.expiry_ns == 0 {
-                    u64::MAX
-                } else {
-                    entry.expiry_ns
-                };
-                (entry.has_clock_ref, expiry_sort_key, entry.alloc_seq)
-            });
-
+            let mask = self.capacity - 1;
+            let mut hand = (hdr.clock_hand.load(Ordering::Relaxed) as usize) & mask;
             let mut found_off: Option<usize> = None;
-            for victim in &live_entries {
-                let Some(counted_eviction) = self.evict_arena_victim_slot(victim) else {
+
+            loop {
+                let mut any_unreferenced = false;
+                let mut any_candidate = false;
+                for entry in &live_entries {
+                    if entry.skipped {
+                        continue;
+                    }
+                    any_candidate = true;
+                    if !entry.has_clock_ref {
+                        any_unreferenced = true;
+                        break;
+                    }
+                }
+                if !any_candidate {
+                    break;
+                }
+                if !any_unreferenced {
+                    for entry in &mut live_entries {
+                        if !entry.skipped && entry.has_clock_ref {
+                            self.slot(entry.slot_idx)
+                                .clock_and_flags
+                                .fetch_and(!CLOCK_REF_BIT, Ordering::Relaxed);
+                            entry.has_clock_ref = false;
+                        }
+                    }
+                }
+
+                let best_pos = live_entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| !entry.skipped && !entry.has_clock_ref)
+                    .min_by_key(|(_, entry)| {
+                        let expiry_sort_key = if entry.expiry_ns == 0 {
+                            u64::MAX
+                        } else {
+                            entry.expiry_ns
+                        };
+                        (expiry_sort_key, entry.alloc_seq)
+                    })
+                    .map(|(i, _)| i);
+                let Some(best_i) = best_pos else {
+                    break;
+                };
+
+                let victim_slot_idx = live_entries[best_i].slot_idx;
+                for entry in &mut live_entries {
+                    if !entry.skipped
+                        && entry.has_clock_ref
+                        && slot_in_clock_arc(hand, victim_slot_idx, entry.slot_idx, mask)
+                    {
+                        self.slot(entry.slot_idx)
+                            .clock_and_flags
+                            .fetch_and(!CLOCK_REF_BIT, Ordering::Relaxed);
+                        entry.has_clock_ref = false;
+                    }
+                }
+                hand = (victim_slot_idx + 1) & mask;
+
+                let Some(counted_eviction) = self.evict_arena_victim_slot(&live_entries[best_i])
+                else {
+                    live_entries[best_i].skipped = true;
                     continue;
                 };
                 if counted_eviction {
                     evicted_live_count += 1;
                 }
-                let extent = (victim.byte_off, victim.byte_off + victim.aligned_len);
-                if let Some(pos) = extents.iter().position(|&e| e == extent) {
-                    extents.remove(pos);
-                }
+                live_entries.remove(best_i);
                 if let Some(off) =
-                    Self::find_next_fit_gap(&extents, aligned_len, cursor_off, self.arena_size)
+                    Self::find_next_fit_gap(&live_entries, aligned_len, cursor_off, self.arena_size)
                 {
                     found_off = Some(off);
                     break;
                 }
             }
+            hdr.clock_hand.store(hand as u32, Ordering::Relaxed);
             found_off?
         };
 
         if let Some((excl_idx, excl_seq, excl_ticket, old_start, old_end)) = excluded_slot {
             let alloc_end = alloc_off + aligned_len;
             if alloc_off < old_end && old_start < alloc_end {
-                self.tombstone_arena_slot_matching_ticket(excl_idx, excl_seq, excl_ticket)?;
+                self.tombstone_arena_slot_matching_ticket(
+                    excl_idx,
+                    excl_seq,
+                    excl_ticket,
+                    TombstonePolicy::Unconditional,
+                )?;
             }
         }
 
@@ -737,11 +918,11 @@ impl SharedCache {
         if aligned_len >= self.arena_size {
             return None;
         }
-        let _guard = ArenaLockGuard::acquire(&self.header().arena_lock);
+        let guard = ArenaLockGuard::try_acquire(&self.header().arena_lock)?;
         let hdr = self.header();
         let cur_seq = hdr.arena_alloc_seq.load(Ordering::Relaxed);
         if cur_seq >= u64::from(u32::MAX) {
-            return None;
+            self.reset_arena_epoch_locked(&guard, true)?;
         }
         let cursor_off = hdr.arena_cursor_off.load(Ordering::Relaxed) as usize;
         let byte_off = if cursor_off.saturating_add(aligned_len) <= self.arena_size {

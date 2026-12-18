@@ -3,6 +3,8 @@ use crate::buffer::{
     ABI_VERSION, CacheLine, MAGIC, RegionState, RingLayout, ShmHeader, SlotHeader,
 };
 use crate::notify::Notifier;
+#[cfg(windows)]
+use crate::notify::WinNamedEvent;
 use crate::shm::ShmRegion;
 use crate::sync;
 use core::ptr;
@@ -88,7 +90,7 @@ impl SlotView {
         self.ring.read_head().store(next, Ordering::Release);
         self.ring.wait_read_ptr().fetch_add(1, Ordering::SeqCst);
         if self.ring.send_waiters().load(Ordering::SeqCst) > 0 {
-            let _ = crate::sync::wake_one(self.ring.wait_read_ptr());
+            let _ = self.ring.wake_senders(false);
         }
 
         // Clear the borrowed flag to allow new borrows
@@ -130,6 +132,12 @@ pub struct SpscRing {
     cached_write_head: CacheLine<AtomicU64>,
     /// Last observed `ShmHeader.generation` to invalidate local head caches across `reset()`.
     cached_generation: AtomicU32,
+    /// Cross-process Win32 auto-reset event signaled when consumer frees slots for blocked senders.
+    #[cfg(windows)]
+    send_wake_event: Option<WinNamedEvent>,
+    /// Cross-process Win32 auto-reset event signaled when producer writes slots for blocked receivers.
+    #[cfg(windows)]
+    recv_wake_event: Option<WinNamedEvent>,
 }
 
 // SAFETY: `SpscRing` owns an `Arc<ShmRegion>` and synchronizes all header and slot accesses
@@ -222,6 +230,21 @@ impl SpscRing {
         let init_gen = header_ref.generation.load(Ordering::Acquire);
         // SAFETY: `validate_region_for_layout` verified `layout.header_size <= layout.total_size <= region.len()`.
         let data = unsafe { region.as_ptr().add(layout.header_size) };
+        #[cfg(windows)]
+        let (send_wake_event, recv_wake_event) = {
+            let creator_pid = header_ref.creator_pid;
+            let creator_epoch = header_ref.creator_epoch;
+            if creator_pid != 0 || creator_epoch != 0 {
+                let send_name = format!(r"Local\vtb-spsc-s-{creator_pid:x}-{creator_epoch:016x}");
+                let recv_name = format!(r"Local\vtb-spsc-r-{creator_pid:x}-{creator_epoch:016x}");
+                (
+                    WinNamedEvent::open_or_create_auto_reset(&send_name).ok(),
+                    WinNamedEvent::open_or_create_auto_reset(&recv_name).ok(),
+                )
+            } else {
+                (None, None)
+            }
+        };
         Ok(Self {
             region,
             header,
@@ -232,6 +255,10 @@ impl SpscRing {
             cached_read_head: CacheLine(AtomicU64::new(init_read)),
             cached_write_head: CacheLine(AtomicU64::new(init_write)),
             cached_generation: AtomicU32::new(init_gen),
+            #[cfg(windows)]
+            send_wake_event,
+            #[cfg(windows)]
+            recv_wake_event,
         })
     }
 
@@ -445,11 +472,35 @@ impl SpscRing {
     }
 
     #[inline]
+    fn wake_senders(&self, all: bool) -> Result<(), ChannelError> {
+        #[cfg(windows)]
+        if let Some(ref event) = self.send_wake_event {
+            let _ = event.signal();
+        }
+        if all {
+            sync::wake_all(self.wait_read_ptr())?;
+        } else {
+            sync::wake_one(self.wait_read_ptr())?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn wake_receivers(&self) -> Result<(), ChannelError> {
+        #[cfg(windows)]
+        if let Some(ref event) = self.recv_wake_event {
+            let _ = event.signal();
+        }
+        sync::wake_one(self.wait_write_ptr())?;
+        Ok(())
+    }
+
+    #[inline]
     fn publish_write(&self, next: u64) -> Result<(), ChannelError> {
         self.write_head().store(next, Ordering::Release);
         self.wait_write_ptr().fetch_add(1, Ordering::SeqCst);
         if self.recv_waiters().load(Ordering::SeqCst) > 0 {
-            sync::wake_one(self.wait_write_ptr())?;
+            self.wake_receivers()?;
         }
         Ok(())
     }
@@ -459,7 +510,7 @@ impl SpscRing {
         self.read_head().store(next, Ordering::Release);
         self.wait_read_ptr().fetch_add(1, Ordering::SeqCst);
         if self.send_waiters().load(Ordering::SeqCst) > 0 {
-            sync::wake_one(self.wait_read_ptr())?;
+            self.wake_senders(false)?;
         }
         Ok(())
     }
@@ -488,6 +539,33 @@ impl SpscRing {
             return Ok(true);
         }
 
+        #[cfg(windows)]
+        let woke = {
+            if let Some(ref event) = self.send_wake_event {
+                let slice = remaining
+                    .map(|rem| rem.min(Duration::from_millis(5)))
+                    .unwrap_or(Duration::from_millis(5));
+                let signaled = event.wait(slice).map_err(sync::SyncError::Syscall);
+                match signaled {
+                    Ok(true) => Ok(true),
+                    Ok(false) => {
+                        let progressed = wait_word.load(Ordering::SeqCst) != expected
+                            || (self.write_head().load(Ordering::SeqCst).wrapping_add(1)
+                                & self.mask)
+                                != self.read_head().load(Ordering::SeqCst);
+                        Ok(progressed || deadline.is_none_or(|dl| Instant::now() < dl))
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                let slice = remaining
+                    .map(|rem| rem.min(Duration::from_millis(1)))
+                    .unwrap_or(Duration::from_millis(1));
+                let waited = sync::wait_on_address_timeout(wait_word, expected, slice);
+                waited.map(|w| w || deadline.is_none_or(|dl| Instant::now() < dl))
+            }
+        };
+        #[cfg(not(windows))]
         let woke = match remaining {
             Some(rem) => sync::wait_on_address_timeout(wait_word, expected, rem),
             None => sync::wait_on_address(wait_word, expected).map(|()| true),
@@ -519,6 +597,32 @@ impl SpscRing {
             return Ok(true);
         }
 
+        #[cfg(windows)]
+        let woke = {
+            if let Some(ref event) = self.recv_wake_event {
+                let slice = remaining
+                    .map(|rem| rem.min(Duration::from_millis(5)))
+                    .unwrap_or(Duration::from_millis(5));
+                let signaled = event.wait(slice).map_err(sync::SyncError::Syscall);
+                match signaled {
+                    Ok(true) => Ok(true),
+                    Ok(false) => {
+                        let progressed = wait_word.load(Ordering::SeqCst) != expected
+                            || self.read_head().load(Ordering::SeqCst)
+                                != self.write_head().load(Ordering::SeqCst);
+                        Ok(progressed || deadline.is_none_or(|dl| Instant::now() < dl))
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                let slice = remaining
+                    .map(|rem| rem.min(Duration::from_millis(1)))
+                    .unwrap_or(Duration::from_millis(1));
+                let waited = sync::wait_on_address_timeout(wait_word, expected, slice);
+                waited.map(|w| w || deadline.is_none_or(|dl| Instant::now() < dl))
+            }
+        };
+        #[cfg(not(windows))]
         let woke = match remaining {
             Some(rem) => sync::wait_on_address_timeout(wait_word, expected, rem),
             None => sync::wait_on_address(wait_word, expected).map(|()| true),
@@ -864,7 +968,7 @@ impl SpscRing {
             // PERF: Single conditional wake for entire batch
             if self.send_waiters().load(Ordering::SeqCst) > 0 {
                 // Wake all waiting senders since we freed multiple slots
-                let _ = sync::wake_all(self.wait_read_ptr());
+                let _ = self.wake_senders(true);
             }
         }
 
@@ -915,7 +1019,7 @@ impl SpscRing {
                         .wait_read_ptr()
                         .fetch_add(self.count as u32, Ordering::SeqCst);
                     if self.ring.send_waiters().load(Ordering::SeqCst) > 0 {
-                        let _ = sync::wake_all(self.ring.wait_read_ptr());
+                        let _ = self.ring.wake_senders(true);
                     }
                 }
                 self.ring.slot_borrowed.store(false, Ordering::Release);

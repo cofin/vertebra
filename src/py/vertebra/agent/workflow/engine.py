@@ -5,7 +5,7 @@ import threading
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import msgspec
@@ -21,6 +21,7 @@ from vertebra.agent.core.context import (
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.agent.workflow import plan as plan_module
+from vertebra.agent.workflow._schema import compile_response_schema, validate_json_schema
 from vertebra.agent.workflow.graph import (
     Node,
     PendingInterrupt,
@@ -31,7 +32,7 @@ from vertebra.agent.workflow.graph import (
 )
 from vertebra.agent.workflow.graph import Workflow as GraphWorkflow
 from vertebra.agent.workflow.nodes import ClassifierNode, FunctionNode, JoinNode, ToolNode
-from vertebra.agent.workflow.scheduler import _compile_response_schema, drive, validate_json_schema
+from vertebra.agent.workflow.scheduler import drive
 from vertebra.agent.workflow_store import MemoryWorkflowCheckpointStore, StoredCheckpoint, WorkflowCheckpointStore
 from vertebra.framework.realtime.live import LiveStateRoom
 from vertebra.utils.serializers import decode_json, encode_json_bytes, to_json_builtins
@@ -52,69 +53,6 @@ _FORBIDDEN_DURABLE_TYPES = (
     ToolNode,
     Tool,
 )
-
-
-def _as_object(value: object) -> object:
-    return value
-
-
-def _validate_non_empty_str(value: object, label: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        msg = f"{label} must be a non-empty string"
-        raise ValueError(msg)
-    return value
-
-
-def _validate_durable_value(value: Any, *, path: str = "$") -> None:
-    if value is None or isinstance(value, (bool, int, str)):
-        return
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            msg = f"Non-finite float at {path} cannot be persisted in workflow checkpoints"
-            raise ValueError(msg)
-        return
-    if isinstance(value, (*_FORBIDDEN_DURABLE_TYPES, Node)) or callable(value):
-        msg = f"Forbidden non-durable object of type {type(value).__name__} at {path}"
-        raise TypeError(msg)
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            if not isinstance(key, str):
-                msg = f"Workflow durable mapping keys must be strings at {path}, got {type(key).__name__}"
-                raise TypeError(msg)
-            _validate_durable_value(item, path=f"{path}.{key}")
-        return
-    if isinstance(value, (list, tuple)):
-        for idx, item in enumerate(value):
-            _validate_durable_value(item, path=f"{path}[{idx}]")
-        return
-    if isinstance(value, msgspec.Struct):
-        for field in msgspec.structs.fields(type(value)):
-            _validate_durable_value(getattr(value, field.name), path=f"{path}.{field.name}")
-
-
-def _validate_checkpoint_durability(checkpoint: WorkflowCheckpoint) -> bytes:
-    _validate_durable_value(checkpoint.input, path="$.input")
-    _validate_durable_value(checkpoint.last_output, path="$.last_output")
-    _validate_durable_value(checkpoint.context_state, path="$.context_state")
-    _validate_durable_value(checkpoint.node_outputs, path="$.node_outputs")
-    _validate_durable_value(checkpoint.resume_inputs, path="$.resume_inputs")
-    _validate_durable_value(checkpoint.frames, path="$.frames")
-    _validate_durable_value(checkpoint.replay_log, path="$.replay_log")
-    _validate_durable_value(checkpoint.pending_interrupts, path="$.pending_interrupts")
-    return checkpoint.to_bytes()
-
-
-def _active_root_nodes(ctx: WorkflowContext) -> list[str]:
-    if ctx.status in _TERMINAL_WORKFLOW_STATUSES or ctx.status == "paused":
-        return []
-    active: list[str] = []
-    for key, frame in ctx.frames.items():
-        if frame.get("status") != "running":
-            continue
-        decoded = decode_json(key)
-        if isinstance(decoded, list) and len(decoded) == 4 and decoded[0] == [] and isinstance(decoded[1], str):
-            active.append(decoded[1])
-    return sorted(dict.fromkeys(active))
 
 
 class WorkflowEngine(plan_module.WorkflowEngine):
@@ -153,7 +91,7 @@ class WorkflowEngine(plan_module.WorkflowEngine):
 
     def register_workflow(self, workflow: GraphWorkflow) -> None:
         """Register a graph ``Workflow`` by name for cross-instance ``resume`` resolution."""
-        if not isinstance(_as_object(workflow), GraphWorkflow):
+        if not isinstance(cast("object", workflow), GraphWorkflow):
             msg = f"Expected graph Workflow instance, got {type(workflow).__name__}"
             raise TypeError(msg)
         with self._workflow_lock:
@@ -162,10 +100,6 @@ class WorkflowEngine(plan_module.WorkflowEngine):
                 msg = f"Workflow '{workflow.name}' is already registered with a distinct definition"
                 raise ValueError(msg)
             self._workflows[workflow.name] = workflow
-
-    def _lookup_workflow(self, name: str) -> GraphWorkflow | None:
-        with self._workflow_lock:
-            return self._workflows.get(name)
 
     def to_checkpoint(self, ctx: WorkflowContext, status: str | None = None) -> WorkflowCheckpoint:
         """Create a resumable graph checkpoint snapshot from ``ctx``."""
@@ -190,6 +124,251 @@ class WorkflowEngine(plan_module.WorkflowEngine):
             ready=tuple(ctx.ready),
             frames={k: dict(v) for k, v in ctx.frames.items()},
         )
+
+    async def run(
+        self,
+        workflow: GraphWorkflow,
+        initial_state: Mapping[str, Any] | None = None,
+        *,
+        input: Any = None,
+        run_id: str | None = None,
+        store: WorkflowCheckpointStore | None = None,
+        context: AgentContext | None = None,
+        raise_on_error: bool = False,
+        on_progress: Callable[[str, WorkflowContext], Awaitable[None] | None] | None = None,
+    ) -> WorkflowContext:
+        """Register ``workflow``, persist an initial checkpoint, and drive graph execution."""
+        if not isinstance(cast("object", workflow), GraphWorkflow):
+            msg = f"Expected Workflow instance, got {type(workflow).__name__}"
+            raise TypeError(msg)
+
+        self.register_workflow(workflow)
+        validated_input = self._validate_workflow_input(workflow, input)
+        state_copy = dict(initial_state or {})
+        _validate_durable_value(state_copy, path="$.context_state")
+
+        resolved_run_id = (
+            _validate_non_empty_str(run_id, "run_id") if run_id is not None else f"run_{uuid.uuid4().hex[:12]}"
+        )
+        active_store, owner_id, _ = self._resolve_store_and_owner(store, context)
+        await self._prune_expired_checkpoints(active_store)
+
+        ctx = WorkflowContext(
+            run_id=resolved_run_id,
+            workflow_name=workflow.name,
+            status="running",
+            state=state_copy,
+            agent_context=context,
+            input=validated_input,
+            ready=workflow.start_nodes,
+        )
+        initial_checkpoint = self.to_checkpoint(ctx, status="running")
+        state_bytes = _validate_checkpoint_durability(initial_checkpoint)
+        inserted = await active_store.compare_and_swap(
+            owner_id,
+            resolved_run_id,
+            None,
+            state_bytes,
+            {},
+            b"",
+            ttl_seconds=self.store_ttl_seconds,
+        )
+        if not inserted:
+            msg = f"Workflow run '{resolved_run_id}' already exists"
+            raise ValueError(msg)
+
+        await self._publish_live_state(ctx, revision=1)
+        return await self._execute_driven_run(
+            workflow,
+            ctx,
+            active_store=active_store,
+            owner_id=owner_id,
+            initial_revision=1,
+            raise_on_error=raise_on_error,
+            on_progress=on_progress,
+        )
+
+    async def resume(
+        self,
+        run_id: str,
+        interrupt_id: str,
+        response: Any,
+        *,
+        workflow: GraphWorkflow | None = None,
+        store: WorkflowCheckpointStore | None = None,
+        context: AgentContext | None = None,
+        raise_on_error: bool = False,
+        on_progress: Callable[[str, WorkflowContext], Awaitable[None] | None] | None = None,
+    ) -> WorkflowContext:
+        """Validate an interrupt reply, persist it with CAS, and resume graph scheduling once unblocked."""
+        validated_run_id = _validate_non_empty_str(run_id, "run_id")
+        validated_interrupt_id = _validate_non_empty_str(interrupt_id, "interrupt_id")
+        active_store, owner_id, _ = self._resolve_store_and_owner(store, context)
+        await self._prune_expired_checkpoints(active_store)
+
+        stored = await active_store.load(owner_id, validated_run_id)
+        if stored is None:
+            msg = f"Unknown workflow run: {validated_run_id}"
+            raise KeyError(msg)
+
+        checkpoint = self._decode_graph_checkpoint(stored, run_id=validated_run_id)
+        resolved_workflow = workflow if workflow is not None else self._lookup_workflow(checkpoint.workflow_name)
+        if resolved_workflow is None:
+            msg = f"Unregistered workflow: {checkpoint.workflow_name}"
+            raise KeyError(msg)
+        if not isinstance(cast("object", resolved_workflow), GraphWorkflow):
+            msg = f"Expected graph Workflow instance, got {type(resolved_workflow).__name__}"
+            raise TypeError(msg)
+        if checkpoint.workflow_name != resolved_workflow.name:
+            msg = f"Checkpoint workflow '{checkpoint.workflow_name}' does not match workflow '{resolved_workflow.name}'"
+            raise ValueError(msg)
+
+        if checkpoint.status in _TERMINAL_WORKFLOW_STATUSES:
+            return self._context_from_checkpoint(checkpoint, agent_context=context)
+
+        pending = next(
+            (intr for intr in checkpoint.pending_interrupts if intr.interrupt_id == validated_interrupt_id),
+            None,
+        )
+        if pending is None:
+            msg = f"Interrupt '{validated_interrupt_id}' is not pending for workflow run '{validated_run_id}'"
+            raise ValueError(msg)
+
+        validated_response = self._validate_resume_response(pending, response)
+        ctx = self._context_from_checkpoint(checkpoint, agent_context=context)
+        ctx.pending_interrupts.pop(validated_interrupt_id, None)
+        ctx.resume_inputs[validated_interrupt_id] = validated_response
+        ctx.status = "paused" if ctx.pending_interrupts else "running"
+
+        updated_checkpoint = self.to_checkpoint(ctx)
+        state_bytes = _validate_checkpoint_durability(updated_checkpoint)
+        swapped = await active_store.compare_and_swap(
+            owner_id,
+            validated_run_id,
+            stored.revision,
+            state_bytes,
+            None,
+            None,
+            ttl_seconds=self.store_ttl_seconds,
+        )
+        if not swapped:
+            await active_store.load(owner_id, validated_run_id)
+            msg = f"Workflow run '{validated_run_id}' checkpoint changed concurrently; resume rejected"
+            raise ValueError(msg)
+
+        next_revision = stored.revision + 1
+        await self._publish_live_state(ctx, revision=next_revision)
+        if ctx.pending_interrupts:
+            return ctx
+
+        return await self._execute_driven_run(
+            resolved_workflow,
+            ctx,
+            active_store=active_store,
+            owner_id=owner_id,
+            initial_revision=next_revision,
+            raise_on_error=raise_on_error,
+            on_progress=on_progress,
+        )
+
+    async def resume_run(
+        self,
+        workflow: GraphWorkflow,
+        checkpoint: WorkflowCheckpoint,
+        *,
+        store: WorkflowCheckpointStore | None = None,
+        context: AgentContext | None = None,
+        raise_on_error: bool = False,
+        on_progress: Callable[[str, WorkflowContext], Awaitable[None] | None] | None = None,
+    ) -> WorkflowContext:
+        """Resume a graph checkpoint from durable storage or an offline private-memory snapshot."""
+        if not isinstance(cast("object", workflow), GraphWorkflow):
+            msg = f"Expected Workflow instance, got {type(workflow).__name__}"
+            raise TypeError(msg)
+        if not isinstance(cast("object", checkpoint), WorkflowCheckpoint):
+            msg = f"Expected WorkflowCheckpoint instance, got {type(checkpoint).__name__}"
+            raise TypeError(msg)
+
+        active_store, owner_id, is_injected = self._resolve_store_and_owner(store, context)
+        await self._prune_expired_checkpoints(active_store)
+
+        if is_injected:
+            stored = await active_store.load(owner_id, checkpoint.run_id)
+            if stored is None:
+                msg = f"Unknown workflow run: {checkpoint.run_id}"
+                raise KeyError(msg)
+            active_cp = self._decode_graph_checkpoint(
+                stored,
+                run_id=checkpoint.run_id,
+                expected_workflow=workflow.name,
+            )
+            if active_cp.status in _TERMINAL_WORKFLOW_STATUSES or active_cp.pending_interrupts:
+                return self._context_from_checkpoint(active_cp, agent_context=context)
+            ctx = self._context_from_checkpoint(active_cp, agent_context=context)
+            ctx.status = "running"
+            state_bytes = _validate_checkpoint_durability(self.to_checkpoint(ctx, status="running"))
+            swapped = await active_store.compare_and_swap(
+                owner_id,
+                checkpoint.run_id,
+                stored.revision,
+                state_bytes,
+                None,
+                None,
+                ttl_seconds=self.store_ttl_seconds,
+            )
+            if not swapped:
+                msg = f"Workflow run '{checkpoint.run_id}' checkpoint changed concurrently"
+                raise ValueError(msg)
+            next_revision = stored.revision + 1
+            await self._publish_live_state(ctx, revision=next_revision)
+            return await self._execute_driven_run(
+                workflow,
+                ctx,
+                active_store=active_store,
+                owner_id=owner_id,
+                initial_revision=next_revision,
+                raise_on_error=raise_on_error,
+                on_progress=on_progress,
+            )
+
+        if checkpoint.workflow_name != workflow.name:
+            msg = f"Checkpoint workflow '{checkpoint.workflow_name}' does not match workflow '{workflow.name}'"
+            raise ValueError(msg)
+        if checkpoint.status in _TERMINAL_WORKFLOW_STATUSES or checkpoint.pending_interrupts:
+            return self._context_from_checkpoint(checkpoint, agent_context=context)
+
+        ctx = self._context_from_checkpoint(checkpoint, agent_context=context)
+        ctx.status = "running"
+        state_bytes = _validate_checkpoint_durability(self.to_checkpoint(ctx, status="running"))
+        existing = await active_store.load(owner_id, checkpoint.run_id)
+        expected_rev = existing.revision if existing is not None else None
+        swapped = await active_store.compare_and_swap(
+            owner_id,
+            checkpoint.run_id,
+            expected_rev,
+            state_bytes,
+            {},
+            b"",
+            ttl_seconds=self.store_ttl_seconds,
+        )
+        if not swapped:
+            msg = f"Workflow run '{checkpoint.run_id}' checkpoint changed concurrently"
+            raise ValueError(msg)
+        next_revision = (expected_rev or 0) + 1
+        await self._publish_live_state(ctx, revision=next_revision)
+        return await self._execute_driven_run(
+            workflow,
+            ctx,
+            active_store=active_store,
+            owner_id=owner_id,
+            initial_revision=next_revision,
+            raise_on_error=raise_on_error,
+            on_progress=on_progress,
+        )
+
+    def _lookup_workflow(self, name: str) -> GraphWorkflow | None:
+        with self._workflow_lock:
+            return self._workflows.get(name)
 
     def _resolve_store_and_owner(
         self,
@@ -253,7 +432,7 @@ class WorkflowEngine(plan_module.WorkflowEngine):
             _validate_durable_value(raw_input, path="$.input")
             return raw_input
         if isinstance(schema, Mapping):
-            compiled = _compile_response_schema(dict(schema))
+            compiled = compile_response_schema(dict(schema))
             _validate_durable_value(raw_input, path="$.input")
             normalized = to_json_builtins(raw_input)
             if compiled is not None:
@@ -429,228 +608,61 @@ class WorkflowEngine(plan_module.WorkflowEngine):
             raise RuntimeError(first_err)
         return ctx
 
-    async def run(
-        self,
-        workflow: GraphWorkflow,
-        initial_state: Mapping[str, Any] | None = None,
-        *,
-        input: Any = None,
-        run_id: str | None = None,
-        store: WorkflowCheckpointStore | None = None,
-        context: AgentContext | None = None,
-        raise_on_error: bool = False,
-        on_progress: Callable[[str, WorkflowContext], Awaitable[None] | None] | None = None,
-    ) -> WorkflowContext:
-        """Register ``workflow``, persist an initial checkpoint, and drive graph execution."""
-        if not isinstance(_as_object(workflow), GraphWorkflow):
-            msg = f"Expected Workflow instance, got {type(workflow).__name__}"
-            raise TypeError(msg)
 
-        self.register_workflow(workflow)
-        validated_input = self._validate_workflow_input(workflow, input)
-        state_copy = dict(initial_state or {})
-        _validate_durable_value(state_copy, path="$.context_state")
+def _validate_non_empty_str(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        msg = f"{label} must be a non-empty string"
+        raise ValueError(msg)
+    return value
 
-        resolved_run_id = (
-            _validate_non_empty_str(run_id, "run_id") if run_id is not None else f"run_{uuid.uuid4().hex[:12]}"
-        )
-        active_store, owner_id, _ = self._resolve_store_and_owner(store, context)
-        await self._prune_expired_checkpoints(active_store)
 
-        ctx = WorkflowContext(
-            run_id=resolved_run_id,
-            workflow_name=workflow.name,
-            status="running",
-            state=state_copy,
-            agent_context=context,
-            input=validated_input,
-            ready=workflow.start_nodes,
-        )
-        initial_checkpoint = self.to_checkpoint(ctx, status="running")
-        state_bytes = _validate_checkpoint_durability(initial_checkpoint)
-        inserted = await active_store.compare_and_swap(
-            owner_id,
-            resolved_run_id,
-            None,
-            state_bytes,
-            {},
-            b"",
-            ttl_seconds=self.store_ttl_seconds,
-        )
-        if not inserted:
-            msg = f"Workflow run '{resolved_run_id}' already exists"
+def _validate_durable_value(value: Any, *, path: str = "$") -> None:
+    if value is None or isinstance(value, (bool, int, str)):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            msg = f"Non-finite float at {path} cannot be persisted in workflow checkpoints"
             raise ValueError(msg)
+        return
+    if isinstance(value, (*_FORBIDDEN_DURABLE_TYPES, Node)) or callable(value):
+        msg = f"Forbidden non-durable object of type {type(value).__name__} at {path}"
+        raise TypeError(msg)
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                msg = f"Workflow durable mapping keys must be strings at {path}, got {type(key).__name__}"
+                raise TypeError(msg)
+            _validate_durable_value(item, path=f"{path}.{key}")
+        return
+    if isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _validate_durable_value(item, path=f"{path}[{idx}]")
+        return
+    if isinstance(value, msgspec.Struct):
+        for field in msgspec.structs.fields(type(value)):
+            _validate_durable_value(getattr(value, field.name), path=f"{path}.{field.name}")
 
-        await self._publish_live_state(ctx, revision=1)
-        return await self._execute_driven_run(
-            workflow,
-            ctx,
-            active_store=active_store,
-            owner_id=owner_id,
-            initial_revision=1,
-            raise_on_error=raise_on_error,
-            on_progress=on_progress,
-        )
 
-    async def resume(
-        self,
-        run_id: str,
-        interrupt_id: str,
-        response: Any,
-        *,
-        workflow: GraphWorkflow | None = None,
-        store: WorkflowCheckpointStore | None = None,
-        context: AgentContext | None = None,
-        raise_on_error: bool = False,
-        on_progress: Callable[[str, WorkflowContext], Awaitable[None] | None] | None = None,
-    ) -> WorkflowContext:
-        """Validate an interrupt reply, persist it with CAS, and resume graph scheduling once unblocked."""
-        validated_run_id = _validate_non_empty_str(run_id, "run_id")
-        validated_interrupt_id = _validate_non_empty_str(interrupt_id, "interrupt_id")
-        active_store, owner_id, _ = self._resolve_store_and_owner(store, context)
-        await self._prune_expired_checkpoints(active_store)
+def _validate_checkpoint_durability(checkpoint: WorkflowCheckpoint) -> bytes:
+    _validate_durable_value(checkpoint.input, path="$.input")
+    _validate_durable_value(checkpoint.last_output, path="$.last_output")
+    _validate_durable_value(checkpoint.context_state, path="$.context_state")
+    _validate_durable_value(checkpoint.node_outputs, path="$.node_outputs")
+    _validate_durable_value(checkpoint.resume_inputs, path="$.resume_inputs")
+    _validate_durable_value(checkpoint.frames, path="$.frames")
+    _validate_durable_value(checkpoint.replay_log, path="$.replay_log")
+    _validate_durable_value(checkpoint.pending_interrupts, path="$.pending_interrupts")
+    return checkpoint.to_bytes()
 
-        stored = await active_store.load(owner_id, validated_run_id)
-        if stored is None:
-            msg = f"Unknown workflow run: {validated_run_id}"
-            raise KeyError(msg)
 
-        checkpoint = self._decode_graph_checkpoint(stored, run_id=validated_run_id)
-        resolved_workflow = workflow if workflow is not None else self._lookup_workflow(checkpoint.workflow_name)
-        if resolved_workflow is None:
-            msg = f"Unregistered workflow: {checkpoint.workflow_name}"
-            raise KeyError(msg)
-        if not isinstance(_as_object(resolved_workflow), GraphWorkflow):
-            msg = f"Expected graph Workflow instance, got {type(resolved_workflow).__name__}"
-            raise TypeError(msg)
-        if checkpoint.workflow_name != resolved_workflow.name:
-            msg = f"Checkpoint workflow '{checkpoint.workflow_name}' does not match workflow '{resolved_workflow.name}'"
-            raise ValueError(msg)
-
-        if checkpoint.status in _TERMINAL_WORKFLOW_STATUSES:
-            return self._context_from_checkpoint(checkpoint, agent_context=context)
-
-        pending = next(
-            (intr for intr in checkpoint.pending_interrupts if intr.interrupt_id == validated_interrupt_id),
-            None,
-        )
-        if pending is None:
-            msg = f"Interrupt '{validated_interrupt_id}' is not pending for workflow run '{validated_run_id}'"
-            raise ValueError(msg)
-
-        validated_response = self._validate_resume_response(pending, response)
-        ctx = self._context_from_checkpoint(checkpoint, agent_context=context)
-        ctx.pending_interrupts.pop(validated_interrupt_id, None)
-        ctx.resume_inputs[validated_interrupt_id] = validated_response
-        ctx.status = "paused" if ctx.pending_interrupts else "running"
-
-        updated_checkpoint = self.to_checkpoint(ctx)
-        state_bytes = _validate_checkpoint_durability(updated_checkpoint)
-        swapped = await active_store.compare_and_swap(
-            owner_id,
-            validated_run_id,
-            stored.revision,
-            state_bytes,
-            None,
-            None,
-            ttl_seconds=self.store_ttl_seconds,
-        )
-        if not swapped:
-            await active_store.load(owner_id, validated_run_id)
-            msg = f"Workflow run '{validated_run_id}' checkpoint changed concurrently; resume rejected"
-            raise ValueError(msg)
-
-        next_revision = stored.revision + 1
-        await self._publish_live_state(ctx, revision=next_revision)
-        if ctx.pending_interrupts:
-            return ctx
-
-        return await self._execute_driven_run(
-            resolved_workflow,
-            ctx,
-            active_store=active_store,
-            owner_id=owner_id,
-            initial_revision=next_revision,
-            raise_on_error=raise_on_error,
-            on_progress=on_progress,
-        )
-
-    async def resume_run(
-        self,
-        workflow: GraphWorkflow,
-        checkpoint: WorkflowCheckpoint,
-        *,
-        store: WorkflowCheckpointStore | None = None,
-        context: AgentContext | None = None,
-        raise_on_error: bool = False,
-        on_progress: Callable[[str, WorkflowContext], Awaitable[None] | None] | None = None,
-    ) -> WorkflowContext:
-        """Resume a graph checkpoint from durable storage or an offline private-memory snapshot."""
-        if not isinstance(_as_object(workflow), GraphWorkflow):
-            msg = f"Expected Workflow instance, got {type(workflow).__name__}"
-            raise TypeError(msg)
-        if not isinstance(_as_object(checkpoint), WorkflowCheckpoint):
-            msg = f"Expected WorkflowCheckpoint instance, got {type(checkpoint).__name__}"
-            raise TypeError(msg)
-
-        active_store, owner_id, is_injected = self._resolve_store_and_owner(store, context)
-        await self._prune_expired_checkpoints(active_store)
-
-        if is_injected:
-            stored = await active_store.load(owner_id, checkpoint.run_id)
-            if stored is None:
-                msg = f"Unknown workflow run: {checkpoint.run_id}"
-                raise KeyError(msg)
-            active_cp = self._decode_graph_checkpoint(
-                stored,
-                run_id=checkpoint.run_id,
-                expected_workflow=workflow.name,
-            )
-            if active_cp.status in _TERMINAL_WORKFLOW_STATUSES:
-                return self._context_from_checkpoint(active_cp, agent_context=context)
-            ctx = self._context_from_checkpoint(active_cp, agent_context=context)
-            ctx.status = "running"
-            return await self._execute_driven_run(
-                workflow,
-                ctx,
-                active_store=active_store,
-                owner_id=owner_id,
-                initial_revision=stored.revision,
-                raise_on_error=raise_on_error,
-                on_progress=on_progress,
-            )
-
-        if checkpoint.workflow_name != workflow.name:
-            msg = f"Checkpoint workflow '{checkpoint.workflow_name}' does not match workflow '{workflow.name}'"
-            raise ValueError(msg)
-        if checkpoint.status in _TERMINAL_WORKFLOW_STATUSES:
-            return self._context_from_checkpoint(checkpoint, agent_context=context)
-
-        ctx = self._context_from_checkpoint(checkpoint, agent_context=context)
-        ctx.status = "running"
-        state_bytes = _validate_checkpoint_durability(self.to_checkpoint(ctx, status="running"))
-        existing = await active_store.load(owner_id, checkpoint.run_id)
-        expected_rev = existing.revision if existing is not None else None
-        swapped = await active_store.compare_and_swap(
-            owner_id,
-            checkpoint.run_id,
-            expected_rev,
-            state_bytes,
-            {},
-            b"",
-            ttl_seconds=self.store_ttl_seconds,
-        )
-        if not swapped:
-            msg = f"Workflow run '{checkpoint.run_id}' checkpoint changed concurrently"
-            raise ValueError(msg)
-        next_revision = (expected_rev or 0) + 1
-        await self._publish_live_state(ctx, revision=next_revision)
-        return await self._execute_driven_run(
-            workflow,
-            ctx,
-            active_store=active_store,
-            owner_id=owner_id,
-            initial_revision=next_revision,
-            raise_on_error=raise_on_error,
-            on_progress=on_progress,
-        )
+def _active_root_nodes(ctx: WorkflowContext) -> list[str]:
+    if ctx.status in _TERMINAL_WORKFLOW_STATUSES or ctx.status == "paused":
+        return []
+    active: list[str] = []
+    for key, frame in ctx.frames.items():
+        if frame.get("status") != "running":
+            continue
+        decoded = decode_json(key)
+        if isinstance(decoded, list) and len(decoded) == 4 and decoded[0] == [] and isinstance(decoded[1], str):
+            active.append(decoded[1])
+    return sorted(dict.fromkeys(active))

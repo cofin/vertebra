@@ -34,6 +34,7 @@ pyo3-build-config = { workspace = true }
 [dev-dependencies]
 pyo3 = { workspace = true, features = ["auto-initialize"] }
 tempfile = "3"
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["test-support"] }
 
 [lints]
 workspace = true

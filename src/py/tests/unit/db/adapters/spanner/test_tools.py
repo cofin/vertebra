@@ -16,7 +16,7 @@ from tests.unit.db.adapters.spanner._doubles import (
     FakeAsyncReadWriteTransaction,
     FakeAsyncSpannerCursor,
 )
-from vertebra.agent.confirmation import ConfirmationGate
+from vertebra.agent.confirmation import AsyncConfirmationGate
 from vertebra.agent.core import PermissionDeniedError
 from vertebra.agent.tools import build_tools
 from vertebra.db import DatabaseRegistry, provide_driver
@@ -204,7 +204,7 @@ class _AsyncSpannerToolClient:
 @pytest.mark.anyio
 async def test_governed_mcp_and_a2a_gcp_database_tools() -> None:
     """Verify governed BigQuery and Spanner MCP tools, cost ceilings, and ConfirmationGate enforcement."""
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     bq_driver = SyncBigQueryDriver(
         BigQueryConfig(
             project_id="analytics-proj",
@@ -261,7 +261,7 @@ async def test_governed_mcp_and_a2a_gcp_database_tools() -> None:
     err_text = str(exc_info.value)
     token = err_text.split("ticket=", 1)[1].rstrip(")")
 
-    gate.approve(token)
+    await gate.approve(token)
     confirmed_bq = await tools["bigquery_query"].invoke({"sql": mutate_sql, "confirmation_token": token})
     assert confirmed_bq["mode"] == "dml"
     assert confirmed_bq["affected_rows"] == 3
@@ -272,7 +272,7 @@ async def test_governed_mcp_and_a2a_gcp_database_tools() -> None:
     with pytest.raises(PermissionDeniedError, match="ConfirmationGate") as sp_exc:
         await tools["spanner_query"].invoke({"sql": "UPDATE orders SET status = 'PAID' WHERE id = 1"})
     sp_token = str(sp_exc.value).split("ticket=", 1)[1].rstrip(")")
-    gate.approve(sp_token)
+    await gate.approve(sp_token)
     sp_confirmed = await tools["spanner_query"].invoke(
         {"sql": "UPDATE orders SET status = 'PAID' WHERE id = 1", "confirmation_token": sp_token}
     )
@@ -568,14 +568,14 @@ async def test_spanner_tools_confirm_ddl_and_dml(asynchronous: bool) -> None:
         if asynchronous
         else SyncSpannerDriver(config, client=client)
     )
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     tools = build_tools(SpannerToolProvider(driver), confirmation_gate=gate)
 
     ddl_sql = "CREATE TABLE orders (id INT64 NOT NULL, status STRING(32)) PRIMARY KEY (id)"
     with pytest.raises(PermissionDeniedError, match="ConfirmationGate") as ddl_exc:
         await tools["spanner_query"].invoke({"sql": ddl_sql})
     ddl_token = str(ddl_exc.value).split("ticket=", 1)[1].rstrip(")")
-    gate.approve(ddl_token)
+    await gate.approve(ddl_token)
     ddl_result = await tools["spanner_query"].invoke({"sql": ddl_sql, "confirmation_token": ddl_token})
     assert ddl_result["mode"] == "ddl"
     assert ddl_result["operation"] == "operations/ddl-1"
@@ -584,7 +584,7 @@ async def test_spanner_tools_confirm_ddl_and_dml(asynchronous: bool) -> None:
     with pytest.raises(PermissionDeniedError, match="ConfirmationGate") as dml_exc:
         await tools["spanner_query"].invoke({"sql": dml_sql})
     dml_token = str(dml_exc.value).split("ticket=", 1)[1].rstrip(")")
-    gate.approve(dml_token)
+    await gate.approve(dml_token)
     dml_result = await tools["spanner_query"].invoke({"sql": dml_sql, "confirmation_token": dml_token})
     assert dml_result["mode"] == "dml"
     assert dml_result["affected_rows"] == 1
@@ -626,14 +626,14 @@ async def test_provider_approved_read_cte_retains_native_query_routing(
         name = "spanner_query"
         client_calls = sp_client.queries
 
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     tool = build_tools(provider, confirmation_gate=gate)[name]
     sql = "WITH record AS (SELECT 1 AS val) SELECT val FROM record"
     with pytest.raises(PermissionDeniedError) as exc:
         await tool.invoke({"sql": sql})
     assert client_calls == []
     token = str(exc.value).split("ticket=", 1)[1].rstrip(")")
-    gate.approve(token)
+    await gate.approve(token)
     result = await tool.invoke({"sql": sql, "confirmation_token": token})
     assert result["mode"] in {"query", "read_only_snapshot"}
     assert "rows" in result

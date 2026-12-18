@@ -1285,3 +1285,68 @@ def test_techempower_resolve_async_broker_env_wiring(
     assert broker_cfg.max_overflow == expected_overflow
     assert broker_cfg.socket_path == expected_socket
     assert broker_cfg.attach_secret == expected_secret
+
+
+def test_techempower_sqlspec_positional_parameters(
+    techempower_app_mod: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify TechEmpower SQLSpec adapter unpacks scalar positional parameters rather than tuples."""
+    calls: list[tuple[str, str, tuple[Any, ...]]] = []
+
+    class _FakeSession:
+        async def __aenter__(self) -> "_FakeSession":
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def select_one(self, sql: str, *params: Any) -> dict[str, int]:
+            calls.append(("select_one", sql, params))
+            row_id = params[0]
+            assert isinstance(row_id, int)
+            return {"id": row_id, "randomnumber": 42}
+
+        async def execute(self, sql: str, *params: Any) -> None:
+            calls.append(("execute", sql, params))
+            new_value, row_id = params
+            assert isinstance(new_value, int)
+            assert isinstance(row_id, int)
+
+        async def commit(self) -> None:
+            calls.append(("commit", "", ()))
+
+    class _FakeConfig:
+        def provide_session(self) -> _FakeSession:
+            return _FakeSession()
+
+        async def close_pool(self) -> None:
+            return None
+
+    app = techempower_app_mod.create_app(
+        techempower_app_mod.TfbConfig(
+            dsn="postgresql://user:test-token-placeholder@127.0.0.1:5432/tfb",
+            db_adapter="sqlspec",
+            broker_mode="none",
+            strict_free_threading=False,
+            server_header="vertebra",
+        )
+    )
+
+    async def _fake_ensure_sqlspec_config(_self: Any) -> _FakeConfig:
+        return _FakeConfig()
+
+    monkeypatch.setattr(techempower_app_mod._TfbRepository, "_ensure_sqlspec_config", _fake_ensure_sqlspec_config)
+
+    with SyncTestClient(app) as client:
+        assert client.get("/db").status_code == 200
+        assert client.get("/queries?queries=2").status_code == 200
+        assert client.get("/updates?queries=2").status_code == 200
+        assert client.get("/cached-queries?count=2").status_code == 200
+
+    select_calls = [item for item in calls if item[0] == "select_one"]
+    execute_calls = [item for item in calls if item[0] == "execute"]
+    assert len(select_calls) >= 6
+    assert all(len(params) == 1 and isinstance(params[0], int) for _, _, params in select_calls)
+    assert len(execute_calls) == 2
+    assert all(len(params) == 2 and all(isinstance(v, int) for v in params) for _, _, params in execute_calls)

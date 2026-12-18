@@ -33,6 +33,7 @@
 | `@vertebra/client/telemetry` | W3C `traceparent` parser, generator, and header injector. |
 | `@vertebra/client/router` | Type-safe HTTP and WebSocket route URL interpolation helpers. |
 | `@vertebra/client/agent` | MCP, A2A, agent streaming, and workflow live-state clients. |
+| `@vertebra/client/acp` | Agent Client Protocol (ACP) WebSocket and Streamable HTTP client (`ACPClient`, `ACPClientError`). |
 | `@vertebra/client/webmcp` | Browser WebMCP auto-registration and tool manifest types. |
 
 ## HTTP Client, Retries & Errors
@@ -255,7 +256,7 @@ import {
 | `A2AClient` | Class | Agent-to-Agent client for fetching `AgentCard` metadata and managing remote tasks. |
 | `A2AClientOptions` | Type | Configuration options for `A2AClient`. |
 | `AgentStreamClient`, `AgentStreamClientOptions`, `isAgentStreamFrame`, `AgentChatRequest`, `GenerationOptions`, `ServiceTier`, `AgentUsage`, `WorkflowResumeResult` | Class / Fn / Type | Streams `AgentRuntime` frames (`streamChat(request, onFrame, { signal })`), resumes workflows (`resumeWorkflow()`), and types chat options, service tiers, and usage. |
-| `AgentStreamEventType`, `AgentStreamFrameBase`, `AgentStreamFrame`, `AgentDeltaFrame`, `AgentThoughtFrame`, `AgentToolCallFrame`, `AgentToolResultFrame`, `AgentTransferFrame`, `AgentConfirmationRequiredFrame`, `AgentRequestInputFrame`, `AgentScreeningFlushFrame`, `AgentScreeningReplacedFrame`, `AgentDoneFrame`, `AgentErrorFrame` | Type | Discriminated SSE frame types emitted by `AgentRuntime` and hooks. |
+| `AgentStreamEventType`, `AgentStreamFrameBase`, `AgentStreamFrame`, `AgentDeltaFrame`, `AgentThoughtFrame`, `AgentToolCallFrame`, `AgentToolResultFrame`, `AgentTransferFrame`, `AgentConfirmationRequiredFrame`, `AgentWorkflowProgressFrame`, `AgentRequestInputFrame`, `AgentScreeningFlushFrame`, `AgentScreeningReplacedFrame`, `AgentDoneFrame`, `AgentErrorFrame` | Type | Discriminated SSE frame types emitted by `AgentRuntime` and hooks. |
 | `WorkflowLiveSubscriber`, `WorkflowLiveStatePayload`, `PendingInterruptPayload` | Class / Type | Subscribes to `WorkflowEngine` steps, routes, and `RequestInput` interrupts (`dispose()` drops listeners). |
 | `createLiveContextUpdateFrame`, `isGeminiLiveGoAwayEvent`, `isGeminiLiveSessionResumptionUpdateEvent`, `GeminiLiveContextUpdateEvent`, `GeminiLiveBridgeGoAwayEvent`, `GeminiLiveRawGoAwayEvent`, `GeminiLiveGoAwayEvent`, `GeminiLiveSessionResumptionUpdateEvent`, `GeminiLiveServerEvent` | Fn / Type | Gemini Live context updates, `goAway` and `sessionResumptionUpdate` guards, and server event types. |
 | `registerWebMCPTools` | Function | Fetches `/.well-known/webmcp.json` and registers advertised tools with `document.modelContext` or `navigator.modelContext`. |
@@ -357,26 +358,12 @@ import {
 
 ## Apache Arrow, WebAssembly & Telemetry
 
-```typescript
-import {
-  ArrowStreamClient,
-  type ArrowStreamOptions,
-  ARROW_CONTINUATION_MARKER,
-  ARROW_FILE_MAGIC,
-  ARROW_STREAM_MIME,
-  WASMClient,
-  type WASMClientOptions,
-  WASM_MAGIC_BYTES,
-  TraceContext,
-} from "@vertebra/client";
-```
-
 | Export | Kind | Description |
 | --- | --- | --- |
 | `ArrowStreamClient` | Class | Fetches binary Apache Arrow IPC streams (`fetchBytes(): Promise<Uint8Array>`) over HTTP. |
 | `ArrowStreamOptions` | Type | `endpoint` URL and custom request `headers` options for `ArrowStreamClient`. |
-| `ARROW_STREAM_MIME` | Const | MIME type constant (`application/vnd.apache.arrow.stream`). |
-| `ARROW_FILE_MAGIC` | Const | 6-byte `ARROW1` magic header for Arrow IPC files. |
+| `ARROW_STREAM_MIME`, `ARROW_FILE_MIME` | Const | MIME constants (`application/vnd.apache.arrow.stream`, `application/vnd.apache.arrow.file`). |
+| `ARROW_FILE_MAGIC` | Const | 8-byte `ARROW1\0\0` magic header for Arrow IPC files. |
 | `ARROW_CONTINUATION_MARKER` | Const | `0xFFFFFFFF` continuation marker for Arrow IPC message framing. |
 | `WASMClient` | Class | Fetches, validates, compiles, and instantiates WebAssembly modules in the browser. |
 | `WASMClientOptions` | Type | Import object, memory bounds, and caching options for `WASMClient`. |
@@ -387,9 +374,9 @@ import {
 
 | Subpath | Exports | Description |
 | --- | --- | --- |
-| `@vertebra/client/vite` | `vitePlugin`, `VertebraViteOptions` | Vite plugin configuring client/SSR entrypoints, hot reload, and automatic `vtb js generate-types` runs. |
-| `@vertebra/client/react` | `ClientProvider`, `useClient`, `useQuery`, `useMutation` | React context provider and typed data-fetching and mutation hooks backed by `HttpClient`. |
-| `@vertebra/client/vue` | `provideClient`, `useClient`, `useQuery`, `useMutation` | Vue 3 dependency injection helpers and reactive query/mutation composables. |
-| `@vertebra/client/svelte` | `setClient`, `getClient`, `createQuery`, `createMutation` | Svelte context helpers and reactive query/mutation stores. |
-| `@vertebra/client/angular` | `ClientService`, `injectQuery`, `injectMutation` | Angular injectable HTTP client wrapper and reactive query/mutation helpers. |
+| `@vertebra/client/vite` | `vitePlugin`, `VitePluginOptions`, `generateManifestTypes`, `ManifestRouteEntry`, `ManifestPayload` | Virtual routes, type generation, HMR polling, and manifest types. |
+| `@vertebra/client/react` | `ClientProvider`, `ClientContext`, `useClient`, `QueryCache`, `queryCache`, `QueryCacheContext`, `useQueryCache`, `useQuery`, `useMutation`, `useInvalidateQueries` | Context providers, query cache, and Suspense query and mutation hooks. |
+| `@vertebra/client/vue` | `provideClient`, `useClient`, `useQuery`, `useMutation` | Vue 3 DI helpers and reactive query and mutation composables. |
+| `@vertebra/client/svelte` | `setClient`, `getClient`, `createQuery`, `createMutation` | Svelte context helpers and reactive query and mutation stores. |
+| `@vertebra/client/angular` | `VERTEBRA_CLIENT`, `provideVertebra`, `ClientService`, `injectQuery`, `injectMutation` | Injection token, provider, client service, and signal query and mutation helpers. |
 | `@vertebra/client/htmx` | `initHtmx`, `HtmxConfig` | Attaches custom headers and `Content-Type: application/json` mutation encoding to HTMX requests. |

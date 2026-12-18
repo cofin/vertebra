@@ -884,3 +884,37 @@ def _line_is_startup_json(line: str) -> bool:
         and isinstance(parsed.get("fields"), dict)
         and parsed["fields"].get("message") == "vertebra-server starting"
     )
+
+
+def test_configure_logging_closes_replaced_handlers_and_json_formatter_handles_cycles() -> None:
+    """Verify configure_logging closes existing root handlers before clearing and JsonFormatter breaks cycles."""
+    closed: list[str] = []
+
+    class _TrackingHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            _ = record
+
+        def close(self) -> None:
+            closed.append("closed")
+            super().close()
+
+    root = logging.getLogger()
+    old_handlers = root.handlers[:]
+    old_level = root.level
+    try:
+        root.handlers = [_TrackingHandler()]
+        configure_logging(level="info", mode="prod", log_format="json", preserve_user_handlers=False)
+        assert closed == ["closed"]
+    finally:
+        for h in tuple(root.handlers):
+            h.close()
+        root.handlers = old_handlers
+        root.level = old_level
+
+    cyclic: list[Any] = [1]
+    cyclic.append(cyclic)
+    record = logging.LogRecord("test.cycle", logging.INFO, "", 0, "msg", (), None)
+    record.cycle_data = cyclic
+    rendered = JsonFormatter().format(record)
+    parsed = decode_json(rendered)
+    assert parsed["cycle_data"] == [1, "<cycle>"]

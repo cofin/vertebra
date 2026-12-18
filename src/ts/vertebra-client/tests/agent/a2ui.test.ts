@@ -629,4 +629,55 @@ describe("A2UI v1.0 processor and renderer", () => {
       );
     }
   });
+
+  it("memoizes shared-child DAG projections linearly and guards Table columns with Object.hasOwn", () => {
+    const store = new A2UISurfaceStore();
+    const components: Array<{ id: string; component: string; children?: string[]; text?: string }> = [];
+    for (let level = 0; level < 30; level++) {
+      const next = `n${level + 1}`;
+      components.push({
+        id: `n${level}`,
+        component: "Card",
+        children: [next, next],
+      });
+    }
+    components.push({ id: "n30", component: "Text", text: "leaf" });
+
+    store.processMessage({
+      version: "1.0",
+      createSurface: {
+        surfaceId: "dag_surface",
+        rootId: "n0",
+        components,
+      },
+    });
+
+    const dagSurface = store.getSurface("dag_surface");
+    expect(dagSurface).toBeDefined();
+    if (!dagSurface) throw new Error("expected dag_surface");
+    const projected = projectA2UISurface(dagSurface);
+    expect(projected?.id).toBe("n0");
+    expect(projected?.children).toHaveLength(2);
+    expect(projected?.children[0]).toBe(projected?.children[1]);
+
+    store.processMessage({
+      version: "1.0",
+      createSurface: {
+        surfaceId: "table_proto",
+        components: [
+          {
+            id: "root",
+            component: "Table",
+            columns: ["name", "toString", "constructor"],
+            rows: [{ name: "RowA" }],
+          },
+        ],
+      },
+    });
+    const tableSurface = store.getSurface("table_proto");
+    expect(tableSurface).toBeDefined();
+    if (!tableSurface) throw new Error("expected table_proto");
+    const html = renderA2UISurfaceToHtml(tableSurface);
+    expect(html).toContain("<td>RowA</td><td></td><td></td>");
+  });
 });

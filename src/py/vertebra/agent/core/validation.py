@@ -25,6 +25,7 @@ __all__ = (
     "require_positive_int",
     "resolve_os_host_ips",
     "validate_allowed_host_patterns",
+    "validate_resource_segment",
 )
 
 _FORBIDDEN_HOST_CHARS: frozenset[str] = frozenset({"/", "?", "#", "@", "\\"})
@@ -222,3 +223,23 @@ def cors_allow_origin(origin: str | None, host: str | None, config: "MCPConfig")
     if origin in allowed or (host and origin in {f"http://{host}", f"https://{host}"}):
         return origin
     return "*"
+
+
+def validate_resource_segment(value: str, name: str) -> str:
+    """Validate a single non-empty GCP resource path segment without traversal or metacharacters."""
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or cleaned == "."
+        or contains_control_or_whitespace(cleaned)
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or "?" in cleaned
+        or "#" in cleaned
+        or "%" in cleaned
+        or ":" in cleaned
+    ):
+        msg = f"{name} must be a non-empty resource segment without '/', '..', '%', ':', or whitespace"
+        raise ValueError(msg)
+    return cleaned

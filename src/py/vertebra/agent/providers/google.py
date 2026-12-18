@@ -21,7 +21,11 @@ from vertebra._vertebra import (
 from vertebra.agent.agents import DEFAULT_AGENT_MODEL, AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
-from vertebra.agent.core.validation import require_positive_finite
+from vertebra.agent.core.validation import (
+    is_googleapis_https_url,
+    require_positive_finite,
+    validate_resource_segment,
+)
 from vertebra.agent.providers._http import ProviderHttpError, ProviderTransport, stream_batches
 from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.providers.types import BinaryPart, ModelCapabilities, ServiceTier, TextPart
@@ -30,125 +34,6 @@ from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import encode_json
 
 __all__ = ("GoogleGenAIProvider",)
-
-_GOOGLE_GENERATION_FIELDS: tuple[tuple[str, str, str], ...] = (
-    ("temperature", "temperature", "temperature"),
-    ("max_tokens", "maxOutputTokens", "max_output_tokens"),
-    ("top_p", "topP", "top_p"),
-    ("top_k", "topK", "top_k"),
-    ("seed", "seed", "seed"),
-)
-_GENERATE_CONTENT_TIERS: dict[str, str] = {
-    "standard": "STANDARD",
-    "flex": "FLEX",
-    "priority": "PRIORITY",
-}
-_DEFERRED_SUCCESS_STATUSES: frozenset[str] = frozenset({"completed", "requires_action"})
-_DEFERRED_ERROR_STATUSES: frozenset[str] = frozenset({"failed", "cancelled", "incomplete"})
-_DEFERRED_TERMINAL_STATUSES: frozenset[str] = _DEFERRED_SUCCESS_STATUSES | _DEFERRED_ERROR_STATUSES
-
-
-def _function_calling_config(tool_choice: str) -> dict[str, Any]:
-    if tool_choice == "auto":
-        return {"mode": "AUTO"}
-    if tool_choice == "none":
-        return {"mode": "NONE"}
-    if tool_choice == "required":
-        return {"mode": "ANY"}
-    return {"mode": "ANY", "allowedFunctionNames": [tool_choice]}
-
-
-def _interaction_media_type(mime_type: str | None) -> str:
-    if not mime_type:
-        return "document"
-    normalized = mime_type.partition(";")[0].strip().lower()
-    if normalized.startswith("image/"):
-        return "image"
-    if normalized.startswith("audio/"):
-        return "audio"
-    if normalized.startswith("video/"):
-        return "video"
-    return "document"
-
-
-def _encode_generate_content_parts(message: AgentMessage) -> list[dict[str, Any]]:
-    if isinstance(message.content, str):
-        return [{"text": message.content}] if message.content else []
-    parts: list[dict[str, Any]] = []
-    for part in message.content:
-        if isinstance(part, TextPart):
-            if part.text:
-                parts.append({"text": part.text})
-        elif isinstance(part, BinaryPart):
-            parts.append(
-                {
-                    "inlineData": {
-                        "mimeType": part.mime_type,
-                        "data": base64.b64encode(part.data).decode("ascii"),
-                    }
-                }
-            )
-        else:
-            file_data: dict[str, Any] = {"fileUri": part.uri}
-            if part.mime_type is not None:
-                file_data["mimeType"] = part.mime_type
-            parts.append({"fileData": file_data})
-    return parts
-
-
-def _encode_interaction_blocks(message: AgentMessage) -> list[dict[str, Any]]:
-    if isinstance(message.content, str):
-        return [{"type": "text", "text": message.content}] if message.content else []
-    blocks: list[dict[str, Any]] = []
-    for part in message.content:
-        if isinstance(part, TextPart):
-            if part.text:
-                blocks.append({"type": "text", "text": part.text})
-        elif isinstance(part, BinaryPart):
-            blocks.append(
-                {
-                    "type": _interaction_media_type(part.mime_type),
-                    "mime_type": part.mime_type,
-                    "data": base64.b64encode(part.data).decode("ascii"),
-                }
-            )
-        else:
-            block: dict[str, Any] = {
-                "type": _interaction_media_type(part.mime_type),
-                "uri": part.uri,
-            }
-            if part.mime_type is not None:
-                block["mime_type"] = part.mime_type
-            blocks.append(block)
-    return blocks
-
-
-class _AsyncHopStream:
-    """Lazy ProviderStream adapter that refreshes auth headers on continuation hops."""
-
-    def __init__(self, opener: Callable[[], Awaitable[ProviderStream]]) -> None:
-        self._opener = opener
-        self._stream: ProviderStream | None = None
-        self.closed = False
-
-    def _is_closed(self) -> bool:
-        return self.closed
-
-    async def next_batch(self) -> ProviderDeltaBatch:
-        if self._is_closed():
-            raise HttpClientError("Provider stream is closed")
-        if self._stream is None:
-            opened = await self._opener()
-            if self._is_closed():
-                opened.close()
-                raise HttpClientError("Provider stream is closed")
-            self._stream = opened
-        return await self._stream.next_batch()
-
-    def close(self) -> None:
-        self.closed = True
-        if self._stream is not None:
-            self._stream.close()
 
 
 class GoogleGenAIProvider(BatchStreamMixin):
@@ -200,6 +85,10 @@ class GoogleGenAIProvider(BatchStreamMixin):
                 raise ValueError("Use Google Cloud credentials with a Vertex AI project or location")
         elif project is not None or location is not None:
             raise ValueError("A Google Cloud project or location requires Vertex AI")
+        if project is not None:
+            project = validate_resource_segment(project, "project")
+        if location is not None:
+            location = validate_resource_segment(location, "location")
         self.api_key = api_key
         self.vertexai = vertexai
         self.project = project
@@ -213,6 +102,7 @@ class GoogleGenAIProvider(BatchStreamMixin):
             f"{self.provider_name}:{api_mode}:rest:{project or ''}:{location or ''}:{self.base_url or ''}:{scope}"
         )
         self._token_cache = token_cache
+        self._uses_ambient_adc = token_cache is None
         self._transport = ProviderTransport(client)
         self._deferred_poll_initial_s = initial_s
         self._deferred_poll_max_s = max_s
@@ -356,9 +246,16 @@ class GoogleGenAIProvider(BatchStreamMixin):
     async def _auth_headers(
         self, *, service_tier: ServiceTier | None = None
     ) -> tuple[dict[str, str], GcpTokenSnapshot | None]:
-        api_key = self.api_key or (
-            None if self.vertexai else os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-        )
+        url = self._url()
+        if self.api_key:
+            api_key: str | None = self.api_key
+        elif self.vertexai:
+            api_key = None
+        else:
+            env_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
+            if env_key and self.base_url is not None and not is_googleapis_https_url(url):
+                raise ValueError("Gemini Developer API requires an explicit api_key for non-googleapis.com base_url")
+            api_key = env_key
         if api_key:
             headers: dict[str, str] = {"x-goog-api-key": api_key}
             if self.vertexai and service_tier == "priority":
@@ -366,6 +263,8 @@ class GoogleGenAIProvider(BatchStreamMixin):
             return headers, None
         if not self.vertexai:
             raise ValueError("Gemini requires an API key")
+        if self._uses_ambient_adc and self.base_url is not None and not is_googleapis_https_url(url):
+            raise ValueError("Ambient Google Cloud ADC credentials cannot be sent outside https://*.googleapis.com")
         if self._token_cache is None:
             self._token_cache = AsyncGcpTokenCache()
         snapshot = await self._token_cache.get_token()
@@ -412,7 +311,8 @@ class GoogleGenAIProvider(BatchStreamMixin):
                 interaction_id = interaction.get("id")
                 if not isinstance(interaction_id, str) or not interaction_id:
                     raise ValueError("Gemini Interactions deferred response missing interaction id")
-                poll_url = f"{url.rstrip('/')}/{interaction_id}"
+                validated_id = validate_resource_segment(interaction_id, "interaction_id")
+                poll_url = f"{url.rstrip('/')}/{validated_id}"
                 delay = self._deferred_poll_initial_s
                 while status not in _DEFERRED_TERMINAL_STATUSES:
                     await anyio.sleep(delay)
@@ -750,3 +650,123 @@ class GoogleGenAIProvider(BatchStreamMixin):
         if result is not None:
             return result.name, result.call_id, result.error if result.is_error else result.output, result.is_error
         return message.name or "", message.tool_call_id or "", message.text_content, False
+
+
+_GOOGLE_GENERATION_FIELDS: tuple[tuple[str, str, str], ...] = (
+    ("temperature", "temperature", "temperature"),
+    ("max_tokens", "maxOutputTokens", "max_output_tokens"),
+    ("top_p", "topP", "top_p"),
+    ("top_k", "topK", "top_k"),
+    ("seed", "seed", "seed"),
+)
+_GENERATE_CONTENT_TIERS: dict[str, str] = {
+    "standard": "STANDARD",
+    "flex": "FLEX",
+    "priority": "PRIORITY",
+}
+_DEFERRED_SUCCESS_STATUSES: frozenset[str] = frozenset({"completed", "requires_action"})
+_DEFERRED_ERROR_STATUSES: frozenset[str] = frozenset({"failed", "cancelled", "incomplete"})
+_DEFERRED_TERMINAL_STATUSES: frozenset[str] = _DEFERRED_SUCCESS_STATUSES | _DEFERRED_ERROR_STATUSES
+
+
+def _function_calling_config(tool_choice: str) -> dict[str, Any]:
+    if tool_choice == "auto":
+        return {"mode": "AUTO"}
+    if tool_choice == "none":
+        return {"mode": "NONE"}
+    if tool_choice == "required":
+        return {"mode": "ANY"}
+    return {"mode": "ANY", "allowedFunctionNames": [tool_choice]}
+
+
+def _interaction_media_type(mime_type: str | None) -> str:
+    if not mime_type:
+        return "document"
+    normalized = mime_type.partition(";")[0].strip().lower()
+    if normalized.startswith("image/"):
+        return "image"
+    if normalized.startswith("audio/"):
+        return "audio"
+    if normalized.startswith("video/"):
+        return "video"
+    return "document"
+
+
+def _encode_generate_content_parts(message: AgentMessage) -> list[dict[str, Any]]:
+    if isinstance(message.content, str):
+        return [{"text": message.content}] if message.content else []
+    parts: list[dict[str, Any]] = []
+    for part in message.content:
+        if isinstance(part, TextPart):
+            if part.text:
+                parts.append({"text": part.text})
+        elif isinstance(part, BinaryPart):
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": part.mime_type,
+                        "data": base64.b64encode(part.data).decode("ascii"),
+                    }
+                }
+            )
+        else:
+            file_data: dict[str, Any] = {"fileUri": part.uri}
+            if part.mime_type is not None:
+                file_data["mimeType"] = part.mime_type
+            parts.append({"fileData": file_data})
+    return parts
+
+
+def _encode_interaction_blocks(message: AgentMessage) -> list[dict[str, Any]]:
+    if isinstance(message.content, str):
+        return [{"type": "text", "text": message.content}] if message.content else []
+    blocks: list[dict[str, Any]] = []
+    for part in message.content:
+        if isinstance(part, TextPart):
+            if part.text:
+                blocks.append({"type": "text", "text": part.text})
+        elif isinstance(part, BinaryPart):
+            blocks.append(
+                {
+                    "type": _interaction_media_type(part.mime_type),
+                    "mime_type": part.mime_type,
+                    "data": base64.b64encode(part.data).decode("ascii"),
+                }
+            )
+        else:
+            block: dict[str, Any] = {
+                "type": _interaction_media_type(part.mime_type),
+                "uri": part.uri,
+            }
+            if part.mime_type is not None:
+                block["mime_type"] = part.mime_type
+            blocks.append(block)
+    return blocks
+
+
+class _AsyncHopStream:
+    """Lazy ProviderStream adapter that refreshes auth headers on continuation hops."""
+
+    def __init__(self, opener: Callable[[], Awaitable[ProviderStream]]) -> None:
+        self._opener = opener
+        self._stream: ProviderStream | None = None
+        self.closed = False
+
+    async def next_batch(self) -> ProviderDeltaBatch:
+        if self._is_closed():
+            raise HttpClientError("Provider stream is closed")
+        if self._stream is None:
+            opened = await self._opener()
+            if self._is_closed():
+                opened.close()
+                raise HttpClientError("Provider stream is closed")
+            self._stream = opened
+        return await self._stream.next_batch()
+
+    def close(self) -> None:
+        self.closed = True
+        if self._stream is not None:
+            self._stream.close()
+
+    def _is_closed(self) -> bool:
+        return self.closed

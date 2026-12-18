@@ -63,12 +63,6 @@ _CUSTOM_RESPONSE_RETURN_NAMES: frozenset[str] = frozenset(
 )
 
 
-class _LitestarCompiledHandlerPlan(CompiledHandlerPlan, frozen=True):
-    """Litestar-specific direct handler execution plan with optional precompiled response encoder."""
-
-    response_encoder: Callable[[Any], bytes] | None = None
-
-
 def compile_direct_signature_plan(
     entry: "ExtractedRoute",
     compiled: "CompiledRoute",
@@ -363,6 +357,12 @@ async def execute_direct_signature_plan(
     if method == "HEAD":
         return (plan.status_code, ensure_content_length_header(list(out_headers), len(out_body)), b"")
     return (plan.status_code, out_headers, out_body)
+
+
+class _LitestarCompiledHandlerPlan(CompiledHandlerPlan, frozen=True):
+    """Litestar-specific direct handler execution plan with optional precompiled response encoder."""
+
+    response_encoder: Callable[[Any], bytes] | None = None
 
 
 def _extract_json_body_annotation(ann: Any) -> tuple[bool, Any]:

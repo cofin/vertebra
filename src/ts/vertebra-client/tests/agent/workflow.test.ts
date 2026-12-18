@@ -234,6 +234,27 @@ describe("WorkflowLiveSubscriber", () => {
       nodeErrors: {},
     });
   });
+
+  it("ignores Object.prototype keys in normalizeRecordPayload when payload contains toString or constructor", () => {
+    const subscriber = new WorkflowLiveSubscriber("workflow:proto_safe");
+    const sid = fnv1aStateId("WorkflowLiveState");
+
+    subscriber.applyDelta({
+      opcode: StateOpcode.BatchPatch,
+      stateId: sid,
+      timestampNs: 1000n,
+      value: JSON.parse('{"run_id":"r-1","toString":"custom-str","__proto__":{"polluted":true}}') as Record<
+        string,
+        unknown
+      >,
+    });
+
+    const state = subscriber.getState() as Record<string, unknown>;
+    expect(state.runId).toBe("r-1");
+    expect(state.toString).toBe("custom-str");
+    expect(Object.hasOwn(state, "__proto__")).toBe(false);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
 });
 
 describe("routeUrl and wsUrl", () => {

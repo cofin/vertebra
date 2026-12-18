@@ -206,7 +206,7 @@ def test_alembic_operations_and_render_python_code() -> None:
         (SyncSpannerDialect, SpannerAlembicImpl, False),
         (SyncSpangresDialect, SpangresAlembicImpl, False),
         (SyncDB2Dialect, DB2AlembicImpl, True),
-        (SyncSybaseDialect, SybaseAlembicImpl, True),
+        (SyncSybaseDialect, SybaseAlembicImpl, False),
         (SyncDatabricksDialect, DatabricksAlembicImpl, False),
     ],
 )
@@ -317,3 +317,4 @@ def test_alembic_duckdb_vector_reflection_comparison() -> None:
         Column("embedding", non_vector_meta),
     )
     assert non_vector_op.modify_type is non_vector_meta
+    assert SybaseAlembicImpl.transactional_ddl is False

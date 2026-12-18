@@ -58,7 +58,7 @@ from vertebra.agent.tools import build_tools
 from vertebra.typing import ToolProvider
 
 if TYPE_CHECKING:
-    from vertebra.agent.confirmation import ConfirmationGate
+    from vertebra.agent.confirmation import AsyncConfirmationGate
     from vertebra.agent.mcp.routes import WsgiMCPApp
 
 __all__ = ("ToolRegistry",)
@@ -112,7 +112,7 @@ class ToolRegistry:
         self,
         schema_cache: SchemaDigestCache | None = None,
         *,
-        confirmation_gate: "ConfirmationGate | None" = None,
+        confirmation_gate: "AsyncConfirmationGate | None" = None,
         infer_http_method_annotations: bool = True,
         include_tags: Collection[str] | None = None,
         exclude_tags: Collection[str] | None = None,
@@ -239,7 +239,7 @@ class ToolRegistry:
         self,
         provider: ToolProvider,
         *,
-        confirmation_gate: "ConfirmationGate | None" = None,
+        confirmation_gate: "AsyncConfirmationGate | None" = None,
         tags: Collection[str] | None = None,
     ) -> dict[str, Tool]:
         """Adapt and register all operations from a neutral ToolProvider."""

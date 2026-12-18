@@ -101,7 +101,7 @@ class ACPAuthHandler(Protocol):
 
 
 class ACPService:
-    """Protocol-neutral ACP server backed by ``AgentRuntime``, ``ConfirmationGate``, and ``AgentSessionStore``."""
+    """Protocol-neutral ACP server backed by ``AgentRuntime``, ``AsyncConfirmationGate``, and ``AgentSessionStore``."""
 
     def __init__(
         self,

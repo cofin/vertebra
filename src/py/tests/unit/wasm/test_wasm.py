@@ -1537,3 +1537,139 @@ def test_wasm_component_fake_runtime_wires_wasip2_and_wasi_http(
     assert ("set_wasi_http", None) in events
     assert ("add_wasi_http", None) in events
     assert ("component_instantiate", None) in events
+
+
+def test_wasm_reregister_clears_stale_bindings_across_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify re-registering a module name between host exports and compiled guests clears stale entries."""
+    fake_wt = _make_minimal_wasmtime(
+        exports={
+            "add": lambda _st, a, b: a + b,
+            "shared": lambda _st, a, b: a + b,
+        }
+    )
+    monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
+
+    host = WASMPluginHost()
+    host.register_module(
+        WASMModuleConfig(name="swap_mod", wasm_source=WASM_MAGIC_HEADER),
+        exports={"only_host": lambda: "host-v1", "shared": lambda a, b: a * b},
+    )
+    assert host.call_export("swap_mod", "only_host") == "host-v1"
+    assert host.call_export("swap_mod", "shared", 3, 4) == 12
+
+    host.register_module(
+        WASMModuleConfig(name="swap_mod", wasm_source=WASM_MAGIC_HEADER),
+        exports={"host_v2": lambda: "host-v2"},
+    )
+    assert host.call_export("swap_mod", "host_v2") == "host-v2"
+    with pytest.raises(WASMExecutionError, match="not found"):
+        host.call_export("swap_mod", "only_host")
+
+    host.register_module(WASMModuleConfig(name="swap_mod", wasm_source=WASM_MAGIC_HEADER))
+    assert host.call_export("swap_mod", "shared", 3, 4) == 7
+    assert host.call_export("swap_mod", "add", 10, 5) == 15
+    with pytest.raises(WASMExecutionError, match="not found"):
+        host.call_export("swap_mod", "host_v2")
+
+    host.register_module(
+        WASMModuleConfig(name="swap_mod", wasm_source=WASM_MAGIC_HEADER),
+        exports={"host_v3": lambda: "host-v3"},
+    )
+    assert host.call_export("swap_mod", "host_v3") == "host-v3"
+    with pytest.raises(WASMExecutionError, match="not found"):
+        host.call_export("swap_mod", "add", 1, 2)
+
+
+def test_wasm_component_sockets_only_allow_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify WASI 0.2 components allow allow_network=True on sockets-only runtimes while rejecting wasi:http."""
+    events: list[tuple[str, Any]] = []
+    component_imports: dict[bytes, dict[str, Any]] = {
+        WASM_COMPONENT_MAGIC_HEADER + b"sock": {"wasi:sockets/tcp@0.2.0": object()},
+        WASM_COMPONENT_MAGIC_HEADER + b"http": {"wasi:http/outgoing-handler@0.2.0": object()},
+    }
+
+    class _FakeConfig:
+        def __init__(self) -> None:
+            self.consume_fuel = False
+
+    class _FakeEngine:
+        def __init__(self, config: _FakeConfig) -> None:
+            self.config = config
+
+    class _FakeWasiConfig:
+        env = property(fset=lambda _self, pairs: events.append(("env", pairs)))
+
+        def inherit_network(self, allow: bool) -> None:
+            events.append(("inherit_network", allow))
+
+        def preopen_dir(self, host_path: str, guest_path: str) -> None:
+            events.append(("preopen_dir", (host_path, guest_path)))
+
+    class _FakeStore:
+        def __init__(self, engine: _FakeEngine) -> None:
+            self.engine = engine
+
+        def set_fuel(self, fuel: int) -> None:
+            events.append(("set_fuel", fuel))
+
+        def set_limits(self, *, memory_size: int) -> None:
+            events.append(("set_limits", memory_size))
+
+        def set_wasi(self, wasi_cfg: _FakeWasiConfig) -> None:
+            _ = wasi_cfg
+            events.append(("set_wasi", None))
+
+    class _FakeComponentType:
+        def __init__(self, raw: bytes) -> None:
+            self._raw = raw
+
+        def imports(self, engine: _FakeEngine) -> dict[str, Any]:
+            _ = engine
+            return component_imports[self._raw]
+
+    class _FakeComponent:
+        def __init__(self, engine: _FakeEngine, raw: bytes) -> None:
+            _ = engine
+            self.type = _FakeComponentType(raw)
+
+    class _FakeComponentInstance:
+        def get_func(self, store: _FakeStore, name: str) -> Any:
+            _ = store
+            if name == "ping":
+                return lambda _st: 1
+            return None
+
+    class _FakeComponentLinker:
+        def __init__(self, engine: _FakeEngine) -> None:
+            self.engine = engine
+
+        def add_wasip2(self) -> None:
+            events.append(("add_wasip2", None))
+
+        def instantiate(self, store: _FakeStore, component: _FakeComponent) -> _FakeComponentInstance:
+            _ = (store, component)
+            events.append(("component_instantiate", None))
+            return _FakeComponentInstance()
+
+    fake_wt = SimpleNamespace(
+        Config=_FakeConfig,
+        Engine=_FakeEngine,
+        Module=object,
+        Store=_FakeStore,
+        WasiConfig=_FakeWasiConfig,
+        Linker=object,
+        Instance=object,
+        component=SimpleNamespace(Component=_FakeComponent, Linker=_FakeComponentLinker),
+    )
+    monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
+
+    host = WASMPluginHost(policy=WASMSandboxPolicy(allow_network=True))
+    host.register_module(WASMModuleConfig(name="sock_comp", wasm_source=WASM_COMPONENT_MAGIC_HEADER + b"sock"))
+    assert host.call_export("sock_comp", "ping") == 1
+    assert ("inherit_network", True) in events
+    assert ("set_wasi", None) in events
+    assert ("add_wasip2", None) in events
+
+    with pytest.raises(ImproperConfigurationError, match="wasi:http"):
+        host.register_module(WASMModuleConfig(name="http_comp", wasm_source=WASM_COMPONENT_MAGIC_HEADER + b"http"))
+    assert "http_comp" not in host.registered_modules

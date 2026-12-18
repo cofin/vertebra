@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from tests.unit.db.adapters.bigquery._doubles import AsyncBigQueryToolClient, BigQueryToolClient, MockBigQueryRestServer
-from vertebra.agent import ConfirmationGate, PermissionDeniedError, build_tools
+from vertebra.agent import AsyncConfirmationGate, PermissionDeniedError, build_tools
 from vertebra.agent.core import Tool
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.db import DatabaseRegistry
@@ -53,7 +53,7 @@ async def test_bigquery_tool_provider_enforces_native_request_billing_caps(
             driver.select("SELECT id, name, score FROM metrics")
         assert server.requests[-1]["body"]["maximumBytesBilled"] == "700"
 
-        gate = ConfirmationGate()
+        gate = AsyncConfirmationGate()
         tool = build_tools(
             BigQueryToolProvider(driver, maximum_bytes_billed=provider_cap, enforce_dry_run_limit=False),
             confirmation_gate=gate,
@@ -64,7 +64,7 @@ async def test_bigquery_tool_provider_enforces_native_request_billing_caps(
         with pytest.raises(PermissionDeniedError) as exc:
             await tool.invoke({"sql": sql, "max_bytes_billed": caller_cap})
         token = str(exc.value).split("ticket=", 1)[1].rstrip(")")
-        gate.approve(token)
+        await gate.approve(token)
         result = await tool.invoke({"sql": sql, "max_bytes_billed": caller_cap, "confirmation_token": token})
         assert result["affected_rows"] == 1
         assert server.requests[-1]["body"]["maximumBytesBilled"] == str(expected)
@@ -261,7 +261,7 @@ async def test_agent_tool_guards_and_driver_errors(asynchronous: bool) -> None:
         if asynchronous
         else SyncBigQueryDriver(config, client=client)
     )
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     tools = build_tools(BigQueryToolProvider(driver, maximum_bytes_billed=1_000), confirmation_gate=gate)
     with pytest.raises(PermissionDeniedError, match="exceeds maximum_bytes_billed"):
         await tools["bigquery_query"].invoke({"sql": "SELECT * FROM LARGE_SCAN"})
@@ -269,7 +269,7 @@ async def test_agent_tool_guards_and_driver_errors(asynchronous: bool) -> None:
     with pytest.raises(PermissionDeniedError, match="ConfirmationGate") as exc:
         await tools["bigquery_query"].invoke({"sql": "DELETE FROM orders"})
     assert [request[0] for request in client.requests] == ["dry_run"]
-    gate.approve(str(exc.value).split("ticket=", 1)[1].rstrip(")"))
+    await gate.approve(str(exc.value).split("ticket=", 1)[1].rstrip(")"))
     result = await tools["bigquery_query"].invoke(
         {"sql": "DELETE FROM orders", "confirmation_token": str(exc.value).split("ticket=", 1)[1].rstrip(")")}
     )

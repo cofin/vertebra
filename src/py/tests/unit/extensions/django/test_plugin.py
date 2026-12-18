@@ -345,7 +345,6 @@ def test_vertebra_django_backends_accepted_by_plugin(backend: str) -> None:
     engine = f"vertebra.extensions.django.db.backends.{backend}"
     plugin_settings = {"DATABASES": {"default": {"ENGINE": engine}}}
     plugin = VertebraPlugin(settings=plugin_settings)
-    assert isinstance(plugin, VertebraPlugin)
     assert plugin.config is not None
     assert plugin._settings == plugin_settings
     plugin._validate_settings(plugin_settings)

@@ -1127,7 +1127,7 @@ mod tests {
         assert_eq!(consume(&store, &record, &record.topic), None);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn shared_store_consumes_grant_put_by_second_handle() {
         use vertebra_core::util::unix_now_ms;
@@ -1165,6 +1165,7 @@ mod tests {
         assert_eq!(spend(&ingress, &wrong_topic, "room-2"), None);
         assert_eq!(spend(&ingress, &wrong_topic, "room-1"), None);
 
+        drop(worker);
         let GrantStore::Shared(owner) = ingress else {
             unreachable!("ingress store is shared");
         };

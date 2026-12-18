@@ -1,5 +1,6 @@
 """Transactional query pipelining (`SyncSybasePipeline` and `AsyncSybasePipeline`) for Sybase ASE."""
 
+import itertools
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self
 
@@ -23,7 +24,6 @@ class _SybasePipelineBase[DriverT]:
         "_owns_outer_tx",
         "_queue",
         "_savepoint_name",
-        "_savepoint_seq",
         "_tx_active",
     )
 
@@ -34,7 +34,6 @@ class _SybasePipelineBase[DriverT]:
         self._tx_active: bool = False
         self._owns_outer_tx: bool = False
         self._savepoint_name: str | None = None
-        self._savepoint_seq: int = 0
         self._failed: bool = False
 
     def execute(
@@ -113,8 +112,7 @@ class SyncSybasePipeline(_SybasePipelineBase["SyncSybaseDriver"]):
         if self._tx_active:
             return
         if self._driver.in_transaction:
-            self._savepoint_seq += 1
-            sp_name = f"_vtb_pipe_{self._savepoint_seq}"
+            sp_name = f"_vtb_pipe_{next(_PIPELINE_SAVEPOINT_COUNTER)}"
             self._driver.savepoint(sp_name)
             self._savepoint_name = sp_name
             self._owns_outer_tx = False
@@ -143,6 +141,9 @@ class SyncSybasePipeline(_SybasePipelineBase["SyncSybaseDriver"]):
             self._tx_active = False
             self._owns_outer_tx = False
             self._savepoint_name = None
+
+
+_PIPELINE_SAVEPOINT_COUNTER = itertools.count(1)
 
 
 class AsyncSybasePipeline(_SybasePipelineBase["AsyncSybaseDriver"]):
@@ -207,8 +208,7 @@ class AsyncSybasePipeline(_SybasePipelineBase["AsyncSybaseDriver"]):
         if self._tx_active:
             return
         if self._driver.in_transaction:
-            self._savepoint_seq += 1
-            sp_name = f"_vtb_pipe_{self._savepoint_seq}"
+            sp_name = f"_vtb_pipe_{next(_PIPELINE_SAVEPOINT_COUNTER)}"
             await self._driver.savepoint(sp_name)
             self._savepoint_name = sp_name
             self._owns_outer_tx = False
@@ -237,3 +237,6 @@ class AsyncSybasePipeline(_SybasePipelineBase["AsyncSybaseDriver"]):
             self._tx_active = False
             self._owns_outer_tx = False
             self._savepoint_name = None
+
+
+_PIPELINE_SAVEPOINT_COUNTER = itertools.count(1)

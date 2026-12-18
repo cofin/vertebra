@@ -6,7 +6,7 @@ from copy import deepcopy
 from functools import wraps
 from typing import Any, get_type_hints
 
-from vertebra.agent.confirmation import ConfirmationGate
+from vertebra.agent.confirmation import AsyncConfirmationGate
 from vertebra.agent.core import AgentContext, PermissionDeniedError, Tool, ToolExposure
 from vertebra.typing import ToolPolicyError, ToolProvider
 
@@ -16,7 +16,7 @@ __all__ = ("build_tools",)
 def build_tools(
     provider: ToolProvider,
     *,
-    confirmation_gate: ConfirmationGate | None = None,
+    confirmation_gate: AsyncConfirmationGate | None = None,
     exposure: Iterable[ToolExposure] | None = None,
 ) -> dict[str, Tool]:
     """Adapt named provider operations into validated tools sharing one confirmation gate.
@@ -24,7 +24,7 @@ def build_tools(
     Raises:
         ValueError: If an operation declares reserved, positional-only, or variadic parameters.
     """
-    gate = confirmation_gate if confirmation_gate is not None else ConfirmationGate()
+    gate = confirmation_gate if confirmation_gate is not None else AsyncConfirmationGate()
     return {
         name: _build_tool(provider, gate, name, operation, exposure=exposure)
         for name, operation in provider.operations().items()
@@ -33,7 +33,7 @@ def build_tools(
 
 def _build_tool(
     provider: ToolProvider,
-    gate: ConfirmationGate,
+    gate: AsyncConfirmationGate,
     name: str,
     operation: Callable[..., Awaitable[Any]],
     *,
@@ -78,13 +78,13 @@ def _build_tool(
             reason = provider.confirmation_reason(name, canonical)
             if reason is not None:
                 owner = context.identity.owner_key() if isinstance(context, AgentContext) else None
-                if not await gate.aconsume_call_approval(
+                if not await gate.consume_call_approval(
                     token if isinstance(token, str) else None,
                     tool_name=name,
                     arguments=canonical,
                     owner_id=owner,
                 ):
-                    pending = await gate.arequest_confirmation(
+                    pending = await gate.request_confirmation(
                         tool_name=name,
                         call_id=f"call-{name}",
                         arguments=deepcopy(canonical),
@@ -92,7 +92,7 @@ def _build_tool(
                         reason=reason,
                     )
                     raise PermissionDeniedError(
-                        f"Statement blocked by ConfirmationGate; approval required (ticket={pending.token})"
+                        f"Statement blocked by AsyncConfirmationGate; approval required (ticket={pending.token})"
                     )
             return await operation(*bound.args, **bound.kwargs)
         except ToolPolicyError as exc:

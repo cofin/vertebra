@@ -233,46 +233,6 @@ class DataFusionCore:
         return uri
 
     @staticmethod
-    def _register_local_path_source(ctx: Any, registration: TableRegistration) -> Any | None:
-        fmt = registration.format
-        target = registration.uri
-        if fmt == "parquet":
-            register_parquet = getattr(ctx, "register_parquet", None)
-            if callable(register_parquet):
-                register_parquet(registration.name, target)
-                return None
-            pq = ensure_module("pyarrow.parquet", package="pyarrow", extra="arrow")
-            arrow_table = pq.read_table(target)
-            DataFusionCore.register_arrow_source(ctx, registration.name, arrow_table)
-            return arrow_table
-
-        if fmt == "csv":
-            register_csv = getattr(ctx, "register_csv", None)
-            if callable(register_csv):
-                register_csv(registration.name, target)
-                return None
-            pa_csv = ensure_module("pyarrow.csv", package="pyarrow", extra="arrow")
-            arrow_table = pa_csv.read_csv(target)
-            DataFusionCore.register_arrow_source(ctx, registration.name, arrow_table)
-            return arrow_table
-
-        register_json = getattr(ctx, "register_json", None)
-        if callable(register_json):
-            suffix = Path(target).suffix
-            if suffix and suffix.lower() != ".json":
-                try:
-                    register_json(registration.name, target, file_extension=suffix)
-                except TypeError:
-                    register_json(registration.name, target)
-            else:
-                register_json(registration.name, target)
-            return None
-        pa_json = ensure_module("pyarrow.json", package="pyarrow", extra="arrow")
-        arrow_table = pa_json.read_json(target)
-        DataFusionCore.register_arrow_source(ctx, registration.name, arrow_table)
-        return arrow_table
-
-    @staticmethod
     def register_file_source(
         ctx: Any,
         registration: TableRegistration,
@@ -367,32 +327,6 @@ class DataFusionCore:
         return reg, arrow_table
 
     @staticmethod
-    def _validate_store_key(name: str, raw_key: str, cleaned_key: str) -> str:
-        """Validate an object-store key against NUL bytes and parent traversal across URL-decoded forms."""
-        candidate = cleaned_key
-        first_decoded: str | None = None
-        for _ in range(10):
-            if "\x00" in candidate:
-                msg = f"Object key for table {name!r} must not contain NUL bytes"
-                raise ImproperConfigurationError(msg)
-            if ".." in re.split(r"[/\\]", candidate):
-                msg = f"Path traversal outside storage root rejected for table {name!r}: {raw_key!r}"
-                raise ImproperConfigurationError(msg)
-            next_decoded = unquote(candidate)
-            if first_decoded is None:
-                first_decoded = next_decoded
-            if next_decoded == candidate:
-                break
-            candidate = next_decoded
-        if "\x00" in candidate:
-            msg = f"Object key for table {name!r} must not contain NUL bytes"
-            raise ImproperConfigurationError(msg)
-        if ".." in re.split(r"[/\\]", candidate):
-            msg = f"Path traversal outside storage root rejected for table {name!r}: {raw_key!r}"
-            raise ImproperConfigurationError(msg)
-        return first_decoded if first_decoded is not None else cleaned_key
-
-    @staticmethod
     def register_store_parquet(
         ctx: Any,
         name: str,
@@ -477,6 +411,72 @@ class DataFusionCore:
             "referenced_tables": referenced_tables,
             "sql": sql,
         }
+
+    @staticmethod
+    def _register_local_path_source(ctx: Any, registration: TableRegistration) -> Any | None:
+        fmt = registration.format
+        target = registration.uri
+        if fmt == "parquet":
+            register_parquet = getattr(ctx, "register_parquet", None)
+            if callable(register_parquet):
+                register_parquet(registration.name, target)
+                return None
+            pq = ensure_module("pyarrow.parquet", package="pyarrow", extra="arrow")
+            arrow_table = pq.read_table(target)
+            DataFusionCore.register_arrow_source(ctx, registration.name, arrow_table)
+            return arrow_table
+
+        if fmt == "csv":
+            register_csv = getattr(ctx, "register_csv", None)
+            if callable(register_csv):
+                register_csv(registration.name, target)
+                return None
+            pa_csv = ensure_module("pyarrow.csv", package="pyarrow", extra="arrow")
+            arrow_table = pa_csv.read_csv(target)
+            DataFusionCore.register_arrow_source(ctx, registration.name, arrow_table)
+            return arrow_table
+
+        register_json = getattr(ctx, "register_json", None)
+        if callable(register_json):
+            suffix = Path(target).suffix
+            if suffix and suffix.lower() != ".json":
+                try:
+                    register_json(registration.name, target, file_extension=suffix)
+                except TypeError:
+                    register_json(registration.name, target)
+            else:
+                register_json(registration.name, target)
+            return None
+        pa_json = ensure_module("pyarrow.json", package="pyarrow", extra="arrow")
+        arrow_table = pa_json.read_json(target)
+        DataFusionCore.register_arrow_source(ctx, registration.name, arrow_table)
+        return arrow_table
+
+    @staticmethod
+    def _validate_store_key(name: str, raw_key: str, cleaned_key: str) -> str:
+        """Validate an object-store key against NUL bytes and parent traversal across URL-decoded forms."""
+        candidate = cleaned_key
+        first_decoded: str | None = None
+        for _ in range(10):
+            if "\x00" in candidate:
+                msg = f"Object key for table {name!r} must not contain NUL bytes"
+                raise ImproperConfigurationError(msg)
+            if ".." in re.split(r"[/\\]", candidate):
+                msg = f"Path traversal outside storage root rejected for table {name!r}: {raw_key!r}"
+                raise ImproperConfigurationError(msg)
+            next_decoded = unquote(candidate)
+            if first_decoded is None:
+                first_decoded = next_decoded
+            if next_decoded == candidate:
+                break
+            candidate = next_decoded
+        if "\x00" in candidate:
+            msg = f"Object key for table {name!r} must not contain NUL bytes"
+            raise ImproperConfigurationError(msg)
+        if ".." in re.split(r"[/\\]", candidate):
+            msg = f"Path traversal outside storage root rejected for table {name!r}: {raw_key!r}"
+            raise ImproperConfigurationError(msg)
+        return first_decoded if first_decoded is not None else cleaned_key
 
     @staticmethod
     def _extract_referenced_tables(

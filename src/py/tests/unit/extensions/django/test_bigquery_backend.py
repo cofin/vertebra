@@ -762,3 +762,10 @@ def test_bigquery_introspection_information_schema_queries() -> None:
     assert isinstance(missing_ds_wrapper.introspection, BigQueryIntrospection)
     with pytest.raises(ImproperConfigurationError, match="dataset_id"):
         missing_ds_wrapper.introspection.get_table_list(_RecordingCursor())
+
+
+def test_bigquery_schema_editor_quote_value_escapes_control_whitespace() -> None:
+    """Verify BigQuerySchemaEditor.quote_value escapes newlines, carriage returns, tabs, quotes, and backslashes."""
+    wrapper = _make_wrapper()
+    editor = BigQuerySchemaEditor(wrapper, collect_sql=True, atomic=False)
+    assert editor.quote_value("line1\nline2\r\t'end\\") == "'line1\\nline2\\r\\t\\'end\\\\'"

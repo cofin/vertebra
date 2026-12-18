@@ -1,9 +1,10 @@
-"""Live Docker SQL Server Django backend integration tests for Issue #407."""
+"""Live Docker SQL Server Django backend integration tests."""
 
+import functools
 import os
 import uuid
 from datetime import date, datetime, time
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import django
 import pytest
@@ -17,80 +18,94 @@ from vertebra.db.adapters.mssql.config import MSSQLConfig
 from vertebra.extensions.django.db.backends.mssql import DatabaseWrapper
 from vertebra.utils.module_loader import ensure_module
 
-if not settings.configured:
-    settings.configure(
-        INSTALLED_APPS=["vertebra.extensions.django"],
-        TASKS={"default": {"BACKEND": "vertebra.extensions.django.tasks.TaskBackend"}},
-        USE_TZ=True,
-    )
-if not apps.ready:
-    django.setup()
-
 pytestmark = [pytest.mark.driver_engine("mssql")]
 
 
-class _LiveParent(models.Model):
-    """Unmanaged parent model for live SQL Server FK and introspection checks."""
+class _LiveModels(NamedTuple):
+    """Cached unmanaged Django models used by the live SQL Server backend suite."""
 
-    id = models.AutoField(primary_key=True)
-    code = models.CharField(max_length=40, unique=True)
-
-    class Meta:
-        app_label = "mssql_live_tests"
-        db_table = "vtb_dj_mssql_parent"
-        managed = False
+    parent: type[models.Model]
+    item: type[models.Model]
+    non_identity: type[models.Model]
+    schema_table: type[models.Model]
+    schema_table_renamed: type[models.Model]
 
 
-class _LiveItem(models.Model):
-    """Unmanaged model covering identity PK, UUID, nullable binary, FK, and index DDL."""
-
-    id = models.AutoField(primary_key=True)
-    parent = models.ForeignKey(_LiveParent, on_delete=models.DB_CASCADE)
-    name = models.CharField(max_length=120, unique=True)
-    tag = models.CharField(max_length=32, db_index=True)
-    token = models.UUIDField()
-    payload = models.BinaryField(null=True)
-
-    class Meta:
-        app_label = "mssql_live_tests"
-        db_table = "vtb_dj_mssql_item"
-        managed = False
-
-
-class _LiveNonIdentity(models.Model):
-    """Unmanaged table without an identity column for guarded sql_flush testing."""
-
-    id = models.UUIDField(primary_key=True)
-    label = models.CharField(max_length=60)
-
-    class Meta:
-        app_label = "mssql_live_tests"
-        db_table = "vtb_dj_mssql_kv"
-        managed = False
+@pytest.fixture(autouse=True)
+def _ensure_django_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Configure Django with ``USE_TZ=True`` on demand rather than at module import time."""
+    if not settings.configured:
+        settings.configure(
+            INSTALLED_APPS=["vertebra.extensions.django"],
+            TASKS={"default": {"BACKEND": "vertebra.extensions.django.tasks.TaskBackend"}},
+            USE_TZ=True,
+        )
+    if not apps.ready:
+        django.setup()
+    if not settings.USE_TZ:
+        monkeypatch.setattr(settings, "USE_TZ", True)
 
 
-class _LiveSchemaTable(models.Model):
-    """Unmanaged model exercised by SchemaEditor create, add, alter, rename, and drop checks."""
+@functools.cache
+def _live_models() -> _LiveModels:
+    """Build and cache unmanaged Django models after ``django.setup()`` has run."""
 
-    id = models.AutoField(primary_key=True)
-    name = models.CharField(max_length=60, null=False)
+    class _LiveParent(models.Model):
+        id = models.AutoField(primary_key=True)
+        code = models.CharField(max_length=40, unique=True)
 
-    class Meta:
-        app_label = "mssql_live_tests"
-        db_table = "vtb_dj_mssql_schema"
-        managed = False
+        class Meta:
+            app_label = "mssql_live_tests"
+            db_table = "vtb_dj_mssql_parent"
+            managed = False
 
+    class _LiveItem(models.Model):
+        id = models.AutoField(primary_key=True)
+        parent = models.ForeignKey(_LiveParent, on_delete=models.DB_CASCADE)
+        name = models.CharField(max_length=120, unique=True)
+        tag = models.CharField(max_length=32, db_index=True)
+        token = models.UUIDField()
+        payload = models.BinaryField(null=True)
 
-class _LiveSchemaTableRenamed(models.Model):
-    """Unmanaged mirror targeting the renamed schema test table for clean teardown."""
+        class Meta:
+            app_label = "mssql_live_tests"
+            db_table = "vtb_dj_mssql_item"
+            managed = False
 
-    id = models.AutoField(primary_key=True)
-    name = models.CharField(max_length=120, null=False)
+    class _LiveNonIdentity(models.Model):
+        id = models.UUIDField(primary_key=True)
+        label = models.CharField(max_length=60)
 
-    class Meta:
-        app_label = "mssql_live_tests"
-        db_table = "vtb_dj_mssql_schema_v2"
-        managed = False
+        class Meta:
+            app_label = "mssql_live_tests"
+            db_table = "vtb_dj_mssql_kv"
+            managed = False
+
+    class _LiveSchemaTable(models.Model):
+        id = models.AutoField(primary_key=True)
+        name = models.CharField(max_length=60, null=False)
+
+        class Meta:
+            app_label = "mssql_live_tests"
+            db_table = "vtb_dj_mssql_schema"
+            managed = False
+
+    class _LiveSchemaTableRenamed(models.Model):
+        id = models.AutoField(primary_key=True)
+        name = models.CharField(max_length=120, null=False)
+
+        class Meta:
+            app_label = "mssql_live_tests"
+            db_table = "vtb_dj_mssql_schema_v2"
+            managed = False
+
+    return _LiveModels(
+        parent=_LiveParent,
+        item=_LiveItem,
+        non_identity=_LiveNonIdentity,
+        schema_table=_LiveSchemaTable,
+        schema_table_renamed=_LiveSchemaTableRenamed,
+    )
 
 
 @pytest.fixture
@@ -142,9 +157,10 @@ def _field(model: type[models.Model], name: str) -> Any:
 
 
 def _insert_parent(wrapper: Any, code: str) -> int:
-    query = InsertQuery(_LiveParent)
-    query.insert_values([_field(_LiveParent, "code")], [_LiveParent(code=code)])
-    rows = query.get_compiler(connection=wrapper).execute_sql(returning_fields=[_LiveParent._meta.pk])
+    live = _live_models()
+    query = InsertQuery(live.parent)
+    query.insert_values([_field(live.parent, "code")], [live.parent(code=code)])
+    rows = query.get_compiler(connection=wrapper).execute_sql(returning_fields=[live.parent._meta.pk])
     return int(rows[0][0])
 
 
@@ -159,6 +175,7 @@ def _insert_item(
     include_payload: bool = False,
     explicit_id: int | None = None,
 ) -> int:
+    live = _live_models()
     fields: list[Any] = []
     kwargs: dict[str, Any] = {
         "parent_id": parent_id,
@@ -167,22 +184,22 @@ def _insert_item(
         "token": token,
     }
     if explicit_id is not None:
-        fields.append(cast("Any", _LiveItem._meta.pk))
+        fields.append(cast("Any", live.item._meta.pk))
         kwargs["id"] = explicit_id
     fields.extend(
         [
-            _field(_LiveItem, "parent"),
-            _field(_LiveItem, "name"),
-            _field(_LiveItem, "tag"),
-            _field(_LiveItem, "token"),
+            _field(live.item, "parent"),
+            _field(live.item, "name"),
+            _field(live.item, "tag"),
+            _field(live.item, "token"),
         ]
     )
     if include_payload:
-        fields.append(_field(_LiveItem, "payload"))
+        fields.append(_field(live.item, "payload"))
         kwargs["payload"] = payload
-    query = InsertQuery(_LiveItem)
-    query.insert_values(fields, [_LiveItem(**kwargs)])
-    rows = query.get_compiler(connection=wrapper).execute_sql(returning_fields=[_LiveItem._meta.pk])
+    query = InsertQuery(live.item)
+    query.insert_values(fields, [live.item(**kwargs)])
+    rows = query.get_compiler(connection=wrapper).execute_sql(returning_fields=[live.item._meta.pk])
     return int(rows[0][0])
 
 
@@ -198,14 +215,15 @@ def _drop_tables(wrapper: Any, table_names: tuple[str, ...]) -> None:
 
 def test_django_mssql_connection_params_uuid_and_binary_roundtrip(mssql_config: MSSQLConfig) -> None:
     """Verify cursor param binding, raw vs parameterized ``%%`` handling, UUID, and nullable BinaryField."""
+    live = _live_models()
     wrapper: Any = _make_wrapper(mssql_config)
-    tables = (_LiveItem._meta.db_table, _LiveParent._meta.db_table)
+    tables = (live.item._meta.db_table, live.parent._meta.db_table)
     try:
         _drop_tables(wrapper, tables)
         with wrapper.schema_editor(atomic=False) as editor:
-            editor.create_model(_LiveParent)
-            editor.create_model(_LiveItem)
-            editor.add_index(_LiveItem, models.Index(fields=["tag"], name="idx_vtb_dj_mssql_item_tag"))
+            editor.create_model(live.parent)
+            editor.create_model(live.item)
+            editor.add_index(live.item, models.Index(fields=["tag"], name="idx_vtb_dj_mssql_item_tag"))
 
         with wrapper.cursor() as cursor:
             cursor.execute("SELECT %s, %s", ("hello", 7))
@@ -262,20 +280,21 @@ def test_django_mssql_connection_params_uuid_and_binary_roundtrip(mssql_config: 
 
 def test_django_mssql_schema_editor_ddl_and_rename(mssql_config: MSSQLConfig) -> None:
     """Verify create_model, add_field, alter_field preserving NOT NULL, rename table, and delete_model."""
+    live = _live_models()
     wrapper: Any = _make_wrapper(mssql_config)
-    tables = (_LiveSchemaTableRenamed._meta.db_table, _LiveSchemaTable._meta.db_table)
+    tables = (live.schema_table_renamed._meta.db_table, live.schema_table._meta.db_table)
     try:
         _drop_tables(wrapper, tables)
         with wrapper.schema_editor(atomic=False) as editor:
-            editor.create_model(_LiveSchemaTable)
+            editor.create_model(live.schema_table)
             note_field = models.CharField(max_length=50, null=True)
             note_field.set_attributes_from_name("note")
-            editor.add_field(_LiveSchemaTable, note_field)
+            editor.add_field(live.schema_table, note_field)
 
-            old_name = _field(_LiveSchemaTable, "name")
+            old_name = _field(live.schema_table, "name")
             widened_name = models.CharField(max_length=120, null=False)
             widened_name.set_attributes_from_name("name")
-            editor.alter_field(_LiveSchemaTable, old_name, widened_name)
+            editor.alter_field(live.schema_table, old_name, widened_name)
 
         with wrapper.cursor() as cursor:
             desc = {col.name: col for col in wrapper.introspection.get_table_description(cursor, "vtb_dj_mssql_schema")}
@@ -285,7 +304,7 @@ def test_django_mssql_schema_editor_ddl_and_rename(mssql_config: MSSQLConfig) ->
         assert desc["note"].null_ok is True
 
         with wrapper.schema_editor(atomic=False) as editor:
-            editor.alter_db_table(_LiveSchemaTable, "vtb_dj_mssql_schema", "vtb_dj_mssql_schema_v2")
+            editor.alter_db_table(live.schema_table, "vtb_dj_mssql_schema", "vtb_dj_mssql_schema_v2")
 
         with wrapper.cursor() as cursor:
             table_names = set(wrapper.introspection.table_names(cursor))
@@ -294,7 +313,7 @@ def test_django_mssql_schema_editor_ddl_and_rename(mssql_config: MSSQLConfig) ->
         assert "[vtb_dj_mssql_schema_v2]" not in table_names
 
         with wrapper.schema_editor(atomic=False) as editor:
-            editor.delete_model(_LiveSchemaTableRenamed)
+            editor.delete_model(live.schema_table_renamed)
 
         with wrapper.cursor() as cursor:
             table_names_after = set(wrapper.introspection.table_names(cursor))
@@ -306,14 +325,15 @@ def test_django_mssql_schema_editor_ddl_and_rename(mssql_config: MSSQLConfig) ->
 
 def test_django_mssql_identity_insert_and_output_inserted(mssql_config: MSSQLConfig) -> None:
     """Verify auto-increment OUTPUT INSERTED, explicit PK IDENTITY_INSERT batch, and CATCH cleanup on error."""
+    live = _live_models()
     wrapper: Any = _make_wrapper(mssql_config)
-    tables = (_LiveItem._meta.db_table, _LiveParent._meta.db_table)
+    tables = (live.item._meta.db_table, live.parent._meta.db_table)
     try:
         _drop_tables(wrapper, tables)
         with wrapper.schema_editor(atomic=False) as editor:
-            editor.create_model(_LiveParent)
-            editor.create_model(_LiveItem)
-            editor.add_index(_LiveItem, models.Index(fields=["tag"], name="idx_vtb_dj_mssql_item_tag"))
+            editor.create_model(live.parent)
+            editor.create_model(live.item)
+            editor.add_index(live.item, models.Index(fields=["tag"], name="idx_vtb_dj_mssql_item_tag"))
 
         parent_id = _insert_parent(wrapper, "p-id")
         assert _insert_item(wrapper, parent_id=parent_id, name="auto-1", tag="a", token=uuid.uuid4()) == 1
@@ -348,19 +368,20 @@ def test_django_mssql_identity_insert_and_output_inserted(mssql_config: MSSQLCon
 
 def test_django_mssql_pagination_temporal_tx_and_flush(mssql_config: MSSQLConfig) -> None:
     """Verify OFFSET/FETCH, TOP (0), start_transaction_sql, casts, DATETRUNC, and guarded sql_flush."""
+    live = _live_models()
     wrapper: Any = _make_wrapper(mssql_config)
-    tables = (_LiveItem._meta.db_table, _LiveParent._meta.db_table, _LiveNonIdentity._meta.db_table)
+    tables = (live.item._meta.db_table, live.parent._meta.db_table, live.non_identity._meta.db_table)
     try:
         _drop_tables(wrapper, tables)
         with wrapper.schema_editor(atomic=False) as editor:
-            editor.create_model(_LiveParent)
-            editor.create_model(_LiveItem)
-            editor.add_index(_LiveItem, models.Index(fields=["tag"], name="idx_vtb_dj_mssql_item_tag"))
-            editor.create_model(_LiveNonIdentity)
+            editor.create_model(live.parent)
+            editor.create_model(live.item)
+            editor.add_index(live.item, models.Index(fields=["tag"], name="idx_vtb_dj_mssql_item_tag"))
+            editor.create_model(live.non_identity)
 
         fresh_flush = wrapper.ops.sql_flush(
             no_style(),
-            [_LiveParent._meta.db_table, _LiveNonIdentity._meta.db_table],
+            [live.parent._meta.db_table, live.non_identity._meta.db_table],
             reset_sequences=True,
         )
         _execute_statements(wrapper, fresh_flush)
@@ -373,14 +394,14 @@ def test_django_mssql_pagination_temporal_tx_and_flush(mssql_config: MSSQLConfig
         _insert_item(wrapper, parent_id=parent_id, name="row-3", tag="t-3", token=uuid.uuid4())
         _insert_item(wrapper, parent_id=parent_id, name="row-4", tag="t-4", token=uuid.uuid4())
 
-        kv_q = InsertQuery(_LiveNonIdentity)
+        kv_q = InsertQuery(live.non_identity)
         kv_q.insert_values(
-            [cast("Any", _LiveNonIdentity._meta.pk), _field(_LiveNonIdentity, "label")],
-            [_LiveNonIdentity(id=uuid.uuid4(), label="kv-1")],
+            [cast("Any", live.non_identity._meta.pk), _field(live.non_identity, "label")],
+            [live.non_identity(id=uuid.uuid4(), label="kv-1")],
         )
         kv_q.get_compiler(connection=wrapper).execute_sql()
 
-        ordered_q = Query(_LiveItem)
+        ordered_q = Query(live.item)
         ordered_q.set_values(["name"])
         ordered_q.add_ordering("id")
         ordered_q.set_limits(1, 3)
@@ -389,7 +410,7 @@ def test_django_mssql_pagination_temporal_tx_and_flush(mssql_config: MSSQLConfig
             cursor.execute(ordered_sql, ordered_params)
             assert [row[0] for row in cursor.fetchall()] == ["row-2", "row-3"]
 
-        unordered_q = Query(_LiveItem)
+        unordered_q = Query(live.item)
         unordered_q.set_values(["name"])
         unordered_q.set_limits(0, 2)
         unordered_sql, unordered_params = unordered_q.get_compiler(connection=wrapper).as_sql()
@@ -397,7 +418,7 @@ def test_django_mssql_pagination_temporal_tx_and_flush(mssql_config: MSSQLConfig
             cursor.execute(unordered_sql, unordered_params)
             assert len(cursor.fetchall()) == 2
 
-        zero_q = Query(_LiveItem)
+        zero_q = Query(live.item)
         zero_q.set_values(["name"])
         zero_q.low_mark = 2
         zero_q.high_mark = 2
@@ -430,7 +451,7 @@ def test_django_mssql_pagination_temporal_tx_and_flush(mssql_config: MSSQLConfig
 
         flush_stmts = wrapper.ops.sql_flush(
             no_style(),
-            [_LiveParent._meta.db_table, _LiveItem._meta.db_table, _LiveNonIdentity._meta.db_table],
+            [live.parent._meta.db_table, live.item._meta.db_table, live.non_identity._meta.db_table],
             reset_sequences=True,
             allow_cascade=True,
         )
@@ -449,8 +470,9 @@ def test_django_mssql_pagination_temporal_tx_and_flush(mssql_config: MSSQLConfig
 
 def test_django_mssql_introspection_live(mssql_config: MSSQLConfig) -> None:
     """Verify table_names, get_table_description, get_constraints, get_relations, and schema isolation."""
+    live = _live_models()
     wrapper: Any = _make_wrapper(mssql_config)
-    tables = (_LiveItem._meta.db_table, _LiveParent._meta.db_table)
+    tables = (live.item._meta.db_table, live.parent._meta.db_table)
     alt_schema = "vtb_dj_alt_schema"
     try:
         _drop_tables(wrapper, tables)
@@ -461,9 +483,9 @@ def test_django_mssql_introspection_live(mssql_config: MSSQLConfig) -> None:
             cursor.execute(f"CREATE TABLE [{alt_schema}].[vtb_dj_mssql_hidden] (id INT PRIMARY KEY)")
 
         with wrapper.schema_editor(atomic=False) as editor:
-            editor.create_model(_LiveParent)
-            editor.create_model(_LiveItem)
-            editor.add_index(_LiveItem, models.Index(fields=["tag"], name="idx_vtb_dj_mssql_item_tag"))
+            editor.create_model(live.parent)
+            editor.create_model(live.item)
+            editor.add_index(live.item, models.Index(fields=["tag"], name="idx_vtb_dj_mssql_item_tag"))
 
         with wrapper.cursor() as cursor:
             names = set(wrapper.introspection.table_names(cursor))

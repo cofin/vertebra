@@ -431,13 +431,24 @@ impl ForeignEngineCapsule {
     ///
     /// # Safety
     ///
-    /// `ptr` must point to an initialized, aligned [`BrokerEngineCapsule`] whose fields obey the
-    /// ABI v1 ownership and static/synchronous lifetime contract.
+    /// `ptr` must point to an initialized, aligned [`BrokerEngineCapsule`] whose leading
+    /// `abi_version` field is valid at offset 0, and when `abi_version == BROKER_ENGINE_ABI_VERSION`
+    /// all remaining fields must obey the ABI v1 ownership and static/synchronous lifetime contract.
     pub unsafe fn from_capsule_ptr(ptr: *const BrokerEngineCapsule) -> Result<Self, String> {
         if ptr.is_null() {
             return Err("null BrokerEngineCapsule pointer".to_string());
         }
-        // SAFETY: Caller guarantees `ptr` points to a live `BrokerEngineCapsule`.
+        // SAFETY: Caller guarantees `ptr` is aligned and its leading `abi_version` field at offset 0
+        // is initialized. Checking `abi_version` before forming `&*ptr` or reading `name_ptr`
+        // prevents dereferencing shifted or incompatible fields from a mismatched ABI version.
+        let abi_version = unsafe { std::ptr::addr_of!((*ptr).abi_version).read() };
+        if abi_version != BROKER_ENGINE_ABI_VERSION {
+            return Err(format!(
+                "BrokerEngineCapsule ABI version mismatch: expected {BROKER_ENGINE_ABI_VERSION}, got {abi_version}"
+            ));
+        }
+        // SAFETY: `abi_version` matched `BROKER_ENGINE_ABI_VERSION`, so `ptr` points to a live
+        // ABI v1 `BrokerEngineCapsule`.
         let raw = unsafe { &*ptr };
         let name_bytes = if raw.name_len == 0 || raw.name_ptr.is_null() {
             &[]
@@ -451,12 +462,6 @@ impl ForeignEngineCapsule {
         } else {
             dialect_name.clone()
         };
-        if raw.abi_version != BROKER_ENGINE_ABI_VERSION {
-            return Err(format!(
-                "BrokerEngineCapsule '{label}' ABI version mismatch: expected {BROKER_ENGINE_ABI_VERSION}, got {}",
-                raw.abi_version
-            ));
-        }
         if raw.ctx.is_null() {
             return Err(format!(
                 "BrokerEngineCapsule '{label}' has a null ctx pointer"
@@ -1227,4 +1232,80 @@ pub fn normalize_placeholders(sql: &str, style: PlaceholderStyle) -> (String, us
     }
 
     (out, max_slot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn noop_clone(_ctx: *const c_void) -> *const c_void {
+        panic!("clone_ctx_fn must not be invoked on ABI version mismatch");
+    }
+
+    unsafe extern "C" fn noop_drop(_ctx: *const c_void) {}
+
+    unsafe extern "C" fn noop_normalize(
+        _ctx: *const c_void,
+        _sql_ptr: *const u8,
+        _sql_len: usize,
+        _out_ctx: *mut c_void,
+        _visit: BrokerBytesVisitFn,
+    ) -> u32 {
+        0
+    }
+
+    unsafe extern "C" fn noop_open_pool(
+        _ctx: *const c_void,
+        _dsn_ptr: *const u8,
+        _dsn_len: usize,
+        _max_size: u32,
+        _out_pool_id: *mut u64,
+        _out_ctx: *mut c_void,
+        _visit: BrokerBytesVisitFn,
+    ) -> i32 {
+        0
+    }
+
+    unsafe extern "C" fn noop_execute(
+        _ctx: *const c_void,
+        _pool_id: u64,
+        _frame_ptr: *const u8,
+        _frame_len: usize,
+        _out_ctx: *mut c_void,
+        _visit: BrokerBytesVisitFn,
+    ) -> i32 {
+        0
+    }
+
+    unsafe extern "C" fn noop_close_pool(_ctx: *const c_void, _pool_id: u64) {}
+
+    #[test]
+    fn from_capsule_ptr_checks_abi_version_before_reading_name_ptr() {
+        let capsule = BrokerEngineCapsule {
+            abi_version: BROKER_ENGINE_ABI_VERSION + 1,
+            dialect_tag: 0xFFFF,
+            name_ptr: std::ptr::dangling::<u8>(),
+            name_len: 128,
+            ctx: std::ptr::null(),
+            clone_ctx_fn: noop_clone,
+            drop_ctx_fn: noop_drop,
+            normalize_fn: noop_normalize,
+            open_pool_fn: noop_open_pool,
+            execute_fn: noop_execute,
+            close_pool_fn: noop_close_pool,
+        };
+        // SAFETY: `capsule` is live and aligned with an intentionally mismatched `abi_version`
+        // and non-dereferenceable `name_ptr`; `from_capsule_ptr` must fail before reading `name_ptr`.
+        let err = match unsafe { ForeignEngineCapsule::from_capsule_ptr(&capsule) } {
+            Ok(_) => panic!("expected ABI version mismatch error"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains(&format!(
+                "expected {BROKER_ENGINE_ABI_VERSION}, got {}",
+                BROKER_ENGINE_ABI_VERSION + 1
+            )),
+            "unexpected error: {err}"
+        );
+    }
 }

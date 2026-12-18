@@ -4,12 +4,12 @@ import inspect
 import subprocess
 import sys
 import threading
-import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
+import anyio
 import pytest
 
 from vertebra._vertebra import LeaseBroker, SharedCache
@@ -709,7 +709,7 @@ async def test_shm_arena_reclaims_expired_entries_before_evicting_live_entries(
             await handle.set("exp-2", b"2" * 4096, ttl=0.05)
             await handle.set("exp-3", b"3" * 4096, ttl=0.05)
 
-            time.sleep(0.15)
+            await anyio.sleep(0.15)
 
             new_payload_1 = b"N" * 6000
             new_payload_2 = b"M" * 6000
@@ -1809,3 +1809,35 @@ async def test_shm_l1_empty_prefix_delete_and_ring_overflow_evict_sibling_l1(mod
             else:
                 await store_b.aclose()
                 await store_a.aclose()
+
+
+def test_shm_l1_invalidation_drains_burst_over_64_and_isolates_segments() -> None:
+    """Verify _sync_shm_invalidations drains >64 frames without dropping invalidations and isolates distinct SHM names."""
+    broker = LeaseBroker(256, 4)
+    with _shm_segment("vtb-shm-burst-a") as seg_a, _shm_segment("vtb-shm-burst-b") as seg_b:
+        store_a1 = SyncCacheStore(f"shm://{seg_a}", l1_url="memory://", key_prefix="ns-iso:", broker=broker)
+        store_a2 = SyncCacheStore(f"shm://{seg_a}", l1_url="memory://", key_prefix="ns-iso:", broker=broker)
+        store_b = SyncCacheStore(f"shm://{seg_b}", l1_url="memory://", key_prefix="ns-iso:", broker=broker)
+        try:
+            store_a1.set("shared-k", b"a-v1")
+            assert store_a2.get("shared-k") == b"a-v1"
+            store_b.set("shared-k", b"b-v1")
+            assert store_b.get("shared-k") == b"b-v1"
+
+            store_a1.set("shared-k", b"a-v2")
+            store_a2._sync_shm_invalidations()
+            assert store_b._l1 is not None and store_b._l1._state is not None
+            assert store_b._l1._state.get_with_expiry("shared-k", record_stats=False) is not None
+            assert len(store_b._pending_shm_invalidations) == 0
+
+            store_a2.set("target", b"old")
+            assert store_a2.get("target") == b"old"
+            for idx in range(70):
+                store_a1.set(f"burst-{idx}", b"x")
+            store_a1.set("target", b"new")
+            store_a2._pending_shm_invalidations.clear()
+            assert store_a2.get("target") == b"new"
+        finally:
+            store_b.close()
+            store_a2.close()
+            store_a1.close()

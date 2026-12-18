@@ -1,6 +1,5 @@
 """Owner-scoped chat bot router dispatching turns, confirmations, and workflow resumes."""
 
-import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
@@ -269,19 +268,19 @@ class BotRouter:
                 ephemeral=True,
                 metadata={"status": "denied"},
             )
-        approved = await self.runtime.confirmation_gate.aapprove(token, owner_id=owner_id)
-        if not approved:
-            return BotResponse(
-                text="Approval denied: ticket is expired, already processed, or owned by another user.",
-                thread_id=thread_id,
-                ephemeral=True,
-                metadata={"status": "denied"},
-            )
         async with self.session_store.lock(owner_id, session_id):
             history = await self.session_store.load(owner_id, session_id) or []
             if not history or history[-1].pending_confirmation != token:
                 return BotResponse(
                     text="Approval denied: confirmation request is no longer pending.",
+                    thread_id=thread_id,
+                    ephemeral=True,
+                    metadata={"status": "denied"},
+                )
+            approved = await self.runtime.confirmation_gate.approve(token, owner_id=owner_id)
+            if not approved:
+                return BotResponse(
+                    text="Approval denied: ticket is expired, already processed, or owned by another user.",
                     thread_id=thread_id,
                     ephemeral=True,
                     metadata={"status": "denied"},
@@ -312,7 +311,7 @@ class BotRouter:
                 ephemeral=True,
                 metadata={"status": "denied"},
             )
-        rejected = await self.runtime.confirmation_gate.areject(token, owner_id=owner_id, reason=reason)
+        rejected = await self.runtime.confirmation_gate.reject(token, owner_id=owner_id, reason=reason)
         if not rejected:
             return BotResponse(
                 text="Rejection denied: ticket is expired, already processed, or owned by another user.",
@@ -467,16 +466,6 @@ async def _flush_session(
     if not callable(flush):
         return
     if session_id is not None:
-        params: Mapping[str, inspect.Parameter]
-        try:
-            params = inspect.signature(flush).parameters
-        except (TypeError, ValueError):
-            params = {}
-        has_var_kw = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
-        if ("session_id" in params and "owner" in params) or has_var_kw:
-            await maybe_await(flush(session_id, owner=owner))
-            return
-        if "session_id" in params:
-            await maybe_await(flush(session_id))
-            return
+        await maybe_await(flush(session_id, owner=owner))
+        return
     await maybe_await(flush())

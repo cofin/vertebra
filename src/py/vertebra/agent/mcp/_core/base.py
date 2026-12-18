@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     import threading
     from collections.abc import Callable, Mapping, Sequence
 
-    from vertebra.agent.confirmation import ConfirmationGate
+    from vertebra.agent.confirmation import AsyncConfirmationGate
     from vertebra.agent.core.context import AgentContext, LoweredHeaders
     from vertebra.agent.core.guards import BudgetExceededError, PermissionDeniedError, RateLimitExceededError
     from vertebra.agent.core.jsonrpc import CallableShape, JSONRPCRouter
@@ -100,7 +100,7 @@ class CoreBase:
     """Attribute annotations shared across ``MCPCore`` handler mixins."""
 
     config: "MCPConfig"
-    confirmation_gate: "ConfirmationGate"
+    confirmation_gate: "AsyncConfirmationGate"
     registry: "ToolRegistry"
     telemetry: "AgentTelemetryRecorder"
     task_store: "MCPTaskStore"

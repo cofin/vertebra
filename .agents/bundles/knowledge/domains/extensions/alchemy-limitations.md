@@ -58,7 +58,7 @@ sources:
     resource: repo:src/py/vertebra/extensions/sqlalchemy/types.py
     title: Custom PgVector and _SlottedVectorType.adapt() SQLAlchemy UserDefinedType definitions
   - id: src-extensions-sqlalchemy-duckdb-py
-    resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/duckdb.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/duckdb/__init__.py
     title: DuckDB +vtb dialect bridging duckdb_engine onto Vertebra DBAPI
   - id: src-extensions-sqlalchemy-mysql-py
     resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/mysql.py
@@ -81,7 +81,7 @@ sources:
 - Encrypted `CursorFilter(..., encrypted=True)` pagination tokens in `advanced-alchemy>=1.13.0b5` use AES-256-GCM and require `cryptography` (`advanced-alchemy[cryptography]` / `vertebra-core[cryptography]`), raising `MissingDependencyError` when absent [^src-pyproject].
 - SQLAlchemy's `util.get_cls_kwargs()` inspects positional-or-keyword `__init__` arguments only, so `SyncBrokerPool` and `AsyncBrokerPool` declare `pool_size` and `max_overflow` before `*`, while `BigQuery` and `Spanner` inherit `_resolve_broker_pool_class` from `dialects/_base.py` with `_use_null_pool_when_unbrokered = True` [^src-extensions-alchemy-plugin-py].
 - `PgVector` (alongside `Vector`, `HalfVector`, `SparseVector`, `OracleVector`, and `SpannerVector`) inherits `_SlottedVectorType.adapt()` in `types.py`, preserving slotted attributes (`dimensions`, `column_name`, `precision`, `binary_format`) when SQLAlchemy adapts `PgVector(dim)` to `_PGVectorCast` [^src-extensions-sqlalchemy-pg-py] [^src-extensions-sqlalchemy-types-py].
-- `duckdb_engine.Dialect` routes `connect()` directly to `duckdb.connect`, accesses `.closed` and `.begin()` missing on `SQLAlchemyAsyncConnection`, inspects `cursor.connection.notices` in `PGExecutionContext_psycopg2`, and SQLAlchemy `URL.render_as_string()` percent-encodes `:memory:` as `%3Amemory%3A`; `dialects/duckdb.py` overrides these hooks and unquotes `/%3Amemory%3A` so `:memory:` stays in-memory on `vertebra._duckdb` [^src-extensions-sqlalchemy-duckdb-py].
+- `duckdb_engine.Dialect` routes `connect()` directly to `duckdb.connect`, accesses `.closed` and `.begin()` missing on `SQLAlchemyAsyncConnection`, inspects `cursor.connection.notices` in `PGExecutionContext_psycopg2`, and SQLAlchemy `URL.render_as_string()` percent-encodes `:memory:` as `%3Amemory%3A`; `dialects/duckdb/` overrides these hooks and unquotes `/%3Amemory%3A` so `:memory:` stays in-memory on `vertebra._duckdb` [^src-extensions-sqlalchemy-duckdb-py].
 - `BaseMySQLDialect.initialize()` calls `_detect_charset()`, which raises `NotImplementedError` on SQLAlchemy's base MySQL dialect; `_MySQLDialectMixin` provides `_detect_charset()` alongside `_extract_error_code()` so `mysql+vtb://` and `mysql+vtb_async://` initialize cleanly without a `pymysql` driver [^src-extensions-sqlalchemy-mysql-py].
 - `StructuredJSON` overrides `bind_processor()` and `result_processor()` to bypass `sqltypes.JSON`'s `json.dumps`/`json.loads` wrappers when delegating DDL and `jsonb()`/`json()` SQL expressions to `sqlite.JSONB()`, `postgresql.JSONB()`, and `oracle.JSON()` [^src-extensions-sqlalchemy-types-py].
 - `alembic/impl.py` calls `import_optional("sqlalchemy_bigquery.base")` before defining `BigQueryAlembicImpl` so `sqlalchemy_bigquery`'s own `SqlalchemyBigqueryImpl` (`__dialect__ = "bigquery"`) cannot overwrite `BigQueryAlembicImpl` in `alembic.ddl.impl._impls` on lazy dialect import.

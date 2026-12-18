@@ -363,11 +363,25 @@ async def test_databricks_litestar_store_crud_and_expiry() -> None:
     assert await missing_store.expires_in("sid-1") is None
     assert await missing_store.delete_expired() == 0
 
-    with pytest.raises(ImproperConfigurationError):
-        DatabricksLitestarStore._ensure_table_name("a.b.c.d")
-    for invalid_name in ("bad; DROP TABLE x", "123bad", "a" * 64, "main.123bad.tbl", "tbl\x00x"):
-        with pytest.raises(ValueError):
-            DatabricksLitestarStore._ensure_table_name(invalid_name)
+
+@pytest.mark.parametrize(
+    ("invalid_name", "expected_exc"),
+    [
+        ("a.b.c.d", ImproperConfigurationError),
+        ("bad; DROP TABLE x", ValueError),
+        ("123bad", ValueError),
+        ("a" * 64, ValueError),
+        ("main.123bad.tbl", ValueError),
+        ("tbl\x00x", ValueError),
+    ],
+)
+def test_databricks_litestar_store_rejects_invalid_table_names(
+    invalid_name: str,
+    expected_exc: type[Exception],
+) -> None:
+    """DatabricksLitestarStore._ensure_table_name rejects malformed or over-length identifiers."""
+    with pytest.raises(expected_exc):
+        DatabricksLitestarStore._ensure_table_name(invalid_name)
 
 
 def test_databricks_reconcile_exports() -> None:
@@ -393,3 +407,10 @@ def test_databricks_package_lazy_exports_and_config_store_bindings() -> None:
     missing_name = "NonExistentDatabricksSymbol"
     with pytest.raises(AttributeError):
         _ = getattr(databricks_pkg, missing_name)
+
+
+def test_databricks_events_table_ddl_enables_column_defaults_feature() -> None:
+    """DatabricksEventQueueStore._table_ddl must enable delta.feature.allowColumnDefaults for DEFAULT clauses."""
+    store = DatabricksEventQueueStore(_make_sync_config(_ScriptedSyncDriver()))
+    ddl = store._table_ddl()
+    assert "TBLPROPERTIES ('delta.feature.allowColumnDefaults' = 'supported')" in ddl

@@ -607,13 +607,21 @@ def test_django_storage_remote_and_memory_parse_attribute_timestamps(
     assert storage.get_accessed_time("item.txt") == datetime(2026, 1, 3, 4, 5, 6, tzinfo=UTC)
 
 
-@pytest.mark.parametrize("bad_timestamp", ["not-a-timestamp", "2026-01-02T03:04:05", ""])
+@pytest.mark.parametrize(
+    ("bad_timestamp", "expected_exc"),
+    [
+        ("not-a-timestamp", ValueError),
+        ("2026-01-02T03:04:05", ValueError),
+        ("", NotImplementedError),
+    ],
+)
 @pytest.mark.parametrize("method_name", ["get_created_time", "get_accessed_time"])
 def test_django_storage_remote_rejects_unparseable_or_naive_attribute_timestamps(
     bad_timestamp: str,
+    expected_exc: type[Exception],
     method_name: str,
 ) -> None:
-    """Unparseable, empty, or timezone-naive attribute timestamps raise NotImplementedError."""
+    """Unparseable or naive attribute timestamps raise ValueError while empty timestamps raise NotImplementedError."""
     store = _HeadOverrideStore(
         S3Config(bucket="test-bucket", region="us-east-1", endpoint="http://127.0.0.1:9999", allow_http=True),
         {
@@ -626,5 +634,5 @@ def test_django_storage_remote_rejects_unparseable_or_naive_attribute_timestamps
         },
     )
     storage = DjangoStorage(store=store, location="uploads")
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(expected_exc):
         getattr(storage, method_name)("item.txt")

@@ -2755,3 +2755,34 @@ def test_fastapi_custom_apiroute_value_error_propagates_and_validation_error_ret
         with TestClient(app, raise_server_exceptions=False) as client:
             resp = client.get("/check?count=-1")
             assert resp.status_code == 500
+
+
+def test_compile_dependant_plan_marks_uninspectable_callable_unsupported() -> None:
+    """When inspect.signature fails on a dependency callable, CompiledDependantPlan sets has_unsupported_params."""
+
+    class _UninspectableCallable:
+        @property
+        def __signature__(self) -> Any:
+            msg = "signature unavailable"
+            raise ValueError(msg)
+
+        def __call__(self, x: int = 1) -> int:
+            return x
+
+    uninspectable = _UninspectableCallable()
+    dep_tree = SimpleNamespace(
+        dependencies=(
+            SimpleNamespace(
+                name="opaque",
+                call=uninspectable,
+                cache_key=(uninspectable, ()),
+                use_cache=True,
+                dependencies=(),
+                security_requirements=(),
+            ),
+        ),
+        security_requirements=(),
+    )
+    plan = compile_dependant_plan(dep_tree)
+    assert plan is not None
+    assert plan.has_unsupported_params is True

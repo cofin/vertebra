@@ -3,7 +3,7 @@
 import inspect
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import Any, Literal, overload
+from typing import Any, Literal, cast, overload
 
 import anyio
 
@@ -42,23 +42,6 @@ __all__ = (
 )
 
 
-def _as_object(value: object) -> object:
-    return value
-
-
-def _validate_node_name(name: object, owner: str) -> str:
-    if not isinstance(name, str) or not name.strip():
-        msg = f"{owner} name must be a non-empty string"
-        raise ValueError(msg)
-    return name
-
-
-def _is_async_callable(fn: Callable[..., Any]) -> bool:
-    if inspect.iscoroutinefunction(fn):
-        return True
-    return not inspect.isfunction(fn) and not inspect.ismethod(fn) and inspect.iscoroutinefunction(type(fn).__call__)
-
-
 class FunctionNode:
     """Workflow node wrapping a sync or async callable with pre-inspected arity."""
 
@@ -74,7 +57,7 @@ class FunctionNode:
         timeout_seconds: float | None = None,
         description: str = "",
     ) -> None:
-        if not callable(_as_object(fn)):
+        if not callable(cast("object", fn)):
             msg = f"FunctionNode fn must be callable, got {type(fn).__name__}"
             raise TypeError(msg)
         resolved_name = _validate_node_name(
@@ -122,7 +105,8 @@ class FunctionNode:
             for param in sig.parameters.values()
             if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
         ]
-        return len(positional) >= 2 and positional[1].default is inspect.Parameter.empty
+        has_var_positional = any(param.kind is inspect.Parameter.VAR_POSITIONAL for param in sig.parameters.values())
+        return len(positional) >= 2 or has_var_positional
 
 
 @overload
@@ -171,7 +155,7 @@ def node(
         )
 
     if fn is not None:
-        if not callable(_as_object(fn)):
+        if not callable(cast("object", fn)):
             msg = f"@node target must be callable, got {type(fn).__name__}"
             raise TypeError(msg)
         return _wrap(fn)
@@ -203,20 +187,20 @@ class ClassifierNode:
         timeout_seconds: float | None = None,
     ) -> None:
         resolved_name = _validate_node_name(name, "ClassifierNode")
-        if not isinstance(_as_object(classifier), Classifier):
+        if not isinstance(cast("object", classifier), Classifier):
             msg = f"ClassifierNode.classifier must satisfy the Classifier protocol, got {type(classifier).__name__}"
             raise TypeError(msg)
         if route_question is not None and (
-            not isinstance(_as_object(route_question), str) or not route_question.strip()
+            not isinstance(cast("object", route_question), str) or not route_question.strip()
         ):
             msg = "ClassifierNode.route_question must be a non-empty string when provided"
             raise ValueError(msg)
-        if answer_key is not None and (not isinstance(_as_object(answer_key), str) or not answer_key.strip()):
+        if answer_key is not None and (not isinstance(cast("object", answer_key), str) or not answer_key.strip()):
             msg = "ClassifierNode.answer_key must be a non-empty string when provided"
             raise ValueError(msg)
         validated_threshold: float | None = None
         if threshold is not None:
-            raw_threshold = _as_object(threshold)
+            raw_threshold = cast("object", threshold)
             if (
                 isinstance(raw_threshold, bool)
                 or not isinstance(raw_threshold, (int, float))
@@ -232,7 +216,7 @@ class ClassifierNode:
         )
         validated_routes: tuple[RouteKey, ...] | None = None
         if routes is not None:
-            raw_routes = _as_object(routes)
+            raw_routes = cast("object", routes)
             if not isinstance(raw_routes, Sequence) or isinstance(raw_routes, (str, bytes, bytearray)):
                 msg = "ClassifierNode.routes must be a sequence of route keys"
                 raise TypeError(msg)
@@ -274,7 +258,7 @@ class ClassifierNode:
         if self.input_fn is not None:
             classifier_input = await maybe_await(self.input_fn(ctx, node_input))
         else:
-            classifier_input = str(node_input)
+            classifier_input = "" if node_input is None else str(node_input)
         response = await self.classifier.classify(input=classifier_input, questions=resolved_questions)
         state_key = self.answer_key or f"{self.name}_classification"
         ctx.state[state_key] = response
@@ -291,7 +275,7 @@ class ClassifierNode:
         return dict(self._static_questions)
 
     def _normalize_questions(self, raw_questions: Question | Mapping[str, Question]) -> dict[str, Question]:
-        raw = _as_object(raw_questions)
+        raw = cast("object", raw_questions)
         mapping: dict[str, Question]
         if isinstance(raw, (Choice, Binary, Score)):
             key = self.route_question or self.name
@@ -407,7 +391,7 @@ class ToolNode:
         retry_config: RetryConfig | None = None,
         timeout_seconds: float | None = None,
     ) -> None:
-        if not isinstance(_as_object(tool), Tool):
+        if not isinstance(cast("object", tool), Tool):
             msg = f"ToolNode.tool must be a Tool instance, got {type(tool).__name__}"
             raise TypeError(msg)
         resolved_name = _validate_node_name(name if name is not None else tool.name, "ToolNode")
@@ -440,3 +424,16 @@ class ToolNode:
             msg = f"ToolNode '{self.name}' requires mapping tool arguments, got {type(raw_arguments).__name__}"
             raise TypeError(msg)
         return await self.tool.invoke(dict(raw_arguments), context=ctx.agent_context)
+
+
+def _validate_node_name(name: object, owner: str) -> str:
+    if not isinstance(name, str) or not name.strip():
+        msg = f"{owner} name must be a non-empty string"
+        raise ValueError(msg)
+    return name
+
+
+def _is_async_callable(fn: Callable[..., Any]) -> bool:
+    if inspect.iscoroutinefunction(fn):
+        return True
+    return not inspect.isfunction(fn) and not inspect.ismethod(fn) and inspect.iscoroutinefunction(type(fn).__call__)

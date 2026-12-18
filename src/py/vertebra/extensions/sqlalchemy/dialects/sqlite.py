@@ -35,13 +35,6 @@ class _SQLiteDialectMixin:
     supports_statement_cache = True
 
     @classmethod
-    def _is_url_file_db(cls, url: URL) -> bool:
-        """Return True when the SQLite URL targets a file-backed database."""
-        return (
-            bool(url.database and url.database not in {":memory:", "memory://"}) and url.query.get("mode") != "memory"
-        )
-
-    @classmethod
     def get_pool_class(cls, url: URL) -> type[Pool]:
         """Return StaticPool for in-memory URLs and bound SyncBrokerPool, NullPool, or QueuePool for files."""
         is_async = bool(getattr(cls, "is_async", False))
@@ -68,12 +61,6 @@ class _SQLiteDialectMixin:
         elif "max_readers" not in kwargs:
             kwargs["max_readers"] = 0
         return args, kwargs
-
-    def _get_server_version_info(self, connection: Any) -> tuple[int, ...]:
-        """Return server version info without importing stdlib sqlite3."""
-        _ = connection
-        version = getattr(self, "server_version_info", None)
-        return version if isinstance(version, tuple) else (3, 45, 0)
 
     def do_ping(self, dbapi_connection: Any) -> bool:
         """Execute SELECT 1 with autocommit enabled so no open transaction remains."""
@@ -128,6 +115,19 @@ class _SQLiteDialectMixin:
             dbapi_connection,
             cast("IsolationLevel", normalized),
         )
+
+    @classmethod
+    def _is_url_file_db(cls, url: URL) -> bool:
+        """Return True when the SQLite URL targets a file-backed database."""
+        return (
+            bool(url.database and url.database not in {":memory:", "memory://"}) and url.query.get("mode") != "memory"
+        )
+
+    def _get_server_version_info(self, connection: Any) -> tuple[int, ...]:
+        """Return server version info without importing stdlib sqlite3."""
+        _ = connection
+        version = getattr(self, "server_version_info", None)
+        return version if isinstance(version, tuple) else (3, 45, 0)
 
     _non_disconnect_sqlstates = _SQLITE_NON_DISCONNECT_SQLSTATES
     _extra_disconnect_phrases = _SQLITE_DISCONNECT_PHRASES

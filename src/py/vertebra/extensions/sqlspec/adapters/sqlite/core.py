@@ -72,11 +72,6 @@ SECONDS_PER_DAY = 86400.0
 SQLITE_TABLE_NOT_FOUND_TEXT = "no such table"
 
 
-def _identity(value: Any) -> Any:
-    """Return ``value`` unchanged for null type coercion."""
-    return value
-
-
 def driver_profile() -> DriverParameterProfile:
     """Build the SQLite driver parameter profile accepting `?` and `:name` input and executing as `?`."""
     decimal_converter = build_decimal_converter(mode="string")
@@ -310,6 +305,11 @@ def map_sqlite_exception(exc: BaseException) -> Exception | None:
     if "deadlock" in lower:
         return DeadlockError(msg)
     return None
+
+
+def _identity(value: Any) -> Any:
+    """Return ``value`` unchanged for null type coercion."""
+    return value
 
 
 _PRAGMA_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")

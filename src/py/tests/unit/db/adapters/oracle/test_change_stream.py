@@ -146,6 +146,8 @@ def test_oracle_change_stream_sql_builders_and_identifier_guard(
         in versions_sql
     )
     assert "WHERE VERSIONS_OPERATION IS NOT NULL" in versions_sql
+    assert "AND VERSIONS_STARTSCN IS NOT NULL" in versions_sql
+    assert "AND VERSIONS_STARTSCN >= :start_scn" in versions_sql
     assert "ORDER BY VERSIONS_STARTSCN ASC" in versions_sql
     assert "FETCH FIRST :max_rows ROWS WITH TIES" in versions_sql
 
@@ -458,3 +460,59 @@ async def test_oracle_closed_driver_and_closed_source_fail_closed() -> None:
         OracleCheckpoint(table_key="   ", scn=1, next_event_id=1)
     with pytest.raises(ValueError, match="scn"):
         OracleCheckpoint(table_key="ORDERS", scn=True, next_event_id=1)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_stream_crash_before_ack_preserves_at_least_once_checkpoint(mode: str) -> None:
+    """Consumer exception during stream() must not commit the unconsumed batch checkpoint."""
+    row = {
+        "ORDER_ID": 7,
+        "VERSIONS_STARTSCN": 105,
+        "VERSIONS_ENDSCN": None,
+        "VERSIONS_OPERATION": "I",
+        "VERSIONS_XID": "BEEF",
+    }
+    cfg = OracleChangeConfig(table="ORDERS", start_scn=100, poll_interval_seconds=0.0)
+    store = MemoryOracleCheckpointStore()
+
+    if mode == "sync":
+        src = SyncOracleChangeStreamSource(
+            _SyncFlashbackDriverStandIn([[{"current_scn": 110}], [row]]),
+            cfg,
+            store,
+        )
+        with pytest.raises(RuntimeError, match="consumer boom"):
+            for _event in src.stream():
+                raise RuntimeError("consumer boom")
+        assert store.load("ORDERS") is None
+        resumed = SyncOracleChangeStreamSource(
+            _SyncFlashbackDriverStandIn([[{"current_scn": 110}], [row]]),
+            cfg,
+            store,
+        )
+        replayed_batch = resumed.poll_once()
+        assert len(replayed_batch) == 1
+        saved_cp = store.load("ORDERS")
+        assert saved_cp is not None
+        assert saved_cp.scn == 110
+    else:
+        asrc = AsyncOracleChangeStreamSource(
+            _AsyncFlashbackDriverStandIn([[{"current_scn": 110}], [row]]),
+            cfg,
+            store,
+        )
+        with pytest.raises(RuntimeError, match="consumer boom"):
+            async for _event in asrc.stream():
+                raise RuntimeError("consumer boom")
+        assert store.load("ORDERS") is None
+        aresumed = AsyncOracleChangeStreamSource(
+            _AsyncFlashbackDriverStandIn([[{"current_scn": 110}], [row]]),
+            cfg,
+            store,
+        )
+        replayed_batch = await aresumed.poll_once()
+        assert len(replayed_batch) == 1
+        saved_cp = store.load("ORDERS")
+        assert saved_cp is not None
+        assert saved_cp.scn == 110

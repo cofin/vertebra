@@ -937,18 +937,25 @@ pub async fn gcp_http2_request(
         .await
         .map_err(|e| format!("GCP HTTP/2 {method_name} to `{url}` failed: {e}"))?;
 
-    let status = resp.status().as_u16();
-    let mut out_headers = HashMap::with_capacity(resp.headers().len() + 2);
-    for (name, val) in resp.headers() {
+    let (parts, body) = http::Response::<reqwest::Body>::from(resp).into_parts();
+    let status = parts.status.as_u16();
+    let mut out_headers = HashMap::with_capacity(parts.headers.len() + 4);
+    for (name, val) in &parts.headers {
         if let Ok(val_str) = val.to_str() {
             out_headers.insert(name.as_str().to_ascii_lowercase(), val_str.to_string());
         }
     }
-    let body_bytes = resp
-        .bytes()
+    let collected = http_body_util::BodyExt::collect(body)
         .await
         .map_err(|e| format!("failed to read GCP HTTP/2 response body from `{url}`: {e}"))?;
-    Ok((status, out_headers, body_bytes.to_vec()))
+    if let Some(trailers) = collected.trailers() {
+        for (name, val) in trailers {
+            if let Ok(val_str) = val.to_str() {
+                out_headers.insert(name.as_str().to_ascii_lowercase(), val_str.to_string());
+            }
+        }
+    }
+    Ok((status, out_headers, collected.to_bytes().to_vec()))
 }
 
 /// Execute a connection-pooled HTTP/2 or HTTP/1.1 unary POST request and return `(status, lowercase_headers, body)`.

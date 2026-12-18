@@ -84,24 +84,6 @@ _ALLOWED_TRUNC_PARTS: Final[frozenset[str]] = frozenset(
 )
 
 
-def _resolve_extract_part(lookup_type: str) -> str:
-    """Resolve and validate a GoogleSQL ``EXTRACT`` part name."""
-    part = _EXTRACT_PART_MAP.get(lookup_type.lower(), lookup_type.upper())
-    if part not in _ALLOWED_EXTRACT_PARTS or not _VALID_SQL_PART_RE.fullmatch(part):
-        msg = f"Invalid lookup type: {lookup_type!r}"
-        raise ValueError(msg)
-    return part
-
-
-def _resolve_trunc_part(lookup_type: str) -> str:
-    """Resolve and validate a GoogleSQL ``*_TRUNC`` part name."""
-    part = _TRUNC_PART_MAP.get(lookup_type.lower(), lookup_type.upper())
-    if part not in _ALLOWED_TRUNC_PARTS:
-        msg = f"Invalid lookup type: {lookup_type!r}"
-        raise ValueError(msg)
-    return part
-
-
 class BigQueryOperations(BaseDatabaseOperations):
     """GoogleSQL operations for the Django BigQuery backend."""
 
@@ -286,3 +268,21 @@ class BigQueryOperations(BaseDatabaseOperations):
         if lookup_type in {"contains", "startswith", "endswith", "regex", "iregex"}:
             return lookup if lookup != "%s" else "CAST(%s AS STRING)"
         return lookup
+
+
+def _resolve_extract_part(lookup_type: str) -> str:
+    """Resolve and validate a GoogleSQL ``EXTRACT`` part name."""
+    part = _EXTRACT_PART_MAP.get(lookup_type.lower(), lookup_type.upper())
+    if part not in _ALLOWED_EXTRACT_PARTS or not _VALID_SQL_PART_RE.fullmatch(part):
+        msg = f"Invalid lookup type: {lookup_type!r}"
+        raise ValueError(msg)
+    return part
+
+
+def _resolve_trunc_part(lookup_type: str) -> str:
+    """Resolve and validate a GoogleSQL ``*_TRUNC`` part name."""
+    part = _TRUNC_PART_MAP.get(lookup_type.lower(), lookup_type.upper())
+    if part not in _ALLOWED_TRUNC_PARTS:
+        msg = f"Invalid lookup type: {lookup_type!r}"
+        raise ValueError(msg)
+    return part

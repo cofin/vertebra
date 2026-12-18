@@ -105,6 +105,9 @@ export class SseClient {
   connect(): void {
     if (typeof EventSource === "undefined") return;
     if (this.es && this.es.readyState !== 2) return;
+    if (this.es) {
+      this.cleanupEventSource();
+    }
 
     this.manuallyClosed = false;
     const targetUrl = this.buildConnectionUrl();

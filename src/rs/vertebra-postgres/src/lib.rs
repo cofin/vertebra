@@ -1,6 +1,7 @@
 //! Native Rust PostgreSQL Protocol 3.0 client and pool extension (`vertebra._postgres`).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use vertebra_db::{
 
 use crate::config::{PostgresConfig, RawPostgresOptions};
 use crate::errors::PostgresError;
+use crate::session::PostgresCancelHandle;
 
 pub mod arrow;
 pub mod async_client;
@@ -291,6 +293,20 @@ struct PinnedSlotState {
     high_water_gen: u64,
     begin_seq: u64,
     entry: Option<PinnedPgConn>,
+    active_cancel: Option<(u64, PostgresCancelHandle)>,
+}
+
+struct UnpinnedPgCancelGuard<'a> {
+    backend: &'a PostgresBrokerBackend,
+    pool_id: u64,
+    token: u64,
+}
+
+impl Drop for UnpinnedPgCancelGuard<'_> {
+    fn drop(&mut self) {
+        self.backend
+            .unregister_unpinned_cancel(self.pool_id, self.token);
+    }
 }
 
 enum PinnedActionLookup {
@@ -305,10 +321,14 @@ enum PinnedActionLookup {
     Stale,
 }
 
+type UnpinnedPgCancels = HashMap<u64, HashMap<u64, (u32, u64, PostgresCancelHandle)>>;
+
 /// Shared-memory broker backend managing broker-hosted `PostgresPool` instances (`DIALECT_TAG_POSTGRES = 1`).
 pub struct PostgresBrokerBackend {
     pools: BrokerPoolRegistry<PostgresPool>,
     pinned: Mutex<HashMap<(u64, u32), PinnedSlotState>>,
+    next_cancel_id: AtomicU64,
+    unpinned_cancels: Mutex<UnpinnedPgCancels>,
 }
 
 impl Default for PostgresBrokerBackend {
@@ -324,7 +344,96 @@ impl PostgresBrokerBackend {
         Self {
             pools: BrokerPoolRegistry::new(),
             pinned: Mutex::new(HashMap::new()),
+            next_cancel_id: AtomicU64::new(1),
+            unpinned_cancels: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn register_unpinned_cancel(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+        handle: PostgresCancelHandle,
+    ) -> UnpinnedPgCancelGuard<'_> {
+        let token = self.next_cancel_id.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self
+            .unpinned_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .entry(pool_id)
+            .or_default()
+            .insert(token, (lease_slot, lease_generation, handle));
+        UnpinnedPgCancelGuard {
+            backend: self,
+            pool_id,
+            token,
+        }
+    }
+
+    fn unregister_unpinned_cancel(&self, pool_id: u64, token: u64) {
+        let mut guard = self
+            .unpinned_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pool_map) = guard.get_mut(&pool_id) {
+            pool_map.remove(&token);
+            if pool_map.is_empty() {
+                guard.remove(&pool_id);
+            }
+        }
+    }
+
+    fn cancel_handles_for_request(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+    ) -> Result<Vec<PostgresCancelHandle>, ()> {
+        let mut handles = Vec::new();
+        if lease_generation > 0 {
+            {
+                let guard = self
+                    .pinned
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(state) = guard.get(&(pool_id, lease_slot)) {
+                    if lease_generation < state.high_water_gen {
+                        return Err(());
+                    }
+                    if let Some((pinned_gen, handle)) = state.active_cancel.as_ref()
+                        && *pinned_gen == lease_generation
+                    {
+                        handles.push(handle.clone());
+                    }
+                }
+            }
+            let unpinned = self
+                .unpinned_cancels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pool_map) = unpinned.get(&pool_id) {
+                for (slot, active_gen, handle) in pool_map.values() {
+                    if *slot == lease_slot && *active_gen > 0 && *active_gen <= lease_generation {
+                        handles.push(handle.clone());
+                    }
+                }
+            }
+        } else {
+            let unpinned = self
+                .unpinned_cancels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pool_map) = unpinned.get(&pool_id) {
+                for (_, active_gen, handle) in pool_map.values() {
+                    if *active_gen == 0 {
+                        handles.push(handle.clone());
+                    }
+                }
+            }
+        }
+        Ok(handles)
     }
 
     fn stale_generation_err() -> PostgresError {
@@ -355,6 +464,7 @@ impl PostgresBrokerBackend {
         }
         state.high_water_gen = lease_generation;
         state.begin_seq = state.begin_seq.wrapping_add(1);
+        state.active_cancel = None;
         Ok((state.begin_seq, state.entry.take()))
     }
 
@@ -404,6 +514,7 @@ impl PostgresBrokerBackend {
                 .is_some_and(|existing| Arc::ptr_eq(existing, target))
             {
                 state.entry = None;
+                state.active_cancel = None;
             }
         }
     }
@@ -444,6 +555,7 @@ impl PostgresBrokerBackend {
             .as_ref()
             .is_some_and(|existing| Arc::ptr_eq(existing, target))
         {
+            state.active_cancel = None;
             state.entry.take()
         } else {
             None
@@ -457,6 +569,7 @@ impl PostgresBrokerBackend {
         lease_generation: u64,
         begin_seq: u64,
         entry: PinnedPgConn,
+        cancel_handle: Option<PostgresCancelHandle>,
     ) -> Result<Option<PinnedPgConn>, ()> {
         let mut guard = self
             .pinned
@@ -468,6 +581,7 @@ impl PostgresBrokerBackend {
         if state.high_water_gen > lease_generation || state.begin_seq != begin_seq {
             return Err(());
         }
+        state.active_cancel = cancel_handle.map(|h| (lease_generation, h));
         Ok(state.entry.replace(entry))
     }
 
@@ -516,6 +630,17 @@ impl PostgresBrokerBackend {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(state) = guard.get_mut(&(target.pool_id, target.slot)) else {
+            if allow_missing_or_unleased && target.generation > 0 {
+                guard.insert(
+                    (target.pool_id, target.slot),
+                    PinnedSlotState {
+                        high_water_gen: target.generation,
+                        begin_seq: 1,
+                        entry: None,
+                        active_cancel: None,
+                    },
+                );
+            }
             return PinnedActionLookup::Missing {
                 allow: allow_missing_or_unleased,
             };
@@ -539,6 +664,7 @@ impl PostgresBrokerBackend {
         if target.generation > state.high_water_gen && state.high_water_gen > 0 {
             state.high_water_gen = target.generation;
             state.begin_seq = state.begin_seq.wrapping_add(1);
+            state.active_cancel = None;
             let evicted = state.entry.take();
             return PinnedActionLookup::Active {
                 pinned_conn: None,
@@ -548,7 +674,10 @@ impl PostgresBrokerBackend {
         }
         let pinned_conn = match control {
             PinnedOpControl::Keep => state.entry.as_ref().map(Arc::clone),
-            PinnedOpControl::Take => state.entry.take(),
+            PinnedOpControl::Take => {
+                state.active_cancel = None;
+                state.entry.take()
+            }
         };
         PinnedActionLookup::Active {
             pinned_conn,
@@ -724,6 +853,7 @@ impl BrokerPoolBackend for PostgresBrokerBackend {
                             let mut guard = pinned_conn.lock().await;
                             if let Some((pinned_gen, conn)) = guard.as_mut() {
                                 if *pinned_gen == req.lease_generation {
+                                    conn.reset_standalone_cancel_for_reuse();
                                     return conn.query(&norm_sql, &params, None).await;
                                 }
                                 if req.lease_generation > *pinned_gen && *pinned_gen > 0 {
@@ -753,7 +883,15 @@ impl BrokerPoolBackend for PostgresBrokerBackend {
                         }
                     }
                     let mut conn = pool.acquire().await?;
+                    conn.reset_standalone_cancel_for_reuse();
+                    let _cancel_guard = self.register_unpinned_cancel(
+                        pool_id,
+                        req.lease_slot,
+                        req.lease_generation,
+                        conn.postgres_cancel_handle(),
+                    );
                     let res = conn.query(&norm_sql, &params, None).await;
+                    drop(_cancel_guard);
                     let _ = conn.release().await;
                     res
                 });
@@ -804,6 +942,7 @@ impl BrokerPoolBackend for PostgresBrokerBackend {
                 });
                 match outcome {
                     Ok(conn) => {
+                        let cancel_handle = conn.postgres_cancel_handle();
                         let entry =
                             Arc::new(tokio::sync::Mutex::new(Some((req.lease_generation, conn))));
                         let pool_alive = self.has_pool(pool_id);
@@ -814,6 +953,7 @@ impl BrokerPoolBackend for PostgresBrokerBackend {
                                 req.lease_generation,
                                 begin_seq,
                                 Arc::clone(&entry),
+                                Some(cancel_handle),
                             )
                             .ok()
                         } else {
@@ -949,6 +1089,26 @@ impl BrokerPoolBackend for PostgresBrokerBackend {
                     Err(err) => Ok(encode_postgres_err(req_id, &err)),
                 }
             }
+            DbRpcOp::Cancel => {
+                let handles = match self.cancel_handles_for_request(
+                    pool_id,
+                    req.lease_slot,
+                    req.lease_generation,
+                ) {
+                    Ok(handles) => handles,
+                    Err(()) => return Ok(Self::encode_stale_generation_err(req_id)),
+                };
+                if !handles.is_empty() {
+                    block_on_db(async move {
+                        for handle in handles {
+                            let _ = handle.cancel_with_disposition().await;
+                        }
+                    });
+                }
+                Ok(encode_dbrpc_response_frame(
+                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                ))
+            }
             other => Err(format!(
                 "unsupported DBRPC op {other:?} in PostgreSQL broker pool"
             )),
@@ -957,9 +1117,19 @@ impl BrokerPoolBackend for PostgresBrokerBackend {
 
     fn close_pool(&self, pool_id: u64) {
         let removed = self.pools.remove(pool_id);
+        let unpinned_handles: Vec<PostgresCancelHandle> = self
+            .unpinned_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&pool_id)
+            .map(|m| m.into_values().map(|(_, _, h)| h).collect())
+            .unwrap_or_default();
         let drained = self.drain_pool_pinned(pool_id);
-        if !drained.is_empty() {
+        if !unpinned_handles.is_empty() || !drained.is_empty() {
             block_on_db(async move {
+                for handle in unpinned_handles {
+                    let _ = handle.cancel_with_disposition().await;
+                }
                 for pinned in drained {
                     let _ = Self::release_pinned_entry(Some(pinned)).await;
                 }
@@ -1026,7 +1196,7 @@ mod tests {
         let dummy_conn: PinnedPgConn = Arc::new(tokio::sync::Mutex::new(None));
         assert!(
             backend
-                .install_pinned_entry(pool_id, slot, 1, seq_1, Arc::clone(&dummy_conn))
+                .install_pinned_entry(pool_id, slot, 1, seq_1, Arc::clone(&dummy_conn), None)
                 .is_err()
         );
 
@@ -1037,7 +1207,7 @@ mod tests {
         let active_conn: PinnedPgConn = Arc::new(tokio::sync::Mutex::new(None));
         assert!(
             backend
-                .install_pinned_entry(pool_id, slot, 2, seq_2, Arc::clone(&active_conn))
+                .install_pinned_entry(pool_id, slot, 2, seq_2, Arc::clone(&active_conn), None)
                 .is_ok()
         );
         let (_, inspected) = backend

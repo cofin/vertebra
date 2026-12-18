@@ -1,7 +1,6 @@
 """Typesafe System One Decisions API classifier adapter over ``ClassifierHttpTransport``."""
 
 import asyncio
-import math
 import os
 from collections.abc import Awaitable, Callable, Mapping
 from types import TracebackType
@@ -9,6 +8,14 @@ from typing import Any, Self
 
 import msgspec
 
+from vertebra.agent.classifiers._parsing import (
+    build_http_error,
+    parse_finite_float,
+    parse_optional_unit_float,
+    parse_probabilities,
+    parse_unit_float,
+    parse_usage,
+)
 from vertebra.agent.classifiers._transport import ClassifierHttpTransport
 from vertebra.agent.classifiers.types import (
     Answer,
@@ -26,7 +33,6 @@ from vertebra.agent.classifiers.types import (
     validate_questions,
 )
 from vertebra.agent.runtime import RetryPolicy
-from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester, HttpResponse
 from vertebra.utils.serializers import decode_json
 
@@ -125,7 +131,7 @@ class TypesafeDecisionsClassifier:
             provider="typesafe",
         )
         if not (200 <= response.status < 300):
-            raise _build_http_error(response, provider="typesafe")
+            raise build_http_error(response, provider="typesafe")
         return self._decode_response(response, questions)
 
     def _auth_headers(self) -> dict[str, str]:
@@ -217,7 +223,7 @@ class TypesafeDecisionsClassifier:
         }
         model_raw = decoded.get("model")
         resolved_model = str(model_raw) if isinstance(model_raw, str) and model_raw else self.model
-        usage = _parse_usage(decoded.get("usage"))
+        usage = parse_usage(decoded.get("usage"))
         return ClassifierResponse(
             answers=decoded_answers,
             model=resolved_model,
@@ -240,7 +246,7 @@ def _decode_typesafe_answer(key: str, question: Question, raw_item: object) -> A
         )
 
     raw_type = raw_item.get("type")
-    confidence, confidence_ok = _parse_optional_unit_float(raw_item.get("confidence"))
+    confidence, confidence_ok = parse_optional_unit_float(raw_item.get("confidence"))
     if not confidence_ok:
         return RefusalAnswer(reason=f"Invalid confidence value for question '{key}'", code="invalid_confidence")
 
@@ -253,7 +259,7 @@ def _decode_typesafe_answer(key: str, question: Question, raw_item: object) -> A
         prob_raw = raw_item.get("probability")
         if prob_raw is None and isinstance(raw_item.get("value"), bool):
             prob_raw = 1.0 if raw_item["value"] else 0.0
-        prob, prob_ok = _parse_unit_float(prob_raw)
+        prob, prob_ok = parse_unit_float(prob_raw)
         if not prob_ok or prob is None:
             return RefusalAnswer(
                 reason=f"Invalid probability for noul question '{key}'",
@@ -261,7 +267,7 @@ def _decode_typesafe_answer(key: str, question: Question, raw_item: object) -> A
             )
         return BinaryAnswer(probability=prob, confidence=confidence)
 
-    probabilities, probs_ok = _parse_probabilities(raw_item.get("probabilities"))
+    probabilities, probs_ok = parse_probabilities(raw_item.get("probabilities"))
     if not probs_ok:
         return RefusalAnswer(reason=f"Invalid probabilities for question '{key}'", code="invalid_probabilities")
 
@@ -282,7 +288,7 @@ def _decode_typesafe_answer(key: str, question: Question, raw_item: object) -> A
             code="invalid_answer_type",
         )
     score_raw = raw_item.get("score") if "score" in raw_item else raw_item.get("level")
-    score_val, score_ok = _parse_finite_float(score_raw)
+    score_val, score_ok = parse_finite_float(score_raw)
     if not score_ok or score_val is None:
         return RefusalAnswer(reason=f"Invalid score for question '{key}'", code="invalid_score")
     return ScoreAnswer(
@@ -291,109 +297,3 @@ def _decode_typesafe_answer(key: str, question: Question, raw_item: object) -> A
         confidence=confidence,
         legend=question.levels,
     )
-
-
-def _build_http_error(response: HttpResponse, *, provider: str) -> ClassifierError:
-    detail: str | None = None
-    code: str | None = None
-    try:
-        decoded = decode_json(response.content)
-    except (msgspec.DecodeError, ValueError, TypeError):
-        decoded = None
-    if isinstance(decoded, Mapping):
-        error_obj = decoded.get("error")
-        if isinstance(error_obj, Mapping):
-            raw_msg = error_obj.get("message")
-            raw_code = error_obj.get("code")
-            detail = str(raw_msg) if raw_msg is not None else None
-            code = str(raw_code) if raw_code is not None else None
-        elif isinstance(error_obj, str):
-            detail = error_obj
-            raw_code = decoded.get("code")
-            code = str(raw_code) if raw_code is not None else None
-        else:
-            raw_msg = decoded.get("message")
-            raw_code = decoded.get("code")
-            detail = str(raw_msg) if raw_msg is not None else None
-            code = str(raw_code) if raw_code is not None else None
-    msg = (
-        f"{provider} Decisions API returned HTTP {response.status}: {detail}"
-        if detail
-        else f"{provider} Decisions API returned HTTP {response.status}"
-    )
-    return ClassifierError(msg, status_code=response.status, code=code, provider=provider)
-
-
-def _parse_usage(raw_usage: object) -> GenAiUsage | None:
-    if not isinstance(raw_usage, Mapping):
-        return None
-    input_raw = raw_usage.get("input_tokens") if "input_tokens" in raw_usage else raw_usage.get("prompt_tokens")
-    output_raw = raw_usage.get("output_tokens") if "output_tokens" in raw_usage else raw_usage.get("completion_tokens")
-    thought_raw = raw_usage.get("thought_tokens")
-    if thought_raw is None:
-        details = raw_usage.get("output_tokens_details") or raw_usage.get("completion_tokens_details")
-        if isinstance(details, Mapping):
-            thought_raw = details.get("reasoning_tokens")
-    cached_raw = raw_usage.get("cached_input_tokens")
-    if cached_raw is None:
-        in_details = raw_usage.get("input_tokens_details") or raw_usage.get("prompt_tokens_details")
-        if isinstance(in_details, Mapping):
-            cached_raw = in_details.get("cached_tokens")
-    cache_write = _optional_non_negative_int(raw_usage.get("cache_write_input_tokens"))
-    return GenAiUsage(
-        input_tokens=_non_negative_int(input_raw),
-        output_tokens=_non_negative_int(output_raw),
-        thought_tokens=_non_negative_int(thought_raw),
-        cached_input_tokens=_non_negative_int(cached_raw),
-        cache_write_input_tokens=cache_write,
-    )
-
-
-def _non_negative_int(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return 0
-    return value
-
-
-def _optional_non_negative_int(value: object) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return None
-    return value
-
-
-def _parse_finite_float(value: object) -> tuple[float | None, bool]:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None, False
-    parsed = float(value)
-    if not math.isfinite(parsed):
-        return None, False
-    return parsed, True
-
-
-def _parse_unit_float(value: object) -> tuple[float | None, bool]:
-    parsed, ok = _parse_finite_float(value)
-    if not ok or parsed is None or not (0.0 <= parsed <= 1.0):
-        return None, False
-    return parsed, True
-
-
-def _parse_optional_unit_float(value: object) -> tuple[float | None, bool]:
-    if value is None:
-        return None, True
-    return _parse_unit_float(value)
-
-
-def _parse_probabilities(value: object) -> tuple[dict[str, float], bool]:
-    if value is None:
-        return {}, True
-    if not isinstance(value, Mapping):
-        return {}, False
-    parsed: dict[str, float] = {}
-    for label, prob_raw in value.items():
-        if not isinstance(label, str):
-            return {}, False
-        prob, ok = _parse_unit_float(prob_raw)
-        if not ok or prob is None:
-            return {}, False
-        parsed[label] = prob
-    return parsed, True

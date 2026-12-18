@@ -410,7 +410,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     mod shared {
         use super::*;
         use crate::util::unix_now_ms;
@@ -451,6 +451,7 @@ mod tests {
                 })
             );
             assert!(!peer.unlink());
+            drop(peer);
             assert!(owner.unlink());
             assert_eq!(
                 SharedGrantTable::open(&owner.env_value()).err(),

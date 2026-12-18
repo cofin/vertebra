@@ -911,3 +911,40 @@ async def test_background_response_preserved_when_proxy_headers_middleware_rebui
 def test_direct_submit_types_include_topic_and_grpc_streams(direct_type: type[Any]) -> None:
     """Verify native direct-submit stream types are registered in ``_DIRECT_SUBMIT_TYPES``."""
     assert direct_type in _DIRECT_SUBMIT_TYPES
+
+
+@pytest.mark.anyio
+async def test_async_test_client_special_return_forwards_updated_status_box_to_before_send() -> None:
+    """Verify AsyncTestClient passes on_status-updated status codes to before_send hooks."""
+    async_events: list[tuple[str, int, int]] = []
+
+    @get("/failing-agen")
+    async def failing_agen() -> AsyncIterator[bytes]:
+        if async_events:
+            yield b""
+        raise RuntimeError("boom before first chunk")
+
+    app_async = Vertebra(route_handlers=[failing_agen], before_send=[_AsyncDirectSubmitHook(async_events)])
+    async with AsyncTestClient(app_async) as client:
+        resp = await client.get("/failing-agen")
+        assert resp.status_code == 200
+
+    assert [status for kind, _req_id, status in async_events if kind == "on_direct_submit"] == [500]
+
+
+def test_sync_test_client_special_return_forwards_updated_status_box_to_before_send() -> None:
+    """Verify SyncTestClient passes on_status-updated status codes to before_send hooks."""
+    sync_events: list[tuple[str, int, int]] = []
+
+    @get("/failing-agen")
+    async def failing_agen() -> AsyncIterator[bytes]:
+        if sync_events:
+            yield b""
+        raise RuntimeError("boom before first chunk")
+
+    app_sync = Vertebra(route_handlers=[failing_agen], before_send=[_AsyncDirectSubmitHook(sync_events)])
+    with SyncTestClient(app_sync) as client:
+        resp_sync = client.get("/failing-agen")
+        assert resp_sync.status_code == 200
+
+    assert [status for kind, _req_id, status in sync_events if kind == "on_direct_submit"] == [500]

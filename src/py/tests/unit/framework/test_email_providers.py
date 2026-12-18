@@ -1101,10 +1101,11 @@ async def test_additional_rest_transports_payload_and_headers(
         assert payload["textContent"] == "Plain body"
         assert payload["htmlContent"] == "<p>HTML body</p>"
         assert payload["headers"] == {"X-Custom": "val"}
+        assert payload["params"] == {"tenant": "acme"}
         assert payload["tags"] == ["category:transactional"]
         assert payload["attachment"] == [
             {"name": "invoice.txt", "content": expected_invoice_b64},
-            {"name": "pixel.png", "content": expected_pixel_b64},
+            {"name": "pixel.png", "content": expected_pixel_b64, "contentId": "cid-pixel"},
         ]
     else:
         assert payload["recipients"] == [
@@ -1332,3 +1333,46 @@ async def test_postmark_normalizes_attachment_content_id(
     await transport.send(msg)
     payload = decode_json(mock_http.calls[0]["body"])
     assert payload["Attachments"][0]["ContentID"] == expected_content_id
+
+
+@pytest.mark.parametrize(
+    ("raw_content_id", "expected_name"),
+    [
+        ("<logo1>", "logo1"),
+        ("  <logo2>  ", "logo2"),
+        ("logo3", "logo3"),
+    ],
+)
+@pytest.mark.anyio
+async def test_sparkpost_and_brevo_strip_angle_brackets_from_content_id(
+    raw_content_id: str,
+    expected_name: str,
+) -> None:
+    """Verify SparkPost and Brevo normalize angle-bracketed attachment Content-IDs cleanly."""
+    att = EmailAttachment(
+        filename="logo.png",
+        content=b"png",
+        content_type="image/png",
+        content_id=raw_content_id,
+    )
+    msg = EmailMessage(
+        subject="Inline Logo",
+        to=("user@example.com",),
+        from_email="s@example.com",
+        text_body="hi",
+        metadata={"org": "vtb"},
+        attachments=(att,),
+    )
+
+    sp_http = MockHttpTransportClient([HttpResponseData(status_code=200, headers={}, body=b'{"results":{"id":"sp"}}')])
+    await SparkPostEmailTransport(
+        EmailConfig(backend="sparkpost", api_key="test-token-placeholder"), client=sp_http
+    ).send(msg)
+    sp_payload = decode_json(sp_http.calls[0]["body"])
+    assert sp_payload["content"]["inline_images"][0]["name"] == expected_name
+
+    br_http = MockHttpTransportClient([HttpResponseData(status_code=200, headers={}, body=b'{"messageId":"br"}')])
+    await BrevoEmailTransport(EmailConfig(backend="brevo", api_key="test-token-placeholder"), client=br_http).send(msg)
+    br_payload = decode_json(br_http.calls[0]["body"])
+    assert br_payload["params"] == {"org": "vtb"}
+    assert br_payload["attachment"][0]["contentId"] == expected_name

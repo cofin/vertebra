@@ -12,7 +12,7 @@ on:
         type: boolean
         default: true
       run_db_matrix:
-        description: Run full multi-version database conformance matrix (PG 14-18, CockroachDB, MySQL/MariaDB/MSSQL/Db2/Sybase/Oracle)
+        description: Run full multi-version database conformance matrix (PG 14-19, CockroachDB, MySQL/MariaDB/MSSQL/Db2/Sybase/Oracle)
         type: boolean
         default: true
       run_freethreaded:
@@ -250,7 +250,7 @@ jobs:
           PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
           uv run --no-sync pytest -n auto --dist loadscope -m "not repo_meta" src/py/tests/unit -q
           uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework -q
-          uv run --no-sync pytest src/py/tests/integration/db src/py/tests/integration/extensions -q
+          uv run --no-sync pytest src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings -q
 
   test-rust-macos:
     runs-on: macos-latest
@@ -346,7 +346,8 @@ jobs:
           export PYTHONPATH="${WORKSPACE_WIN}\\src\\py;${PY_SITE}"
           export PYTHONHOME="$PY_PREFIX"
           export PYO3_PYTHON="$PY_BIN"
-          cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core -p vertebra-http --features tls,compression
+          cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core --features compression
+          cargo test --manifest-path src/rs/Cargo.toml -p vertebra-http --features tls,compression
           cargo test --manifest-path src/rs/Cargo.toml -p vertebra-py --lib
       - name: Run Windows Python cross-process SHM and broker tests
         run: |
@@ -516,6 +517,158 @@ jobs:
           if [ "$CACHE_HIT" != "true" ]; then
             uv sync --frozen --no-install-local --extra server --group test
           fi
-          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages "core,server,postgres,mysql,mssql,bigquery,spanner"
+          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages "core,server,postgres,mysql,mssql,bigquery,spanner,databricks"
+      - name: Verify live cloud configuration
+        env:
+          VERTEBRA_LIVE_GCP_EMBEDDINGS: ${{ vars.VERTEBRA_LIVE_GCP_EMBEDDINGS }}
+          VERTEBRA_LIVE_DECISIONS: ${{ vars.VERTEBRA_LIVE_DECISIONS }}
+          VERTEBRA_LIVE_CLOUD_SQL_POSTGRES_INSTANCE: ${{ vars.VERTEBRA_LIVE_CLOUD_SQL_POSTGRES_INSTANCE }}
+          VERTEBRA_LIVE_CLOUD_SQL_MYSQL_INSTANCE: ${{ vars.VERTEBRA_LIVE_CLOUD_SQL_MYSQL_INSTANCE }}
+          VERTEBRA_LIVE_CLOUD_SQL_MSSQL_INSTANCE: ${{ vars.VERTEBRA_LIVE_CLOUD_SQL_MSSQL_INSTANCE }}
+          VERTEBRA_LIVE_ALLOYDB_INSTANCE_URI: ${{ vars.VERTEBRA_LIVE_ALLOYDB_INSTANCE_URI }}
+          VERTEBRA_LIVE_BIGQUERY: ${{ vars.VERTEBRA_LIVE_BIGQUERY }}
+          VERTEBRA_LIVE_SPANNER: ${{ vars.VERTEBRA_LIVE_SPANNER }}
+          VERTEBRA_LIVE_DATABRICKS: ${{ vars.VERTEBRA_LIVE_DATABRICKS }}
+          VERTEBRA_LIVE_AWS_RDS_HOST: ${{ vars.VERTEBRA_LIVE_AWS_RDS_HOST }}
+          VERTEBRA_LIVE_AWS_DSQL_HOST: ${{ vars.VERTEBRA_LIVE_AWS_DSQL_HOST }}
+          VERTEBRA_LIVE_AZURE_POSTGRES_HOST: ${{ vars.VERTEBRA_LIVE_AZURE_POSTGRES_HOST }}
+          VERTEBRA_LIVE_AZURE_MYSQL_HOST: ${{ vars.VERTEBRA_LIVE_AZURE_MYSQL_HOST }}
+          VERTEBRA_LIVE_AZURE_MSSQL_HOST: ${{ vars.VERTEBRA_LIVE_AZURE_MSSQL_HOST }}
+          VERTEBRA_LIVE_MSSQL_NAMED_INSTANCE: ${{ vars.VERTEBRA_LIVE_MSSQL_NAMED_INSTANCE }}
+          VERTEBRA_LIVE_MSSQL_HOST: ${{ vars.VERTEBRA_LIVE_MSSQL_HOST }}
+        run: |
+          uv run --no-sync python - <<'PY'
+          import os
+          import sys
+
+          opt_in_vars = (
+              "VERTEBRA_LIVE_GCP_EMBEDDINGS",
+              "VERTEBRA_LIVE_DECISIONS",
+              "VERTEBRA_LIVE_CLOUD_SQL_POSTGRES_INSTANCE",
+              "VERTEBRA_LIVE_CLOUD_SQL_MYSQL_INSTANCE",
+              "VERTEBRA_LIVE_CLOUD_SQL_MSSQL_INSTANCE",
+              "VERTEBRA_LIVE_ALLOYDB_INSTANCE_URI",
+              "VERTEBRA_LIVE_BIGQUERY",
+              "VERTEBRA_LIVE_SPANNER",
+              "VERTEBRA_LIVE_DATABRICKS",
+              "VERTEBRA_LIVE_AWS_RDS_HOST",
+              "VERTEBRA_LIVE_AWS_DSQL_HOST",
+              "VERTEBRA_LIVE_AZURE_POSTGRES_HOST",
+              "VERTEBRA_LIVE_AZURE_MYSQL_HOST",
+              "VERTEBRA_LIVE_AZURE_MSSQL_HOST",
+              "VERTEBRA_LIVE_MSSQL_NAMED_INSTANCE",
+              "VERTEBRA_LIVE_MSSQL_HOST",
+          )
+          if not any(os.environ.get(name, "").strip() for name in opt_in_vars):
+              print(
+                  "Live cloud verification requested, but no VERTEBRA_LIVE_* opt-in variable is configured.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
       - name: Run opt-in live cloud verification suite
-        run: uv run --no-sync pytest -m live_cloud -rs -v
+        env:
+          VERTEBRA_LIVE_GCP_EMBEDDINGS: ${{ vars.VERTEBRA_LIVE_GCP_EMBEDDINGS }}
+          VERTEBRA_LIVE_GCP_PROJECT: ${{ vars.VERTEBRA_LIVE_GCP_PROJECT }}
+          VERTEBRA_LIVE_GCP_LOCATION: ${{ vars.VERTEBRA_LIVE_GCP_LOCATION }}
+          VERTEBRA_LIVE_GCP_QUOTA_PROJECT: ${{ vars.VERTEBRA_LIVE_GCP_QUOTA_PROJECT }}
+          VERTEBRA_LIVE_GCP_TARGET_SERVICE_ACCOUNT: ${{ vars.VERTEBRA_LIVE_GCP_TARGET_SERVICE_ACCOUNT }}
+          VERTEBRA_LIVE_GCP_EMBEDDINGS_MULTIMODAL: ${{ vars.VERTEBRA_LIVE_GCP_EMBEDDINGS_MULTIMODAL }}
+          VERTEBRA_LIVE_GCP_EMBEDDINGS_GCS_URI: ${{ vars.VERTEBRA_LIVE_GCP_EMBEDDINGS_GCS_URI }}
+          VERTEBRA_LIVE_GCP_EMBEDDINGS_GCS_MIME_TYPE: ${{ vars.VERTEBRA_LIVE_GCP_EMBEDDINGS_GCS_MIME_TYPE }}
+          VERTEBRA_LIVE_GCP_EMBEDDINGS_DIMENSIONS: ${{ vars.VERTEBRA_LIVE_GCP_EMBEDDINGS_DIMENSIONS }}
+          VERTEBRA_LIVE_GCP_VERTEX_MODEL: ${{ vars.VERTEBRA_LIVE_GCP_VERTEX_MODEL }}
+          VERTEBRA_LIVE_GCP_VERTEX_MULTIMODAL_MODEL: ${{ vars.VERTEBRA_LIVE_GCP_VERTEX_MULTIMODAL_MODEL }}
+          VERTEBRA_LIVE_GCP_GEMINI_MODEL: ${{ vars.VERTEBRA_LIVE_GCP_GEMINI_MODEL }}
+          VERTEBRA_LIVE_GCP_GEMINI_MULTIMODAL_MODEL: ${{ vars.VERTEBRA_LIVE_GCP_GEMINI_MULTIMODAL_MODEL }}
+          VERTEBRA_LIVE_GCP_GEMINI_USE_ADC: ${{ vars.VERTEBRA_LIVE_GCP_GEMINI_USE_ADC }}
+          VERTEBRA_LIVE_GCP_OIDC_AUDIENCE: ${{ vars.VERTEBRA_LIVE_GCP_OIDC_AUDIENCE }}
+          VERTEBRA_LIVE_DECISIONS: ${{ vars.VERTEBRA_LIVE_DECISIONS }}
+          VERTEBRA_LIVE_DECISIONS_PROJECT: ${{ vars.VERTEBRA_LIVE_DECISIONS_PROJECT }}
+          VERTEBRA_LIVE_DECISIONS_LOCATION: ${{ vars.VERTEBRA_LIVE_DECISIONS_LOCATION }}
+          VERTEBRA_LIVE_DECISIONS_VERTEX_MODEL: ${{ vars.VERTEBRA_LIVE_DECISIONS_VERTEX_MODEL }}
+          VERTEBRA_LIVE_DECISIONS_MODEL: ${{ vars.VERTEBRA_LIVE_DECISIONS_MODEL }}
+          VERTEBRA_LIVE_DECISIONS_PRIORITY: ${{ vars.VERTEBRA_LIVE_DECISIONS_PRIORITY }}
+          GOOGLE_CLOUD_PROJECT: ${{ vars.GOOGLE_CLOUD_PROJECT }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
+          VERTEBRA_LIVE_CLOUD_SQL_POSTGRES_INSTANCE: ${{ vars.VERTEBRA_LIVE_CLOUD_SQL_POSTGRES_INSTANCE }}
+          VERTEBRA_LIVE_CLOUD_SQL_MYSQL_INSTANCE: ${{ vars.VERTEBRA_LIVE_CLOUD_SQL_MYSQL_INSTANCE }}
+          VERTEBRA_LIVE_CLOUD_SQL_MSSQL_INSTANCE: ${{ vars.VERTEBRA_LIVE_CLOUD_SQL_MSSQL_INSTANCE }}
+          VERTEBRA_LIVE_CLOUD_SQL_IP_TYPE: ${{ vars.VERTEBRA_LIVE_CLOUD_SQL_IP_TYPE }}
+          VERTEBRA_LIVE_CLOUD_SQL_IAM: ${{ vars.VERTEBRA_LIVE_CLOUD_SQL_IAM }}
+          VERTEBRA_LIVE_CLOUD_SQL_USER: ${{ vars.VERTEBRA_LIVE_CLOUD_SQL_USER }}
+          VERTEBRA_LIVE_CLOUD_SQL_PASSWORD: ${{ secrets.VERTEBRA_LIVE_CLOUD_SQL_PASSWORD }}
+          VERTEBRA_LIVE_CLOUD_SQL_DB: ${{ vars.VERTEBRA_LIVE_CLOUD_SQL_DB }}
+          VERTEBRA_LIVE_ALLOYDB_INSTANCE_URI: ${{ vars.VERTEBRA_LIVE_ALLOYDB_INSTANCE_URI }}
+          VERTEBRA_LIVE_ALLOYDB_IP_TYPE: ${{ vars.VERTEBRA_LIVE_ALLOYDB_IP_TYPE }}
+          VERTEBRA_LIVE_ALLOYDB_IAM: ${{ vars.VERTEBRA_LIVE_ALLOYDB_IAM }}
+          VERTEBRA_LIVE_ALLOYDB_USER: ${{ vars.VERTEBRA_LIVE_ALLOYDB_USER }}
+          VERTEBRA_LIVE_ALLOYDB_PASSWORD: ${{ secrets.VERTEBRA_LIVE_ALLOYDB_PASSWORD }}
+          VERTEBRA_LIVE_ALLOYDB_DB: ${{ vars.VERTEBRA_LIVE_ALLOYDB_DB }}
+          VERTEBRA_LIVE_BIGQUERY: ${{ vars.VERTEBRA_LIVE_BIGQUERY }}
+          VERTEBRA_CONFORMANCE_BIGQUERY_DSN: ${{ secrets.VERTEBRA_CONFORMANCE_BIGQUERY_DSN }}
+          VERTEBRA_BIGQUERY_PROJECT: ${{ vars.VERTEBRA_BIGQUERY_PROJECT }}
+          VERTEBRA_BIGQUERY_DATASET: ${{ vars.VERTEBRA_BIGQUERY_DATASET }}
+          VERTEBRA_LIVE_SPANNER: ${{ vars.VERTEBRA_LIVE_SPANNER }}
+          VERTEBRA_CONFORMANCE_SPANNER_DSN: ${{ secrets.VERTEBRA_CONFORMANCE_SPANNER_DSN }}
+          VERTEBRA_SPANNER_PROJECT: ${{ vars.VERTEBRA_SPANNER_PROJECT }}
+          VERTEBRA_SPANNER_INSTANCE: ${{ vars.VERTEBRA_SPANNER_INSTANCE }}
+          VERTEBRA_SPANNER_DATABASE: ${{ vars.VERTEBRA_SPANNER_DATABASE }}
+          VERTEBRA_LIVE_DATABRICKS: ${{ vars.VERTEBRA_LIVE_DATABRICKS }}
+          VERTEBRA_DATABRICKS_URL: ${{ secrets.VERTEBRA_DATABRICKS_URL }}
+          VERTEBRA_LIVE_AWS_RDS_HOST: ${{ vars.VERTEBRA_LIVE_AWS_RDS_HOST }}
+          VERTEBRA_LIVE_AWS_RDS_USER: ${{ vars.VERTEBRA_LIVE_AWS_RDS_USER }}
+          VERTEBRA_LIVE_AWS_RDS_ENGINE: ${{ vars.VERTEBRA_LIVE_AWS_RDS_ENGINE }}
+          VERTEBRA_LIVE_AWS_RDS_PORT: ${{ vars.VERTEBRA_LIVE_AWS_RDS_PORT }}
+          VERTEBRA_LIVE_AWS_RDS_DB: ${{ vars.VERTEBRA_LIVE_AWS_RDS_DB }}
+          VERTEBRA_LIVE_AWS_DSQL_HOST: ${{ vars.VERTEBRA_LIVE_AWS_DSQL_HOST }}
+          VERTEBRA_LIVE_AWS_DSQL_ADMIN: ${{ vars.VERTEBRA_LIVE_AWS_DSQL_ADMIN }}
+          VERTEBRA_LIVE_AWS_DSQL_USER: ${{ vars.VERTEBRA_LIVE_AWS_DSQL_USER }}
+          VERTEBRA_LIVE_AWS_DSQL_DB: ${{ vars.VERTEBRA_LIVE_AWS_DSQL_DB }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+          VERTEBRA_LIVE_AZURE_POSTGRES_HOST: ${{ vars.VERTEBRA_LIVE_AZURE_POSTGRES_HOST }}
+          VERTEBRA_LIVE_AZURE_POSTGRES_USER: ${{ vars.VERTEBRA_LIVE_AZURE_POSTGRES_USER }}
+          VERTEBRA_LIVE_AZURE_POSTGRES_DB: ${{ vars.VERTEBRA_LIVE_AZURE_POSTGRES_DB }}
+          VERTEBRA_LIVE_AZURE_POSTGRES_PORT: ${{ vars.VERTEBRA_LIVE_AZURE_POSTGRES_PORT }}
+          VERTEBRA_LIVE_AZURE_MYSQL_HOST: ${{ vars.VERTEBRA_LIVE_AZURE_MYSQL_HOST }}
+          VERTEBRA_LIVE_AZURE_MYSQL_USER: ${{ vars.VERTEBRA_LIVE_AZURE_MYSQL_USER }}
+          VERTEBRA_LIVE_AZURE_MYSQL_DB: ${{ vars.VERTEBRA_LIVE_AZURE_MYSQL_DB }}
+          VERTEBRA_LIVE_AZURE_MYSQL_PORT: ${{ vars.VERTEBRA_LIVE_AZURE_MYSQL_PORT }}
+          VERTEBRA_LIVE_AZURE_MSSQL_HOST: ${{ vars.VERTEBRA_LIVE_AZURE_MSSQL_HOST }}
+          VERTEBRA_LIVE_AZURE_MSSQL_DB: ${{ vars.VERTEBRA_LIVE_AZURE_MSSQL_DB }}
+          VERTEBRA_LIVE_AZURE_MSSQL_PORT: ${{ vars.VERTEBRA_LIVE_AZURE_MSSQL_PORT }}
+          VERTEBRA_LIVE_AZURE_TENANT_ID: ${{ vars.VERTEBRA_LIVE_AZURE_TENANT_ID }}
+          VERTEBRA_LIVE_AZURE_CLIENT_ID: ${{ vars.VERTEBRA_LIVE_AZURE_CLIENT_ID }}
+          VERTEBRA_LIVE_AZURE_CLIENT_SECRET: ${{ secrets.VERTEBRA_LIVE_AZURE_CLIENT_SECRET }}
+          VERTEBRA_LIVE_AZURE_FEDERATED_TOKEN_FILE: ${{ vars.VERTEBRA_LIVE_AZURE_FEDERATED_TOKEN_FILE }}
+          VERTEBRA_LIVE_MSSQL_NAMED_INSTANCE: ${{ vars.VERTEBRA_LIVE_MSSQL_NAMED_INSTANCE }}
+          VERTEBRA_LIVE_MSSQL_HOST: ${{ vars.VERTEBRA_LIVE_MSSQL_HOST }}
+          VERTEBRA_LIVE_MSSQL_INSTANCE: ${{ vars.VERTEBRA_LIVE_MSSQL_INSTANCE }}
+          VERTEBRA_LIVE_MSSQL_USER: ${{ vars.VERTEBRA_LIVE_MSSQL_USER }}
+          VERTEBRA_LIVE_MSSQL_PASSWORD: ${{ secrets.VERTEBRA_LIVE_MSSQL_PASSWORD }}
+          VERTEBRA_LIVE_MSSQL_DB: ${{ vars.VERTEBRA_LIVE_MSSQL_DB }}
+          VERTEBRA_LIVE_MSSQL_TRUST_CERT: ${{ vars.VERTEBRA_LIVE_MSSQL_TRUST_CERT }}
+        run: |
+          uv run --no-sync pytest -m "live_cloud or live_gcp" --junitxml="${RUNNER_TEMP}/live-cloud-junit.xml" -rs -v
+          uv run --no-sync python - "${RUNNER_TEMP}/live-cloud-junit.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          tree = ET.parse(sys.argv[1])
+          suites = list(tree.getroot().iter("testsuite"))
+          total = sum(int(suite.attrib.get("tests", "0")) for suite in suites)
+          skipped = sum(int(suite.attrib.get("skipped", "0")) for suite in suites)
+          executed = total - skipped
+          if total == 0 or executed <= 0:
+              print(
+                  f"Live cloud verification failed: executed={executed} total={total} skipped={skipped}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(f"Live cloud verification executed {executed}/{total} tests (skipped={skipped}).")
+          PY

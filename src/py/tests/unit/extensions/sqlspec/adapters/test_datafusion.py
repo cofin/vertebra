@@ -403,14 +403,6 @@ async def test_datafusion_driver_live_queries_ddl_dml_arrow_and_transactions(mod
 
         with pytest.raises(NotFoundError):
             driver.select("SELECT * FROM does_not_exist_table")
-
-        for method_name in ("begin", "commit", "rollback"):
-            with pytest.raises(DialectNotSupportedError, match="does not support transactions"):
-                getattr(driver, method_name)()
-
-        for sp_method in ("create_savepoint", "release_savepoint", "rollback_to_savepoint"):
-            with pytest.raises(DialectNotSupportedError, match="does not support transactions or savepoints"):
-                getattr(driver, sp_method)("sp1")
     else:
         adriver = DataFusionAsyncDriver(engine)
         assert adriver.dialect == "datafusion"
@@ -450,13 +442,37 @@ async def test_datafusion_driver_live_queries_ddl_dml_arrow_and_transactions(mod
         with pytest.raises(NotFoundError):
             await adriver.select("SELECT * FROM async_missing_table")
 
-        for method_name in ("begin", "commit", "rollback"):
-            with pytest.raises(DialectNotSupportedError, match="does not support transactions"):
-                await getattr(adriver, method_name)()
 
-        for sp_method in ("create_savepoint", "release_savepoint", "rollback_to_savepoint"):
-            with pytest.raises(DialectNotSupportedError, match="does not support transactions or savepoints"):
-                await getattr(adriver, sp_method)("sp1")
+@_REQUIRES_DATAFUSION
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("method_name", "args", "match"),
+    [
+        ("begin", (), "does not support transactions"),
+        ("commit", (), "does not support transactions"),
+        ("rollback", (), "does not support transactions"),
+        ("create_savepoint", ("sp1",), "does not support transactions or savepoints"),
+        ("release_savepoint", ("sp1",), "does not support transactions or savepoints"),
+        ("rollback_to_savepoint", ("sp1",), "does not support transactions or savepoints"),
+    ],
+)
+async def test_datafusion_driver_rejects_transactions_and_savepoints(
+    mode: str,
+    method_name: str,
+    args: tuple[str, ...],
+    match: str,
+) -> None:
+    """Verify DataFusion sync and async drivers reject transaction and savepoint methods."""
+    engine = DataFusionEngine(DataFusionConfig())
+    if mode == "sync":
+        driver = DataFusionSyncDriver(engine)
+        with pytest.raises(DialectNotSupportedError, match=match):
+            getattr(driver, method_name)(*args)
+    else:
+        adriver = DataFusionAsyncDriver(engine)
+        with pytest.raises(DialectNotSupportedError, match=match):
+            await getattr(adriver, method_name)(*args)
 
 
 @pytest.mark.anyio

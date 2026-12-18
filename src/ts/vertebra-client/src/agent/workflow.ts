@@ -85,7 +85,10 @@ function normalizePendingInterruptList(value: unknown): unknown {
 function normalizeRecordPayload(record: Record<string, unknown>): Record<string, unknown> {
   const normalized: Record<string, unknown> = {};
   for (const [rawKey, rawValue] of Object.entries(record)) {
-    const mappedKey = WORKFLOW_FIELD_MAP[rawKey] ?? rawKey;
+    const mappedKey = Object.hasOwn(WORKFLOW_FIELD_MAP, rawKey) ? WORKFLOW_FIELD_MAP[rawKey] : rawKey;
+    if (mappedKey === undefined || mappedKey === "__proto__") {
+      continue;
+    }
     if (mappedKey === rawKey || !Object.hasOwn(record, mappedKey)) {
       normalized[mappedKey] = mappedKey === "pendingInterrupts" ? normalizePendingInterruptList(rawValue) : rawValue;
     }

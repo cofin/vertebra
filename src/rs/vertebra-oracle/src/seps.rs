@@ -123,6 +123,10 @@ enum SepsWalletCacheSource {
         path: PathBuf,
         len: u64,
         mtime_ns: u128,
+        #[cfg(unix)]
+        dev: u64,
+        #[cfg(unix)]
+        ino: u64,
     },
     Inline {
         digest: [u8; 32],
@@ -1326,8 +1330,14 @@ fn read_bounded_reader<R: Read>(reader: R, label: &str) -> Result<Vec<u8>, Oracl
     Ok(buf)
 }
 
-fn read_bounded_file(path: &Path) -> Result<(Vec<u8>, u64, u128), OracleError> {
-    let meta = std::fs::metadata(path).map_err(|e| {
+fn read_bounded_file(path: &Path) -> Result<(Vec<u8>, SepsWalletCacheSource), OracleError> {
+    let file = std::fs::File::open(path).map_err(|e| {
+        OracleError::Auth(format!(
+            "failed to read Oracle SEPS wallet file {}: {e}",
+            path.display()
+        ))
+    })?;
+    let meta = file.metadata().map_err(|e| {
         OracleError::Auth(format!(
             "failed to stat Oracle SEPS wallet file {}: {e}",
             path.display()
@@ -1345,14 +1355,22 @@ fn read_bounded_file(path: &Path) -> Result<(Vec<u8>, u64, u128), OracleError> {
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
-    let file = std::fs::File::open(path).map_err(|e| {
-        OracleError::Auth(format!(
-            "failed to read Oracle SEPS wallet file {}: {e}",
-            path.display()
-        ))
-    })?;
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
     let bytes = read_bounded_reader(file, &path.display().to_string())?;
-    Ok((bytes, len, mtime_ns))
+    let source = SepsWalletCacheSource::File {
+        path: path.to_path_buf(),
+        len,
+        mtime_ns,
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
+    };
+    Ok((bytes, source))
 }
 
 fn read_seps_bytes_from_zip(zip_bytes: &[u8]) -> Result<Option<Vec<u8>>, OracleError> {
@@ -1399,12 +1417,7 @@ fn read_seps_from_dir(dir: &Path) -> Result<Option<(Vec<u8>, SepsWalletCacheSour
     for filename in ["cwallet.sso", "ewallet.p12"] {
         let candidate = dir.join(filename);
         if candidate.is_file() {
-            let (bytes, len, mtime_ns) = read_bounded_file(&candidate)?;
-            let source = SepsWalletCacheSource::File {
-                path: candidate,
-                len,
-                mtime_ns,
-            };
+            let (bytes, source) = read_bounded_file(&candidate)?;
             return Ok(Some((bytes, source)));
         }
     }
@@ -1435,12 +1448,7 @@ fn discover_seps_wallet(
             )));
         }
         if path.is_file() {
-            let (bytes, len, mtime_ns) = read_bounded_file(path)?;
-            let source = SepsWalletCacheSource::File {
-                path: path.to_path_buf(),
-                len,
-                mtime_ns,
-            };
+            let (bytes, source) = read_bounded_file(path)?;
             if bytes.starts_with(b"PK") {
                 if let Some(extracted) = read_seps_bytes_from_zip(&bytes)? {
                     return Ok((extracted, source));
@@ -2236,5 +2244,90 @@ mod tests {
             assert!(matches!(err, OracleError::Auth(_)));
             assert_eq!(err.to_string(), DECRYPT_FAILURE_MSG);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wallet_cache_invalidates_on_atomic_inode_replacement_with_same_size_and_mtime() {
+        let dir = std::env::temp_dir().join(format!(
+            "vtb-seps-inode-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("unix epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let wallet_path = dir.join("ewallet.p12");
+        let staged_path = dir.join("ewallet.p12.new");
+
+        let pfx_v1 = build_pkcs12_pbe_encrypted_pfx(
+            &[
+                ("oracle.security.client.connect_string1", "prod_alias"),
+                ("oracle.security.client.username1", "svc_user_a"),
+                ("oracle.security.client.password1", "secret_pw_1111"),
+            ],
+            "wallet-pw",
+            Pkcs12PbeCipher::TripleDes3Key,
+            1024,
+            Some(Pkcs12MacHash::Sha256),
+        );
+        let pfx_v2 = build_pkcs12_pbe_encrypted_pfx(
+            &[
+                ("oracle.security.client.connect_string1", "prod_alias"),
+                ("oracle.security.client.username1", "svc_user_b"),
+                ("oracle.security.client.password1", "secret_pw_2222"),
+            ],
+            "wallet-pw",
+            Pkcs12PbeCipher::TripleDes3Key,
+            1024,
+            Some(Pkcs12MacHash::Sha256),
+        );
+        assert_eq!(
+            pfx_v1.len(),
+            pfx_v2.len(),
+            "test wallets must have identical byte length"
+        );
+
+        std::fs::write(&wallet_path, &pfx_v1).expect("write wallet v1");
+        let v1_mtime = std::fs::metadata(&wallet_path)
+            .expect("stat v1")
+            .modified()
+            .expect("v1 mtime");
+
+        let cfg = OracleClientConfig::validate(RawOracleOptions {
+            dsn: Some("prod_alias".to_owned()),
+            wallet_location: Some(wallet_path.to_string_lossy().into_owned()),
+            wallet_password: Some("wallet-pw".to_owned()),
+            externalauth: true,
+            ..Default::default()
+        })
+        .expect("valid cfg");
+
+        let store_1 = super::load_cached_seps_store(&cfg).expect("load wallet v1");
+        assert_eq!(
+            store_1.resolve(&["prod_alias"]),
+            Some(SepsCredential {
+                user: "svc_user_a".to_owned(),
+                password: "secret_pw_1111".to_owned(),
+            })
+        );
+
+        // Write v2 to a new inode, pin its mtime to match v1 exactly, and atomically rename over v1.
+        let staged = std::fs::File::create(&staged_path).expect("create staged wallet");
+        std::io::Write::write_all(&mut &staged, &pfx_v2).expect("write wallet v2");
+        staged.set_modified(v1_mtime).expect("pin identical mtime");
+        drop(staged);
+        std::fs::rename(&staged_path, &wallet_path).expect("atomic rename wallet");
+
+        let store_2 = super::load_cached_seps_store(&cfg).expect("load wallet v2");
+        assert_eq!(
+            store_2.resolve(&["prod_alias"]),
+            Some(SepsCredential {
+                user: "svc_user_b".to_owned(),
+                password: "secret_pw_2222".to_owned(),
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

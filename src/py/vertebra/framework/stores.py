@@ -619,22 +619,6 @@ _SHARED_STORE_APPS: dict[int, set[int]] = {}
 _SHARED_STORE_WEAKREFS: dict[int, weakref.ref[Any]] = {}
 
 
-def _on_shared_store_gc(store_ref: weakref.ref[Any], *, store_id: int) -> None:
-    """Prune store reference entries when a tracked store is garbage-collected."""
-    with _SHARED_STORE_LOCK:
-        if _SHARED_STORE_WEAKREFS.get(store_id) is not store_ref:
-            return
-        _SHARED_STORE_WEAKREFS.pop(store_id, None)
-        _SHARED_STORE_REFS.pop(store_id, None)
-        empty_apps: list[int] = []
-        for app_id, claimed in _SHARED_STORE_APPS.items():
-            claimed.discard(store_id)
-            if not claimed:
-                empty_apps.append(app_id)
-        for app_id in empty_apps:
-            _SHARED_STORE_APPS.pop(app_id, None)
-
-
 def acquire_shared_stores(app_id: int, stores: Iterable[Any]) -> None:
     """Acquire shared-store claims for an application instance idempotently.
 
@@ -775,6 +759,22 @@ def resolve_store_factory(name: str) -> Callable[..., TableBackedStoreProtocol]:
 
     msg = f"Unknown store factory {normalized!r}"
     raise LookupError(msg)
+
+
+def _on_shared_store_gc(store_ref: weakref.ref[Any], *, store_id: int) -> None:
+    """Prune store reference entries when a tracked store is garbage-collected."""
+    with _SHARED_STORE_LOCK:
+        if _SHARED_STORE_WEAKREFS.get(store_id) is not store_ref:
+            return
+        _SHARED_STORE_WEAKREFS.pop(store_id, None)
+        _SHARED_STORE_REFS.pop(store_id, None)
+        empty_apps: list[int] = []
+        for app_id, claimed in _SHARED_STORE_APPS.items():
+            claimed.discard(store_id)
+            if not claimed:
+                empty_apps.append(app_id)
+        for app_id in empty_apps:
+            _SHARED_STORE_APPS.pop(app_id, None)
 
 
 def _register_stores() -> None:

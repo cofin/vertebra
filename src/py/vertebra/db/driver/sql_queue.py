@@ -107,16 +107,6 @@ def to_optional_int(val: Any) -> int | None:
     return int(val) if val is not None else None
 
 
-def _is_truthy_flag(val: Any) -> bool:
-    if val is None or isinstance(val, bool):
-        return bool(val)
-    if isinstance(val, (int, float)):
-        return val != 0
-    if isinstance(val, str):
-        return val.strip().lower() not in {"", "0", "false", "f", "no", "n"}
-    return bool(val)
-
-
 def row_to_reservation(row: Mapping[str, Any]) -> QueueReservation:
     """Convert a database result dictionary into a ``QueueReservation``."""
     lowered = {k.lower(): v for k, v in row.items()}
@@ -268,15 +258,6 @@ class SqlQueueDialect(msgspec.Struct, frozen=True, gc=False):
         if self.placeholder_style == "dollar":
             return sql, tuple(values.values())
         return sql, tuple(values[name] for name in order)
-
-
-@lru_cache(maxsize=256)
-def _compile_statement(dialect: SqlQueueDialect, template: str, names: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
-    """Resolve placeholder order once per query shape. Only question marks repeat values."""
-    if dialect.placeholder_style == "qmark":
-        return _PARAM.sub("?", template), tuple(_PARAM.findall(template))
-    params = {name: dialect.param(index, name) for index, name in enumerate(names, 1)}
-    return _PARAM.sub(lambda match: params[match[1]], template), names
 
 
 class _BaseSqlQueueStore:
@@ -518,6 +499,16 @@ class _BaseSqlQueueStore:
     def _cancel_sql(self, job_id: str) -> SqlStatement:
         return self._interrupt_task_sql(job_id, error=None)
 
+    def _cancel_task_sql(self, job_id: str, *, include_running: bool = False) -> SqlStatement:
+        if include_running:
+            return self._interrupt_task_sql(job_id, error=None)
+        sql = (
+            f"UPDATE {self._table_name} SET status = 'cancelled', lease_until_ms = 0, worker_id = NULL, "
+            f"completed_at_ms = :now_ms, updated_at_ms = :now_ms "
+            f"WHERE {self._sql_dialect.id_column} = :job_id AND status = 'ready'"
+        )
+        return self._sql_dialect.statement(sql, job_id=job_id, now_ms=self._now_ms())
+
     def _get_entry_sql(self, job_id: str) -> SqlStatement:
         d = self._sql_dialect
         sql = f"SELECT {self._select_entry_columns()} FROM {self._table_name} WHERE {d.id_column} = {d.param(1, 'job_id')}"
@@ -733,6 +724,10 @@ class BaseSyncSqlQueueStore(_BaseSqlQueueStore, SyncQueueStore, SyncQueueCancelR
         """Cancel a pending or claimed job."""
         return bool(self._driver.execute(*self._cancel_sql(job_id)) > 0)
 
+    def cancel_task(self, job_id: str, *, include_running: bool = False) -> bool:
+        """Cancel a queued job, or also interrupt a claimed running job when ``include_running`` is True."""
+        return bool(self._driver.execute(*self._cancel_task_sql(job_id, include_running=include_running)) > 0)
+
     def get_entry(self, job_id: str) -> QueueEntry | None:
         """Retrieve a job by identifier."""
         row = self._driver.select_one_or_none(*self._get_entry_sql(job_id))
@@ -914,6 +909,10 @@ class BaseAsyncSqlQueueStore(_BaseSqlQueueStore, AsyncQueueStore, AsyncQueueCanc
         """Cancel a pending or claimed job."""
         return bool(await self._driver.execute(*self._cancel_sql(job_id)) > 0)
 
+    async def cancel_task(self, job_id: str, *, include_running: bool = False) -> bool:
+        """Cancel a queued job, or also interrupt a claimed running job when ``include_running`` is True."""
+        return bool((await self._driver.execute(*self._cancel_task_sql(job_id, include_running=include_running))) > 0)
+
     async def get_entry(self, job_id: str) -> QueueEntry | None:
         """Retrieve a job by identifier."""
         row = await self._driver.select_one_or_none(*self._get_entry_sql(job_id))
@@ -1004,3 +1003,22 @@ class BaseAsyncSqlQueueStore(_BaseSqlQueueStore, AsyncQueueStore, AsyncQueueCanc
     async def aclose(self) -> None:
         """Close the backing driver."""
         await self._driver.close()
+
+
+@lru_cache(maxsize=256)
+def _compile_statement(dialect: SqlQueueDialect, template: str, names: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
+    """Resolve placeholder order once per query shape. Only question marks repeat values."""
+    if dialect.placeholder_style == "qmark":
+        return _PARAM.sub("?", template), tuple(_PARAM.findall(template))
+    params = {name: dialect.param(index, name) for index, name in enumerate(names, 1)}
+    return _PARAM.sub(lambda match: params[match[1]], template), names
+
+
+def _is_truthy_flag(val: Any) -> bool:
+    if val is None or isinstance(val, bool):
+        return bool(val)
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        return val.strip().lower() not in {"", "0", "false", "f", "no", "n"}
+    return bool(val)

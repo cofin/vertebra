@@ -35,15 +35,19 @@ class SpannerSchemaEditor(BaseDatabaseSchemaEditor):
             self.sql_alter_column_type = "ALTER COLUMN %(column)s TYPE %(type)s"
             self.sql_alter_column_null = "ALTER COLUMN %(column)s DROP NOT NULL"
             self.sql_alter_column_not_null = "ALTER COLUMN %(column)s SET NOT NULL"
-            self.sql_create_unique = (
-                "ALTER TABLE %(table)s ADD CONSTRAINT %(name)s UNIQUE%(nulls_distinct)s (%(columns)s)%(deferrable)s"
-            )
-            self.sql_delete_unique = "ALTER TABLE %(table)s DROP CONSTRAINT %(name)s"
             self.sql_delete_index = "DROP INDEX IF EXISTS %(name)s"
 
+    def add_field(self, model: Any, field: Any) -> None:
+        """Add a column and defer a ``CREATE UNIQUE INDEX`` when ``field.unique`` is set."""
+        super().add_field(model, field)
+        if not (field.many_to_many and field.remote_field.through._meta.auto_created):
+            self._defer_field_unique_index(model, field)
+
     def table_sql(self, model: Any) -> tuple[str, list[Any]]:
-        """Render ``CREATE TABLE`` DDL with trailing ``PRIMARY KEY (...)`` on GoogleSQL."""
+        """Render ``CREATE TABLE`` DDL with trailing ``PRIMARY KEY (...)`` on GoogleSQL and unique indexes."""
         sql, params = super().table_sql(model)
+        for field in model._meta.local_fields:
+            self._defer_field_unique_index(model, field)
         if self._is_spangres():
             return sql, params
         pk_columns = self._primary_key_columns(model)
@@ -72,7 +76,13 @@ class SpannerSchemaEditor(BaseDatabaseSchemaEditor):
         if self._is_spangres():
             escaped = text.replace("'", "''")
             return f"'{escaped}'"
-        escaped = text.replace("\\", "\\\\").replace("'", "\\'")
+        escaped = (
+            text.replace("\\", "\\\\")
+            .replace("'", "\\'")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t")
+        )
         return f"'{escaped}'"
 
     def prepare_default(self, value: Any) -> str:
@@ -102,9 +112,20 @@ class SpannerSchemaEditor(BaseDatabaseSchemaEditor):
             field_db_params,
             include_default,
         ):
-            if not is_spangres and fragment == "PRIMARY KEY":
+            if fragment == "UNIQUE" or (not is_spangres and fragment == "PRIMARY KEY"):
                 continue
             yield fragment
+
+    def _defer_field_unique_index(self, model: Any, field: Any) -> None:
+        if not field.unique or field.primary_key:
+            return
+        if field.db_parameters(connection=self.connection)["type"] is None:
+            return
+        stmt = cast("Any", self)._create_unique_sql(model, [field])
+        if stmt is not None:
+            if not hasattr(self, "deferred_sql"):
+                self.deferred_sql = []
+            self.deferred_sql.append(stmt)
 
     def _is_spangres(self) -> bool:
         return getattr(self.connection, "dialect", "googlesql") == "spangres"

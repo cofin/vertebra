@@ -1299,4 +1299,56 @@ describe("LiveState ticket transport", () => {
     expect(live.isConnected()).toBe(false);
     expect(connectionEvents).toEqual([true, false]);
   });
+
+  it("skips __proto__, constructor, and prototype keys on inbound BatchPatch, SyncResponse, and ObjectReplace", () => {
+    const live = new LiveStateClient<{ count: number }>("ProtoGuard", { count: 1 });
+    const maliciousBatch = JSON.parse('{"__proto__":{"polluted":true},"constructor":"bad","count":2}') as Record<
+      string,
+      unknown
+    >;
+
+    expect(
+      live.applyServerDelta({
+        opcode: StateOpcode.BatchPatch,
+        stateId: live.stateId,
+        timestampNs: 100n,
+        value: maliciousBatch,
+      }),
+    ).toBe(true);
+    expect(live.getSnapshot()).toEqual({ count: 2 });
+    expect((live.getSnapshot() as Record<string, unknown>).polluted).toBeUndefined();
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+
+    const maliciousOnly = JSON.parse('{"__proto__":{"polluted":true},"prototype":{}}') as Record<string, unknown>;
+    expect(
+      live.applyServerDelta({
+        opcode: StateOpcode.BatchPatch,
+        stateId: live.stateId,
+        timestampNs: 200n,
+        value: maliciousOnly,
+      }),
+    ).toBe(false);
+
+    expect(
+      live.applyServerDelta({
+        opcode: StateOpcode.SyncResponse,
+        stateId: live.stateId,
+        value: JSON.parse('{"__proto__":{"polluted":true},"count":3}') as Record<string, unknown>,
+      }),
+    ).toBe(true);
+    expect(live.getSnapshot()).toEqual({ count: 3 });
+    expect((live.getSnapshot() as Record<string, unknown>).polluted).toBeUndefined();
+
+    expect(
+      live.applyServerDelta({
+        opcode: StateOpcode.ObjectReplace,
+        stateId: live.stateId,
+        timestampNs: 300n,
+        value: JSON.parse('{"__proto__":{"polluted":true},"constructor":"bad","count":4}') as Record<string, unknown>,
+      }),
+    ).toBe(true);
+    expect(live.getSnapshot()).toEqual({ count: 4 });
+    expect(Object.hasOwn(live.getSnapshot(), "constructor")).toBe(false);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
 });

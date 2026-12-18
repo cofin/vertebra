@@ -153,7 +153,6 @@ jobs:
       CIBW_ARCHS_MACOS: ${{ inputs.include_macos_x86_64 && 'x86_64 arm64' || 'arm64' }}
       CIBW_ARCHS_LINUX: ${{ matrix.platform.arch }}
       CIBW_ARCHS_WINDOWS: ${{ matrix.platform.arch }}
-      CIBW_CONTAINER_ENGINE_LINUX: "docker; create_args: -v ${{ runner.temp }}/cibw-cargo/registry:/root/.cargo/registry -v ${{ runner.temp }}/cibw-cargo/git:/root/.cargo/git -v ${{ runner.temp }}/cibw-cargo/bin:/root/.cargo/bin -v ${{ runner.temp }}/cibw-rustup:/root/.rustup -v ${{ runner.temp }}/cibw-target:/tmp/cibw-target -v ${{ runner.temp }}/cibw-bin:/tmp/cibw-bin"
       CIBW_BEFORE_ALL_LINUX: "([ -x /root/.cargo/bin/cargo ] || curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-toolchain stable)"
       CIBW_ENVIRONMENT_LINUX: 'PATH="/tmp/cibw-bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="/tmp/cibw-target" CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" CARGO_INCREMENTAL="0"'
       CIBW_ENVIRONMENT_PASS_LINUX: "RUSTC_WRAPPER AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_KEY_PREFIX SCCACHE_GCS_BUCKET SCCACHE_GCS_KEY_PREFIX SCCACHE_GCS_RW_MODE"
@@ -217,6 +216,7 @@ jobs:
               echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
             fi
           fi
+          echo "CIBW_CONTAINER_ENGINE_LINUX=docker; create_args: -v ${RUNNER_TEMP}/cibw-cargo/registry:/root/.cargo/registry -v ${RUNNER_TEMP}/cibw-cargo/git:/root/.cargo/git -v ${RUNNER_TEMP}/cibw-cargo/bin:/root/.cargo/bin -v ${RUNNER_TEMP}/cibw-rustup:/root/.rustup -v ${RUNNER_TEMP}/cibw-target:/tmp/cibw-target -v ${RUNNER_TEMP}/cibw-bin:/tmp/cibw-bin" >> "$GITHUB_ENV"
 
       - name: Install uv
         uses: $/.github/actions/setup-python-env
@@ -243,8 +243,9 @@ jobs:
           package-dir: src/rs/vertebra-http
           output-dir: wheelhouse
         env:
-          CIBW_REPAIR_WHEEL_COMMAND_LINUX: "auditwheel repair -w {dest_dir} --exclude 'libpython*.so*' {wheel}"
-          CIBW_REPAIR_WHEEL_COMMAND_MACOS: "delocate-wheel --require-archs {delocate_archs} -w {dest_dir} -v --exclude libpython --ignore-missing-dependencies {wheel}"
+          CIBW_REPAIR_WHEEL_COMMAND_LINUX: "python {project}/tools/scripts/build_server_binary.py repair-server-wheel --repo-root {project} -w {dest_dir} {wheel}"
+          CIBW_REPAIR_WHEEL_COMMAND_MACOS: "python {project}/tools/scripts/build_server_binary.py repair-server-wheel --repo-root {project} --delocate-archs {delocate_archs} -w {dest_dir} {wheel}"
+          CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: "python {project}/tools/scripts/build_server_binary.py repair-server-wheel --repo-root {project} -w {dest_dir} {wheel}"
           CIBW_TEST_ENVIRONMENT: "PIP_NO_DEPS=1"
           CIBW_TEST_COMMAND: >-
             python -I -c "import pathlib, shutil, sysconfig;
@@ -374,7 +375,6 @@ jobs:
       CIBW_ARCHS_MACOS: ${{ inputs.include_macos_x86_64 && 'x86_64 arm64' || 'arm64' }}
       CIBW_ARCHS_LINUX: ${{ matrix.platform.arch }}
       CIBW_ARCHS_WINDOWS: ${{ matrix.platform.arch }}
-      CIBW_CONTAINER_ENGINE_LINUX: "docker; create_args: -v ${{ runner.temp }}/cibw-cargo/registry:/root/.cargo/registry -v ${{ runner.temp }}/cibw-cargo/git:/root/.cargo/git -v ${{ runner.temp }}/cibw-cargo/bin:/root/.cargo/bin -v ${{ runner.temp }}/cibw-rustup:/root/.rustup -v ${{ runner.temp }}/cibw-target:/tmp/cibw-target -v ${{ runner.temp }}/cibw-bin:/tmp/cibw-bin"
       CIBW_BEFORE_ALL_LINUX: "([ -x /root/.cargo/bin/cargo ] || curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-toolchain stable)"
       CIBW_ENVIRONMENT_LINUX: 'PATH="/tmp/cibw-bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="/tmp/cibw-target" CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" CARGO_INCREMENTAL="0"'
       CIBW_ENVIRONMENT_PASS_LINUX: "RUSTC_WRAPPER AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_KEY_PREFIX SCCACHE_GCS_BUCKET SCCACHE_GCS_KEY_PREFIX SCCACHE_GCS_RW_MODE"
@@ -435,6 +435,7 @@ jobs:
               echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
             fi
           fi
+          echo "CIBW_CONTAINER_ENGINE_LINUX=docker; create_args: -v ${RUNNER_TEMP}/cibw-cargo/registry:/root/.cargo/registry -v ${RUNNER_TEMP}/cibw-cargo/git:/root/.cargo/git -v ${RUNNER_TEMP}/cibw-cargo/bin:/root/.cargo/bin -v ${RUNNER_TEMP}/cibw-rustup:/root/.rustup -v ${RUNNER_TEMP}/cibw-target:/tmp/cibw-target -v ${RUNNER_TEMP}/cibw-bin:/tmp/cibw-bin" >> "$GITHUB_ENV"
 
       - name: Install uv
         uses: $/.github/actions/setup-python-env

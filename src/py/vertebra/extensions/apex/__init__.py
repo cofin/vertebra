@@ -15,8 +15,9 @@ from vertebra.extensions.apex.gateway import (
     ApexPageToolSpec,
     ApexPolicyDecision,
     ApexPolicyEvaluator,
-    ConfirmationGate,
+    AsyncConfirmationGate,
     ORDSRestTransport,
+    SyncConfirmationGate,
 )
 from vertebra.extensions.apex.openapi import (
     ApexOpenAPIGenerator,
@@ -52,7 +53,7 @@ __all__ = (
     "ApexPolicyEvaluator",
     "ApexSessionAuth",
     "ApexSessionContext",
-    "ConfirmationGate",
+    "AsyncConfirmationGate",
     "DualityViewMCPHandler",
     "DualityViewSpec",
     "ORDSEndpointSpec",
@@ -62,4 +63,5 @@ __all__ = (
     "OracleConnectionLike",
     "OraclePoolLike",
     "OracleSessionManager",
+    "SyncConfirmationGate",
 )

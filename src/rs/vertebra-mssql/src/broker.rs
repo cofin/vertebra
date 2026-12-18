@@ -237,7 +237,7 @@ struct PinnedSlotState {
     high_water_gen: u64,
     begin_seq: u64,
     entry: Option<PinnedMssqlSession>,
-    active_cancel: Option<(u64, u64, MssqlCancelHandle)>,
+    active_cancels: HashMap<u64, (u64, MssqlCancelHandle)>,
 }
 
 enum PinnedActionLookup {
@@ -488,29 +488,24 @@ impl MssqlBrokerBackend {
         }
     }
 
-    fn resolve_drained_execute(
+    fn error_on_drained_execute(
         &self,
         pool_id: u64,
         lease_slot: u32,
         lease_generation: u64,
-    ) -> Result<(), MssqlError> {
-        let mut guard = self
+    ) -> MssqlError {
+        let guard = self
             .pinned
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(state) = guard.get_mut(&(pool_id, lease_slot)) {
-            if lease_generation < state.high_water_gen {
-                return Err(Self::stale_generation_err());
-            }
-            if lease_generation > state.high_water_gen {
-                state.high_water_gen = lease_generation;
-                state.begin_seq = state.begin_seq.wrapping_add(1);
-                return Ok(());
-            }
+        if guard
+            .get(&(pool_id, lease_slot))
+            .is_some_and(|state| lease_generation < state.high_water_gen)
+        {
+            Self::stale_generation_err()
+        } else {
+            MssqlError::config("pinned transaction was closed or superseded")
         }
-        Err(MssqlError::config(
-            "pinned transaction was closed or superseded",
-        ))
     }
 
     fn register_slot_cancel(
@@ -528,7 +523,9 @@ impl MssqlBrokerBackend {
         let state = guard.entry((pool_id, lease_slot)).or_default();
         if lease_generation >= state.high_water_gen {
             state.high_water_gen = lease_generation;
-            state.active_cancel = Some((token, lease_generation, handle));
+            state
+                .active_cancels
+                .insert(token, (lease_generation, handle));
         }
     }
 
@@ -537,18 +534,13 @@ impl MssqlBrokerBackend {
             .pinned
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(state) = guard.get_mut(&(pool_id, lease_slot))
-            && state
-                .active_cancel
-                .as_ref()
-                .is_some_and(|(active_token, _, _)| *active_token == token)
-        {
-            state.active_cancel = None;
+        if let Some(state) = guard.get_mut(&(pool_id, lease_slot)) {
+            state.active_cancels.remove(&token);
         }
     }
 
     fn cancel_slot(&self, pool_id: u64, lease_slot: u32, lease_generation: u64) -> Result<(), ()> {
-        let handle = {
+        let handles: Vec<MssqlCancelHandle> = {
             let guard = self
                 .pinned
                 .lock()
@@ -560,12 +552,13 @@ impl MssqlBrokerBackend {
                 return Err(());
             }
             state
-                .active_cancel
-                .as_ref()
-                .filter(|(_, active_gen, _)| *active_gen <= lease_generation)
-                .map(|(_, _, handle)| handle.clone())
+                .active_cancels
+                .values()
+                .filter(|(active_gen, _)| *active_gen <= lease_generation)
+                .map(|(_, handle)| handle.clone())
+                .collect()
         };
-        if let Some(handle) = handle {
+        for handle in handles {
             handle.trigger_now();
         }
         Ok(())
@@ -661,6 +654,17 @@ impl MssqlBrokerBackend {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(state) = guard.get_mut(&(target.pool_id, target.slot)) else {
+            if allow_missing_or_unleased && target.generation > 0 {
+                guard.insert(
+                    (target.pool_id, target.slot),
+                    PinnedSlotState {
+                        high_water_gen: target.generation,
+                        begin_seq: 1,
+                        entry: None,
+                        active_cancels: HashMap::new(),
+                    },
+                );
+            }
             return PinnedActionLookup::Missing {
                 allow: allow_missing_or_unleased,
             };
@@ -1089,11 +1093,11 @@ impl BrokerPoolBackend for MssqlBrokerBackend {
                                 }
                             } else {
                                 drop(guard);
-                                self.resolve_drained_execute(
+                                return Err(self.error_on_drained_execute(
                                     pool_id,
                                     req.lease_slot,
                                     req.lease_generation,
-                                )?;
+                                ));
                             }
                         }
                         if let Some(stale) = stale_to_evict {
@@ -1381,5 +1385,30 @@ mod tests {
         assert!(!mssql_sql_returns_rows(
             "UPDATE t SET t.output = 1 WHERE t.output = 2"
         ));
+    }
+
+    #[test]
+    fn drained_execute_always_errors_even_for_newer_generation() {
+        let backend = MssqlBrokerBackend::new_capsule_backend();
+        let pool_id = 7u64;
+        let slot = 1u32;
+        let _ = backend.begin_pinned_slot(pool_id, slot, 2).unwrap();
+
+        let stale_err = backend.error_on_drained_execute(pool_id, slot, 1);
+        assert!(stale_err.to_string().contains("stale lease generation"));
+
+        let same_err = backend.error_on_drained_execute(pool_id, slot, 2);
+        assert!(
+            same_err
+                .to_string()
+                .contains("pinned transaction was closed or superseded")
+        );
+
+        let newer_err = backend.error_on_drained_execute(pool_id, slot, 3);
+        assert!(
+            newer_err
+                .to_string()
+                .contains("pinned transaction was closed or superseded")
+        );
     }
 }

@@ -1,11 +1,13 @@
 """Native Google Chat bot adapter with JWKS Bearer verification, Card v2 HITL, and ADC replies."""
 
+import re
 from collections.abc import Mapping
 from typing import Any, Final, Literal
 
 import anyio
 import msgspec
 
+from vertebra.agent.bots._http import header_value, json_webhook_response
 from vertebra.agent.bots.router import BotRouter
 from vertebra.agent.bots.types import (
     BotActionButton,
@@ -38,6 +40,8 @@ GOOGLE_CHAT_JWKS_URL: Final[str] = "https://www.googleapis.com/service_accounts/
 GOOGLE_CHAT_ISSUER: Final[str] = "chat@system.gserviceaccount.com"
 GOOGLE_CHAT_API_BASE_URL: Final[str] = "https://chat.googleapis.com/v1"
 GOOGLE_CHAT_BOT_SCOPE: Final[str] = "https://www.googleapis.com/auth/chat.bot"
+
+_GCHAT_SPACE_PATH_RE: Final[re.Pattern[str]] = re.compile(r"spaces/[A-Za-z0-9_-]+")
 
 
 class GoogleChatBotConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -72,109 +76,6 @@ class GoogleChatBotConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             raise ValueError("GoogleChatBotConfig.webhook_path must start with '/'")
         require_positive_finite(self.request_timeout_s, "GoogleChatBotConfig.request_timeout_s")
         require_positive_int(self.max_body_bytes, "GoogleChatBotConfig.max_body_bytes")
-
-
-def _header_ci(headers: Mapping[str, str], name: str) -> str | None:
-    target = name.lower()
-    for key, value in headers.items():
-        if key.lower() == target:
-            return value
-    return None
-
-
-def _is_scalar_schema(prop_schema: Any) -> bool:
-    if not isinstance(prop_schema, Mapping):
-        return False
-    schema_type = prop_schema.get("type")
-    if schema_type in ("object", "array"):
-        return False
-    if isinstance(schema_type, list):
-        non_null = [entry for entry in schema_type if entry != "null"]
-        return bool(non_null) and all(entry in ("string", "integer", "number", "boolean") for entry in non_null)
-    return schema_type in (None, "string", "integer", "number", "boolean")
-
-
-def _build_text_input_widget(field_name: str, prop_schema: Mapping[str, Any]) -> dict[str, Any]:
-    text_input: dict[str, Any] = {
-        "name": field_name,
-        "label": str(prop_schema.get("title") or field_name),
-        "type": "SINGLE_LINE",
-    }
-    description = prop_schema.get("description")
-    if isinstance(description, str) and description.strip():
-        text_input["hintText"] = description.strip()
-    default_value = prop_schema.get("default")
-    if isinstance(default_value, (str, int, float, bool)):
-        text_input["value"] = str(default_value)
-    return {"textInput": text_input}
-
-
-def _build_button_widget(button: BotActionButton) -> dict[str, Any]:
-    return {
-        "text": button.label,
-        "onClick": {
-            "action": {
-                "function": button.action_id,
-                "parameters": [{"key": "value", "value": button.value}],
-            }
-        },
-    }
-
-
-def _extract_action_parameters(action: Mapping[str, Any]) -> dict[str, str]:
-    raw_params = action.get("parameters")
-    params: dict[str, str] = {}
-    if not isinstance(raw_params, list):
-        return params
-    for entry in raw_params:
-        if not isinstance(entry, Mapping):
-            continue
-        key = entry.get("key")
-        if key is None:
-            continue
-        value = entry.get("value")
-        params[str(key)] = "" if value is None else str(value)
-    return params
-
-
-def _extract_form_inputs(payload: Mapping[str, Any]) -> dict[str, Any]:
-    common = payload.get("common")
-    if not isinstance(common, Mapping):
-        return {}
-    raw_inputs = common.get("formInputs")
-    if not isinstance(raw_inputs, Mapping):
-        return {}
-    form_values: dict[str, Any] = {}
-    for field_name, widget_value in raw_inputs.items():
-        if not isinstance(widget_value, Mapping):
-            continue
-        string_inputs = widget_value.get("stringInputs")
-        if not isinstance(string_inputs, Mapping):
-            continue
-        raw_value = string_inputs.get("value")
-        if isinstance(raw_value, list):
-            if len(raw_value) == 1:
-                form_values[str(field_name)] = raw_value[0]
-            elif len(raw_value) > 1:
-                form_values[str(field_name)] = list(raw_value)
-        elif raw_value is not None:
-            form_values[str(field_name)] = raw_value
-    return form_values
-
-
-def _extract_message_text(message_payload: Mapping[str, Any]) -> str:
-    argument_text = message_payload.get("argumentText")
-    raw_text = argument_text if argument_text not in (None, "") else message_payload.get("text")
-    return str(raw_text or "").strip()
-
-
-def _normalize_space_path(channel_id: str) -> str:
-    normalized = channel_id.strip().lstrip("/")
-    if not normalized:
-        raise ValueError("Google Chat channel_id must not be blank")
-    if normalized.startswith("spaces/"):
-        return normalized
-    return f"spaces/{normalized}"
 
 
 def build_gchat_card_v2(response: BotResponse) -> dict[str, Any]:
@@ -286,36 +187,10 @@ class GoogleChatBotAdapter:
         """Return False because Google Chat delivers events exclusively via HTTP webhooks."""
         return False
 
-    def _get_verifier(self) -> JWKSVerifier:
-        if self._verifier is None:
-            jwks_config = JWKSConfig(
-                jwks_url=self._config.jwks_url,
-                issuer=self._config.issuer,
-                audience=self._config.audience,
-                algorithms=("RS256",),
-                request_timeout_seconds=self._config.request_timeout_s,
-                allow_loopback_http=self._config.allow_loopback_http,
-                subject_required=False,
-            )
-            self._verifier = JWKSVerifier(jwks_config)
-        return self._verifier
-
-    def _get_client(self) -> AsyncHttpClient | AsyncHttpRequester:
-        if self._client is None:
-            self._client = AsyncHttpClient(
-                follow_redirects=False,
-                timeout_s=self._config.request_timeout_s,
-            )
-        return self._client
-
-    def _get_token_cache(self) -> Any:
-        if self._token_cache is None:
-            self._token_cache = AsyncGcpTokenCache(None, self._config.scopes)
-        return self._token_cache
-
     async def verify_request(self, headers: Mapping[str, str], body: bytes) -> bool:
         """Verify the inbound Google Chat Authorization Bearer JWT."""
-        auth_header = _header_ci(headers, "authorization")
+        _ = body
+        auth_header = header_value(headers, "authorization")
         if auth_header is None:
             return False
         try:
@@ -327,21 +202,19 @@ class GoogleChatBotAdapter:
     async def handle_webhook(self, headers: Mapping[str, str], body: bytes, router: BotRouter) -> BotWebhookResponse:
         """Verify, parse, and dispatch an inbound Google Chat event through ``router``."""
         if len(body) > self._config.max_body_bytes:
-            return BotWebhookResponse(status_code=413, body=encode_json_bytes({"error": "Payload too large"}))
+            return json_webhook_response({"error": "Payload too large"}, status_code=413)
         if not await self.verify_request(headers, body):
-            return BotWebhookResponse(status_code=401, body=encode_json_bytes({"error": "Unauthorized"}))
+            return json_webhook_response({"error": "Unauthorized"}, status_code=401)
         try:
             payload = decode_json(body)
         except (msgspec.MsgspecError, ValueError, TypeError):
-            return BotWebhookResponse(status_code=400, body=encode_json_bytes({"error": "Invalid JSON payload"}))
+            return json_webhook_response({"error": "Invalid JSON payload"}, status_code=400)
         if not isinstance(payload, Mapping):
-            return BotWebhookResponse(
-                status_code=400, body=encode_json_bytes({"error": "Webhook payload must be a JSON object"})
-            )
+            return json_webhook_response({"error": "Webhook payload must be a JSON object"}, status_code=400)
 
         event_type = str(payload.get("type") or "")
         if event_type == "ADDED_TO_SPACE":
-            return BotWebhookResponse(status_code=200, body=encode_json_bytes({"text": self._config.welcome_message}))
+            return json_webhook_response({"text": self._config.welcome_message}, status_code=200)
         if event_type == "REMOVED_FROM_SPACE":
             return BotWebhookResponse(status_code=200, body=b"{}")
 
@@ -362,9 +235,7 @@ class GoogleChatBotAdapter:
 
         if event_type == "MESSAGE":
             if not space_name.strip() or not user_name.strip():
-                return BotWebhookResponse(
-                    status_code=400, body=encode_json_bytes({"error": "Missing Google Chat space or user"})
-                )
+                return json_webhook_response({"error": "Missing Google Chat space or user"}, status_code=400)
             bot_message = BotMessage(
                 platform="gchat",
                 workspace_id=space_name,
@@ -375,13 +246,11 @@ class GoogleChatBotAdapter:
                 message_id=message_id,
             )
             bot_response = await router.handle_message(bot_message)
-            return BotWebhookResponse(status_code=200, body=encode_json_bytes(build_gchat_message(bot_response)))
+            return json_webhook_response(build_gchat_message(bot_response), status_code=200)
 
         if event_type == "APP_COMMAND":
             if not space_name.strip() or not user_name.strip():
-                return BotWebhookResponse(
-                    status_code=400, body=encode_json_bytes({"error": "Missing Google Chat space or user"})
-                )
+                return json_webhook_response({"error": "Missing Google Chat space or user"}, status_code=400)
             raw_cmd_meta = payload.get("appCommandMetadata")
             cmd_meta = raw_cmd_meta if isinstance(raw_cmd_meta, Mapping) else {}
             command_id = cmd_meta.get("appCommandId")
@@ -396,13 +265,11 @@ class GoogleChatBotAdapter:
                 metadata={"app_command_id": command_id},
             )
             bot_response = await router.handle_message(bot_message)
-            return BotWebhookResponse(status_code=200, body=encode_json_bytes(build_gchat_message(bot_response)))
+            return json_webhook_response(build_gchat_message(bot_response), status_code=200)
 
         if event_type == "CARD_CLICKED":
             if not space_name.strip() or not user_name.strip():
-                return BotWebhookResponse(
-                    status_code=400, body=encode_json_bytes({"error": "Missing Google Chat space or user"})
-                )
+                return json_webhook_response({"error": "Missing Google Chat space or user"}, status_code=400)
             raw_action = payload.get("action")
             action_payload = raw_action if isinstance(raw_action, Mapping) else {}
             action_id = str(action_payload.get("actionMethodName") or "")
@@ -426,7 +293,7 @@ class GoogleChatBotAdapter:
             reply_payload["actionResponse"] = {
                 "type": "UPDATE_MESSAGE" if bot_response.replace_original else "NEW_MESSAGE",
             }
-            return BotWebhookResponse(status_code=200, body=encode_json_bytes(reply_payload))
+            return json_webhook_response(reply_payload, status_code=200)
 
         return BotWebhookResponse(status_code=200, body=b"{}")
 
@@ -487,6 +354,7 @@ class GoogleChatBotAdapter:
 
     async def run_dev_loop(self, router: BotRouter, *, stop_event: anyio.Event | None = None) -> None:
         """Raise ``NotImplementedError`` because Google Chat only supports HTTP webhooks."""
+        _ = (router, stop_event)
         raise NotImplementedError(
             "Google Chat uses HTTP webhooks and does not provide a Socket Mode or Gateway dev loop"
         )
@@ -500,3 +368,127 @@ class GoogleChatBotAdapter:
             client, self._client = self._client, None
             if isinstance(client, AsyncHttpClient):
                 client.close()
+
+    def _get_verifier(self) -> JWKSVerifier:
+        if self._verifier is None:
+            jwks_config = JWKSConfig(
+                jwks_url=self._config.jwks_url,
+                issuer=self._config.issuer,
+                audience=self._config.audience,
+                algorithms=("RS256",),
+                request_timeout_seconds=self._config.request_timeout_s,
+                allow_loopback_http=self._config.allow_loopback_http,
+                subject_required=False,
+            )
+            self._verifier = JWKSVerifier(jwks_config)
+        return self._verifier
+
+    def _get_client(self) -> AsyncHttpClient | AsyncHttpRequester:
+        if self._client is None:
+            self._client = AsyncHttpClient(
+                follow_redirects=False,
+                timeout_s=self._config.request_timeout_s,
+            )
+        return self._client
+
+    def _get_token_cache(self) -> Any:
+        if self._token_cache is None:
+            self._token_cache = AsyncGcpTokenCache(None, self._config.scopes)
+        return self._token_cache
+
+
+def _is_scalar_schema(prop_schema: Any) -> bool:
+    if not isinstance(prop_schema, Mapping):
+        return False
+    schema_type = prop_schema.get("type")
+    if schema_type in ("object", "array"):
+        return False
+    if isinstance(schema_type, list):
+        non_null = [entry for entry in schema_type if entry != "null"]
+        return bool(non_null) and all(entry in ("string", "integer", "number", "boolean") for entry in non_null)
+    return schema_type in (None, "string", "integer", "number", "boolean")
+
+
+def _build_text_input_widget(field_name: str, prop_schema: Mapping[str, Any]) -> dict[str, Any]:
+    text_input: dict[str, Any] = {
+        "name": field_name,
+        "label": str(prop_schema.get("title") or field_name),
+        "type": "SINGLE_LINE",
+    }
+    description = prop_schema.get("description")
+    if isinstance(description, str) and description.strip():
+        text_input["hintText"] = description.strip()
+    default_value = prop_schema.get("default")
+    if isinstance(default_value, (str, int, float, bool)):
+        text_input["value"] = str(default_value)
+    return {"textInput": text_input}
+
+
+def _build_button_widget(button: BotActionButton) -> dict[str, Any]:
+    return {
+        "text": button.label,
+        "onClick": {
+            "action": {
+                "function": button.action_id,
+                "parameters": [{"key": "value", "value": button.value}],
+            }
+        },
+    }
+
+
+def _extract_action_parameters(action: Mapping[str, Any]) -> dict[str, str]:
+    raw_params = action.get("parameters")
+    params: dict[str, str] = {}
+    if not isinstance(raw_params, list):
+        return params
+    for entry in raw_params:
+        if not isinstance(entry, Mapping):
+            continue
+        key = entry.get("key")
+        if key is None:
+            continue
+        value = entry.get("value")
+        params[str(key)] = "" if value is None else str(value)
+    return params
+
+
+def _extract_form_inputs(payload: Mapping[str, Any]) -> dict[str, Any]:
+    common = payload.get("common")
+    if not isinstance(common, Mapping):
+        return {}
+    raw_inputs = common.get("formInputs")
+    if not isinstance(raw_inputs, Mapping):
+        return {}
+    form_values: dict[str, Any] = {}
+    for field_name, widget_value in raw_inputs.items():
+        if not isinstance(widget_value, Mapping):
+            continue
+        string_inputs = widget_value.get("stringInputs")
+        if not isinstance(string_inputs, Mapping):
+            continue
+        raw_value = string_inputs.get("value")
+        if isinstance(raw_value, list):
+            if len(raw_value) == 1:
+                form_values[str(field_name)] = raw_value[0]
+            elif len(raw_value) > 1:
+                form_values[str(field_name)] = list(raw_value)
+        elif raw_value is not None:
+            form_values[str(field_name)] = raw_value
+    return form_values
+
+
+def _extract_message_text(message_payload: Mapping[str, Any]) -> str:
+    argument_text = message_payload.get("argumentText")
+    raw_text = argument_text if argument_text not in (None, "") else message_payload.get("text")
+    return str(raw_text or "").strip()
+
+
+def _normalize_space_path(channel_id: str) -> str:
+    normalized = channel_id.strip().lstrip("/")
+    if not normalized:
+        raise ValueError("Google Chat channel_id must not be blank")
+    candidate = normalized if normalized.startswith("spaces/") else f"spaces/{normalized}"
+    if _GCHAT_SPACE_PATH_RE.fullmatch(candidate) is None:
+        msg = f"Invalid Google Chat space path: {channel_id!r}"
+        raise ValueError(msg)
+    return candidate

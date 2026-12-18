@@ -101,9 +101,38 @@ class FakeRedisStreamClient:
         self, stream: str, min: str = "-", max: str = "+", count: int | None = None
     ) -> list[tuple[str, dict[str, Any]]]:
         """List stream entries in FIFO order."""
-        del min, max
         entries = self._streams.get(stream, [])
+        if min != "-":
+            exclusive = min.startswith("(")
+            bound = min[1:] if exclusive else min
+            entries = [item for item in entries if (item[0] > bound if exclusive else item[0] >= bound)]
+        if max != "+":
+            exclusive = max.startswith("(")
+            bound = max[1:] if exclusive else max
+            entries = [item for item in entries if (item[0] < bound if exclusive else item[0] <= bound)]
         return entries[:count] if count else entries
+
+    async def xclaim(
+        self,
+        stream: str,
+        group: str,
+        consumer: str,
+        min_idle_time: int,
+        *ids: str,
+        justid: bool = False,
+    ) -> list[Any]:
+        """Claim pending entries or reset their PEL idle time."""
+        del min_idle_time
+        pel_key = f"{stream}:{group}"
+        now = time.time()
+        claimed: list[Any] = []
+        for entry_id in ids:
+            existing = self._pel[pel_key].get(entry_id)
+            if existing is not None:
+                _, _, fields = existing
+                self._pel[pel_key][entry_id] = (consumer, now, fields)
+                claimed.append(entry_id if justid else (entry_id, fields))
+        return claimed
 
     async def xdel(self, stream: str, *ids: str) -> int:
         """Remove matching entries from stream."""

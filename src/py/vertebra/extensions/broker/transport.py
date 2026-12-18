@@ -85,25 +85,6 @@ class _PoolRoute(msgspec.Struct, frozen=True, kw_only=True):
     replica_bind_keys: tuple[str, ...]
 
 
-def _normalize_replica_urls(
-    pool_name: str,
-    replica_urls: Mapping[str, str] | Sequence[str],
-) -> list[tuple[str, str, str]]:
-    """Normalize mapping or sequence replica URL declarations into ``(name, bind_key, url)`` tuples."""
-    if isinstance(replica_urls, Mapping):
-        raw_items = [(str(name), url) for name, url in replica_urls.items()]
-    elif isinstance(replica_urls, str):
-        raw_items = [("0", replica_urls)]
-    else:
-        raw_items = [(str(idx), url) for idx, url in enumerate(replica_urls)]
-    entries: list[tuple[str, str, str]] = []
-    for replica_name, url in raw_items:
-        if not replica_name:
-            raise ValueError("replica name must not be empty")
-        entries.append((replica_name, f"{pool_name}:replica:{replica_name}", url))
-    return entries
-
-
 class _BaseBrokerTransport:
     """Shared base for shared-memory connection broker transports."""
 
@@ -1688,6 +1669,25 @@ class _PartitionWaitQueue:
         self.watcher_active = False
         self.watcher_seq = 0
         self.watcher_task: asyncio.Task[None] | None = None
+
+
+def _normalize_replica_urls(
+    pool_name: str,
+    replica_urls: Mapping[str, str] | Sequence[str],
+) -> list[tuple[str, str, str]]:
+    """Normalize mapping or sequence replica URL declarations into ``(name, bind_key, url)`` tuples."""
+    if isinstance(replica_urls, Mapping):
+        raw_items = [(str(name), url) for name, url in replica_urls.items()]
+    elif isinstance(replica_urls, str):
+        raw_items = [("0", replica_urls)]
+    else:
+        raw_items = [(str(idx), url) for idx, url in enumerate(replica_urls)]
+    entries: list[tuple[str, str, str]] = []
+    for replica_name, url in raw_items:
+        if not replica_name:
+            raise ValueError("replica name must not be empty")
+        entries.append((replica_name, f"{pool_name}:replica:{replica_name}", url))
+    return entries
 
 
 _DEFAULT_BIND_KEY_HASH: int = stable_hash64("default")

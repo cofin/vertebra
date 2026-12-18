@@ -1,5 +1,6 @@
 """Module loading, optional attribute resolution, and lazy export utilities for Vertebra."""
 
+import ast
 import functools
 import importlib
 import importlib.util
@@ -31,6 +32,7 @@ __all__ = (
     "lazy_exports",
     "module_available",
     "module_to_os_path",
+    "parse_factory_expression",
     "reset_dependency_cache",
     "resolve_app",
 )
@@ -84,21 +86,49 @@ def is_app_factory(target: Any) -> bool:
     return len(sig.parameters) == 0
 
 
+def parse_factory_expression(attr_expr: str) -> tuple[str, bool, tuple[Any, ...], dict[str, Any]]:
+    """Parse ``attr``, ``factory()``, or ``factory(literal_args, key=literal)`` into name, call flag, args, and kwargs."""
+    cleaned = attr_expr.strip()
+    if not cleaned:
+        msg = "Application attribute expression must not be empty"
+        raise ValueError(msg)
+    try:
+        expr = ast.parse(cleaned, mode="eval").body
+    except SyntaxError as exc:
+        msg = f"Invalid application attribute expression: {cleaned!r}"
+        raise ValueError(msg) from exc
+    if isinstance(expr, ast.Name):
+        return expr.id, False, (), {}
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+        call_args = tuple(ast.literal_eval(arg) for arg in expr.args)
+        call_kwargs: dict[str, Any] = {}
+        for kw in expr.keywords:
+            if kw.arg is None:
+                msg = f"Unsupported '**kwargs' unpacking in factory expression: {cleaned!r}"
+                raise ValueError(msg)
+            call_kwargs[kw.arg] = ast.literal_eval(kw.value)
+        return expr.func.id, True, call_args, call_kwargs
+    msg = f"Unsupported application reference: {cleaned!r}"
+    raise ValueError(msg)
+
+
 def resolve_app(app_path: str) -> tuple[Any, bool]:
     """Import an application target and invoke it when it is an explicit or safe zero-argument factory.
+
+    Supports ``module:attr``, ``module:factory()``, and ``module:factory(literal, ...)`` forms.
 
     Returns:
         A ``(app, is_factory)`` tuple where ``is_factory`` is ``True`` when the resolved attribute
         was invoked as a factory.
     """
-    module_path, attr_name, explicit_call = _split_app_path(app_path)
+    module_path, attr_name, explicit_call, call_args, call_kwargs = _split_app_path(app_path)
     module = importlib.import_module(module_path)
     target = getattr(module, attr_name)
     if explicit_call:
         if not callable(target):
             msg = f"Application factory target is not callable: {app_path!r}"
             raise ValueError(msg)
-        return target(), True
+        return target(*call_args, **call_kwargs), True
     if is_app_factory(target):
         return target(), True
     return target, False
@@ -109,7 +139,7 @@ def import_app(app_path: str, *, call_factory: bool = True) -> Any:
     if call_factory:
         app, _is_factory = resolve_app(app_path)
         return app
-    module_path, attr_name, _explicit_call = _split_app_path(app_path)
+    module_path, attr_name, _explicit_call, _args, _kwargs = _split_app_path(app_path)
     module = importlib.import_module(module_path)
     return getattr(module, attr_name)
 
@@ -319,19 +349,18 @@ def lazy_exports(
     return getattr_fn, dir_fn
 
 
-def _split_app_path(app_path: str) -> tuple[str, str, bool]:
-    """Split ``module:attr`` or ``module:factory()`` into module path, attribute name, and explicit-call flag."""
+def _split_app_path(app_path: str) -> tuple[str, str, bool, tuple[Any, ...], dict[str, Any]]:
+    """Split ``module:attr`` or ``module:factory(...)`` into module path, attribute name, call flag, and literal args."""
     cleaned = app_path.strip()
     if ":" not in cleaned:
         msg = f"VERTEBRA_APP must be in 'module:attr' format, got: {app_path!r}"
         raise ValueError(msg)
     module_path, raw_attr = cleaned.rsplit(":", 1)
-    explicit_call = raw_attr.endswith("()")
-    attr_name = raw_attr[:-2] if explicit_call else raw_attr
-    if not module_path.strip() or not attr_name.strip():
+    if not module_path.strip() or not raw_attr.strip():
         msg = f"VERTEBRA_APP must be in 'module:attr' format, got: {app_path!r}"
         raise ValueError(msg)
-    return module_path.strip(), attr_name.strip(), explicit_call
+    attr_name, explicit_call, call_args, call_kwargs = parse_factory_expression(raw_attr)
+    return module_path.strip(), attr_name, explicit_call, call_args, call_kwargs
 
 
 def _raise_import_error(msg: str, exc: Exception | None = None) -> None:

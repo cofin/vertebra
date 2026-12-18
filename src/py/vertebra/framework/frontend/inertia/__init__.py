@@ -321,63 +321,6 @@ def inertia(
     )
 
 
-class _InertiaAppBinding:
-    """Per-application Inertia middleware binding stored in secondary ``AppConfig.state``."""
-
-    __slots__ = (
-        "_async_middleware",
-        "_plugin",
-        "_redirect_middleware",
-        "_sync_middleware",
-    )
-
-    def __init__(
-        self,
-        plugin: "InertiaPlugin",
-        async_middleware: "AsyncInertiaMiddleware",
-        sync_middleware: "SyncInertiaMiddleware",
-        redirect_middleware: InertiaRedirectMiddleware,
-    ) -> None:
-        self._plugin = plugin
-        self._async_middleware = async_middleware
-        self._sync_middleware = sync_middleware
-        self._redirect_middleware = redirect_middleware
-
-    @property
-    def config(self) -> InertiaConfig:
-        """Active Inertia.js middleware configuration."""
-        return self._plugin.config
-
-    @property
-    def response_type(self) -> type[InertiaResponse]:
-        """Handler return type negotiated through the bound Inertia middleware."""
-        return self._plugin.response_type
-
-    @property
-    def async_middleware(self) -> "AsyncInertiaMiddleware":
-        """Asynchronous Inertia middleware bound to this application."""
-        return self._async_middleware
-
-    @property
-    def sync_middleware(self) -> "SyncInertiaMiddleware":
-        """Synchronous Inertia middleware bound to this application."""
-        return self._sync_middleware
-
-    @property
-    def redirect_middleware(self) -> InertiaRedirectMiddleware:
-        """HTTP middleware enforcing Inertia 303 redirects for this application."""
-        return self._redirect_middleware
-
-    @property
-    def has_async_ssr(self) -> bool:
-        """Whether this application's asynchronous Inertia middleware renders via a coroutine."""
-        client = self._async_middleware.ssr_client
-        return client is not None and inspect.iscoroutinefunction(client.render)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._plugin, name)
-
-
 class InertiaPlugin(InitPlugin):
     """Init plugin registering Inertia.js v3 middleware, 303 redirect middleware, DI providers, and negotiation."""
 
@@ -1213,6 +1156,63 @@ _SPECIAL_PROP_TYPES: tuple[type[Any], ...] = (
     ScrollProp,
     OptionalProp,
 )
+
+
+class _InertiaAppBinding:
+    """Per-application Inertia middleware binding stored in secondary ``AppConfig.state``."""
+
+    __slots__ = (
+        "_async_middleware",
+        "_plugin",
+        "_redirect_middleware",
+        "_sync_middleware",
+    )
+
+    def __init__(
+        self,
+        plugin: "InertiaPlugin",
+        async_middleware: "AsyncInertiaMiddleware",
+        sync_middleware: "SyncInertiaMiddleware",
+        redirect_middleware: InertiaRedirectMiddleware,
+    ) -> None:
+        self._plugin = plugin
+        self._async_middleware = async_middleware
+        self._sync_middleware = sync_middleware
+        self._redirect_middleware = redirect_middleware
+
+    @property
+    def config(self) -> InertiaConfig:
+        """Active Inertia.js middleware configuration."""
+        return self._plugin.config
+
+    @property
+    def response_type(self) -> type[InertiaResponse]:
+        """Handler return type negotiated through the bound Inertia middleware."""
+        return self._plugin.response_type
+
+    @property
+    def async_middleware(self) -> "AsyncInertiaMiddleware":
+        """Asynchronous Inertia middleware bound to this application."""
+        return self._async_middleware
+
+    @property
+    def sync_middleware(self) -> "SyncInertiaMiddleware":
+        """Synchronous Inertia middleware bound to this application."""
+        return self._sync_middleware
+
+    @property
+    def redirect_middleware(self) -> InertiaRedirectMiddleware:
+        """HTTP middleware enforcing Inertia 303 redirects for this application."""
+        return self._redirect_middleware
+
+    @property
+    def has_async_ssr(self) -> bool:
+        """Whether this application's asynchronous Inertia middleware renders via a coroutine."""
+        client = self._async_middleware.ssr_client
+        return client is not None and inspect.iscoroutinefunction(client.render)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._plugin, name)
 
 
 def _build_request_url(request: Any) -> str:

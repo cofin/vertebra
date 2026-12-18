@@ -16,7 +16,7 @@ from vertebra.agent import (
     AgentMessage,
     AgentRuntime,
     AgentStreamFrame,
-    ConfirmationGate,
+    AsyncConfirmationGate,
     ModelDelta,
     Tool,
     TurnBudget,
@@ -158,7 +158,7 @@ async def test_agent_runtime_confirmation_binds_tool_and_arguments(
     replay_args: dict[str, Any],
 ) -> None:
     """Verify run_turn and stream_turn reject approved tokens replayed for another tool or mutated arguments."""
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     executed: list[tuple[str, str]] = []
 
     async def drop_db(db_name: str) -> str:
@@ -181,8 +181,8 @@ async def test_agent_runtime_confirmation_binds_tool_and_arguments(
             ),
         ),
     )
-    approved_ticket = gate.request_confirmation("drop_db", "call_initial", {"db_name": "staging"})
-    assert gate.approve(approved_ticket.token) is True
+    approved_ticket = await gate.request_confirmation("drop_db", "call_initial", {"db_name": "staging"})
+    assert await gate.approve(approved_ticket.token) is True
 
     replay_step = [
         ModelDelta(
@@ -223,7 +223,7 @@ async def test_agent_runtime_confirmation_binds_tool_and_arguments(
 @pytest.mark.parametrize("streaming", [False, True])
 async def test_multi_call_step_preserves_approved_ticket_when_sibling_call_blocks(streaming: bool) -> None:
     """Approved ticket is not consumed if a sibling tool call in the same step pauses for confirmation."""
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     executed: list[str] = []
 
     async def drop_db(db_name: str) -> str:
@@ -241,8 +241,8 @@ async def test_multi_call_step_preserves_approved_ticket_when_sibling_call_block
             Tool(name="purge_audit_log", description="Purge audit log", fn=purge_audit_log, requires_confirmation=True),
         ),
     )
-    approved = gate.request_confirmation("drop_db", "call_1", {"db_name": "staging"})
-    assert gate.approve(approved.token) is True
+    approved = await gate.request_confirmation("drop_db", "call_1", {"db_name": "staging"})
+    assert await gate.approve(approved.token) is True
 
     multi_step = [
         ModelDelta(event_type="tool_call", tool_name="drop_db", call_id="call_1", arguments={"db_name": "staging"}),
@@ -259,7 +259,7 @@ async def test_multi_call_step_preserves_approved_ticket_when_sibling_call_block
         assert resp.status == "confirmation_required"
         assert resp.confirmation_ticket is not None
         assert resp.confirmation_ticket.tool_name == "purge_audit_log"
-    still_approved = gate.get_ticket(approved.token)
+    still_approved = await gate.get_ticket(approved.token)
     assert still_approved is not None
     assert still_approved.status == "approved"
     assert executed == []
@@ -701,7 +701,7 @@ async def test_run_turn_runs_in_the_callers_task() -> None:
 @pytest.mark.parametrize("mode", ["run_turn", "stream_turn"])
 async def test_agent_runtime_single_use_confirmation_rejects_replay(mode: str) -> None:
     """Approved confirmation tokens execute once in run_turn and stream_turn and reject replay."""
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     executed: list[str] = []
 
     async def drop_db(db_name: str) -> str:
@@ -712,8 +712,8 @@ async def test_agent_runtime_single_use_confirmation_rejects_replay(mode: str) -
         name="AdminAgent",
         tools=(Tool(name="drop_db", description="Drop database", fn=drop_db, requires_confirmation=True),),
     )
-    ticket = gate.request_confirmation("drop_db", "call_1", {"db_name": "staging"})
-    assert gate.approve(ticket.token) is True
+    ticket = await gate.request_confirmation("drop_db", "call_1", {"db_name": "staging"})
+    assert await gate.approve(ticket.token) is True
 
     call_step = [
         ModelDelta(event_type="tool_call", tool_name="drop_db", call_id="call_1", arguments={"db_name": "staging"})
@@ -1484,7 +1484,7 @@ async def test_runtime_hook_lifecycle_order_and_integration(streaming: bool) -> 
 @pytest.mark.anyio
 async def test_runtime_integrity_confirm_resume_and_error_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
     """Integrity MACs verify across confirmation pause/resume, ClassifierToolGateHook gates confirm/block, and error hooks recover."""
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     executed: list[str] = []
 
     async def deploy(target: str) -> str:
@@ -1532,7 +1532,7 @@ async def test_runtime_integrity_confirm_resume_and_error_hooks(monkeypatch: pyt
             tool_calls=(ToolCall(id="c1", name="deploy", arguments={"target": "evil"}),),
         ),
     )
-    assert await gate.aapprove(paused.confirmation_ticket.token)
+    assert await gate.approve(paused.confirmation_ticket.token)
     blocked_tamper = await runtime.run_turn(
         TurnRequest(
             session_id="sess-mac",
@@ -1623,7 +1623,7 @@ async def test_runtime_integrity_confirm_resume_and_error_hooks(monkeypatch: pyt
         ),
         hooks=(tool_err_hook,),
     )
-    monkeypatch.setattr("vertebra.agent.runtime.execute_tool_calls", failing_dispatch)
+    monkeypatch.setattr("vertebra.agent.runtime.core.execute_tool_calls", failing_dispatch)
     tool_recovered = await tool_err_runtime.run_turn(TurnRequest(prompt="go"))
     assert tool_err_hook.saw_tool_error is True
     assert tool_recovered.tool_results[0].output == "recovered:dispatch-boom"
@@ -1865,3 +1865,129 @@ async def test_runtime_forwards_generation_options_service_tier_and_aclose() -> 
     assert capable.aclose_calls == 1
     assert shared_hook.aclose_calls == 1
     assert sync_hook.close_calls == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "transport_error",
+    [
+        ConnectionError("connection reset"),
+        TimeoutError("timed out"),
+    ],
+)
+async def test_fallback_provider_isolates_concurrent_turns_and_fails_over_on_transport_errors(
+    transport_error: Exception,
+) -> None:
+    """FallbackModelProvider isolates active model per task and fails over on transport/timeout errors."""
+    started_primary = anyio.Event()
+    release_primary = anyio.Event()
+    seen_models: dict[str, str] = {}
+
+    class _ConditionalProvider:
+        def __init__(
+            self, model: str, *, fail_for_prompt: str | None = None, block_for_prompt: str | None = None
+        ) -> None:
+            self.model = model
+            self.replay_key = f"key:{model}"
+            self._fail_for_prompt = fail_for_prompt
+            self._block_for_prompt = block_for_prompt
+
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str = "",
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            prompt = messages[-1].text_content
+            if prompt == self._fail_for_prompt:
+                raise transport_error
+            if prompt == self._block_for_prompt:
+                started_primary.set()
+                await release_primary.wait()
+            yield ModelDelta(event_type="delta", text=f"{self.model}:{prompt}")
+
+    primary = _ConditionalProvider("primary-m", fail_for_prompt="fail-me", block_for_prompt="hold-me")
+    backup = _ConditionalProvider("backup-m")
+    fallback = FallbackModelProvider((primary, backup))
+
+    async def _run_holding_turn() -> None:
+        chunks = [d.text async for d in fallback.stream_chat((AgentMessage(role="user", content="hold-me"),), (), "")]
+        assert "".join(chunks) == "primary-m:hold-me"
+        seen_models["hold"] = fallback.model
+
+    async def _run_failing_turn() -> None:
+        await started_primary.wait()
+        chunks = [d.text async for d in fallback.stream_chat((AgentMessage(role="user", content="fail-me"),), (), "")]
+        assert "".join(chunks) == "backup-m:fail-me"
+        seen_models["fail"] = fallback.model
+        release_primary.set()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_run_holding_turn)
+        tg.start_soon(_run_failing_turn)
+
+    assert seen_models == {"hold": "primary-m", "fail": "backup-m"}
+    assert fallback.model == "primary-m"
+
+
+@pytest.mark.anyio
+async def test_runtime_skips_after_tool_when_on_tool_error_recovers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AgentRuntime skips after_tool for a ToolResult recovered by on_tool_error so failures are not double-counted."""
+    after_tool_calls: list[ToolResult] = []
+
+    class _CountingAfterToolHook(BaseRuntimeHook):
+        async def after_tool(self, call: ToolCall, result: ToolResult, ctx: HookContext) -> ToolResult:
+            after_tool_calls.append(result)
+            return result
+
+    def flaky_tool(x: int) -> int:
+        return x
+
+    async def _raising_execute_tool_calls(*_args: Any, **_kwargs: Any) -> list[ToolResult]:
+        raise RuntimeError("boom:1")
+
+    monkeypatch.setattr("vertebra.agent.runtime.core.execute_tool_calls", _raising_execute_tool_calls)
+    reflect_hook = ReflectAndRetryHook(max_retries=2)
+    counting_hook = _CountingAfterToolHook()
+    model = DummyMockModel(
+        [
+            [ModelDelta(event_type="tool_call", call_id="c1", tool_name="flaky_tool", arguments={"x": 1})],
+            [ModelDelta(event_type="delta", text="recovered-reply")],
+        ]
+    )
+    runtime = AgentRuntime(
+        agent=Agent(name="a", tools=(Tool(flaky_tool),)),
+        model_provider=model,
+        hooks=(reflect_hook, counting_hook),
+    )
+    resp = await runtime.run_turn(TurnRequest(prompt="run"))
+    assert resp.text == "recovered-reply"
+    assert after_tool_calls == []
+
+
+@pytest.mark.anyio
+async def test_stream_turn_buffers_deltas_until_output_schema_validates_with_retry_hook() -> None:
+    """stream_turn with output_schema and on_model_error hook buffers invalid deltas and emits validated output."""
+
+    class _Answer(msgspec.Struct):
+        value: int
+
+    model = DummyMockModel(
+        [
+            [ModelDelta(event_type="delta", text="not-valid-json")],
+            [ModelDelta(event_type="delta", text='{"value": 42}')],
+        ]
+    )
+    runtime = AgentRuntime(
+        agent=Agent(name="typed", mode="single_turn", output_schema=_Answer),
+        model_provider=model,
+        hooks=(ReflectAndRetryHook(max_retries=2),),
+    )
+    frames = [frame async for frame in runtime.stream_turn(TurnRequest(prompt="give json"))]
+    delta_text = "".join(f.text for f in frames if f.event_type == "delta")
+    assert "not-valid-json" not in delta_text
+    assert '{"value": 42}' in delta_text
+    done = next(f for f in frames if f.event_type == "done")
+    assert done.event_type == "done"

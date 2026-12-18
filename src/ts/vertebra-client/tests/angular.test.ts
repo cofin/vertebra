@@ -357,4 +357,42 @@ describe("Angular adapter", () => {
     mutation.reset();
     expect(mutation.error()).toBeNull();
   });
+
+  it("closes internally-owned HttpClient on ClientService.init overwrite and guards injectMutation via DestroyRef", async () => {
+    const service = new ClientService();
+    service.init({ baseURL: "http://api-one.test" });
+    const firstInternal = service.getClient();
+    const closeInternalSpy = vi.spyOn(firstInternal, "close");
+
+    const externalClient = new HttpClient({ baseURL: "http://api-ext.test" });
+    const closeExternalSpy = vi.spyOn(externalClient, "close");
+    service.init(externalClient);
+    expect(closeInternalSpy).toHaveBeenCalledTimes(1);
+
+    service.init({ baseURL: "http://api-two.test" });
+    expect(closeExternalSpy).not.toHaveBeenCalled();
+
+    angularRuntime.setService(service);
+    const mockFetch = vi.mocked(fetch);
+    const pending = createDeferred<Response>();
+    const signals: AbortSignal[] = [];
+    mockFetch.mockImplementationOnce((_url, init) => {
+      if (init?.signal) signals.push(init.signal);
+      return pending.promise;
+    });
+
+    const mutation = injectMutation<{ name: string }, { id: number }>("POST", "/items");
+    const promise = mutation.mutate({ name: "late" });
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+    expect(mutation.loading()).toBe(true);
+    expect(signals[0]?.aborted).toBe(false);
+
+    angularRuntime.destroyScope();
+    expect(signals[0]?.aborted).toBe(true);
+
+    pending.resolve(jsonResponse({ id: 99 }));
+    await promise;
+    expect(mutation.data()).toBeNull();
+    expect(mutation.loading()).toBe(true);
+  });
 });

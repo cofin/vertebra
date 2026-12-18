@@ -344,6 +344,8 @@ class _OracleChangeStreamBase[DriverT]:
             "RAWTOHEX(VERSIONS_XID) AS VERSIONS_XID "
             f"FROM {quoted_table} VERSIONS BETWEEN SCN :start_scn AND :end_scn t "
             "WHERE VERSIONS_OPERATION IS NOT NULL "
+            "AND VERSIONS_STARTSCN IS NOT NULL "
+            "AND VERSIONS_STARTSCN >= :start_scn "
             "ORDER BY VERSIONS_STARTSCN ASC "
             "FETCH FIRST :max_rows ROWS WITH TIES"
         )
@@ -404,7 +406,7 @@ class _OracleChangeStreamBase[DriverT]:
             return None
         return (start_scn, end_scn)
 
-    def _publish_and_advance(self, rows: Sequence[Any], end_scn: int) -> list[ChangeEvent]:
+    def _prepare_batch(self, rows: Sequence[Any], end_scn: int) -> tuple[list[ChangeEvent], int, int]:
         parsed = [self._parse_row(row) for row in rows]
         max_row_scn: int | None = None
         for _, _, row_start_scn in parsed:
@@ -415,6 +417,9 @@ class _OracleChangeStreamBase[DriverT]:
         target_scn = max_row_scn if len(rows) >= self._config.max_rows_per_poll and max_row_scn is not None else end_scn
         with self._feed._id_lock:
             feed_next_id = max(1, self._feed._next_id)
+        return events, target_scn, feed_next_id
+
+    def _commit_checkpoint(self, target_scn: int, feed_next_id: int) -> None:
         if self._checkpoint is None:
             target = OracleCheckpoint(
                 table_key=self._config.table_key,
@@ -429,7 +434,6 @@ class _OracleChangeStreamBase[DriverT]:
             target = self._checkpoint.advance(scn=next_scn, next_event_id=next_event_id)
             saved = self._checkpoint_store.save(target, expected=self._checkpoint)
         self._checkpoint = saved
-        return events
 
     def _parse_row(self, row: Any) -> tuple[str, dict[str, Any], int | None]:
         if not isinstance(row, Mapping):
@@ -485,35 +489,23 @@ class SyncOracleChangeStreamSource(_OracleChangeStreamBase[_SyncOracleSelectDriv
 
     def poll_once(self) -> list[ChangeEvent]:
         """Poll one SCN window synchronously, emit ``ChangeEvent`` items, and advance checkpoint."""
-        with self._op_lock:
-            self._ensure_open()
-            checkpoint = self._load_initial_checkpoint()
-            end_scn = _extract_current_scn(self._driver.select(self.build_current_scn_query()))
-            if checkpoint is None and self._config.start_scn is None:
-                self._anchor_baseline(end_scn)
-                return []
-            window = self._compute_window(end_scn)
-            if window is None:
-                return []
-            start_scn, window_end_scn = window
-            rows = self._driver.select(
-                self.build_versions_query(),
-                {
-                    "start_scn": start_scn,
-                    "end_scn": window_end_scn,
-                    "max_rows": self._config.max_rows_per_poll,
-                },
-            )
-            return self._publish_and_advance(rows, window_end_scn)
+        events, target_scn, feed_next_id = self._poll_batch()
+        if target_scn is not None and feed_next_id is not None:
+            with self._op_lock:
+                self._commit_checkpoint(target_scn, feed_next_id)
+        return events
 
     def stream(self) -> Iterator[ChangeEvent]:
         """Yield ``ChangeEvent`` items synchronously across consecutive SCN poll windows."""
         while not self._is_closed():
-            events = self.poll_once()
+            events, target_scn, feed_next_id = self._poll_batch()
             for event in events:
                 if self._is_closed():
                     return
                 yield event
+            if target_scn is not None and feed_next_id is not None:
+                with self._op_lock:
+                    self._commit_checkpoint(target_scn, feed_next_id)
             if self._is_closed():
                 return
             if self._config.poll_interval_seconds > 0.0:
@@ -537,6 +529,28 @@ class SyncOracleChangeStreamSource(_OracleChangeStreamBase[_SyncOracleSelectDriv
         """Close the change stream source on context exit."""
         self.close()
 
+    def _poll_batch(self) -> tuple[list[ChangeEvent], int | None, int | None]:
+        with self._op_lock:
+            self._ensure_open()
+            checkpoint = self._load_initial_checkpoint()
+            end_scn = _extract_current_scn(self._driver.select(self.build_current_scn_query()))
+            if checkpoint is None and self._config.start_scn is None:
+                self._anchor_baseline(end_scn)
+                return [], None, None
+            window = self._compute_window(end_scn)
+            if window is None:
+                return [], None, None
+            start_scn, window_end_scn = window
+            rows = self._driver.select(
+                self.build_versions_query(),
+                {
+                    "start_scn": start_scn,
+                    "end_scn": window_end_scn,
+                    "max_rows": self._config.max_rows_per_poll,
+                },
+            )
+            return self._prepare_batch(rows, window_end_scn)
+
 
 class AsyncOracleChangeStreamSource(_OracleChangeStreamBase[_AsyncOracleSelectDriver], AsyncChangeSource):
     """Asynchronous Oracle Flashback Version Query change stream source."""
@@ -559,35 +573,23 @@ class AsyncOracleChangeStreamSource(_OracleChangeStreamBase[_AsyncOracleSelectDr
 
     async def poll_once(self) -> list[ChangeEvent]:
         """Poll one SCN window asynchronously, emit ``ChangeEvent`` items, and advance checkpoint."""
-        async with self._op_lock:
-            self._ensure_open()
-            checkpoint = self._load_initial_checkpoint()
-            end_scn = _extract_current_scn(await self._driver.select(self.build_current_scn_query()))
-            if checkpoint is None and self._config.start_scn is None:
-                self._anchor_baseline(end_scn)
-                return []
-            window = self._compute_window(end_scn)
-            if window is None:
-                return []
-            start_scn, window_end_scn = window
-            rows = await self._driver.select(
-                self.build_versions_query(),
-                {
-                    "start_scn": start_scn,
-                    "end_scn": window_end_scn,
-                    "max_rows": self._config.max_rows_per_poll,
-                },
-            )
-            return self._publish_and_advance(rows, window_end_scn)
+        events, target_scn, feed_next_id = await self._poll_batch()
+        if target_scn is not None and feed_next_id is not None:
+            async with self._op_lock:
+                self._commit_checkpoint(target_scn, feed_next_id)
+        return events
 
     async def stream(self) -> AsyncIterator[ChangeEvent]:
         """Yield ``ChangeEvent`` items asynchronously across consecutive SCN poll windows."""
         while not self._is_closed():
-            events = await self.poll_once()
+            events, target_scn, feed_next_id = await self._poll_batch()
             for event in events:
                 if self._is_closed():
                     return
                 yield event
+            if target_scn is not None and feed_next_id is not None:
+                async with self._op_lock:
+                    self._commit_checkpoint(target_scn, feed_next_id)
             if self._is_closed():
                 return
             if self._config.poll_interval_seconds > 0.0:
@@ -616,6 +618,28 @@ class AsyncOracleChangeStreamSource(_OracleChangeStreamBase[_AsyncOracleSelectDr
     ) -> None:
         """Close the change stream source on asynchronous context exit."""
         await self.aclose()
+
+    async def _poll_batch(self) -> tuple[list[ChangeEvent], int | None, int | None]:
+        async with self._op_lock:
+            self._ensure_open()
+            checkpoint = self._load_initial_checkpoint()
+            end_scn = _extract_current_scn(await self._driver.select(self.build_current_scn_query()))
+            if checkpoint is None and self._config.start_scn is None:
+                self._anchor_baseline(end_scn)
+                return [], None, None
+            window = self._compute_window(end_scn)
+            if window is None:
+                return [], None, None
+            start_scn, window_end_scn = window
+            rows = await self._driver.select(
+                self.build_versions_query(),
+                {
+                    "start_scn": start_scn,
+                    "end_scn": window_end_scn,
+                    "max_rows": self._config.max_rows_per_poll,
+                },
+            )
+            return self._prepare_batch(rows, window_end_scn)
 
 
 def _row_get_ci(row: Mapping[str, Any], target_lower: str) -> Any:

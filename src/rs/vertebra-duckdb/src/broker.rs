@@ -1,7 +1,13 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use arrow_array::{
+    ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, NullArray, RecordBatch,
+    StringArray, UInt64Array,
+};
+use arrow_ipc::writer::StreamWriter;
+use arrow_schema::{DataType, Field, Schema};
 use duckdb::InterruptHandle;
 use duckdb::types::Value as DuckValue;
 use pyo3::prelude::*;
@@ -9,8 +15,10 @@ use pyo3::types::PyCapsule;
 use vertebra_core::broker::DIALECT_TAG_DUCKDB;
 use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_core::shm::ShmRegion;
-use vertebra_db::arrow_shm::{ACTIVE_ARROW_SHM_REGIONS, release_shm_arrow_frame};
-use vertebra_db::py_broker::BrokerPoolRegistry;
+use vertebra_db::arrow_shm::{
+    ACTIVE_ARROW_SHM_REGIONS, ShmArrowStreamWriter, release_shm_arrow_frame,
+};
+use vertebra_db::py_broker::{BrokerPoolRegistry, next_shm_name};
 use vertebra_db::{
     BrokerEngineBackend, BrokerPoolBackend, DbRpcEncodedResponse, DbRpcScalar, PlaceholderStyle,
     decode_dbrpc_request_frame, encode_dbrpc_response_frame, new_broker_engine_pycapsule,
@@ -19,7 +27,7 @@ use vertebra_db::{
 
 use crate::errors::DuckDBClientError;
 use crate::inner::{ArrowResultPayload, BoundParams, DuckDBInner, PinnedDuckTx};
-use crate::sql::{is_mutating_sql, sql_returns_rows, validate_sql_identifier};
+use crate::sql::{sql_returns_rows, validate_sql_identifier};
 
 const DUCKDB_BROKER_ARROW_SPILL_ROWS: usize = 256;
 const DUCKDB_MAX_ACTIVE_SHM: usize = 64;
@@ -85,6 +93,7 @@ struct PinnedSlotState {
     begin_seq: u64,
     entry: Option<PinnedDuckEntry>,
     interrupt_handle: Option<(u64, Arc<InterruptHandle>)>,
+    active_cancels: HashMap<u64, (u64, Arc<AtomicBool>)>,
 }
 
 enum PinnedActionLookup {
@@ -153,6 +162,7 @@ impl DuckExecTarget<'_> {
 pub struct DuckDBBrokerBackend {
     pools: BrokerPoolRegistry<DuckDBPoolEntry>,
     pinned: Mutex<HashMap<(u64, u32), PinnedSlotState>>,
+    next_cancel_id: AtomicU64,
 }
 
 impl Default for DuckDBBrokerBackend {
@@ -168,6 +178,52 @@ impl DuckDBBrokerBackend {
         Self {
             pools: BrokerPoolRegistry::new(),
             pinned: Mutex::new(HashMap::new()),
+            next_cancel_id: AtomicU64::new(1),
+        }
+    }
+
+    fn arm_pinned_cancel(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+    ) -> PinnedCancelGuard<'_> {
+        let flag = Arc::new(AtomicBool::new(false));
+        if lease_generation == 0 {
+            return PinnedCancelGuard {
+                backend: self,
+                key: None,
+                token: 0,
+                flag,
+            };
+        }
+        let token = self.next_cancel_id.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut guard = self
+                .pinned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(state) = guard.get_mut(&(pool_id, lease_slot)) {
+                state
+                    .active_cancels
+                    .insert(token, (lease_generation, Arc::clone(&flag)));
+            }
+        }
+        PinnedCancelGuard {
+            backend: self,
+            key: Some((pool_id, lease_slot)),
+            token,
+            flag,
+        }
+    }
+
+    fn unregister_pinned_cancel(&self, key: (u64, u32), token: u64) {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.get_mut(&key) {
+            state.active_cancels.remove(&token);
         }
     }
 
@@ -325,18 +381,41 @@ impl DuckDBBrokerBackend {
     }
 
     fn drain_pool_pinned(&self, pool_id: u64) -> Vec<PinnedDuckEntry> {
-        let mut guard = self
-            .pinned
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let keys: Vec<(u64, u32)> = guard
-            .keys()
-            .copied()
-            .filter(|(pid, _)| *pid == pool_id)
-            .collect();
-        keys.into_iter()
-            .filter_map(|k| guard.remove(&k).and_then(|state| state.entry))
-            .collect()
+        let (entries, handles, flags) = {
+            let mut guard = self
+                .pinned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let keys: Vec<(u64, u32)> = guard
+                .keys()
+                .copied()
+                .filter(|(pid, _)| *pid == pool_id)
+                .collect();
+            let mut entries = Vec::new();
+            let mut handles = Vec::new();
+            let mut flags = Vec::new();
+            for k in keys {
+                if let Some(state) = guard.remove(&k) {
+                    if let Some((_, h)) = state.interrupt_handle {
+                        handles.push(h);
+                    }
+                    for (_, f) in state.active_cancels.into_values() {
+                        flags.push(f);
+                    }
+                    if let Some(entry) = state.entry {
+                        entries.push(entry);
+                    }
+                }
+            }
+            (entries, handles, flags)
+        };
+        for flag in flags {
+            flag.store(true, Ordering::Release);
+        }
+        for handle in handles {
+            handle.interrupt();
+        }
+        entries
     }
 
     fn cancel_pinned_slot(
@@ -345,7 +424,7 @@ impl DuckDBBrokerBackend {
         lease_slot: u32,
         lease_generation: u64,
     ) -> Result<(), ()> {
-        let handle = {
+        let (handle, flags) = {
             let guard = self
                 .pinned
                 .lock()
@@ -356,12 +435,22 @@ impl DuckDBBrokerBackend {
             if lease_generation < state.high_water_gen {
                 return Err(());
             }
-            state
+            let flags: Vec<Arc<AtomicBool>> = state
+                .active_cancels
+                .values()
+                .filter(|(flag_gen, _)| *flag_gen == lease_generation)
+                .map(|(_, f)| Arc::clone(f))
+                .collect();
+            let handle = state
                 .interrupt_handle
                 .as_ref()
                 .filter(|(pinned_gen, _)| *pinned_gen == lease_generation)
-                .map(|(_, h)| Arc::clone(h))
+                .map(|(_, h)| Arc::clone(h));
+            (handle, flags)
         };
+        for flag in flags {
+            flag.store(true, Ordering::Release);
+        }
         if let Some(handle) = handle {
             handle.interrupt();
         }
@@ -392,6 +481,18 @@ impl DuckDBBrokerBackend {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(state) = guard.get_mut(&(target.pool_id, target.slot)) else {
+            if allow_missing_or_unleased && target.generation > 0 {
+                guard.insert(
+                    (target.pool_id, target.slot),
+                    PinnedSlotState {
+                        high_water_gen: target.generation,
+                        begin_seq: 1,
+                        entry: None,
+                        interrupt_handle: None,
+                        active_cancels: HashMap::new(),
+                    },
+                );
+            }
             return PinnedActionLookup::Missing {
                 allow: allow_missing_or_unleased,
             };
@@ -568,30 +669,18 @@ impl DuckDBBrokerBackend {
                     Err(err) => encode_duckdb_err(req_id, &err),
                 };
             }
-            let can_spill_arrow = match &target {
-                DuckExecTarget::Inner(_) => true,
-                DuckExecTarget::Pinned(_) => !is_mutating_sql(&norm_sql),
-            };
-            match target.query_sql(norm_sql.clone(), bound.clone(), cancel_flag) {
-                Ok(res) if can_spill_arrow && res.rows.len() > DUCKDB_BROKER_ARROW_SPILL_ROWS => {
-                    let columns = res.columns;
-                    match target.query_arrow_payload(norm_sql, bound, 1024, 0, cancel_flag) {
-                        Ok(ArrowResultPayload::Shm {
-                            shm_name,
-                            row_count,
-                            region,
-                            ..
-                        }) => {
+            match target.query_sql(norm_sql, bound, cancel_flag) {
+                Ok(res) if res.rows.len() > DUCKDB_BROKER_ARROW_SPILL_ROWS => {
+                    let row_count = res.rows.len();
+                    match encode_rows_to_arrow_shm(&res.columns, &res.rows) {
+                        Ok((shm_name, region)) => {
                             entry.register_active_shm(&shm_name, region);
                             encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_arrow_shm(
                                 req_id,
                                 i64::try_from(row_count).unwrap_or(i64::MAX),
-                                columns,
+                                res.columns,
                                 shm_name,
                             ))
-                        }
-                        Ok(ArrowResultPayload::Inline { .. }) => {
-                            unreachable!("threshold_rows=0 enforces SHM")
                         }
                         Err(err) => encode_duckdb_err(req_id, &err),
                     }
@@ -698,6 +787,230 @@ fn encode_duckdb_err(request_id: u64, err: &DuckDBClientError) -> Vec<u8> {
     ))
 }
 
+struct PinnedCancelGuard<'a> {
+    backend: &'a DuckDBBrokerBackend,
+    key: Option<(u64, u32)>,
+    token: u64,
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for PinnedCancelGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key {
+            self.backend.unregister_pinned_cancel(key, self.token);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrowColKind {
+    Null,
+    Bool,
+    Int64,
+    UInt64,
+    Float64,
+    Binary,
+    Utf8,
+}
+
+fn duck_value_col_kind(val: &DuckValue) -> ArrowColKind {
+    match val {
+        DuckValue::Null => ArrowColKind::Null,
+        DuckValue::Boolean(_) => ArrowColKind::Bool,
+        DuckValue::TinyInt(_)
+        | DuckValue::SmallInt(_)
+        | DuckValue::Int(_)
+        | DuckValue::BigInt(_) => ArrowColKind::Int64,
+        DuckValue::UTinyInt(_)
+        | DuckValue::USmallInt(_)
+        | DuckValue::UInt(_)
+        | DuckValue::UBigInt(_) => ArrowColKind::UInt64,
+        DuckValue::Float(_) | DuckValue::Double(_) => ArrowColKind::Float64,
+        DuckValue::Blob(_) => ArrowColKind::Binary,
+        DuckValue::Union(inner) => duck_value_col_kind(inner),
+        _ => ArrowColKind::Utf8,
+    }
+}
+
+fn duck_value_to_string(val: &DuckValue) -> Option<String> {
+    match val {
+        DuckValue::Null => None,
+        DuckValue::Boolean(b) => Some(b.to_string()),
+        DuckValue::TinyInt(v) => Some(v.to_string()),
+        DuckValue::SmallInt(v) => Some(v.to_string()),
+        DuckValue::Int(v) => Some(v.to_string()),
+        DuckValue::BigInt(v) => Some(v.to_string()),
+        DuckValue::HugeInt(v) => Some(v.to_string()),
+        DuckValue::UTinyInt(v) => Some(v.to_string()),
+        DuckValue::USmallInt(v) => Some(v.to_string()),
+        DuckValue::UInt(v) => Some(v.to_string()),
+        DuckValue::UBigInt(v) => Some(v.to_string()),
+        DuckValue::Float(v) => Some(v.to_string()),
+        DuckValue::Double(v) => Some(v.to_string()),
+        DuckValue::Decimal(d) => Some(d.to_string()),
+        DuckValue::Text(s) | DuckValue::Enum(s) => Some(s.clone()),
+        DuckValue::Blob(b) => Some(String::from_utf8_lossy(b).into_owned()),
+        DuckValue::Union(inner) => duck_value_to_string(inner),
+        other => Some(format!("{other:?}")),
+    }
+}
+
+fn encode_rows_to_arrow_shm(
+    columns: &[String],
+    rows: &[Vec<DuckValue>],
+) -> Result<(String, Arc<ShmRegion>), DuckDBClientError> {
+    let row_count = rows.len();
+    let mut fields = Vec::with_capacity(columns.len());
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(columns.len());
+
+    for (col_idx, col_name) in columns.iter().enumerate() {
+        let mut kind = ArrowColKind::Null;
+        for row in rows {
+            let cell = row.get(col_idx).unwrap_or(&DuckValue::Null);
+            let cell_kind = duck_value_col_kind(cell);
+            if cell_kind == ArrowColKind::Null {
+                continue;
+            }
+            if kind == ArrowColKind::Null {
+                kind = cell_kind;
+            } else if kind != cell_kind {
+                kind = ArrowColKind::Utf8;
+                break;
+            }
+        }
+
+        let (data_type, array): (DataType, ArrayRef) = match kind {
+            ArrowColKind::Null => (DataType::Null, Arc::new(NullArray::new(row_count))),
+            ArrowColKind::Bool => {
+                let arr: BooleanArray = rows
+                    .iter()
+                    .map(|row| match row.get(col_idx) {
+                        Some(DuckValue::Boolean(b)) => Some(*b),
+                        Some(DuckValue::Union(inner)) => match inner.as_ref() {
+                            DuckValue::Boolean(b) => Some(*b),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect();
+                (DataType::Boolean, Arc::new(arr))
+            }
+            ArrowColKind::Int64 => {
+                let arr: Int64Array = rows
+                    .iter()
+                    .map(|row| match row.get(col_idx) {
+                        Some(DuckValue::TinyInt(v)) => Some(i64::from(*v)),
+                        Some(DuckValue::SmallInt(v)) => Some(i64::from(*v)),
+                        Some(DuckValue::Int(v)) => Some(i64::from(*v)),
+                        Some(DuckValue::BigInt(v)) => Some(*v),
+                        Some(DuckValue::Union(inner)) => match inner.as_ref() {
+                            DuckValue::TinyInt(v) => Some(i64::from(*v)),
+                            DuckValue::SmallInt(v) => Some(i64::from(*v)),
+                            DuckValue::Int(v) => Some(i64::from(*v)),
+                            DuckValue::BigInt(v) => Some(*v),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect();
+                (DataType::Int64, Arc::new(arr))
+            }
+            ArrowColKind::UInt64 => {
+                let arr: UInt64Array = rows
+                    .iter()
+                    .map(|row| match row.get(col_idx) {
+                        Some(DuckValue::UTinyInt(v)) => Some(u64::from(*v)),
+                        Some(DuckValue::USmallInt(v)) => Some(u64::from(*v)),
+                        Some(DuckValue::UInt(v)) => Some(u64::from(*v)),
+                        Some(DuckValue::UBigInt(v)) => Some(*v),
+                        Some(DuckValue::Union(inner)) => match inner.as_ref() {
+                            DuckValue::UTinyInt(v) => Some(u64::from(*v)),
+                            DuckValue::USmallInt(v) => Some(u64::from(*v)),
+                            DuckValue::UInt(v) => Some(u64::from(*v)),
+                            DuckValue::UBigInt(v) => Some(*v),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect();
+                (DataType::UInt64, Arc::new(arr))
+            }
+            ArrowColKind::Float64 => {
+                let arr: Float64Array = rows
+                    .iter()
+                    .map(|row| match row.get(col_idx) {
+                        Some(DuckValue::Float(v)) => Some(f64::from(*v)),
+                        Some(DuckValue::Double(v)) => Some(*v),
+                        Some(DuckValue::Union(inner)) => match inner.as_ref() {
+                            DuckValue::Float(v) => Some(f64::from(*v)),
+                            DuckValue::Double(v) => Some(*v),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect();
+                (DataType::Float64, Arc::new(arr))
+            }
+            ArrowColKind::Binary => {
+                let arr: BinaryArray = rows
+                    .iter()
+                    .map(|row| match row.get(col_idx) {
+                        Some(DuckValue::Blob(b)) => Some(b.as_slice()),
+                        Some(DuckValue::Union(inner)) => match inner.as_ref() {
+                            DuckValue::Blob(b) => Some(b.as_slice()),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect();
+                (DataType::Binary, Arc::new(arr))
+            }
+            ArrowColKind::Utf8 => {
+                let arr: StringArray = rows
+                    .iter()
+                    .map(|row| row.get(col_idx).and_then(duck_value_to_string))
+                    .collect();
+                (DataType::Utf8, Arc::new(arr))
+            }
+        };
+        fields.push(Field::new(col_name, data_type, true));
+        arrays.push(array);
+    }
+
+    let schema = Arc::new(Schema::new(fields));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), arrays)
+        .map_err(|e| DuckDBClientError::ShmArrow(e.to_string()))?;
+
+    let mut ipc_buf = Vec::new();
+    {
+        let mut writer = StreamWriter::try_new(&mut ipc_buf, &schema)
+            .map_err(|e| DuckDBClientError::ShmArrow(e.to_string()))?;
+        let chunk_size = 1024usize;
+        let mut offset = 0usize;
+        while offset < row_count {
+            let len = (row_count - offset).min(chunk_size);
+            writer
+                .write(&batch.slice(offset, len))
+                .map_err(|e| DuckDBClientError::ShmArrow(e.to_string()))?;
+            offset += len;
+        }
+        writer
+            .finish()
+            .map_err(|e| DuckDBClientError::ShmArrow(e.to_string()))?;
+    }
+
+    let seg_name = next_shm_name("/vtb-dd", '-');
+    let mut shm_writer = ShmArrowStreamWriter::create(&seg_name, ipc_buf.len() + 64, &[])
+        .map_err(DuckDBClientError::ShmArrow)?;
+    shm_writer
+        .append_raw_stream_chunk(&ipc_buf, row_count)
+        .map_err(DuckDBClientError::ShmArrow)?;
+    let (shm_name, _byte_len, region) = shm_writer
+        .finish_unregistered()
+        .map_err(DuckDBClientError::ShmArrow)?;
+    Ok((shm_name, region))
+}
+
 impl BrokerEngineBackend for DuckDBBrokerBackend {
     fn dialect_tag(&self) -> u16 {
         DIALECT_TAG_DUCKDB
@@ -748,7 +1061,6 @@ impl BrokerPoolBackend for DuckDBBrokerBackend {
 
         let req = decode_dbrpc_request_frame(frame)?;
         let req_id = req.request_id;
-        let cancel_flag = entry.inner.register_cancel_flag();
         match req.op {
             DbRpcOp::Execute => {
                 let raw_sql = req
@@ -778,6 +1090,11 @@ impl BrokerPoolBackend for DuckDBBrokerBackend {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             if let Some((pinned_gen, tx)) = guard.as_mut() {
                                 if *pinned_gen == req.lease_generation {
+                                    let pinned_cancel = self.arm_pinned_cancel(
+                                        pool_id,
+                                        req.lease_slot,
+                                        req.lease_generation,
+                                    );
                                     return Ok(Self::execute_on_target(
                                         DuckExecTarget::Pinned(tx),
                                         &entry,
@@ -785,7 +1102,7 @@ impl BrokerPoolBackend for DuckDBBrokerBackend {
                                         norm_sql,
                                         bound,
                                         req.chunk_rows,
-                                        &cancel_flag,
+                                        &pinned_cancel.flag,
                                     ));
                                 }
                                 if req.lease_generation > *pinned_gen && *pinned_gen > 0 {
@@ -816,6 +1133,7 @@ impl BrokerPoolBackend for DuckDBBrokerBackend {
                         }
                     }
                 }
+                let unpinned_cancel_flag = entry.inner.register_cancel_flag();
                 Ok(Self::execute_on_target(
                     DuckExecTarget::Inner(&entry.inner),
                     &entry,
@@ -823,7 +1141,7 @@ impl BrokerPoolBackend for DuckDBBrokerBackend {
                     norm_sql,
                     bound,
                     req.chunk_rows,
-                    &cancel_flag,
+                    &unpinned_cancel_flag,
                 ))
             }
             DbRpcOp::Begin => {
@@ -836,7 +1154,9 @@ impl BrokerPoolBackend for DuckDBBrokerBackend {
                         Err(()) => return Ok(Self::encode_stale_generation_err(req_id)),
                     };
                 let _ = Self::release_pinned_entry(previous);
-                match entry.inner.begin_pinned_tx(&cancel_flag) {
+                let pinned_cancel =
+                    self.arm_pinned_cancel(pool_id, req.lease_slot, req.lease_generation);
+                match entry.inner.begin_pinned_tx(&pinned_cancel.flag) {
                     Ok(tx) => {
                         let interrupt_handle = tx.interrupt_handle();
                         let pinned_entry = Arc::new(Mutex::new(Some((req.lease_generation, tx))));
@@ -885,6 +1205,8 @@ impl BrokerPoolBackend for DuckDBBrokerBackend {
                     slot: req.lease_slot,
                     generation: req.lease_generation,
                 };
+                let pinned_cancel =
+                    self.arm_pinned_cancel(pool_id, req.lease_slot, req.lease_generation);
                 match self.run_pinned_action(
                     target,
                     PinnedActionSpec {
@@ -893,7 +1215,7 @@ impl BrokerPoolBackend for DuckDBBrokerBackend {
                         control: PinnedOpControl::Take,
                         tx_op: PinnedTxOp::Commit,
                     },
-                    &cancel_flag,
+                    &pinned_cancel.flag,
                 ) {
                     Ok(()) => Ok(encode_dbrpc_response_frame(
                         &DbRpcEncodedResponse::ok_count(req_id, 0, None),
@@ -907,6 +1229,8 @@ impl BrokerPoolBackend for DuckDBBrokerBackend {
                     slot: req.lease_slot,
                     generation: req.lease_generation,
                 };
+                let pinned_cancel =
+                    self.arm_pinned_cancel(pool_id, req.lease_slot, req.lease_generation);
                 let outcome = if let Some(sp) = req.savepoint {
                     validate_sql_identifier(&sp, "savepoint").map_err(|e| e.to_string())?;
                     self.run_pinned_action(
@@ -917,7 +1241,7 @@ impl BrokerPoolBackend for DuckDBBrokerBackend {
                             control: PinnedOpControl::Keep,
                             tx_op: PinnedTxOp::RollbackToSavepoint(sp),
                         },
-                        &cancel_flag,
+                        &pinned_cancel.flag,
                     )
                 } else {
                     self.run_pinned_action(
@@ -928,7 +1252,7 @@ impl BrokerPoolBackend for DuckDBBrokerBackend {
                             control: PinnedOpControl::Take,
                             tx_op: PinnedTxOp::Rollback,
                         },
-                        &cancel_flag,
+                        &pinned_cancel.flag,
                     )
                 };
                 match outcome {
@@ -948,6 +1272,8 @@ impl BrokerPoolBackend for DuckDBBrokerBackend {
                     slot: req.lease_slot,
                     generation: req.lease_generation,
                 };
+                let pinned_cancel =
+                    self.arm_pinned_cancel(pool_id, req.lease_slot, req.lease_generation);
                 match self.run_pinned_action(
                     target,
                     PinnedActionSpec {
@@ -956,7 +1282,7 @@ impl BrokerPoolBackend for DuckDBBrokerBackend {
                         control: PinnedOpControl::Keep,
                         tx_op: PinnedTxOp::Savepoint(sp),
                     },
-                    &cancel_flag,
+                    &pinned_cancel.flag,
                 ) {
                     Ok(()) => Ok(encode_dbrpc_response_frame(
                         &DbRpcEncodedResponse::ok_count(req_id, 0, None),

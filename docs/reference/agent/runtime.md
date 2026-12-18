@@ -17,16 +17,20 @@
     options:
       heading_level: 3
 
-::: vertebra.agent.confirmation.ConfirmationGate
+::: vertebra.agent.confirmation.AsyncConfirmationGate
     options:
       heading_level: 4
       members:
         - request_confirmation
         - approve
-        - aapprove
         - reject
-        - areject
         - consume_call_approvals
+
+::: vertebra.agent.confirmation.SyncConfirmationGate
+    options:
+      heading_level: 4
+      members: false
+      show_bases: false
 
 ::: vertebra.agent.core.schema.Tool
     options:
@@ -128,10 +132,10 @@ See the [provider table](../../usage/a2a-and-workflows.md#other-model-providers)
 `build_tools` adapts a `vertebra.typing.ToolProvider` into validated `Tool` objects. Adapters own their operations and policies, and constructing tools opens no database connection. Operations use named parameters; positional-only and variadic signatures are rejected.
 
 ```python
-from vertebra.agent import ConfirmationGate, build_tools
+from vertebra.agent import AsyncConfirmationGate, build_tools
 from vertebra.db.adapters.bigquery import BigQueryConfig, BigQueryToolProvider
 
-gate = ConfirmationGate()
+gate = AsyncConfirmationGate()
 tools = build_tools(
     BigQueryToolProvider(
         config=BigQueryConfig(project_id="my-project"),

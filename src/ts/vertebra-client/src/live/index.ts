@@ -643,7 +643,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     this.hlc.receive(delta.timestampNs);
     this.fieldTimestamps.set(delta.fieldId, delta.timestampNs);
     const key = this.fieldIdToKey.get(delta.fieldId);
-    if (key === undefined) {
+    if (key === undefined || !isSafeFieldKey(key)) {
       return { accepted: true, next };
     }
     const base: Record<string, unknown> = next ?? this.state;
@@ -683,7 +683,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
       this.fieldTimestamps.set(fieldId, timestampNs);
     }
     const base: Record<string, unknown> = next ?? this.state;
-    const keys = Object.keys(value);
+    const keys = Object.keys(value).filter(isSafeFieldKey);
     let differs = keys.length !== countOwnKeys(base);
     for (const key of keys) {
       const fieldId = this.fieldIdFor(key);
@@ -692,7 +692,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
         differs = true;
       }
     }
-    return { accepted: true, next: differs ? { ...value } : next };
+    return { accepted: true, next: differs ? copySafeFields(value, keys) : next };
   }
 
   private applyBatchPatchToDraft(
@@ -707,6 +707,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     let draft = next;
     let accepted = false;
     for (const key of Object.keys(value)) {
+      if (!isSafeFieldKey(key)) continue;
       const fieldId = this.fieldIdFor(key);
       if (timestampNs < (this.fieldTimestamps.get(fieldId) ?? 0n)) continue;
       this.fieldTimestamps.set(fieldId, timestampNs);
@@ -741,7 +742,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     const kept = replace ? this.fieldsWrittenAfter(this.syncMarks.shift()) : [];
     const incomingCloned = kept.length > 0;
     const incoming = incomingCloned ? overlayKeptFields(delta.value, current, kept) : delta.value;
-    const keys = Object.keys(incoming);
+    const keys = Object.keys(incoming).filter(isSafeFieldKey);
     let differs = false;
     for (const key of keys) {
       this.fieldIdFor(key);
@@ -753,7 +754,13 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
       differs = keys.length !== countOwnKeys(current);
     }
     if (differs) {
-      this.state = (replace ? (incomingCloned ? incoming : { ...incoming }) : { ...current, ...incoming }) as TState;
+      this.state = (
+        replace
+          ? incomingCloned
+            ? incoming
+            : copySafeFields(incoming, keys)
+          : mergeSafeFields(current, incoming, keys)
+      ) as TState;
     }
     if (incomingCloned && this.transport?.socket.isConnected()) this.requestSync();
     return { accepted: true, changed: differs };
@@ -823,13 +830,42 @@ function countOwnKeys(record: Record<string, unknown>): number {
   return count;
 }
 
+function isSafeFieldKey(key: string): boolean {
+  return key !== "__proto__" && key !== "constructor" && key !== "prototype";
+}
+
+function copySafeFields(source: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+  const copy: Record<string, unknown> = {};
+  for (const key of keys) {
+    if (isSafeFieldKey(key)) {
+      copy[key] = source[key];
+    }
+  }
+  return copy;
+}
+
+function mergeSafeFields(
+  base: Record<string, unknown>,
+  incoming: Record<string, unknown>,
+  incomingKeys: readonly string[],
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...base };
+  for (const key of incomingKeys) {
+    if (isSafeFieldKey(key)) {
+      merged[key] = incoming[key];
+    }
+  }
+  return merged;
+}
+
 function overlayKeptFields(
   incoming: Record<string, unknown>,
   current: Record<string, unknown>,
   kept: readonly string[],
 ): Record<string, unknown> {
-  const cloned = { ...incoming };
+  const cloned = copySafeFields(incoming, Object.keys(incoming));
   for (const key of kept) {
+    if (!isSafeFieldKey(key)) continue;
     if (Object.hasOwn(current, key)) cloned[key] = current[key];
     else delete cloned[key];
   }

@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import logging
 import sys
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import Any, Literal
 from urllib.parse import quote, unquote
@@ -11,6 +12,7 @@ from urllib.parse import quote, unquote
 import anyio
 import msgspec
 
+from vertebra.agent.bots._http import header_value, json_webhook_response
 from vertebra.agent.bots.router import BotRouter
 from vertebra.agent.bots.types import (
     BotError,
@@ -59,6 +61,8 @@ class DiscordBotConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Base URL for Discord REST API v10 endpoints."""
     gateway_intents: int = 37377
     """Discord Gateway intent bitmask subscribed during IDENTIFY."""
+    timestamp_tolerance_s: float = 300.0
+    """Maximum permitted request timestamp skew in seconds for replay protection."""
     request_timeout_s: float = 15.0
     """Outbound Discord REST request timeout in seconds."""
     max_body_bytes: int = 1_048_576
@@ -81,6 +85,7 @@ class DiscordBotConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             raise ValueError("DiscordBotConfig.webhook_path must start with '/'")
         if not self.api_base_url.strip():
             raise ValueError("DiscordBotConfig.api_base_url must not be blank")
+        require_positive_finite(self.timestamp_tolerance_s, "DiscordBotConfig.timestamp_tolerance_s")
         require_positive_finite(self.request_timeout_s, "DiscordBotConfig.request_timeout_s")
         require_positive_int(self.max_body_bytes, "DiscordBotConfig.max_body_bytes")
 
@@ -101,15 +106,17 @@ def build_discord_components(response: BotResponse) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for start in range(0, len(response.actions), 5):
             chunk = response.actions[start : start + 5]
-            buttons = [
-                {
-                    "type": 2,
-                    "style": _DISCORD_BUTTON_STYLES.get(btn.style, 2),
-                    "label": btn.label[:80],
-                    "custom_id": btn.action_id[:100],
-                }
-                for btn in chunk
-            ]
+            buttons: list[dict[str, Any]] = []
+            for btn in chunk:
+                _validate_discord_custom_id(btn.action_id)
+                buttons.append(
+                    {
+                        "type": 2,
+                        "style": _DISCORD_BUTTON_STYLES.get(btn.style, 2),
+                        "label": btn.label[:80],
+                        "custom_id": btn.action_id,
+                    }
+                )
             rows.append({"type": 1, "components": buttons})
         return rows[:5]
 
@@ -122,7 +129,8 @@ def build_discord_components(response: BotResponse) -> list[dict[str, Any]]:
     ):
         custom_id = (
             f"{_MODAL_TRIGGER_PREFIX}{quote(response.workflow_run_id, safe='')}:{quote(response.interrupt_id, safe='')}"
-        )[:100]
+        )
+        _validate_discord_custom_id(custom_id)
         return [
             {
                 "type": 1,
@@ -149,7 +157,8 @@ def build_discord_modal(
     fields: Sequence[tuple[str, str, bool]] = (),
 ) -> dict[str, Any]:
     """Build a Discord ``type: 9`` modal payload targeting ``workflow_resume`` on submit."""
-    custom_id = encode_hitl_action_id("workflow_resume", run_id, interrupt_id)[:100]
+    custom_id = encode_hitl_action_id("workflow_resume", run_id, interrupt_id)
+    _validate_discord_custom_id(custom_id)
     modal_title = (title.strip() or "Provide Input")[:45]
     effective_fields = tuple(fields[:5]) if fields else (("value", "Input", True),)
     prompt_placeholder = prompt.strip()[:100]
@@ -182,6 +191,7 @@ class DiscordBotAdapter:
         config: DiscordBotConfig,
         *,
         client: AsyncHttpClient | AsyncHttpRequester | None = None,
+        clock: Callable[[], float] = time.time,
         ws_factory: Callable[[str], Any] | None = None,
     ) -> None:
         if isinstance(client, AsyncHttpClient) and client.follow_redirects:
@@ -189,6 +199,7 @@ class DiscordBotAdapter:
         self.config = config
         self._base_url = config.api_base_url.rstrip("/")
         self._public_key_bytes = bytes.fromhex(config.public_key.strip())
+        self._clock: Callable[[], float] = clock
         self._ws_factory = ws_factory
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._interrupt_cache: dict[tuple[str, str], tuple[str, str, tuple[tuple[str, str, bool], ...]]] = {}
@@ -228,8 +239,17 @@ class DiscordBotAdapter:
         exceptions_mod = import_optional("cryptography.exceptions")
         invalid_sig_exc = getattr(exceptions_mod, "InvalidSignature", Exception) if exceptions_mod else Exception
 
-        sig_hex, timestamp = _extract_ed25519_headers(headers)
+        sig_hex = header_value(headers, "x-signature-ed25519")
+        timestamp = header_value(headers, "x-signature-timestamp")
         if not sig_hex or not timestamp:
+            return False
+        if not timestamp.isascii() or not timestamp.isdigit():
+            return False
+        try:
+            timestamp_int = int(timestamp)
+        except ValueError:
+            return False
+        if abs(float(self._clock()) - timestamp_int) > self.config.timestamp_tolerance_s:
             return False
         cleaned_sig = sig_hex.strip()
         if len(cleaned_sig) != 128:
@@ -522,15 +542,17 @@ class DiscordBotAdapter:
 
     async def aclose(self) -> None:
         """Cancel tracked deferred follow-up tasks and close owned HTTP resources."""
-        tasks = tuple(self._background_tasks)
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self._background_tasks.clear()
-        if self._owned_client is not None:
-            self._owned_client.close()
+        with anyio.CancelScope(shield=True):
+            tasks = tuple(self._background_tasks)
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self._background_tasks.clear()
+            owned, self._owned_client = self._owned_client, None
+            if owned is not None:
+                owned.close()
 
     def _discord_message_payload(self, response: BotResponse) -> dict[str, Any]:
         self._cache_interrupt_metadata(response)
@@ -588,13 +610,13 @@ class DiscordBotAdapter:
                 bot_response = await coro_factory()
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except Exception:
                 logger.exception("Discord deferred interaction turn failed")
                 if interaction_token:
                     try:
                         await self.edit_interaction_response(
                             interaction_token,
-                            BotResponse(text=f"Request failed: {exc}", ephemeral=True),
+                            BotResponse(text="Request failed. Please try again.", ephemeral=True),
                         )
                     except Exception:
                         logger.exception("Discord deferred error follow-up failed")
@@ -664,7 +686,7 @@ class DiscordBotAdapter:
             if inspect.isawaitable(conn):
                 conn = await conn
             return conn
-        ws_mod = ensure_module("websockets", package="websockets", extra="acp")
+        ws_mod = ensure_module("websockets", package="websockets")
         connect_url = gateway_url if "?" in gateway_url else f"{gateway_url.rstrip('/')}/?v=10&encoding=json"
         return await ws_mod.connect(connect_url)
 
@@ -695,24 +717,15 @@ class DiscordBotAdapter:
         return dict(decoded) if isinstance(decoded, Mapping) else {"result": decoded}
 
 
+def _validate_discord_custom_id(custom_id: str) -> str:
+    if len(custom_id) > 100:
+        msg = f"Discord component custom_id exceeds 100 characters ({len(custom_id)})"
+        raise ValueError(msg)
+    return custom_id
+
+
 def _json_webhook_response(status_code: int, payload: Mapping[str, Any]) -> BotWebhookResponse:
-    return BotWebhookResponse(
-        status_code=status_code,
-        headers={"content-type": "application/json"},
-        body=encode_json_bytes(payload),
-    )
-
-
-def _extract_ed25519_headers(headers: Mapping[str, str]) -> tuple[str | None, str | None]:
-    sig_hex: str | None = None
-    timestamp: str | None = None
-    for key, value in headers.items():
-        lowered = key.lower()
-        if lowered == "x-signature-ed25519" and sig_hex is None:
-            sig_hex = value
-        elif lowered == "x-signature-timestamp" and timestamp is None:
-            timestamp = value
-    return sig_hex, timestamp
+    return json_webhook_response(payload, status_code=status_code)
 
 
 def _extract_discord_user_id(payload: Mapping[str, Any]) -> str:

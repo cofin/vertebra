@@ -60,72 +60,6 @@ class _PreparedDatabricksArrowLoad(msgspec.Struct, frozen=True, kw_only=True):
     owns_cursor: bool = False
 
 
-def _format_sql_kv_options(options: Mapping[str, Any]) -> str:
-    """Format SQL single-quoted ``'key' = 'value'`` option clauses for Databricks ``COPY INTO``."""
-    return ", ".join(
-        f"'{str(k).replace(chr(39), chr(39) * 2)}' = '{str(v).replace(chr(39), chr(39) * 2)}'"
-        for k, v in options.items()
-    )
-
-
-def _build_copy_into_sql(
-    table_name: str,
-    staging_uri: str,
-    *,
-    file_format: str = "PARQUET",
-    format_options: Mapping[str, Any] | None = None,
-    copy_options: Mapping[str, Any] | None = None,
-) -> str:
-    """Build a Databricks ``COPY INTO`` statement referencing a validated table and staged URI."""
-    escaped_uri = staging_uri.replace("'", "''")
-    fmt_upper = file_format.strip().upper() or "PARQUET"
-    if fmt_upper in {"ARROW", "IPC", "ARROW-IPC"}:
-        fmt_upper = "PARQUET"
-    parts = [f"COPY INTO {table_name} FROM '{escaped_uri}' FILEFORMAT = {fmt_upper}"]
-    if format_options:
-        parts.append(f"FORMAT_OPTIONS ({_format_sql_kv_options(format_options)})")
-    if copy_options:
-        parts.append(f"COPY_OPTIONS ({_format_sql_kv_options(copy_options)})")
-    return " ".join(parts)
-
-
-def _coerce_databricks_arrow_source(
-    data: Any,
-    columns: Sequence[str] | None,
-) -> tuple[list[tuple[Any, ...]], tuple[str, ...], Any]:
-    """Normalize Arrow, IPC, Polars, or row-sequence inputs into ``(rows, columns, stage_source)``."""
-    if isinstance(data, (bytes, bytearray, memoryview)):
-        if len(data) == 0:
-            return [], tuple(columns or ()), None
-        cursor_source = ArrowCursor(bytes(data))
-        rows, cols = _table_to_rows_and_cols(cursor_source, columns)
-        return rows, cols, cursor_source if columns is None else None
-    if hasattr(data, "read_all"):
-        table = data.read_all()
-        rows, cols = _table_to_rows_and_cols(table, columns)
-        return rows, cols, table if columns is None else None
-    if not isinstance(data, ArrowCursor) and not hasattr(data, "to_pylist") and not hasattr(data, "to_dicts"):
-        if hasattr(data, "__arrow_c_stream__") or type(data).__name__ == "PyCapsule":
-            pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
-            stream_source = ArrowStreamView(data) if type(data).__name__ == "PyCapsule" else data
-            table = pa.RecordBatchReader.from_stream(stream_source).read_all()
-            rows, cols = _table_to_rows_and_cols(table, columns)
-            return rows, cols, table if columns is None else None
-        if hasattr(data, "__arrow_c_array__") or (
-            isinstance(data, tuple)
-            and len(data) == 2
-            and type(data[0]).__name__ == "PyCapsule"
-            and type(data[1]).__name__ == "PyCapsule"
-        ):
-            pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
-            array_source = ArrowArrayView(data) if isinstance(data, tuple) else data
-            table = pa.table(array_source)
-            rows, cols = _table_to_rows_and_cols(table, columns)
-            return rows, cols, table if columns is None else None
-    rows, cols = _table_to_rows_and_cols(data, columns)
-    return rows, cols, data if (columns is None and isinstance(data, ArrowCursor)) else None
-
-
 class _DatabricksDriverBase(CommonDriverMixin[DatabricksConfig]):
     """Shared dialect metadata, parameter encoding, and column description helpers for Databricks drivers."""
 
@@ -1368,3 +1302,69 @@ class AsyncDatabricksDriver(_DatabricksDriverBase, AsyncDatabaseDriver[Databrick
                     raise
             self._client = created
         return self._client
+
+
+def _format_sql_kv_options(options: Mapping[str, Any]) -> str:
+    """Format SQL single-quoted ``'key' = 'value'`` option clauses for Databricks ``COPY INTO``."""
+    return ", ".join(
+        f"'{str(k).replace(chr(39), chr(39) * 2)}' = '{str(v).replace(chr(39), chr(39) * 2)}'"
+        for k, v in options.items()
+    )
+
+
+def _build_copy_into_sql(
+    table_name: str,
+    staging_uri: str,
+    *,
+    file_format: str = "PARQUET",
+    format_options: Mapping[str, Any] | None = None,
+    copy_options: Mapping[str, Any] | None = None,
+) -> str:
+    """Build a Databricks ``COPY INTO`` statement referencing a validated table and staged URI."""
+    escaped_uri = staging_uri.replace("'", "''")
+    fmt_upper = file_format.strip().upper() or "PARQUET"
+    if fmt_upper in {"ARROW", "IPC", "ARROW-IPC"}:
+        fmt_upper = "PARQUET"
+    parts = [f"COPY INTO {table_name} FROM '{escaped_uri}' FILEFORMAT = {fmt_upper}"]
+    if format_options:
+        parts.append(f"FORMAT_OPTIONS ({_format_sql_kv_options(format_options)})")
+    if copy_options:
+        parts.append(f"COPY_OPTIONS ({_format_sql_kv_options(copy_options)})")
+    return " ".join(parts)
+
+
+def _coerce_databricks_arrow_source(
+    data: Any,
+    columns: Sequence[str] | None,
+) -> tuple[list[tuple[Any, ...]], tuple[str, ...], Any]:
+    """Normalize Arrow, IPC, Polars, or row-sequence inputs into ``(rows, columns, stage_source)``."""
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        if len(data) == 0:
+            return [], tuple(columns or ()), None
+        cursor_source = ArrowCursor(bytes(data))
+        rows, cols = _table_to_rows_and_cols(cursor_source, columns)
+        return rows, cols, cursor_source if columns is None else None
+    if hasattr(data, "read_all"):
+        table = data.read_all()
+        rows, cols = _table_to_rows_and_cols(table, columns)
+        return rows, cols, table if columns is None else None
+    if not isinstance(data, ArrowCursor) and not hasattr(data, "to_pylist") and not hasattr(data, "to_dicts"):
+        if hasattr(data, "__arrow_c_stream__") or type(data).__name__ == "PyCapsule":
+            pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
+            stream_source = ArrowStreamView(data) if type(data).__name__ == "PyCapsule" else data
+            table = pa.RecordBatchReader.from_stream(stream_source).read_all()
+            rows, cols = _table_to_rows_and_cols(table, columns)
+            return rows, cols, table if columns is None else None
+        if hasattr(data, "__arrow_c_array__") or (
+            isinstance(data, tuple)
+            and len(data) == 2
+            and type(data[0]).__name__ == "PyCapsule"
+            and type(data[1]).__name__ == "PyCapsule"
+        ):
+            pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
+            array_source = ArrowArrayView(data) if isinstance(data, tuple) else data
+            table = pa.table(array_source)
+            rows, cols = _table_to_rows_and_cols(table, columns)
+            return rows, cols, table if columns is None else None
+    rows, cols = _table_to_rows_and_cols(data, columns)
+    return rows, cols, data if (columns is None and isinstance(data, ArrowCursor)) else None

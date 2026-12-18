@@ -131,8 +131,12 @@ def test_native_builder_passes_tree_inputs_to_cargo(tmp_path: Path, monkeypatch:
     stage = synthetic_stage(tmp_path, target, files=8, size_bytes=4096)
     captured: dict[str, Any] = {}
 
+    orig_run = subprocess.run
+
     def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        env = kwargs["env"]
+        env = kwargs.get("env")
+        if not isinstance(env, dict) or "VERTEBRA_SIDECAR_TREE" not in env:
+            return orig_run(command, **kwargs)
         tree = Path(env["VERTEBRA_SIDECAR_TREE"])
         captured["exists"] = tree.is_file()
         captured["matches"] = hashlib.sha256(tree.read_bytes()).hexdigest() == env["VERTEBRA_SIDECAR_TREE_SHA256"]

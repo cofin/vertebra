@@ -441,10 +441,10 @@ class _RelayUpstream(NamedTuple):
 
 @pytest.fixture(scope="module")
 def node() -> list[str]:
-    """Return the Node command that runs server.ts, skipping when Node 22.6 or later is missing."""
+    """Return the Node command that runs server.ts, skipping when Node 22.6+ TypeScript support is missing."""
     command = _node_command()
     if command is None:
-        pytest.skip("Node 22.6 or later is required to run the generated server.ts")
+        pytest.skip("Node 22.6 or later with TypeScript strip-types support is required to run the generated server.ts")
     return command
 
 
@@ -729,10 +729,23 @@ def _node_command() -> list[str] | None:
     if completed.returncode or match is None or not executable:
         return None
     version = (int(match.group(1)), int(match.group(2)))
-    if version >= (23, 6):
-        return [executable]
-    if version >= (22, 6):
-        return [executable, "--experimental-strip-types"]
+    if version < (22, 6):
+        return None
+    candidates: tuple[list[str], ...] = (
+        ([executable], [executable, "--experimental-strip-types"])
+        if version >= (23, 6)
+        else ([executable, "--experimental-strip-types"],)
+    )
+    for candidate in candidates:
+        probe = subprocess.run(
+            [*candidate, "-e", "const value: number = 1; void value;"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if probe.returncode == 0:
+            return candidate
     return None
 
 

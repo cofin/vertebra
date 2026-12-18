@@ -105,44 +105,6 @@ class PathParamConverter(msgspec.Struct, frozen=True, kw_only=True):
 _GLOBAL_PATH_CONVERTERS: dict[str, PathParamConverter] = {}
 
 
-def _coerce_path_converter(
-    name: str | PathParamConverter,
-    parser: Callable[[str], Any] | None = None,
-    *,
-    regex: str | re.Pattern[str] | None = None,
-    formatter: Callable[[Any], str] | None = None,
-    openapi_schema: Mapping[str, Any] | None = None,
-    on_error: Literal["not_found", "validation_error"] = "not_found",
-) -> PathParamConverter:
-    """Normalize converter registration arguments into a validated ``PathParamConverter``."""
-    raw_name: Any = name
-    if isinstance(raw_name, PathParamConverter):
-        if (
-            parser is not None
-            or regex is not None
-            or formatter is not None
-            or openapi_schema is not None
-            or on_error != "not_found"
-        ):
-            msg = "Cannot pass extra converter options when supplying a PathParamConverter instance"
-            raise ValueError(msg)
-        return raw_name
-    if not isinstance(raw_name, str):
-        msg = f"converter name must be str or PathParamConverter, got {type(raw_name).__name__}"
-        raise TypeError(msg)
-    if parser is None:
-        msg = "parser is required when registering a path parameter converter by name"
-        raise ValueError(msg)
-    return PathParamConverter(
-        name=raw_name,
-        parser=parser,
-        regex=regex,
-        formatter=formatter,
-        openapi_schema=openapi_schema,
-        on_error=on_error,
-    )
-
-
 def register_path_converter(
     name: str | PathParamConverter,
     parser: Callable[[str], Any] | None = None,
@@ -685,3 +647,41 @@ def _match_trie(
             return wildcard_node.route
 
     return None
+
+
+def _coerce_path_converter(
+    name: str | PathParamConverter,
+    parser: Callable[[str], Any] | None = None,
+    *,
+    regex: str | re.Pattern[str] | None = None,
+    formatter: Callable[[Any], str] | None = None,
+    openapi_schema: Mapping[str, Any] | None = None,
+    on_error: Literal["not_found", "validation_error"] = "not_found",
+) -> PathParamConverter:
+    """Normalize converter registration arguments into a validated ``PathParamConverter``."""
+    raw_name: Any = name
+    if isinstance(raw_name, PathParamConverter):
+        if (
+            parser is not None
+            or regex is not None
+            or formatter is not None
+            or openapi_schema is not None
+            or on_error != "not_found"
+        ):
+            msg = "Cannot pass extra converter options when supplying a PathParamConverter instance"
+            raise ValueError(msg)
+        return raw_name
+    if not isinstance(raw_name, str):
+        msg = f"converter name must be str or PathParamConverter, got {type(raw_name).__name__}"
+        raise TypeError(msg)
+    if parser is None:
+        msg = "parser is required when registering a path parameter converter by name"
+        raise ValueError(msg)
+    return PathParamConverter(
+        name=raw_name,
+        parser=parser,
+        regex=regex,
+        formatter=formatter,
+        openapi_schema=openapi_schema,
+        on_error=on_error,
+    )

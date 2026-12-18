@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from vertebra.server.platform import ZPagesRegistry
     from vertebra.telemetry.otel import DbPoolRecorder
 
+__all__ = ("BrokerPlugin",)
+
 
 class BrokerPlugin(InitPlugin):
     """Plugin managing shared database connection broker and statement cache."""

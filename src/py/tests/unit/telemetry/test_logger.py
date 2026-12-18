@@ -172,8 +172,6 @@ class _OpaqueTelemetryExtra:
                 "timestamp": 0,
                 "level": "FAKE",
                 "logger": "evil.logger",
-                "trace_id": "evil-trace",
-                "span_id": "evil-span",
                 "exception": "evil-exc",
                 "_private": "hidden",
                 "color_message": "ignored",
@@ -559,3 +557,39 @@ def test_callable_log_formatter_accepts_fatal_and_notset_levels(level_name: str,
     formatter = logger_mod._CallableLogFormatter("%(levelname)s - %(message)s")
     rendered = formatter({"level": level_name, "message": "hello"})
     assert rendered == f"{expected_prefix} hello"
+
+
+def test_log_handler_prefers_explicit_trace_fields_and_breaks_cycles() -> None:
+    """Verify explicit record trace/span IDs beat ambient context and cyclic extras render '<cycle>'."""
+    sink = LogSink(capacity=4, overflow_policy="drop_oldest")
+    handler = LogHandler(
+        sink,
+        trace_context_getter=lambda: ("ambient-trace-id", "ambient-span-id"),
+        log_format="json",
+    )
+    logger = logging.getLogger("vertebra.test.log_handler_precedence_and_cycle")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    logger.addHandler(handler)
+    cyclic: dict[str, Any] = {"name": "root"}
+    cyclic["self"] = cyclic
+    try:
+        logger.info(
+            "hello",
+            extra={
+                "trace_id": "explicit-trace-id",
+                "span_id": "explicit-span-id",
+                "graph": cyclic,
+            },
+        )
+    finally:
+        logger.removeHandler(handler)
+        logger.propagate = True
+        handler.close()
+
+    drained = sink.drain()
+    assert len(drained) == 1
+    payload = msgspec.json.decode(drained[0])
+    assert payload["trace_id"] == "explicit-trace-id"
+    assert payload["span_id"] == "explicit-span-id"
+    assert payload["graph"] == {"name": "root", "self": "<cycle>"}

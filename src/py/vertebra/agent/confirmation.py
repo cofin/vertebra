@@ -1,4 +1,4 @@
-"""Human-in-the-loop confirmation gate and authorization tickets."""
+"""Human-in-the-loop confirmation gates and authorization tickets."""
 
 import dataclasses
 import secrets
@@ -20,16 +20,17 @@ from vertebra.typing import VertebraError
 from vertebra.utils.serializers import decode_json, encode_json_bytes, to_json_builtins
 
 __all__ = (
+    "AsyncConfirmationGate",
     "CacheConfirmationStore",
     "ConfirmationCapacityError",
-    "ConfirmationGate",
     "ConfirmationTicket",
     "ConfirmationTicketStore",
+    "SyncConfirmationGate",
 )
 
 
 class ConfirmationCapacityError(VertebraError, RuntimeError):
-    """Raised when ConfirmationGate reaches max_tickets without prunable entries."""
+    """Raised when a confirmation gate reaches max_tickets without prunable entries."""
 
 
 class ConfirmationTicket(msgspec.Struct, frozen=True, kw_only=True):
@@ -61,13 +62,6 @@ class ConfirmationTicket(msgspec.Struct, frozen=True, kw_only=True):
     def to_dict(self) -> dict[str, Any]:
         """Convert ticket to standard dictionary."""
         return cast("dict[str, Any]", to_json_builtins(self))
-
-
-class _StoredConfirmationRecord(msgspec.Struct, frozen=True, kw_only=True):
-    """Serialized confirmation ticket envelope persisted by a ConfirmationTicketStore."""
-
-    ticket: ConfirmationTicket
-    wildcard_payload: bool = False
 
 
 class ConfirmationTicketStore(Protocol):
@@ -143,6 +137,10 @@ class CacheConfirmationStore:
         if self._owns_store:
             self._store.close()
 
+    async def aclose(self) -> None:
+        """Close the backing ``SyncCacheStore`` asynchronously when owned by this store."""
+        self.close()
+
     def _ticket_key(self, token: str) -> str:
         return f"{self._relative_prefix}{token}"
 
@@ -150,8 +148,8 @@ class CacheConfirmationStore:
         return f"{self._relative_prefix}{token}:consumed"
 
 
-class ConfirmationGate:
-    """Human-in-the-loop gate controlling execution of sensitive mutating operations."""
+class SyncConfirmationGate:
+    """Synchronous human-in-the-loop gate controlling execution of sensitive mutating operations."""
 
     def __init__(
         self,
@@ -167,6 +165,11 @@ class ConfirmationGate:
         self._lock = threading.Lock()
         self._tickets: dict[str, ConfirmationTicket] = {}
         self._wildcard_payload_tokens: set[str] = set()
+
+    @property
+    def store(self) -> ConfirmationTicketStore | None:
+        """Return the configured backing ``ConfirmationTicketStore``, if any."""
+        return self._store
 
     def request_confirmation(
         self,
@@ -444,165 +447,6 @@ class ConfirmationGate:
             record = self._load_record_locked(token)
             return record.ticket if record is not None else None
 
-    async def arequest_confirmation(
-        self,
-        tool_name: str,
-        call_id: str,
-        arguments: dict[str, Any],
-        *,
-        owner_id: str | None = None,
-        reason: str = "",
-        agent_name: str | None = None,
-        session_id: str | None = None,
-    ) -> ConfirmationTicket:
-        """Issue a new confirmation ticket asynchronously for a pending mutating tool invocation."""
-        return await self._run_gate_op(
-            partial(
-                self.request_confirmation,
-                tool_name,
-                call_id,
-                arguments,
-                owner_id=owner_id,
-                reason=reason,
-                agent_name=agent_name,
-                session_id=session_id,
-            )
-        )
-
-    async def aapprove(
-        self,
-        token: str,
-        *,
-        owner_id: str | None = None,
-        target: str | None = None,
-        payload: Mapping[str, Any] | None = None,
-    ) -> bool:
-        """Asynchronously approve a pending ticket or register a target/payload approval ticket."""
-        return await self._run_gate_op(
-            partial(
-                self.approve,
-                token,
-                owner_id=owner_id,
-                target=target,
-                payload=payload,
-            )
-        )
-
-    async def areject(self, token: str, *, owner_id: str | None = None, reason: str = "") -> bool:
-        """Asynchronously reject a pending, unexpired confirmation ticket."""
-        return await self._run_gate_op(
-            partial(
-                self.reject,
-                token,
-                owner_id=owner_id,
-                reason=reason,
-            )
-        )
-
-    async def ais_approved(
-        self,
-        token: str | None,
-        *,
-        owner_id: str | None = None,
-        target: str | None = None,
-        payload: Mapping[str, Any] | None = None,
-    ) -> bool:
-        """Asynchronously check whether a token is currently approved and unexpired."""
-        return await self._run_gate_op(
-            partial(
-                self.is_approved,
-                token,
-                owner_id=owner_id,
-                target=target,
-                payload=payload,
-            )
-        )
-
-    async def aconsume(
-        self,
-        token: str | None,
-        *,
-        target: str = "*",
-        payload: Mapping[str, Any] | None = None,
-        owner_id: str | None = None,
-    ) -> bool:
-        """Asynchronously verify and consume a single-use approved confirmation ticket."""
-        return await self._run_gate_op(
-            partial(
-                self.consume,
-                token,
-                target=target,
-                payload=payload,
-                owner_id=owner_id,
-            )
-        )
-
-    async def acan_consume_call_approval(
-        self,
-        token: str | None,
-        *,
-        tool_name: str,
-        arguments: Mapping[str, Any],
-        owner_id: str | None = None,
-        scope: tuple[str, str, str] | None = None,
-    ) -> bool:
-        """Asynchronously check whether ``token`` is an unconsumed approved ticket for a tool call."""
-        return await self._run_gate_op(
-            partial(
-                self.can_consume_call_approval,
-                token,
-                tool_name=tool_name,
-                arguments=arguments,
-                owner_id=owner_id,
-                scope=scope,
-            )
-        )
-
-    async def aconsume_call_approval(
-        self,
-        token: str | None,
-        *,
-        tool_name: str,
-        arguments: Mapping[str, Any],
-        owner_id: str | None = None,
-        scope: tuple[str, str, str] | None = None,
-    ) -> bool:
-        """Asynchronously verify and consume a single-use approved ticket for a specific tool call."""
-        return await self._run_gate_op(
-            partial(
-                self.consume_call_approval,
-                token,
-                tool_name=tool_name,
-                arguments=arguments,
-                owner_id=owner_id,
-                scope=scope,
-            )
-        )
-
-    async def aconsume_call_approvals(
-        self,
-        approvals: Sequence[tuple[str, str, Mapping[str, Any], tuple[str, str, str] | None]],
-        *,
-        owner_id: str | None = None,
-    ) -> bool:
-        """Asynchronously verify and consume a batch of single-use approved tickets, all or nothing."""
-        return await self._run_gate_op(
-            partial(
-                self.consume_call_approvals,
-                approvals,
-                owner_id=owner_id,
-            )
-        )
-
-    async def aget_ticket(self, token: str) -> ConfirmationTicket | None:
-        """Asynchronously retrieve ticket details by token, transitioning expired tickets."""
-        return await self._run_gate_op(partial(self.get_ticket, token))
-
-    async def _run_gate_op[T](self, call: Callable[[], T]) -> T:
-        if self._store is None:
-            return call()
-        return await anyio.to_thread.run_sync(call, abandon_on_cancel=False)
-
     @staticmethod
     def arguments_equal(left: Any, right: Any) -> bool:
         """Compare approved values recursively without Python cross-type scalar coercion.
@@ -618,27 +462,27 @@ class ConfirmationGate:
             right_keys = {key: key for key in right}
             return all(
                 key in right_keys
-                and ConfirmationGate.arguments_equal(key, right_keys[key])
-                and ConfirmationGate.arguments_equal(value, right[right_keys[key]])
+                and SyncConfirmationGate.arguments_equal(key, right_keys[key])
+                and SyncConfirmationGate.arguments_equal(value, right[right_keys[key]])
                 for key, value in left.items()
             )
         if isinstance(left, (list, tuple)):
             return len(left) == len(right) and all(
-                ConfirmationGate.arguments_equal(a, b) for a, b in zip(left, right, strict=True)
+                SyncConfirmationGate.arguments_equal(a, b) for a, b in zip(left, right, strict=True)
             )
         if isinstance(left, (set, frozenset)):
             right_items = {item: item for item in right}
             return len(left) == len(right) and all(
-                item in right_items and ConfirmationGate.arguments_equal(item, right_items[item]) for item in left
+                item in right_items and SyncConfirmationGate.arguments_equal(item, right_items[item]) for item in left
             )
         if is_struct(left):
             return all(
-                ConfirmationGate.arguments_equal(getattr(left, field.name), getattr(right, field.name))
+                SyncConfirmationGate.arguments_equal(getattr(left, field.name), getattr(right, field.name))
                 for field in msgspec.structs.fields(left)
             )
         if dataclasses.is_dataclass(left) and not isinstance(left, type):
             return all(
-                ConfirmationGate.arguments_equal(getattr(left, field.name), getattr(right, field.name))
+                SyncConfirmationGate.arguments_equal(getattr(left, field.name), getattr(right, field.name))
                 for field in dataclasses.fields(left)
             )
         return bool(left == right)
@@ -675,7 +519,7 @@ class ConfirmationGate:
         target: str | None,
         payload: Mapping[str, Any] | None,
         now_ms: int | None = None,
-    ) -> _StoredConfirmationRecord | None:
+    ) -> "_StoredConfirmationRecord | None":
         if not token:
             return None
         record = self._load_record_locked(token, now_ms=now_ms)
@@ -727,7 +571,7 @@ class ConfirmationGate:
         scope: tuple[str, str, str] | None,
         *,
         now_ms: int | None = None,
-    ) -> _StoredConfirmationRecord | None:
+    ) -> "_StoredConfirmationRecord | None":
         if not token:
             return None
         record = self._load_record_locked(token, now_ms=now_ms)
@@ -749,7 +593,7 @@ class ConfirmationGate:
             return max((ticket.expires_at_unix_ms - now_ms) / 1000.0, 0.001)
         return self.ttl_seconds
 
-    def _load_record_locked(self, token: str, *, now_ms: int | None = None) -> _StoredConfirmationRecord | None:
+    def _load_record_locked(self, token: str, *, now_ms: int | None = None) -> "_StoredConfirmationRecord | None":
         if self._store is None:
             ticket = self._refresh_ticket(token, now_ms=now_ms)
             if ticket is None:
@@ -775,7 +619,7 @@ class ConfirmationGate:
             return expired_record
         return record
 
-    def _save_record_locked(self, token: str, record: _StoredConfirmationRecord, *, now_ms: int) -> None:
+    def _save_record_locked(self, token: str, record: "_StoredConfirmationRecord", *, now_ms: int) -> None:
         if self._store is not None:
             self._store.put(
                 token,
@@ -794,7 +638,7 @@ class ConfirmationGate:
             return
         self._prune_inactive(now_ms)
         if len(self._tickets) >= self.max_tickets:
-            msg = f"ConfirmationGate capacity of {self.max_tickets} active tickets exceeded"
+            msg = f"SyncConfirmationGate capacity of {self.max_tickets} active tickets exceeded"
             raise ConfirmationCapacityError(msg)
 
     def _refresh_ticket(self, token: str, *, now_ms: int | None = None) -> ConfirmationTicket | None:
@@ -818,3 +662,208 @@ class ConfirmationGate:
             if refreshed is not None and refreshed.status in ("rejected", "consumed", "expired"):
                 del self._tickets[tok]
                 self._wildcard_payload_tokens.discard(tok)
+
+
+class AsyncConfirmationGate:
+    """Asynchronous human-in-the-loop gate wrapping ``SyncConfirmationGate`` with thread offload."""
+
+    def __init__(
+        self,
+        ttl_seconds: float = 600.0,
+        max_tickets: int = 10_000,
+        clock: Callable[[], float] = time.time,
+        store: ConfirmationTicketStore | None = None,
+    ) -> None:
+        self._has_store = store is not None
+        self._sync = SyncConfirmationGate(
+            ttl_seconds=ttl_seconds,
+            max_tickets=max_tickets,
+            clock=clock,
+            store=store,
+        )
+
+    @property
+    def ttl_seconds(self) -> float:
+        """Configured ticket lifetime in seconds."""
+        return self._sync.ttl_seconds
+
+    @property
+    def max_tickets(self) -> int:
+        """Configured maximum active ticket capacity for in-memory storage."""
+        return self._sync.max_tickets
+
+    @property
+    def store(self) -> ConfirmationTicketStore | None:
+        """Return the configured backing ``ConfirmationTicketStore``, if any."""
+        return self._sync.store
+
+    async def request_confirmation(
+        self,
+        tool_name: str,
+        call_id: str,
+        arguments: dict[str, Any],
+        *,
+        owner_id: str | None = None,
+        reason: str = "",
+        agent_name: str | None = None,
+        session_id: str | None = None,
+    ) -> ConfirmationTicket:
+        """Issue a new confirmation ticket asynchronously for a pending mutating tool invocation."""
+        return await self._run_gate_op(
+            partial(
+                self._sync.request_confirmation,
+                tool_name,
+                call_id,
+                arguments,
+                owner_id=owner_id,
+                reason=reason,
+                agent_name=agent_name,
+                session_id=session_id,
+            )
+        )
+
+    async def approve(
+        self,
+        token: str,
+        *,
+        owner_id: str | None = None,
+        target: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Asynchronously approve a pending ticket or register a target/payload approval ticket."""
+        return await self._run_gate_op(
+            partial(
+                self._sync.approve,
+                token,
+                owner_id=owner_id,
+                target=target,
+                payload=payload,
+            )
+        )
+
+    async def reject(self, token: str, *, owner_id: str | None = None, reason: str = "") -> bool:
+        """Asynchronously reject a pending, unexpired confirmation ticket."""
+        return await self._run_gate_op(
+            partial(
+                self._sync.reject,
+                token,
+                owner_id=owner_id,
+                reason=reason,
+            )
+        )
+
+    async def is_approved(
+        self,
+        token: str | None,
+        *,
+        owner_id: str | None = None,
+        target: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Asynchronously check whether a token is currently approved and unexpired."""
+        return await self._run_gate_op(
+            partial(
+                self._sync.is_approved,
+                token,
+                owner_id=owner_id,
+                target=target,
+                payload=payload,
+            )
+        )
+
+    async def consume(
+        self,
+        token: str | None,
+        *,
+        target: str = "*",
+        payload: Mapping[str, Any] | None = None,
+        owner_id: str | None = None,
+    ) -> bool:
+        """Asynchronously verify and consume a single-use approved confirmation ticket."""
+        return await self._run_gate_op(
+            partial(
+                self._sync.consume,
+                token,
+                target=target,
+                payload=payload,
+                owner_id=owner_id,
+            )
+        )
+
+    async def can_consume_call_approval(
+        self,
+        token: str | None,
+        *,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        owner_id: str | None = None,
+        scope: tuple[str, str, str] | None = None,
+    ) -> bool:
+        """Asynchronously check whether ``token`` is an unconsumed approved ticket for a tool call."""
+        return await self._run_gate_op(
+            partial(
+                self._sync.can_consume_call_approval,
+                token,
+                tool_name=tool_name,
+                arguments=arguments,
+                owner_id=owner_id,
+                scope=scope,
+            )
+        )
+
+    async def consume_call_approval(
+        self,
+        token: str | None,
+        *,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        owner_id: str | None = None,
+        scope: tuple[str, str, str] | None = None,
+    ) -> bool:
+        """Asynchronously verify and consume a single-use approved ticket for a specific tool call."""
+        return await self._run_gate_op(
+            partial(
+                self._sync.consume_call_approval,
+                token,
+                tool_name=tool_name,
+                arguments=arguments,
+                owner_id=owner_id,
+                scope=scope,
+            )
+        )
+
+    async def consume_call_approvals(
+        self,
+        approvals: Sequence[tuple[str, str, Mapping[str, Any], tuple[str, str, str] | None]],
+        *,
+        owner_id: str | None = None,
+    ) -> bool:
+        """Asynchronously verify and consume a batch of single-use approved tickets, all or nothing."""
+        return await self._run_gate_op(
+            partial(
+                self._sync.consume_call_approvals,
+                approvals,
+                owner_id=owner_id,
+            )
+        )
+
+    async def get_ticket(self, token: str) -> ConfirmationTicket | None:
+        """Asynchronously retrieve ticket details by token, transitioning expired tickets."""
+        return await self._run_gate_op(partial(self._sync.get_ticket, token))
+
+    @staticmethod
+    def arguments_equal(left: Any, right: Any) -> bool:
+        """Compare approved values recursively without Python cross-type scalar coercion."""
+        return SyncConfirmationGate.arguments_equal(left, right)
+
+    async def _run_gate_op[T](self, call: Callable[[], T]) -> T:
+        if not self._has_store:
+            return call()
+        return await anyio.to_thread.run_sync(call, abandon_on_cancel=False)
+
+
+class _StoredConfirmationRecord(msgspec.Struct, frozen=True, kw_only=True):
+    """Serialized confirmation ticket envelope persisted by a ConfirmationTicketStore."""
+
+    ticket: ConfirmationTicket
+    wildcard_payload: bool = False

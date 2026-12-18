@@ -7,6 +7,8 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from types import TracebackType
 from typing import Any, Self
 
+import msgspec
+
 from vertebra._vertebra import AsyncGcpTokenCache, AsyncHttpClient, GcpTokenSnapshot, ProviderHttpError
 from vertebra.agent.a2a.models import (
     TERMINAL_A2A_STATES,
@@ -26,12 +28,12 @@ from vertebra.agent.a2a.models import (
 )
 from vertebra.agent.a2a.policy import FileUriPolicy
 from vertebra.agent.agents import DEFAULT_AGENT_MODEL
-from vertebra.agent.core.validation import is_googleapis_https_url
+from vertebra.agent.core.validation import is_googleapis_https_url, validate_resource_segment
 from vertebra.agent.providers.types import ServiceTier
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 from vertebra.utils.validation import contains_control_or_whitespace
 
-__all__ = ("InteractionsApiTransport",)
+__all__ = ("InteractionsAPITransport",)
 
 _INTERACTION_STATUS_MAP: dict[str, TaskState] = {
     "completed": "completed",
@@ -51,7 +53,7 @@ _INTERACTION_STATUS_MAP: dict[str, TaskState] = {
 _MEDIA_BLOCK_TYPES: frozenset[str] = frozenset({"image", "audio", "video", "document", "file"})
 
 
-class InteractionsApiTransport:
+class InteractionsAPITransport:
     """Maps A2A 1.0 message and task operations onto the Gemini Interactions API."""
 
     def __init__(
@@ -69,17 +71,23 @@ class InteractionsApiTransport:
         service_tier: ServiceTier | None = None,
     ) -> None:
         if not model or not model.strip():
-            msg = "InteractionsApiTransport.model must be non-empty"
+            msg = "InteractionsAPITransport.model must be non-empty"
             raise ValueError(msg)
         if client is not None and client.follow_redirects:
-            msg = "InteractionsApiTransport requires an AsyncHttpClient with follow_redirects=False"
+            msg = "InteractionsAPITransport requires an AsyncHttpClient with follow_redirects=False"
             raise ValueError(msg)
         if vertexai is None:
             env_vertex = os.getenv("GOOGLE_GENAI_USE_ENTERPRISE", os.getenv("GOOGLE_GENAI_USE_VERTEXAI", ""))
             vertexai = bool(project or location or env_vertex.lower() in ("true", "1"))
         if vertexai:
-            project = project or os.getenv("GOOGLE_CLOUD_PROJECT")
-            location = location or os.getenv("GOOGLE_CLOUD_LOCATION") or "global"
+            raw_project = project or os.getenv("GOOGLE_CLOUD_PROJECT")
+            project = (
+                validate_resource_segment(raw_project, "InteractionsAPITransport.project")
+                if raw_project is not None and raw_project != ""
+                else None
+            )
+            raw_location = location or os.getenv("GOOGLE_CLOUD_LOCATION") or "global"
+            location = validate_resource_segment(raw_location, "InteractionsAPITransport.location")
         elif project is not None or location is not None:
             msg = "A Google Cloud project or location requires Vertex AI"
             raise ValueError(msg)
@@ -187,7 +195,11 @@ class InteractionsApiTransport:
                         stripped = raw_data.strip()
                         if not stripped or stripped == "[DONE]":
                             continue
-                        event_payload = decode_json(stripped)
+                        try:
+                            event_payload = decode_json(stripped)
+                        except msgspec.DecodeError as exc:
+                            msg = "Malformed JSON in Interactions API SSE frame"
+                            raise ValueError(msg) from exc
                         if not isinstance(event_payload, Mapping):
                             continue
                         kind = str(event_payload.get("event_type") or event_name or "")

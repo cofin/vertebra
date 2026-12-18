@@ -13,7 +13,7 @@ import pytest
 import vertebra.agent.live as live_pkg
 from vertebra import Vertebra, WebSocketDisconnect
 from vertebra.agent.agents import Agent
-from vertebra.agent.confirmation import CacheConfirmationStore, ConfirmationGate, ConfirmationTicket
+from vertebra.agent.confirmation import AsyncConfirmationGate, CacheConfirmationStore, ConfirmationTicket
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.identity import CallableIdentitySource, IdentityRequest
 from vertebra.agent.core.schema import Tool, ToolCall
@@ -73,7 +73,7 @@ class _FakeGeminiLiveUpstream:
         except (anyio.ClosedResourceError, anyio.EndOfStream):
             return
 
-    async def close(self) -> None:
+    async def aclose(self) -> None:
         """Mark the fake upstream closed and release all stream handles."""
         if self.closed:
             return
@@ -245,7 +245,7 @@ async def test_gemini_live_bridge_tool_call_dispatch_unknown_and_confirmation_ga
     registry = ToolRegistry()
     registry.register_tool(Tool(get_quote))
     order_tool = Tool(submit_order, requires_confirmation=True)
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     runtime = AgentRuntime(agent=Agent(name="trader", tools=(order_tool,)), confirmation_gate=gate)
 
     upstream_fail_closed = _FakeGeminiLiveUpstream()
@@ -287,7 +287,7 @@ async def test_gemini_live_bridge_tool_call_dispatch_unknown_and_confirmation_ga
         assert "Tool not found" in responses["call-missing"]["response"]["error"]
         assert responses["call-order"]["response"]["confirmationRequired"] is True
         pending_token = responses["call-order"]["response"]["confirmationToken"]
-        pending_ticket = gate.get_ticket(pending_token)
+        pending_ticket = await gate.get_ticket(pending_token)
         assert pending_ticket is not None
         assert pending_ticket.status == "pending"
         assert executed_orders == []
@@ -340,7 +340,7 @@ async def test_gemini_live_bridge_tool_call_dispatch_unknown_and_confirmation_ga
         denied_entry = denied_resp["toolResponse"]["functionResponses"][0]
         assert "rejected" in denied_entry["response"]["error"].lower()
         assert executed_orders == []
-        rejected_ticket = gate.get_ticket(seen_tickets[0].token)
+        rejected_ticket = await gate.get_ticket(seen_tickets[0].token)
         assert rejected_ticket is not None
         assert rejected_ticket.status == "rejected"
 
@@ -363,7 +363,7 @@ async def test_gemini_live_bridge_tool_call_dispatch_unknown_and_confirmation_ga
         approved_entry = approved_resp["toolResponse"]["functionResponses"][0]
         assert approved_entry["response"] == {"status": "filled", "symbol": "GOOG", "quantity": 3}
         assert executed_orders == [("GOOG", 3)]
-        consumed_ticket = gate.get_ticket(seen_tickets[1].token)
+        consumed_ticket = await gate.get_ticket(seen_tickets[1].token)
         assert consumed_ticket is not None
         assert consumed_ticket.status == "consumed"
 
@@ -869,10 +869,10 @@ class _CloseOrderTrackingUpstream(_FakeGeminiLiveUpstream):
         self._cancelled_calls = cancelled_calls
         self.cancelled_at_close: list[str] = []
 
-    async def close(self) -> None:
+    async def aclose(self) -> None:
         """Snapshot cancelled call ids right as upstream closes."""
         self.cancelled_at_close = list(self._cancelled_calls)
-        await super().close()
+        await super().aclose()
 
 
 @pytest.mark.parametrize(
@@ -966,7 +966,7 @@ async def test_live_confirmation_gate_uses_cache_tickets(
 ) -> None:
     """GeminiLiveBridge executes confirmation gates via async a* methods over CacheConfirmationStore."""
     store = CacheConfirmationStore()
-    gate = ConfirmationGate(store=store)
+    gate = AsyncConfirmationGate(store=store)
     invocations: list[str] = []
     seen_tickets: list[ConfirmationTicket] = []
     wrong_owner_results: list[bool] = []
@@ -983,9 +983,9 @@ async def test_live_confirmation_gate_uses_cache_tickets(
         _context: AgentContext,
     ) -> Literal["approve", "reject", "cancel"]:
         seen_tickets.append(ticket)
-        wrong_owner_results.append(await gate.aapprove(ticket.token, owner_id="default:bob"))
+        wrong_owner_results.append(await gate.approve(ticket.token, owner_id="default:bob"))
         if pre_approve_owner is not None:
-            owner_approved = await gate.aapprove(ticket.token, owner_id=f"default:{pre_approve_owner}")
+            owner_approved = await gate.approve(ticket.token, owner_id=f"default:{pre_approve_owner}")
             assert owner_approved is True
         return decision
 
@@ -1037,13 +1037,13 @@ async def test_live_confirmation_gate_uses_cache_tickets(
         assert len(seen_tickets) == 1
         issued_ticket = seen_tickets[0]
         assert issued_ticket.owner_id == "default:alice"
-        persisted = await gate.aget_ticket(issued_ticket.token)
+        persisted = await gate.get_ticket(issued_ticket.token)
         assert persisted is not None
         assert persisted.status == expected_status
 
         if decision == "approve":
             assert entry["response"] == {"transferred": True, "account": "acct-1", "amount": 50}
-            replay_consumed = await gate.aconsume_call_approval(
+            replay_consumed = await gate.consume_call_approval(
                 issued_ticket.token,
                 tool_name="transfer_funds",
                 arguments={"account": "acct-1", "amount": 50},

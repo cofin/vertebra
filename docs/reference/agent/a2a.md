@@ -51,7 +51,7 @@ implements for event-driven streams, replay buffer cleanup, and indexed listing.
       members: false
       show_bases: false
 
-::: vertebra.agent.a2a.interactions.InteractionsApiTransport
+::: vertebra.agent.a2a.interactions.InteractionsAPITransport
     options:
       heading_level: 4
       members: false

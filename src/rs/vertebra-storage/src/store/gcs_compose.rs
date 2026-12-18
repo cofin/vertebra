@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
@@ -21,6 +23,18 @@ pub(super) const DEFAULT_GCS_BASE_URL: &str = "https://storage.googleapis.com";
 
 /// Process-wide sequence that makes GCS compose temporary names unique per call.
 static COMPOSE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Build a collision-resistant tag combining PID, OS-seeded random entropy, and monotonic sequence.
+///
+/// Including per-call OS randomness from [`RandomState`] prevents temporary compose object
+/// collisions across concurrent containers sharing PID `1`.
+fn compose_unique_tag() -> String {
+    let pid = std::process::id();
+    let seq = COMPOSE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nonce_hi = RandomState::new().hash_one((pid, seq));
+    let nonce_lo = RandomState::new().hash_one((seq, pid));
+    format!("{pid:x}-{nonce_hi:016x}{nonce_lo:016x}-{seq:012x}")
+}
 
 static GCS_LOOPBACK_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     build_http_client(
@@ -200,11 +214,7 @@ impl ObjectStoreEngine {
         let composed = async {
             let mut level = sources;
             if level.len() > GCS_COMPOSE_MAX_SOURCES {
-                let unique = format!(
-                    "{:x}{:012x}",
-                    std::process::id(),
-                    COMPOSE_SEQ.fetch_add(1, Ordering::Relaxed)
-                );
+                let unique = compose_unique_tag();
                 while level.len() > GCS_COMPOSE_MAX_SOURCES {
                     let mut next =
                         Vec::with_capacity(level.len().div_ceil(GCS_COMPOSE_MAX_SOURCES));
@@ -223,6 +233,9 @@ impl ObjectStoreEngine {
             }
             let response =
                 Self::gcs_compose_call(ctx, &level, dst, content_type.as_deref()).await?;
+            // GCS JSON-API `compose` returns an opaque base64 ETag that is incompatible with the
+            // XML-API `If-Match` ETag format used by `object_store` (`head`/`put_opts`); fetch
+            // canonical XML-API metadata via `head(dst)` and fall back to JSON `content_type`.
             let mut meta = self.head(dst).await?;
             if meta.content_type.is_none() {
                 meta.content_type = response.content_type;
@@ -772,5 +785,22 @@ mod tests {
             timeouts,
         )
         .expect("strict GcsComposeContext accepts custom timeouts");
+    }
+
+    #[test]
+    fn compose_unique_tag_includes_random_nonce_beyond_pid_and_seq() {
+        let a = compose_unique_tag();
+        let b = compose_unique_tag();
+        assert_ne!(a, b);
+        let parts_a: Vec<&str> = a.split('-').collect();
+        let parts_b: Vec<&str> = b.split('-').collect();
+        assert_eq!(parts_a.len(), 3);
+        assert_eq!(parts_b.len(), 3);
+        assert_eq!(parts_a[1].len(), 32);
+        assert_eq!(parts_b[1].len(), 32);
+        assert_ne!(
+            parts_a[1], parts_b[1],
+            "each compose call must carry a distinct 128-bit random nonce"
+        );
     }
 }

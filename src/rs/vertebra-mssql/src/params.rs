@@ -572,8 +572,272 @@ pub fn rewrite_named_mssql_placeholders(
     Ok((final_sql, ordered_params))
 }
 
-fn is_tsql_ident_continue(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'#' | b'@')
+fn is_tsql_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$' | '#' | '@')
+}
+
+fn skip_quoted_or_comment(sql: &str, i: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let b = bytes[i];
+    if b == b'\'' || b == b'"' {
+        let quote = b as char;
+        let mut cur = i + 1;
+        while cur < len {
+            let c = sql[cur..].chars().next().unwrap();
+            cur += c.len_utf8();
+            if c == quote {
+                if cur < len && bytes[cur] == b {
+                    cur += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        return Some(cur);
+    }
+    if b == b'[' {
+        let mut cur = i + 1;
+        while cur < len {
+            let c = sql[cur..].chars().next().unwrap();
+            cur += c.len_utf8();
+            if c == ']' {
+                if cur < len && bytes[cur] == b']' {
+                    cur += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        return Some(cur);
+    }
+    if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+        let mut cur = i + 2;
+        while cur < len && bytes[cur] != b'\n' {
+            let c = sql[cur..].chars().next().unwrap();
+            cur += c.len_utf8();
+        }
+        return Some(cur);
+    }
+    if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+        let mut cur = i + 2;
+        let mut depth = 1usize;
+        while cur < len && depth > 0 {
+            if bytes[cur] == b'/' && cur + 1 < len && bytes[cur + 1] == b'*' {
+                cur += 2;
+                depth += 1;
+            } else if bytes[cur] == b'*' && cur + 1 < len && bytes[cur + 1] == b'/' {
+                cur += 2;
+                depth -= 1;
+            } else {
+                let c = sql[cur..].chars().next().unwrap();
+                cur += c.len_utf8();
+            }
+        }
+        return Some(cur);
+    }
+    None
+}
+
+fn skip_ws_and_comments(sql: &str, mut i: usize) -> usize {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ((b == b'-' && i + 1 < len && bytes[i + 1] == b'-')
+            || (b == b'/' && i + 1 < len && bytes[i + 1] == b'*'))
+            && let Some(next) = skip_quoted_or_comment(sql, i)
+        {
+            i = next;
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+fn starts_with_tsql_assign_op(sql: &str, pos: usize) -> bool {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    if pos >= len {
+        return false;
+    }
+    match bytes[pos] {
+        b'=' => bytes.get(pos + 1).copied() != Some(b'='),
+        b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'^' | b'|' => {
+            bytes.get(pos + 1).copied() == Some(b'=')
+        }
+        _ => false,
+    }
+}
+
+/// Collect lowercase T-SQL local variable names (without leading `@`) declared via `DECLARE @var`
+/// or assigned as L-values via `SET @var =` / `SELECT @var =`.
+fn collect_tsql_local_vars(sql: &str) -> std::collections::HashSet<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ClauseState {
+        Other,
+        InDeclare { expect_var: bool },
+        AfterSet,
+        InSelectList,
+    }
+
+    let mut vars = std::collections::HashSet::new();
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut paren_depth = 0usize;
+    let mut clause = ClauseState::Other;
+
+    while i < len {
+        if let Some(next) = skip_quoted_or_comment(sql, i) {
+            i = next;
+            continue;
+        }
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if paren_depth > 0 {
+            let c = sql[i..].chars().next().unwrap();
+            i += c.len_utf8();
+            continue;
+        }
+        if b == b';' {
+            clause = ClauseState::Other;
+            i += 1;
+            continue;
+        }
+        if b == b',' {
+            if matches!(clause, ClauseState::InDeclare { .. }) {
+                clause = ClauseState::InDeclare { expect_var: true };
+            }
+            i += 1;
+            continue;
+        }
+        let c = sql[i..].chars().next().unwrap();
+        if c == '@' {
+            let start = i;
+            i += 1;
+            while i < len {
+                let nc = sql[i..].chars().next().unwrap();
+                if is_tsql_ident_char(nc) {
+                    i += nc.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let token = &sql[start..i];
+            let is_local = token.len() > 1 && !token.starts_with("@@");
+            match clause {
+                ClauseState::InDeclare { expect_var: true } => {
+                    if is_local {
+                        vars.insert(token[1..].to_ascii_lowercase());
+                        clause = ClauseState::InDeclare { expect_var: false };
+                    } else {
+                        clause = ClauseState::Other;
+                    }
+                }
+                ClauseState::AfterSet => {
+                    let after = skip_ws_and_comments(sql, i);
+                    if is_local && starts_with_tsql_assign_op(sql, after) {
+                        vars.insert(token[1..].to_ascii_lowercase());
+                    }
+                    clause = ClauseState::Other;
+                }
+                ClauseState::InSelectList => {
+                    let after = skip_ws_and_comments(sql, i);
+                    if is_local && starts_with_tsql_assign_op(sql, after) {
+                        vars.insert(token[1..].to_ascii_lowercase());
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' {
+            let start = i;
+            i += c.len_utf8();
+            while i < len {
+                let nc = sql[i..].chars().next().unwrap();
+                if is_tsql_ident_char(nc) {
+                    i += nc.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let word = &sql[start..i];
+            if word.eq_ignore_ascii_case("DECLARE") {
+                clause = ClauseState::InDeclare { expect_var: true };
+            } else if word.eq_ignore_ascii_case("SET") {
+                if !matches!(clause, ClauseState::InDeclare { .. }) {
+                    clause = ClauseState::AfterSet;
+                }
+            } else if word.eq_ignore_ascii_case("SELECT") {
+                clause = ClauseState::InSelectList;
+            } else if matches!(
+                clause,
+                ClauseState::AfterSet | ClauseState::InDeclare { expect_var: true }
+            ) || matches!(
+                word.to_ascii_uppercase().as_str(),
+                "FROM"
+                    | "WHERE"
+                    | "GROUP"
+                    | "HAVING"
+                    | "ORDER"
+                    | "UNION"
+                    | "EXCEPT"
+                    | "INTERSECT"
+                    | "INTO"
+                    | "FOR"
+                    | "OPTION"
+                    | "VALUES"
+                    | "INSERT"
+                    | "UPDATE"
+                    | "DELETE"
+                    | "MERGE"
+                    | "IF"
+                    | "WHILE"
+                    | "BEGIN"
+                    | "END"
+                    | "RETURN"
+                    | "EXEC"
+                    | "EXECUTE"
+                    | "CREATE"
+                    | "ALTER"
+                    | "DROP"
+                    | "WITH"
+                    | "PRINT"
+                    | "THROW"
+                    | "RAISERROR"
+                    | "COMMIT"
+                    | "ROLLBACK"
+                    | "SAVE"
+                    | "GO"
+            ) {
+                clause = ClauseState::Other;
+            }
+            continue;
+        }
+        i += c.len_utf8();
+    }
+
+    vars
 }
 
 /// Inline [`MssqlParam::Null(None)`] placeholders as untyped SQL `NULL` literals and compact
@@ -587,6 +851,8 @@ pub fn inline_null_params(sql: &str, params: &[MssqlParam]) -> (String, Vec<Mssq
     if !params.iter().any(|p| matches!(p, MssqlParam::Null(None))) {
         return (sql.to_string(), params.to_vec());
     }
+
+    let local_vars = collect_tsql_local_vars(sql);
 
     let mut compacted = Vec::with_capacity(params.len());
     let mut remap: Vec<Option<usize>> = Vec::with_capacity(params.len());
@@ -605,93 +871,14 @@ pub fn inline_null_params(sql: &str, params: &[MssqlParam]) -> (String, Vec<Mssq
     let mut i = 0;
 
     while i < len {
+        if let Some(next) = skip_quoted_or_comment(sql, i) {
+            out.push_str(&sql[i..next]);
+            i = next;
+            continue;
+        }
         let b = bytes[i];
-        if b == b'\'' {
-            out.push('\'');
-            i += 1;
-            while i < len {
-                let c = sql[i..].chars().next().unwrap();
-                out.push(c);
-                i += c.len_utf8();
-                if c == '\'' {
-                    if i < len && bytes[i] == b'\'' {
-                        out.push('\'');
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        if b == b'"' {
-            out.push('"');
-            i += 1;
-            while i < len {
-                let c = sql[i..].chars().next().unwrap();
-                out.push(c);
-                i += c.len_utf8();
-                if c == '"' {
-                    if i < len && bytes[i] == b'"' {
-                        out.push('"');
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        if b == b'[' {
-            out.push('[');
-            i += 1;
-            while i < len {
-                let c = sql[i..].chars().next().unwrap();
-                out.push(c);
-                i += c.len_utf8();
-                if c == ']' {
-                    if i < len && bytes[i] == b']' {
-                        out.push(']');
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
-            while i < len && bytes[i] != b'\n' {
-                let c = sql[i..].chars().next().unwrap();
-                out.push(c);
-                i += c.len_utf8();
-            }
-            continue;
-        }
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            out.push_str("/*");
-            i += 2;
-            let mut depth = 1usize;
-            while i < len && depth > 0 {
-                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-                    out.push_str("/*");
-                    i += 2;
-                    depth += 1;
-                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
-                    out.push_str("*/");
-                    i += 2;
-                    depth -= 1;
-                } else {
-                    let c = sql[i..].chars().next().unwrap();
-                    out.push(c);
-                    i += c.len_utf8();
-                }
-            }
-            continue;
-        }
         if b == b'@'
-            && (i == 0
-                || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'@')))
+            && !sql[..i].chars().next_back().is_some_and(is_tsql_ident_char)
             && i + 2 < len
             && matches!(bytes[i + 1], b'P' | b'p')
             && bytes[i + 2].is_ascii_digit()
@@ -701,8 +888,10 @@ pub fn inline_null_params(sql: &str, params: &[MssqlParam]) -> (String, Vec<Mssq
             while end < len && bytes[end].is_ascii_digit() {
                 end += 1;
             }
-            if (end == len || !is_tsql_ident_continue(bytes[end]))
+            let next_is_ident = sql[end..].chars().next().is_some_and(is_tsql_ident_char);
+            if !next_is_ident
                 && let Ok(idx) = sql[i + 2..end].parse::<usize>()
+                && !local_vars.contains(&format!("p{idx}"))
                 && let Some(target) = idx.checked_sub(1).and_then(|pos| remap.get(pos))
             {
                 match target {
@@ -864,5 +1053,48 @@ mod tests {
         assert_eq!(unchanged_sql, "INSERT INTO blobs (payload) VALUES (@P1)");
         assert_eq!(unchanged_params.len(), 1);
         assert!(matches!(&unchanged_params[0], MssqlParam::Bytes(b) if b == &[1, 2, 3]));
+    }
+
+    #[test]
+    fn inline_null_params_respects_unicode_and_tsql_ident_boundaries() {
+        let (sql, params) = inline_null_params(
+            "SELECT café@p1, foo$@P1, bar#@P1, @P1é, @P1, @P2",
+            &[MssqlParam::null(), MssqlParam::I64(42)],
+        );
+        assert_eq!(sql, "SELECT café@p1, foo$@P1, bar#@P1, @P1é, NULL, @P1");
+        assert_eq!(params.len(), 1);
+        assert!(matches!(params[0], MssqlParam::I64(42)));
+    }
+
+    #[test]
+    fn inline_null_params_preserves_declared_and_assigned_tsql_local_variables() {
+        let (decl_sql, decl_params) = inline_null_params(
+            "DECLARE @p1 INT = 1, @p3 DECIMAL(10, 2); SET @p1 = 2; SELECT @p1, @P2, @P3",
+            &[MssqlParam::null(), MssqlParam::null(), MssqlParam::null()],
+        );
+        assert_eq!(
+            decl_sql,
+            "DECLARE @p1 INT = 1, @p3 DECIMAL(10, 2); SET @p1 = 2; SELECT @p1, NULL, @P3"
+        );
+        assert!(decl_params.is_empty());
+
+        let (set_sql, set_params) = inline_null_params(
+            "SET @p1 = @P2; SELECT @p1",
+            &[MssqlParam::null(), MssqlParam::null()],
+        );
+        assert_eq!(set_sql, "SET @p1 = NULL; SELECT @p1");
+        assert!(set_params.is_empty());
+
+        let (select_assign_sql, _) = inline_null_params(
+            "SELECT @p1 = col FROM t WHERE id = @P2",
+            &[MssqlParam::null(), MssqlParam::null()],
+        );
+        assert_eq!(select_assign_sql, "SELECT @p1 = col FROM t WHERE id = NULL");
+
+        let (where_cmp_sql, _) = inline_null_params(
+            "UPDATE t SET col = @P1 WHERE @p1 = @P2",
+            &[MssqlParam::null(), MssqlParam::I64(5)],
+        );
+        assert_eq!(where_cmp_sql, "UPDATE t SET col = NULL WHERE NULL = @P1");
     }
 }

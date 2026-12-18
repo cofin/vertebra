@@ -26,6 +26,8 @@ pub mod broker_capsule;
 pub mod civil;
 #[cfg(feature = "transport")]
 pub mod connection;
+#[cfg(feature = "test-support")]
+pub mod dbrpc_test_codec;
 #[cfg(feature = "dialer")]
 pub mod dialer;
 #[cfg(feature = "codecs-duckdb")]

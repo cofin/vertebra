@@ -63,10 +63,10 @@ sources:
     resource: repo:src/rs/vertebra-bundler/src/bundler.rs::Bundler
     title: "Multi-file Oxc Bundler.build implementation"
   - id: src-bundler-resolver-rs
-    resource: repo:src/rs/vertebra-bundler/src/resolver.rs::ModuleResolver
+    resource: repo:src/rs/vertebra-bundler/src/resolver/mod.rs::ModuleResolver
     title: "ModuleResolver graph resolution for relative, alias, tsconfig, and node_modules imports"
   - id: src-bundler-linker-rs
-    resource: repo:src/rs/vertebra-bundler/src/linker.rs::link_module_graph
+    resource: repo:src/rs/vertebra-bundler/src/linker/mod.rs::link_module_graph
     title: "ESM/CJS/JSON module-graph linker and combined source map generator"
   - id: src-bundler-pyi
     resource: repo:src/py/vertebra/_bundler.pyi
@@ -156,7 +156,7 @@ The frontend surface spans the [`_bundler`](../../../../../src/rs/vertebra-bundl
 
 | Symbol | Python import | Responsibility |
 | --- | --- | --- |
-| `Bundler`, `BundleConfig`, `BundleEntrySpec`, `BundleDevConfig`, `BundleResult`, `BundleOutput` | `vertebra.build` (lazy facade over `vertebra._bundler`) | Multi-file Oxc bundler (`Bundler(config, dev_config=...).build()`) supporting single-entry and multi-entry `BundleEntrySpec` targets (`"browser"`, `"service-worker"`, `"worker"`). [`ModuleResolver`](../../../../../src/rs/vertebra-bundler/src/resolver.rs)[^src-bundler-resolver-rs] and [`link_module_graph`](../../../../../src/rs/vertebra-bundler/src/linker.rs)[^src-bundler-linker-rs] resolve relative, `tsconfig.json`, `aliases`, and `node_modules` ESM/CJS/JSON graphs, preserve `external` specifiers, emit combined `.js.map` source maps, and write `AssetManifest`-compatible `manifest.json` with SHA-256 `integrity` hashes; also manages dev watching (`start_dev`/`stop_dev`/`poll_events`). |
+| `Bundler`, `BundleConfig`, `BundleEntrySpec`, `BundleDevConfig`, `BundleResult`, `BundleOutput` | `vertebra.build` (lazy facade over `vertebra._bundler`) | Multi-file Oxc bundler (`Bundler(config, dev_config=...).build()`) supporting single-entry and multi-entry `BundleEntrySpec` targets (`"browser"`, `"service-worker"`, `"worker"`). [`ModuleResolver`](../../../../../src/rs/vertebra-bundler/src/resolver/mod.rs)[^src-bundler-resolver-rs] and [`link_module_graph`](../../../../../src/rs/vertebra-bundler/src/linker/mod.rs)[^src-bundler-linker-rs] resolve relative, `tsconfig.json`, `aliases`, and `node_modules` ESM/CJS/JSON graphs, preserve `external` specifiers, emit combined `.js.map` source maps, and write `AssetManifest`-compatible `manifest.json` with SHA-256 `integrity` hashes; also manages dev watching (`start_dev`/`stop_dev`/`poll_events`). |
 | `SourceWatcher` (`SourceWatcherHandle`), `HmrEvent` | `vertebra.build` (`HmrEvent` Rust-internal) | Debounced file watcher; Python drains changed paths with `poll_events(timeout_ms=None)`. |
 | `SSRPool`, `SSRResult` | `_bundler` only (wrapped by `vertebra.framework.frontend.ssr`) | QuickJS slot pool, fixed 60 s render cache, generation-based reload, `PoolExhausted` when all slots are busy. |
 | `TypeDeclarationGenerator`, `minify_css` | `vertebra.build` | `.d.ts` isolated declaration emission and CSS comment/whitespace minification. |
@@ -231,8 +231,8 @@ Provenance sources: [^src-bundler-pyi], [^src-build-orchestrator-py], [^src-buil
 
 [^src-vertebra-bundler-src-lib-rs]: `src/rs/vertebra-bundler/src/lib.rs` — Rust implementation module (src/rs/vertebra-bundler/src/lib.rs).
 [^src-bundler-rs]: `src/rs/vertebra-bundler/src/bundler.rs::Bundler` — Multi-file Oxc `Bundler.build` implementation.
-[^src-bundler-resolver-rs]: `src/rs/vertebra-bundler/src/resolver.rs::ModuleResolver` — Relative, alias, `tsconfig.json`, and `node_modules` graph resolution.
-[^src-bundler-linker-rs]: `src/rs/vertebra-bundler/src/linker.rs::link_module_graph` — ESM/CJS/JSON module-graph linker and combined source map generator.
+[^src-bundler-resolver-rs]: `src/rs/vertebra-bundler/src/resolver/mod.rs::ModuleResolver` — Relative, alias, `tsconfig.json`, and `node_modules` graph resolution.
+[^src-bundler-linker-rs]: `src/rs/vertebra-bundler/src/linker/mod.rs::link_module_graph` — ESM/CJS/JSON module-graph linker and combined source map generator.
 [^src-bundler-pyi]: `src/py/vertebra/_bundler.pyi` — Python implementation module (src/py/vertebra/_bundler.pyi).
 [^src-build-init-py]: `src/py/vertebra/build/__init__.py` — Python implementation module (src/py/vertebra/build/__init__.py).
 [^src-build-config-py]: `src/py/vertebra/build/config.py` — Python implementation module (src/py/vertebra/build/config.py).

@@ -267,4 +267,39 @@ describe("WebMCP confirmation round trips under jsdom", () => {
     expect(authHeaders).toEqual([expectedAuth]);
     handle.dispose();
   });
+
+  it("strips caller headers on cross-origin confirmationEndpoint unless origin is in trustedOrigins", async () => {
+    for (const trustedOrigins of [undefined, ["https://confirm.example"]]) {
+      const recordedConfirmations: Array<{ url: string; auth: string | null }> = [];
+      const handle = await registerWebMCPTools(MANIFEST, {
+        modelContext: null,
+        headers: { Authorization: "Bearer test-token-placeholder" },
+        confirmationEndpoint: "https://confirm.example/confirm/{token}",
+        ...(trustedOrigins !== undefined ? { trustedOrigins } : {}),
+        onConfirm: () => true,
+        fetchImpl: async (input, init) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          const body = String(init?.body ?? "");
+          if (url.startsWith("https://confirm.example/")) {
+            recordedConfirmations.push({
+              url,
+              auth: new Headers(init?.headers).get("authorization"),
+            });
+            return Response.json({ status: "ok" });
+          }
+          return challengeThenResult(body);
+        },
+      });
+
+      const out = await handle.tools[0]?.execute({ id: 7 });
+      expect(out).toEqual({ deleted: true });
+      expect(recordedConfirmations).toEqual([
+        {
+          url: `https://confirm.example/confirm/${TOKEN}`,
+          auth: trustedOrigins ? "Bearer test-token-placeholder" : null,
+        },
+      ]);
+      handle.dispose();
+    }
+  });
 });

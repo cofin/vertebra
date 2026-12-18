@@ -865,9 +865,7 @@ class PostmarkEmailTransport(_RetryableRestTransport):
                     "ContentType": att.content_type,
                 }
                 if att.content_id:
-                    content_id = att.content_id.strip()
-                    if content_id.startswith("<") and content_id.endswith(">"):
-                        content_id = content_id[1:-1].strip()
+                    content_id = _strip_content_id_brackets(att.content_id)
                     if content_id:
                         if not content_id.lower().startswith("cid:"):
                             content_id = f"cid:{content_id}"
@@ -945,16 +943,23 @@ class BrevoEmailTransport(_RetryableRestTransport):
             payload["htmlContent"] = message.html_body
         if message.headers:
             payload["headers"] = dict(message.headers)
+        if message.metadata:
+            payload["params"] = dict(message.metadata)
         if message.tags:
             payload["tags"] = [f"{k}:{v}" for k, v in message.tags.items()]
         if message.attachments:
-            payload["attachment"] = [
-                {
+            attachments_payload: list[dict[str, str]] = []
+            for att in message.attachments:
+                entry: dict[str, str] = {
                     "name": att.filename,
                     "content": base64.b64encode(att.content).decode("ascii"),
                 }
-                for att in message.attachments
-            ]
+                if att.content_id:
+                    cleaned_cid = _strip_content_id_brackets(att.content_id)
+                    if cleaned_cid:
+                        entry["contentId"] = cleaned_cid
+                attachments_payload.append(entry)
+            payload["attachment"] = attachments_payload
         return payload
 
 
@@ -1048,10 +1053,11 @@ class SparkPostEmailTransport(_RetryableRestTransport):
             inline_payload: list[dict[str, str]] = []
             for att in message.attachments:
                 encoded = base64.b64encode(att.content).decode("ascii")
-                if att.content_id:
+                cleaned_cid = _strip_content_id_brackets(att.content_id) if att.content_id else ""
+                if cleaned_cid:
                     inline_payload.append(
                         {
-                            "name": att.content_id,
+                            "name": cleaned_cid,
                             "type": att.content_type,
                             "data": encoded,
                         }
@@ -1078,3 +1084,11 @@ class SparkPostEmailTransport(_RetryableRestTransport):
         if message.tags:
             payload["tags"] = [f"{k}:{v}" for k, v in message.tags.items()]
         return payload
+
+
+def _strip_content_id_brackets(raw: str) -> str:
+    """Trim whitespace and surrounding angle brackets from an attachment Content-ID."""
+    cleaned = raw.strip()
+    if cleaned.startswith("<") and cleaned.endswith(">"):
+        return cleaned[1:-1].strip()
+    return cleaned

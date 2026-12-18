@@ -168,7 +168,7 @@ class SybaseLitestarStore(AdapterLitestarStore):
         return f"DELETE FROM {sybase_table_ref(self._table_name)} WHERE session_id = ?", (key,)
 
     def _delete_all_query(self) -> tuple[str, tuple[Any, ...]]:
-        return f"TRUNCATE TABLE {sybase_table_ref(self._table_name)}", ()
+        return f"DELETE FROM {sybase_table_ref(self._table_name)}", ()
 
     def _exists_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
         table_ref = sybase_table_ref(self._table_name)

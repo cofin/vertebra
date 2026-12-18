@@ -24,7 +24,15 @@ __all__ = ("MongoDBQueueBackend",)
 class MongoDBQueueBackend(_SqlQueueBackendBase):
     """MongoDB task queue backend using atomic findOneAndUpdate over native stores."""
 
-    __slots__ = ("_claim_id", "_config", "_mongodb_config", "_store", "_sync_store")
+    __slots__ = (
+        "_claim_id",
+        "_config",
+        "_mongodb_config",
+        "_owned_driver",
+        "_owned_sync_driver",
+        "_store",
+        "_sync_store",
+    )
 
     _async_store_label = "AsyncMongoDBQueueStore"
     _sync_store_label = "SyncMongoDBQueueStore"
@@ -44,6 +52,8 @@ class MongoDBQueueBackend(_SqlQueueBackendBase):
         self._config = config or QueueConfig()
         self._claim_id = make_claim_id(self._config.consumer_name)
         self._mongodb_config = mongodb_config
+        self._owned_driver: AsyncMongoDBDriver | None = None
+        self._owned_sync_driver: SyncMongoDBDriver | None = None
         if store is not None or sync_store is not None:
             self._store: AsyncMongoDBQueueStore | None = store
             self._sync_store: SyncMongoDBQueueStore | None = sync_store
@@ -63,6 +73,8 @@ class MongoDBQueueBackend(_SqlQueueBackendBase):
             resolved_cfg = self._mongodb_config or MongoDBConfig.from_url(dsn)
             async_drv = AsyncMongoDBDriver(resolved_cfg)
             sync_drv = SyncMongoDBDriver(resolved_cfg)
+            self._owned_driver = async_drv
+            self._owned_sync_driver = sync_drv
             self._store = AsyncMongoDBQueueStore(async_drv)
             self._sync_store = SyncMongoDBQueueStore(sync_drv)
 
@@ -80,3 +92,14 @@ class MongoDBQueueBackend(_SqlQueueBackendBase):
     def sync_store(self) -> SyncMongoDBQueueStore | None:
         """Active synchronous native MongoDB queue store, or ``None`` if unset."""
         return self._sync_store
+
+    async def close(self) -> None:
+        """Close MongoDB drivers owned by this backend, leaving caller-owned resources open."""
+        owned = self._owned_driver
+        owned_sync = self._owned_sync_driver
+        self._owned_driver = None
+        self._owned_sync_driver = None
+        if owned is not None:
+            await owned.close()
+        if owned_sync is not None:
+            owned_sync.close()

@@ -579,3 +579,25 @@ async def test_mysql_queue_store_rejects_non_positive_limits(bad_limit: int) -> 
         await async_store.cleanup_terminal(before_ms=1000, limit=bad_limit)
     with pytest.raises(ValueError, match="limit"):
         await async_store.expire_overdue(now_ms=1000, limit=bad_limit)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mysql_queue_store_cancel_task_and_reserve_identity_race_exhaustion(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify cancel_task SQL respects include_running and reserve_identity raises when delete-race exhausts."""
+    drv = _QUEUE_DRIVER_FAKES[mode]()
+    store = _QUEUE_STORE_CLASSES[mode](cast("Any", drv))
+
+    drv.affected_rows = 1
+    assert await settle(mode, store.cancel_task("my-1", include_running=False)) is True
+    assert "AND status = 'ready'" in drv.executed[-1][0]
+
+    assert await settle(mode, store.cancel_task("my-1", include_running=True)) is True
+    assert "AND status IN ('ready', 'claimed')" in drv.executed[-1][0]
+
+    drv.affected_rows = 0
+    drv.select_rows = []
+    with pytest.raises(RuntimeError, match="Failed to resolve identity reservation"):
+        await settle(mode, store.reserve_identity("race-my", job_id="j-1", task_name="t.run", ttl_seconds=60.0))

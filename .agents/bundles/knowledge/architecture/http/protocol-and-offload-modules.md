@@ -65,7 +65,7 @@ sources:
     resource: repo:src/rs/vertebra-http/src/dispatcher/streams.rs::ResponseStreamRegistry
     title: "Response stream registry and close sink"
   - id: src-vertebra-core-src-transport-ring-pair-rs
-    resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs::ClosedStreamRing
+    resource: repo:src/rs/vertebra-core/src/transport/ring_pair/control.rs::ClosedStreamRing
     title: "Per-worker closed-stream ring"
   - id: src-vertebra-http-src-lib-rs
     resource: repo:src/rs/vertebra-http/src/lib.rs
@@ -201,7 +201,7 @@ sources:
 
 | Topology | Path to the producer |
 | --- | --- |
-| SHM | `ShmDispatcher` installs the sink at construction. It pushes the id onto the worker's [`ClosedStreamRing`](../../../../../src/rs/vertebra-core/src/transport/ring_pair.rs)[^src-vertebra-core-src-transport-ring-pair-rs] (`RingPair::push_closed_stream`), a single-producer single-consumer ring of `1,024` ids placed after the request ring layout in the request region, so it needs no extra descriptor. A full ring keeps the id in a backlog of at most `CLOSED_STREAM_PENDING_LIMIT` (`4,096`, oldest dropped) that `sweep_expired` retries every second. `reclaim` resets the ring when a worker exits. |
+| SHM | `ShmDispatcher` installs the sink at construction. It pushes the id onto the worker's [`ClosedStreamRing`](../../../../../src/rs/vertebra-core/src/transport/ring_pair/control.rs)[^src-vertebra-core-src-transport-ring-pair-rs] (`RingPair::push_closed_stream`), a single-producer single-consumer ring of `1,024` ids placed after the request ring layout in the request region, so it needs no extra descriptor. A full ring keeps the id in a backlog of at most `CLOSED_STREAM_PENDING_LIMIT` (`4,096`, oldest dropped) that `sweep_expired` retries every second. `reclaim` resets the ring when a worker exits. |
 | Embedded | No sink. The worker submits a zero-body `STREAMING` frame, which `deliver_blocking` answers with `Closed` once the receiver is gone and otherwise ignores. |
 
 Workers read the notice through `vertebra-py/src/transport/mod.rs::closed_streams`: SHM `stream_closed` drains the ring under one mutex into a set of ids that `GrpcResponseStream` registered and discards the rest; `submit_stream_frames_inner` refuses a reported id. A route that never creates a `GrpcResponseStream` touches no ring or lock, because a live-stream counter is checked first.
@@ -281,7 +281,7 @@ Additional domain-specific modules:
 [^src-vertebra-http-src-webtransport-rs]: `src/rs/vertebra-http/src/webtransport.rs` — Rust implementation module (src/rs/vertebra-http/src/webtransport.rs).
 [^src-vertebra-core-src-logger-rs]: `src/rs/vertebra-core/src/logger.rs` — Rust implementation module (src/rs/vertebra-core/src/logger.rs).
 [^src-vertebra-http-src-dispatcher-streams-rs]: `src/rs/vertebra-http/src/dispatcher/streams.rs::ResponseStreamRegistry` — response stream registry and close sink.
-[^src-vertebra-core-src-transport-ring-pair-rs]: `src/rs/vertebra-core/src/transport/ring_pair.rs::ClosedStreamRing` — per-worker closed-stream ring.
+[^src-vertebra-core-src-transport-ring-pair-rs]: `src/rs/vertebra-core/src/transport/ring_pair/control.rs::ClosedStreamRing` — per-worker closed-stream ring.
 [^src-vertebra-http-src-zpages-rs]: `src/rs/vertebra-http/src/zpages.rs` — Rust implementation module (src/rs/vertebra-http/src/zpages.rs).
 [^ws-state]: `src/rs/vertebra-http/src/server.rs::ServerState` — Native WebSocket mount table.
 [^client-cert]: `src/rs/vertebra-http/src/tls.rs` — Peer certificates and trusted forwarding.

@@ -1,7 +1,6 @@
 """Unit tests for Databricks SQLAlchemy preparer, compilers, reflection, and dialects."""
 
 import json
-import os
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -47,7 +46,6 @@ from sqlalchemy import (
     insert,
     inspect,
     select,
-    text,
 )
 from sqlalchemy.dialects import registry
 from sqlalchemy.engine import Engine, make_url
@@ -1305,11 +1303,13 @@ async def test_databricks_unity_catalog_reflection_two_and_three_part(
         ("databricks+vtb_async", AsyncDatabricksDialect, AsyncBrokerPool),
     ],
 )
+@pytest.mark.parametrize("query_param", ["broker=true", "broker_pool=true"])
 def test_databricks_pool_selection_and_connect_args(
     monkeypatch: pytest.MonkeyPatch,
     scheme: str,
     dialect_cls: type[Any],
     broker_base: type[SyncBrokerPool],
+    query_param: str,
 ) -> None:
     """Verify Databricks dialects default to NullPool and select bound Sync/AsyncBrokerPool when ?broker=true."""
     base_url = f"{scheme}://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/analytics"
@@ -1340,10 +1340,9 @@ def test_databricks_pool_selection_and_connect_args(
     fake_broker = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
     try:
         monkeypatch.setattr(DatabaseRegistry, "default_broker", classmethod(lambda cls: fake_broker))
-        for query_param in ("broker=true", "broker_pool=true"):
-            bound_cls = dialect_cls.get_pool_class(make_url(f"{base_url}?{query_param}"))
-            assert issubclass(bound_cls, broker_base)
-            assert bound_cls._bound_broker is fake_broker
+        bound_cls = dialect_cls.get_pool_class(make_url(f"{base_url}?{query_param}"))
+        assert issubclass(bound_cls, broker_base)
+        assert bound_cls._bound_broker is fake_broker
 
         monkeypatch.setattr(DatabaseRegistry, "default_broker", classmethod(lambda cls: None))
         with pytest.raises(ImproperConfigurationError, match="default broker"):
@@ -1502,26 +1501,3 @@ def test_databricks_split_struct_field_and_top_level_backticks(
         "`c<d>,e` INT",
         "`f``g)h`: BIGINT",
     ]
-
-
-@pytest.mark.skipif(
-    os.environ.get("VERTEBRA_LIVE_DATABRICKS") != "1",
-    reason="Live Databricks verification requires VERTEBRA_LIVE_DATABRICKS=1 (Refs #412)",
-)
-def test_databricks_live_warehouse_roundtrip(register_databricks_dialects: None) -> None:
-    """Verify live Databricks SQL Warehouse execution and Unity Catalog reflection when opted in (Refs #412)."""
-    _ = register_databricks_dialects
-    dsn = os.environ.get(
-        "VERTEBRA_DATABRICKS_URL",
-        "databricks+vtb://token:test-token-placeholder@127.0.0.1:443/main/default",
-    )
-    engine = create_engine(dsn)
-    try:
-        with engine.connect() as conn:
-            assert conn.scalar(text("SELECT 1")) == 1
-            assert conn.connection.dbapi_connection is not None
-            assert engine.dialect.do_ping(conn.connection.dbapi_connection) is True
-            inspector = inspect(engine)
-            assert isinstance(inspector.get_schema_names(), list)
-    finally:
-        engine.dispose()

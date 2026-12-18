@@ -212,7 +212,7 @@ class PlanTree:
 
             assigned_agent = agent_map.get(node.assigned_agent) if node.assigned_agent else None
 
-            async def _executor(ctx: WorkflowContext, tid: str = node_id, ag: Agent | None = assigned_agent) -> Any:
+            async def _executor(ctx: WorkflowContext, *, tid: str = node_id, ag: Agent | None = assigned_agent) -> Any:
                 if ag is not None:
                     return f"Executed {tid} with {ag.name}"
                 return f"Executed {tid}"
@@ -260,19 +260,6 @@ class WorkflowPlanDraft(msgspec.Struct, frozen=True, kw_only=True, forbid_unknow
 
 
 WORKFLOW_PLAN_OUTPUT_SCHEMA: dict[str, Any] = msgspec.json.schema(WorkflowPlanDraft)
-
-
-def _strip_exact_json_fence(text: str) -> str:
-    stripped = text.strip()
-    if not stripped.startswith("```") or not stripped.endswith("```"):
-        return stripped
-    first_newline = stripped.find("\n")
-    if first_newline == -1:
-        return stripped
-    header = stripped[3:first_newline].strip().lower()
-    if header not in ("", "json"):
-        return stripped
-    return stripped[first_newline + 1 : -3].strip()
 
 
 class WorkflowPlanner:
@@ -358,3 +345,16 @@ class _PlanTreeCheckpoint(msgspec.Struct, frozen=True, kw_only=True, rename={"ro
 
     root_id: str = "root"
     nodes: tuple[PlanNode, ...] = ()
+
+
+def _strip_exact_json_fence(text: str) -> str:
+    stripped = text.strip()
+    if not stripped.startswith("```") or not stripped.endswith("```"):
+        return stripped
+    first_newline = stripped.find("\n")
+    if first_newline == -1:
+        return stripped
+    header = stripped[3:first_newline].strip().lower()
+    if header not in ("", "json"):
+        return stripped
+    return stripped[first_newline + 1 : -3].strip()

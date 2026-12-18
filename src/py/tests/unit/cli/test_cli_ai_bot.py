@@ -10,6 +10,7 @@ import pytest
 from click.testing import CliRunner
 
 from vertebra.agent.bots import (
+    BotError,
     BotPlatform,
     BotResponse,
     BotRouter,
@@ -421,3 +422,56 @@ def test_vtb_ai_bot_dev_fails_when_only_http_adapters_configured(
     result = runner.invoke(cli, ["ai", "bot", "dev", "--app", app_target])
     assert result.exit_code != 0
     assert "No runnable dev-loop bot adapters found" in result.output
+
+
+def test_vtb_ai_bot_dev_converts_taskgroup_bot_error_and_signals_siblings(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``vtb ai bot dev`` converts task-group ``BotError`` into ``ClickException`` and stops siblings."""
+    events: list[str] = []
+
+    class FailingSlackAdapter(SlackBotAdapter):
+        async def run_dev_loop(self, router: BotRouter, *, stop_event: anyio.Event | None = None) -> None:
+            _ = (router, stop_event)
+            events.append("fail:start")
+            raise BotError("boom inside taskgroup")
+
+        async def aclose(self) -> None:
+            events.append("aclose:slack")
+            await super().aclose()
+
+    class SiblingDiscordAdapter(DiscordBotAdapter):
+        async def run_dev_loop(self, router: BotRouter, *, stop_event: anyio.Event | None = None) -> None:
+            _ = router
+            events.append("sibling:start")
+            if stop_event is not None:
+                await stop_event.wait()
+                events.append("sibling:stopped")
+
+        async def aclose(self) -> None:
+            events.append("aclose:discord")
+            await super().aclose()
+
+    slack = FailingSlackAdapter(
+        SlackBotConfig(
+            signing_secret="test-token-placeholder",
+            bot_token="test-token-placeholder",
+            app_token="test-token-placeholder",
+        )
+    )
+    discord = SiblingDiscordAdapter(
+        DiscordBotConfig(
+            application_id="123456",
+            public_key="0" * 64,
+            bot_token="test-token-placeholder",
+        )
+    )
+    app = Vertebra(plugins=[AgentPlugin(AgentPluginConfig(mcp=None, bots=(slack, discord)))])
+    app_target = _register_test_app(monkeypatch, "vertebra_test_cli_bot_tg_err_mod", app)
+
+    result = runner.invoke(cli, ["ai", "bot", "dev", "--app", app_target])
+    assert result.exit_code != 0
+    assert "Bot dev loop failed: boom inside taskgroup" in result.output
+    assert "aclose:slack" in events
+    assert "aclose:discord" in events

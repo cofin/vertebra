@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from vertebra.agent.confirmation import CacheConfirmationStore, ConfirmationGate
+from vertebra.agent.confirmation import AsyncConfirmationGate, CacheConfirmationStore
 from vertebra.agent.core import AgentContext, CallerIdentity, PermissionDeniedError, tool
 from vertebra.agent.core.jsonrpc import JSONRPCException
 from vertebra.agent.mcp import MCPCore
@@ -62,8 +62,8 @@ async def test_mcp_core_and_build_tools_with_cache_confirmation_store(caller_kin
     shared_cache = SyncCacheStore("memory://")
     store_a = _ThreadTrackingCacheConfirmationStore(shared_cache, thread_ids=store_thread_ids)
     store_b = _ThreadTrackingCacheConfirmationStore(shared_cache, thread_ids=store_thread_ids)
-    gate_a = ConfirmationGate(store=store_a)
-    gate_b = ConfirmationGate(store=store_b)
+    gate_a = AsyncConfirmationGate(store=store_a)
+    gate_b = AsyncConfirmationGate(store=store_b)
 
     alice = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
     mallory = AgentContext(identity=CallerIdentity(user_id="mallory", tenant_id="acme"))
@@ -87,9 +87,9 @@ async def test_mcp_core_and_build_tools_with_cache_confirmation_store(caller_kin
             assert isinstance(token, str)
             assert executed == []
 
-            assert await gate_b.aapprove(token, owner_id=mallory.identity.owner_key()) is False
-            assert await gate_b.aapprove(token, owner_id=None) is False
-            assert await gate_b.aapprove(token, owner_id=alice.identity.owner_key()) is True
+            assert await gate_b.approve(token, owner_id=mallory.identity.owner_key()) is False
+            assert await gate_b.approve(token, owner_id=None) is False
+            assert await gate_b.approve(token, owner_id=alice.identity.owner_key()) is True
 
             with pytest.raises(JSONRPCException) as wrong_owner_exc:
                 await core.handle_tool_call(
@@ -146,9 +146,9 @@ async def test_mcp_core_and_build_tools_with_cache_confirmation_store(caller_kin
             token = str(first_perm.value).split("ticket=", 1)[1].rstrip(")")
             assert executed == []
 
-            assert await gate_b.aapprove(token, owner_id=mallory.identity.owner_key()) is False
-            assert await gate_b.aapprove(token, owner_id=None) is False
-            assert await gate_b.aapprove(token, owner_id=alice.identity.owner_key()) is True
+            assert await gate_b.approve(token, owner_id=mallory.identity.owner_key()) is False
+            assert await gate_b.approve(token, owner_id=None) is False
+            assert await gate_b.approve(token, owner_id=alice.identity.owner_key()) is True
 
             with pytest.raises(PermissionDeniedError):
                 await bound_tool.invoke({"key_id": "k1", "confirmation_token": token}, context=mallory)

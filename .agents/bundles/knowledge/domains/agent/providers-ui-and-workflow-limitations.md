@@ -14,6 +14,9 @@ generated:
   at: "2026-12-17T01:45:00Z"
 verified:
   - by: agent:bb-executor
+    at: "2026-12-18T17:50:00Z"
+    commit: "86a84d91b"
+  - by: agent:bb-executor
     at: "2026-12-18T04:20:00Z"
     commit: 59bad1dcc
   - by: agent:bb-executor
@@ -25,9 +28,9 @@ verified:
 sources:
   - id: agent-messages
     resource: repo:src/py/vertebra/agent/agents.py::AgentMessage
-    title: Text-only AgentMessage content model
+    title: Multimodal AgentMessage content model
   - id: agent-runtime
-    resource: repo:src/py/vertebra/agent/runtime.py::AgentRuntime
+    resource: repo:src/py/vertebra/agent/runtime/core.py::AgentRuntime
     title: AgentRuntime retry rules, GenerationOptions, progress tracking, and aclose lifecycle
   - id: agent-plugin
     resource: repo:src/py/vertebra/agent/plugin.py::AgentPlugin
@@ -126,10 +129,10 @@ sources:
     resource: repo:src/py/vertebra/agent/workflow_store.py::CacheWorkflowCheckpointStore
     title: Multi-host CacheWorkflowCheckpointStore and single-host SQLiteWorkflowCheckpointStore
   - id: confirmation-gate
-    resource: repo:src/py/vertebra/agent/confirmation.py::ConfirmationGate
-    title: Tool confirmation gate with memory default and CacheConfirmationStore
+    resource: repo:src/py/vertebra/agent/confirmation.py::AsyncConfirmationGate
+    title: Tool confirmation gates with memory default and CacheConfirmationStore
   - id: agent-sessions
-    resource: repo:src/py/vertebra/agent/sessions.py::AgentSessionStore
+    resource: repo:src/py/vertebra/agent/sessions/protocol.py::AgentSessionStore
     title: Agent session stores and process-local locking
   - id: agent-controller
     resource: repo:src/py/vertebra/agent/controller.py::AgentChatController
@@ -137,6 +140,12 @@ sources:
   - id: agent-planning
     resource: repo:src/py/vertebra/agent/planning.py::WorkflowPlanner
     title: PlanTree conversion and raw JSON workflow planner
+  - id: agent-environments
+    resource: repo:src/py/vertebra/agent/environments.py::LocalEnvironment
+    title: Workspace-confined LocalEnvironment sandbox implementation
+  - id: bots-router
+    resource: repo:src/py/vertebra/agent/bots/router.py::BotRouter
+    title: Native chat bot router for Slack, Discord, and Google Chat adapters
 ---
 
 # Agent Providers, A2UI Surfaces, and Workflow Durability Limitations
@@ -147,9 +156,10 @@ sources:
 - `a2ui.py` still defines distinct `A2UI_DEFAULT_CATALOG_ID` (`catalogs/standard/v1.0`) and `A2UI_BASIC_CATALOG_ID` (`specification/v1_0/catalogs/basic/catalog.json`) constants and gates all `a2ui_*` tool names by prefix in `is_reserved_a2ui_tool` and `MCPCore._prepare_a2ui_tool_call`, while `validate_a2ui_peer_settings` validates catalog ID URIs and `with_a2ui_capabilities`/`a2ui_artifact` preserve overrides and `DataPart` metadata [^ui-a2ui] [^mcp-models] [^mcp-service].
 - `html_fallback.py` emits static zero-JavaScript HTML under CSP `default-src 'none'; style-src 'unsafe-inline';`, supports plain-string `FormField.options` only (no value/label pairs), and ignores `gap` values outside `px`, `rem`, `em`, or `%` [^ui-html-fallback].
 - `WorkflowEngine` drives clean-break `Workflow(edges=[...])` graphs with automatic checkpoint persistence, per-node `RetryConfig`, `RequestInput` resume, `run_timeout_seconds`, `store_ttl_seconds` pruning, and `max_concurrent_steps`; `watchdog_interval` still only informs default `store_ttl_seconds` with no background watchdog loop [^workflow-engine] [^workflow-graph].
-- `CacheWorkflowCheckpointStore` provides multi-host checkpoint persistence over `vertebra.cache` alongside `CacheConfirmationStore` (`ConfirmationGate` defaults to in-memory tickets unless a `ConfirmationTicketStore` is supplied), while `_ACTIVE_DISPATCHES` in `workflow/plan.py` remains process-local without heartbeat renewal [^workflow-store] [^workflow-plan] [^confirmation-gate].
+- `CacheWorkflowCheckpointStore` provides multi-host checkpoint persistence over `vertebra.cache` alongside `CacheConfirmationStore` (`SyncConfirmationGate` and `AsyncConfirmationGate` default to in-memory tickets unless a `ConfirmationTicketStore` is supplied), while `_ACTIVE_DISPATCHES` in `workflow/plan.py` remains process-local without heartbeat renewal [^workflow-store] [^workflow-plan] [^confirmation-gate].
 - `SQLiteWorkflowCheckpointStore` remains single-host only (`wal_mode=True`, `synchronous="NORMAL"`) and defines no SQLite `FOREIGN KEY` constraints across `workflow_runs`, `workflow_plans`, and `workflow_step_outputs` [^workflow-store].
 - `AgentSessionStore` locking (`_LockManager`) remains process-local across backends alongside optimistic `expected_revision` checks and `BufferedSessionStore`, and `AgentChatController.turns_async` falls back to process-local tasks when `queue_service` is `None` [^agent-sessions] [^agent-controller].
+- Remote sandbox `AgentEnvironment` adapters (`E2B`, `Daytona`, `OpenSandbox`, `k8s-agent-sandbox`) and optional `TeamsRunner` / `LiveKitRunner` channel and voice adapters remain unshipped beyond `LocalEnvironment` and the built-in Slack, Discord, and Google Chat adapters [^agent-environments] [^bots-router].
 <!-- truth: end -->
 
 This chapter documents verified bugs, missing capabilities, intentional design choices, and external constraints for GitHub issue `#429` (`#543`, `#544`, `#545` resolved). Related protocol boundaries live in [MCP Implementation Limitations](mcp-limitations.md), [Agentic Harness, MCP 2026-07-28 & A2A 1.0 Protocols](mcp-and-a2a-protocol-harness.md), and [A2UI, AI Studio, and Gemini Live](a2ui-aistudio-and-gemini-live.md).
@@ -165,7 +175,7 @@ Cross-provider gaps affect every adapter under `src/py/vertebra/agent/providers/
 - `ProviderStreamError` subclasses `(HttpClientError, ValueError)` with no `status_code`, and `stream_batches` raises `ValueError` on incomplete summaries. `AgentRuntime._is_retryable` retries neither stream errors nor HTTP 401 (only `GoogleGenAIProvider` performs a single pre-yield 401 retry after invalidating `_token_cache`) [^rs-py-errors] [^provider-http] [^agent-runtime] [^provider-google].
 - `WireHistoryMemo` defaults to `capacity=256`, raises `ValueError` below 1, and holds strong references to `AgentMessage` objects keyed by `(id(message), variant)` until eviction. It releases its lock while building, so concurrent misses compute the same history more than once [^provider-history].
 
-Adapter-specific missing controls and remaining limits (`GenerationOptions` covers `temperature`, `max_tokens`, `top_p`, `top_k`, `stop_sequences`, `output_schema`, `prompt_cache_key`, `service_tier`, and `tool_choice` across providers with wire-specific omissions below; live cloud tests in `test_live.py` and preview Decisions/Google Cloud endpoints stay skipped offline unless credentials and `VERTEBRA_LIVE_*_MODEL` variables are set):
+Adapter-specific missing controls and remaining limits (`GenerationOptions` covers `temperature`, `max_tokens`, `top_p`, `top_k`, `stop_sequences`, `output_schema`, `prompt_cache_key`, `service_tier`, and `tool_choice` across providers with wire-specific omissions below; live cloud tests in `src/py/tests/integration/agent/test_providers_live.py`, `src/py/tests/integration/agent/test_decisions_live.py`, and preview Decisions/Google Cloud endpoints stay skipped offline unless credentials and `VERTEBRA_LIVE_*` variables are set):
 
 - **Anthropic (`anthropic.py`)**: Defaults `max_tokens=4096` and `anthropic_version="2023-06-01"`. Supports `tool_choice`, `output_config.format`, system `cache_control`, and `service_tier` (`standard`, `priority`), while omitting `anthropic-beta` headers and custom headers [^provider-anthropic].
 - **Bedrock (`bedrock.py`)**: Supports `toolChoice`, `BinaryPart`, and `s3://` `FileUriPart`, while omitting `guardrailConfig`, `additionalModelRequestFields`, and `cachePoint` and wrapping every `toolResult` as `[{"json": output}]` with no text blocks, media blocks, or `status: "error"` field [^provider-bedrock].
@@ -185,13 +195,13 @@ Adapter-specific missing controls and remaining limits (`GenerationOptions` cove
 ### Workflow Engine and Checkpoint Store
 
 - **Watchdog configuration (`workflow/plan.py`, `workflow/engine.py`)**: `WorkflowEngine.__init__` validates and stores `watchdog_interval` solely to derive the default `store_ttl_seconds` floor (`86_400` seconds minimum); no background watchdog loop polls `watchdog_interval` [^workflow-engine] [^workflow-plan].
-- **In-memory default approvals and process-local dispatch tracking (`workflow/plan.py`, `confirmation.py`)**: `ConfirmationGate` defaults to a process-local `dict[str, ConfirmationTicket]` (`ttl_seconds=600.0`, `max_tickets=10_000`) unless callers inject a `ConfirmationTicketStore` (such as `CacheConfirmationStore`, which supports multi-host `SyncCacheStore.add` single-use claims). `_ACTIVE_DISPATCHES` in `workflow/plan.py` is a module-level `set[str]` invisible to peer processes; peers rely on caller-supplied `worker_stopped=True` and a one-shot wall-clock lease (`time.time() + timeout + 30.0`) with no heartbeat or renewal [^workflow-plan] [^confirmation-gate].
+- **In-memory default approvals and process-local dispatch tracking (`workflow/plan.py`, `confirmation.py`)**: `SyncConfirmationGate` and `AsyncConfirmationGate` default to a process-local `dict[str, ConfirmationTicket]` (`ttl_seconds=600.0`, `max_tickets=10_000`) unless callers inject a `ConfirmationTicketStore` (such as `CacheConfirmationStore`, which supports multi-host `SyncCacheStore.add` single-use claims). `_ACTIVE_DISPATCHES` in `workflow/plan.py` is a module-level `set[str]` invisible to peer processes; peers rely on caller-supplied `worker_stopped=True` and a one-shot wall-clock lease (`time.time() + timeout + 30.0`) with no heartbeat or renewal [^workflow-plan] [^confirmation-gate].
 - **Plan validation and observability limits (`workflow/plan.py`)**: `WorkflowPlan.validate` checks only top-level `required` keys and `additionalProperties: False` names (not JSON Schema types, enums, formats, or nested schemas). `WorkflowPlanStep` lacks `condition` and per-step `timeout_seconds` (falling back to `action.tool.timeout_seconds` or `60.0` s). `_dispatch` records only `type(exc).__name__` in `checkpoint.errors`, and `reconcile_plan` hardcodes `"Workflow action failed during dispatch"`. `WorkflowPlanCheckpoint.from_stored` splices raw JSON slices (`stored.state[:-1] + b"," + stored.plan[1:]`), assuming non-empty objects with no trailing whitespace and separate keys. `_notify` swallows errors after a `2.0` s timeout and omits `failed_nodes`, `skipped_nodes`, and `errors` from plan `WorkflowLiveState` broadcasts [^workflow-plan].
 - **Checkpoint store topology and schema limits (`workflow_store.py`)**: `CacheWorkflowCheckpointStore` provides distributed multi-host checkpoints across `vertebra.cache` schemes (`memory://`, `redis://`, `valkey://`, and SQL cache URLs) via `claim_revision` leases, while `MemoryWorkflowCheckpointStore` stays unbounded/in-memory and `SQLiteWorkflowCheckpointStore` stays single-file/single-host only. The `WorkflowCheckpointStore` protocol defines only `load` and `compare_and_swap` (`delete_run`, `list_runs`, and `prune_expired` are concrete methods invoked best-effort via `getattr`). The `workflow_runs`, `workflow_plans`, and `workflow_step_outputs` tables in `SQLiteWorkflowCheckpointStore` define no SQLite `FOREIGN KEY` constraints [^workflow-store].
 
 ### Coupled Agent Modules
 
-- **Process-local session locking (`sessions.py`)**: All `AgentSessionStore` backends (`Memory`, `KV`, `SQLSpec`, `Alchemy`, `ObjectStore`, and `BufferedSessionStore`) use an in-memory `_LockManager` with no distributed lock; multi-host coordination relies on `expected_revision` optimistic checks (`SessionRevisionConflictError`). `SQLSpecSessionStore.save` and `AlchemySessionStore.save` run manual UPDATE, INSERT, and fallback UPDATE catching bare `Exception` instead of using native `ON CONFLICT` upserts. `MemorySessionStore` defaults to `max_sessions=1024` and `ttl_seconds=3600.0` [^agent-sessions].
+- **Process-local session locking (`sessions/`)**: All `AgentSessionStore` backends (`Memory`, `KV`, `SQLSpec`, `Alchemy`, `ObjectStore`, and `BufferedSessionStore`) use an in-memory `_LockManager` with no distributed lock; multi-host coordination relies on `expected_revision` optimistic checks (`SessionRevisionConflictError`). `SQLSpecSessionStore.save` and `AlchemySessionStore.save` run manual UPDATE, INSERT, and fallback UPDATE catching bare `Exception` instead of using native `ON CONFLICT` upserts. `MemorySessionStore` defaults to `max_sessions=1024` and `ttl_seconds=3600.0` [^agent-sessions].
 - **Process-local queued turn fallback (`controller.py`)**: When `queue_service` is `None` (the default), `AgentChatController.turns_async` runs via process-local `asyncio.create_task` stored in `self._queued_turns` (lost on restart and invisible to peer workers), whereas passing a `QueueService` dispatches `execute_queued_turn` with optional `CacheStore` turn-owner tracking [^agent-controller].
 - **Stub executors (`planning.py`)**: `PlanTree.to_workflow` emits placeholder callables returning `"Executed {tid}"` when `executors` is omitted, while `WorkflowPlanner._generate` now requests `GenerationOptions(output_schema=WORKFLOW_PLAN_OUTPUT_SCHEMA)` and strips exact JSON fences before `decode_json` [^agent-planning].
 
@@ -228,7 +238,7 @@ Open questions for follow-up under issue `#429`:
 - Should `WorkflowEngine` run a background loop for `watchdog_interval` or remove the unused interval?
 
 [^agent-messages]: `src/py/vertebra/agent/agents.py::AgentMessage`: Multimodal `AgentMessage` content model (`str | Sequence[ContentPart]`).
-[^agent-runtime]: `src/py/vertebra/agent/runtime.py::AgentRuntime`: `AgentRuntime` retry rules, `GenerationOptions`, progress tracking, and `aclose()` lifecycle.
+[^agent-runtime]: `src/py/vertebra/agent/runtime/core.py::AgentRuntime`: `AgentRuntime` retry rules, `GenerationOptions`, progress tracking, and `aclose()` lifecycle.
 [^agent-plugin]: `src/py/vertebra/agent/plugin.py::AgentPlugin`: `AgentPlugin` shutdown hook registration for `AgentRuntime`.
 [^provider-types]: `src/py/vertebra/agent/providers/types.py::ModelCapabilities`: Provider capability declarations, `ServiceTier`, and multimodal `ContentPart` types.
 [^provider-fallback]: `src/py/vertebra/agent/providers/fallback.py::FallbackModelProvider`: Pre-delta failover wrapper over ordered providers.
@@ -261,7 +271,9 @@ Open questions for follow-up under issue `#429`:
 [^workflow-graph]: `src/py/vertebra/agent/workflow/graph.py::Workflow`: Clean-break edges-first `Workflow` graph definition and `RequestInput` interrupts.
 [^workflow-plan]: `src/py/vertebra/agent/workflow/plan.py::WorkflowPlan`: Model-authored `WorkflowPlan` execution and reservation lease tracking.
 [^workflow-store]: `src/py/vertebra/agent/workflow_store.py::CacheWorkflowCheckpointStore`: Multi-host `CacheWorkflowCheckpointStore` and single-host `SQLiteWorkflowCheckpointStore`.
-[^confirmation-gate]: `src/py/vertebra/agent/confirmation.py::ConfirmationGate`: Tool confirmation gate with memory default and `CacheConfirmationStore`.
-[^agent-sessions]: `src/py/vertebra/agent/sessions.py::AgentSessionStore`: Agent session stores and process-local locking.
+[^confirmation-gate]: `src/py/vertebra/agent/confirmation.py::AsyncConfirmationGate`: Tool confirmation gates with memory default and `CacheConfirmationStore`.
+[^agent-sessions]: `src/py/vertebra/agent/sessions/protocol.py::AgentSessionStore`: Agent session stores and process-local locking.
 [^agent-controller]: `src/py/vertebra/agent/controller.py::AgentChatController`: Chat controller queued turns with optional `queue_service` and shared owner checks.
 [^agent-planning]: `src/py/vertebra/agent/planning.py::WorkflowPlanner`: `PlanTree` conversion and raw JSON workflow planner.
+[^agent-environments]: `src/py/vertebra/agent/environments.py::LocalEnvironment`: Workspace-confined `LocalEnvironment` sandbox implementation (remote adapters `E2B`, `Daytona`, `OpenSandbox`, and `k8s-agent-sandbox` remain unshipped).
+[^bots-router]: `src/py/vertebra/agent/bots/router.py::BotRouter`: Native chat bot router for Slack, Discord, and Google Chat adapters (`TeamsRunner` and `LiveKitRunner` remain unshipped).

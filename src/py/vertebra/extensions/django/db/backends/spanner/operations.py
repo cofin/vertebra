@@ -184,15 +184,17 @@ class SpannerOperations(BaseDatabaseOperations):
         params: "Sequence[Any]",
         tzname: str | None = None,
     ) -> Any:
-        """Render truncated time SQL for GoogleSQL or Spangres without an unsupported ``::time`` cast."""
+        """Render truncated time SQL for ``TimeField`` stored as ``STRING(32)`` / ``varchar(32)``."""
         part = _validate_date_part(lookup_type, _VALID_TRUNC_LOOKUPS)
         if self._is_spangres():
-            shifted_sql, shifted_params = self._convert_field_to_tz(sql, params, tzname)
-            return f"DATE_TRUNC(%s, {shifted_sql})", (part, *shifted_params)
+            if tzname:
+                shifted_sql, shifted_params = self._convert_field_to_tz(sql, params, tzname)
+                return f"DATE_TRUNC(%s, {shifted_sql})", (part, *shifted_params)
+            return f"DATE_TRUNC(%s, CAST(('1970-01-01 ' || CAST({sql} AS text)) AS timestamptz))", (part, *params)
         gsql_part = _GOOGLESQL_TRUNC_MAP[part]
         if tzname:
             return f"TIMESTAMP_TRUNC({sql}, {gsql_part}, %s)", (*params, tzname)
-        return f"TIMESTAMP_TRUNC({sql}, {gsql_part})", tuple(params)
+        return f"TIMESTAMP_TRUNC(PARSE_TIMESTAMP('%H:%M:%E*S', CAST({sql} AS STRING)), {gsql_part})", tuple(params)
 
     def regex_lookup(self, lookup_type: str) -> str:
         """Render regex predicate for Spangres (``~`` / ``~*``) or GoogleSQL (``REGEXP_CONTAINS``)."""

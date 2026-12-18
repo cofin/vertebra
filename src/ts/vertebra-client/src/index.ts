@@ -101,6 +101,7 @@ export {
   type AgentToolResultFrame,
   type AgentTransferFrame,
   type AgentUsage,
+  type AgentWorkflowProgressFrame,
   createA2UIActionPayload,
   createLiveContextUpdateFrame,
   encodeMcpHeaderValue,
@@ -147,6 +148,7 @@ export {
 export {
   ARROW_CONTINUATION_MARKER,
   ARROW_FILE_MAGIC,
+  ARROW_FILE_MIME,
   ARROW_STREAM_MIME,
   ArrowStreamClient,
   type ArrowStreamOptions,

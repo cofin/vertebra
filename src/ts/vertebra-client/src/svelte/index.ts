@@ -1,5 +1,5 @@
 import { getContext, onDestroy, setContext } from "svelte";
-import { derived, type Readable, writable } from "svelte/store";
+import { derived, get, type Readable, writable } from "svelte/store";
 import { HttpClient } from "../client/client";
 import type { ClientCallOptions, ClientConfig } from "../client/types";
 import { combineSignals } from "../internal/abort";
@@ -69,14 +69,44 @@ function pickCallOptions(options?: ClientCallOptions, signalOverride?: AbortSign
 }
 
 function selectField<TState, TValue>(source: Readable<TState>, selector: (state: TState) => TValue): Readable<TValue> {
+  let activeSubscribers = 0;
+  let hasValue = false;
   let current: TValue;
-  return derived(source, (state, set) => {
-    const next = selector(state);
-    if (!Object.is(current, next)) {
-      current = next;
-      set(next);
-    }
-  });
+  const store = derived(
+    source,
+    (state, set) => {
+      const next = selector(state);
+      if (!hasValue || !Object.is(current, next)) {
+        hasValue = true;
+        current = next;
+        set(next);
+      }
+    },
+    selector(get(source)),
+  );
+  return {
+    subscribe(run, invalidate) {
+      activeSubscribers += 1;
+      let active = true;
+      let unsub: () => void;
+      try {
+        unsub = store.subscribe(run, invalidate);
+      } catch (err) {
+        activeSubscribers -= 1;
+        throw err;
+      }
+      return () => {
+        if (!active) return;
+        active = false;
+        unsub();
+        activeSubscribers -= 1;
+        if (activeSubscribers === 0) {
+          hasValue = false;
+          current = undefined as TValue;
+        }
+      };
+    },
+  };
 }
 
 export function setClient(configOrClient: ClientConfig | HttpClient): HttpClient {

@@ -146,20 +146,6 @@ def extract_a2ui_capabilities(
     return dict(settings)
 
 
-def _is_valid_catalog_id(catalog_id: str) -> bool:
-    if not catalog_id or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in catalog_id):
-        return False
-    if catalog_id in A2UI_STANDARD_CATALOG_IDS:
-        return True
-    parsed = urlsplit(catalog_id)
-    scheme = parsed.scheme.lower()
-    if not scheme or scheme in {"javascript", "data", "vbscript"}:
-        return False
-    if scheme in {"http", "https"}:
-        return bool(parsed.netloc)
-    return bool(parsed.netloc or parsed.path)
-
-
 def validate_a2ui_peer_settings(settings: Mapping[str, Any]) -> bool:
     """Validate a peer's ``org.a2ui/ui`` capability payload for A2UI v1.0 compatibility."""
     if "mimeTypes" in settings:
@@ -414,3 +400,17 @@ def extract_a2a_a2ui_metadata(
     caps = dict(raw_caps) if isinstance(raw_caps, Mapping) else None
     model = dict(raw_model) if isinstance(raw_model, Mapping) else None
     return caps, model
+
+
+def _is_valid_catalog_id(catalog_id: str) -> bool:
+    if not catalog_id or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in catalog_id):
+        return False
+    if catalog_id in A2UI_STANDARD_CATALOG_IDS:
+        return True
+    parsed = urlsplit(catalog_id)
+    scheme = parsed.scheme.lower()
+    if not scheme or scheme in {"javascript", "data", "vbscript"}:
+        return False
+    if scheme in {"http", "https"}:
+        return bool(parsed.netloc)
+    return bool(parsed.netloc or parsed.path)

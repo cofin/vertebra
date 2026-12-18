@@ -24,7 +24,7 @@ from vertebra.agent.a2a.models import (
 from vertebra.agent.a2a.policy import DisallowedAction, FileUriPolicy, FileUriPolicyError
 from vertebra.agent.a2a.service import A2AService
 from vertebra.agent.agents import Agent
-from vertebra.agent.bridges import a2a_to_tools, agent_to_a2a, mcp_service_to_a2a
+from vertebra.agent.bridges import DiscoveredA2ATools, a2a_to_tools, agent_to_a2a, mcp_service_to_a2a
 from vertebra.agent.bridges.a2a import A2AAgentBridge
 from vertebra.agent.bridges.mcp import MCPToolBridge, a2a_card_to_mcp_tools
 from vertebra.agent.core.context import AgentContext
@@ -360,7 +360,7 @@ async def test_a2a_to_tools_card_url_interactions_and_file_uri_policy(
     action: DisallowedAction,
     expect_error: bool,
 ) -> None:
-    """Outbound a2a_to_tools supports cards, URLs, and InteractionsApiTransport while enforcing FileUriPolicy."""
+    """Outbound a2a_to_tools supports cards, URLs, and InteractionsAPITransport while enforcing FileUriPolicy."""
     policy = FileUriPolicy.allow_prefixes("https://cdn.example.com/public/", disallowed_action=action)
     captured_requests: list[dict[str, Any]] = []
 
@@ -519,3 +519,25 @@ async def test_agent_to_a2a_enforces_bounded_store_and_file_uri_policy() -> None
         assert runtime.requests[0].prompt == "[File URI blocked by policy]"
     finally:
         await service.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "private_url",
+    [
+        "http://127.0.0.1:8080/a2a",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://localhost:8080/a2a",
+        "https://service.internal/a2a",
+    ],
+)
+async def test_a2a_to_tools_blocks_private_endpoints_by_default_and_supports_aclose(private_url: str) -> None:
+    """a2a_to_tools rejects private/loopback URLs unless opted in and returns a closable DiscoveredA2ATools."""
+    with pytest.raises(ValueError):
+        a2a_to_tools(private_url)
+
+    tools = a2a_to_tools(private_url, allow_private_endpoints=True)
+    assert isinstance(tools, DiscoveredA2ATools)
+    async with tools as ctx_tools:
+        assert len(ctx_tools) == 1
+    await tools.aclose()

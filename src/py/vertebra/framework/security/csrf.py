@@ -24,16 +24,23 @@ class CsrfMiddleware:
     when ``CsrfConfig.ttl_seconds`` is ``None``.
     """
 
-    __slots__ = ("_clock", "_config", "_key")
+    __slots__ = ("_clock", "_clock_skew_seconds", "_config", "_key")
 
-    def __init__(self, config: "CsrfConfig", clock: "Callable[[], float] | None" = None) -> None:
-        """Initialize middleware with CSRF configuration and optional clock source."""
+    def __init__(
+        self,
+        config: "CsrfConfig",
+        clock: "Callable[[], float] | None" = None,
+        *,
+        clock_skew_seconds: float = 5.0,
+    ) -> None:
+        """Initialize middleware with CSRF configuration, optional clock, and forward clock-skew tolerance."""
         if not config.secret:
             msg = "CsrfConfig.secret must be a non-empty string"
             raise ValueError(msg)
         self._config = config
         self._key = config.secret.encode("utf-8")
         self._clock: Callable[[], float] = clock if clock is not None else time.time
+        self._clock_skew_seconds = float(clock_skew_seconds)
 
     @property
     def config(self) -> "CsrfConfig":
@@ -98,7 +105,7 @@ class CsrfMiddleware:
             return False
         issued_at_ms = int(ts_str)
         age = (self._clock() * 1000 - issued_at_ms) / 1000.0
-        return 0 <= age <= self._config.ttl_seconds
+        return -self._clock_skew_seconds <= age <= self._config.ttl_seconds
 
     def verify_request(
         self,

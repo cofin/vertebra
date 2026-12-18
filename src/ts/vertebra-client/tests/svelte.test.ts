@@ -289,4 +289,48 @@ describe("Svelte adapter", () => {
     mutation.reset();
     expect(get(mutation.error)).toBeNull();
   });
+
+  it("delivers current data/loading/error values after unsubscribe followed by resubscribe on selectField stores", async () => {
+    const mockFetch = vi.mocked(fetch);
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ id: 1, label: "first" }))
+      .mockResolvedValueOnce(jsonResponse({ id: 2, label: "second" }))
+      .mockResolvedValueOnce(jsonResponse({ message: "fail" }, 500));
+
+    svelteAdapter.setClient({
+      baseURL: "http://api.test",
+      retry: { maxAttempts: 0 },
+    });
+
+    const query = svelteAdapter.createQuery<undefined, { id: number; label: string }>("GET", "/item");
+    await vi.waitFor(() => expect(get(query.loading)).toBe(false));
+
+    const firstData: Array<{ id: number; label: string } | null> = [];
+    const unsub1 = query.data.subscribe((val) => firstData.push(val));
+    expect(firstData).toEqual([{ id: 1, label: "first" }]);
+    unsub1();
+
+    await query.refresh();
+    const secondData: Array<{ id: number; label: string } | null> = [];
+    const unsub2 = query.data.subscribe((val) => secondData.push(val));
+    expect(secondData).toEqual([{ id: 2, label: "second" }]);
+    unsub2();
+
+    const thirdData: Array<{ id: number; label: string } | null> = [];
+    const unsub3 = query.data.subscribe((val) => thirdData.push(val));
+    expect(thirdData).toEqual([{ id: 2, label: "second" }]);
+    unsub3();
+
+    await query.refresh();
+    const firstErr: Array<Error | null> = [];
+    const unsubErr1 = query.error.subscribe((val) => firstErr.push(val));
+    expect(firstErr[0]).toBeInstanceOf(Error);
+    unsubErr1();
+
+    const secondErr: Array<Error | null> = [];
+    const unsubErr2 = query.error.subscribe((val) => secondErr.push(val));
+    expect(secondErr[0]).toBeInstanceOf(Error);
+    expect(get(query.loading)).toBe(false);
+    unsubErr2();
+  });
 });

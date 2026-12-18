@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
+from typing import TYPE_CHECKING, ClassVar, Final, cast
 
 from sqlspec.core import SQL
 from sqlspec.data_dictionary import (
@@ -55,105 +55,28 @@ _RESERVED_LEVEL_ALIAS_PATTERN: Final[re.Pattern[str]] = re.compile(
 )
 
 
-def _find_matching_paren(sql_text: str, open_idx: int) -> int:
-    """Return the index of the closing ``)`` matching ``sql_text[open_idx]``, skipping SQL string literals."""
-    depth = 0
-    idx = open_idx
-    length = len(sql_text)
-    while idx < length:
-        ch = sql_text[idx]
-        if ch == "'":
-            idx += 1
-            while idx < length:
-                if sql_text[idx] == "'":
-                    if idx + 1 < length and sql_text[idx + 1] == "'":
-                        idx += 2
-                        continue
-                    idx += 1
-                    break
-                idx += 1
-            continue
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                return idx
-        idx += 1
-    return -1
-
-
-def _rewrite_sybase_cross_joins(sql_text: str) -> str:
-    """Rewrite ``CROSS JOIN (<subquery>) <alias>`` clauses to ``JOIN (<subquery>) <alias> ON 1 = 1``."""
-    out: list[str] = []
-    idx = 0
-    length = len(sql_text)
-    while idx < length:
-        if sql_text[idx] == "'":
-            start = idx
-            idx += 1
-            while idx < length:
-                if sql_text[idx] == "'":
-                    if idx + 1 < length and sql_text[idx + 1] == "'":
-                        idx += 2
-                        continue
-                    idx += 1
-                    break
-                idx += 1
-            out.append(sql_text[start:idx])
-            continue
-        head_match = _CROSS_JOIN_HEAD_PATTERN.match(sql_text, idx)
-        if head_match is not None:
-            open_idx = head_match.end() - 1
-            close_idx = _find_matching_paren(sql_text, open_idx)
-            if close_idx != -1:
-                alias_match = _ALIAS_TAIL_PATTERN.match(sql_text, close_idx + 1)
-                if alias_match is not None:
-                    subquery_inner = _rewrite_sybase_cross_joins(sql_text[open_idx + 1 : close_idx])
-                    alias = alias_match.group(1)
-                    out.append(f"JOIN ({subquery_inner}) {alias} ON 1 = 1")
-                    idx = alias_match.end()
-                    continue
-        out.append(sql_text[idx])
-        idx += 1
-    return "".join(out)
-
-
-def _normalize_sybase_catalog_sql(sql_text: str) -> str:
-    """Normalize SQLSpec catalog SQL for SAP ASE by rewriting ``CROSS JOIN``, quoting ``level``, and stripping trailing semicolons."""
-    normalized = _rewrite_sybase_cross_joins(sql_text)
-    normalized = _RESERVED_LEVEL_ALIAS_PATTERN.sub("AS [level]", normalized)
-    return normalized.rstrip().rstrip(";").rstrip()
-
-
-class _SybaseQueryCompatMixin:
-    """Adapt SQLSpec catalog queries for SAP ASE servers that reject ``CROSS JOIN`` and trailing semicolons."""
-
-    __slots__ = ()
-
-    def get_query(self, domain: str, operation: str, *, mode: str | None = None) -> SQL:
-        """Return a SAP ASE-compatible catalog ``SQL`` object."""
-        query = cast("SQL", cast("Any", super()).get_query(domain, operation, mode=mode))
-        rewritten = _normalize_sybase_catalog_sql(query.raw_sql)
-        if rewritten == query.raw_sql:
-            return query
-        return SQL(rewritten, statement_config=query.statement_config)
-
-
-class SybaseSyncDataDictionary(_SybaseQueryCompatMixin, _UpstreamSybaseSyncDataDictionary):
+class SybaseSyncDataDictionary(_UpstreamSybaseSyncDataDictionary):
     """Synchronous SAP ASE / Sybase data dictionary backed by SQLSpec's shared dialect base."""
 
     __slots__ = ()
 
     dialect: ClassVar[str] = "sybase"
 
+    def get_query(self, domain: str, operation: str, *, mode: str | None = None) -> SQL:
+        """Return a SAP ASE-compatible catalog ``SQL`` object."""
+        return _normalize_sybase_query(super().get_query(domain, operation, mode=mode))
 
-class SybaseAsyncDataDictionary(_SybaseQueryCompatMixin, AsyncDataDictionaryBase):
+
+class SybaseAsyncDataDictionary(AsyncDataDictionaryBase):
     """Asynchronous SAP ASE / Sybase data dictionary built on public ``AsyncDataDictionaryBase``."""
 
     __slots__ = ()
 
     dialect: ClassVar[str] = "sybase"
+
+    def get_query(self, domain: str, operation: str, *, mode: str | None = None) -> SQL:
+        """Return a SAP ASE-compatible catalog ``SQL`` object."""
+        return _normalize_sybase_query(super().get_query(domain, operation, mode=mode))
 
     async def get_metadata_capabilities(
         self,
@@ -322,3 +245,82 @@ class SybaseAsyncDataDictionary(_SybaseQueryCompatMixin, AsyncDataDictionaryBase
                 table_name=table_name,
             )
         return build_foreign_key_metadata(rows)
+
+
+def _normalize_sybase_query(query: SQL) -> SQL:
+    """Rewrite SAP ASE-incompatible catalog SQL fragments while preserving statement configuration."""
+    rewritten = _normalize_sybase_catalog_sql(query.raw_sql)
+    if rewritten == query.raw_sql:
+        return query
+    return SQL(rewritten, statement_config=query.statement_config)
+
+
+def _normalize_sybase_catalog_sql(sql_text: str) -> str:
+    """Normalize SQLSpec catalog SQL for SAP ASE by rewriting ``CROSS JOIN``, quoting ``level``, and stripping trailing semicolons."""
+    normalized = _rewrite_sybase_cross_joins(sql_text)
+    normalized = _RESERVED_LEVEL_ALIAS_PATTERN.sub("AS [level]", normalized)
+    return normalized.rstrip().rstrip(";").rstrip()
+
+
+def _rewrite_sybase_cross_joins(sql_text: str) -> str:
+    """Rewrite ``CROSS JOIN (<subquery>) <alias>`` clauses to ``JOIN (<subquery>) <alias> ON 1 = 1``."""
+    out: list[str] = []
+    idx = 0
+    length = len(sql_text)
+    while idx < length:
+        if sql_text[idx] == "'":
+            start = idx
+            idx += 1
+            while idx < length:
+                if sql_text[idx] == "'":
+                    if idx + 1 < length and sql_text[idx + 1] == "'":
+                        idx += 2
+                        continue
+                    idx += 1
+                    break
+                idx += 1
+            out.append(sql_text[start:idx])
+            continue
+        head_match = _CROSS_JOIN_HEAD_PATTERN.match(sql_text, idx)
+        if head_match is not None:
+            open_idx = head_match.end() - 1
+            close_idx = _find_matching_paren(sql_text, open_idx)
+            if close_idx != -1:
+                alias_match = _ALIAS_TAIL_PATTERN.match(sql_text, close_idx + 1)
+                if alias_match is not None:
+                    subquery_inner = _rewrite_sybase_cross_joins(sql_text[open_idx + 1 : close_idx])
+                    alias = alias_match.group(1)
+                    out.append(f"JOIN ({subquery_inner}) {alias} ON 1 = 1")
+                    idx = alias_match.end()
+                    continue
+        out.append(sql_text[idx])
+        idx += 1
+    return "".join(out)
+
+
+def _find_matching_paren(sql_text: str, open_idx: int) -> int:
+    """Return the index of the closing ``)`` matching ``sql_text[open_idx]``, skipping SQL string literals."""
+    depth = 0
+    idx = open_idx
+    length = len(sql_text)
+    while idx < length:
+        ch = sql_text[idx]
+        if ch == "'":
+            idx += 1
+            while idx < length:
+                if sql_text[idx] == "'":
+                    if idx + 1 < length and sql_text[idx + 1] == "'":
+                        idx += 2
+                        continue
+                    idx += 1
+                    break
+                idx += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return idx
+        idx += 1
+    return -1

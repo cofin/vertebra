@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from vertebra.agent.confirmation import ConfirmationGate as RuntimeConfirmationGate
+from vertebra.agent.confirmation import AsyncConfirmationGate as RuntimeConfirmationGate
 from vertebra.agent.core import AgentContext, CallerIdentity, PermissionDeniedError, ToolSpec, tool
 from vertebra.agent.mcp import SkillController, ToolRegistry, mcp_tool
 from vertebra.db.adapters.bigquery.tools import BigQueryToolProvider
@@ -18,7 +18,7 @@ from vertebra.extensions.apex import (
     ApexOpenAPIGenerator,
     ApexPageToolSpec,
     ApexSessionContext,
-    ConfirmationGate,
+    AsyncConfirmationGate,
     DualityViewMCPHandler,
     DualityViewSpec,
     ORDSEndpointSpec,
@@ -158,7 +158,7 @@ async def test_duality_view_mcp_tools_and_resources() -> None:
 @pytest.mark.anyio
 async def test_apex_gateway_page_and_plsql_tool_registration() -> None:
     """Verify ApexGateway builds executable APEX page and PL/SQL tools enforcing policy and confirmation."""
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     pool = MockOraclePool()
     gateway = ApexGateway(
         agent_name="apex-order-agent",
@@ -197,7 +197,7 @@ async def test_apex_gateway_page_and_plsql_tool_registration() -> None:
     pending = await page_tool.invoke({"p_invoice_id": 9901})
     assert pending["status"] == "confirmation_required"
 
-    gate.approve(
+    await gate.approve(
         "tok-pay-9901",
         target="APEX_PAYMENT_PKG.PROCESS",
         payload={"p_invoice_id": 9901},
@@ -321,7 +321,7 @@ async def test_tool_registry_provider_controller_and_route_discovery() -> None:
         await mutate_tool.invoke({"metric": "cpu", "force": True}, context=ctx)
 
     ticket_token = str(err_info.value).split("ticket=", 1)[1].rstrip(")")
-    assert gate.approve(ticket_token, owner_id=ctx.identity.owner_key()) is True
+    assert await gate.approve(ticket_token, owner_id=ctx.identity.owner_key()) is True
 
     approved_out = await mutate_tool.invoke(
         {"metric": "cpu", "force": True, "confirmation_token": ticket_token},

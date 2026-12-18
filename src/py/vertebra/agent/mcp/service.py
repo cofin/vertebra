@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 import anyio
 import msgspec
 
-from vertebra.agent.confirmation import ConfirmationGate
+from vertebra.agent.confirmation import AsyncConfirmationGate
 from vertebra.agent.core.context import (
     AgentContext,
     LoweredHeaders,
@@ -145,14 +145,14 @@ class MCPCore(
         stream_broker: SseStreamBroker | None = None,
         task_store: MCPTaskStore | None = None,
         skill_catalog: SkillCatalog | MCPSkillsConfig | None = None,
-        confirmation_gate: ConfirmationGate | None = None,
+        confirmation_gate: AsyncConfirmationGate | None = None,
         session_store: MCPSessionStore | CacheMCPSessionStore | None = None,
         di_registry: "DIRegistry | None" = None,
         app_di_context: "DIContext | None" = None,
         middleware: "Sequence[MCPMiddleware]" = (),
     ) -> None:
         self.config = config if config is not None else MCPConfig()
-        self.confirmation_gate = confirmation_gate if confirmation_gate is not None else ConfirmationGate()
+        self.confirmation_gate = confirmation_gate if confirmation_gate is not None else AsyncConfirmationGate()
         self.registry = (
             registry
             if registry is not None

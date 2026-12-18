@@ -260,7 +260,7 @@ def test_agent_and_security_kv_session_stores_coexist() -> None:
     agent_store: type[Any] = KVSessionStore
     security_store: type[Any] = SecurityKVSessionStore
     assert agent_store is not security_store
-    assert agent_store.__module__ == "vertebra.agent.sessions"
+    assert agent_store.__module__ == "vertebra.agent.sessions.kv"
     assert security_store.__module__ == "vertebra.framework.security.sessions"
 
 
@@ -933,3 +933,53 @@ async def test_legacy_json_array_payload_decodes_as_revision_one(backend_kind: s
         upgraded = await store.load("alice", "s1")
         assert upgraded is not None
         assert [m.content for m in upgraded] == ["legacy-hello", "upgraded"]
+
+
+@pytest.mark.anyio
+async def test_buffered_session_store_concurrent_flush_and_save_generation() -> None:
+    """Concurrent flushes serialize per session and concurrent save() bumps generation so append flush does not slice."""
+    append_started = anyio.Event()
+    allow_append_finish = anyio.Event()
+
+    class _SlowSaveStore(MemorySessionStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.save_calls = 0
+
+        async def save(
+            self,
+            owner: str,
+            session_id: str,
+            messages: Sequence[AgentMessage],
+            *,
+            expected_revision: int | None = None,
+        ) -> None:
+            self.save_calls += 1
+            if self.save_calls == 1:
+                append_started.set()
+                await allow_append_finish.wait()
+            await super().save(owner, session_id, messages, expected_revision=expected_revision)
+
+    backing = _SlowSaveStore()
+    buffered = BufferedSessionStore(backing, flush_threshold=100)
+    await buffered.append_events("alice", "s1", [AgentMessage(role="user", content="m1")])
+    await buffered.append_events("alice", "s1", [AgentMessage(role="assistant", content="m2")])
+
+    async def _run_flush() -> None:
+        await buffered.flush()
+
+    async def _concurrent_save_then_release() -> None:
+        await append_started.wait()
+        await buffered.save("alice", "s1", [AgentMessage(role="user", content="rewritten")])
+        await buffered.append_events("alice", "s1", [AgentMessage(role="assistant", content="after-rewrite")])
+        allow_append_finish.set()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_run_flush)
+        tg.start_soon(_run_flush)
+        tg.start_soon(_concurrent_save_then_release)
+
+    await buffered.flush()
+    final_msgs = await backing.load("alice", "s1")
+    assert final_msgs is not None
+    assert [m.content for m in final_msgs] == ["rewritten", "after-rewrite"]

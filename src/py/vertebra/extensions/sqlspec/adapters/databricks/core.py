@@ -175,52 +175,6 @@ def build_connection_config(
     return DatabricksConfig(**cfg_kwargs)
 
 
-def _contains_control_chars(value: str) -> bool:
-    """Return ``True`` when `value` contains ASCII NUL or control characters."""
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
-
-
-def _has_empty_unquoted_segment(identifier: str) -> bool:
-    """Return ``True`` when `identifier` has an empty segment outside backtick quotes or an unclosed quote."""
-    in_quotes = False
-    segment_has_chars = False
-    quoted_has_non_space = False
-    index = 0
-    length = len(identifier)
-    while index < length:
-        ch = identifier[index]
-        if in_quotes:
-            if ch == "`":
-                if index + 1 < length and identifier[index + 1] == "`":
-                    quoted_has_non_space = True
-                    index += 2
-                    continue
-                in_quotes = False
-                if quoted_has_non_space:
-                    segment_has_chars = True
-                index += 1
-                continue
-            if not ch.isspace():
-                quoted_has_non_space = True
-            index += 1
-            continue
-        if ch == ".":
-            if not segment_has_chars:
-                return True
-            segment_has_chars = False
-            index += 1
-            continue
-        if ch == "`" and not segment_has_chars:
-            in_quotes = True
-            quoted_has_non_space = False
-            index += 1
-            continue
-        if not ch.isspace():
-            segment_has_chars = True
-        index += 1
-    return in_quotes or not segment_has_chars
-
-
 def quote_databricks_identifier(identifier: str) -> str:
     """Quote a Databricks SQL identifier or dotted path using backticks per segment."""
     if _contains_control_chars(identifier):
@@ -369,6 +323,52 @@ def map_databricks_exception(exc: BaseException) -> Exception | None:
     if status_code is not None:
         return _map_http_status(status_code, exc)
     return None
+
+
+def _contains_control_chars(value: str) -> bool:
+    """Return ``True`` when `value` contains ASCII NUL or control characters."""
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _has_empty_unquoted_segment(identifier: str) -> bool:
+    """Return ``True`` when `identifier` has an empty segment outside backtick quotes or an unclosed quote."""
+    in_quotes = False
+    segment_has_chars = False
+    quoted_has_non_space = False
+    index = 0
+    length = len(identifier)
+    while index < length:
+        ch = identifier[index]
+        if in_quotes:
+            if ch == "`":
+                if index + 1 < length and identifier[index + 1] == "`":
+                    quoted_has_non_space = True
+                    index += 2
+                    continue
+                in_quotes = False
+                if quoted_has_non_space:
+                    segment_has_chars = True
+                index += 1
+                continue
+            if not ch.isspace():
+                quoted_has_non_space = True
+            index += 1
+            continue
+        if ch == ".":
+            if not segment_has_chars:
+                return True
+            segment_has_chars = False
+            index += 1
+            continue
+        if ch == "`" and not segment_has_chars:
+            in_quotes = True
+            quoted_has_non_space = False
+            index += 1
+            continue
+        if not ch.isspace():
+            segment_has_chars = True
+        index += 1
+    return in_quotes or not segment_has_chars
 
 
 def _extract_http_status(exc: BaseException) -> int | None:
