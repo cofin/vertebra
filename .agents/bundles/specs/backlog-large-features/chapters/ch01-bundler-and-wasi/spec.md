@@ -6,14 +6,14 @@ chapter_id: ch01-bundler-and-wasi
 title: "Native Bundler Import Resolution and WASI 0.2 Linking"
 description: "Resolve multi-file ESM/CJS and tsconfig alias import graphs with combined source maps and asset manifests in vertebra-bundler (#397), and support WASI 0.2 Component Model guests under WASMSandboxPolicy (#398)."
 status: draft
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
 has_chapters: false
 chapters: []
 current_chapter: ch01-bundler-and-wasi
-current_task: "ch01:t01"
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -21,7 +21,7 @@ parent_prd: null
 plan_revision: 2
 plan_commit: "64b3c27"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: b606452c4
 created_at: "2026-12-16T01:10:36Z"
 tags:
   - bundler
@@ -138,10 +138,10 @@ No shared OKF knowledge or limitation chapters are edited in `ch01`. Once `ch01`
 
 ## 5. Implementation Plan
 
-- [ ] `"ch01:t01"` — Issue `#397` (part 1): Add `ModuleResolver` and `ModuleGraph` (`resolver.rs`, `lib.rs`) (tasks/t01-bundler-module-resolver-and-config.md)
-- [ ] `"ch01:t02"` — Issue `#397` (part 2): Extend `BundleConfig`, link multi-file graphs, merge source maps, and emit manifest (`Cargo.toml`, `config.rs`, `lib.rs`, `linker.rs`, `bundler.rs`) (`depends_on: ["ch01:t01"]`) (tasks/t02-bundler-graph-linker-sourcemap-manifest.md)
-- [ ] `"ch01:t03"` — Issue `#397` (part 3): Sync `_bundler.pyi`, wire `BuildOrchestrator._run_native`, rebuild `_bundler`, and test multi-file builds (`depends_on: ["ch01:t02"]`) (tasks/t03-bundler-py-stubs-and-orchestrator.md)
-- [ ] `"ch01:t04"` — Issue `#398`: Link WASI 0.2 Component Model guests under `WASMSandboxPolicy` (`wasm/__init__.py`, `test_wasm.py`) (tasks/t04-wasi-02-component-linking-and-sandbox.md)
+- [x] [b606452] `"ch01:t01"` — Issue `#397` (part 1): Add `ModuleResolver` and `ModuleGraph` (`resolver.rs`, `lib.rs`) (tasks/t01-bundler-module-resolver-and-config.md)
+- [x] [b606452] `"ch01:t02"` — Issue `#397` (part 2): Extend `BundleConfig`, link multi-file graphs, merge source maps, and emit manifest (`Cargo.toml`, `config.rs`, `lib.rs`, `linker.rs`, `bundler.rs`) (`depends_on: ["ch01:t01"]`) (tasks/t02-bundler-graph-linker-sourcemap-manifest.md)
+- [x] [b606452] `"ch01:t03"` — Issue `#397` (part 3): Sync `_bundler.pyi`, wire `BuildOrchestrator._run_native`, rebuild `_bundler`, and test multi-file builds (`depends_on: ["ch01:t02"]`) (tasks/t03-bundler-py-stubs-and-orchestrator.md)
+- [x] [b606452] `"ch01:t04"` — Issue `#398`: Link WASI 0.2 Component Model guests under `WASMSandboxPolicy` (`wasm/__init__.py`, `test_wasm.py`) (tasks/t04-wasi-02-component-linking-and-sandbox.md)
 
 ### Chapter Verification Checkpoint
 
@@ -149,4 +149,4 @@ After completing `ch01:t01`–`ch01:t04`, run the chapter-scoped check covering 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Chapter `ch01-bundler-and-wasi` is planned (`plan_revision: 2`, `status: draft`, `state: planned`, `planning_status: complete`, `planning_quality: standard`) with four task worksheets (`ch01:t01`–`ch01:t04`). Step 1 runs `ch01:t01` and `ch01:t04` in parallel; Step 2 runs `ch01:t02`; Step 3 runs `ch01:t03`.
+Chapter `ch01-bundler-and-wasi` is complete (`state: completed`, `plan_revision: 2`) across all four tasks (`ch01:t01`–`ch01:t04`). Multi-file native bundling (`#397`) and WASI 0.2 Component Model linking (`#398`) are implemented, reviewed, and verified locally.

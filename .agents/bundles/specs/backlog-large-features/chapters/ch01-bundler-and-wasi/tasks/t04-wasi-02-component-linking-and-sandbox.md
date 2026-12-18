@@ -6,7 +6,7 @@ title: "Issue #398: Link WASI 0.2 Component Model guests under WASMSandboxPolicy
 description: "Detect Component Model binaries (\x00asm\x0d\x00\x01\x00), link WASI Preview 2 and WASI HTTP via wasmtime.component while enforcing WASMSandboxPolicy fail-closed checks, and preserve core preview1 modules."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -29,7 +29,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b606452c4
 sources:
   - id: wasm-host
     resource: "repo:src/py/vertebra/wasm/__init__.py::WASMPluginHost"
@@ -41,6 +41,8 @@ tags:
   - wasm
   - wasi-preview2
   - sandbox
+completed_at: 2026-12-17T14:59:37Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -109,11 +111,15 @@ uv run --no-sync ruff check src/py/vertebra/wasm/__init__.py src/py/tests/unit/w
 
 ## Acceptance Criteria
 
-- [ ] `WASMPluginHost` validates, links, and executes WASI 0.2 Component Model guests alongside `wasi_snapshot_preview1` core modules.
-- [ ] Missing `wasmtime.component` runtime support fails closed with `ImproperConfigurationError` even under default `WASMSandboxPolicy()`.
-- [ ] `WASMSandboxPolicy` enforces `env_vars`, `allowed_preopen_dirs`, `allow_network`, `max_fuel`, `max_memory_bytes`, and `epoch_timeout_ms` fail-closed for components and core modules alike.
-- [ ] `test_wasm.py` passes with zero Ruff/Mypy errors and zero inline comments.
+- [x] `WASMPluginHost` validates, links, and executes WASI 0.2 Component Model guests alongside `wasi_snapshot_preview1` core modules.
+- [x] Missing `wasmtime.component` runtime support fails closed with `ImproperConfigurationError` even under default `WASMSandboxPolicy()`.
+- [x] `WASMSandboxPolicy` enforces `env_vars`, `allowed_preopen_dirs`, `allow_network`, `max_fuel`, `max_memory_bytes`, and `epoch_timeout_ms` fail-closed for components and core modules alike.
+- [x] `test_wasm.py` passes with zero Ruff/Mypy errors and zero inline comments.
 
 ## Notes & Discoveries
 
-Verified against installed `wasmtime==51.0.0`: `wasmtime.wat2wasm` compiles `(component ...)` WAT directly to `b"\x00asm\r\x00\x01\x00"`, `wasmtime.component.Linker` provides `add_wasip2()` and `add_wasi_http()`, and `wasmtime.Store` provides `set_wasi()` and `set_wasi_http()`.
+- Verified against installed `wasmtime==51.0.0`: `wasmtime.wat2wasm` compiles `(component ...)` WAT directly to `b"\x00asm\r\x00\x01\x00"`, `wasmtime.component.Linker` provides `add_wasip2()` and `add_wasi_http()`, and `wasmtime.Store` provides `set_wasi()` and `set_wasi_http()`.
+- `import wasmtime` does not eagerly attach `wasmtime.component`; `src/py/vertebra/wasm/__init__.py` eagerly calls `import_optional("wasmtime.component")` when `_wasmtime is not None` while still checking `getattr(_wasmtime, "component", None)` so monkeypatched minimal runtimes fail closed.
+- In `wasmtime==51.0.0`, `WasiConfig` omits `inherit_network`, so `wasi:sockets/*` components and core `wasi_snapshot_preview1` modules with `allow_network=True` reject fail-closed with `ImproperConfigurationError`, while `wasi:http/*` components link via `Store.set_wasi_http()` and `Linker.add_wasi_http()`.
+- Component execution calls `export_fn.post_return(store)` when present after lifting results, and `call_export` guards `wasi_cfg.inherit_network(True)` with `_has_runtime_attr(wasi_cfg, "inherit_network")` so `allow_network=True` HTTP components work on `wasmtime==51.0.0`.
+- Shared OKF knowledge and limitation chapters were intentionally left untouched per `ch01-bundler-and-wasi` spec (`ch07` updates them after `ch01` lands).

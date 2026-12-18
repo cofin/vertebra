@@ -6,7 +6,7 @@ title: "Issue #397 (part 3): Sync _bundler.pyi, wire BuildOrchestrator, and test
 description: "Expose project_root, aliases, external, and manifest on BundleConfig in _bundler.pyi, wire native project_root/aliases/manifest into BuildOrchestrator._run_native, and add Python multi-file bundling tests."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: integration_acceptance
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b606452c4
 sources:
   - id: bundler-pyi
     resource: "repo:src/py/vertebra/_bundler.pyi::BundleConfig"
@@ -51,6 +51,8 @@ tags:
   - bundler
   - python
   - stubs
+completed_at: 2026-12-17T15:18:10Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -92,6 +94,6 @@ make dev-ext EXT=bundler && uv run --no-sync mypy.stubtest vertebra._bundler && 
 
 ## Acceptance Criteria
 
-- [ ] `mypy.stubtest vertebra._bundler` passes with zero signature mismatches.
-- [ ] `BuildOrchestrator.build()` bundles multi-file TS/JS graphs, maps `@vertebra/client` aliases safely when `sync_wheel_client` returns `Path | None`, avoids adding `frontend_root` to recursive `watch_dirs`, and writes an `AssetManifest`-compatible `manifest.json` without Vite.
-- [ ] `test_orchestrator.py` passes including existing `test_isolated_dev_reuses_one_sdk_client_copy`, `test_native_dev_retains_watcher_and_rebuilds_on_change`, and new multi-file, re-export, npm, sourcemap, and missing-module tests.
+- [x] `mypy.stubtest vertebra._bundler` passes with zero signature mismatches.
+- [x] `BuildOrchestrator.build()` bundles multi-file TS/JS graphs, maps `@vertebra/client` aliases safely when `sync_wheel_client` returns `Path | None`, avoids adding `frontend_root` to recursive `watch_dirs`, and writes an `AssetManifest`-compatible `manifest.json` without Vite.
+- [x] `test_orchestrator.py` passes including existing `test_isolated_dev_reuses_one_sdk_client_copy`, `test_native_dev_retains_watcher_and_rebuilds_on_change`, and new multi-file, re-export, npm, sourcemap, and missing-module tests.

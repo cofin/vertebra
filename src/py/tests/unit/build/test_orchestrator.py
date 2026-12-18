@@ -26,6 +26,8 @@ from vertebra.build import (
 from vertebra.build.import_map import ImportMapGenerator
 from vertebra.build.spa import export_static_spa
 from vertebra.cli.build import build
+from vertebra.framework.frontend.assets import AssetManifest
+from vertebra.utils.serializers import decode_json, encode_json
 
 
 @pytest.fixture
@@ -603,6 +605,7 @@ def test_native_dev_watches_frontend_root_src_public_and_html_template_parent(
         assert str((fe_root / "workers").resolve()) in watch_dirs
         assert str((fe_root / "public").resolve()) in watch_dirs
         assert str((fe_root / "templates").resolve()) in watch_dirs
+        assert str(fe_root.resolve()) not in watch_dirs
     finally:
         orch.stop()
 
@@ -757,3 +760,182 @@ def test_dev_css_changes_use_browser_paths(tmp_path: Path, monkeypatch: pytest.M
         assert paths == ["src/styles.css"]
     finally:
         orch.stop()
+
+
+def test_native_bundler_multifile_graph_sourcemap_and_quickjs(tmp_path: Path) -> None:
+    """Bundler.build resolves relative, re-export, tsconfig @/*, and node_modules imports with combined source maps."""
+    bundler_mod = pytest.importorskip("vertebra._bundler")
+
+    src_dir = tmp_path / "src"
+    utils_dir = src_dir / "utils"
+    pkg_dir = tmp_path / "node_modules" / "pkg-esm"
+    test_dir = tmp_path / "tests"
+    utils_dir.mkdir(parents=True)
+    pkg_dir.mkdir(parents=True)
+    test_dir.mkdir()
+
+    (tmp_path / "tsconfig.json").write_text(
+        encode_json({"compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["src/*"]}}}),
+        encoding="utf-8",
+    )
+    (src_dir / "leaf.ts").write_text("export const leafValue: string = 'leaf';\n", encoding="utf-8")
+    (src_dir / "reexport.ts").write_text("export { leafValue } from './leaf';\n", encoding="utf-8")
+    (utils_dir / "format.ts").write_text(
+        "export function wrap(value: string): string { return `[${value}]`; }\n",
+        encoding="utf-8",
+    )
+    (pkg_dir / "package.json").write_text(
+        encode_json({"name": "pkg-esm", "type": "module", "exports": {".": "./index.js"}}),
+        encoding="utf-8",
+    )
+    (pkg_dir / "index.js").write_text("export const pkgLabel = 'pkg-esm';\n", encoding="utf-8")
+    entry_path = src_dir / "main.ts"
+    entry_path.write_text(
+        "import { leafValue } from './reexport';\n"
+        "import { wrap } from '@/utils/format';\n"
+        "import { pkgLabel } from 'pkg-esm';\n"
+        "export const summary: string = wrap(`${leafValue}:${pkgLabel}`);\n",
+        encoding="utf-8",
+    )
+
+    outdir = tmp_path / "dist"
+    config = BundleConfig(
+        entry=str(entry_path),
+        outdir=str(outdir),
+        minify=False,
+        sourcemap=True,
+        project_root=str(tmp_path),
+        manifest=True,
+    )
+    result = Bundler(config).build()
+    assert any(output.path == "main.js" for output in result.outputs)
+
+    bundled_js = (outdir / "main.js").read_text(encoding="utf-8")
+    assert "from './reexport'" not in bundled_js
+    assert "from '@/utils/format'" not in bundled_js
+    assert "from 'pkg-esm'" not in bundled_js
+    assert "pkg-esm" in bundled_js
+
+    source_map = decode_json((outdir / "main.js.map").read_text(encoding="utf-8"))
+    sources = source_map["sources"]
+    assert "src/leaf.ts" in sources
+    assert "src/reexport.ts" in sources
+    assert "src/utils/format.ts" in sources
+    assert "node_modules/pkg-esm/index.js" in sources
+    assert "src/main.ts" in sources
+
+    js_test_file = test_dir / "bundle.test.js"
+    js_test_file.write_text(
+        "import { summary } from '../dist/main.js';\n"
+        "describe('bundled graph', () => {\n"
+        "  it('evaluates linked modules', () => {\n"
+        "    expect(summary).toBe('[leaf:pkg-esm]');\n"
+        "  });\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    report = bundler_mod.run_js_tests([str(js_test_file)], str(tmp_path))
+    assert report.ok is True
+    assert report.passed == 1
+    assert report.failed == 0
+
+
+@pytest.mark.parametrize(
+    ("specifier", "importer_name"),
+    [
+        ("./does-not-exist", "main.ts"),
+        ("missing-pkg", "feature.ts"),
+    ],
+)
+def test_native_bundler_missing_module_raises_with_context(
+    tmp_path: Path,
+    specifier: str,
+    importer_name: str,
+) -> None:
+    """Bundler.build fails with RuntimeError naming both the missing specifier and importing file."""
+    pytest.importorskip("vertebra._bundler")
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    entry_path = src_dir / importer_name
+    entry_path.write_text(
+        f"import {{ missing }} from '{specifier}';\nexport const value = missing;\n",
+        encoding="utf-8",
+    )
+    config = BundleConfig(
+        entry=str(entry_path),
+        outdir=str(tmp_path / "dist"),
+        minify=False,
+        sourcemap=False,
+        project_root=str(tmp_path),
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        Bundler(config).build()
+    message = str(exc_info.value)
+    assert specifier in message
+    assert importer_name in message
+
+
+@pytest.mark.parametrize("sdk_available", [True, False])
+def test_native_build_orchestrator_writes_manifest_and_maps_sdk_aliases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sdk_available: bool,
+) -> None:
+    """BuildOrchestrator.build() passes project_root, aliases, and manifest=True while guarding None wheel sync."""
+    import vertebra._bundler as bundler_mod
+
+    fe_root = tmp_path / "frontend"
+    src_dir = fe_root / "src"
+    src_dir.mkdir(parents=True)
+    (src_dir / "helper.ts").write_text("export const prefix: string = 'app';\n", encoding="utf-8")
+    if sdk_available:
+        (src_dir / "main.ts").write_text(
+            "import { prefix } from './helper';\n"
+            "import { DEFAULT_CSRF_COOKIE_NAME } from '@vertebra/client/csrf';\n"
+            "export const label: string = `${prefix}:${DEFAULT_CSRF_COOKIE_NAME}`;\n",
+            encoding="utf-8",
+        )
+    else:
+        monkeypatch.setattr(ImportMapGenerator, "sync_wheel_client", staticmethod(lambda _output_dir: None))
+        (src_dir / "main.ts").write_text(
+            "import { prefix } from './helper';\nexport const label: string = `${prefix}:local`;\n",
+            encoding="utf-8",
+        )
+
+    captured_configs: list[BundleConfig] = []
+    orig_bundler = bundler_mod.Bundler
+
+    class _CapturingBundler:
+        def __init__(self, config: BundleConfig, *, dev_config: Any = None) -> None:
+            captured_configs.append(config)
+            self._inner = orig_bundler(config, dev_config=dev_config)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(bundler_mod, "Bundler", _CapturingBundler)
+
+    config = BuildConfig(frontend_root="frontend", entry="src/main.ts", outdir="dist", bundler="native")
+    orch = BuildOrchestrator(tmp_path, config)
+    assert orch.build() is True
+
+    assert len(captured_configs) == 1
+    bundle_cfg = captured_configs[0]
+    assert bundle_cfg.project_root == str(fe_root.resolve())
+    assert bundle_cfg.manifest is True
+    if sdk_available:
+        assert "@vertebra/client" in bundle_cfg.aliases
+        assert "@vertebra/client/csrf" in bundle_cfg.aliases
+        assert Path(bundle_cfg.aliases["@vertebra/client"]).is_file()
+        assert Path(bundle_cfg.aliases["@vertebra/client/csrf"]).is_file()
+        assert "vtb_csrf" in (tmp_path / "dist" / "main.js").read_text(encoding="utf-8")
+    else:
+        assert bundle_cfg.aliases == {}
+
+    manifest = AssetManifest.from_file(tmp_path / "dist")
+    assert "src/main.ts" in manifest.entries
+    entry = manifest.entries["src/main.ts"]
+    assert entry.file == "main.js"
+    assert entry.is_entry is True
+    assert entry.integrity is not None
+    assert entry.integrity.startswith("sha256-")

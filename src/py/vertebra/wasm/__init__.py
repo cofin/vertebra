@@ -20,6 +20,7 @@ from vertebra.utils.serializers import (
 )
 
 __all__ = (
+    "WASM_COMPONENT_MAGIC_HEADER",
     "WASM_MAGIC_HEADER",
     "WASMExecutionError",
     "WASMHttpEnvelope",
@@ -30,9 +31,15 @@ __all__ = (
 )
 
 WASM_MAGIC_HEADER: bytes = b"\x00asm\x01\x00\x00\x00"
+WASM_COMPONENT_MAGIC_HEADER: bytes = b"\x00asm\x0d\x00\x01\x00"
 _EPOCH_TICK_MS: int = 10
 _WASI_IMPORT_MODULE: str = "wasi_snapshot_preview1"
+_WASI_COMPONENT_IMPORT_PREFIX: str = "wasi:"
+_WASI_HTTP_IMPORT_PREFIX: str = "wasi:http/"
+_WASI_SOCKETS_IMPORT_PREFIX: str = "wasi:sockets/"
 _wasmtime = import_optional("wasmtime")
+if _wasmtime is not None:
+    import_optional("wasmtime.component")
 
 
 class WASMExecutionError(RuntimeError):
@@ -128,9 +135,14 @@ class WASMModuleConfig(msgspec.Struct, frozen=True, kw_only=True):
             msgspec.structs.force_setattr(self, "wasm_source", Path(self.wasm_source))
 
     @staticmethod
+    def is_component(wasm_bytes: bytes) -> bool:
+        """Return True if ``wasm_bytes`` begins with the WebAssembly Component Model header."""
+        return len(wasm_bytes) >= 8 and wasm_bytes[:8] == WASM_COMPONENT_MAGIC_HEADER
+
+    @staticmethod
     def validate_binary(wasm_bytes: bytes) -> bool:
-        """Return True if ``wasm_bytes`` begins with the canonical 8-byte WebAssembly binary header."""
-        return len(wasm_bytes) >= 8 and wasm_bytes[:8] == WASM_MAGIC_HEADER
+        """Return True if ``wasm_bytes`` begins with a core module or Component Model 8-byte header."""
+        return len(wasm_bytes) >= 8 and wasm_bytes[:8] in (WASM_MAGIC_HEADER, WASM_COMPONENT_MAGIC_HEADER)
 
     def load_and_validate(self) -> bytes:
         """Load the Wasm binary from disk or memory and validate its 8-byte magic header."""
@@ -209,6 +221,17 @@ class _EpochTicker:
                     self._thread = None
 
 
+class _CompiledArtifact(msgspec.Struct, frozen=True, kw_only=True):
+    """Compiled Wasmtime module or component together with its runtime linking metadata."""
+
+    engine: Any
+    artifact: Any
+    ticker: _EpochTicker | None
+    link_wasi: bool
+    is_component: bool
+    link_http: bool
+
+
 class WASMPluginHost:
     """Host registry and sandboxed executor for WASI 0.2 WebAssembly guest modules.
 
@@ -247,7 +270,7 @@ class WASMPluginHost:
         self._modules: dict[str, WASMModuleConfig] = {}
         self._policies: dict[str, WASMSandboxPolicy] = {}
         self._host_exports: dict[tuple[str, str], Callable[..., Any]] = {}
-        self._compiled_modules: dict[str, tuple[Any, Any, _EpochTicker | None, bool]] = {}
+        self._compiled_modules: dict[str, _CompiledArtifact] = {}
 
     @property
     def registered_modules(self) -> tuple[str, ...]:
@@ -285,23 +308,14 @@ class WASMPluginHost:
         if _wasmtime is None:
             raise MissingDependencyError("wasmtime", extra="wasmtime")
 
-        _validate_policy_support(policy, exports_mode=False)
+        is_component = WASMModuleConfig.is_component(raw)
+        _validate_policy_support(policy, exports_mode=False, is_component=is_component)
         wt_cfg = _wasmtime.Config()
         wt_cfg.consume_fuel = True
         epoch_interruption = _has_runtime_attr(_wasmtime.Config, "epoch_interruption", instantiate_if_missing=True)
         if epoch_interruption:
             wt_cfg.epoch_interruption = True
         engine = _wasmtime.Engine(wt_cfg)
-        try:
-            module = _wasmtime.Module(engine, raw)
-        except Exception as exc:
-            msg = f"Failed to compile Wasm module {config.name!r}: {exc}"
-            raise WASMExecutionError(msg) from exc
-        imports_wasi = any(imported.module == _WASI_IMPORT_MODULE for imported in module.imports)
-        if imports_wasi and not _has_wasi_runtime():
-            msg = f"Wasm module {config.name!r} imports WASI, which the active WASM runtime cannot link"
-            raise ImproperConfigurationError(msg)
-        link_wasi = imports_wasi or bool(policy.allowed_preopen_dirs or policy.env_vars or policy.allow_network)
         ticker = (
             _EpochTicker(engine, f"vertebra-wasm-epoch-{config.name}", policy.epoch_timeout_ms)
             if epoch_interruption
@@ -309,8 +323,60 @@ class WASMPluginHost:
             and _has_runtime_attr(_wasmtime.Store, "set_epoch_deadline")
             else None
         )
+        if is_component:
+            try:
+                component = _wasmtime.component.Component(engine, raw)
+            except Exception as exc:
+                msg = f"Failed to compile Wasm component {config.name!r}: {exc}"
+                raise WASMExecutionError(msg) from exc
+            import_names = _component_import_names(component, engine)
+            imports_http = any(name.startswith(_WASI_HTTP_IMPORT_PREFIX) for name in import_names)
+            imports_sockets = any(name.startswith(_WASI_SOCKETS_IMPORT_PREFIX) for name in import_names)
+            imports_wasi = any(name.startswith(_WASI_COMPONENT_IMPORT_PREFIX) for name in import_names)
+            if (imports_http or imports_sockets) and not policy.allow_network:
+                msg = (
+                    f"Wasm component {config.name!r} imports network WASI interfaces, "
+                    "which WASMSandboxPolicy.allow_network=False forbids"
+                )
+                raise ImproperConfigurationError(msg)
+            wasi_cls = getattr(_wasmtime, "WasiConfig", None)
+            if imports_sockets and not _has_runtime_attr(wasi_cls, "inherit_network"):
+                msg = (
+                    f"Wasm component {config.name!r} imports wasi:sockets, which the active WASM runtime cannot enforce"
+                )
+                raise ImproperConfigurationError(msg)
+            if imports_wasi and not _has_component_wasi_runtime():
+                msg = f"Wasm component {config.name!r} imports WASI, which the active WASM runtime cannot link"
+                raise ImproperConfigurationError(msg)
+            link_http = bool(policy.allow_network and _has_component_http_runtime())
+            link_wasi = (
+                imports_wasi
+                or link_http
+                or bool(policy.allowed_preopen_dirs or policy.env_vars or policy.allow_network)
+            )
+            artifact: Any = component
+        else:
+            try:
+                module = _wasmtime.Module(engine, raw)
+            except Exception as exc:
+                msg = f"Failed to compile Wasm module {config.name!r}: {exc}"
+                raise WASMExecutionError(msg) from exc
+            imports_wasi = any(imported.module == _WASI_IMPORT_MODULE for imported in module.imports)
+            if imports_wasi and not _has_wasi_runtime():
+                msg = f"Wasm module {config.name!r} imports WASI, which the active WASM runtime cannot link"
+                raise ImproperConfigurationError(msg)
+            link_http = False
+            link_wasi = imports_wasi or bool(policy.allowed_preopen_dirs or policy.env_vars or policy.allow_network)
+            artifact = module
         self._store_module(config, policy)
-        self._compiled_modules[config.name] = (engine, module, ticker, link_wasi)
+        self._compiled_modules[config.name] = _CompiledArtifact(
+            engine=engine,
+            artifact=artifact,
+            ticker=ticker,
+            link_wasi=link_wasi,
+            is_component=is_component,
+            link_http=link_http,
+        )
 
     def get_module(self, name: str) -> WASMModuleConfig:
         """Retrieve a registered module configuration by name.
@@ -409,41 +475,56 @@ class WASMPluginHost:
             msg = f"Export {export_name!r} not found in Wasm module {module_name!r}"
             raise WASMExecutionError(msg)
 
-        engine, module, ticker, link_wasi = compiled
         try:
-            store = _wasmtime.Store(engine)
+            store = _wasmtime.Store(compiled.engine)
             store.set_fuel(policy.max_fuel)
             store.set_limits(memory_size=policy.max_memory_bytes)
-            if ticker is not None:
-                store.set_epoch_deadline(ticker.deadline_ticks)
+            if compiled.ticker is not None:
+                store.set_epoch_deadline(compiled.ticker.deadline_ticks)
+
+            if compiled.is_component:
+                linker = _wasmtime.component.Linker(compiled.engine)
+                if compiled.link_wasi:
+                    wasi_cfg = self._build_wasi_config(module_name, policy)
+                    store.set_wasi(wasi_cfg)
+                    linker.add_wasip2()
+                if compiled.link_http:
+                    store.set_wasi_http()
+                    linker.add_wasi_http()
+
+                if compiled.ticker is not None:
+                    compiled.ticker.acquire()
+                try:
+                    instance = linker.instantiate(store, compiled.artifact)
+                    export_fn = self._resolve_component_export(instance, store, module_name, export_name)
+                    result = export_fn(store, *args)
+                    if hasattr(export_fn, "post_return"):
+                        export_fn.post_return(store)
+                    return result
+                finally:
+                    if compiled.ticker is not None:
+                        compiled.ticker.release()
 
             linker = None
-            if link_wasi:
-                wasi_cfg = _wasmtime.WasiConfig()
-                if policy.allow_network:
-                    wasi_cfg.inherit_network(True)
-                if policy.env_vars:
-                    wasi_cfg.env = list(policy.env_vars.items())
-                for preopen_dir in policy.allowed_preopen_dirs:
-                    self._check_preopen_dir(module_name, preopen_dir)
-                    wasi_cfg.preopen_dir(preopen_dir, preopen_dir)
+            if compiled.link_wasi:
+                wasi_cfg = self._build_wasi_config(module_name, policy)
                 store.set_wasi(wasi_cfg)
-                linker = _wasmtime.Linker(engine)
+                linker = _wasmtime.Linker(compiled.engine)
                 linker.define_wasi()
 
-            if ticker is not None:
-                ticker.acquire()
+            if compiled.ticker is not None:
+                compiled.ticker.acquire()
             try:
                 if linker is not None:
-                    instance = linker.instantiate(store, module)
+                    instance = linker.instantiate(store, compiled.artifact)
                 else:
-                    instance = _wasmtime.Instance(store, module, [])
+                    instance = _wasmtime.Instance(store, compiled.artifact, [])
                 exports_map = instance.exports(store)
                 export_fn = self._resolve_export(exports_map, module_name, export_name)
                 return export_fn(store, *args)
             finally:
-                if ticker is not None:
-                    ticker.release()
+                if compiled.ticker is not None:
+                    compiled.ticker.release()
         except WASMExecutionError:
             raise
         except Exception as exc:
@@ -641,12 +722,47 @@ class WASMPluginHost:
             raise WASMExecutionError(msg)
         return result
 
+    def _build_wasi_config(self, module_name: str, policy: WASMSandboxPolicy) -> Any:
+        """Build an isolated ``WasiConfig`` populated solely from ``policy``."""
+        if _wasmtime is None:
+            raise MissingDependencyError("wasmtime", extra="wasmtime")
+        wasi_cfg = _wasmtime.WasiConfig()
+        if policy.allow_network and _has_runtime_attr(wasi_cfg, "inherit_network"):
+            wasi_cfg.inherit_network(True)
+        if policy.env_vars:
+            wasi_cfg.env = list(policy.env_vars.items())
+        for preopen_dir in policy.allowed_preopen_dirs:
+            self._check_preopen_dir(module_name, preopen_dir)
+            wasi_cfg.preopen_dir(preopen_dir, preopen_dir)
+        return wasi_cfg
+
     @staticmethod
     def _resolve_export(exports_map: Any, module_name: str, export_name: str) -> Any:
         if export_name not in exports_map:
             msg = f"Export {export_name!r} not found in Wasm module {module_name!r}"
             raise WASMExecutionError(msg)
         return exports_map[export_name]
+
+    @staticmethod
+    def _resolve_component_export(instance: Any, store: Any, module_name: str, export_name: str) -> Any:
+        """Resolve a top-level or ``iface#func`` export on an instantiated component."""
+        if "#" in export_name:
+            interface_name, member_name = export_name.split("#", 1)
+            interface_idx = instance.get_export_index(store, interface_name)
+            if interface_idx is None:
+                msg = f"Export {export_name!r} not found in Wasm component {module_name!r}"
+                raise WASMExecutionError(msg)
+            member_idx = instance.get_export_index(store, member_name, interface_idx)
+            if member_idx is None:
+                msg = f"Export {export_name!r} not found in Wasm component {module_name!r}"
+                raise WASMExecutionError(msg)
+            export_fn = instance.get_func(store, member_idx)
+        else:
+            export_fn = instance.get_func(store, export_name)
+        if export_fn is None:
+            msg = f"Export {export_name!r} not found in Wasm component {module_name!r}"
+            raise WASMExecutionError(msg)
+        return export_fn
 
 
 def _detach_arena_view(result: Any, arena_buf: Any, return_type: Any) -> Any:
@@ -672,6 +788,30 @@ def _has_runtime_attr(target: Any, attr: str, *, instantiate_if_missing: bool = 
     return False
 
 
+def _component_import_names(component: Any, engine: Any) -> tuple[str, ...]:
+    """Return all declared import names of a compiled Component Model artifact.
+
+    Args:
+        component: Compiled ``wasmtime.component.Component`` instance.
+        engine: Active ``wasmtime.Engine`` instance.
+
+    Returns:
+        Tuple of declared component import interface names.
+
+    Raises:
+        ImproperConfigurationError: If ``component.type.imports`` is unavailable or not callable.
+    """
+    component_type = getattr(component, "type", None)
+    imports_fn = getattr(component_type, "imports", None)
+    if component_type is None or not callable(imports_fn):
+        msg = "Component import introspection requires wasmtime.component Component.type.imports"
+        raise ImproperConfigurationError(msg)
+    raw_imports: Any = imports_fn(engine)
+    if isinstance(raw_imports, dict):
+        return tuple(raw_imports.keys())
+    return tuple(raw_imports)
+
+
 def _has_wasi_runtime() -> bool:
     """Return True if the active runtime can build a WASI context and link it into a guest."""
     if _wasmtime is None:
@@ -683,13 +823,67 @@ def _has_wasi_runtime() -> bool:
     )
 
 
+def _has_component_runtime() -> bool:
+    """Return True if the active runtime exposes Component Model compilation and linking."""
+    if _wasmtime is None:
+        return False
+    component_mod = getattr(_wasmtime, "component", None)
+    if component_mod is None:
+        return False
+    linker_cls = getattr(component_mod, "Linker", None)
+    return _has_runtime_attr(component_mod, "Component") and _has_runtime_attr(linker_cls, "instantiate")
+
+
+def _has_component_wasi_runtime() -> bool:
+    """Return True if the active runtime can link WASI 0.2 contexts into Component Model guests."""
+    if not _has_component_runtime():
+        return False
+    component_mod = getattr(_wasmtime, "component", None)
+    linker_cls = getattr(component_mod, "Linker", None)
+    return (
+        _has_runtime_attr(linker_cls, "add_wasip2")
+        and _has_runtime_attr(_wasmtime, "WasiConfig")
+        and _has_runtime_attr(getattr(_wasmtime, "Store", None), "set_wasi")
+    )
+
+
+def _has_component_http_runtime() -> bool:
+    """Return True if the active runtime can link WASI HTTP into Component Model guests."""
+    if not _has_component_wasi_runtime():
+        return False
+    component_mod = getattr(_wasmtime, "component", None)
+    linker_cls = getattr(component_mod, "Linker", None)
+    return _has_runtime_attr(linker_cls, "add_wasi_http") and _has_runtime_attr(
+        getattr(_wasmtime, "Store", None), "set_wasi_http"
+    )
+
+
+def _check_wasi_capabilities(
+    policy: WASMSandboxPolicy,
+    *,
+    allow_network_ok: bool,
+    preopen_ok: bool,
+    env_ok: bool,
+) -> None:
+    """Raise ImproperConfigurationError if any widening field in ``policy`` lacks runtime support."""
+    if policy.allow_network and not allow_network_ok:
+        msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.allow_network=True"
+        raise ImproperConfigurationError(msg)
+    if policy.allowed_preopen_dirs and not preopen_ok:
+        msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.allowed_preopen_dirs"
+        raise ImproperConfigurationError(msg)
+    if policy.env_vars and not env_ok:
+        msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.env_vars"
+        raise ImproperConfigurationError(msg)
+
+
 def _require_wasi_support(policy: WASMSandboxPolicy) -> None:
     """Fail closed when the active runtime cannot enforce a widening field the policy grants.
 
-    ``allow_network=True`` needs ``WasiConfig.inherit_network``, ``allowed_preopen_dirs`` needs
-    ``WasiConfig.preopen_dir``, and ``env_vars`` needs the ``WasiConfig.env`` setter. Each one
-    also needs ``Linker.define_wasi`` and ``Store.set_wasi``. Without ``wasmtime`` every widening
-    field is rejected.
+    ``allow_network=True`` needs either preview1 ``WasiConfig.inherit_network`` or Component Model
+    WASI HTTP support; ``allowed_preopen_dirs`` needs ``WasiConfig.preopen_dir``; ``env_vars``
+    needs the ``WasiConfig.env`` setter. Each also needs either preview1 WASI linking or WASI 0.2
+    component linking. Without ``wasmtime`` every widening field is rejected.
 
     Args:
         policy: Sandbox policy to check.
@@ -698,16 +892,15 @@ def _require_wasi_support(policy: WASMSandboxPolicy) -> None:
         ImproperConfigurationError: If the runtime cannot enforce a granted widening field.
     """
     wasi_cls = None if _wasmtime is None else getattr(_wasmtime, "WasiConfig", None)
-    has_wasi = _has_wasi_runtime()
-    if policy.allow_network and (not has_wasi or not _has_runtime_attr(wasi_cls, "inherit_network")):
-        msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.allow_network=True"
-        raise ImproperConfigurationError(msg)
-    if policy.allowed_preopen_dirs and (not has_wasi or not _has_runtime_attr(wasi_cls, "preopen_dir")):
-        msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.allowed_preopen_dirs"
-        raise ImproperConfigurationError(msg)
-    if policy.env_vars and (not has_wasi or not _has_runtime_attr(wasi_cls, "env")):
-        msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.env_vars"
-        raise ImproperConfigurationError(msg)
+    has_core_wasi = _has_wasi_runtime()
+    has_any_wasi = has_core_wasi or _has_component_wasi_runtime()
+    _check_wasi_capabilities(
+        policy,
+        allow_network_ok=(has_core_wasi and _has_runtime_attr(wasi_cls, "inherit_network"))
+        or _has_component_http_runtime(),
+        preopen_ok=has_any_wasi and _has_runtime_attr(wasi_cls, "preopen_dir"),
+        env_ok=has_any_wasi and _has_runtime_attr(wasi_cls, "env"),
+    )
 
 
 def _widened_fields(policy: WASMSandboxPolicy, ceiling: WASMSandboxPolicy) -> list[str]:
@@ -742,12 +935,19 @@ def _widened_fields(policy: WASMSandboxPolicy, ceiling: WASMSandboxPolicy) -> li
     return [name for name, widened in checks if widened]
 
 
-def _validate_policy_support(policy: WASMSandboxPolicy, *, exports_mode: bool = False) -> None:
+def _validate_policy_support(
+    policy: WASMSandboxPolicy,
+    *,
+    exports_mode: bool = False,
+    is_component: bool = False,
+) -> None:
     """Fail closed with ImproperConfigurationError when a module's runtime cannot enforce its policy.
 
     ``allow_network=True``, non-empty ``allowed_preopen_dirs``, and non-empty ``env_vars`` widen
     guest privilege. ``exports_mode=True`` always rejects them because Python host-export callables
-    run in-process outside any WASI sandbox. Wasmtime mode applies ``_require_wasi_support``.
+    run in-process outside any WASI sandbox. Core modules check preview1 WASI capabilities, while
+    Component Model binaries first require ``wasmtime.component`` and then check WASI 0.2 / HTTP
+    capabilities.
 
     ``epoch_timeout_ms`` is a resource bound. Exports mode accepts any positive value and enforces
     it as a post-return deadline. Wasmtime mode rejects a non-default value unless the runtime
@@ -758,6 +958,7 @@ def _validate_policy_support(policy: WASMSandboxPolicy, *, exports_mode: bool = 
     Args:
         policy: Effective sandbox policy of the module.
         exports_mode: Whether the module runs Python host-export callables instead of a Wasmtime guest.
+        is_component: Whether the artifact uses the WebAssembly Component Model binary header.
 
     Raises:
         ImproperConfigurationError: If the module's runtime cannot enforce a requested policy field.
@@ -781,7 +982,27 @@ def _validate_policy_support(policy: WASMSandboxPolicy, *, exports_mode: bool = 
             raise ImproperConfigurationError(msg)
         return
 
-    _require_wasi_support(policy)
+    wasi_cls = None if _wasmtime is None else getattr(_wasmtime, "WasiConfig", None)
+    if is_component:
+        if not _has_component_runtime():
+            msg = "Active WASM runtime cannot compile or link WebAssembly Component Model modules"
+            raise ImproperConfigurationError(msg)
+        has_comp_wasi = _has_component_wasi_runtime()
+        _check_wasi_capabilities(
+            policy,
+            allow_network_ok=_has_component_http_runtime(),
+            preopen_ok=has_comp_wasi and _has_runtime_attr(wasi_cls, "preopen_dir"),
+            env_ok=has_comp_wasi and _has_runtime_attr(wasi_cls, "env"),
+        )
+    else:
+        has_core_wasi = _has_wasi_runtime()
+        _check_wasi_capabilities(
+            policy,
+            allow_network_ok=has_core_wasi and _has_runtime_attr(wasi_cls, "inherit_network"),
+            preopen_ok=has_core_wasi and _has_runtime_attr(wasi_cls, "preopen_dir"),
+            env_ok=has_core_wasi and _has_runtime_attr(wasi_cls, "env"),
+        )
+
     store_cls = None if _wasmtime is None else getattr(_wasmtime, "Store", None)
     config_cls = None if _wasmtime is None else getattr(_wasmtime, "Config", None)
     engine_cls = None if _wasmtime is None else getattr(_wasmtime, "Engine", None)

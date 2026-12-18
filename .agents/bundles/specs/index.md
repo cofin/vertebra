@@ -1,3 +1,3 @@
 # Specifications
 
-- [Backlog Large Features Stacked PR Suite](backlog-large-features/spec.md) (`planned`)
+- [Backlog Large Features Stacked PR Suite](backlog-large-features/spec.md) (`active`)

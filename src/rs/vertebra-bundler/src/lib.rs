@@ -9,8 +9,10 @@ pub mod css;
 pub mod declarations;
 pub mod errors;
 pub mod hmr;
+pub(crate) mod linker;
 pub mod npm;
 pub mod precompress;
+pub mod resolver;
 pub mod ssr;
 pub mod test_runner;
 
