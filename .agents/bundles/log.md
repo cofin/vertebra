@@ -1,5 +1,10 @@
 # Bundle Activity Log
 
+## 2026-12-18
+
+- 2026-12-18 `archive`: backlog-large-features (Backlog Large Features Stacked PR Suite) — 109 task(s) closed; removed from specs/
+- 2026-12-18 `learn`: Synced product/product.md, product/tech-stack.md, and knowledge/domains/framework/distributed-queues-and-email.md with merged backlog-large-features and SQLSpec ADK removal changes at 59bad1dcc.
+
 ## 2026-12-17
 
 - 2026-12-17 `sync`: Closed 0 task(s), recorded 11 commit(s), freed 0 claim(s), updated 4 file(s).

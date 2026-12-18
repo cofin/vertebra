@@ -14,6 +14,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:bb-review
+    at: "2026-12-18T01:15:00Z"
+    commit: 59bad1dcc
   - by: agent:flow-docs
     at: '2026-12-13T15:48:03Z'
     commit: 30416beb
@@ -186,7 +189,7 @@ The SQLite, DuckDB, PostgreSQL, MySQL/MariaDB, MSSQL, Oracle, and Spanner stores
 | Backend | Implementation & Storage Mechanics |
 | :--- | :--- |
 | `MemoryQueueBackend` | In-process priority queue with monotonic sequence tracking, `metadata` persistence, and `request_cancel`/`cancel_task` support for hermetic unit testing and single-process servers. |
-| `SharedQueueBackend` | Cross-process Unix POSIX shared-memory queue over Rust `SharedQueue` (`capacity=4096`, `slot_bytes=8192` default, optional `spill_dir` with `SPILL_MIN_SLOT_BYTES=64` for file-spilled oversized payloads via `QueueBackendSettings` or `shm://` query params) with macOS-safe `/vtbq_<16-hex>` hashed paths, producer-exit survival, futex/ulock `wait`/`wake`, `metadata` persistence, and atomic CAS `cancel_requested` updates[^src-framework-queues-backends-py] [^src-rs-queue-ring-rs]. |
+| `SharedQueueBackend` | Cross-process shared-memory queue over Rust `SharedQueue` on Unix (POSIX `shm_open` with macOS-safe `/vtbq_<16-hex>` hashed paths and futex/ulock wakeups) and Windows (named file mappings and Win32 Event wakeups), with `capacity=4096`, `slot_bytes=8192` default, optional `spill_dir` (`SPILL_MIN_SLOT_BYTES=64`) via `QueueBackendSettings` or `shm://` query params, producer-exit survival, `metadata` persistence, and atomic CAS `cancel_requested` updates[^src-framework-queues-backends-py] [^src-rs-queue-ring-rs]. |
 | `SQLiteQueueBackend` | Auto-constructs `SyncSQLiteQueueStore` / `AsyncSQLiteQueueStore` (`sqlite://`) with WAL mode, `BEGIN IMMEDIATE` atomic claims, `metadata` JSON column, `cancel_requested` cooperative cancellation, and `Sync/Async` DLQ/event persistence[^src-framework-queues-sqlite-py] [^src-db-sqlite-queue-py]. |
 | `DuckDBQueueBackend` | Auto-constructs `SyncDuckDBQueueStore` / `AsyncDuckDBQueueStore` (`duckdb://`, `vertebra-core[duckdb]`) with lazy DDL (`DUCKDB_QUEUE_DDL`), `metadata` JSON column, `cancel_requested` flag, heartbeats, and DLQ/lease persistence[^src-framework-queues-duckdb-py] [^src-db-duckdb-queue-py]. |
 | `PostgreSQLQueueBackend` | Auto-constructs `SyncPostgresQueueStore` / `AsyncPostgresQueueStore` (`vertebra-core[postgres]`) executing `FOR UPDATE OF q SKIP LOCKED ... RETURNING`, `metadata` and `QueueExtraColumn` persistence, `cancel_requested`, heartbeats, DLQ, cron leases, and `pg_notify` wakeups (or accepts an explicit `store=`)[^src-framework-queues-postgres-py] [^src-db-pg-queue-py]. |
@@ -198,7 +201,7 @@ The SQLite, DuckDB, PostgreSQL, MySQL/MariaDB, MSSQL, Oracle, and Spanner stores
 | `RedisQueueBackend` | Thin driver binding over shared `RESPStreamQueueBackend` (`backends/resp.py`) and `vertebra._redis` (`vertebra-core[redis]`): per-lane Redis Streams (`XADD`, `XREADGROUP`, `XAUTOCLAIM`, `XACK`), sorted-set delayed scheduling (`ZADD`), `metadata` and `cancel_requested` Lua support, `TaskResultRecord` persistence, and `SyncRedisQueueStore` / `AsyncRedisQueueStore` (`SyncRESPQueueStore` / `AsyncRESPQueueStore`)[^src-framework-queues-resp-py] [^src-framework-queues-redis-py] [^src-db-redis-queue-py]. |
 | `ValkeyQueueBackend` | Thin driver binding over shared `RESPStreamQueueBackend` (`backends/resp.py`) and `vertebra._valkey` (`vertebra-core[valkey]`): Valkey Streams (`vtb:valkey:queue`), sorted-set promotion, `metadata` and `cancel_requested` Lua support, `TaskResultRecord` persistence, and `SyncValkeyQueueStore` / `AsyncValkeyQueueStore`[^src-framework-queues-resp-py] [^src-framework-queues-valkey-py] [^src-db-valkey-queue-py]. |
 
-## 2. Multi-Lane Worker Runner, Scoped DI, Channels & Stores
+## 2. [Multi-Lane Worker Runner](../server/worker-lanes.md), Scoped DI, Channels & Stores
 
 [`vertebra.server.lanes`](../../../../../src/py/vertebra/server/lanes.py), [`CronScheduler`](../../../../../src/py/vertebra/framework/queues/__init__.py), [`ChannelsBackend`](../../../../../src/py/vertebra/framework/realtime/channels.py), and [`ValkeyStore` / `RedisStore`](../../../../../src/py/vertebra/framework/stores.py) coordinate worker execution and cross-node fan-out:
 
