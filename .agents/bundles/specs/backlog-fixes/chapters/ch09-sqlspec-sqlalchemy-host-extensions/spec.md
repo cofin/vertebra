@@ -5,7 +5,7 @@ chapter_id: ch09-sqlspec-sqlalchemy-host-extensions
 title: "SQLSpec, SQLAlchemy, and Host Extensions Backlog Fixes"
 description: "Resolve 11 SQLSpec, SQLAlchemy, FastAPI, Starlette, Flask, Litestar, Django, and Email backlog issues (#500-#510) across 13 worksheets in one stacked PR."
 status: draft
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters:
   - ch01-cli-and-logging
@@ -13,7 +13,7 @@ depends_on_chapters:
   - ch05-duckdb-sqlite-bigquery-spanner-databricks
   - ch08-queues-broker-shm-cache-pubsub
 replan_trigger: null
-current_task: ch09:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -21,7 +21,7 @@ parent_prd: null
 plan_revision: 1
 plan_commit: "468b320"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: e6d18d3b0
 created_at: "2026-12-15T22:55:00Z"
 tags:
   - sqlspec
@@ -189,19 +189,19 @@ Checklist status: `[0/2 deferred to ch12-packaging-and-docs]`
 
 ### Tasks
 
-- [ ] `ch09:t01` — Add read routing, sticky primary after write, and replica pool keys to native `SQLSpecPlugin` (`#500`)
-- [ ] `ch09:t02` — Align SQLSpec provider results, empty Arrow schemas, and exception payloads (`#501` part 1)
-- [ ] `ch09:t03` — Enforce proxy vs native driver parity and add side-by-side parity tests (`#501` part 2; depends on `ch09:t02`)
-- [ ] `ch09:t04` — Support `AUTOCOMMIT` on SQLite dialect and preserve `PgVector` dimensions in `adapt()` (`#502`)
-- [ ] `ch09:t05` — Eliminate per-call config lambdas in MySQL/SQLite and bump `sqlspec>=0.76.2` (`#503` part 1)
-- [ ] `ch09:t06` — Stop Spanner session `StatementConfig` churn and strip proxy `_statement_cache_holder` (`#503` part 2; depends on `ch09:t03`, `ch09:t05`)
-- [ ] `ch09:t07` — Support headers, cookies, list queries, security dependencies, and custom handlers on FastAPI fast path (`#504`)
-- [ ] `ch09:t08` — Re-finalize compiled Starlette routes and middleware on `VertebraPlugin.init_app` (`#505`)
-- [ ] `ch09:t09` — Add `vtb flask` CLI integration and Flask inspection support (`#506`)
-- [ ] `ch09:t10` — Support custom core-schema return encoders and generic `Controller` subclasses in Litestar direct plan (`#507`)
-- [ ] `ch09:t11` — Support local `path()` and accessed/created/modified timestamps on `DjangoStorage` (`#508`)
-- [ ] `ch09:t12` — Bound and evict `_SHARED_RESULTS` alias keys in `extensions/django/tasks.py` (`#509`)
-- [ ] `ch09:t13` — Verify SES raw MIME attachments and add Postmark, Brevo, and SparkPost email transports (`#510`)
+- [x] [e6d18d3] `ch09:t01` — Add read routing, sticky primary after write, and replica pool keys to native `SQLSpecPlugin` (`#500`)
+- [x] [e6d18d3] `ch09:t02` — Align SQLSpec provider results, empty Arrow schemas, and exception payloads (`#501` part 1)
+- [x] [e6d18d3] `ch09:t03` — Enforce proxy vs native driver parity and add side-by-side parity tests (`#501` part 2; depends on `ch09:t02`)
+- [x] [e6d18d3] `ch09:t04` — Support `AUTOCOMMIT` on SQLite dialect and preserve `PgVector` dimensions in `adapt()` (`#502`)
+- [x] [e6d18d3] `ch09:t05` — Eliminate per-call config lambdas in MySQL/SQLite and bump `sqlspec>=0.76.2` (`#503` part 1)
+- [x] [e6d18d3] `ch09:t06` — Stop Spanner session `StatementConfig` churn and strip proxy `_statement_cache_holder` (`#503` part 2; depends on `ch09:t03`, `ch09:t05`)
+- [x] [e6d18d3] `ch09:t07` — Support headers, cookies, list queries, security dependencies, and custom handlers on FastAPI fast path (`#504`)
+- [x] [e6d18d3] `ch09:t08` — Re-finalize compiled Starlette routes and middleware on `VertebraPlugin.init_app` (`#505`)
+- [x] [e6d18d3] `ch09:t09` — Add `vtb flask` CLI integration and Flask inspection support (`#506`)
+- [x] [e6d18d3] `ch09:t10` — Support custom core-schema return encoders and generic `Controller` subclasses in Litestar direct plan (`#507`)
+- [x] [e6d18d3] `ch09:t11` — Support local `path()` and accessed/created/modified timestamps on `DjangoStorage` (`#508`)
+- [x] [e6d18d3] `ch09:t12` — Bound and evict `_SHARED_RESULTS` alias keys in `extensions/django/tasks.py` (`#509`)
+- [x] [e6d18d3] `ch09:t13` — Verify SES raw MIME attachments and add Postmark, Brevo, and SparkPost email transports (`#510`)
 
 ### Chapter Verification Checkpoint
 

@@ -20,9 +20,19 @@ try:
         NoPoolSyncConfig,
         SyncDatabaseConfig,
     )
+    from sqlspec.exceptions import ImproperConfigurationError as SQLSpecImproperConfigurationError
     from sqlspec.utils.config_tools import (
         normalize_extension_status_codes,
         resolve_extension_commit_mode,
+    )
+    from sqlspec.utils.routing import (
+        DEFAULT_BIND_KEY,
+        RoutingContext,
+        RoutingContextPayload,
+        RoutingEntry,
+        apply_request_routing_hints,
+        sign_primary_pin,
+        validate_routing_middleware_settings,
     )
 except ImportError as exc:
     raise MissingDependencyError("sqlspec", install_package="sqlspec") from exc
@@ -30,8 +40,10 @@ except ImportError as exc:
 if TYPE_CHECKING:
     from types import TracebackType
 
+    from vertebra._vertebra import Request, Response
     from vertebra.framework.app import Vertebra
     from vertebra.framework.config import AppConfig
+    from vertebra.framework.middleware.pipeline import NextHandler
 
 __all__ = ("SQLSpecPlugin",)
 
@@ -53,6 +65,7 @@ _CONFIG_TYPES = (
     NoPoolAsyncConfig,
 )
 _VALID_COMMIT_MODES: frozenset[str] = frozenset(("manual", "autocommit", "autocommit_include_redirect"))
+_VALID_ROUTING_MODES: frozenset[str] = frozenset(("primary", "auto"))
 _DEFAULT_BIND_KEYS: frozenset[str | None] = frozenset((None, "", "default", "primary"))
 _EMPTY_EXC_INFO: _ExcInfo = (None, None, None)
 _DEPENDENCY_KEY_FIELDS: tuple[str, ...] = (
@@ -61,6 +74,7 @@ _DEPENDENCY_KEY_FIELDS: tuple[str, ...] = (
     "pool_key",
     "replica_session_key",
     "replica_connection_key",
+    "replica_pool_key",
     "routing_session_key",
 )
 
@@ -79,7 +93,14 @@ class _ConfigBinding(msgspec.Struct, frozen=True, kw_only=True):
     pool_key: str
     replica_session_key: str
     replica_connection_key: str
+    replica_pool_key: str
     routing_session_key: str | None
+    default_routing_mode: Literal["primary", "auto"]
+    enable_routing_middleware: bool
+    routing_header: str | None
+    primary_pin_cookie: str | None
+    primary_pin_secret: bytes | None
+    uses_request_routing: bool
     commit_mode: CommitMode
     extra_commit_statuses: frozenset[int]
     extra_rollback_statuses: frozenset[int]
@@ -164,6 +185,73 @@ class _ActiveSessionHandle:
         if status is None:
             return self.binding.commit_mode != "manual"
         return self.binding.should_commit(status)
+
+
+class _SQLSpecRoutingMiddleware:
+    """Bind request-scoped SQLSpec routing context and emit primary-pin cookies after writes."""
+
+    __slots__ = ("_routing_bindings",)
+
+    def __init__(self, routing_bindings: tuple[_ConfigBinding, ...]) -> None:
+        """Initialize middleware for bindings requiring request-scoped read/write routing."""
+        self._routing_bindings: tuple[_ConfigBinding, ...] = routing_bindings
+
+    async def __call__(self, request: "Request", call_next: "NextHandler") -> "Response":
+        """Populate ``RoutingContext`` from defaults, headers, and cookies, then persist write pins."""
+        payload = RoutingContext.current() or RoutingContextPayload()
+        cookie_header: str | None = None
+        cookie_loaded = False
+        for binding in self._routing_bindings:
+            bind_key = getattr(binding.config, "bind_key", None)
+            key = bind_key or DEFAULT_BIND_KEY
+            if binding.default_routing_mode == "primary" and payload.entries.get(key) is None:
+                payload = payload.with_entry(bind_key, RoutingEntry("primary"))
+            routing_header_value = (
+                request.headers.get(binding.routing_header) if binding.routing_header is not None else None
+            )
+            if binding.primary_pin_cookie is not None and not cookie_loaded:
+                cookie_parts = request.headers.get_all("cookie")
+                cookie_header = "; ".join(cookie_parts) if cookie_parts else None
+                cookie_loaded = True
+            payload = apply_request_routing_hints(
+                payload,
+                bind_key=bind_key,
+                routing_header_value=routing_header_value,
+                cookie_header=cookie_header if binding.primary_pin_cookie is not None else None,
+                primary_pin_cookie=binding.primary_pin_cookie,
+                primary_pin_secret=binding.primary_pin_secret,
+            )
+
+        before_entries: dict[str, RoutingEntry | None] = {}
+        for binding in self._routing_bindings:
+            if binding.primary_pin_cookie is not None:
+                key = getattr(binding.config, "bind_key", None) or DEFAULT_BIND_KEY
+                before_entries[key] = payload.entries.get(key)
+
+        async with RoutingContext.scope(payload):
+            response = await call_next(request)
+            current_payload = RoutingContext.current()
+            for binding in self._routing_bindings:
+                if binding.primary_pin_cookie is None:
+                    continue
+                bind_key = getattr(binding.config, "bind_key", None)
+                key = bind_key or DEFAULT_BIND_KEY
+                after_entry = current_payload.entries.get(key) if current_payload is not None else None
+                if after_entry is not None and after_entry.pinned_by_write and after_entry is not before_entries[key]:
+                    cookie_value = (
+                        sign_primary_pin(
+                            binding.primary_pin_secret,
+                            bind_key=bind_key,
+                            causal_token=after_entry.causal_token,
+                        )
+                        if binding.primary_pin_secret is not None
+                        else (after_entry.causal_token or "1")
+                    )
+                    response.append_header(
+                        "set-cookie",
+                        f"{binding.primary_pin_cookie}={cookie_value}; Path=/; HttpOnly; SameSite=Lax",
+                    )
+            return response
 
 
 class SQLSpecPlugin(InitPlugin, CLIPlugin):
@@ -268,6 +356,10 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
             if binding.disable_di:
                 continue
             app_config.dependencies.setdefault(binding.pool_key, _make_pool_provider(binding, self._resolve_state))
+            app_config.dependencies.setdefault(
+                binding.replica_pool_key,
+                _make_replica_pool_provider(binding, self._resolve_state),
+            )
             register(
                 binding.session_key,
                 _make_session_provider(
@@ -323,6 +415,9 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
                         return_type=None,
                     ),
                 )
+        routing_bindings = tuple(binding for binding in self._bindings if binding.uses_request_routing)
+        if routing_bindings:
+            app_config.middleware.append(_SQLSpecRoutingMiddleware(routing_bindings))
         self._session_dependency_keys = frozenset(keys)
         return app_config
 
@@ -381,10 +476,19 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
                     pool = await pool
                 if pool is not None:
                     state[binding.pool_key] = pool
+                if getattr(binding.config, "has_replicas", False):
+                    replica_groups = getattr(binding.config, "replica_groups", None)
+                    if replica_groups:
+                        state[binding.replica_pool_key] = (
+                            replica_groups.get("default", replica_groups)
+                            if isinstance(replica_groups, Mapping)
+                            else replica_groups
+                        )
                 created.append(binding)
         except BaseException:
             for prev_binding in reversed(created):
                 state.pop(prev_binding.pool_key, None)
+                state.pop(prev_binding.replica_pool_key, None)
                 try:
                     result = prev_binding.config.close_pool()
                     if inspect.isawaitable(result):
@@ -400,12 +504,28 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
             if not (binding.manage_lifespan and binding.supports_pooling):
                 continue
             state.pop(binding.pool_key, None)
+            state.pop(binding.replica_pool_key, None)
             try:
                 result = binding.config.close_pool()
                 if inspect.isawaitable(result):
                     await result
             except Exception:
                 logger.warning("SQLSpec pool close failed during shutdown", exc_info=True)
+
+
+def _uses_request_routing(binding: Any) -> bool:
+    """Return whether ``binding`` requires request-scoped read/write routing middleware."""
+    if not getattr(binding, "enable_routing_middleware", True):
+        return False
+    inner = getattr(binding, "config", None)
+    target = inner if inner is not None else binding
+    return bool(
+        getattr(target, "has_replicas", False)
+        or getattr(target, "supports_read_routing", False)
+        or getattr(binding, "routing_header", None) is not None
+        or getattr(binding, "primary_pin_cookie", None) is not None
+        or getattr(binding, "default_routing_mode", "auto") != "auto"
+    )
 
 
 def _parse_status_codes(raw: Any, *, field_name: str) -> frozenset[int]:
@@ -450,8 +570,32 @@ def _resolve_binding(cfg: SQLSpecConfigInput) -> _ConfigBinding:
         ext.get("replica_connection_key")
         or ("db_replica_connection" if connection_key == "db_connection" else f"{connection_key}_replica")
     )
+    replica_pool_key = str(
+        ext.get("replica_pool_key") or ("db_replica_pool" if pool_key == "db_pool" else f"{pool_key}_replica")
+    )
     raw_routing_key = ext.get("routing_session_key")
     routing_session_key = str(raw_routing_key) if raw_routing_key else None
+
+    raw_default_routing_mode = ext.get("default_routing_mode", "auto")
+    if not isinstance(raw_default_routing_mode, str) or raw_default_routing_mode not in _VALID_ROUTING_MODES:
+        msg = f"Invalid default_routing_mode {raw_default_routing_mode!r}; expected 'primary' or 'auto'"
+        raise ImproperConfigurationError(msg)
+    default_routing_mode = cast('Literal["primary", "auto"]', raw_default_routing_mode)
+
+    try:
+        (
+            enable_routing_middleware,
+            routing_header,
+            primary_pin_cookie,
+            primary_pin_secret,
+        ) = validate_routing_middleware_settings(
+            enable_routing_middleware=ext.get("enable_routing_middleware", True),
+            routing_header=ext.get("routing_header"),
+            primary_pin_cookie=ext.get("primary_pin_cookie"),
+            primary_pin_secret=ext.get("primary_pin_secret"),
+        )
+    except SQLSpecImproperConfigurationError as exc:
+        raise ImproperConfigurationError(str(exc)) from exc
 
     is_async = bool(getattr(cfg, "is_async", isinstance(cfg, (AsyncDatabaseConfig, NoPoolAsyncConfig))))
     supports_pooling = bool(
@@ -490,7 +634,7 @@ def _resolve_binding(cfg: SQLSpecConfigInput) -> _ConfigBinding:
     disable_di = bool(ext.get("disable_di", False))
     manage_lifespan = bool(ext.get("manage_lifespan", not disable_di))
 
-    return _ConfigBinding(
+    binding = _ConfigBinding(
         config=cfg,
         is_async=is_async,
         supports_pooling=supports_pooling,
@@ -502,13 +646,21 @@ def _resolve_binding(cfg: SQLSpecConfigInput) -> _ConfigBinding:
         pool_key=pool_key,
         replica_session_key=replica_session_key,
         replica_connection_key=replica_connection_key,
+        replica_pool_key=replica_pool_key,
         routing_session_key=routing_session_key,
+        default_routing_mode=default_routing_mode,
+        enable_routing_middleware=enable_routing_middleware,
+        routing_header=routing_header,
+        primary_pin_cookie=primary_pin_cookie,
+        primary_pin_secret=primary_pin_secret,
+        uses_request_routing=False,
         commit_mode=commit_mode,
         extra_commit_statuses=extra_commit_statuses,
         extra_rollback_statuses=extra_rollback_statuses,
         disable_di=disable_di,
         manage_lifespan=manage_lifespan,
     )
+    return msgspec.structs.replace(binding, uses_request_routing=_uses_request_routing(binding))
 
 
 def _validate_multi_config(bindings: tuple[_ConfigBinding, ...]) -> None:
@@ -527,7 +679,11 @@ def _validate_multi_config(bindings: tuple[_ConfigBinding, ...]) -> None:
         if not binding.disable_di:
             keys = [key for key in (getattr(binding, field) for field in _DEPENDENCY_KEY_FIELDS) if key is not None]
         elif binding.manage_lifespan:
-            keys = [binding.pool_key]
+            keys = (
+                [binding.pool_key, binding.replica_pool_key]
+                if getattr(binding.config, "has_replicas", False)
+                else [binding.pool_key]
+            )
         else:
             keys = []
         for key in keys:
@@ -636,6 +792,28 @@ def _make_pool_provider(
     return Provider(
         fn=_provide_pool,
         key=pool_key,
+        scope="app",
+        sync_to_thread=False,
+        return_type=None,
+    )
+
+
+def _make_replica_pool_provider(
+    binding: _ConfigBinding,
+    resolve_state: Callable[[], MutableMapping[str, Any]],
+) -> Provider:
+    """Create an app-scoped named DI provider reading ``binding.replica_pool_key`` with primary pool fallback."""
+    replica_pool_key = binding.replica_pool_key
+    pool_key = binding.pool_key
+
+    def _provide_replica_pool() -> Any:
+        state = resolve_state()
+        return state.get(replica_pool_key, state.get(pool_key))
+
+    _provide_replica_pool.__name__ = f"provide_{replica_pool_key}"
+    return Provider(
+        fn=_provide_replica_pool,
+        key=replica_pool_key,
         scope="app",
         sync_to_thread=False,
         return_type=None,

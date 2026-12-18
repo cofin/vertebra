@@ -6,7 +6,7 @@ title: "Support custom core-schema returns and generic Controllers in Litestar d
 description: "Resolve TypeVar bindings on generic Litestar Controller subclasses during direct-plan compilation and precompile custom Pydantic __get_pydantic_core_schema__ response serializers in _direct_plan.py."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on: []
@@ -30,7 +30,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e6d18d3b0
 sources:
   - id: litestar-plan
     resource: "repo:src/py/vertebra/extensions/litestar/_direct_plan.py::compile_direct_signature_plan"
@@ -40,6 +40,8 @@ tags:
   - fastpath
   - generics
   - pydantic
+completed_at: 2026-12-17T00:16:42Z
+blocked_reason: null
 ---
 
 # Task ch09:t10 — Support custom core-schema returns and generic Controllers in Litestar direct plan (#507)

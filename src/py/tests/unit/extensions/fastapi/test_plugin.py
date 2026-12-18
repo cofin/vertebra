@@ -3,16 +3,17 @@
 import asyncio
 import base64
 import contextlib
+import functools
 import hashlib
 import hmac
 import re
 import subprocess
 import sys
 import threading
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
 import msgspec
 import pydantic
@@ -25,8 +26,10 @@ from advanced_alchemy.extensions.fastapi import (
 from advanced_alchemy.extensions.fastapi import (
     SQLAlchemySyncConfig as FastAPISQLAlchemySyncConfig,
 )
-from fastapi import Body, Cookie, Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import Body, Cookie, Depends, FastAPI, File, Form, Header, HTTPException, Query, Security, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.routing import APIRoute
+from fastapi.security import APIKeyHeader, HTTPBearer, OAuth2PasswordBearer, SecurityScopes
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
 from pydantic_core import core_schema
 from sqlalchemy import create_engine
@@ -96,6 +99,7 @@ from vertebra.extensions.fastapi import (
     vite_asset,
     vite_hmr_client,
 )
+from vertebra.extensions.fastapi.dependencies import parse_cookie_header
 from vertebra.extensions.fastapi.fastpath import (
     BUFFERED_RESPONSE_TYPES,
     CompiledRoute,
@@ -1294,13 +1298,10 @@ async def test_fastapi_offload_middleware_streaming_single_execution_and_cors(
         "upload_file",
         "constrained_query",
         "aliased_query",
-        "header_param",
-        "cookie_param",
-        "list_query",
     ],
 )
 def test_fastapi_fastpath_rejects_unsupported_parameter_shapes(case_name: str) -> None:
-    """Routes using multi-body, embedded body, multipart, constraints, aliases, headers, cookies, or list query are ineligible."""
+    """Routes using multi-body, embedded body, multipart, constraints, or aliased query are ineligible."""
     app = FastAPI()
     if case_name == "multi_body":
 
@@ -1339,30 +1340,11 @@ def test_fastapi_fastpath_rejects_unsupported_parameter_shapes(case_name: str) -
         async def _h_constrained_query(q: str = Query("ok", min_length=2)) -> dict[str, str]:
             return {"q": q}
 
-    elif case_name == "aliased_query":
+    else:
 
         @app.get("/t")
         async def _h_aliased_query(q: str = Query("ok", alias="query_text")) -> dict[str, str]:
             return {"q": q}
-
-    elif case_name == "header_param":
-
-        @app.get("/t")
-        async def _h_header_param(x_tok: str = Header(...)) -> dict[str, str]:
-            return {"tok": x_tok}
-
-    elif case_name == "cookie_param":
-
-        @app.get("/t")
-        async def _h_cookie_param(sid: str = Cookie(...)) -> dict[str, str]:
-            return {"sid": sid}
-
-    else:
-        list_query: Any = Query(default=[])
-
-        @app.get("/t")
-        async def _h_list_query(tags: list[str] = list_query) -> dict[str, list[str]]:
-            return {"tags": tags}
 
     fp = DirectRouteDispatcher.from_app(app)
     method = "POST" if case_name in {"multi_body", "embed_body", "form_field", "file_field", "upload_file"} else "GET"
@@ -1370,6 +1352,492 @@ def test_fastapi_fastpath_rejects_unsupported_parameter_shapes(case_name: str) -
     entry = fp.router_table.match(method, "/t")
     assert entry is not None
     assert fp.compiled_routes[entry.handler_id].is_bypass_eligible is False
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("raw_headers", "expected_status", "expected_payload", "expected_loc"),
+    [
+        pytest.param(
+            [
+                (b"X-Token", b"test-token-placeholder"),
+                (b"x_raw", b"raw-ok"),
+                (b"X-Custom", b"7"),
+                (b"X-Nums", b"10"),
+                (b"x-nums", b"20"),
+                (b"Cookie", b"session_id=s-42; count=3"),
+            ],
+            200,
+            {
+                "x_token": "test-token-placeholder",
+                "x_raw": "raw-ok",
+                "x_alias": 7,
+                "x_nums": [10, 20],
+                "opt_hdr": "fallback-hdr",
+                "dep_hdr": "test-token-placeholder",
+                "sid": "s-42",
+                "count": 3,
+                "opt_cookie": "guest",
+            },
+            None,
+            id="valid-all",
+        ),
+        pytest.param(
+            [
+                (b"x_raw", b"raw-ok"),
+                (b"X-Custom", b"7"),
+                (b"X-Nums", b"10"),
+                (b"Cookie", b"session_id=s-42; count=3"),
+            ],
+            422,
+            None,
+            ["header", "x-token"],
+            id="missing-converted-header",
+        ),
+        pytest.param(
+            [
+                (b"X-Token", b"test-token-placeholder"),
+                (b"x-raw", b"wrong-underscore"),
+                (b"X-Custom", b"7"),
+                (b"X-Nums", b"10"),
+                (b"Cookie", b"session_id=s-42; count=3"),
+            ],
+            422,
+            None,
+            ["header", "x_raw"],
+            id="missing-nonconverted-header",
+        ),
+        pytest.param(
+            [
+                (b"X-Token", b"test-token-placeholder"),
+                (b"x_raw", b"raw-ok"),
+                (b"X-Custom", b"not-an-int"),
+                (b"X-Nums", b"10"),
+                (b"Cookie", b"session_id=s-42; count=3"),
+            ],
+            422,
+            None,
+            ["header", "X-Custom"],
+            id="invalid-aliased-header",
+        ),
+        pytest.param(
+            [
+                (b"X-Token", b"test-token-placeholder"),
+                (b"x_raw", b"raw-ok"),
+                (b"X-Custom", b"7"),
+                (b"X-Nums", b"10"),
+                (b"X-Nums", b"bad"),
+                (b"Cookie", b"session_id=s-42; count=3"),
+            ],
+            422,
+            None,
+            ["header", "x-nums", 1],
+            id="invalid-list-header-element",
+        ),
+        pytest.param(
+            [
+                (b"X-Token", b"test-token-placeholder"),
+                (b"x_raw", b"raw-ok"),
+                (b"X-Custom", b"7"),
+                (b"X-Nums", b"10"),
+                (b"Cookie", b"count=3"),
+            ],
+            422,
+            None,
+            ["cookie", "session_id"],
+            id="missing-aliased-cookie",
+        ),
+        pytest.param(
+            [
+                (b"X-Token", b"test-token-placeholder"),
+                (b"x_raw", b"raw-ok"),
+                (b"X-Custom", b"7"),
+                (b"X-Nums", b"10"),
+                (b"Cookie", b"session_id=s-42; count=bad"),
+            ],
+            422,
+            None,
+            ["cookie", "count"],
+            id="invalid-int-cookie",
+        ),
+    ],
+)
+async def test_fastapi_fastpath_header_and_cookie_params(
+    raw_headers: list[tuple[bytes, bytes]],
+    expected_status: int,
+    expected_payload: dict[str, Any] | None,
+    expected_loc: list[Any] | None,
+) -> None:
+    """DirectRouteDispatcher compiles and extracts Header and Cookie parameters on endpoints and dependencies."""
+    app = FastAPI()
+
+    dep_hdr_param: Any = Header(...)
+    x_token_hdr: Any = Header(...)
+    x_raw_hdr: Any = Header(..., convert_underscores=False)
+    x_alias_hdr: Any = Header(..., alias="X-Custom")
+    x_nums_hdr: Any = Header(...)
+    opt_hdr_param: Any = Header("fallback-hdr")
+    sid_cookie: Any = Cookie(..., alias="session_id")
+    count_cookie: Any = Cookie(...)
+
+    def read_dep_header(x_token: str = dep_hdr_param) -> str:
+        return x_token
+
+    dep_hdr_dep: Any = Depends(read_dep_header)
+
+    @app.get("/hdr-cookie")
+    async def endpoint(
+        x_token: str = x_token_hdr,
+        x_raw: str = x_raw_hdr,
+        x_alias: int = x_alias_hdr,
+        x_nums: list[int] = x_nums_hdr,
+        opt_hdr: str = opt_hdr_param,
+        sid: str = sid_cookie,
+        count: int = count_cookie,
+        opt_cookie: Annotated[str, Cookie()] = "guest",
+        dep_hdr: str = dep_hdr_dep,
+    ) -> dict[str, Any]:
+        return {
+            "x_token": x_token,
+            "x_raw": x_raw,
+            "x_alias": x_alias,
+            "x_nums": x_nums,
+            "opt_hdr": opt_hdr,
+            "dep_hdr": dep_hdr,
+            "sid": sid,
+            "count": count,
+            "opt_cookie": opt_cookie,
+        }
+
+    fp = DirectRouteDispatcher.from_app(app)
+    assert fp.router_table is not None
+    entry = fp.router_table.match("GET", "/hdr-cookie")
+    assert entry is not None
+    compiled = fp.compiled_routes[entry.handler_id]
+    assert compiled.is_bypass_eligible is True
+    assert compiled.needs_request is False
+
+    scope = {"type": "http", "method": "GET", "path": "/hdr-cookie", "query_string": b"", "headers": raw_headers}
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    res = await fp.dispatch(scope, noop_receive, noop_send)
+    assert res is not None
+    status, _headers, body = res
+    assert status == expected_status
+    decoded = decode_json(bytes(body))
+    if expected_payload is not None:
+        assert decoded == expected_payload
+    else:
+        assert expected_loc is not None
+        assert decoded["detail"][0]["loc"] == expected_loc
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("query_string", "expected_status", "expected_payload", "expected_loc"),
+    [
+        pytest.param(
+            "tags=a&tags=b&seq=1&seq=2",
+            200,
+            {"tags": ["a", "b"], "ids": None, "seq": [1, 2], "dep_tags": ["a", "b"]},
+            None,
+            id="required-and-optional-none",
+        ),
+        pytest.param(
+            "tags=one&ids=10&ids=20&seq=5",
+            200,
+            {"tags": ["one"], "ids": [10, 20], "seq": [5], "dep_tags": ["one"]},
+            None,
+            id="all-present",
+        ),
+        pytest.param(
+            "seq=1",
+            422,
+            None,
+            ["query", "tags"],
+            id="missing-required-list-query",
+        ),
+        pytest.param(
+            "tags=ok&ids=1&ids=bad&seq=1",
+            422,
+            None,
+            ["query", "ids", 1],
+            id="invalid-element-list-query",
+        ),
+    ],
+)
+async def test_fastapi_fastpath_list_and_sequence_query_params(
+    query_string: str,
+    expected_status: int,
+    expected_payload: dict[str, Any] | None,
+    expected_loc: list[Any] | None,
+) -> None:
+    """DirectRouteDispatcher supports list[T], Sequence[T], and list[T] | None query parameters."""
+    app = FastAPI()
+
+    dep_tags_q: Any = Query(...)
+    tags_q: Any = Query(...)
+    ids_q: Any = Query(None)
+    seq_q: Any = Query(...)
+
+    def dep_tags_fn(tags: list[str] = dep_tags_q) -> list[str]:
+        return tags
+
+    dep_tags_dep: Any = Depends(dep_tags_fn)
+
+    @app.get("/list-q")
+    async def endpoint(
+        tags: list[str] = tags_q,
+        ids: list[int] | None = ids_q,
+        seq: Sequence[int] = seq_q,
+        dep_tags: list[str] = dep_tags_dep,
+    ) -> dict[str, Any]:
+        return {"tags": tags, "ids": ids, "seq": list(seq), "dep_tags": dep_tags}
+
+    fp = DirectRouteDispatcher.from_app(app)
+    assert fp.router_table is not None
+    entry = fp.router_table.match("GET", "/list-q")
+    assert entry is not None
+    compiled = fp.compiled_routes[entry.handler_id]
+    assert compiled.is_bypass_eligible is True
+    assert compiled.needs_multi_query is True
+
+    scope = AsgiScope.from_parts(method="GET", path="/list-q", query_string=query_string)
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    res = await fp.dispatch(scope, noop_receive, noop_send)
+    assert res is not None
+    status, _headers, body = res
+    assert status == expected_status
+    decoded = decode_json(bytes(body))
+    if expected_payload is not None:
+        assert decoded == expected_payload
+    else:
+        assert expected_loc is not None
+        assert decoded["detail"][0]["loc"] == expected_loc
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected_status", "expected_scopes", "expected_www_auth"),
+    [
+        pytest.param(
+            {
+                "Authorization": "Bearer test-token-placeholder",
+                "X-API-Key": "test-token-placeholder",
+            },
+            200,
+            ["items:read", "items:write"],
+            None,
+            id="valid-security-credentials-and-scopes",
+        ),
+        pytest.param(
+            {"X-API-Key": "test-token-placeholder"},
+            401,
+            None,
+            "Bearer",
+            id="missing-oauth2-bearer-returns-401-www-authenticate",
+        ),
+        pytest.param(
+            {
+                "Authorization": "Bearer test-token-placeholder",
+                "X-API-Key": "wrong-key",
+            },
+            403,
+            None,
+            None,
+            id="invalid-key-returns-403",
+        ),
+    ],
+)
+def test_fastapi_fastpath_security_dependencies_and_scopes(
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str],
+    expected_status: int,
+    expected_scopes: list[str] | None,
+    expected_www_auth: str | None,
+) -> None:
+    """DirectRouteDispatcher executes Security() callables, injects SecurityScopes, and serializes 401/403 headers."""
+    app = FastAPI()
+    oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/token", scopes={"items:read": "Read", "items:write": "Write"})
+    api_key_header = APIKeyHeader(name="X-API-Key")
+    bearer_scheme = HTTPBearer(auto_error=True)
+
+    oauth2_sec: Any = Security(oauth2_scheme)
+    bearer_sec: Any = Security(bearer_scheme)
+    api_key_sec: Any = Security(api_key_header)
+
+    def resolve_user(
+        scopes: SecurityScopes,
+        token: str = oauth2_sec,
+        bearer: Any = bearer_sec,
+        api_key: str = api_key_sec,
+    ) -> dict[str, Any]:
+        if api_key != "test-token-placeholder":
+            raise HTTPException(status_code=403, detail="Forbidden key", headers={"X-Auth-Reason": "bad-key"})
+        return {"token": token, "scheme": bearer.scheme, "scopes": list(scopes.scopes)}
+
+    def read_audit_scopes(scopes: SecurityScopes) -> list[str]:
+        return list(scopes.scopes)
+
+    user_sec: Any = Security(resolve_user, scopes=["items:read", "items:write"])
+    audit_sec: Any = Security(read_audit_scopes, scopes=["audit:read"])
+
+    @app.get("/secure")
+    async def secure_endpoint(
+        user: dict[str, Any] = user_sec,
+        audit_scopes: list[str] = audit_sec,
+    ) -> dict[str, Any]:
+        return {"user": user, "audit_scopes": audit_scopes}
+
+    plugin = VertebraPlugin(app)
+    dispatch_results: list[Any] = []
+    orig_dispatch = DirectRouteDispatcher.dispatch
+
+    async def _recording_dispatch(self_fp: DirectRouteDispatcher, *args: Any, **kwargs: Any) -> Any:
+        out = await orig_dispatch(self_fp, *args, **kwargs)
+        dispatch_results.append(out)
+        return out
+
+    monkeypatch.setattr(DirectRouteDispatcher, "dispatch", _recording_dispatch)
+    with TestClient(app) as client:
+        assert plugin.fastpath is not None
+        assert plugin.router_table is not None
+        entry = plugin.router_table.match("GET", "/secure")
+        assert entry is not None
+        compiled = plugin.compiled_routes[entry.handler_id]
+        assert compiled.is_bypass_eligible is True
+        assert compiled.dependant_plan is not None
+        assert compiled.dependant_plan.has_security_requirements is True
+
+        resp = client.get("/secure", headers=headers)
+        assert len(dispatch_results) == 1
+        assert dispatch_results[0] is not None
+        assert resp.status_code == expected_status
+        if expected_scopes is not None:
+            assert resp.json() == {
+                "user": {
+                    "token": "test-token-placeholder",
+                    "scheme": "Bearer",
+                    "scopes": expected_scopes,
+                },
+                "audit_scopes": ["audit:read"],
+            }
+        if expected_www_auth is not None:
+            assert resp.headers.get("www-authenticate") == expected_www_auth
+
+
+@pytest.mark.parametrize("mode", ["custom-apiroute", "subclass-no-override", "callable-object", "wrapped-handler"])
+def test_fastapi_fastpath_custom_apiroute_and_callable_wrappers(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """DirectRouteDispatcher supports custom APIRoute.get_route_handler, callable objects, and __wrapped__ handlers."""
+
+    class _HeaderInjectRoute(APIRoute):
+        def get_route_handler(self) -> Any:
+            original_route_handler = super().get_route_handler()
+
+            async def custom_route_handler(request: starlette.requests.Request) -> Response:
+                response = await original_route_handler(request)
+                response.headers["X-Custom-Route"] = "applied"
+                return response
+
+            return custom_route_handler
+
+    class _PlainSubRoute(APIRoute):
+        pass
+
+    class _CallableHandler:
+        async def __call__(self, item_id: int, x_tok: Annotated[str, Header()]) -> dict[str, Any]:
+            return {"kind": "callable", "item_id": item_id, "x_tok": x_tok}
+
+    def _wrap_handler(fn: Any) -> Any:
+        @functools.wraps(fn)
+        async def _wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            out = await fn(*args, **kwargs)
+            return {**out, "wrapped": True}
+
+        return _wrapper
+
+    @_wrap_handler
+    async def _wrapped_endpoint(item_id: int, x_tok: Annotated[str, Header()]) -> dict[str, Any]:
+        return {"kind": "wrapped", "item_id": item_id, "x_tok": x_tok}
+
+    if mode == "custom-apiroute":
+        app = FastAPI()
+        app.router.route_class = _HeaderInjectRoute
+
+        @app.get("/items/{item_id}")
+        async def _ep_custom(item_id: int, x_tok: str = Header(...)) -> dict[str, Any]:
+            return {"kind": "custom-route", "item_id": item_id, "x_tok": x_tok}
+
+    elif mode == "subclass-no-override":
+        app = FastAPI()
+        app.router.route_class = _PlainSubRoute
+
+        @app.get("/items/{item_id}")
+        async def _ep_plain(item_id: int, x_tok: str = Header(...)) -> dict[str, Any]:
+            return {"kind": "plain-sub", "item_id": item_id, "x_tok": x_tok}
+
+    elif mode == "callable-object":
+        app = FastAPI()
+        app.get("/items/{item_id}")(_CallableHandler())
+    else:
+        app = FastAPI()
+        app.get("/items/{item_id}")(_wrapped_endpoint)
+
+    plugin = VertebraPlugin(app)
+    dispatch_results: list[Any] = []
+    orig_dispatch = DirectRouteDispatcher.dispatch
+
+    async def _recording_dispatch(self_fp: DirectRouteDispatcher, *args: Any, **kwargs: Any) -> Any:
+        out = await orig_dispatch(self_fp, *args, **kwargs)
+        dispatch_results.append(out)
+        return out
+
+    monkeypatch.setattr(DirectRouteDispatcher, "dispatch", _recording_dispatch)
+    with TestClient(app) as client:
+        assert plugin.fastpath is not None
+        assert plugin.router_table is not None
+        entry = plugin.router_table.match("GET", "/items/42")
+        assert entry is not None
+        compiled = plugin.compiled_routes[entry.handler_id]
+        assert compiled.is_bypass_eligible is True
+        if mode == "custom-apiroute":
+            assert entry.has_custom_handler is True
+            assert compiled.custom_route_handler is not None
+        else:
+            assert entry.has_custom_handler is False
+            assert compiled.custom_route_handler is None
+
+        resp = client.get("/items/42", headers={"X-Tok": "test-token-placeholder"})
+        assert len(dispatch_results) == 1
+        assert dispatch_results[0] is not None
+        assert resp.status_code == 200
+        if mode == "custom-apiroute":
+            assert resp.headers.get("x-custom-route") == "applied"
+            assert resp.json() == {"kind": "custom-route", "item_id": 42, "x_tok": "test-token-placeholder"}
+        elif mode == "subclass-no-override":
+            assert resp.json() == {"kind": "plain-sub", "item_id": 42, "x_tok": "test-token-placeholder"}
+        elif mode == "callable-object":
+            assert resp.json() == {"kind": "callable", "item_id": 42, "x_tok": "test-token-placeholder"}
+        else:
+            assert resp.json() == {
+                "kind": "wrapped",
+                "item_id": 42,
+                "x_tok": "test-token-placeholder",
+                "wrapped": True,
+            }
 
 
 def test_fastapi_fastpath_validation_422_http_exception_json_and_none_return() -> None:
@@ -2215,3 +2683,75 @@ async def test_fastapi_compiled_route_compound_pydantic_response_serializer_and_
     status, _headers, resp_body = res
     assert status == 200
     assert decode_json(bytes(resp_body)) == expected_json
+
+
+@pytest.mark.parametrize(
+    ("raw_headers", "expected_cookies"),
+    [
+        pytest.param(
+            [(b"cookie", b"good=ok; $BadAttr=x")],
+            {"good": "ok", "$BadAttr": "x"},
+            id="cookie-error-invalid-attr",
+        ),
+        pytest.param(
+            [(b"cookie", b"a=1; $BadAttr=x; bad[name]=1; good=ok")],
+            {"a": "1", "$BadAttr": "x", "bad[name]": "1", "good": "ok"},
+            id="cookie-error-with-illegal-name",
+        ),
+        pytest.param(
+            [(b"cookie", b"first=1"), (b"cookie", b"good=ok; $BadAttr=x")],
+            {"first": "1", "good": "ok", "$BadAttr": "x"},
+            id="multi-cookie-header-mixed-valid-and-malformed",
+        ),
+    ],
+)
+def test_parse_cookie_header_handles_cookie_error_without_re_raising(
+    raw_headers: list[tuple[bytes, bytes]],
+    expected_cookies: dict[str, str],
+) -> None:
+    """Verify parse_cookie_header falls back to plain dict parsing when SimpleCookie raises CookieError."""
+    assert parse_cookie_header(raw_headers) == expected_cookies
+
+
+@pytest.mark.parametrize("case", ["business-value-error", "request-validation-error"])
+def test_fastapi_custom_apiroute_value_error_propagates_and_validation_error_returns_422(case: str) -> None:
+    """Verify custom APIRoute handlers propagate endpoint ValueError while RequestValidationError returns 422."""
+
+    class _CustomRoute(APIRoute):
+        def get_route_handler(self) -> Any:
+            original_route_handler = super().get_route_handler()
+
+            async def custom_route_handler(request: starlette.requests.Request) -> Response:
+                response = await original_route_handler(request)
+                response.headers["X-Custom-Route"] = "checked"
+                return response
+
+            return custom_route_handler
+
+    app = FastAPI()
+    app.router.route_class = _CustomRoute
+
+    @app.get("/check")
+    async def check_endpoint(count: int = Query(...)) -> dict[str, int]:
+        if count < 0:
+            msg = "business logic rejected negative count"
+            raise ValueError(msg)
+        return {"count": count}
+
+    VertebraPlugin(app)
+
+    if case == "request-validation-error":
+        with TestClient(app) as client:
+            resp = client.get("/check?count=not-an-int")
+            assert resp.status_code == 422
+            payload = resp.json()
+            assert "detail" in payload
+    else:
+        with (
+            TestClient(app, raise_server_exceptions=True) as client,
+            pytest.raises(ValueError, match="business logic rejected negative count"),
+        ):
+            client.get("/check?count=-1")
+        with TestClient(app, raise_server_exceptions=False) as client:
+            resp = client.get("/check?count=-1")
+            assert resp.status_code == 500

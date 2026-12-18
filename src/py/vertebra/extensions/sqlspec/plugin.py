@@ -332,9 +332,12 @@ class _BaseProxyConfig:
         self.broker = self._validate_broker(resolved_broker) if resolved_broker is not None else None
         resolved_bind_key = bind_key or getattr(config, "bind_key", "default")
         stmt_cfg = statement_config or getattr(config, "statement_config", None)
-        driver_feats = extra_kwargs.pop("driver_features", None)
-        if driver_feats is None:
-            driver_feats = getattr(config, "driver_features", None)
+        raw_feats = extra_kwargs.pop("driver_features", None)
+        if raw_feats is None:
+            raw_feats = getattr(config, "driver_features", None)
+        driver_feats: dict[str, Any] = dict(raw_feats) if isinstance(raw_feats, Mapping) else {}
+        if statement_config is not None:
+            driver_feats.pop("_statement_cache_holder", None)
         merged_ext_cfg = self._build_merged_extension_config(config, extension_config, resolved_bind_key)
         resolved_is_replica = bool(getattr(config, "is_replica", False)) if is_replica is None else bool(is_replica)
         return {
@@ -370,6 +373,7 @@ class _BaseProxyConfig:
     def _derive_proxy_pool(self, overrides: dict[str, Any]) -> Any:
         cls: Any = type(self)
         ext_cfg = self.extension_config
+        stmt_override = overrides.get("statement_config")
         fn = getattr(self.config, "derive_pool", None)
         if callable(fn):
             derived = fn(**overrides)
@@ -377,6 +381,7 @@ class _BaseProxyConfig:
                 derived,
                 broker=self.broker,
                 provider=self.provider,
+                statement_config=stmt_override,
                 extension_config=overrides.get("extension_config", ext_cfg),
                 is_replica=bool(overrides.get("is_replica", getattr(derived, "is_replica", False))),
             )
@@ -385,6 +390,7 @@ class _BaseProxyConfig:
                 self.config,
                 broker=self.broker,
                 provider=self.provider,
+                statement_config=stmt_override,
                 bind_key=overrides.get("bind_key", self.bind_key),
                 extension_config=overrides.get("extension_config", ext_cfg),
                 is_replica=bool(overrides.get("is_replica", self.is_replica)),

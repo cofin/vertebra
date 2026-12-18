@@ -6,7 +6,7 @@ title: "Align SQLSpec provider results, empty Arrow schemas, and exception paylo
 description: "Fix _BaseSQLSpecProvider, SQLSpecSyncProvider, and SQLSpecAsyncProvider so RETURNING rows, select_one* column names, empty ArrowResult tables, execute_many rowcounts, and SQLSpec exceptions serialize faithfully."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -29,7 +29,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e6d18d3b0
 sources:
   - id: sqlspec-provider
     resource: "repo:src/py/vertebra/extensions/sqlspec/provider/_common.py::_BaseSQLSpecProvider"
@@ -39,6 +39,8 @@ tags:
   - broker
   - provider
   - parity
+completed_at: 2026-12-17T00:13:33Z
+blocked_reason: null
 ---
 
 # Task ch09:t02 — Align SQLSpec provider results, empty Arrow schemas, and exception payloads (#501 part 1)
@@ -65,7 +67,7 @@ Fix `_BaseSQLSpecProvider`, `SQLSpecSyncProvider`, and `SQLSpecAsyncProvider` so
 2. **`_op_execute`, `_op_execute_many`, and `_op_select_to_arrow` (`provider/_sync.py`, `provider/_async.py`)**:
    - In `_op_execute`, return `columns` and `rowcount` accurately for both empty `SELECT` (`is_select_result` / `columns` non-empty) and `DML ... RETURNING` statements.
    - In `_op_execute_many`, preserve exact `res.rows_affected` when `>= 0` (including `0` for zero-row updates) and only fall back to `len(request.many_params)` when `res.rows_affected < 0`.
-   - In `_op_select_to_arrow`, pass `arrow_res.get_data()` (or `arrow_res.to_arrow()` when present) alongside `columns=arrow_res.column_names` to `_write_vtbarrow_cursor` (verified against `provider/arrow.py:113-169`, where `_coerce_pyarrow_table` preserves `table.schema` on `pyarrow.Table` and empty `columns` fallback) so empty tables (`rowcount == 0`) retain PyArrow column names and field types across `VTBARROW` SHM cursors.
+   - In `_op_select_to_arrow`, pass `arrow_res.get_data()` (or `arrow_res.to_arrow()` when present) alongside `columns=arrow_res.column_names` to `_write_vtbarrow_cursor` (verified against `src/py/vertebra/extensions/sqlspec/provider/arrow.py:113-169`, where `_coerce_pyarrow_table` preserves `table.schema` on `pyarrow.Table` and empty `columns` fallback) so empty tables (`rowcount == 0`) retain PyArrow column names and field types across `VTBARROW` SHM cursors.
 
 ## Edge Cases & Error Semantics
 

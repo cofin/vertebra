@@ -5,7 +5,7 @@ from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any, Generic, TypeVar, cast
 from uuid import UUID
 
 import pytest
@@ -18,15 +18,20 @@ from vertebra.extensions.litestar.router import (
     convert_path_params,
     extract_routes,
     normalize_path_for_matchit,
+    resolve_controller_typevar_map,
+    substitute_controller_type_params,
 )
 
 
-def _load_litestar_primitives() -> tuple[Any, Any, Any, Any]:
+def _load_litestar_primitives() -> tuple[Any, Any, Any, Any, Any]:
     """Load Litestar routing primitives or fallback stubs when optional extra is absent."""
     try:
         mod = importlib.import_module("litestar")
         params_mod = importlib.import_module("litestar.params")
     except ImportError:
+
+        class _ControllerStub:
+            path: str = ""
 
         class _FromPathStub:
             def __class_getitem__(cls, item: Any) -> Any:
@@ -62,15 +67,15 @@ def _load_litestar_primitives() -> tuple[Any, Any, Any, Any]:
                     for path, method_map in by_path.items()
                 ]
 
-        return LitestarStub, make_decorator("GET"), make_decorator("POST"), _FromPathStub
-    return mod.Litestar, mod.get, mod.post, params_mod.FromPath
+        return LitestarStub, _ControllerStub, make_decorator("GET"), make_decorator("POST"), _FromPathStub
+    return mod.Litestar, mod.Controller, mod.get, mod.post, params_mod.FromPath
 
 
 if TYPE_CHECKING:
-    from litestar import Litestar, get, post
+    from litestar import Controller, Litestar, get, post
     from litestar.params import FromPath
 else:
-    Litestar, get, post, FromPath = _load_litestar_primitives()
+    Litestar, Controller, get, post, FromPath = _load_litestar_primitives()
 
 
 def test_asgi_scope_20_known_keys_no_extras_allocation() -> None:
@@ -211,3 +216,118 @@ def test_extract_litestar_routes_and_405_allow_discovery() -> None:
     allowed = table.allowed_methods("/items/99")
     assert "GET" in allowed
     assert "POST" in allowed
+
+
+_RouterModelT = TypeVar("_RouterModelT")
+
+
+class _StubControllerBase:
+    """Minimal Controller stand-in for TypeVar resolution tests."""
+
+
+_StubControllerBase.__name__ = "Controller"
+
+
+class _PEP695BaseController[ModelT](_StubControllerBase):
+    def create(self, data: ModelT) -> ModelT:
+        return data
+
+
+class _PEP695MidController[ItemT](_PEP695BaseController[dict[str, ItemT]]):
+    pass
+
+
+class _ConcretePEP695Controller(_PEP695MidController[UUID]):
+    pass
+
+
+@pytest.mark.parametrize(
+    "case", ["single-level", "multi-level", "pep695-multi-level", "shadowed-base", "shadowed-mid", "unspecialized"]
+)
+def test_resolve_and_substitute_controller_typevar_map(case: str) -> None:
+    """Verify __orig_bases__ TypeVar resolution and annotation substitution across generic Controller hierarchies."""
+    model_t = TypeVar("model_t")
+    item_t = TypeVar("item_t")
+    shadow_t = TypeVar("shadow_t")
+
+    class _SingleGenericController(_StubControllerBase, Generic[model_t]):
+        def create(self, data: model_t) -> model_t:
+            return data
+
+    class _ConcreteSingleGenericController(_SingleGenericController[int]):
+        pass
+
+    class _MultiLevelMidController(_SingleGenericController[list[item_t]], Generic[item_t]):
+        pass
+
+    class _ConcreteMultiLevelGenericController(_MultiLevelMidController[str]):
+        pass
+
+    class _ShadowedBaseController(_StubControllerBase, Generic[shadow_t]):
+        def create(self, data: shadow_t) -> shadow_t:
+            return data
+
+    class _ShadowedMidController(_ShadowedBaseController[list[shadow_t]], Generic[shadow_t]):
+        def fetch(self) -> shadow_t:
+            raise NotImplementedError
+
+    class _ConcreteShadowedController(_ShadowedMidController[str]):
+        pass
+
+    cases: dict[str, tuple[type[Any], Any, Any, Any]] = {
+        "single-level": (_ConcreteSingleGenericController, None, model_t, int),
+        "multi-level": (_ConcreteMultiLevelGenericController, None, model_t, list[str]),
+        "pep695-multi-level": (
+            _ConcretePEP695Controller,
+            _PEP695BaseController.create,
+            cast("Any", list)[cast("Any", _PEP695BaseController).__type_params__[0]],
+            list[dict[str, UUID]],
+        ),
+        "shadowed-base": (
+            _ConcreteShadowedController,
+            _ShadowedBaseController.create,
+            shadow_t | None,
+            list[str] | None,
+        ),
+        "shadowed-mid": (
+            _ConcreteShadowedController,
+            _ShadowedMidController.fetch,
+            Annotated[shadow_t, "meta"],
+            Annotated[str, "meta"],
+        ),
+        "unspecialized": (_SingleGenericController, None, model_t, model_t),
+    }
+    controller_cls, method, annotation, expected = cases[case]
+    resolved = resolve_controller_typevar_map(controller_cls, method=method)
+    assert substitute_controller_type_params(annotation, resolved) == expected
+
+
+def test_extract_routes_for_generic_litestar_controller() -> None:
+    """Verify extract_routes extracts path and POST routes from a concrete generic Litestar Controller."""
+    pytest.importorskip("litestar")
+
+    class _BaseController(Controller, Generic[_RouterModelT]):
+        path = "/generic-items"
+
+        @get("/{item_id:int}", sync_to_thread=False)
+        def get_item(self, item_id: FromPath[int]) -> dict[str, int]:
+            return {"item_id": item_id}
+
+        @post("/", sync_to_thread=False)
+        def create_item(self, data: _RouterModelT) -> _RouterModelT:
+            return data
+
+    class _ConcreteController(_BaseController[dict[str, str]]):
+        pass
+
+    app = Litestar(route_handlers=[_ConcreteController])
+    table = extract_routes(app)
+
+    matched_get = table.match("GET", "/generic-items/7")
+    assert isinstance(matched_get, ExtractedRoute)
+    assert table.convert_params(matched_get, {"item_id": "7"}) == {"item_id": 7}
+
+    matched_post = table.match("POST", "/generic-items")
+    assert isinstance(matched_post, ExtractedRoute)
+    assert getattr(matched_post.route_handler.fn, "__self__", None) is not None
+    assert isinstance(matched_post.route_handler.fn.__self__, _ConcreteController)

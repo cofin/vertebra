@@ -80,6 +80,11 @@ SECONDS_PER_DAY = 86400.0
 SQLITE_TABLE_NOT_FOUND_TEXT = "no such table"
 
 
+def _identity(value: Any) -> Any:
+    """Return ``value`` unchanged for null type coercion."""
+    return value
+
+
 def driver_profile() -> DriverParameterProfile:
     """Build the SQLite driver parameter profile accepting `?` and `:name` input and executing as `?`."""
     decimal_converter = build_decimal_converter(mode="string")
@@ -97,7 +102,7 @@ def driver_profile() -> DriverParameterProfile:
         json_serializer_strategy="helper",
         custom_type_coercions={
             **build_uuid_coercions(native=False),
-            type(None): lambda value: value,
+            type(None): _identity,
         },
         extras={
             "json_serializer": encode_json,

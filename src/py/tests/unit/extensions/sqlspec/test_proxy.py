@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import sqlite3
 import threading
 import warnings
 from collections.abc import Generator
@@ -13,6 +14,7 @@ from typing import Any, Literal, cast
 import msgspec
 import pyarrow as pa
 import pytest
+import sqlspec.exceptions as sqlspec_exceptions
 from advanced_alchemy.extensions.litestar import SQLAlchemyPlugin
 from sqlspec import SQL, StatementStack, sql
 from sqlspec.core import SQLResult
@@ -22,10 +24,13 @@ from sqlspec.core.result import ArrowResult
 from sqlspec.core.statement import StatementConfig
 from sqlspec.driver import AsyncDriverAdapterBase, AsyncRowStream, SyncDriverAdapterBase, SyncRowStream
 from sqlspec.exceptions import (
+    CheckViolationError,
     DataError,
+    ForeignKeyViolationError,
     IntegrityError,
     MultipleResultsFoundError,
     NotFoundError,
+    NotNullViolationError,
     OperationalError,
     ReplicaUnavailableError,
     SQLParsingError,
@@ -44,8 +49,10 @@ from tests.unit.extensions.sqlspec._doubles import (
     make_sync_items_config,
 )
 from tests.unit.shm_test_support import read_shm_bytes, shm_exists, unique_shm_name
+from vertebra._vertebra import ArrowCursor as NativeArrowCursor
 from vertebra._vertebra import LeaseBroker, RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
+from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver import InterfaceError
 from vertebra.extensions.alchemy import (
     AsyncSessionBroker,
@@ -70,14 +77,21 @@ from vertebra.extensions.sqlspec.provider import (
     SQLSpecAsyncProvider,
     SQLSpecSyncProvider,
     SyncBrokerLeaseSource,
+    _unlink_arrow_shm,
 )
+from vertebra.extensions.sqlspec.provider.arrow import _write_vtbarrow_cursor
 from vertebra.extensions.sqlspec.proxy import (
     ProxyAsyncDriver,
     ProxyAsyncSessionContext,
     ProxySyncDriver,
     ProxySyncSessionContext,
 )
-from vertebra.extensions.sqlspec.proxy._common import _raise_for_error
+from vertebra.extensions.sqlspec.proxy._common import (
+    _SQLSPEC_ERROR_MAP,
+    _BaseProxyDriverMixin,
+    _Projection,
+    _raise_for_error,
+)
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -1727,3 +1741,594 @@ def test_proxy_struct_construction_trusts_driver_values() -> None:
     finally:
         provider.close()
         cfg.close_pool()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_provider_execute_empty_returning_and_execute_many_parity(mode: Literal["sync", "async"]) -> None:
+    """Verify sync and async providers preserve empty SELECT columns, RETURNING rows, and zero execute_many counts."""
+    cfg: SQLiteSyncConfig | SQLiteAsyncConfig
+    provider: SQLSpecSyncProvider | SQLSpecAsyncProvider
+    if mode == "sync":
+        cfg = make_sync_items_config()
+        provider = SQLSpecSyncProvider(cfg)
+    else:
+        cfg = await make_async_items_config()
+        provider = SQLSpecAsyncProvider(cfg)
+    try:
+        acq = await settle(mode, provider.handle_request(BrokerRPCRequest(request_id=1, op="acquire")))
+        slot, gen = acq.slot_idx, acq.generation
+        await settle(
+            mode,
+            provider.handle_request(
+                BrokerRPCRequest(
+                    request_id=2,
+                    op="execute",
+                    slot_idx=slot,
+                    generation=gen,
+                    sql="CREATE TABLE items_ext (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER CHECK (age >= 0))",
+                )
+            ),
+        )
+        empty_sel = await settle(
+            mode,
+            provider.handle_request(
+                BrokerRPCRequest(
+                    request_id=3,
+                    op="execute",
+                    slot_idx=slot,
+                    generation=gen,
+                    sql="SELECT id, name FROM items_ext WHERE 0",
+                )
+            ),
+        )
+        assert (empty_sel.rows, empty_sel.columns, empty_sel.rowcount) == ([], ["id", "name"], 0)
+        inserted = await settle(
+            mode,
+            provider.handle_request(
+                BrokerRPCRequest(
+                    request_id=4,
+                    op="execute",
+                    slot_idx=slot,
+                    generation=gen,
+                    sql="INSERT INTO items_ext (id, name, age) VALUES (1, 'alpha', 10) RETURNING id, name",
+                )
+            ),
+        )
+        assert (inserted.rows, inserted.columns, inserted.rowcount) == ([[1, "alpha"]], ["id", "name"], 1)
+        empty_ret = await settle(
+            mode,
+            provider.handle_request(
+                BrokerRPCRequest(
+                    request_id=5,
+                    op="execute",
+                    slot_idx=slot,
+                    generation=gen,
+                    sql="UPDATE items_ext SET name = 'beta' WHERE id = 999 RETURNING id, name",
+                )
+            ),
+        )
+        assert (empty_ret.rows, empty_ret.columns, empty_ret.rowcount) == ([], ["id", "name"], 0)
+        zero_many = await settle(
+            mode,
+            provider.handle_request(
+                BrokerRPCRequest(
+                    request_id=6,
+                    op="execute_many",
+                    slot_idx=slot,
+                    generation=gen,
+                    sql="UPDATE items_ext SET name = ? WHERE id = ?",
+                    many_params=[["x", 999], ["y", 998]],
+                )
+            ),
+        )
+        assert zero_many.rowcount == 0
+        empty_many = await settle(
+            mode,
+            provider.handle_request(
+                BrokerRPCRequest(
+                    request_id=7,
+                    op="execute_many",
+                    slot_idx=slot,
+                    generation=gen,
+                    sql="UPDATE items_ext SET name = ? WHERE id = ?",
+                    many_params=[],
+                )
+            ),
+        )
+        assert empty_many.rowcount == 0
+
+        empty_select_res = SQLResult(data=[], column_names=["id", "name"], rows_affected=-1)
+        assert provider._extract_sql_result(empty_select_res) == ([], ["id", "name"], 0)
+        dml_res = SQLResult(data=[], rows_affected=3, operation_type="UPDATE")
+        assert provider._extract_sql_result(dml_res) == ([], [], 3)
+        returning_dml_res = SQLResult(
+            data=[(1, "alpha")], column_names=["id", "name"], rows_affected=2, operation_type="INSERT"
+        )
+        assert provider._extract_sql_result(returning_dml_res) == ([[1, "alpha"]], ["id", "name"], 2)
+    finally:
+        await settle(mode, provider.close())
+        await settle(mode, cfg.close_pool())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_provider_select_to_arrow_preserves_empty_schema_across_shm(mode: Literal["sync", "async"]) -> None:
+    """Verify select_to_arrow preserves PyArrow column names and field types for empty results across VTBARROW SHM."""
+    cfg: SQLiteSyncConfig | SQLiteAsyncConfig
+    provider: SQLSpecSyncProvider | SQLSpecAsyncProvider
+    if mode == "sync":
+        cfg = make_sync_items_config()
+        provider = SQLSpecSyncProvider(cfg)
+    else:
+        cfg = await make_async_items_config()
+        provider = SQLSpecAsyncProvider(cfg)
+    try:
+        acq = await settle(mode, provider.handle_request(BrokerRPCRequest(request_id=1, op="acquire")))
+        slot, gen = acq.slot_idx, acq.generation
+        resp = await settle(
+            mode,
+            provider.handle_request(
+                BrokerRPCRequest(
+                    request_id=2,
+                    op="select_to_arrow",
+                    slot_idx=slot,
+                    generation=gen,
+                    sql="SELECT id, name FROM items WHERE 0",
+                )
+            ),
+        )
+        assert resp.ok is True
+        assert resp.is_arrow_shm is True
+        assert resp.columns == ["id", "name"]
+        assert resp.rowcount == 0
+        native_cur = NativeArrowCursor(resp.arrow_shm_name, resp.arrow_byte_len, resp.rowcount)
+        cursor = ArrowCursor(native_cur, columns=resp.columns, used_shm=True, row_count=resp.rowcount)
+        try:
+            table = cursor.to_arrow_table()
+            assert table.num_rows == 0
+            assert table.column_names == ["id", "name"]
+            assert table.schema.field("id").type == pa.int64()
+            assert table.schema.field("name").type == pa.string()
+        finally:
+            cursor.close()
+
+        empty_schema = pa.schema([("id", pa.int64()), ("label", pa.string())])
+        empty_table = pa.Table.from_pylist([], schema=empty_schema)
+        extracted_data, extracted_cols = provider._extract_arrow_data(
+            SimpleNamespace(to_arrow=lambda: empty_table, get_data=lambda: None, column_names=())
+        )
+        assert extracted_data is empty_table
+        assert extracted_cols == ["id", "label"]
+    finally:
+        await settle(mode, provider.close())
+        await settle(mode, cfg.close_pool())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_provider_error_response_preserves_subclasses_and_stack_metadata(mode: Literal["sync", "async"]) -> None:
+    """Verify providers preserve exact SQLSpec exception subclass names and encode StackExecutionError metadata."""
+    cfg: SQLiteSyncConfig | SQLiteAsyncConfig
+    provider: SQLSpecSyncProvider | SQLSpecAsyncProvider
+    if mode == "sync":
+        cfg = make_sync_items_config()
+        provider = SQLSpecSyncProvider(cfg)
+    else:
+        cfg = await make_async_items_config()
+        provider = SQLSpecAsyncProvider(cfg)
+    try:
+        acq = await settle(mode, provider.handle_request(BrokerRPCRequest(request_id=1, op="acquire")))
+        slot, gen = acq.slot_idx, acq.generation
+        for req_id, sql_stmt in enumerate(
+            (
+                "PRAGMA foreign_keys = ON",
+                "CREATE TABLE parents (id INTEGER PRIMARY KEY)",
+                "CREATE TABLE children (id INTEGER PRIMARY KEY, name TEXT NOT NULL, pid INTEGER REFERENCES parents(id), age INTEGER CHECK (age >= 0))",
+                "INSERT INTO parents VALUES (1)",
+                "INSERT INTO children VALUES (1, 'ok', 1, 5)",
+            ),
+            start=2,
+        ):
+            setup_resp = await settle(
+                mode,
+                provider.handle_request(
+                    BrokerRPCRequest(request_id=req_id, op="execute", slot_idx=slot, generation=gen, sql=sql_stmt)
+                ),
+            )
+            assert setup_resp.ok is True
+
+        cases = [
+            ("INSERT INTO children VALUES (1, 'dup', 1, 5)", UniqueViolationError.__name__),
+            ("INSERT INTO children VALUES (2, NULL, 1, 5)", NotNullViolationError.__name__),
+            ("INSERT INTO children VALUES (2, 'fk', 999, 5)", ForeignKeyViolationError.__name__),
+            ("INSERT INTO children VALUES (2, 'chk', 1, -1)", CheckViolationError.__name__),
+            ("SELEC 1", SQLParsingError.__name__),
+        ]
+        for idx, (bad_sql, expected_error_type) in enumerate(cases, start=10):
+            err_resp = await settle(
+                mode,
+                provider.handle_request(
+                    BrokerRPCRequest(request_id=idx, op="execute", slot_idx=slot, generation=gen, sql=bad_sql)
+                ),
+            )
+            assert err_resp.ok is False
+            assert err_resp.error_type == expected_error_type
+            assert err_resp.error_message
+
+        stack_exc = StackExecutionError(2, "INSERT INTO children VALUES (1, 'dup', 1, 5)", UniqueViolationError("dup"))
+        stack_resp = provider._error_response(
+            BrokerRPCRequest(request_id=99, op="execute", slot_idx=slot, generation=gen),
+            (slot, gen),
+            stack_exc,
+        )
+        assert stack_resp.ok is False
+        assert stack_resp.error_type == "StackExecutionError"
+        assert msgspec.json.decode(stack_resp.error_message) == {
+            "operation_index": 2,
+            "sql": "INSERT INTO children VALUES (1, 'dup', 1, 5)",
+            "cause_type": "UniqueViolationError",
+            "cause_message": "dup",
+        }
+    finally:
+        await settle(mode, provider.close())
+        await settle(mode, cfg.close_pool())
+
+
+@pytest.mark.parametrize(
+    ("row_factory", "explicit_cols", "expected_rows", "expected_cols", "expected_rowcount"),
+    [
+        (lambda: None, None, [], [], 0),
+        (lambda: None, ["id", "name"], [], ["id", "name"], 0),
+        (lambda: {"id": 1, "name": "alpha"}, None, [[1, "alpha"]], ["id", "name"], 1),
+        (lambda: {"id": 1, "name": "alpha"}, ["name", "id"], [["alpha", 1]], ["name", "id"], 1),
+        (lambda: (1, "alpha"), ["id", "name"], [[1, "alpha"]], ["id", "name"], 1),
+        (lambda: SimpleNamespace(_mapping={"id": 2, "name": "beta"}), None, [[2, "beta"]], ["id", "name"], 1),
+        (lambda: ItemRow(3, "gamma"), None, [[3, "gamma"]], ["id", "name"], 1),
+    ],
+)
+def test_provider_select_one_response_normalization(
+    row_factory: Any,
+    explicit_cols: list[str] | None,
+    expected_rows: list[list[Any]],
+    expected_cols: list[str],
+    expected_rowcount: int,
+) -> None:
+    """Verify _ok_select_one_response preserves explicit columns and normalizes row objects consistently."""
+    cfg = make_sync_items_config()
+    provider = SQLSpecSyncProvider(cfg)
+    try:
+        req = BrokerRPCRequest(request_id=1, op="select_one", slot_idx=0, generation=1)
+        resp = provider._ok_select_one_response(req, (0, 1), row_factory(), columns=explicit_cols)
+        assert resp.rows == expected_rows
+        assert resp.columns == expected_cols
+        assert resp.rowcount == expected_rowcount
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.row_factory = sqlite3.Row
+            db_row = conn.execute("SELECT 4 AS id, 'delta' AS name").fetchone()
+            row_resp = provider._ok_select_one_response(req, (0, 1), db_row)
+            assert row_resp.rows == [[4, "delta"]]
+            assert row_resp.columns == ["id", "name"]
+            assert row_resp.rowcount == 1
+
+            reordered_resp = provider._ok_select_one_response(req, (0, 1), db_row, columns=["name", "id"])
+            assert reordered_resp.rows == [["delta", 4]]
+            assert reordered_resp.columns == ["name", "id"]
+        finally:
+            conn.close()
+    finally:
+        provider.close()
+        cfg.close_pool()
+
+
+@pytest.mark.parametrize("row_format", ["tuple", "dict"])
+def test_proxy_projection_preserves_columns_order_and_empty_arrow(row_format: Literal["tuple", "dict"]) -> None:
+    """Verify _Projection.inline, _Projection.arrow, and _coerce_inline_arrow_table keep columns and order."""
+    proj = _Projection(row_format=row_format)
+    empty_inline = BrokerRPCResponse(columns=["id", "name"], rows=[])
+    assert proj.inline(empty_inline) == ([], ["id", "name"])
+
+    reordered_inline = BrokerRPCResponse(columns=["name", "id"], rows=[{"id": 1, "name": "alpha"}])
+    inline_rows, inline_cols = proj.inline(reordered_inline)
+    assert inline_cols == ["name", "id"]
+    if row_format == "tuple":
+        assert inline_rows == [("alpha", 1)]
+    else:
+        assert inline_rows == [{"name": "alpha", "id": 1}]
+        assert list(inline_rows[0].keys()) == ["name", "id"]
+
+    empty_table = _BaseProxyDriverMixin._coerce_inline_arrow_table([], columns=["name", "id"])
+    assert empty_table.schema.names == ["name", "id"]
+    assert empty_table.num_rows == 0
+
+    reordered_table = _BaseProxyDriverMixin._coerce_inline_arrow_table(
+        [{"id": 1, "name": "alpha"}],
+        columns=["name", "id"],
+    )
+    assert reordered_table.schema.names == ["name", "id"]
+    assert reordered_table.to_pylist() == [{"name": "alpha", "id": 1}]
+
+    empty_cursor = _write_vtbarrow_cursor(empty_table, columns=["name", "id"])
+    try:
+        arrow_empty_resp = BrokerRPCResponse(
+            columns=["name", "id"],
+            rowcount=0,
+            is_arrow_shm=True,
+            arrow_shm_name=empty_cursor.shm_name,
+            arrow_byte_len=empty_cursor.byte_len,
+        )
+        assert proj.arrow(arrow_empty_resp) == ([], ["name", "id"])
+    finally:
+        _unlink_arrow_shm(empty_cursor.shm_name, empty_cursor)
+
+    data_cursor = _write_vtbarrow_cursor([{"name": "alpha", "id": 1}], columns=["name", "id"])
+    try:
+        arrow_data_resp = BrokerRPCResponse(
+            columns=["name", "id"],
+            rowcount=1,
+            is_arrow_shm=True,
+            arrow_shm_name=data_cursor.shm_name,
+            arrow_byte_len=data_cursor.byte_len,
+        )
+        arrow_rows, arrow_cols = proj.arrow(arrow_data_resp)
+        assert arrow_cols == ["name", "id"]
+        if row_format == "tuple":
+            assert arrow_rows == [("alpha", 1)]
+        else:
+            assert arrow_rows == [{"name": "alpha", "id": 1}]
+            assert list(arrow_rows[0].keys()) == ["name", "id"]
+    finally:
+        _unlink_arrow_shm(data_cursor.shm_name, data_cursor)
+
+
+def test_proxy_raise_for_error_covers_all_sqlspec_subclasses_validation_and_stack() -> None:
+    """Verify _raise_for_error maps every SQLSpecError subclass, validation errors, and StackExecutionError JSON."""
+    expected_subclasses = {
+        name: cls
+        for name, cls in vars(sqlspec_exceptions).items()
+        if isinstance(cls, type)
+        and issubclass(cls, sqlspec_exceptions.SQLSpecError)
+        and cls is not sqlspec_exceptions.StackExecutionError
+    }
+    assert set(expected_subclasses) <= set(_SQLSPEC_ERROR_MAP)
+    for name, cls in expected_subclasses.items():
+        resp = BrokerRPCResponse(request_id=1, ok=False, error_type=name, error_message=f"{name} msg")
+        with pytest.raises(cls) as exc_info:
+            _raise_for_error(resp)
+        assert type(exc_info.value) is cls
+
+    for val_type, val_cls in (("ValueError", ValueError), ("TypeError", TypeError)):
+        resp = BrokerRPCResponse(request_id=2, ok=False, error_type=val_type, error_message="bad statement param")
+        with pytest.raises(val_cls, match="bad statement param"):
+            _raise_for_error(resp)
+
+    stack_payload = encode_json_bytes(
+        {
+            "operation_index": 3,
+            "sql": "INSERT INTO items VALUES (1, 'dup')",
+            "cause_type": "UniqueViolationError",
+            "cause_message": "UNIQUE constraint failed: items.id",
+        }
+    ).decode("utf-8")
+    stack_resp = BrokerRPCResponse(
+        request_id=3,
+        ok=False,
+        error_type="StackExecutionError",
+        error_message=stack_payload,
+    )
+    with pytest.raises(StackExecutionError) as stack_exc_info:
+        _raise_for_error(stack_resp)
+    stack_err = stack_exc_info.value
+    assert stack_err.operation_index == 3
+    assert stack_err.sql == "INSERT INTO items VALUES (1, 'dup')"
+    assert type(stack_err.original_error) is UniqueViolationError
+    assert "UNIQUE constraint failed" in str(stack_err.original_error)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("spill", [False, True])
+async def test_proxy_vs_native_sqlite_driver_parity(mode: Literal["sync", "async"], spill: bool) -> None:
+    """Verify ProxySyncConfig and ProxyAsyncConfig match native SQLite drivers across queries, Arrow, stacks, and errors."""
+    threshold = 1 if spill else 64
+    native_cfg: SQLiteSyncConfig | SQLiteAsyncConfig
+    inner_cfg: SQLiteSyncConfig | SQLiteAsyncConfig
+    provider: SQLSpecSyncProvider | SQLSpecAsyncProvider
+    proxy_cfg: ProxySyncConfig[Any] | ProxyAsyncConfig[Any]
+    if mode == "sync":
+        native_cfg = SQLiteSyncConfig(connection_config={"database": ":memory:"})
+        inner_cfg = SQLiteSyncConfig(connection_config={"database": ":memory:"})
+        provider = SQLSpecSyncProvider(inner_cfg, arrow_threshold_rows=threshold)
+        proxy_cfg = ProxySyncConfig(inner_cfg, provider=provider)
+    else:
+        native_cfg = SQLiteAsyncConfig(connection_config={"database": ":memory:"})
+        inner_cfg = SQLiteAsyncConfig(connection_config={"database": ":memory:"})
+        provider = SQLSpecAsyncProvider(inner_cfg, arrow_threshold_rows=threshold)
+        proxy_cfg = ProxyAsyncConfig(inner_cfg, provider=provider)
+
+    try:
+        async with (
+            enter_context(mode, native_cfg.provide_session()) as nat,
+            enter_context(mode, proxy_cfg.provide_session()) as prx,
+        ):
+            setup_sqls = (
+                "PRAGMA foreign_keys = ON",
+                "CREATE TABLE parents (id INTEGER PRIMARY KEY)",
+                (
+                    "CREATE TABLE items ("
+                    "id INTEGER PRIMARY KEY, "
+                    "name TEXT NOT NULL, "
+                    "pid INTEGER REFERENCES parents(id), "
+                    "age INTEGER CHECK (age >= 0))"
+                ),
+                "INSERT INTO parents VALUES (1)",
+                "INSERT INTO items (id, name, pid, age) VALUES (1, 'alpha', 1, 10), (2, 'beta', 1, 20)",
+            )
+            for d in (nat, prx):
+                for stmt in setup_sqls:
+                    await settle(mode, d.execute(stmt))
+
+            sel_nat = await settle(mode, nat.execute("SELECT id, name FROM items ORDER BY id"))
+            sel_prx = await settle(mode, prx.execute("SELECT id, name FROM items ORDER BY id"))
+            assert sel_nat.raw_data == sel_prx.raw_data == ([(1, "alpha"), (2, "beta")], ["id", "name"])
+            assert sel_nat.rows_affected == sel_prx.rows_affected == 2
+
+            empty_nat = await settle(mode, nat.execute("SELECT id, name FROM items WHERE 0"))
+            empty_prx = await settle(mode, prx.execute("SELECT id, name FROM items WHERE 0"))
+            assert empty_nat.raw_data == empty_prx.raw_data == ([], ["id", "name"])
+            assert empty_nat.rows_affected == empty_prx.rows_affected == 0
+            assert await settle(mode, nat.select("SELECT id, name FROM items WHERE 0")) == []
+            assert await settle(mode, prx.select("SELECT id, name FROM items WHERE 0")) == []
+
+            ret_sql = SQL(
+                "INSERT INTO items (id, name, pid, age) VALUES (3, 'gamma', 1, 30) RETURNING id, name",
+                statement_config=native_cfg.statement_config.replace(enable_parsing=False),
+            )
+            ret_nat = await settle(mode, nat.execute(ret_sql))
+            ret_prx = await settle(mode, prx.execute(ret_sql))
+            assert ret_nat.raw_data == ret_prx.raw_data == ([(3, "gamma")], ["id", "name"])
+            assert ret_nat.rows_affected == ret_prx.rows_affected == 1
+
+            empty_ret_sql = SQL(
+                "UPDATE items SET name = 'missing' WHERE id = 999 RETURNING id, name",
+                statement_config=native_cfg.statement_config.replace(enable_parsing=False),
+            )
+            eret_nat = await settle(mode, nat.execute(empty_ret_sql))
+            eret_prx = await settle(mode, prx.execute(empty_ret_sql))
+            assert eret_nat.raw_data == eret_prx.raw_data == ([], ["id", "name"])
+            assert eret_nat.rows_affected == eret_prx.rows_affected == 0
+
+            for batch in ([], [("none", 999)], [("alpha2", 1), ("beta2", 2)]):
+                em_nat = await settle(mode, nat.execute_many("UPDATE items SET name = ? WHERE id = ?", batch))
+                em_prx = await settle(mode, prx.execute_many("UPDATE items SET name = ? WHERE id = ?", batch))
+                assert em_nat.rows_affected == em_prx.rows_affected
+                assert em_nat.data == em_prx.data
+
+            assert (
+                await settle(mode, nat.select_one("SELECT id, name FROM items WHERE id = ?", 1))
+                == await settle(mode, prx.select_one("SELECT id, name FROM items WHERE id = ?", 1))
+                == {"id": 1, "name": "alpha2"}
+            )
+            assert (
+                await settle(mode, nat.select_one_or_none("SELECT id, name FROM items WHERE id = ?", 999))
+                is await settle(mode, prx.select_one_or_none("SELECT id, name FROM items WHERE id = ?", 999))
+                is None
+            )
+            assert (
+                await settle(mode, nat.select_value("SELECT name FROM items WHERE id = ?", 2))
+                == await settle(mode, prx.select_value("SELECT name FROM items WHERE id = ?", 2))
+                == "beta2"
+            )
+            assert (
+                await settle(mode, nat.select_value_or_none("SELECT name FROM items WHERE id = ?", 999))
+                is await settle(mode, prx.select_value_or_none("SELECT name FROM items WHERE id = ?", 999))
+                is None
+            )
+
+            for arrow_sql in ("SELECT id, name FROM items ORDER BY id", "SELECT id, name FROM items WHERE 0"):
+                ar_nat = await settle(mode, nat.select_to_arrow(arrow_sql))
+                ar_prx = await settle(mode, prx.select_to_arrow(arrow_sql))
+                assert isinstance(ar_nat, ArrowResult)
+                assert isinstance(ar_prx, ArrowResult)
+                assert ar_nat.rows_affected == ar_prx.rows_affected
+                assert ar_nat.data.schema == ar_prx.data.schema
+                assert ar_nat.data.to_pylist() == ar_prx.data.to_pylist()
+
+            ok_stack = (
+                StatementStack()
+                .push_execute("INSERT INTO items (id, name, pid, age) VALUES (?, ?, 1, 40)", 4, "delta")
+                .push_execute("SELECT id, name FROM items WHERE id = ?", 4)
+                .push_execute_many("UPDATE items SET age = ? WHERE id = ?", [(41, 4)])
+            )
+            sr_nat = await settle(mode, nat.execute_stack(ok_stack))
+            sr_prx = await settle(mode, prx.execute_stack(ok_stack))
+            assert len(sr_nat) == len(sr_prx) == 3
+            for item_nat, item_prx in zip(sr_nat, sr_prx, strict=True):
+                assert item_nat.result.data == item_prx.result.data
+                assert item_nat.result.rows_affected == item_prx.result.rows_affected
+                assert item_nat.result.operation_type == item_prx.result.operation_type
+
+            err_cases: list[tuple[type[Exception], Any]] = [
+                (UniqueViolationError, lambda d: d.execute("INSERT INTO items VALUES (1, 'dup', 1, 5)")),
+                (NotNullViolationError, lambda d: d.execute("INSERT INTO items VALUES (9, NULL, 1, 5)")),
+                (ForeignKeyViolationError, lambda d: d.execute("INSERT INTO items VALUES (9, 'fk', 999, 5)")),
+                (CheckViolationError, lambda d: d.execute("INSERT INTO items VALUES (9, 'chk', 1, -1)")),
+                (SQLParsingError, lambda d: d.execute("SELEC 1")),
+                (NotFoundError, lambda d: d.select_one("SELECT id, name FROM items WHERE id = 999")),
+                (NotFoundError, lambda d: d.select_value("SELECT name FROM items WHERE id = 999")),
+                (MultipleResultsFoundError, lambda d: d.select_one_or_none("SELECT id, name FROM items")),
+                (MultipleResultsFoundError, lambda d: d.select_value_or_none("SELECT name FROM items")),
+                (
+                    MultipleResultsFoundError,
+                    lambda d: d.select_one("SELECT id, name FROM items", schema_type=ItemRow),
+                ),
+            ]
+            for expected_exc, call in err_cases:
+                with pytest.raises(expected_exc):
+                    await settle(mode, call(nat))
+                with pytest.raises(expected_exc):
+                    await settle(mode, call(prx))
+
+            fail_stack = StatementStack().push_execute("INSERT INTO items VALUES (1, 'dup', 1, 5)")
+            with pytest.raises(StackExecutionError) as nat_stack_err:
+                await settle(mode, nat.execute_stack(fail_stack))
+            with pytest.raises(StackExecutionError) as prx_stack_err:
+                await settle(mode, prx.execute_stack(fail_stack))
+            assert nat_stack_err.value.operation_index == prx_stack_err.value.operation_index == 0
+            assert type(nat_stack_err.value.original_error) is type(prx_stack_err.value.original_error)
+            assert type(prx_stack_err.value.original_error) is UniqueViolationError
+            assert not provider.active_arrow_buffers
+    finally:
+        await settle(mode, provider.close())
+        await settle(mode, native_cfg.close_pool())
+        await settle(mode, inner_cfg.close_pool())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_proxy_config_copies_driver_features_and_strips_cache_holder_on_override(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Proxy configs copy driver_features without mutating wrapped configs and strip stale cache holders."""
+    wrapped: Any = make_sync_items_config() if mode == "sync" else await make_async_items_config()
+    proxy_cls: type[Any] = ProxySyncConfig if mode == "sync" else ProxyAsyncConfig
+    try:
+        wrapped_holder = wrapped.driver_features["_statement_cache_holder"]
+        override_stmt = StatementConfig(
+            dialect="sqlite",
+            parameter_config=ParameterStyleConfig(
+                default_parameter_style=ParameterStyle.QMARK,
+                supported_parameter_styles={ParameterStyle.QMARK},
+            ),
+            enable_caching=False,
+        )
+        proxy = proxy_cls(wrapped, statement_config=override_stmt)
+        assert proxy.driver_features is not wrapped.driver_features
+        assert proxy.statement_config is override_stmt
+        assert proxy.driver_features["_statement_cache_holder"] is not wrapped_holder
+        assert proxy.driver_features["_statement_cache_holder"].statement_config is override_stmt
+        assert wrapped.driver_features["_statement_cache_holder"] is wrapped_holder
+
+        proxy.driver_features["proxy_only_marker"] = True
+        assert "proxy_only_marker" not in wrapped.driver_features
+
+        derived_stmt = StatementConfig(
+            dialect="sqlite",
+            parameter_config=ParameterStyleConfig(
+                default_parameter_style=ParameterStyle.QMARK,
+                supported_parameter_styles={ParameterStyle.QMARK},
+            ),
+            enable_caching=True,
+        )
+        derived = proxy.derive_pool(statement_config=derived_stmt)
+        assert derived.statement_config is derived_stmt
+        assert (
+            derived.driver_features["_statement_cache_holder"] is not proxy.driver_features["_statement_cache_holder"]
+        )
+        assert derived.driver_features["_statement_cache_holder"] is not wrapped_holder
+        assert derived.driver_features["_statement_cache_holder"].statement_config is derived_stmt
+        assert wrapped.driver_features["_statement_cache_holder"] is wrapped_holder
+    finally:
+        await settle(mode, wrapped.close_pool())

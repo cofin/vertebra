@@ -2,7 +2,9 @@
 
 from typing import Any, cast
 
+from sqlalchemy import exc
 from sqlalchemy.dialects.sqlite.base import SQLiteDialect as BaseSQLiteDialect
+from sqlalchemy.engine.interfaces import IsolationLevel
 from sqlalchemy.engine.url import URL
 from sqlalchemy.pool import AsyncAdaptedQueuePool, Pool, QueuePool, StaticPool
 
@@ -95,6 +97,37 @@ class _SQLiteDialectMixin:
                 ):
                     dbapi_connection.rollback()
         return True
+
+    def get_isolation_level_values(self, dbapi_connection: Any) -> Any:
+        """Return supported SQLite isolation levels including AUTOCOMMIT."""
+        _ = dbapi_connection
+        return ("SERIALIZABLE", "READ UNCOMMITTED", "AUTOCOMMIT")
+
+    def detect_autocommit_setting(self, dbapi_conn: Any) -> bool:
+        """Return the current DBAPI connection autocommit setting."""
+        return bool(getattr(dbapi_conn, "autocommit", False))
+
+    def get_isolation_level(self, dbapi_connection: Any) -> Any:
+        """Return AUTOCOMMIT when autocommit is enabled, otherwise query PRAGMA read_uncommitted."""
+        if getattr(dbapi_connection, "autocommit", False):
+            return "AUTOCOMMIT"
+        return cast("Any", BaseSQLiteDialect).get_isolation_level(self, dbapi_connection)
+
+    def set_isolation_level(self, dbapi_connection: Any, level: str) -> None:
+        """Apply SQLite isolation level or toggle DBAPI autocommit for AUTOCOMMIT."""
+        normalized = level.replace("_", " ").upper()
+        if normalized == "AUTOCOMMIT":
+            dbapi_connection.autocommit = True
+            return
+        if normalized not in {"SERIALIZABLE", "READ UNCOMMITTED"}:
+            msg = f"Invalid SQLite isolation level: {level!r}"
+            raise exc.ArgumentError(msg)
+        dbapi_connection.autocommit = False
+        BaseSQLiteDialect.set_isolation_level(
+            cast("Any", self),
+            dbapi_connection,
+            cast("IsolationLevel", normalized),
+        )
 
     _non_disconnect_sqlstates = _SQLITE_NON_DISCONNECT_SQLSTATES
     _extra_disconnect_phrases = _SQLITE_DISCONNECT_PHRASES

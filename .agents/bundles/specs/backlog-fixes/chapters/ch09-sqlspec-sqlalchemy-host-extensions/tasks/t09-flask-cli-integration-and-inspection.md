@@ -6,7 +6,7 @@ title: "Add vtb flask CLI integration and Flask inspection support (#506)"
 description: "Add src/py/vertebra/cli/flask.py exposing the vtb flask command group (FLASK_APP/factory resolution, app.cli command discovery, routes), mount it in cli/__init__.py, add Flask url_map/plugin inspection in cli/inspect_cmd.py, and regenerate docs/reference/cli.md."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -30,7 +30,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e6d18d3b0
 sources:
   - id: cli-init
     resource: "repo:src/py/vertebra/cli/__init__.py::_build_cli"
@@ -39,6 +39,8 @@ tags:
   - flask
   - cli
   - wsgi
+completed_at: 2026-12-17T00:15:19Z
+blocked_reason: null
 ---
 
 # Task ch09:t09 — Add vtb flask CLI integration and Flask inspection support (#506)
@@ -96,3 +98,5 @@ uv run --no-sync ruff check src/py/vertebra/cli/flask.py src/py/vertebra/cli/__i
 ## Notes & Discoveries
 
 - Note for `ch12` (`#529`): Update `.agents/bundles/knowledge/domains/framework/framework-extension-limitations.md` once `vtb flask` CLI integration lands.
+- `ensure_vertebra_integration` resides in `vertebra.cli.plugin_registry` rather than `vertebra.extensions.flask`; `resolve_flask_app` lazily imports `vertebra.extensions.flask` via `import_optional` and attaches `VertebraPlugin` when neither `FlaskPluginState` nor `VertebraPlugin` is already present (preserving custom-configured plugins).
+- `vtb info` and `vtb routes` resolve via `VertebraEnv.from_env` (`VERTEBRA_APP` / `[tool.vertebra].app`), whereas `vtb flask` (`resolve_flask_app`) also checks `FLASK_APP`, `[tool.flask].app`, `app.py`/`wsgi.py`, and defaulted factories.

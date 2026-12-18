@@ -6,7 +6,7 @@ title: "Replace per-call config lambdas in MySQL/SQLite and bump sqlspec>=0.76.2
 description: "Replace per-call lambda value: value in mysql/core.py and sqlite/core.py with a module-level named helper and conditionally bump sqlspec>=0.76.2 in pyproject.toml and uv.lock when resolvable."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on: []
@@ -33,7 +33,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e6d18d3b0
 sources:
   - id: sqlspec-mysql-core
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/mysql/core.py::driver_profile"
@@ -49,6 +49,8 @@ tags:
   - statement-config
   - mysql
   - sqlite
+completed_at: 2026-12-17T00:09:42Z
+blocked_reason: null
 ---
 
 # Task ch09:t05 — Replace per-call config lambdas in MySQL/SQLite and bump sqlspec>=0.76.2 (#503 part 1)
@@ -86,3 +88,9 @@ uv lock --check && uv run --no-sync ruff check src/py/vertebra/extensions/sqlspe
 
 - Issue `#503` MySQL, SQLite, and `pyproject.toml` criteria pass: zero per-call `lambda` allocations in `driver_profile()`, and `"sqlspec>=0.76.2"` pinned in `pyproject.toml` + `uv.lock` when resolvable (or `"sqlspec>=0.76.1"` preserved cleanly with `uv lock --check` passing if `0.76.2` is unavailable).
 - `uv lock --check`, `ruff`, `mypy`, `test_mysql.py`, and `test_sqlite.py` pass with zero errors.
+
+## Notes & Discoveries
+
+- `pyproject.toml` (`[dependency-groups].test`) and `uv.lock` already had `sqlspec>=0.76.2` (`0.76.2`) resolved and passing `uv lock --check`.
+- `sqlspec.core.DriverParameterProfile` inherits `object.__eq__` in `sqlspec 0.76.2`, so profile equivalence is checked through `custom_type_coercions` equality and `type(None)` function identity (`_identity`), while `StatementConfig` equality, `hash()`, and `StatementPipelineRegistry` cache keys match across repeated calls.
+- Full `make lint` was not run because other `ch09` tasks are concurrently `in_progress` in this workspace; targeted `ruff check`, `ruff format --check`, `mypy`, `pyright`, `check_extras.py`, `check_package_metadata.py`, `uv lock --check`, and `pytest` passed on all touched files.

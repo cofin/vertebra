@@ -27,7 +27,17 @@ __all__ = (
     "WebhookEvent",
 )
 
-type EmailBackendType = Literal["memory", "smtp", "resend", "sendgrid", "mailgun", "ses"]
+type EmailBackendType = Literal[
+    "memory",
+    "smtp",
+    "resend",
+    "sendgrid",
+    "mailgun",
+    "ses",
+    "postmark",
+    "brevo",
+    "sparkpost",
+]
 
 
 class EmailDeliveryError(RuntimeError):
@@ -275,4 +285,7 @@ _EMAIL_TRANSPORT_PATHS: Final[dict[str, str]] = {
     "sendgrid": "vertebra.framework.email.providers.SendGridEmailTransport",
     "mailgun": "vertebra.framework.email.providers.MailgunEmailTransport",
     "ses": "vertebra.framework.email.ses.SESEmailTransport",
+    "postmark": "vertebra.framework.email.providers.PostmarkEmailTransport",
+    "brevo": "vertebra.framework.email.providers.BrevoEmailTransport",
+    "sparkpost": "vertebra.framework.email.providers.SparkPostEmailTransport",
 }

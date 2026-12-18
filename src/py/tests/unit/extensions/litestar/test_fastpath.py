@@ -9,7 +9,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, Generic, TypeVar, cast
 
 import msgspec
 import pydantic
@@ -17,7 +17,11 @@ import pytest
 from pydantic_core import core_schema
 
 from vertebra._vertebra import AsgiProtocol, AsgiScope
-from vertebra.extensions.litestar._direct_plan import _PydanticBodyDecoder
+from vertebra.extensions.litestar._direct_plan import (
+    _LitestarCompiledHandlerPlan,
+    _PydanticBodyDecoder,
+    compile_direct_signature_plan,
+)
 from vertebra.extensions.litestar.channels import (
     ChannelsBackend,
     create_channels_plugin,
@@ -34,7 +38,7 @@ from vertebra.extensions.litestar.fastpath import (
 from vertebra.extensions.litestar.mcp.a2a import LitestarA2AMount
 from vertebra.extensions.litestar.offload import _is_empty_sentinel
 from vertebra.extensions.litestar.plugin import VertebraPlugin
-from vertebra.extensions.litestar.router import ExtractedRoute, extract_routes
+from vertebra.extensions.litestar.router import ExtractedRoute, RouterTable, extract_routes
 from vertebra.extensions.litestar.store import (
     MemoryStore,
     swap_response_cache_store,
@@ -119,6 +123,7 @@ def _load_litestar_fastpath_test_primitives() -> dict[str, Any]:
         )
 
         return {
+            "Controller": litestar_mod.Controller,
             "Litestar": litestar_mod.Litestar,
             "Request": litestar_mod.Request,
             "Router": litestar_mod.Router,
@@ -139,6 +144,7 @@ def _load_litestar_fastpath_test_primitives() -> dict[str, Any]:
             "MsgspecDTO": dto_mod.MsgspecDTO,
             "NotAuthorizedException": exc_mod.NotAuthorizedException,
             "File": resp_mod.File,
+            "Response": resp_mod.Response,
             "ServerSentEvent": test_sse_cls,
             "MemoryStore": store_mod.MemoryStore,
         }
@@ -378,9 +384,14 @@ def _load_litestar_fastpath_test_primitives() -> dict[str, Any]:
                 for path, method_map in by_path.items()
             ]
 
+    class ControllerStub:
+        path: str = ""
+
     return {
+        "Controller": ControllerStub,
         "Litestar": LitestarStub,
         "Request": RequestStub,
+        "Response": ASGIResponse,
         "get": make_route_decorator("GET"),
         "post": make_route_decorator("POST"),
         "ChannelsPlugin": ChannelsPlugin,
@@ -406,7 +417,7 @@ def _load_litestar_fastpath_test_primitives() -> dict[str, Any]:
 
 _PRIMS = _load_litestar_fastpath_test_primitives()
 if TYPE_CHECKING:
-    from litestar import Litestar, Request, Router, get, post
+    from litestar import Controller, Litestar, Request, Router, get, post
     from litestar.channels import ChannelsPlugin
     from litestar.channels.backends.memory import MemoryChannelsBackend
     from litestar.config.compression import CompressionConfig
@@ -418,7 +429,7 @@ if TYPE_CHECKING:
     from litestar.dto import MsgspecDTO
     from litestar.exceptions import NotAuthorizedException
     from litestar.params import FromPath, FromQuery, JSONBody
-    from litestar.response import File
+    from litestar.response import File, Response
     from litestar.response import ServerSentEvent as _LitestarServerSentEvent
     from litestar.stores.memory import MemoryStore as LitestarMemoryStore
 
@@ -427,8 +438,10 @@ if TYPE_CHECKING:
 
         def __init__(self, content: Any, *args: Any, ping_interval: int | None = None, **kwargs: Any) -> None: ...
 else:
+    Controller = _PRIMS["Controller"]
     Litestar = _PRIMS["Litestar"]
     Request = _PRIMS["Request"]
+    Response = _PRIMS["Response"]
     Router = _PRIMS.get("Router")
     get = _PRIMS["get"]
     post = _PRIMS["post"]
@@ -1486,6 +1499,7 @@ class _LitestarCycleAnchor:
         pytest.param(CompiledRoute, id="compiled-route"),
         pytest.param(VertebraConfig, id="vertebra-config"),
         pytest.param(ExtractedRoute, id="extracted-route"),
+        pytest.param(_LitestarCompiledHandlerPlan, id="litestar-compiled-handler-plan"),
         pytest.param(LitestarA2AMount, id="a2a-mount"),
     ],
 )
@@ -1560,6 +1574,7 @@ class _LitestarCustomSchemaBody:
         return core_schema.no_info_after_validator_function(
             cls._from_dict,
             inner,
+            serialization=core_schema.plain_serializer_function_ser_schema(lambda value: {"label": value.label}),
         )
 
     @classmethod
@@ -1683,3 +1698,385 @@ async def test_litestar_direct_plan_pydantic_typeadapter_and_dataclass_dispatch(
         status, _headers, resp_body = res
         assert status == expected_status
         assert decode_json(bytes(resp_body)) == expected_payload
+
+
+_FastpathModelT = TypeVar("_FastpathModelT")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("return_type", "handler_result", "expected_payload", "expects_type_adapter"),
+    [
+        pytest.param(
+            _LitestarCustomSchemaBody,
+            _LitestarCustomSchemaBody("omega"),
+            {"label": "omega"},
+            True,
+            id="custom-core-schema-single",
+        ),
+        pytest.param(
+            list[_LitestarCustomSchemaBody],
+            [_LitestarCustomSchemaBody("omega"), _LitestarCustomSchemaBody("alpha")],
+            [{"label": "omega"}, {"label": "alpha"}],
+            True,
+            id="custom-core-schema-list",
+        ),
+        pytest.param(
+            _LitestarPydanticModel,
+            _LitestarPydanticModel(name="nvme", qty=2),
+            {"name": "nvme", "qty": 2},
+            False,
+            id="basemodel-return",
+        ),
+    ],
+)
+async def test_litestar_direct_plan_custom_core_schema_return_encoder(
+    return_type: Any,
+    handler_result: Any,
+    expected_payload: Any,
+    expects_type_adapter: bool,
+) -> None:
+    """Verify _LitestarCompiledHandlerPlan precompiles TypeAdapter.dump_json for custom core-schema returns."""
+
+    def get_payload() -> Any:
+        return handler_result
+
+    get_payload.__annotations__ = {"return": return_type}
+    route_handler = get("/custom-return", sync_to_thread=False)(get_payload)
+    app = Litestar(route_handlers=[route_handler])
+    fp = DirectRouteDispatcher.from_app(app)
+
+    plan = next(p for p in fp._direct_plans.values() if p.fn is get_payload)
+    assert isinstance(plan, _LitestarCompiledHandlerPlan)
+    assert plan.response_encoder is not None
+    if expects_type_adapter:
+        assert not hasattr(_LitestarCustomSchemaBody, "__pydantic_serializer__")
+        assert plan.response_encoder == get_pydantic_type_adapter(return_type).dump_json
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    scope = AsgiScope.from_parts(method="GET", path="/custom-return")
+    res = await fp.dispatch(scope, noop_receive, noop_send)
+    assert res is not None
+    status, _headers, resp_body = res
+    assert status == 200
+    assert decode_json(bytes(resp_body)) == expected_payload
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("controller_kind", ["typing-generic", "pep695-multi-level", "basemodel-generic"])
+async def test_litestar_direct_plan_generic_controller_dispatch(controller_kind: str) -> None:
+    """Verify generic Controller[ModelT] subclasses compile and execute on DirectRouteDispatcher and full Litestar app."""
+    litestar_mod = pytest.importorskip("litestar")
+    testing_mod = pytest.importorskip("litestar.testing")
+
+    expected_json: dict[str, Any]
+    if controller_kind == "typing-generic":
+
+        class BaseGenericController(Controller, Generic[_FastpathModelT]):
+            path = "/items"
+
+            @post("/")
+            async def create(
+                self,
+                data: Annotated[_FastpathModelT, litestar_mod.params.BodyKwarg()],
+            ) -> _FastpathModelT:
+                return data
+
+        class ConcreteController(BaseGenericController[_LitestarCustomSchemaBody]):
+            pass
+
+        selected_cls: type[Any] = ConcreteController
+        expected_body_type: Any = _LitestarCustomSchemaBody
+        raw_payload = b'{"label":"omega"}'
+        expected_json = {"label": "omega"}
+    elif controller_kind == "pep695-multi-level":
+
+        class PEP695BaseController[ModelT](Controller):
+            path = "/items"
+
+            @post("/")
+            async def create(
+                self,
+                data: Annotated[ModelT, litestar_mod.params.BodyKwarg()],
+            ) -> ModelT:
+                return data
+
+        class PEP695MidController[ItemT](PEP695BaseController[ItemT]):
+            pass
+
+        class PEP695ConcreteController(PEP695MidController[_LitestarCustomSchemaBody]):
+            pass
+
+        selected_cls = PEP695ConcreteController
+        expected_body_type = _LitestarCustomSchemaBody
+        raw_payload = b'{"label":"omega"}'
+        expected_json = {"label": "omega"}
+    else:
+
+        class BaseModelController(Controller, Generic[_FastpathModelT]):
+            path = "/items"
+
+            @post("/")
+            async def create(
+                self,
+                data: Annotated[_FastpathModelT, litestar_mod.params.BodyKwarg()],
+            ) -> _FastpathModelT:
+                return data
+
+        class ConcreteModelController(BaseModelController[_LitestarPydanticModel]):
+            pass
+
+        selected_cls = ConcreteModelController
+        expected_body_type = _LitestarPydanticModel
+        raw_payload = b'{"name":"ssd","qty":3}'
+        expected_json = {"name": "ssd", "qty": 3}
+
+    app = Litestar(route_handlers=[selected_cls])
+    fp = DirectRouteDispatcher.from_app(app)
+
+    plan = next(p for p in fp._direct_plans.values() if p.body_param == "data")
+    assert isinstance(plan, _LitestarCompiledHandlerPlan)
+    assert plan.body_type is expected_body_type
+    assert isinstance(plan.body_decoder, _PydanticBodyDecoder)
+    assert plan.response_encoder is not None
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": raw_payload, "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    scope = AsgiScope.from_parts(method="POST", path="/items", body=raw_payload)
+    direct_res = await fp.dispatch(scope, noop_receive, noop_send)
+    assert direct_res is not None
+    assert direct_res[0] == 201
+    assert decode_json(bytes(direct_res[2])) == expected_json
+
+    wrapped_app = fp.wrap_asgi(app)
+    async with testing_mod.AsyncTestClient(app=wrapped_app) as client:
+        resp = await client.post("/items", content=raw_payload, headers={"content-type": "application/json"})
+        assert resp.status_code == 201
+        assert resp.json() == expected_json
+
+    if controller_kind == "basemodel-generic":
+        async with testing_mod.AsyncTestClient(app=app) as native_client:
+            native_resp = await native_client.post(
+                "/items",
+                content=raw_payload,
+                headers={"content-type": "application/json"},
+            )
+            assert native_resp.status_code == 201
+            assert native_resp.json() == expected_json
+
+
+@pytest.mark.anyio
+async def test_litestar_direct_plan_binds_unbound_method_to_owner_instance() -> None:
+    """Verify compile_direct_signature_plan binds unbound Controller methods to handler.owner and omits self."""
+    pytest.importorskip("litestar")
+
+    class BaseOwnerController(Controller, Generic[_FastpathModelT]):
+        path = "/owner-items"
+
+        def __init__(self, owner: Any) -> None:
+            self.owner = owner
+            self.prefix = "bound"
+
+        async def create(self, data: _FastpathModelT) -> _FastpathModelT:
+            label = getattr(data, "label", "")
+            return cast("_FastpathModelT", _LitestarCustomSchemaBody(f"{self.prefix}:{label}"))
+
+    class ConcreteOwnerController(BaseOwnerController[_LitestarCustomSchemaBody]):
+        pass
+
+    instance = ConcreteOwnerController(owner=SimpleNamespace())
+    handler_ns = SimpleNamespace(
+        fn=BaseOwnerController.create,
+        owner=instance,
+        status_code=201,
+        media_type="application/json",
+        dependencies=None,
+        dto=None,
+        return_dto=None,
+        response_headers=None,
+        response_cookies=None,
+        type_encoders=None,
+        type_decoders=None,
+        etag=None,
+        cache_control=None,
+        background=None,
+        response_class=None,
+    )
+    entry = ExtractedRoute(
+        handler_id=4242,
+        method="POST",
+        path_template="/owner-items",
+        matchit_path="/owner-items",
+        route=None,
+        route_handler=handler_ns,
+        param_types={},
+    )
+    compiled = CompiledRoute(
+        handler_id=4242,
+        method="POST",
+        path_template="/owner-items",
+        route=None,
+        route_handler=handler_ns,
+        kwargs_model=None,
+        request_class=None,
+        has_guards=False,
+        has_middleware=False,
+        has_before_send=False,
+        after_response=None,
+        handler_owns_get_response=False,
+    )
+    plan = compile_direct_signature_plan(entry, compiled)
+    assert isinstance(plan, _LitestarCompiledHandlerPlan)
+    assert plan.query_params == ()
+    assert plan.body_type is _LitestarCustomSchemaBody
+    assert getattr(plan.fn, "__self__", None) is instance
+
+    fp = DirectRouteDispatcher(RouterTable({4242: entry}), compiled_routes={4242: compiled})
+    assert isinstance(fp._direct_plans[4242], _LitestarCompiledHandlerPlan)
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b'{"label":"omega"}', "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    scope = AsgiScope.from_parts(method="POST", path="/owner-items", body=b'{"label":"omega"}')
+    res = await fp.dispatch(scope, noop_receive, noop_send)
+    assert res is not None
+    assert res[0] == 201
+    assert decode_json(bytes(res[2])) == {"label": "bound:omega"}
+
+
+@pytest.mark.parametrize(
+    "fallback_case",
+    ["unspecialized-generic", "unbound-class-owner", "type-encoders", "return-dto", "litestar-response"],
+)
+def test_litestar_direct_plan_unresolved_typevar_and_custom_metadata_fallback(fallback_case: str) -> None:
+    """Verify unresolved TypeVars, unbound class owners, and custom metadata safely return None from direct plan."""
+    pytest.importorskip("litestar")
+    pytest.importorskip("litestar.dto")
+    pytest.importorskip("litestar.response")
+
+    if fallback_case == "unspecialized-generic":
+
+        class UnspecializedGenericController(Controller, Generic[_FastpathModelT]):
+            path = "/unspecialized"
+
+            @post("/")
+            async def create(self, data: _FastpathModelT) -> _FastpathModelT:
+                return data
+
+        app = Litestar(route_handlers=[UnspecializedGenericController])
+        table = extract_routes(app)
+        entry = table.match("POST", "/unspecialized")
+        assert entry is not None
+        compiled = compile_fastpath_routes(app, router_table=table)[entry.handler_id]
+        assert compile_direct_signature_plan(entry, compiled) is None
+        return
+
+    if fallback_case == "unbound-class-owner":
+
+        class ClassOwnerController(Controller, Generic[_FastpathModelT]):
+            path = "/unbound-cls"
+
+            async def create(self, data: _FastpathModelT) -> _FastpathModelT:
+                return data
+
+        class ConcreteClassOwner(ClassOwnerController[_LitestarCustomSchemaBody]):
+            pass
+
+        handler_ns = SimpleNamespace(
+            fn=ClassOwnerController.create,
+            owner=ConcreteClassOwner,
+            dependencies=None,
+            dto=None,
+            return_dto=None,
+            response_headers=None,
+            response_cookies=None,
+            type_encoders=None,
+            type_decoders=None,
+            etag=None,
+            cache_control=None,
+            background=None,
+            response_class=None,
+        )
+        entry = ExtractedRoute(
+            handler_id=777,
+            method="POST",
+            path_template="/unbound-cls",
+            matchit_path="/unbound-cls",
+            route=None,
+            route_handler=handler_ns,
+            param_types={},
+        )
+        compiled = CompiledRoute(
+            handler_id=777,
+            method="POST",
+            path_template="/unbound-cls",
+            route=None,
+            route_handler=handler_ns,
+            kwargs_model=None,
+            request_class=None,
+            has_guards=False,
+            has_middleware=False,
+            has_before_send=False,
+            after_response=None,
+            handler_owns_get_response=False,
+        )
+        assert compile_direct_signature_plan(entry, compiled) is None
+        return
+
+    if fallback_case == "type-encoders":
+
+        @get(
+            "/custom-enc",
+            type_encoders={_LitestarCustomSchemaBody: lambda val: {"label": val.label}},
+            sync_to_thread=False,
+        )
+        def custom_enc_route() -> _LitestarCustomSchemaBody:
+            return _LitestarCustomSchemaBody("omega")
+
+        app = Litestar(route_handlers=[custom_enc_route])
+        table = extract_routes(app)
+        entry = table.match("GET", "/custom-enc")
+        assert entry is not None
+        compiled = compile_fastpath_routes(app, router_table=table)[entry.handler_id]
+        assert compile_direct_signature_plan(entry, compiled) is None
+        return
+
+    if fallback_case == "return-dto":
+
+        class PayloadDTO(MsgspecDTO[CreateOrderPayload]):
+            pass
+
+        @get("/dto-ret", return_dto=PayloadDTO, sync_to_thread=False)
+        def dto_ret_route() -> CreateOrderPayload:
+            return CreateOrderPayload(sku="sku-1", quantity=1)
+
+        app = Litestar(route_handlers=[dto_ret_route])
+        table = extract_routes(app)
+        entry = table.match("GET", "/dto-ret")
+        assert entry is not None
+        compiled = compile_fastpath_routes(app, router_table=table)[entry.handler_id]
+        assert compile_direct_signature_plan(entry, compiled) is None
+        return
+
+    @get("/ls-response", sync_to_thread=False)
+    def ls_response_route() -> Response[_LitestarCustomSchemaBody]:
+        return Response(_LitestarCustomSchemaBody("omega"))
+
+    app = Litestar(route_handlers=[ls_response_route])
+    table = extract_routes(app)
+    entry = table.match("GET", "/ls-response")
+    assert entry is not None
+    compiled = compile_fastpath_routes(app, router_table=table)[entry.handler_id]
+    assert compile_direct_signature_plan(entry, compiled) is None

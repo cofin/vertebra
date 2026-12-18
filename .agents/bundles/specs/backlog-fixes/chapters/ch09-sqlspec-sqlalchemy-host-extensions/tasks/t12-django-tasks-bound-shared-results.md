@@ -6,7 +6,7 @@ title: "Bound and evict _SHARED_RESULTS alias keys in extensions/django/tasks.py
 description: "Convert _SHARED_RESULTS in vertebra.extensions.django.tasks to a bounded LRU OrderedDict with max_aliases eviction and explicit close/eviction helpers."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on: []
@@ -25,7 +25,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e6d18d3b0
 sources:
   - id: django-tasks
     resource: "repo:src/py/vertebra/extensions/django/tasks.py::TaskBackend"
@@ -34,6 +34,8 @@ tags:
   - django
   - tasks
   - memory-bound
+completed_at: 2026-12-17T00:13:00Z
+blocked_reason: null
 ---
 
 # Task ch09:t12 — Bound and evict _SHARED_RESULTS alias keys in extensions/django/tasks.py (#509)

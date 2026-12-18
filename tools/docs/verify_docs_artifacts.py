@@ -85,8 +85,13 @@ def verify_site_artifacts(
         byte_len = len(raw_bytes)
         text = raw_bytes.decode("utf-8", errors="replace")
 
+        is_api_reference = rel_posix.startswith("reference/") and rel_posix not in {
+            "reference/cli/index.html",
+            "reference/cli.html",
+        }
+
         if not _is_size_exempt(rel_posix):
-            limit = max_reference_bytes if rel_posix.startswith("reference/") else max_page_bytes
+            limit = max_reference_bytes if is_api_reference else max_page_bytes
             if byte_len > limit:
                 violations.append(f"{rel_posix}: HTML size {byte_len} bytes exceeds limit of {limit} bytes")
 

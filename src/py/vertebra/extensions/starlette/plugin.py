@@ -325,25 +325,27 @@ class VertebraPlugin:
         """Attach Vertebra state, lifespan wrapper, ASGI offload middleware, and fastpath to a Starlette app."""
         ensure_module("starlette", package="starlette")
         state = ensure_app_state(app)
-        if get_state_item(state, "_vertebra_initialized"):
-            return app
+        already_initialized = bool(get_state_item(state, "_vertebra_initialized"))
 
         set_state_item(state, "vertebra_config", self._config)
         set_state_item(state, "vertebra_plugin", self)
 
-        if self._config.enable_health_endpoint:
-            mount_starlette_health_endpoint(app, self._config.health_path)
+        if not already_initialized:
+            if self._config.enable_health_endpoint:
+                mount_starlette_health_endpoint(app, self._config.health_path)
 
-        if self._config.openapi_config is not None:
-            mount_docs_routes(app, self._config.openapi_config)
+            if self._config.openapi_config is not None:
+                mount_docs_routes(app, self._config.openapi_config)
 
-        if self._config.webmcp_config is not None:
-            mount_mcp_routes(app, webmcp_config=self._config.webmcp_config)
+            if self._config.webmcp_config is not None:
+                mount_mcp_routes(app, webmcp_config=self._config.webmcp_config)
 
         self._wrap_lifespan(app, state)
         self._attach_middleware(app, state)
-        self._finalize(app, state, strip_python_middleware=False)
-        set_state_item(state, "_vertebra_initialized", True)
+        self._finalized_app = None
+        self._finalize(app, state, strip_python_middleware=self._python_middleware_stripped)
+        if not already_initialized:
+            set_state_item(state, "_vertebra_initialized", True)
         return app
 
     def ensure_finalized(self, app: Any) -> None:

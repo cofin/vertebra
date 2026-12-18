@@ -1,5 +1,7 @@
 """Unit tests for Vertebra SQLSpec cached statement executor dispatch."""
 
+import gc
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
@@ -53,7 +55,9 @@ from vertebra.extensions.sqlspec.adapters.mysql.core import driver_profile as my
 from vertebra.extensions.sqlspec.adapters.mysql.driver import MySQLAsyncDriver, MySQLSyncDriver
 from vertebra.extensions.sqlspec.adapters.oracle.driver import OracleAsyncDriver, OracleSyncDriver
 from vertebra.extensions.sqlspec.adapters.postgres.driver import PostgresAsyncDriver, PostgresSyncDriver
+from vertebra.extensions.sqlspec.adapters.spanner.config import SpannerAsyncConfig, SpannerSyncConfig
 from vertebra.extensions.sqlspec.adapters.spanner.driver import SpannerAsyncDriver, SpannerSyncDriver
+from vertebra.extensions.sqlspec.adapters.sqlite.config import SQLiteAsyncConfig, SQLiteSyncConfig
 from vertebra.extensions.sqlspec.adapters.sqlite.driver import SQLiteAsyncDriver, SQLiteSyncDriver
 from vertebra.extensions.sqlspec.driver import (
     BaseAsyncDriver,
@@ -1382,3 +1386,59 @@ async def test_raw_select_closed_connection_raises_improper_configuration(mode: 
 
     with pytest.raises(ImproperConfigurationError):
         await settle(mode, adapter.select_value("SELECT 1 AS a"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("adapter_kind", ["sqlite-sync", "sqlite-async", "spanner-sync", "spanner-async"])
+async def test_statement_cache_holder_reused_and_released_after_close(
+    adapter_kind: Literal["sqlite-sync", "sqlite-async", "spanner-sync", "spanner-async"],
+) -> None:
+    """Consecutive sessions reuse one StatementCacheHolder and closing releases it for garbage collection."""
+    cfg: Any
+    mode: Literal["sync", "async"]
+    if adapter_kind == "sqlite-sync":
+        mode = "sync"
+        cfg = SQLiteSyncConfig(database=":memory:")
+    elif adapter_kind == "sqlite-async":
+        mode = "async"
+        cfg = SQLiteAsyncConfig(database=":memory:")
+    elif adapter_kind == "spanner-sync":
+        mode = "sync"
+        cfg = SpannerSyncConfig(
+            project_id="p",
+            instance_id="i",
+            database_id="d",
+            connection_instance=RecordingSyncNativeDriver(rows=[{"a": 1}], columns=["a"]),
+        )
+    else:
+        mode = "async"
+        cfg = SpannerAsyncConfig(
+            project_id="p",
+            instance_id="i",
+            database_id="d",
+            connection_instance=RecordingAsyncNativeDriver(rows=[{"a": 1}], columns=["a"]),
+        )
+
+    holder = cfg.driver_features["_statement_cache_holder"]
+    holder_id = id(holder)
+    cfg_ref = weakref.ref(cfg)
+    if mode == "sync":
+        with cfg.provide_session() as first:
+            first_holder = first._cache_holder
+        with cfg.provide_session() as second:
+            second_holder = second._cache_holder
+        cfg.close_pool()
+    else:
+        async with cfg.provide_session() as first:
+            first_holder = first._cache_holder
+        async with cfg.provide_session() as second:
+            second_holder = second._cache_holder
+        await cfg.close_pool()
+
+    assert first_holder is holder
+    assert second_holder is holder
+    assert first_holder.statement_config is cfg.statement_config
+    del first, second, first_holder, second_holder, holder, cfg
+    gc.collect()
+    assert cfg_ref() is None
+    assert not any(id(obj) == holder_id for obj in gc.get_objects())

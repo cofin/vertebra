@@ -6,12 +6,17 @@ import collections
 import fnmatch
 import hashlib
 import hmac
+import json
+import os
 import queue
 import subprocess
 import sys
 import threading
+import types
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+import click
 import msgspec
 import pydantic
 import pytest
@@ -22,7 +27,8 @@ from advanced_alchemy.extensions.flask import (
 from advanced_alchemy.extensions.flask import (
     SQLAlchemySyncConfig as FlaskSQLAlchemySyncConfig,
 )
-from flask import Blueprint, Flask, jsonify, make_response, request, session
+from click.testing import CliRunner
+from flask import Blueprint, Flask, current_app, has_app_context, jsonify, make_response, request, session
 from flask import Response as FlaskResponse
 from flask.json.provider import JSONProvider as FlaskJSONProvider
 from flask.sessions import SessionInterface
@@ -38,6 +44,10 @@ from vertebra.agent.mcp.models import MCPConfig as CanonicalMCPConfig
 from vertebra.agent.mcp.protocol import stateless_request_meta
 from vertebra.agent.mcp.routes import WsgiMCPApp
 from vertebra.cache import SyncCacheStore
+from vertebra.cli import cli
+from vertebra.cli import run as run_mod
+from vertebra.cli.errors import EXIT_CONFIG_ERROR
+from vertebra.cli.flask import resolve_flask_app
 from vertebra.db.driver import NotificationEvent, SyncNotificationSource
 from vertebra.extensions.alchemy import (
     create_async_alchemy_config,
@@ -100,11 +110,11 @@ from vertebra.framework.queues import (
 from vertebra.framework.queues import TaskEnvelope as CoreTaskEnvelope
 from vertebra.server.channels import ChannelEnvelope
 from vertebra.server.routing.compiled import get_attached_fastpath
+from vertebra.typing import MissingDependencyError
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_msgpack_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
-    from pathlib import Path
 
 
 class CreateOrderPayload(msgspec.Struct, frozen=True, gc=False):
@@ -1486,3 +1496,351 @@ def test_flask_mail_cache_storage_and_channels_hardening(monkeypatch: pytest.Mon
         assert next(sub_other).data == b"side-1"
     finally:
         channels.close()
+
+
+def _build_cli_flask_app(name: str = "cli_demo_app") -> Flask:
+    """Create a Flask application with routes, custom ``app.cli``, and blueprint CLI commands."""
+    app = Flask(name)
+
+    @app.get("/users")
+    def list_users() -> dict[str, list[str]]:
+        return {"users": []}
+
+    @app.post("/users")
+    def create_user() -> dict[str, str]:
+        return {"status": "created"}
+
+    api_bp = Blueprint("api", __name__, url_prefix="/api")
+
+    @api_bp.get("/ping")
+    def api_ping() -> dict[str, str]:
+        return {"pong": "ok"}
+
+    app.register_blueprint(api_bp)
+
+    @app.cli.command("seed")
+    @click.option("--count", default=1, type=int)
+    def seed_command(count: int) -> None:
+        assert has_app_context()
+        click.echo(f"seeded:{current_app.import_name}:{count}")
+
+    admin_bp = Blueprint("admin", __name__)
+
+    @admin_bp.cli.command("sync")
+    def admin_sync() -> None:
+        assert has_app_context()
+        click.echo(f"synced:{current_app.import_name}")
+
+    app.register_blueprint(admin_bp)
+
+    @app.shell_context_processor
+    def _extra_shell_ctx() -> dict[str, str]:
+        return {"custom_flag": "test-token-placeholder"}
+
+    return app
+
+
+def test_vtb_cli_imports_lazily_without_flask_or_extension(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ``vertebra.cli`` imports without ``flask`` or ``vertebra.extensions.flask`` and fails cleanly on run."""
+    code_snippet = (
+        "import importlib, sys\n"
+        "for mod in ('flask', 'flask.cli', 'vertebra.extensions.flask', 'vertebra.extensions.flask.plugin'):\n"
+        "    sys.modules[mod] = None\n"
+        "cli_mod = importlib.import_module('vertebra.cli')\n"
+        "assert cli_mod.cli is not None\n"
+        "assert 'flask' in cli_mod.cli.commands\n"
+        "assert sys.modules.get('flask') is None\n"
+        "assert sys.modules.get('vertebra.extensions.flask') is None\n"
+    )
+    res = subprocess.run([sys.executable, "-c", code_snippet], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+
+    monkeypatch.setitem(sys.modules, "flask", None)
+    monkeypatch.setitem(sys.modules, "flask.cli", None)
+    with pytest.raises(MissingDependencyError):
+        resolve_flask_app("nonexistent:app")
+
+    runner = CliRunner()
+    help_res = runner.invoke(cli, ["flask", "--help"])
+    assert help_res.exit_code == 0, help_res.output
+    assert "routes" in help_res.output
+
+    err_res = runner.invoke(cli, ["flask", "routes", "--app", "nonexistent:app"])
+    assert err_res.exit_code == EXIT_CONFIG_ERROR
+
+
+@pytest.mark.parametrize(
+    ("discovery_mode", "cli_target"),
+    [
+        ("flag-instance", ["--app", "cli_flask_inst_mod:app"]),
+        ("flag-factory", ["--app", "cli_flask_factory_mod:create_app"]),
+        ("flag-defaulted-factory", ["--app", "cli_flask_default_factory_mod:make_app"]),
+        ("env-instance", []),
+        ("env-factory", []),
+    ],
+    ids=["flag-instance", "flag-factory", "flag-defaulted-factory", "env-instance", "env-factory"],
+)
+def test_vtb_flask_discovers_app_and_runs_custom_cli_in_context(
+    monkeypatch: pytest.MonkeyPatch,
+    discovery_mode: str,
+    cli_target: list[str],
+) -> None:
+    """Verify ``vtb flask`` resolves instances/factories via ``--app`` and ``FLASK_APP`` and runs ``app.cli``."""
+    monkeypatch.delenv("FLASK_APP", raising=False)
+    monkeypatch.delenv("VERTEBRA_APP", raising=False)
+
+    if discovery_mode == "flag-instance":
+        mod = types.ModuleType("cli_flask_inst_mod")
+        mod.__dict__["app"] = _build_cli_flask_app("inst_app")
+        monkeypatch.setitem(sys.modules, "cli_flask_inst_mod", mod)
+        expected_name = "inst_app"
+    elif discovery_mode == "flag-factory":
+        mod = types.ModuleType("cli_flask_factory_mod")
+        mod.__dict__["create_app"] = lambda: _build_cli_flask_app("factory_app")
+        monkeypatch.setitem(sys.modules, "cli_flask_factory_mod", mod)
+        expected_name = "factory_app"
+    elif discovery_mode == "flag-defaulted-factory":
+        mod = types.ModuleType("cli_flask_default_factory_mod")
+
+        def make_app(env_name: str = "dev") -> Flask:
+            return _build_cli_flask_app(f"default_{env_name}")
+
+        mod.__dict__["make_app"] = make_app
+        monkeypatch.setitem(sys.modules, "cli_flask_default_factory_mod", mod)
+        expected_name = "default_dev"
+    elif discovery_mode == "env-instance":
+        mod = types.ModuleType("cli_flask_env_inst_mod")
+        mod.__dict__["app"] = _build_cli_flask_app("env_inst_app")
+        monkeypatch.setitem(sys.modules, "cli_flask_env_inst_mod", mod)
+        monkeypatch.setenv("FLASK_APP", "cli_flask_env_inst_mod:app")
+        expected_name = "env_inst_app"
+    else:
+        mod = types.ModuleType("cli_flask_env_factory_mod")
+        mod.__dict__["create_app"] = lambda: _build_cli_flask_app("env_factory_app")
+        monkeypatch.setitem(sys.modules, "cli_flask_env_factory_mod", mod)
+        monkeypatch.setenv("FLASK_APP", "cli_flask_env_factory_mod:create_app")
+        expected_name = "env_factory_app"
+
+    runner = CliRunner()
+    seed_res = runner.invoke(cli, ["flask", *cli_target, "seed", "--count", "3"])
+    assert seed_res.exit_code == 0, seed_res.output
+    assert f"seeded:{expected_name}:3" in seed_res.output
+
+    bp_res = runner.invoke(cli, ["flask", *cli_target, "admin", "sync"])
+    assert bp_res.exit_code == 0, bp_res.output
+    assert f"synced:{expected_name}" in bp_res.output
+
+
+def test_resolve_flask_app_autodiscovery_pyproject_and_auto_plugin(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify ``resolve_flask_app`` handles ``[tool.flask].app``, ``app.py``, and auto-attaches ``VertebraPlugin``."""
+    monkeypatch.delenv("FLASK_APP", raising=False)
+    monkeypatch.delenv("VERTEBRA_APP", raising=False)
+    orig_sys_path = list(sys.path)
+    had_app = "app" in sys.modules
+    prev_app = sys.modules.get("app")
+    had_custom = "custom_mod" in sys.modules
+    prev_custom = sys.modules.get("custom_mod")
+
+    try:
+        app_py = tmp_path / "app.py"
+        app_py.write_text(
+            "from flask import Flask\n\ndef create_app():\n    app = Flask('auto_app')\n    @app.get('/ping')\n    def ping():\n        return 'ok'\n    return app\n",
+            encoding="utf-8",
+        )
+        resolved_auto, auto_path = resolve_flask_app(app_dir=tmp_path)
+        assert resolved_auto.import_name == "auto_app"
+        assert auto_path.startswith("app:")
+        assert isinstance(resolved_auto.extensions.get("vertebra"), FlaskPluginState)
+        assert isinstance(resolved_auto.extensions["vertebra"].plugin, VertebraPlugin)
+
+        proj_dir = tmp_path / "proj"
+        proj_dir.mkdir()
+        (proj_dir / "custom_mod.py").write_text(
+            "from flask import Flask\napp = Flask('pyproject_app')\n",
+            encoding="utf-8",
+        )
+        (proj_dir / "pyproject.toml").write_text(
+            '[tool.flask]\napp = "custom_mod:app"\n',
+            encoding="utf-8",
+        )
+        resolved_proj, proj_path = resolve_flask_app(app_dir=proj_dir)
+        assert resolved_proj.import_name == "pyproject_app"
+        assert proj_path == "custom_mod:app"
+        assert isinstance(resolved_proj.extensions.get("vertebra"), FlaskPluginState)
+    finally:
+        sys.path[:] = orig_sys_path
+        if had_app:
+            sys.modules["app"] = cast("Any", prev_app)
+        else:
+            sys.modules.pop("app", None)
+        if had_custom:
+            sys.modules["custom_mod"] = cast("Any", prev_custom)
+        else:
+            sys.modules.pop("custom_mod", None)
+
+
+@pytest.mark.parametrize("use_factory", [False, True], ids=["instance", "factory"])
+def test_vtb_flask_routes_vtb_routes_info_shell_and_run(
+    monkeypatch: pytest.MonkeyPatch,
+    use_factory: bool,
+) -> None:
+    """Verify ``vtb flask routes``, ``vtb routes``, ``vtb info``, ``shell``, and ``run`` on Flask apps."""
+    monkeypatch.delenv("FLASK_APP", raising=False)
+    monkeypatch.delenv("VERTEBRA_APP", raising=False)
+
+    mod_name = f"cli_flask_inspect_{'factory' if use_factory else 'instance'}"
+    mod = types.ModuleType(mod_name)
+    if use_factory:
+        mod.__dict__["create_app"] = lambda: _build_cli_flask_app("inspect_factory_app")
+        target = f"{mod_name}:create_app"
+    else:
+        mod.__dict__["app"] = _build_cli_flask_app("inspect_instance_app")
+        target = f"{mod_name}:app"
+    monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    runner = CliRunner()
+
+    flask_routes_res = runner.invoke(cli, ["flask", "routes", "--app", target, "--format", "json"])
+    assert flask_routes_res.exit_code == 0, flask_routes_res.output
+    flask_routes_data = json.loads(flask_routes_res.output)
+    assert ("GET", "/users", "list_users") in [(row["method"], row["path"], row["name"]) for row in flask_routes_data]
+    assert ("POST", "/users", "create_user") in [(row["method"], row["path"], row["name"]) for row in flask_routes_data]
+    assert ("GET", "/api/ping", "api.api_ping") in [
+        (row["method"], row["path"], row["name"]) for row in flask_routes_data
+    ]
+
+    vtb_routes_res = runner.invoke(cli, ["routes", "--app", target, "--format", "json"])
+    assert vtb_routes_res.exit_code == 0, vtb_routes_res.output
+    vtb_routes_data = json.loads(vtb_routes_res.output)
+    assert vtb_routes_data == flask_routes_data
+
+    post_only_res = runner.invoke(cli, ["flask", "routes", "--app", target, "--method", "post", "--json"])
+    assert post_only_res.exit_code == 0, post_only_res.output
+    post_rows = json.loads(post_only_res.output)
+    assert [(row["method"], row["path"]) for row in post_rows] == [("POST", "/users")]
+
+    info_res = runner.invoke(cli, ["info", "--app", target, "--json"])
+    assert info_res.exit_code == 0, info_res.output
+    info_payload = json.loads(info_res.output)
+    assert info_payload["app_type"] == "flask.app.Flask"
+    assert info_payload["route_count"] == len(vtb_routes_data)
+    plugin_names = [entry["name"] for entry in info_payload["plugins"]]
+    assert "VertebraPlugin" in plugin_names
+
+    captured_shell: dict[str, Any] = {}
+
+    def fake_interact(*, banner: str = "", local: dict[str, Any] | None = None) -> None:
+        captured_shell["banner"] = banner
+        captured_shell["local"] = local or {}
+        captured_shell["in_context"] = has_app_context()
+
+    monkeypatch.setattr("code.interact", fake_interact)
+    shell_res = runner.invoke(cli, ["flask", "shell", "--app", target])
+    assert shell_res.exit_code == 0, shell_res.output
+    assert captured_shell["in_context"] is True
+    assert captured_shell["local"]["custom_flag"] == "test-token-placeholder"
+    assert isinstance(captured_shell["local"]["app"], Flask)
+
+    captured_run: dict[str, Any] = {}
+    monkeypatch.setattr(
+        run_mod.run,
+        "main",
+        lambda *, args=None, prog_name=None, standalone_mode=True: captured_run.update(
+            {"args": args, "prog_name": prog_name, "standalone_mode": standalone_mode}
+        ),
+    )
+    run_res = runner.invoke(cli, ["flask", "run", "--app", target, "--port", "9001", "--no-banner"])
+    assert run_res.exit_code == 0, run_res.output
+    assert captured_run["args"][0] == target
+    assert "--port" in captured_run["args"]
+    assert "9001" in captured_run["args"]
+    assert "--no-banner" in captured_run["args"]
+
+
+@pytest.mark.parametrize(
+    "flag_placement",
+    ["group", "subcommand"],
+    ids=["group-app-dir", "subcommand-app-dir"],
+)
+def test_vtb_flask_run_forwards_app_dir_via_pythonpath_and_sys_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    flag_placement: str,
+) -> None:
+    """Verify ``vtb flask --app-dir <dir> run`` propagates ``app_dir`` via ``PYTHONPATH`` and ``sys.path``."""
+    monkeypatch.delenv("FLASK_APP", raising=False)
+    monkeypatch.delenv("VERTEBRA_APP", raising=False)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+
+    app_dir = tmp_path / f"flask_dir_{flag_placement}"
+    app_dir.mkdir()
+    mod_name = f"flask_app_dir_probe_{flag_placement}"
+    (app_dir / f"{mod_name}.py").write_text(
+        "from flask import Flask\napp = Flask('app_dir_flask')\n",
+        encoding="utf-8",
+    )
+    (app_dir / "pyproject.toml").write_text(
+        f'[tool.flask]\napp = "{mod_name}:app"\n',
+        encoding="utf-8",
+    )
+
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(run_mod, "build_server_command", lambda: ["/bin/true"])
+
+    def _fake_supervisor(*, server_cmd: list[str], env: dict[str, str], **_kwargs: Any) -> int:
+        captured["cmd"] = server_cmd
+        captured["env"] = dict(env)
+        return 0
+
+    monkeypatch.setattr(run_mod, "run_supervisor", _fake_supervisor)
+
+    orig_sys_path = list(sys.path)
+    runner = CliRunner()
+    try:
+        cli_args = (
+            ["flask", "--app-dir", str(app_dir), "run", "--no-banner"]
+            if flag_placement == "group"
+            else ["flask", "run", "--app-dir", str(app_dir), "--no-banner"]
+        )
+        res = runner.invoke(cli, cli_args)
+        assert res.exit_code == 0, res.output
+        resolved_dir = str(app_dir.resolve())
+        assert captured["env"]["VERTEBRA_APP"] == f"{mod_name}:app"
+        assert resolved_dir in captured["env"]["PYTHONPATH"].split(os.pathsep)
+        assert resolved_dir in sys.path
+        assert os.environ.get("PYTHONPATH") is None
+    finally:
+        sys.path[:] = orig_sys_path
+        sys.modules.pop(mod_name, None)
+
+
+def test_resolve_flask_app_restores_sys_modules_on_exec_module_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify a failing Flask module file does not leave a broken module in ``sys.modules``."""
+    monkeypatch.delenv("FLASK_APP", raising=False)
+    monkeypatch.delenv("VERTEBRA_APP", raising=False)
+
+    mod_name = "flask_broken_exec_probe"
+    sentinel_mod = types.ModuleType(mod_name)
+    sentinel_mod.__file__ = str((tmp_path / "original.py").resolve())
+    monkeypatch.setitem(sys.modules, mod_name, sentinel_mod)
+
+    broken_file = tmp_path / f"{mod_name}.py"
+    broken_file.write_text(
+        "partial_attr = 'leaked'\nraise RuntimeError('boom during import')\n",
+        encoding="utf-8",
+    )
+
+    orig_sys_path = list(sys.path)
+    try:
+        with pytest.raises(RuntimeError, match="boom during import"):
+            resolve_flask_app(f"{broken_file}:app", app_dir=tmp_path)
+        assert sys.modules.get(mod_name) is sentinel_mod
+        assert not hasattr(sys.modules[mod_name], "partial_attr")
+    finally:
+        sys.path[:] = orig_sys_path

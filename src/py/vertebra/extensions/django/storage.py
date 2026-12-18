@@ -199,11 +199,14 @@ class DjangoStorage(_StorageBase):
     def path(self, name: str) -> str:
         """Return a resolved local path, refusing stores without a local root."""
         key = self._qualified_name(name)
-        if self._store.scheme != "file":
+        if self._store.scheme not in {"file", "local"}:
             msg = "This backend does not support local filesystem paths"
             raise NotImplementedError(msg)
         parsed = urlparse(self._store.url)
-        root = Path(unquote(parsed.netloc + parsed.path)).resolve()
+        raw_root = (
+            parsed.path if not parsed.netloc or parsed.netloc.lower() == "localhost" else parsed.netloc + parsed.path
+        )
+        root = Path(unquote(raw_root)).resolve()
         resolved = (root / key).resolve()
         if not resolved.is_relative_to(root):
             msg = "Detected path traversal outside the storage root"
@@ -212,28 +215,29 @@ class DjangoStorage(_StorageBase):
 
     def get_modified_time(self, name: str) -> datetime:
         """Return the native modification timestamp as an aware UTC datetime."""
-        raw = self._store.head(self._qualified_name(name)).last_modified
-        try:
-            modified = datetime.fromisoformat(raw)
-        except (ValueError, TypeError) as exc:
-            msg = "The storage backend does not expose a modification timestamp"
-            raise NotImplementedError(msg) from exc
-        if modified.tzinfo is None:
-            msg = "The storage backend does not expose a timezone-aware timestamp"
-            raise NotImplementedError(msg)
-        return modified.astimezone(UTC)
+        key = self._qualified_name(name)
+        raw = self._store.head(key).last_modified
+        if not raw and self._store.scheme in {"file", "local"}:
+            return datetime.fromtimestamp(Path(self.path(name)).stat().st_mtime, tz=UTC)
+        return self._parse_utc_timestamp(raw, label="modification")
 
     def get_created_time(self, name: str) -> datetime:
-        """Raise because native metadata does not expose file creation time."""
-        self._qualified_name(name)
-        msg = "The storage backend does not expose creation timestamps"
-        raise NotImplementedError(msg)
+        """Return the file creation timestamp as an aware UTC datetime."""
+        return self._resolve_timestamp(
+            name,
+            stat_attr="st_birthtime",
+            attr_keys=("created_at", "creation_time"),
+            label="creation",
+        )
 
     def get_accessed_time(self, name: str) -> datetime:
-        """Raise because native metadata does not expose file access time."""
-        self._qualified_name(name)
-        msg = "The storage backend does not expose access timestamps"
-        raise NotImplementedError(msg)
+        """Return the file access timestamp as an aware UTC datetime."""
+        return self._resolve_timestamp(
+            name,
+            stat_attr="st_atime",
+            attr_keys=("accessed_at", "access_time"),
+            label="access",
+        )
 
     def _open(self, name: str, mode: str = "rb") -> _ReadableFile:
         """Return a seekable Django file over the native synchronous reader."""
@@ -287,6 +291,47 @@ class DjangoStorage(_StorageBase):
             msg = "A base URL or signing configuration is required"
             raise ValueError(msg)
         return self._base_url + quote(key, safe="/")
+
+    def _resolve_timestamp(
+        self,
+        name: str,
+        *,
+        stat_attr: str,
+        attr_keys: tuple[str, ...],
+        label: str,
+    ) -> datetime:
+        """Resolve a creation or access timestamp from local stat or object metadata attributes."""
+        if self._store.scheme in {"file", "local"}:
+            stat_result = Path(self.path(name)).stat()
+            timestamp = (
+                getattr(stat_result, "st_birthtime", stat_result.st_ctime)
+                if stat_attr == "st_birthtime"
+                else getattr(stat_result, stat_attr)
+            )
+            return datetime.fromtimestamp(timestamp, tz=UTC)
+        key = self._qualified_name(name)
+        attributes = self._store.head(key).attributes
+        raw = next((attributes[attr_key] for attr_key in attr_keys if attributes.get(attr_key)), None)
+        if raw is None:
+            msg = f"The storage backend does not expose {label} timestamps"
+            raise NotImplementedError(msg)
+        return self._parse_utc_timestamp(raw, label=label)
+
+    @staticmethod
+    def _parse_utc_timestamp(raw: str | None, *, label: str) -> datetime:
+        """Parse an ISO-8601 timestamp string into an aware UTC datetime."""
+        if raw is None:
+            msg = f"The storage backend does not expose a {label} timestamp"
+            raise NotImplementedError(msg)
+        try:
+            parsed = datetime.fromisoformat(raw)
+        except (ValueError, TypeError) as exc:
+            msg = f"The storage backend does not expose a {label} timestamp"
+            raise NotImplementedError(msg) from exc
+        if parsed.tzinfo is None:
+            msg = "The storage backend does not expose a timezone-aware timestamp"
+            raise NotImplementedError(msg)
+        return parsed.astimezone(UTC)
 
     @staticmethod
     def _encode_payload(content: Buffer | str) -> Buffer:

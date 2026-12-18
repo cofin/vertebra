@@ -1,8 +1,8 @@
 """No-I/O host provider base managing lease bookkeeping, SQLResult normalization, and request routing."""
 
 import threading
-from collections.abc import Callable, Mapping, Sequence
-from typing import Any, ClassVar, NoReturn
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any, ClassVar, NoReturn, cast
 
 import msgspec
 from sqlspec.config import (
@@ -13,6 +13,7 @@ from sqlspec.config import (
 )
 from sqlspec.core import SQLResult
 from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
+from sqlspec.exceptions import StackExecutionError
 
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver import NotFoundError
@@ -27,6 +28,7 @@ from vertebra.utils.serializers import (
     encode_json_bytes,
     encode_msgpack_bytes,
 )
+from vertebra.utils.type_guards import is_msgspec_struct
 
 __all__ = ("_BaseSQLSpecProvider",)
 
@@ -452,13 +454,13 @@ class _BaseSQLSpecProvider[UpstreamT]:
         self,
         request: BrokerRPCRequest,
         key: tuple[int, int],
-        row: Mapping[str, Any] | Sequence[Any] | None,
+        row: Any,
         columns: Sequence[str] | None = None,
     ) -> BrokerRPCResponse:
         """Return zero or one positional row with its column names."""
         cols = list(columns or ())
-        if not cols and isinstance(row, Mapping):
-            cols = list(row)
+        if not cols and row is not None:
+            cols = _row_columns(row)
         return self._ok_response(
             request,
             in_tx=self._tx_state_for(key, request.in_tx),
@@ -483,6 +485,23 @@ class _BaseSQLSpecProvider[UpstreamT]:
 
     def _error_response(self, request: BrokerRPCRequest, key: tuple[int, int], exc: Exception) -> BrokerRPCResponse:
         """Build a failed BrokerRPCResponse capturing the exception type and formatted message."""
+        if isinstance(exc, StackExecutionError):
+            original = exc.original_error
+            payload = {
+                "operation_index": exc.operation_index,
+                "sql": exc.sql,
+                "cause_type": type(original).__name__,
+                "cause_message": self._format_error_message(original),
+            }
+            return BrokerRPCResponse(
+                request_id=request.request_id,
+                ok=False,
+                slot_idx=request.slot_idx,
+                generation=request.generation,
+                in_tx=self._tx_state_for(key, request.in_tx),
+                error_type="StackExecutionError",
+                error_message=encode_json_bytes(payload).decode("utf-8"),
+            )
         return BrokerRPCResponse(
             request_id=request.request_id,
             ok=False,
@@ -526,16 +545,72 @@ class _BaseSQLSpecProvider[UpstreamT]:
     def _extract_sql_result(result: SQLResult) -> tuple[list[list[Any]], list[str], int]:
         """Extract normalized (rows, columns, rowcount) from a SQLSpec SQLResult."""
         if not result.data:
-            return [], result.column_names, max(0, result.rows_affected)
-        raw_rows, columns = result.raw_data
-        if not columns and isinstance(raw_rows[0], Mapping):
-            columns = list(raw_rows[0])
-        return [_positional_row(row, columns) for row in raw_rows], columns, len(raw_rows)
+            return [], list(result.column_names or ()), max(0, result.rows_affected)
+        raw_rows, raw_columns = result.raw_data
+        columns = list(raw_columns or result.column_names or ())
+        if not columns and raw_rows:
+            columns = _row_columns(raw_rows[0])
+        is_select = getattr(result, "is_select_result", None)
+        if is_select is None:
+            is_select = result.operation_type == "SELECT"
+        if is_select:
+            rowcount = len(raw_rows)
+        elif result.rows_affected >= 0:
+            rowcount = result.rows_affected or len(raw_rows)
+        else:
+            rowcount = len(raw_rows)
+        return [_positional_row(row, columns) for row in raw_rows], columns, rowcount
+
+    @staticmethod
+    def _extract_arrow_data(arrow_res: Any) -> tuple[Any, list[str]]:
+        """Extract an Arrow table payload and column names from an ArrowResult."""
+        to_arrow = getattr(arrow_res, "to_arrow", None)
+        data: Any = to_arrow() if callable(to_arrow) else arrow_res.get_data()
+        read_all = getattr(data, "read_all", None)
+        if callable(read_all):
+            data = read_all()
+        raw_columns = getattr(arrow_res, "column_names", None)
+        columns: list[str] = [str(col) for col in cast("Iterable[Any]", raw_columns)] if raw_columns else []
+        if not columns:
+            data_columns = getattr(data, "column_names", None)
+            if data_columns:
+                columns = [str(col) for col in cast("Iterable[Any]", data_columns)]
+        if data is None:
+            data = []
+        return data, columns
 
 
-def _positional_row(row: Sequence[Any] | Mapping[str, Any], columns: list[str]) -> list[Any]:
+def _row_columns(row: Any) -> list[str]:
+    """Infer column names from a mapping, Row object, or msgspec.Struct."""
     if isinstance(row, Mapping):
-        return [row.get(col) for col in columns]
+        return [str(col) for col in row]
+    mapping = getattr(row, "_mapping", None)
+    if isinstance(mapping, Mapping):
+        return [str(col) for col in mapping]
+    keys_fn = getattr(row, "keys", None)
+    if callable(keys_fn):
+        return [str(col) for col in cast("Iterable[Any]", keys_fn())]
+    if is_msgspec_struct(row):
+        return list(msgspec.structs.asdict(row))
+    return []
+
+
+def _positional_row(row: Any, columns: Sequence[str]) -> list[Any]:
+    """Normalize a Mapping, Row, msgspec.Struct, or Sequence row into positional cell values."""
+    if isinstance(row, Mapping):
+        return [row.get(col) for col in columns] if columns else list(row.values())
+    mapping = getattr(row, "_mapping", None)
+    if isinstance(mapping, Mapping):
+        return [mapping.get(col) for col in columns] if columns else list(mapping.values())
+    if is_msgspec_struct(row):
+        row_dict = msgspec.structs.asdict(row)
+        return [row_dict.get(col) for col in columns] if columns else list(row_dict.values())
+    keys_fn = getattr(row, "keys", None)
+    if callable(keys_fn):
+        raw_keys = [str(col) for col in cast("Iterable[Any]", keys_fn())]
+        if columns and list(columns) != raw_keys and len(set(columns)) == len(columns):
+            return [row[col] for col in columns]
+        return list(row)
     return list(row)
 
 

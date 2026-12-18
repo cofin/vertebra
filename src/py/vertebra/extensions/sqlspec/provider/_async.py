@@ -211,7 +211,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         raw_res = await session.execute(*self._prepare_sql_args(request.sql, request.params))
         rows, columns, rowcount = self._extract_sql_result(raw_res)
         if rows:
-            return await self._build_select_response(request, key, rows, columns)
+            return await self._build_select_response(request, key, rows, columns, rowcount=rowcount)
         return self._ok_response(
             request,
             in_tx=self._tx_state_for(key, request.in_tx),
@@ -225,7 +225,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         session = await self._ensure_session(key, request.pool_name)
         res = await session.execute_many(request.sql, list(request.many_params))
         affected = res.rows_affected
-        rowcount = affected if affected >= 0 else len(request.many_params)
+        rowcount = int(affected) if affected >= 0 else len(request.many_params)
         return self._ok_response(request, in_tx=self._tx_state_for(key, request.in_tx), rowcount=rowcount)
 
     async def _op_select(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
@@ -273,9 +273,8 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         """Execute select_to_arrow asynchronously and spill the result table into a VTBARROW ArrowCursor."""
         session = await self._ensure_session(key, request.pool_name)
         arrow_res = await session.select_to_arrow(*self._prepare_sql_args(request.sql, request.params))
-        cursor = await SyncPool.default().submit_async(
-            _write_vtbarrow_cursor, arrow_res.get_data(), columns=arrow_res.column_names
-        )
+        arrow_data, arrow_columns = self._extract_arrow_data(arrow_res)
+        cursor = await SyncPool.default().submit_async(_write_vtbarrow_cursor, arrow_data, columns=arrow_columns)
         shm_name, byte_len, columns, rowcount = self._track_arrow_cursor(cursor, key=key)
         return self._ok_response(
             request,
@@ -400,15 +399,16 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         rows: list[list[Any]],
         columns: list[str],
         *,
+        rowcount: int | None = None,
         json_positions: list[int] | None = None,
     ) -> BrokerRPCResponse:
         """Construct a select BrokerRPCResponse inline when small, offloading only VTBARROW Arrow spills."""
         in_tx = self._tx_state_for(key, request.in_tx)
-        row_count = len(rows)
+        row_count = len(rows) if rowcount is None else rowcount
         if self._should_spill_select(rows) and import_optional("pyarrow") is not None:
             cursor = await SyncPool.default().submit_async(_write_vtbarrow_cursor, rows, columns=columns)
             return self._build_spilled_select_response(
-                request, in_tx, columns, row_count, cursor, key=key, json_positions=json_positions
+                request, in_tx, columns, len(rows), cursor, key=key, json_positions=json_positions
             )
         return self._ok_response(
             request, in_tx=in_tx, rows=rows, columns=columns, rowcount=row_count, json_positions=json_positions

@@ -84,6 +84,7 @@ from vertebra.extensions.sqlspec.adapters.spanner.core import (
     default_statement_config,
     farm_fingerprint_shard,
     farmhash_fingerprint64,
+    normalize_spanner_dialect,
     resolve_spanner_config,
 )
 from vertebra.extensions.sqlspec.driver import (
@@ -2383,3 +2384,71 @@ def test_resolve_spanner_config_forwards_token_cache(source_kind: str) -> None:
         base_cfg = SpannerConfig(project_id="p", instance_id="i", database_id="d")
         resolved = resolve_spanner_config(base_cfg, token_cache=cache)
     assert resolved.token_cache is cache
+
+
+@pytest.mark.parametrize(
+    ("config_cls", "mode", "expected_dialect", "mismatched_dialect"),
+    [
+        pytest.param(SpannerSyncConfig, "sync", "googlesql", "spangres", id="spanner-sync"),
+        pytest.param(SpannerAsyncConfig, "async", "googlesql", "spangres", id="spanner-async"),
+        pytest.param(SpangresSyncConfig, "sync", "spangres", "googlesql", id="spangres-sync"),
+        pytest.param(SpangresAsyncConfig, "async", "spangres", "googlesql", id="spangres-async"),
+    ],
+)
+def test_spanner_configs_reuse_statement_config_and_cache_holder_across_sessions(
+    config_cls: type[Any],
+    mode: Literal["sync", "async"],
+    expected_dialect: Literal["googlesql", "spangres"],
+    mismatched_dialect: Literal["googlesql", "spangres"],
+) -> None:
+    """Spanner and Spangres configs align dialect once and reuse StatementConfig and cache holder across sessions."""
+    conn = _CountingSpannerConnection(
+        asynchronous=(mode == "async"),
+        rows=[(1,)],
+        description=(("a", None, None, None, None, None, None),),
+    )
+    conn.config = SpannerConfig(project_id="p", instance_id="i", database_id="d", dialect=expected_dialect)
+    conn.dialect = expected_dialect
+    conn.spanner_dialect = expected_dialect
+    unaligned_stmt = default_statement_config(mismatched_dialect)
+    cfg = config_cls(
+        project_id="p",
+        instance_id="i",
+        database_id="d",
+        connection_instance=conn,
+        statement_config=unaligned_stmt,
+    )
+    assert cfg.statement_config is not unaligned_stmt
+    assert normalize_spanner_dialect(cfg.statement_config.dialect) == expected_dialect
+    initial_holder = cfg.driver_features["_statement_cache_holder"]
+
+    if mode == "sync":
+        try:
+            with cfg.provide_session() as first:
+                first_stmt = first.statement_config
+                first_holder = first._cache_holder
+            with cfg.provide_session() as second:
+                second_stmt = second.statement_config
+                second_holder = second._cache_holder
+        finally:
+            cfg.close()
+    else:
+
+        async def _run() -> tuple[Any, Any, Any, Any]:
+            try:
+                async with cfg.provide_session() as first:
+                    f_stmt = first.statement_config
+                    f_holder = first._cache_holder
+                async with cfg.provide_session() as second:
+                    s_stmt = second.statement_config
+                    s_holder = second._cache_holder
+                return f_stmt, f_holder, s_stmt, s_holder
+            finally:
+                await cfg.close()
+
+        first_stmt, first_holder, second_stmt, second_holder = asyncio.run(_run())
+
+    assert first_stmt is cfg.statement_config
+    assert second_stmt is cfg.statement_config
+    assert first_holder is initial_holder
+    assert second_holder is initial_holder

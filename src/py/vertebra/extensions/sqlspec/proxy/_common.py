@@ -1,37 +1,18 @@
 """SQLSpec broker framing, projection and error mapping."""
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
+import sqlspec.exceptions as sqlspec_exceptions
 from sqlspec.core import SQL, ArrowResult, SQLResult, TypedParameter
 from sqlspec.core.statement import StatementConfig
 from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
 from sqlspec.exceptions import (
-    CheckViolationError,
-    ConnectionTimeoutError,
-    DatabaseConnectionError,
     DataError,
-    DeadlockError,
-    DialectNotSupportedError,
-    ForeignKeyViolationError,
-    IntegrityError,
     MultipleResultsFoundError,
-    NotFoundError,
-    NotNullViolationError,
-    OperationalError,
-    OperationCancelledError,
-    PermissionDeniedError,
-    QueryTimeoutError,
-    ReadOnlyTransactionError,
-    ReplicaUnavailableError,
-    RoutingContextError,
-    SerializationConflictError,
-    SQLParsingError,
     SQLSpecError,
     StackExecutionError,
-    TransactionError,
-    UniqueViolationError,
 )
 from sqlspec.exceptions import ImproperConfigurationError as SQLSpecImproperConfigurationError
 
@@ -68,14 +49,15 @@ class _Projection(msgspec.Struct, frozen=True, kw_only=True):
     format: WireFormat | None = None
     status: int = 200
     raw: bool = False
+    row_format: Literal["tuple", "dict"] = "tuple"
 
     def inline(self, resp: BrokerRPCResponse) -> Any:
         """Use positional rows directly, including when column names repeat."""
-        columns = resp.columns
+        columns = list(resp.columns)
         rows: list[Any] = resp.rows
         if rows and isinstance(rows[0], Mapping):
-            columns = columns or list(rows[0])
-            mappings = cast("list[dict[str, Any]]", rows)
+            columns = columns or [str(col) for col in rows[0]]
+            mappings = cast("list[Mapping[str, Any]]", rows)
             rows = [[row.get(c) for c in columns] for row in mappings]
         elif rows and not columns:
             columns = [f"c{index}" for index in range(len(rows[0]))]
@@ -98,13 +80,15 @@ class _Projection(msgspec.Struct, frozen=True, kw_only=True):
             if self.schema_type is None:
                 table = ArrowCursor._columnar_source(cursor)
                 if table is not None:
+                    col_names = list(table.column_names) or list(resp.columns)
                     columns = (column.to_pylist() for column in table.columns)
                     rows = list(zip(*columns, strict=True))
-                    if not resp.json_positions and not self.raw:
-                        return rows, table.column_names
-                    return self._materialize(rows, table.column_names, resp.json_positions)
+                    if not resp.json_positions and not self.raw and self.row_format == "tuple":
+                        return rows, col_names
+                    return self._materialize(rows, col_names, resp.json_positions)
                 rows, names = ArrowCursor._table_to_rows_and_cols(cursor, resp.columns or None)
-                return self._materialize(rows, list(names), resp.json_positions)
+                col_names = list(names) or list(resp.columns)
+                return self._materialize(rows, col_names, resp.json_positions)
             if self.one and cursor.row_count > 1:
                 msg = f"Expected at most one row, got {cursor.row_count}"
                 raise MultipleResultsFoundError(msg)
@@ -136,6 +120,12 @@ class _Projection(msgspec.Struct, frozen=True, kw_only=True):
                 last = position
         if self.format is not None:
             return wire_response(_BaseProxyDriverMixin._rows_to_dicts(rows, columns), self.format, self.status)
+        if self.row_format == "dict":
+            dict_rows = _BaseProxyDriverMixin._rows_to_dicts(rows, columns)
+            if self.raw and positions is None and dict_rows:
+                result = SQLResult(data=dict_rows, column_names=columns, row_format="dict")
+                return raw_result(result).raw_data
+            return dict_rows, columns
         tuples = [tuple(row) for row in rows]
         if self.raw and positions is None and tuples:
             result = SQLResult(data=tuples, column_names=columns, row_format="tuple")
@@ -280,7 +270,19 @@ class _BaseProxyDriverMixin:
         """Coerce inline RPC rows into a PyArrow Table when available or an ArrowCursor otherwise."""
         pa = import_optional("pyarrow")
         if pa is not None:
-            return _coerce_pyarrow_table(pa, dict_rows, columns=columns)
+            if not dict_rows:
+                if columns:
+                    return pa.table([pa.array([]) for _ in columns], names=list(columns))
+                return pa.table({})
+            table = _coerce_pyarrow_table(pa, dict_rows, columns=columns)
+            if (
+                columns
+                and list(table.schema.names) != list(columns)
+                and len(set(columns)) == len(columns)
+                and all(col in table.schema.names for col in columns)
+            ):
+                return table.select(list(columns))
+            return table
         cols = tuple(columns) if columns else (tuple(dict_rows[0].keys()) if dict_rows else ())
         tuple_rows = [tuple(row.get(c) for c in cols) for row in dict_rows]
         return ArrowCursor(b"", rows=tuple_rows, columns=cols)
@@ -328,7 +330,7 @@ class _BaseProxyDriverMixin:
 
     @staticmethod
     def _rows_to_dicts(
-        rows: Sequence[dict[str, Any] | tuple[Any, ...] | list[Any]],
+        rows: Sequence[Mapping[str, Any] | tuple[Any, ...] | list[Any]],
         columns: Sequence[str],
     ) -> list[dict[str, Any]]:
         """Convert a sequence of dict or tuple rows into a list of dictionaries."""
@@ -336,34 +338,40 @@ class _BaseProxyDriverMixin:
             return []
         first = rows[0]
         col_names = list(columns) if columns else [f"c{idx}" for idx in range(len(first))]
-        return [dict(r) if isinstance(r, dict) else dict(zip(col_names, r, strict=False)) for r in rows]
+        unique_cols = bool(columns) and len(set(col_names)) == len(col_names)
+        return [
+            {col: row.get(col) for col in col_names}
+            if isinstance(row, Mapping) and unique_cols
+            else dict(row)
+            if isinstance(row, Mapping)
+            else dict(zip(col_names, row, strict=False))
+            for row in rows
+        ]
 
 
 _SQLSPEC_ERROR_MAP: dict[str, type[SQLSpecError]] = {
-    "CheckViolationError": CheckViolationError,
-    "ConnectionTimeoutError": ConnectionTimeoutError,
-    "DataError": DataError,
-    "DatabaseConnectionError": DatabaseConnectionError,
-    "DeadlockError": DeadlockError,
-    "DialectNotSupportedError": DialectNotSupportedError,
-    "ForeignKeyViolationError": ForeignKeyViolationError,
-    "ImproperConfigurationError": SQLSpecImproperConfigurationError,
-    "IntegrityError": IntegrityError,
-    "MultipleResultsFoundError": MultipleResultsFoundError,
-    "NotFoundError": NotFoundError,
-    "NotNullViolationError": NotNullViolationError,
-    "OperationCancelledError": OperationCancelledError,
-    "OperationalError": OperationalError,
-    "PermissionDeniedError": PermissionDeniedError,
-    "QueryTimeoutError": QueryTimeoutError,
-    "ReadOnlyTransactionError": ReadOnlyTransactionError,
-    "ReplicaUnavailableError": ReplicaUnavailableError,
-    "RoutingContextError": RoutingContextError,
-    "SQLParsingError": SQLParsingError,
-    "SerializationConflictError": SerializationConflictError,
-    "TransactionError": TransactionError,
-    "UniqueViolationError": UniqueViolationError,
+    name: cls
+    for name, cls in vars(sqlspec_exceptions).items()
+    if isinstance(cls, type) and issubclass(cls, SQLSpecError) and cls is not StackExecutionError
 }
+_VALIDATION_ERROR_MAP: dict[str, type[Exception]] = {
+    "TypeError": TypeError,
+    "ValueError": ValueError,
+}
+
+
+def _build_mapped_error(error_type: str, message: str) -> Exception:
+    """Reconstruct a SQLSpec or validation exception from an RPC error type and message."""
+    validation_cls = _VALIDATION_ERROR_MAP.get(error_type)
+    if validation_cls is not None:
+        return validation_cls(message)
+    err_cls = _SQLSPEC_ERROR_MAP.get(error_type, SQLSpecError)
+    try:
+        return err_cls(message)
+    except TypeError:
+        inst = err_cls.__new__(err_cls)
+        SQLSpecError.__init__(inst, message)
+        return inst
 
 
 def _validate_rpc_response(response: BrokerRPCResponse) -> None:
@@ -381,17 +389,28 @@ def _validate_rpc_response(response: BrokerRPCResponse) -> None:
 
 
 def _raise_for_error(response: BrokerRPCResponse) -> None:
-    """Raise a broker quarantine or typed SQLSpec exception when response.ok is False."""
+    """Raise a broker quarantine, StackExecutionError, or typed SQLSpec exception when response.ok is False."""
     if response.ok:
         return
     if response.error_type == "LeaseQuarantinedError":
         raise LeaseQuarantinedError(response.slot_idx, response.generation, response.error_message)
     if response.error_type == "StackExecutionError":
         msg = response.error_message or "StackExecutionError"
+        try:
+            payload = decode_json(msg)
+        except (msgspec.DecodeError, TypeError, ValueError):
+            payload = None
+        if isinstance(payload, Mapping) and ("cause_type" in payload or "operation_index" in payload):
+            raw_index = payload.get("operation_index", 0)
+            op_index = raw_index if isinstance(raw_index, int) and not isinstance(raw_index, bool) else 0
+            sql = str(payload.get("sql", ""))
+            cause_type = str(payload.get("cause_type", ""))
+            cause_message = str(payload.get("cause_message", "")) or cause_type or "StackExecutionError"
+            cause = _build_mapped_error(cause_type, cause_message)
+            raise StackExecutionError(op_index, sql, cause)
         raise StackExecutionError(0, "", SQLSpecError(msg))
-    err_cls = _SQLSPEC_ERROR_MAP.get(response.error_type)
-    if err_cls is not None:
-        raise err_cls(response.error_message or response.error_type)
+    if response.error_type in _SQLSPEC_ERROR_MAP or response.error_type in _VALIDATION_ERROR_MAP:
+        raise _build_mapped_error(response.error_type, response.error_message or response.error_type)
     err_type = response.error_type or "BrokerRPCError"
     msg = f"{err_type}: {response.error_message}" if response.error_message else err_type
     raise SQLSpecError(msg)

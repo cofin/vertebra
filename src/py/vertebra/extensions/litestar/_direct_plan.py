@@ -4,7 +4,7 @@ import enum
 import functools
 import inspect
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Annotated, Any, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Annotated, Any, cast, get_args, get_origin, get_type_hints
 from urllib.parse import parse_qsl
 
 import anyio.to_thread
@@ -17,6 +17,12 @@ from vertebra.extensions.litestar._handlers import (
 from vertebra.extensions.litestar._responses import (
     ensure_content_length_header,
     serialize_litestar_response,
+)
+from vertebra.extensions.litestar.router import (
+    contains_unresolved_typevar,
+    resolve_controller_typevar_map,
+    resolve_handler_callable_and_controller,
+    substitute_controller_type_params,
 )
 from vertebra.server.routing.compiled import (
     UNSET_DEFAULT,
@@ -32,6 +38,7 @@ from vertebra.server.routing.direct import (
 from vertebra.typing import Empty
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.serializers.pydantic import (
+    get_pydantic_serializer,
     get_pydantic_type_adapter,
     get_pydantic_validator,
     is_pydantic_schema_type,
@@ -56,6 +63,12 @@ _CUSTOM_RESPONSE_RETURN_NAMES: frozenset[str] = frozenset(
 )
 
 
+class _LitestarCompiledHandlerPlan(CompiledHandlerPlan, frozen=True):
+    """Litestar-specific direct handler execution plan with optional precompiled response encoder."""
+
+    response_encoder: Callable[[Any], bytes] | None = None
+
+
 def compile_direct_signature_plan(
     entry: "ExtractedRoute",
     compiled: "CompiledRoute",
@@ -69,9 +82,8 @@ def compile_direct_signature_plan(
     ):
         return None
 
-    raw_fn = getattr(handler, "fn", None)
-    fn = getattr(raw_fn, "value", raw_fn)
-    if not callable(fn):
+    fn, hint_fn, controller_cls = resolve_handler_callable_and_controller(handler)
+    if fn is None or hint_fn is None or not callable(fn):
         return None
 
     try:
@@ -79,12 +91,27 @@ def compile_direct_signature_plan(
     except (TypeError, ValueError):
         return None
 
+    if fn is not hint_fn and any(
+        p.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD} for p in sig.parameters.values()
+    ):
+        try:
+            sig = inspect.signature(hint_fn)
+        except (TypeError, ValueError):
+            return None
+
+    localns = _collect_type_param_localns(controller_cls, hint_fn)
     try:
-        hints = get_type_hints(fn, include_extras=True)
+        hints = get_type_hints(hint_fn, localns=localns or None, include_extras=True)
     except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
         hints = {}
 
+    typevar_map = resolve_controller_typevar_map(controller_cls, method=hint_fn) if controller_cls is not None else {}
+
     ret_hint = hints.get("return", sig.return_annotation)
+    if typevar_map:
+        ret_hint = substitute_controller_type_params(ret_hint, typevar_map)
+    if contains_unresolved_typevar(ret_hint):
+        return None
     ret_name = getattr(ret_hint, "__name__", "")
     if ret_name in _CUSTOM_RESPONSE_RETURN_NAMES:
         return None
@@ -94,12 +121,23 @@ def compile_direct_signature_plan(
     body_param: str | None = None
     body_type: Any = Any
 
-    for param in sig.parameters.values():
+    for index, param in enumerate(sig.parameters.values()):
+        if (
+            index == 0
+            and param.name == "self"
+            and controller_cls is not None
+            and param.kind in {inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD}
+        ):
+            continue
         if param.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}:
             return None
         if param.name in _RESERVED_CONNECTION_KWARGS:
             return None
         raw_ann = hints.get(param.name, param.annotation)
+        if typevar_map:
+            raw_ann = substitute_controller_type_params(raw_ann, typevar_map)
+        if contains_unresolved_typevar(raw_ann):
+            return None
 
         if param.name in entry.param_types:
             ok, _ = _unwrap_direct_param_annotation(raw_ann, "PathParameter")
@@ -118,6 +156,8 @@ def compile_direct_signature_plan(
                     return None
             body_param = "data"
             body_type = Any if ann is inspect.Parameter.empty else ann
+            if contains_unresolved_typevar(body_type):
+                return None
         else:
             is_json_body, json_inner = _extract_json_body_annotation(raw_ann)
             if is_json_body:
@@ -125,6 +165,8 @@ def compile_direct_signature_plan(
                     return None
                 body_param = param.name
                 body_type = Any if json_inner is inspect.Parameter.empty else json_inner
+                if contains_unresolved_typevar(body_type):
+                    return None
                 continue
             ok, ann = _unwrap_direct_param_annotation(raw_ann, "QueryParameter")
             if not ok:
@@ -159,7 +201,8 @@ def compile_direct_signature_plan(
 
     media_bytes = media_type.encode("latin-1")
     body_decoder = _build_body_decoder(body_type) if body_param is not None else None
-    return CompiledHandlerPlan(
+    response_encoder = _build_response_encoder(ret_hint)
+    return _LitestarCompiledHandlerPlan(
         fn=fn,
         is_async=is_coroutine_callable(fn),
         status_code=status_code,
@@ -183,6 +226,7 @@ def compile_direct_signature_plan(
         max_body_size=compiled.max_body_size,
         body_decoder=body_decoder,
         sync_to_thread=compiled.sync_to_thread,
+        response_encoder=response_encoder,
     )
 
 
@@ -314,7 +358,8 @@ async def execute_direct_signature_plan(
         out_body = out.encode("utf-8")
     else:
         out_headers = plan.json_headers
-        out_body = encode_json_bytes(out)
+        response_encoder = plan.response_encoder if isinstance(plan, _LitestarCompiledHandlerPlan) else None
+        out_body = response_encoder(out) if response_encoder is not None else encode_json_bytes(out)
     if method == "HEAD":
         return (plan.status_code, ensure_content_length_header(list(out_headers), len(out_body)), b"")
     return (plan.status_code, out_headers, out_body)
@@ -351,6 +396,39 @@ class _PydanticBodyDecoder:
 
     def __init__(self, validate_json: Callable[[Any], Any]) -> None:
         self.decode = validate_json
+
+
+def _collect_type_param_localns(controller_cls: type[Any] | None, hint_fn: Callable[..., Any]) -> dict[str, Any]:
+    localns: dict[str, Any] = {}
+    if controller_cls is not None:
+        for base in reversed(controller_cls.__mro__):
+            for tp in getattr(base, "__type_params__", ()):
+                tp_name = getattr(tp, "__name__", None)
+                if isinstance(tp_name, str):
+                    localns[tp_name] = tp
+    for tp in getattr(hint_fn, "__type_params__", ()):
+        tp_name = getattr(tp, "__name__", None)
+        if isinstance(tp_name, str):
+            localns[tp_name] = tp
+    return localns
+
+
+def _build_response_encoder(ret_hint: Any) -> Callable[[Any], bytes] | None:
+    """Compile a cached Pydantic serializer or TypeAdapter JSON encoder for ``ret_hint``."""
+    if ret_hint is Any or ret_hint is inspect.Parameter.empty or ret_hint is inspect.Signature.empty:
+        return None
+    if not is_pydantic_schema_type(ret_hint):
+        return None
+    if isinstance(ret_hint, type):
+        serializer = get_pydantic_serializer(ret_hint)
+        if serializer is not None:
+            to_json = getattr(serializer, "to_json", None)
+            if callable(to_json):
+                return cast("Callable[[Any], bytes]", to_json)
+    try:
+        return cast("Callable[[Any], bytes]", get_pydantic_type_adapter(ret_hint).dump_json)
+    except (TypeError, ValueError, RuntimeError, AttributeError):
+        return None
 
 
 def _build_body_decoder(body_type: Any) -> Any:

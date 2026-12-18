@@ -1,6 +1,8 @@
 """Unit tests for the Django Vertebra TaskBackend and vertebra_worker command."""
 
 import asyncio
+import gc
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -13,6 +15,13 @@ from django.tasks import TaskResultStatus, task, task_backends
 
 from vertebra.extensions.django import TaskBackend
 from vertebra.extensions.django.management.commands.vertebra_worker import Command as VertebraWorkerCommand
+from vertebra.extensions.django.tasks import (
+    _ALIAS_REFCOUNTS,
+    _SHARED_RESULTS,
+    DEFAULT_MAX_ALIASES,
+    _TaskRecord,
+    clear_shared_results,
+)
 from vertebra.framework.di import DIContext, DIRegistry, NamedDependency, Provider
 
 if not settings.configured:
@@ -190,3 +199,139 @@ def test_django_task_backend_lru_cap_persistence_and_burst_queue_filtering() -> 
     assert burst_backend.get_result(res_target.id).status == TaskResultStatus.SUCCESSFUL
     assert burst_backend.get_result(res_target.id).return_value == "done:mail-1"
     assert burst_backend.get_result(res_other.id).status == TaskResultStatus.READY
+
+
+@pytest.mark.parametrize("option_key", ["MAX_ALIASES", "max_aliases", None])
+def test_django_task_backend_bounds_dynamic_aliases_and_preserves_default(option_key: str | None) -> None:
+    """TaskBackend bounds _SHARED_RESULTS alias keys via LRU without dropping active default results."""
+    clear_shared_results()
+    default_backend = TaskBackend(alias="default")
+    default_backend.task("echo")(lambda val: val)
+    default_res = default_backend.enqueue("echo", "keep-default")
+
+    limit = 4 if option_key is not None else DEFAULT_MAX_ALIASES
+    total = 10 if option_key is not None else DEFAULT_MAX_ALIASES + 5
+    options = {option_key: limit} if option_key is not None else {}
+
+    dynamic_backends: list[TaskBackend] = []
+    try:
+        for idx in range(total):
+            backend = TaskBackend(alias=f"dyn-{option_key or 'default-cap'}-{idx}", params={"OPTIONS": options})
+            assert backend.max_aliases == limit
+            backend.task("echo")(lambda val: val)
+            backend.enqueue("echo", f"v-{idx}")
+            dynamic_backends.append(backend)
+
+        assert len(_SHARED_RESULTS) <= limit
+        assert "default" in _SHARED_RESULTS
+        assert default_backend.get_result(default_res.id).id == default_res.id
+    finally:
+        for backend in dynamic_backends:
+            backend.close()
+        default_backend.close()
+        clear_shared_results()
+
+
+@pytest.mark.parametrize("cleanup_mode", ["close", "gc"])
+def test_django_task_backend_evicts_closed_or_dropped_dynamic_aliases(cleanup_mode: str) -> None:
+    """Closing or garbage-collecting the last dynamic TaskBackend evicts its alias while preserving default."""
+    clear_shared_results()
+    default_backend = TaskBackend(alias="default")
+    default_backend.task("echo")(lambda val: val)
+    default_res = default_backend.enqueue("echo", "persist-default")
+    default_backend.close()
+    del default_backend
+    gc.collect()
+    assert "default" in _SHARED_RESULTS
+    assert TaskBackend(alias="default").get_result(default_res.id).id == default_res.id
+
+    primary = TaskBackend(alias="dyn-cleanup-shared")
+    secondary = TaskBackend(alias="dyn-cleanup-shared")
+    primary.task("echo")(lambda val: val)
+    shared_res = primary.enqueue("echo", "shared-val")
+    primary.close()
+    assert "dyn-cleanup-shared" in _SHARED_RESULTS
+    assert secondary.get_result(shared_res.id).id == shared_res.id
+
+    if cleanup_mode == "close":
+        secondary.close()
+        secondary.close()
+    else:
+        del primary
+        del secondary
+        gc.collect()
+
+    assert "dyn-cleanup-shared" not in _SHARED_RESULTS
+    assert "dyn-cleanup-shared" not in _ALIAS_REFCOUNTS
+    assert "default" in _SHARED_RESULTS
+
+    isolated = TaskBackend(alias="dyn-clear-target")
+    isolated.task("echo")(lambda val: val)
+    isolated.enqueue("echo", "one")
+    assert "dyn-clear-target" in _SHARED_RESULTS
+    clear_shared_results("dyn-clear-target")
+    assert "dyn-clear-target" not in _SHARED_RESULTS
+    isolated.close()
+    clear_shared_results()
+    assert len(_SHARED_RESULTS) == 0
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "task",
+        "enqueue",
+        "aenqueue",
+        "run_next",
+        "arun_next",
+        "update_task_running",
+        "update_task_success",
+        "update_task_failed",
+        "_store_record",
+    ],
+)
+def test_django_task_backend_rejects_writes_after_close(operation: str) -> None:
+    """Calling mutating/write operations after close() raises RuntimeError without recreating alias buckets."""
+    clear_shared_results()
+    alias = f"dyn-closed-{operation}"
+    backend = TaskBackend(alias=alias)
+    backend.task("echo")(lambda val: val)
+    res = backend.enqueue("echo", "before-close")
+    assert alias in _SHARED_RESULTS
+
+    backend.close()
+    assert alias not in _SHARED_RESULTS
+    assert alias not in _ALIAS_REFCOUNTS
+
+    try:
+        with pytest.raises(RuntimeError, match="is closed"):
+            if operation == "task":
+                backend.task("after-close")
+            elif operation == "enqueue":
+                backend.enqueue("echo", "after-close")
+            elif operation == "aenqueue":
+                asyncio.run(backend.aenqueue("echo", "after-close"))
+            elif operation == "run_next":
+                backend.run_next()
+            elif operation == "arun_next":
+                asyncio.run(backend.arun_next())
+            elif operation == "update_task_running":
+                backend.update_task_running(res.id)
+            elif operation == "update_task_success":
+                backend.update_task_success(res.id, result="late")
+            elif operation == "update_task_failed":
+                backend.update_task_failed(res.id, error=ValueError("late"), traceback_str="tb")
+            else:
+                backend._store_record(
+                    _TaskRecord(
+                        task=compute_sum_task,
+                        id="rec-after-close",
+                        status=TaskResultStatus.READY,
+                        enqueued_at=datetime.now(UTC),
+                        backend=alias,
+                    )
+                )
+        assert alias not in _SHARED_RESULTS
+        assert alias not in _ALIAS_REFCOUNTS
+    finally:
+        clear_shared_results()

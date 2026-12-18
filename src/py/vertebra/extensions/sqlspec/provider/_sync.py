@@ -208,7 +208,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         raw_res = session.execute(*self._prepare_sql_args(request.sql, request.params))
         rows, columns, rowcount = self._extract_sql_result(raw_res)
         if rows:
-            return self._build_select_response(request, key, rows, columns)
+            return self._build_select_response(request, key, rows, columns, rowcount=rowcount)
         return self._ok_response(
             request,
             in_tx=self._tx_state_for(key, request.in_tx),
@@ -222,7 +222,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         session = self._ensure_session(key, request.pool_name)
         res = session.execute_many(request.sql, list(request.many_params))
         affected = res.rows_affected
-        rowcount = affected if affected >= 0 else len(request.many_params)
+        rowcount = int(affected) if affected >= 0 else len(request.many_params)
         return self._ok_response(request, in_tx=self._tx_state_for(key, request.in_tx), rowcount=rowcount)
 
     def _op_select(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
@@ -270,7 +270,8 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         """Execute select_to_arrow synchronously and spill the result table into a VTBARROW ArrowCursor."""
         session = self._ensure_session(key, request.pool_name)
         arrow_res = session.select_to_arrow(*self._prepare_sql_args(request.sql, request.params))
-        cursor = _write_vtbarrow_cursor(arrow_res.get_data(), columns=arrow_res.column_names)
+        arrow_data, arrow_columns = self._extract_arrow_data(arrow_res)
+        cursor = _write_vtbarrow_cursor(arrow_data, columns=arrow_columns)
         shm_name, byte_len, columns, rowcount = self._track_arrow_cursor(cursor, key=key)
         return self._ok_response(
             request,
@@ -394,15 +395,16 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         rows: list[list[Any]],
         columns: list[str],
         *,
+        rowcount: int | None = None,
         json_positions: list[int] | None = None,
     ) -> BrokerRPCResponse:
         """Construct a BrokerRPCResponse for select, spilling to a VTBARROW ArrowCursor when thresholds are met."""
         in_tx = self._tx_state_for(key, request.in_tx)
-        row_count = len(rows)
+        row_count = len(rows) if rowcount is None else rowcount
         if self._should_spill_select(rows) and import_optional("pyarrow") is not None:
             cursor = _write_vtbarrow_cursor(rows, columns=columns)
             return self._build_spilled_select_response(
-                request, in_tx, columns, row_count, cursor, key=key, json_positions=json_positions
+                request, in_tx, columns, len(rows), cursor, key=key, json_positions=json_positions
             )
         return self._ok_response(
             request, in_tx=in_tx, rows=rows, columns=columns, rowcount=row_count, json_positions=json_positions

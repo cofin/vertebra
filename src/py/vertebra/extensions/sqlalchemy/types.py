@@ -1,6 +1,7 @@
 """SQLAlchemy 2.1 custom vector, spatial, and JSON types with Comparator expressions."""
 
 import array
+import inspect
 import struct
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
@@ -99,7 +100,37 @@ class _VectorComparator(UserDefinedType.Comparator[Any]):
         )
 
 
-class Vector(UserDefinedType[Any]):
+_SLOTTED_VECTOR_ATTRS: tuple[str, ...] = ("dimensions", "column_name", "precision", "binary_format")
+
+
+class _SlottedVectorType(UserDefinedType[Any]):
+    """Shared slotted vector base preserving attributes across SQLAlchemy ``adapt()`` calls."""
+
+    __slots__ = ()
+
+    def adapt(self, cls: type[Any], **kw: Any) -> Any:
+        """Instantiate ``cls`` with slotted vector attributes merged with ``kw``."""
+        adapted_kw: dict[str, Any] = {}
+        init_fn = getattr(cls, "__init__", object.__init__)
+        if init_fn is not object.__init__:
+            params = inspect.signature(init_fn).parameters
+            accepts_varkw = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+            for attr in _SLOTTED_VECTOR_ATTRS:
+                if attr in kw or not hasattr(self, attr):
+                    continue
+                if attr == "dimensions" and "dim" in kw:
+                    continue
+                if attr == "precision" and "storage_format" in kw:
+                    continue
+                if accepts_varkw or attr in params:
+                    adapted_kw[attr] = getattr(self, attr)
+        adapted_kw.update(kw)
+        typ = cls(**adapted_kw)
+        typ._variant_mapping = self._variant_mapping
+        return typ
+
+
+class Vector(_SlottedVectorType):
     """Dense vector column type supporting PostgreSQL, Spangres, Oracle 23ai, MySQL 9.0, SQLite, MSSQL, BigQuery, Spanner, and DuckDB."""
 
     cache_ok: bool | None = True
@@ -265,7 +296,7 @@ class Vector(UserDefinedType[Any]):
         return list(value)
 
 
-class PgVector(UserDefinedType[Any]):
+class PgVector(_SlottedVectorType):
     """PostgreSQL pgvector dense vector column type."""
 
     cache_ok: bool | None = True
@@ -327,7 +358,7 @@ class PgVector(UserDefinedType[Any]):
         return _process
 
 
-class HalfVector(UserDefinedType[Any]):
+class HalfVector(_SlottedVectorType):
     """PostgreSQL pgvector 16-bit halfvec column type."""
 
     cache_ok: bool | None = True
@@ -381,7 +412,7 @@ class HalfVector(UserDefinedType[Any]):
         return _process
 
 
-class SparseVector(UserDefinedType[Any]):
+class SparseVector(_SlottedVectorType):
     """PostgreSQL pgvector sparsevec column type."""
 
     cache_ok: bool | None = True
@@ -433,7 +464,7 @@ class SparseVector(UserDefinedType[Any]):
         return _process
 
 
-class OracleVector(UserDefinedType[Any]):
+class OracleVector(_SlottedVectorType):
     """Oracle 23ai native VECTOR column type."""
 
     cache_ok: bool | None = True
@@ -515,7 +546,7 @@ class OracleVector(UserDefinedType[Any]):
         return _process
 
 
-class SpannerVector(UserDefinedType[Any]):
+class SpannerVector(_SlottedVectorType):
     """Google Cloud Spanner ARRAY<FLOAT32> vector column type."""
 
     cache_ok: bool | None = True

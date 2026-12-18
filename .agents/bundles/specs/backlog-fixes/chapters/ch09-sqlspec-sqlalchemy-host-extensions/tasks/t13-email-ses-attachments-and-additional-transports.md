@@ -6,7 +6,7 @@ title: "Verify SES raw MIME attachments and add Postmark, Brevo, and SparkPost e
 description: "Verify SES raw MIME attachment/header behavior, extend EmailBackendType and EmailConfig, and implement PostmarkEmailTransport, BrevoEmailTransport, and SparkPostEmailTransport matching EmailTransport."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -31,7 +31,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e6d18d3b0
 sources:
   - id: email-ses
     resource: "repo:src/py/vertebra/framework/email/ses.py::SESEmailTransport"
@@ -45,6 +45,8 @@ tags:
   - postmark
   - brevo
   - sparkpost
+completed_at: 2026-12-17T00:15:04Z
+blocked_reason: null
 ---
 
 # Task ch09:t13 — Verify SES raw MIME attachments and add Postmark, Brevo, and SparkPost email transports (#510)

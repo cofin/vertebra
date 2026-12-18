@@ -355,6 +355,15 @@ class _SpannerConfigMixin[DriverT: (SpannerSyncDriver, SpannerAsyncDriver)](_Ada
             spanner_kwargs=spanner_kwargs,
         )
         self._spanner_dialect = normalize_spanner_dialect(resolved_cfg.dialect)
+        if resolved_instance is not None and self._spanner_dialect == "googlesql":
+            for candidate in (
+                getattr(getattr(resolved_instance, "config", None), "dialect", None),
+                getattr(resolved_instance, "spanner_dialect", None),
+                getattr(resolved_instance, "dialect", None),
+            ):
+                if candidate and normalize_spanner_dialect(candidate) == "spangres":
+                    self._spanner_dialect = "spangres"
+                    break
         self._dialect_value = sqlspec_dialect_name(self._spanner_dialect)
         self._resolved_config = resolved_cfg
         self.storage_backend = merged_features.get("storage_backend", params["storage_backend"])
@@ -365,7 +374,11 @@ class _SpannerConfigMixin[DriverT: (SpannerSyncDriver, SpannerAsyncDriver)](_Ada
         self._init_core_slots()
         self._initialized_conns = InitializedConnections()
         self._user_connection_hook = user_hook
-        effective_stmt_cfg = params["statement_config"] or default_statement_config(self._spanner_dialect)
+        provided_stmt_cfg = params["statement_config"]
+        if provided_stmt_cfg is None or normalize_spanner_dialect(provided_stmt_cfg.dialect) != self._spanner_dialect:
+            effective_stmt_cfg = default_statement_config(self._spanner_dialect)
+        else:
+            effective_stmt_cfg = provided_stmt_cfg
         cast("Any", super()).__init__(
             resolved_cfg,
             bind_key=params["bind_key"],

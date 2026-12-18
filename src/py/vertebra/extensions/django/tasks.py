@@ -5,6 +5,7 @@ import concurrent.futures
 import inspect
 import threading
 import traceback
+import weakref
 from collections import OrderedDict
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -24,8 +25,9 @@ if TYPE_CHECKING:
     from vertebra.framework.di import DIContext, DIRegistry
     from vertebra.framework.queues.base import TaskLane
 
-__all__ = ("DEFAULT_MAX_RESULTS", "TaskBackend")
+__all__ = ("DEFAULT_MAX_ALIASES", "DEFAULT_MAX_RESULTS", "TaskBackend", "clear_shared_results")
 
+DEFAULT_MAX_ALIASES: int = 256
 DEFAULT_MAX_RESULTS: int = 10_000
 
 _tasks_backend_mod = import_optional("django.tasks.backends.base")
@@ -51,6 +53,8 @@ class TaskBackend(_BaseTaskBackend):
         self._app_di_context: DIContext | None = self.options.get("app_di_context")
         raw_max = self.options.get("MAX_RESULTS", self.options.get("max_results", DEFAULT_MAX_RESULTS))
         self._max_results: int = max(1, int(raw_max))
+        raw_max_aliases = self.options.get("MAX_ALIASES", self.options.get("max_aliases", DEFAULT_MAX_ALIASES))
+        self._max_aliases: int = max(1, int(raw_max_aliases))
         self._result_store: Any = self.options.get("result_store")
         if "queue_service" in self.options:
             self._queue_service: QueueService = self.options["queue_service"]
@@ -62,10 +66,18 @@ class TaskBackend(_BaseTaskBackend):
                 app_di_context=self._app_di_context,
             )
         self._registered_callables: dict[str, Callable[..., Any]] = {}
+        self._closed: bool = False
         with _RESULTS_LOCK:
-            if alias not in _SHARED_RESULTS:
-                _SHARED_RESULTS[alias] = OrderedDict()
-            self._results: OrderedDict[str, _TaskRecord] = _SHARED_RESULTS[alias]
+            results = _SHARED_RESULTS.get(alias)
+            if results is None:
+                results = OrderedDict()
+                _SHARED_RESULTS[alias] = results
+            else:
+                _SHARED_RESULTS.move_to_end(alias)
+            _ALIAS_REFCOUNTS[alias] = _ALIAS_REFCOUNTS.get(alias, 0) + 1
+            self._results: OrderedDict[str, _TaskRecord] = results
+            self._evict_aliases_locked(protected_alias=alias)
+        self._finalizer = weakref.finalize(self, _release_alias, alias)
 
     @property
     def queue_service(self) -> QueueService:
@@ -87,10 +99,17 @@ class TaskBackend(_BaseTaskBackend):
         """Maximum number of in-memory task result records retained per alias."""
         return self._max_results
 
+    @property
+    def max_aliases(self) -> int:
+        """Maximum number of alias buckets retained in shared in-memory results."""
+        return self._max_aliases
+
     def task(self, name: str) -> "Callable[[Callable[..., Any]], Callable[..., Any]]":
         """Decorator to register a callable for testing or manual dispatch."""
+        self._ensure_open()
 
         def decorator(fn: "Callable[..., Any]") -> "Callable[..., Any]":
+            self._ensure_open()
             self._registered_callables[name] = fn
             self._queue_service.register(TaskDef(name=name, fn=fn, lane="io"))
             return fn
@@ -104,6 +123,7 @@ class TaskBackend(_BaseTaskBackend):
         **kwargs: Any,
     ) -> "TaskResult[Any, Any]":
         """Queue up a task to be executed synchronously."""
+        self._ensure_open()
         prepared = self._prepare_enqueue(task, args, kwargs)
         envelope = self._queue_service.enqueue_sync(
             prepared.task_name,
@@ -121,6 +141,7 @@ class TaskBackend(_BaseTaskBackend):
         **kwargs: Any,
     ) -> "TaskResult[Any, Any]":
         """Queue up a task to be executed asynchronously."""
+        self._ensure_open()
         prepared = self._prepare_enqueue(task, args, kwargs)
         envelope = await self._queue_service.enqueue(
             prepared.task_name,
@@ -156,29 +177,37 @@ class TaskBackend(_BaseTaskBackend):
 
     def update_task_running(self, task_id: str, *, worker_id: str = "worker") -> None:
         """Mark task as running with tracking metadata."""
+        self._ensure_open()
         tasks_mod, _, _ = _ensure_django_tasks()
         updated: _TaskRecord | None = None
         with _RESULTS_LOCK:
-            record = self._results.get(task_id)
-            if record is not None:
+            self._ensure_open()
+            results = _SHARED_RESULTS.get(self.alias)
+            record = results.get(task_id) if results is not None else None
+            if results is not None and record is not None:
                 record.status = tasks_mod.TaskResultStatus.RUNNING
                 now = datetime.now(UTC)
                 record.started_at = record.started_at or now
                 record.last_attempted_at = now
                 if worker_id not in record.worker_ids:
                     record.worker_ids.append(worker_id)
-                self._results.move_to_end(task_id)
+                results.move_to_end(task_id)
+                _SHARED_RESULTS.move_to_end(self.alias)
+                self._results = results
                 updated = record
         if updated is not None:
             self._persist_record(updated)
 
     def update_task_success(self, task_id: str, *, result: Any, worker_id: str = "worker") -> None:
         """Mark task as successfully finished with return value."""
+        self._ensure_open()
         tasks_mod, _, _ = _ensure_django_tasks()
         updated: _TaskRecord | None = None
         with _RESULTS_LOCK:
-            record = self._results.get(task_id)
-            if record is not None:
+            self._ensure_open()
+            results = _SHARED_RESULTS.get(self.alias)
+            record = results.get(task_id) if results is not None else None
+            if results is not None and record is not None:
                 record.status = tasks_mod.TaskResultStatus.SUCCESSFUL
                 now = datetime.now(UTC)
                 record.finished_at = now
@@ -186,7 +215,9 @@ class TaskBackend(_BaseTaskBackend):
                 record.return_value = result
                 if worker_id not in record.worker_ids:
                     record.worker_ids.append(worker_id)
-                self._results.move_to_end(task_id)
+                results.move_to_end(task_id)
+                _SHARED_RESULTS.move_to_end(self.alias)
+                self._results = results
                 updated = record
         if updated is not None:
             self._persist_record(updated)
@@ -200,11 +231,14 @@ class TaskBackend(_BaseTaskBackend):
         worker_id: str = "worker",
     ) -> None:
         """Mark task as failed with error details."""
+        self._ensure_open()
         tasks_mod, tasks_base_mod, _ = _ensure_django_tasks()
         updated: _TaskRecord | None = None
         with _RESULTS_LOCK:
-            record = self._results.get(task_id)
-            if record is not None:
+            self._ensure_open()
+            results = _SHARED_RESULTS.get(self.alias)
+            record = results.get(task_id) if results is not None else None
+            if results is not None and record is not None:
                 record.status = tasks_mod.TaskResultStatus.FAILED
                 now = datetime.now(UTC)
                 record.finished_at = now
@@ -213,7 +247,9 @@ class TaskBackend(_BaseTaskBackend):
                 record.errors.append(tasks_base_mod.TaskError(exception_class_path=exc_path, traceback=traceback_str))
                 if worker_id not in record.worker_ids:
                     record.worker_ids.append(worker_id)
-                self._results.move_to_end(task_id)
+                results.move_to_end(task_id)
+                _SHARED_RESULTS.move_to_end(self.alias)
+                self._results = results
                 updated = record
         if updated is not None:
             self._persist_record(updated)
@@ -226,6 +262,7 @@ class TaskBackend(_BaseTaskBackend):
         app_di_context: "DIContext | None" = None,
     ) -> Any:
         """Synchronously execute the next queued task and record its result."""
+        self._ensure_open()
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -255,6 +292,7 @@ class TaskBackend(_BaseTaskBackend):
         app_di_context: "DIContext | None" = None,
     ) -> Any:
         """Asynchronously execute the next queued task and record its result."""
+        self._ensure_open()
         envelopes = await self._queue_service.backend.dequeue(["cpu", "io", "agent"], batch_size=1)
         if not envelopes:
             return None
@@ -280,13 +318,45 @@ class TaskBackend(_BaseTaskBackend):
         else:
             return res
 
+    def close(self) -> None:
+        """Release this backend's alias reference and evict unused dynamic alias buckets."""
+        with _RESULTS_LOCK:
+            if self._closed:
+                return
+            self._closed = True
+            self._finalizer()
+
+    def _ensure_open(self) -> None:
+        """Raise ``RuntimeError`` when this backend has been closed."""
+        if self._closed:
+            msg = f"TaskBackend {self.alias!r} is closed."
+            raise RuntimeError(msg)
+
+    def _evict_aliases_locked(self, *, protected_alias: str) -> None:
+        """Evict least-recently-used aliases until ``_SHARED_RESULTS`` stays within ``self._max_aliases``."""
+        while len(_SHARED_RESULTS) > self._max_aliases:
+            victim = _select_eviction_candidate(protected_alias)
+            if victim is None:
+                break
+            _evict_alias_bucket_locked(victim)
+
     def _store_record(self, record: "_TaskRecord") -> None:
         """Insert or update ``record`` in the bounded LRU result map and persist externally if configured."""
+        self._ensure_open()
         with _RESULTS_LOCK:
-            self._results[record.id] = record
-            self._results.move_to_end(record.id)
-            while len(self._results) > self._max_results:
-                self._results.popitem(last=False)
+            self._ensure_open()
+            results = _SHARED_RESULTS.get(self.alias)
+            if results is None:
+                results = OrderedDict()
+                _SHARED_RESULTS[self.alias] = results
+            else:
+                _SHARED_RESULTS.move_to_end(self.alias)
+            self._results = results
+            results[record.id] = record
+            results.move_to_end(record.id)
+            while len(results) > self._max_results:
+                results.popitem(last=False)
+            self._evict_aliases_locked(protected_alias=self.alias)
         self._persist_record(record)
 
     def _persist_record(self, record: "_TaskRecord") -> None:
@@ -388,9 +458,16 @@ class TaskBackend(_BaseTaskBackend):
     def _lookup_record(self, task_id: str, *, touch: bool = False) -> "_TaskRecord | None":
         """Return the tracked or persisted ``_TaskRecord`` for ``task_id``, if present."""
         with _RESULTS_LOCK:
-            record = self._results.get(task_id)
-            if record is not None and touch:
-                self._results.move_to_end(task_id)
+            results = _SHARED_RESULTS.get(self.alias)
+            if results is None:
+                record = None
+            else:
+                _SHARED_RESULTS.move_to_end(self.alias)
+                self._results = results
+                record = results.get(task_id)
+                if record is not None and touch:
+                    results.move_to_end(task_id)
+                self._evict_aliases_locked(protected_alias=self.alias)
         if record is None:
             record = self._load_persisted_record(task_id)
         return record
@@ -438,8 +515,54 @@ class TaskBackend(_BaseTaskBackend):
         return result
 
 
-_SHARED_RESULTS: "dict[str, OrderedDict[str, _TaskRecord]]" = {}
-_RESULTS_LOCK = threading.Lock()
+def clear_shared_results(alias: str | None = None) -> None:
+    """Clear tracked shared task results for ``alias`` or for all aliases."""
+    with _RESULTS_LOCK:
+        if alias is None:
+            for bucket in _SHARED_RESULTS.values():
+                bucket.clear()
+            _SHARED_RESULTS.clear()
+            return
+        _evict_alias_bucket_locked(alias)
+
+
+_SHARED_RESULTS: "OrderedDict[str, OrderedDict[str, _TaskRecord]]" = OrderedDict()
+_ALIAS_REFCOUNTS: dict[str, int] = {}
+_RESULTS_LOCK = threading.RLock()
+
+
+def _evict_alias_bucket_locked(alias: str) -> None:
+    """Pop and clear the shared result bucket for ``alias`` under ``_RESULTS_LOCK``."""
+    if alias in _SHARED_RESULTS:
+        _SHARED_RESULTS.pop(alias).clear()
+
+
+def _select_eviction_candidate(protected_alias: str) -> str | None:
+    """Select the next alias key to evict from ``_SHARED_RESULTS`` under ``_RESULTS_LOCK``."""
+    for alias in _SHARED_RESULTS:
+        if alias != protected_alias and alias != "default" and _ALIAS_REFCOUNTS.get(alias, 0) <= 0:
+            return alias
+    if protected_alias != "default" and "default" in _SHARED_RESULTS and _ALIAS_REFCOUNTS.get("default", 0) <= 0:
+        return "default"
+    for alias in _SHARED_RESULTS:
+        if alias != protected_alias and alias != "default":
+            return alias
+    for alias in _SHARED_RESULTS:
+        if alias != protected_alias:
+            return alias
+    return None
+
+
+def _release_alias(alias: str) -> None:
+    """Decrement active backend refcount for ``alias`` and evict unused dynamic aliases."""
+    with _RESULTS_LOCK:
+        remaining = _ALIAS_REFCOUNTS.get(alias, 0) - 1
+        if remaining > 0:
+            _ALIAS_REFCOUNTS[alias] = remaining
+            return
+        _ALIAS_REFCOUNTS.pop(alias, None)
+        if alias != "default":
+            _evict_alias_bucket_locked(alias)
 
 
 class _TaskRecord(msgspec.Struct, kw_only=True):

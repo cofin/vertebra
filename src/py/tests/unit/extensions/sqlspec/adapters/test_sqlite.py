@@ -14,6 +14,7 @@ import pytest
 from sqlspec import SQLResult
 from sqlspec.config import ADKConfig
 from sqlspec.core import SQL, ParameterStyle
+from sqlspec.core._pipeline import StatementPipelineRegistry
 from sqlspec.migrations.context import MigrationContext
 
 from tests.unit.db._doubles import settle
@@ -57,6 +58,7 @@ from vertebra.extensions.sqlspec.adapters.sqlite.core import (
 from vertebra.extensions.sqlspec.adapters.sqlite.core import (
     driver_profile as sqlite_driver_profile,
 )
+from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.storage import ArtifactReference
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.serializers import decode_json, encode_json
@@ -1346,3 +1348,51 @@ async def test_sqlite_raw_select_executor_disabled_for_subclass_overrides(mode: 
         assert execute_calls == 2
     finally:
         await settle(mode, native.close())
+
+
+def _custom_sqlite_json_serializer(value: Any) -> str:
+    return encode_json(value)
+
+
+@pytest.mark.parametrize(
+    "use_custom_serializer",
+    [
+        pytest.param(False, id="default_serializer"),
+        pytest.param(True, id="custom_serializer"),
+    ],
+)
+def test_sqlite_driver_profile_and_statement_config_reuse_identity(use_custom_serializer: bool) -> None:
+    """Verify repeated `driver_profile()` and profile-built configs match and share pipeline keys."""
+    first_profile = sqlite_driver_profile()
+    second_profile = sqlite_driver_profile()
+    assert first_profile.custom_type_coercions == second_profile.custom_type_coercions
+    assert first_profile.custom_type_coercions[type(None)] is second_profile.custom_type_coercions[type(None)]
+    assert first_profile.custom_type_coercions[type(None)](None) is None
+
+    serializer = _custom_sqlite_json_serializer if use_custom_serializer else None
+    first = build_cached_statement_config("sqlite", sqlite_driver_profile, json_serializer=serializer)
+    second = build_cached_statement_config("sqlite", sqlite_driver_profile, json_serializer=serializer)
+    first.freeze()
+    second.freeze()
+
+    assert first == second
+    assert hash(first) == hash(second)
+    assert first.parameter_config.type_coercion_map[type(None)] is second.parameter_config.type_coercion_map[type(None)]
+    assert first.parameter_config.type_coercion_map[type(None)](None) is None
+
+    registry = StatementPipelineRegistry()
+    first_processor = registry.resolve_processor(first)
+    second_processor = registry.resolve_processor(second)
+    assert first_processor is not None
+    assert first_processor is second_processor
+    assert registry._fingerprint_config(first) == registry._fingerprint_config(second)
+    assert len(registry._pipelines) == 1
+
+    if not use_custom_serializer:
+        default_first = sqlite_default_statement_config()
+        default_second = sqlite_default_statement_config()
+        default_first.freeze()
+        default_second.freeze()
+        assert default_first == default_second
+        assert hash(default_first) == hash(default_second)
+        assert registry.resolve_processor(default_first) is registry.resolve_processor(default_second)

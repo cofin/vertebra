@@ -15,6 +15,7 @@ from sqlalchemy.dialects import postgresql as sa_postgresql
 from sqlalchemy.dialects import sqlite as sa_sqlite
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.schema import CreateTable
+from sqlalchemy.types import UserDefinedType
 
 import vertebra._oracle as _oracle_native
 from tests.unit.db.adapters.oracle._doubles import _StubAsyncOracleClient, _StubSyncOracleClient
@@ -57,6 +58,7 @@ from vertebra.extensions.sqlalchemy.dialects import (
     AsyncPostgreSQLDialect,
     SyncMSSQLDialect,
 )
+from vertebra.extensions.sqlalchemy.dialects.postgresql import _PGVectorCast
 
 _HAS_DUCKDB_ENGINE = importlib.util.find_spec("duckdb_engine") is not None
 _HAS_SQLALCHEMY_GCP = (
@@ -187,6 +189,83 @@ def test_vector_comparator_compiles_in_select_where_and_order_by(
     for unsupported_cls in unsupported_dialects:
         with pytest.raises(NotImplementedError):
             unsupported_stmt.compile(dialect=unsupported_cls())
+
+
+@pytest.mark.parametrize(
+    ("source_type", "target_cls", "expected_attrs", "expected_col_spec"),
+    [
+        (
+            PgVector(1536, column_name="vec"),
+            _PGVectorCast,
+            {"dimensions": 1536, "column_name": "vec"},
+            "VECTOR(1536)",
+        ),
+        (
+            HalfVector(512, column_name="half_emb"),
+            HalfVector,
+            {"dimensions": 512, "column_name": "half_emb"},
+            "HALFVEC(512)",
+        ),
+        (
+            SparseVector(256, column_name="sparse_emb"),
+            SparseVector,
+            {"dimensions": 256, "column_name": "sparse_emb"},
+            "SPARSEVEC(256)",
+        ),
+        (
+            Vector(384, precision="float64", column_name="dense_emb", binary_format=True),
+            Vector,
+            {"dimensions": 384, "precision": "float64", "column_name": "dense_emb", "binary_format": True},
+            "VECTOR(384)",
+        ),
+        (
+            OracleVector(128, precision="float64", column_name="ora_emb", binary_format=True),
+            OracleVector,
+            {"dimensions": 128, "precision": "float64", "column_name": "ora_emb", "binary_format": True},
+            "VECTOR(128, FLOAT64)",
+        ),
+        (
+            SpannerVector(64, precision="float64", column_name="sp_emb"),
+            SpannerVector,
+            {"dimensions": 64, "precision": "float64", "column_name": "sp_emb"},
+            "ARRAY<FLOAT64>(vector_length=>64)",
+        ),
+    ],
+)
+def test_slotted_vector_adapt_preserves_dimensions_and_attributes(
+    source_type: Any,
+    target_cls: type[Any],
+    expected_attrs: dict[str, Any],
+    expected_col_spec: str,
+) -> None:
+    """Verify adapt() on slotted vector types preserves dimensions and slotted metadata."""
+    adapted = source_type.adapt(target_cls)
+    assert isinstance(adapted, target_cls)
+    for attr_name, attr_val in expected_attrs.items():
+        assert getattr(adapted, attr_name) == attr_val
+    assert adapted.get_col_spec() == expected_col_spec
+
+
+def test_pgvector_type_descriptor_and_adapt_overrides() -> None:
+    """Verify SyncPostgreSQLDialect.type_descriptor(PgVector) and adapt() kw overrides."""
+    dialect: Any = cast("Any", SyncPostgreSQLDialect)()
+    descriptor = dialect.type_descriptor(PgVector(768))
+    assert isinstance(descriptor, _PGVectorCast)
+    assert descriptor.dimensions == 768
+    assert descriptor.get_col_spec() == "VECTOR(768)"
+
+    overridden = PgVector(1536).adapt(_PGVectorCast, dimensions=768)
+    assert overridden.dimensions == 768
+    overridden_dim = PgVector(1536).adapt(_PGVectorCast, dim=256)
+    assert overridden_dim.dimensions == 256
+
+    cross_adapted = Vector(384, precision="float64", column_name="vec", binary_format=True).adapt(PgVector)
+    assert isinstance(cross_adapted, PgVector)
+    assert cross_adapted.dimensions == 384
+    assert cross_adapted.column_name == "vec"
+
+    generic_adapted = PgVector(1536).adapt(UserDefinedType)
+    assert isinstance(generic_adapted, UserDefinedType)
 
 
 @pytest.mark.skipif(
