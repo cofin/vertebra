@@ -16,14 +16,6 @@ if TYPE_CHECKING:
         OracleSyncSessionContext,
         OracleSyncSessionlessTransactionContext,
     )
-    from vertebra.extensions.sqlspec.adapters.oracle.adk import (
-        OracleAsyncADKArtifactStore,
-        OracleAsyncADKMemoryStore,
-        OracleAsyncADKStore,
-        OracleSyncADKArtifactStore,
-        OracleSyncADKMemoryStore,
-        OracleSyncADKStore,
-    )
     from vertebra.extensions.sqlspec.adapters.oracle.config import OracleAsyncConfig, OracleSyncConfig
     from vertebra.extensions.sqlspec.adapters.oracle.core import (
         OracleSessionContextConfig,
@@ -44,9 +36,6 @@ if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.oracle.litestar import OracleLitestarStore
 
 __all__ = (
-    "OracleAsyncADKArtifactStore",
-    "OracleAsyncADKMemoryStore",
-    "OracleAsyncADKStore",
     "OracleAsyncConfig",
     "OracleAsyncConnectionContext",
     "OracleAsyncDataDictionary",
@@ -60,9 +49,6 @@ __all__ = (
     "OracleLitestarStore",
     "OraclePoolParams",
     "OracleSessionContextConfig",
-    "OracleSyncADKArtifactStore",
-    "OracleSyncADKMemoryStore",
-    "OracleSyncADKStore",
     "OracleSyncConfig",
     "OracleSyncConnectionContext",
     "OracleSyncDataDictionary",
@@ -76,9 +62,6 @@ __all__ = (
 )
 
 _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
-    "OracleAsyncADKArtifactStore": ("vertebra.extensions.sqlspec.adapters.oracle.adk", "OracleAsyncADKArtifactStore"),
-    "OracleAsyncADKMemoryStore": ("vertebra.extensions.sqlspec.adapters.oracle.adk", "OracleAsyncADKMemoryStore"),
-    "OracleAsyncADKStore": ("vertebra.extensions.sqlspec.adapters.oracle.adk", "OracleAsyncADKStore"),
     "OracleAsyncConfig": ("vertebra.extensions.sqlspec.adapters.oracle.config", "OracleAsyncConfig"),
     "OracleAsyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.oracle._typing",
@@ -116,9 +99,6 @@ _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
         "vertebra.extensions.sqlspec.adapters.oracle.core",
         "OracleSessionContextConfig",
     ),
-    "OracleSyncADKArtifactStore": ("vertebra.extensions.sqlspec.adapters.oracle.adk", "OracleSyncADKArtifactStore"),
-    "OracleSyncADKMemoryStore": ("vertebra.extensions.sqlspec.adapters.oracle.adk", "OracleSyncADKMemoryStore"),
-    "OracleSyncADKStore": ("vertebra.extensions.sqlspec.adapters.oracle.adk", "OracleSyncADKStore"),
     "OracleSyncConfig": ("vertebra.extensions.sqlspec.adapters.oracle.config", "OracleSyncConfig"),
     "OracleSyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.oracle._typing",

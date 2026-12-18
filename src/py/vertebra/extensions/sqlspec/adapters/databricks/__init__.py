@@ -15,21 +15,11 @@ if TYPE_CHECKING:
         DatabricksSyncConnectionContext,
         DatabricksSyncSessionContext,
     )
-    from vertebra.extensions.sqlspec.adapters.databricks.adk import (
-        DatabricksADKConfig,
-        DatabricksAsyncADKArtifactStore,
-        DatabricksAsyncADKMemoryStore,
-        DatabricksAsyncADKStore,
-        DatabricksSyncADKArtifactStore,
-        DatabricksSyncADKMemoryStore,
-        DatabricksSyncADKStore,
-    )
     from vertebra.extensions.sqlspec.adapters.databricks.config import DatabricksAsyncConfig, DatabricksSyncConfig
     from vertebra.extensions.sqlspec.adapters.databricks.core import (
         build_connection_config,
         build_statement_config,
         databricks_ensure_utc,
-        databricks_json_dict,
         databricks_row_value,
         default_statement_config,
         driver_profile,
@@ -37,7 +27,6 @@ if TYPE_CHECKING:
         map_databricks_exception,
         qualify_databricks_table,
         quote_databricks_identifier,
-        resolve_storage_backend,
         split_databricks_table_name,
     )
     from vertebra.extensions.sqlspec.adapters.databricks.data_dictionary import (
@@ -49,10 +38,6 @@ if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.databricks.litestar import DatabricksLitestarStore
 
 __all__ = (
-    "DatabricksADKConfig",
-    "DatabricksAsyncADKArtifactStore",
-    "DatabricksAsyncADKMemoryStore",
-    "DatabricksAsyncADKStore",
     "DatabricksAsyncConfig",
     "DatabricksAsyncConnectionContext",
     "DatabricksAsyncDataDictionary",
@@ -63,9 +48,6 @@ __all__ = (
     "DatabricksEventQueueStore",
     "DatabricksLitestarStore",
     "DatabricksPoolParams",
-    "DatabricksSyncADKArtifactStore",
-    "DatabricksSyncADKMemoryStore",
-    "DatabricksSyncADKStore",
     "DatabricksSyncConfig",
     "DatabricksSyncConnectionContext",
     "DatabricksSyncDataDictionary",
@@ -75,7 +57,6 @@ __all__ = (
     "build_connection_config",
     "build_statement_config",
     "databricks_ensure_utc",
-    "databricks_json_dict",
     "databricks_row_value",
     "default_statement_config",
     "driver_profile",
@@ -83,21 +64,10 @@ __all__ = (
     "map_databricks_exception",
     "qualify_databricks_table",
     "quote_databricks_identifier",
-    "resolve_storage_backend",
     "split_databricks_table_name",
 )
 
 _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
-    "DatabricksADKConfig": ("vertebra.extensions.sqlspec.adapters.databricks.adk", "DatabricksADKConfig"),
-    "DatabricksAsyncADKArtifactStore": (
-        "vertebra.extensions.sqlspec.adapters.databricks.adk",
-        "DatabricksAsyncADKArtifactStore",
-    ),
-    "DatabricksAsyncADKMemoryStore": (
-        "vertebra.extensions.sqlspec.adapters.databricks.adk",
-        "DatabricksAsyncADKMemoryStore",
-    ),
-    "DatabricksAsyncADKStore": ("vertebra.extensions.sqlspec.adapters.databricks.adk", "DatabricksAsyncADKStore"),
     "DatabricksAsyncConfig": ("vertebra.extensions.sqlspec.adapters.databricks.config", "DatabricksAsyncConfig"),
     "DatabricksAsyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.databricks._typing",
@@ -129,15 +99,6 @@ _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
         "DatabricksLitestarStore",
     ),
     "DatabricksPoolParams": ("vertebra.extensions.sqlspec.adapters.databricks._typing", "DatabricksPoolParams"),
-    "DatabricksSyncADKArtifactStore": (
-        "vertebra.extensions.sqlspec.adapters.databricks.adk",
-        "DatabricksSyncADKArtifactStore",
-    ),
-    "DatabricksSyncADKMemoryStore": (
-        "vertebra.extensions.sqlspec.adapters.databricks.adk",
-        "DatabricksSyncADKMemoryStore",
-    ),
-    "DatabricksSyncADKStore": ("vertebra.extensions.sqlspec.adapters.databricks.adk", "DatabricksSyncADKStore"),
     "DatabricksSyncConfig": ("vertebra.extensions.sqlspec.adapters.databricks.config", "DatabricksSyncConfig"),
     "DatabricksSyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.databricks._typing",
@@ -156,7 +117,6 @@ _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
     "build_connection_config": ("vertebra.extensions.sqlspec.adapters.databricks.core", "build_connection_config"),
     "build_statement_config": ("vertebra.extensions.sqlspec.adapters.databricks.core", "build_statement_config"),
     "databricks_ensure_utc": ("vertebra.extensions.sqlspec.adapters.databricks.core", "databricks_ensure_utc"),
-    "databricks_json_dict": ("vertebra.extensions.sqlspec.adapters.databricks.core", "databricks_json_dict"),
     "databricks_row_value": ("vertebra.extensions.sqlspec.adapters.databricks.core", "databricks_row_value"),
     "default_statement_config": ("vertebra.extensions.sqlspec.adapters.databricks.core", "default_statement_config"),
     "driver_profile": ("vertebra.extensions.sqlspec.adapters.databricks.core", "driver_profile"),
@@ -170,7 +130,6 @@ _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
         "vertebra.extensions.sqlspec.adapters.databricks.core",
         "quote_databricks_identifier",
     ),
-    "resolve_storage_backend": ("vertebra.extensions.sqlspec.adapters.databricks.core", "resolve_storage_backend"),
     "split_databricks_table_name": (
         "vertebra.extensions.sqlspec.adapters.databricks.core",
         "split_databricks_table_name",

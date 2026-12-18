@@ -14,14 +14,6 @@ if TYPE_CHECKING:
         PostgresSyncConnectionContext,
         PostgresSyncSessionContext,
     )
-    from vertebra.extensions.sqlspec.adapters.postgres.adk import (
-        PostgresAsyncADKArtifactStore,
-        PostgresAsyncADKMemoryStore,
-        PostgresAsyncADKStore,
-        PostgresSyncADKArtifactStore,
-        PostgresSyncADKMemoryStore,
-        PostgresSyncADKStore,
-    )
     from vertebra.extensions.sqlspec.adapters.postgres.config import PostgresAsyncConfig, PostgresSyncConfig
     from vertebra.extensions.sqlspec.adapters.postgres.data_dictionary import (
         PostgresAsyncDataDictionary,
@@ -36,9 +28,6 @@ if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.postgres.litestar import PostgresLitestarStore
 
 __all__ = (
-    "PostgresAsyncADKArtifactStore",
-    "PostgresAsyncADKMemoryStore",
-    "PostgresAsyncADKStore",
     "PostgresAsyncConfig",
     "PostgresAsyncConnectionContext",
     "PostgresAsyncDataDictionary",
@@ -50,9 +39,6 @@ __all__ = (
     "PostgresEventQueueStore",
     "PostgresLitestarStore",
     "PostgresPoolParams",
-    "PostgresSyncADKArtifactStore",
-    "PostgresSyncADKMemoryStore",
-    "PostgresSyncADKStore",
     "PostgresSyncConfig",
     "PostgresSyncConnectionContext",
     "PostgresSyncDataDictionary",
@@ -62,12 +48,6 @@ __all__ = (
 )
 
 _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
-    "PostgresAsyncADKArtifactStore": (
-        "vertebra.extensions.sqlspec.adapters.postgres.adk",
-        "PostgresAsyncADKArtifactStore",
-    ),
-    "PostgresAsyncADKMemoryStore": ("vertebra.extensions.sqlspec.adapters.postgres.adk", "PostgresAsyncADKMemoryStore"),
-    "PostgresAsyncADKStore": ("vertebra.extensions.sqlspec.adapters.postgres.adk", "PostgresAsyncADKStore"),
     "PostgresAsyncConfig": ("vertebra.extensions.sqlspec.adapters.postgres.config", "PostgresAsyncConfig"),
     "PostgresAsyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.postgres._typing",
@@ -100,12 +80,6 @@ _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
         "vertebra.extensions.sqlspec.adapters.postgres._typing",
         "PostgresPoolParams",
     ),
-    "PostgresSyncADKArtifactStore": (
-        "vertebra.extensions.sqlspec.adapters.postgres.adk",
-        "PostgresSyncADKArtifactStore",
-    ),
-    "PostgresSyncADKMemoryStore": ("vertebra.extensions.sqlspec.adapters.postgres.adk", "PostgresSyncADKMemoryStore"),
-    "PostgresSyncADKStore": ("vertebra.extensions.sqlspec.adapters.postgres.adk", "PostgresSyncADKStore"),
     "PostgresSyncConfig": ("vertebra.extensions.sqlspec.adapters.postgres.config", "PostgresSyncConfig"),
     "PostgresSyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.postgres._typing",

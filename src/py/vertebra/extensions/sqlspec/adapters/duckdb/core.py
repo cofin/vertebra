@@ -1,6 +1,5 @@
 """DuckDB SQLSpec core statement configuration, parameter, COPY, and error mapping helpers."""
 
-import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime
@@ -36,7 +35,6 @@ from sqlspec.utils.type_converters import build_decimal_converter, build_uuid_co
 from vertebra.db.adapters.duckdb.config import DuckDBConfig
 from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.serializers import decode_json
 
 __all__ = (
     "ARROW_MIN_ROWS",
@@ -44,17 +42,13 @@ __all__ = (
     "DUCKDB_TABLE_NOT_FOUND_ERROR",
     "build_connection_config",
     "build_duckdb_copy_sql",
-    "build_duckdb_scope_where",
     "build_profile",
     "build_statement_config",
     "collect_rows",
-    "cosine_similarity",
     "default_statement_config",
     "description_has_arrow_divergent_types",
     "driver_profile",
     "duckdb_copy_filename_follows_query",
-    "duckdb_json_dict",
-    "duckdb_row_value",
     "format_duckdb_identifier",
     "is_duckdb_table_missing",
     "map_duckdb_exception",
@@ -346,65 +340,6 @@ def split_schema_and_table(table_name: str, *, default_schema: str = "main") -> 
         return parts[-2], parts[-1]
     msg = "DuckDB table name must not be empty."
     raise ValueError(msg)
-
-
-def duckdb_row_value(row: Any, key: str, index: int = 0) -> Any:
-    """Extract a column from a mapping or tuple/sequence DuckDB row."""
-    if isinstance(row, Mapping):
-        if key in row:
-            return row[key]
-        key_lower = key.lower()
-        for k, v in row.items():
-            if str(k).lower() == key_lower:
-                return v
-        return None
-    if isinstance(row, (tuple, list)):
-        return row[index] if index < len(row) else None
-    return getattr(row, key, None)
-
-
-def duckdb_json_dict(raw: Any, *, deserializer: Callable[[Any], Any] = decode_json) -> dict[str, Any]:
-    """Decode a DuckDB `JSON` column payload into a dictionary."""
-    if raw is None:
-        return {}
-    if isinstance(raw, Mapping):
-        return dict(raw)
-    if not isinstance(raw, (str, bytes, bytearray, memoryview)) or not raw:
-        return {}
-    if deserializer is not decode_json and not isinstance(raw, str):
-        raw = bytes(raw).decode("utf-8")
-    parsed = deserializer(raw)
-    return dict(parsed) if isinstance(parsed, Mapping) else {}
-
-
-def build_duckdb_scope_where(
-    app_name: str,
-    user_id: str,
-    scope_filter: str,
-    *,
-    prefix: str = "",
-) -> tuple[str, tuple[Any, ...]]:
-    """Build DuckDB `WHERE` clause and positional `?` binds for ADK memory scope filters."""
-    col = f"{prefix}." if prefix else ""
-    if scope_filter == "user":
-        return f"{col}app_name = ? AND {col}scope = 'user' AND {col}user_id = ?", (app_name, user_id)
-    if scope_filter == "app":
-        return f"{col}app_name = ? AND {col}scope = 'app'", (app_name,)
-    return (
-        f"{col}app_name = ? AND (({col}scope = 'user' AND {col}user_id = ?) OR {col}scope = 'app')",
-        (app_name, user_id),
-    )
-
-
-def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
-    """Compute cosine similarity between two equal-length vectors cleanly."""
-    if len(vec_a) != len(vec_b) or not vec_a:
-        return 0.0
-    dot = sum(float(a) * float(b) for a, b in zip(vec_a, vec_b, strict=True))
-    norm_a = math.sqrt(sum(float(a) * float(a) for a in vec_a))
-    norm_b = math.sqrt(sum(float(b) * float(b) for b in vec_b))
-    denom = norm_a * norm_b
-    return dot / denom if denom > 0.0 else 0.0
 
 
 _FIXED_ARRAY_PATTERN: Final[re.Pattern[str]] = re.compile(r"\[\d+\]")

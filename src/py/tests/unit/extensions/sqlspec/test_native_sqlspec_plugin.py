@@ -1561,7 +1561,7 @@ def test_plugin_boots_and_serves_with_litestar_blocked(
 
 
 def test_sqlspec_cli_group_mounts_upstream_commands_and_aliases() -> None:
-    """Verify ``sqlspec_group`` mounts upstream migration and ADK commands and resolves aliases."""
+    """Verify ``sqlspec_group`` mounts upstream migration commands and resolves aliases."""
     expected_commands = (
         "show-config",
         "upgrade",
@@ -1570,7 +1570,6 @@ def test_sqlspec_cli_group_mounts_upstream_commands_and_aliases() -> None:
         "init",
         "stamp",
         "verify",
-        "adk",
     )
     for cmd_name in expected_commands:
         assert cmd_name in sqlspec_group.commands

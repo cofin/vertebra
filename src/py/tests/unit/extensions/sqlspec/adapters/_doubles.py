@@ -1,8 +1,6 @@
 """Shared SQLSpec adapter unit-test doubles for relational, BigQuery, Postgres, Oracle, and Spanner suites."""
 
 import base64
-import json
-import math
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -13,7 +11,6 @@ from vertebra.db.adapters.bigquery import BigQueryConfig, BigQueryDryRunResult, 
 from vertebra.extensions.sqlspec import ObjectStoreBackend
 
 __all__ = (
-    "ADKExecResult",
     "DelegatingAsyncCursor",
     "DelegatingSyncCursor",
     "InMemoryBigQueryEngine",
@@ -27,35 +24,14 @@ __all__ = (
 )
 
 
-class ADKExecResult:
-    """Minimal execute result exposing affected row count for in-memory ADK doubles."""
-
-    __slots__ = ("rows_affected",)
-
-    def __init__(self, rows_affected: int = 1) -> None:
-        self.rows_affected = rows_affected
-
-
 class StoreFakeSpannerClient(ClosableFakeSpannerClient):
-    """FakeSpannerClient extended with Spanner JSON, ScaNN, FTS, and MERGE shims for SQLite."""
+    """FakeSpannerClient extended with Spanner JSON, FARM_FINGERPRINT, and MERGE shims for SQLite."""
 
     def __init__(self) -> None:
         super().__init__()
         self.executed_queries: list[str] = []
         self._conn.create_function("PARSE_JSON", 1, lambda val: val)
-        self._conn.create_function("APPROX_COSINE_DISTANCE", 2, self._cosine_distance)
-        self._conn.create_function("COSINE_DISTANCE", 2, self._cosine_distance)
-        self._conn.create_function("SEARCH", 2, self._fts_search)
-        self._conn.create_function("SCORE", 2, self._fts_score)
         self._conn.create_function("FARM_FINGERPRINT", 1, lambda val: abs(hash(str(val))))
-
-    @staticmethod
-    def _fts_score(text: Any, query: Any) -> float:
-        haystack = str(text or "").lower()
-        tokens = [tok for tok in re.split(r"\s+", str(query or "").lower()) if tok]
-        if not tokens:
-            return 0.0
-        return float(sum(haystack.count(tok) for tok in tokens))
 
     def query(
         self,
@@ -66,25 +42,6 @@ class StoreFakeSpannerClient(ClosableFakeSpannerClient):
     ) -> dict[str, Any]:
         self.executed_queries.append(sql)
         return super().query(sql, params_json, staleness_mode, staleness_ms)
-
-    @staticmethod
-    def _cosine_distance(lhs: Any, rhs: Any) -> float:
-        vec_a = json.loads(lhs) if isinstance(lhs, str) else list(lhs or ())
-        vec_b = json.loads(rhs) if isinstance(rhs, str) else list(rhs or ())
-        if not vec_a or not vec_b or len(vec_a) != len(vec_b):
-            return 1.0
-        dot = sum(float(a) * float(b) for a, b in zip(vec_a, vec_b, strict=False))
-        norm_a = math.sqrt(sum(float(a) * float(a) for a in vec_a))
-        norm_b = math.sqrt(sum(float(b) * float(b) for b in vec_b))
-        if norm_a == 0.0 or norm_b == 0.0:
-            return 1.0
-        return 1.0 - (dot / (norm_a * norm_b))
-
-    @staticmethod
-    def _fts_search(text: Any, query: Any) -> int:
-        haystack = str(text or "").lower()
-        tokens = [tok for tok in re.split(r"\s+", str(query or "").lower()) if tok]
-        return 1 if tokens and all(tok in haystack for tok in tokens) else 0
 
     @staticmethod
     def _coerce_cell(val: Any) -> Any:
@@ -111,9 +68,6 @@ class StoreFakeSpannerClient(ClosableFakeSpannerClient):
 
     def _adapt_sql(self, sql: str, params_json: str | None) -> tuple[str, list[Any]]:
         rewritten = re.sub(r",\s*options\s*=>\s*JSON\s*'[^']*'", "", sql, flags=re.IGNORECASE)
-        rewritten = re.sub(r"SEARCH\(\s*content_tokens\s*,", "SEARCH(content_text,", rewritten, flags=re.IGNORECASE)
-        rewritten = re.sub(r"SCORE\(\s*content_tokens\s*,", "SCORE(content_text,", rewritten, flags=re.IGNORECASE)
-        rewritten = re.sub(r"\bLIKE\s+@pattern\b", "LIKE @pattern ESCAPE '\\\\'", rewritten, flags=re.IGNORECASE)
         upper_rewritten = rewritten.upper()
         insert_marker = "WHEN NOT MATCHED THEN INSERT"
         insert_idx = upper_rewritten.find(insert_marker)
@@ -128,29 +82,6 @@ class StoreFakeSpannerClient(ClosableFakeSpannerClient):
                 verb = "INSERT OR REPLACE" if "WHEN MATCHED THEN UPDATE" in upper_rewritten else "INSERT OR IGNORE"
                 rewritten = f"{verb} INTO {table} {cols_part} VALUES {vals_part}"
         return super()._adapt_sql(rewritten, params_json)
-
-
-def _like_pattern_to_regex(pattern: str) -> re.Pattern[str]:
-    """Translate a backslash-escaped SQL LIKE pattern into a case-insensitive regex."""
-    parts: list[str] = ["^"]
-    idx = 0
-    length = len(pattern)
-    while idx < length:
-        ch = pattern[idx]
-        if ch == "\\" and idx + 1 < length:
-            parts.append(re.escape(pattern[idx + 1]))
-            idx += 2
-        elif ch == "%":
-            parts.append(".*")
-            idx += 1
-        elif ch == "_":
-            parts.append(".")
-            idx += 1
-        else:
-            parts.append(re.escape(ch))
-            idx += 1
-    parts.append("$")
-    return re.compile("".join(parts), re.DOTALL | re.IGNORECASE)
 
 
 def _is_row_returning_sql(sql: str) -> bool:
@@ -455,12 +386,6 @@ class InMemoryBigQueryEngine:
         )
         self.ddl_statements: list[str] = []
         self.executed_sql: list[tuple[str, Any]] = []
-        self.sessions: dict[str, dict[str, Any]] = {}
-        self.events: list[dict[str, Any]] = []
-        self.app_states: dict[str, str] = {}
-        self.user_states: dict[tuple[str, str], str] = {}
-        self.memories: list[dict[str, Any]] = []
-        self.artifacts: list[dict[str, Any]] = []
         self.kv_store: dict[str, dict[str, Any]] = {}
         self.event_queue: dict[str, dict[str, Any]] = {}
         self.metrics_rows: list[dict[str, Any]] = [
@@ -489,98 +414,6 @@ class InMemoryBigQueryEngine:
         if upper.startswith("CREATE "):
             self.ddl_statements.append(sql)
             return 0
-
-        if "VERTEBRA_ADK_SESSIONS" in upper:
-            if upper.startswith("INSERT "):
-                sid = str(params["id"])
-                self.sessions[sid] = dict(params)
-                return 1
-            if upper.startswith("UPDATE "):
-                sid = str(params["id"])
-                if sid in self.sessions:
-                    if "state" in params:
-                        self.sessions[sid]["state"] = params["state"]
-                    self.sessions[sid]["update_time"] = params["update_time"]
-                    return 1
-                return 0
-            if upper.startswith("DELETE "):
-                sid = str(params.get("id", ""))
-                self.sessions.pop(sid, None)
-                return 1
-
-        if "VERTEBRA_ADK_EVENTS" in upper:
-            if upper.startswith("INSERT "):
-                self.events.append(dict(params))
-                return 1
-            if upper.startswith("DELETE "):
-                sid = str(params.get("id", params.get("session_id", "")))
-                self.events = [e for e in self.events if e.get("session_id") != sid]
-                return 1
-
-        if "VERTEBRA_ADK_MEMORIES" in upper:
-            if upper.startswith(("INSERT ", "MERGE ")):
-                self.memories = [m for m in self.memories if m.get("id") != params.get("id")]
-                self.memories.append(dict(params))
-                return 1
-            if upper.startswith("DELETE "):
-                before_len = len(self.memories)
-                if "SESSION_ID = @SESSION_ID" in upper:
-                    mem_sid = params.get("session_id")
-                    app = params.get("app_name")
-                    uid = params.get("user_id")
-                    self.memories = [
-                        m
-                        for m in self.memories
-                        if not (
-                            m.get("session_id") == mem_sid
-                            and (app is None or m.get("app_name") == app)
-                            and (uid is None or m.get("user_id") == uid)
-                        )
-                    ]
-                elif "INSERTED_AT < @CUTOFF" in upper:
-                    cutoff = str(params.get("cutoff", ""))
-                    app = params.get("app_name")
-                    scope = params.get("scope")
-                    self.memories = [
-                        m
-                        for m in self.memories
-                        if not (
-                            str(m.get("inserted_at", "")) < cutoff
-                            and (app is None or m.get("app_name") == app)
-                            and (scope is None or m.get("scope") == scope)
-                        )
-                    ]
-                return before_len - len(self.memories)
-
-        if "ADK_APP_STATE" in upper and upper.startswith("MERGE "):
-            app = str(params["app_name"])
-            self.app_states[app] = str(params["state"])
-            return 1
-
-        if "ADK_USER_STATE" in upper and upper.startswith("MERGE "):
-            app = str(params["app_name"])
-            uid = str(params["user_id"])
-            self.user_states[(app, uid)] = str(params["state"])
-            return 1
-
-        if "VERTEBRA_ADK_ARTIFACTS" in upper:
-            if upper.startswith(("INSERT ", "MERGE ")):
-                self.artifacts.append(dict(params))
-                return 1
-            if upper.startswith("DELETE "):
-                art_sid = params.get("session_id")
-                fname = str(params.get("filename", ""))
-                self.artifacts = [
-                    a
-                    for a in self.artifacts
-                    if not (
-                        a.get("filename") == fname
-                        and a.get("app_name") == params.get("app_name")
-                        and a.get("user_id") == params.get("user_id")
-                        and (art_sid is None or a.get("session_id") == art_sid)
-                    )
-                ]
-                return 1
 
         if "VERTEBRA_KV_STORE" in upper:
             if upper.startswith("MERGE "):
@@ -669,118 +502,6 @@ class InMemoryBigQueryEngine:
                     "storage_tier": "ACTIVE",
                 }
             ]
-
-        if "VERTEBRA_ADK_SESSIONS" in upper:
-            if "WHERE ID = @ID" in upper:
-                sid = str(params.get("id", ""))
-                found = self.sessions.get(sid)
-                return [found] if found is not None else []
-            uid = str(params.get("user_id", ""))
-            app = params.get("app_name")
-            return [
-                s
-                for s in self.sessions.values()
-                if s.get("user_id") == uid and (app is None or s.get("app_name") == app)
-            ]
-
-        if "VERTEBRA_ADK_EVENTS" in upper:
-            sid = str(params.get("session_id", ""))
-            return [e for e in self.events if e.get("session_id") == sid]
-
-        if "ADK_APP_STATE" in upper:
-            app = str(params.get("app_name", ""))
-            state_val = self.app_states.get(app)
-            return [{"state": state_val}] if state_val is not None else []
-
-        if "ADK_USER_STATE" in upper:
-            app = str(params.get("app_name", ""))
-            uid = str(params.get("user_id", ""))
-            state_val = self.user_states.get((app, uid))
-            return [{"state": state_val}] if state_val is not None else []
-
-        if "VERTEBRA_ADK_MEMORIES" in upper:
-            uid = str(params.get("user_id", ""))
-            app = params.get("app_name")
-            if "SCOPE = 'APP'" in upper and "OR SCOPE = 'APP'" not in upper:
-                scoped = [m for m in self.memories if m.get("app_name") == app and m.get("scope") == "app"]
-            elif "SCOPE = 'USER'" in upper:
-                scoped = [
-                    m
-                    for m in self.memories
-                    if m.get("app_name") == app and m.get("user_id") == uid and m.get("scope") == "user"
-                ]
-            else:
-                scoped = [
-                    m
-                    for m in self.memories
-                    if m.get("app_name") == app and (m.get("user_id") == uid or m.get("scope") == "app")
-                ]
-            top_k = int(params.get("top_k", len(scoped) or 20))
-            if "VECTOR_SEARCH(" in upper:
-                assert "DISTANCE_TYPE => 'COSINE'" in upper
-                assert "ORDER BY DISTANCE ASC LIMIT @TOP_K" in upper
-                q_emb = [float(x) for x in params.get("query_embedding", ())]
-
-                def _cosine_dist(row: dict[str, Any]) -> float:
-                    r_emb = row.get("embedding")
-                    if not isinstance(r_emb, Sequence) or len(r_emb) != len(q_emb) or not q_emb:
-                        return 2.0
-                    dot = sum(float(a) * float(b) for a, b in zip(q_emb, r_emb, strict=True))
-                    na = math.sqrt(sum(float(a) * float(a) for a in q_emb))
-                    nb = math.sqrt(sum(float(b) * float(b) for b in r_emb))
-                    if na == 0.0 or nb == 0.0:
-                        return 2.0
-                    return 1.0 - (dot / (na * nb))
-
-                ranked: list[dict[str, Any]] = []
-                for item in scoped:
-                    copy_row = dict(item)
-                    copy_row["distance"] = _cosine_dist(item)
-                    ranked.append(copy_row)
-                ranked.sort(key=lambda r: float(r["distance"]))
-                return ranked[:top_k]
-            if "SEARCH(CONTENT_TEXT, @QUERY)" in upper:
-                assert "ORDER BY TIMESTAMP DESC LIMIT @TOP_K" in upper
-                terms = [t for t in str(params.get("query", "")).lower().split() if t]
-                matched_fts = [
-                    dict(item)
-                    for item in scoped
-                    if all(term in str(item.get("content_text") or "").lower() for term in terms)
-                ]
-                matched_fts.sort(key=lambda r: str(r.get("timestamp") or ""), reverse=True)
-                return matched_fts[:top_k]
-            assert "LIKE LOWER(@PATTERN)" in upper
-            assert "ORDER BY TIMESTAMP DESC LIMIT @TOP_K" in upper
-            regex = _like_pattern_to_regex(str(params.get("pattern", "%")))
-            matched_like = [dict(item) for item in scoped if regex.match(str(item.get("content_text") or ""))]
-            matched_like.sort(key=lambda r: str(r.get("timestamp") or ""), reverse=True)
-            return matched_like[:top_k]
-
-        if "VERTEBRA_ADK_ARTIFACTS" in upper:
-            if "MAX(VERSION)" in upper or "COALESCE(MAX(" in upper:
-                fname = params.get("filename")
-                matched_vers = [
-                    int(a.get("version", 0))
-                    for a in self.artifacts
-                    if a.get("app_name") == params.get("app_name")
-                    and a.get("user_id") == params.get("user_id")
-                    and a.get("filename") == fname
-                ]
-                return [{"next_version": (max(matched_vers) + 1) if matched_vers else 1}]
-            art_sid = params.get("session_id")
-            fname = params.get("filename")
-            ver = params.get("version")
-            matched = [
-                a
-                for a in self.artifacts
-                if a.get("app_name") == params.get("app_name")
-                and a.get("user_id") == params.get("user_id")
-                and (art_sid is None or a.get("session_id") == art_sid)
-                and (fname is None or a.get("filename") == fname)
-                and (ver is None or a.get("version") == ver)
-            ]
-            matched.sort(key=lambda r: int(r.get("version", 1)), reverse=True)
-            return matched
 
         if "VERTEBRA_KV_STORE" in upper:
             k = str(params.get("session_id", params.get("store_key", "")))

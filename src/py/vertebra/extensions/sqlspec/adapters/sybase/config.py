@@ -290,21 +290,6 @@ class SybaseSyncConfig(
     driver_type: ClassVar[type[SybaseSyncDriver]] = SybaseSyncDriver
     _connection_context_class: ClassVar[type[Any]] = SybaseSyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = SybaseSyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.sybase.adk",
-        "SybaseSyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.sybase.adk",
-        "SybaseSyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.sybase.adk",
-        "SybaseSyncADKArtifactStore",
-        package="google-adk",
-    )
 
 
 class SybaseAsyncConfig(
@@ -320,18 +305,3 @@ class SybaseAsyncConfig(
     driver_type: ClassVar[type[SybaseAsyncDriver]] = SybaseAsyncDriver
     _connection_context_class: ClassVar[type[Any]] = SybaseAsyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = SybaseAsyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.sybase.adk",
-        "SybaseAsyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.sybase.adk",
-        "SybaseAsyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.sybase.adk",
-        "SybaseAsyncADKArtifactStore",
-        package="google-adk",
-    )

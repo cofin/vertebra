@@ -624,21 +624,6 @@ class SpannerSyncConfig(
     driver_type: ClassVar[type[SpannerSyncDriver]] = SpannerSyncDriver
     _connection_context_class: ClassVar[type[Any]] = SpannerSyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = SpannerSyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.spanner.adk",
-        "SpannerSyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.spanner.adk",
-        "SpannerSyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.spanner.adk",
-        "SpannerSyncADKArtifactStore",
-        package="google-adk",
-    )
 
     if TYPE_CHECKING:
         _cached_core: SyncSpannerDriver | None
@@ -729,21 +714,6 @@ class SpannerAsyncConfig(
     driver_type: ClassVar[type[SpannerAsyncDriver]] = SpannerAsyncDriver
     _connection_context_class: ClassVar[type[Any]] = SpannerAsyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = SpannerAsyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.spanner.adk",
-        "SpannerAsyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.spanner.adk",
-        "SpannerAsyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.spanner.adk",
-        "SpannerAsyncADKArtifactStore",
-        package="google-adk",
-    )
 
     if TYPE_CHECKING:
         _cached_core: AsyncSpannerDriver | None

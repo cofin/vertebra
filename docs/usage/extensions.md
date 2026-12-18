@@ -95,38 +95,38 @@ app = Litestar(
 
 ## SQLSpec Integration
 
-`vertebra.extensions.sqlspec` provides per-engine adapters for SQLSpec 0.75.1+, statement pipelining, shared-memory connection proxying, and ADK, Events, and Litestar stores.
+`vertebra.extensions.sqlspec` provides per-engine adapters for SQLSpec 0.76.2+, statement pipelining, shared-memory connection proxying, and Events and Litestar stores.
 
 === "uv"
 
     ```bash
-    uv add sqlspec google-adk
+    uv add sqlspec
     ```
 
 === "pip"
 
     ```bash
-    pip install sqlspec google-adk
+    pip install sqlspec
     ```
 
 === "pdm"
 
     ```bash
-    pdm add sqlspec google-adk
+    pdm add sqlspec
     ```
 
 === "poetry"
 
     ```bash
-    poetry add sqlspec google-adk
+    poetry add sqlspec
     ```
 
 - [SQLSpec sessions and responses](databases.md#sqlspec-sessions-and-responses) covers pool lifecycle, injected sessions and transaction timing. The native plugin reads `extension_config["vertebra"]` over shared `extension_config["litestar"]` settings. It registers `vtb sqlspec` and adds `vtb db` when that alias is available.
 - **Type injection**: Each driver or connection type held by one `SQLSpecPlugin` config injects by type, so a PostgreSQL config and a SQLite config both resolve through `TypeDependency`. A type shared by several configs injects by type only for the default binding (`bind_key` of `None`, `""`, `"default"`, or `"primary"`, else the first config of that sync/async kind); the others inject by name.
 - **Replica and routing sessions**: Every `SQLSpecPlugin` config registers a request-scoped replica session under `replica_session_key` (default `db_replica_session`, or `<session_key>_replica` for a named binding) and its connection under `replica_connection_key` (default `db_replica_connection`, or `<connection_key>_replica`). A replica session reads from the config's replicas, falls back to the primary when none are configured, and never commits or rolls back. Setting `routing_session_key` adds a session that sends safe reads to replicas and writes to the primary, and commits or rolls back under the config's `commit_mode`.
 - **Dependency key uniqueness**: Every session, connection, pool, replica, and routing key must be unique across all configs, including derived keys: `bind_key="db_replica"` beside a default config fails because both produce `db_replica_session`. A clash raises `ImproperConfigurationError` when the plugin is created. A config with `disable_di=True` registers no dependency keys, so only its `pool_key` is checked, and only when it also sets `manage_lifespan=True`.
-- **Per-engine adapters**: Dedicated subpackages cover PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner, and Spangres, each paired with sync and async data dictionaries for schema introspection.
-- **ADK, Events, and Litestar stores**: Every engine config wires session, memory, artifact, event-queue, and Litestar stores. Binary ADK artifacts are stored in object storage via `ArtifactReference` instead of database columns.
+- **Per-engine adapters**: Dedicated subpackages cover PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner and Spangres, IBM Db2, SAP ASE / Sybase, Databricks, and DataFusion, each paired with sync and async data dictionaries for schema introspection.
+- **Events and Litestar stores**: Every engine config wires event-queue and Litestar session stores alongside schema reconciliation hooks.
 - **Shared-memory proxy**: `ProxySyncConfig` and `ProxyAsyncConfig` lease pooled connections from the parent process over shared memory so multi-worker deployments keep a bounded connection count.
 - **Pipelining**: `execute_stack` batches supported execute stacks through native pipelining and returns results in order. Other stacks run sequentially within a transaction.
 - **Change feeds and events**: Event backends persist durable checkpoints and spill payloads over 8,000 bytes to object storage or an event queue, using LISTEN/NOTIFY on PostgreSQL and TxEventQ/AQ on Oracle.

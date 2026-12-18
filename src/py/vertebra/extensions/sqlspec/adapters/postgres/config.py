@@ -557,21 +557,6 @@ class PostgresSyncConfig(
     driver_type: ClassVar[type[PostgresSyncDriver]] = PostgresSyncDriver
     _connection_context_class: ClassVar[type[PostgresSyncConnectionContext]] = PostgresSyncConnectionContext
     _session_context_class: ClassVar[type[PostgresSyncSessionContext]] = PostgresSyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.postgres.adk",
-        "PostgresSyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.postgres.adk",
-        "PostgresSyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.postgres.adk",
-        "PostgresSyncADKArtifactStore",
-        package="google-adk",
-    )
     events_backend_class: ClassVar[type[PostgresSyncEventsBackend]] = PostgresSyncEventsBackend
 
 
@@ -588,19 +573,4 @@ class PostgresAsyncConfig(
     driver_type: ClassVar[type[PostgresAsyncDriver]] = PostgresAsyncDriver
     _connection_context_class: ClassVar[type[PostgresAsyncConnectionContext]] = PostgresAsyncConnectionContext
     _session_context_class: ClassVar[type[PostgresAsyncSessionContext]] = PostgresAsyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.postgres.adk",
-        "PostgresAsyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.postgres.adk",
-        "PostgresAsyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.postgres.adk",
-        "PostgresAsyncADKArtifactStore",
-        package="google-adk",
-    )
     events_backend_class: ClassVar[type[PostgresAsyncEventsBackend]] = PostgresAsyncEventsBackend

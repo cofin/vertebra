@@ -284,20 +284,6 @@ def _datafusion_exception_cases() -> tuple[tuple[BaseException, type[Exception] 
 
 
 @dataclass(frozen=True, slots=True)
-class ADKStoreContract:
-    """Declarative ADK store class names resolved through sync and async configs."""
-
-    sync_session: str
-    async_session: str
-    sync_memory: str
-    async_memory: str
-    sync_artifact: str
-    async_artifact: str
-    extra_sync_config: str | None = None
-    extra_async_config: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class ReconcileVariantExpectation:
     """Declarative expectations for one events/Litestar store reconcile hook variant."""
 
@@ -337,7 +323,6 @@ class AdapterContractCase:
     sync_config_kwargs: "Mapping[str, Any]"
     async_config_kwargs: "Mapping[str, Any]"
     exception_cases_factory: "Callable[[], tuple[tuple[BaseException, type[Exception] | None], ...]]"
-    adk_stores: ADKStoreContract
     reconcile_variants: tuple[ReconcileVariantExpectation, ...]
     reconcile_module_hooks: tuple[str, ...] = ("reconcile", "downgrade", "down")
     events_reconcile_hooks: tuple[str, ...] = (
@@ -386,12 +371,6 @@ class AdapterContractCase:
             (f"{prefix}ConnectionParams", "_typing"),
             (f"{prefix}PoolParams", "_typing"),
             (f"{prefix}DriverFeatures", "_typing"),
-            (f"{prefix}SyncADKStore", "adk"),
-            (f"{prefix}AsyncADKStore", "adk"),
-            (f"{prefix}SyncADKMemoryStore", "adk"),
-            (f"{prefix}AsyncADKMemoryStore", "adk"),
-            (f"{prefix}SyncADKArtifactStore", "adk"),
-            (f"{prefix}AsyncADKArtifactStore", "adk"),
             (f"{prefix}EventQueueStore", "events"),
             (f"{prefix}LitestarStore", "litestar"),
         )
@@ -502,14 +481,6 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         sync_config_kwargs={"database": ":memory:"},
         async_config_kwargs={"database": ":memory:"},
         exception_cases_factory=_sqlite_exception_cases,
-        adk_stores=ADKStoreContract(
-            sync_session="SQLiteSyncADKStore",
-            async_session="SQLiteAsyncADKStore",
-            sync_memory="SQLiteSyncADKMemoryStore",
-            async_memory="SQLiteAsyncADKMemoryStore",
-            sync_artifact="SQLiteSyncADKArtifactStore",
-            async_artifact="SQLiteAsyncADKArtifactStore",
-        ),
         reconcile_variants=(
             ReconcileVariantExpectation(
                 litestar_companion_ddl_substrings=("WHERE expires_at IS NOT NULL",),
@@ -525,14 +496,6 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         sync_config_kwargs={"url": "mysql://user:pw@127.0.0.1:3306/appdb"},
         async_config_kwargs={"url": "mysql://user:pw@127.0.0.1:3306/appdb"},
         exception_cases_factory=_mysql_exception_cases,
-        adk_stores=ADKStoreContract(
-            sync_session="MySQLSyncADKStore",
-            async_session="MySQLAsyncADKStore",
-            sync_memory="MySQLSyncADKMemoryStore",
-            async_memory="MySQLAsyncADKMemoryStore",
-            sync_artifact="MySQLSyncADKArtifactStore",
-            async_artifact="MySQLAsyncADKArtifactStore",
-        ),
         reconcile_variants=(
             ReconcileVariantExpectation(
                 extension_config={
@@ -560,14 +523,6 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         sync_config_kwargs={"url": "mssql://sa:Passw0rd@127.0.0.1:1433/appdb"},
         async_config_kwargs={"url": "mssql://sa:Passw0rd@127.0.0.1:1433/appdb"},
         exception_cases_factory=_mssql_exception_cases,
-        adk_stores=ADKStoreContract(
-            sync_session="MSSQLSyncADKStore",
-            async_session="MSSQLAsyncADKStore",
-            sync_memory="MSSQLSyncADKMemoryStore",
-            async_memory="MSSQLAsyncADKMemoryStore",
-            sync_artifact="MSSQLSyncADKArtifactStore",
-            async_artifact="MSSQLAsyncADKArtifactStore",
-        ),
         reconcile_variants=(
             ReconcileVariantExpectation(
                 extension_config={
@@ -601,14 +556,6 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         sync_config_kwargs={"database": ":memory:contract_sync"},
         async_config_kwargs={"database": ":memory:contract_async"},
         exception_cases_factory=_duckdb_exception_cases,
-        adk_stores=ADKStoreContract(
-            sync_session="DuckDBSyncADKStore",
-            async_session="DuckDBAsyncADKStore",
-            sync_memory="DuckDBSyncADKMemoryStore",
-            async_memory="DuckDBAsyncADKMemoryStore",
-            sync_artifact="DuckDBSyncADKArtifactStore",
-            async_artifact="DuckDBAsyncADKArtifactStore",
-        ),
         reconcile_variants=(
             ReconcileVariantExpectation(
                 litestar_companion_name="idx_litestar_session_expires_at",
@@ -624,14 +571,6 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         sync_config_kwargs={"dsn": "postgresql://user:pw@127.0.0.1:5432/appdb"},
         async_config_kwargs={"dsn": "postgresql://user:pw@127.0.0.1:5432/appdb"},
         exception_cases_factory=_postgres_exception_cases,
-        adk_stores=ADKStoreContract(
-            sync_session="PostgresSyncADKStore",
-            async_session="PostgresAsyncADKStore",
-            sync_memory="PostgresSyncADKMemoryStore",
-            async_memory="PostgresAsyncADKMemoryStore",
-            sync_artifact="PostgresSyncADKArtifactStore",
-            async_artifact="PostgresAsyncADKArtifactStore",
-        ),
         events_reconcile_hooks=(
             "get_schema_targets",
             "get_companion_indexes",
@@ -652,14 +591,6 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         sync_config_kwargs={"dsn": "oracle://user:pw@127.0.0.1:1521/FREEPDB1"},
         async_config_kwargs={"dsn": "oracle://user:pw@127.0.0.1:1521/FREEPDB1"},
         exception_cases_factory=_oracle_exception_cases,
-        adk_stores=ADKStoreContract(
-            sync_session="OracleSyncADKStore",
-            async_session="OracleAsyncADKStore",
-            sync_memory="OracleSyncADKMemoryStore",
-            async_memory="OracleAsyncADKMemoryStore",
-            sync_artifact="OracleSyncADKArtifactStore",
-            async_artifact="OracleAsyncADKArtifactStore",
-        ),
         events_reconcile_hooks=(
             "get_schema_targets",
             "get_companion_indexes",
@@ -681,14 +612,6 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         sync_config_kwargs={"project_id": "proj-test", "dataset_id": "ds_test"},
         async_config_kwargs={"project_id": "proj-async", "dataset_id": "ds_async"},
         exception_cases_factory=_bigquery_exception_cases,
-        adk_stores=ADKStoreContract(
-            sync_session="BigQuerySyncADKStore",
-            async_session="BigQueryAsyncADKStore",
-            sync_memory="BigQuerySyncADKMemoryStore",
-            async_memory="BigQueryAsyncADKMemoryStore",
-            sync_artifact="BigQuerySyncADKArtifactStore",
-            async_artifact="BigQueryAsyncADKArtifactStore",
-        ),
         reconcile_variants=(
             ReconcileVariantExpectation(
                 extension_config={
@@ -725,16 +648,6 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         sync_config_kwargs={"project_id": "proj-spanner", "instance_id": "inst-spanner", "database_id": "db-spanner"},
         async_config_kwargs={"project_id": "proj-async", "instance_id": "inst-async", "database_id": "db-async"},
         exception_cases_factory=_spanner_exception_cases,
-        adk_stores=ADKStoreContract(
-            sync_session="SpannerSyncADKStore",
-            async_session="SpannerAsyncADKStore",
-            sync_memory="SpannerSyncADKMemoryStore",
-            async_memory="SpannerAsyncADKMemoryStore",
-            sync_artifact="SpannerSyncADKArtifactStore",
-            async_artifact="SpannerAsyncADKArtifactStore",
-            extra_sync_config="SpangresSyncConfig",
-            extra_async_config="SpangresAsyncConfig",
-        ),
         reconcile_variants=(
             ReconcileVariantExpectation(
                 extension_config={
@@ -800,14 +713,6 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         sync_config_kwargs={"url": "db2://db2inst1:pw@127.0.0.1:50000/appdb"},
         async_config_kwargs={"url": "db2://db2inst1:pw@127.0.0.1:50000/appdb"},
         exception_cases_factory=_db2_exception_cases,
-        adk_stores=ADKStoreContract(
-            sync_session="DB2SyncADKStore",
-            async_session="DB2AsyncADKStore",
-            sync_memory="DB2SyncADKMemoryStore",
-            async_memory="DB2AsyncADKMemoryStore",
-            sync_artifact="DB2SyncADKArtifactStore",
-            async_artifact="DB2AsyncADKArtifactStore",
-        ),
         reconcile_variants=(
             ReconcileVariantExpectation(
                 extension_config={
@@ -834,14 +739,6 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         sync_config_kwargs={"url": "sybase://sa:pw@127.0.0.1:5000/appdb"},
         async_config_kwargs={"url": "sybase://sa:pw@127.0.0.1:5000/appdb"},
         exception_cases_factory=_sybase_exception_cases,
-        adk_stores=ADKStoreContract(
-            sync_session="SybaseSyncADKStore",
-            async_session="SybaseAsyncADKStore",
-            sync_memory="SybaseSyncADKMemoryStore",
-            async_memory="SybaseAsyncADKMemoryStore",
-            sync_artifact="SybaseSyncADKArtifactStore",
-            async_artifact="SybaseAsyncADKArtifactStore",
-        ),
         reconcile_variants=(
             ReconcileVariantExpectation(
                 extension_config={
@@ -878,14 +775,6 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
             "token": "dapi-test",
         },
         exception_cases_factory=_databricks_exception_cases,
-        adk_stores=ADKStoreContract(
-            sync_session="DatabricksSyncADKStore",
-            async_session="DatabricksAsyncADKStore",
-            sync_memory="DatabricksSyncADKMemoryStore",
-            async_memory="DatabricksAsyncADKMemoryStore",
-            sync_artifact="DatabricksSyncADKArtifactStore",
-            async_artifact="DatabricksAsyncADKArtifactStore",
-        ),
         reconcile_variants=(
             ReconcileVariantExpectation(
                 expected_drop_count=1,
@@ -905,14 +794,6 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
         sync_config_kwargs={},
         async_config_kwargs={},
         exception_cases_factory=_datafusion_exception_cases,
-        adk_stores=ADKStoreContract(
-            sync_session="DataFusionSyncADKStore",
-            async_session="DataFusionAsyncADKStore",
-            sync_memory="DataFusionSyncADKMemoryStore",
-            async_memory="DataFusionAsyncADKMemoryStore",
-            sync_artifact="DataFusionSyncADKArtifactStore",
-            async_artifact="DataFusionAsyncADKArtifactStore",
-        ),
         reconcile_variants=(
             ReconcileVariantExpectation(
                 expected_drop_count=1,
@@ -1006,63 +887,8 @@ def test_adapter_registration_and_lazy_exports(engine: str) -> None:
 
 
 @pytest.mark.parametrize("engine", ENGINES)
-def test_adapter_adk_store_resolution(engine: str) -> None:
-    """Verify sync and async configs resolve ADK session, memory, and artifact store classes."""
-    case = _get_case(engine)
-    stores = case.adk_stores
-    expected_sync = (
-        case.load_symbol("adk", stores.sync_session),
-        case.load_symbol("adk", stores.sync_memory),
-        case.load_symbol("adk", stores.sync_artifact),
-    )
-    expected_async = (
-        case.load_symbol("adk", stores.async_session),
-        case.load_symbol("adk", stores.async_memory),
-        case.load_symbol("adk", stores.async_artifact),
-    )
-
-    config_pairs: list[tuple[Any, tuple[type[Any], type[Any], type[Any]]]] = [
-        (case.make_sync_config(), expected_sync),
-        (case.make_async_config(), expected_async),
-    ]
-    if stores.extra_sync_config is not None:
-        config_pairs.append((case.make_sync_config(config_class=stores.extra_sync_config), expected_sync))
-    if stores.extra_async_config is not None:
-        config_pairs.append((case.make_async_config(config_class=stores.extra_async_config), expected_async))
-
-    for cfg, (session_cls, memory_cls, artifact_cls) in config_pairs:
-        assert (
-            resolve_extension_store_class(
-                cfg,
-                extension="adk",
-                store_attr="adk_store_class",
-                store_suffix="ADKStore",
-            )
-            is session_cls
-        )
-        assert (
-            resolve_extension_store_class(
-                cfg,
-                extension="adk",
-                store_attr="adk_memory_store_class",
-                store_suffix="ADKMemoryStore",
-            )
-            is memory_cls
-        )
-        assert (
-            resolve_extension_store_class(
-                cfg,
-                extension="adk",
-                store_attr="adk_artifact_store_class",
-                store_suffix="ADKArtifactStore",
-            )
-            is artifact_cls
-        )
-
-
-@pytest.mark.parametrize("engine", ENGINES)
 def test_adapter_reconcile_hooks(engine: str) -> None:
-    """Verify events and Litestar store reconcile hooks, companion indexes, drops, and lazy ADK isolation."""
+    """Verify events and Litestar store reconcile hooks, companion indexes, drops, and lazy Litestar isolation."""
     case = _get_case(engine)
     reconcile_mod = case.load_reconcile_module()
     for hook_name in case.reconcile_module_hooks:
@@ -1178,8 +1004,8 @@ def test_adapter_reconcile_hooks(engine: str) -> None:
             (
                 "import sys; "
                 f"import {case.module_path}.reconcile; "
-                "assert 'google.adk' not in sys.modules; "
-                f"assert '{case.module_path}.adk' not in sys.modules"
+                "assert 'litestar' not in sys.modules; "
+                f"assert '{case.module_path}.litestar' not in sys.modules"
             ),
         ],
         check=True,
@@ -1203,14 +1029,14 @@ def test_adapter_migrations_discovery(engine: str, tmp_path: "Path") -> None:
         (sync_cfg, SyncMigrationRunner),
         (async_cfg, AsyncMigrationRunner),
     ):
-        for extension_name in ("litestar", "events", "adk"):
+        for extension_name in ("litestar", "events"):
             cfg.add_extension_migrations(
                 extension_name,
                 case.migration_spec,
                 migration_mode="reconcile",
             )
         commands = cfg.get_migration_commands()
-        assert [desc.name for desc in commands.extension_reconcilers] == ["litestar", "events", "adk"]
+        assert [desc.name for desc in commands.extension_reconcilers] == ["litestar", "events"]
         assert all(desc.module_path.name == "reconcile.py" for desc in commands.extension_reconcilers)
         assert isinstance(commands.runner, expected_runner)
 

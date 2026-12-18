@@ -352,21 +352,6 @@ class MSSQLSyncConfig(
     driver_type: ClassVar[type[MSSQLSyncDriver]] = MSSQLSyncDriver
     _connection_context_class: ClassVar[type[Any]] = MSSQLSyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = MSSQLSyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.mssql.adk",
-        "MSSQLSyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.mssql.adk",
-        "MSSQLSyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.mssql.adk",
-        "MSSQLSyncADKArtifactStore",
-        package="google-adk",
-    )
 
 
 class MSSQLAsyncConfig(
@@ -382,18 +367,3 @@ class MSSQLAsyncConfig(
     driver_type: ClassVar[type[MSSQLAsyncDriver]] = MSSQLAsyncDriver
     _connection_context_class: ClassVar[type[Any]] = MSSQLAsyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = MSSQLAsyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.mssql.adk",
-        "MSSQLAsyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.mssql.adk",
-        "MSSQLAsyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.mssql.adk",
-        "MSSQLAsyncADKArtifactStore",
-        package="google-adk",
-    )

@@ -337,21 +337,6 @@ class SQLiteSyncConfig(
     driver_type: ClassVar[type[SQLiteSyncDriver]] = SQLiteSyncDriver
     _connection_context_class: ClassVar[type[Any]] = SQLiteSyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = SQLiteSyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.sqlite.adk",
-        "SQLiteSyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.sqlite.adk",
-        "SQLiteSyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.sqlite.adk",
-        "SQLiteSyncADKArtifactStore",
-        package="google-adk",
-    )
 
 
 class SQLiteAsyncConfig(
@@ -367,18 +352,3 @@ class SQLiteAsyncConfig(
     driver_type: ClassVar[type[SQLiteAsyncDriver]] = SQLiteAsyncDriver
     _connection_context_class: ClassVar[type[Any]] = SQLiteAsyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = SQLiteAsyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.sqlite.adk",
-        "SQLiteAsyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.sqlite.adk",
-        "SQLiteAsyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.sqlite.adk",
-        "SQLiteAsyncADKArtifactStore",
-        package="google-adk",
-    )

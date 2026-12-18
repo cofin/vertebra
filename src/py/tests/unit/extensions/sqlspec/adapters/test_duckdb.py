@@ -1,11 +1,8 @@
 """Unit tests for Vertebra SQLSpec DuckDB adapter."""
 
-import importlib.util
-import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from importlib import import_module
 from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import UUID
@@ -14,7 +11,6 @@ import msgspec
 import pytest
 from sqlglot import parse_one
 from sqlspec import SQLResult, sql
-from sqlspec.config import ADKConfig
 from sqlspec.core.hashing import hash_optimized_expression
 from sqlspec.exceptions import (
     ImproperConfigurationError as SQLSpecImproperConfigurationError,
@@ -51,22 +47,11 @@ from vertebra.extensions.sqlspec.adapters.duckdb import (
 from vertebra.extensions.sqlspec.adapters.duckdb import (
     reconcile as duckdb_reconcile,
 )
-from vertebra.extensions.sqlspec.adapters.duckdb.adk import (
-    DuckDBADKConfig,
-    DuckDBAsyncADKArtifactStore,
-    DuckDBAsyncADKMemoryStore,
-    DuckDBAsyncADKStore,
-    DuckDBSyncADKArtifactStore,
-    DuckDBSyncADKMemoryStore,
-    DuckDBSyncADKStore,
-)
 from vertebra.extensions.sqlspec.adapters.duckdb.core import (
     build_statement_config,
     default_statement_config,
-    duckdb_json_dict,
 )
-from vertebra.storage import ArtifactReference
-from vertebra.typing import ImproperConfigurationError, MissingDependencyError
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
 
@@ -88,9 +73,6 @@ def test_duckdb_statement_config_keeps_custom_codecs_local() -> None:
     assert default.parameter_config.json_serializer is encode_json
     assert default.parameter_config.json_deserializer is decode_json
     assert default.parameter_config is not default_statement_config().parameter_config
-    raw = memoryview(b'{"n": 7}')
-    assert duckdb_json_dict(raw) == {"n": 7}
-    assert duckdb_json_dict(raw, deserializer=lambda text: {"input": text}) == {"input": '{"n": 7}'}
 
 
 def test_duckdb_copy_ordering_arrow_divergence_savepoints_and_stores() -> None:
@@ -450,458 +432,6 @@ async def test_duckdb_replicas_routing_and_derive_pool(tmp_path: Path) -> None:
     assert any(call[1] == "INSERT INTO events (id) VALUES (2)" for call in pri_async_conn.calls)
 
 
-def test_duckdb_adk_config_and_missing_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify DuckDB ADK aligned config keys and MissingDependencyError without google-adk."""
-    adk_module = import_module("vertebra.extensions.sqlspec.adapters.duckdb.adk")
-
-    expected_keys = {
-        "enable_memory",
-        "memory_table",
-        "artifact_table",
-        "use_fts",
-        "fts_options",
-        "memory_fts_options",
-        "enable_vector",
-        "vector_dimensions",
-        "owner_id_column",
-        "enable_event_generated_columns",
-        "enable_event_generated_column_indexes",
-    }
-    config_keys = set(DuckDBADKConfig.__optional_keys__) | set(ADKConfig.__optional_keys__)
-    assert expected_keys <= config_keys
-
-    adk_file = Path(adk_module.__file__ or "")
-    spec = importlib.util.spec_from_file_location("_test_duckdb_adk_missing_dep", adk_file)
-    assert spec is not None
-    assert spec.loader is not None
-    with monkeypatch.context() as mp:
-        for mod_name in list(sys.modules):
-            if mod_name == "google.adk" or mod_name.startswith("google.adk."):
-                mp.setitem(sys.modules, mod_name, None)
-            elif mod_name == "sqlspec.extensions.adk" or mod_name.startswith("sqlspec.extensions.adk."):
-                mp.delitem(sys.modules, mod_name, raising=False)
-        mp.setitem(sys.modules, "google.adk", None)
-        isolated_mod = importlib.util.module_from_spec(spec)
-        with pytest.raises(MissingDependencyError) as exc_info:
-            spec.loader.exec_module(isolated_mod)
-        assert exc_info.value.package == "google-adk"
-        assert exc_info.value.install_package == "google-adk"
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
-async def test_duckdb_adk_session_deltas_events_and_missing_tables(is_async_mode: bool) -> None:
-    """Verify DuckDB ADK session deltas, merged state returns, event limits, and missing-table behavior."""
-    adk_ext: dict[str, Any] = {
-        "adk": {
-            "enable_event_generated_columns": True,
-            "enable_event_generated_column_indexes": True,
-        }
-    }
-    ts1 = datetime(2026, 11, 17, 4, 0, tzinfo=UTC)
-    ts2 = ts1 + timedelta(seconds=5)
-    ev1: Any = {
-        "id": "ev-1",
-        "app_name": "app-1",
-        "user_id": "user-1",
-        "session_id": "sess-1",
-        "invocation_id": "inv-1",
-        "timestamp": ts1,
-        "event_data": {"author": "user", "seq": 1},
-    }
-    ev2: Any = {
-        "id": "ev-2",
-        "app_name": "app-1",
-        "user_id": "user-1",
-        "session_id": "sess-1",
-        "invocation_id": "inv-2",
-        "timestamp": ts2,
-        "event_data": {"author": "agent", "seq": 2},
-    }
-    bad_ev: Any = {**ev1, "user_id": "other-user"}
-    missing_ev: Any = {**ev1, "session_id": "missing-sess"}
-
-    if not is_async_mode:
-        cfg = DuckDBSyncConfig(database=":memory:duck_adk_sess_sync", share_pool=False, extension_config=adk_ext)
-        store = DuckDBSyncADKStore(cfg)
-        assert store.get_session("app-1", "user-1", "sess-1") is None
-        assert store.list_sessions("app-1", "user-1") == []
-        assert store.get_events("app-1", "user-1", "sess-1") == []
-        assert store.get_app_state("app-1") is None
-        assert store.get_user_state("app-1", "user-1") is None
-        assert store.get_metadata("schema_ver") is None
-
-        store.create_tables()
-        created = store.create_session(
-            "sess-1",
-            "app-1",
-            "user-1",
-            {"local": 1},
-            app_state_delta={"app:theme": "dark"},
-            user_state_delta={"user:lang": "en"},
-        )
-        assert created["state"] == {"local": 1, "app:theme": "dark", "user:lang": "en"}
-        assert store.get_app_state("app-1") == {"app:theme": "dark"}
-        assert store.get_user_state("app-1", "user-1") == {"user:lang": "en"}
-
-        second = store.create_session("sess-2", "app-1", "user-1", {"local": 10})
-        assert second["state"] == {"local": 10, "app:theme": "dark", "user:lang": "en"}
-
-        updated = store.append_event_and_update_state(
-            ev1,
-            "app-1",
-            "user-1",
-            "sess-1",
-            {"local": 2},
-            app_state_delta={"app:count": 5},
-            user_state_delta={"user:tier": "pro"},
-        )
-        assert updated["state"] == {
-            "local": 2,
-            "app:theme": "dark",
-            "app:count": 5,
-            "user:lang": "en",
-            "user:tier": "pro",
-        }
-        store.append_event(ev2)
-        assert [e["id"] for e in store.get_events("app-1", "user-1", "sess-1")] == ["ev-1", "ev-2"]
-        assert [e["id"] for e in store.get_events("app-1", "user-1", "sess-1", limit=1)] == ["ev-2"]
-        assert store.get_events("app-1", "user-1", "sess-1", limit=0) == []
-
-        with pytest.raises(ValueError, match="event_record scope"):
-            store.append_event_and_update_state(bad_ev, "app-1", "user-1", "sess-1", {})
-        with pytest.raises(ValueError, match=r"^Session not found: missing-sess$"):
-            store.append_event_and_update_state(missing_ev, "app-1", "user-1", "missing-sess", {})
-        with pytest.raises(ValueError, match="not found"):
-            store.append_event(missing_ev)
-
-        renewed = store.get_session("app-1", "user-1", "sess-1", renew_for=60)
-        assert renewed is not None
-        assert renewed["update_time"] >= updated["update_time"]
-        store.set_metadata("schema_ver", "1")
-        assert store.get_metadata("schema_ver") == "1"
-        store.delete_session("app-1", "other-user", "sess-1")
-        assert len(store.get_events("app-1", "user-1", "sess-1")) == 2
-        store.delete_session("app-1", "user-1", "sess-1")
-        assert store.get_session("app-1", "user-1", "sess-1") is None
-        assert store.get_events("app-1", "user-1", "sess-1") == []
-        cfg.close()
-        return
-
-    acfg = DuckDBAsyncConfig(database=":memory:duck_adk_sess_async", share_pool=False, extension_config=adk_ext)
-    astore = DuckDBAsyncADKStore(acfg)
-    assert await astore.get_session("app-1", "user-1", "sess-1") is None
-    assert await astore.list_sessions("app-1", "user-1") == []
-    assert await astore.get_events("app-1", "user-1", "sess-1") == []
-    assert await astore.get_app_state("app-1") is None
-    assert await astore.get_user_state("app-1", "user-1") is None
-    assert await astore.get_metadata("schema_ver") is None
-
-    await astore.create_tables()
-    created_a = await astore.create_session(
-        "sess-1",
-        "app-1",
-        "user-1",
-        {"local": 1},
-        app_state_delta={"app:theme": "dark"},
-        user_state_delta={"user:lang": "en"},
-    )
-    assert created_a["state"] == {"local": 1, "app:theme": "dark", "user:lang": "en"}
-    assert await astore.get_app_state("app-1") == {"app:theme": "dark"}
-    assert await astore.get_user_state("app-1", "user-1") == {"user:lang": "en"}
-
-    second_a = await astore.create_session("sess-2", "app-1", "user-1", {"local": 10})
-    assert second_a["state"] == {"local": 10, "app:theme": "dark", "user:lang": "en"}
-
-    updated_a = await astore.append_event_and_update_state(
-        ev1,
-        "app-1",
-        "user-1",
-        "sess-1",
-        {"local": 2},
-        app_state_delta={"app:count": 5},
-        user_state_delta={"user:tier": "pro"},
-    )
-    assert updated_a["state"] == {
-        "local": 2,
-        "app:theme": "dark",
-        "app:count": 5,
-        "user:lang": "en",
-        "user:tier": "pro",
-    }
-    await astore.append_event(ev2)
-    assert [e["id"] for e in await astore.get_events("app-1", "user-1", "sess-1")] == ["ev-1", "ev-2"]
-    assert [e["id"] for e in await astore.get_events("app-1", "user-1", "sess-1", limit=1)] == ["ev-2"]
-    assert await astore.get_events("app-1", "user-1", "sess-1", limit=0) == []
-
-    with pytest.raises(ValueError, match="event_record scope"):
-        await astore.append_event_and_update_state(bad_ev, "app-1", "user-1", "sess-1", {})
-    with pytest.raises(ValueError, match=r"^Session not found: missing-sess$"):
-        await astore.append_event_and_update_state(missing_ev, "app-1", "user-1", "missing-sess", {})
-    with pytest.raises(ValueError, match="not found"):
-        await astore.append_event(missing_ev)
-
-    renewed_a = await astore.get_session("app-1", "user-1", "sess-1", renew_for=60)
-    assert renewed_a is not None
-    assert renewed_a["update_time"] >= updated_a["update_time"]
-    await astore.set_metadata("schema_ver", "1")
-    assert await astore.get_metadata("schema_ver") == "1"
-    await astore.delete_session("app-1", "other-user", "sess-1")
-    assert len(await astore.get_events("app-1", "user-1", "sess-1")) == 2
-    await astore.delete_session("app-1", "user-1", "sess-1")
-    assert await astore.get_session("app-1", "user-1", "sess-1") is None
-    assert await astore.get_events("app-1", "user-1", "sess-1") == []
-    await acfg.close()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
-async def test_duckdb_adk_memory_vector_search_and_owner_scoped_delete(is_async_mode: bool) -> None:
-    """Verify DuckDB ADK memory SQL vector similarity ordering, ILIKE fallback, and owner-scoped deletes."""
-    adk_cfg: dict[str, Any] = {
-        "memory_table": "adk_memory_custom",
-        "enable_memory": True,
-        "enable_vector": True,
-        "vector_dimensions": 2,
-        "memory_max_results": 10,
-        "use_fts": False,
-        "fts_options": {"stemmer": "porter"},
-    }
-    now = datetime.now(UTC)
-    old_ts = now - timedelta(days=30)
-    entries: list[Any] = [
-        {
-            "id": "m1",
-            "session_id": "s1",
-            "app_name": "app-a",
-            "user_id": "u1",
-            "scope": "user",
-            "event_id": "e1",
-            "author": "user",
-            "timestamp": now,
-            "content_json": {"text": "duckdb migration checklist"},
-            "content_text": "duckdb migration checklist",
-            "metadata_json": {"tag": "db"},
-            "inserted_at": now,
-            "embedding": [0.1, 0.9],
-        },
-        {
-            "id": "m2",
-            "session_id": "s1",
-            "app_name": "app-a",
-            "user_id": "u2",
-            "scope": "user",
-            "event_id": "e2",
-            "author": "user",
-            "timestamp": now,
-            "content_json": {"text": "duckdb backup policy"},
-            "content_text": "duckdb backup policy",
-            "metadata_json": None,
-            "inserted_at": now,
-            "embedding": [0.9, 0.1],
-        },
-        {
-            "id": "m3",
-            "session_id": "s1",
-            "app_name": "app-b",
-            "user_id": "u1",
-            "scope": "app",
-            "event_id": "e3",
-            "author": "agent",
-            "timestamp": old_ts,
-            "content_json": {"text": "duckdb shared knowledge"},
-            "content_text": "duckdb shared knowledge",
-            "metadata_json": None,
-            "inserted_at": old_ts,
-            "embedding": [1.0, 0.0],
-        },
-        {
-            "id": "m4",
-            "session_id": "s2",
-            "app_name": "app-a",
-            "user_id": "u1",
-            "scope": "user",
-            "event_id": "e4",
-            "author": "user",
-            "timestamp": now,
-            "content_json": {"text": "duckdb connection pool"},
-            "content_text": "duckdb connection pool",
-            "metadata_json": None,
-            "inserted_at": now,
-            "embedding": [0.95, 0.05],
-        },
-    ]
-
-    if not is_async_mode:
-        cfg = DuckDBSyncConfig(
-            database=":memory:duck_adk_mem_sync",
-            share_pool=False,
-            extension_config={"adk": adk_cfg},
-        )
-        mem = DuckDBSyncADKMemoryStore(cfg)
-        assert mem.search_entries("duckdb", "app-a", "u1") == []
-        mem.create_tables()
-        assert mem.insert_memory_entries(entries) == 4
-        assert mem.insert_memory_entries([entries[0]]) == 0
-
-        hits = mem.search_entries("duckdb", "app-a", "u1", embedding=[1.0, 0.0])
-        assert [h["id"] for h in hits] == ["m4", "m1"]
-        assert mem.search_entries("duckdb", "app-a", "u1", scope_filter="app") == []
-
-        deleted = mem.delete_entries_by_session("s1", "app-a", "u1")
-        assert deleted == 1
-        assert [h["id"] for h in mem.search_entries("duckdb", "app-a", "u1")] == ["m4"]
-        assert [h["id"] for h in mem.search_entries("duckdb", "app-a", "u2")] == ["m2"]
-        assert [h["id"] for h in mem.search_entries("duckdb", "app-b", "u1")] == ["m3"]
-        assert mem.delete_entries_older_than(7, app_name="app-b") == 1
-        cfg.close()
-        return
-
-    acfg = DuckDBAsyncConfig(
-        database=":memory:duck_adk_mem_async",
-        share_pool=False,
-        extension_config={"adk": adk_cfg},
-    )
-    amem = DuckDBAsyncADKMemoryStore(acfg)
-    assert await amem.search_entries("duckdb", "app-a", "u1") == []
-    await amem.create_tables()
-    assert await amem.insert_memory_entries(entries) == 4
-    assert await amem.insert_memory_entries([entries[0]]) == 0
-
-    hits_a = await amem.search_entries("duckdb", "app-a", "u1", embedding=[1.0, 0.0])
-    assert [h["id"] for h in hits_a] == ["m4", "m1"]
-    assert await amem.search_entries("duckdb", "app-a", "u1", scope_filter="app") == []
-
-    deleted_a = await amem.delete_entries_by_session("s1", "app-a", "u1")
-    assert deleted_a == 1
-    assert [h["id"] for h in await amem.search_entries("duckdb", "app-a", "u1")] == ["m4"]
-    assert [h["id"] for h in await amem.search_entries("duckdb", "app-a", "u2")] == ["m2"]
-    assert [h["id"] for h in await amem.search_entries("duckdb", "app-b", "u1")] == ["m3"]
-    assert await amem.delete_entries_older_than(7, app_name="app-b") == 1
-    await acfg.close()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
-async def test_duckdb_adk_artifact_versioning_and_retention(is_async_mode: bool) -> None:
-    """Verify DuckDB ADK artifact versioning, ArtifactReference round-trip, key listing, and deletion."""
-    now = datetime.now(UTC)
-    old_ts = now - timedelta(days=10)
-    v0_record: Any = {
-        "app_name": "app-1",
-        "user_id": "user-1",
-        "session_id": "sess-1",
-        "filename": "report.json",
-        "version": 0,
-        "mime_type": "application/json",
-        "canonical_uri": "memory://artifacts/report_v0.json",
-        "custom_metadata": {"stage": "draft"},
-        "created_at": old_ts,
-    }
-    v1_ref = ArtifactReference(
-        uri="memory://artifacts/report_v1.json",
-        version=1,
-        content_type="application/json",
-        size=256,
-        updated=now,
-        signed_url="https://example.invalid/signed",
-    )
-    user_record: Any = {
-        "app_name": "app-1",
-        "user_id": "user-1",
-        "session_id": None,
-        "filename": "profile.txt",
-        "version": 0,
-        "mime_type": "text/plain",
-        "canonical_uri": "memory://artifacts/profile.txt",
-        "custom_metadata": None,
-        "created_at": now,
-    }
-
-    if not is_async_mode:
-        cfg = DuckDBSyncConfig(
-            database=":memory:duck_adk_art_sync",
-            share_pool=False,
-            extension_config={"adk": {"artifact_table": "adk_artifacts_custom"}},
-        )
-        art = DuckDBSyncADKArtifactStore(cfg)
-        assert art.get_artifact("app-1", "user-1", "report.json", session_id="sess-1") is None
-        art.create_table()
-        assert art.get_next_version("app-1", "user-1", "report.json", session_id="sess-1") == 0
-        art.insert_artifact(v0_record)
-        assert art.get_next_version("app-1", "user-1", "report.json", session_id="sess-1") == 1
-        art.insert_artifact_reference(
-            "app-1",
-            "user-1",
-            "report.json",
-            v1_ref,
-            session_id="sess-1",
-            custom_metadata={"stage": "final"},
-        )
-        art.insert_artifact(user_record)
-
-        latest = art.get_artifact("app-1", "user-1", "report.json", session_id="sess-1")
-        assert latest is not None
-        assert latest["version"] == 1
-        ref = art.get_artifact_reference("app-1", "user-1", "report.json", session_id="sess-1", version=1)
-        assert ref is not None
-        assert ref.uri == "memory://artifacts/report_v1.json"
-        assert ref.size == 256
-        assert art.list_artifact_keys("app-1", "user-1") == ["profile.txt"]
-        assert art.list_artifact_keys("app-1", "user-1", session_id="sess-1") == ["profile.txt", "report.json"]
-        assert [v["version"] for v in art.list_artifact_versions("app-1", "user-1", "report.json", "sess-1")] == [0, 1]
-
-        pruned = art.delete_artifacts_older_than(now - timedelta(days=1), app_name="app-1")
-        assert [p["version"] for p in pruned] == [0]
-        removed = art.delete_artifact("app-1", "user-1", "report.json", session_id="sess-1")
-        assert [r["version"] for r in removed] == [1]
-        assert art.get_artifact("app-1", "user-1", "report.json", session_id="sess-1") is None
-        cfg.close()
-        return
-
-    acfg = DuckDBAsyncConfig(
-        database=":memory:duck_adk_art_async",
-        share_pool=False,
-        extension_config={"adk": {"artifact_table": "adk_artifacts_custom"}},
-    )
-    aart = DuckDBAsyncADKArtifactStore(acfg)
-    assert await aart.get_artifact("app-1", "user-1", "report.json", session_id="sess-1") is None
-    await aart.create_table()
-    assert await aart.get_next_version("app-1", "user-1", "report.json", session_id="sess-1") == 0
-    await aart.insert_artifact(v0_record)
-    assert await aart.get_next_version("app-1", "user-1", "report.json", session_id="sess-1") == 1
-    await aart.insert_artifact_reference(
-        "app-1",
-        "user-1",
-        "report.json",
-        v1_ref,
-        session_id="sess-1",
-        custom_metadata={"stage": "final"},
-    )
-    await aart.insert_artifact(user_record)
-
-    latest_a = await aart.get_artifact("app-1", "user-1", "report.json", session_id="sess-1")
-    assert latest_a is not None
-    assert latest_a["version"] == 1
-    ref_a = await aart.get_artifact_reference("app-1", "user-1", "report.json", session_id="sess-1", version=1)
-    assert ref_a is not None
-    assert ref_a.uri == "memory://artifacts/report_v1.json"
-    assert ref_a.size == 256
-    assert await aart.list_artifact_keys("app-1", "user-1") == ["profile.txt"]
-    assert await aart.list_artifact_keys("app-1", "user-1", session_id="sess-1") == ["profile.txt", "report.json"]
-    assert [v["version"] for v in await aart.list_artifact_versions("app-1", "user-1", "report.json", "sess-1")] == [
-        0,
-        1,
-    ]
-
-    pruned_a = await aart.delete_artifacts_older_than(now - timedelta(days=1), app_name="app-1")
-    assert [p["version"] for p in pruned_a] == [0]
-    removed_a = await aart.delete_artifact("app-1", "user-1", "report.json", session_id="sess-1")
-    assert [r["version"] for r in removed_a] == [1]
-    assert await aart.get_artifact("app-1", "user-1", "report.json", session_id="sess-1") is None
-    await acfg.close()
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True])
 async def test_duckdb_reconcile_and_downgrade_live_stores(is_async_mode: bool) -> None:
@@ -1031,26 +561,21 @@ async def test_duckdb_add_extension_migrations_runner_integration(tmp_path: Path
             settings={"queue_table": "runner_events"},
             migration_mode="reconcile",
         )
-        cfg.add_extension_migrations(
-            "adk",
-            "vertebra.extensions.sqlspec:adapters/duckdb",
-            migration_mode="reconcile",
-        )
         try:
             commands = cfg.get_migration_commands()
-            assert [desc.name for desc in commands.extension_reconcilers] == ["litestar", "events", "adk"]
+            assert [desc.name for desc in commands.extension_reconcilers] == ["litestar", "events"]
             upgrade_res = commands.upgrade()
             if upgrade_res is not None:
                 await upgrade_res
             async with cfg.provide_session() as driver:
                 tables = {row["table_name"] for row in await driver.data_dictionary.get_tables(driver)}
-                assert {"runner_sessions", "runner_events", "adk_session", "adk_memory"} <= tables
+                assert {"runner_sessions", "runner_events"} <= tables
             downgrade_res = commands.downgrade("base")
             if downgrade_res is not None:
                 await downgrade_res
             async with cfg.provide_session() as driver:
                 tables_after = {row["table_name"] for row in await driver.data_dictionary.get_tables(driver)}
-                assert not ({"runner_sessions", "runner_events", "adk_session", "adk_memory"} & tables_after)
+                assert not ({"runner_sessions", "runner_events"} & tables_after)
         finally:
             await cfg.close()
         return
@@ -1071,22 +596,17 @@ async def test_duckdb_add_extension_migrations_runner_integration(tmp_path: Path
         settings={"queue_table": "runner_events"},
         migration_mode="reconcile",
     )
-    sync_cfg.add_extension_migrations(
-        "adk",
-        "vertebra.extensions.sqlspec:adapters/duckdb",
-        migration_mode="reconcile",
-    )
     try:
         commands = sync_cfg.get_migration_commands()
-        assert [desc.name for desc in commands.extension_reconcilers] == ["litestar", "events", "adk"]
+        assert [desc.name for desc in commands.extension_reconcilers] == ["litestar", "events"]
         commands.upgrade()
         with sync_cfg.provide_session() as driver:
             tables = {row["table_name"] for row in driver.data_dictionary.get_tables(driver)}
-            assert {"runner_sessions", "runner_events", "adk_session", "adk_memory"} <= tables
+            assert {"runner_sessions", "runner_events"} <= tables
         commands.downgrade("base")
         with sync_cfg.provide_session() as driver:
             tables_after = {row["table_name"] for row in driver.data_dictionary.get_tables(driver)}
-            assert not ({"runner_sessions", "runner_events", "adk_session", "adk_memory"} & tables_after)
+            assert not ({"runner_sessions", "runner_events"} & tables_after)
     finally:
         sync_cfg.close()
 
@@ -1129,55 +649,6 @@ def test_nested_msgspec_schema_and_builder_pushdown() -> None:
     outer_filter = parse_one("SELECT x FROM (SELECT x + 1 AS x FROM (SELECT 1 AS x)) WHERE x = 1")
     inner_filter = parse_one("SELECT x FROM (SELECT x + 1 AS x FROM (SELECT 1 AS x) WHERE x = 1)")
     assert hash_optimized_expression(outer_filter, "duckdb") != hash_optimized_expression(inner_filter, "duckdb")
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
-async def test_duckdb_adk_upsert_app_and_user_state_round_trip(is_async_mode: bool) -> None:
-    """Real DuckDB sync and async ADK stores round-trip upsert_app_state and upsert_user_state."""
-    if not is_async_mode:
-        cfg = DuckDBSyncConfig(database=":memory:duck_adk_upsert_sync", share_pool=False)
-        store = DuckDBSyncADKStore(cfg)
-        try:
-            app_sql, app_params = store._upsert_app_state_sql_and_params("app-1", {"k": 1})
-            user_sql, user_params = store._upsert_user_state_sql_and_params("app-1", "u-1", {"u": 1})
-            assert app_sql.count("?") == len(app_params) == 3
-            assert user_sql.count("?") == len(user_params) == 4
-
-            store.create_tables()
-            store.upsert_app_state("app-1", {"theme": "dark", "v": 1})
-            assert store.get_app_state("app-1") == {"theme": "dark", "v": 1}
-            store.upsert_app_state("app-1", {"theme": "light", "v": 2})
-            assert store.get_app_state("app-1") == {"theme": "light", "v": 2}
-
-            store.upsert_user_state("app-1", "user-1", {"lang": "en", "tier": "free"})
-            assert store.get_user_state("app-1", "user-1") == {"lang": "en", "tier": "free"}
-            store.upsert_user_state("app-1", "user-1", {"lang": "fr", "tier": "pro"})
-            assert store.get_user_state("app-1", "user-1") == {"lang": "fr", "tier": "pro"}
-        finally:
-            cfg.close()
-        return
-
-    acfg = DuckDBAsyncConfig(database=":memory:duck_adk_upsert_async", share_pool=False)
-    astore = DuckDBAsyncADKStore(acfg)
-    try:
-        app_sql, app_params = astore._upsert_app_state_sql_and_params("app-1", {"k": 1})
-        user_sql, user_params = astore._upsert_user_state_sql_and_params("app-1", "u-1", {"u": 1})
-        assert app_sql.count("?") == len(app_params) == 3
-        assert user_sql.count("?") == len(user_params) == 4
-
-        await astore.create_tables()
-        await astore.upsert_app_state("app-1", {"theme": "dark", "v": 1})
-        assert await astore.get_app_state("app-1") == {"theme": "dark", "v": 1}
-        await astore.upsert_app_state("app-1", {"theme": "light", "v": 2})
-        assert await astore.get_app_state("app-1") == {"theme": "light", "v": 2}
-
-        await astore.upsert_user_state("app-1", "user-1", {"lang": "en", "tier": "free"})
-        assert await astore.get_user_state("app-1", "user-1") == {"lang": "en", "tier": "free"}
-        await astore.upsert_user_state("app-1", "user-1", {"lang": "fr", "tier": "pro"})
-        assert await astore.get_user_state("app-1", "user-1") == {"lang": "fr", "tier": "pro"}
-    finally:
-        await acfg.close()
 
 
 @pytest.mark.anyio
@@ -1332,108 +803,6 @@ async def test_duckdb_connection_sql_reset_stages_surface_and_chain_errors(is_as
     with pytest.raises(RuntimeError, match="duckdb async baseline boom"):
         async with bad_async_baseline_cfg.provide_connection():
             pass
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
-async def test_duckdb_adk_memory_ilike_wildcard_escaping(is_async_mode: bool) -> None:
-    """DuckDB non-FTS ADK memory ILIKE escapes %, _, and \\ with ESCAPE '\\' and matches literally."""
-    adk_ext: dict[str, Any] = {"memory_use_fts": False, "enable_vector": False}
-    now = datetime.now(UTC)
-    entries: list[Any] = [
-        {
-            "id": "dk-1",
-            "session_id": "s1",
-            "app_name": "app",
-            "user_id": "u1",
-            "scope": "user",
-            "event_id": "e1",
-            "author": "user",
-            "timestamp": now,
-            "content_json": {"text": "rate 100% done"},
-            "content_text": "rate 100% done",
-            "metadata_json": None,
-            "inserted_at": now,
-            "embedding": None,
-        },
-        {
-            "id": "dk-2",
-            "session_id": "s1",
-            "app_name": "app",
-            "user_id": "u1",
-            "scope": "user",
-            "event_id": "e2",
-            "author": "user",
-            "timestamp": now,
-            "content_json": {"text": "rate 1000 done"},
-            "content_text": "rate 1000 done",
-            "metadata_json": None,
-            "inserted_at": now,
-            "embedding": None,
-        },
-        {
-            "id": "dk-3",
-            "session_id": "s1",
-            "app_name": "app",
-            "user_id": "u1",
-            "scope": "user",
-            "event_id": "e3",
-            "author": "user",
-            "timestamp": now,
-            "content_json": {"text": "literal 100%_A\\b match"},
-            "content_text": "literal 100%_A\\b match",
-            "metadata_json": None,
-            "inserted_at": now,
-            "embedding": None,
-        },
-        {
-            "id": "dk-4",
-            "session_id": "s1",
-            "app_name": "app",
-            "user_id": "u1",
-            "scope": "user",
-            "event_id": "e4",
-            "author": "user",
-            "timestamp": now,
-            "content_json": {"text": "literal 1000xa\\b miss"},
-            "content_text": "literal 1000xa\\b miss",
-            "metadata_json": None,
-            "inserted_at": now,
-            "embedding": None,
-        },
-    ]
-
-    if is_async_mode:
-        cfg_async = DuckDBAsyncConfig(database=":memory:", share_pool=False, extension_config={"adk": adk_ext})
-        try:
-            store_async = DuckDBAsyncADKMemoryStore(cfg_async)
-            sql, params = store_async._ilike_search_sql_and_params("100%_a\\b", "app", "u1", "user", 10)
-            assert "content_text ILIKE ? ESCAPE '\\'" in sql
-            assert params == ("app", "u1", "%100\\%\\_a\\\\b%", 10)
-
-            await store_async.create_tables()
-            await store_async.insert_memory_entries(entries)
-            pct_hits = await store_async.search_entries("100%", "app", "u1")
-            combo_hits = await store_async.search_entries("100%_a\\b", "app", "u1")
-        finally:
-            await cfg_async.close()
-    else:
-        cfg_sync = DuckDBSyncConfig(database=":memory:", share_pool=False, extension_config={"adk": adk_ext})
-        try:
-            store_sync = DuckDBSyncADKMemoryStore(cfg_sync)
-            sql, params = store_sync._ilike_search_sql_and_params("100%_a\\b", "app", "u1", "user", 10)
-            assert "content_text ILIKE ? ESCAPE '\\'" in sql
-            assert params == ("app", "u1", "%100\\%\\_a\\\\b%", 10)
-
-            store_sync.create_tables()
-            store_sync.insert_memory_entries(entries)
-            pct_hits = store_sync.search_entries("100%", "app", "u1")
-            combo_hits = store_sync.search_entries("100%_a\\b", "app", "u1")
-        finally:
-            cfg_sync.close()
-
-    assert {hit["id"] for hit in pct_hits} == {"dk-1", "dk-3"}
-    assert [hit["id"] for hit in combo_hits] == ["dk-3"]
 
 
 @pytest.mark.anyio

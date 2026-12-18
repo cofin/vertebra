@@ -93,7 +93,6 @@ __all__ = (
     "oracle_row_value",
     "oracle_table_feature_clause",
     "oracle_table_ref",
-    "sanitize_oracle_text_query",
     "validate_oracle_table_name",
     "validate_sessionless_execution_options",
     "validate_sessionless_transaction_args",
@@ -106,7 +105,6 @@ ORACLE_INDEX_NOT_FOUND_ERROR: Final[int] = 1418
 ORACLE_SESSIONLESS_TXN_ID_MAX_BYTES: Final[int] = 64
 
 _ORACLE_INDEX_SANITIZE_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_]")
-_ORACLE_WORD_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_]+")
 
 
 class OracleVersionCache:
@@ -417,15 +415,6 @@ def oracle_table_feature_clause(settings: Mapping[str, Any] | None) -> str:
     if isinstance(table_options, str) and table_options.strip():
         clauses.append(table_options.strip())
     return (" " + " ".join(clauses)) if clauses else ""
-
-
-def sanitize_oracle_text_query(query: str, *, operator: str = "ACCUM") -> str:
-    """Sanitize raw user text into safe Oracle Text `CONTAINS` search expressions."""
-    tokens = [token for token in _ORACLE_WORD_TOKEN_RE.findall(query) if token]
-    if not tokens:
-        return ""
-    joiner = f" {operator.upper()} "
-    return joiner.join(tokens)
 
 
 class OracleSessionContextConfig:

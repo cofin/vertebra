@@ -15,15 +15,6 @@ if TYPE_CHECKING:
         MSSQLSyncConnectionContext,
         MSSQLSyncSessionContext,
     )
-    from vertebra.extensions.sqlspec.adapters.mssql.adk import (
-        MSSQLADKConfig,
-        MSSQLAsyncADKArtifactStore,
-        MSSQLAsyncADKMemoryStore,
-        MSSQLAsyncADKStore,
-        MSSQLSyncADKArtifactStore,
-        MSSQLSyncADKMemoryStore,
-        MSSQLSyncADKStore,
-    )
     from vertebra.extensions.sqlspec.adapters.mssql.config import MSSQLAsyncConfig, MSSQLSyncConfig
     from vertebra.extensions.sqlspec.adapters.mssql.core import (
         build_connection_config,
@@ -43,10 +34,6 @@ if TYPE_CHECKING:
 
 __all__ = (
     "AzureEntraTokenProvider",
-    "MSSQLADKConfig",
-    "MSSQLAsyncADKArtifactStore",
-    "MSSQLAsyncADKMemoryStore",
-    "MSSQLAsyncADKStore",
     "MSSQLAsyncConfig",
     "MSSQLAsyncConnectionContext",
     "MSSQLAsyncDataDictionary",
@@ -57,9 +44,6 @@ __all__ = (
     "MSSQLEventQueueStore",
     "MSSQLLitestarStore",
     "MSSQLPoolParams",
-    "MSSQLSyncADKArtifactStore",
-    "MSSQLSyncADKMemoryStore",
-    "MSSQLSyncADKStore",
     "MSSQLSyncConfig",
     "MSSQLSyncConnectionContext",
     "MSSQLSyncDataDictionary",
@@ -75,10 +59,6 @@ __all__ = (
 
 _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
     "AzureEntraTokenProvider": ("vertebra.db.cloud", "AzureEntraTokenProvider"),
-    "MSSQLADKConfig": ("vertebra.extensions.sqlspec.adapters.mssql.adk", "MSSQLADKConfig"),
-    "MSSQLAsyncADKArtifactStore": ("vertebra.extensions.sqlspec.adapters.mssql.adk", "MSSQLAsyncADKArtifactStore"),
-    "MSSQLAsyncADKMemoryStore": ("vertebra.extensions.sqlspec.adapters.mssql.adk", "MSSQLAsyncADKMemoryStore"),
-    "MSSQLAsyncADKStore": ("vertebra.extensions.sqlspec.adapters.mssql.adk", "MSSQLAsyncADKStore"),
     "MSSQLAsyncConfig": ("vertebra.extensions.sqlspec.adapters.mssql.config", "MSSQLAsyncConfig"),
     "MSSQLAsyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.mssql._typing",
@@ -98,9 +78,6 @@ _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
     "MSSQLEventQueueStore": ("vertebra.extensions.sqlspec.adapters.mssql.events", "MSSQLEventQueueStore"),
     "MSSQLLitestarStore": ("vertebra.extensions.sqlspec.adapters.mssql.litestar", "MSSQLLitestarStore"),
     "MSSQLPoolParams": ("vertebra.extensions.sqlspec.adapters.mssql._typing", "MSSQLPoolParams"),
-    "MSSQLSyncADKArtifactStore": ("vertebra.extensions.sqlspec.adapters.mssql.adk", "MSSQLSyncADKArtifactStore"),
-    "MSSQLSyncADKMemoryStore": ("vertebra.extensions.sqlspec.adapters.mssql.adk", "MSSQLSyncADKMemoryStore"),
-    "MSSQLSyncADKStore": ("vertebra.extensions.sqlspec.adapters.mssql.adk", "MSSQLSyncADKStore"),
     "MSSQLSyncConfig": ("vertebra.extensions.sqlspec.adapters.mssql.config", "MSSQLSyncConfig"),
     "MSSQLSyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.mssql._typing",

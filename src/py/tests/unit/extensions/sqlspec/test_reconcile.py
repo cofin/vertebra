@@ -236,7 +236,7 @@ class _RecordingAsyncMigrationDriver(AsyncDriverAdapterBase):
     ],
 )
 async def test_postgres_and_oracle_reconcile_roundtrip_sync_and_async(engine: str, is_async: bool) -> None:
-    """Verify reconcile() and downgrade()/down() round-trips across Litestar, Events, and ADK."""
+    """Verify reconcile() and downgrade()/down() round-trips across Litestar and Events."""
     reconciler = postgres_reconcile if engine == "postgres" else oracle_reconcile
 
     def _make_cfg(ext_cfg: dict[str, Any]) -> Any:
@@ -368,20 +368,10 @@ async def test_postgres_and_oracle_reconcile_roundtrip_sync_and_async(engine: st
         with pytest.raises(MigrationError, match="DBMS_AQADM"):
             await _run(reconciler.reconcile, MigrationContext(config=aq_cfg, driver=priv_driver))
 
-    adk_cfg = _make_cfg({"adk": {"enable_sessions": True, "enable_memory": True}})
-    adk_driver = _make_driver()
-    await _run(reconciler.reconcile, MigrationContext(config=adk_cfg, driver=adk_driver))
-    assert any("adk_session" in stmt for stmt in adk_driver.scripts)
-    assert any("adk_memory" in stmt for stmt in adk_driver.scripts)
-    await _run(reconciler.downgrade, MigrationContext(config=adk_cfg, driver=adk_driver))
-    drop_scripts = [stmt for stmt in adk_driver.scripts if "DROP TABLE" in stmt]
-    assert len(drop_scripts) >= 6
-    assert "adk_memory" in drop_scripts[0]
-
 
 @pytest.mark.parametrize("engine", ["postgres", "oracle"])
 def test_reconcile_module_isolation_and_error_semantics(engine: str) -> None:
-    """Importing reconcile.py and running Litestar/Events never imports ADK stores or google.adk, and validates inputs."""
+    """Importing reconcile.py stays lazy on Litestar until reconciled and validates MigrationContext inputs."""
     cfg_cls_name = "PostgresSyncConfig" if engine == "postgres" else "OracleSyncConfig"
     dsn_literal = repr(
         "postgresql://localhost:5432/app" if engine == "postgres" else "oracle://scott:tiger@localhost:1521/FREEPDB1"
@@ -393,8 +383,7 @@ def test_reconcile_module_isolation_and_error_semantics(engine: str) -> None:
         "from sqlspec.driver import SyncDriverAdapterBase\n"
         "from sqlspec.migrations.context import MigrationContext\n"
         f"from vertebra.extensions.sqlspec.adapters.{engine} import {cfg_cls_name}\n"
-        "assert 'google.adk' not in sys.modules\n"
-        f"assert 'vertebra.extensions.sqlspec.adapters.{engine}.adk' not in sys.modules\n"
+        "assert 'litestar' not in sys.modules\n"
         "class _DD:\n"
         "    def get_tables(self, _d, *, schema=None): return []\n"
         "    def get_columns(self, _d, _t, *, schema=None): return []\n"
@@ -417,10 +406,9 @@ def test_reconcile_module_isolation_and_error_semantics(engine: str) -> None:
         "    def execute_script(self, _s): pass\n"
         "    def execute(self, _s, _p=None): pass\n"
         "    def select(self, _s, _p=None): return []\n"
-        f"cfg = {cfg_cls_name}(dsn={dsn_literal}, share_pool=False, extension_config={{'litestar': {{}}, 'events': {{'backend': 'poll_queue'}}}})\n"
+        f"cfg = {cfg_cls_name}(dsn={dsn_literal}, share_pool=False, extension_config={{'events': {{'backend': 'poll_queue'}}}})\n"
         "rec.reconcile(MigrationContext(config=cfg, driver=_Drv()))\n"
-        "assert 'google.adk' not in sys.modules\n"
-        f"assert 'vertebra.extensions.sqlspec.adapters.{engine}.adk' not in sys.modules\n"
+        "assert 'litestar' not in sys.modules\n"
         "print('ISOLATED_OK')\n"
     )
     proc = subprocess.run(

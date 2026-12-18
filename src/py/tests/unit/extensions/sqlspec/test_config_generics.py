@@ -434,8 +434,8 @@ def test_sqlspec_typing_and_adapter_exports(adapter_name: str, prefix: str) -> N
         assert getattr(adapters_pkg, name) is expected_obj
 
 
-def test_sqlspec_lazy_typing_exports_do_not_import_adk_or_pyarrow() -> None:
-    """Verify accessing _typing exports on sqlspec and sqlspec.adapters does not eagerly import pyarrow or adk."""
+def test_sqlspec_lazy_typing_exports_do_not_import_pyarrow() -> None:
+    """Verify accessing _typing exports on sqlspec and sqlspec.adapters does not eagerly import pyarrow."""
     script = """
 import sys
 import vertebra.extensions.sqlspec as sqlspec_pkg
@@ -456,7 +456,6 @@ for name in (
     assert getattr(sqlspec_pkg, name) is getattr(adapters_pkg, name)
 
 assert "pyarrow" not in sys.modules
-assert "google.adk" not in sys.modules
 """
     proc = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
     assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

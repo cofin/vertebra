@@ -50,7 +50,6 @@ __all__ = (
     "POSTGRES_JSON_FALLBACK",
     "build_postgres_statement_config",
     "compile_postgres_numeric_transport",
-    "escape_pg_literal",
     "is_pg_table_missing",
     "is_pg_unique_violation",
     "map_native_database_exception",
@@ -63,7 +62,6 @@ __all__ = (
     "pg_json_loads",
     "pg_row_value",
     "pg_table_ref",
-    "pg_vector_literal",
     "postgres_storage_params_sql",
     "validate_pg_table_name",
 )
@@ -106,11 +104,6 @@ def pg_index_name(prefix: str, table_name: str, suffix: str) -> str:
     raw = f"{prefix}_{bare}_{suffix}"
     clean = _PG_INDEX_SANITIZE_RE.sub("_", raw)
     return clean[:63]
-
-
-def escape_pg_literal(value: str) -> str:
-    """Escape single quotes inside a PostgreSQL string literal."""
-    return value.replace("'", "''")
 
 
 def map_native_database_exception(exc: BaseException) -> Exception | None:
@@ -312,12 +305,6 @@ def pg_json_loads(value: Any, *, deserializer: Any = None) -> Any:
     if deserializer is not None:
         return deserializer(raw)
     return decode_json(raw)
-
-
-def pg_vector_literal(embedding: Sequence[float]) -> str:
-    """Format a dense float sequence as a PostgreSQL pgvector text literal (`[v1,v2,...]`)."""
-    coords = ",".join(repr(float(value)) for value in embedding)
-    return f"[{coords}]"
 
 
 def postgres_storage_params_sql(

@@ -36,7 +36,6 @@ __all__ = (
     "build_statement_config",
     "coerce_table_registrations",
     "datafusion_ensure_utc",
-    "datafusion_json_dict",
     "datafusion_row_value",
     "default_statement_config",
     "driver_profile",
@@ -228,20 +227,6 @@ def datafusion_ensure_utc(value: datetime | str) -> datetime:
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)
-
-
-def datafusion_json_dict(raw: Any, deserializer: Callable[[str], Any] = decode_json) -> dict[str, Any]:
-    """Decode a DataFusion JSON column payload into a dictionary."""
-    if raw is None:
-        return {}
-    if isinstance(raw, Mapping):
-        return dict(raw)
-    if isinstance(raw, (bytes, bytearray, memoryview)):
-        raw = bytes(raw).decode("utf-8")
-    if not isinstance(raw, str) or not raw:
-        return {}
-    parsed = deserializer(raw)
-    return dict(parsed) if isinstance(parsed, Mapping) else {}
 
 
 def datafusion_row_value(row: Any, column: str, index: int = 0) -> Any:

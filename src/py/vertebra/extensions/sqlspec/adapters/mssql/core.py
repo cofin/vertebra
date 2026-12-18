@@ -1,10 +1,9 @@
 """SQL Server (T-SQL) SQLSpec core statement compilation, coercion, and error helpers."""
 
-import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
-from typing import Any, Final, Literal
+from typing import Any, Final
 from urllib.parse import parse_qsl, urlparse
 
 from sqlspec.core import (
@@ -41,31 +40,23 @@ from vertebra.db.rls import TenantPredicate, TenantScopeConfig
 from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
-from vertebra.utils.text import validate_identifier
 
 __all__ = (
     "MSSQL_TABLE_NOT_FOUND_ERROR",
     "build_connection_config",
-    "build_mssql_scope_where",
     "build_session_context_sql",
     "build_statement_config",
     "build_tenant_predicate_sql",
-    "cosine_similarity",
     "default_statement_config",
     "driver_profile",
-    "escape_mssql_like",
     "escape_sql_literal",
     "extract_mssql_error_number",
     "extract_mssql_sqlstate",
     "is_mssql_table_missing",
     "map_mssql_exception",
-    "mssql_constraint_ref",
     "mssql_ensure_utc",
-    "mssql_json_dict",
     "mssql_row_value",
     "mssql_table_ref",
-    "mssql_vector_distance_sql",
-    "mssql_vector_literal",
     "quote_bracket_identifier",
     "rewrite_mssql_placeholders",
     "split_schema_and_table",
@@ -73,7 +64,6 @@ __all__ = (
 
 MSSQL_TABLE_NOT_FOUND_ERROR: Final[int] = 208
 _MAX_SESSION_CONTEXT_KEY_LEN: Final[int] = 128
-_VECTOR_DISTANCE_METRICS: Final[frozenset[str]] = frozenset({"cosine", "euclidean", "dot"})
 _DEFAULT_TENANT_SCOPE: Final[TenantScopeConfig] = TenantScopeConfig()
 
 
@@ -154,12 +144,6 @@ def mssql_table_ref(table_name: str, *, default_schema: str = "dbo") -> str:
     return f"{quote_bracket_identifier(schema_name)}.{quote_bracket_identifier(bare_table)}"
 
 
-def mssql_constraint_ref(prefix: str, table_name: str, suffix: str) -> str:
-    """Build a deterministic bracket-quoted T-SQL constraint identifier."""
-    _, bare_table = split_schema_and_table(table_name)
-    return quote_bracket_identifier(f"{prefix}_{bare_table}_{suffix}")
-
-
 def mssql_row_value(row: Any, key: str, index: int = 0) -> Any:
     """Extract a field from a dict-like or sequence-like row preserving SQL Server casing differences."""
     if isinstance(row, Mapping):
@@ -176,27 +160,6 @@ def mssql_row_value(row: Any, key: str, index: int = 0) -> Any:
     if isinstance(row, (list, tuple)) and len(row) > index:
         return row[index]
     return getattr(row, key, None)
-
-
-def mssql_json_dict(value: Any, *, deserializer: Callable[[str], Any] = decode_json) -> dict[str, Any]:
-    """Decode a JSON string, bytes, or dict payload from SQL Server into a `dict[str, Any]`."""
-    if value is None:
-        return {}
-    if isinstance(value, Mapping):
-        return dict(value)
-    if isinstance(value, bytearray):
-        value = bytes(value)
-    if isinstance(value, memoryview):
-        value = value.tobytes()
-    if isinstance(value, bytes):
-        value = value.decode("utf-8")
-    if isinstance(value, str):
-        stripped = value.strip()
-        if not stripped:
-            return {}
-        decoded = deserializer(stripped)
-        return dict(decoded) if isinstance(decoded, Mapping) else {}
-    return {}
 
 
 def mssql_ensure_utc(value: Any) -> datetime:
@@ -297,24 +260,6 @@ def map_mssql_exception(exc: BaseException) -> SQLSpecError | None:
     return None
 
 
-def build_mssql_scope_where(
-    app_name: str,
-    user_id: str,
-    scope_filter: Literal["all", "user", "app"],
-) -> tuple[str, tuple[Any, ...]]:
-    """Build SQL Server memory scope filter predicate and ordered positional bind values."""
-    if scope_filter == "all":
-        return "app_name = ? AND ((scope = N'user' AND user_id = ?) OR scope = N'app')", (app_name, user_id)
-    if scope_filter == "user":
-        return "app_name = ? AND scope = N'user' AND user_id = ?", (app_name, user_id)
-    return "app_name = ? AND scope = N'app'", (app_name,)
-
-
-def escape_mssql_like(value: str) -> str:
-    """Escape wildcard characters for T-SQL `LIKE ... ESCAPE N'\\\\'` queries."""
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_").replace("[", "\\[")
-
-
 def _validate_session_context_key(setting_name: str) -> str:
     """Validate a SQL Server ``sp_set_session_context`` key against length, emptiness, and NUL bytes."""
     if (
@@ -356,82 +301,6 @@ def build_tenant_predicate_sql(
     if predicate.config.parameter_cast:
         session_expr = f"CAST({session_expr} AS {predicate.config.parameter_cast})"
     return f"{predicate.column_reference()} = {session_expr}"
-
-
-def mssql_vector_literal(embedding: Sequence[float]) -> str:
-    """Format a finite numeric float sequence as a SQL Server ``VECTOR`` JSON array literal."""
-    if isinstance(embedding, (str, bytes, bytearray)) or len(embedding) == 0:
-        msg = "MSSQL vector embedding must be a non-empty sequence of finite numbers"
-        raise ImproperConfigurationError(msg)
-    values: list[float] = []
-    for raw in embedding:
-        if isinstance(raw, bool):
-            msg = f"MSSQL vector embedding element must be a finite number, got {raw!r}"
-            raise ImproperConfigurationError(msg)
-        try:
-            val = float(raw)
-        except (TypeError, ValueError) as exc:
-            msg = f"MSSQL vector embedding element must be a finite number, got {raw!r}"
-            raise ImproperConfigurationError(msg) from exc
-        if not math.isfinite(val):
-            msg = f"MSSQL vector embedding element must be finite, got {raw!r}"
-            raise ImproperConfigurationError(msg)
-        values.append(val)
-    return encode_json(values)
-
-
-def mssql_vector_distance_sql(
-    column: str,
-    placeholder: str = "?",
-    *,
-    metric: Literal["cosine", "euclidean", "dot"] = "cosine",
-    dimensions: int | None = None,
-) -> str:
-    """Build a SQL Server 2025 ``VECTOR_DISTANCE`` expression with validated column, metric, and type."""
-    cleaned_col = column.strip()
-    parts = split_qualified_identifier(cleaned_col, quote_chars='"', allow_bracket_quotes=True) if cleaned_col else []
-    if not parts or any(not part for part in parts):
-        msg = f"Invalid SQL Server vector column identifier: {column!r}"
-        raise ImproperConfigurationError(msg)
-    for part in parts:
-        try:
-            validate_identifier(part, "column", allow_dots=False)
-        except ValueError as exc:
-            raise ImproperConfigurationError(str(exc)) from exc
-
-    cleaned_placeholder = placeholder.strip()
-    if not cleaned_placeholder:
-        msg = "MSSQL vector distance placeholder must not be empty"
-        raise ImproperConfigurationError(msg)
-
-    normalized_metric = metric.strip().lower()
-    if normalized_metric not in _VECTOR_DISTANCE_METRICS:
-        msg = f"Unsupported SQL Server vector distance metric: {metric!r}; expected 'cosine', 'euclidean', or 'dot'"
-        raise ImproperConfigurationError(msg)
-
-    if dimensions is not None:
-        if isinstance(dimensions, bool) or dimensions <= 0:
-            msg = f"SQL Server vector dimensions must be a positive integer, got {dimensions!r}"
-            raise ImproperConfigurationError(msg)
-        vector_type = f"VECTOR({dimensions})"
-    else:
-        vector_type = "VECTOR"
-    return f"VECTOR_DISTANCE('{normalized_metric}', {cleaned_col}, CAST({cleaned_placeholder} AS {vector_type}))"
-
-
-def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
-    """Compute cosine similarity between two equal-length float vectors."""
-    if len(left) != len(right) or not left:
-        return 0.0
-    dot = 0.0
-    norm_left = 0.0
-    norm_right = 0.0
-    for a, b in zip(left, right, strict=False):
-        dot += a * b
-        norm_left += a * a
-        norm_right += b * b
-    denom = math.sqrt(norm_left) * math.sqrt(norm_right)
-    return dot / denom if denom > 0.0 else 0.0
 
 
 def build_connection_config(

@@ -14,15 +14,6 @@ if TYPE_CHECKING:
         SybaseSyncConnectionContext,
         SybaseSyncSessionContext,
     )
-    from vertebra.extensions.sqlspec.adapters.sybase.adk import (
-        SybaseADKConfig,
-        SybaseAsyncADKArtifactStore,
-        SybaseAsyncADKMemoryStore,
-        SybaseAsyncADKStore,
-        SybaseSyncADKArtifactStore,
-        SybaseSyncADKMemoryStore,
-        SybaseSyncADKStore,
-    )
     from vertebra.extensions.sqlspec.adapters.sybase.config import SybaseAsyncConfig, SybaseSyncConfig
     from vertebra.extensions.sqlspec.adapters.sybase.core import (
         build_connection_config,
@@ -44,10 +35,6 @@ if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.sybase.litestar import SybaseLitestarStore
 
 __all__ = (
-    "SybaseADKConfig",
-    "SybaseAsyncADKArtifactStore",
-    "SybaseAsyncADKMemoryStore",
-    "SybaseAsyncADKStore",
     "SybaseAsyncConfig",
     "SybaseAsyncConnectionContext",
     "SybaseAsyncDataDictionary",
@@ -58,9 +45,6 @@ __all__ = (
     "SybaseEventQueueStore",
     "SybaseLitestarStore",
     "SybasePoolParams",
-    "SybaseSyncADKArtifactStore",
-    "SybaseSyncADKMemoryStore",
-    "SybaseSyncADKStore",
     "SybaseSyncConfig",
     "SybaseSyncConnectionContext",
     "SybaseSyncDataDictionary",
@@ -78,10 +62,6 @@ __all__ = (
 )
 
 _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
-    "SybaseADKConfig": ("vertebra.extensions.sqlspec.adapters.sybase.adk", "SybaseADKConfig"),
-    "SybaseAsyncADKArtifactStore": ("vertebra.extensions.sqlspec.adapters.sybase.adk", "SybaseAsyncADKArtifactStore"),
-    "SybaseAsyncADKMemoryStore": ("vertebra.extensions.sqlspec.adapters.sybase.adk", "SybaseAsyncADKMemoryStore"),
-    "SybaseAsyncADKStore": ("vertebra.extensions.sqlspec.adapters.sybase.adk", "SybaseAsyncADKStore"),
     "SybaseAsyncConfig": ("vertebra.extensions.sqlspec.adapters.sybase.config", "SybaseAsyncConfig"),
     "SybaseAsyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.sybase._typing",
@@ -101,9 +81,6 @@ _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
     "SybaseEventQueueStore": ("vertebra.extensions.sqlspec.adapters.sybase.events", "SybaseEventQueueStore"),
     "SybaseLitestarStore": ("vertebra.extensions.sqlspec.adapters.sybase.litestar", "SybaseLitestarStore"),
     "SybasePoolParams": ("vertebra.extensions.sqlspec.adapters.sybase._typing", "SybasePoolParams"),
-    "SybaseSyncADKArtifactStore": ("vertebra.extensions.sqlspec.adapters.sybase.adk", "SybaseSyncADKArtifactStore"),
-    "SybaseSyncADKMemoryStore": ("vertebra.extensions.sqlspec.adapters.sybase.adk", "SybaseSyncADKMemoryStore"),
-    "SybaseSyncADKStore": ("vertebra.extensions.sqlspec.adapters.sybase.adk", "SybaseSyncADKStore"),
     "SybaseSyncConfig": ("vertebra.extensions.sqlspec.adapters.sybase.config", "SybaseSyncConfig"),
     "SybaseSyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.sybase._typing",

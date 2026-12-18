@@ -1,4 +1,4 @@
-"""Apache DataFusion extension schema reconciler for Litestar, Events, and ADK stores."""
+"""Apache DataFusion extension schema reconciler for Litestar and Events stores."""
 
 from vertebra.extensions.sqlspec.reconcile import AdapterReconcilerSpec, make_adapter_reconciler
 

@@ -53,7 +53,6 @@ from vertebra.extensions.sqlspec.adapters.databricks.core import (
     build_connection_config,
     build_statement_config,
     databricks_ensure_utc,
-    databricks_json_dict,
     databricks_row_value,
     default_statement_config,
     driver_profile,
@@ -61,7 +60,6 @@ from vertebra.extensions.sqlspec.adapters.databricks.core import (
     map_databricks_exception,
     qualify_databricks_table,
     quote_databricks_identifier,
-    resolve_storage_backend,
     split_databricks_table_name,
 )
 from vertebra.extensions.sqlspec.adapters.databricks.data_dictionary import (
@@ -96,17 +94,6 @@ class _ErrorWithMeta(Exception):
         super().__init__(message)
         self.status_code = status_code
         self.error_class = error_class
-
-
-class _FakeStorageBackend:
-    """Minimal storage backend double exposing synchronous read/write hooks."""
-
-    def read_bytes_sync(self, key: str) -> bytes:
-        _ = key
-        return b""
-
-    def write_bytes_sync(self, key: str, data: bytes) -> None:
-        _ = key, data
 
 
 class _DatabricksSyncConnDouble(RecordingSyncConn):
@@ -375,7 +362,7 @@ def test_databricks_quote_identifier_rejects_invalid(bad_ident: str) -> None:
 
 
 def test_databricks_identifier_value_and_storage_helpers() -> None:
-    """Verify quoting, table qualification, UTC coercion, JSON decoding, row extraction, and storage resolution."""
+    """Verify quoting, table qualification, UTC coercion, row extraction, and missing table checks."""
     assert quote_databricks_identifier("main.analytics.my`tbl") == "`main`.`analytics`.`my``tbl`"
 
     cfg = DatabricksConfig(host="ws.example.com", warehouse_id="wh1", catalog="main", schema="analytics")
@@ -391,12 +378,6 @@ def test_databricks_identifier_value_and_storage_helpers() -> None:
     assert databricks_ensure_utc(offset_dt) == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
     assert databricks_ensure_utc("2026-01-02T03:04:05Z") == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
-    assert databricks_json_dict(None) == {}
-    assert databricks_json_dict({"a": 1}) == {"a": 1}
-    assert databricks_json_dict(b'{"k": "v"}') == {"k": "v"}
-    assert databricks_json_dict('{"n": 2}') == {"n": 2}
-    assert databricks_json_dict("   ") == {}
-
     assert databricks_row_value({"ID": 9}, "id", 0) == 9
     assert databricks_row_value((10, 20), "second", 1) == 20
     assert databricks_row_value(_ItemRecord(id=5, name="x"), "name", 1) == "x"
@@ -405,13 +386,6 @@ def test_databricks_identifier_value_and_storage_helpers() -> None:
     assert is_databricks_table_missing(RuntimeError("Table cannot be found")) is True
     assert is_databricks_table_missing(RuntimeError("Relation does not exist")) is True
     assert is_databricks_table_missing(RuntimeError("permission denied")) is False
-
-    fake_store = _FakeStorageBackend()
-    assert resolve_storage_backend(None, None) is None
-    assert cast("Any", resolve_storage_backend(cast("Any", fake_store))) is fake_store
-    assert cast("Any", resolve_storage_backend(None, {"storage_backend": fake_store})) is fake_store
-    with pytest.raises(ImproperConfigurationError, match="Unsupported Databricks storage backend"):
-        resolve_storage_backend(cast("Any", 12345))
 
 
 @pytest.mark.parametrize(

@@ -173,8 +173,6 @@ def test_sqlspec_package_uses_public_driver_and_result_seams(module_path: Path) 
                 (
                     "sqlspec.driver._",
                     "sqlspec.core.result._",
-                    "sqlspec.extensions.adk.artifact._types",
-                    "sqlspec.extensions.adk.memory._types",
                 )
             ):
                 violations.append(f"private import: from {mod}")
@@ -183,20 +181,6 @@ def test_sqlspec_package_uses_public_driver_and_result_seams(module_path: Path) 
                 for alias in node.names
                 if alias.name == "cache_hit_hooks_unchanged"
             )
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "ensure_module"
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)
-            and node.args[0].value
-            in {
-                "sqlspec.extensions.adk.artifact._types",
-                "sqlspec.extensions.adk.memory._types",
-            }
-        ):
-            violations.append(f"private ensure_module: {node.args[0].value}")
         elif isinstance(node, ast.Attribute) and node.attr in {"_cache_hit_executor", "_cache_hit_state"}:
             violations.append(f"private attribute access: .{node.attr}")
     assert violations == [], f"{module_path} uses private sqlspec internals: {violations}"

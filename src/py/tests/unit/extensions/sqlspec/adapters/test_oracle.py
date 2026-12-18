@@ -1,9 +1,7 @@
-"""Unit tests for Vertebra SQLSpec Oracle adapter, sessions, cache-hit, ADK, and event stores."""
+"""Unit tests for Vertebra SQLSpec Oracle adapter, sessions, cache-hit, and event stores."""
 
 import asyncio
 import contextlib
-import subprocess
-import sys
 import threading
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Iterator, Mapping
@@ -11,7 +9,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import pytest
-from sqlspec.config import ADKConfig
 from sqlspec.core.parameters import TypedParameter
 from sqlspec.core.statement import StatementConfig
 from sqlspec.data_dictionary import VersionInfo
@@ -29,7 +26,6 @@ from tests.unit.db.adapters.oracle._doubles import (
     _StubSyncOraclePool,
 )
 from tests.unit.extensions.sqlspec._doubles import TrackingStream
-from tests.unit.extensions.sqlspec.adapters._doubles import ADKExecResult
 from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.oracle import AsyncOracleDriver, OracleConfig, SyncOracleDriver
@@ -39,9 +35,6 @@ from vertebra.db.adapters.oracle.notify import (
 )
 from vertebra.db.driver import NotificationEvent
 from vertebra.extensions.sqlspec.adapters.oracle import (
-    OracleAsyncADKArtifactStore,
-    OracleAsyncADKMemoryStore,
-    OracleAsyncADKStore,
     OracleAsyncConfig,
     OracleAsyncEventsBackend,
     OracleConnectionParams,
@@ -49,9 +42,6 @@ from vertebra.extensions.sqlspec.adapters.oracle import (
     OracleEventQueueStore,
     OraclePoolParams,
     OracleSessionContextConfig,
-    OracleSyncADKArtifactStore,
-    OracleSyncADKMemoryStore,
-    OracleSyncADKStore,
     OracleSyncConfig,
     OracleSyncEventsBackend,
     build_duality_etag_update_sql,
@@ -64,7 +54,6 @@ from vertebra.extensions.sqlspec.adapters.oracle import (
 from vertebra.extensions.sqlspec.adapters.oracle import (
     OracleSyncDriver as SQLSpecOracleSyncDriver,
 )
-from vertebra.extensions.sqlspec.adapters.oracle.adk import OracleADKConfig
 from vertebra.extensions.sqlspec.adapters.oracle.core import build_oracle_statement_config
 from vertebra.extensions.sqlspec.adapters.oracle.driver import _execute_accepts_suspend_on_success
 from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
@@ -387,20 +376,6 @@ class _FakeAsyncOracleSessionlessClient(_FakeAsyncOracleClient):
     async def suspend_sessionless_transaction(self) -> None:
         self.in_transaction = False
         self.sessionless_calls.append(("suspend", None))
-
-
-def test_oracle_config_lazy_adk_store_attr_defers_google_adk_import() -> None:
-    """Importing OracleSyncConfig and OracleAsyncConfig never loads google.adk or oracle.adk eagerly."""
-    script = (
-        "import sys; "
-        "from vertebra.extensions.sqlspec.adapters.oracle import OracleSyncConfig, OracleAsyncConfig; "
-        "assert 'google.adk' not in sys.modules; "
-        "assert 'vertebra.extensions.sqlspec.adapters.oracle.adk' not in sys.modules; "
-        "cls = OracleSyncConfig.adk_store_class; "
-        "assert cls.__name__ == 'OracleSyncADKStore'; "
-        "assert 'vertebra.extensions.sqlspec.adapters.oracle.adk' in sys.modules"
-    )
-    subprocess.run([sys.executable, "-c", script], check=True)
 
 
 @pytest.mark.anyio
@@ -1403,526 +1378,6 @@ async def test_oracle_subclass_overriding_watched_hook_declines_executor(mode: s
     assert override_calls == 1
 
 
-class _OracleMissingTableError(RuntimeError):
-    """Simulated Oracle ORA-00942 table-or-view-does-not-exist error."""
-
-
-class _InMemoryOracleADKState:
-    """Stateful Oracle ADK statement double supporting named-bind dicts and ORA-00942 checks."""
-
-    def __init__(self, *, missing_table: bool = False) -> None:
-        self.missing_table = missing_table
-        self.sessions: dict[tuple[str, str, str], dict[str, Any]] = {}
-        self.events: list[dict[str, Any]] = []
-        self.app_states: dict[str, dict[str, Any]] = {}
-        self.user_states: dict[tuple[str, str], dict[str, Any]] = {}
-        self.memory_rows: list[dict[str, Any]] = []
-        self.artifacts: list[dict[str, Any]] = []
-        self.recorded: list[tuple[str, dict[str, Any]]] = []
-        self.scripts: list[str] = []
-        self.commits = 0
-
-    def execute_script(self, script: str) -> None:
-        self.scripts.append(script)
-
-    def commit(self) -> None:
-        self.commits += 1
-
-    def select_one_or_none(self, query: str, params: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
-        bound = dict(params or {})
-        self.recorded.append((query, bound))
-        if self.missing_table:
-            raise _OracleMissingTableError("ORA-00942: table or view does not exist")
-        if "FROM adk_session" in query:
-            key = (str(bound["app_name"]), str(bound["user_id"]), str(bound["id"]))
-            found = self.sessions.get(key)
-            return dict(found) if found is not None else None
-        if "FROM adk_app_state" in query:
-            found_app = self.app_states.get(str(bound["app_name"]))
-            return dict(found_app) if found_app is not None else None
-        if "FROM adk_user_state" in query:
-            found_user = self.user_states.get((str(bound["app_name"]), str(bound["user_id"])))
-            return dict(found_user) if found_user is not None else None
-        if "FROM adk_artifact" in query:
-            matches = [
-                row
-                for row in self.artifacts
-                if row["app_name"] == bound["app_name"]
-                and row["user_id"] == bound["user_id"]
-                and row["session_id"] == bound["session_id"]
-                and row["filename"] == bound["filename"]
-                and ("version" not in bound or row["version"] == bound["version"])
-            ]
-            if not matches:
-                return None
-            matches.sort(key=lambda item: int(item["version"]), reverse=True)
-            return dict(matches[0])
-        return None
-
-    def select(self, query: str, params: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
-        bound = dict(params or {})
-        self.recorded.append((query, bound))
-        if self.missing_table:
-            raise _OracleMissingTableError("ORA-00942: table or view does not exist")
-        if "FROM adk_artifact" in query and "DISTINCT filename" in query:
-            allowed = {"", str(bound["session_id"])} if "session_id IN ('', :session_id)" in query else {""}
-            names = sorted(
-                {
-                    str(row["filename"])
-                    for row in self.artifacts
-                    if row["app_name"] == bound["app_name"]
-                    and row["user_id"] == bound["user_id"]
-                    and row["session_id"] in allowed
-                }
-            )
-            return [{"filename": name} for name in names]
-        if "FROM adk_artifact" in query:
-            matches = [
-                dict(row)
-                for row in self.artifacts
-                if row["app_name"] == bound["app_name"]
-                and row["user_id"] == bound["user_id"]
-                and row["session_id"] == bound["session_id"]
-                and row["filename"] == bound["filename"]
-            ]
-            matches.sort(key=lambda item: int(item["version"]))
-            return matches
-        return []
-
-    def execute(self, query: str, params: Mapping[str, Any] | None = None) -> ADKExecResult:
-        bound = dict(params or {})
-        self.recorded.append((query, bound))
-        if self.missing_table:
-            raise _OracleMissingTableError("ORA-00942: table or view does not exist")
-        now = datetime(2026, 11, 17, 4, 0, tzinfo=UTC)
-        if query.startswith("INSERT INTO adk_session"):
-            key = (str(bound["app_name"]), str(bound["user_id"]), str(bound["id"]))
-            self.sessions[key] = {
-                "id": bound["id"],
-                "app_name": bound["app_name"],
-                "user_id": bound["user_id"],
-                "state": bound["state"],
-                "create_time": now,
-                "update_time": now,
-            }
-            return ADKExecResult(1)
-        if query.startswith("UPDATE adk_session SET update_time ="):
-            key = (str(bound["app_name"]), str(bound["user_id"]), str(bound["id"]))
-            existing = self.sessions.get(key)
-            if existing is None:
-                return ADKExecResult(0)
-            existing["update_time"] = now
-            return ADKExecResult(1)
-        if query.startswith("UPDATE adk_session SET state ="):
-            key = (str(bound["app_name"]), str(bound["user_id"]), str(bound["id"]))
-            existing = self.sessions.get(key)
-            if existing is None:
-                return ADKExecResult(0)
-            existing["state"] = bound["state"]
-            existing["update_time"] = now
-            return ADKExecResult(1)
-        if query.startswith(("INSERT INTO adk_app_state", "UPDATE adk_app_state")):
-            self.app_states[str(bound["app_name"])] = {"state": bound["state"]}
-            return ADKExecResult(1)
-        if query.startswith(("INSERT INTO adk_user_state", "UPDATE adk_user_state")):
-            self.user_states[(str(bound["app_name"]), str(bound["user_id"]))] = {"state": bound["state"]}
-            return ADKExecResult(1)
-        if query.startswith("INSERT INTO adk_event"):
-            self.events.append(bound)
-            return ADKExecResult(1)
-        if query.startswith(
-            "DELETE FROM adk_memory WHERE session_id = :session_id AND app_name = :app_name AND user_id = :user_id"
-        ):
-            before = len(self.memory_rows)
-            self.memory_rows = [
-                row
-                for row in self.memory_rows
-                if not (
-                    row["session_id"] == bound["session_id"]
-                    and row["app_name"] == bound["app_name"]
-                    and row["user_id"] == bound["user_id"]
-                )
-            ]
-            return ADKExecResult(before - len(self.memory_rows))
-        if query.startswith("MERGE INTO adk_artifact"):
-            key_fields = ("app_name", "user_id", "session_id", "filename", "version")
-            self.artifacts = [row for row in self.artifacts if any(row[k] != bound[k] for k in key_fields)]
-            self.artifacts.append(
-                {
-                    "app_name": bound["app_name"],
-                    "user_id": bound["user_id"],
-                    "session_id": bound["session_id"],
-                    "filename": bound["filename"],
-                    "version": bound["version"],
-                    "mime_type": bound.get("mime_type"),
-                    "canonical_uri": bound["canonical_uri"],
-                    "custom_metadata": bound.get("custom_metadata"),
-                    "created_at": bound.get("created_at") or now,
-                }
-            )
-            return ADKExecResult(1)
-        if query.startswith("DELETE FROM adk_artifact WHERE"):
-            before = len(self.artifacts)
-            self.artifacts = [
-                row
-                for row in self.artifacts
-                if not (
-                    row["app_name"] == bound["app_name"]
-                    and row["user_id"] == bound["user_id"]
-                    and row["session_id"] == bound["session_id"]
-                    and row["filename"] == bound["filename"]
-                )
-            ]
-            return ADKExecResult(before - len(self.artifacts))
-        return ADKExecResult(0)
-
-
-class _InMemoryOracleADKSyncConfig:
-    """Sync config double providing sessions over ``_InMemoryOracleADKState``."""
-
-    def __init__(self, state: _InMemoryOracleADKState, adk_cfg: Mapping[str, Any] | None = None) -> None:
-        self.state = state
-        self.extension_config: dict[str, Any] = {"adk": dict(adk_cfg or {})}
-        self.driver_features: dict[str, Any] = {}
-
-    def provide_session(self, *_args: Any, **_kwargs: Any) -> Any:
-        state = self.state
-
-        class _Ctx:
-            def __enter__(self) -> _InMemoryOracleADKState:
-                return state
-
-            def __exit__(self, *_exc: Any) -> None:
-                return None
-
-        return _Ctx()
-
-
-class _InMemoryOracleADKAsyncConfig:
-    """Async config double providing sessions over ``_InMemoryOracleADKState``."""
-
-    def __init__(self, state: _InMemoryOracleADKState, adk_cfg: Mapping[str, Any] | None = None) -> None:
-        self.state = state
-        self.extension_config: dict[str, Any] = {"adk": dict(adk_cfg or {})}
-        self.driver_features: dict[str, Any] = {}
-
-    def provide_session(self, *_args: Any, **_kwargs: Any) -> Any:
-        state = self.state
-
-        class _AsyncDriver:
-            async def execute_script(self, script: str) -> None:
-                state.execute_script(script)
-
-            async def commit(self) -> None:
-                state.commit()
-
-            async def select_one_or_none(
-                self, query: str, params: Mapping[str, Any] | None = None
-            ) -> dict[str, Any] | None:
-                return state.select_one_or_none(query, params)
-
-            async def select(self, query: str, params: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
-                return state.select(query, params)
-
-            async def execute(self, query: str, params: Mapping[str, Any] | None = None) -> ADKExecResult:
-                return state.execute(query, params)
-
-        class _Ctx:
-            async def __aenter__(self) -> _AsyncDriver:
-                return _AsyncDriver()
-
-            async def __aexit__(self, *_exc: Any) -> None:
-                return None
-
-        return _Ctx()
-
-
-def test_oracle_adk_config_and_missing_dependency() -> None:
-    """Oracle ADK aligns config keys and fails loud without google-adk."""
-    expected_keys = {
-        "compress_events",
-        "retention_days",
-        "memory_table",
-        "artifact_table",
-        "use_fts",
-        "vector_index_type",
-        "vector_dimensions",
-        "inmemory",
-        "in_memory",
-        "json_storage",
-        "compression",
-        "partitioning",
-        "session_table_options",
-        "events_table_options",
-        "app_state_table_options",
-        "user_state_table_options",
-        "memory_table_options",
-    }
-    config_keys = set(OracleADKConfig.__optional_keys__) | set(ADKConfig.__optional_keys__)
-    assert expected_keys <= config_keys
-
-    missing_script = (
-        "import sys\n"
-        "from vertebra.typing import MissingDependencyError\n"
-        "sys.modules['google.adk'] = None\n"
-        "try:\n"
-        "    import vertebra.extensions.sqlspec.adapters.oracle.adk\n"
-        "except MissingDependencyError as exc:\n"
-        "    assert exc.install_package == 'google-adk'\n"
-        "else:\n"
-        "    raise AssertionError('Expected MissingDependencyError when google.adk is absent')\n"
-    )
-    subprocess.run([sys.executable, "-c", missing_script], check=True)
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
-async def test_oracle_adk_session_deltas_merged_state_and_missing_tables(is_async_mode: bool) -> None:
-    """Oracle ADK create_session and append_event_and_update_state merge scoped deltas atomically and tolerate ORA-00942."""
-    state = _InMemoryOracleADKState()
-    ts = datetime(2026, 11, 17, 4, 0, tzinfo=UTC)
-    event_record: Any = {
-        "id": "ev-1",
-        "app_name": "app-1",
-        "user_id": "user-1",
-        "session_id": "sess-1",
-        "invocation_id": "inv-1",
-        "timestamp": ts,
-        "event_data": {"author": "agent"},
-    }
-    bad_event_record: Any = {**event_record, "user_id": "other-user"}
-    adk_cfg: OracleADKConfig = {
-        "compress_events": True,
-        "inmemory": True,
-        "json_storage": "json",
-        "retention_days": 30,
-        "vector_index_type": "hnsw",
-        "vector_dimensions": 256,
-        "use_fts": True,
-    }
-
-    if not is_async_mode:
-        sync_store = OracleSyncADKStore(cast("OracleSyncConfig", _InMemoryOracleADKSyncConfig(state, adk_cfg)))
-        sync_store.create_tables()
-        assert any("INMEMORY" in script for script in state.scripts)
-        assert any("ROW STORE COMPRESS ADVANCED" in script for script in state.scripts)
-
-        created = sync_store.create_session(
-            "sess-1",
-            "app-1",
-            "user-1",
-            {"local": 1},
-            app_state_delta={"app:theme": "dark"},
-            user_state_delta={"user:lang": "en"},
-        )
-        assert created["state"] == {"local": 1, "app:theme": "dark", "user:lang": "en"}
-        assert sync_store.get_app_state("app-1") == {"app:theme": "dark"}
-        assert sync_store.get_user_state("app-1", "user-1") == {"user:lang": "en"}
-        renewed = sync_store.get_session("app-1", "user-1", "sess-1", renew_for=60)
-        assert renewed is not None
-        assert renewed["state"] == {"local": 1}
-
-        updated = sync_store.append_event_and_update_state(
-            event_record,
-            "app-1",
-            "user-1",
-            "sess-1",
-            {"local": 2},
-            app_state_delta={"app:count": 5},
-            user_state_delta={"user:tier": "pro"},
-        )
-        assert updated["state"] == {
-            "local": 2,
-            "app:theme": "dark",
-            "app:count": 5,
-            "user:lang": "en",
-            "user:tier": "pro",
-        }
-        with pytest.raises(ValueError, match="event_record scope") as bad_exc:
-            sync_store.append_event_and_update_state(bad_event_record, "app-1", "user-1", "sess-1", {})
-        assert str(bad_exc.value) == "event_record scope does not match target session arguments."
-        missing_event_record: Any = {**event_record, "session_id": "missing-sess"}
-        with pytest.raises(ValueError, match="not found during append_event_and_update_state") as missing_exc:
-            sync_store.append_event_and_update_state(missing_event_record, "app-1", "user-1", "missing-sess", {})
-        assert str(missing_exc.value) == "Session 'missing-sess' not found during append_event_and_update_state."
-
-        missing_store = OracleSyncADKStore(
-            cast("OracleSyncConfig", _InMemoryOracleADKSyncConfig(_InMemoryOracleADKState(missing_table=True)))
-        )
-        assert missing_store.get_session("app-1", "user-1", "sess-1") is None
-        assert missing_store.list_sessions("app-1", "user-1") == []
-        assert missing_store.get_events("app-1", "user-1", "sess-1") == []
-        assert missing_store.get_app_state("app-1") is None
-        assert missing_store.get_user_state("app-1", "user-1") is None
-        assert missing_store.get_metadata("k") is None
-        return
-
-    async_store = OracleAsyncADKStore(cast("OracleAsyncConfig", _InMemoryOracleADKAsyncConfig(state, adk_cfg)))
-    await async_store.create_tables()
-    assert any("INMEMORY" in script for script in state.scripts)
-    assert any("ROW STORE COMPRESS ADVANCED" in script for script in state.scripts)
-
-    created_async = await async_store.create_session(
-        "sess-1",
-        "app-1",
-        "user-1",
-        {"local": 1},
-        app_state_delta={"app:theme": "dark"},
-        user_state_delta={"user:lang": "en"},
-    )
-    assert created_async["state"] == {"local": 1, "app:theme": "dark", "user:lang": "en"}
-    assert await async_store.get_app_state("app-1") == {"app:theme": "dark"}
-    assert await async_store.get_user_state("app-1", "user-1") == {"user:lang": "en"}
-    renewed_async = await async_store.get_session("app-1", "user-1", "sess-1", renew_for=60)
-    assert renewed_async is not None
-    assert renewed_async["state"] == {"local": 1}
-
-    updated_async = await async_store.append_event_and_update_state(
-        event_record,
-        "app-1",
-        "user-1",
-        "sess-1",
-        {"local": 2},
-        app_state_delta={"app:count": 5},
-        user_state_delta={"user:tier": "pro"},
-    )
-    assert updated_async["state"] == {
-        "local": 2,
-        "app:theme": "dark",
-        "app:count": 5,
-        "user:lang": "en",
-        "user:tier": "pro",
-    }
-    with pytest.raises(ValueError, match="event_record scope") as bad_async_exc:
-        await async_store.append_event_and_update_state(bad_event_record, "app-1", "user-1", "sess-1", {})
-    assert str(bad_async_exc.value) == "event_record scope does not match target session arguments."
-    missing_async_event: Any = {**event_record, "session_id": "missing-sess"}
-    with pytest.raises(ValueError, match="not found during append_event_and_update_state") as missing_async_exc:
-        await async_store.append_event_and_update_state(missing_async_event, "app-1", "user-1", "missing-sess", {})
-    assert str(missing_async_exc.value) == "Session 'missing-sess' not found during append_event_and_update_state."
-
-    missing_async = OracleAsyncADKStore(
-        cast("OracleAsyncConfig", _InMemoryOracleADKAsyncConfig(_InMemoryOracleADKState(missing_table=True)))
-    )
-    assert await missing_async.get_session("app-1", "user-1", "sess-1") is None
-    assert await missing_async.list_sessions("app-1", "user-1") == []
-    assert await missing_async.get_events("app-1", "user-1", "sess-1") == []
-    assert await missing_async.get_app_state("app-1") is None
-    assert await missing_async.get_user_state("app-1", "user-1") is None
-    assert await missing_async.get_metadata("k") is None
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
-async def test_oracle_adk_memory_delete_by_session_owner_scoping_and_artifacts(is_async_mode: bool) -> None:
-    """Oracle memory delete_entries_by_session scopes by owner and artifact stores preserve empty-session sentinel and versions."""
-    state = _InMemoryOracleADKState()
-    state.memory_rows = [
-        {"id": "1", "session_id": "s1", "app_name": "app-a", "user_id": "u1"},
-        {"id": "2", "session_id": "s1", "app_name": "app-a", "user_id": "u2"},
-        {"id": "3", "session_id": "s1", "app_name": "app-b", "user_id": "u1"},
-    ]
-    adk_cfg: OracleADKConfig = {
-        "vector_dimensions": 256,
-        "use_fts": True,
-        "json_storage": "json",
-        "retention_days": 14,
-    }
-    ts = datetime(2026, 11, 17, 4, 0, tzinfo=UTC)
-    art_v0: Any = {
-        "app_name": "app-a",
-        "user_id": "u1",
-        "session_id": None,
-        "filename": "user_pref.json",
-        "version": 0,
-        "mime_type": "application/json",
-        "canonical_uri": "memory://bucket/user_pref_v0.json",
-        "custom_metadata": None,
-        "created_at": ts,
-    }
-    art_v1: Any = {
-        "app_name": "app-a",
-        "user_id": "u1",
-        "session_id": "s1",
-        "filename": "report.pdf",
-        "version": 1,
-        "mime_type": "application/pdf",
-        "canonical_uri": "memory://bucket/report_v1.pdf",
-        "custom_metadata": {"rev": 1},
-        "created_at": ts,
-    }
-
-    if not is_async_mode:
-        sync_mem = OracleSyncADKMemoryStore(cast("OracleSyncConfig", _InMemoryOracleADKSyncConfig(state, adk_cfg)))
-        sync_mem.create_tables()
-        assert "VECTOR(256, FLOAT32)" in state.scripts[-1]
-        assert "CTXSYS.CONTEXT" in state.scripts[-1]
-        deleted = sync_mem.delete_entries_by_session("s1", "app-a", "u1")
-        assert deleted == 1
-        assert [row["id"] for row in state.memory_rows] == ["2", "3"]
-        del_query, del_params = state.recorded[-1]
-        assert "WHERE session_id = :session_id AND app_name = :app_name AND user_id = :user_id" in del_query
-        assert del_params == {"session_id": "s1", "app_name": "app-a", "user_id": "u1"}
-
-        sync_art = OracleSyncADKArtifactStore(cast("OracleSyncConfig", _InMemoryOracleADKSyncConfig(state, adk_cfg)))
-        sync_art.insert_artifact(art_v0)
-        sync_art.insert_artifact(art_v1)
-        assert sync_art.list_artifact_keys("app-a", "u1", session_id="s1") == ["report.pdf", "user_pref.json"]
-        assert sync_art.list_artifact_keys("app-a", "u1", session_id=None) == ["user_pref.json"]
-        versions = sync_art.list_artifact_versions("app-a", "u1", "report.pdf", session_id="s1")
-        assert len(versions) == 1
-        assert versions[0]["canonical_uri"] == "memory://bucket/report_v1.pdf"
-        removed = sync_art.delete_artifact("app-a", "u1", "report.pdf", session_id="s1")
-        assert len(removed) == 1
-        assert sync_art.list_artifact_keys("app-a", "u1", session_id="s1") == ["user_pref.json"]
-
-        missing_state = _InMemoryOracleADKState(missing_table=True)
-        missing_mem = OracleSyncADKMemoryStore(cast("OracleSyncConfig", _InMemoryOracleADKSyncConfig(missing_state)))
-        assert missing_mem.search_entries("hello", "app-a", "u1") == []
-        assert missing_mem.delete_entries_by_session("s1", "app-a", "u1") == 0
-        missing_art = OracleSyncADKArtifactStore(cast("OracleSyncConfig", _InMemoryOracleADKSyncConfig(missing_state)))
-        assert missing_art.get_artifact("app-a", "u1", "f.txt") is None
-        assert missing_art.list_artifact_keys("app-a", "u1") == []
-        assert missing_art.list_artifact_versions("app-a", "u1", "f.txt") == []
-        return
-
-    async_mem = OracleAsyncADKMemoryStore(cast("OracleAsyncConfig", _InMemoryOracleADKAsyncConfig(state, adk_cfg)))
-    await async_mem.create_tables()
-    assert "VECTOR(256, FLOAT32)" in state.scripts[-1]
-    assert "CTXSYS.CONTEXT" in state.scripts[-1]
-    deleted_async = await async_mem.delete_entries_by_session("s1", "app-a", "u1")
-    assert deleted_async == 1
-    assert [row["id"] for row in state.memory_rows] == ["2", "3"]
-    del_query, del_params = state.recorded[-1]
-    assert "WHERE session_id = :session_id AND app_name = :app_name AND user_id = :user_id" in del_query
-    assert del_params == {"session_id": "s1", "app_name": "app-a", "user_id": "u1"}
-
-    async_art = OracleAsyncADKArtifactStore(cast("OracleAsyncConfig", _InMemoryOracleADKAsyncConfig(state, adk_cfg)))
-    await async_art.insert_artifact(art_v0)
-    await async_art.insert_artifact(art_v1)
-    assert await async_art.list_artifact_keys("app-a", "u1", session_id="s1") == ["report.pdf", "user_pref.json"]
-    assert await async_art.list_artifact_keys("app-a", "u1", session_id=None) == ["user_pref.json"]
-    versions_async = await async_art.list_artifact_versions("app-a", "u1", "report.pdf", session_id="s1")
-    assert len(versions_async) == 1
-    assert versions_async[0]["canonical_uri"] == "memory://bucket/report_v1.pdf"
-    removed_async = await async_art.delete_artifact("app-a", "u1", "report.pdf", session_id="s1")
-    assert len(removed_async) == 1
-    assert await async_art.list_artifact_keys("app-a", "u1", session_id="s1") == ["user_pref.json"]
-
-    missing_state = _InMemoryOracleADKState(missing_table=True)
-    missing_async_mem = OracleAsyncADKMemoryStore(
-        cast("OracleAsyncConfig", _InMemoryOracleADKAsyncConfig(missing_state))
-    )
-    assert await missing_async_mem.search_entries("hello", "app-a", "u1") == []
-    assert await missing_async_mem.delete_entries_by_session("s1", "app-a", "u1") == 0
-    missing_async_art = OracleAsyncADKArtifactStore(
-        cast("OracleAsyncConfig", _InMemoryOracleADKAsyncConfig(missing_state))
-    )
-    assert await missing_async_art.get_artifact("app-a", "u1", "f.txt") is None
-    assert await missing_async_art.list_artifact_keys("app-a", "u1") == []
-    assert await missing_async_art.list_artifact_versions("app-a", "u1", "f.txt") == []
-
-
 def test_oracle_event_queue_store_native_backend_targets() -> None:
     """Verify OracleEventQueueStore validates and expands aq / txeventq native targets."""
     default_cfg = OracleSyncConfig(
@@ -1973,33 +1428,6 @@ def test_oracle_event_queue_store_native_backend_targets() -> None:
     old_oracle_cfg._oracle_version_cache.set(VersionInfo(19, 3, 0))
     with pytest.raises(MigrationError, match="Oracle 21c"):
         OracleEventQueueStore(old_oracle_cfg).native_backend_targets("aq")
-
-
-@pytest.mark.parametrize(
-    ("config_cls", "store_cls"),
-    [
-        pytest.param(OracleSyncConfig, OracleSyncADKMemoryStore, id="sync"),
-        pytest.param(OracleAsyncConfig, OracleAsyncADKMemoryStore, id="async"),
-    ],
-)
-def test_oracle_adk_memory_like_wildcard_escaping(
-    config_cls: type[OracleSyncConfig] | type[OracleAsyncConfig],
-    store_cls: type[OracleSyncADKMemoryStore] | type[OracleAsyncADKMemoryStore],
-) -> None:
-    """Oracle non-FTS ADK memory LIKE escapes %, _, and \\ with ESCAPE '\\'."""
-    cfg = config_cls(
-        dsn="oracle://scott:tiger@localhost:1521/FREEPDB1",
-        share_pool=False,
-        extension_config={"adk": {"memory_use_fts": False}},
-    )
-    store = store_cls(cast("Any", cfg))
-    built = store._build_search_sql_and_params("100%_A\\b", "app-a", "u1", 10, "user", None)
-    assert built is not None
-    sql, params, post_sort, effective_limit = built
-    assert "LOWER(content_text) LIKE :pattern ESCAPE '\\'" in sql
-    assert params["pattern"] == "%100\\%\\_a\\\\b%"
-    assert post_sort is False
-    assert effective_limit == 10
 
 
 class _RealDriverSessionlessStubCursor(_StubSyncOracleCursor):

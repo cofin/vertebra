@@ -141,7 +141,6 @@ exclude = [
     "**/py/vertebra/extensions/sqlspec/statement.py",
     "**/py/vertebra/extensions/sqlspec/storage.py",
     "**/py/vertebra/extensions/sqlspec/adapters/**",
-    "**/py/vertebra/extensions/sqlspec/adk/**",
     "**/py/vertebra/extensions/sqlspec/driver/**",
     "**/py/vertebra/extensions/sqlspec/provider/**",
     "**/py/vertebra/extensions/sqlspec/proxy/**",

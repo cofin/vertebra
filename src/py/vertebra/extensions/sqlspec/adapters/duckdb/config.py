@@ -415,21 +415,6 @@ class DuckDBSyncConfig(
     driver_type: ClassVar[type[DuckDBSyncDriver]] = DuckDBSyncDriver
     _connection_context_class: ClassVar[type[Any]] = DuckDBSyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = DuckDBSyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.duckdb.adk",
-        "DuckDBSyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.duckdb.adk",
-        "DuckDBSyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.duckdb.adk",
-        "DuckDBSyncADKArtifactStore",
-        package="google-adk",
-    )
 
 
 class DuckDBAsyncConfig(
@@ -445,18 +430,3 @@ class DuckDBAsyncConfig(
     driver_type: ClassVar[type[DuckDBAsyncDriver]] = DuckDBAsyncDriver
     _connection_context_class: ClassVar[type[Any]] = DuckDBAsyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = DuckDBAsyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.duckdb.adk",
-        "DuckDBAsyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.duckdb.adk",
-        "DuckDBAsyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.duckdb.adk",
-        "DuckDBAsyncADKArtifactStore",
-        package="google-adk",
-    )
