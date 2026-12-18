@@ -603,21 +603,140 @@ def test_bundler_companion_spec_targets_server_ownership() -> None:
             assert spec.python_owner == "core"
 
 
+_CORE_EXTENSION_FILES: tuple[str, ...] = (
+    "vertebra/extensions/__init__.py",
+    "vertebra/extensions/storage_common.py",
+    "vertebra/extensions/sqlalchemy/__init__.py",
+    "vertebra/extensions/sqlalchemy/dialects/postgresql.py",
+    "vertebra/extensions/sqlspec/__init__.py",
+    "vertebra/extensions/alchemy/__init__.py",
+    "vertebra/extensions/broker/__init__.py",
+)
+
+_SERVER_ONLY_EXTENSION_FILES: tuple[str, ...] = (
+    "vertebra/extensions/alchemy/native.py",
+    "vertebra/extensions/alchemy/providers.py",
+    "vertebra/extensions/alchemy/exceptions.py",
+    "vertebra/extensions/sqlspec/native.py",
+    "vertebra/extensions/sqlspec/store.py",
+    "vertebra/extensions/sqlalchemy/store.py",
+    "vertebra/extensions/broker/plugin.py",
+)
+
+_SERVER_ONLY_EXTENSION_PREFIX_SENTINELS: tuple[str, ...] = (
+    "vertebra/extensions/apex/__init__.py",
+    "vertebra/extensions/django/__init__.py",
+    "vertebra/extensions/fastapi/__init__.py",
+    "vertebra/extensions/flask/__init__.py",
+    "vertebra/extensions/grpc/__init__.py",
+    "vertebra/extensions/litestar/__init__.py",
+    "vertebra/extensions/starlette/__init__.py",
+    "vertebra/extensions/web/__init__.py",
+)
+
+_DEFAULT_SERVER_ENTRY_POINTS = (
+    "[vertebra.agent.host_adapters]\n"
+    "litestar = vertebra.extensions.litestar.agent:on_litestar_app_init\n\n"
+    "[vertebra.cli.litestar]\n"
+    "run = vertebra.cli.litestar:build_litestar_run_command\n\n"
+    "[vertebra.cli.plugins]\n"
+    "alchemy = vertebra.cli.alchemy:register_alchemy_cli\n"
+    "sqlspec = vertebra.cli.sqlspec:register_sqlspec_cli\n\n"
+    "[vertebra.server.lifespan_hooks]\n"
+    "fastapi = vertebra.extensions.fastapi.plugin:enter_fastapi_server_lifespan\n"
+    "litestar = vertebra.extensions.litestar.plugin:enter_litestar_server_lifespan\n"
+)
+
+
+_DEFAULT_CORE_ENTRY_POINTS = (
+    "[console_scripts]\n"
+    "vtb = vertebra:main_cli\n\n"
+    "[sqlalchemy.dialects]\n"
+    "postgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n"
+)
+
+
+def _base_core_wheel_entries(
+    *,
+    metadata: bytes,
+    include_entry_points: bool = True,
+    entry_points_text: str = _DEFAULT_CORE_ENTRY_POINTS,
+) -> dict[str, bytes]:
+    entries: dict[str, bytes] = {
+        "vertebra/__init__.py": b"",
+        "vertebra/_vertebra.pyi": b"",
+        "vertebra/_vertebra.cpython-312-x86_64-linux-gnu.so": b"\x7fELF",
+        "vertebra_core-0.12.0.dist-info/METADATA": metadata,
+    }
+    for rel_path in _CORE_EXTENSION_FILES:
+        entries[rel_path] = b""
+    if include_entry_points:
+        entries["vertebra_core-0.12.0.dist-info/entry_points.txt"] = entry_points_text.encode("utf-8")
+    return entries
+
+
 @pytest.mark.parametrize(
-    ("leaked_entry", "extra_requires", "expected_match"),
+    (
+        "leaked_entry",
+        "extra_requires",
+        "omit_core_entry",
+        "include_entry_points",
+        "entry_points_text",
+        "expected_match",
+    ),
     [
-        ("vertebra/framework/app.py", (), "leaked server/framework entries"),
-        ("vertebra/server/app.py", (), "leaked server/framework entries"),
-        ("vertebra/cli/run.py", (), "leaked server/framework entries"),
-        ("vertebra/__main__.py", (), "leaked server/framework entries"),
-        ("vertebra/server/_js/bundle/index.js", (), "leaked server/framework entries"),
-        (None, ("pyyaml>=6.0",), "must require only anyio and msgspec"),
+        ("vertebra/framework/app.py", (), None, True, None, "leaked server/framework entries"),
+        ("vertebra/server/app.py", (), None, True, None, "leaked server/framework entries"),
+        ("vertebra/cli/run.py", (), None, True, None, "leaked server/framework entries"),
+        ("vertebra/__main__.py", (), None, True, None, "leaked server/framework entries"),
+        ("vertebra/server/_js/bundle/index.js", (), None, True, None, "leaked server/framework entries"),
+        ("vertebra/extensions/litestar/__init__.py", (), None, True, None, "leaked server/framework entries"),
+        ("vertebra/extensions/broker/plugin.py", (), None, True, None, "leaked server/framework entries"),
+        ("vertebra/extensions/sqlspec/native.py", (), None, True, None, "leaked server/framework entries"),
+        ("vertebra/extensions/sqlalchemy/store.py", (), None, True, None, "leaked server/framework entries"),
+        ("vertebra/extensions/alchemy/native.py", (), None, True, None, "leaked server/framework entries"),
+        (None, (), "vertebra/extensions/broker/__init__.py", True, None, "missing required core extension files"),
+        (None, (), None, False, None, "missing entry_points.txt"),
+        (
+            None,
+            (),
+            None,
+            True,
+            "[console_scripts]\nvtb = vertebra:main_cli\n\n"
+            "[sqlalchemy.dialects]\npostgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n\n"
+            "[vertebra.agent.host_adapters]\nlitestar = vertebra.extensions.litestar.agent:on_litestar_app_init\n",
+            "leaked server entry-point groups",
+        ),
+        (
+            None,
+            (),
+            None,
+            True,
+            "[console_scripts]\nvtb = vertebra:main_cli\n\n"
+            "[sqlalchemy.dialects]\npostgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n\n"
+            "[vertebra.cli.litestar]\nrun = vertebra.cli.litestar:build_litestar_run_command\n",
+            "leaked server entry-point groups",
+        ),
+        (
+            None,
+            (),
+            None,
+            True,
+            "[console_scripts]\nvtb = vertebra:main_cli\n\n"
+            "[sqlalchemy.dialects]\npostgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n\n"
+            "[vertebra.server.lifespan_hooks]\nlitestar = vertebra.extensions.litestar.plugin:enter_litestar_server_lifespan\n",
+            "leaked server entry-point groups",
+        ),
+        (None, ("pyyaml>=6.0",), None, True, None, "must require only anyio and msgspec"),
     ],
 )
 def test_verify_slim_core_wheel_accepts_lean_core_and_rejects_leaks(
     tmp_path: Path,
     leaked_entry: str | None,
     extra_requires: tuple[str, ...],
+    omit_core_entry: str | None,
+    include_entry_points: bool,
+    entry_points_text: str | None,
     expected_match: str,
 ) -> None:
     """verify_slim_core_wheel accepts lean core metadata and rejects leaked server trees or non-extra deps."""
@@ -629,14 +748,10 @@ def test_verify_slim_core_wheel_accepts_lean_core_and_rejects_leaks(
         b"Requires-Dist: msgspec>=0.23.0\n"
         b"Requires-Dist: pyyaml>=6.0 ; extra == 'cli'\n"
     )
+    clean_entries = _base_core_wheel_entries(metadata=clean_meta)
     clean_core = _write_wheel_archive(
         tmp_path / "vertebra_core-0.12.0-cp312-cp312-linux_x86_64.whl",
-        {
-            "vertebra/__init__.py": b"",
-            "vertebra/_vertebra.pyi": b"",
-            "vertebra/_vertebra.cpython-312-x86_64-linux-gnu.so": b"\x7fELF",
-            "vertebra_core-0.12.0.dist-info/METADATA": clean_meta,
-        },
+        clean_entries,
     )
     verify_slim_core_wheel(clean_core)
 
@@ -647,10 +762,13 @@ def test_verify_slim_core_wheel_accepts_lean_core_and_rejects_leaks(
         "Requires-Dist: anyio>=4.0\n"
         "Requires-Dist: msgspec>=0.23.0\n" + "".join(f"Requires-Dist: {dep}\n" for dep in extra_requires)
     ).encode("utf-8")
-    bad_entries: dict[str, bytes] = {
-        "vertebra/__init__.py": b"",
-        "vertebra_core-0.12.0.dist-info/METADATA": bad_meta,
-    }
+    bad_entries = _base_core_wheel_entries(
+        metadata=bad_meta,
+        include_entry_points=include_entry_points,
+        entry_points_text=entry_points_text if entry_points_text is not None else _DEFAULT_CORE_ENTRY_POINTS,
+    )
+    if omit_core_entry is not None:
+        bad_entries.pop(omit_core_entry, None)
     if leaked_entry is not None:
         bad_entries[leaked_entry] = b""
     bad_core = _write_wheel_archive(tmp_path / "vertebra_core-bad.whl", bad_entries)
@@ -658,7 +776,13 @@ def test_verify_slim_core_wheel_accepts_lean_core_and_rejects_leaks(
         verify_slim_core_wheel(bad_core)
 
 
-def _base_server_wheel_entries(*, requires: tuple[str, ...], include_binary: bool = True) -> dict[str, bytes]:
+def _base_server_wheel_entries(
+    *,
+    requires: tuple[str, ...],
+    include_binary: bool = True,
+    include_entry_points: bool = True,
+    entry_points_text: str = _DEFAULT_SERVER_ENTRY_POINTS,
+) -> dict[str, bytes]:
     entries: dict[str, bytes] = {
         "vertebra/__main__.py": b"",
         "vertebra/framework/app.py": b"",
@@ -669,67 +793,181 @@ def _base_server_wheel_entries(*, requires: tuple[str, ...], include_binary: boo
         "vertebra/agent/__init__.py": b"",
         "vertebra/build/_orchestrator.py": b"",
         "vertebra/testing/__init__.py": b"",
-        "vertebra/extensions/__init__.py": b"",
         "vertebra_server-0.12.0.dist-info/METADATA": (
             "Metadata-Version: 2.4\n"
             "Name: vertebra-server\n"
             "Version: 0.12.0\n" + "".join(f"Requires-Dist: {dep}\n" for dep in requires)
         ).encode("utf-8"),
     }
+    for rel_path in (*_SERVER_ONLY_EXTENSION_PREFIX_SENTINELS, *_SERVER_ONLY_EXTENSION_FILES):
+        entries[rel_path] = b""
+    if include_entry_points:
+        entries["vertebra_server-0.12.0.dist-info/entry_points.txt"] = entry_points_text.encode("utf-8")
     if include_binary:
         entries["vertebra_server-0.12.0.data/scripts/vertebra-server"] = b"\x7fELF"
     return entries
 
 
 @pytest.mark.parametrize(
-    ("extra_entries", "requires", "include_binary", "expected_match"),
+    (
+        "extra_entries",
+        "omit_entries",
+        "requires",
+        "include_binary",
+        "include_entry_points",
+        "entry_points_text",
+        "expected_match",
+    ),
     [
         (
             {"vertebra/__init__.py": b""},
+            (),
             ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
             True,
+            True,
+            _DEFAULT_SERVER_ENTRY_POINTS,
+            "Overlapping vertebra/ entries",
+        ),
+        (
+            {"vertebra/extensions/__init__.py": b""},
+            (),
+            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            True,
+            True,
+            _DEFAULT_SERVER_ENTRY_POINTS,
+            "Overlapping vertebra/ entries",
+        ),
+        (
+            {"vertebra/extensions/broker/__init__.py": b""},
+            (),
+            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            True,
+            True,
+            _DEFAULT_SERVER_ENTRY_POINTS,
             "Overlapping vertebra/ entries",
         ),
         (
             {},
+            (),
             ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
             False,
+            True,
+            _DEFAULT_SERVER_ENTRY_POINTS,
             "missing the vertebra-server binary",
         ),
         (
             {},
+            (),
             ("pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
             True,
+            True,
+            _DEFAULT_SERVER_ENTRY_POINTS,
             "must require 'vertebra-core==0.12.0'",
         ),
         (
             {},
+            (),
             ("vertebra-core==0.12.0", "rich>=13.0", "rich-click>=1.7"),
             True,
+            True,
+            _DEFAULT_SERVER_ENTRY_POINTS,
             "missing required CLI dependencies",
+        ),
+        (
+            {},
+            ("vertebra/extensions/broker/plugin.py",),
+            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            True,
+            True,
+            _DEFAULT_SERVER_ENTRY_POINTS,
+            "missing required server files",
+        ),
+        (
+            {},
+            ("vertebra/extensions/sqlspec/store.py",),
+            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            True,
+            True,
+            _DEFAULT_SERVER_ENTRY_POINTS,
+            "missing required server files",
+        ),
+        (
+            {},
+            ("vertebra/extensions/alchemy/native.py",),
+            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            True,
+            True,
+            _DEFAULT_SERVER_ENTRY_POINTS,
+            "missing required server files",
+        ),
+        (
+            {},
+            ("vertebra/extensions/sqlalchemy/store.py",),
+            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            True,
+            True,
+            _DEFAULT_SERVER_ENTRY_POINTS,
+            "missing required server files",
+        ),
+        (
+            {},
+            ("vertebra/extensions/litestar/__init__.py",),
+            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            True,
+            True,
+            _DEFAULT_SERVER_ENTRY_POINTS,
+            "missing required package trees",
+        ),
+        (
+            {},
+            (),
+            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            True,
+            False,
+            _DEFAULT_SERVER_ENTRY_POINTS,
+            r"missing \.dist-info/entry_points\.txt",
+        ),
+        (
+            {},
+            (),
+            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            True,
+            True,
+            _DEFAULT_SERVER_ENTRY_POINTS + "\n[sqlalchemy.dialects]\npostgresql.vertebra = a:b\n",
+            r"leaked sqlalchemy\.dialects entry points",
+        ),
+        (
+            {},
+            (),
+            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            True,
+            True,
+            "[vertebra.agent.host_adapters]\nlitestar = a:b\n[vertebra.cli.litestar]\nrun = a:b\n[vertebra.server.lifespan_hooks]\nlitestar = a:b\n",
+            "missing required entry-point groups",
         ),
     ],
 )
 def test_verify_server_wheel_accepts_disjoint_server_and_rejects_defects(
     tmp_path: Path,
     extra_entries: dict[str, bytes],
+    omit_entries: tuple[str, ...],
     requires: tuple[str, ...],
     include_binary: bool,
+    include_entry_points: bool,
+    entry_points_text: str,
     expected_match: str,
 ) -> None:
-    """verify_server_wheel accepts disjoint server archives and rejects overlap, missing binary, or missing deps."""
+    """verify_server_wheel accepts disjoint server archives and rejects overlap, missing files, or bad entry points."""
+    core_meta = (
+        b"Metadata-Version: 2.4\n"
+        b"Name: vertebra-core\n"
+        b"Version: 0.12.0\n"
+        b"Requires-Dist: anyio>=4.0\n"
+        b"Requires-Dist: msgspec>=0.23.0\n"
+    )
     core_whl = _write_wheel_archive(
         tmp_path / "vertebra_core-0.12.0-cp312-cp312-linux_x86_64.whl",
-        {
-            "vertebra/__init__.py": b"",
-            "vertebra_core-0.12.0.dist-info/METADATA": (
-                b"Metadata-Version: 2.4\n"
-                b"Name: vertebra-core\n"
-                b"Version: 0.12.0\n"
-                b"Requires-Dist: anyio>=4.0\n"
-                b"Requires-Dist: msgspec>=0.23.0\n"
-            ),
-        },
+        _base_core_wheel_entries(metadata=core_meta),
     )
     server_ok = _write_wheel_archive(
         tmp_path / "vertebra_server-0.12.0-cp312-cp312-linux_x86_64.whl",
@@ -737,7 +975,14 @@ def test_verify_server_wheel_accepts_disjoint_server_and_rejects_defects(
     )
     verify_server_wheel(server_ok, core_whl)
 
-    bad_entries = _base_server_wheel_entries(requires=requires, include_binary=include_binary)
+    bad_entries = _base_server_wheel_entries(
+        requires=requires,
+        include_binary=include_binary,
+        include_entry_points=include_entry_points,
+        entry_points_text=entry_points_text,
+    )
+    for omitted in omit_entries:
+        bad_entries.pop(omitted, None)
     bad_entries.update(extra_entries)
     server_bad = _write_wheel_archive(tmp_path / "vertebra_server-bad.whl", bad_entries)
     with pytest.raises(RuntimeError, match=expected_match):

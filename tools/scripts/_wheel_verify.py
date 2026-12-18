@@ -1,5 +1,6 @@
 """Shared archive, linkage, and isolated virtualenv helpers for wheel isolation verifiers."""
 
+import configparser
 import os
 import platform
 import re
@@ -29,6 +30,25 @@ __all__ = (
 NATIVE_SUFFIXES: tuple[str, ...] = (".so", ".pyd", ".dylib")
 _DIST_SPLIT_RE = re.compile(r"[<>=!~;\[\s@]")
 _EXTRA_MARKER_RE = re.compile(r"\bextra\s*==")
+_SERVER_ONLY_EXTENSION_PREFIXES: tuple[str, ...] = (
+    "vertebra/extensions/apex/",
+    "vertebra/extensions/django/",
+    "vertebra/extensions/fastapi/",
+    "vertebra/extensions/flask/",
+    "vertebra/extensions/grpc/",
+    "vertebra/extensions/litestar/",
+    "vertebra/extensions/starlette/",
+    "vertebra/extensions/web/",
+)
+_SERVER_ONLY_EXTENSION_FILES: tuple[str, ...] = (
+    "vertebra/extensions/alchemy/native.py",
+    "vertebra/extensions/alchemy/providers.py",
+    "vertebra/extensions/alchemy/exceptions.py",
+    "vertebra/extensions/sqlspec/native.py",
+    "vertebra/extensions/sqlspec/store.py",
+    "vertebra/extensions/sqlalchemy/store.py",
+    "vertebra/extensions/broker/plugin.py",
+)
 _SLIM_CORE_FORBIDDEN_PREFIXES: tuple[str, ...] = (
     "vertebra/framework/",
     "vertebra/server/",
@@ -37,9 +57,28 @@ _SLIM_CORE_FORBIDDEN_PREFIXES: tuple[str, ...] = (
     "vertebra/agent/",
     "vertebra/build/",
     "vertebra/testing/",
-    "vertebra/extensions/",
+    *_SERVER_ONLY_EXTENSION_PREFIXES,
     "vertebra/bin/",
     "vertebra/server/_js/bundle/",
+)
+_SLIM_CORE_FORBIDDEN_EXACT_PATHS: frozenset[str] = frozenset(
+    {
+        "vertebra/__main__.py",
+        *_SERVER_ONLY_EXTENSION_FILES,
+    }
+)
+_CORE_REQUIRED_EXTENSION_FILES: tuple[str, ...] = (
+    "vertebra/extensions/__init__.py",
+    "vertebra/extensions/storage_common.py",
+    "vertebra/extensions/sqlalchemy/__init__.py",
+    "vertebra/extensions/sqlalchemy/dialects/postgresql.py",
+    "vertebra/extensions/sqlspec/__init__.py",
+    "vertebra/extensions/alchemy/__init__.py",
+    "vertebra/extensions/broker/__init__.py",
+)
+_CORE_ALLOWED_ENTRY_POINT_GROUPS: frozenset[str] = frozenset({"sqlalchemy.dialects", "console_scripts"})
+_CORE_FORBIDDEN_ENTRY_POINT_GROUPS: frozenset[str] = frozenset(
+    {"vertebra.agent.host_adapters", "vertebra.server.lifespan_hooks"}
 )
 _SERVER_REQUIRED_PREFIXES: tuple[str, ...] = (
     "vertebra/framework/",
@@ -49,8 +88,17 @@ _SERVER_REQUIRED_PREFIXES: tuple[str, ...] = (
     "vertebra/agent/",
     "vertebra/build/",
     "vertebra/testing/",
-    "vertebra/extensions/",
+    *_SERVER_ONLY_EXTENSION_PREFIXES,
     "vertebra/server/_js/bundle/",
+)
+_SERVER_REQUIRED_EXACT_PATHS: tuple[str, ...] = _SERVER_ONLY_EXTENSION_FILES
+_SERVER_REQUIRED_ENTRY_POINT_GROUPS: frozenset[str] = frozenset(
+    {
+        "vertebra.agent.host_adapters",
+        "vertebra.cli.litestar",
+        "vertebra.cli.plugins",
+        "vertebra.server.lifespan_hooks",
+    }
 )
 
 
@@ -91,15 +139,44 @@ def build_dist(repo_root: Path, package_dir: Path, out_dir: Path, *, kind: str) 
 
 
 def verify_slim_core_wheel(wheel_path: Path) -> None:
-    """Assert slim ``vertebra-core`` omits server/framework trees and requires only ``anyio`` and ``msgspec``."""
+    """Assert slim ``vertebra-core`` ships core data extensions, omits server trees, and pins only core deps."""
     with zipfile.ZipFile(wheel_path) as zf:
         names = zf.namelist()
 
     leaked = sorted(
-        name for name in names if name == "vertebra/__main__.py" or name.startswith(_SLIM_CORE_FORBIDDEN_PREFIXES)
+        name
+        for name in names
+        if name in _SLIM_CORE_FORBIDDEN_EXACT_PATHS or name.startswith(_SLIM_CORE_FORBIDDEN_PREFIXES)
     )
     if leaked:
         msg = f"Core wheel {wheel_path.name} leaked server/framework entries: {leaked}"
+        raise RuntimeError(msg)
+
+    name_set = set(names)
+    missing_core_extensions = [entry for entry in _CORE_REQUIRED_EXTENSION_FILES if entry not in name_set]
+    if missing_core_extensions:
+        msg = f"Core wheel {wheel_path.name} is missing required core extension files: {missing_core_extensions}"
+        raise RuntimeError(msg)
+
+    entry_point_groups = _read_entry_point_groups(wheel_path)
+    if entry_point_groups is None:
+        msg = f"Core wheel {wheel_path.name} is missing entry_points.txt"
+        raise RuntimeError(msg)
+    forbidden_groups = sorted(
+        group
+        for group in entry_point_groups
+        if group in _CORE_FORBIDDEN_ENTRY_POINT_GROUPS or group.startswith("vertebra.cli.")
+    )
+    if forbidden_groups:
+        msg = f"Core wheel {wheel_path.name} leaked server entry-point groups: {forbidden_groups}"
+        raise RuntimeError(msg)
+    unexpected_groups = sorted(entry_point_groups - _CORE_ALLOWED_ENTRY_POINT_GROUPS)
+    if unexpected_groups:
+        msg = f"Core wheel {wheel_path.name} has unexpected entry-point groups: {unexpected_groups}"
+        raise RuntimeError(msg)
+    missing_groups = sorted(_CORE_ALLOWED_ENTRY_POINT_GROUPS - entry_point_groups)
+    if missing_groups:
+        msg = f"Core wheel {wheel_path.name} is missing core entry-point groups: {missing_groups}"
         raise RuntimeError(msg)
 
     _, requires = _read_wheel_metadata(wheel_path)
@@ -121,6 +198,12 @@ def verify_server_wheel(server_wheel: Path, core_wheel: Path) -> None:
     ]
     if missing_prefixes:
         msg = f"Server wheel {server_wheel.name} is missing required package trees: {missing_prefixes}"
+        raise RuntimeError(msg)
+
+    server_name_set = set(server_names)
+    missing_files = [path for path in _SERVER_REQUIRED_EXACT_PATHS if path not in server_name_set]
+    if missing_files:
+        msg = f"Server wheel {server_wheel.name} is missing required server files: {missing_files}"
         raise RuntimeError(msg)
 
     has_binary = any(
@@ -156,6 +239,30 @@ def verify_server_wheel(server_wheel: Path, core_wheel: Path) -> None:
     if missing_deps:
         msg = f"Server wheel {server_wheel.name} is missing required CLI dependencies: {missing_deps}"
         raise RuntimeError(msg)
+
+    entry_point_groups = _read_entry_point_groups(server_wheel)
+    if entry_point_groups is None:
+        msg = f"Server wheel {server_wheel.name} is missing .dist-info/entry_points.txt"
+        raise RuntimeError(msg)
+    if "sqlalchemy.dialects" in entry_point_groups:
+        msg = f"Server wheel {server_wheel.name} leaked sqlalchemy.dialects entry points"
+        raise RuntimeError(msg)
+    missing_groups = sorted(_SERVER_REQUIRED_ENTRY_POINT_GROUPS - entry_point_groups)
+    if missing_groups:
+        msg = f"Server wheel {server_wheel.name} is missing required entry-point groups: {missing_groups}"
+        raise RuntimeError(msg)
+
+
+def _read_entry_point_groups(wheel_path: Path) -> set[str] | None:
+    with zipfile.ZipFile(wheel_path) as zf:
+        ep_entry = next((name for name in zf.namelist() if name.endswith(".dist-info/entry_points.txt")), None)
+        if ep_entry is None:
+            return None
+        raw_text = zf.read(ep_entry).decode("utf-8")
+
+    parser = configparser.RawConfigParser(delimiters=("=",))
+    parser.read_string(raw_text)
+    return set(parser.sections())
 
 
 def _read_wheel_metadata(wheel_path: Path) -> tuple[str | None, tuple[str, ...]]:

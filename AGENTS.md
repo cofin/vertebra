@@ -32,12 +32,13 @@ Commits remain local unless the user explicitly asks for delivery. Never create,
 
 ```bash
 make setup-env   # Configure public uv, bun/npm, and cargo registries on hosts whose mirrors replace them; no-op elsewhere
-make install     # Fresh setup: destroy .venv + clean, setup-env, pin Python 3.12, uv sync --all-extras --dev --group doc, bun install/build, make dev
+make install     # Fresh setup: destroy .venv + clean, setup-env, pin Python 3.12, uv sync --all-extras --dev --group doc --group polars, bun install/build, make dev
 make dev         # Build non-extension Rust crates and install debug PyO3 extensions (_vertebra, _bundler, _storage, _mysql, _bigquery, _databricks, _db2, _mongodb, _mssql, _spanner, _duckdb, _oracle, _postgres, _sqlite, _sybase, _redis, _valkey)
-make lint        # Auto-fix TS (Biome), Python (Ruff), Rust (rustfmt + Clippy --features tls,http3,compression,gcp,vertebra-mysql/test-server), and run TS typecheck (tsc --noEmit + tsconfig.test.json) + Mypy + bare Pyright (src/py/vertebra, tools) + check_extras + check_package_metadata + 17-extension fail-loud stubtest + review-check
-make lint-all    # Composed read-only CI gate (lint-ts lint-py stubtest lint-rs): Biome, tsc --noEmit + tsconfig.test.json, Ruff, Mypy, bare Pyright (src/py/vertebra, tools), check_extras, check_package_metadata, 17-extension fail-loud stubtest, rustfmt, and Clippy (--features tls,http3,compression,gcp,vertebra-mysql/test-server)
-make review-check # Optional local check for review capability manifests, skills, agents, and privacy constraints
+make lint        # Auto-fix TS (Biome), Python (Ruff), Rust (rustfmt + Clippy --features tls,http3,compression,gcp,vertebra-mysql/test-server), and run TS typecheck (tsc --noEmit + tsconfig.test.json) + Mypy + pyright --threads (src/py/vertebra, tools) + check_extras + check_package_metadata + 17-extension fail-loud stubtest + review-check
+make lint-all    # Composed read-only CI gate (lint-ts lint-py stubtest lint-rs): Biome, tsc --noEmit + tsconfig.test.json, Ruff, Mypy, pyright --threads (src/py/vertebra, tools), check_extras, check_package_metadata, 17-extension fail-loud stubtest, rustfmt, and Clippy (--features tls,http3,compression,gcp,vertebra-mysql/test-server)
+make review-check # Validate agentic review setup, skills, and manifests
 make review-route # Route changed files to owning review areas and shards (BASE=origin/main)
+bb okf validate --strict --json # Validate OKF v0.3 bundle schemas, frontmatter, repo: citations, and relative links
 make rs-test     # Remove /dev/shm/test-* and /dev/shm/*vertebra*, then run Rust workspace tests (--features tls,http3,compression,gcp,vertebra-mysql/test-server) + non-http3 fail-loud check
 make py-test     # Run Python pytest suite against already-built native extensions (no rebuild or stubtest; run make dev after Rust changes)
 make sqlite-test # Run vertebra-sqlite Rust tests, stubtest, and Python unit/conformance suites (make sqlite-wheel-check verifies wheel payload isolation)
@@ -54,7 +55,7 @@ make db2-test    # Run vertebra-db2 Rust tests, stubtest, and Python unit tests 
 make sybase-test # Run vertebra-sybase Rust tests, stubtest, and Python unit/conformance suites (make sybase-wheel-check verifies wheel payload isolation)
 make db-conformance # Run live database conformance suite (ENGINE=<duckdb|mysql|mariadb|mssql|oracle|redis|sqlite|valkey|mongodb|db2|sybase> [VERSION=<v>] required)
 make postgres-bench-check # Run Criterion postgres_native test mode and comparator unit suite
-make core-wheel-check # Build slim vertebra-core wheel (plus make server-wheel-check for vertebra-server + vtb run smoke test, and make <pkg>-wheel-check via verify_wheels.py for all 16 companion crates, 18 total wheel checks)
+make core-wheel-check # Build slim vertebra-core wheel (includes framework-free sqlalchemy/sqlspec/alchemy/broker extensions, storage_common, and sqlalchemy.dialects; plus make server-wheel-check for vertebra-server + vtb run smoke test, and make <pkg>-wheel-check via verify_wheels.py for all 16 companion crates, 18 total wheel checks)
 make ts-test     # Run the TypeScript Vitest suite with isolated localstorage
 make test        # Run all Rust, Python, and TypeScript test suites
 make coverage    # Run pytest with coverage (coverage.xml, htmlcov/)

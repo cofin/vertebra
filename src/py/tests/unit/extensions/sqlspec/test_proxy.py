@@ -3,6 +3,8 @@
 import asyncio
 import os
 import sqlite3
+import subprocess
+import sys
 import threading
 import warnings
 from collections.abc import Generator
@@ -2332,3 +2334,62 @@ async def test_proxy_config_copies_driver_features_and_strips_cache_holder_on_ov
         assert wrapped.driver_features["_statement_cache_holder"] is wrapped_holder
     finally:
         await settle(mode, wrapped.close_pool())
+
+
+@pytest.mark.parametrize("mode", ["blocked-core-only", "fresh-lazy"])
+def test_sqlspec_plugin_lazy_broker_plugin_boundary(mode: str) -> None:
+    """Verify sqlspec.plugin avoids eager framework imports and resolves BrokerPlugin lazily."""
+    if mode == "blocked-core-only":
+        script = """
+import sys
+for mod_name in (
+    "vertebra.framework",
+    "vertebra.server",
+    "vertebra.extensions.broker.plugin",
+):
+    sys.modules[mod_name] = None
+
+import vertebra.extensions.sqlspec.plugin as sqlspec_plugin_mod
+from vertebra.extensions.sqlspec.plugin import ProxyAsyncConfig, ProxySyncConfig
+from vertebra.typing import MissingDependencyError
+
+assert "BrokerPlugin" in sqlspec_plugin_mod.__all__
+assert "BrokerPlugin" in dir(sqlspec_plugin_mod)
+assert sqlspec_plugin_mod.ProxyAsyncConfig is ProxyAsyncConfig
+assert sqlspec_plugin_mod.ProxySyncConfig is ProxySyncConfig
+
+try:
+    getattr(sqlspec_plugin_mod, "BrokerPlugin")
+except (MissingDependencyError, ImportError):
+    pass
+else:
+    raise AssertionError("Expected MissingDependencyError or ImportError when broker.plugin is blocked")
+
+assert sqlspec_plugin_mod.ProxyAsyncConfig is ProxyAsyncConfig
+assert sqlspec_plugin_mod.ProxySyncConfig is ProxySyncConfig
+"""
+    else:
+        script = """
+import sys
+import vertebra.extensions.sqlspec as sqlspec_pkg
+import vertebra.extensions.sqlspec.plugin as sqlspec_plugin_mod
+from vertebra.extensions.sqlspec.plugin import ProxyAsyncConfig, ProxySyncConfig
+
+for forbidden in (
+    "vertebra.framework",
+    "vertebra.server",
+    "vertebra.extensions.broker.plugin",
+):
+    assert forbidden not in sys.modules, f"Unexpectedly imported {forbidden}"
+
+assert "BrokerPlugin" in sqlspec_plugin_mod.__all__
+assert sqlspec_plugin_mod.ProxyAsyncConfig is ProxyAsyncConfig
+assert sqlspec_plugin_mod.ProxySyncConfig is ProxySyncConfig
+
+from vertebra.extensions.broker.plugin import BrokerPlugin as CanonicalBrokerPlugin
+
+assert sqlspec_plugin_mod.BrokerPlugin is CanonicalBrokerPlugin
+assert sqlspec_pkg.BrokerPlugin is CanonicalBrokerPlugin
+"""
+    proc = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
+    assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

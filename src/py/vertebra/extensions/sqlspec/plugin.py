@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, overload
 
 from vertebra.extensions.broker import (
     AsyncBrokerTransport,
-    BrokerPlugin,
     ChannelMessage,
     SyncBrokerTransport,
 )
@@ -39,6 +38,7 @@ except ImportError as exc:
 if TYPE_CHECKING:
     from sqlspec.extensions.litestar import SQLSpecPlugin as LitestarSQLSpecPlugin
 
+    from vertebra.extensions.broker.plugin import BrokerPlugin
     from vertebra.extensions.sqlspec.native import SQLSpecPlugin
 
 __all__ = (
@@ -698,6 +698,8 @@ def _load_litestar_sqlspec_plugin() -> type[Any]:
 
 
 def __getattr__(name: str) -> Any:
+    if name == "BrokerPlugin":
+        return ensure_module("vertebra.extensions.broker.plugin").BrokerPlugin
     if name == "SQLSpecPlugin":
         return _load_native_sqlspec_plugin()
     msg = f"module {__name__!r} has no attribute {name!r}"

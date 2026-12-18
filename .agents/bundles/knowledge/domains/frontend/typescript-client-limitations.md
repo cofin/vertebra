@@ -13,6 +13,9 @@ generated:
   by: agent:executor
   at: "2026-12-15T14:50:00Z"
 verified:
+  - by: agent:bb-executor
+    at: "2026-12-17T06:00:00Z"
+    commit: 5adf4c459
   - by: agent:executor
     at: "2026-12-15T14:50:00Z"
     commit: 0e778744
@@ -25,22 +28,13 @@ sources:
     title: "ESM-only tsup build configuration with sourcemap disabled"
   - id: client-ts
     resource: repo:src/ts/vertebra-client/src/client/client.ts::HttpClient
-    title: "Core HttpClient headers, URL builder, timeout, Retry-After, and lazy WebSocket lifecycle"
-  - id: retry-ts
-    resource: repo:src/ts/vertebra-client/src/client/retry.ts::computeBackoffDelay
-    title: "Exponential backoff cap of 30_000 ms for HTTP retries"
-  - id: errors-ts
-    resource: repo:src/ts/vertebra-client/src/client/errors.ts::throwParsedError
-    title: "HTTP error body parser reading message/error and field_errors/errors only"
+    title: "Core HttpClient headers, URL builder, timeout, Retry-After, and WebSocket lifecycle"
   - id: lru-set-ts
     resource: repo:src/ts/vertebra-client/src/internal/lru_set.ts::BoundedKeySet
     title: "Insertion-order FIFO bounded string set shared by SSE and WebSocket clients"
   - id: sse-events-ts
     resource: repo:src/ts/vertebra-client/src/internal/sse_events.ts::readSseEvents
-    title: "Fetch SSE parser retaining only data and event fields"
-  - id: async-runner-ts
-    resource: repo:src/ts/vertebra-client/src/internal/async_runner.ts::runTrackedMutation
-    title: "Mutation state helper without concurrency sequence guards"
+    title: "Fetch SSE parser retaining event, data, id, and retry fields"
   - id: router-ts
     resource: repo:src/ts/vertebra-client/src/router.ts::createRoutes
     title: "URL builder, path-traversal guards, query serializer, and SSR wsUrl fallback"
@@ -58,19 +52,13 @@ sources:
     title: "Server HMR event enum omitting an error event variant"
   - id: acp-client-ts
     resource: repo:src/ts/vertebra-client/src/acp/client.ts::ACPClient
-    title: "WebSocket-only ACP client, server RPC dispatch, and single-use session lifecycle"
+    title: "ACP client supporting WebSocket and Streamable HTTP transports, client RPCs, and reconnect"
   - id: acp-parsers-ts
     resource: repo:src/ts/vertebra-client/src/acp/parsers.ts::buildClientCapabilities
-    title: "ACP capability builder, query parameter appender, and socket frame decoder"
+    title: "ACP capability builder, connectToken origin validation, and socket frame decoder"
   - id: acp-types-ts
     resource: repo:src/ts/vertebra-client/src/acp/types.ts::ACP_PROTOCOL_VERSION
     title: "ACP protocol version and default request/connect timeout constants"
-  - id: acp-service-py
-    resource: repo:src/py/vertebra/agent/acp/service.py
-    title: "Python ACP server invoking fs/* and terminal/* client RPCs when advertised"
-  - id: acp-routes-py
-    resource: repo:src/py/vertebra/agent/acp/routes.py::ACPMount
-    title: "Python ACP mount supporting Streamable HTTP alongside WebSocket"
   - id: mcp-ts
     resource: repo:src/ts/vertebra-client/src/agent/mcp.ts::MCPClient
     title: "MCP client transport negotiation, shared connecting promise, and tool filtering"
@@ -85,7 +73,7 @@ sources:
     title: "JSON-RPC-only A2A client, Agent Card discovery, and stream error handling"
   - id: agent-stream-ts
     resource: repo:src/ts/vertebra-client/src/agent/stream.ts::AgentStreamClient
-    title: "Agent chat stream client omitting resp.ok checks and URL encoding"
+    title: "Agent chat stream client with resp.ok validation, URL encoding, and AbortSignal support"
   - id: agent-workflow-ts
     resource: repo:src/ts/vertebra-client/src/agent/workflow.ts::WorkflowLiveSubscriber
     title: "Workflow live-state subscriber hardcoding room name and hiding liveClient"
@@ -103,22 +91,22 @@ sources:
     title: "Pure A2UI surface state store without validation or transport wiring"
   - id: apex-ts
     resource: repo:src/ts/vertebra-client/src/apex/index.ts::ApexOfflineOutbox
-    title: "APEX offline outbox float64 HLC calculation and regex island parser"
+    title: "APEX offline outbox BigInt HLC calculation and regex island parser"
   - id: arrow-ts
     resource: repo:src/ts/vertebra-client/src/arrow.ts::ArrowStreamClient
-    title: "Arrow IPC byte fetcher without streaming decode or full HeadersInit support"
+    title: "Arrow IPC byte fetcher and streaming chunk iterator without Arrow table decoding"
   - id: csrf-ts
     resource: repo:src/ts/vertebra-client/src/csrf.ts::csrfFetch
     title: "Standalone CSRF fetch helper, origin checks, and foreign Request normalization"
   - id: live-ts
     resource: repo:src/ts/vertebra-client/src/live/index.ts::LiveStateClient
-    title: "Binary delta LiveState client, HLC saturation, and unimplemented action opcodes"
+    title: "Binary delta LiveState client with ActionCall, ObjectReplace, deleteField, and hooks"
   - id: store-ts
     resource: repo:src/ts/vertebra-client/src/store/index.ts::SessionStore
     title: "Minimal user-prefixed localStorage session store and global singleton"
   - id: webmcp-ts
     resource: repo:src/ts/vertebra-client/src/webmcp.ts::createHeaderTrust
-    title: "WebMCP manifest loader, header trust check, and fail-closed confirmation gate"
+    title: "WebMCP manifest loader, origin-checked header trust, and fail-closed confirmation gate"
   - id: wasm-ts
     resource: repo:src/ts/vertebra-client/src/wasm.ts::WASMClient
     title: "Browser WebAssembly execution bridge and linear-memory call helpers"
@@ -130,22 +118,22 @@ sources:
     title: "React 19 Suspense query, mutation, and ClientProvider hooks"
   - id: react-cache-ts
     resource: repo:src/ts/vertebra-client/src/react/cache.ts::QueryCache
-    title: "Global unbounded QueryCache with epoch stability and prefix invalidation"
+    title: "Bounded QueryCache with LRU eviction, epoch stability, and prefix invalidation"
   - id: vue-ts
     resource: repo:src/ts/vertebra-client/src/vue/index.ts::provideClient
-    title: "Vue 3 query/mutation composables and shallow input watching"
+    title: "Vue 3 query/mutation composables with deep input watch and AbortSignal"
   - id: svelte-ts
     resource: repo:src/ts/vertebra-client/src/svelte/index.ts::createQuery
-    title: "Svelte store-based query helper without reactive input or enabled tracking"
+    title: "Svelte store-based query/mutation helpers with Readable reactivity and AbortSignal"
   - id: angular-ts
     resource: repo:src/ts/vertebra-client/src/angular/index.ts::injectQuery
-    title: "Angular ClientService and injectQuery signal effect helper"
+    title: "Angular provideVertebra, ClientService, and injectQuery signal effect helper"
   - id: htmx-ts
     resource: repo:src/ts/vertebra-client/src/htmx/index.ts::initHtmx
-    title: "HTMX 2 document event integration and CSRF header helper"
+    title: "HTMX 2 document event integration, dispose handle, and CSRF header helper"
   - id: vite-ts
     resource: repo:src/ts/vertebra-client/src/vite/index.ts::buildManifestModule
-    title: "Vite virtual manifest plugin emitting route maps without TypeScript types"
+    title: "Vite virtual manifest plugin with route maps and generateManifestTypes"
   - id: frontend-assets-py
     resource: repo:src/py/vertebra/framework/frontend/assets.py::_FALLBACK_CLIENT_SUBPATHS
     title: "Authoritative 19-entry @vertebra/client subpath export fallback table"
@@ -161,36 +149,29 @@ sources:
 
 <!-- truth: start -->
 - `@vertebra/client` (`0.12.0`, zero runtime dependencies, ESM-only, `19` exports: `.` plus `18` subpaths) leaves MessagePack, Arrow decoding, and peer frameworks to callers [^pkg-json] [^tsup-config].
-- `ApexOfflineOutbox.nextHlc` computes `lastWallMs * 65536 + logicalCounter` in IEEE-754 float64, overflowing 53-bit precision for timestamps after May 1974 (ULP `16` in 2026) and discarding the lower 4 bits of `logicalCounter` [^apex-ts].
-- `AgentStreamClient.requestJson` never checks `resp.ok` (4xx/5xx JSON resolves as success), and `approveConfirmation`, `rejectConfirmation`, and `getSessionHistory` interpolate path parameters without `encodeURIComponent` [^agent-stream-ts].
-- `A2UI` `sanitizeUrl` permits any string starting with `"/"`, including protocol-relative `"//"` URLs [^a2ui-render-ts].
-- `WebMCP` `createHeaderTrust` returns `() => true` for inline manifests (`manifestBase === null`), forwarding custom headers to any tool endpoint origin without consulting `trustedOrigins` [^webmcp-ts].
-- `ACPClient` handles only `session/request_permission` (rejecting advertised `fs/*` and `terminal/*` RPCs with `-32601`), omits WSS/origin checks on `connectToken`, never sets `socket.binaryType = "arraybuffer"` (so `Blob` frames fail parsing), and supports one-shot WebSocket connections only [^acp-client-ts] [^acp-parsers-ts] [^acp-service-py] [^acp-routes-py].
-- `HttpClient` overwrites caller `content-type` and `accept` with `"application/json"`, checks `GET`/`HEAD` case-sensitively in `buildUrl`, treats `timeout: 0` as `30000` ms, leaves `Retry-After` seconds uncapped, and omits `close()`, CSRF injection, and WebSocket options [^client-ts] [^retry-ts].
-- `LiveStateClient` declares `ActionCall` and `ActionResult` opcodes with no sender or handler, applies `ObjectReplace` to one field like `FieldSet`, exposes no `deleteField()`, saturates `HybridLogicalClock` at `0xffff`, and omits connection/error hooks [^live-ts].
-- `readSseEvents` drops `id:` and `retry:` fields (affecting `MCPClient`, `A2AClient`, and `AgentStreamClient`), and `SseClient.buildConnectionUrl` appends query parameters without stripping duplicates or preserving `#fragment` [^sse-events-ts] [^sse-ts].
-- `ArrowStreamClient` buffers full responses via `arrayBuffer()`, drops non-plain `HeadersInit` entries, and performs no streaming or Arrow decoding [^arrow-ts].
-- `initHtmx` leaks duplicate `document` listeners without `dispose()`, copies `config.headers` onto cross-origin requests, ignores most `ClientConfig` fields, and sets JSON `Content-Type` without serializing form params [^htmx-ts].
-- `buildManifestModule` in `@vertebra/client/vite` emits route maps only (no TypeScript types), swallows load failures into an empty stub, and misses invalidation on first poll recovery after startup failure [^vite-ts].
-- Framework adapters lack `AbortSignal` cancellation, `ClientCallOptions`, and realtime hooks; Vue re-fetches falsy payloads and watches shallowly, Svelte ignores reactive `input`/`enabled`, Angular omits `enabled` from `effect()`, and React uses an unbounded global `QueryCache` that drops failed promises immediately [^react-ts] [^react-cache-ts] [^vue-ts] [^svelte-ts] [^angular-ts].
+- `HttpClient` retries non-bearer unsafe methods without adding an `Idempotency-Key`, relies on standalone `csrfFetch` for CSRF injection, and shares `BoundedKeySet` (FIFO eviction in `lru_set.ts`) with `SseClient` and `WebSocketClient` [^client-ts] [^csrf-ts] [^lru-set-ts].
+- `ApexOfflineOutbox` is memory-only (`maxCapacity = 512`, FIFO eviction, no persistence or flush transport), and `ApexRegion` parses `<vertebra-island>` tags with regexes without mounting or hydration [^apex-ts].
+- `AgentStreamClient` omits custom `headers`, auth token/CSRF/`credentials`/timeout options, and reconnects, and `streamChat` discards SSE `event:` and `id:` fields [^agent-stream-ts].
+- `A2UISurfaceStore` omits transport wiring, count caps, component deletion, `message.version` checks, and `@checks` evaluation, while `renderNodeToHtml` renders static HTML for 9 components without action/input attributes [^a2ui-store-ts] [^a2ui-render-ts] [^a2ui-pointer-ts].
+- `WebMCP` performs no runtime schema validation on loaded manifests, skips CSRF on manifest/tool calls, and cannot override `MCPClient` `mode` or `tokenProvider` [^webmcp-ts].
+- `ACPClient` drops non-`session/update` notifications and non-`select` config options, does not verify `protocolVersion` compatibility or `agentCapabilities` before session calls, and holds response resolution while notifications drain [^acp-client-ts] [^acp-parsers-ts].
+- `LiveStateClient` omits 32-bit FNV-1a collision detection, drops unknown `fieldId` values until snapshot sync, shifts `syncMarks` in FIFO order, and keeps a memory-only `256`-entry `OfflineDeltaQueue` [^live-ts].
+- `SseClient` omits `AbortSignal`, `pause()`, `resetReconnect()`, wildcard listeners, and `lastEventId` fallback in idempotency deduplication; `readSseEvents` skips `content-type` validation [^sse-ts] [^sse-events-ts].
+- `ArrowStreamClient` yields raw `Uint8Array` IPC chunks without decoding Arrow tables and omits timeout, retry, auth, and CSRF options [^arrow-ts].
+- `initHtmx` ignores `baseURL`, `timeout`, `retry`, `wsURL`, `getAccessToken`, `onUnauthorized`, `credentials`, and `allowInsecureLoopback`, does not serialize HTMX form params as JSON, and omits `hx-sse`/`hx-ws` helpers [^htmx-ts].
+- `vitePlugin` leaves `buildManifestModule` untyped at runtime (requiring `generateManifestTypes` for `.d.ts` output), uses `setInterval` polling without `import.meta.hot` or `server.proxy` helpers, and omits auth headers [^vite-ts].
+- Framework adapters (`react`, `vue`, `svelte`, `angular`) omit realtime hooks/composables (`useSubscription`, `useSse`, `useLiveState`, `useACP`), and `vue`, `svelte`, and `angular` omit shared query caching and SSR state hydration [^react-ts] [^react-cache-ts] [^vue-ts] [^svelte-ts] [^angular-ts].
 - Browser APIs constrain `EventSource` (GET-only, no custom headers, no `retry:` read access), `WebSocket` (no custom `Authorization` header), `CSRF` (cannot read `HttpOnly` cookies), `WebMCP` (experimental `modelContext`), and `WebAssembly` (no fuel preemption or `memory.grow()` cap hook) [^sse-ts] [^ws-ts] [^csrf-ts] [^webmcp-ts] [^wasm-ts].
 <!-- truth: end -->
 
-This chapter documents verified defects, missing capabilities, intentional design decisions, and external runtime limits across `@vertebra/client` (`src/ts/vertebra-client/`) for issue `#427`. Related chapters cover [Frontend Bundler, Codegen & Client SDK Domain](bundler-and-client-sdk.md), [Client, Bundler, WASM, and Packaging Limitations](client-and-packaging-limitations.md), [WASM Plugin Host & Browser Bridge](wasm.md), [LiveState](../framework/live-state.md), and [MCP Limitations](../agent/mcp-limitations.md).
+This chapter documents remaining defects, missing capabilities, intentional design decisions, and external runtime limits across `@vertebra/client` (`src/ts/vertebra-client/`), with `#532`–`#537` resolved. Related chapters cover [Frontend Bundler, Codegen & Client SDK Domain](bundler-and-client-sdk.md), [Client, Bundler, WASM, and Packaging Limitations](client-and-packaging-limitations.md), [WASM Plugin Host & Browser Bridge](wasm.md), [LiveState](../framework/live-state.md), and [MCP Limitations](../agent/mcp-limitations.md).
 
 ## Verified Bugs and Missing Code Gaps
 
 ### Core Client and Internal Utilities (`src/client/*`, `src/internal/*`)
 
-- **Unconditional JSON header overwrite and narrow codecs**: `buildNormalizedHeaders` (lines 448-458) and `mergeNormalizedHeaders` (lines 460-471) overwrite caller `content-type` and `accept` values with `"application/json"` in both `config.headers` and `options.headers` [^client-ts]. `buildBasePreparedRequest` (line 276) encodes request bodies with `JSON.stringify` only (no `FormData`, `Blob`, `ArrayBuffer`, `URLSearchParams`, `ReadableStream`, or plain text), and `decodeResponseBody` (lines 391-403) parses JSON only when `content-type` contains `"application/json"` (returning `application/problem+json` as raw text).
-- **Case-sensitive `GET`/`HEAD` check**: `HttpClient.buildUrl` (line 355) tests `method === "GET" || method === "HEAD"`, so lowercase `"get"` or `"head"` serializes `input` as a JSON request body rather than query parameters, unlike `buildBasePreparedRequest` (line 268) which uppercases `method` [^client-ts].
-- **Timeout cannot be disabled**: `HttpClient` constructor (line 48: `config.timeout || 30000`) and `callWithResponse` (line 102: `options.timeout || this.config.timeout`) treat `0` as falsy and fall back to `30000` ms [^client-ts].
-- **Uncapped and unclamped `Retry-After`**: `parseRetryDelay` (lines 575-589) converts numeric `Retry-After` headers directly via `seconds * 1000` with no upper cap (unlike `computeBackoffDelay`, which caps at `30_000` ms at line 5) and no lower clamp for negative values [^client-ts] [^retry-ts].
-- **Placeholder mismatch against router**: `interpolatePathAndQuery` (lines 518-543) handles only `{key}` placeholders and omits `{key:type}`, `{*wildcard}`, `:param`, and the path-traversal checks enforced by `interpolateRoutePath` [^client-ts] [^router-ts].
-- **Retries on non-bearer unsafe methods**: `buildBasePreparedRequest` (line 270) permits retries on unsafe HTTP methods when `bearerProtected` is false (default `maxAttempts: 3`, statuses `[408, 429, 500, 502, 503, 504]`, lines 54-58) without adding an `Idempotency-Key` [^client-ts].
-- **Lazy WebSocket lifecycle gaps**: `HttpClient.subscribe` (lines 143-169) passes no `WebSocketClientOptions` (`getAuthTicket`, `getAccessToken`, `connectSocket`, or reconnect options), swallows dynamic `import("../websocket")` rejections (line 161), and provides no `close()` or `dispose()` method on `HttpClient` to close `this.ws` [^client-ts].
-- **Relative `baseURL` WebSocket URL derivation**: The `HttpClient` constructor (line 49) computes `${baseURL.replace(/^http/, "ws")}/__vertebra/ws`, yielding a relative path (such as `/api/__vertebra/ws`) rather than an absolute `ws://` or `wss://` URL when `baseURL` is relative [^client-ts].
-- **Missing CSRF wiring and RFC 7807/9457 fields**: `HttpClient` does not inject CSRF headers (`csrfFetch` is standalone) [^client-ts] [^csrf-ts]. `throwParsedError` (lines 52-53) reads only `message`/`error` and `field_errors`/`errors`, ignoring RFC 7807/9457 `title` and `detail` [^errors-ts].
+- **Retries on non-bearer unsafe methods**: `buildBasePreparedRequest` permits retries on unsafe HTTP methods when `bearerProtected` is false (default `maxAttempts: 3`, statuses `[408, 429, 500, 502, 503, 504]`) without adding an `Idempotency-Key` [^client-ts].
+- **Missing CSRF wiring**: `HttpClient` does not inject CSRF headers (`csrfFetch` is standalone) [^client-ts] [^csrf-ts].
 - **FIFO eviction labeled as LRU**: `BoundedKeySet` (lines 5-38) lives in `src/internal/lru_set.ts` but never promotes keys on `has()` or duplicate `add()`; eviction follows insertion order (FIFO) with a shared default capacity of `1024` across `SseClient` and `WebSocketClient` [^lru-set-ts].
 
 ### Router (`src/router.ts`)
@@ -200,17 +181,14 @@ This chapter documents verified defects, missing capabilities, intentional desig
 
 ### Server-Sent Events (`src/sse.ts`, `src/internal/sse_events.ts`)
 
-- **Fragment and duplicate query bug**: `SseClient.buildConnectionUrl` (lines 128-134) appends `${lastEventIdParam}=...` without removing an existing parameter of the same name or preserving `#fragment`, placing the query string after `#` [^sse-ts].
-- **Missing lifecycle callbacks and controls**: `SseClient.onerror` (lines 110-114) closes and replaces `EventSource` on every error with no `onError`, `onConnectionChange`, or reconnect-exhausted callback (defaults: `maxReconnectAttempts = 20`, `baseDelayMs = 500`, `maxDelayMs = 30_000`, `MAX_IDEMPOTENCY_KEYS = 1024`, lines 23-26) [^sse-ts]. It offers no `AbortSignal`, `pause()`, `resetReconnect()`, wildcard listener, or option to disable `JSON.parse` (lines 144-150). Uncaught handler exceptions (lines 165-167) prevent later listeners from running.
-- **Idempotency ignores `lastEventId`**: `SseClient.attachEventListener` (lines 151-157) deduplicates only on top-level `parsed.idempotencyKey` [^sse-ts].
-- **Fetch SSE parser discards `id:` and `retry:`**: `readSseEvents` (line 46) ignores every SSE field except `data` and `event`, so `MCPClient`, `A2AClient`, and `AgentStreamClient` never track `Last-Event-ID` or honor server `retry:` hints [^sse-events-ts]. It also omits `content-type` validation.
+- **Missing lifecycle controls and non-JSON option**: `SseClient` offers no `AbortSignal`, `pause()`, `resetReconnect()`, wildcard listener, or option to disable `JSON.parse` (defaults: `maxReconnectAttempts = 20`, `baseDelayMs = 500`, `maxDelayMs = 30_000`, `MAX_IDEMPOTENCY_KEYS = 1024`) [^sse-ts].
+- **Idempotency ignores `lastEventId`**: `SseClient.attachEventListener` deduplicates only on top-level `parsed.idempotencyKey` [^sse-ts].
+- **Fetch SSE parser skips `content-type` validation**: `readSseEvents` validates neither response `content-type` nor `response.ok` directly (callers must check before passing `response`) [^sse-events-ts].
 
 ### WebSocket (`src/websocket.ts`)
 
-- **Silent outbound drops**: `WebSocketClient.sendFrame` (lines 379-383) and `publish` (lines 184-192) silently drop frames when disconnected or in binary mode, with no offline queue and a `void` return (unlike `sendBinary`, which returns `boolean`) [^ws-ts].
-- **Missing error/close hooks and unmanaged connect timeout**: `socket.onerror = null` (line 322) leaves no `onError`, `onClose(code, reason)`, or reconnect-exhausted callback [^ws-ts]. Unmanaged browser sockets have no connect timeout unless `connectTimeoutMs` is passed (`DEFAULT_CONNECT_TIMEOUT_MS = 30_000` applies only when `managed`, lines 202-206). `handleIncomingMessage` (lines 416-418) does not wrap subscriber callbacks in `try/catch`.
-- **Silent auth regex rejection**: `openManaged` (lines 248, 255) returns `null` when a ticket fails `/^[A-Za-z0-9_-]{1,512}$/` or a token fails `/^[A-Za-z0-9._~+/-]+=*$/`, halting reconnect identically to an intentional `null` return with no error signal [^ws-ts].
-- **Protocol and binary-mode gaps**: `PubSubWireFrame` (lines 51-60) has no `ack`, `error`, or wildcard/pattern subscription handling [^ws-ts]. Binary mode skips JSON heartbeats and runs no liveness probe or timeout unless `binaryHeartbeat` is supplied (lines 291-292). `MAX_IDEMPOTENCY_KEYS = 1024` (line 74) is hardcoded. Binary frames other than `ArrayBuffer`/`ArrayBufferView` (such as `Blob`) are silently dropped (line 307).
+- **Offline drops on disconnected sends**: `WebSocketClient.sendFrame` returns `false` and `publish` drops frames when disconnected or in binary mode, with no offline queue [^ws-ts].
+- **Unmanaged connect timeout and binary-mode gaps**: Unmanaged browser sockets have no connect timeout unless `connectTimeoutMs` is passed (`DEFAULT_CONNECT_TIMEOUT_MS = 30_000` applies only when `managed`). `PubSubWireFrame` has no `ack`, `error`, or wildcard/pattern subscription handling [^ws-ts]. Binary mode skips JSON heartbeats and runs no liveness probe or timeout unless `binaryHeartbeat` is supplied. `MAX_IDEMPOTENCY_KEYS = 1024` is hardcoded.
 
 ### Hot Module Reload (`src/hmr/index.ts`)
 
@@ -221,12 +199,9 @@ This chapter documents verified defects, missing capabilities, intentional desig
 
 ### Agent Client Protocol (`src/acp.ts`, `src/acp/*`)
 
-- **Missing client RPC handlers vs capability flags**: `ACPClient.handleServerRequest` (lines 839-843) handles only `session/request_permission` and rejects every other server-initiated RPC with `-32601`, including `fs/read_text_file`, `fs/write_text_file`, `terminal/create`, `terminal/output`, `terminal/wait_for_exit`, `terminal/kill`, and `terminal/release` invoked by Python `src/py/vertebra/agent/acp/service.py` when advertised [^acp-client-ts] [^acp-service-py]. No handler hooks exist for non-browser hosts, yet `buildClientCapabilities` (lines 462-474) allows callers to advertise `fs` and `terminal` as `true` [^acp-parsers-ts].
-- **Missing TLS/origin guard for `connectToken`**: `ACPClient.openSocket` (lines 421-431) and `appendQueryParameter` (lines 147-165) append `connectToken` without requiring `wss://` or matching an allowed origin (unlike `WebSocketClient.validateAuthTarget`), and `appendQueryParameter` falls back to string concatenation when URL parsing fails (lines 158-164) [^acp-client-ts] [^acp-parsers-ts].
-- **Binary `Blob` frame parse failure**: `openSocket` never sets `socket.binaryType = "arraybuffer"`, and `decodeSocketPayload` (lines 169-174) rejects `Blob` payloads, so `handleRawMessage` (line 661) emits `JSONRPC_PARSE_ERROR` on binary WebSocket frames in browsers [^acp-client-ts] [^acp-parsers-ts].
-- **Single-use WebSocket and no HTTP transport**: `ACPClient` supports WebSocket only (no Streamable HTTP client despite Python `ACPMount`), sends no ping/pong heartbeat, and transitions permanently to `"closed"` on close, error, or timeout with no reconnect (`connect()` at lines 175-177 throws) [^acp-client-ts] [^acp-routes-py].
-- **Cancellation, notification, and option gaps**: Aborting `options.signal` on `prompt()` or `loadSession()` (lines 289-305, 366-394) rejects locally without sending `session/cancel` [^acp-client-ts]. `cancel()` (lines 397-399) is fire-and-forget, and `connect()` accepts no `AbortSignal`. `enqueueNotification` (lines 767-770) drops every notification except `"session/update"`, and `handleInboundResponse` (lines 724-728) holds response resolution while `pendingNotifications > 0` with no queue cap or handler timeout. `parseConfigOptions` (lines 237-275) drops options whose `type` is not `"select"`.
-- **No capability or version enforcement**: `initialize()` (lines 225-247) caches any integer `protocolVersion` without checking compatibility, and session methods do not verify `agentCapabilities` [^acp-client-ts]. Defaults are `ACP_PROTOCOL_VERSION = 1`, `DEFAULT_REQUEST_TIMEOUT_MS = 300_000`, `DEFAULT_CONNECT_TIMEOUT_MS = 30_000`, and `listSessions` `limit: 50` (line 315) [^acp-types-ts] [^acp-client-ts].
+- **Cancellation, notification, and option gaps**: `cancel()` is fire-and-forget, and `connect()` accepts no `AbortSignal`. `enqueueNotification` drops every notification except `"session/update"`, and `handleInboundResponse` holds response resolution while `pendingNotifications > 0` with no queue cap or handler timeout. `parseConfigOptions` drops options whose `type` is not `"select"` [^acp-client-ts] [^acp-parsers-ts].
+- **No capability or version enforcement**: `initialize()` caches any integer `protocolVersion` without checking compatibility, and session methods do not verify `agentCapabilities` [^acp-client-ts]. Defaults are `ACP_PROTOCOL_VERSION = 1`, `DEFAULT_REQUEST_TIMEOUT_MS = 300_000`, `DEFAULT_CONNECT_TIMEOUT_MS = 30_000`, and `listSessions` `limit: 50` [^acp-types-ts] [^acp-client-ts].
+- **Host-provided `fs/*` and `terminal/*` handlers**: `ACPClient` wires `fs/read_text_file`, `fs/write_text_file`, and `terminal/*` dispatch to caller-supplied `filesystemHandler` and `terminalHandler` callbacks and rejects calls with `-32601` when the corresponding handler is omitted [^acp-client-ts].
 
 ### Agent SDK (`src/agent/*`)
 
@@ -243,25 +218,21 @@ This chapter documents verified defects, missing capabilities, intentional desig
   - `getAgentCard` (lines 115-162) fetches `${baseUrl || origin}/.well-known/agent-card.json` (dropping `endpoint` path prefixes and failing if both `baseUrl` and `endpoint` are unset) and caches one card/ETag without `Cache-Control` handling; `discoveredEndpoint` accepts any `http:` or `https:` URL without origin restrictions or `redirect: "manual"` [^a2a-ts].
   - `stream` (lines 202-222) has no reconnect or `Last-Event-ID` tracking and throws generic `Error("A2A stream reported an error")` on `eventName === "error"` (line 217); `a2aRpcResult` (lines 73-82) throws untyped `Error` without code, status, or data [^a2a-ts].
 - **`AgentStreamClient` (`src/agent/stream.ts`)**:
-  - `requestJson` (lines 39-46) omits a `resp.ok` check: HTTP 4xx/5xx JSON bodies resolve as success, and non-JSON error bodies throw `SyntaxError` [^agent-stream-ts].
-  - `approveConfirmation`, `rejectConfirmation`, and `getSessionHistory` (lines 86-96) interpolate `token` and `sessionId` into URLs without `encodeURIComponent` [^agent-stream-ts].
-  - Offers no `headers`, auth token, CSRF, `credentials`, timeout, or reconnect support; `runTurn`, `approveConfirmation`, `rejectConfirmation`, and `getSessionHistory` accept no `AbortSignal`; `streamChat` (lines 48-75) skips `content-type` validation, drops SSE `event:` and `id:` fields (`consumeSseStream`, line 11), returns silently when `resp.body` is null (line 8), and hardcodes paths [^agent-stream-ts].
+  - Offers no `headers`, auth token, CSRF, `credentials`, timeout, or reconnect support; `streamChat` drops SSE `event:` and `id:` fields (`consumeSseStream`), returns silently when `resp.body` is null, and hardcodes endpoint paths [^agent-stream-ts].
 - **`WorkflowLiveSubscriber` (`src/agent/workflow.ts`)**:
   - `roomName` (line 14) is unused; the default `LiveStateClient` hardcodes `"WorkflowLiveState"` (line 29) [^agent-workflow-ts]. `liveClient` is private with no `connectTransport`, mutation, or action API, and `dispose()` does not close an attached transport.
 - **`A2UI` (`src/agent/a2ui/*`)**:
-  - **Protocol-relative URL bypass**: `sanitizeUrl` (line 108) accepts any string starting with `"/"`, including protocol-relative `"//evil.example"`, unlike `csrf.ts` and `webmcp.ts` which restrict relative paths to a single leading slash [^a2ui-render-ts].
   - **Store and pointer gaps**: `A2UISurfaceStore` has no transport wiring, surface/component count cap, component deletion op, `message.version` check (lines 139-164), schema prop check, or `@checks` evaluation, and `deleteSurface` (lines 360-371) succeeds for unknown `surfaceId` [^a2ui-store-ts]. `handleUpdateDataModel` (lines 308-315) infers invalid array indices from `outcome.dataModel === existing.dataModel`, missing null/undefined deletes on invalid paths. `updateAtPointer` (line 202) coerces scalar intermediates to `{}` [^a2ui-pointer-ts].
   - **Renderer and payload limits**: `projectComponentNode` (lines 48-89) checks cycles via `visited` but not exponential diamond-DAG expansion, and copies `@accessibility`, `@metadata`, and `@checks` into `props` because `STRUCTURAL_COMPONENT_KEYS` (lines 20-26) omits them [^a2ui-render-ts] [^a2ui-types-ts]. `resolveChildIds` (lines 27-46) omits `children.template`. `renderNodeToHtml` (lines 141-188) supports 9 static component types (`Text`, `Button`, `Metric`, `Card`, `Table`, `Form`, `TextField`, `Image`, `Divider`) without action, input, disabled, or placeholder attributes. `createA2UIActionPayload` (lines 97-124) ignores `sendDataModel` [^a2ui-pointer-ts]. Note that `A2UI_STANDARD_CATALOG_IDS` (lines 7-16) lists both `v1_0` and `v1.0` URI variants rather than exact duplicate strings [^a2ui-types-ts].
 
 ### APEX (`src/apex/index.ts`)
 
-- **Float64 HLC precision loss**: `ApexOfflineOutbox.nextHlc` (lines 56-64) computes `this.lastWallMs * 65536 + this.logicalCounter` using JS `number` (`Number.MAX_SAFE_INTEGER = 2^53 - 1 = 9,007,199,254,740,991`) [^apex-ts]. Any `nowMs > 137,438,953,471` (after May 1974) overflows 53-bit integer precision. For 2026 timestamps (around `1.797e12` ms, putting `nowMs * 2^16` in `[2^56, 2^57)`), the float64 ULP is `16`, silently discarding the bottom 4 bits of `logicalCounter`, breaking HLC ordering, and colliding `mutationId` (`${regionId}:${itemName}:${hlcTimestamp}`, lines 88, 108). `logicalCounter` also saturates at `0xffff` (line 61). (By contrast, `HybridLogicalClock` in `src/live/index.ts` uses `bigint`.)
-- **Outbox and bridge limits**: `ApexOfflineOutbox` (lines 42-120) is memory-only (no `localStorage`/`IndexedDB` persistence or sync/flush transport, only `drain()`), hardcodes `maxCapacity = 512` outside `ApexRegionBridgeOptions` (line 137), and drops oldest entries via `shift()` (line 70) [^apex-ts]. `enqueueRowMutation` (lines 100-115) does not coalesce (unlike `enqueueItemMutation`). `ApexRegion` omits helpers for `row_upsert`, `row_delete`, `duality_patch`, and ETag conflicts. `writePageItem` (line 265) hardcodes `displayValue` to `undefined`. The 3-arg `dispatchDynamicAction` overload (lines 215-226) returns `false` without the `CustomEvent` fallback present in the 4-arg overload (lines 237-239).
-- **Regex HTML parser**: `ApexRegion.parseIslands` and `parseIslandAttributes` (lines 140-196) parse `<vertebra-island ...>` tags with regular expressions (breaking on `>` inside attributes, unquoted attributes, HTML comments, or scripts), decode only `&quot;`, `&#x27;`, and `&amp;` (omitting `&lt;`, `&gt;`, `&apos;`, `&#39;`, and numeric entities), and turn `JSON.parse` failures into `props = {}` (lines 174-176) [^apex-ts]. The bridge returns descriptors only without mounting, hydration, or channel subscriptions.
+- **Outbox and bridge limits**: `ApexOfflineOutbox` is memory-only (no `localStorage`/`IndexedDB` persistence or sync/flush transport, only `drain()`), hardcodes `maxCapacity = 512` outside `ApexRegionBridgeOptions`, and drops oldest entries via `shift()` [^apex-ts]. `enqueueRowMutation` does not coalesce (unlike `enqueueItemMutation`). `ApexRegion` omits helpers for `row_upsert`, `row_delete`, `duality_patch`, and ETag conflicts. `writePageItem` hardcodes `displayValue` to `undefined`. The 3-arg `dispatchDynamicAction` overload returns `false` without the `CustomEvent` fallback present in the 4-arg overload [^apex-ts].
+- **Regex HTML parser**: `ApexRegion.parseIslands` and `parseIslandAttributes` parse `<vertebra-island ...>` tags with regular expressions (breaking on `>` inside attributes, unquoted attributes, HTML comments, or scripts), decode only `&quot;`, `&#x27;`, and `&amp;` (omitting `&lt;`, `&gt;`, `&apos;`, `&#39;`, and numeric entities), and turn `JSON.parse` failures into `props = {}` [^apex-ts]. The bridge returns descriptors only without mounting, hydration, or channel subscriptions.
 
 ### Arrow (`src/arrow.ts`)
 
-- **No streaming/decoding and dropped `HeadersInit` entries**: `ArrowStreamClient.fetchBytes` (lines 50-65) buffers the entire response via `response.arrayBuffer()` (line 61) with no `ReadableStream`, batch iterator, or Arrow Table decoder [^arrow-ts]. Line 55 casts `init?.headers as Record<string, string>`, silently dropping `Headers` instances and tuple-array `HeadersInit` entries. It skips `content-type` validation, provides no timeout, retry, auth, or CSRF options, and throws plain `Error` (line 59). `hasIpcHeader` (lines 26-40) checks only 6 bytes (`"ARROW1"`, skipping bytes 6-7) or leading `0xffffffff`, validating no message framing or footer.
+- **No Arrow Table decoder or client resilience options**: `ArrowStreamClient.fetchBytes` buffers via `response.arrayBuffer()` while `streamChunks` / `fetchStream` yield raw `Uint8Array` chunks with no Arrow Table decoder [^arrow-ts]. It provides no timeout, retry, auth, or CSRF options, throws plain `Error`, and `hasIpcHeader` checks only 6 bytes (`"ARROW1"`, skipping bytes 6-7) or leading `0xffffffff`, validating no message framing or footer.
 
 ### CSRF (`src/csrf.ts`)
 
@@ -269,9 +240,8 @@ This chapter documents verified defects, missing capabilities, intentional desig
 
 ### LiveState (`src/live/index.ts`)
 
-- **Unimplemented action opcodes and missing local delete**: `StateOpcode.ActionCall` (`0x06`) and `StateOpcode.ActionResult` (`0x07`) are declared (lines 11-12) alongside `callId?: bigint` (line 100), yet `LiveStateClient` has no `callAction()` sender or `ActionResult` handler (`applySingleDeltaToDraft` at lines 455-461 rejects `ActionCall`, `ActionResult`, and `SyncRequest`) [^live-ts]. `StateOpcode.ObjectReplace` (`0x03`, line 454) sets one `fieldId` identically to `FieldSet` rather than replacing the object. Clients have no `deleteField()` method (`mutate` and `batchMutate` at lines 283-343 emit only `FieldSet`).
-- **HLC saturation and FNV-1a collisions**: `HybridLogicalClock` (lines 48-92) saturates `logical` at `0xffff` (lines 71, 83, 86, 88) instead of advancing `wallMs` [^live-ts]. `fieldIdFor` (lines 440-448) has no 32-bit FNV-1a collision detection.
-- **Unknown-field drops, `syncMarks` FIFO assumption, and missing hooks**: `applySingleDeltaToDraft` (lines 468-471) drops values for unknown `fieldId` hashes while updating timestamps and returning `accepted: true` until a `SyncResponse` or `BatchPatch` supplies the string key [^live-ts]. `applyServerSnapshotState` (line 532) pops `this.syncMarks.shift()` in FIFO order, misaligning on out-of-order or unsolicited `SyncResponse` frames. `connectTransport` (lines 229-273) omits `onConnectionChange`, `onError`, and `isConnected()` (line 168 strips `onConnectionChange`), and `requestTicket` (lines 605-636) stops silently on 4xx (except 408/429), `SyntaxError`, or `TypeError`. `OfflineDeltaQueue` (lines 103-148) is memory-only (`maxEntries = 256`), coalesces only when `fieldId !== undefined`, and drops oldest entries silently. `notify()` (lines 561-566) lacks `try/catch`.
+- **32-bit FNV-1a collisions**: `fieldIdFor` has no 32-bit FNV-1a collision detection [^live-ts].
+- **Unknown-field drops, `syncMarks` FIFO assumption, and offline queue**: `applySingleDeltaToDraft` drops values for unknown `fieldId` hashes while updating timestamps and returning `accepted: true` until a `SyncResponse` or `BatchPatch` supplies the string key [^live-ts]. `applyServerSnapshotState` pops `this.syncMarks.shift()` in FIFO order, misaligning on out-of-order or unsolicited `SyncResponse` frames. `requestTicket` stops silently on 4xx (except 408/429), `SyntaxError`, or `TypeError`. `OfflineDeltaQueue` is memory-only (`maxEntries = 256`), coalesces only when `fieldId !== undefined` and `opcode !== ActionCall`, and drops oldest entries silently.
 
 ### Store (`src/store/index.ts`)
 
@@ -279,38 +249,26 @@ This chapter documents verified defects, missing capabilities, intentional desig
 
 ### WebMCP (`src/webmcp.ts`)
 
-- **Inline-manifest header trust bypass**: `createHeaderTrust` (lines 384-386) returns `() => true` when `manifestBase === null` (inline `WebMCPManifest`), forwarding custom `headers` (including secrets) to any tool `endpoint` origin without checking `trustedOrigins` [^webmcp-ts].
-- **Unvalidated manifest and narrow options**: `loadWebMCPManifest` (line 376) casts `await resp.json() as WebMCPManifest` with no runtime schema check [^webmcp-ts]. `RegisterWebMCPOptions` (lines 93-107) omits `MCPClient` `mode`, `tokenProvider`, `traceContext`, `maxInputRounds`, and `onNotification`. `csrf` applies only to confirmation POSTs (lines 464-482), not manifest fetches (line 364) or `tools/call` (line 413), and `createMcpClientResolver` (line 420) reads `request.text()` with no `credentials` option.
-- **Confirmation and disposal edge cases**: `handleConfirmationChallenge` (lines 491-528) performs one retry only (a second `-32003` propagates) and skips re-prompting when `alreadyConfirmed` is true (pre-flight `onConfirm` omits `confirmationToken` and `reason`, lines 500-521, 541-553) [^webmcp-ts]. `registerToolsInContext` (lines 656-662) returns tools silently with no warning when `document.modelContext`/`navigator.modelContext` is absent. `dispose()` (lines 766-778) calls `ctx.unregisterTool` without awaiting async failures (line 704). `resolveConfirmationUrl` (lines 261-289) leaves relative `option`/`default` confirmation URLs unresolved against `manifestBase` on same-origin endpoints.
+- **Unvalidated manifest and narrow options**: `loadWebMCPManifest` casts `await resp.json() as WebMCPManifest` with no runtime schema check [^webmcp-ts]. `RegisterWebMCPOptions` omits `MCPClient` `mode`, `tokenProvider`, `traceContext`, `maxInputRounds`, and `onNotification`. `csrf` applies only to confirmation POSTs, not manifest fetches or `tools/call`, and `createMcpClientResolver` reads `request.text()` with no `credentials` option.
+- **Confirmation and disposal edge cases**: `handleConfirmationChallenge` performs one retry only (a second `-32003` propagates) and skips re-prompting when `alreadyConfirmed` is true (pre-flight `onConfirm` omits `confirmationToken` and `reason`) [^webmcp-ts]. `registerToolsInContext` returns tools silently with no warning when `document.modelContext`/`navigator.modelContext` is absent. `dispose()` calls `ctx.unregisterTool` without awaiting async failures. `resolveConfirmationUrl` leaves relative `option`/`default` confirmation URLs unresolved against `manifestBase` on same-origin endpoints.
 
 ### Framework Adapters
 
 - **React (`src/react/index.tsx`, `src/react/cache.ts`)**:
-  - `ClientProvider` (line 20) keys `useMemo` on `config` reference identity, recreating `HttpClient` and orphaning lazy WebSockets on inline config objects [^react-ts].
-  - `useQuery` (lines 47-77) omits `AbortSignal`/cancellation, `refetch`, `retry`/`headers`/`requireBearer`/`retryUnauthorized`, `select`, `placeholderData`/`initialData`, polling, focus/reconnect refetch, and stale-while-revalidate (stale entries re-suspend), and mutates `inputRef.current = input` during render (lines 60-61) [^react-ts].
-  - `QueryCache` (lines 33-206) keeps unbounded `entries`, `epochs`, and `keyVersions` maps with no LRU, GC, or max size [^react-cache-ts]. Failed promises are removed immediately (lines 117-126), causing refetch loops if no Error Boundary catches Suspense rejections. `canonicalize` (lines 8-23) overflows the stack on circular references and collapses `Map`/`Set` to `{}`. `invalidate(pattern)` (lines 150-174) uses `startsWith` on `"METHOD:path:JSON(input)"` (no path-only, glob, or regex matching). The global `queryCache` singleton (line 206) is the context default (SSR leak risk outside `ClientProvider`).
-  - `useMutation` (lines 85-105) always calls global `cache.invalidate()` on success (line 99, no target keys or opt-out), omits `ClientCallOptions`, `data`, `reset()`, callbacks, unmount guards, and concurrency ordering (`runTrackedMutation` at lines 39-54 allows overlapping calls to overwrite `loading`/`error`) [^react-ts] [^async-runner-ts]. No realtime hooks (`useSubscription`, `useSse`, `useLiveState`, `useACP`) exist.
+  - `useQuery` omits `refetch`, `select`, `placeholderData`/`initialData`, polling, focus/reconnect refetch, and stale-while-revalidate (stale entries re-suspend) [^react-ts].
+  - `QueryCache` defaults to `maxEntries = 500` LRU eviction and supports `retainError`, while `invalidate(pattern)` still uses `startsWith` on `"METHOD:path:JSON(input)"` (no path-only, glob, or regex matching) and the global `queryCache` singleton remains context default (SSR leak risk outside `ClientProvider`) [^react-cache-ts]. No realtime hooks (`useSubscription`, `useSse`, `useLiveState`, `useACP`) exist [^react-ts].
 - **Vue (`src/vue/index.ts`)**:
-  - Shallow `watch(() => toValue(input), ...)` (line 58) misses nested mutations on reactive objects [^vue-ts].
-  - `if (enabled && !data.value)` (line 62) re-fetches valid falsy payloads (`0`, `""`, `false`) whenever `enabled` turns `true` [^vue-ts].
-  - Omits caching, dedup, invalidation, `AbortSignal`/cancellation, `ClientCallOptions`, `onScopeDispose`, SSR state transfer, existing-`HttpClient` injection (`provideClient` takes `ClientConfig`), mutation `data`/`reset()`/callbacks/sequence guards, and realtime composables [^vue-ts].
+  - Omits shared caching, dedup, invalidation, SSR state transfer, and realtime composables [^vue-ts].
 - **Svelte (`src/svelte/index.ts`)**:
-  - `createQuery` (lines 61-96) invokes `void refresh()` once eagerly (line 87) and never tracks reactive changes to function `input` or `options.enabled` (unlike Vue and Angular) [^svelte-ts].
-  - Omits caching, dedup, invalidation, `AbortSignal`/cancellation, `ClientCallOptions`, existing-`HttpClient` injection, mutation `data`/`reset()`/callbacks/sequence guards, and realtime stores [^svelte-ts].
+  - Function `input` or `options.enabled` callbacks without a `Readable` store still do not auto-track reactive updates (callers pass a `Readable` store or call `refresh()`), and the adapter omits shared caching, dedup, invalidation, SSR state transfer, and realtime stores [^svelte-ts].
 - **Angular (`src/angular/index.ts`)**:
-  - `injectQuery` (lines 52-55) reads `input()` inside `effect()` without reading `options.enabled?.()`, so changing an `enabled` signal from `false` to `true` never triggers a fetch [^angular-ts]. `input` is required rather than optional.
-  - `ClientService` (lines 6-21) requires imperative `init(config)` with no `provideVertebra()`, `EnvironmentProviders`, `InjectionToken`, or existing-`HttpClient` injection [^angular-ts].
-  - Omits caching, dedup, invalidation, `AbortSignal`/`DestroyRef` cancellation, `ClientCallOptions`, mutation `data`/`reset()`/callbacks/sequence guards, and realtime helpers. (Local `const fetch` at line 37 also shadows global `fetch`.)
+  - Omits shared caching, dedup, invalidation, and realtime helpers [^angular-ts].
 - **HTMX (`src/htmx/index.ts`)**:
-  - `initHtmx` (lines 101-134) attaches two `document` listeners with no `dispose()` handle or idempotency guard, so repeated calls leak and stack handlers [^htmx-ts].
-  - `Object.assign(headers, config.headers)` (lines 114-116) attaches all configured headers to cross-origin HTMX requests (only the CSRF header checks `isTrustedOrigin`, line 81) [^htmx-ts].
-  - `HtmxConfig extends ClientConfig` (line 5), yet `initHtmx` ignores `baseURL`, `timeout`, `retry`, `wsURL`, `getAccessToken`, `onUnauthorized`, `credentials`, and `allowInsecureLoopback` [^htmx-ts].
-  - Lines 121-123 set `headers["Content-Type"] = "application/json"` on every non-GET verb (including `HEAD`, `OPTIONS`, `DELETE`, `TRACE`, and `QUERY`) without form encoding, overwriting custom content types such as `text/plain` or `application/merge-patch+json`, and without serializing HTMX form params as JSON [^htmx-ts].
-  - `htmx:responseError` (lines 128-133) only logs via `console.error`; `applyHtmxCsrfHeader` (line 81) skips CSRF when `detail.path` is not a string; no `hx-sse` or `hx-ws` helpers exist.
+  - `HtmxConfig extends ClientConfig`, yet `initHtmx` ignores `baseURL`, `timeout`, `retry`, `wsURL`, `getAccessToken`, `onUnauthorized`, `credentials`, and `allowInsecureLoopback` [^htmx-ts].
+  - Does not serialize HTMX form params as JSON, `applyHtmxCsrfHeader` skips CSRF when `detail.path` is not a string, and no `hx-sse` or `hx-ws` helpers exist [^htmx-ts].
 - **Vite (`src/vite/index.ts`)**:
-  - `buildManifestModule` (lines 65-69) emits only `routes` and `websocketRoutes` objects with no TypeScript types, Zod/Valibot schemas, RPC clients, or `.d.ts` declarations despite the `"virtual:vertebra-types"` name [^vite-ts].
-  - `load` (lines 125-138) swallows errors and emits `EMPTY_MANIFEST_MODULE`, allowing production builds to succeed with empty routes if the server is unreachable [^vite-ts].
-  - `pollTypes` (lines 84-113) checks `if (lastVersion && version !== lastVersion)` (line 91), so recovering from an initially unreachable server sets `lastVersion` without invalidating the cached empty module [^vite-ts]. The `1000` ms `setInterval` (line 144) is hardcoded with no abort, timeout, in-flight dedup, or push channel, and `handleHotUpdate` (lines 148-155) is not debounced. No `server.proxy` helper, auth headers, `transformIndexHtml`, `buildStart`, or `import.meta.hot` handler exists. Missing `method` or `route` fields default silently to `"GET"` and `""` (lines 58-59).
+  - `buildManifestModule` emits runtime `routes` and `websocketRoutes` objects only (`generateManifestTypes` generates module declaration text separately without automatic `.d.ts` disk emission) [^vite-ts].
+  - Polling uses `setInterval` without abort, timeout, in-flight dedup, or push channel, and `handleHotUpdate` is not debounced. No `server.proxy` helper, auth headers, `transformIndexHtml`, `buildStart`, or `import.meta.hot` handler exists. Missing `method` or `route` fields default silently to `"GET"` and `""` [^vite-ts].
 
 ### Additional SDK Modules (`src/wasm.ts`, `src/telemetry.ts`)
 
@@ -321,8 +279,8 @@ This chapter documents verified defects, missing capabilities, intentional desig
 
 - **Zero runtime dependencies, ESM-only, optional peer frameworks**: `package.json` (`0.12.0`, `sideEffects: false`, `19` exports: `.` plus `18` subpaths) and `tsup.config.ts` (line 29: `sourcemap: false`, no CJS output) omit bundled MessagePack, Arrow decoders, and framework runtimes [^pkg-json] [^tsup-config]. Callers supply `LiveStateTransportCodec` (line 172) and Arrow decoding [^live-ts] [^arrow-ts].
 - **Fail-closed security defaults**:
-  - `HttpClient` restricts managed bearer auth to HTTPS (or explicit `allowInsecureLoopback` on `localhost`, `127.0.0.1`, or `[::1]`), sets `credentials: "omit"` on bearer calls, defaults `redirect: "manual"`, and limits automatic 401 replay and retries to `GET`/`HEAD` (lines 185-199, 271, 278, 280) [^client-ts].
-  - `ACPClient` rejects JSON-RPC batches (lines 677-680), defaults `clientCapabilities` to `fs=false` and `terminal=false`, and cancels permission requests when `onPermissionRequest` is absent or throws (lines 851-859) [^acp-client-ts] [^acp-parsers-ts].
+  - `HttpClient` restricts managed bearer auth to HTTPS (or explicit `allowInsecureLoopback` on `localhost`, `127.0.0.1`, or `[::1]`), sets `credentials: "omit"` on bearer calls, defaults `redirect: "manual"`, and limits automatic 401 replay and retries to `GET`/`HEAD` [^client-ts].
+  - `ACPClient` rejects JSON-RPC batches, defaults `clientCapabilities` to `fs=false` and `terminal=false`, enforces `wss://` (or loopback `ws://` with `allowInsecureLoopback`) and same-origin / `allowedOrigins` checks on `connectToken`, and cancels permission requests when `onPermissionRequest` is absent or throws [^acp-client-ts] [^acp-parsers-ts].
   - `WebMCP` fails closed with `WebMCPConfirmationDeclinedError` when neither `onConfirm` nor `globalThis.confirm` is present [^webmcp-ts].
   - `CSRF` enforces exact origin matching (no wildcards, paths, or credentials) and treats `GET`, `HEAD`, `OPTIONS`, `TRACE`, and `QUERY` as safe methods (lines 11, 257-268) [^csrf-ts].
   - `Router` rejects empty segments, `.`, `..`, `\`, `\0`, and up to four layers of percent-encoded traversal (lines 96-154) [^router-ts].
@@ -330,16 +288,16 @@ This chapter documents verified defects, missing capabilities, intentional desig
 - **LiveState wire scope**: `LiveStateClient` intentionally omits history replay (`replay_since`) and reconnects with `SyncRequest`; `BatchPatch` intentionally omits field deletions [^live-ts].
 - **Adapter design choices**:
   - React targets React 19 `use()` and Suspense (`peerDependencies.react: "^19.0.0"`); `staleTime: 0` caches indefinitely per render epoch until `invalidate()` [^pkg-json] [^react-ts] [^react-cache-ts].
-  - Svelte uses `svelte/store` (line 2) rather than Svelte 5 runes so the module compiles as plain `.ts`, despite `peerDependencies.svelte: "^5.0.0"` [^svelte-ts] [^pkg-json].
-  - Angular calls `Injectable({ providedIn: "root" })(ClientService)` (line 21) directly to avoid `experimentalDecorators` (`peerDependencies["@angular/core"]: "^22.0.0"`, where `effect()` requires an injection context) [^angular-ts] [^pkg-json].
+  - Svelte uses `svelte/store` rather than Svelte 5 runes so the module compiles as plain `.ts`, despite `peerDependencies.svelte: "^5.0.0"` [^svelte-ts] [^pkg-json].
+  - Angular calls `Injectable({ providedIn: "root" })(ClientService)` directly to avoid `experimentalDecorators` (`peerDependencies["@angular/core"]: "^22.0.0"`, where `effect()` requires an injection context) [^angular-ts] [^pkg-json].
   - Vite declares `peerDependencies.vite: "^8.0.0"` [^pkg-json].
-  - HTMX targets HTMX 2 (`detail.verb` with `detail.method` fallback) and is an SSR no-op when `document` is undefined (line 102) [^htmx-ts].
+  - HTMX targets HTMX 2 (`detail.verb` with `detail.method` fallback) and is an SSR no-op when `document` is undefined [^htmx-ts].
   - HMR has zero import side effects (`initHotReload()` must be called explicitly, lines 3-5) [^hmr-ts].
 
 ## External Browser, Runtime, and Protocol Constraints
 
 - **Browser `EventSource` API (`src/sse.ts`)**: Browser `EventSource` supports `GET` only, forbids custom headers (such as `Authorization`), cannot attach `Last-Event-ID` on reconnect (requiring `lastEventIdQueryParam` query parameters), cannot expose server `retry:` directives, and requires per-event listeners (no wildcard) [^sse-ts]. `connect()` is an SSR no-op when `EventSource` is undefined (line 96).
-- **Browser `WebSocket` authentication (`src/websocket.ts`, `src/acp/client.ts`)**: Browser `WebSocket` cannot send custom `Authorization` headers [^ws-ts] [^acp-client-ts]. `WebSocketClient` uses `vertebra.ticket.<ticket>` subprotocols (lines 245-251) and leaves native header auth to caller-supplied `connectSocket`; `ACPClient` uses a single-use query parameter (`connectToken`, with `RESERVED_CONNECT_TOKEN_PARAMS` blocking `access_token`, `authorization`, `bearer`, `jwt`, and `token` at lines 29-35) [^acp-parsers-ts]. `WebSocketClient.connect()` is an SSR no-op when neither `WebSocket` nor `connectSocket` exists (line 196).
+- **Browser `WebSocket` authentication (`src/websocket.ts`, `src/acp/client.ts`)**: Browser `WebSocket` cannot send custom `Authorization` headers [^ws-ts] [^acp-client-ts]. `WebSocketClient` uses `vertebra.ticket.<ticket>` subprotocols and leaves native header auth to caller-supplied `connectSocket`; `ACPClient` uses a single-use query parameter (`connectToken`, with `RESERVED_CONNECT_TOKEN_PARAMS` blocking `access_token`, `authorization`, `bearer`, `jwt`, and `token`) [^acp-parsers-ts]. `WebSocketClient.connect()` is an SSR no-op when neither `WebSocket` nor `connectSocket` exists.
 - **Browser `HttpOnly` cookies and SSR (`src/csrf.ts`)**: JavaScript cannot read `HttpOnly` cookies, so CSRF token lookup requires a `<meta>` tag or `globalThis.__VERTEBRA_CSRF_TOKEN__` (lines 126-132, 142-160) and returns `null` during SSR [^csrf-ts].
 - **Emerging WebMCP browser global (`src/webmcp.ts`)**: `WebMCP` depends on the non-standard `document.modelContext ?? navigator.modelContext` browser API (lines 134-147, 306-335), which is absent in most runtimes [^webmcp-ts].
 - **Browser WebAssembly API (`src/wasm.ts`)**: JavaScript `WebAssembly` provides no fuel or epoch preemption, no `memory.grow()` limit hook, and no WASI sandbox, unlike Python `WASMPluginHost` [^wasm-ts].
@@ -347,55 +305,50 @@ This chapter documents verified defects, missing capabilities, intentional desig
 ## Documentation Drift Observed
 
 - `.agents/skills/typescript-client/SKILL.md` (lines 7-8) lists `v0.3.0` and `16` subpaths (omitting `./csrf` and `./acp`), while `package.json` is `0.12.0` with `19` exports (`.` plus `18` subpaths) [^skill-ts-client] [^pkg-json].
-- `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md` (line 133) cites `18` subpath exports and omits `./acp`; `_FALLBACK_CLIENT_SUBPATHS` in `src/py/vertebra/framework/frontend/assets.py` (lines 44-64) already lists all `19` exports [^doc-bundler-sdk] [^frontend-assets-py].
+- `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md` (line 133) cites `18` subpath exports and omits `./acp` from its named examples; `_FALLBACK_CLIENT_SUBPATHS` in `src/py/vertebra/framework/frontend/assets.py` (lines 44-64) already lists all `19` exports [^doc-bundler-sdk] [^frontend-assets-py].
 
 ## Audit Scope
 
-This audit covers source modules under `src/ts/vertebra-client/src/`, `package.json`, `tsup.config.ts`, and cross-checked Python and Rust contracts for issue `#427`. Generated and vendored directories (`node_modules/` and `dist/`) were skipped. `ApexOfflineOutbox.nextHlc` precision loss was verified analytically (`Number.MAX_SAFE_INTEGER = 2^53 - 1`; for `nowMs` around `1.797e12`, `nowMs * 2^16` lies in `[2^56, 2^57)` with float64 ULP `2^(56-52) = 16`).
+This audit covers source modules under `src/ts/vertebra-client/src/`, `package.json`, `tsup.config.ts`, and cross-checked Python and Rust contracts. Generated and vendored directories (`node_modules/` and `dist/`) were skipped.
 
 [^pkg-json]: `src/ts/vertebra-client/package.json`: Package manifest with version 0.12.0, 19 exports, peer dependencies, and zero runtime dependencies.
 [^tsup-config]: `src/ts/vertebra-client/tsup.config.ts`: ESM-only tsup build configuration with sourcemap disabled.
-[^client-ts]: `src/ts/vertebra-client/src/client/client.ts`: Core `HttpClient` headers, URL builder, timeout, `Retry-After`, and lazy WebSocket lifecycle.
-[^retry-ts]: `src/ts/vertebra-client/src/client/retry.ts`: Exponential backoff cap of `30_000` ms for HTTP retries.
-[^errors-ts]: `src/ts/vertebra-client/src/client/errors.ts`: HTTP error body parser reading `message`/`error` and `field_errors`/`errors` only.
+[^client-ts]: `src/ts/vertebra-client/src/client/client.ts`: Core `HttpClient` headers, URL builder, timeout, `Retry-After`, and WebSocket lifecycle.
 [^lru-set-ts]: `src/ts/vertebra-client/src/internal/lru_set.ts`: Insertion-order FIFO `BoundedKeySet` shared by SSE and WebSocket clients.
-[^sse-events-ts]: `src/ts/vertebra-client/src/internal/sse_events.ts`: Fetch SSE parser retaining only `data` and `event` fields.
-[^async-runner-ts]: `src/ts/vertebra-client/src/internal/async_runner.ts`: Mutation state helper without concurrency sequence guards.
+[^sse-events-ts]: `src/ts/vertebra-client/src/internal/sse_events.ts`: Fetch SSE parser retaining `event`, `data`, `id`, and `retry` fields.
 [^router-ts]: `src/ts/vertebra-client/src/router.ts`: URL builder, path-traversal guards, query serializer, and SSR `wsUrl` fallback.
 [^sse-ts]: `src/ts/vertebra-client/src/sse.ts`: `EventSource` SSE client, query parameter appending, and idempotency handling.
 [^ws-ts]: `src/ts/vertebra-client/src/websocket.ts`: Managed WebSocket pub/sub client, subprotocol ticket auth, and binary mode limits.
 [^hmr-ts]: `src/ts/vertebra-client/src/hmr/index.ts`: CSS-only hot reload client, error overlay wiring, and hardcoded reconnect constants.
 [^hmr-rs]: `src/rs/vertebra-http/src/hmr.rs`: Server `HmrEventKind` enum omitting an error event variant.
-[^acp-client-ts]: `src/ts/vertebra-client/src/acp/client.ts`: WebSocket-only `ACPClient`, server RPC dispatch, and single-use session lifecycle.
-[^acp-parsers-ts]: `src/ts/vertebra-client/src/acp/parsers.ts`: ACP capability builder, query parameter appender, and socket frame decoder.
+[^acp-client-ts]: `src/ts/vertebra-client/src/acp/client.ts`: `ACPClient` supporting WebSocket and Streamable HTTP transports, client RPCs, and reconnect.
+[^acp-parsers-ts]: `src/ts/vertebra-client/src/acp/parsers.ts`: ACP capability builder, `connectToken` origin validation, and socket frame decoder.
 [^acp-types-ts]: `src/ts/vertebra-client/src/acp/types.ts`: ACP protocol version and default request/connect timeout constants.
-[^acp-service-py]: `src/py/vertebra/agent/acp/service.py`: Python ACP server invoking `fs/*` and `terminal/*` client RPCs when advertised.
-[^acp-routes-py]: `src/py/vertebra/agent/acp/routes.py`: Python `ACPMount` supporting Streamable HTTP alongside WebSocket.
 [^mcp-ts]: `src/ts/vertebra-client/src/agent/mcp.ts`: `MCPClient` transport negotiation, shared connecting promise, and tool filtering.
 [^mcp-protocol-ts]: `src/ts/vertebra-client/src/agent/mcp_protocol.ts`: MCP session protocol versions and `x-mcp-header` validation.
 [^agent-json-ts]: `src/ts/vertebra-client/src/agent/json.ts`: RPC SSE frame reader throwing on zero-event streams.
 [^a2a-ts]: `src/ts/vertebra-client/src/agent/a2a.ts`: JSON-RPC-only A2A client, Agent Card discovery, and stream error handling.
-[^agent-stream-ts]: `src/ts/vertebra-client/src/agent/stream.ts`: `AgentStreamClient` omitting `resp.ok` checks and URL encoding.
+[^agent-stream-ts]: `src/ts/vertebra-client/src/agent/stream.ts`: `AgentStreamClient` with `resp.ok` validation, URL encoding, and `AbortSignal` support.
 [^agent-workflow-ts]: `src/ts/vertebra-client/src/agent/workflow.ts`: `WorkflowLiveSubscriber` hardcoding room name and hiding `liveClient`.
 [^a2ui-types-ts]: `src/ts/vertebra-client/src/agent/a2ui/types.ts`: A2UI catalog IDs and structural component keys.
 [^a2ui-pointer-ts]: `src/ts/vertebra-client/src/agent/a2ui/pointer.ts`: JSON Pointer mutator and A2UI action payload builder.
 [^a2ui-render-ts]: `src/ts/vertebra-client/src/agent/a2ui/render.ts`: A2UI URL sanitizer, projection walker, and 9-component HTML renderer.
 [^a2ui-store-ts]: `src/ts/vertebra-client/src/agent/a2ui/store.ts`: Pure A2UI surface state store without validation or transport wiring.
-[^apex-ts]: `src/ts/vertebra-client/src/apex/index.ts`: `ApexOfflineOutbox` float64 HLC calculation and regex island parser.
-[^arrow-ts]: `src/ts/vertebra-client/src/arrow.ts`: `ArrowStreamClient` byte fetcher without streaming decode or full `HeadersInit` support.
+[^apex-ts]: `src/ts/vertebra-client/src/apex/index.ts`: `ApexOfflineOutbox` BigInt HLC calculation and regex island parser.
+[^arrow-ts]: `src/ts/vertebra-client/src/arrow.ts`: `ArrowStreamClient` byte fetcher and streaming chunk iterator without Arrow table decoding.
 [^csrf-ts]: `src/ts/vertebra-client/src/csrf.ts`: Standalone CSRF fetch helper, origin checks, and foreign `Request` normalization.
-[^live-ts]: `src/ts/vertebra-client/src/live/index.ts`: Binary delta `LiveStateClient`, HLC saturation, and unimplemented action opcodes.
+[^live-ts]: `src/ts/vertebra-client/src/live/index.ts`: Binary delta `LiveStateClient` with `ActionCall`, `ObjectReplace`, `deleteField`, and hooks.
 [^store-ts]: `src/ts/vertebra-client/src/store/index.ts`: Minimal user-prefixed `localStorage` session store and global singleton.
-[^webmcp-ts]: `src/ts/vertebra-client/src/webmcp.ts`: WebMCP manifest loader, header trust check, and fail-closed confirmation gate.
+[^webmcp-ts]: `src/ts/vertebra-client/src/webmcp.ts`: WebMCP manifest loader, origin-checked header trust, and fail-closed confirmation gate.
 [^wasm-ts]: `src/ts/vertebra-client/src/wasm.ts`: Browser WebAssembly execution bridge and linear-memory call helpers.
 [^telemetry-ts]: `src/ts/vertebra-client/src/telemetry.ts`: W3C `traceparent` parser, random hex generator, and header injector.
 [^react-ts]: `src/ts/vertebra-client/src/react/index.tsx`: React 19 Suspense query, mutation, and `ClientProvider` hooks.
-[^react-cache-ts]: `src/ts/vertebra-client/src/react/cache.ts`: Global unbounded `QueryCache` with epoch stability and prefix invalidation.
-[^vue-ts]: `src/ts/vertebra-client/src/vue/index.ts`: Vue 3 query/mutation composables and shallow input watching.
-[^svelte-ts]: `src/ts/vertebra-client/src/svelte/index.ts`: Svelte store-based query helper without reactive input or enabled tracking.
-[^angular-ts]: `src/ts/vertebra-client/src/angular/index.ts`: Angular `ClientService` and `injectQuery` signal effect helper.
-[^htmx-ts]: `src/ts/vertebra-client/src/htmx/index.ts`: HTMX 2 document event integration and CSRF header helper.
-[^vite-ts]: `src/ts/vertebra-client/src/vite/index.ts`: Vite virtual manifest plugin emitting route maps without TypeScript types.
+[^react-cache-ts]: `src/ts/vertebra-client/src/react/cache.ts`: Bounded `QueryCache` with LRU eviction, epoch stability, and prefix invalidation.
+[^vue-ts]: `src/ts/vertebra-client/src/vue/index.ts`: Vue 3 query/mutation composables with deep input watch and `AbortSignal`.
+[^svelte-ts]: `src/ts/vertebra-client/src/svelte/index.ts`: Svelte store-based query/mutation helpers with `Readable` reactivity and `AbortSignal`.
+[^angular-ts]: `src/ts/vertebra-client/src/angular/index.ts`: Angular `provideVertebra`, `ClientService`, and `injectQuery` signal effect helper.
+[^htmx-ts]: `src/ts/vertebra-client/src/htmx/index.ts`: HTMX 2 document event integration, `dispose` handle, and CSRF header helper.
+[^vite-ts]: `src/ts/vertebra-client/src/vite/index.ts`: Vite virtual manifest plugin with route maps and `generateManifestTypes`.
 [^frontend-assets-py]: `src/py/vertebra/framework/frontend/assets.py`: Authoritative 19-entry `@vertebra/client` subpath export fallback table.
 [^skill-ts-client]: `.agents/skills/typescript-client/SKILL.md`: TypeScript client skill file with stale version and subpath count.
 [^doc-bundler-sdk]: `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`: Frontend domain guide citing 18 subpath exports and omitting `./acp`.

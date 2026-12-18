@@ -11,6 +11,9 @@ generated:
   by: flow/0.28.0
   at: "2026-11-12T01:15:00Z"
 verified:
+- by: agent:bb-executor
+  at: "2026-12-17T01:45:00Z"
+  commit: 5adf4c459
 - by: agent:flow-learn
   at: "2026-12-12T01:56:52Z"
   commit: 565e5a797
@@ -47,7 +50,7 @@ sources:
   title: SyncCacheStore-backed distributed MCP task store
 - id: mcp-sse
   resource: repo:src/py/vertebra/agent/core/sse_cache.py::CacheSseStreamBroker
-  title: SSE replay broker with per-frame SyncCacheStore slots
+  title: SSE replay broker with per-frame SyncCacheStore slots and shared-log polling
 - id: a2a-task-cache
   resource: repo:src/py/vertebra/agent/a2a/task_cache.py::CacheA2ATaskStore
   title: SyncCacheStore-backed A2A task store
@@ -65,37 +68,44 @@ sources:
   title: Header-only native context construction without peer socket address
 - id: mcp-mrtr
   resource: repo:src/py/vertebra/agent/mcp/mrtr.py::CacheMRTRStore
-  title: Cache-backed MRTR store rejecting combined L1+L2 AsyncCacheStore instances
+  title: SyncCacheStore- and AsyncCacheStore-backed MRTR continuation store
 - id: mcp-skills
   resource: repo:src/py/vertebra/agent/mcp/skills.py
   title: MCP skill wire metadata assembly preserving first-defined keys
 - id: a2a-config
   resource: repo:src/py/vertebra/agent/a2a/config.py::A2AConfig
-  title: A2A configuration advertising HTTP+JSON unconditionally
+  title: A2A configuration including enable_rest REST binding toggle
 - id: acp-http-routes
   resource: repo:src/py/vertebra/agent/acp/routes.py::ACPMount
-  title: Opt-in ACP Streamable HTTP profile and per-session capability tokens
+  title: Opt-in ACP Streamable HTTP profile and cache_url-backed shared sessions
 - id: mcp-oauth-proxy
   resource: repo:src/py/vertebra/agent/mcp/oauth_proxy/proxy.py::OAuthProxy
-  title: OAuthProxy in-memory state and optional oauth extra for PyJWT signing
+  title: OAuthProxy memory or cache persistence and optional oauth extra for PyJWT signing
 - id: gemini-live-bridge
   resource: repo:src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge
   title: GeminiLiveBridge optional acp websockets extra requirement
+- id: mcp-core-service
+  resource: repo:src/py/vertebra/agent/mcp/service.py::MCPCore
+  title: MCPCore stream broker selection and continuation wiring
+- id: cache-object-store
+  resource: repo:src/py/vertebra/cache/backends.py
+  title: Atomic object-store conditional create via if_not_exists and if_match
 ---
 
 # MCP Implementation Limitations
 
 <!-- truth: start -->
-- Default `MCPSessionStore`, `MCPTaskStore`, `SseStreamBroker`, and `A2ATaskStore` store state in per-process memory when `cache_url` is unset; multi-worker sharing requires `MCPConfig(cache_url=...)` (`CacheMCPSessionStore` over `AsyncCacheStore`, `CacheMCPTaskStore`, `CacheSseStreamBroker`) or `A2AConfig(cache_url=...)` (`CacheA2ATaskStore`, cache-backed `PushNotificationDispatcher`, `CacheSseStreamBroker`) [^mcp-sessions] [^mcp-tasks] [^a2a-task-cache] [^a2a-push].
-- `CacheSseStreamBroker` keeps each session's replay log in `SyncCacheStore` as one slot per frame: `h:{session_id}` holds `"{epoch}:{seq}"` and `f:{session_id}:{epoch}:{seq}` holds one MessagePack record, claimed with `add` so concurrent workers never overwrite each other. A frame the store refuses (an SHM value exceeding the segment's configured `max_value_bytes`, defaulting to `65536` bytes with the `4 MiB` overflow ring arena on `SyncCacheStore`/`AsyncCacheStore`), a full writer queue, or a store error leaves a one-byte tombstone, and a lost head starts a new epoch. Resuming across a tombstone, an evicted slot, or an old epoch is a gap: `follow` raises `SseReplayGapError`, `open_stream` sends one `event: resync` frame, and `replay_after_checked` returns `None`. Stores outside `memory` and `shm` are written by the `vtb-sse-replay-writer` thread, so another worker sees a frame once that thread stores it. Live fan-out to an open stream stays local to the worker holding it; other workers' frames arrive only on resume with `Last-Event-ID`. Object-store schemes implement `add` as a read then a write, so two workers can claim one slot there [^mcp-sse].
+- Default `MCPSessionStore`, `MCPTaskStore`, `SseStreamBroker`, and `A2ATaskStore` store state in per-process memory when `cache_url` is unset; multi-worker sharing requires `MCPConfig(cache_url=...)` (`CacheMCPSessionStore`, `CacheMCPTaskStore`, `HubStreamBroker` or `CacheSseStreamBroker`) or `A2AConfig(cache_url=...)` (`CacheA2ATaskStore`, cache-backed `PushNotificationDispatcher`, `HubStreamBroker` or `CacheSseStreamBroker`) [^mcp-sessions] [^mcp-tasks] [^a2a-task-cache] [^a2a-push] [^mcp-core-service].
+- `CacheSseStreamBroker` stores each session's replay log in `SyncCacheStore` (`h:{session_id}` and `f:{session_id}:{epoch}:{seq}`), relays remote frames to open streams via an adaptive shared-log poller (`poll_interval_min_s`..`poll_interval_max_s`), and uses the `vtb-sse-replay-writer` thread for schemes outside `memory` and `shm`; native `MCPCore` mounts use `HubStreamBroker` when the ingress transport is ready, while ASGI, framework, stdio, and non-Redis `cache_url` paths use `CacheSseStreamBroker` [^mcp-sse] [^mcp-core-service].
+- `CacheSseStreamBroker` writes a one-byte tombstone on refused/oversized frames (such as exceeding SHM `max_value_bytes`), full writer queues (`max_pending_writes`), or store errors, so resuming across a tombstone, evicted slot, or prior epoch triggers `SseReplayGapError` / `event: resync` / `None`; object-store cache backends reserve slots atomically via conditional `put(..., if_not_exists=True)` and `if_match=etag` reclaim [^mcp-sse] [^cache-object-store].
 - Distributed cache-backed stores accept `vertebra.cache` URL schemes (`memory://`, `shm://`, `valkey(s)://`, `redis(s)://`, object-store schemes `s3://`, `gs://`, `az://`, `r2://`, `oci://`, `file://`, and SQL schemes `sqlite(3)://`, `postgres(ql)://`, `mysql://`, `mariadb://`, `mssql://`, `oracle://`, `duckdb://`) [^mcp-sessions] [^a2a-task-cache].
-- `MCPClient` defaults to stateless MCP 2026-07-28. It selects session initialization with `mode: "session"` or through the opt-in discovery probe. The bridge owns the extra GET session relay. [^mcp-ts-client].
-- Native `App` routes constructed via `AgentPlugin.mount_native` supply headers without socket peer addresses, so `MtlsIdentitySource` refuses header identity on header-only native paths [^mcp-identity] [^agent-plugin].
-- When `MCPConfig.continuation` is unset and a tool triggers MRTR confirmation/elicitation, `MCPCore` falls back to a process-local ephemeral `MRTRManager` (logging a warning once) bounded by `MCPConfig.confirmation_timeout_seconds` (default `120.0 s`); multi-worker confirmation or elicitation deployments must configure a shared `MCPConfig.continuation` backend.
-- `CacheMRTRStore` rejects combined L1+L2 `AsyncCacheStore` instances with `ImproperConfigurationError`, prefers atomic `getdel`/`pop` consumption, and constructs its `anyio.Lock` lazily [^mcp-mrtr].
-- `mcp/skills.py` populates wire dictionaries with `wire.setdefault(...)` so first-defined keys are preserved, and `agent_to_a2a` always advertises `HTTP+JSON` (`A2AConfig` exposes no `enable_rest` toggle) [^mcp-skills] [^a2a-config].
-- `ACPMount` keeps Streamable HTTP opt-in (`ACPConfig.enable_http_transport=False`, default `426 Upgrade Required`) until the ACP Streamable HTTP RFD is finalized; HTTP session state is process-local unless backed by a shared session store [^acp-http-routes].
-- `OAuthProxy` stores registered clients, authorization codes, and opaque proxy tokens in process-local memory by default, and JWT proxy token signing requires the optional `vertebra-core[oauth]` (`pyjwt[crypto]`) extra [^mcp-oauth-proxy].
+- `MCPClient` defaults to stateless MCP `2026-07-28`, selecting session initialization with `mode: "session"` or through the opt-in discovery probe; the bridge owns the extra GET session relay [^mcp-ts-client].
+- Native `App` routes constructed via `AgentPlugin.mount_native` build `AgentContext.from_headers` without socket peer addresses, so `MtlsIdentitySource` refuses header identity on header-only native paths [^mcp-identity] [^agent-plugin].
+- When `MCPConfig.continuation` is unset and `MCPConfig.cache_url` is configured, `MCPCore` auto-wires `CacheMRTRStore` over `AsyncCacheStore` (logging a warning once and generating a process-local signing key if `MCPConfig.continuation_signing_key` is omitted); when both `continuation` and `cache_url` are unset, `MCPCore` falls back to a process-local ephemeral `MRTRManager` bounded by `MCPConfig.confirmation_timeout_seconds` (default `120.0 s`) [^mcp-mrtr] [^mcp-core-service].
+- `CacheMRTRStore` supports both `SyncCacheStore` and `AsyncCacheStore` (including combined L1+L2 `AsyncCacheStore`) using atomic `add` consumption markers, while `RedisMRTRStore` requires a Redis client implementing `getdel` or `eval` [^mcp-mrtr].
+- `mcp/skills.py` populates wire dictionaries with `wire.setdefault(...)` so first-defined keys are preserved, and `A2AConfig.enable_rest` (default `True`) controls whether the `HTTP+JSON` REST binding is mounted and advertised [^mcp-skills] [^a2a-config].
+- `ACPMount` keeps Streamable HTTP opt-in (`ACPConfig.enable_http_transport=False`, returning `426 Upgrade Required`) until the ACP Streamable HTTP RFD is finalized; setting `ACPConfig.cache_url` shares HTTP sessions (`AsyncCacheStore`) and SSE replay (`CacheSseStreamBroker`), while leaving `cache_url` unset keeps them process-local [^acp-http-routes].
+- `OAuthProxy` defaults to process-local memory when neither `OAuthProxyConfig.cache_url` nor `cache_store` is supplied; JWT proxy token signing requires the optional `vertebra-core[oauth]` (`pyjwt[crypto]`) extra [^mcp-oauth-proxy].
 - `GeminiLiveBridge` and `ACPClient.from_websocket` require the optional `vertebra-core[acp]` (`websockets>=15.0`) extra for outbound WebSocket connections; offline unit tests inject fake upstream transports [^gemini-live-bridge].
 <!-- truth: end -->
 
@@ -118,9 +128,11 @@ Shared MCP continuations require a shared signing key and atomically consumed re
 [^mcp-ts-client]: `src/ts/vertebra-client/src/agent/mcp.ts::MCPClient` — Stateless MCP `2026-07-28` TypeScript client SDK.
 [^mcp-identity]: `src/py/vertebra/agent/core/identity.py::MtlsIdentitySource` — Immediate-peer proxy policy.
 [^agent-plugin]: `src/py/vertebra/agent/plugin.py::AgentPlugin.mount_native` — Header-only native context forwarding.
-[^mcp-mrtr]: `src/py/vertebra/agent/mcp/mrtr.py::CacheMRTRStore` — Cache-backed MRTR store rejecting combined L1+L2 `AsyncCacheStore` instances.
+[^mcp-mrtr]: `src/py/vertebra/agent/mcp/mrtr.py::CacheMRTRStore` — `SyncCacheStore`- and `AsyncCacheStore`-backed MRTR continuation store.
 [^mcp-skills]: `src/py/vertebra/agent/mcp/skills.py` — MCP skill wire metadata assembly preserving first-defined keys.
-[^a2a-config]: `src/py/vertebra/agent/a2a/config.py::A2AConfig` — A2A configuration advertising `HTTP+JSON` unconditionally.
-[^acp-http-routes]: `src/py/vertebra/agent/acp/routes.py::ACPMount` — Opt-in ACP Streamable HTTP profile and per-session capability tokens.
-[^mcp-oauth-proxy]: `src/py/vertebra/agent/mcp/oauth_proxy/proxy.py::OAuthProxy` — `OAuthProxy` process-local defaults and optional `oauth` extra for PyJWT signing.
+[^a2a-config]: `src/py/vertebra/agent/a2a/config.py::A2AConfig` — A2A configuration including `enable_rest` REST binding toggle.
+[^acp-http-routes]: `src/py/vertebra/agent/acp/routes.py::ACPMount` — Opt-in ACP Streamable HTTP profile and `cache_url`-backed shared sessions.
+[^mcp-oauth-proxy]: `src/py/vertebra/agent/mcp/oauth_proxy/proxy.py::OAuthProxy` — `OAuthProxy` memory/cache persistence and optional `oauth` extra for PyJWT signing.
 [^gemini-live-bridge]: `src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge` — `GeminiLiveBridge` optional `acp` extra requirement for live upstream sockets.
+[^mcp-core-service]: `src/py/vertebra/agent/mcp/service.py::MCPCore` — `MCPCore` stream broker selection and continuation wiring.
+[^cache-object-store]: `src/py/vertebra/cache/backends.py` — Atomic object-store conditional create via `if_not_exists` and `if_match`.

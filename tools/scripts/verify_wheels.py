@@ -461,6 +461,29 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
             "assert sync_pool.closed is True\n"
             "assert async_client.closed is True\n"
             "assert async_pool.closed is False\n"
+            "import importlib.util\n"
+            "import vertebra.extensions.broker as broker_ext\n"
+            "assert hasattr(broker_ext, 'BrokerConfig')\n"
+            "assert 'vertebra.framework' not in sys.modules\n"
+            "assert 'vertebra.extensions.broker.plugin' not in sys.modules\n"
+            "assert importlib.util.find_spec('vertebra.extensions.broker.plugin') is None\n"
+            "if importlib.util.find_spec('sqlalchemy') is not None:\n"
+            "    import sqlalchemy\n"
+            "    from sqlalchemy.dialects import registry\n"
+            "    from sqlalchemy.engine import make_url\n"
+            "    from vertebra.extensions.sqlalchemy.dialects.postgresql import SyncPostgreSQLDialect\n"
+            "    assert registry.load('postgresql.vertebra') is SyncPostgreSQLDialect\n"
+            "    pg_url = make_url('postgresql+vertebra://postgres:postgres@127.0.0.1:5432/postgres')\n"
+            "    assert pg_url.get_dialect() is SyncPostgreSQLDialect\n"
+            "    engine = sqlalchemy.create_engine(pg_url)\n"
+            "    try:\n"
+            "        assert engine.dialect.__class__ is SyncPostgreSQLDialect\n"
+            "    finally:\n"
+            "        engine.dispose()\n"
+            "if importlib.util.find_spec('sqlspec') is not None:\n"
+            "    from vertebra.extensions.sqlspec.adapters.postgres import PostgresAsyncConfig, PostgresSyncConfig\n"
+            "    assert PostgresSyncConfig.__name__ == 'PostgresSyncConfig'\n"
+            "    assert PostgresAsyncConfig.__name__ == 'PostgresAsyncConfig'\n"
         ),
     ),
 }
@@ -560,6 +583,17 @@ def verify_companion_sdist_contents(sdist_path: Path, *, package: CompanionPacka
     )
 
 
+_SERVER_ONLY_TOP_LEVEL_MODULES: tuple[str, ...] = (
+    "vertebra.framework",
+    "vertebra.server",
+    "vertebra.cli",
+    "vertebra.supervisor",
+    "vertebra.agent",
+    "vertebra.build",
+    "vertebra.testing",
+)
+
+
 def verify_isolated_venv_contract(
     core_wheel: Path,
     companion_wheel: Path,
@@ -578,6 +612,17 @@ def verify_isolated_venv_contract(
         f"assert importlib.util.find_spec({spec.module_name!r}) is None\n"
         f"{spec.preinstall_probe}"
     )
+    server_absence_probe = ""
+    if server_wheel is None:
+        server_absence_probe = (
+            f"for server_mod in {_SERVER_ONLY_TOP_LEVEL_MODULES!r}:\n"
+            "    try:\n"
+            "        importlib.import_module(server_mod)\n"
+            "    except ModuleNotFoundError:\n"
+            "        pass\n"
+            "    else:\n"
+            "        raise AssertionError(f'{server_mod} unexpectedly imported without vertebra-server')\n"
+        )
     postinstall_code = (
         "import importlib, pathlib, sys\n"
         f"mod = importlib.import_module({spec.module_name!r})\n"
@@ -589,6 +634,7 @@ def verify_isolated_venv_contract(
         f"for export_name in {spec.exports!r}:\n"
         "    assert hasattr(mod, export_name), export_name\n"
         f"assert not hasattr(_vertebra, {spec.leaked_core_attr!r})\n"
+        f"{server_absence_probe}"
         f"{spec.postinstall_probe}"
     )
     extra_base_wheels = (server_wheel,) if server_wheel is not None else ()
