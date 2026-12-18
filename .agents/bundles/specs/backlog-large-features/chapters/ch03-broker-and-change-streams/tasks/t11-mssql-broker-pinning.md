@@ -6,7 +6,7 @@ title: "Implement per-lease pinned transactions in MssqlBrokerBackend (#417)"
 description: "Replace single-session MssqlClient in MssqlBrokerBackend with a bounded MssqlSession pool and per-(pool_id, lease_slot) pinned transaction state with generation fencing."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -26,7 +26,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: deeff846a
 sources:
   - id: mssql-broker
     resource: "repo:src/rs/vertebra-mssql/src/broker.rs::MssqlBrokerBackend"
@@ -39,6 +39,8 @@ tags:
   - broker
   - transactions
   - issue-417
+completed_at: 2026-12-17T19:24:28Z
+blocked_reason: null
 ---
 
 # Task ch03:t11 — Implement per-lease pinned transactions in MssqlBrokerBackend (#417)

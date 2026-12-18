@@ -2667,7 +2667,11 @@ impl AsyncPostgresClient {
 
     /// Open a dedicated non-pooled `Direct`/`Session` logical `pgoutput` replication supervisor asynchronously
     /// via `_vertebra_postgres_completion_drainer`.
-    #[pyo3(signature = (slot, publication, *, start_lsn = None, queue_capacity = 1024, reconnect = true))]
+    #[pyo3(signature = (slot, publication, *, start_lsn = None, queue_capacity = 1024, reconnect = true, proto_version = 1, streaming = false))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 method signature matches Python open_replication keyword arguments"
+    )]
     pub fn open_replication<'py>(
         &self,
         py: Python<'py>,
@@ -2677,6 +2681,8 @@ impl AsyncPostgresClient {
         #[pyo3(from_py_with = crate::replication::extract_replication_queue_capacity)]
         queue_capacity: usize,
         #[pyo3(from_py_with = extract_strict_bool)] reconnect: bool,
+        #[pyo3(from_py_with = crate::replication::extract_proto_version)] proto_version: u8,
+        #[pyo3(from_py_with = extract_strict_bool)] streaming: bool,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         crate::replication::spawn_open_replication(
             py,
@@ -2686,6 +2692,8 @@ impl AsyncPostgresClient {
             start_lsn,
             queue_capacity,
             reconnect,
+            proto_version,
+            streaming,
         )
     }
 

@@ -3,6 +3,12 @@
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, cast, overload
 
 from vertebra._vertebra import DataError, InterfaceError
+from vertebra.db.adapters.mongodb.change_stream import (
+    AsyncMongoDBChangeStreamSource,
+    MongoDBChangeConfig,
+    MongoDBCheckpointStore,
+    SyncMongoDBChangeStreamSource,
+)
 from vertebra.db.adapters.mongodb.config import MongoDBConfig
 from vertebra.db.adapters.mongodb.core import (
     bson_size,
@@ -28,7 +34,9 @@ if TYPE_CHECKING:
         SyncMongoDBCursor,
         SyncMongoDBRawCursor,
     )
+    from vertebra.db.cdc import ChangeFeed
     from vertebra.db.driver._common import DriverBroker
+    from vertebra.storage import SyncObjectStore
 
 __all__ = (
     "AsyncMongoDBDriver",
@@ -428,6 +436,24 @@ class SyncMongoDBDriver(_MongoDBDriverBase):
         client = self._ensure_client()
         return client.list_collection_names(database=database, filter=filter)
 
+    def open_change_stream(
+        self,
+        config: MongoDBChangeConfig | None = None,
+        checkpoint_store: MongoDBCheckpointStore | None = None,
+        *,
+        feed: "ChangeFeed | None" = None,
+        store: "SyncObjectStore | None" = None,
+    ) -> SyncMongoDBChangeStreamSource:
+        """Create a ``SyncMongoDBChangeStreamSource`` backed by this driver."""
+        self._ensure_open()
+        return SyncMongoDBChangeStreamSource(
+            self,
+            config,
+            checkpoint_store,
+            feed=feed,
+            store=store,
+        )
+
     def close(self) -> None:
         """Close the native client if open and mark this driver closed (idempotent)."""
         self._closed = True
@@ -780,6 +806,24 @@ class AsyncMongoDBDriver(_MongoDBDriverBase):
         """List collection names in ``database`` asynchronously."""
         client = self._ensure_client()
         return await client.list_collection_names(database=database, filter=filter)
+
+    def open_change_stream(
+        self,
+        config: MongoDBChangeConfig | None = None,
+        checkpoint_store: MongoDBCheckpointStore | None = None,
+        *,
+        feed: "ChangeFeed | None" = None,
+        store: "SyncObjectStore | None" = None,
+    ) -> AsyncMongoDBChangeStreamSource:
+        """Create an ``AsyncMongoDBChangeStreamSource`` backed by this driver."""
+        self._ensure_open()
+        return AsyncMongoDBChangeStreamSource(
+            self,
+            config,
+            checkpoint_store,
+            feed=feed,
+            store=store,
+        )
 
     async def close(self) -> None:
         """Close the native client if open and mark this driver closed (idempotent)."""

@@ -911,7 +911,7 @@ enum CancelReason {
     Timeout(Duration),
 }
 
-fn validate_savepoint_identifier(name: &str) -> Result<(), MssqlError> {
+pub(crate) fn validate_savepoint_identifier(name: &str) -> Result<(), MssqlError> {
     let trimmed = name.trim();
     if trimmed.is_empty()
         || trimmed.len() > 128

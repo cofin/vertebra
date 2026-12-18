@@ -6,7 +6,7 @@ title: "Implement per-lease pinned transactions in OracleBrokerBackend (#417)"
 description: "Pin checked-out OracleWorkerHandle sessions per (pool_id, lease_slot) in OracleBrokerBackend across Begin, Execute, Savepoint, Rollback, and Commit with generation fencing."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -26,7 +26,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: deeff846a
 sources:
   - id: oracle-broker
     resource: "repo:src/rs/vertebra-oracle/src/lib.rs::OracleBrokerBackend"
@@ -39,6 +39,8 @@ tags:
   - broker
   - transactions
   - issue-417
+completed_at: 2026-12-17T17:35:27Z
+blocked_reason: null
 ---
 
 # Task ch03:t12 — Implement per-lease pinned transactions in OracleBrokerBackend (#417)
@@ -90,3 +92,6 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-oracle --test broker_pi
 ## Notes & Discoveries
 
 - Keeping `OracleWorkerHandle` checked out until `Commit`/`Rollback` preserves Oracle session transaction state across interleaved DBRPC requests without altering `OraclePoolCore`.
+- Stored `(lease_generation, Arc<OracleBreakHandle>)` on `PinnedSlotState` alongside `PinnedOracleConn` (`Arc<StdMutex<Option<(u64, Arc<OraclePoolCore>, Arc<OracleWorkerHandle>)>>>`) so `DbRpcOp::Cancel` invokes `break_handle().break_execution()` without blocking behind an in-flight `Execute` lock on `PinnedOracleConn`.
+- `oracle_broker_live_multi_worker_pinning` in `src/rs/vertebra-oracle/tests/broker_pinning_tests.rs` requires `VERTEBRA_CONFORMANCE_ORACLE_DSN`; offline runs verify `Begin(gen=0)` rejection, idle `Commit`/`Savepoint`/`Rollback` contracts, generation fencing, `OracleWorkerHandle` + `OraclePoolCore` unit tests, `Cancel`, eviction, and `close_pool` draining, while live multi-worker Oracle server execution remains unverified offline.
+- Workspace-wide `make lint` was not run because sibling parallel tasks (`ch03:t10`, `ch03:t11`) share the workspace; targeted `cargo fmt -p vertebra-oracle -- --check` and `cargo clippy -p vertebra-oracle --all-targets -- -D warnings` passed instead.

@@ -6,7 +6,7 @@ title: "Implement SyncMongoDBChangeStreamSource and AsyncMongoDBChangeStreamSour
 description: "Add self-contained MongoDB $changeStream SyncChangeSource and AsyncChangeSource implementations with resume-token checkpoints, ChangeFeed spill, and driver entrypoints."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -28,7 +28,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: deeff846a
 sources:
   - id: db-capabilities
     resource: "repo:src/py/vertebra/db/driver/capabilities.py::AsyncChangeSource"
@@ -41,6 +41,8 @@ tags:
   - change-stream
   - cdc
   - issue-416
+completed_at: 2026-12-17T17:20:43Z
+blocked_reason: null
 ---
 
 # Task ch03:t06 — Implement SyncMongoDBChangeStreamSource and AsyncMongoDBChangeStreamSource (#416)
@@ -97,3 +99,4 @@ uv run --no-sync ruff check src/py/vertebra/db/adapters/mongodb/change_stream.py
 ## Notes & Discoveries
 
 - Keeping `MongoDBCheckpoint` and `$changeStream` pipeline assembly inside `mongodb/change_stream.py` avoids any cross-adapter helper module.
+- Unit verification ran against fake sync/async MongoDB cursor drivers and in-memory `SyncObjectStore("memory://")`; live MongoDB replica-set `$changeStream` integration was not run in this unit job.

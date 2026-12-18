@@ -51,6 +51,7 @@ fn sample_dedup(ordinal: u64) -> ReplicationDedupKey {
         slot: "vtb_slot".to_string(),
         begin_final_lsn: 0x1_0000_0040,
         transaction_ordinal: ordinal,
+        stream_xid: None,
     }
 }
 

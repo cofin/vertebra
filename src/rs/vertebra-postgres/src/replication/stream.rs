@@ -112,7 +112,14 @@ impl PostgresReplicationConnection {
             type_identities,
             codec_ctx,
             effective_start_lsn,
+            protocol_options,
         } = self;
+        let decoder = PgOutputDecoder::with_protocol_version(
+            DEFAULT_MAX_RELATIONS,
+            DEFAULT_MAX_RECORD_BYTES,
+            type_identities,
+            protocol_options.proto_version,
+        )?;
         let (reader, writer) = tokio::io::split(conn.stream);
         let (revision, _) = watch::channel(0);
         let (status, changes) = watch::channel(0);
@@ -144,11 +151,7 @@ impl PostgresReplicationConnection {
                 conn.read_buf,
                 type_catalog,
                 codec_ctx,
-                PgOutputDecoder::with_type_identities(
-                    DEFAULT_MAX_RELATIONS,
-                    DEFAULT_MAX_RECORD_BYTES,
-                    type_identities,
-                ),
+                decoder,
                 &reader_identity,
                 &owner,
             );

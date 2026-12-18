@@ -6,7 +6,7 @@ title: "Implement per-lease pinned transactions in DuckDBBrokerBackend (#417)"
 description: "Pin cloned duckdb::Connection instances with per-slot TxJournal savepoint replay per (pool_id, lease_slot) in DuckDBBrokerBackend with generation fencing."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -27,7 +27,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: deeff846a
 sources:
   - id: duckdb-inner
     resource: "repo:src/rs/vertebra-duckdb/src/inner.rs::DuckDBInner"
@@ -40,6 +40,8 @@ tags:
   - broker
   - transactions
   - issue-417
+completed_at: 2026-12-17T17:41:19Z
+blocked_reason: null
 ---
 
 # Task ch03:t13 — Implement per-lease pinned transactions in DuckDBBrokerBackend (#417)
@@ -94,3 +96,6 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-duckdb --test broker_pi
 ## Notes & Discoveries
 
 - DuckDB lacks native SQL `SAVEPOINT`, so each pinned connection carries its own `TxJournal` to replay `ROLLBACK; BEGIN TRANSACTION` on `Rollback(Some(sp))`.
+- Added `PinnedDuckTx` and `DuckDBInner::clone_pinned_connection` / `begin_pinned_tx` in `src/rs/vertebra-duckdb/src/inner.rs`, reusing `replay_tx_ops`, `execute_statement_on_conn`, `query_rows_on_conn`, and `query_arrow_payload_on_conn`.
+- Added `pinned: Mutex<HashMap<(u64, u32), PinnedSlotState>>` with `high_water_gen` + `begin_seq` watermark fencing in `DuckDBBrokerBackend` (`src/rs/vertebra-duckdb/src/broker.rs`), draining and rolling back active pins in `close_pool` before `entry.inner.close_all()`.
+- Workspace-wide `make lint` was blocked in `vertebra-sqlite/src/worker.rs` (owned by concurrent `ch03:t14`) and required `UV_CACHE_DIR=/tmp/uv-cache` in the sandbox; scoped `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and `vertebra-duckdb` tests all passed.

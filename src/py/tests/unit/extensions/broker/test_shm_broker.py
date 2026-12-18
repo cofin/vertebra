@@ -7,6 +7,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import types
 import uuid
 from pathlib import Path
@@ -23,6 +24,7 @@ from vertebra._vertebra import (
     LeaseBroker,
     PartitionStats,
 )
+from vertebra.db.arrow import read_arrow_shm
 from vertebra.extensions.broker import (
     DBRPC_VERSION,
     BrokerAttachError,
@@ -967,3 +969,394 @@ def test_reclaim_worker_updates_pinned_sessions_and_pool_counters_parity(method:
         assert end_snap.total_disposed == 1
     finally:
         transport.close()
+
+
+def _exec_broker_rpc(dialect_tag: int, engine_pool_id: int, req: DBRPCRequest) -> Any:
+    """Encode, execute, and decode one DBRPC request against BrokerEngineRegistry."""
+    raw = BrokerEngineRegistry.execute(dialect_tag, engine_pool_id, encode_dbrpc_request(req))
+    return decode_dbrpc_response(raw)
+
+
+def _extract_broker_rows(resp: Any) -> tuple[tuple[Any, ...], ...]:
+    """Decode rows from either inline DBRPC rows or a VTBARROW SHM segment."""
+    if resp.rows is not None:
+        return tuple(tuple(row) for row in resp.rows)
+    assert resp.arrow_shm is not None
+    cursor = read_arrow_shm(read_shm_bytes(resp.arrow_shm))
+    cols = cursor.columns
+    return tuple(tuple(row[col] for col in cols) for row in cursor.to_pylist())
+
+
+@pytest.mark.parametrize(
+    ("engine", "dialect_tag"),
+    [
+        pytest.param("duckdb", 6, id="duckdb"),
+        pytest.param("sqlite", 3, id="sqlite"),
+    ],
+)
+def test_broker_host_engine_capsules_two_worker_interleaved_isolation_and_lease_expiry(
+    tmp_path: Path,
+    engine: str,
+    dialect_tag: int,
+) -> None:
+    """Verify pool_size=2 per-lease transaction isolation, rollback, and stale-generation fencing."""
+    BrokerEngineDiscovery.register_installed()
+    dsn = f"duckdb:///{tmp_path / 'iso.duckdb'}" if engine == "duckdb" else str(tmp_path / "iso.sqlite")
+    host = BrokerHost(
+        BrokerConfig(
+            pool_size=2,
+            max_overflow=0,
+            acquire_timeout_ms=200,
+            lease_ttl_ms=250,
+        )
+    )
+    host.start()
+    try:
+        part_id = host.transport.register_partition("iso", pool_size=2, max_overflow=0)
+        engine_pool_id = host.open_engine_pool(part_id, dialect_tag, dsn, 2)
+
+        ddl_resp = _exec_broker_rpc(
+            dialect_tag,
+            engine_pool_id,
+            DBRPCRequest(
+                version=DBRPC_VERSION,
+                op=int(DBRPCOp.EXECUTE),
+                request_id=1,
+                lease_slot=0,
+                lease_generation=0,
+                sql="CREATE TABLE iso_items (id INTEGER PRIMARY KEY, label TEXT)",
+            ),
+        )
+        assert ddl_resp.status == 0, ddl_resp.error_message
+
+        lease_a = host.transport.acquire(worker_id=95001, bind_key="iso")
+        lease_b = host.transport.acquire(worker_id=95002, bind_key="iso")
+        try:
+            assert lease_a.slot_index != lease_b.slot_index
+
+            begin_a = _exec_broker_rpc(
+                dialect_tag,
+                engine_pool_id,
+                DBRPCRequest(
+                    version=DBRPC_VERSION,
+                    op=int(DBRPCOp.BEGIN),
+                    request_id=10,
+                    lease_slot=lease_a.slot_index,
+                    lease_generation=lease_a.generation,
+                ),
+            )
+            assert begin_a.status == 0, begin_a.error_message
+
+            ins_a = _exec_broker_rpc(
+                dialect_tag,
+                engine_pool_id,
+                DBRPCRequest(
+                    version=DBRPC_VERSION,
+                    op=int(DBRPCOp.EXECUTE),
+                    request_id=11,
+                    lease_slot=lease_a.slot_index,
+                    lease_generation=lease_a.generation,
+                    sql="INSERT INTO iso_items VALUES (?, ?)",
+                    params=(1, "from_a"),
+                ),
+            )
+            assert ins_a.status == 0, ins_a.error_message
+
+            begin_b = _exec_broker_rpc(
+                dialect_tag,
+                engine_pool_id,
+                DBRPCRequest(
+                    version=DBRPC_VERSION,
+                    op=int(DBRPCOp.BEGIN),
+                    request_id=20,
+                    lease_slot=lease_b.slot_index,
+                    lease_generation=lease_b.generation,
+                ),
+            )
+            assert begin_b.status == 0, begin_b.error_message
+
+            sel_b = _exec_broker_rpc(
+                dialect_tag,
+                engine_pool_id,
+                DBRPCRequest(
+                    version=DBRPC_VERSION,
+                    op=int(DBRPCOp.EXECUTE),
+                    request_id=21,
+                    lease_slot=lease_b.slot_index,
+                    lease_generation=lease_b.generation,
+                    sql="SELECT count(*) FROM iso_items WHERE id = 1",
+                ),
+            )
+            assert sel_b.status == 0, sel_b.error_message
+            assert _extract_broker_rows(sel_b) == ((0,),)
+
+            if engine == "duckdb":
+                ins_b = _exec_broker_rpc(
+                    dialect_tag,
+                    engine_pool_id,
+                    DBRPCRequest(
+                        version=DBRPC_VERSION,
+                        op=int(DBRPCOp.EXECUTE),
+                        request_id=22,
+                        lease_slot=lease_b.slot_index,
+                        lease_generation=lease_b.generation,
+                        sql="INSERT INTO iso_items VALUES (?, ?)",
+                        params=(2, "from_b"),
+                    ),
+                )
+                assert ins_b.status == 0, ins_b.error_message
+
+                rb_a = _exec_broker_rpc(
+                    dialect_tag,
+                    engine_pool_id,
+                    DBRPCRequest(
+                        version=DBRPC_VERSION,
+                        op=int(DBRPCOp.ROLLBACK),
+                        request_id=12,
+                        lease_slot=lease_a.slot_index,
+                        lease_generation=lease_a.generation,
+                    ),
+                )
+                assert rb_a.status == 0, rb_a.error_message
+
+                commit_b = _exec_broker_rpc(
+                    dialect_tag,
+                    engine_pool_id,
+                    DBRPCRequest(
+                        version=DBRPC_VERSION,
+                        op=int(DBRPCOp.COMMIT),
+                        request_id=23,
+                        lease_slot=lease_b.slot_index,
+                        lease_generation=lease_b.generation,
+                    ),
+                )
+                assert commit_b.status == 0, commit_b.error_message
+            else:
+                rb_a = _exec_broker_rpc(
+                    dialect_tag,
+                    engine_pool_id,
+                    DBRPCRequest(
+                        version=DBRPC_VERSION,
+                        op=int(DBRPCOp.ROLLBACK),
+                        request_id=12,
+                        lease_slot=lease_a.slot_index,
+                        lease_generation=lease_a.generation,
+                    ),
+                )
+                assert rb_a.status == 0, rb_a.error_message
+
+                ins_b = _exec_broker_rpc(
+                    dialect_tag,
+                    engine_pool_id,
+                    DBRPCRequest(
+                        version=DBRPC_VERSION,
+                        op=int(DBRPCOp.EXECUTE),
+                        request_id=22,
+                        lease_slot=lease_b.slot_index,
+                        lease_generation=lease_b.generation,
+                        sql="INSERT INTO iso_items VALUES (?, ?)",
+                        params=(2, "from_b"),
+                    ),
+                )
+                assert ins_b.status == 0, ins_b.error_message
+
+                commit_b = _exec_broker_rpc(
+                    dialect_tag,
+                    engine_pool_id,
+                    DBRPCRequest(
+                        version=DBRPC_VERSION,
+                        op=int(DBRPCOp.COMMIT),
+                        request_id=23,
+                        lease_slot=lease_b.slot_index,
+                        lease_generation=lease_b.generation,
+                    ),
+                )
+                assert commit_b.status == 0, commit_b.error_message
+        finally:
+            lease_a.release()
+            lease_b.release()
+
+        after_commit = _exec_broker_rpc(
+            dialect_tag,
+            engine_pool_id,
+            DBRPCRequest(
+                version=DBRPC_VERSION,
+                op=int(DBRPCOp.EXECUTE),
+                request_id=30,
+                lease_slot=0,
+                lease_generation=0,
+                sql="SELECT id, label FROM iso_items ORDER BY id",
+            ),
+        )
+        assert after_commit.status == 0, after_commit.error_message
+        assert _extract_broker_rows(after_commit) == ((2, "from_b"),)
+
+        lease_c = host.transport.acquire(worker_id=95003, bind_key="iso")
+        begin_c = _exec_broker_rpc(
+            dialect_tag,
+            engine_pool_id,
+            DBRPCRequest(
+                version=DBRPC_VERSION,
+                op=int(DBRPCOp.BEGIN),
+                request_id=40,
+                lease_slot=lease_c.slot_index,
+                lease_generation=lease_c.generation,
+            ),
+        )
+        assert begin_c.status == 0, begin_c.error_message
+        ins_c = _exec_broker_rpc(
+            dialect_tag,
+            engine_pool_id,
+            DBRPCRequest(
+                version=DBRPC_VERSION,
+                op=int(DBRPCOp.EXECUTE),
+                request_id=41,
+                lease_slot=lease_c.slot_index,
+                lease_generation=lease_c.generation,
+                sql="INSERT INTO iso_items VALUES (?, ?)",
+                params=(3, "crashed_c"),
+            ),
+        )
+        assert ins_c.status == 0, ins_c.error_message
+
+        assert host.on_worker_exit(95003) == 1
+        post_exit_count = _exec_broker_rpc(
+            dialect_tag,
+            engine_pool_id,
+            DBRPCRequest(
+                version=DBRPC_VERSION,
+                op=int(DBRPCOp.EXECUTE),
+                request_id=42,
+                lease_slot=0,
+                lease_generation=0,
+                sql="SELECT count(*) FROM iso_items WHERE id = 3",
+            ),
+        )
+        assert post_exit_count.status == 0, post_exit_count.error_message
+        assert _extract_broker_rows(post_exit_count) == ((0,),)
+
+        stale_exec_after_exit = _exec_broker_rpc(
+            dialect_tag,
+            engine_pool_id,
+            DBRPCRequest(
+                version=DBRPC_VERSION,
+                op=int(DBRPCOp.EXECUTE),
+                request_id=43,
+                lease_slot=lease_c.slot_index,
+                lease_generation=lease_c.generation,
+                sql="INSERT INTO iso_items VALUES (?, ?)",
+                params=(30, "stale_after_exit"),
+            ),
+        )
+        assert stale_exec_after_exit.status != 0
+        assert "stale" in (stale_exec_after_exit.error_message or "").lower()
+
+        stale_commit_after_exit = _exec_broker_rpc(
+            dialect_tag,
+            engine_pool_id,
+            DBRPCRequest(
+                version=DBRPC_VERSION,
+                op=int(DBRPCOp.COMMIT),
+                request_id=44,
+                lease_slot=lease_c.slot_index,
+                lease_generation=lease_c.generation,
+            ),
+        )
+        assert stale_commit_after_exit.status != 0
+        assert "stale" in (stale_commit_after_exit.error_message or "").lower()
+
+        lease_exp = host.transport.acquire(worker_id=95004, bind_key="iso")
+        lease_hold = host.transport.acquire(worker_id=95005, bind_key="iso")
+        lease_reacquired: Any = None
+        try:
+            begin_exp = _exec_broker_rpc(
+                dialect_tag,
+                engine_pool_id,
+                DBRPCRequest(
+                    version=DBRPC_VERSION,
+                    op=int(DBRPCOp.BEGIN),
+                    request_id=50,
+                    lease_slot=lease_exp.slot_index,
+                    lease_generation=lease_exp.generation,
+                ),
+            )
+            assert begin_exp.status == 0, begin_exp.error_message
+            ins_exp = _exec_broker_rpc(
+                dialect_tag,
+                engine_pool_id,
+                DBRPCRequest(
+                    version=DBRPC_VERSION,
+                    op=int(DBRPCOp.EXECUTE),
+                    request_id=51,
+                    lease_slot=lease_exp.slot_index,
+                    lease_generation=lease_exp.generation,
+                    sql="INSERT INTO iso_items VALUES (?, ?)",
+                    params=(4, "expired_d"),
+                ),
+            )
+            assert ins_exp.status == 0, ins_exp.error_message
+
+            host.transport._native.heartbeat(lease_hold.slot_index, lease_hold.generation)
+            reaped = 0
+            deadline = time.monotonic() + 2.0
+            while reaped == 0 and time.monotonic() < deadline:
+                time.sleep(0.025)
+                host.transport._native.heartbeat(lease_hold.slot_index, lease_hold.generation)
+                reaped = host.transport._native.reap_expired()
+            assert reaped >= 1
+
+            lease_reacquired = host.transport.acquire(worker_id=95006, bind_key="iso")
+            assert lease_reacquired.slot_index == lease_exp.slot_index
+            assert lease_reacquired.generation > lease_exp.generation
+
+            evict_check = _exec_broker_rpc(
+                dialect_tag,
+                engine_pool_id,
+                DBRPCRequest(
+                    version=DBRPC_VERSION,
+                    op=int(DBRPCOp.EXECUTE),
+                    request_id=52,
+                    lease_slot=lease_reacquired.slot_index,
+                    lease_generation=lease_reacquired.generation,
+                    sql="SELECT count(*) FROM iso_items WHERE id = 4",
+                ),
+            )
+            assert evict_check.status == 0, evict_check.error_message
+            assert _extract_broker_rows(evict_check) == ((0,),)
+
+            stale_exec_after_reap = _exec_broker_rpc(
+                dialect_tag,
+                engine_pool_id,
+                DBRPCRequest(
+                    version=DBRPC_VERSION,
+                    op=int(DBRPCOp.EXECUTE),
+                    request_id=53,
+                    lease_slot=lease_exp.slot_index,
+                    lease_generation=lease_exp.generation,
+                    sql="INSERT INTO iso_items VALUES (?, ?)",
+                    params=(40, "stale_after_reap"),
+                ),
+            )
+            assert stale_exec_after_reap.status != 0
+            assert "stale" in (stale_exec_after_reap.error_message or "").lower()
+
+            stale_commit_after_reap = _exec_broker_rpc(
+                dialect_tag,
+                engine_pool_id,
+                DBRPCRequest(
+                    version=DBRPC_VERSION,
+                    op=int(DBRPCOp.COMMIT),
+                    request_id=54,
+                    lease_slot=lease_exp.slot_index,
+                    lease_generation=lease_exp.generation,
+                ),
+            )
+            assert stale_commit_after_reap.status != 0
+            assert "stale" in (stale_commit_after_reap.error_message or "").lower()
+        finally:
+            if lease_reacquired is not None:
+                lease_reacquired.release()
+            lease_hold.release()
+    finally:
+        if host.started:
+            host.stop(timeout=2.0)

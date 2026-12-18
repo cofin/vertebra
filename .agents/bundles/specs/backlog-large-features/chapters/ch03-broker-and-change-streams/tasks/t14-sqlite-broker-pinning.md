@@ -6,7 +6,7 @@ title: "Implement per-lease pinned transactions in SqliteBrokerBackend (#417)"
 description: "Pin dedicated rusqlite::Connection instances for file/shared-cache pools and generation-fenced writer ownership for plain :memory: pools in SqliteBrokerBackend."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -27,7 +27,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: deeff846a
 sources:
   - id: sqlite-worker
     resource: "repo:src/rs/vertebra-sqlite/src/worker.rs::SqlitePool"
@@ -40,6 +40,8 @@ tags:
   - broker
   - transactions
   - issue-417
+completed_at: 2026-12-17T17:46:11Z
+blocked_reason: null
 ---
 
 # Task ch03:t14 — Implement per-lease pinned transactions in SqliteBrokerBackend (#417)
@@ -92,3 +94,4 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-sqlite --test broker_pi
 ## Notes & Discoveries
 
 - Separate `Connection::open_in_memory()` calls open distinct SQLite databases, so plain `:memory:` keeps transactions on the fenced writer while file/shared-cache pools pin dedicated `rusqlite::Connection` handles.
+- Verification ran `cargo fmt`/`cargo clippy` on `vertebra-sqlite`, `make lint-rs`, `UV_CACHE_DIR=/tmp/uv-cache make review-check`, and `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-sqlite` (24 unit + 4 `broker_pinning_tests` + 33 `sqlite_client` tests passed); full `make lint` (`_lint-fix` + `stubtest`) was not run to avoid mutating parallel workers' in-progress Rust crates and because `.venv`'s prebuilt `_sqlite` extension needs `make dev` to match current `.pyi` cursor context-manager stubs (4 pre-existing `test_cursor.py` context-manager failures observed in `pytest`).

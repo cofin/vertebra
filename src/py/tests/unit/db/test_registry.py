@@ -592,10 +592,16 @@ def test_mongodb_registry_url_dispatch(
     try:
         adapter_mod = importlib.import_module("vertebra.db.adapters.mongodb")
         assert adapter_mod.__all__ == (
+            "AsyncMongoDBChangeStreamSource",
             "AsyncMongoDBDriver",
             "AsyncMongoDBPipeline",
             "AsyncMongoDBQueueStore",
+            "MemoryMongoDBCheckpointStore",
+            "MongoDBChangeConfig",
+            "MongoDBCheckpoint",
+            "MongoDBCheckpointStore",
             "MongoDBConfig",
+            "SyncMongoDBChangeStreamSource",
             "SyncMongoDBDriver",
             "SyncMongoDBPipeline",
             "SyncMongoDBQueueStore",

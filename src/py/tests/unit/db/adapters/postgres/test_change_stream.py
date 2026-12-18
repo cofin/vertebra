@@ -31,6 +31,7 @@ from vertebra.db.adapters.postgres.types import (
 from vertebra.db.cdc import CDCConfig, ChangeEvent, ChangeFeed
 from vertebra.db.driver import AsyncChangeSource, OperationalError, SerializationFailure
 from vertebra.storage import MemoryConfig, SyncObjectStore
+from vertebra.typing import ImproperConfigurationError
 
 
 class _TrackedHandle:
@@ -1683,3 +1684,81 @@ def test_replication_payload_defers_encoding_to_change_feed(monkeypatch: pytest.
         "commit_end_lsn": 128,
         "generation": 3,
     }
+
+
+@pytest.mark.parametrize(
+    ("proto_version", "streaming"),
+    [
+        (1, True),
+        (0, False),
+        (3, False),
+        (True, False),
+    ],
+)
+def test_postgres_change_config_rejects_invalid_v2_streaming_combinations(
+    proto_version: Any,
+    streaming: bool,
+) -> None:
+    """Reject streaming=True with proto_version=1 and unsupported proto_version values."""
+    with pytest.raises(ImproperConfigurationError):
+        PostgresChangeConfig(
+            slot="cdc_slot",
+            publication="pub_orders",
+            proto_version=proto_version,
+            streaming=streaming,
+        )
+
+    valid_cfg = PostgresChangeConfig(
+        slot="cdc_slot",
+        publication="pub_orders",
+        proto_version=2,
+        streaming=True,
+    )
+    assert valid_cfg.proto_version == 2
+    assert valid_cfg.streaming is True
+
+
+@pytest.mark.anyio
+async def test_change_source_handles_v2_stream_events_and_stream_commit_checkpoint() -> None:
+    """Yield stream_start, streamed DML, stream_stop, stream_abort, and checkpoint stream_commit LSNs."""
+    ident = _identity()
+    store = MemoryPostgresCheckpointStore()
+    stream = _FakeNativeStream(
+        [
+            PostgresReplicationRecord(kind="stream_start", payload={"xid": 10, "first_segment": True}),
+            PostgresReplicationRecord(kind="insert", payload={"xid": 10, "id": 1}),
+            PostgresReplicationRecord(kind="stream_stop", payload={"xid": 10}),
+            PostgresReplicationRecord(kind="stream_abort", payload={"xid": 11, "subxact_xid": 11}),
+            PostgresReplicationRecord(
+                kind="stream_commit",
+                payload={"xid": 10, "commit_end_lsn": 450},
+                commit_end_lsn=450,
+            ),
+        ]
+    )
+    driver = _FakeReplicationDriver(ident, [stream])
+    source = AsyncPostgresChangeStreamSource(
+        driver,
+        PostgresChangeConfig(
+            slot="cdc_slot",
+            publication="pub_orders",
+            reconnect=False,
+            proto_version=2,
+            streaming=True,
+        ),
+        store,
+    )
+    events = [await source.__anext__() for _ in range(5)]
+    assert [ev.operation for ev in events] == [
+        "stream_start",
+        "insert",
+        "stream_stop",
+        "stream_abort",
+        "stream_commit",
+    ]
+    await source.acknowledge(450)
+    assert stream.acks == [450]
+    saved = await store.load(ident.identity_key)
+    assert saved is not None
+    assert saved.commit_end_lsn == 450
+    await source.aclose()

@@ -6,7 +6,7 @@ title: "Decode pgoutput v2 streaming frames and bounded streaming state (#400)"
 description: "Extend PgOutputDecoder, PgOutputFrame, and ReplicationRecord to decode pgoutput v2 StreamStart, StreamStop, StreamCommit, StreamAbort, and in-stream xid-prefixed records with bounded active stream tracking."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -26,7 +26,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: deeff846a
 sources:
   - id: pg-pgoutput
     resource: "repo:src/rs/vertebra-postgres/src/replication/pgoutput.rs::PgOutputDecoder"
@@ -36,6 +36,8 @@ tags:
   - pgoutput
   - replication
   - issue-400
+completed_at: 2026-12-17T19:34:53Z
+blocked_reason: null
 ---
 
 # Task ch03:t01 — Decode pgoutput v2 streaming frames and bounded streaming state (#400)
@@ -105,3 +107,4 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-postgres --test postgre
 ## Notes & Discoveries
 
 - PostgreSQL protocol v2 writes `Int32(xid)` immediately after the 1-byte tag on `'R'`, `'Y'`, `'I'`, `'U'`, `'D'`, `'T'`, and transactional `'M'` only while inside an active `StreamStart..StreamStop` block.
+- Contract gap: `ch03:t01` requires adding `StreamStart`, `StreamStop`, `StreamCommit`, and `StreamAbort` variants to `ReplicationRecord` in `src/rs/vertebra-postgres/src/replication/pgoutput.rs`, but `src/rs/vertebra-postgres/src/replication/py_bridge.rs:165-291` performs an exhaustive `match record` over `ReplicationRecord` and is owned by `ch03:t03` rather than `ch03:t01`. Without updating `py_bridge.rs`, `vertebra-postgres` cannot compile `postgres_pgoutput_tests`.

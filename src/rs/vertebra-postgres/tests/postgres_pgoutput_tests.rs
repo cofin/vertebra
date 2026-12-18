@@ -2574,3 +2574,742 @@ fn pgoutput_incremental_transaction_frames_and_unknown_relations_fail_atomically
         assert_eq!(decoder.active_transaction().unwrap().next_ordinal, 1);
     }
 }
+
+fn stream_start_frame(xid: u32, first_segment: u8) -> Vec<u8> {
+    let mut out = vec![b'S'];
+    out.extend_from_slice(&xid.to_be_bytes());
+    out.push(first_segment);
+    out
+}
+
+fn stream_stop_frame() -> Vec<u8> {
+    vec![b'E']
+}
+
+fn stream_commit_frame(xid: u32, flags: u8, commit_lsn: u64, commit_end_lsn: u64) -> Vec<u8> {
+    let mut out = vec![b'c'];
+    out.extend_from_slice(&xid.to_be_bytes());
+    out.push(flags);
+    out.extend_from_slice(&commit_lsn.to_be_bytes());
+    out.extend_from_slice(&commit_end_lsn.to_be_bytes());
+    out.extend_from_slice(&(-100i64).to_be_bytes());
+    out
+}
+
+fn stream_abort_frame(xid: u32, subxact_xid: u32) -> Vec<u8> {
+    let mut out = vec![b'A'];
+    out.extend_from_slice(&xid.to_be_bytes());
+    out.extend_from_slice(&subxact_xid.to_be_bytes());
+    out
+}
+
+fn with_stream_xid(xid: u32, frame: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(frame.len() + 4);
+    out.push(frame[0]);
+    out.extend_from_slice(&xid.to_be_bytes());
+    out.extend_from_slice(&frame[1..]);
+    out
+}
+
+#[test]
+fn pgoutput_v2_streaming_transactions_interleaved_abort_and_chunked_decoding() {
+    use _postgres::replication::{DEFAULT_MAX_STREAMING_TXS, OldTupleKind, ReplicationRecord};
+    let identity = transaction_identity();
+
+    let mut wire = Vec::new();
+    wire.extend(stream_start_frame(10, 1));
+    wire.extend(with_stream_xid(
+        10,
+        &encode_type_frame(9001, "public", "custom_enum"),
+    ));
+    wire.extend(with_stream_xid(
+        10,
+        &encode_relation_frame(
+            41,
+            "public",
+            "items",
+            b'f',
+            &[(1, "id", INT4_OID, -1), (0, "data", TEXT_OID, -1)],
+        ),
+    ));
+    let mut origin = vec![b'O'];
+    origin.extend_from_slice(&0x5000_0200u64.to_be_bytes());
+    push_cstring(&mut origin, "stream_origin");
+    wire.extend(origin);
+    wire.extend(with_stream_xid(
+        10,
+        &encode_insert_frame(
+            41,
+            b'N',
+            &[RawTupleCell::Text(b"1"), RawTupleCell::Text(b"a")],
+        ),
+    ));
+    wire.extend(stream_stop_frame());
+
+    wire.extend(stream_start_frame(11, 1));
+    wire.extend(with_stream_xid(
+        11,
+        &encode_insert_frame(
+            41,
+            b'N',
+            &[RawTupleCell::Text(b"2"), RawTupleCell::Text(b"b")],
+        ),
+    ));
+    wire.extend(stream_stop_frame());
+
+    wire.extend(stream_start_frame(10, 0));
+    let mut update = vec![b'U'];
+    update.extend_from_slice(&41u32.to_be_bytes());
+    update.push(b'K');
+    encode_tuple_data(&mut update, &[RawTupleCell::Text(b"1"), RawTupleCell::Null]);
+    update.push(b'N');
+    encode_tuple_data(
+        &mut update,
+        &[RawTupleCell::Text(b"1"), RawTupleCell::Text(b"a2")],
+    );
+    wire.extend(with_stream_xid(10, &update));
+    let mut delete = vec![b'D'];
+    delete.extend_from_slice(&41u32.to_be_bytes());
+    delete.push(b'O');
+    encode_tuple_data(
+        &mut delete,
+        &[RawTupleCell::Text(b"1"), RawTupleCell::Text(b"a2")],
+    );
+    wire.extend(with_stream_xid(10, &delete));
+    let mut truncate = vec![b'T'];
+    truncate.extend_from_slice(&1u32.to_be_bytes());
+    truncate.push(1);
+    truncate.extend_from_slice(&41u32.to_be_bytes());
+    wire.extend(with_stream_xid(10, &truncate));
+    wire.extend(with_stream_xid(12, &message_frame(1, b"smsg")));
+    wire.extend(stream_stop_frame());
+
+    wire.extend(stream_abort_frame(10, 12));
+    wire.extend(stream_abort_frame(11, 11));
+    wire.extend(stream_commit_frame(10, 0, 0x2_0000_0100, 0x2_0000_0180));
+
+    for split in 0..=wire.len() {
+        let mut decoder = PgOutputDecoder::with_protocol_version(
+            DEFAULT_MAX_RELATIONS,
+            DEFAULT_MAX_RECORD_BYTES,
+            HashMap::new(),
+            2,
+        )
+        .unwrap();
+        let mut catalog = TypeCatalog::default();
+        let ctx = CodecContext::default();
+        let mut records = Vec::new();
+        for chunk in [&wire[..split], &wire[split..]] {
+            decoder.push(chunk).unwrap();
+            while let Some(rec) = decoder.next_record(&identity, &mut catalog, &ctx).unwrap() {
+                records.push(rec);
+            }
+        }
+        assert_eq!(records.len(), 15, "split {split}");
+        assert!(matches!(
+            records[0],
+            ReplicationRecord::StreamStart {
+                xid: 10,
+                first_segment: true
+            }
+        ));
+        let ReplicationRecord::Insert {
+            xid: 10,
+            dedup: dedup_xid10_ins1,
+            ..
+        } = &records[1]
+        else {
+            panic!("expected Insert for xid 10");
+        };
+        assert_eq!(dedup_xid10_ins1.begin_final_lsn, 0);
+        assert_eq!(dedup_xid10_ins1.transaction_ordinal, 1);
+        assert_eq!(dedup_xid10_ins1.stream_xid, Some(10));
+        assert!(matches!(
+            records[2],
+            ReplicationRecord::StreamStop { xid: 10 }
+        ));
+        assert!(matches!(
+            records[3],
+            ReplicationRecord::StreamStart {
+                xid: 11,
+                first_segment: true
+            }
+        ));
+        let ReplicationRecord::Insert {
+            xid: 11,
+            dedup: dedup_xid11_ins1,
+            ..
+        } = &records[4]
+        else {
+            panic!("expected Insert for xid 11");
+        };
+        assert_eq!(dedup_xid11_ins1.begin_final_lsn, 0);
+        assert_eq!(dedup_xid11_ins1.transaction_ordinal, 1);
+        assert_eq!(dedup_xid11_ins1.stream_xid, Some(11));
+        assert_ne!(dedup_xid10_ins1, dedup_xid11_ins1);
+        assert!(matches!(
+            records[5],
+            ReplicationRecord::StreamStop { xid: 11 }
+        ));
+        assert!(matches!(
+            records[6],
+            ReplicationRecord::StreamStart {
+                xid: 10,
+                first_segment: false
+            }
+        ));
+        assert!(matches!(
+            &records[7],
+            ReplicationRecord::Update {
+                xid: 10,
+                dedup,
+                old_kind: Some(OldTupleKind::Key),
+                ..
+            } if dedup.transaction_ordinal == 2 && dedup.stream_xid == Some(10)
+        ));
+        assert!(matches!(
+            &records[8],
+            ReplicationRecord::Delete {
+                xid: 10,
+                dedup,
+                old_kind: OldTupleKind::Full,
+                ..
+            } if dedup.transaction_ordinal == 3 && dedup.stream_xid == Some(10)
+        ));
+        assert!(matches!(
+            &records[9],
+            ReplicationRecord::Truncate {
+                xid: 10,
+                dedup,
+                cascade: true,
+                restart_identity: false,
+                ..
+            } if dedup.transaction_ordinal == 4 && dedup.stream_xid == Some(10)
+        ));
+        assert!(matches!(
+            &records[10],
+            ReplicationRecord::Message {
+                xid: Some(12),
+                dedup: Some(dedup),
+                transactional: true,
+                ..
+            } if dedup.transaction_ordinal == 5 && dedup.stream_xid == Some(10)
+        ));
+        assert!(matches!(
+            records[11],
+            ReplicationRecord::StreamStop { xid: 10 }
+        ));
+        assert!(matches!(
+            records[12],
+            ReplicationRecord::StreamAbort {
+                xid: 10,
+                subxact_xid: 12
+            }
+        ));
+        assert!(matches!(
+            records[13],
+            ReplicationRecord::StreamAbort {
+                xid: 11,
+                subxact_xid: 11
+            }
+        ));
+        assert_eq!(records[14].commit_end_lsn(), Some(0x2_0000_0180));
+        assert!(records[14].approx_bytes() > 0);
+        assert!(matches!(
+            &records[14],
+            ReplicationRecord::StreamCommit {
+                xid: 10,
+                dedup,
+                flags: 0,
+                commit_lsn: 0x2_0000_0100,
+                commit_end_lsn: 0x2_0000_0180,
+                origin_name,
+                origin_lsn: Some(0x5000_0200),
+                ..
+            } if dedup.transaction_ordinal == 6
+                && dedup.begin_final_lsn == 0x2_0000_0100
+                && dedup.stream_xid == Some(10)
+                && origin_name.as_deref() == Some("stream_origin")
+        ));
+        assert_eq!(decoder.active_streaming_tx_count(), 0);
+        assert!(decoder.streaming_xid().is_none());
+        decoder.finish_clean_eof().unwrap();
+    }
+
+    assert_eq!(DEFAULT_MAX_STREAMING_TXS, 1024);
+}
+
+#[test]
+fn pgoutput_v2_validation_errors_capacity_and_eof_hygiene() {
+    use _postgres::replication::{DEFAULT_MAX_STREAMING_TXS, ReplicationRecord};
+    let identity = transaction_identity();
+    let mut catalog = TypeCatalog::default();
+    let ctx = CodecContext::default();
+
+    for bad_ver in [0_u8, 3_u8] {
+        assert!(matches!(
+            PgOutputDecoder::with_protocol_version(
+                DEFAULT_MAX_RELATIONS,
+                DEFAULT_MAX_RECORD_BYTES,
+                HashMap::new(),
+                bad_ver,
+            ),
+            Err(PostgresError::Interface(_))
+        ));
+    }
+
+    for frame in [
+        stream_start_frame(1, 1),
+        stream_stop_frame(),
+        stream_commit_frame(1, 0, 10, 20),
+        stream_abort_frame(1, 1),
+    ] {
+        let mut v1 = PgOutputDecoder::default();
+        v1.push(&frame).unwrap();
+        let err = v1.next_record(&identity, &mut catalog, &ctx).unwrap_err();
+        assert!(
+            matches!(err, PostgresError::Protocol(ref msg) if msg.contains("unsupported or unnegotiated pgoutput v1 message tag")),
+            "unexpected error for v1 frame: {err:?}"
+        );
+    }
+
+    let mut v2 = PgOutputDecoder::with_protocol_version(
+        DEFAULT_MAX_RELATIONS,
+        DEFAULT_MAX_RECORD_BYTES,
+        HashMap::new(),
+        2,
+    )
+    .unwrap();
+    v2.push(&encode_relation_frame(
+        41,
+        "public",
+        "items",
+        b'd',
+        &[(1, "id", INT4_OID, -1)],
+    ))
+    .unwrap();
+    v2.push(&stream_start_frame(10, 1)).unwrap();
+    assert!(matches!(
+        v2.next_record(&identity, &mut catalog, &ctx).unwrap(),
+        Some(ReplicationRecord::StreamStart {
+            xid: 10,
+            first_segment: true
+        })
+    ));
+    assert_eq!(v2.streaming_xid(), Some(10));
+
+    let subxact_insert = with_stream_xid(
+        99,
+        &encode_insert_frame(41, b'N', &[RawTupleCell::Text(b"1")]),
+    );
+    v2.push(&subxact_insert).unwrap();
+    assert!(matches!(
+        v2.next_record(&identity, &mut catalog, &ctx).unwrap(),
+        Some(ReplicationRecord::Insert {
+            xid: 99,
+            dedup,
+            ..
+        }) if dedup.stream_xid == Some(10) && dedup.transaction_ordinal == 1
+    ));
+
+    let zero_xid_insert = with_stream_xid(
+        0,
+        &encode_insert_frame(41, b'N', &[RawTupleCell::Text(b"2")]),
+    );
+    v2.push(&zero_xid_insert).unwrap();
+    let before_bytes = v2.buffered_bytes();
+    assert!(matches!(
+        v2.next_record(&identity, &mut catalog, &ctx),
+        Err(PostgresError::Protocol(_))
+    ));
+    assert_eq!(v2.buffered_bytes(), before_bytes);
+    assert_eq!(v2.streaming_xid(), Some(10));
+
+    v2.reset_on_disconnect();
+    assert!(v2.streaming_xid().is_none());
+    assert_eq!(v2.active_streaming_tx_count(), 0);
+    v2.finish_clean_eof().unwrap();
+
+    for invalid in [
+        stream_start_frame(0, 1),
+        stream_start_frame(10, 2),
+        stream_start_frame(10, 0),
+        stream_commit_frame(0, 0, 10, 20),
+        stream_commit_frame(10, 1, 10, 20),
+        stream_commit_frame(10, 0, 20, 10),
+        stream_abort_frame(0, 1),
+        stream_abort_frame(1, 0),
+        stream_abort_frame(42, 42),
+    ] {
+        let mut d = PgOutputDecoder::with_protocol_version(
+            DEFAULT_MAX_RELATIONS,
+            DEFAULT_MAX_RECORD_BYTES,
+            HashMap::new(),
+            2,
+        )
+        .unwrap();
+        d.push(&invalid).unwrap();
+        assert!(matches!(
+            d.next_record(&identity, &mut catalog, &ctx),
+            Err(PostgresError::Protocol(_))
+        ));
+    }
+
+    let mut dup_first_seg = PgOutputDecoder::with_protocol_version(
+        DEFAULT_MAX_RELATIONS,
+        DEFAULT_MAX_RECORD_BYTES,
+        HashMap::new(),
+        2,
+    )
+    .unwrap();
+    dup_first_seg.push(&stream_start_frame(10, 1)).unwrap();
+    dup_first_seg
+        .next_record(&identity, &mut catalog, &ctx)
+        .unwrap();
+    dup_first_seg.push(&stream_stop_frame()).unwrap();
+    dup_first_seg
+        .next_record(&identity, &mut catalog, &ctx)
+        .unwrap();
+    dup_first_seg.push(&stream_start_frame(10, 1)).unwrap();
+    assert!(matches!(
+        dup_first_seg.next_record(&identity, &mut catalog, &ctx),
+        Err(PostgresError::Protocol(_))
+    ));
+
+    let mut cap_dec = PgOutputDecoder::with_protocol_version(
+        DEFAULT_MAX_RELATIONS,
+        DEFAULT_MAX_RECORD_BYTES,
+        HashMap::new(),
+        2,
+    )
+    .unwrap();
+    for xid in 1..=(DEFAULT_MAX_STREAMING_TXS as u32) {
+        cap_dec.push(&stream_start_frame(xid, 1)).unwrap();
+        assert!(
+            cap_dec
+                .next_record(&identity, &mut catalog, &ctx)
+                .unwrap()
+                .is_some()
+        );
+        cap_dec.push(&stream_stop_frame()).unwrap();
+        assert!(
+            cap_dec
+                .next_record(&identity, &mut catalog, &ctx)
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert_eq!(
+        cap_dec.active_streaming_tx_count(),
+        DEFAULT_MAX_STREAMING_TXS
+    );
+    assert!(matches!(
+        cap_dec.finish_clean_eof(),
+        Err(PostgresError::Protocol(_))
+    ));
+
+    cap_dec.push(&stream_start_frame(9999, 1)).unwrap();
+    assert!(matches!(
+        cap_dec.next_record(&identity, &mut catalog, &ctx),
+        Err(PostgresError::Operational(_))
+    ));
+    cap_dec.reset_on_disconnect();
+    for xid in 1..=(DEFAULT_MAX_STREAMING_TXS as u32) {
+        cap_dec.push(&stream_start_frame(xid, 1)).unwrap();
+        cap_dec.next_record(&identity, &mut catalog, &ctx).unwrap();
+        cap_dec.push(&stream_stop_frame()).unwrap();
+        cap_dec.next_record(&identity, &mut catalog, &ctx).unwrap();
+    }
+    cap_dec.push(&stream_abort_frame(1, 1)).unwrap();
+    cap_dec.next_record(&identity, &mut catalog, &ctx).unwrap();
+    assert_eq!(
+        cap_dec.active_streaming_tx_count(),
+        DEFAULT_MAX_STREAMING_TXS - 1
+    );
+    cap_dec.push(&stream_start_frame(9999, 1)).unwrap();
+    assert!(matches!(
+        cap_dec.next_record(&identity, &mut catalog, &ctx).unwrap(),
+        Some(ReplicationRecord::StreamStart {
+            xid: 9999,
+            first_segment: true
+        })
+    ));
+
+    let mut trunc_dec = PgOutputDecoder::with_protocol_version(
+        DEFAULT_MAX_RELATIONS,
+        DEFAULT_MAX_RECORD_BYTES,
+        HashMap::new(),
+        2,
+    )
+    .unwrap();
+    let full_start = stream_start_frame(50, 1);
+    trunc_dec.push(&full_start[..3]).unwrap();
+    assert!(
+        trunc_dec
+            .next_record(&identity, &mut catalog, &ctx)
+            .unwrap()
+            .is_none()
+    );
+    assert!(trunc_dec.streaming_xid().is_none());
+    assert_eq!(trunc_dec.active_streaming_tx_count(), 0);
+}
+
+#[test]
+fn pgoutput_v2_decode_next_frame_tracks_streaming_segment_state() {
+    let mut decoder = PgOutputDecoder::with_protocol_version(
+        DEFAULT_MAX_RELATIONS,
+        DEFAULT_MAX_RECORD_BYTES,
+        HashMap::new(),
+        2,
+    )
+    .unwrap();
+    let mut catalog = TypeCatalog::default();
+    let ctx = CodecContext::default();
+
+    decoder.push(&stream_stop_frame()).unwrap();
+    assert!(matches!(
+        decoder.decode_next_frame(&mut catalog, &ctx),
+        Err(PostgresError::Protocol(_))
+    ));
+    decoder.reset_on_disconnect();
+
+    let mut wire = Vec::new();
+    wire.extend(stream_start_frame(10, 1));
+    wire.extend(with_stream_xid(
+        10,
+        &encode_relation_frame(41, "public", "items", b'd', &[(1, "id", INT4_OID, -1)]),
+    ));
+    wire.extend(with_stream_xid(
+        12,
+        &encode_insert_frame(41, b'N', &[RawTupleCell::Text(b"7")]),
+    ));
+    wire.extend(stream_stop_frame());
+    wire.extend(stream_commit_frame(10, 0, 0x2_0000_0100, 0x2_0000_0180));
+    decoder.push(&wire).unwrap();
+
+    assert!(matches!(
+        decoder.decode_next_frame(&mut catalog, &ctx).unwrap(),
+        Some(PgOutputFrame::StreamStart {
+            xid: 10,
+            first_segment: true
+        })
+    ));
+    assert_eq!(decoder.streaming_xid(), Some(10));
+
+    assert!(matches!(
+        decoder.decode_next_frame(&mut catalog, &ctx).unwrap(),
+        Some(PgOutputFrame::Relation(rel)) if rel.relation_oid == 41
+    ));
+    assert!(matches!(
+        decoder.decode_next_frame(&mut catalog, &ctx).unwrap(),
+        Some(PgOutputFrame::Insert { new_tuple, .. })
+            if new_tuple == vec![PgOutputTupleValue::Value(PgValue::Int4(7))]
+    ));
+    assert!(matches!(
+        decoder.decode_next_frame(&mut catalog, &ctx).unwrap(),
+        Some(PgOutputFrame::StreamStop)
+    ));
+    assert_eq!(decoder.streaming_xid(), None);
+    assert!(matches!(
+        decoder.decode_next_frame(&mut catalog, &ctx).unwrap(),
+        Some(PgOutputFrame::StreamCommit {
+            xid: 10,
+            commit_lsn: 0x2_0000_0100,
+            commit_end_lsn: 0x2_0000_0180,
+            ..
+        })
+    ));
+    assert!(
+        decoder
+            .decode_next_frame(&mut catalog, &ctx)
+            .unwrap()
+            .is_none()
+    );
+    decoder.finish_clean_eof().unwrap();
+
+    decoder.push(&stream_start_frame(20, 1)).unwrap();
+    decoder.decode_next_frame(&mut catalog, &ctx).unwrap();
+    decoder.push(&stream_start_frame(21, 1)).unwrap();
+    assert!(matches!(
+        decoder.decode_next_frame(&mut catalog, &ctx),
+        Err(PostgresError::Protocol(_))
+    ));
+    assert_eq!(decoder.streaming_xid(), Some(20));
+}
+
+#[test]
+fn replication_stream_event_to_python_projects_v2_streaming_records() {
+    use _postgres::replication::{
+        ReplicationDedupKey, ReplicationRecord, ReplicationStreamEvent,
+        replication_stream_event_to_python,
+    };
+    Python::initialize();
+    Python::attach(|py| {
+        if import_postgres_types(py).is_none() {
+            return;
+        }
+        let events = [
+            ReplicationStreamEvent::Record {
+                record: ReplicationRecord::StreamStart {
+                    xid: 77,
+                    first_segment: true,
+                },
+                generation: 2,
+            },
+            ReplicationStreamEvent::Record {
+                record: ReplicationRecord::StreamStop { xid: 77 },
+                generation: 2,
+            },
+            ReplicationStreamEvent::Record {
+                record: ReplicationRecord::StreamCommit {
+                    dedup: ReplicationDedupKey {
+                        system_identifier: "7312345678901234567".into(),
+                        slot: "changes".into(),
+                        begin_final_lsn: 0x2_0000_0100,
+                        transaction_ordinal: 4,
+                        stream_xid: Some(77),
+                    },
+                    xid: 77,
+                    flags: 0,
+                    commit_lsn: 0x2_0000_0100,
+                    commit_end_lsn: 0x2_0000_0180,
+                    commit_time_pg_us: 12345,
+                    origin_name: Some("peer_v2".into()),
+                    origin_lsn: Some(0x5000_0100),
+                },
+                generation: 2,
+            },
+            ReplicationStreamEvent::Record {
+                record: ReplicationRecord::StreamAbort {
+                    xid: 88,
+                    subxact_xid: 89,
+                },
+                generation: 2,
+            },
+        ];
+
+        let projected: Vec<_> = events
+            .iter()
+            .map(|ev| replication_stream_event_to_python(py, ev).unwrap())
+            .collect();
+
+        assert_eq!(
+            projected[0]
+                .bind(py)
+                .getattr("kind")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "stream_start"
+        );
+        assert!(
+            projected[0]
+                .bind(py)
+                .getattr("commit_end_lsn")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            projected[0]
+                .bind(py)
+                .getattr("payload")
+                .unwrap()
+                .get_item("first_segment")
+                .unwrap()
+                .extract::<bool>()
+                .unwrap()
+        );
+
+        assert_eq!(
+            projected[1]
+                .bind(py)
+                .getattr("kind")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "stream_stop"
+        );
+        assert_eq!(
+            projected[1]
+                .bind(py)
+                .getattr("payload")
+                .unwrap()
+                .get_item("xid")
+                .unwrap()
+                .extract::<u32>()
+                .unwrap(),
+            77
+        );
+
+        assert_eq!(
+            projected[2]
+                .bind(py)
+                .getattr("kind")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "stream_commit"
+        );
+        assert_eq!(
+            projected[2]
+                .bind(py)
+                .getattr("commit_end_lsn")
+                .unwrap()
+                .extract::<u64>()
+                .unwrap(),
+            0x2_0000_0180
+        );
+        assert_eq!(
+            projected[2]
+                .bind(py)
+                .getattr("generation")
+                .unwrap()
+                .extract::<u64>()
+                .unwrap(),
+            2
+        );
+        let commit_dedup = projected[2]
+            .bind(py)
+            .getattr("payload")
+            .unwrap()
+            .get_item("dedup")
+            .unwrap();
+        assert_eq!(
+            commit_dedup
+                .get_item("stream_xid")
+                .unwrap()
+                .extract::<u32>()
+                .unwrap(),
+            77
+        );
+        assert_eq!(
+            commit_dedup
+                .get_item("begin_final_lsn")
+                .unwrap()
+                .extract::<u64>()
+                .unwrap(),
+            0x2_0000_0100
+        );
+
+        assert_eq!(
+            projected[3]
+                .bind(py)
+                .getattr("kind")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "stream_abort"
+        );
+        assert_eq!(
+            projected[3]
+                .bind(py)
+                .getattr("payload")
+                .unwrap()
+                .get_item("subxact_xid")
+                .unwrap()
+                .extract::<u32>()
+                .unwrap(),
+            89
+        );
+    });
+}

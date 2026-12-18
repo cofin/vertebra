@@ -1,9 +1,9 @@
 use super::preflight::{ensure_session_capable_pooler, validate_replication_identifier};
 use super::{
     OldTupleKind, PgOutputRelationSchema, PgOutputTupleValue, PostgresReplicationConnection,
-    ReplicationDedupKey, ReplicationEventDelivery, ReplicationRecord, ReplicationStreamEvent,
-    ReplicationSupervisor, VerifiedReplicationIdentity, build_create_publication_sql,
-    build_drop_publication_sql,
+    ReplicationDedupKey, ReplicationEventDelivery, ReplicationProtocolOptions, ReplicationRecord,
+    ReplicationStreamEvent, ReplicationSupervisor, VerifiedReplicationIdentity,
+    build_create_publication_sql, build_drop_publication_sql,
 };
 use crate::async_client::{AsyncPostgresClient, POSTGRES_COMPLETION_DRAINER_ATTR};
 use crate::config::{PostgresConfig, RawPostgresOptions};
@@ -111,6 +111,9 @@ fn dedup_key_to_python<'py>(
     out.set_item("slot", dedup.slot.as_str())?;
     out.set_item("begin_final_lsn", dedup.begin_final_lsn)?;
     out.set_item("transaction_ordinal", dedup.transaction_ordinal)?;
+    if let Some(stream_xid) = dedup.stream_xid {
+        out.set_item("stream_xid", stream_xid)?;
+    }
     Ok(out)
 }
 
@@ -288,6 +291,40 @@ pub fn replication_stream_event_to_python(
                     payload.set_item("origin_lsn", *origin_lsn)?;
                     ("commit", Some(*commit_end_lsn))
                 }
+                ReplicationRecord::StreamStart { xid, first_segment } => {
+                    payload.set_item("xid", *xid)?;
+                    payload.set_item("first_segment", *first_segment)?;
+                    ("stream_start", None)
+                }
+                ReplicationRecord::StreamStop { xid } => {
+                    payload.set_item("xid", *xid)?;
+                    ("stream_stop", None)
+                }
+                ReplicationRecord::StreamCommit {
+                    dedup,
+                    xid,
+                    flags,
+                    commit_lsn,
+                    commit_end_lsn,
+                    commit_time_pg_us,
+                    origin_name,
+                    origin_lsn,
+                } => {
+                    payload.set_item("dedup", dedup_key_to_python(py, dedup)?)?;
+                    payload.set_item("xid", *xid)?;
+                    payload.set_item("flags", *flags)?;
+                    payload.set_item("commit_lsn", *commit_lsn)?;
+                    payload.set_item("commit_end_lsn", *commit_end_lsn)?;
+                    payload.set_item("commit_time_pg_us", *commit_time_pg_us)?;
+                    payload.set_item("origin_name", origin_name.as_deref())?;
+                    payload.set_item("origin_lsn", *origin_lsn)?;
+                    ("stream_commit", Some(*commit_end_lsn))
+                }
+                ReplicationRecord::StreamAbort { xid, subxact_xid } => {
+                    payload.set_item("xid", *xid)?;
+                    payload.set_item("subxact_xid", *subxact_xid)?;
+                    ("stream_abort", None)
+                }
             };
             Ok(py_types
                 .replication_record
@@ -313,6 +350,22 @@ fn extract_strict_lsn(obj: &Bound<'_, PyAny>, field_name: &str) -> PyResult<u64>
             u64::MAX
         ))
     })
+}
+
+pub(crate) fn extract_proto_version(obj: &Bound<'_, PyAny>) -> PyResult<u8> {
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err("expected int proto_version, not bool"));
+    }
+    let val = obj
+        .extract::<i128>()
+        .map_err(|_| PyTypeError::new_err("expected int proto_version"))?;
+    match val {
+        1 => Ok(1),
+        2 => Ok(2),
+        _ => Err(PyValueError::new_err(format!(
+            "proto_version must be 1 or 2, got {val}"
+        ))),
+    }
 }
 
 pub(super) struct ReplicationNextState {
@@ -1030,6 +1083,10 @@ pub(crate) fn spawn_replication_identity<'py>(
     Bound::new(py, awaitable)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 spawn bridge forwards validated replication keyword arguments"
+)]
 pub(crate) fn spawn_open_replication<'py>(
     py: Python<'py>,
     session: &Arc<crate::session::SessionHandle>,
@@ -1038,7 +1095,15 @@ pub(crate) fn spawn_open_replication<'py>(
     start_lsn: Option<u64>,
     queue_capacity: usize,
     reconnect: bool,
+    proto_version: u8,
+    streaming: bool,
 ) -> PyResult<Bound<'py, TaskAwaitable>> {
+    let options = ReplicationProtocolOptions {
+        proto_version,
+        streaming,
+    }
+    .validate()
+    .map_err(|e| postgres_error_to_py(py, e))?;
     let config = validate_replication_client_and_identifiers(
         py,
         session,
@@ -1049,13 +1114,14 @@ pub(crate) fn spawn_open_replication<'py>(
     let awaitable = spawn_rust_db_task_with_attr(
         py,
         async move {
-            let supervisor = ReplicationSupervisor::open(
+            let supervisor = ReplicationSupervisor::open_with_options(
                 config,
                 slot,
                 publication,
                 start_lsn,
                 queue_capacity,
                 reconnect,
+                options,
             )
             .await?;
             Ok::<PendingOpenReplicationGuard, PostgresError>(PendingOpenReplicationGuard::new(

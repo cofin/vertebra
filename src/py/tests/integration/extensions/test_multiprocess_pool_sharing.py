@@ -5,6 +5,7 @@ import os
 import signal
 import socket
 import struct
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -12,9 +13,11 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from tests.unit.shm_test_support import read_shm_bytes
 from vertebra._vertebra import BrokerEngineRegistry
 from vertebra.db.adapters.mysql import MySQLConfig, SyncMySQLDriver
 from vertebra.db.adapters.postgres import PostgreSQLConfig, SyncPostgreSQLDriver
+from vertebra.db.arrow import read_arrow_shm
 from vertebra.extensions.broker import (
     DBRPC_VERSION,
     BrokerConfig,
@@ -33,9 +36,15 @@ from vertebra.utils.serializers import decode_json
 if TYPE_CHECKING:
     from multiprocessing.connection import Connection
 
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Multiprocess UDS attach and SIGKILL tests require POSIX",
+)
+
 _LENGTH_STRUCT = struct.Struct("!I")
 _DIALECT_POSTGRES = 1
 _DIALECT_MYSQL = 2
+_DIALECT_SQLITE = 3
 _DIALECT_DUCKDB = 6
 
 
@@ -71,6 +80,16 @@ def _uds_rpc_call(rpc_socket_path: str, req: DBRPCRequest) -> Any:
         client.connect(rpc_socket_path)
         _send_frame(client, payload)
         return decode_dbrpc_response(_recv_frame(client))
+
+
+def _extract_uds_rows(resp: Any) -> tuple[tuple[Any, ...], ...]:
+    """Decode rows from either inline DBRPC rows or a VTBARROW SHM segment."""
+    if resp.rows is not None:
+        return tuple(tuple(row) for row in resp.rows)
+    assert resp.arrow_shm is not None
+    cursor = read_arrow_shm(read_shm_bytes(resp.arrow_shm))
+    cols = cursor.columns
+    return tuple(tuple(row[col] for col in cols) for row in cursor.to_pylist())
 
 
 class _EngineRpcServer:
@@ -269,6 +288,86 @@ def _worker_acquire_lease_and_pause(
     signal.pause()
 
 
+def _worker_verify_isolation_and_optionally_commit(
+    attach_socket_path: str,
+    secret: bytes,
+    rpc_socket_path: str,
+    select_uncommitted_sql: str,
+    insert_sql: str | None,
+    commit_row_id: int | None,
+) -> None:
+    """Attach via UDS on a second slot, verify uncommitted row is invisible, and optionally commit a row."""
+    transport = _attach_worker_transport(attach_socket_path, secret)
+    pid = os.getpid()
+    try:
+        with transport.acquire(worker_id=pid, bind_key="shared") as lease:
+            begin_resp = _uds_rpc_call(
+                rpc_socket_path,
+                DBRPCRequest(
+                    version=DBRPC_VERSION,
+                    op=int(DBRPCOp.BEGIN),
+                    request_id=701,
+                    lease_slot=lease.slot_index,
+                    lease_generation=lease.generation,
+                ),
+            )
+            assert begin_resp.status == 0, begin_resp.error_message
+
+            sel_resp = _uds_rpc_call(
+                rpc_socket_path,
+                DBRPCRequest(
+                    version=DBRPC_VERSION,
+                    op=int(DBRPCOp.EXECUTE),
+                    request_id=702,
+                    lease_slot=lease.slot_index,
+                    lease_generation=lease.generation,
+                    sql=select_uncommitted_sql,
+                ),
+            )
+            assert sel_resp.status == 0, sel_resp.error_message
+            assert _extract_uds_rows(sel_resp) == ((0,),)
+
+            if insert_sql is not None and commit_row_id is not None:
+                ins_resp = _uds_rpc_call(
+                    rpc_socket_path,
+                    DBRPCRequest(
+                        version=DBRPC_VERSION,
+                        op=int(DBRPCOp.EXECUTE),
+                        request_id=703,
+                        lease_slot=lease.slot_index,
+                        lease_generation=lease.generation,
+                        sql=insert_sql,
+                        params=(commit_row_id, pid),
+                    ),
+                )
+                assert ins_resp.status == 0, ins_resp.error_message
+                commit_resp = _uds_rpc_call(
+                    rpc_socket_path,
+                    DBRPCRequest(
+                        version=DBRPC_VERSION,
+                        op=int(DBRPCOp.COMMIT),
+                        request_id=704,
+                        lease_slot=lease.slot_index,
+                        lease_generation=lease.generation,
+                    ),
+                )
+                assert commit_resp.status == 0, commit_resp.error_message
+            else:
+                rb_resp = _uds_rpc_call(
+                    rpc_socket_path,
+                    DBRPCRequest(
+                        version=DBRPC_VERSION,
+                        op=int(DBRPCOp.ROLLBACK),
+                        request_id=704,
+                        lease_slot=lease.slot_index,
+                        lease_generation=lease.generation,
+                    ),
+                )
+                assert rb_resp.status == 0, rb_resp.error_message
+    finally:
+        transport.close()
+
+
 def _start_and_join_workers(
     ctx: Any,
     target: Any,
@@ -350,6 +449,8 @@ def _start_host_with_plugin(
 def test_multiprocess_duckdb_pool_sharing_sigkill_rollback_and_eviction(tmp_path: Path) -> None:
     """Verify 4 spawned workers share one DuckDB BrokerHost pool via UDS and recover cleanly on SIGKILL."""
     BrokerEngineDiscovery.register_installed()
+    if _DIALECT_DUCKDB not in BrokerEngineRegistry.registered_tags():
+        pytest.skip("broker engine capsule for duckdb is not installed")
     db_path = tmp_path / "shared_workers.duckdb"
     dsn = f"duckdb:///{db_path}"
 
@@ -542,6 +643,209 @@ def test_multiprocess_duckdb_pool_sharing_sigkill_rollback_and_eviction(tmp_path
             assert report.completed is True
 
 
+@pytest.mark.parametrize(
+    ("engine", "dialect_tag", "pool_size"),
+    [
+        pytest.param("duckdb", _DIALECT_DUCKDB, 2, id="duckdb-pool2"),
+        pytest.param("duckdb", _DIALECT_DUCKDB, 4, id="duckdb-pool4"),
+        pytest.param("sqlite", _DIALECT_SQLITE, 2, id="sqlite-pool2"),
+        pytest.param("sqlite", _DIALECT_SQLITE, 4, id="sqlite-pool4"),
+    ],
+)
+def test_multiprocess_embedded_pool_sharing_isolation_and_sigkill_rollback(
+    tmp_path: Path,
+    engine: str,
+    dialect_tag: int,
+    pool_size: int,
+) -> None:
+    """Verify multiprocess pool_size > 1 transaction isolation and SIGKILL rollback for DuckDB and SQLite."""
+    BrokerEngineDiscovery.register_installed()
+    if dialect_tag not in BrokerEngineRegistry.registered_tags():
+        pytest.skip(f"broker engine capsule for {engine} is not installed")
+    db_path = tmp_path / f"shared_{engine}_{pool_size}.db"
+    dsn = f"duckdb:///{db_path}" if engine == "duckdb" else str(db_path)
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix=f"vtb-mp-{engine}-") as raw_dir:
+        sock_dir = Path(raw_dir)
+        os.chmod(sock_dir, 0o700)
+        rpc_sock = str(sock_dir / "rpc.sock")
+        host, _plugin, _zpages, _recorder, pool_id, attach_sock, secret = _start_host_with_plugin(
+            sock_dir,
+            pool_size=pool_size,
+            max_overflow=0,
+            dialect_tag=dialect_tag,
+            dsn=dsn,
+        )
+        rpc_server = _EngineRpcServer(rpc_sock, dialect_tag, pool_id, host.transport)
+        tracked_procs: list[Any] = []
+        try:
+            ddl_resp = decode_dbrpc_response(
+                BrokerEngineRegistry.execute(
+                    dialect_tag,
+                    pool_id,
+                    encode_dbrpc_request(
+                        DBRPCRequest(
+                            version=DBRPC_VERSION,
+                            op=int(DBRPCOp.EXECUTE),
+                            request_id=1,
+                            lease_slot=0,
+                            lease_generation=0,
+                            sql="CREATE TABLE work_log (id BIGINT PRIMARY KEY, worker_pid BIGINT)",
+                        )
+                    ),
+                )
+            )
+            assert ddl_resp.status == 0, ddl_resp.error_message
+
+            rpc_server.start()
+            ctx = mp.get_context("spawn")
+            if engine == "duckdb":
+                barrier = ctx.Barrier(4)
+                _start_and_join_workers(
+                    ctx,
+                    _worker_commit_rows,
+                    [
+                        (
+                            worker_idx,
+                            attach_sock,
+                            secret,
+                            rpc_sock,
+                            "INSERT INTO work_log VALUES (?, ?)",
+                            2,
+                            barrier,
+                        )
+                        for worker_idx in range(4)
+                    ],
+                    tracked_procs,
+                    timeout=20.0,
+                )
+                count_resp = _uds_rpc_call(
+                    rpc_sock,
+                    DBRPCRequest(
+                        version=DBRPC_VERSION,
+                        op=int(DBRPCOp.EXECUTE),
+                        request_id=9001,
+                        lease_slot=0,
+                        lease_generation=0,
+                        sql="SELECT count(*), count(DISTINCT worker_pid) FROM work_log",
+                    ),
+                )
+                assert count_resp.status == 0
+                assert count_resp.rows == ((8, 4),)
+
+            parent_conn, child_conn = ctx.Pipe(duplex=False)
+            killer_proc = ctx.Process(
+                target=_worker_hold_uncommitted_and_pause,
+                args=(
+                    attach_sock,
+                    secret,
+                    rpc_sock,
+                    "INSERT INTO work_log VALUES (?, ?)",
+                    888_001,
+                    child_conn,
+                ),
+            )
+            tracked_procs.append(killer_proc)
+            try:
+                killer_proc.start()
+            except BaseException:
+                parent_conn.close()
+                child_conn.close()
+                raise
+            child_conn.close()
+            dead_pid, dead_slot, dead_gen = _recv_worker_coords(parent_conn)
+            assert host.transport.metrics().active_leases == 1
+
+            _start_and_join_workers(
+                ctx,
+                _worker_verify_isolation_and_optionally_commit,
+                [
+                    (
+                        attach_sock,
+                        secret,
+                        rpc_sock,
+                        "SELECT count(*) FROM work_log WHERE id = 888001",
+                        "INSERT INTO work_log VALUES (?, ?)" if engine == "duckdb" else None,
+                        888_002 if engine == "duckdb" else None,
+                    )
+                ],
+                tracked_procs,
+                timeout=15.0,
+            )
+            assert rpc_server.peak_active_leases >= 2
+
+            os.kill(dead_pid, signal.SIGKILL)
+            killer_proc.join(timeout=5)
+            reclaimed = host.on_worker_exit(dead_pid)
+            assert reclaimed == 1
+            assert host.transport.quarantined_count() == 0
+            assert host.transport.metrics().active_leases == 0
+
+            if engine == "sqlite":
+                _start_and_join_workers(
+                    ctx,
+                    _worker_verify_isolation_and_optionally_commit,
+                    [
+                        (
+                            attach_sock,
+                            secret,
+                            rpc_sock,
+                            "SELECT count(*) FROM work_log WHERE id = 888001",
+                            "INSERT INTO work_log VALUES (?, ?)",
+                            888_002,
+                        )
+                    ],
+                    tracked_procs,
+                    timeout=15.0,
+                )
+
+            uncommitted_resp = _uds_rpc_call(
+                rpc_sock,
+                DBRPCRequest(
+                    version=DBRPC_VERSION,
+                    op=int(DBRPCOp.EXECUTE),
+                    request_id=9002,
+                    lease_slot=0,
+                    lease_generation=0,
+                    sql="SELECT count(*) FROM work_log WHERE id = 888001",
+                ),
+            )
+            assert uncommitted_resp.status == 0
+            assert _extract_uds_rows(uncommitted_resp) == ((0,),)
+
+            committed_resp = _uds_rpc_call(
+                rpc_sock,
+                DBRPCRequest(
+                    version=DBRPC_VERSION,
+                    op=int(DBRPCOp.EXECUTE),
+                    request_id=9003,
+                    lease_slot=0,
+                    lease_generation=0,
+                    sql="SELECT count(*) FROM work_log WHERE id = 888002",
+                ),
+            )
+            assert committed_resp.status == 0
+            assert _extract_uds_rows(committed_resp) == ((1,),)
+
+            stale_resp = _uds_rpc_call(
+                rpc_sock,
+                DBRPCRequest(
+                    version=DBRPC_VERSION,
+                    op=int(DBRPCOp.COMMIT),
+                    request_id=9004,
+                    lease_slot=dead_slot,
+                    lease_generation=dead_gen,
+                ),
+            )
+            assert stale_resp.status != 0
+            assert "stale" in (stale_resp.error_message or "").lower()
+        finally:
+            _cleanup_processes(tracked_procs)
+            rpc_server.stop()
+            report = host.stop(timeout=5.0)
+            assert report.completed is True
+
+
 def _resolve_live_engine_config(request: pytest.FixtureRequest, engine: str) -> tuple[Any, str, int, str]:
     """Resolve a live PostgreSQL or MySQL config only when opted in via Docker or DSN env."""
     env_var = f"VERTEBRA_CONFORMANCE_{engine.upper()}_DSN"
@@ -563,18 +867,20 @@ def _resolve_live_engine_config(request: pytest.FixtureRequest, engine: str) -> 
 
 
 @pytest.mark.parametrize(
-    "engine",
+    ("engine", "pool_size"),
     [
-        pytest.param("postgres", marks=pytest.mark.driver_engine("postgres"), id="postgres"),
-        pytest.param("mysql", marks=pytest.mark.driver_engine("mysql"), id="mysql"),
+        pytest.param("postgres", 1, marks=pytest.mark.driver_engine("postgres"), id="postgres-pool1"),
+        pytest.param("mysql", 1, marks=pytest.mark.driver_engine("mysql"), id="mysql-pool1"),
+        pytest.param("mysql", 2, marks=pytest.mark.driver_engine("mysql"), id="mysql-pool2"),
     ],
 )
-def test_docker_multiprocess_pool_sharing(request: pytest.FixtureRequest, engine: str) -> None:
+def test_docker_multiprocess_pool_sharing(request: pytest.FixtureRequest, engine: str, pool_size: int) -> None:
     """Verify 4 spawned workers share one live PostgreSQL or MySQL BrokerHost pool and recover on SIGKILL."""
     BrokerEngineDiscovery.register_installed()
     cfg, table_name, dialect_tag, insert_sql = _resolve_live_engine_config(request, engine)
-    pool_size = 1
-    app_tag = f"vtb-mp-{engine}-{os.getpid()}"
+    if dialect_tag not in BrokerEngineRegistry.registered_tags():
+        pytest.skip(f"broker engine capsule for {engine} is not installed")
+    app_tag = f"vtb-mp-{engine}-{pool_size}-{os.getpid()}"
     sep = "&" if "?" in cfg.dsn else "?"
     dsn = f"{cfg.dsn}{sep}application_name={app_tag}" if engine == "postgres" else cfg.dsn
     if (
@@ -627,7 +933,9 @@ def test_docker_multiprocess_pool_sharing(request: pytest.FixtureRequest, engine
                 timeout=30.0,
             )
 
-            assert rpc_server.peak_active_leases == 1
+            assert 1 <= rpc_server.peak_active_leases <= pool_size
+            if pool_size == 1:
+                assert rpc_server.peak_active_leases == 1
             if engine == "postgres":
                 backend_count = inspector.select_value(
                     "SELECT count(*)::int4 FROM pg_stat_activity WHERE application_name = $1",
@@ -661,7 +969,25 @@ def test_docker_multiprocess_pool_sharing(request: pytest.FixtureRequest, engine
                 child_conn.close()
                 raise
             child_conn.close()
-            dead_pid, _slot_idx, _gen = _recv_worker_coords(parent_conn)
+            dead_pid, dead_slot, dead_gen = _recv_worker_coords(parent_conn)
+
+            if pool_size >= 2:
+                _start_and_join_workers(
+                    ctx,
+                    _worker_verify_isolation_and_optionally_commit,
+                    [
+                        (
+                            attach_sock,
+                            secret,
+                            rpc_sock,
+                            f"SELECT COUNT(*) FROM {table_name} WHERE id = 999999",
+                            insert_sql,
+                            999_998,
+                        )
+                    ],
+                    tracked_procs,
+                    timeout=20.0,
+                )
 
             os.kill(dead_pid, signal.SIGKILL)
             killer_proc.join(timeout=5)
@@ -676,6 +1002,21 @@ def test_docker_multiprocess_pool_sharing(request: pytest.FixtureRequest, engine
                 assert int(idle_in_tx) == 0
             uncommitted_rows = inspector.select_value(f"SELECT COUNT(*) FROM {table_name} WHERE id = 999999")
             assert int(uncommitted_rows) == 0
+            if pool_size >= 2:
+                isolated_commit_rows = inspector.select_value(f"SELECT COUNT(*) FROM {table_name} WHERE id = 999998")
+                assert int(isolated_commit_rows) == 1
+                stale_resp = _uds_rpc_call(
+                    rpc_sock,
+                    DBRPCRequest(
+                        version=DBRPC_VERSION,
+                        op=int(DBRPCOp.COMMIT),
+                        request_id=9009,
+                        lease_slot=dead_slot,
+                        lease_generation=dead_gen,
+                    ),
+                )
+                assert stale_resp.status != 0
+                assert "stale" in (stale_resp.error_message or "").lower()
             metrics = plugin.snapshot_metrics()
             assert metrics.total_quarantined >= 1
             assert metrics.total_reclaimed >= 1

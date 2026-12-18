@@ -1074,11 +1074,16 @@ async fn execute_sql_statement(
         shared.kill_query_count.fetch_add(1, Ordering::Release);
         if let Some(notify) = shared.active_cancels.lock().get(&target_id).cloned() {
             notify.notify_waiters();
+            return Ok(vec![ExecOutcome::Ok {
+                affected_rows: 0,
+                last_insert_id: 0,
+            }]);
         }
-        return Ok(vec![ExecOutcome::Ok {
-            affected_rows: 0,
-            last_insert_id: 0,
-        }]);
+        return Err((
+            1094,
+            "HY000".to_string(),
+            format!("Unknown thread id: {target_id}"),
+        ));
     }
 
     if upper.starts_with("SELECT SLEEP(") {

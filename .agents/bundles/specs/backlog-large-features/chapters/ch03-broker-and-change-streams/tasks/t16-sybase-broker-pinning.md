@@ -6,7 +6,7 @@ title: "Implement per-lease pinned transactions in SybaseBrokerBackend (#417)"
 description: "Replace single-session SybaseClient in SybaseBrokerBackend with a bounded SybaseSession pool and per-(pool_id, lease_slot) pinned transaction state with generation fencing."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -27,7 +27,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: deeff846a
 sources:
   - id: sybase-broker
     resource: "repo:src/rs/vertebra-sybase/src/broker.rs::SybaseBrokerBackend"
@@ -40,6 +40,8 @@ tags:
   - broker
   - transactions
   - issue-417
+completed_at: 2026-12-17T17:58:27Z
+blocked_reason: null
 ---
 
 # Task ch03:t16 — Implement per-lease pinned transactions in SybaseBrokerBackend (#417)
@@ -94,3 +96,6 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-sybase --test broker_pi
 ## Notes & Discoveries
 
 - `SybaseSession` already exposes `pub async` query and transaction methods in `exec.rs`, keeping `SybaseBrokerBackend` self-contained inside `vertebra-sybase`.
+- Switched `SybaseBrokerPool` to manage `SybaseSession` instances directly (`OwnedSemaphorePermit` stays held inside `PooledSybaseSession` across pinned transactions so `max_size` covers both pinned and unpinned sessions).
+- Parameterized `DbRpcOp::Execute` runs `prepare_dynamic` / `execute_dynamic` / `dealloc_dynamic` per call on `SybaseSession` rather than maintaining a per-session `PreparedStmtCache`; verified against loopback mock TDS (`broker_pinning_tests`), not live SAP ASE.
+- `make lint` (workspace-wide `_lint-fix`) was not run to avoid touching crates concurrently edited by parallel `ch03` workers; crate-scoped `cargo fmt --check`, `cargo clippy -p vertebra-sybase --all-targets -- -D warnings`, `make dev-ext EXT=sybase`, `mypy.stubtest vertebra._sybase`, and `vertebra-sybase` tests all ran and passed.

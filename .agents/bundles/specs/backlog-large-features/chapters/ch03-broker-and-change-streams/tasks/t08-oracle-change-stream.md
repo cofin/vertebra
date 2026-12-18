@@ -6,7 +6,7 @@ title: "Implement SyncOracleChangeStreamSource and AsyncOracleChangeStreamSource
 description: "Add self-contained Oracle Flashback VERSIONS BETWEEN SCN SyncChangeSource and AsyncChangeSource implementations with SCN checkpoints and ChangeFeed spill."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -30,7 +30,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: deeff846a
 sources:
   - id: db-capabilities
     resource: "repo:src/py/vertebra/db/driver/capabilities.py::AsyncChangeSource"
@@ -43,6 +43,8 @@ tags:
   - change-stream
   - cdc
   - issue-416
+completed_at: 2026-12-17T17:21:43Z
+blocked_reason: null
 ---
 
 # Task ch03:t08 — Implement SyncOracleChangeStreamSource and AsyncOracleChangeStreamSource (#416)
@@ -102,3 +104,6 @@ uv run --no-sync ruff check src/py/vertebra/db/adapters/oracle/change_stream.py 
 ## Notes & Discoveries
 
 - Oracle Flashback `VERSIONS BETWEEN SCN` provides row-level DML history with monotonic SCN watermarks alongside Oracle's existing TxEventQ/`DBMS_AQ` `notify.py` source.
+- `build_versions_query()` aliases the Flashback table reference as `t` (`FROM ... VERSIONS BETWEEN SCN :start_scn AND :end_scn t`) so `SELECT t.*` is valid Oracle SQL.
+- Verified offline via `SyncOracleDriver` / `AsyncOracleDriver` stub clients and Flashback driver stand-ins; live Oracle Flashback execution is deferred to `ch07-live-cloud-and-db-tests`.
+- Read-only `make lint-py`, `make review-check`, and scoped `ruff`, `mypy`, `pyright`, and `test_change_stream.py` passed (`make lint` omitted to avoid mutating parallel workers' files).

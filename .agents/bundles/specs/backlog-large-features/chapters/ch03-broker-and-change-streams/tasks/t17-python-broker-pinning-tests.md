@@ -6,7 +6,7 @@ title: "Add Python multi-worker pool_size > 1 broker isolation and lease-expiry 
 description: "Verify interleaved two-worker transactions, commit, rollback, and BrokerHost lease-expiry/SIGKILL rollback with pool_size > 1 across non-Postgres broker capsules in Python."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: integration_acceptance
 depends_on:
@@ -31,7 +31,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: deeff846a
 sources:
   - id: broker-shm-tests
     resource: "repo:src/py/tests/unit/extensions/broker/test_shm_broker.py"
@@ -44,6 +44,8 @@ tags:
   - python
   - integration
   - issue-417
+completed_at: 2026-12-17T19:34:31Z
+blocked_reason: null
 ---
 
 # Task ch03:t17 — Add Python multi-worker pool_size > 1 broker isolation and lease-expiry tests (#417)

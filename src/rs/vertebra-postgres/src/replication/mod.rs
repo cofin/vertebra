@@ -17,10 +17,10 @@ pub use supervisor::{
 };
 
 pub use pgoutput::{
-    ActiveLogicalTx, BoundedReplicationQueue, DEFAULT_MAX_QUEUE_BYTES, DEFAULT_MAX_QUEUE_RECORDS,
-    DEFAULT_MAX_RECORD_BYTES, DEFAULT_MAX_RELATIONS, OldTupleKind, PgOutputColumn, PgOutputDecoder,
-    PgOutputFrame, PgOutputRelationSchema, PgOutputTupleValue, ReplicationDedupKey,
-    ReplicationRecord,
+    ActiveLogicalTx, ActiveStreamingTx, BoundedReplicationQueue, DEFAULT_MAX_QUEUE_BYTES,
+    DEFAULT_MAX_QUEUE_RECORDS, DEFAULT_MAX_RECORD_BYTES, DEFAULT_MAX_RELATIONS,
+    DEFAULT_MAX_STREAMING_TXS, OldTupleKind, PgOutputColumn, PgOutputDecoder, PgOutputFrame,
+    PgOutputRelationSchema, PgOutputTupleValue, ReplicationDedupKey, ReplicationRecord,
 };
 
 pub use py_bridge::{
@@ -28,8 +28,8 @@ pub use py_bridge::{
     replication_stream_event_to_python, verified_identity_to_python,
 };
 pub(crate) use py_bridge::{
-    extract_opt_lsn, extract_replication_queue_capacity, register_pymodule, spawn_open_replication,
-    spawn_replication_identity,
+    extract_opt_lsn, extract_proto_version, extract_replication_queue_capacity, register_pymodule,
+    spawn_open_replication, spawn_replication_identity,
 };
 
 use crate::codecs::{BOOL_OID, CodecContext, NAME_OID, TEXT_OID};
@@ -49,7 +49,7 @@ use crate::types::TypeCatalog;
 use postgres_protocol::message::backend::Message;
 use postgres_protocol::message::frontend;
 use preflight::{
-    VerifiedConnectFailure, build_start_replication_command, build_verified_identity,
+    VerifiedConnectFailure, build_start_replication_command_with_options, build_verified_identity,
     ensure_session_capable_pooler, run_catalog_preflight, run_connect_preflight,
     run_identify_system, run_verified_connect_preflight, validate_replication_identifier,
     verify_system_database,
@@ -118,6 +118,42 @@ pub fn parse_pg_lsn(raw: &str) -> Result<u64, PostgresError> {
     Ok((u64::from(hi) << 32) | u64::from(lo))
 }
 
+/// Protocol negotiation options for `START_REPLICATION` logical `pgoutput` sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicationProtocolOptions {
+    /// Logical `pgoutput` protocol version (`1` or `2`).
+    pub proto_version: u8,
+    /// Enable `pgoutput` v2 streaming of large in-progress transactions (`streaming 'on'`).
+    pub streaming: bool,
+}
+
+impl Default for ReplicationProtocolOptions {
+    fn default() -> Self {
+        Self {
+            proto_version: 1,
+            streaming: false,
+        }
+    }
+}
+
+impl ReplicationProtocolOptions {
+    /// Validate protocol version and streaming option combinations before opening a socket.
+    pub fn validate(self) -> Result<Self, PostgresError> {
+        if !(1..=2).contains(&self.proto_version) {
+            return Err(PostgresError::Interface(format!(
+                "unsupported pgoutput proto_version {}; expected 1 or 2",
+                self.proto_version
+            )));
+        }
+        if self.streaming && self.proto_version == 1 {
+            return Err(PostgresError::Interface(
+                "pgoutput streaming='on' requires proto_version=2".to_owned(),
+            ));
+        }
+        Ok(self)
+    }
+}
+
 /// Dedicated non-pooled PostgreSQL logical replication (`replication=database`) connection in active
 /// `CopyBoth` mode.
 #[derive(Debug)]
@@ -128,6 +164,7 @@ pub struct PostgresReplicationConnection {
     type_identities: HashMap<u32, (String, String)>,
     codec_ctx: CodecContext,
     effective_start_lsn: u64,
+    protocol_options: ReplicationProtocolOptions,
 }
 
 impl PostgresReplicationConnection {
@@ -367,6 +404,26 @@ impl PostgresReplicationConnection {
         publication: &str,
         start_lsn: Option<u64>,
     ) -> Result<Self, PostgresError> {
+        Self::connect_logical_with_options(
+            config,
+            slot,
+            publication,
+            start_lsn,
+            ReplicationProtocolOptions::default(),
+        )
+        .await
+    }
+
+    /// Establish a dedicated `replication=database` logical `pgoutput` `CopyBoth` session with explicit
+    /// protocol version and streaming negotiation options.
+    pub async fn connect_logical_with_options(
+        config: &PostgresConfig,
+        slot: &str,
+        publication: &str,
+        start_lsn: Option<u64>,
+        options: ReplicationProtocolOptions,
+    ) -> Result<Self, PostgresError> {
+        let options = options.validate()?;
         ensure_session_capable_pooler(config)?;
         validate_replication_identifier(slot, "slot")?;
         validate_replication_identifier(publication, "publication")?;
@@ -397,7 +454,8 @@ impl PostgresReplicationConnection {
             )));
         }
 
-        let start_sql = build_start_replication_command(slot, publication, start_lsn);
+        let start_sql =
+            build_start_replication_command_with_options(slot, publication, start_lsn, options);
         let start_deadline = Instant::now() + config.connect_timeout;
         enter_copy_both(&mut repl_conn, &start_sql, start_deadline).await?;
 
@@ -411,6 +469,7 @@ impl PostgresReplicationConnection {
             type_identities,
             codec_ctx,
             effective_start_lsn,
+            protocol_options: options,
         })
     }
 
@@ -436,6 +495,26 @@ impl PostgresReplicationConnection {
         start_lsn: u64,
         expected: &VerifiedReplicationIdentity,
     ) -> Result<Self, VerifiedConnectFailure> {
+        Self::connect_logical_verified_outcome_with_options(
+            config,
+            slot,
+            publication,
+            start_lsn,
+            expected,
+            ReplicationProtocolOptions::default(),
+        )
+        .await
+    }
+
+    async fn connect_logical_verified_outcome_with_options(
+        config: &PostgresConfig,
+        slot: &str,
+        publication: &str,
+        start_lsn: u64,
+        expected: &VerifiedReplicationIdentity,
+        options: ReplicationProtocolOptions,
+    ) -> Result<Self, VerifiedConnectFailure> {
+        let options = options.validate().map_err(VerifiedConnectFailure::Other)?;
         ensure_session_capable_pooler(config).map_err(VerifiedConnectFailure::Other)?;
         validate_replication_identifier(slot, "slot").map_err(VerifiedConnectFailure::Other)?;
         validate_replication_identifier(publication, "publication")
@@ -495,7 +574,12 @@ impl PostgresReplicationConnection {
             )));
         }
 
-        let start_sql = build_start_replication_command(slot, publication, Some(resume_lsn));
+        let start_sql = build_start_replication_command_with_options(
+            slot,
+            publication,
+            Some(resume_lsn),
+            options,
+        );
         let start_deadline = Instant::now() + config.connect_timeout;
         enter_copy_both(&mut repl_conn, &start_sql, start_deadline)
             .await
@@ -510,11 +594,17 @@ impl PostgresReplicationConnection {
             type_identities,
             codec_ctx,
             effective_start_lsn: resume_lsn,
+            protocol_options: options,
         })
     }
 
     pub(super) const fn effective_start_lsn(&self) -> u64 {
         self.effective_start_lsn
+    }
+
+    /// Protocol negotiation options active on this connection.
+    pub const fn protocol_options(&self) -> ReplicationProtocolOptions {
+        self.protocol_options
     }
 
     /// Borrow the verified server, slot, and publication identity captured during session startup.

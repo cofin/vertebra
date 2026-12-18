@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::io::AsyncWriteExt;
+
 use crate::codecs::SybaseCellValue;
 use crate::config::{SybaseClientConfig, SybasePasswordEncryption, validate_database_name};
 use crate::errors::{SybaseError, is_fatal_severity};
@@ -370,6 +372,12 @@ impl SybaseSession {
         Ok(())
     }
 
+    /// Return a clone of this session's dedicated cancellation state.
+    #[must_use]
+    pub(crate) fn cancel_state(&self) -> Arc<SybaseCancelState> {
+        Arc::clone(&self.cancel)
+    }
+
     /// Return `true` when this session experienced an unrecoverable wire desync or transport error.
     #[must_use]
     pub const fn is_broken(&self) -> bool {
@@ -392,6 +400,12 @@ impl SybaseSession {
     #[must_use]
     pub fn database(&self) -> &str {
         &self.database
+    }
+
+    /// Shut down the underlying TCP or TLS transport stream cleanly.
+    pub(crate) async fn close(mut self) {
+        self.broken = true;
+        let _ = self.stream.shutdown().await;
     }
 }
 

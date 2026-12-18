@@ -1371,6 +1371,8 @@ class FakeAsyncPostgresReplication:
         start_lsn: int | None = None,
         queue_capacity: int = 1024,
         reconnect: bool = True,
+        proto_version: Literal[1, 2] = 1,
+        streaming: bool = False,
     ) -> None:
         self._cluster = cluster
         self.slot = slot
@@ -1378,6 +1380,8 @@ class FakeAsyncPostgresReplication:
         self.start_lsn = start_lsn
         self.queue_capacity = queue_capacity
         self.reconnect = reconnect
+        self.proto_version = proto_version
+        self.streaming = streaming
         self.closed = False
         self.acknowledged_lsns: list[int] = []
         self._last_acked = 0
@@ -1740,6 +1744,8 @@ class FakeAsyncPostgresClient(_BaseFakeSession):
         start_lsn: int | None = None,
         queue_capacity: int = 1024,
         reconnect: bool = True,
+        proto_version: Literal[1, 2] = 1,
+        streaming: bool = False,
     ) -> FakeAsyncPostgresReplication:
         self._ensure_not_closed()
         return FakeAsyncPostgresReplication(
@@ -1749,6 +1755,8 @@ class FakeAsyncPostgresClient(_BaseFakeSession):
             start_lsn=start_lsn,
             queue_capacity=queue_capacity,
             reconnect=reconnect,
+            proto_version=proto_version,
+            streaming=streaming,
         )
 
 

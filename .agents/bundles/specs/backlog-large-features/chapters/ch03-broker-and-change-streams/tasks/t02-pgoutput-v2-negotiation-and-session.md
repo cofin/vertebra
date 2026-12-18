@@ -6,7 +6,7 @@ title: "Negotiate proto_version '2' and streaming 'on' in START_REPLICATION and 
 description: "Add ReplicationProtocolOptions, negotiate proto_version '2' and streaming 'on' in preflight.rs and mod.rs, and thread proto_version into ReplicationSession and StreamCommit feedback."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: deeff846a
 sources:
   - id: pg-preflight
     resource: "repo:src/rs/vertebra-postgres/src/replication/preflight.rs::build_start_replication_command"
@@ -44,6 +44,8 @@ tags:
   - pgoutput
   - replication
   - issue-400
+completed_at: 2026-12-17T19:34:31Z
+blocked_reason: null
 ---
 
 # Task ch03:t02 — Negotiate proto_version '2' and streaming 'on' in START_REPLICATION and ReplicationSession (#400)
