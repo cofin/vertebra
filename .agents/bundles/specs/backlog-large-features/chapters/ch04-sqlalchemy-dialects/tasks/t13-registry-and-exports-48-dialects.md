@@ -6,7 +6,7 @@ title: "Register all 48 dialect variants and lazy exports (#408, #410, #412)"
 description: "Add Sync/Async DB2, Sybase, and Databricks dialects to dialects/__init__.py and sqlalchemy/__init__.py, expanding ALL_DIALECT_SCHEMES to 48 variants, and update test_exports.py."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca1af8b78
 sources:
   - id: sa-dialects-init
     resource: "repo:src/py/vertebra/extensions/sqlalchemy/dialects/__init__.py::register_sqlalchemy_dialects"
@@ -45,6 +45,8 @@ tags:
   - sqlalchemy
   - registry
   - exports
+completed_at: 2026-12-17T20:53:15Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

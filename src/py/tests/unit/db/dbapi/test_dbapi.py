@@ -58,6 +58,7 @@ from vertebra.db.driver import (
     ProgrammingError as DriverProgrammingError,
 )
 from vertebra.db.registry import DatabaseRegistry
+from vertebra.extensions.alchemy.config import normalize_alchemy_url
 from vertebra.typing import (
     ImproperConfigurationError,
     MissingDependencyError,
@@ -958,6 +959,51 @@ def test_sync_dbapi_sqlite_uses_native_driver_and_has_no_sqlite_conn() -> None:
             {"catalog": "override_cat", "protocol": "thrift"},
             {"catalog": "override_cat", "protocol": "thrift"},
         ),
+        (
+            "db2+vtb://127.0.0.1:50000/testdb",
+            {
+                "application_name": "vtb-db2",
+                "current_schema": "APP",
+                "statement_cache_size": 128,
+                "enable_lowercase_column_names": False,
+            },
+            {
+                "application_name": "vtb-db2",
+                "current_schema": "APP",
+                "statement_cache_size": 128,
+                "enable_lowercase_column_names": False,
+            },
+        ),
+        (
+            "db2s+vtb://127.0.0.1:50001/testdb",
+            {"application_name": "vtb-db2s", "connect_timeout_ms": 5000, "tls_enabled": True},
+            {"application_name": "vtb-db2s", "connect_timeout_ms": 5000, "tls_enabled": True},
+        ),
+        (
+            "sybase+vtb://127.0.0.1:5000/master",
+            {
+                "application_name": "vtb-sybase",
+                "charset": "iso_1",
+                "statement_cache_capacity": 64,
+                "allow_plaintext_login": True,
+            },
+            {
+                "application_name": "vtb-sybase",
+                "charset": "iso_1",
+                "statement_cache_capacity": 64,
+                "allow_plaintext_login": True,
+            },
+        ),
+        (
+            "sybases+vtb://127.0.0.1:5001/master",
+            {"application_name": "vtb-sybases", "connect_timeout_ms": 4000, "enable_lowercase_column_names": True},
+            {
+                "application_name": "vtb-sybases",
+                "connect_timeout_ms": 4000,
+                "enable_lowercase_column_names": True,
+                "tls_mode": "verify-full",
+            },
+        ),
     ],
 )
 async def test_dbapi_connect_args_forwarding_and_validation(
@@ -1011,7 +1057,8 @@ async def test_dbapi_connect_args_forwarding_and_validation(
     finally:
         await async_conn.close()
 
-    engine_name = url.partition("://")[0].partition("+")[0]
+    raw_engine = url.partition("://")[0].partition("+")[0].lower()
+    engine_name = dbapi_sync._SCHEME_ALIASES.get(raw_engine, raw_engine)
     with pytest.raises(InterfaceError) as sync_bad_exc:
         connect(url, share_pool=False, bad_key=1)
     assert engine_name in str(sync_bad_exc.value).lower()
@@ -2212,3 +2259,123 @@ async def test_deferred_begin_async_cursor_resets_stale_cursor_on_new_transactio
         await cur.close()
     finally:
         await conn.close()
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "is_async", "expected_url"),
+    [
+        (
+            "db2://127.0.0.1:50000/testdb",
+            True,
+            "db2+vtb_async://127.0.0.1:50000/testdb",
+        ),
+        (
+            "db2://127.0.0.1:50000/testdb",
+            False,
+            "db2+vtb://127.0.0.1:50000/testdb",
+        ),
+        (
+            "db2s://127.0.0.1:50001/testdb",
+            True,
+            "db2+vtb_async://127.0.0.1:50001/testdb?tls=true",
+        ),
+        (
+            "db2s://127.0.0.1:50001/testdb",
+            False,
+            "db2+vtb://127.0.0.1:50001/testdb?tls=true",
+        ),
+        (
+            "db2s://127.0.0.1:50001/testdb?application_name=vtb",
+            True,
+            "db2+vtb_async://127.0.0.1:50001/testdb?application_name=vtb&tls=true",
+        ),
+        (
+            "db2s://127.0.0.1:50001/testdb#frag",
+            True,
+            "db2+vtb_async://127.0.0.1:50001/testdb?tls=true#frag",
+        ),
+        (
+            "db2s://127.0.0.1:50001/testdb?tls=true",
+            True,
+            "db2+vtb_async://127.0.0.1:50001/testdb?tls=true",
+        ),
+        (
+            "db2s://127.0.0.1:50001/testdb?ssl=true",
+            True,
+            "db2+vtb_async://127.0.0.1:50001/testdb?ssl=true",
+        ),
+        (
+            "db2s://127.0.0.1:50001/testdb?security=ssl",
+            True,
+            "db2+vtb_async://127.0.0.1:50001/testdb?security=ssl",
+        ),
+        (
+            "sybase://127.0.0.1:5000/master",
+            True,
+            "sybase+vtb_async://127.0.0.1:5000/master",
+        ),
+        (
+            "sybase://127.0.0.1:5000/master",
+            False,
+            "sybase+vtb://127.0.0.1:5000/master",
+        ),
+        (
+            "sybases://127.0.0.1:5001/master",
+            True,
+            "sybase+vtb_async://127.0.0.1:5001/master?tls_mode=verify-full",
+        ),
+        (
+            "sybases://127.0.0.1:5001/master",
+            False,
+            "sybase+vtb://127.0.0.1:5001/master?tls_mode=verify-full",
+        ),
+        (
+            "sybases://127.0.0.1:5001/master?charset=utf8",
+            True,
+            "sybase+vtb_async://127.0.0.1:5001/master?charset=utf8&tls_mode=verify-full",
+        ),
+        (
+            "sybases://127.0.0.1:5001/master#frag",
+            True,
+            "sybase+vtb_async://127.0.0.1:5001/master?tls_mode=verify-full#frag",
+        ),
+        (
+            "sybases://127.0.0.1:5001/master?tls_mode=require",
+            True,
+            "sybase+vtb_async://127.0.0.1:5001/master?tls_mode=require",
+        ),
+        (
+            "sybases://127.0.0.1:5001/master?sslmode=verify-ca",
+            True,
+            "sybase+vtb_async://127.0.0.1:5001/master?sslmode=verify-ca",
+        ),
+        (
+            "databricks://test-token-placeholder@adb-12345.cloud.databricks.com/main_cat/analytics?http_path=/sql/protocolv1/o/12345/0102-cluster",
+            True,
+            "databricks+vtb_async://test-token-placeholder@adb-12345.cloud.databricks.com/main_cat/analytics?http_path=/sql/protocolv1/o/12345/0102-cluster",
+        ),
+        (
+            "databricks://test-token-placeholder@adb-12345.cloud.databricks.com/main_cat/analytics?http_path=/sql/protocolv1/o/12345/0102-cluster",
+            False,
+            "databricks+vtb://test-token-placeholder@adb-12345.cloud.databricks.com/main_cat/analytics?http_path=/sql/protocolv1/o/12345/0102-cluster",
+        ),
+    ],
+)
+def test_normalize_alchemy_url_supports_db2_sybase_and_databricks(
+    raw_url: str,
+    is_async: bool,
+    expected_url: str,
+) -> None:
+    """Verify normalize_alchemy_url normalizes db2/sybase/databricks URLs and preserves implicit TLS."""
+    assert normalize_alchemy_url(raw_url, is_async=is_async) == expected_url
+
+
+def test_normalize_alchemy_url_preserves_effective_tls_through_config_parse() -> None:
+    """Verify normalized db2s:// and sybases:// URLs preserve TLS posture when parsed back into configs."""
+    db2_normalized = normalize_alchemy_url("db2s://127.0.0.1:50001/testdb", is_async=False)
+    db2_cfg = DatabaseRegistry.parse_url(db2_normalized)
+    assert getattr(db2_cfg, "effective_tls_enabled", None) is True
+
+    sybase_normalized = normalize_alchemy_url("sybases://127.0.0.1:5001/master", is_async=False)
+    sybase_cfg = DatabaseRegistry.parse_url(sybase_normalized)
+    assert getattr(sybase_cfg, "tls_mode", None) == "verify-full"

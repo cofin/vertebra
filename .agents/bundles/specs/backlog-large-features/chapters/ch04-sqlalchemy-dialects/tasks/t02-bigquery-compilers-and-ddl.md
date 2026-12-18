@@ -6,7 +6,7 @@ title: "Implement BigQuery preparer, type/SQL/DDL compilers, and execution conte
 description: "Add self-contained BigQueryIdentifierPreparer, BigQueryTypeCompiler, BigQueryCompiler, BigQueryDDLCompiler, and BigQueryExecutionContext in dialects/bigquery.py with SQL and DDL compilation tests."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -25,7 +25,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca1af8b78
 sources:
   - id: sa-bigquery
     resource: "repo:src/py/vertebra/extensions/sqlalchemy/dialects/bigquery.py::SyncBigQueryDialect"
@@ -41,6 +41,8 @@ tags:
   - bigquery
   - compiler
   - issue-403
+completed_at: 2026-12-17T20:18:54Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -99,3 +101,4 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - `ch04:t03` completes BigQuery reflection, removes `sqlalchemy_bigquery` from `bigquery.py` and `alembic/impl.py`, and deletes BigQuery `_HAS_SQLALCHEMY_GCP` skip guards.
+- `_BigQueryDialectMixin.__init__` explicitly initializes `type_compiler_instance` / `type_compiler` from `self.type_compiler_cls` when `DefaultDialect.__init__` resolves the legacy `type_compiler` attribute inherited from `_BaseBigQueryDialect`; `ch04:t03` can remove that guard once `_BaseBigQueryDialect` is replaced by `DefaultDialect`.

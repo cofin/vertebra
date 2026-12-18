@@ -4,12 +4,12 @@ parent_flow: backlog-large-features
 chapter_id: ch04-sqlalchemy-dialects
 title: "SQLAlchemy Dialects for DuckDB, BigQuery, Spanner, Db2, Sybase, and Databricks"
 description: "Implement self-contained SQLAlchemy 2.1 sync and async dialects for DuckDB, BigQuery, Spanner/Spangres, IBM Db2, SAP ASE/Sybase, and Databricks over vertebra.db.dbapi, removing duckdb-engine, sqlalchemy-bigquery, and sqlalchemy-spanner."
-status: draft
-state: planned
+status: implemented
+state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
-current_task: ch04:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -17,7 +17,7 @@ parent_prd: null
 plan_revision: 2
 plan_commit: "64b3c27"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: ca1af8b78
 created_at: "2026-12-16T01:18:15Z"
 tags:
   - sqlalchemy
@@ -167,23 +167,23 @@ Checklist status: `[0/1 deferred to ch07-live-cloud-and-db-tests]`
 
 ### Tasks
 
-- [ ] `"ch04:t01"` — Implement self-contained DuckDB SQLAlchemy dialect without `duckdb-engine` (`#401`, `tasks/t01-duckdb-self-contained-dialect.md`)
-- [ ] `"ch04:t02"` — Implement BigQuery preparer, type/SQL/DDL compilers, and execution context (`#403` part 1, `tasks/t02-bigquery-compilers-and-ddl.md`)
-- [ ] `"ch04:t03"` — Complete BigQuery reflection, dialect classes, Alembic cleanup, and opt-in live test (`#403` part 2, `tasks/t03-bigquery-reflection-and-dialects.md`)
-- [ ] `"ch04:t04"` — Implement Spanner GoogleSQL preparer, type/SQL/DDL compilers, and execution context (`#405` part 1, `tasks/t04-spanner-compilers-and-ddl.md`)
-- [ ] `"ch04:t05"` — Complete Spanner reflection, dialect classes, and opt-in live test (`#405` part 2, `tasks/t05-spanner-reflection-and-dialects.md`)
-- [ ] `"ch04:t06"` — Implement IBM Db2 preparer, type/SQL/DDL compilers, and execution context (`#408` part 1, `tasks/t06-db2-compilers-and-ddl.md`)
-- [ ] `"ch04:t07"` — Complete IBM Db2 reflection, Sync/Async dialects, and opt-in live test (`#408` part 2, `tasks/t07-db2-reflection-and-dialects.md`)
-- [ ] `"ch04:t08"` — Implement SAP ASE / Sybase preparer, type/SQL/DDL compilers, and execution context (`#410` part 1, `tasks/t08-sybase-compilers-and-ddl.md`)
-- [ ] `"ch04:t09"` — Complete SAP ASE / Sybase reflection, Sync/Async dialects, and opt-in live test (`#410` part 2, `tasks/t09-sybase-reflection-and-dialects.md`)
-- [ ] `"ch04:t10"` — Implement Databricks preparer, type/SQL/DDL compilers, and execution context (`#412` part 1, `tasks/t10-databricks-compilers-and-ddl.md`)
-- [ ] `"ch04:t11"` — Complete Databricks reflection, Sync/Async dialects, and opt-in live test (`#412` part 2, `tasks/t11-databricks-reflection-and-dialects.md`)
-- [ ] `"ch04:t12"` — Add Db2/Sybase DB-API connect_args, scheme aliases, and Alchemy URL normalization (`#408`, `#410`, `#412`, `tasks/t12-dbapi-and-alchemy-url-wiring.md`)
-- [ ] `"ch04:t13"` — Register all 48 dialect variants and lazy exports (`#408`, `#410`, `#412`, `tasks/t13-registry-and-exports-48-dialects.md`)
-- [ ] `"ch04:t14"` — Add Db2/Sybase/Databricks Alembic impls and drop legacy test skip guards (`#401`–`#412`, `tasks/t14-alembic-impls-and-test-cleanup.md`)
-- [ ] `"ch04:t15"` — Remove legacy dialect guards and verify 48 schemes in `test_types`, `test_dialects`, and `test_contracts` (`#401`–`#412`, `tasks/t15-cross-dialect-test-cleanup.md`)
-- [ ] `"ch04:t16"` — Register 12 dialect entry points, drop third-party dialect pins in `pyproject.toml` and `uv.lock` (`#401`–`#412`, `tasks/t16-pyproject-entry-points-and-drop-pins.md`)
-- [ ] `"ch04:t17"` — Sync `vertebra-server` exclusions, `check_extras.py`, and core-wheel import boundary tests (`#401`–`#412`, `tasks/t17-server-wheel-excludes-and-boundaries.md`)
+- [x] [ca1af8b] `"ch04:t01"` — Implement self-contained DuckDB SQLAlchemy dialect without `duckdb-engine` (`#401`, `tasks/t01-duckdb-self-contained-dialect.md`)
+- [x] [ca1af8b] `"ch04:t02"` — Implement BigQuery preparer, type/SQL/DDL compilers, and execution context (`#403` part 1, `tasks/t02-bigquery-compilers-and-ddl.md`)
+- [x] [ca1af8b] `"ch04:t03"` — Complete BigQuery reflection, dialect classes, Alembic cleanup, and opt-in live test (`#403` part 2, `tasks/t03-bigquery-reflection-and-dialects.md`)
+- [x] [ca1af8b] `"ch04:t04"` — Implement Spanner GoogleSQL preparer, type/SQL/DDL compilers, and execution context (`#405` part 1, `tasks/t04-spanner-compilers-and-ddl.md`)
+- [x] [ca1af8b] `"ch04:t05"` — Complete Spanner reflection, dialect classes, and opt-in live test (`#405` part 2, `tasks/t05-spanner-reflection-and-dialects.md`)
+- [x] [ca1af8b] `"ch04:t06"` — Implement IBM Db2 preparer, type/SQL/DDL compilers, and execution context (`#408` part 1, `tasks/t06-db2-compilers-and-ddl.md`)
+- [x] [ca1af8b] `"ch04:t07"` — Complete IBM Db2 reflection, Sync/Async dialects, and opt-in live test (`#408` part 2, `tasks/t07-db2-reflection-and-dialects.md`)
+- [x] [ca1af8b] `"ch04:t08"` — Implement SAP ASE / Sybase preparer, type/SQL/DDL compilers, and execution context (`#410` part 1, `tasks/t08-sybase-compilers-and-ddl.md`)
+- [x] [ca1af8b] `"ch04:t09"` — Complete SAP ASE / Sybase reflection, Sync/Async dialects, and opt-in live test (`#410` part 2, `tasks/t09-sybase-reflection-and-dialects.md`)
+- [x] [ca1af8b] `"ch04:t10"` — Implement Databricks preparer, type/SQL/DDL compilers, and execution context (`#412` part 1, `tasks/t10-databricks-compilers-and-ddl.md`)
+- [x] [ca1af8b] `"ch04:t11"` — Complete Databricks reflection, Sync/Async dialects, and opt-in live test (`#412` part 2, `tasks/t11-databricks-reflection-and-dialects.md`)
+- [x] [ca1af8b] `"ch04:t12"` — Add Db2/Sybase DB-API connect_args, scheme aliases, and Alchemy URL normalization (`#408`, `#410`, `#412`, `tasks/t12-dbapi-and-alchemy-url-wiring.md`)
+- [x] [ca1af8b] `"ch04:t13"` — Register all 48 dialect variants and lazy exports (`#408`, `#410`, `#412`, `tasks/t13-registry-and-exports-48-dialects.md`)
+- [x] [ca1af8b] `"ch04:t14"` — Add Db2/Sybase/Databricks Alembic impls and drop legacy test skip guards (`#401`–`#412`, `tasks/t14-alembic-impls-and-test-cleanup.md`)
+- [x] [ca1af8b] `"ch04:t15"` — Remove legacy dialect guards and verify 48 schemes in `test_types`, `test_dialects`, and `test_contracts` (`#401`–`#412`, `tasks/t15-cross-dialect-test-cleanup.md`)
+- [x] [ca1af8b] `"ch04:t16"` — Register 12 dialect entry points, drop third-party dialect pins in `pyproject.toml` and `uv.lock` (`#401`–`#412`, `tasks/t16-pyproject-entry-points-and-drop-pins.md`)
+- [x] [ca1af8b] `"ch04:t17"` — Sync `vertebra-server` exclusions, `check_extras.py`, and core-wheel import boundary tests (`#401`–`#412`, `tasks/t17-server-wheel-excludes-and-boundaries.md`)
 
 ### Chapter Verification Checkpoint
 
@@ -197,4 +197,4 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlalchemy/ src/py/tests/un
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Chapter `ch04-sqlalchemy-dialects` is planned (`status: draft`, `state: planned`, `planning_status: complete`, `plan_revision: 2`, `plan_commit: "64b3c27"`) with 17 worksheets (`ch04:t01`–`ch04:t17`) covering `#401`, `#403`, `#405`, `#408`, `#410`, and `#412`. Ready entry tasks are `t01`, `t02`, `t06`, `t08`, `t10`, and `t12`.
+Chapter `ch04-sqlalchemy-dialects` is implemented (`status: implemented`, `state: completed`, `planning_status: complete`, `plan_revision: 2`, `plan_commit: "64b3c27"`). All 17 worksheets (`ch04:t01`–`ch04:t17`) covering `#401`, `#403`, `#405`, `#408`, `#410`, and `#412` are complete, independently reviewed, and verified locally.

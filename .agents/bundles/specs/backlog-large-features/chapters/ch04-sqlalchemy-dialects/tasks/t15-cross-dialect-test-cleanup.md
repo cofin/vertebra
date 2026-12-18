@@ -6,7 +6,7 @@ title: "Remove legacy dialect guards and verify 48 schemes in test_types, test_d
 description: "Remove _HAS_DUCKDB_ENGINE and _HAS_SQLALCHEMY_GCP skip guards from test_types.py, test_dialects.py, and test_contracts.py, update ALL_DIALECT_SCHEMES count to 48, and test new dialects in NullPool checks."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -33,7 +33,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca1af8b78
 sources:
   - id: types-test
     resource: "repo:src/py/tests/unit/extensions/sqlalchemy/test_types.py::test_vector_comparator_compiles_in_select_where_and_order_by"
@@ -48,6 +48,8 @@ tags:
   - sqlalchemy
   - testing
   - cleanup
+completed_at: 2026-12-17T20:53:15Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

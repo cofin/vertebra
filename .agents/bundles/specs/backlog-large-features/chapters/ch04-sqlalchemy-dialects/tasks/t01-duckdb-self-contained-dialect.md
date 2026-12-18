@@ -6,7 +6,7 @@ title: "Implement self-contained DuckDB SQLAlchemy dialect without duckdb-engine
 description: "Replace duckdb-engine and psycopg2 execution context inheritance in dialects/duckdb.py with self-contained PGDialect subclasses, DuckDB catalog reflection, and unguarded unit tests."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -29,7 +29,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca1af8b78
 sources:
   - id: sa-duckdb
     resource: "repo:src/py/vertebra/extensions/sqlalchemy/dialects/duckdb.py::SyncDuckDBDialect"
@@ -44,6 +44,8 @@ tags:
   - sqlalchemy
   - duckdb
   - issue-401
+completed_at: 2026-12-17T20:15:31Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -105,3 +107,6 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - `len(ALL_DIALECT_SCHEMES)` assertion (`36` -> `48`) in `test_dialects.py` is updated in `ch04:t15` after `t13` registers the new dialects.
+- `PGDialect.get_multi_*` queries `pg_catalog` directly, so `_DuckDBDialectMixin` delegates `get_multi_*` to `DefaultDialect.get_multi_*` and overrides `initialize` to call `DefaultDialect.initialize` without executing PostgreSQL-only `SHOW standard_conforming_strings` or `SHOW transaction isolation level`.
+- `duckdb_indexes().expressions` emits DuckDB bracketed expression strings (such as `[a, b]` or `['"name"']`) rather than JSON arrays; `_parse_index_expressions` parses top-level comma items and unwraps outer quotes.
+- Repo-wide `make lint-py` hit unrelated WIP mypy errors in `src/py/tests/unit/extensions/sqlalchemy/test_db2_dialect.py` from parallel chapter tasks; scoped `ruff check`, `ruff format --check`, `mypy`, `pyright`, and DuckDB `pytest` suites on `ch04:t01` files all passed with zero errors.

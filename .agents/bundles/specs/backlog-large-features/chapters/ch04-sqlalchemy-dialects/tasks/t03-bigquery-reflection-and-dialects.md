@@ -6,7 +6,7 @@ title: "Complete BigQuery reflection, dialect classes, Alembic cleanup, and opt-
 description: "Switch SyncBigQueryDialect and AsyncBigQueryDialect onto DefaultDialect, implement INFORMATION_SCHEMA reflection, remove sqlalchemy-bigquery imports from bigquery.py and alembic/impl.py, and add opt-in live test."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca1af8b78
 sources:
   - id: sa-bigquery
     resource: "repo:src/py/vertebra/extensions/sqlalchemy/dialects/bigquery.py::SyncBigQueryDialect"
@@ -49,6 +49,8 @@ tags:
   - bigquery
   - reflection
   - issue-403
+completed_at: 2026-12-17T20:30:22Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -109,3 +111,5 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Removing `sqlalchemy-bigquery` from `pyproject.toml`, `uv.lock`, and `check_extras.py` lands in `ch04:t16` and `ch04:t17`.
+- `SyncBigQueryDialect` and `AsyncBigQueryDialect` declare `supports_statement_cache = True` directly on each concrete leaf dialect class in addition to `_BigQueryDialectMixin` because SQLAlchemy 2.1 checks `cls.__dict__.get("supports_statement_cache")` directly.
+- Opt-in live BigQuery verification (`test_bigquery_live_roundtrip_and_reflection`, guarded by `VERTEBRA_LIVE_BIGQUERY=1` and `VERTEBRA_BIGQUERY_PROJECT`, `Refs #403`) was skipped in offline runs; all compilation, dependency-isolation, and `INFORMATION_SCHEMA` reflection tests ran against `_BigQueryReflectionFakeDriver`.

@@ -2,8 +2,6 @@
 
 import asyncio
 import contextlib
-import importlib
-import importlib.util
 import subprocess
 import sys
 from pathlib import Path
@@ -15,15 +13,39 @@ from advanced_alchemy.base import UUIDAuditBase
 from advanced_alchemy.repository import SQLAlchemyAsyncRepository
 from advanced_alchemy.service import SQLAlchemyAsyncRepositoryService
 from advanced_alchemy.types.file_object import FileObject, StoredObject
-from sqlalchemy import Column, Integer, MetaData, String, Table, create_engine, delete, insert, select, text, update
+from sqlalchemy import (
+    JSON,
+    CheckConstraint,
+    Column,
+    ForeignKey,
+    Index,
+    Integer,
+    LargeBinary,
+    MetaData,
+    PrimaryKeyConstraint,
+    Sequence,
+    String,
+    Table,
+    create_engine,
+    delete,
+    insert,
+    inspect,
+    literal,
+    select,
+    text,
+    update,
+)
 from sqlalchemy import exc as sa_exc
 from sqlalchemy.dialects import registry
 from sqlalchemy.dialects.mssql.base import MSExecutionContext as _BaseMSExecutionContext
 from sqlalchemy.dialects.oracle.base import OracleExecutionContext as _BaseOracleExecutionContext
+from sqlalchemy.dialects.postgresql.base import PGExecutionContext as _BasePGExecutionContext
 from sqlalchemy.engine.url import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.schema import CreateTable
+from sqlalchemy.sql import quoted_name
 from sqlalchemy.util.concurrency import greenlet_spawn
 
 import vertebra._oracle as _oracle_native
@@ -85,55 +107,30 @@ from vertebra.extensions.sqlalchemy.async_adapter import (
 )
 from vertebra.extensions.sqlalchemy.dialects import (
     ALL_DIALECT_SCHEMES,
+    AsyncDuckDBDialect,
     AsyncMSSQLDialect,
     AsyncMySQLDialect,
     AsyncOracleDialect,
     AsyncPostgreSQLDialect,
+    AsyncSpangresDialect,
     AsyncSQLiteDialect,
     NullPool,
+    SyncBigQueryDialect,
+    SyncDuckDBDialect,
     SyncMSSQLDialect,
+    SyncSpangresDialect,
+)
+from vertebra.extensions.sqlalchemy.dialects.bigquery import _clean_bq_scope_part
+from vertebra.extensions.sqlalchemy.dialects.duckdb import (
+    DuckDBDDLCompiler,
+    DuckDBExecutionContext,
+    DuckDBIdentifierPreparer,
+    DuckDBInspector,
 )
 from vertebra.extensions.sqlalchemy.dialects.mssql import MSSQLExecutionContext
 from vertebra.extensions.sqlalchemy.dialects.oracle import OracleExecutionContext
 from vertebra.extensions.sqlalchemy.pool import AsyncBrokerPool, SyncBrokerPool
 from vertebra.storage import SyncObjectStore
-from vertebra.typing import (
-    MissingDependencyError,
-    reset_dependency_cache,
-)
-
-_HAS_DUCKDB_ENGINE = importlib.util.find_spec("duckdb_engine") is not None
-_HAS_SQLALCHEMY_GCP = (
-    importlib.util.find_spec("sqlalchemy_bigquery") is not None
-    and importlib.util.find_spec("google.cloud.sqlalchemy_spanner") is not None
-)
-SyncDuckDBDialect: Any = None
-if _HAS_DUCKDB_ENGINE:
-    from vertebra.extensions.sqlalchemy.dialects import (
-        SyncDuckDBDialect as _SyncDuckDBDialect,
-    )
-
-    SyncDuckDBDialect = _SyncDuckDBDialect
-
-AsyncSpangresDialect: Any = None
-SyncSpangresDialect: Any = None
-if _HAS_SQLALCHEMY_GCP:
-    from vertebra.extensions.sqlalchemy.dialects import (
-        AsyncSpangresDialect as _AsyncSpangresDialect,
-    )
-    from vertebra.extensions.sqlalchemy.dialects import (
-        SyncSpangresDialect as _SyncSpangresDialect,
-    )
-
-    AsyncSpangresDialect = _AsyncSpangresDialect
-    SyncSpangresDialect = _SyncSpangresDialect
-
-AsyncDuckDBDialect: Any = None
-if _HAS_DUCKDB_ENGINE:
-    from vertebra.extensions.sqlalchemy.dialects import AsyncDuckDBDialect as _AsyncDuckDBDialect
-
-    AsyncDuckDBDialect = _AsyncDuckDBDialect
-
 
 _DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
 
@@ -602,7 +599,6 @@ def test_sqlalchemy_and_alchemy_extensions_import_without_sqlspec(module_name: s
     assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
 
 
-@pytest.mark.skipif(not _HAS_SQLALCHEMY_GCP, reason="sqlalchemy GCP dialects require Python < 3.14")
 @pytest.mark.parametrize("spangres_cls", [SyncSpangresDialect, AsyncSpangresDialect])
 def test_sqlalchemy_dialects_spangres_numeric_dollar_compilation(spangres_cls: type[Any]) -> None:
     """Spangres dialects compile positional numeric_dollar ($1..$N) placeholders."""
@@ -1290,11 +1286,7 @@ async def test_sqlite_is_disconnect_closed_connection(dialect_cls: type[Any]) ->
     "url",
     [
         pytest.param("sqlite+vtb:///:memory:", id="sqlite"),
-        pytest.param(
-            "duckdb+vtb:///:memory:",
-            id="duckdb",
-            marks=pytest.mark.skipif(not _HAS_DUCKDB_ENGINE, reason="duckdb-engine not installed"),
-        ),
+        pytest.param("duckdb+vtb:///:memory:", id="duckdb"),
     ],
 )
 def test_sqlalchemy_sync_engines_run_on_native_cursor(url: str) -> None:
@@ -1331,11 +1323,7 @@ def test_sqlalchemy_sync_engines_run_on_native_cursor(url: str) -> None:
     "url",
     [
         pytest.param("sqlite+vtb_async:///:memory:", id="sqlite"),
-        pytest.param(
-            "duckdb+vtb_async:///:memory:",
-            id="duckdb",
-            marks=pytest.mark.skipif(not _HAS_DUCKDB_ENGINE, reason="duckdb-engine not installed"),
-        ),
+        pytest.param("duckdb+vtb_async:///:memory:", id="duckdb"),
     ],
 )
 async def test_sqlalchemy_async_engines_run_on_native_cursor(url: str) -> None:
@@ -1716,16 +1704,16 @@ class _MockBroker:
         "oracle.vtb",
         "mssql.vtb",
         "duckdb.vtb",
+        "db2.vtb",
+        "sybase.vtb",
+        "databricks.vtb",
     ],
 )
 def test_sqlalchemy_vtb_dialect_nullpool_selection(dialect_name: str) -> None:
     """Verify SQLAlchemy +vtb dialects select NullPool when shm_broker=true is enabled."""
-    if dialect_name == "duckdb.vtb" and not _HAS_DUCKDB_ENGINE:
-        pytest.skip("duckdb-engine is only installed on Python < 3.14")
-    assert len(ALL_DIALECT_SCHEMES) == 36
+    assert len(ALL_DIALECT_SCHEMES) == 48
     assert registry.load("mssql.vtb") is SyncMSSQLDialect
-    if _HAS_DUCKDB_ENGINE:
-        assert registry.load("duckdb.vtb") is SyncDuckDBDialect
+    assert registry.load("duckdb.vtb") is SyncDuckDBDialect
     dialect_cls = registry.load(dialect_name)
     broker_url = URL.create(dialect_name.replace(".", "+"), host="localhost", query={"shm_broker": "true"})
     assert dialect_cls.get_pool_class(broker_url) is NullPool
@@ -2115,32 +2103,49 @@ def test_mssql_is_disconnect_codes(
     assert dialect.is_disconnect(err) is expected
 
 
-@pytest.mark.skipif(not _HAS_DUCKDB_ENGINE, reason="duckdb-engine is only installed on Python < 3.14")
 @pytest.mark.anyio
-async def test_duckdb_sqlalchemy21_real_execution(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify live sync and async DuckDB engines run DDL, DML, and json_serializer on vertebra._duckdb."""
+async def test_duckdb_sqlalchemy21_real_execution() -> None:
+    """Verify self-contained sync and async DuckDB dialects run DDL, DML, reflection, and do_ping."""
     pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
-    serializer = msgspec.json.encode
+
+    def serializer(value: Any) -> str:
+        return msgspec.json.encode(value).decode("utf-8")
+
     deserializer = msgspec.json.decode
 
-    duckdb_engine = pytest.importorskip(
-        "duckdb_engine",
-        reason="duckdb-engine is only installed on Python < 3.14",
+    sync_dialect = SyncDuckDBDialect(json_serializer=serializer, json_deserializer=deserializer)
+    assert sync_dialect._json_serializer is serializer
+    assert sync_dialect._json_deserializer is deserializer
+    assert sync_dialect.paramstyle == "qmark"
+    assert sync_dialect.default_paramstyle == "qmark"
+    assert sync_dialect.positional is True
+    assert issubclass(DuckDBExecutionContext, _BasePGExecutionContext)
+    assert sync_dialect.preparer is DuckDBIdentifierPreparer
+    assert sync_dialect.inspector is DuckDBInspector
+    assert sync_dialect.create_connect_args(make_url("duckdb+vtb:///:memory:?shm_broker=true")) == (
+        (),
+        {"url": "duckdb+vtb:///:memory:"},
     )
+    for expected_type in (
+        "hugeint",
+        "uhugeint",
+        "tinyint",
+        "utinyint",
+        "usmallint",
+        "uinteger",
+        "ubigint",
+        "varint",
+        "timestamptz",
+        "timestamp_ns",
+        "jsonb",
+    ):
+        assert expected_type in sync_dialect.ischema_names
 
-    orig_init = duckdb_engine.Dialect.__init__
-
-    def _reject_json_kwargs(self: Any, *args: Any, **kwargs: Any) -> None:
-        if "json_serializer" in kwargs or "json_deserializer" in kwargs:
-            msg = "unexpected keyword argument 'json_serializer'"
-            raise TypeError(msg)
-        orig_init(self, *args, **kwargs)
-
-    monkeypatch.setattr(duckdb_engine.Dialect, "__init__", _reject_json_kwargs)
-    guarded_dialect = SyncDuckDBDialect(json_serializer=serializer, json_deserializer=deserializer)
-    assert guarded_dialect._json_serializer is serializer
-    assert guarded_dialect._json_deserializer is deserializer
-    monkeypatch.undo()
+    preparer = cast("DuckDBIdentifierPreparer", sync_dialect.identifier_preparer)
+    assert preparer.quote("qualify") == '"qualify"'
+    assert preparer.quote("summarize") == '"summarize"'
+    assert preparer.format_schema("mydb.myschema") == "mydb.myschema"
+    assert preparer.quote_schema("my db.pivot") == '"my db"."pivot"'
 
     sync_engine = create_engine(
         "duckdb+vtb:///:memory:",
@@ -2148,24 +2153,71 @@ async def test_duckdb_sqlalchemy21_real_execution(monkeypatch: pytest.MonkeyPatc
         json_deserializer=deserializer,
     )
     metadata = MetaData()
+    sync_parents = Table(
+        "duck_sync_parents",
+        metadata,
+        Column("id", Integer, primary_key=True, autoincrement=False),
+        Column("label", String(64), nullable=False),
+    )
     sync_items = Table(
         "duck_sync_items",
         metadata,
         Column("id", Integer, primary_key=True, autoincrement=False),
+        Column("parent_id", Integer, ForeignKey("duck_sync_parents.id")),
         Column("name", String(64)),
+        Column("payload", JSON),
     )
+    Index("ix_duck_sync_items_name", sync_items.c.name)
     try:
         assert sync_engine.dialect._json_serializer is serializer
         assert sync_engine.dialect._json_deserializer is deserializer
         with sync_engine.begin() as conn:
             metadata.create_all(conn)
-            conn.execute(insert(sync_items).values(id=1, name="alpha"))
+            conn.execute(text("CREATE VIEW duck_sync_view AS SELECT id, name FROM duck_sync_items"))
+            conn.execute(insert(sync_parents).values(id=10, label="parent"))
+            conn.execute(insert(sync_items).values(id=1, parent_id=10, name="alpha", payload={"ok": True}))
             rows = conn.execute(select(sync_items)).fetchall()
-            assert rows == [(1, "alpha")]
+            assert rows == [(1, 10, "alpha", {"ok": True})]
             assert sync_engine.dialect.server_version_info == (8, 0)
             dbapi_conn = conn.connection.dbapi_connection
             assert dbapi_conn is not None
             assert sync_engine.dialect.do_ping(dbapi_conn) is True
+
+        inspector = inspect(sync_engine)
+        assert "main" in inspector.get_schema_names()
+        table_names = inspector.get_table_names()
+        assert "duck_sync_parents" in table_names
+        assert "duck_sync_items" in table_names
+        assert "duck_sync_view" in inspector.get_view_names()
+        assert inspector.has_table("duck_sync_items") is True
+        assert inspector.has_table("duck_sync_view") is True
+        assert inspector.has_table("missing_duck_table") is False
+
+        cols = inspector.get_columns("duck_sync_items")
+        assert [col["name"] for col in cols] == ["id", "parent_id", "name", "payload"]
+        assert cols[0]["nullable"] is False
+
+        pk = inspector.get_pk_constraint("duck_sync_items")
+        assert pk["constrained_columns"] == ["id"]
+
+        fks = inspector.get_foreign_keys("duck_sync_items")
+        assert len(fks) == 1
+        assert fks[0]["constrained_columns"] == ["parent_id"]
+        assert fks[0]["referred_table"] == "duck_sync_parents"
+        assert fks[0]["referred_columns"] == ["id"]
+
+        indexes = inspector.get_indexes("duck_sync_items")
+        assert any(idx["name"] == "ix_duck_sync_items_name" and idx["column_names"] == ["name"] for idx in indexes)
+        with sync_engine.connect() as conn:
+            assert cast("SyncDuckDBDialect", sync_engine.dialect).get_table_oid(conn, "duck_sync_items") > 0
+
+        reflected = MetaData()
+        reflected.reflect(sync_engine)
+        assert "duck_sync_items" in reflected.tables
+        assert "duck_sync_parents" in reflected.tables
+
+        with pytest.raises(NotImplementedError):
+            inspector.get_check_constraints("duck_sync_items")
     finally:
         sync_engine.dispose()
 
@@ -2194,23 +2246,37 @@ async def test_duckdb_sqlalchemy21_real_execution(monkeypatch: pytest.MonkeyPatc
         await async_engine.dispose()
 
 
-@pytest.mark.skipif(not _HAS_DUCKDB_ENGINE, reason="duckdb-engine is only installed on Python < 3.14")
-def test_duckdb_missing_dependency_error_when_uninstalled(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify importing vertebra.extensions.sqlalchemy.dialects.duckdb without duckdb_engine names duckdb-engine."""
-    import vertebra.extensions.sqlalchemy.dialects.duckdb as duckdb_mod
+def test_duckdb_dialect_works_without_duckdb_engine() -> None:
+    """Verify duckdb+vtb:///:memory: works in a cold subprocess with duckdb_engine and psycopg2 blocked."""
+    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    script = (
+        "import sys\n"
+        "sys.modules['duckdb_engine'] = None\n"
+        "sys.modules['psycopg2'] = None\n"
+        "from sqlalchemy import create_engine, inspect, text\n"
+        "from vertebra.extensions.sqlalchemy.dialects.duckdb import AsyncDuckDBDialect, SyncDuckDBDialect\n"
+        "assert SyncDuckDBDialect.paramstyle == 'qmark'\n"
+        "assert AsyncDuckDBDialect.paramstyle == 'qmark'\n"
+        "engine = create_engine('duckdb+vtb:///:memory:')\n"
+        "try:\n"
+        "    with engine.begin() as conn:\n"
+        "        conn.execute(text('CREATE TABLE isolated_duck (id INTEGER PRIMARY KEY, label VARCHAR)'))\n"
+        "        conn.execute(text(\"INSERT INTO isolated_duck (id, label) VALUES (1, 'self-contained')\"))\n"
+        "        row = conn.execute(text('SELECT id, label FROM isolated_duck')).fetchone()\n"
+        "        assert row == (1, 'self-contained'), row\n"
+        "    assert 'isolated_duck' in inspect(engine).get_table_names()\n"
+        "finally:\n"
+        "    engine.dispose()\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
 
-    monkeypatch.setitem(sys.modules, "duckdb_engine", None)
-    reset_dependency_cache("duckdb_engine")
-    try:
-        with pytest.raises(MissingDependencyError, match=r"duckdb-engine"):
-            importlib.reload(duckdb_mod)
-    finally:
-        monkeypatch.undo()
-        reset_dependency_cache("duckdb_engine")
-        importlib.reload(duckdb_mod)
 
-
-@pytest.mark.skipif(not _HAS_DUCKDB_ENGINE, reason="duckdb-engine is only installed on Python < 3.14")
 @pytest.mark.parametrize(
     "dialect_cls",
     [SyncDuckDBDialect, AsyncDuckDBDialect],
@@ -2319,7 +2385,7 @@ async def test_sqlalchemy_vtb_dialects_forward_token_provider_and_ca_connect_arg
     )
     try:
         assert sync_conn.config is not None
-        sync_cfg = cast("Any", sync_conn.config)
+        sync_cfg: Any = sync_conn.config
         assert sync_cfg.token_provider is provider
         assert getattr(sync_cfg, ca_kwarg) == ca_value
     finally:
@@ -2364,3 +2430,212 @@ def test_execution_context_classes_inherit_upstream_without_shadowing(
     assert dialect_cls.execution_ctx_cls is expected_ctx
     assert expected_ctx is not base_ctx
     assert issubclass(expected_ctx, base_ctx)
+
+
+def test_duckdb_ddl_pk_without_autoincrement_false_and_explicit_sequence() -> None:
+    """Verify DuckDB emits INTEGER (not SERIAL) for PK columns and supports explicit Sequence defaults."""
+    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    assert SyncDuckDBDialect.ddl_compiler is DuckDBDDLCompiler
+    assert AsyncDuckDBDialect.ddl_compiler is DuckDBDDLCompiler
+    assert SyncDuckDBDialect._supports_create_index_concurrently is False
+
+    metadata = MetaData()
+    items = Table(
+        "duck_pk_items",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("name", String(64), nullable=False),
+    )
+    seq_items = Table(
+        "duck_seq_items",
+        metadata,
+        Column("id", Integer, Sequence("duck_seq_items_id_seq"), primary_key=True),
+        Column("name", String(64), nullable=False),
+    )
+
+    ddl_sql = str(CreateTable(items).compile(dialect=SyncDuckDBDialect()))
+    assert "SERIAL" not in ddl_sql.upper()
+    assert "INTEGER NOT NULL" in ddl_sql
+
+    engine = create_engine("duckdb+vtb:///:memory:")
+    try:
+        with engine.begin() as conn:
+            metadata.create_all(conn)
+            conn.execute(insert(items).values(id=42, name="explicit-pk"))
+            assert conn.execute(select(items)).fetchall() == [(42, "explicit-pk")]
+
+            conn.execute(insert(seq_items).values(name="seq-first"))
+            conn.execute(insert(seq_items).values(name="seq-second"))
+            assert conn.execute(select(seq_items).order_by(seq_items.c.id)).fetchall() == [
+                (1, "seq-first"),
+                (2, "seq-second"),
+            ]
+    finally:
+        engine.dispose()
+
+
+def test_duckdb_sequences_temp_tables_and_quoted_schema_reflection() -> None:
+    """Verify DuckDB reflects sequences, temp tables, multi-table existence, and preserves quoted_name schemas."""
+    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    dialect = SyncDuckDBDialect()
+    assert dialect._split_schema(quoted_name("my.schema", quote=True)) == (None, "my.schema")
+    assert dialect._split_schema("other_db.analytics") == ("other_db", "analytics")
+
+    engine = create_engine("duckdb+vtb:///:memory:")
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("CREATE SEQUENCE orders_id_seq"))
+            conn.execute(text("CREATE TABLE perm_items (id INTEGER PRIMARY KEY, label VARCHAR)"))
+            conn.execute(text("CREATE TEMP TABLE tmp_items (id INTEGER PRIMARY KEY, note VARCHAR)"))
+
+            inspector = inspect(conn)
+            assert "orders_id_seq" in inspector.get_sequence_names()
+            assert inspector.has_sequence("orders_id_seq") is True
+            assert inspector.has_sequence("missing_seq") is False
+
+            assert "tmp_items" in inspector.get_temp_table_names()
+            assert inspector.has_table("tmp_items") is True
+            assert inspector.has_table("perm_items") is True
+            assert inspector.has_table("missing_tbl") is False
+
+            multi = dict(
+                cast("SyncDuckDBDialect", engine.dialect).has_multi_table(
+                    conn,
+                    ["perm_items", "tmp_items", "missing_tbl"],
+                )
+            )
+            assert multi == {
+                (None, "perm_items"): True,
+                (None, "tmp_items"): True,
+                (None, "missing_tbl"): False,
+            }
+
+            tmp_cols = inspector.get_columns("tmp_items")
+            assert [col["name"] for col in tmp_cols] == ["id", "note"]
+            tmp_pk = inspector.get_pk_constraint("tmp_items")
+            assert tmp_pk["constrained_columns"] == ["id"]
+    finally:
+        engine.dispose()
+
+
+def test_bigquery_json_subscript_avoids_statement_cache_poisoning() -> None:
+    """Verify BigQuery JSON subscripting uses literal_execute postcompile params instead of caching literal keys."""
+    dialect = SyncBigQueryDialect()
+    tbl = Table(
+        "events",
+        MetaData(),
+        Column("payload", JSON),
+    )
+
+    stmt_alpha = select(tbl.c.payload["alpha"])
+    stmt_beta = select(tbl.c.payload["beta"])
+    cached_alpha = stmt_alpha.compile(dialect=dialect)
+    cached_beta = stmt_beta.compile(dialect=dialect)
+
+    assert "$.alpha" not in cached_alpha.string
+    assert "$.beta" not in cached_beta.string
+    assert cached_alpha.string == cached_beta.string
+
+    rendered_alpha = stmt_alpha.compile(dialect=dialect, compile_kwargs={"render_postcompile": True})
+    rendered_beta = stmt_beta.compile(dialect=dialect, compile_kwargs={"render_postcompile": True})
+    assert "JSON_QUERY(`events`.`payload`, '$.alpha')" in rendered_alpha.string
+    assert "JSON_QUERY(`events`.`payload`, '$.beta')" in rendered_beta.string
+
+    rendered_idx_0 = select(tbl.c.payload[0]).compile(dialect=dialect, compile_kwargs={"render_postcompile": True})
+    rendered_idx_1 = select(tbl.c.payload[1]).compile(dialect=dialect, compile_kwargs={"render_postcompile": True})
+    assert "JSON_QUERY(`events`.`payload`, '$[0]')" in rendered_idx_0.string
+    assert "JSON_QUERY(`events`.`payload`, '$[1]')" in rendered_idx_1.string
+
+
+def test_bigquery_ddl_constraints_binary_literal_and_unqualified_dml() -> None:
+    """Verify BigQuery unnamed PKs, omitted CHECK constraints, BYTES % literals, unqualified DML, and range step."""
+    dialect = SyncBigQueryDialect()
+    tbl = Table(
+        "orders",
+        MetaData(),
+        Column("id", Integer, nullable=False),
+        Column("name", String(64)),
+        Column("blob", LargeBinary),
+        PrimaryKeyConstraint("id", name="pk_orders"),
+        CheckConstraint("id > 0", name="ck_orders_positive"),
+    )
+
+    ddl_sql = str(CreateTable(tbl).compile(dialect=dialect))
+    assert "PRIMARY KEY (`id`) NOT ENFORCED" in ddl_sql
+    assert "CONSTRAINT `pk_orders`" not in ddl_sql
+    assert "CHECK" not in ddl_sql
+
+    bytes_sql = str(
+        select(literal(b"50%", type_=LargeBinary)).compile(dialect=dialect, compile_kwargs={"literal_binds": True})
+    )
+    assert "b'50%'" in bytes_sql
+    assert "b'50%%'" not in bytes_sql
+
+    upd_all = update(tbl).values(name="updated").compile(dialect=dialect)
+    assert upd_all.string == "UPDATE `orders` SET `name`=@name WHERE true"
+
+    del_all = delete(tbl).compile(dialect=dialect)
+    assert del_all.string == "DELETE FROM `orders` WHERE true"
+
+    col_compiled = tbl.c.id.compile(dialect=dialect, compile_kwargs={"literal_binds": True})
+    assert col_compiled.string == "`id`"
+
+    for bad_interval, expected_exc in ((0, ValueError), (-5, ValueError), (True, TypeError), ("2", TypeError)):
+        bad_tbl = Table(
+            "bad_range",
+            MetaData(),
+            Column("id", Integer),
+            bigquery_range_partitioning={"field": "id", "start": 0, "end": 100, "interval": bad_interval},
+        )
+        with pytest.raises(expected_exc):
+            CreateTable(bad_tbl).compile(dialect=dialect)
+
+
+def test_bigquery_schemata_region_qualifier_and_scope_validation() -> None:
+    """Verify BigQuery get_schema_names emits region-<location> and URL/scope parsers reject invalid paths."""
+    dialect = SyncBigQueryDialect()
+
+    class _StubScalars:
+        def __init__(self, values: list[str]) -> None:
+            self._values = values
+
+        def all(self) -> list[str]:
+            return self._values
+
+    class _StubEngine:
+        def __init__(self, url_str: str) -> None:
+            self.url = make_url(url_str)
+
+    class _StubConnection:
+        def __init__(self, url_str: str) -> None:
+            self.engine = _StubEngine(url_str)
+            self.queries: list[str] = []
+
+        def scalars(self, stmt: Any) -> _StubScalars:
+            self.queries.append(str(stmt))
+            return _StubScalars(["analytics"])
+
+    default_conn = _StubConnection("bigquery+vtb://analytics-proj/warehouse")
+    assert dialect.get_schema_names(cast("Any", default_conn)) == ["analytics"]
+    assert "`analytics-proj`.`region-us`.INFORMATION_SCHEMA.SCHEMATA" in default_conn.queries[0]
+
+    eu_conn = _StubConnection("bigquery+vtb://analytics-proj/warehouse?location=europe-west1")
+    assert dialect.get_schema_names(cast("Any", eu_conn)) == ["analytics"]
+    assert "`analytics-proj`.`region-europe-west1`.INFORMATION_SCHEMA.SCHEMATA" in eu_conn.queries[0]
+
+    invalid_loc_conn = _StubConnection("bigquery+vtb://analytics-proj/warehouse?location=us;DROP")
+    with pytest.raises(ValueError, match="Invalid BigQuery location"):
+        dialect.get_schema_names(cast("Any", invalid_loc_conn))
+
+    path_only_conn = _StubConnection("bigquery+vtb:///solo-proj")
+    assert dialect._get_url_project_dataset(cast("Any", path_only_conn)) == ("solo-proj", None)
+
+    three_part_conn = _StubConnection("bigquery+vtb:///proj/ds/extra")
+    with pytest.raises(sa_exc.ArgumentError, match="Invalid BigQuery URL path"):
+        dialect._get_url_project_dataset(cast("Any", three_part_conn))
+
+    with pytest.raises(sa_exc.ArgumentError, match="Invalid BigQuery schema identifier"):
+        dialect._resolve_bq_scope(cast("Any", default_conn), "proj..dataset")
+
+    with pytest.raises(sa_exc.ArgumentError, match="Invalid BigQuery metadata identifier"):
+        _clean_bq_scope_part("proj; DROP TABLE")

@@ -9,17 +9,18 @@ from alembic.ddl.impl import DefaultImpl
 from sqlalchemy import schema, text
 from sqlalchemy.util.concurrency import await_
 
-from vertebra.utils.module_loader import import_optional
-
 if TYPE_CHECKING:
     from sqlalchemy.engine.cursor import CursorResult
     from sqlalchemy.sql.base import Executable
 
 __all__ = (
     "BigQueryAlembicImpl",
+    "DB2AlembicImpl",
+    "DatabricksAlembicImpl",
     "DuckDBAlembicImpl",
     "SpangresAlembicImpl",
     "SpannerAlembicImpl",
+    "SybaseAlembicImpl",
 )
 
 
@@ -50,9 +51,6 @@ class DuckDBAlembicImpl(DefaultImpl):
 
     __dialect__ = "duckdb"
     transactional_ddl: bool = True
-
-
-import_optional("sqlalchemy_bigquery.base")
 
 
 class BigQueryAlembicImpl(DefaultImpl):
@@ -135,4 +133,25 @@ class SpangresAlembicImpl(SpannerAlembicImpl):
     """DDL-batching Alembic DefaultImpl for Cloud Spanner Spangres dialects."""
 
     __dialect__ = "spangres"
+    transactional_ddl: bool = False
+
+
+class DB2AlembicImpl(DefaultImpl):
+    """Alembic DefaultImpl for IBM Db2 dialects."""
+
+    __dialect__ = "db2"
+    transactional_ddl: bool = True
+
+
+class SybaseAlembicImpl(DefaultImpl):
+    """Alembic DefaultImpl for SAP ASE (Sybase) dialects."""
+
+    __dialect__ = "sybase"
+    transactional_ddl: bool = True
+
+
+class DatabricksAlembicImpl(DefaultImpl):
+    """Alembic DefaultImpl for Databricks SQL dialects."""
+
+    __dialect__ = "databricks"
     transactional_ddl: bool = False

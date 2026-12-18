@@ -6,7 +6,7 @@ title: "Sync vertebra-server exclusions, check_extras.py, and core-wheel import 
 description: "Add db2.py, sybase.py, and databricks.py to vertebra-server Maturin excludes, drop old dialect packages from check_extras.py, and verify core-wheel import isolation in test_import_boundaries.py."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca1af8b78
 sources:
   - id: server-pyproject
     resource: "repo:src/rs/vertebra-http/pyproject.toml"
@@ -43,6 +43,8 @@ tags:
   - packaging
   - import-boundaries
   - wheel-split
+completed_at: 2026-12-17T20:53:15Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

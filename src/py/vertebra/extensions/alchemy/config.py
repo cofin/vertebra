@@ -4,6 +4,7 @@ import copy
 from collections.abc import MutableMapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import parse_qsl
 
 from vertebra.db.registry import SCHEME_REGISTRY
 from vertebra.extensions.alchemy.storage import ObjectStoreBackend, register_storage_backend
@@ -42,6 +43,52 @@ __all__ = (
 )
 
 
+_IMPLICIT_TLS_DEFAULTS: dict[str, tuple[frozenset[str], str]] = {
+    "db2s": (frozenset({"tls", "ssl", "security"}), "tls=true"),
+    "sybases": (frozenset({"tls_mode", "sslmode"}), "tls_mode=verify-full"),
+}
+
+_DISABLED_TLS_QUERY_VALUES: dict[str, dict[str, frozenset[str]]] = {
+    "db2s": {
+        "tls": frozenset({"false", "0", "no", "off", "disable", "disabled", "none", ""}),
+        "ssl": frozenset({"false", "0", "no", "off", "disable", "disabled", "none", ""}),
+        "security": frozenset({"none", "plain", "plaintext", "false", "0", "off", "disable", "disabled", ""}),
+    },
+    "sybases": {
+        "tls_mode": frozenset({"disable", "disabled", "none", "false", "0", "off", ""}),
+        "sslmode": frozenset({"disable", "disabled", "none", "false", "0", "off", ""}),
+    },
+}
+
+
+def _preserve_implicit_tls_query(lowered_scheme: str, rest: str) -> str:
+    """Append implicit TLS query parameters when rewriting ``db2s://`` or ``sybases://`` URLs."""
+    rule = _IMPLICIT_TLS_DEFAULTS.get(lowered_scheme)
+    if rule is None:
+        return rest
+    guarded_keys, default_param = rule
+    disabled_values = _DISABLED_TLS_QUERY_VALUES.get(lowered_scheme, {})
+    base_and_query, sep_frag, fragment = rest.partition("#")
+    authority_and_path, _, query = base_and_query.partition("?")
+    query_pairs = (
+        [(key.lower(), value.strip().lower()) for key, value in parse_qsl(query, keep_blank_values=True)]
+        if query
+        else []
+    )
+    for key, value in query_pairs:
+        disallowed = disabled_values.get(key)
+        if disallowed is not None and value in disallowed:
+            msg = f"{lowered_scheme}:// URLs require TLS and cannot disable it via {key}={value!r}"
+            raise ImproperConfigurationError(msg)
+    query_keys = {key for key, _ in query_pairs}
+    if not query_keys.isdisjoint(guarded_keys):
+        return rest
+    trimmed_query = query.rstrip("&")
+    updated_query = f"{trimmed_query}&{default_param}" if trimmed_query else default_param
+    fragment_suffix = f"#{fragment}" if sep_frag else ""
+    return f"{authority_and_path}?{updated_query}{fragment_suffix}"
+
+
 def normalize_alchemy_url(connection_string: str, *, is_async: bool = True) -> str:
     """Normalize shorthand URLs across registered database configs into canonical `+vtb` / `+vtb_async` dialect URLs."""
     if "://" not in connection_string:
@@ -55,7 +102,8 @@ def normalize_alchemy_url(connection_string: str, *, is_async: bool = True) -> s
     if cfg_cls is not None:
         target_engine = "spangres" if lowered == "spangres" else cfg_cls.url_schemes[0]
         if target_engine in _NORMALIZABLE_ENGINES:
-            return f"{target_engine}{driver_suffix}://{rest}"
+            normalized_rest = _preserve_implicit_tls_query(lowered, rest)
+            return f"{target_engine}{driver_suffix}://{normalized_rest}"
     return connection_string
 
 
@@ -255,6 +303,9 @@ _NORMALIZABLE_ENGINES: frozenset[str] = frozenset(
         "bigquery",
         "spanner",
         "spangres",
+        "db2",
+        "sybase",
+        "databricks",
     }
 )
 

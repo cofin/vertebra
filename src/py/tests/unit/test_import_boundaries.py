@@ -112,6 +112,24 @@ _SERVER_ONLY_EXTENSION_PREFIXES: tuple[str, ...] = tuple(
         }
     )
 )
+_CORE_DIALECT_ISOLATION_CASES: tuple[tuple[str, str, str], ...] = (
+    ("sqlalchemy-duckdb-dialect", "duckdb+vtb:///:memory:", "SyncDuckDBDialect"),
+    ("sqlalchemy-bigquery-dialect", "bigquery+vtb://proj/ds", "SyncBigQueryDialect"),
+    ("sqlalchemy-spanner-dialect", "spanner+vtb://proj/inst/db", "SyncSpannerDialect"),
+    ("sqlalchemy-spangres-dialect", "spangres+vtb://proj/inst/db", "SyncSpangresDialect"),
+    ("sqlalchemy-db2-dialect", "db2+vtb://host/db", "SyncDB2Dialect"),
+    ("sqlalchemy-sybase-dialect", "sybase+vtb://host/db", "SyncSybaseDialect"),
+    (
+        "sqlalchemy-databricks-dialect",
+        "databricks+vtb://host?http_path=/sql/1.0/warehouses/w",
+        "SyncDatabricksDialect",
+    ),
+)
+_BLOCKED_THIRD_PARTY_DIALECT_MODULES: tuple[str, ...] = (
+    "duckdb_engine",
+    "sqlalchemy_bigquery",
+    "google.cloud.sqlalchemy_spanner",
+)
 _CORE_ISOLATION_CASES: tuple[tuple[str, str], ...] = (
     (
         "sqlalchemy-postgresql-dialect",
@@ -368,6 +386,37 @@ def test_core_data_extensions_import_isolated_from_server_layers(case_name: str,
         "for mod in blocked:\n"
         "    sys.modules[mod] = None\n"
         f"{probe_code}"
+        "loaded = sorted(\n"
+        "    name for name, mod in sys.modules.items()\n"
+        "    if mod is not None and any(name == p or name.startswith(f'{p}.') for p in blocked)\n"
+        ")\n"
+        f"assert not loaded, f'Unexpectedly loaded blocked modules for {case_name}: {{loaded}}'\n"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.parametrize(
+    ("case_name", "url", "expected_dialect"),
+    _CORE_DIALECT_ISOLATION_CASES,
+    ids=[case_name for case_name, _, _ in _CORE_DIALECT_ISOLATION_CASES],
+)
+def test_core_sqlalchemy_dialects_resolve_isolated_from_server_and_third_party_packages(
+    case_name: str,
+    url: str,
+    expected_dialect: str,
+) -> None:
+    """Native SQLAlchemy dialects resolve without server layers or third-party dialect packages."""
+    blocked = _CORE_FORBIDDEN_TARGET_PREFIXES + _SERVER_ONLY_EXTENSION_PREFIXES + _BLOCKED_THIRD_PARTY_DIALECT_MODULES
+    code = (
+        "import sys\n"
+        f"blocked = {blocked!r}\n"
+        "for mod in blocked:\n"
+        "    sys.modules[mod] = None\n"
+        "import sqlalchemy\n"
+        "import vertebra.extensions.sqlalchemy.dialects\n"
+        f"engine = sqlalchemy.create_engine({url!r})\n"
+        f"assert type(engine.dialect).__name__ == {expected_dialect!r}, type(engine.dialect).__name__\n"
         "loaded = sorted(\n"
         "    name for name, mod in sys.modules.items()\n"
         "    if mod is not None and any(name == p or name.startswith(f'{p}.') for p in blocked)\n"

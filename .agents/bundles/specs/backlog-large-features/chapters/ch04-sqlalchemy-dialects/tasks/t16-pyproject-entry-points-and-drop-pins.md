@@ -6,7 +6,7 @@ title: "Register 12 dialect entry points and drop third-party dialect pins in py
 description: "Add db2, sybase, and databricks entry points to pyproject.toml, remove duckdb-engine, sqlalchemy-bigquery, and sqlalchemy-spanner from test dependencies and mypy overrides, refresh uv.lock, and update test_extension_wheels.py."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca1af8b78
 sources:
   - id: core-pyproject
     resource: "repo:pyproject.toml"
@@ -43,6 +43,8 @@ tags:
   - pyproject
   - entry-points
   - uv-lock
+completed_at: 2026-12-17T20:53:15Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

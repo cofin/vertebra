@@ -6,7 +6,7 @@ title: "Complete Databricks reflection, Sync/Async dialects, and opt-in live tes
 description: "Implement _DatabricksDialectMixin, SyncDatabricksDialect, AsyncDatabricksDialect, Unity Catalog INFORMATION_SCHEMA reflection, NullPool default, disconnect rules, and protocol/live tests."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca1af8b78
 sources:
   - id: sa-base
     resource: "repo:src/py/vertebra/extensions/sqlalchemy/dialects/_base.py::_CommonDialectMixin"
@@ -39,6 +39,8 @@ tags:
   - databricks
   - reflection
   - issue-412
+completed_at: 2026-12-17T20:40:21Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -92,3 +94,5 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - `ch04:t13` and `ch04:t16` register `databricks.{vertebra,vtb,vertebra_async,vtb_async}` in `dialects/__init__.py` and `pyproject.toml`.
+- Live Databricks SQL Warehouse execution and Unity Catalog reflection (`test_databricks_live_warehouse_roundtrip`, `Refs #412`) are gated behind `VERTEBRA_LIVE_DATABRICKS=1` and skipped offline; all 112 unit/protocol-fake tests passed.
+- Workspace-wide `make lint` was not run because sibling chapter tasks (`ch04:t04`, `ch04:t12`) are concurrently in progress; targeted `ruff check`, `ruff format --check`, `mypy`, `pyright`, and `pytest` passed on `dialects/databricks.py` and `test_databricks_dialect.py`.

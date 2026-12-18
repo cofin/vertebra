@@ -18,7 +18,20 @@ def test_pyproject_sqlalchemy_dialect_entry_points_set_is_complete() -> None:
     entry_points: dict[str, str] = pyproject_data["project"]["entry-points"]["sqlalchemy.dialects"]
     expected_keys = {
         f"{engine}.{suffix}"
-        for engine in ("postgresql", "oracle", "mysql", "sqlite", "mssql", "duckdb", "bigquery", "spanner", "spangres")
+        for engine in (
+            "postgresql",
+            "oracle",
+            "mysql",
+            "sqlite",
+            "mssql",
+            "duckdb",
+            "bigquery",
+            "spanner",
+            "spangres",
+            "db2",
+            "sybase",
+            "databricks",
+        )
         for suffix in ("vertebra", "vtb", "vertebra_async", "vtb_async")
     }
     assert set(entry_points.keys()) == expected_keys
@@ -26,7 +39,20 @@ def test_pyproject_sqlalchemy_dialect_entry_points_set_is_complete() -> None:
 
 @pytest.mark.parametrize(
     "engine",
-    ["postgresql", "oracle", "mysql", "sqlite", "mssql", "duckdb", "bigquery", "spanner", "spangres"],
+    [
+        "postgresql",
+        "oracle",
+        "mysql",
+        "sqlite",
+        "mssql",
+        "duckdb",
+        "bigquery",
+        "spanner",
+        "spangres",
+        "db2",
+        "sybase",
+        "databricks",
+    ],
 )
 @pytest.mark.parametrize("suffix", ["vertebra", "vtb", "vertebra_async", "vtb_async"])
 def test_pyproject_sqlalchemy_dialect_entry_points_resolve(engine: str, suffix: str) -> None:

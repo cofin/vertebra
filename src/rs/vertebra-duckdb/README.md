@@ -16,7 +16,7 @@ Without it, the DuckDB drivers raise `MissingDependencyError`.
 - Embedded DuckDB with single-writer, multi-reader access and savepoints.
 - Zero-copy Arrow results over shared memory, plus the DuckDB `Appender` for bulk loads.
 - Query pipelines and rotating GCS bearer secrets for `httpfs`.
-- Add `duckdb-engine` for SQLAlchemy `duckdb+vtb://` URLs.
+- Built-in SQLAlchemy `duckdb+vtb://` and `duckdb+vtb_async://` dialects with no external dialect package required.
 
 ## Usage
 
