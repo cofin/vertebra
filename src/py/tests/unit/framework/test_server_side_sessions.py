@@ -1,6 +1,7 @@
 """Unit tests for Session, ServerSideSessionConfig, ServerSideSessionMiddleware, and SessionPlugin."""
 
 import asyncio
+import contextvars
 import threading
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, cast
@@ -1176,7 +1177,7 @@ async def test_kv_session_store_read_only_listing_cas_release_and_cross_loop_loc
         async def _op() -> None:
             await shared_loop_store.create(_make_auth_session(f"sid-loop-{idx}", "acct-cross-loop", now))
 
-        anyio.run(_op)
+        contextvars.Context().run(anyio.run, _op)
 
     t1 = threading.Thread(target=_run_on_fresh_loop, args=(1,))
     t2 = threading.Thread(target=_run_on_fresh_loop, args=(2,))

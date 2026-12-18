@@ -756,3 +756,25 @@ def test_build_ci_wheels_retags_server_wheel(
         == f"vertebra_server-0.12.0-{expected_target.python_tag}-{expected_target.abi_tag}-linux_x86_64.whl"
     )
     assert built[0].is_file()
+
+
+@pytest.mark.parametrize(
+    ("python_version", "free_threaded", "expected_ft"),
+    [
+        (None, None, True),
+        ("3.12", None, False),
+        ("3.14t", None, True),
+        ("3.14", True, True),
+        ("3.14t", False, False),
+    ],
+)
+def test_from_host_explicit_python_version_ignores_host_gil_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+    python_version: str | None,
+    free_threaded: bool | None,
+    expected_ft: bool,
+) -> None:
+    """Explicit python_version without a t suffix does not inherit host Py_GIL_DISABLED."""
+    monkeypatch.setattr("tools.scripts.build_server_binary.sysconfig.get_config_var", lambda _name: 1)
+    target = ServerBinaryTarget.from_host(python_version=python_version, free_threaded=free_threaded)
+    assert target.free_threaded is expected_ft

@@ -61,9 +61,10 @@ class ServerBinaryTarget:
         else:
             resolved_ver = _normalize_python_version(python_version)
         if free_threaded is None:
-            resolved_ft = bool(sysconfig.get_config_var("Py_GIL_DISABLED")) or (
-                python_version is not None and python_version.strip().endswith("t")
-            )
+            if python_version is None:
+                resolved_ft = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+            else:
+                resolved_ft = python_version.strip().endswith("t")
         else:
             resolved_ft = free_threaded
         resolved_platform = _normalize_platform(target_platform or sys.platform)

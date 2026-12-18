@@ -511,7 +511,10 @@ fn inprocess_batch_exceeding_1mib_and_direct_response_sink() {
 #[test]
 fn dekker_request_notifier_wakes_single_consumer_and_disables_multi_consumer() {
     let bridge = make_bridge();
+    #[cfg(unix)]
     assert!(bridge.request_notify_fd() >= 0);
+    #[cfg(not(unix))]
+    assert_eq!(bridge.request_notify_fd(), -1);
     assert!(bridge.prepare_request_sleep());
 
     let req = InProcessRequest::new(
