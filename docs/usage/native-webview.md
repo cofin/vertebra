@@ -6,7 +6,7 @@ for identity and realtime connections to a remote API.
 
 ## Export the frontend
 
-Use `vtb js build --target static` to produce `dist/index.html`, the bundled TypeScript SDK, stylesheets, lazy modules, WASM, and files from `public/`. The static build uses Bun's browser bundler with metafile support. Set `outdir` to choose another output directory.
+Use `vtb build --target static` to produce `dist/index.html`, the bundled TypeScript SDK, stylesheets, lazy modules, WASM, and files from `public/`. The static build uses Bun's browser bundler with metafile support. Set `outdir` to choose another output directory.
 
 ```toml
 [tool.vertebra]
@@ -16,14 +16,14 @@ api_base_url = "http://127.0.0.1:39479"
 ```
 
 ```sh
-vtb js build --target static
+vtb build --target static
 ```
 
 To serve the build from a `Vertebra` app, see [Serving static files and SPAs](frontend-and-ssr.md#serving-static-files-and-spas).
 
 ### Tauri target configuration and diagnostics
 
-Use `vtb js build --target tauri` to export a Tauri-ready SPA bundle aligned
+Use `vtb build --target tauri` to export a Tauri-ready SPA bundle aligned
 with `TauriConfig` (`src-tauri/tauri.conf.json`, `frontend_dist`,
 `disable_service_worker=True`). Validate dev server origins with
 `validate_tauri_dev_url`, and run `vtb doctor` to check Tauri bundle alignment,
@@ -41,7 +41,7 @@ dev_url = validate_tauri_dev_url("http://127.0.0.1:5173")
 ```
 
 ```sh
-vtb js build --target tauri
+vtb build --target tauri
 vtb doctor
 ```
 

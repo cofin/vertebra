@@ -102,8 +102,8 @@ sources:
     resource: repo:src/py/vertebra/agent/bots/gchat.py::GoogleChatBotAdapter
     title: "Google Chat JWKS bearer, Card v2, and ADC adapter"
   - id: cli-bot
-    resource: repo:src/py/vertebra/cli/ai/bot.py::bot
-    title: "vtb ai bot inspect, verify, and dev CLI commands"
+    resource: repo:src/py/vertebra/cli/ai/inspect.py
+    title: "vtb ai inspect, vtb doctor --app, vtb dev, and vtb run --bots-only CLI commands"
 ---
 
 # Decisions API, Dynamic Workflows, Runtime Hooks & Native Chat Bots
@@ -115,7 +115,7 @@ sources:
 - `Agent` adds `mode` (`"chat"`, `"task"`, `"single_turn"`), `input_schema`/`output_schema`, `Agent.as_tool()`, automatic `finish_task` in `AgentGroup`, direct `Workflow`/`Node` tool coercion with `skip_summarization=True`, and multimodal `AgentMessage` parts (`TextPart`, `BinaryPart`, `FileUriPart`) [^agent-delegation].
 - `AgentRuntime` composes ten-callback `RuntimeHook` pipelines (`BaseRuntimeHook`, `OutputScreeningHook`, `ReflectAndRetryHook`, `ToolCallIntegrityHook`, `ContextFilterHook`, `CompactionHook`, `ModelConsultTool`, `ClassifierToolGateHook`) and `FallbackModelProvider` (pre-delta failover on `{429, 500, 502, 503, 504, 529}`), while `BufferedSessionStore` batches write-behind saves, `app:`/`user:`/`temp:` scoped state, optimistic revisions, and `rewind()` [^runtime-hooks] [^fallback-provider] [^buffered-sessions].
 - `AgentArtifactService` persists versioned artifacts on `AsyncObjectStore` with `get_signed_url`, `LocalEnvironment` confines file and subprocess work to a validated root, `vertebra.agent.gcp` provides `ModelArmorHook`, `GroundingHook`, `GCPAgentIdentityAuthProvider`, `GCPHookError`, and `BigQueryAgentAnalytics`, and `vertebra.agent.eval` computes `pass@k`, `pass^k`, `ToolArgsMatcher`, and threshold tuning [^agent-artifacts] [^agent-environments] [^gcp-hooks] [^gcp-auth] [^gcp-bigquery] [^agent-eval].
-- `vertebra.agent.bots` ships `BotRouter`, `SlackBotAdapter`, `DiscordBotAdapter`, and `GoogleChatBotAdapter` mounted through `AgentPluginConfig(bots=...)` and managed via `vtb ai bot inspect|verify|dev` [^bots-router] [^bots-slack] [^bots-discord] [^bots-gchat] [^cli-bot].
+- `vertebra.agent.bots` ships `BotRouter`, `SlackBotAdapter`, `DiscordBotAdapter`, and `GoogleChatBotAdapter` mounted through `AgentPluginConfig(bots=...)` and managed via `vtb ai inspect --only bots`, `vtb doctor --app`, `vtb dev` (opt-out `--no-bots`), and `vtb run --bots-only` [^bots-router] [^bots-slack] [^bots-discord] [^bots-gchat] [^cli-bot].
 <!-- truth: end -->
 
 ## 1. Decisions API & Fail-Closed Classifiers
@@ -146,9 +146,9 @@ sources:
 - **Google Cloud hooks (`vertebra.agent.gcp`)**: `ModelArmorHook` screens prompts and responses via Google Cloud Model Armor (`https://modelarmor.*.rep.googleapis.com`), `GroundingHook` queries Vertex AI grounding checks, `GCPAgentIdentityAuthProvider` validates Google Cloud agent identity tokens, `GCPHookError` reports hook transport failures, and `BigQueryAgentAnalytics` streams buffered turn records to BigQuery Storage Write or insertAll endpoints [^gcp-hooks] [^gcp-auth] [^gcp-bigquery].
 - **Evaluation helpers (`vertebra.agent.eval`)**: Provides unbiased `evaluate_pass_at_k`, `evaluate_pass_pow_k`, `ToolArgsMatcher` (`exact`, `subset`, `regex`, `in_order`), and `tune_classifier_threshold` across `f1`, `precision`, and `recall` [^agent-eval].
 
-## 5. Native Chat Bots & `vtb ai bot`
+## 5. Native Chat Bots & CLI Lifecycle
 
 `BotRouter` maps platform-qualified owner keys (`format_bot_owner_id`) and thread session IDs (`format_bot_session_id`) onto `AgentRuntime`, `AgentSessionStore`, `AsyncConfirmationGate`, and `WorkflowEngine.resume`, issuing compact `vtb:confirm:` and `vtb:workflow:` HITL action tokens (`build_request_input_response`) [^bots-router].
 
 - **Platform adapters**: `SlackBotAdapter` verifies `X-Slack-Signature` HMAC-SHA256 headers within a 300-second window, renders Block Kit interactive payloads (`build_slack_blocks`), and runs local Socket Mode with `app_token` (`vertebra-core[acp]`) [^bots-slack]. `DiscordBotAdapter` verifies Ed25519 signatures (`vertebra-core[cryptography]`), renders components and modals (`build_discord_components`, `build_discord_modal`) with deferred `@original` PATCH follow-ups, and runs Gateway dev loops (`vertebra-core[acp]`) [^bots-discord]. `GoogleChatBotAdapter` verifies Google Chat bearer JWTs via `JWKSVerifier`, renders Card v2 HITL actions (`build_gchat_card_v2`), and posts outbound replies using `AsyncGcpTokenCache` [^bots-gchat].
-- **CLI and plugin mounting**: `AgentPluginConfig` mounts configured `bots` routes and shares `bot_router` on native and host apps; `vtb ai bot inspect`, `vtb ai bot verify` (including `--dry-run`), and `vtb ai bot dev` inspect credentials, verify signatures, and launch local Socket Mode or Gateway loops [^cli-bot].
+- **CLI and plugin mounting**: `AgentPluginConfig` mounts configured `bots` routes and shares `bot_router` on native and Litestar host apps; `vtb ai inspect --only bots` inspects configured adapters, `vtb doctor --app` verifies credentials and runs zero-network webhook checks, `vtb dev` launches local Socket Mode and Gateway loops inside app lifespan (`VERTEBRA_BOT_LOOPS=1`, disabled with `--no-bots`), and `vtb run --bots-only` runs outbound loops without binding HTTP [^cli-bot].

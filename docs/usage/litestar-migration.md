@@ -2,20 +2,20 @@
 
 Move an existing Litestar application onto Vertebra's native runtime,
 dependency injection graph, and ecosystem plugins. Start with the automated
-codemod (`vtb convert litestar`), then review any reported behavioral differences
+codemod (`vtb convert`), then review any reported behavioral differences
 and plugin mappings below.
 
-## Quick Automated Migration with vtb convert litestar
+## Quick Automated Migration with vtb convert
 
-`vtb convert litestar` parses Python modules with the standard-library AST and
+`vtb convert` (`--from litestar` default) parses Python modules with the standard-library AST and
 rewrites only matched spans, preserving formatting and comments outside edited
 constructs. Preview changes first, then write in place or to a staging directory:
 
 ```bash
-vtb convert litestar src/app --dry-run --diff
-vtb convert litestar src/app --output migrated/app --diff
-vtb convert litestar src/app --in-place
-vtb convert litestar src/app --dry-run --json --strict
+vtb convert src/app --dry-run --diff
+vtb convert src/app --output migrated/app --diff
+vtb convert src/app --in-place
+vtb convert src/app --dry-run --json --strict
 ```
 
 | Flag | Behavior |
@@ -312,7 +312,7 @@ synchronous `SyncTestClient` usage.
 
 ## Behavioral Differences and Remaining Gaps
 
-Review these differences after running `vtb convert litestar`:
+Review these differences after running `vtb convert`:
 
 | Area | Litestar | Vertebra | Migration Action |
 | --- | --- | --- | --- |

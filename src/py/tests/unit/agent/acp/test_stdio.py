@@ -1,5 +1,6 @@
 """Unit tests for ACP stdio server, vtb run --stdio protocol detection, and vtb ai bridge."""
 
+import importlib
 import io
 import os
 import subprocess
@@ -14,7 +15,7 @@ from click.testing import CliRunner
 
 from vertebra import Vertebra
 from vertebra.agent.acp.connection import create_memory_acp_pair
-from vertebra.agent.acp.models import ACPConfig
+from vertebra.agent.acp.models import ACPConfig, ACPContentBlock, ACPSessionUpdate
 from vertebra.agent.acp.service import ACPService
 from vertebra.agent.acp.stdio import StdioACPTransport, run_acp_stdio_server
 from vertebra.agent.acp.stdio_bridge import run_acp_stdio_bridge_async
@@ -236,11 +237,11 @@ def test_vtb_ai_bridge_first_frame_selects_acp_or_mcp() -> None:
     assert decoded["result"]["agentInfo"]["name"] == "bridge-acp"
 
 
-def test_vtb_ai_acp_connect_cli_runs_prompt_over_subprocess(
+def test_vtb_ai_send_acp_runs_prompt_over_subprocess_and_websocket(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """vtb ai acp connect invokes ACPClient against a real subprocess ACP agent and outputs JSON."""
+    """vtb ai send invokes ACPClient over --command subprocess and --url ws:// endpoints and outputs JSON."""
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[4]))
     agent_script = tmp_path / "acp_agent.py"
     agent_script.write_text(
@@ -263,11 +264,117 @@ def test_vtb_ai_acp_connect_cli_runs_prompt_over_subprocess(
         encoding="utf-8",
     )
     runner = CliRunner()
-    res = runner.invoke(cli, ["ai", "acp", "connect", f"{sys.executable} {agent_script}", "--prompt", "hi", "--json"])
+    res = runner.invoke(
+        cli,
+        ["ai", "send", "hi", "--command", f"{sys.executable} {agent_script}", "--cwd", str(tmp_path), "--json"],
+    )
     assert res.exit_code == 0, res.output
     payload = decode_json(res.output.encode("utf-8"))
     assert payload["text"] == "cli-reply"
     assert payload["result"]["stopReason"] == "end_turn"
+
+    ws_calls: dict[str, Any] = {}
+
+    class FakeWebSocketACPClient:
+        def __init__(self, url: str, *, bearer_token: str | None, timeout_s: float) -> None:
+            ws_calls["url"] = url
+            ws_calls["bearer_token"] = bearer_token
+            ws_calls["timeout_s"] = timeout_s
+
+        async def __aenter__(self) -> "FakeWebSocketACPClient":
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+        async def initialize(self) -> dict[str, Any]:
+            return {"protocolVersion": 1, "agentInfo": {"name": "ws-acp"}}
+
+        async def new_session(self, cwd: str) -> dict[str, Any]:
+            ws_calls["cwd"] = cwd
+            return {"sessionId": "sess-ws-1"}
+
+        async def prompt(self, session_id: str, message: str, *, on_update: Any = None) -> dict[str, Any]:
+            ws_calls["session_id"] = session_id
+            ws_calls["message"] = message
+            if on_update is not None:
+                on_update(
+                    ACPSessionUpdate(
+                        session_update="agent_message_chunk",
+                        content=ACPContentBlock(type="text", text="ws-reply"),
+                    )
+                )
+            return {"stopReason": "end_turn"}
+
+    send_mod = importlib.import_module("vertebra.cli.ai.send")
+    monkeypatch.setattr(
+        send_mod.ACPClient,
+        "from_websocket",
+        classmethod(
+            lambda _cls, url, *, bearer_token=None, timeout_s=30.0: FakeWebSocketACPClient(
+                url, bearer_token=bearer_token, timeout_s=timeout_s
+            )
+        ),
+    )
+    ws_res = runner.invoke(
+        cli,
+        [
+            "ai",
+            "send",
+            "hello-ws",
+            "--url",
+            "ws://127.0.0.1:8000/agent/acp",
+            "--token",
+            "test-token-placeholder",
+            "--cwd",
+            str(tmp_path),
+            "--timeout",
+            "12",
+            "--json",
+        ],
+    )
+    assert ws_res.exit_code == 0, ws_res.output
+    ws_payload = decode_json(ws_res.output.encode("utf-8"))
+    assert ws_payload["sessionId"] == "sess-ws-1"
+    assert ws_payload["text"] == "ws-reply"
+    assert ws_calls == {
+        "url": "ws://127.0.0.1:8000/agent/acp",
+        "bearer_token": "test-token-placeholder",
+        "timeout_s": 12.0,
+        "cwd": str(tmp_path.resolve()),
+        "session_id": "sess-ws-1",
+        "message": "hello-ws",
+    }
+
+
+@pytest.mark.parametrize(
+    ("args", "expected_fragment"),
+    [
+        (["ai", "send", "hi", "--command", "echo ok", "--url", "ws://127.0.0.1:8000/acp"], "mutually exclusive"),
+        (["ai", "send", "hi", "--command", "echo ok", "--app", "pkg:app"], "mutually exclusive"),
+        (["ai", "send", "hi", "--command", "echo ok", "--tenant", "acme"], "only supported for A2A"),
+        (["ai", "send", "hi", "--command", "echo ok", "--context-id", "ctx-1"], "only supported for A2A"),
+        (["ai", "send", "hi", "--command", "echo ok", "--skill-id", "ops"], "only supported for A2A"),
+        (["ai", "send", "hi", "--url", "ws://127.0.0.1:8000/acp", "--tenant", "acme"], "only supported for A2A"),
+    ],
+    ids=[
+        "command-and-url",
+        "command-and-app",
+        "command-with-tenant",
+        "command-with-context-id",
+        "command-with-skill-id",
+        "ws-url-with-tenant",
+    ],
+)
+def test_vtb_ai_send_acp_rejects_conflicting_and_a2a_only_flags(
+    args: list[str],
+    expected_fragment: str,
+) -> None:
+    """vtb ai send rejects mutually exclusive target flags and A2A-only options on ACP targets."""
+    runner = CliRunner()
+    res = runner.invoke(cli, args)
+    assert res.exit_code == 2
+    assert expected_fragment in res.output
 
 
 @pytest.mark.anyio

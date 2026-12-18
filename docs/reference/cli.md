@@ -4,7 +4,7 @@
 from vertebra.cli import cli
 ```
 
-Command-line interface (`vtb`) for running Vertebra applications, hot-reload development, frontend asset and TypeScript client generation, standalone PyApp binary builds, MCP stdio-to-HTTP bridges, and background task queue workers. See the [CLI Guide](../getting-started/cli.md) for interactive usage examples.
+Command-line interface (`vtb`) for running Vertebra applications, hot-reload development, frontend asset and TypeScript client generation, standalone PyApp binary builds, agent protocol inspection and bridging, and background task queue operations. See the [CLI Guide](../getting-started/cli.md) for interactive usage examples.
 
 ## Global Usage
 
@@ -22,7 +22,7 @@ Python-first architecture with Rust IPC primitives.
 | `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--version` | `flag` | `False` | Show the version and exit. |
 
-## Application Lifecycle & Packaging
+## Application Lifecycle & Inspection
 
 #### `vtb run`
 
@@ -40,6 +40,8 @@ vtb run [OPTIONS] [APP]
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--host` | `text` | `"127.0.0.1"` | Host to bind to |
 | `--port` | `integer` | `8000` | Port to bind to |
 | `--stream-queue-depth` | `integer` | - | Bounded per-stream response frame queue depth (minimum 1, default 64) |
@@ -69,6 +71,8 @@ vtb run [OPTIONS] [APP]
 | `--oneshot-job` | `text` | - | Execute a single registered job inside the app lifespan and exit |
 | `--payload` | `text` | - | Optional JSON payload passed to --oneshot-job |
 | `--stdio` | `flag` | `False` | Serve the app's agent protocol (ACP or MCP) over standard input/output |
+| `--bots-only` | `flag` | `False` | Run outbound Slack Socket Mode and Discord Gateway chat bot loops without binding HTTP |
+| `--bot-platform` | `choice(slack | discord)` | - | Limit --bots-only to specific chat platforms (repeatable) |
 | `--concurrency` | `integer range` | - | Concurrency limit for every worker lane without a --lane-concurrency entry |
 | `--zpages` | `flag` | `False` | Enable HTTP diagnostic Z-Pages (/taskz, /statusz, /varz, /rpcz, /brokerz) |
 | `--zpages-token` | `text` | - | Bearer token required for HTTP diagnostic Z-Pages |
@@ -93,6 +97,8 @@ vtb dev [OPTIONS] [APP]
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--host` | `text` | `"127.0.0.1"` | Host to bind to |
 | `--port` | `integer` | `8000` | Port to bind to |
 | `--stream-queue-depth` | `integer` | - | Bounded per-stream response frame queue depth (minimum 1, default 64) |
@@ -107,6 +113,7 @@ vtb dev [OPTIONS] [APP]
 | `--queues` | `text` | - | Comma-separated queue lane names for co-located workers (e.g. default,embeddings) |
 | `--lane-concurrency` | `text` | - | Comma-separated lane=limit assignments (e.g. default=4,embeddings=1) |
 | `--no-reload` | `flag` | `False` | Disable file watching and auto-reload |
+| `--no-bots` | `flag` | `False` | Disable local Socket Mode and Gateway chat bot loops |
 | `--no-banner` | `flag` | `False` | Suppress startup banner |
 | `--no-tui` | `flag` | `False` | Disable interactive TUI dashboard |
 | `--verbose` | `flag` | `False` | Enable verbose tracebacks with local variables |
@@ -137,7 +144,10 @@ vtb build [OPTIONS]
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--target` | `text` | `"frontend"` | Build target: frontend, backend, all, or platform triple (e.g. linux-x86_64, darwin-aarch64) |
+| `--target` | `text` | `"frontend"` | Build target: frontend, static, tauri, backend, all, or platform triple (e.g. linux-x86_64, darwin-aarch64) |
+| `--entry` | `text` | - | Select a configured frontend entry for --target static or --target tauri. |
+| `--api-base-url` | `text` | - | Set the static or Tauri SPA API endpoint. |
+| `--asset-base-url` | `text` | - | Set the static SPA asset base path (defaults to ./). |
 | `--profile` | `text` | `"release"` | Build profile: debug, release |
 | `--standalone` | `flag` | `False` | Assemble a relocatable standalone distribution directory |
 | `--onefile` | `flag` | `False` | Package application into a self-extracting single-file executable |
@@ -158,7 +168,7 @@ vtb build [OPTIONS]
 
 #### `vtb doctor`
 
-Run frontend, build, lockfile, Tauri, and SSR configuration diagnostics.
+Run project, build, Tauri, SSR, and optional application MCP and chat bot diagnostics.
 
 ```bash
 vtb doctor [OPTIONS]
@@ -167,14 +177,80 @@ vtb doctor [OPTIONS]
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--project-dir` | `directory` | - | Project directory to inspect (defaults to the current working directory). |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
+| `--strict` | `flag` | `False` | Treat warning-level findings as failures and exit non-zero. |
 | `--json` | `flag` | `False` | Emit the diagnostic report as JSON. |
 
-#### `vtb convert litestar`
+#### `vtb info`
 
-Convert Litestar source files or directories to native Vertebra code.
+Display application metadata, route and mount counts, and registered plugins.
 
 ```bash
-vtb convert litestar [OPTIONS] <PATH>
+vtb info [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
+| `--json` | `flag` | `False` | Emit application information as JSON. |
+
+#### `vtb routes`
+
+List application routes or compiled security posture sorted by path, method, and name.
+
+```bash
+vtb routes [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
+| `--method` | `text` | - | Filter routes by HTTP/WebSocket method (case-insensitive). |
+| `--tag` | `text` | - | Filter routes by tag (case-insensitive). |
+| `--security` | `flag` | `False` | Display compiled authentication, CSRF, and guard security posture per route. |
+| `--format` | `choice(table | tree | json)` | - | Output format: table, tree, or json (defaults to table). |
+| `--json` | `flag` | `False` | Alias for --format json. |
+
+#### `vtb schema`
+
+Export the application OpenAPI, AsyncAPI, or MCP tool specification.
+
+```bash
+vtb schema [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
+| `--type` | `choice(openapi | asyncapi | mcp)` | `"openapi"` | Specification type to emit. |
+| `--format` | `choice(json | yaml)` | `"json"` | Serialization format for the emitted specification. |
+| `--compact` | `flag` | `False` | Emit compact single-line JSON output (requires --format json). |
+| `--strict-bounds` | `flag` | `False` | Fail when any MCP tool or nested JSON Schema description exceeds character limits (--type mcp only). |
+| `--output` | `file` | - | Write the rendered specification to a UTF-8 file instead of stdout. |
+
+#### `vtb shell`
+
+Start an interactive Python shell with the resolved application loaded.
+
+```bash
+vtb shell [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
+
+#### `vtb convert`
+
+Convert existing application code to native Vertebra APIs.
+
+```bash
+vtb convert [OPTIONS] <PATH>
 ```
 
 | Argument | Type | Required | Default |
@@ -183,6 +259,7 @@ vtb convert litestar [OPTIONS] <PATH>
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
+| `--from` | `choice(litestar)` | `"litestar"` | Source framework to convert from. |
 | `--dry-run` | `flag` | `False` | Preview conversion without writing files (default when neither --in-place nor --output is specified). |
 | `--in-place`, `-i` | `flag` | `False` | Rewrite converted Python files in place. |
 | `--output`, `-o` | `path` | - | Write converted Python files into a separate output directory. |
@@ -248,21 +325,6 @@ vtb js install [OPTIONS]
 | `--registry` | `text` | - | Override the npm registry base URL. |
 | `--no-dev` | `flag` | `False` | Skip dev-dependencies during installation. |
 | `--lockfile` | `file` | - | Explicit lockfile path override. |
-
-#### `vtb js build`
-
-Build frontend assets or export a static or Tauri SPA for production.
-
-```bash
-vtb js build [OPTIONS]
-```
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--target` | `choice(assets | static | tauri)` | `"assets"` | Build assets, export a static SPA, or export a Tauri SPA. |
-| `--entry` | `text` | - | Select a configured frontend entry for the static or Tauri SPA. |
-| `--api-base-url` | `text` | - | Set the static or Tauri SPA API endpoint. |
-| `--asset-base-url` | `text` | - | Set the static SPA asset base path (defaults to ./). |
 
 #### `vtb js generate-types`
 
@@ -330,54 +392,136 @@ vtb js exec <CMD>...
 | --- | --- | --- | --- |
 | `cmd` | `text` | Yes | - |
 
-## Agent MCP & Background Workers
+## AI & Agent Protocols
 
-#### `vtb info`
+#### `vtb ai inspect`
 
-Display application metadata, route and mount counts, and registered plugins.
+Inspect local or remote MCP, A2A, ACP, and chat bot surfaces.
 
 ```bash
-vtb info [OPTIONS]
+vtb ai inspect [OPTIONS]
 ```
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--app` | `text` | - | Application import path in MODULE:ATTR format |
 | `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--json` | `flag` | `False` | Emit application information as JSON. |
+| `--url` | `text` | - | Remote MCP Streamable HTTP or A2A Agent Card URL |
+| `--only` | `choice(mcp | a2a | acp | bots)` | - | Limit inspection to one or more surfaces (repeatable or comma-separated: mcp, a2a, acp, bots) |
+| `--protocol` | `choice(auto | mcp | a2a)` | `"auto"` | Remote protocol selection for --url targets |
+| `--token` | `text` | - | Optional Bearer token for remote --url requests |
+| `--timeout` | `float` | `30.0` | Request timeout in seconds |
+| `--json` | `flag` | `False` | Emit inspection report as JSON |
 
-#### `vtb routes`
+#### `vtb ai call`
 
-List application routes sorted by path, method, and name.
+Invoke an MCP tool on a local application (in-memory) or remote Streamable HTTP server.
 
 ```bash
-vtb routes [OPTIONS]
+vtb ai call [OPTIONS] <TOOL_NAME>
 ```
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `tool_name` | `text` | Yes | - |
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--app` | `text` | - | Application import path in MODULE:ATTR format |
 | `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--method` | `text` | - | Filter routes by HTTP/WebSocket method (case-insensitive). |
-| `--tag` | `text` | - | Filter routes by tag (case-insensitive). |
-| `--format` | `choice(table | tree | json)` | - | Output format: table, tree, or json (defaults to table). |
-| `--json` | `flag` | `False` | Alias for --format json. |
+| `--url` | `text` | - | Remote MCP Streamable HTTP endpoint URL |
+| `--args` | `text` | - | JSON object of arguments passed to the tool |
+| `--token` | `text` | - | Optional Bearer token for remote --url requests |
+| `--timeout` | `float` | `30.0` | Request timeout in seconds |
+| `--json` | `flag` | `False` | Emit raw MCP tool result as JSON |
 
-#### `vtb schema`
+#### `vtb ai send`
 
-Export the application OpenAPI or AsyncAPI specification.
+Send a message to a local or remote A2A agent, or prompt an ACP agent.
 
 ```bash
-vtb schema [OPTIONS]
+vtb ai send [OPTIONS] <MESSAGE>
 ```
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `message` | `text` | Yes | - |
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--app` | `text` | - | Application import path in MODULE:ATTR format |
 | `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--type` | `choice(openapi | asyncapi)` | `"openapi"` | Specification type to emit. |
-| `--format` | `choice(json | yaml)` | `"json"` | Serialization format for the emitted specification. |
-| `--output` | `file` | - | Write the rendered specification to a UTF-8 file instead of stdout. |
+| `--url` | `text` | - | Remote A2A http(s):// or ACP ws(s):// endpoint URL |
+| `--command` | `text` | - | Local ACP subprocess command string |
+| `--tenant` | `text` | - | Optional A2A tenant identifier (sent via X-A2A-Tenant) |
+| `--context-id` | `text` | - | Optional A2A conversation context identifier |
+| `--skill-id` | `text` | - | Optional A2A skill identifier attached in message metadata |
+| `--cwd` | `text` | - | Workspace directory passed to ACP session/new |
+| `--token` | `text` | - | Optional Bearer access token for remote calls |
+| `--timeout` | `float` | `30.0` | Request timeout in seconds |
+| `--json` | `flag` | `False` | Emit raw JSON response |
+
+#### `vtb ai bridge`
+
+Bridge newline-delimited JSON-RPC 2.0 stdio to a remote MCP HTTP/SSE or ACP WebSocket URL.
+
+```bash
+vtb ai bridge [OPTIONS] <URL>
+```
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `url` | `text` | Yes | - |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--token` | `text` | - | Bearer / OAuth2 / OIDC access token |
+| `--audience` | `text` | - | Target OIDC audience URL for AsyncGcpIdTokenCache |
+| `--timeout` | `float` | `30.0` | Per-request timeout in seconds |
+
+#### `vtb ai install`
+
+Register a local or remote MCP server into Claude, Cursor, Gemini CLI, or VS Code config.
+
+```bash
+vtb ai install [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--host` | `choice(claude | cursor | gemini | vscode)` | - | **Required.** Target host application configuration format |
+| `--name` | `text` | - | Server identifier key written to host configuration |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
+| `--url` | `text` | - | Remote MCP Streamable HTTP endpoint URL to register |
+| `--command` | `text` | - | Explicit stdio command string to register |
+| `--config-path` | `file` | - | Override destination host JSON config file path |
+| `--dry-run` | `flag` | `False` | Print the proposed merged JSON configuration without modifying disk |
+
+#### `vtb ai export`
+
+Export a Vertebra application as a turnkey external workspace bundle.
+
+```bash
+vtb ai export [OPTIONS] [APP_TARGET]
+```
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `app_target` | `text` | No | - |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
+| `--target` | `choice(aistudio)` | `"aistudio"` | Target external AI build platform |
+| `--runtime` | `choice(python | web)` | `"web"` | Target Google AI Studio Build runtime (python for Python 3.12+, web for Node 22 + React + Vite) |
+| `--out` | `path` | - | **Required.** Destination directory path or .zip archive path |
+| `--mocks`, `--no-mocks` | `flag` | `True` | Include deterministic JSON Schema-derived tool mock fixtures |
+| `--force` | `flag` | `False` | Allow writing into an existing non-empty directory or overwriting an existing .zip archive |
+| `--name` | `text` | - | Override the exported application display name |
+| `--description` | `text` | - | Override the exported application description |
+| `--json` | `flag` | `False` | Emit export summary as JSON |
 
 #### `vtb ai models list`
 
@@ -448,282 +592,7 @@ vtb ai models warm [OPTIONS] <MODEL>
 | `--shm` | `flag` | `False` | Map verified model artifacts into /dev/shm (1x RAM across workers) |
 | `--cache-dir` | `path` | - | Local model cache directory |
 
-#### `vtb ai mcp list-tools`
-
-List MCP tools registered on the discovered application.
-
-```bash
-vtb ai mcp list-tools [OPTIONS]
-```
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--json` | `flag` | `False` | Emit tool descriptors as JSON |
-
-#### `vtb ai mcp list-resources`
-
-List MCP resources registered on the discovered application.
-
-```bash
-vtb ai mcp list-resources [OPTIONS]
-```
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--json` | `flag` | `False` | Emit resource descriptors as JSON |
-
-#### `vtb ai mcp list-skills`
-
-List MCP skill packages registered on the discovered application.
-
-```bash
-vtb ai mcp list-skills [OPTIONS]
-```
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--json` | `flag` | `False` | Emit skill descriptors as JSON |
-
-#### `vtb ai mcp export-tool-spec`
-
-Export registered MCP tool specifications as JSON.
-
-```bash
-vtb ai mcp export-tool-spec [OPTIONS]
-```
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--compact` | `flag` | `False` | Emit compact single-line JSON output |
-| `--strict-bounds` | `flag` | `False` | Fail when any tool or nested JSON Schema description exceeds default character limits |
-| `--output` | `file` | - | Write exported specification to a file instead of stdout |
-
-#### `vtb ai mcp validate`
-
-Validate MCP deployment readiness (OAuth RFC 9728, schemas, bounds, annotations, and UI links).
-
-```bash
-vtb ai mcp validate [OPTIONS]
-```
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--json` | `flag` | `False` | Emit readiness report as JSON |
-| `--strict` | `flag` | `False` | Treat readiness warnings as validation failures |
-
-#### `vtb ai mcp inspect`
-
-Inspect a local MCP app (in-memory) or remote MCP server URL for capabilities, tools, resources, and prompts.
-
-```bash
-vtb ai mcp inspect [OPTIONS]
-```
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--url` | `text` | - | Remote MCP Streamable HTTP endpoint URL |
-| `--token` | `text` | - | Optional Bearer token for remote --url requests |
-| `--timeout` | `float` | `30.0` | Request timeout in seconds |
-| `--json` | `flag` | `False` | Emit inspection report as JSON |
-
-#### `vtb ai mcp call`
-
-Invoke an MCP tool on a local application (in-memory) or remote Streamable HTTP server.
-
-```bash
-vtb ai mcp call [OPTIONS] <TOOL_NAME>
-```
-
-| Argument | Type | Required | Default |
-| --- | --- | --- | --- |
-| `tool_name` | `text` | Yes | - |
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--url` | `text` | - | Remote MCP Streamable HTTP endpoint URL |
-| `--args` | `text` | - | JSON object of arguments passed to the tool |
-| `--token` | `text` | - | Optional Bearer token for remote --url requests |
-| `--timeout` | `float` | `30.0` | Request timeout in seconds |
-| `--json` | `flag` | `False` | Emit raw MCP tool result as JSON |
-
-#### `vtb ai mcp install`
-
-Register a local or remote MCP server into Claude, Cursor, Gemini CLI, or VS Code config.
-
-```bash
-vtb ai mcp install [OPTIONS]
-```
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--host` | `choice(claude | cursor | gemini | vscode)` | - | **Required.** Target host application configuration format |
-| `--name` | `text` | - | Server identifier key written to host configuration |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--url` | `text` | - | Remote MCP Streamable HTTP endpoint URL to register |
-| `--command` | `text` | - | Explicit stdio command string to register |
-| `--config-path` | `file` | - | Override destination host JSON config file path |
-| `--dry-run` | `flag` | `False` | Print the proposed merged JSON configuration without modifying disk |
-
-#### `vtb ai a2a card`
-
-Inspect an A2A 1.0 Agent Card from a local application or remote URL.
-
-```bash
-vtb ai a2a card [OPTIONS]
-```
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--url` | `text` | - | Remote A2A server base URL or direct Agent Card JSON URL |
-| `--json` | `flag` | `False` | Emit raw Agent Card JSON |
-| `--timeout` | `float` | `30.0` | HTTP request timeout in seconds for --url |
-
-#### `vtb ai a2a send`
-
-Send a text message to a local or remote A2A 1.0 agent via SendMessage.
-
-```bash
-vtb ai a2a send [OPTIONS] <MESSAGE>
-```
-
-| Argument | Type | Required | Default |
-| --- | --- | --- | --- |
-| `message` | `text` | Yes | - |
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--url` | `text` | - | Remote A2A 1.0 JSON-RPC endpoint URL |
-| `--tenant` | `text` | - | Optional A2A tenant identifier (sent via X-A2A-Tenant) |
-| `--token` | `text` | - | Optional Bearer access token for remote calls |
-| `--context-id` | `text` | - | Optional conversation context identifier |
-| `--skill-id` | `text` | - | Optional skill identifier attached in message metadata |
-| `--json` | `flag` | `False` | Emit raw JSON response |
-| `--timeout` | `float` | `30.0` | HTTP request timeout in seconds for --url |
-
-#### `vtb ai acp connect`
-
-Connect to a local subprocess command or remote ws(s):// ACP endpoint and run one prompt.
-
-```bash
-vtb ai acp connect [OPTIONS] <TARGET>
-```
-
-| Argument | Type | Required | Default |
-| --- | --- | --- | --- |
-| `target` | `text` | Yes | - |
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--prompt` | `text` | - | **Required.** Prompt text to send to the ACP agent |
-| `--cwd` | `directory` | `"."` | Workspace directory passed to session/new |
-| `--token` | `text` | - | Optional Bearer token for ws:// or wss:// targets |
-| `--timeout` | `float` | `300.0` | Per-request timeout in seconds |
-| `--json` | `flag` | `False` | Emit streamed updates and final result as JSON |
-
-#### `vtb ai bot inspect`
-
-Inspect configured Slack, Discord, and Google Chat bot adapters on the application.
-
-```bash
-vtb ai bot inspect [OPTIONS]
-```
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--json` | `flag` | `False` | Emit configured bot adapters as JSON |
-
-#### `vtb ai bot verify`
-
-Verify configured chat bot credentials, signing keys, and webhook handling.
-
-```bash
-vtb ai bot verify [OPTIONS]
-```
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--platform` | `choice(slack | discord | gchat)` | - | Verify only adapters matching the specified chat platform |
-| `--dry-run` | `flag` | `False` | Run an in-process webhook verification check against each adapter |
-| `--json` | `flag` | `False` | Emit verification results as JSON |
-
-#### `vtb ai bot dev`
-
-Start local Socket Mode or Gateway development loops for configured chat bots.
-
-```bash
-vtb ai bot dev [OPTIONS]
-```
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--platform` | `choice(slack | discord)` | - | Run local dev loop only for the specified chat platform |
-
-#### `vtb ai bridge`
-
-Bridge newline-delimited JSON-RPC 2.0 stdio to a remote MCP HTTP/SSE or ACP WebSocket URL.
-
-```bash
-vtb ai bridge [OPTIONS] <URL>
-```
-
-| Argument | Type | Required | Default |
-| --- | --- | --- | --- |
-| `url` | `text` | Yes | - |
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--token` | `text` | - | Bearer / OAuth2 / OIDC access token |
-| `--audience` | `text` | - | Target OIDC audience URL for AsyncGcpIdTokenCache |
-| `--timeout` | `float` | `30.0` | Per-request timeout in seconds |
-
-#### `vtb ai export aistudio`
-
-Export a Vertebra application as a Google AI Studio Build directory or .zip bundle.
-
-```bash
-vtb ai export aistudio [OPTIONS] [APP_TARGET]
-```
-
-| Argument | Type | Required | Default |
-| --- | --- | --- | --- |
-| `app_target` | `text` | No | - |
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--runtime` | `choice(python | web)` | `"web"` | Target Google AI Studio Build runtime (python for Python 3.12+, web for Node 22 + React + Vite) |
-| `--out` | `path` | - | **Required.** Destination directory path or .zip archive path |
-| `--mocks`, `--no-mocks` | `flag` | `True` | Include deterministic JSON Schema-derived tool mock fixtures |
-| `--force` | `flag` | `False` | Allow writing into an existing non-empty directory or overwriting an existing .zip archive |
-| `--name` | `text` | - | Override the exported application display name |
-| `--description` | `text` | - | Override the exported application description |
-| `--json` | `flag` | `False` | Emit export summary as JSON |
+## Background Queues
 
 #### `vtb queues status`
 
@@ -742,7 +611,7 @@ vtb queues status [OPTIONS]
 
 #### `vtb queues list`
 
-List queued, running, and terminal tasks with optional filtering.
+List queued, running, terminal, or dead-letter queue tasks.
 
 ```bash
 vtb queues list [OPTIONS]
@@ -759,6 +628,7 @@ vtb queues list [OPTIONS]
 | `--key` | `text` | - | Filter tasks by idempotency or uniqueness key. |
 | `--limit` | `integer` | `50` | Maximum number of tasks to list. |
 | `--offset` | `integer` | `0` | Pagination offset. |
+| `--dlq` | `flag` | `False` | List dead-letter queue entries instead of active tasks. |
 | `--json` | `flag` | `False` | Emit task listing as JSON. |
 
 #### `vtb queues inspect`
@@ -801,7 +671,7 @@ vtb queues cancel [OPTIONS] <TASK_ID>
 
 #### `vtb queues retry`
 
-Retry a dead-lettered, failed, cancelled, or expired task.
+Retry a failed, cancelled, or expired task, or replay a dead-letter entry with --dlq.
 
 ```bash
 vtb queues retry [OPTIONS] <TASK_ID>
@@ -815,40 +685,8 @@ vtb queues retry [OPTIONS] <TASK_ID>
 | --- | --- | --- | --- |
 | `--app` | `text` | - | Application import path in MODULE:ATTR format |
 | `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
+| `--dlq` | `flag` | `False` | Replay a dead-letter entry by DLQ ID instead of retrying an active task. |
 | `--json` | `flag` | `False` | Emit re-enqueued envelope as JSON. |
-
-#### `vtb queues dlq`
-
-List dead-letter queue entries.
-
-```bash
-vtb queues dlq [OPTIONS]
-```
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--limit` | `integer` | `100` | Maximum dead-letter entries to list. |
-| `--json` | `flag` | `False` | Emit dead-letter entries as JSON. |
-
-#### `vtb queues replay-dlq`
-
-Replay a dead-letter queue entry back onto its active lane.
-
-```bash
-vtb queues replay-dlq [OPTIONS] <DLQ_ID>
-```
-
-| Argument | Type | Required | Default |
-| --- | --- | --- | --- |
-| `dlq_id` | `text` | Yes | - |
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--json` | `flag` | `False` | Emit replayed envelope as JSON. |
 
 #### `vtb queues purge`
 
@@ -865,67 +703,3 @@ vtb queues purge [OPTIONS]
 | `--older-than` | `float` | - | Purge terminal tasks older than this many seconds. |
 | `--limit` | `integer` | - | Maximum number of terminal tasks to purge. |
 | `--json` | `flag` | `False` | Emit purge count as JSON. |
-
-#### `vtb security routes`
-
-Display the compiled security posture of every registered application route.
-
-```bash
-vtb security routes [OPTIONS]
-```
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--json` | `flag` | `False` | Emit route security posture as JSON. |
-
-#### `vtb flask routes`
-
-List URL routes registered on the resolved Flask application.
-
-```bash
-vtb flask routes [OPTIONS]
-```
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--method` | `text` | - | Filter routes by HTTP/WebSocket method (case-insensitive). |
-| `--format` | `choice(table | tree | json)` | - | Output format: table, tree, or json (defaults to table). |
-| `--json` | `flag` | `False` | Alias for --format json. |
-
-#### `vtb flask shell`
-
-Start an interactive Python shell inside the Flask application context.
-
-```bash
-vtb flask shell [OPTIONS]
-```
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-
-#### `vtb flask run`
-
-Run the resolved Flask application on the Vertebra server.
-
-```bash
-vtb flask run [OPTIONS] [APP]
-```
-
-| Argument | Type | Required | Default |
-| --- | --- | --- | --- |
-| `app` | `text` | No | - |
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `-H`, `--host` | `text` | `"127.0.0.1"` | Host to bind to. |
-| `-p`, `--port` | `integer` | `8000` | Port to bind to. |
-| `-W`, `--workers` | `integer` | - | Number of worker processes. |
-| `--no-banner` | `flag` | `False` | Disable startup banner. |

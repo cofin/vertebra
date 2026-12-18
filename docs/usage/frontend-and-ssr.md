@@ -23,7 +23,7 @@ result = bundler.build()
 Or run it from the CLI:
 
 ```bash
-vtb js build
+vtb build
 ```
 
 ### Frontend root & HTML shell customization
@@ -57,7 +57,7 @@ Static and Tauri builds put `<frontend_root>/node_modules` first on the Bun
 `NODE_PATH`, so sources outside `frontend_root` resolve frontend packages when no
 closer `node_modules/` provides them; no `NODE_PATH` configuration is needed.
 
-Static SPA exports (`vtb js build --target static`) generate `index.html` using:
+Static SPA exports (`vtb build --target static`) generate `index.html` using:
 
 - `title`: document `<title>` in the generated shell (default `"Vertebra"`).
 - `root_id` (or `root-id`): mount container element ID (`<div id="...">`, default `"app"`).
@@ -149,7 +149,7 @@ app = Vertebra(
 `directories` are searched in order and the first match wins. Add another
 plugin instance for each extra prefix.
 
-To serve the output of `vtb js build --target static`, point `SPAPlugin` at the
+To serve the output of `vtb build --target static`, point `SPAPlugin` at the
 build directory and list the prefixes your API owns in `exclude_prefixes`:
 
 ```python
@@ -337,7 +337,7 @@ To serve a production build at the same prefix, build the graph and launch
 the application with the same policy.
 
 ```bash
-vtb js build --target static --asset-base-url /lab/
+vtb build --target static --asset-base-url /lab/
 vtb run main:app
 ```
 

@@ -6,11 +6,16 @@ vertebra.framework.Vertebra and registered host-framework adapters with automati
 opt-attribute handler discovery.
 """
 
+import asyncio
+import contextlib
 import importlib.metadata
+import logging
+import os
 import threading
 from collections.abc import AsyncIterable, Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
+import anyio
 import msgspec
 
 from vertebra._vertebra import Request
@@ -42,6 +47,7 @@ from vertebra.framework.config import AppConfig
 from vertebra.framework.di import Provider
 from vertebra.framework.plugins import InitPlugin, ReceiveRoutePlugin
 from vertebra.framework.routing.router import Route
+from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -66,6 +72,8 @@ _HOST_ADAPTERS_LOCK = threading.Lock()
 _HOST_ADAPTERS: dict[str, HostAdapter] = {}
 _HOST_ADAPTER_EPS_LOCK = threading.Lock()
 _HOST_ADAPTER_LOADED_GROUPS: set[str] = set()
+
+logger = logging.getLogger(__name__)
 
 
 def register_host_adapter(module_prefix: str, adapter: Callable[["AgentPlugin", Any], Any]) -> None:
@@ -288,9 +296,58 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             )
         else:
             self.bot_router = self.config.bot_router
+        self._bot_loop_tasks: list[asyncio.Task[None]] = []
+        self._bot_loop_stop_event: anyio.Event | None = None
+
+    async def start_bot_loops(self) -> None:
+        """Start enabled chat bot dev loops when ``VERTEBRA_BOT_LOOPS`` is active."""
+        if not self.bots or self.bot_router is None:
+            return
+        raw_env = os.environ.get("VERTEBRA_BOT_LOOPS", "").strip()
+        if not raw_env or raw_env.lower() in {"0", "false", "no", "off"}:
+            return
+
+        normalized = raw_env.lower()
+        run_all = normalized in {"1", "true", "yes", "on", "all"}
+        requested_platforms = (
+            set() if run_all else {item.strip().lower() for item in raw_env.split(",") if item.strip()}
+        )
+
+        runnable: list[BotAdapter] = []
+        for adapter in self.bots:
+            if not bool(getattr(adapter, "dev_loop_supported", False)):
+                continue
+            if run_all or adapter.platform in requested_platforms:
+                runnable.append(adapter)
+        if not runnable:
+            return
+
+        if self._bot_loop_tasks:
+            self._bot_loop_tasks = [task for task in self._bot_loop_tasks if not task.done()]
+        if self._bot_loop_tasks:
+            return
+
+        stop_event = anyio.Event()
+        self._bot_loop_stop_event = stop_event
+        router = self.bot_router
+        for adapter in runnable:
+            task = asyncio.create_task(_run_bot_loop_task(adapter, router, stop_event))
+            self._bot_loop_tasks.append(task)
 
     async def aclose(self) -> None:
         """Close configured chat bot adapters, shared stores, live bridge, and bot router."""
+        if self._bot_loop_stop_event is not None:
+            self._bot_loop_stop_event.set()
+        tasks = list(self._bot_loop_tasks)
+        self._bot_loop_tasks.clear()
+        if tasks:
+            with anyio.CancelScope(shield=True):
+                for task in tasks:
+                    task.cancel()
+                for task in tasks:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+        self._bot_loop_stop_event = None
         for adapter in self.bots:
             await aclose_quietly(adapter)
         await aclose_quietly(self.bot_router)
@@ -438,6 +495,8 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                 app_config.on_shutdown.append(self.runtime.aclose)
             if self.aclose not in app_config.on_shutdown:
                 app_config.on_shutdown.append(self.aclose)
+            if self.bots and self.start_bot_loops not in app_config.on_startup:
+                app_config.on_startup.append(self.start_bot_loops)
 
             return app_config
 
@@ -484,9 +543,9 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             if self.mcp_service is not None:
                 self.mcp_service.validate()
 
+        startup = getattr(app_config, "on_startup", None)
         shutdown = getattr(app_config, "on_shutdown", None)
         if self.mcp_service is not None:
-            startup = getattr(app_config, "on_startup", None)
             if self.mcp_server is not None and self.mcp_server.has_lifespan:
                 if isinstance(startup, list) and self.mcp_server.startup not in startup:
                     startup.append(self.mcp_server.startup)
@@ -494,6 +553,8 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                     shutdown.append(self.mcp_server.shutdown)
             elif isinstance(shutdown, list) and self.mcp_service.aclose not in shutdown:
                 shutdown.append(self.mcp_service.aclose)
+        if self.bots and isinstance(startup, list) and self.start_bot_loops not in startup:
+            startup.append(self.start_bot_loops)
         if isinstance(shutdown, list):
             if self.chat_controller.aclose not in shutdown:
                 shutdown.append(self.chat_controller.aclose)
@@ -578,6 +639,8 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
 
         if not any(mounted is app for mounted in self._runtime_shutdown_apps):
             self._runtime_shutdown_apps.append(app)
+            if self.bots and self.start_bot_loops not in app._startup_hooks:
+                app.on_startup(self.start_bot_loops)
             if self.chat_controller.aclose not in app._shutdown_hooks:
                 app.on_shutdown(self.chat_controller.aclose)
             if self.runtime.aclose not in app._shutdown_hooks:
@@ -669,6 +732,23 @@ def _make_bot_webhook_handler(
         return (resp.status_code, resp.headers, resp.body)
 
     return _bot_endpoint
+
+
+async def _run_bot_loop_task(
+    adapter: BotAdapter,
+    router: BotRouter,
+    stop_event: anyio.Event,
+) -> None:
+    try:
+        await adapter.run_dev_loop(router, stop_event=stop_event)
+    except MissingDependencyError as exc:
+        logger.warning(
+            "Skipping bot dev loop for %s (%s): %s %s",
+            adapter.platform,
+            adapter.webhook_path,
+            exc,
+            exc.hint,
+        )
 
 
 def _advertise_confirmation_endpoint(config: MCPConfig, agent_base_path: str) -> MCPConfig:

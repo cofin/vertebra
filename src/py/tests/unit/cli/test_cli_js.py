@@ -12,7 +12,7 @@ from vertebra.build.tauri import TauriConfig, TauriTargetPlan
 from vertebra.build.testrunner import JsTestSuiteOutcome
 from vertebra.build.typecheck import TypecheckConfig, TypecheckResult
 from vertebra.cli import cli
-from vertebra.cli.js import _parse_package_name
+from vertebra.cli.js import _parse_package_name, js
 
 
 @pytest.fixture
@@ -29,14 +29,21 @@ def test_js_group_exists(runner: CliRunner) -> None:
 
 @pytest.mark.parametrize(
     "subcmd",
-    ["add", "remove", "list", "install", "build", "generate-types", "typecheck", "test", "exec"],
-    ids=["add", "remove", "list", "install", "build", "generate-types", "typecheck", "test", "exec"],
+    ["add", "remove", "list", "install", "generate-types", "typecheck", "test", "exec"],
+    ids=["add", "remove", "list", "install", "generate-types", "typecheck", "test", "exec"],
 )
 def test_js_group_has_expected_subcommands(runner: CliRunner, subcmd: str) -> None:
     """Verify the JS group has all expected frontend subcommands."""
     result = runner.invoke(cli, ["js", "--help"])
     assert result.exit_code == 0, result.output
     assert subcmd in result.output, f"Expected subcommand {subcmd!r} in js --help"
+
+
+def test_js_build_subcommand_removed(runner: CliRunner) -> None:
+    """Verify ``vtb js build`` is no longer a registered subcommand of ``vtb js``."""
+    assert "build" not in js.commands
+    result = runner.invoke(cli, ["js", "build", "--help"])
+    assert result.exit_code != 0
 
 
 def test_js_group_add_help(runner: CliRunner) -> None:
@@ -269,16 +276,65 @@ def test_js_install_forwards_flags_to_npm_installer(
     }
 
 
-def test_js_build_tauri_target_and_validation(
+@pytest.mark.parametrize(
+    ("args", "expected_message"),
+    [
+        (
+            ["--target", "tauri", "--asset-base-url", "/cdn/"],
+            "--asset-base-url cannot be overridden with --target tauri",
+        ),
+        (
+            ["--target", "frontend", "--entry", "src/main.ts"],
+            "--entry, --api-base-url, and --asset-base-url require --target static or --target tauri",
+        ),
+        (
+            ["--api-base-url", "https://api.example.com"],
+            "--entry, --api-base-url, and --asset-base-url require --target static or --target tauri",
+        ),
+        (
+            ["--target", "static", "--standalone"],
+            "--target static and --target tauri cannot be combined with --standalone, --onefile, or --tauri-sidecar",
+        ),
+        (
+            ["--target", "tauri", "--onefile"],
+            "--target static and --target tauri cannot be combined with --standalone, --onefile, or --tauri-sidecar",
+        ),
+        (
+            ["--target", "static", "--standalone", "--onefile", "--tauri-sidecar"],
+            "--target static and --target tauri cannot be combined with --standalone, --onefile, or --tauri-sidecar",
+        ),
+    ],
+    ids=[
+        "tauri_asset_base_url",
+        "frontend_entry",
+        "default_target_api_base_url",
+        "static_standalone",
+        "tauri_onefile",
+        "static_tauri_sidecar",
+    ],
+)
+def test_build_spa_target_validation(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+    expected_message: str,
+) -> None:
+    """Verify ``vtb build`` validates SPA target and packaging flag combinations."""
+    monkeypatch.chdir(tmp_path)
+    res = runner.invoke(cli, ["build", *args])
+    assert res.exit_code != 0
+    normalized_output = " ".join(res.output.split())
+    assert expected_message in normalized_output
+
+
+def test_build_tauri_target_delegates_to_export_tauri_spa(
     runner: CliRunner,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify ``vtb js build --target tauri`` delegates to export_tauri_spa and rejects --asset-base-url."""
+    """Verify ``vtb build --target tauri`` delegates to export_tauri_spa."""
     monkeypatch.chdir(tmp_path)
-    bad_res = runner.invoke(cli, ["js", "build", "--target", "tauri", "--asset-base-url", "/cdn/"])
-    assert bad_res.exit_code != 0
-
     captured: dict[str, object] = {}
 
     def fake_export(
@@ -297,16 +353,65 @@ def test_js_build_tauri_target_and_validation(
             frontend_dist=project_dir / "native-dist",
         )
 
-    monkeypatch.setattr("vertebra.cli.js.export_tauri_spa", fake_export)
+    monkeypatch.setattr("vertebra.cli.build.export_tauri_spa", fake_export)
     res = runner.invoke(
         cli,
-        ["js", "build", "--target", "tauri", "--entry", "src/main.ts", "--api-base-url", "https://api.example.com"],
+        ["build", "--target", "tauri", "--entry", "src/main.ts", "--api-base-url", "https://api.example.com"],
     )
     assert res.exit_code == 0, res.output
     assert captured["project_dir"] == tmp_path
     assert isinstance(captured["tauri_config"], TauriConfig)
     assert captured["entry"] == "src/main.ts"
     assert captured["api_base_url"] == "https://api.example.com"
+
+
+def test_build_static_target_delegates_to_build_static(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``vtb build --target static`` delegates to BuildOrchestrator.build_static."""
+    monkeypatch.chdir(tmp_path)
+    captured: dict[str, object] = {}
+
+    class FakeOrchestrator:
+        def __init__(self, project_dir: Path) -> None:
+            captured["project_dir"] = project_dir
+
+        def build_static(
+            self,
+            *,
+            entry: str | None = None,
+            api_base_url: str | None = None,
+            asset_base_url: str | None = None,
+        ) -> Path:
+            captured["entry"] = entry
+            captured["api_base_url"] = api_base_url
+            captured["asset_base_url"] = asset_base_url
+            return tmp_path / "dist"
+
+    monkeypatch.setattr("vertebra.cli.build.BuildOrchestrator", FakeOrchestrator)
+    res = runner.invoke(
+        cli,
+        [
+            "build",
+            "--target",
+            "static",
+            "--entry",
+            "src/app.ts",
+            "--api-base-url",
+            "https://api.example.com",
+            "--asset-base-url",
+            "/assets/",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert captured == {
+        "project_dir": tmp_path,
+        "entry": "src/app.ts",
+        "api_base_url": "https://api.example.com",
+        "asset_base_url": "/assets/",
+    }
 
 
 def test_js_typecheck_command_streams_output_and_exit_code(

@@ -1,4 +1,4 @@
-"""Unit tests for co-located WorkerRunner in vtb run / vtb dev and vtb workers run --oneshot."""
+"""Unit tests for co-located WorkerRunner in vtb run / vtb dev and vtb run --oneshot-job."""
 
 import asyncio
 import socket
@@ -184,7 +184,7 @@ def test_vtb_workers_run_oneshot_with_payload(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify vtb workers run app:app --oneshot <job> --payload <json> executes job and exits 0."""
+    """Verify vtb run app:app --oneshot-job <job> --payload <json> executes job and exits 0."""
     received_payloads: list[Any] = []
 
     class DummyApp:

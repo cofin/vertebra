@@ -17,20 +17,25 @@ from vertebra.build.packaging.standalone import (
     _format_freethreaded_sdist_warning,
     detect_freethreaded_sdist_packages,
 )
+from vertebra.build.tauri import TauriConfig, export_tauri_spa
+from vertebra.cli.errors import CLIError
 from vertebra.cli.theme import console
 from vertebra.typing import MissingDependencyError
 
 __all__ = ("build",)
 
-_SCOPE_TARGETS: frozenset[str] = frozenset({"frontend", "backend", "all"})
+_SCOPE_TARGETS: frozenset[str] = frozenset({"frontend", "static", "tauri", "backend", "all"})
 
 
 @click.command()
 @click.option(
     "--target",
     default="frontend",
-    help="Build target: frontend, backend, all, or platform triple (e.g. linux-x86_64, darwin-aarch64)",
+    help="Build target: frontend, static, tauri, backend, all, or platform triple (e.g. linux-x86_64, darwin-aarch64)",
 )
+@click.option("--entry", help="Select a configured frontend entry for --target static or --target tauri.")
+@click.option("--api-base-url", help="Set the static or Tauri SPA API endpoint.")
+@click.option("--asset-base-url", help="Set the static SPA asset base path (defaults to ./).")
 @click.option("--profile", default="release", help="Build profile: debug, release")
 @click.option(
     "--standalone",
@@ -111,6 +116,9 @@ _SCOPE_TARGETS: frozenset[str] = frozenset({"frontend", "backend", "all"})
 )
 def build(
     target: str,
+    entry: str | None,
+    api_base_url: str | None,
+    asset_base_url: str | None,
     profile: str,
     standalone: bool,
     onefile: bool,
@@ -135,6 +143,16 @@ def build(
     sidecar_inputs = (runtime_archive, runtime_sha256, wheelhouse, requirements_lock, server_sha256)
     if entry_kind is not None and not tauri_sidecar:
         raise click.ClickException("--entry-kind requires --tauri-sidecar")
+    if target in {"static", "tauri"} and (standalone or onefile or tauri_sidecar):
+        raise CLIError(
+            "--target static and --target tauri cannot be combined with --standalone, --onefile, or --tauri-sidecar"
+        )
+    if any(value is not None for value in (entry, api_base_url, asset_base_url)) and (
+        target not in {"static", "tauri"} or standalone or onefile or tauri_sidecar
+    ):
+        raise CLIError("--entry, --api-base-url, and --asset-base-url require --target static or --target tauri")
+    if target == "tauri" and asset_base_url is not None:
+        raise CLIError("--asset-base-url cannot be overridden with --target tauri (Tauri requires './')")
     if tauri_sidecar:
         if not standalone or not onefile:
             raise click.ClickException("--tauri-sidecar requires --standalone --onefile")
@@ -189,6 +207,35 @@ def build(
         return
     if any(value is not None for value in sidecar_inputs):
         raise click.ClickException("Offline runtime inputs require --tauri-sidecar")
+
+    if target == "tauri":
+        try:
+            tauri_cfg = TauriConfig.load(resolved_project) or TauriConfig()
+            with console.status("Exporting Tauri SPA…"):
+                plan = export_tauri_spa(
+                    resolved_project,
+                    tauri_config=tauri_cfg,
+                    entry=entry,
+                    api_base_url=api_base_url,
+                )
+        except Exception as exc:
+            raise CLIError(f"Build failed: {exc}") from exc
+        console.success(f"Tauri SPA exported to {plan.frontend_dist}")
+        return
+
+    if target == "static":
+        try:
+            orchestrator = BuildOrchestrator(resolved_project)
+            with console.status("Exporting static SPA…"):
+                out = orchestrator.build_static(
+                    entry=entry,
+                    api_base_url=api_base_url,
+                    asset_base_url=asset_base_url,
+                )
+        except Exception as exc:
+            raise CLIError(f"Build failed: {exc}") from exc
+        console.success(f"Static SPA exported to {out}")
+        return
 
     if standalone or onefile or target not in _SCOPE_TARGETS:
         platform_spec = None if target in _SCOPE_TARGETS else target

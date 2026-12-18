@@ -18,11 +18,9 @@ if TYPE_CHECKING:
 __all__ = (
     "queues",
     "queues_cancel",
-    "queues_dlq",
     "queues_inspect",
     "queues_list",
     "queues_purge",
-    "queues_replay_dlq",
     "queues_retry",
     "queues_status",
 )
@@ -63,6 +61,7 @@ def queues_status(
 @click.option("--key", "key_filter", default=None, help="Filter tasks by idempotency or uniqueness key.")
 @click.option("--limit", type=int, default=50, show_default=True, help="Maximum number of tasks to list.")
 @click.option("--offset", type=int, default=0, show_default=True, help="Pagination offset.")
+@click.option("--dlq", is_flag=True, default=False, help="List dead-letter queue entries instead of active tasks.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit task listing as JSON.")
 def queues_list(
     env: VertebraEnv,
@@ -73,9 +72,26 @@ def queues_list(
     key_filter: str | None,
     limit: int,
     offset: int,
+    dlq: bool,
     as_json: bool,
 ) -> None:
-    """List queued, running, and terminal tasks with optional filtering."""
+    """List queued, running, terminal, or dead-letter queue tasks."""
+    if dlq:
+        if status_filter is not None:
+            raise click.UsageError("--status cannot be combined with --dlq")
+        entries = _run_queue_action(env.app, lambda service: service.list_dlq(limit=limit))
+        if as_json:
+            click.echo(format_json([_dlq_entry_dict(entry) for entry in entries]))
+            return
+        if not entries:
+            click.echo("Dead-letter queue is empty.")
+            return
+        for entry in entries:
+            click.echo(
+                f"  {entry.dlq_id}  task={entry.envelope.task_id}  name={entry.envelope.task_name}  "
+                f"error={entry.error_type}: {entry.error_message}"
+            )
+        return
     page = _run_queue_action(
         env.app,
         lambda service: service.list_tasks(
@@ -183,13 +199,30 @@ def queues_cancel(
 @queues.command("retry")
 @click.argument("task_id")
 @app_options
+@click.option(
+    "--dlq",
+    is_flag=True,
+    default=False,
+    help="Replay a dead-letter entry by DLQ ID instead of retrying an active task.",
+)
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit re-enqueued envelope as JSON.")
 def queues_retry(
     task_id: str,
     env: VertebraEnv,
+    dlq: bool,
     as_json: bool,
 ) -> None:
-    """Retry a dead-lettered, failed, cancelled, or expired task."""
+    """Retry a failed, cancelled, or expired task, or replay a dead-letter entry with --dlq."""
+    if dlq:
+        replayed = _run_queue_action(env.app, lambda service: service.replay_dlq(task_id))
+        if replayed is None:
+            msg = f"DLQ entry {task_id!r} not found"
+            raise click.ClickException(msg)
+        if as_json:
+            click.echo(format_json(msgspec.structs.asdict(replayed)))
+            return
+        click.echo(f"Replayed DLQ entry {task_id} -> task {replayed.task_id} ({replayed.task_name})")
+        return
     replayed = _run_queue_action(env.app, lambda service: service.retry_task(task_id))
     if replayed is None:
         msg = f"Task {task_id!r} could not be retried"
@@ -198,50 +231,6 @@ def queues_retry(
         click.echo(format_json(msgspec.structs.asdict(replayed)))
         return
     click.echo(f"Retried task {replayed.task_id} ({replayed.task_name}) on lane {replayed.lane}")
-
-
-@queues.command("dlq")
-@app_options
-@click.option("--limit", type=int, default=100, show_default=True, help="Maximum dead-letter entries to list.")
-@click.option("--json", "as_json", is_flag=True, default=False, help="Emit dead-letter entries as JSON.")
-def queues_dlq(
-    env: VertebraEnv,
-    limit: int,
-    as_json: bool,
-) -> None:
-    """List dead-letter queue entries."""
-    entries = _run_queue_action(env.app, lambda service: service.list_dlq(limit=limit))
-    if as_json:
-        click.echo(format_json([_dlq_entry_dict(entry) for entry in entries]))
-        return
-    if not entries:
-        click.echo("Dead-letter queue is empty.")
-        return
-    for entry in entries:
-        click.echo(
-            f"  {entry.dlq_id}  task={entry.envelope.task_id}  name={entry.envelope.task_name}  "
-            f"error={entry.error_type}: {entry.error_message}"
-        )
-
-
-@queues.command("replay-dlq")
-@click.argument("dlq_id")
-@app_options
-@click.option("--json", "as_json", is_flag=True, default=False, help="Emit replayed envelope as JSON.")
-def queues_replay_dlq(
-    dlq_id: str,
-    env: VertebraEnv,
-    as_json: bool,
-) -> None:
-    """Replay a dead-letter queue entry back onto its active lane."""
-    replayed = _run_queue_action(env.app, lambda service: service.replay_dlq(dlq_id))
-    if replayed is None:
-        msg = f"DLQ entry {dlq_id!r} not found"
-        raise click.ClickException(msg)
-    if as_json:
-        click.echo(format_json(msgspec.structs.asdict(replayed)))
-        return
-    click.echo(f"Replayed DLQ entry {dlq_id} -> task {replayed.task_id} ({replayed.task_name})")
 
 
 @queues.command("purge")

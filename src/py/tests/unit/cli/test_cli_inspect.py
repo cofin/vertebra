@@ -91,11 +91,11 @@ def runner() -> CliRunner:
 
 @pytest.mark.parametrize(
     "command_name",
-    ["info", "routes", "schema"],
-    ids=["info", "routes", "schema"],
+    ["info", "routes", "schema", "shell"],
+    ids=["info", "routes", "schema", "shell"],
 )
 def test_cli_help_lists_inspect_commands(runner: CliRunner, command_name: str) -> None:
-    """Verify ``vtb --help`` lists ``info``, ``routes``, and ``schema``."""
+    """Verify ``vtb --help`` lists ``info``, ``routes``, ``schema``, and ``shell``."""
     result = runner.invoke(cli, ["--help"])
     assert result.exit_code == 0, result.output
     assert command_name in result.output
@@ -645,3 +645,24 @@ def test_build_cli_scans_entry_points_once(runner: CliRunner, monkeypatch: pytes
     second = runner.invoke(fresh_group, ["--help"])
     assert second.exit_code == 0, second.output
     assert calls == ["vertebra.cli"]
+
+
+def test_shell_command_loads_native_app_locals(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``vtb shell`` launches an interactive shell with ``app`` and ``env`` bound."""
+    app = _build_sample_app(with_openapi=False, with_asyncapi=False)
+    app_path = _register_module_app(monkeypatch, "test_inspect_shell_native_mod", app)
+    captured: dict[str, Any] = {}
+
+    def fake_interact(*, banner: str = "", local: dict[str, Any] | None = None) -> None:
+        captured["banner"] = banner
+        captured["local"] = local or {}
+
+    monkeypatch.setattr("code.interact", fake_interact)
+    res = runner.invoke(cli, ["shell", "--app", app_path])
+    assert res.exit_code == 0, res.output
+    assert captured["local"]["app"] is app
+    assert captured["local"]["env"].app_path == app_path
+    assert app_path in captured["banner"]

@@ -1,13 +1,18 @@
 """Pluggable CLI extension registry, VertebraEnv discovery, and CLIPluginProtocol support."""
 
+import ast
 import contextlib
+import copy
 import functools
 import importlib.metadata
+import importlib.util
 import inspect
 import logging
 import os
+import re
 import sys
 import tomllib
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -19,7 +24,13 @@ from vertebra.framework.app import Vertebra
 from vertebra.framework.plugins import CLIPlugin, CLIPluginProtocol
 from vertebra.server.realtime.sessions import collect_realtime_mounts, ingress_eligible_mounts
 from vertebra.server.routing.compiled import _is_loaded_instance
-from vertebra.utils.module_loader import ensure_module, import_optional, resolve_app
+from vertebra.utils.module_loader import (
+    ensure_module,
+    import_module,
+    import_optional,
+    parse_factory_expression,
+    resolve_app,
+)
 from vertebra.utils.serializers import decode_json, encode_json
 from vertebra.utils.type_guards import is_coroutine_callable
 
@@ -39,6 +50,7 @@ __all__ = (
     "ensure_vertebra_integration",
     "enter_app_server_lifespan",
     "register_app_cli_plugins",
+    "resolve_cli_app_dir",
     "resolve_cli_app_path",
     "resolve_command_env",
 )
@@ -60,6 +72,11 @@ _AUTODISCOVER_ATTRS: tuple[str, ...] = (
     "create_app",
     "make_app",
 )
+
+_APP_SPLIT_RE = re.compile(r":(?![\\/])")
+_DEFERRED_LAUNCH_COMMANDS: frozenset[str] = frozenset({"run", "dev"})
+_INSTANCE_ATTRS: tuple[str, ...] = ("app", "application")
+_FACTORY_ATTRS: tuple[str, ...] = ("create_app", "make_app")
 
 _CLI_PLUGINS_GROUP = "vertebra.cli.plugins"
 _APP_CLI_PLUGIN_SPECS: tuple[tuple[str, str, str, str, str], ...] = (
@@ -102,7 +119,7 @@ class VertebraEnv(msgspec.Struct, frozen=True):
         if app_path and app_path.strip():
             return app_path.strip()
 
-        for env_key in ("VERTEBRA_APP", "LITESTAR_APP"):
+        for env_key in ("VERTEBRA_APP", "LITESTAR_APP", "FLASK_APP"):
             env_val = os.environ.get(env_key, "").strip()
             if env_val:
                 return env_val
@@ -132,11 +149,14 @@ class VertebraEnv(msgspec.Struct, frozen=True):
         if not resolved_path:
             raise CLIError(
                 "Could not resolve application import path.",
-                hint="Pass --app MODULE:ATTR, set VERTEBRA_APP, or configure [tool.vertebra] app in pyproject.toml.",
+                hint=(
+                    "Pass --app MODULE:ATTR, set VERTEBRA_APP, LITESTAR_APP, or FLASK_APP, "
+                    "or configure [tool.vertebra] app in pyproject.toml."
+                ),
                 exit_code=EXIT_CONFIG_ERROR,
             )
 
-        app, is_factory = resolve_app(resolved_path)
+        app, normalized_path, is_factory = _load_env_app(resolved_path, cwd)
         ensure_vertebra_integration(app, native=native)
         debug_flag = bool(getattr(app, "debug", False)) or os.environ.get("LITESTAR_DEBUG") == "1"
         pdb_flag = bool(getattr(app, "pdb_on_exception", False)) or os.environ.get("LITESTAR_PDB") == "1"
@@ -144,7 +164,7 @@ class VertebraEnv(msgspec.Struct, frozen=True):
         port_val = int(raw_port) if raw_port and raw_port.isdigit() else None
         host_val = os.environ.get("VERTEBRA_HOST") or os.environ.get("LITESTAR_HOST")
         return cls(
-            app_path=resolved_path,
+            app_path=normalized_path,
             app=app,
             cwd=cwd,
             host=host_val,
@@ -217,31 +237,56 @@ class VertebraExtensionGroup(VertebraGroup):
     ) -> click.Context:
         """Create the Click context and prepare entry-point and application CLI plugins."""
         ctx = super().make_context(info_name, args, parent, **extra)
-        self._prepare(ctx)
+        if self._should_defer_app_load(ctx):
+            self._ensure_entry_points()
+        else:
+            self._prepare(ctx)
         return ctx
 
     def list_commands(self, ctx: click.Context) -> list[str]:
-        """Prepare plugins and return all registered command names."""
+        """Prepare plugins and return all registered command names, including Flask ``app.cli`` commands."""
         self._prepare(ctx)
-        return super().list_commands(ctx)
+        names = set(super().list_commands(ctx))
+        env = ctx.obj if isinstance(ctx.obj, VertebraEnv) else None
+        if env is not None and _is_flask_app(env.app):
+            names.update(_collect_flask_cli_commands(env.app).keys())
+        return sorted(names)
 
     def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
-        """Prepare plugins and look up ``cmd_name``."""
+        """Prepare plugins and look up ``cmd_name``, falling back to Flask ``app.cli`` / ``Blueprint`` commands."""
+        if cmd_name in _DEFERRED_LAUNCH_COMMANDS:
+            self._ensure_entry_points()
+            deferred = super().get_command(ctx, cmd_name)
+            if deferred is not None:
+                return deferred
         self._prepare(ctx)
         cmd = super().get_command(ctx, cmd_name)
-        if cmd is None and self._app_load_error is not None:
+        if cmd is not None:
+            return cmd
+        env = ctx.obj if isinstance(ctx.obj, VertebraEnv) else None
+        if env is not None and _is_flask_app(env.app):
+            flask_cmd = _collect_flask_cli_commands(env.app).get(cmd_name)
+            if flask_cmd is not None:
+                return _wrap_flask_command(flask_cmd, env.app)
+        if self._app_load_error is not None:
             raise _app_load_cli_error(self._app_load_target, self._app_load_error) from self._app_load_error
-        return cmd
+        return None
 
     def format_help(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         """Prepare plugins and format CLI help output."""
         self._prepare(ctx)
         super().format_help(ctx, formatter)
 
-    def _prepare(self, ctx: click.Context) -> None:
+    def _ensure_entry_points(self) -> None:
         if not self._entry_points_loaded:
             self._entry_points_loaded = True
             discover_entry_point_commands(self)
+
+    def _should_defer_app_load(self, ctx: click.Context) -> bool:
+        return bool(ctx.args) and ctx.args[0] in _DEFERRED_LAUNCH_COMMANDS
+
+    def _prepare(self, ctx: click.Context) -> None:
+        self._ensure_entry_points()
 
         env: VertebraEnv | None = ctx.obj if isinstance(ctx.obj, VertebraEnv) else None
         if env is not None:
@@ -432,6 +477,7 @@ def enter_app_server_lifespan(
     app_or_path: Any,
     *,
     app_path: str | None = None,
+    app_dir: Path | None = None,
     native: bool = True,
     on_app_resolved: "Callable[[Any], None] | None" = None,
 ) -> "Generator[str | None]":
@@ -443,11 +489,11 @@ def enter_app_server_lifespan(
     resolved_app: Any = None
     resolved_path: str | None = app_path
     if isinstance(app_or_path, str):
-        cwd_str = str(Path.cwd().resolve())
-        if cwd_str not in sys.path:
-            sys.path.insert(0, cwd_str)
-        resolved_path = app_or_path
-        resolved_app, _ = resolve_app(app_or_path)
+        base_dir = (app_dir or Path.cwd()).resolve()
+        base_dir_str = str(base_dir)
+        if base_dir_str not in sys.path:
+            sys.path.insert(0, base_dir_str)
+        resolved_app, resolved_path, _ = _load_env_app(app_or_path, base_dir)
     else:
         resolved_app = app_or_path
 
@@ -520,34 +566,66 @@ def resolve_command_env(ctx: click.Context) -> VertebraEnv:
     return _require_context_env(ctx)
 
 
+def resolve_cli_app_dir(ctx: click.Context | None = None) -> Path | None:
+    """Resolve the active ``--app-dir`` from command-level options or root CLI parameters."""
+    active_ctx = ctx or click.get_current_context(silent=True)
+    if active_ctx is None:
+        return None
+    cmd_dir = active_ctx.meta.get("_vertebra_cmd_app_dir")
+    if isinstance(cmd_dir, Path):
+        return cmd_dir
+    root_ctx = active_ctx.find_root()
+    root_dir = root_ctx.params.get("app_dir")
+    return root_dir if isinstance(root_dir, Path) else None
+
+
 def resolve_cli_app_path(
     explicit_app: str | None = None,
     *,
     ctx: click.Context | None = None,
 ) -> str:
     """Resolve the target ``module:attr`` string from a positional argument, ``--app``, env, or autodiscovery."""
-    if explicit_app and explicit_app.strip():
-        return explicit_app.strip()
-
     active_ctx = ctx or click.get_current_context(silent=True)
+    app_dir_opt = resolve_cli_app_dir(active_ctx)
+    if app_dir_opt is not None:
+        resolved_dir = str(app_dir_opt.resolve())
+        if resolved_dir not in sys.path:
+            sys.path.insert(0, resolved_dir)
+
+    if explicit_app and explicit_app.strip():
+        target = explicit_app.strip()
+        _validate_cli_app_target_syntax(target)
+        return target
+
     app_path_opt: str | None = None
-    app_dir_opt: Path | None = None
     if active_ctx is not None:
-        if isinstance(active_ctx.obj, VertebraEnv):
-            return active_ctx.obj.app_path
+        cmd_app_path = active_ctx.meta.get("_vertebra_cmd_app_path")
+        if isinstance(cmd_app_path, str) and cmd_app_path.strip():
+            target = cmd_app_path.strip()
+            _validate_cli_app_target_syntax(target)
+            return target
+        if app_dir_opt is None:
+            if isinstance(active_ctx.obj, VertebraEnv):
+                return active_ctx.obj.app_path
+            root_ctx = active_ctx.find_root()
+            if isinstance(root_ctx.obj, VertebraEnv):
+                return root_ctx.obj.app_path
         root_ctx = active_ctx.find_root()
-        if isinstance(root_ctx.obj, VertebraEnv):
-            return root_ctx.obj.app_path
-        app_path_opt = cast("str | None", root_ctx.params.get("app_path"))
-        app_dir_opt = cast("Path | None", root_ctx.params.get("app_dir"))
+        raw_root_path = root_ctx.params.get("app_path")
+        if isinstance(raw_root_path, str) and raw_root_path.strip():
+            app_path_opt = raw_root_path.strip()
 
     resolved = VertebraEnv.resolve_app_path(app_path_opt, app_dir_opt)
     if resolved:
+        _validate_cli_app_target_syntax(resolved)
         return resolved
 
     raise CLIError(
         "Missing application import path.",
-        hint="Pass APP (e.g. 'vtb run myapp:app'), '--app MODULE:ATTR', set VERTEBRA_APP, or configure [tool.vertebra] app in pyproject.toml.",
+        hint=(
+            "Pass APP (e.g. 'vtb run myapp:app'), '--app MODULE:ATTR', set VERTEBRA_APP, LITESTAR_APP, or FLASK_APP, "
+            "or configure [tool.vertebra] app in pyproject.toml."
+        ),
         exit_code=EXIT_CONFIG_ERROR,
     )
 
@@ -812,14 +890,25 @@ def _ensure_django_integration(app: Any, *, native: bool) -> None:
 
 
 def _ensure_flask_integration(app: Any, *, native: bool) -> None:
-    plugin_mod = import_optional("vertebra.extensions.flask.plugin")
-    if plugin_mod is None:
+    flask_ext = import_optional("vertebra.extensions.flask")
+    if flask_ext is None:
         return
-    plugin_cls = plugin_mod.VertebraPlugin
-
+    if native:
+        ensure_fn = getattr(flask_ext, "ensure_vertebra_integration", None)
+        if callable(ensure_fn):
+            ensure_fn(app)
+            return
+    plugin_cls = getattr(flask_ext, "VertebraPlugin", None)
+    state_cls = getattr(flask_ext, "FlaskPluginState", None)
     extensions = getattr(app, "extensions", None)
-    plugin = extensions.get("vertebra") if isinstance(extensions, dict) else getattr(app, "vertebra", None)
-    if not isinstance(plugin, plugin_cls) and native:
+    existing_state = extensions.get("vertebra") if isinstance(extensions, Mapping) else None
+    existing_plugin = getattr(app, "vertebra", None)
+    already_attached = (
+        (isinstance(state_cls, type) and isinstance(existing_state, state_cls))
+        or (isinstance(plugin_cls, type) and isinstance(existing_state, plugin_cls))
+        or (isinstance(plugin_cls, type) and isinstance(existing_plugin, plugin_cls))
+    )
+    if not already_attached and native and isinstance(plugin_cls, type):
         plugin_cls(app)
 
 
@@ -1003,11 +1092,11 @@ def _read_pyproject_app_path(project_dir: Path) -> str | None:
     pyproject_path = project_dir / "pyproject.toml"
     if not pyproject_path.is_file():
         return None
-    with contextlib.suppress(Exception):
+    with contextlib.suppress(OSError, tomllib.TOMLDecodeError):
         data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
         tool = data.get("tool")
         if isinstance(tool, dict):
-            for section_key in ("vertebra", "vtb", "litestar"):
+            for section_key in ("vertebra", "vtb", "litestar", "flask"):
                 sec = tool.get(section_key)
                 if isinstance(sec, dict):
                     app_val = sec.get("app")
@@ -1023,7 +1112,305 @@ def _autodiscover_app_path(project_dir: Path) -> str | None:
             continue
         module_name = rel_path.split("/", 1)[0] if rel_path.endswith("/__init__.py") else candidate.stem
         source = candidate.read_text(encoding="utf-8", errors="ignore")
+        top_level_names = _extract_top_level_names(source)
         for attr in _AUTODISCOVER_ATTRS:
-            if f"{attr} =" in source or f"{attr}:" in source or f"def {attr}(" in source:
+            if attr in top_level_names:
                 return f"{module_name}:{attr}"
     return None
+
+
+def _extract_top_level_names(source: str) -> set[str]:
+    """Return top-level assigned variable and function names declared in ``source``."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        fallback: set[str] = set()
+        for line in source.splitlines():
+            if not line or line[0].isspace():
+                continue
+            for attr in _AUTODISCOVER_ATTRS:
+                if line.startswith((f"{attr} =", f"{attr}:", f"def {attr}(", f"async def {attr}(")):
+                    fallback.add(attr)
+        return fallback
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+    return names
+
+
+def _validate_cli_app_target_syntax(raw_target: str) -> None:
+    """Validate optional ``:attr`` factory syntax without eagerly importing or executing the target module."""
+    parts = _APP_SPLIT_RE.split(raw_target, maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        return
+    try:
+        parse_factory_expression(parts[1].strip())
+    except ValueError as exc:
+        raise CLIError(
+            f"Unsupported application reference {parts[1].strip()!r} in {raw_target!r}: {exc}",
+            exit_code=EXIT_CONFIG_ERROR,
+        ) from exc
+
+
+def _is_flask_app(candidate: Any) -> bool:
+    """Return True when ``candidate`` is a Flask WSGI application rather than a Quart ASGI app."""
+    if candidate is None or isinstance(candidate, type):
+        return False
+    cls_name = type(candidate).__name__
+    mod_name = getattr(type(candidate), "__module__", "") or ""
+    if _is_quart_app(candidate, cls_name, mod_name):
+        return False
+    return bool(
+        cls_name == "Flask"
+        or mod_name == "flask"
+        or mod_name.startswith("flask.")
+        or (hasattr(candidate, "url_map") and hasattr(candidate, "view_functions"))
+    )
+
+
+def _load_module_from_file(file_path: Path) -> Any:
+    """Load a Python module from ``file_path``, restoring ``sys.modules`` cleanly on execution failure."""
+    resolved_file = file_path.resolve()
+    flask_cli_mod = import_optional("flask.cli")
+    prepare_import = getattr(flask_cli_mod, "prepare_import", None)
+    module_name = str(prepare_import(str(resolved_file))) if callable(prepare_import) else resolved_file.stem
+    existing = sys.modules.get(module_name)
+    if existing is not None:
+        existing_file = getattr(existing, "__file__", None)
+        if existing_file is not None and Path(existing_file).resolve() == resolved_file:
+            return existing
+        spec = importlib.util.spec_from_file_location(module_name, str(resolved_file))
+        if spec is None or spec.loader is None:
+            raise CLIError(
+                f"Could not load application module from {resolved_file}.",
+                exit_code=EXIT_CONFIG_ERROR,
+            )
+        module = importlib.util.module_from_spec(spec)
+        had_prev = module_name in sys.modules
+        prev_mod = sys.modules.get(module_name)
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if had_prev:
+                sys.modules[module_name] = cast("Any", prev_mod)
+            else:
+                sys.modules.pop(module_name, None)
+            raise
+        return module
+    return import_module(module_name)
+
+
+def _invoke_callable_factory(
+    factory: "Callable[..., Any]",
+    *,
+    args: tuple[Any, ...] = (),
+    kwargs: dict[str, Any] | None = None,
+    target_label: str,
+) -> Any:
+    """Invoke a factory supporting zero-arg, defaulted, explicit-literal, and Flask ``ScriptInfo`` signatures."""
+    call_kwargs = kwargs or {}
+    if args or call_kwargs:
+        return factory(*args, **call_kwargs)
+    try:
+        return factory()
+    except TypeError as zero_arg_exc:
+        try:
+            sig = inspect.signature(factory)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None:
+            required = [
+                param
+                for param in sig.parameters.values()
+                if param.default is inspect.Parameter.empty
+                and param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            if len(required) == 1 and required[0].name in {"info", "script_info"}:
+                flask_cli = import_optional("flask.cli")
+                script_info_cls = getattr(flask_cli, "ScriptInfo", None)
+                if callable(script_info_cls):
+                    return factory(script_info_cls(app_import_path=target_label))
+        raise CLIError(
+            f"Failed to invoke application factory {target_label!r}: {zero_arg_exc}",
+            hint=f"Pass explicit arguments such as {target_label}(...) if the factory requires parameters.",
+            exit_code=EXIT_CONFIG_ERROR,
+        ) from zero_arg_exc
+
+
+def _is_callable_defaulted_factory(target: Any) -> bool:
+    """Return True when ``target`` is a synchronous function/method whose parameters all have defaults or take ScriptInfo."""
+    if not (inspect.isfunction(target) or inspect.ismethod(target)):
+        return False
+    unwrapped = inspect.unwrap(target)
+    if (
+        inspect.iscoroutinefunction(target)
+        or inspect.iscoroutinefunction(unwrapped)
+        or inspect.isgeneratorfunction(unwrapped)
+        or inspect.isasyncgenfunction(unwrapped)
+    ):
+        return False
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return False
+    required = [
+        param
+        for param in sig.parameters.values()
+        if param.default is inspect.Parameter.empty
+        and param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if not required:
+        return True
+    return len(required) == 1 and required[0].name in {"info", "script_info"}
+
+
+def _resolve_from_loaded_module(module: Any, attr_expr: str | None, *, raw_target: str) -> tuple[Any, str, bool]:
+    """Resolve an application instance or factory from an already-loaded module."""
+    mod_name = str(getattr(module, "__name__", raw_target))
+    if attr_expr is None:
+        for attr_name in _INSTANCE_ATTRS:
+            candidate = getattr(module, attr_name, None)
+            if candidate is not None and not isinstance(candidate, type) and not inspect.isfunction(candidate):
+                return candidate, f"{mod_name}:{attr_name}", False
+        flask_matches = [
+            (key, val) for key, val in vars(module).items() if not key.startswith("_") and _is_flask_app(val)
+        ]
+        if len(flask_matches) == 1:
+            attr_name, app_obj = flask_matches[0]
+            return app_obj, f"{mod_name}:{attr_name}", False
+        if len(flask_matches) > 1:
+            raise CLIError(
+                f"Detected multiple Flask applications in module {mod_name!r}.",
+                hint=f"Specify the attribute explicitly using '{mod_name}:NAME'.",
+                exit_code=EXIT_CONFIG_ERROR,
+            )
+        for attr_name in _FACTORY_ATTRS:
+            factory = getattr(module, attr_name, None)
+            if callable(factory) and not isinstance(factory, type):
+                label = f"{mod_name}:{attr_name}"
+                return _invoke_callable_factory(factory, target_label=label), label, True
+        raise CLIError(
+            f"Failed to find an application or factory in module {mod_name!r}.",
+            hint=f"Specify '{mod_name}:app' or '{mod_name}:create_app'.",
+            exit_code=EXIT_CONFIG_ERROR,
+        )
+
+    attr_name, explicit_call, call_args, call_kwargs = parse_factory_expression(attr_expr)
+    if not hasattr(module, attr_name):
+        msg = f"module {mod_name!r} has no attribute {attr_name!r}"
+        raise AttributeError(msg)
+    target = getattr(module, attr_name)
+    resolved_label = f"{mod_name}:{attr_expr}"
+    if explicit_call:
+        if not callable(target):
+            raise CLIError(
+                f"Application factory target is not callable: {resolved_label!r}",
+                exit_code=EXIT_CONFIG_ERROR,
+            )
+        return (
+            _invoke_callable_factory(target, args=call_args, kwargs=call_kwargs, target_label=resolved_label),
+            resolved_label,
+            True,
+        )
+    if _is_callable_defaulted_factory(target):
+        return _invoke_callable_factory(target, target_label=resolved_label), resolved_label, True
+    return target, resolved_label, False
+
+
+def _load_env_app(raw_target: str, base_dir: Path) -> tuple[Any, str, bool]:
+    """Load an application from a dotted import target, bare module name, or ``.py`` file path."""
+    parts = _APP_SPLIT_RE.split(raw_target, maxsplit=1)
+    module_target = parts[0].strip()
+    attr_expr = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+
+    candidate_file = Path(module_target)
+    if not candidate_file.is_absolute():
+        candidate_file = base_dir / candidate_file
+    is_file_target = (module_target.endswith(".py") or "/" in module_target or "\\" in module_target) and (
+        candidate_file.is_file()
+    )
+    if is_file_target:
+        module = _load_module_from_file(candidate_file)
+        return _resolve_from_loaded_module(module, attr_expr, raw_target=raw_target)
+
+    if attr_expr is None:
+        if (
+            (base_dir / f"{module_target}.py").is_file()
+            and "." not in module_target
+            and module_target not in sys.modules
+        ):
+            module = _load_module_from_file(base_dir / f"{module_target}.py")
+        else:
+            module = import_module(module_target)
+        return _resolve_from_loaded_module(module, None, raw_target=raw_target)
+
+    local_py = base_dir / f"{module_target}.py"
+    if "." not in module_target and local_py.is_file():
+        existing = sys.modules.get(module_target)
+        existing_file = getattr(existing, "__file__", None) if existing is not None else None
+        if existing is None or (existing_file is not None and Path(existing_file).resolve() != local_py.resolve()):
+            module = _load_module_from_file(local_py)
+            return _resolve_from_loaded_module(module, attr_expr, raw_target=raw_target)
+
+    app, is_factory = resolve_app(raw_target)
+    if not is_factory and _is_callable_defaulted_factory(app):
+        app = _invoke_callable_factory(app, target_label=raw_target)
+        is_factory = True
+    return app, raw_target, is_factory
+
+
+def _collect_flask_cli_commands(app: Any) -> dict[str, click.Command]:
+    """Collect custom ``app.cli.commands`` and registered ``Blueprint`` CLI commands from a Flask app."""
+    commands: dict[str, click.Command] = {}
+    cli_group = getattr(app, "cli", None)
+    raw_commands = getattr(cli_group, "commands", None)
+    if isinstance(raw_commands, Mapping):
+        for name, cmd in raw_commands.items():
+            if isinstance(name, str) and isinstance(cmd, click.Command):
+                commands[name] = cmd
+
+    blueprints = getattr(app, "blueprints", None)
+    if isinstance(blueprints, Mapping):
+        for bp_name, bp in blueprints.items():
+            bp_cli = getattr(bp, "cli", None)
+            if not isinstance(bp_cli, click.Command):
+                continue
+            cli_group_name = getattr(bp, "cli_group", None)
+            if cli_group_name is None:
+                bp_cmds = getattr(bp_cli, "commands", None)
+                if isinstance(bp_cmds, Mapping):
+                    for sub_name, sub_cmd in bp_cmds.items():
+                        if (
+                            isinstance(sub_name, str)
+                            and isinstance(sub_cmd, click.Command)
+                            and sub_name not in commands
+                        ):
+                            commands[sub_name] = sub_cmd
+            else:
+                group_name = (
+                    cli_group_name if isinstance(cli_group_name, str) else getattr(bp_cli, "name", None) or str(bp_name)
+                )
+                if group_name not in commands:
+                    commands[group_name] = bp_cli
+    return commands
+
+
+def _wrap_flask_command(cmd: click.Command, app: Any) -> click.Command:
+    """Return a shallow copy of ``cmd`` whose ``invoke`` executes inside ``app.app_context()``."""
+    wrapped = copy.copy(cmd)
+    cmd_type = type(cmd)
+
+    def _invoke_with_app_context(ctx: click.Context) -> Any:
+        with app.app_context():
+            return cmd_type.invoke(wrapped, ctx)
+
+    object.__setattr__(wrapped, "invoke", _invoke_with_app_context)
+    return wrapped

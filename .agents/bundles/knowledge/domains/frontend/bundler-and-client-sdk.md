@@ -166,7 +166,7 @@ The frontend surface spans the [`_bundler`](../../../../../src/rs/vertebra-bundl
 
 | Symbol | Module | Responsibility |
 | --- | --- | --- |
-| `BuildOrchestrator` | `build/_orchestrator.py` | Runs unified codegen (via `CodegenPlugin.emit_all`), import map, and native multi-file bundler (`ensure_module("vertebra._bundler")`, configuring `project_root`, wheel SDK `aliases`, `entries`, `sourcemap=True`, and `manifest=True`, falling back to Vite when absent) for `vtb js build`, `vtb dev`, `vtb build`, `vtb js generate-types`. |
+| `BuildOrchestrator` | `build/_orchestrator.py` | Runs unified codegen (via `CodegenPlugin.emit_all`), import map, and native multi-file bundler (`ensure_module("vertebra._bundler")`, configuring `project_root`, wheel SDK `aliases`, `entries`, `sourcemap=True`, and `manifest=True`, falling back to Vite when absent) for `vtb build`, `vtb dev`, and `vtb js generate-types`. |
 | `BuildConfig`, `BuildEntryConfig`, `EntryTarget`, `JsConfig`, `CODEGEN_SCHEMA_TARGETS`, `DEFAULT_CODEGEN_TARGETS`, `normalize_codegen_targets` | [`build/config.py`](../../../../../src/py/vertebra/build/config.py)[^src-build-config-py] | Frozen `msgspec.Struct(gc=False)` views of `[tool.vertebra]` / `[tool.vtb]`, including `frontend_root` (`frontend-root`, `js_dir`, `js-dir`), HTML shell fields (`title`, `root_id`, `html_template`), `EntryTarget` (`"browser"`, `"service-worker"`, `"worker"`), and validated `codegen_targets` (`zod`, `valibot`, `openapi`, `protobuf`, `asyncapi`, `inertia`; default `("zod",)`). |
 | `DevServerProcess`, `run_vite_build` | `build/_vite.py` | Vite dev server (`vite` or `npx vite`) and one-shot `run_vite_build`. |
 | `AssetManifest`, `ManifestEntry`, `ManifestTarget` | [`build/assets.py`](../../../../../src/py/vertebra/build/assets.py)[^src-build-assets-py] | Frozen `msgspec.Struct(gc=False)` views of Vite, Rolldown, and static-export `manifest.json` files with cycle-safe tag resolution. `ManifestEntry.target` (`ManifestTarget`: `"worker"` or `"service-worker"`, `None` for browser chunks) marks standalone bundles, and `AssetManifest.worker_paths(prefix)` returns sorted served worker URL paths for `CrossOriginIsolationPolicy.worker_paths`. The module does not import `vertebra.build.config`. |
@@ -214,7 +214,7 @@ Provenance sources: [^src-bundler-pyi], [^src-build-orchestrator-py], [^src-buil
 
 ## Static SPA export
 
-`vtb js build --target static` builds a browser SPA with Bun and publishes it only after a successful build.
+`vtb build --target static` builds a browser SPA with Bun and publishes it only after a successful build.
 
 - **Paths:** `frontend_root` anchors `package.json`, `node_modules/`, `public/`, and `tsconfig.json`. `outdir` and `.vertebra/` stay at the project root.
 - **Module resolution:** every Bun subprocess (browser graph, dedicated worker, and service worker) puts `<frontend_root>/node_modules` first on `NODE_PATH`, ahead of caller entries, so sources outside `frontend_root`, such as `.vertebra/generated` schemas, resolve frontend packages.

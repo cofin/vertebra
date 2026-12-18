@@ -46,13 +46,11 @@ def _build_cli() -> Any:
     convert_mod = ensure_module("vertebra.cli.convert")
     dev_mod = ensure_module("vertebra.cli.dev")
     doctor_mod = ensure_module("vertebra.cli.doctor")
-    flask_mod = ensure_module("vertebra.cli.flask")
     init_mod = ensure_module("vertebra.cli.init")
     inspect_mod = ensure_module("vertebra.cli.inspect_cmd")
     js_mod = ensure_module("vertebra.cli.js")
     queues_mod = ensure_module("vertebra.cli.queues")
     run_mod = ensure_module("vertebra.cli.run")
-    security_mod = ensure_module("vertebra.cli.security")
 
     config_mod.configure_rich_click()
 
@@ -89,13 +87,12 @@ def _build_cli() -> Any:
     root_cli.add_command(inspect_mod.info)
     root_cli.add_command(inspect_mod.routes)
     root_cli.add_command(inspect_mod.schema)
+    root_cli.add_command(inspect_mod.shell)
     root_cli.add_command(ai_mod.ai)
     root_cli.add_command(queues_mod.queues)
-    root_cli.add_command(security_mod.security)
     root_cli.add_command(build_mod.build, name="build")
     root_cli.add_command(convert_mod.convert)
     root_cli.add_command(doctor_mod.doctor)
-    flask_mod.register_flask_cli(root_cli)
     return root_cli
 
 

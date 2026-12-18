@@ -9,6 +9,7 @@ description: Use when implementing or refactoring Python framework routing, cont
 - **Centralized JSON**: Route all JSON and arena encoding/decoding through `vertebra.utils.serializers` (`encode_json`, `encode_json_bytes`, `encode_json_into`, `encode_json_into_arena`, `encode_msgpack_into_arena`, `format_json`, `decode_json`) (`PY-05`).
 - **Imports & Lazy Loading**: Place grouped imports at module top-level, import shared types/structs/exceptions from `vertebra.typing` (never `vertebra._typing`), use `vertebra.utils.module_loader` (`import_optional`, `ensure_module`), and expose heavy package exports via PEP 810 `__lazy_modules__` and PEP 562 `__getattr__` (`PY-01`, `PY-06`, `PY-08`).
 - **Domain Naming & Layout**: Name classes after their domain role without `Vertebra*` or `Native*` prefixes (`PY-07`) and order class members as class attributes -> `__init__` -> `@property` -> public methods -> private `_` methods (`PY-01`).
+- **CLI Surface (`PY-15`)**: Reuse top-level `vtb` verbs (`run`, `dev`, `build`, `doctor`, `routes`, `schema`, `shell`, `convert`) via flags instead of adding duplicate commands, single-command subgroups, or framework-named groups.
 - **Verify**: `uv run --no-sync ruff check src/py/ tools/ && uv run --no-sync mypy src/py/vertebra tools/`
 <!-- truth: end -->
 
@@ -43,6 +44,9 @@ Implementation guide for the `vertebra` Python package (`src/py/vertebra/`, dist
 
 3. **Pre-Compiled Hot-Path Dispatch (`PY-09`, `PY-10`)**:
    - Compile route parameter converters, DI dependency graphs (`DependencyGraph`), guards, and `msgspec` decoders once in `vertebra.server.dispatch.handlers.compile_handler_spec` at startup time rather than inspecting `inspect.signature` per request.
+
+4. **Compact CLI Design (`PY-15`)**:
+   - Extend existing `vtb` commands with flags rather than adding new subcommands or subgroups. Keep host-framework discovery and custom commands in `VertebraEnv` and `VertebraExtensionGroup` instead of adding per-framework command groups. Never add single-command Click groups.
 
 ## Verification
 

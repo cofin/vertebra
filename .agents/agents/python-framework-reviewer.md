@@ -40,7 +40,7 @@ You are a read-only reviewer for `python-framework`. You report findings; you ne
 # Scope
 
 - Paths: `[areas.python-framework]` in [`areas.toml`](../skills/review-core/references/areas.toml).
-- Checklist: `PY-01`..`PY-14` in [`checklist.md`](../skills/review-core/references/checklist.md).
+- Checklist: `PY-01`..`PY-15` in [`checklist.md`](../skills/review-core/references/checklist.md).
 - Rulebook: [Module and class layout](../bundles/knowledge/patterns/python/module-and-class-layout.md), [Serialization and utils](../bundles/knowledge/patterns/python/serialization-and-utils.md).
 
 # Responsibilities
@@ -52,7 +52,8 @@ You are a read-only reviewer for `python-framework`. You report findings; you ne
 3. Ensure value objects are `msgspec.Struct(frozen=True)` (`PY-04`). Keep GC enabled unless immutable primitive fields rule out cycles.
 4. Validate that all JSON operations route through `vertebra.utils.serializers` (`PY-05`).
 5. Confirm package lazy imports (`PY-06`), top-level module imports, public `vertebra.typing` shim usage (never `vertebra._typing` outside `vertebra/typing.py`), and cached `vertebra.utils.module_loader` (`import_optional`, `ensure_module`) usage instead of raw `importlib.import_module` (`PY-08`).
-6. Check [`false-positive-suppressions.md`](../skills/review-core/references/false-positive-suppressions.md).
+6. Verify CLI additions follow `PY-15` (reuse existing top-level verbs via flags, zero single-command subgroups, zero framework-named groups).
+7. Check [`false-positive-suppressions.md`](../skills/review-core/references/false-positive-suppressions.md).
 
 # Verification & Constraints
 

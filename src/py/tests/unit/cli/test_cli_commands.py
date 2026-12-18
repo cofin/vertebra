@@ -1803,11 +1803,11 @@ def test_entry_point_registries_for_litestar_cli_and_agent_host_adapters(
     assert adapter_calls == [(agent_plugin, mock_cfg)]
 
 
-def test_resolve_app_and_flask_run_literal_factory_args_and_no_parent_exec(
+def test_resolve_app_and_run_literal_factory_args_and_no_parent_exec(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify resolve_app handles literal factory args, rejects **kwargs, and vtb flask run avoids eager parent call."""
+    """Verify resolve_app handles literal factory args, rejects **kwargs, and vtb run avoids eager parent call."""
     mod_name = "vtb_literal_factory_probe_mod"
     mod_file = tmp_path / f"{mod_name}.py"
     mod_file.write_text(
@@ -1834,7 +1834,6 @@ def test_resolve_app_and_flask_run_literal_factory_args_and_no_parent_exec(
         with pytest.raises(ValueError, match="kwargs"):
             resolve_app(f"{mod_name}:create_app(**extra)")
 
-        flask_calls: list[tuple[str, int]] = []
         flask_mod_name = "vtb_flask_lazy_run_probe_mod"
         flask_file = tmp_path / f"{flask_mod_name}.py"
         flask_file.write_text(
@@ -1846,30 +1845,30 @@ def test_resolve_app_and_flask_run_literal_factory_args_and_no_parent_exec(
             encoding="utf-8",
         )
         monkeypatch.delitem(sys.modules, flask_mod_name, raising=False)
-        captured_run: dict[str, Any] = {}
-        monkeypatch.setattr(
-            cli_run_mod.run,
-            "main",
-            lambda *, args=None, prog_name=None, standalone_mode=True: captured_run.update(
-                {"args": args, "prog_name": prog_name, "standalone_mode": standalone_mode}
-            ),
-        )
         runner = CliRunner()
         bad_kw_res = runner.invoke(
             cli,
-            ["flask", "run", "--app", f"{flask_mod_name}:create_flask(**extra)"],
+            ["run", "--app", f"{flask_mod_name}:create_flask(**extra)", "--no-banner"],
         )
         assert bad_kw_res.exit_code != 0
         assert "kwargs" in bad_kw_res.output
+        assert flask_mod_name not in sys.modules
 
+        captured: dict[str, Any] = {}
+        monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["/bin/true"])
+
+        def _fake_run_supervisor(*, server_cmd: list[str], env: dict[str, str], **_kwargs: Any) -> int:
+            captured.update({"cmd": server_cmd, "env": dict(env)})
+            return 0
+
+        monkeypatch.setattr(cli_run_mod, "run_supervisor", _fake_run_supervisor)
         run_res = runner.invoke(
             cli,
-            ["flask", "run", "--app", f"{flask_mod_name}:create_flask('staging', retries=2)", "--no-banner"],
+            ["run", "--app", f"{flask_mod_name}:create_flask('staging', retries=2)", "--no-banner"],
         )
         assert run_res.exit_code == 0, run_res.output
-        assert captured_run["args"][0] == f"{flask_mod_name}:create_flask('staging', retries=2)"
-        assert flask_mod_name not in sys.modules
-        assert flask_calls == []
+        assert captured["env"]["VERTEBRA_APP"] == f"{flask_mod_name}:create_flask('staging', retries=2)"
+        assert sys.modules[flask_mod_name].calls == [("staging", 2)]
     finally:
         sys.modules.pop(mod_name, None)
         sys.modules.pop("vtb_flask_lazy_run_probe_mod", None)

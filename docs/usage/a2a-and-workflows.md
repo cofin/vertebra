@@ -74,8 +74,8 @@ app = Vertebra(
 A2A task IDs, event streams, and webhook configurations are scoped to the authenticated caller and tenant. `A2AConfig.tenant_header` (default `"X-A2A-Tenant"`) applies as a fallback when neither the URL path `{tenant}` nor the request payload specifies `tenant`, and `A2AConfig.agent_card_route_opt` attaches custom route metadata (such as auth policy opts) to the published Agent Card route. Inspect cards or dispatch test turns from the CLI:
 
 ```bash
-vtb ai a2a card --app app:app --json
-vtb ai a2a send "Check order 42" --url https://orders.example.com/a2a \
+vtb ai inspect --app app:app --only a2a --json
+vtb ai send "Check order 42" --url https://orders.example.com/a2a \
   --tenant acme --json
 ```
 
@@ -463,7 +463,7 @@ app = Vertebra(
 )
 ```
 
-Verify bot configuration and signatures from the CLI with `vtb ai bot inspect --app app:app`, `vtb ai bot verify --app app:app --dry-run`, or start local Socket Mode and Gateway dev loops with `vtb ai bot dev --app app:app`.
+Verify bot configuration and signatures from the CLI with `vtb ai inspect --app app:app --only bots` and `vtb doctor --app app:app`, or start local Socket Mode and Gateway dev loops with `vtb dev app:app` (or `vtb run app:app --bots-only`).
 
 ## Agent Runtime, Confirmation Gates & Sessions
 

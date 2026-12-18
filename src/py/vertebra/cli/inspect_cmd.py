@@ -1,6 +1,9 @@
-"""Application inspection CLI commands: ``vtb info``, ``vtb routes``, and ``vtb schema``."""
+"""Application inspection and shell CLI commands: ``vtb info``, ``vtb routes``, ``vtb schema``, and ``vtb shell``."""
 
+import code
+import contextlib
 import platform
+import sys
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -9,6 +12,8 @@ import click
 import msgspec
 
 import vertebra
+from vertebra.agent.core.schema import validate_tool_descriptions
+from vertebra.cli.ai._helpers import collect_mcp_tools
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
 from vertebra.cli.plugin_registry import app_options
 from vertebra.framework.app import Vertebra
@@ -24,13 +29,15 @@ from vertebra.framework.plugins import (
     SerializationPlugin,
 )
 from vertebra.framework.routing.router import Route
+from vertebra.framework.security.policy import RUNTIME_PLAN_OPT_KEY, SecurityRuntimePlan
+from vertebra.framework.security.principal import AuthorizationPredicate
 from vertebra.utils.module_loader import import_optional
-from vertebra.utils.serializers import format_json
+from vertebra.utils.serializers import encode_json, format_json
 
 if TYPE_CHECKING:
     from vertebra.cli.plugin_registry import VertebraEnv
 
-__all__ = ("info", "routes", "schema")
+__all__ = ("info", "routes", "schema", "shell")
 
 _PLUGIN_PROTOCOL_TAGS: tuple[tuple[str, type[Any]], ...] = (
     ("init", InitPluginProtocol),
@@ -59,6 +66,13 @@ def info(env: "VertebraEnv", as_json: bool = False) -> None:
 @click.option("--method", default=None, help="Filter routes by HTTP/WebSocket method (case-insensitive).")
 @click.option("--tag", default=None, help="Filter routes by tag (case-insensitive).")
 @click.option(
+    "--security",
+    "show_security",
+    is_flag=True,
+    default=False,
+    help="Display compiled authentication, CSRF, and guard security posture per route.",
+)
+@click.option(
     "--format",
     "output_format",
     type=click.Choice(("table", "tree", "json"), case_sensitive=False),
@@ -70,10 +84,11 @@ def routes(
     env: "VertebraEnv",
     method: str | None = None,
     tag: str | None = None,
+    show_security: bool = False,
     output_format: str | None = None,
     as_json: bool = False,
 ) -> None:
-    """List application routes sorted by path, method, and name."""
+    """List application routes or compiled security posture sorted by path, method, and name."""
     normalized_format = output_format.lower() if output_format is not None else None
     if as_json and normalized_format is not None and normalized_format != "json":
         raise CLIError(
@@ -82,6 +97,26 @@ def routes(
             exit_code=EXIT_CONFIG_ERROR,
         )
     effective_format = "json" if as_json else (normalized_format or "table")
+
+    if show_security:
+        if effective_format == "tree":
+            raise CLIError(
+                "Cannot combine --security with --format tree.",
+                hint="Use --format table or --format json.",
+                exit_code=EXIT_CONFIG_ERROR,
+            )
+        mechanism_transports = _resolve_mechanism_transports(env.app)
+        report = _build_security_routes_report(
+            env.app,
+            mechanism_transports=mechanism_transports,
+            method_filter=method,
+            tag_filter=tag,
+        )
+        if effective_format == "json":
+            click.echo(format_json(report))
+            return
+        click.echo(_format_security_report_text(report, mechanism_transports=mechanism_transports))
+        return
 
     entries = _extract_routes(env.app)
     if method is not None:
@@ -110,7 +145,7 @@ def routes(
 @click.option(
     "--type",
     "schema_type",
-    type=click.Choice(("openapi", "asyncapi"), case_sensitive=False),
+    type=click.Choice(("openapi", "asyncapi", "mcp"), case_sensitive=False),
     default="openapi",
     show_default=True,
     help="Specification type to emit.",
@@ -124,6 +159,18 @@ def routes(
     help="Serialization format for the emitted specification.",
 )
 @click.option(
+    "--compact",
+    is_flag=True,
+    default=False,
+    help="Emit compact single-line JSON output (requires --format json).",
+)
+@click.option(
+    "--strict-bounds",
+    is_flag=True,
+    default=False,
+    help="Fail when any MCP tool or nested JSON Schema description exceeds character limits (--type mcp only).",
+)
+@click.option(
     "--output",
     "output",
     type=click.Path(dir_okay=False, path_type=Path),
@@ -134,24 +181,45 @@ def schema(
     env: "VertebraEnv",
     schema_type: str = "openapi",
     output_format: str = "json",
+    compact: bool = False,
+    strict_bounds: bool = False,
     output: Path | None = None,
 ) -> None:
-    """Export the application OpenAPI or AsyncAPI specification."""
+    """Export the application OpenAPI, AsyncAPI, or MCP tool specification."""
     normalized_type = schema_type.lower()
+    normalized_format = output_format.lower()
+    if strict_bounds and normalized_type != "mcp":
+        raise CLIError(
+            "--strict-bounds is only supported with --type mcp.",
+            exit_code=EXIT_CONFIG_ERROR,
+        )
+    if compact and normalized_format != "json":
+        raise CLIError(
+            "--compact requires --format json.",
+            exit_code=EXIT_CONFIG_ERROR,
+        )
+
     if normalized_type == "openapi":
         doc = _build_openapi_document(env.app)
     elif normalized_type == "asyncapi":
         doc = _build_asyncapi_document(env.app)
+    elif normalized_type == "mcp":
+        tools = collect_mcp_tools(env.app, env.app_path)
+        if strict_bounds:
+            violations = validate_tool_descriptions(tools)
+            if violations:
+                msg = "Tool description bounds exceeded:\n" + "\n".join(f"- {item}" for item in violations)
+                raise click.ClickException(msg)
+        doc = {"tools": tools}
     else:
         raise CLIError(
             f"Unsupported schema type {schema_type!r}.",
-            hint="Use --type openapi or --type asyncapi.",
+            hint="Use --type openapi, --type asyncapi, or --type mcp.",
             exit_code=EXIT_CONFIG_ERROR,
         )
 
-    normalized_format = output_format.lower()
     if normalized_format == "json":
-        rendered = format_json(doc)
+        rendered = encode_json(doc) if compact else format_json(doc)
     elif normalized_format == "yaml":
         yaml_mod = import_optional("yaml")
         if yaml_mod is None:
@@ -170,9 +238,36 @@ def schema(
 
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(rendered, encoding="utf-8")
+        output.write_text(rendered + "\n", encoding="utf-8")
         return
     click.echo(rendered)
+
+
+@click.command("shell")
+@app_options
+def shell(env: "VertebraEnv") -> None:
+    """Start an interactive Python shell with the resolved application loaded."""
+    app = env.app
+    app_context_fn = getattr(app, "app_context", None)
+    if callable(app_context_fn):
+        with cast("contextlib.AbstractContextManager[Any]", app_context_fn()):
+            make_shell_ctx = getattr(app, "make_shell_context", None)
+            raw_locals = make_shell_ctx() if callable(make_shell_ctx) else None
+            shell_locals: dict[str, Any] = (
+                {str(key): value for key, value in raw_locals.items()}
+                if isinstance(raw_locals, Mapping)
+                else {"app": app, "env": env}
+            )
+            import_name = getattr(app, "import_name", type(app).__qualname__)
+            banner = f"Python {sys.version} on {sys.platform}\nApp: {env.app_path} ({import_name})"
+            code.interact(banner=banner, local=shell_locals)
+        return
+
+    app_cls = type(app)
+    banner = (
+        f"Python {sys.version} on {sys.platform}\nApp: {env.app_path} ({app_cls.__module__}.{app_cls.__qualname__})"
+    )
+    code.interact(banner=banner, local={"app": app, "env": env})
 
 
 class _PluginSummary(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -211,6 +306,29 @@ class _RouteTreeNode(msgspec.Struct):
 
     routes: list[_RouteSummary] = msgspec.field(default_factory=list)
     children: dict[str, "_RouteTreeNode"] = msgspec.field(default_factory=dict)
+
+
+class _SecurityRouteEntry(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Compiled security posture summary for a single HTTP route."""
+
+    path: str
+    method: str
+    policy: str
+    auth: bool
+    auth_modes: tuple[str, ...] = ()
+    transports: tuple[str, ...] = ()
+    csrf: str
+    guards: tuple[str, ...] = ()
+    excluded_with_guards: bool = False
+
+
+class _SecurityRoutesReport(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Aggregate security route report emitted by ``vtb routes --security``."""
+
+    routes: tuple[_SecurityRouteEntry, ...] = ()
+    total: int = 0
+    excluded: int = 0
+    excluded_with_guards: int = 0
 
 
 def _iter_app_plugins(app: Any) -> list[Any]:
@@ -676,3 +794,241 @@ def _build_asyncapi_document(app: Any) -> dict[str, Any]:
     if callable(build_fn):
         return _coerce_schema_dict(build_fn())
     return AsyncAPISpecBuilder().build()
+
+
+def _policy_label(plan: SecurityRuntimePlan | None) -> str:
+    if plan is None:
+        return "unknown"
+    if plan.is_excluded:
+        return "exclude"
+    if plan.is_public:
+        return "public"
+    if plan.is_optional:
+        return "optional"
+    return "required"
+
+
+def _csrf_label(plan: SecurityRuntimePlan | None) -> str:
+    if plan is None:
+        return "-"
+    if plan.issue_csrf_cookie:
+        return "issue-cookie"
+    if plan.csrf_required and plan.csrf_exempt_cookieless:
+        return "required (cookieless-exempt)"
+    if plan.csrf_required and plan.csrf_exempt_header_credentials:
+        return "required (header-exempt)"
+    if plan.csrf_required:
+        return "required"
+    return "-"
+
+
+def _format_guard_name(guard: Any) -> str:
+    if isinstance(guard, AuthorizationPredicate):
+        name = getattr(guard, "__name__", None)
+        if isinstance(name, str) and name:
+            return name
+        return repr(guard)
+    name = getattr(guard, "__name__", None)
+    if isinstance(name, str) and name:
+        return name
+    return type(guard).__name__
+
+
+def _extract_user_guards(raw_guards: Any) -> tuple[str, ...]:
+    if not isinstance(raw_guards, Iterable) or isinstance(raw_guards, (str, bytes)):
+        return ()
+    names: list[str] = []
+    for guard in raw_guards:
+        if getattr(guard, "__vertebra_internal_security_guard__", False):
+            continue
+        names.append(_format_guard_name(guard))
+    return tuple(names)
+
+
+def _mechanism_transport(mechanism: Any) -> str:
+    session_capable = bool(getattr(mechanism, "session_capable", False))
+    scheme_in = getattr(mechanism, "security_scheme_in", None)
+    if session_capable or (isinstance(scheme_in, str) and scheme_in.strip().lower() == "cookie"):
+        return "cookie"
+    if bool(getattr(mechanism, "header_credential", False)):
+        return "header"
+    return "custom"
+
+
+def _resolve_mechanism_transports(app: Any) -> dict[str, str]:
+    state = getattr(app, "state", None)
+    plugin = state.get("security_plugin") if isinstance(state, Mapping) else None
+    if plugin is None:
+        return {}
+    raw_mechanisms = getattr(plugin, "mechanisms", None)
+    if not isinstance(raw_mechanisms, Iterable) or isinstance(raw_mechanisms, (str, bytes)):
+        return {}
+    transports: dict[str, str] = {}
+    for mechanism in raw_mechanisms:
+        name = getattr(mechanism, "name", None)
+        if isinstance(name, str) and name:
+            transports[name] = _mechanism_transport(mechanism)
+    return transports
+
+
+def _extract_auth_modes(
+    plan: SecurityRuntimePlan | None,
+    mechanism_transports: Mapping[str, str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    if plan is None or plan.is_excluded or plan.is_public:
+        return (), ()
+    modes: list[str] = []
+    seen_modes: set[str] = set()
+    for alternative in plan.alternatives:
+        for requirement in alternative:
+            if requirement.name not in seen_modes:
+                seen_modes.add(requirement.name)
+                modes.append(requirement.name)
+    transports: list[str] = []
+    seen_transports: set[str] = set()
+    for mode in modes:
+        transport = mechanism_transports.get(mode)
+        if transport is not None and transport not in seen_transports:
+            seen_transports.add(transport)
+            transports.append(transport)
+    return tuple(modes), tuple(transports)
+
+
+def _format_modes_cell(
+    entry: _SecurityRouteEntry,
+    mechanism_transports: Mapping[str, str] | None,
+) -> str:
+    if not entry.auth_modes:
+        return "-"
+    parts: list[str] = []
+    for idx, mode in enumerate(entry.auth_modes):
+        transport = mechanism_transports.get(mode) if mechanism_transports is not None else None
+        if transport is None and mechanism_transports is None:
+            if len(entry.transports) == len(entry.auth_modes):
+                transport = entry.transports[idx]
+            elif len(entry.transports) == 1:
+                transport = entry.transports[0]
+        parts.append(f"{mode} ({transport})" if transport else mode)
+    return ", ".join(parts)
+
+
+def _build_security_routes_report(
+    app: Any,
+    *,
+    mechanism_transports: Mapping[str, str] | None = None,
+    method_filter: str | None = None,
+    tag_filter: str | None = None,
+) -> _SecurityRoutesReport:
+    raw_routes = getattr(app, "routes", None)
+    if not isinstance(raw_routes, Iterable) or isinstance(raw_routes, (str, bytes)):
+        return _SecurityRoutesReport()
+
+    resolved_transports = (
+        mechanism_transports if mechanism_transports is not None else _resolve_mechanism_transports(app)
+    )
+    method_target = method_filter.strip().upper() if method_filter is not None else None
+    tag_target = tag_filter.strip().lower() if tag_filter is not None else None
+    entries: list[_SecurityRouteEntry] = []
+    excluded_count = 0
+    excluded_with_guards_count = 0
+
+    for item in raw_routes:
+        if isinstance(item, Route):
+            path = item.path
+            method = item.method.upper()
+            raw_plan = item.opt.get(RUNTIME_PLAN_OPT_KEY)
+            raw_guards: Any = item.guards
+            item_tags = tuple(str(t) for t in item.tags)
+        else:
+            raw_path = getattr(item, "path", None)
+            if not isinstance(raw_path, str):
+                continue
+            path = raw_path
+            method = str(getattr(item, "method", "ANY")).upper()
+            raw_opt = getattr(item, "opt", None)
+            raw_plan = raw_opt.get(RUNTIME_PLAN_OPT_KEY) if isinstance(raw_opt, Mapping) else None
+            raw_guards = getattr(item, "guards", ())
+            item_tags = _normalize_tags(getattr(item, "tags", None))
+
+        if method_target is not None and method != method_target:
+            continue
+        if tag_target is not None and not any(t.lower() == tag_target for t in item_tags):
+            continue
+
+        plan = raw_plan if isinstance(raw_plan, SecurityRuntimePlan) else None
+        policy = _policy_label(plan)
+        user_guards = _extract_user_guards(raw_guards)
+        is_excluded = policy == "exclude"
+        has_excluded_guards = is_excluded and bool(user_guards)
+        if is_excluded:
+            excluded_count += 1
+        if has_excluded_guards:
+            excluded_with_guards_count += 1
+        auth_modes, transports = _extract_auth_modes(plan, resolved_transports)
+        entries.append(
+            _SecurityRouteEntry(
+                path=path,
+                method=method,
+                policy=policy,
+                auth=plan is not None and not plan.is_excluded and not plan.is_public,
+                auth_modes=auth_modes,
+                transports=transports,
+                csrf=_csrf_label(plan),
+                guards=user_guards,
+                excluded_with_guards=has_excluded_guards,
+            )
+        )
+
+    entries.sort(key=lambda entry: (entry.path, entry.method))
+    return _SecurityRoutesReport(
+        routes=tuple(entries),
+        total=len(entries),
+        excluded=excluded_count,
+        excluded_with_guards=excluded_with_guards_count,
+    )
+
+
+def _format_security_report_text(
+    report: _SecurityRoutesReport,
+    *,
+    mechanism_transports: Mapping[str, str] | None = None,
+) -> str:
+    headers = ("Path", "Method", "Policy", "Auth", "Modes", "CSRF", "Guards")
+    rows: list[tuple[str, str, str, str, str, str, str]] = []
+    for entry in report.routes:
+        if entry.excluded_with_guards:
+            guard_text = f"{len(entry.guards)} inherited (still denied)"
+        elif entry.guards:
+            guard_text = ", ".join(entry.guards)
+        else:
+            guard_text = "-"
+        rows.append(
+            (
+                entry.path,
+                entry.method,
+                entry.policy,
+                "yes" if entry.auth else "no",
+                _format_modes_cell(entry, mechanism_transports),
+                entry.csrf,
+                guard_text,
+            )
+        )
+
+    widths = [
+        max(len(headers[col]), *(len(row[col]) for row in rows)) if rows else len(headers[col])
+        for col in range(len(headers))
+    ]
+    lines: list[str] = [
+        "  ".join(f"{headers[col]:<{widths[col]}}" for col in range(len(headers))).rstrip(),
+        "  ".join("-" * widths[col] for col in range(len(headers))).rstrip(),
+    ]
+    lines.extend("  ".join(f"{row[col]:<{widths[col]}}" for col in range(len(headers))).rstrip() for row in rows)
+    lines.append("")
+    lines.append(f"{report.total} routes, {report.excluded} excluded")
+    if report.excluded_with_guards:
+        plural = "s" if report.excluded_with_guards != 1 else ""
+        lines.append(
+            f"Warning: {report.excluded_with_guards} excluded route{plural} "
+            "carries inherited guards that still deny it."
+        )
+    return "\n".join(lines)

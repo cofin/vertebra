@@ -1,4 +1,4 @@
-"""Unit tests for the vtb ai mcp bridge CLI and MCP JSON-RPC observability extraction."""
+"""Unit tests for vtb ai MCP inspection/call/install/bridge CLI, vtb schema --type mcp, vtb doctor, and JSON-RPC observability."""
 
 import contextlib
 import importlib
@@ -55,7 +55,7 @@ from vertebra.agent.mcp.validator import (
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.services import AgentServices
 from vertebra.cli import cli
-from vertebra.cli.ai import ai, mcp
+from vertebra.cli.ai import ai
 from vertebra.framework.app import Vertebra
 from vertebra.framework.security import AuthenticatedPrincipal
 from vertebra.utils.http_client import AsyncHttpClient
@@ -1100,7 +1100,7 @@ def test_bridge_reports_a_post_stream_transport_failure_and_keeps_running(failur
 
 
 def test_vtb_mcp_list_and_export_commands_for_native_app(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
-    """vtb ai mcp list-tools/list-resources/list-skills/export-tool-spec inspect native MCPCore apps."""
+    """vtb ai inspect --only mcp and vtb schema --type mcp inspect and export native MCPCore apps."""
     skill = Skill.build("ops", "Ops guide", body="# Ops", files={"SKILL.md": "# Ops"})
     plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(skills_enabled=True)))
     assert plugin.mcp_service is not None
@@ -1127,27 +1127,24 @@ def test_vtb_mcp_list_and_export_commands_for_native_app(monkeypatch: pytest.Mon
     monkeypatch.setitem(sys.modules, mod_name, fake_mod)
 
     runner = CliRunner()
-    tools_res = runner.invoke(mcp, ["list-tools", "--app", f"{mod_name}:app", "--json"])
-    assert tools_res.exit_code == 0, tools_res.output
-    assert [item["name"] for item in json.loads(tools_res.output)] == ["ping_tool"]
-
-    res_out = runner.invoke(mcp, ["list-resources", "--app", f"{mod_name}:app", "--json"])
-    assert res_out.exit_code == 0, res_out.output
-    uris = [item["uri"] for item in json.loads(res_out.output)]
+    inspect_res = runner.invoke(cli, ["ai", "inspect", "--only", "mcp", "--app", f"{mod_name}:app", "--json"])
+    assert inspect_res.exit_code == 0, inspect_res.output
+    mcp_payload = json.loads(inspect_res.output)["mcp"]
+    assert [item["name"] for item in mcp_payload["tools"]] == ["ping_tool"]
+    uris = [item["uri"] for item in mcp_payload["resources"]]
     assert "app://status" in uris
     assert "skill://ops/SKILL.md" in uris
+    assert [item["name"] for item in mcp_payload["skills"]] == ["ops"]
 
-    skills_out = runner.invoke(mcp, ["list-skills", "--app", f"{mod_name}:app", "--json"])
-    assert skills_out.exit_code == 0, skills_out.output
-    assert [item["name"] for item in json.loads(skills_out.output)] == ["ops"]
-
-    compact_out = runner.invoke(mcp, ["export-tool-spec", "--app", f"{mod_name}:app", "--compact", "--strict-bounds"])
+    compact_out = runner.invoke(
+        cli, ["schema", "--type", "mcp", "--app", f"{mod_name}:app", "--compact", "--strict-bounds"]
+    )
     assert compact_out.exit_code == 0, compact_out.output
     assert len(compact_out.output.strip().splitlines()) == 1
     assert json.loads(compact_out.output)["tools"][0]["name"] == "ping_tool"
 
     out_file = tmp_path / "tools.json"
-    file_res = runner.invoke(mcp, ["export-tool-spec", "--app", f"{mod_name}:app", "--output", str(out_file)])
+    file_res = runner.invoke(cli, ["schema", "--type", "mcp", "--app", f"{mod_name}:app", "--output", str(out_file)])
     assert file_res.exit_code == 0, file_res.output
     assert json.loads(out_file.read_text(encoding="utf-8"))["tools"][0]["name"] == "ping_tool"
 
@@ -1156,13 +1153,13 @@ def test_vtb_mcp_list_and_export_commands_for_native_app(monkeypatch: pytest.Mon
         return "ok"
 
     plugin.mcp_registry.register_tool(verbose_tool)
-    strict_fail = runner.invoke(mcp, ["export-tool-spec", "--app", f"{mod_name}:app", "--strict-bounds"])
+    strict_fail = runner.invoke(cli, ["schema", "--type", "mcp", "--app", f"{mod_name}:app", "--strict-bounds"])
     assert strict_fail.exit_code != 0
     assert "verbose_tool" in strict_fail.output
 
 
 def test_vtb_mcp_serve_litestar_install_hint_version(monkeypatch: pytest.MonkeyPatch) -> None:
-    """vtb ai mcp serve requests litestar-mcp>=0.22.0 when delegating to LitestarMCP."""
+    """vtb run --stdio requests litestar-mcp>=0.22.0 when delegating to LitestarMCP."""
     captured_kwargs: dict[str, Any] = {}
     litestar_plugin = type("LitestarMCP", (), {})()
     type(litestar_plugin).__module__ = "litestar_mcp.plugin"
@@ -1396,8 +1393,8 @@ def test_validate_mcp_readiness_detects_oauth_ui_a2ui_identity_and_annotation_is
     assert "oauth.unknown_tool_scope" in warning_codes
 
 
-def test_vtb_ai_mcp_validate_cli_pass_strict_and_fail(monkeypatch: pytest.MonkeyPatch) -> None:
-    """vtb ai mcp validate passes healthy apps, fails --strict on warnings, and fails on errors."""
+def test_vtb_doctor_mcp_validate_pass_strict_and_fail(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """vtb doctor --app passes healthy apps, fails --strict on warnings, and fails on errors."""
     healthy_app, _server = _make_healthy_mcp_app()
 
     warn_plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="warn-app", server_version="1.0.0")))
@@ -1431,30 +1428,36 @@ def test_vtb_ai_mcp_validate_cli_pass_strict_and_fail(monkeypatch: pytest.Monkey
     monkeypatch.setitem(sys.modules, mod_name, fake_mod)
 
     runner = CliRunner()
-    ok_res = runner.invoke(cli, ["ai", "mcp", "validate", "--app", f"{mod_name}:healthy_app", "--strict", "--json"])
+    ok_res = runner.invoke(
+        cli, ["doctor", "--project-dir", str(tmp_path), "--app", f"{mod_name}:healthy_app", "--strict", "--json"]
+    )
     assert ok_res.exit_code == 0, ok_res.output
     ok_payload = decode_json(ok_res.output)
     assert ok_payload["ok"] is True
     assert ok_payload["warning_count"] == 0
+    assert ok_payload["error_count"] == 0
 
-    warn_pass = runner.invoke(cli, ["ai", "mcp", "validate", "--app", f"{mod_name}:warn_app"])
+    warn_pass = runner.invoke(cli, ["doctor", "--project-dir", str(tmp_path), "--app", f"{mod_name}:warn_app"])
     assert warn_pass.exit_code == 0, warn_pass.output
-    assert "PASS" in warn_pass.output
+    assert "warning" in warn_pass.output.lower()
 
-    warn_strict = runner.invoke(cli, ["ai", "mcp", "validate", "--app", f"{mod_name}:warn_app", "--strict", "--json"])
+    warn_strict = runner.invoke(
+        cli, ["doctor", "--project-dir", str(tmp_path), "--app", f"{mod_name}:warn_app", "--strict", "--json"]
+    )
     assert warn_strict.exit_code == 1
     warn_payload = decode_json(warn_strict.output)
+    assert warn_payload["ok"] is False
     assert warn_payload["warning_count"] >= 1
 
-    err_res = runner.invoke(cli, ["ai", "mcp", "validate", "--app", f"{mod_name}:err_app", "--json"])
+    err_res = runner.invoke(cli, ["doctor", "--project-dir", str(tmp_path), "--app", f"{mod_name}:err_app", "--json"])
     assert err_res.exit_code == 1
     err_payload = decode_json(err_res.output)
     assert err_payload["ok"] is False
-    assert any(item["code"] == "ui.missing_resource" for item in err_payload["findings"])
+    assert any(item["check"] == "mcp:ui.missing_resource" for item in err_payload["issues"])
 
 
-def test_vtb_ai_mcp_inspect_and_call_local_in_memory(monkeypatch: pytest.MonkeyPatch) -> None:
-    """vtb ai mcp inspect and call execute locally via InMemoryMCPTransport with zero sockets."""
+def test_vtb_ai_inspect_and_call_mcp_local_in_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """vtb ai inspect --only mcp and vtb ai call execute locally via InMemoryMCPTransport with zero sockets."""
     app, _server = _make_healthy_mcp_app()
     mod_name = "vertebra_test_mcp_inspect_call_mod"
     fake_mod = ModuleType(mod_name)
@@ -1462,16 +1465,16 @@ def test_vtb_ai_mcp_inspect_and_call_local_in_memory(monkeypatch: pytest.MonkeyP
     monkeypatch.setitem(sys.modules, mod_name, fake_mod)
 
     runner = CliRunner()
-    inspect_json = runner.invoke(cli, ["ai", "mcp", "inspect", "--app", f"{mod_name}:app", "--json"])
+    inspect_json = runner.invoke(cli, ["ai", "inspect", "--only", "mcp", "--app", f"{mod_name}:app", "--json"])
     assert inspect_json.exit_code == 0, inspect_json.output
-    inspected = decode_json(inspect_json.output)
+    inspected = decode_json(inspect_json.output)["mcp"]
     assert inspected["serverInfo"]["name"] == "com.example/billing-mcp"
     assert "tools" in inspected["capabilities"]
     assert any(item["name"] == "lookup_invoice" for item in inspected["tools"])
     assert any(item["uri"] == "ui://billing/invoice" for item in inspected["resources"])
     assert any(item["name"] == "invoice_summary" for item in inspected["prompts"])
 
-    inspect_text = runner.invoke(cli, ["ai", "mcp", "inspect", "--app", f"{mod_name}:app"])
+    inspect_text = runner.invoke(cli, ["ai", "inspect", "--only", "mcp", "--app", f"{mod_name}:app"])
     assert inspect_text.exit_code == 0, inspect_text.output
     assert "lookup_invoice" in inspect_text.output
     assert "invoice_summary" in inspect_text.output
@@ -1480,7 +1483,6 @@ def test_vtb_ai_mcp_inspect_and_call_local_in_memory(monkeypatch: pytest.MonkeyP
         cli,
         [
             "ai",
-            "mcp",
             "call",
             "lookup_invoice",
             "--app",
@@ -1497,26 +1499,32 @@ def test_vtb_ai_mcp_inspect_and_call_local_in_memory(monkeypatch: pytest.MonkeyP
 
     bad_json = runner.invoke(
         cli,
-        ["ai", "mcp", "call", "lookup_invoice", "--app", f"{mod_name}:app", "--args", "{not-json"],
+        ["ai", "call", "lookup_invoice", "--app", f"{mod_name}:app", "--args", "{not-json"],
     )
     assert bad_json.exit_code != 0
     assert "Invalid JSON" in bad_json.output
 
     non_obj_json = runner.invoke(
         cli,
-        ["ai", "mcp", "call", "lookup_invoice", "--app", f"{mod_name}:app", "--args", '["list"]'],
+        ["ai", "call", "lookup_invoice", "--app", f"{mod_name}:app", "--args", '["list"]'],
     )
     assert non_obj_json.exit_code != 0
     assert "JSON object" in non_obj_json.output
 
-    tool_err = runner.invoke(cli, ["ai", "mcp", "call", "fail_tool", "--app", f"{mod_name}:app"])
+    tool_err = runner.invoke(cli, ["ai", "call", "fail_tool", "--app", f"{mod_name}:app"])
     assert tool_err.exit_code != 0
 
-    conflict = runner.invoke(
+    inspect_conflict = runner.invoke(
         cli,
-        ["ai", "mcp", "inspect", "--app", f"{mod_name}:app", "--url", "https://example.com/mcp"],
+        ["ai", "inspect", "--only", "mcp", "--app", f"{mod_name}:app", "--url", "https://example.com/mcp"],
     )
-    assert conflict.exit_code == 2
+    assert inspect_conflict.exit_code == 2
+
+    call_conflict = runner.invoke(
+        cli,
+        ["ai", "call", "lookup_invoice", "--app", f"{mod_name}:app", "--url", "https://example.com/mcp"],
+    )
+    assert call_conflict.exit_code == 2
 
 
 @pytest.mark.parametrize(
@@ -1528,20 +1536,19 @@ def test_vtb_ai_mcp_inspect_and_call_local_in_memory(monkeypatch: pytest.MonkeyP
         pytest.param("vscode", "servers", "url", id="vscode"),
     ],
 )
-def test_vtb_ai_mcp_install_dry_run_and_write_for_all_hosts(
+def test_vtb_ai_install_dry_run_and_write_for_all_hosts(
     tmp_path: Path,
     host: str,
     section_key: str,
     url_key: str,
 ) -> None:
-    """vtb ai mcp install supports --dry-run (no disk writes) and clean JSON merge for all four hosts."""
+    """vtb ai install supports --dry-run (no disk writes) and clean JSON merge for all four hosts."""
     runner = CliRunner()
     dry_target = tmp_path / f"{host}_dry.json"
     dry_res = runner.invoke(
         cli,
         [
             "ai",
-            "mcp",
             "install",
             "--host",
             host,
@@ -1568,7 +1575,6 @@ def test_vtb_ai_mcp_install_dry_run_and_write_for_all_hosts(
         cli,
         [
             "ai",
-            "mcp",
             "install",
             "--host",
             host,
@@ -1591,15 +1597,14 @@ def test_vtb_ai_mcp_install_dry_run_and_write_for_all_hosts(
         assert entry["type"] == "stdio"
 
 
-def test_vtb_ai_mcp_install_command_and_mutual_exclusion(tmp_path: Path) -> None:
-    """vtb ai mcp install supports --command and rejects mutually exclusive target flags."""
+def test_vtb_ai_install_command_and_mutual_exclusion(tmp_path: Path) -> None:
+    """vtb ai install supports --command and rejects mutually exclusive target flags."""
     runner = CliRunner()
     cfg = tmp_path / "claude.json"
     cmd_res = runner.invoke(
         cli,
         [
             "ai",
-            "mcp",
             "install",
             "--host",
             "claude",
@@ -1620,7 +1625,6 @@ def test_vtb_ai_mcp_install_command_and_mutual_exclusion(tmp_path: Path) -> None
         cli,
         [
             "ai",
-            "mcp",
             "install",
             "--host",
             "claude",
@@ -1633,28 +1637,32 @@ def test_vtb_ai_mcp_install_command_and_mutual_exclusion(tmp_path: Path) -> None
     assert conflict.exit_code == 2
 
 
-def test_vtb_ai_mcp_inspect_and_call_remote_url(monkeypatch: pytest.MonkeyPatch) -> None:
-    """vtb ai mcp inspect --url and call --url dispatch through MCPClient(url) against a remote server."""
+def test_vtb_ai_inspect_and_call_mcp_remote_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """vtb ai inspect --only mcp --url and vtb ai call --url dispatch through MCPClient(url)."""
     _app, server = _make_healthy_mcp_app()
     seen_targets: list[Any] = []
-    real_mcp_client = importlib.import_module("vertebra.cli.ai.mcp").MCPClient
+    inspect_mod = importlib.import_module("vertebra.cli.ai.inspect")
+    call_mod = importlib.import_module("vertebra.cli.ai.call")
+    real_mcp_client = inspect_mod.MCPClient
 
     def _redirect_client(target: Any, **kwargs: Any) -> Any:
         seen_targets.append(target)
         return real_mcp_client(server if isinstance(target, str) else target, **kwargs)
 
-    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai.mcp"), "MCPClient", _redirect_client)
+    monkeypatch.setattr(inspect_mod, "MCPClient", _redirect_client)
+    monkeypatch.setattr(call_mod, "MCPClient", _redirect_client)
 
     runner = CliRunner()
-    inspect_res = runner.invoke(cli, ["ai", "mcp", "inspect", "--url", "https://remote.example.com/mcp", "--json"])
+    inspect_res = runner.invoke(
+        cli, ["ai", "inspect", "--only", "mcp", "--url", "https://remote.example.com/mcp", "--json"]
+    )
     assert inspect_res.exit_code == 0, inspect_res.output
-    assert decode_json(inspect_res.output)["serverInfo"]["name"] == "com.example/billing-mcp"
+    assert decode_json(inspect_res.output)["mcp"]["serverInfo"]["name"] == "com.example/billing-mcp"
 
     call_res = runner.invoke(
         cli,
         [
             "ai",
-            "mcp",
             "call",
             "lookup_invoice",
             "--url",

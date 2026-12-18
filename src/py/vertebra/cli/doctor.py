@@ -1,17 +1,22 @@
-"""Frontend and project configuration diagnostics for ``vtb doctor``."""
+"""Frontend, project configuration, MCP readiness, and chat bot diagnostics for ``vtb doctor``."""
 
 import shutil
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
+import anyio
 import click
 import msgspec
 from rich.table import Table
 
+from vertebra.agent.mcp.validator import validate_mcp_readiness
+from vertebra.agent.services import AgentServices
 from vertebra.build.config import BuildConfig
 from vertebra.build.executor import LOCKFILE_PRIORITY, PackageManager
 from vertebra.build.tauri import TauriConfig, resolve_tauri_target
+from vertebra.cli.ai._helpers import find_mcp_target, verify_bot_adapters
 from vertebra.cli.errors import EXIT_USER_ERROR
+from vertebra.cli.plugin_registry import app_options, resolve_command_env
 from vertebra.cli.theme import console
 from vertebra.utils.config_tools import read_pyproject_section
 from vertebra.utils.serializers import format_json
@@ -24,7 +29,7 @@ __all__ = (
     "doctor",
 )
 
-type DoctorSeverity = Literal["error", "warning"]
+type DoctorSeverity = Literal["error", "warning", "info"]
 
 _MANAGER_BINARIES: dict[PackageManager, tuple[str, ...]] = {
     "bun": ("bun", "bunx"),
@@ -42,12 +47,12 @@ _PROTECTED_METADATA_FILES: tuple[str, ...] = (".litestar.json", "tauri.conf.json
 
 
 class DoctorIssue(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Single diagnostic issue discovered by ``FrontendDoctor``."""
+    """Single diagnostic issue discovered by ``vtb doctor``."""
 
     check: str
     """Identifier of the diagnostic check that emitted this issue."""
     severity: DoctorSeverity
-    """Severity level of the finding (``"error"`` or ``"warning"``)."""
+    """Severity level of the finding (``"error"``, ``"warning"``, or ``"info"``)."""
     message: str
     """Human-readable explanation of the configuration or environment issue."""
     fix_hint: str
@@ -55,16 +60,18 @@ class DoctorIssue(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 
 class DoctorReport(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Aggregate report emitted by ``FrontendDoctor``."""
+    """Aggregate report emitted by ``vtb doctor``."""
 
     project_dir: str
     """Resolved project root directory inspected by the doctor."""
     ok: bool
-    """Whether zero error-level issues were detected."""
+    """Whether the diagnostic run passed all enforced severity checks."""
     error_count: int
     """Total number of error-level issues."""
     warning_count: int
     """Total number of warning-level issues."""
+    info_count: int = 0
+    """Total number of info-level issues."""
     issues: tuple[DoctorIssue, ...] = ()
     """Ordered collection of diagnostic issues reported across all checks."""
 
@@ -217,7 +224,7 @@ class FrontendDoctor:
                         f"Output directory {build_config.outdir!r} exists without a build manifest "
                         "(expected manifest.json or .vite/manifest.json)."
                     ),
-                    fix_hint="Run 'vtb js build' to generate production assets and a manifest.",
+                    fix_hint="Run 'vtb build' to generate production assets and a manifest.",
                 )
             )
 
@@ -335,6 +342,13 @@ class FrontendDoctor:
     default=None,
     help="Project directory to inspect (defaults to the current working directory).",
 )
+@app_options
+@click.option(
+    "--strict",
+    is_flag=True,
+    default=False,
+    help="Treat warning-level findings as failures and exit non-zero.",
+)
 @click.option(
     "--json",
     "json_output",
@@ -342,18 +356,94 @@ class FrontendDoctor:
     default=False,
     help="Emit the diagnostic report as JSON.",
 )
-def doctor(project_dir: Path | None, json_output: bool) -> None:
-    """Run frontend, build, lockfile, Tauri, and SSR configuration diagnostics."""
+def doctor(ctx: click.Context, project_dir: Path | None, strict: bool, json_output: bool) -> None:
+    """Run project, build, Tauri, SSR, and optional application MCP and chat bot diagnostics."""
     target_dir = project_dir if project_dir is not None else Path.cwd()
-    report = FrontendDoctor(target_dir).run()
+    frontend_report = FrontendDoctor(target_dir).run()
+    issues = list(frontend_report.issues)
+
+    if _app_option_provided(ctx):
+        env = resolve_command_env(ctx)
+        issues.extend(_collect_app_readiness_issues(env.app))
+
+    error_count = sum(1 for item in issues if item.severity == "error")
+    warning_count = sum(1 for item in issues if item.severity == "warning")
+    info_count = sum(1 for item in issues if item.severity == "info")
+    report = DoctorReport(
+        project_dir=frontend_report.project_dir,
+        ok=error_count == 0 and (not strict or warning_count == 0),
+        error_count=error_count,
+        warning_count=warning_count,
+        info_count=info_count,
+        issues=tuple(issues),
+    )
 
     if json_output:
         click.echo(format_json(report))
     else:
         _render_doctor_report(report)
 
-    if report.error_count > 0:
+    if not report.ok:
         raise SystemExit(EXIT_USER_ERROR)
+
+
+def _app_option_provided(ctx: click.Context) -> bool:
+    """Return True when ``--app`` was supplied at command or root level."""
+    if ctx.meta.get("_vertebra_cmd_app_path") is not None:
+        return True
+    root_ctx = ctx.find_root()
+    return root_ctx.params.get("app_path") is not None
+
+
+def _collect_app_readiness_issues(app: Any) -> list[DoctorIssue]:
+    """Run MCP readiness and zero-network chat bot verification checks on a loaded application."""
+    issues: list[DoctorIssue] = []
+
+    mcp_target = find_mcp_target(app)
+    if mcp_target is not None:
+        service, bindings = mcp_target
+        mcp_report = validate_mcp_readiness(service, bindings=bindings)
+        for finding in mcp_report.findings:
+            message = f"{finding.subject}: {finding.message}" if finding.subject else finding.message
+            issues.append(
+                DoctorIssue(
+                    check=f"mcp:{finding.code}",
+                    severity=finding.severity,
+                    message=message,
+                    fix_hint=finding.hint or "Resolve this MCP readiness finding before deploying.",
+                )
+            )
+
+    services = AgentServices.from_app(app)
+    if services is not None and services.bots:
+        if services.bot_router is None:
+            issues.append(
+                DoctorIssue(
+                    check="bots:router",
+                    severity="error",
+                    message="Application exposes chat bots without a BotRouter.",
+                    fix_hint="Configure AgentPlugin(AgentPluginConfig(bots=...)) so a BotRouter is registered.",
+                )
+            )
+        else:
+            statuses = anyio.run(_verify_bots_dry_run, services.bots, services.bot_router)
+            issues.extend(
+                DoctorIssue(
+                    check=f"bots:{status.platform}",
+                    severity="error",
+                    message=f"{status.platform} ({status.webhook_path}): {status.detail}",
+                    fix_hint=f"Fix the {status.platform} bot credentials, signing keys, or dependencies.",
+                )
+                for status in statuses
+                if not status.ok
+            )
+
+    return issues
+
+
+async def _verify_bots_dry_run(adapters: Any, router: Any) -> list[Any]:
+    """Run zero-network chat bot configuration and webhook verification checks."""
+    return await verify_bot_adapters(adapters, router, dry_run=True)
 
 
 def _extract_ssr_bundle_setting(raw_section: dict[str, object]) -> tuple[str | None, bool]:
@@ -395,5 +485,7 @@ def _render_doctor_report(report: DoctorReport) -> None:
 
     if report.error_count > 0:
         console.error(f"Doctor found {report.error_count} error(s) and {report.warning_count} warning(s)")
+    elif report.warning_count > 0:
+        console.warning(f"Doctor found {report.warning_count} warning(s)")
     else:
-        console.warning(f"Doctor passed with {report.warning_count} warning(s)")
+        console.info(f"Doctor passed with {report.info_count} informational note(s)")

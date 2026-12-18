@@ -1,4 +1,4 @@
-"""Unit tests for the ``vtb queues`` CLI group and native ``Vertebra`` lifespan/DI in ``vtb workers run``."""
+"""Unit tests for the ``vtb queues`` CLI group and native ``Vertebra`` lifespan/DI in worker execution."""
 
 import asyncio
 import json
@@ -12,6 +12,7 @@ from click.testing import CliRunner
 
 from vertebra import Vertebra
 from vertebra.cli import cli
+from vertebra.cli.queues import queues
 from vertebra.cli.workers import execute_worker_cli
 from vertebra.framework.di import Provider, TypeDependency
 from vertebra.framework.queues import (
@@ -43,6 +44,15 @@ def _register_module_app(
     setattr(mod, attr, app_obj)
     monkeypatch.setitem(sys.modules, module_name, mod)
     return f"{module_name}:{attr}"
+
+
+@pytest.mark.parametrize("removed_cmd", ["dlq", "replay-dlq"])
+def test_vtb_queues_removed_dlq_commands(removed_cmd: str) -> None:
+    """Verify ``dlq`` and ``replay-dlq`` were folded into ``list --dlq`` and ``retry --dlq``."""
+    assert removed_cmd not in queues.commands
+    runner = CliRunner()
+    res = runner.invoke(cli, ["queues", removed_cmd, "--help"])
+    assert res.exit_code != 0
 
 
 def test_vtb_queues_cli_status_list_inspect_cancel_retry_dlq_replay_and_purge(
@@ -129,7 +139,15 @@ def test_vtb_queues_cli_status_list_inspect_cancel_retry_dlq_replay_and_purge(
     assert json.loads(retry_res.output)["task_id"] == cancel_id
     assert close_calls == 5
 
-    dlq_res = runner.invoke(cli, ["queues", "dlq", "--app", app_spec, "--json"])
+    dlq_conflict = runner.invoke(
+        cli,
+        ["queues", "list", "--dlq", "--status", "completed", "--app", app_spec],
+    )
+    assert dlq_conflict.exit_code != 0
+    assert "--status cannot be combined with --dlq" in dlq_conflict.output
+    assert close_calls == 5
+
+    dlq_res = runner.invoke(cli, ["queues", "list", "--dlq", "--app", app_spec, "--json"])
     assert dlq_res.exit_code == 0, dlq_res.output
     dlq_items = json.loads(dlq_res.output)
     assert len(dlq_items) == 1
@@ -137,7 +155,7 @@ def test_vtb_queues_cli_status_list_inspect_cancel_retry_dlq_replay_and_purge(
     assert dlq_items[0]["envelope"]["task_id"] == fail_id
     assert close_calls == 6
 
-    replay_res = runner.invoke(cli, ["queues", "replay-dlq", dlq_id, "--app", app_spec, "--json"])
+    replay_res = runner.invoke(cli, ["queues", "retry", dlq_id, "--dlq", "--app", app_spec, "--json"])
     assert replay_res.exit_code == 0, replay_res.output
     assert json.loads(replay_res.output)["task_id"] == fail_id
     assert close_calls == 7

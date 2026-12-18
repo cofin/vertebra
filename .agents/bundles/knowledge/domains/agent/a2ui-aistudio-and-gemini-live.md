@@ -63,7 +63,7 @@ sources:
     title: "Google AI Studio Build exporter"
   - id: aistudio-cli
     resource: repo:src/py/vertebra/cli/ai/export.py
-    title: "vtb ai export aistudio command"
+    title: "vtb ai export command"
   - id: gemini-live
     resource: repo:src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge
     title: "Gemini Live API ASGI WebSocket bridge"
@@ -78,7 +78,7 @@ sources:
 - A2UI v1.0 rides on MCP as the `org.a2ui/ui` extension (`application/a2ui+json` resources at `a2ui://` URIs) and on A2A as `https://a2ui.org/a2a-extension/a2ui/v1.0`; it coexists with SEP-1865 `ui://` MCP Apps and never overwrites `_meta.ui` [^a2ui-protocol] [^a2ui-models] [^a2ui-spec].
 - `Surface` and `SurfaceTemplate` (`vertebra.agent.ui`) are frozen `msgspec` trees that project to A2UI v1.0 messages and to a self-contained, escaped SEP-1865 HTML document; `MCPServer.tool(ui=...)` registers both resources and links the tool [^a2ui-builder] [^a2ui-server].
 - Every tool named `a2ui_*` is app-only: it is hidden from model audiences and callable only when the client accepted the `org.a2ui/ui` capability [^a2ui-registry] [^a2ui-service].
-- `export_aistudio_app` / `vtb ai export aistudio` writes a Google AI Studio Build project for `--runtime python` (Vertebra app) or `--runtime web` (Node 22, React, Vite, Tailwind v4), as a directory or `.zip`, listening on port 3000 with `GEMINI_API_KEY` held server-side [^aistudio-exporter] [^aistudio-cli].
+- `export_aistudio_app` / `vtb ai export` (`--target aistudio` default) writes a Google AI Studio Build project for `--runtime python` (Vertebra app) or `--runtime web` (Node 22, React, Vite, Tailwind v4), as a directory or `.zip`, listening on port 3000 with `GEMINI_API_KEY` held server-side [^aistudio-exporter] [^aistudio-cli].
 - The `--runtime web` `server.ts` relays `/api/acp` WebSocket upgrades to `VERTEBRA_URL` plus the source ACP path, forwarding the browser `Origin` unchanged and dropping `Cookie`, and streams `/api/mcp` and `/api/acp` HTTP requests with session headers; the frontend's WebMCP endpoint is `/api/mcp` [^aistudio-exporter].
 - `GeminiLiveBridge` is an ASGI WebSocket mount (default `/agent/live`) that owns the upstream `setup` frame, keeps API keys and Vertex AI credentials server-side, executes upstream `toolCall` frames concurrently with barge-in cancellation (`toolCallCancellation`), and supports `enable_live_context_updates` (`send_context_update`), `sessionResumptionUpdate`, and `goAway` [^gemini-live].
 <!-- truth: end -->
@@ -150,7 +150,7 @@ AI Studio Build runs the project behind a proxy that expects the app on `0.0.0.0
 [^a2ui-server]: `src/py/vertebra/agent/mcp/server.py::MCPServer` — `tool(ui=...)` resource registration and `_merge_ui_meta`.
 [^a2ui-ts]: `src/ts/vertebra-client/src/agent/a2ui.ts::A2UISurfaceStore` — TypeScript A2UI surface store, projection, and HTML rendering.
 [^aistudio-exporter]: `src/py/vertebra/agent/aistudio/exporter.py::export_aistudio_app` — AI Studio Build project generation for Python and Node 22 runtimes.
-[^aistudio-cli]: `src/py/vertebra/cli/ai/export.py` — `vtb ai export aistudio` options.
+[^aistudio-cli]: `src/py/vertebra/cli/ai/export.py` — `vtb ai export` options.
 [^gemini-live]: `src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge` — Gemini Live WebSocket relay, server-side credentials, and confirmed tool dispatch.
 [^a2ui-spec]: A2UI v1.0 specification — protocol messages, MCP extension, and A2A extension.
 [^export-child]: `src/py/tests/unit/agent/test_aistudio_export.py::_node_command` — Node executable selection and server teardown.

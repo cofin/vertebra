@@ -2,11 +2,13 @@
 
 import contextlib
 import re
-from collections.abc import AsyncGenerator, AsyncIterator, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable
 from typing import TYPE_CHECKING, Any, cast
 
 from anyio import CancelScope
 
+from vertebra.agent.bots.router import BotRouter
+from vertebra.agent.bots.types import BotAdapter
 from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import LoweredHeaders
 from vertebra.agent.core.validation import match_allowed_host, origin_allowed
@@ -42,6 +44,8 @@ def on_litestar_app_init(plugin: AgentPlugin, app_config: Any) -> Any:
             a2a=plugin.a2a_service,
             acp=plugin.acp_service,
             runtime=plugin.runtime,
+            bots=plugin.bots,
+            bot_router=plugin.bot_router,
         )
         app_config.state["mcp_registry"] = plugin.mcp_registry
         app_config.state["mcp_service"] = plugin.mcp_service
@@ -60,6 +64,8 @@ def on_litestar_app_init(plugin: AgentPlugin, app_config: Any) -> Any:
         app_config.state["workflow_store"] = plugin.workflow_store
         app_config.state["workflow_engine"] = plugin.workflow_engine
         app_config.state["confirmation_store"] = plugin.confirmation_store
+        app_config.state["agent_bots"] = plugin.bots
+        app_config.state["agent_bot_router"] = plugin.bot_router
         if generation_options is not None:
             app_config.state["agent_generation_options"] = generation_options
         if service_tier is not None:
@@ -104,11 +110,16 @@ def on_litestar_app_init(plugin: AgentPlugin, app_config: Any) -> Any:
         elif isinstance(shutdown, list) and plugin.mcp_service.aclose not in shutdown:
             shutdown.append(plugin.mcp_service.aclose)
 
+    if plugin.bots and isinstance(startup, list) and plugin.start_bot_loops not in startup:
+        startup.append(plugin.start_bot_loops)
+
     if isinstance(shutdown, list):
         if plugin.chat_controller.aclose not in shutdown:
             shutdown.append(plugin.chat_controller.aclose)
         if plugin.runtime.aclose not in shutdown:
             shutdown.append(plugin.runtime.aclose)
+        if plugin.aclose not in shutdown:
+            shutdown.append(plugin.aclose)
 
     return app_config
 
@@ -352,6 +363,51 @@ def _mount_litestar_routes(plugin: AgentPlugin, route_handlers: list[Any], *, ap
                         opt={"exclude_from_auth": True},
                     )(_litestar_live_asgi)
                 )
+
+    if plugin.bots and plugin.bot_router is not None:
+        post_fn = getattr(litestar_mod, "post", None)
+        if post_fn is not None:
+            bot_router = plugin.bot_router
+            for adapter in plugin.bots:
+                bot_path = normalized_path(adapter.webhook_path)
+                if bot_path in occupied:
+                    raise ValueError(f"AgentPlugin bot route conflicts with an existing Litestar route at {bot_path}")
+                occupied.add(bot_path)
+                route_handlers.append(
+                    post_fn(
+                        adapter.webhook_path,
+                        status_code=200,
+                        include_in_schema=False,
+                        opt={"exclude_from_auth": True},
+                        signature_namespace={
+                            "LitestarRequest": litestar_mod.Request,
+                            "LitestarResponse": litestar_mod.Response,
+                        },
+                    )(_make_litestar_bot_handler(litestar_mod, adapter, bot_router))
+                )
+
+
+def _make_litestar_bot_handler(
+    litestar_mod: Any,
+    adapter: BotAdapter,
+    bot_router: BotRouter,
+) -> Callable[["LitestarRequest[Any, Any, Any]"], Awaitable["LitestarResponse[bytes]"]]:
+    async def _litestar_bot_webhook(
+        request: "LitestarRequest[Any, Any, Any]",
+    ) -> "LitestarResponse[bytes]":
+        headers = LoweredHeaders.from_pairs(request.headers.items())
+        body = await request.body()
+        resp = await adapter.handle_webhook(headers, body, bot_router)
+        return cast(
+            "LitestarResponse[bytes]",
+            litestar_mod.Response(
+                content=resp.body,
+                status_code=resp.status_code,
+                headers=dict(resp.headers),
+            ),
+        )
+
+    return _litestar_bot_webhook
 
 
 def _mount_litestar_a2a(plugin: AgentPlugin, litestar: Any, app_config: Any) -> None:

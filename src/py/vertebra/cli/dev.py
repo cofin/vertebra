@@ -19,7 +19,12 @@ from vertebra.cli.launch import (
     server_options,
 )
 from vertebra.cli.logging_setup import configure_logging
-from vertebra.cli.plugin_registry import enter_app_server_lifespan, resolve_cli_app_path
+from vertebra.cli.plugin_registry import (
+    app_options,
+    enter_app_server_lifespan,
+    resolve_cli_app_dir,
+    resolve_cli_app_path,
+)
 from vertebra.cli.run import build_startup_summary, preflight_colocated_workers, resolve_logging_options
 from vertebra.supervisor import build_server_command, run_supervisor
 from vertebra.utils.serializers import decode_json
@@ -31,8 +36,10 @@ logger = logging.getLogger("vertebra.cli.dev")
 
 @click.command()
 @click.argument("app", required=False, default=None)
+@app_options
 @server_options
 @click.option("--no-reload", is_flag=True, help="Disable file watching and auto-reload")
+@click.option("--no-bots", is_flag=True, default=False, help="Disable local Socket Mode and Gateway chat bot loops")
 @click.option("--no-banner", is_flag=True, help="Suppress startup banner")
 @click.option("--no-tui", is_flag=True, help="Disable interactive TUI dashboard")
 @click.option("--verbose", is_flag=True, help="Enable verbose tracebacks with local variables")
@@ -46,6 +53,7 @@ def dev(
     access_log_format: str | None,
     stream_queue_depth: int | None,
     no_reload: bool,
+    no_bots: bool,
     asgi: bool,
     interface: str,
     loop: str,
@@ -81,6 +89,7 @@ def dev(
     except ValueError as exc:
         raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
     resolved_app = resolve_cli_app_path(app)
+    app_dir = resolve_cli_app_dir()
     effective_with_workers, effective_queues, effective_lanes = resolve_worker_lanes(
         with_workers=with_workers,
         worker_queues=worker_queues,
@@ -116,6 +125,8 @@ def dev(
             worker_queues=effective_queues or ("default",),
             worker_lane_concurrency=effective_lanes,
             stream_queue_depth=stream_queue_depth,
+            bot_loops="0" if no_bots else "1",
+            app_dir=app_dir,
         )
     except ValueError as exc:
         raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
@@ -141,6 +152,7 @@ def dev(
         with enter_app_server_lifespan(
             resolved_app,
             app_path=resolved_app,
+            app_dir=app_dir,
             native=not asgi,
             on_app_resolved=resolved_holder.append,
         ) as offload_json:

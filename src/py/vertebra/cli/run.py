@@ -8,16 +8,19 @@ import sys
 import tomllib
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, cast
 
 import anyio
 import anyio.to_thread
 import click
 import msgspec
 
+from vertebra.agent.bots import BotAdapter, BotError
+from vertebra.agent.services import AgentServices
 from vertebra.agent.stdio import run_agent_stdio
 from vertebra.build import BuildConfig
 from vertebra.cli import workers as cli_workers_mod
+from vertebra.cli.ai._helpers import adapter_dev_loop_supported, flatten_exception_leaves, run_bot_dev_loops
 from vertebra.cli.banner import StartupSummary, inspect_app_summary, render_banner
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIError
 from vertebra.cli.launch import (
@@ -30,7 +33,13 @@ from vertebra.cli.launch import (
     server_options,
 )
 from vertebra.cli.logging_setup import configure_logging
-from vertebra.cli.plugin_registry import enter_app_server_lifespan, resolve_cli_app_path
+from vertebra.cli.plugin_registry import (
+    app_options,
+    enter_app_server_lifespan,
+    resolve_cli_app_dir,
+    resolve_cli_app_path,
+)
+from vertebra.cli.theme import console
 from vertebra.server.lanes import WorkerRunner
 from vertebra.server.mounts.spec import (
     MOUNT_ENTRYPOINT_APP_PATH,
@@ -41,7 +50,7 @@ from vertebra.server.mounts.spec import (
     resolve_mount_target,
 )
 from vertebra.supervisor import build_server_command, resolve_shutdown_timeout_ms, run_supervisor
-from vertebra.typing import ImproperConfigurationError
+from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.config_tools import get_env
 from vertebra.utils.serializers import decode_json
 
@@ -58,6 +67,7 @@ logger = logging.getLogger("vertebra.cli.run")
 
 @click.command()
 @click.argument("app", required=False, default=None)
+@app_options
 @server_options
 @click.option("--workers", type=int, default=None, help="Number of worker processes")
 @click.option("--threads", type=int, default=None, help="Number of threads per process")
@@ -126,6 +136,19 @@ logger = logging.getLogger("vertebra.cli.run")
     help="Serve the app's agent protocol (ACP or MCP) over standard input/output",
 )
 @click.option(
+    "--bots-only",
+    is_flag=True,
+    default=False,
+    help="Run outbound Slack Socket Mode and Discord Gateway chat bot loops without binding HTTP",
+)
+@click.option(
+    "--bot-platform",
+    "bot_platforms",
+    type=click.Choice(["slack", "discord"], case_sensitive=False),
+    multiple=True,
+    help="Limit --bots-only to specific chat platforms (repeatable)",
+)
+@click.option(
     "--concurrency",
     type=click.IntRange(min=1),
     default=None,
@@ -177,6 +200,8 @@ def run(
     oneshot_job: str | None,
     payload_json: str | None,
     stdio: bool,
+    bots_only: bool,
+    bot_platforms: tuple[str, ...],
     with_workers: bool | None,
     worker_queues: str | None,
     lane_concurrency: str | None,
@@ -203,8 +228,40 @@ def run(
     except ValueError as exc:
         raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
 
+    if bot_platforms and not bots_only:
+        raise click.UsageError("--bot-platform requires --bots-only")
+
+    app_dir = resolve_cli_app_dir()
+
     if stdio:
         _validate_stdio_flags(
+            worker_only=worker_only,
+            oneshot_job=oneshot_job,
+            payload_json=payload_json,
+            bots_only=bots_only,
+            bot_platforms=bot_platforms,
+            tls_cert=tls_cert,
+            tls_key=tls_key,
+            mount_specs_raw=mount_specs_raw,
+            with_workers=with_workers,
+            workers=workers,
+            zpages=zpages,
+            zpages_token=zpages_token,
+            health_host=health_host,
+            health_port=health_port,
+            concurrency=concurrency,
+            worker_queues=worker_queues,
+            lane_concurrency=lane_concurrency,
+            config_path=config_path,
+        )
+        resolved_app = resolve_cli_app_path(app)
+        exit_code = _execute_stdio_mode(resolved_app, app_dir=app_dir, native=not asgi)
+        if exit_code != 0:
+            sys.exit(exit_code)
+        return
+
+    if bots_only:
+        _validate_bots_only_flags(
             worker_only=worker_only,
             oneshot_job=oneshot_job,
             payload_json=payload_json,
@@ -223,9 +280,12 @@ def run(
             config_path=config_path,
         )
         resolved_app = resolve_cli_app_path(app)
-        exit_code = _execute_stdio_mode(resolved_app, native=not asgi)
-        if exit_code != 0:
-            sys.exit(exit_code)
+        _execute_bots_only_mode(
+            resolved_app,
+            platforms=tuple(p.lower() for p in bot_platforms),
+            app_dir=app_dir,
+            native=not asgi,
+        )
         return
 
     try:
@@ -364,6 +424,7 @@ def run(
             mounts=effective_mounts,
             base_app_path=base_app_path,
             stream_queue_depth=stream_queue_depth,
+            app_dir=app_dir,
         )
     except ValueError as exc:
         raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
@@ -411,6 +472,7 @@ def run(
         with enter_app_server_lifespan(
             lifespan_target,
             app_path=lifespan_target,
+            app_dir=app_dir,
             native=not asgi,
             on_app_resolved=resolved_holder.append,
         ) as offload_json:
@@ -563,6 +625,8 @@ def _validate_stdio_flags(
     worker_only: bool,
     oneshot_job: str | None,
     payload_json: str | None,
+    bots_only: bool,
+    bot_platforms: tuple[str, ...],
     tls_cert: str | None,
     tls_key: str | None,
     mount_specs_raw: tuple[str, ...],
@@ -577,7 +641,71 @@ def _validate_stdio_flags(
     lane_concurrency: str | None,
     config_path: str | None,
 ) -> None:
-    """Reject server, TLS, worker, and diagnostic flags that conflict with ``--stdio``."""
+    """Reject server, TLS, worker, bot, and diagnostic flags that conflict with ``--stdio``."""
+    conflicts: list[str] = []
+    if worker_only:
+        conflicts.append("--worker-only")
+    if oneshot_job:
+        conflicts.append("--oneshot-job")
+    if payload_json is not None:
+        conflicts.append("--payload")
+    if bots_only:
+        conflicts.append("--bots-only")
+    if bot_platforms:
+        conflicts.append("--bot-platform")
+    if tls_cert:
+        conflicts.append("--tls-cert")
+    if tls_key:
+        conflicts.append("--tls-key")
+    if mount_specs_raw:
+        conflicts.append("--mount")
+    if with_workers is True:
+        conflicts.append("--with-workers")
+    elif with_workers is False:
+        conflicts.append("--no-workers")
+    if workers is not None:
+        conflicts.append("--workers")
+    if zpages:
+        conflicts.append("--zpages")
+    if zpages_token is not None:
+        conflicts.append("--zpages-token")
+    if health_host is not None:
+        conflicts.append("--health-host")
+    if health_port is not None:
+        conflicts.append("--health-port")
+    if concurrency is not None:
+        conflicts.append("--concurrency")
+    if worker_queues is not None:
+        conflicts.append("--queues")
+    if lane_concurrency is not None:
+        conflicts.append("--lane-concurrency")
+    if config_path is not None:
+        conflicts.append("--config")
+    if conflicts:
+        msg = f"--stdio cannot be combined with {', '.join(conflicts)}"
+        raise click.UsageError(msg)
+
+
+def _validate_bots_only_flags(
+    *,
+    worker_only: bool,
+    oneshot_job: str | None,
+    payload_json: str | None,
+    tls_cert: str | None,
+    tls_key: str | None,
+    mount_specs_raw: tuple[str, ...],
+    with_workers: bool | None,
+    workers: int | None,
+    zpages: bool,
+    zpages_token: str | None,
+    health_host: str | None,
+    health_port: int | None,
+    concurrency: int | None,
+    worker_queues: str | None,
+    lane_concurrency: str | None,
+    config_path: str | None,
+) -> None:
+    """Reject HTTP server, TLS, worker, and diagnostic flags that conflict with ``--bots-only``."""
     conflicts: list[str] = []
     if worker_only:
         conflicts.append("--worker-only")
@@ -614,8 +742,115 @@ def _validate_stdio_flags(
     if config_path is not None:
         conflicts.append("--config")
     if conflicts:
-        msg = f"--stdio cannot be combined with {', '.join(conflicts)}"
+        msg = f"--bots-only cannot be combined with {', '.join(conflicts)}"
         raise click.UsageError(msg)
+
+
+async def _run_app_bots_only(app: Any, app_path: str, platforms: tuple[str, ...]) -> None:
+    """Enter application startup hooks, run configured outbound bot loops, and shut down cleanly."""
+    prev_bot_loops = os.environ.get("VERTEBRA_BOT_LOOPS")
+    os.environ["VERTEBRA_BOT_LOOPS"] = "0"
+    startup_fn = getattr(app, "startup", None)
+    shutdown_fn = getattr(app, "shutdown", None)
+    started = False
+    try:
+        if callable(startup_fn):
+            await cast("Awaitable[Any]", startup_fn())
+            started = True
+        services = AgentServices.from_app(app)
+        if services is None or not services.bots:
+            raise CLIError(
+                f"Application {app_path!r} does not expose any configured chat bots.",
+                exit_code=EXIT_CONFIG_ERROR,
+            )
+        if services.bot_router is None:
+            raise CLIError(
+                f"Application {app_path!r} exposes chat bots without a BotRouter.",
+                exit_code=EXIT_CONFIG_ERROR,
+            )
+        selected = tuple(adapter for adapter in services.bots if not platforms or adapter.platform.lower() in platforms)
+        if not selected:
+            requested = ", ".join(platforms)
+            raise CLIError(
+                f"No chat bot adapter matching {requested!r} is configured on this application.",
+                exit_code=EXIT_CONFIG_ERROR,
+            )
+        runnable: list[BotAdapter] = []
+        for adapter in selected:
+            if adapter_dev_loop_supported(adapter):
+                runnable.append(adapter)
+            else:
+                console.warning(
+                    f"Skipping {adapter.platform} adapter ({adapter.webhook_path}): "
+                    "HTTP-only or missing local dev-loop token."
+                )
+        if not runnable:
+            raise CLIError(
+                "No runnable outbound bot adapters found. "
+                "Slack requires app_token, Discord requires bot_token, and Google Chat is HTTP-only.",
+                exit_code=EXIT_CONFIG_ERROR,
+            )
+        platforms_label = ", ".join(adapter.platform for adapter in runnable)
+        console.info(f"Starting bot loop for: {platforms_label}")
+        await run_bot_dev_loops(runnable, services.bot_router)
+    finally:
+        if prev_bot_loops is None:
+            os.environ.pop("VERTEBRA_BOT_LOOPS", None)
+        else:
+            os.environ["VERTEBRA_BOT_LOOPS"] = prev_bot_loops
+        if started and callable(shutdown_fn):
+            with anyio.CancelScope(shield=True):
+                await cast("Awaitable[Any]", shutdown_fn())
+
+
+def _run_bots_session(app_path: str, holder: list[Any], platforms: tuple[str, ...]) -> None:
+    if not holder:
+        raise CLIError(
+            f"Failed to load application {app_path!r}.",
+            exit_code=EXIT_CONFIG_ERROR,
+        )
+    try:
+        anyio.run(_run_app_bots_only, holder[0], app_path, platforms)
+    except* KeyboardInterrupt:
+        console.info("Bot loop stopped.")
+    except* CLIError as cli_exc_group:
+        raise flatten_exception_leaves(cli_exc_group)[0] from None
+    except* (BotError, MissingDependencyError, NotImplementedError, ValueError, RuntimeError, OSError) as exc_grp:
+        leaves = flatten_exception_leaves(exc_grp)
+        detail = "; ".join(str(exc) for exc in leaves)
+        raise CLIError(f"Bot loop failed: {detail}", exit_code=EXIT_STARTUP_FAILURE) from leaves[0]
+
+
+def _execute_bots_only_mode(
+    app_path: str,
+    *,
+    platforms: tuple[str, ...],
+    app_dir: Path | None,
+    native: bool,
+) -> None:
+    """Enter the application lifespan and run configured outbound chat bot loops."""
+    holder: list[Any] = []
+    lifespan_entered = False
+    try:
+        with enter_app_server_lifespan(
+            app_path,
+            app_path=app_path,
+            app_dir=app_dir,
+            native=native,
+            on_app_resolved=holder.append,
+        ):
+            lifespan_entered = True
+            _run_bots_session(app_path, holder, platforms)
+    except CLIError:
+        raise
+    except Exception as exc:
+        if lifespan_entered:
+            raise
+        logger.error("Application startup failed: %s", exc, exc_info=True)
+        raise CLIError(
+            f"Failed to load application {app_path!r}: {exc}",
+            exit_code=EXIT_STARTUP_FAILURE,
+        ) from exc
 
 
 def _open_protocol_stdout_stream() -> BinaryIO | None:
@@ -656,7 +891,7 @@ def _run_stdio_session(app_path: str, stdio_holder: list[Any], stdout_writer: An
         raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
 
 
-def _execute_stdio_mode(app_path: str, *, native: bool) -> int:
+def _execute_stdio_mode(app_path: str, *, app_dir: Path | None = None, native: bool) -> int:
     """Enter the application lifespan and serve ACP or MCP over stdin/stdout."""
     proto_stream = _open_protocol_stdout_stream()
     prev_stdout = sys.stdout
@@ -670,6 +905,7 @@ def _execute_stdio_mode(app_path: str, *, native: bool) -> int:
             with enter_app_server_lifespan(
                 app_path,
                 app_path=app_path,
+                app_dir=app_dir,
                 native=native,
                 on_app_resolved=stdio_holder.append,
             ):

@@ -97,8 +97,7 @@ To keep CPU-heavy or blocking I/O work from stalling fast routes, Vertebra isola
 For background queue workers, configure `QueuePlugin` on your `Vertebra` app (or pass a `QueueService` target directly). Workers process configured `io`, `cpu`, and `agent` lanes until shutdown:
 
 ```bash
-vtb workers run app:app --queues io,cpu,agent --concurrency 8
-vtb run app:app --worker-only --host 0.0.0.0 --port 8080
+vtb run app:app --worker-only --queues io,cpu,agent --concurrency 8 --host 0.0.0.0 --port 8080
 ```
 
 With `--worker-only`, Vertebra skips the HTTP ingress server and serves health probes (`/healthz`, `/readyz`, `/startupz`) alongside the queue worker. If an app startup hook, ASGI lifespan, or RSGI init hook fails at startup, the worker exits with code 78 instead of serving broken mounts.
@@ -303,7 +302,7 @@ bodies uncompressed.
 
 ## Diagnostic Z-Pages & Graceful Drain
 
-Register `ZPagesPlugin` on `Vertebra(plugins=[...])` to configure `ZPagesRegistry` (`/healthz`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`, `/taskz`) and `LameDuckController` for graceful connection draining during rollouts. HTTP workers and `vtb workers run` automatically adopt the plugin's registry and lame-duck controller from `app.state`, track per-route RPC counts on `/rpcz`, and attach `BrokerPlugin` metrics on `/brokerz` regardless of plugin registration order:
+Register `ZPagesPlugin` on `Vertebra(plugins=[...])` to configure `ZPagesRegistry` (`/healthz`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`, `/taskz`) and `LameDuckController` for graceful connection draining during rollouts. HTTP workers and `vtb run --worker-only` automatically adopt the plugin's registry and lame-duck controller from `app.state`, track per-route RPC counts on `/rpcz`, and attach `BrokerPlugin` metrics on `/brokerz` regardless of plugin registration order:
 
 ```python
 from vertebra import TypeDependency, Vertebra, get

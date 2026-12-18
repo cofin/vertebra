@@ -53,7 +53,7 @@ Install JS dependencies, bundle assets, and generate TypeScript types from your 
 ```bash
 vtb js install
 vtb js add zod
-vtb js build
+vtb build
 vtb js generate-types
 ```
 
@@ -61,38 +61,41 @@ vtb js generate-types
 
 ### Background Workers
 
-Run standalone queue and cron workers:
+Run standalone queue and cron workers with HTTP health probes (`/healthz`, `/readyz`, `/startupz`) and no HTTP app ingress:
 
 ```bash
-vtb workers run app:app --concurrency 16 --queues cpu,io,agent
+vtb run app:app --worker-only --concurrency 16 --queues cpu,io,agent --host 0.0.0.0 --port 8080
 ```
 
-Or run workers with HTTP health probes (`/healthz`, `/readyz`, `/startupz`) and no HTTP app ingress:
+Or execute a single registered job and exit:
 
 ```bash
-vtb run app:app --worker-only --host 0.0.0.0 --port 8080
+vtb run app:app --oneshot-job sync_catalog --payload '{"force": true}'
 ```
 
-### MCP Server & Bridge
+### AI Protocols & MCP Bridge
 
-Serve your app's MCP tools over stdio, or bridge a local stdio client to a remote HTTPS/IAP MCP server:
+Serve your app's ACP or MCP protocol over stdio, inspect or call tools, send A2A/ACP messages, or bridge a local stdio client to a remote HTTPS/IAP server:
 
 ```bash
-vtb ai mcp serve --app app:app
-vtb ai mcp bridge \
-  --url https://agent.example.com/mcp \
+vtb run app:app --stdio
+vtb ai inspect --app app:app
+vtb ai call check_stock --app app:app --args '{"sku": "SKU-1"}'
+vtb ai send "Check order 42" --app app:app
+vtb ai bridge https://agent.example.com/mcp \
   --audience https://agent.example.com \
   --timeout 30
 ```
 
 ### Native Chat Bots
 
-Inspect configured Slack, Discord, and Google Chat bot adapters, verify webhook signing keys, or start local Socket Mode and Gateway dev loops:
+Inspect configured Slack, Discord, and Google Chat bot adapters, verify credentials and webhook signatures with `vtb doctor`, or run outbound Socket Mode and Gateway loops:
 
 ```bash
-vtb ai bot inspect --app app:app
-vtb ai bot verify --app app:app --dry-run
-vtb ai bot dev --app app:app --platform slack
+vtb ai inspect --app app:app --only bots
+vtb doctor --app app:app
+vtb dev app:app
+vtb run app:app --bots-only --bot-platform slack
 ```
 
 ### Standalone Binaries
