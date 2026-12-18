@@ -13,6 +13,9 @@ generated:
   by: flow/0.30.1
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:bb-review
+    at: "2026-12-18T01:15:00Z"
+    commit: 59bad1dcc
   - by: agent:flow-docs
     at: '2026-12-13T15:48:03Z'
     commit: 6be10342
@@ -132,7 +135,7 @@ sources:
 <!-- truth: start -->
 ## Core Stack Invariants
 
-- **Python (`>=3.12`; CI & wheel matrix `3.12`, `3.13`, `3.14`, `3.14t`, `3.15`, `3.15t`)**: Published on PyPI as `vertebra-core` (`0.12.0`, `import vertebra`), managed with `uv`, and built via `maturin` (`>=1.5,<2`) and `cibuildwheel` across `vertebra-core` plus 16 companion wheels (`bundler`, `storage`, `mysql`, `bigquery`, `databricks`, `db2`, `mssql`, `spanner`, `duckdb`, `mongodb`, `oracle`, `postgres`, `sqlite`, `redis`, `valkey`, `sybase`). Runtime dependencies: `anyio>=4.0`, `msgspec>=0.23.0`, `pyyaml>=6.0`, `rich>=13.0`, `rich-click>=1.7`.
+- **Python (`>=3.12`; CI & wheel matrix `3.12`, `3.13`, `3.14`, `3.14t`, `3.15`, `3.15t`)**: Published on PyPI as `vertebra-core` (`0.12.0`, `import vertebra`), managed with `uv`, and built via `maturin` (`>=1.5,<2`) and `cibuildwheel` across `vertebra-core`, `vertebra-server`, and 16 companion wheels (`bundler`, `storage`, `mysql`, `bigquery`, `databricks`, `db2`, `mssql`, `spanner`, `duckdb`, `mongodb`, `oracle`, `postgres`, `sqlite`, `redis`, `valkey`, `sybase`). Core runtime dependencies: `anyio>=4.0`, `msgspec>=0.23.0` (`pyyaml>=6.0`, `rich>=13.0`, and `rich-click>=1.7` ship with the `cli` extra).
 - **Rust (`edition = "2024"`, version `0.12.0`, stable toolchain `>=1.91.0`)**: 21 workspace crates under `src/rs/`:
   - **Runtime & HTTP**: `vertebra-core` (IPC rings, `BatchBridge`, SHM broker/cache, JWT, compression, `gcp-auth`), `vertebra-http` (`vertebra-server` on `hyper 1`, `tokio 1.54`, `matchit 0.9`, `tokio-tungstenite 0.30`), and `vertebra-py` (`PyO3 0.30.1` `vertebra._vertebra`, `gil_used = false`).
   - **Frontend, Storage & DB Core**: `vertebra-bundler` (`oxc_* 0.155`, `rquickjs 0.14`, `rolldown-notify 11.0`), `vertebra-storage` (`object_store 0.13.2` + native OCI and signing), `vertebra-db` (shared streams, cloud dialers, Arrow SHM, wire codecs), and internal `vertebra-resp` `rlib` (linked by `_redis` and `_valkey`, no separate wheel).
@@ -171,8 +174,8 @@ sources:
 ## Python Package Configuration (`pyproject.toml`)
 
 - **Distribution & Build Backend**: `[project] name = "vertebra-core"` publishes `vertebra_core-*.whl` while `[tool.maturin]` sets `python-source = "src/py"`, `python-packages = ["vertebra"]`, and `module-name = "vertebra._vertebra"`. `make dev` and `make build` install all 17 extensions via `maturin develop`; `make build-pgo` runs two-phase Rust PGO via `tools/pgo/rust_pgo.py`.
-- **CLI & SQLAlchemy Entrypoints**: `vtb = "vertebra.cli:cli"` ([`cli/__init__.py`](../../../src/py/vertebra/cli/__init__.py)[^src-cli-init-py]). Nine database engines (`postgresql`, `oracle`, `mysql`, `sqlite`, `mssql`, `duckdb`, `bigquery`, `spanner`, `spangres`) each register `.vertebra`, `.vtb`, `.vertebra_async`, and `.vtb_async` dialects (36 entry points) in `vertebra.extensions.sqlalchemy.dialects`.
-- **Optional Extras & Test Ecosystem Floors**: `[project.optional-dependencies]` provides `arrow`, `aws`, `a2a`, `embeddings`, `iap`, `passkeys`, `cryptography` (`>=42.0`), `datafusion`, `numpy`, `opentelemetry`, `uuid-utils`, `wasmtime`, `zstandard`, event loops (`uvloop`, `winloop`, `rloop`, `zuvloop`), and all 16 companion `vertebra-*==0.12.0` wheels. `[dependency-groups].test` pins `sqlspec>=0.75.1`, `advanced-alchemy>=1.13.0b5`, `sqlalchemy>=2.1.0`, `alembic>=1.18.0`, `litestar>=2.23.0`, `django>=6.0`, `litestar-queues>=0.16.0`, `litestar-security>=0.10.0`, `litestar-autowire>=0.2.0`, `litestar-email>=0.4.0`, `litestar-mcp>=0.22.0`, `litestar-vite>=0.35.0`, `litestar-asyncapi>=0.2.0`, and `litestar-htmx>=0.5.0`.
+- **CLI & SQLAlchemy Entrypoints**: `vtb = "vertebra:main_cli"` ([`cli/__init__.py`](../../../src/py/vertebra/cli/__init__.py)[^src-cli-init-py]). Twelve database engines (`postgresql`, `oracle`, `mysql`, `sqlite`, `mssql`, `duckdb`, `bigquery`, `spanner`, `spangres`, `db2`, `sybase`, `databricks`) each register `.vertebra`, `.vtb`, `.vertebra_async`, and `.vtb_async` dialects (48 entry points) in `vertebra.extensions.sqlalchemy.dialects`.
+- **Optional Extras & Test Ecosystem Floors**: `[project.optional-dependencies]` provides `arrow`, `aws`, `a2a`, `acp`, `embeddings`, `iap`, `passkeys`, `cryptography` (`>=42.0`), `datafusion`, `numpy`, `oauth`, `opentelemetry`, `uuid-utils`, `wasmtime`, `brotli`, `zstandard`, `cli`, `server`, event loops (`uvloop`, `winloop`, `rloop`, `zuvloop`), and all 16 companion `vertebra-*==0.12.0` wheels. `[dependency-groups].test` pins `pytest-databases>=0.22.0`, `sqlspec>=0.76.2`, `aiosqlite>=0.20`, `opentelemetry-sdk>=1.28.0`, `python-multipart>=0.0.20`, `advanced-alchemy>=1.13.0b5`, `sqlalchemy>=2.1.0`, `alembic>=1.18.0`, `litestar>=2.23.0`, `django>=6.0`, `litestar-queues>=0.16.0`, `litestar-security>=0.10.0`, `litestar-autowire>=0.2.0`, `litestar-email>=0.4.0`, `litestar-mcp>=0.22.0`, `litestar-vite>=0.35.0`, `litestar-asyncapi>=0.2.0`, and `litestar-htmx>=0.5.0`.
 - **Dependency Groups**: `dev` (`test` + `lint` + `build`), `doc`, `bench` (`duckdb>=1.0; python_version < '3.14'`, `uvicorn`, `granian`, `spikard`), `duckdb` (`python_version < '3.14'`), and `postgres-bench` (`asyncpg`/`psycopg` on `<3.14`). `make install` runs `uv sync --all-extras --dev --group doc --group polars`.
 - **Mypy Rules**: `[tool.mypy]` sets `strict = true`, `python_version = "3.12"`, covering `src/py/vertebra`, `src/py/tests/{unit,integration}`, `tools/{scripts,pgo,docs,benchmarks}`, and `docs/examples`. `ignore_missing_imports = true` is limited to untyped C or uninstalled optional modules, and `disallow_subclassing_any = false` is scoped to third-party SQLAlchemy/cache/Django adapter bases.
 
