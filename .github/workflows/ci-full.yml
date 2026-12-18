@@ -278,7 +278,7 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        pg_version: ["14", "15", "16", "17", "18"]
+        pg_version: ["14", "15", "16", "17", "18", "19"]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -313,13 +313,13 @@ jobs:
           VERTEBRA_CONFORMANCE_ENGINES: postgres
           VERTEBRA_CONFORMANCE_POSTGRES_VERSION: ${{ matrix.pg_version }}
         run: uv run --no-sync pytest src/py/tests/integration/db/test_driver_conformance.py -v
-      - name: Run live replication, feature, deadline, queue, and pool-sharing suites (PG18)
-        if: matrix.pg_version == '18'
+      - name: Run live replication, feature, deadline, queue, and pool-sharing suites (PG19)
+        if: matrix.pg_version == '19'
         env:
           VERTEBRA_CONFORMANCE_DOCKER: "1"
           VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS: "1"
           VERTEBRA_CONFORMANCE_ENGINES: postgres
-          VERTEBRA_CONFORMANCE_POSTGRES_VERSION: "18"
+          VERTEBRA_CONFORMANCE_POSTGRES_VERSION: "19"
         run: uv run --no-sync pytest src/py/tests/integration/db/test_postgres_replication_live.py src/py/tests/integration/db/test_postgres_native_features_live.py src/py/tests/integration/db/test_postgres_command_deadlines.py src/py/tests/integration/db/test_postgres_queue_live.py src/py/tests/integration/extensions/test_multiprocess_pool_sharing.py -k "postgres or not docker" -v
 
   db-conformance-full:

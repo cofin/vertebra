@@ -27,7 +27,7 @@ STORAGE_LOCAL_BACKENDS: tuple[str, str] = ("local", "memory")
 EMULATOR_PROJECT_ID = "emulator-test-project"
 SPANNER_EMULATOR_INSTANCE = "emulator-test-instance"
 SPANNER_EMULATOR_DATABASE = "vertebra-bench"
-BIGQUERY_EMULATOR_DATASET = "test-dataset"
+BIGQUERY_EMULATOR_DATASET = "test_dataset"
 
 
 class ContainerFixtureSpec(msgspec.Struct, frozen=True, gc=False):
@@ -142,7 +142,7 @@ FIXTURE_SPECS: dict[str, ContainerFixtureSpec] = {
         name="floci_aws",
         category="storage",
         plugin_module="pytest_databases.docker.floci",
-        image="floci/floci:2.4.0",
+        image="floci/floci:2.7.0",
         container_port=4566,
         health_path="/_floci/health",
     ),
@@ -150,15 +150,15 @@ FIXTURE_SPECS: dict[str, ContainerFixtureSpec] = {
         name="floci_gcp",
         category="storage",
         plugin_module="pytest_databases.docker.floci",
-        image="floci/floci-gcp:0.12.0",
+        image="floci/floci-gcp:0.15.0",
         container_port=4588,
-        health_path="/_floci/health",
+        health_path="/_floci-gcp/health",
     ),
     "floci_azure": ContainerFixtureSpec(
         name="floci_azure",
         category="storage",
         plugin_module="pytest_databases.docker.floci",
-        image="floci/floci-az:0.16.0",
+        image="floci/floci-az:0.19.0",
         container_port=4577,
         health_path="/_floci/health",
     ),
@@ -166,9 +166,9 @@ FIXTURE_SPECS: dict[str, ContainerFixtureSpec] = {
         name="floci_oci",
         category="storage",
         plugin_module="pytest_databases.docker.floci",
-        image="floci/floci-oci:0.6.0",
+        image="floci/floci-oci:0.9.0",
         container_port=4599,
-        health_path="/_floci/health",
+        health_path="/_floci-oci/health",
     ),
     "azurite": ContainerFixtureSpec(
         name="azurite",

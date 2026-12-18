@@ -220,6 +220,7 @@ def test_conformance_gate_record_and_failures_detect_skips_xfails_and_zero_runs(
         ("mysql", {"VERTEBRA_CONFORMANCE_MYSQL_VERSION": "8.4"}, "mysql_84_service"),
         ("mysql", {"VERTEBRA_CONFORMANCE_MYSQL_VERSION": "9.6"}, "mysql_96_service"),
         ("mysql", {"VERTEBRA_CONFORMANCE_MYSQL_VERSION": "9.7"}, "mysql_97_service"),
+        ("mysql", {"VERTEBRA_CONFORMANCE_MYSQL_VERSION": "26.10"}, "mysql_2610_service"),
         ("mariadb", {}, "mariadb_114_service"),
         ("mariadb", {"VERTEBRA_CONFORMANCE_MARIADB_VERSION": "11.3"}, "mariadb_113_service"),
         ("mariadb", {"VERTEBRA_CONFORMANCE_MARIADB_VERSION": "11.4"}, "mariadb_114_service"),
@@ -227,6 +228,7 @@ def test_conformance_gate_record_and_failures_detect_skips_xfails_and_zero_runs(
         ("mariadb", {"VERTEBRA_CONFORMANCE_MARIADB_VERSION": "12.2"}, "mariadb_122_service"),
         ("mariadb", {"VERTEBRA_CONFORMANCE_MARIADB_VERSION": "12.3"}, "mariadb_123_service"),
         ("mariadb", {"VERTEBRA_CONFORMANCE_MARIADB_VERSION": "13.0"}, "mariadb_130_service"),
+        ("mariadb", {"VERTEBRA_CONFORMANCE_MARIADB_VERSION": "13.1"}, "mariadb_131_service"),
         ("mssql", {}, "mssql_2022_service"),
         ("mssql", {"VERTEBRA_CONFORMANCE_MSSQL_VERSION": "2022"}, "mssql_2022_service"),
         ("mssql", {"VERTEBRA_CONFORMANCE_MSSQL_VERSION": "2025"}, "mssql_2025_service"),
@@ -253,7 +255,7 @@ def test_service_version_matrix_resolves_fixture_names(
         (
             "mysql",
             {"VERTEBRA_CONFORMANCE_MYSQL_VERSION": "5.5"},
-            r"Unsupported VERTEBRA_CONFORMANCE_MYSQL_VERSION='5.5' for mysql\. Allowed versions: 8\.0, 8\.4, 9\.6, 9\.7",
+            r"Unsupported VERTEBRA_CONFORMANCE_MYSQL_VERSION='5.5' for mysql\. Allowed versions: 26\.10, 8\.0, 8\.4, 9\.6, 9\.7",
         ),
         (
             "mariadb",

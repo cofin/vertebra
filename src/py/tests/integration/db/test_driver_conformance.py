@@ -800,7 +800,7 @@ DOCUMENT_ENGINE_SPECS: tuple[DocumentConformanceSpec, ...] = (
 
 
 _CONFORMANCE_DOCKER_ENV = "VERTEBRA_CONFORMANCE_DOCKER"
-POSTGRES_CONFORMANCE_VERSIONS: tuple[str, ...] = ("14", "15", "16", "17", "18")
+POSTGRES_CONFORMANCE_VERSIONS: tuple[str, ...] = ("14", "15", "16", "17", "18", "19")
 
 
 def _parse_conformance_env_filter(env: Mapping[str, str], key: str) -> tuple[str, ...]:
@@ -813,7 +813,7 @@ def _expand_live_engine_variants(
     *,
     env: Mapping[str, str] | None = None,
 ) -> list[tuple[str, EngineConformanceSpec]]:
-    """Expand ``postgres`` across selected major versions `14`–`18` and honor env engine filters."""
+    """Expand ``postgres`` across selected major versions `14`–`19` and honor env engine filters."""
     resolved_env = os.environ if env is None else env
     selected_engines = _parse_conformance_env_filter(resolved_env, "VERTEBRA_CONFORMANCE_ENGINES")
     selected_pg_versions = _parse_conformance_env_filter(resolved_env, "VERTEBRA_CONFORMANCE_POSTGRES_VERSION")
@@ -2349,7 +2349,7 @@ def test_valkey_driver_raises_missing_dependency_when_wheel_absent(
 
 
 def test_postgres_conformance_spec_and_version_matrix() -> None:
-    """PostgreSQL conformance enables pipelines, native types DDL, and expands 14..18."""
+    """PostgreSQL conformance enables pipelines, native types DDL, and expands 14..19."""
     pg_spec = next(spec for spec in ENGINE_SPECS if spec.engine == "postgres")
     assert pg_spec.supports_pipeline is True
     assert pg_spec.native_extension_module == "vertebra._postgres"
@@ -2366,6 +2366,7 @@ def test_postgres_conformance_spec_and_version_matrix() -> None:
         "postgres-16",
         "postgres-17",
         "postgres-18",
+        "postgres-19",
     ]
     assert all(param.marks == () for param in params)
     assert [param.values[0].container_fixture for param in params] == [
@@ -2374,6 +2375,7 @@ def test_postgres_conformance_spec_and_version_matrix() -> None:
         "vtb_postgres_16_config",
         "vtb_postgres_17_config",
         "vtb_postgres_18_config",
+        "vtb_postgres_19_config",
     ]
 
 

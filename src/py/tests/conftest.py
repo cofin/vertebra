@@ -20,6 +20,8 @@ _BROAD_SHM_PATTERNS: Final[tuple[str, ...]] = ("test-*", "vtb-*", "*vertebra*")
 _CANDIDATE_DB_PLUGINS = (
     "pytest_databases.docker.postgres",
     "pytest_databases.embedded.postgres",
+    "pytest_databases.docker.pgbouncer",
+    "pytest_databases.docker.cockroachdb",
     "pytest_databases.docker.mysql",
     "pytest_databases.docker.mariadb",
     "pytest_databases.docker.oracle",
@@ -30,9 +32,12 @@ _CANDIDATE_DB_PLUGINS = (
     "pytest_databases.docker.redis",
     "pytest_databases.docker.valkey",
     "pytest_databases.docker.rustfs",
-    "pytest_databases.docker.minio",
+    "pytest_databases.docker.seaweedfs",
+    "pytest_databases.docker.garage",
     "pytest_databases.docker.floci",
     "pytest_databases.docker.azure_blob",
+    "pytest_databases.docker.maildotnull",
+    "pytest_databases.docker.mailpit",
 )
 
 pytest_plugins = [
