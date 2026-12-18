@@ -1,6 +1,7 @@
 """Unit tests for Oracle native sync and async cursors, out binds, and checkout contracts."""
 
 import gc
+import inspect
 import weakref
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -677,3 +678,61 @@ def test_oracle_native_objects_support_weakref_and_cursor_rowfactory_validation(
     sync_cursor.close()
     sync_client.close()
     sync_pool.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_native_cursor_execute_suspend_on_success_signature_and_validation(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify native sync/async OracleCursor.execute exposes suspend_on_success, rejects queries, and forwards DML."""
+    client_cls: Any = {"sync": _oracle.SyncOracleClient, "async": _oracle.AsyncOracleClient}[mode]
+    client = client_cls(
+        host="127.0.0.1",
+        port=_reserve_closed_local_port(),
+        service_name="FREEPDB1",
+        user="hr",
+        password="test-token-placeholder",
+        connect_timeout=0.25,
+    )
+    try:
+        client_sig = inspect.signature(client.execute).parameters
+        assert "suspend_on_success" in client_sig
+        assert client_sig["suspend_on_success"].kind is inspect.Parameter.KEYWORD_ONLY
+        assert client_sig["suspend_on_success"].default is False
+
+        cur = client.cursor()
+        cursor_sig = inspect.signature(cur.execute).parameters
+        assert "suspend_on_success" in cursor_sig
+        assert cursor_sig["suspend_on_success"].kind is inspect.Parameter.KEYWORD_ONLY
+        assert cursor_sig["suspend_on_success"].default is False
+
+        for bad_sql in (
+            "SELECT 1 FROM dual",
+            "/* lead */ WITH cte AS (SELECT 1 FROM dual) SELECT * FROM cte",
+            "   ",
+        ):
+            with pytest.raises(InterfaceError, match="suspend_on_success"):
+                await settle(mode, cur.execute(bad_sql, suspend_on_success=True))
+
+        with pytest.raises(InterfaceError, match="suspend_on_success"):
+            await settle(
+                mode,
+                cur.execute(
+                    "SELECT 1 FROM dual",
+                    out_binds={"out": "NUMBER"},
+                    suspend_on_success=True,
+                ),
+            )
+
+        assert cur.rowcount == -1
+        assert cur.description is None
+
+        with pytest.raises((ConnectionFailure, OperationalError)):
+            await settle(
+                mode,
+                cur.execute("INSERT INTO t (id) VALUES (:1)", [1], suspend_on_success=True),
+            )
+    finally:
+        await settle(mode, cur.close())
+        await settle(mode, client.close())

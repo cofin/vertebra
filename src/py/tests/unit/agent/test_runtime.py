@@ -23,7 +23,7 @@ from vertebra.agent import (
 )
 from vertebra.agent.confirmation import ConfirmationTicket
 from vertebra.agent.core.schema import ToolCall
-from vertebra.agent.runtime import RetryPolicy
+from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions, RetryPolicy
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.telemetry.genai import GenAiUsage
 
@@ -868,3 +868,234 @@ async def test_runtime_approval_handler_multi_tool_batch(
     assert seen_tools
     assert final_status == [expected_status]
     assert frames[-1].event_type == ("error" if expected_status == "cancelled" else "done")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"temperature": -0.1},
+        {"temperature": float("nan")},
+        {"temperature": float("inf")},
+        {"temperature": True},
+        {"max_tokens": 0},
+        {"max_tokens": -4},
+        {"max_tokens": True},
+        {"top_p": 0.0},
+        {"top_p": -0.5},
+        {"top_p": 1.1},
+        {"top_p": float("nan")},
+        {"top_p": True},
+        {"top_k": 0},
+        {"top_k": -1},
+        {"top_k": False},
+        {"stop_sequences": ("",)},
+        {"stop_sequences": ("END", "")},
+    ],
+    ids=[
+        "neg-temp",
+        "nan-temp",
+        "inf-temp",
+        "bool-temp",
+        "zero-max-tokens",
+        "neg-max-tokens",
+        "bool-max-tokens",
+        "zero-top-p",
+        "neg-top-p",
+        "gt-one-top-p",
+        "nan-top-p",
+        "bool-top-p",
+        "zero-top-k",
+        "neg-top-k",
+        "bool-top-k",
+        "empty-stop-seq",
+        "mixed-empty-stop-seq",
+    ],
+)
+def test_generation_options_rejects_invalid_values(kwargs: dict[str, Any]) -> None:
+    """GenerationOptions rejects out-of-range, non-finite, boolean, and empty stop values."""
+    with pytest.raises(ValueError):
+        GenerationOptions(**kwargs)
+
+
+@pytest.mark.anyio
+async def test_agent_runtime_aclose_deduplicates_providers_and_is_idempotent() -> None:
+    """AgentRuntime.aclose closes shared async and sync providers once each and is idempotent."""
+
+    class AsyncClosingProvider:
+        def __init__(self) -> None:
+            self.aclose_calls = 0
+
+        async def aclose(self) -> None:
+            self.aclose_calls += 1
+
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            yield ModelDelta(event_type="delta", text="")
+
+    class SyncClosingProvider:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            yield ModelDelta(event_type="delta", text="")
+
+    shared_async = AsyncClosingProvider()
+    specialist_sync = SyncClosingProvider()
+    stateless = DummyMockModel([])
+
+    runtime = AgentRuntime(
+        model_provider=shared_async,
+        model_providers={
+            "primary": shared_async,
+            "secondary": specialist_sync,
+            "secondary_alias": specialist_sync,
+            "stateless": stateless,
+        },
+    )
+
+    await runtime.aclose()
+    await runtime.aclose()
+
+    assert shared_async.aclose_calls == 1
+    assert specialist_sync.close_calls == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["stream_chat", "stream_chat_batches"])
+@pytest.mark.parametrize("with_caller_context", [True, False])
+async def test_turn_request_generation_options_propagate_on_forked_context(
+    mode: str,
+    with_caller_context: bool,
+) -> None:
+    """TurnRequest.generation binds onto a forked AgentContext.metadata passed to the provider."""
+    seen_contexts: list[AgentContext | None] = []
+    options = GenerationOptions(
+        temperature=0.2,
+        max_tokens=128,
+        top_p=0.9,
+        top_k=40,
+        stop_sequences=("END",),
+    )
+
+    class SingleProvider:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            seen_contexts.append(context)
+            yield ModelDelta(event_type="delta", text="ok")
+
+    class BatchedProvider:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            yield ModelDelta(event_type="delta", text="")
+
+        async def stream_chat_batches(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[Sequence[ModelDelta]]:
+            seen_contexts.append(context)
+            yield [ModelDelta(event_type="delta", text="ok")]
+
+    provider = SingleProvider() if mode == "stream_chat" else BatchedProvider()
+    runtime = AgentRuntime(model_provider=provider)
+    caller_context = AgentContext(metadata={"trace": "keep"}) if with_caller_context else None
+
+    response = await runtime.run_turn(
+        TurnRequest(prompt="hello", generation=options),
+        context=caller_context,
+    )
+
+    assert response.text == "ok"
+    assert len(seen_contexts) == 1
+    received = seen_contexts[0]
+    assert received is not None
+    assert received.metadata[GENERATION_OPTIONS_CONTEXT_KEY] == options
+    if caller_context is not None:
+        assert received is not caller_context
+        assert received.metadata["trace"] == "keep"
+        assert received.cancellation_token is caller_context.cancellation_token
+        assert GENERATION_OPTIONS_CONTEXT_KEY not in caller_context.metadata
+
+
+@pytest.mark.anyio
+async def test_agent_runtime_aclose_closes_remaining_providers_after_failure() -> None:
+    """AgentRuntime.aclose closes all unique providers even when an earlier close raises."""
+
+    class FailingAsyncProvider:
+        def __init__(self) -> None:
+            self.aclose_calls = 0
+
+        async def aclose(self) -> None:
+            self.aclose_calls += 1
+            raise RuntimeError("primary close failed")
+
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            yield ModelDelta(event_type="delta", text="")
+
+    class HealthySyncProvider:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            yield ModelDelta(event_type="delta", text="")
+
+    failing = FailingAsyncProvider()
+    healthy = HealthySyncProvider()
+    runtime = AgentRuntime(model_provider=failing, model_providers={"secondary": healthy})
+
+    with pytest.raises(RuntimeError, match="primary close failed"):
+        await runtime.aclose()
+
+    assert failing.aclose_calls == 1
+    assert healthy.close_calls == 1
+    await runtime.aclose()
+    assert failing.aclose_calls == 1
+    assert healthy.close_calls == 1

@@ -1,6 +1,8 @@
 """Unit tests for PostgreSQL native COPY protocol, Arrow loading, cancellation, and buffers."""
 
 import asyncio
+import datetime
+import decimal
 import struct
 import sys
 import threading
@@ -1499,3 +1501,197 @@ def test_copy_from_arrow_writable_buffer_size_cap_and_strided_rejection(
 
     _ = anchor
     assert len(state.aborted_copies) == 1
+
+
+@pytest.mark.parametrize("is_async", (False, True))
+@pytest.mark.parametrize("tz_name", ("America/New_York", "+05:30"))
+@pytest.mark.parametrize("container_kind", ("list_large", "large_list_view"))
+def test_load_arrow_pgcopy_numeric_temporal_u32_and_large_view_arrays_roundtrip(
+    is_async: bool,
+    tz_name: str,
+    container_kind: str,
+) -> None:
+    """Verify binary COPY round-trip across NUMERIC, TIMESTAMPTZ/TIMESTAMP/TIME, OID/XID/CID/REGPROC, and Large/View arrays."""
+    catalog_rows = [
+        ("public", "41002", "num_utf8", 1700, -1, 1),
+        ("public", "41002", "num_d128", 1700, -1, 2),
+        ("public", "41002", "num_d256", 1700, -1, 3),
+        ("public", "41002", "num_arr", 1231, -1, 4),
+        ("public", "41002", "tstz", 1184, -1, 5),
+        ("public", "41002", "ts_naive", 1114, -1, 6),
+        ("public", "41002", "tod", 1083, -1, 7),
+        ("public", "41002", "u_oid", 26, -1, 8),
+        ("public", "41002", "u_xid", 28, -1, 9),
+        ("public", "41002", "u_cid", 29, -1, 10),
+        ("public", "41002", "u_regproc", 24, -1, 11),
+        ("public", "41002", "txt_arr", 1009, -1, 12),
+        ("public", "41002", "bin_arr", 1001, -1, 13),
+        ("public", "41002", "oid_arr", 1028, -1, 14),
+    ]
+    if container_kind == "list_large":
+        num_arr_type = pa.list_(pa.large_string())
+        txt_arr_type = pa.list_(pa.large_string())
+        bin_arr_type = pa.list_(pa.large_binary())
+        oid_arr_type = pa.list_(pa.uint32())
+        num_utf8_type = pa.large_string()
+    else:
+        num_arr_type = pa.large_list(pa.string_view())
+        txt_arr_type = pa.large_list(pa.string_view())
+        bin_arr_type = pa.large_list(pa.binary_view())
+        oid_arr_type = pa.large_list(pa.uint32())
+        num_utf8_type = pa.string_view()
+
+    schema = pa.schema(
+        [
+            pa.field("num_utf8", num_utf8_type, nullable=True),
+            pa.field("num_d128", pa.decimal128(18, 4), nullable=True),
+            pa.field("num_d256", pa.decimal256(42, 3), nullable=True),
+            pa.field("num_arr", num_arr_type, nullable=True),
+            pa.field("tstz", pa.timestamp("us", tz=tz_name), nullable=True),
+            pa.field("ts_naive", pa.timestamp("us", tz=None), nullable=True),
+            pa.field("tod", pa.time64("us"), nullable=True),
+            pa.field("u_oid", pa.uint32(), nullable=True),
+            pa.field("u_xid", pa.uint32(), nullable=True),
+            pa.field("u_cid", pa.uint32(), nullable=True),
+            pa.field("u_regproc", pa.uint32(), nullable=True),
+            pa.field("txt_arr", txt_arr_type, nullable=True),
+            pa.field("bin_arr", bin_arr_type, nullable=True),
+            pa.field("oid_arr", oid_arr_type, nullable=True),
+        ]
+    )
+
+    dt_utc = datetime.datetime(2026, 5, 1, 12, 30, 45, 123456, tzinfo=datetime.UTC)
+    dt_naive = datetime.datetime(2026, 5, 1, 12, 30, 45, 654321)
+    empty_batch = pa.RecordBatch.from_pylist([], schema=schema)
+    all_null_batch = pa.RecordBatch.from_arrays(
+        [pa.array([None, None], type=field.type) for field in schema],
+        schema=schema,
+    )
+    data_batch = pa.record_batch(
+        {
+            "num_utf8": pa.array(["123.4500", "NaN"], type=num_utf8_type),
+            "num_d128": pa.array(
+                [decimal.Decimal("12.3450"), decimal.Decimal("-0.0005")],
+                type=pa.decimal128(18, 4),
+            ),
+            "num_d256": pa.array(
+                [decimal.Decimal("12345678901234567890.125"), None],
+                type=pa.decimal256(42, 3),
+            ),
+            "num_arr": pa.array([["1.25", None], []], type=num_arr_type),
+            "tstz": pa.array([dt_utc, None], type=pa.timestamp("us", tz=tz_name)),
+            "ts_naive": pa.array([dt_naive, None], type=pa.timestamp("us", tz=None)),
+            "tod": pa.array([datetime.time(14, 30, 5, 123456), None], type=pa.time64("us")),
+            "u_oid": pa.array([4_294_967_295, 0], type=pa.uint32()),
+            "u_xid": pa.array([4_000_000_000, 1], type=pa.uint32()),
+            "u_cid": pa.array([7, None], type=pa.uint32()),
+            "u_regproc": pa.array([1247, None], type=pa.uint32()),
+            "txt_arr": pa.array([["alpha", None], []], type=txt_arr_type),
+            "bin_arr": pa.array([[b"\x00\x01", b""], []], type=bin_arr_type),
+            "oid_arr": pa.array([[4_294_967_295, 42], []], type=oid_arr_type),
+        },
+        schema=schema,
+    )
+    reader = pa.RecordBatchReader.from_batches(schema, [empty_batch, all_null_batch, data_batch])
+
+    peer_state = _CopyPeerState(catalog_rows=catalog_rows)
+    with _running_copy_peer(peer_state) as (port, state):
+        if not is_async:
+            client = SyncPostgresClient(
+                host="127.0.0.1",
+                port=port,
+                user="postgres",
+                database="appdb",
+                sslmode="disable",
+                channel_binding="disable",
+            )
+            client.connect()
+            try:
+                copied = load_arrow_sync(client, "items", reader)
+            finally:
+                client.close()
+        else:
+
+            async def _run_async() -> int:
+                aclient = AsyncPostgresClient(
+                    host="127.0.0.1",
+                    port=port,
+                    user="postgres",
+                    database="appdb",
+                    sslmode="disable",
+                    channel_binding="disable",
+                )
+                await aclient.connect()
+                try:
+                    return await load_arrow_async(aclient, "items", reader)
+                finally:
+                    await aclient.close()
+
+            copied = asyncio.run(_run_async())
+
+    assert copied == 4
+    assert len(state.completed_copies) == 1
+    _, wire_bytes, _ = state.completed_copies[0]
+    assert wire_bytes.count(PGCOPY_BINARY_SIGNATURE) == 1
+    decoded = PostgreSQLCore.decode_pgcopy_rows(wire_bytes)
+    assert len(decoded) == 4
+    assert decoded[0] == (None,) * 14
+    assert decoded[1] == (None,) * 14
+    assert decoded[2][7] == struct.pack("!I", 4_294_967_295)
+    assert decoded[2][8] == struct.pack("!I", 4_000_000_000)
+    assert decoded[2][9] == struct.pack("!I", 7)
+    assert decoded[2][10] == struct.pack("!I", 1247)
+    pg_epoch = datetime.datetime(2000, 1, 1, 0, 0, 0, tzinfo=datetime.UTC)
+    expected_tstz_us = int((dt_utc - pg_epoch).total_seconds() * 1_000_000)
+    expected_ts_us = int((dt_naive - pg_epoch.replace(tzinfo=None)).total_seconds() * 1_000_000)
+    expected_tod_us = (14 * 3600 + 30 * 60 + 5) * 1_000_000 + 123456
+    assert decoded[2][4] == struct.pack("!q", expected_tstz_us)
+    assert decoded[2][5] == struct.pack("!q", expected_ts_us)
+    assert decoded[2][6] == struct.pack("!q", expected_tod_us)
+    assert decoded[3][11] == struct.pack("!iii", 0, 0, 25)
+    assert decoded[3][12] == struct.pack("!iii", 0, 0, 17)
+    assert decoded[3][13] == struct.pack("!iii", 0, 0, 26)
+
+
+@pytest.mark.parametrize(
+    ("target_oid", "field_type", "values"),
+    [
+        (2249, pa.string(), ["anon"]),
+        (603, pa.string(), ["(1,2),(3,4)"]),
+        (1184, pa.timestamp("ns", tz="UTC"), [1_700_000_000_000_000_123]),
+        (1114, pa.timestamp("us", tz="UTC"), [datetime.datetime(2026, 5, 1, tzinfo=datetime.UTC)]),
+        (1184, pa.timestamp("us", tz=None), [datetime.datetime(2026, 5, 1)]),
+    ],
+    ids=[
+        "binary-record-oid",
+        "binary-box-oid",
+        "submicrosecond-nanosecond-ts",
+        "tz-aware-into-naive-timestamp",
+        "naive-into-timestamptz",
+    ],
+)
+def test_copy_from_arrow_rejects_unsupported_oids_and_precision_loss(
+    target_oid: int,
+    field_type: pa.DataType,
+    values: list[Any],
+) -> None:
+    """Verify binary COPY rejects record (2249), box (603), sub-microsecond ns, and tz mismatches."""
+    schema = pa.schema([pa.field("col", field_type, nullable=True)])
+    batch = pa.RecordBatch.from_arrays([pa.array(values, type=field_type)], schema=schema)
+    peer_state = _CopyPeerState(catalog_rows=[("public", "41003", "col", target_oid, -1, 1)])
+    with _running_copy_peer(peer_state) as (port, state):
+        client = SyncPostgresClient(
+            host="127.0.0.1",
+            port=port,
+            user="postgres",
+            database="appdb",
+            sslmode="disable",
+            channel_binding="disable",
+        )
+        client.connect()
+        try:
+            with pytest.raises(DataError):
+                load_arrow_sync(client, "items", batch)
+        finally:
+            client.close()
+    assert state.completed_copies == []

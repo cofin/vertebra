@@ -12,10 +12,10 @@ import secrets
 import time
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from copy import deepcopy
 from functools import partial
-from typing import Any, Literal, Protocol, cast, runtime_checkable
+from typing import Any, Final, Literal, Protocol, cast, runtime_checkable
 
 import anyio
 import msgspec
@@ -41,9 +41,11 @@ from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import encode_json
 
 __all__ = [
+    "GENERATION_OPTIONS_CONTEXT_KEY",
     "AgentRuntime",
     "AgentStreamFrame",
     "BatchedModelProvider",
+    "GenerationOptions",
     "ModelDelta",
     "ModelProvider",
     "RetryPolicy",
@@ -51,6 +53,9 @@ __all__ = [
     "TurnRequest",
     "TurnResponse",
 ]
+
+GENERATION_OPTIONS_CONTEXT_KEY: Final = "agent.generation_options"
+"""Metadata key on ``AgentContext.metadata`` holding per-turn ``GenerationOptions``."""
 
 type ToolApprovalHandler = Callable[
     [_confirmation.ConfirmationTicket, Tool, ToolCall],
@@ -186,6 +191,54 @@ class RetryPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return float(max(0.0, delay + random.uniform(-jitter, jitter)))
 
 
+@runtime_checkable
+class _AsyncClosableProvider(Protocol):
+    """Protocol for model providers exposing an asynchronous ``aclose`` lifecycle hook."""
+
+    def aclose(self) -> Awaitable[None]:
+        """Release provider resources asynchronously."""
+        ...
+
+
+@runtime_checkable
+class _SyncClosableProvider(Protocol):
+    """Protocol for model providers exposing a synchronous ``close`` lifecycle hook."""
+
+    def close(self) -> None:
+        """Release provider resources synchronously."""
+        ...
+
+
+class GenerationOptions(msgspec.Struct, frozen=True, kw_only=True):
+    """Validated per-turn sampling and output generation controls."""
+
+    temperature: float | None = None
+    """Sampling temperature as a non-negative finite float."""
+    max_tokens: int | None = None
+    """Maximum number of output tokens to generate as a positive integer."""
+    top_p: float | None = None
+    """Nucleus sampling probability mass in the half-open interval ``(0.0, 1.0]``."""
+    top_k: int | None = None
+    """Top-k sampling candidate pool size as a positive integer."""
+    stop_sequences: tuple[str, ...] | None = None
+    """Tuple of non-empty stop sequences terminating model generation."""
+
+    def __post_init__(self) -> None:
+        """Validate optional sampling bounds and non-empty stop sequences."""
+        if self.temperature is not None:
+            require_non_negative_finite(self.temperature, "GenerationOptions.temperature")
+        if self.max_tokens is not None:
+            require_positive_int(self.max_tokens, "GenerationOptions.max_tokens")
+        if self.top_p is not None and (
+            isinstance(self.top_p, bool) or not math.isfinite(self.top_p) or not (0.0 < self.top_p <= 1.0)
+        ):
+            raise ValueError("GenerationOptions.top_p must be a finite number in (0.0, 1.0]")
+        if self.top_k is not None:
+            require_positive_int(self.top_k, "GenerationOptions.top_k")
+        if self.stop_sequences is not None and any(not seq for seq in self.stop_sequences):
+            raise ValueError("GenerationOptions.stop_sequences must contain only non-empty strings")
+
+
 class TurnRequest(msgspec.Struct, frozen=True, kw_only=True):
     """Input payload initiating a conversation turn."""
 
@@ -211,6 +264,8 @@ class TurnRequest(msgspec.Struct, frozen=True, kw_only=True):
     """Arbitrary caller metadata attached to the turn request."""
     dynamic_context: dict[str, Any] | None = None
     """Optional dynamic context mapping forwarded only when explicitly enabled."""
+    generation: GenerationOptions | None = None
+    """Optional per-turn generation controls bound onto ``AgentContext.metadata``."""
 
     @property
     def effective_prompt(self) -> str:
@@ -288,6 +343,30 @@ class AgentRuntime:
         self.default_budget = default_budget if default_budget is not None else TurnBudget()
         self.telemetry = telemetry if telemetry is not None else AgentTelemetryRecorder()
         self.compaction_hook = compaction_hook
+        self._closed = False
+
+    async def aclose(self) -> None:
+        """Close each unique managed model provider once and remain idempotent on repeat calls."""
+        if self._closed:
+            return
+        self._closed = True
+        seen: set[int] = set()
+        unique_providers: list[_AsyncClosableProvider | _SyncClosableProvider] = []
+        for provider in (self.model_provider, *self.model_providers.values()):
+            if provider is None:
+                continue
+            provider_id = id(provider)
+            if provider_id in seen:
+                continue
+            seen.add(provider_id)
+            if isinstance(provider, (_AsyncClosableProvider, _SyncClosableProvider)):
+                unique_providers.append(provider)
+        async with AsyncExitStack() as stack:
+            for closable in reversed(unique_providers):
+                if isinstance(closable, _AsyncClosableProvider):
+                    stack.push_async_callback(closable.aclose)
+                else:
+                    stack.callback(closable.close)
 
     async def run_turn(
         self,
@@ -446,6 +525,7 @@ class AgentRuntime:
             relay=relay,
             extra_tools=extra_tools,
             approval_handler=approval_handler,
+            generation=request.generation,
         )
 
     async def _model_step(self, state: "_TurnState", tools: list[Tool]) -> list[ToolCall]:
@@ -478,6 +558,9 @@ class AgentRuntime:
                         observation,
                         state.on_delta,
                         state.relay,
+                        generation=state.generation,
+                        session_id=state.session_id,
+                        turn_id=state.turn_id,
                     ):
                         assert delta.call_id is not None and delta.tool_name is not None
                         step_calls.append(
@@ -774,12 +857,22 @@ class AgentRuntime:
         observation: dict[str, Any],
         on_delta: Callable[[ModelDelta], None],
         relay: "_TurnRelay | None",
+        *,
+        generation: GenerationOptions | None = None,
+        session_id: str = "",
+        turn_id: str = "",
     ) -> list[ModelDelta]:
         """Drive one model step with retries and return its validated tool calls."""
         start_batches: Callable[..., AsyncIterator[Sequence[ModelDelta]]] | None = getattr(
             provider, "stream_chat_batches", None
         )
         instruction = agent.system_instruction
+        provider_context = self._provider_context(
+            context,
+            generation,
+            session_id=session_id,
+            turn_id=turn_id,
+        )
         start = time.perf_counter()
         attempt_index = 0
         while True:
@@ -792,7 +885,7 @@ class AgentRuntime:
                 messages,
                 tools,
                 instruction,
-                context,
+                provider_context,
                 start,
                 attempt,
                 observation,
@@ -1103,6 +1196,27 @@ class AgentRuntime:
         return None
 
     @staticmethod
+    def _provider_context(
+        context: AgentContext | None,
+        generation: GenerationOptions | None,
+        *,
+        session_id: str,
+        turn_id: str,
+    ) -> AgentContext | None:
+        if generation is None:
+            return context
+        if context is None:
+            return AgentContext(
+                session_id=session_id or None,
+                turn_id=turn_id or None,
+                metadata={GENERATION_OPTIONS_CONTEXT_KEY: generation},
+            )
+        forked = context.fork()
+        forked.cancellation_token = context.cancellation_token
+        forked.metadata[GENERATION_OPTIONS_CONTEXT_KEY] = generation
+        return forked
+
+    @staticmethod
     def _clear_pending(message: AgentMessage) -> AgentMessage:
         return msgspec.structs.replace(message, pending_agent=None, pending_confirmation=None, pending_approvals=())
 
@@ -1193,6 +1307,7 @@ class _TurnState:
         "context",
         "deadline",
         "extra_tools",
+        "generation",
         "messages",
         "model",
         "model_costs",
@@ -1231,6 +1346,7 @@ class _TurnState:
         relay: _TurnRelay | None,
         extra_tools: tuple[Tool, ...] = (),
         approval_handler: ToolApprovalHandler | None = None,
+        generation: GenerationOptions | None = None,
     ) -> None:
         self.turn_id = turn_id
         self.session_id = session_id
@@ -1247,6 +1363,7 @@ class _TurnState:
         self.relay = relay
         self.extra_tools = extra_tools
         self.approval_handler = approval_handler
+        self.generation = generation
         self.text: list[str] = []
         self.calls: list[ToolCall] = []
         self.results: list[ToolResult] = []

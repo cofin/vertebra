@@ -21,6 +21,7 @@ from vertebra.extensions.sqlspec.adapters.oracle._typing import (
 )
 from vertebra.extensions.sqlspec.adapters.oracle.core import (
     apply_oracle_transaction_priority,
+    apply_oracle_transaction_priority_async,
     build_oracle_statement_config,
     map_oracle_exception,
     validate_sessionless_execution_options,
@@ -57,10 +58,6 @@ class _OracleDriverMixin:
     def sessionless_transaction_id(self) -> bytes | None:
         """Return the active Oracle 26ai sessionless transaction identifier, if any."""
         return self._sessionless_transaction_id
-
-    def set_transaction_priority(self, priority: Any) -> None:
-        """Set Oracle 26ai transaction priority (`DEFAULT`, `LOW`, `MEDIUM`, `HIGH`)."""
-        apply_oracle_transaction_priority(self.connection, priority)
 
     @classmethod
     def _default_statement_config(cls) -> StatementConfig:
@@ -111,6 +108,10 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
         if self._data_dictionary is None:
             self._data_dictionary = OracleSyncDataDictionary()
         return self._data_dictionary
+
+    def set_transaction_priority(self, priority: Any) -> None:
+        """Set Oracle 26ai transaction priority (`DEFAULT`, `LOW`, `MEDIUM`, `HIGH`)."""
+        apply_oracle_transaction_priority(self.connection, priority)
 
     def begin_sessionless_transaction(
         self,
@@ -501,6 +502,10 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
         if self._data_dictionary is None:
             self._data_dictionary = OracleAsyncDataDictionary()
         return self._data_dictionary
+
+    async def set_transaction_priority(self, priority: Any) -> None:
+        """Asynchronously set Oracle 26ai transaction priority (`DEFAULT`, `LOW`, `MEDIUM`, `HIGH`)."""
+        await apply_oracle_transaction_priority_async(self.connection, priority)
 
     async def begin_sessionless_transaction(
         self,

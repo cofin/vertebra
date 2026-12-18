@@ -7697,6 +7697,7 @@ dependencies = [
  "arrow-schema",
  "cbc",
  "chrono",
+ "des",
  "hmac 0.13.0",
  "oracledb",
  "pbkdf2",

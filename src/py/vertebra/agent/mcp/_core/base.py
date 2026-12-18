@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from vertebra.agent.mcp.skills_binding import SkillsBinding
     from vertebra.agent.mcp.tasks import MCPTaskStore, TaskRecord
     from vertebra.agent.telemetry import AgentTelemetryRecorder
+    from vertebra.cache import AsyncCacheStore
     from vertebra.framework.di import DIContext, DIRegistry
 
 __all__ = (
@@ -124,6 +125,7 @@ class CoreBase:
     _dispatch_runs: "dict[str, asyncio.Task[Any]]"
     _task_contexts: "dict[str, AgentContext]"
     _ephemeral_continuation: "MRTRManager | None"
+    _owned_continuation_cache: "AsyncCacheStore | None"
     _server_request_counter: "itertools.count[int]"
     _pending_server_requests_lock: "threading.Lock"
     _pending_server_requests: "dict[tuple[str, str | int], PendingServerRequest]"

@@ -17,7 +17,7 @@ from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import ProviderTransport, stream_batches
 from vertebra.agent.providers._stream import BatchStreamMixin
-from vertebra.agent.runtime import ModelDelta
+from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions, ModelDelta
 from vertebra.utils.serializers import encode_json, encode_json_bytes
 
 __all__ = ("OpenAICompatibleProvider", "OpenRouterProvider")
@@ -84,7 +84,9 @@ class OpenAICompatibleProvider(BatchStreamMixin):
     ) -> AsyncGenerator[Sequence[ModelDelta]]:
         """Stream visible output as ready deltas per wake and release tool calls after complete accounting."""
         history = self._history(messages, system_instruction)
-        payload = {**self._options, "model": self.model, "messages": history, "stream": True}
+        payload = {**deepcopy(self._options), "model": self.model, "messages": history, "stream": True}
+        if (options := context_generation_options(context)) is not None:
+            _apply_chat_generation_options(payload, options)
         if tools:
             payload["tools"] = [tool_schema(tool) for tool in tools]
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
@@ -196,6 +198,28 @@ class OpenRouterProvider(OpenAICompatibleProvider):
             provider_policy=provider_policy,
             replay_scope=replay_scope,
         )
+
+
+def context_generation_options(context: AgentContext | None) -> GenerationOptions | None:
+    """Return validated per-turn generation options from ``context`` metadata when present."""
+    options = context.metadata.get(GENERATION_OPTIONS_CONTEXT_KEY) if context is not None else None
+    if options is not None and not isinstance(options, GenerationOptions):
+        raise TypeError("agent.generation_options context metadata must be a GenerationOptions instance")
+    return options
+
+
+def _apply_chat_generation_options(payload: dict[str, Any], options: GenerationOptions) -> None:
+    if options.temperature is not None:
+        payload["temperature"] = options.temperature
+    if options.max_tokens is not None:
+        payload["max_tokens"] = options.max_tokens
+    if options.top_p is not None:
+        payload["top_p"] = options.top_p
+    if options.stop_sequences is not None:
+        if options.stop_sequences:
+            payload["stop"] = list(options.stop_sequences)
+        else:
+            payload.pop("stop", None)
 
 
 def tool_schema(tool: Tool) -> dict[str, Any]:

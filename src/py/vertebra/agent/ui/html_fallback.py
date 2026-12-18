@@ -26,6 +26,7 @@ from vertebra.agent.ui.builder import (
     Text,
     UIComponent,
 )
+from vertebra.utils.serializers import encode_json
 
 __all__ = (
     "escape_html",
@@ -40,6 +41,19 @@ _SAFE_URL_SCHEMES: frozenset[str] = frozenset({"http", "https", "mailto"})
 _SAFE_CSS_GAP_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?(?:px|rem|em|%)$")
 _ARRAY_INDEX_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 _MISSING = object()
+_ALIGN_ITEMS_MAP: dict[str, str] = {
+    "start": "flex-start",
+    "center": "center",
+    "end": "flex-end",
+    "stretch": "stretch",
+}
+_JUSTIFY_CONTENT_MAP: dict[str, str] = {
+    "start": "flex-start",
+    "center": "center",
+    "end": "flex-end",
+    "between": "space-between",
+    "around": "space-around",
+}
 
 _BASE_STYLESHEET = (
     ":root{color-scheme:light dark;font-family:system-ui,-apple-system,sans-serif;}"
@@ -63,6 +77,7 @@ _BASE_STYLESHEET = (
     ".vtb-btn-secondary{background:transparent;color:inherit;border-color:#8c959f;}"
     ".vtb-btn-danger{background:#cf222e;border-color:#cf222e;color:#ffffff;}"
     ".vtb-btn-ghost{background:transparent;border-color:transparent;color:inherit;}"
+    '.vtb-btn[disabled],.vtb-btn[aria-disabled="true"]{opacity:0.55;cursor:not-allowed;pointer-events:none;}'
     ".vtb-tabs-list{display:flex;gap:0.5rem;border-bottom:1px solid #d0d7de;margin-bottom:0.75rem;}"
     ".vtb-tab-btn{padding:0.4rem 0.75rem;border:none;background:transparent;font-weight:600;}"
     ".vtb-tab-panel{padding:0.25rem 0;}"
@@ -162,7 +177,7 @@ def render_sep1865_html(
 
 
 def _resolve_pointer_raw(pointer: str, data_model: Any) -> Any:
-    if pointer in ("", "/"):
+    if pointer == "":
         return data_model
     if not pointer.startswith("/"):
         return _MISSING
@@ -279,20 +294,40 @@ def _render_metric(node: Metric, data_model: Mapping[str, Any], base_attrs: str)
     )
 
 
+def _resolve_action_context(value: Any, data_model: Mapping[str, Any]) -> Any:
+    if isinstance(value, A2UIBinding) or (
+        isinstance(value, Mapping) and len(value) == 1 and isinstance(value.get("@path"), str)
+    ):
+        return resolve_binding(value, data_model)
+    if isinstance(value, Mapping):
+        return {str(k): _resolve_action_context(v, data_model) for k, v in value.items()}
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return [_resolve_action_context(item, data_model) for item in value]
+    return value
+
+
 def _render_button(node: Button, data_model: Mapping[str, Any], base_attrs: str) -> str:
     label = escape_html(resolve_binding(node.label, data_model))
     variant_class = f"vtb-btn vtb-btn-{escape_html(node.variant)}"
     action_attr = f' data-a2ui-action="{escape_html(node.action)}"' if node.action is not None else ""
+    context_attr = ""
+    if node.action_context is not None:
+        resolved_context = _resolve_action_context(node.action_context, data_model)
+        context_attr = f' data-a2ui-action-context="{escape_html(encode_json(resolved_context))}"'
     if node.href is not None:
         resolved_href = resolve_binding(node.href, data_model)
         safe_href = sanitize_url(resolved_href)
         if safe_href is not None:
+            link_disabled_attr = ' aria-disabled="true"' if node.disabled else ""
             return (
                 f'<a{base_attrs} class="{variant_class}" href="{escape_html(safe_href)}" '
-                f'rel="noopener noreferrer"{action_attr}>{label}</a>'
+                f'rel="noopener noreferrer"{action_attr}{context_attr}{link_disabled_attr}>{label}</a>'
             )
-    disabled_attr = " disabled" if node.disabled else ""
-    return f'<button type="button"{base_attrs} class="{variant_class}"{action_attr}{disabled_attr}>{label}</button>'
+    disabled_attr = ' disabled aria-disabled="true"' if node.disabled else ""
+    return (
+        f'<button type="button"{base_attrs} class="{variant_class}"'
+        f"{action_attr}{context_attr}{disabled_attr}>{label}</button>"
+    )
 
 
 def _render_table(node: Table, data_model: Mapping[str, Any], base_attrs: str) -> str:
@@ -350,9 +385,14 @@ def _render_flex(
     *,
     css_class: str,
 ) -> str:
-    style_attr = ""
+    styles: list[str] = []
     if node.gap is not None and _SAFE_CSS_GAP_RE.fullmatch(node.gap.strip()):
-        style_attr = f' style="gap:{escape_html(node.gap.strip())}"'
+        styles.append(f"gap:{escape_html(node.gap.strip())}")
+    if node.align is not None and node.align in _ALIGN_ITEMS_MAP:
+        styles.append(f"align-items:{_ALIGN_ITEMS_MAP[node.align]}")
+    if isinstance(node, Row) and node.justify is not None and node.justify in _JUSTIFY_CONTENT_MAP:
+        styles.append(f"justify-content:{_JUSTIFY_CONTENT_MAP[node.justify]}")
+    style_attr = f' style="{";".join(styles)}"' if styles else ""
     children_html = "".join(_render_component(child, data_model, used_ids, counter) for child in node.children)
     return f'<div{base_attrs} class="{css_class}"{style_attr}>{children_html}</div>'
 
@@ -385,24 +425,28 @@ def _render_form_field(field: FormField, data_model: Mapping[str, Any]) -> str:
         else ""
     )
     required_attr = " required" if field.required else ""
+    disabled_attr = " disabled" if field.disabled else ""
+    min_attr = f' min="{escape_html(field.min)}"' if field.min is not None else ""
+    max_attr = f' max="{escape_html(field.max)}"' if field.max is not None else ""
+    pattern_attr = f' pattern="{escape_html(field.pattern)}"' if field.pattern is not None else ""
     field_id_attr = f' data-a2ui-id="{escape_html(field.id)}"' if field.id is not None else ""
 
     if field.field_type == "textarea":
-        control = f'<textarea name="{name_attr}"{placeholder_attr}{required_attr}>{val_text}</textarea>'
+        control = f'<textarea name="{name_attr}"{placeholder_attr}{required_attr}{disabled_attr}>{val_text}</textarea>'
     elif field.field_type == "select":
         options_html = "".join(
             f'<option value="{escape_html(opt)}"{" selected" if str(resolved_val) == opt else ""}>'
             f"{escape_html(opt)}</option>"
             for opt in field.options
         )
-        control = f'<select name="{name_attr}"{required_attr}>{options_html}</select>'
+        control = f'<select name="{name_attr}"{required_attr}{disabled_attr}>{options_html}</select>'
     elif field.field_type == "checkbox":
         checked_attr = " checked" if bool(resolved_val) else ""
-        control = f'<input type="checkbox" name="{name_attr}"{checked_attr}{required_attr}>'
+        control = f'<input type="checkbox" name="{name_attr}"{checked_attr}{required_attr}{disabled_attr}>'
     else:
         control = (
             f'<input type="{escape_html(field.field_type)}" name="{name_attr}" '
-            f'value="{val_text}"{placeholder_attr}{required_attr}>'
+            f'value="{val_text}"{placeholder_attr}{required_attr}{disabled_attr}{min_attr}{max_attr}{pattern_attr}>'
         )
     return f'<label class="vtb-field"{field_id_attr}><span>{label_text}</span>{control}</label>'
 
@@ -431,7 +475,8 @@ def _render_tabs(
             f'class="vtb-tab-btn"{tab_id_attr}>{tab_label}</button>'
         )
         panel_body = _render_component(tab.content, data_model, used_ids, counter)
-        panels.append(f'<div role="tabpanel" class="vtb-tab-panel"{tab_id_attr}>{panel_body}</div>')
+        hidden_attr = "" if is_active else " hidden"
+        panels.append(f'<div role="tabpanel" class="vtb-tab-panel"{tab_id_attr}{hidden_attr}>{panel_body}</div>')
     return (
         f'<div{base_attrs} class="vtb-tabs">'
         f'<div role="tablist" class="vtb-tabs-list">{"".join(buttons)}</div>'

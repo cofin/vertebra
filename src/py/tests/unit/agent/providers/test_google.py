@@ -3,10 +3,11 @@
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, cast
 
+import anyio
 import pytest
 
 from tests.unit._wire import WireRequest, WireResponse, WireServer
-from vertebra._vertebra import AsyncHttpClient, GcpTokenSnapshot, ProviderHttpError
+from vertebra._vertebra import AsyncHttpClient, GcpTokenSnapshot, HttpClientError, ProviderHttpError
 from vertebra.agent import (
     Agent,
     AgentMessage,
@@ -17,6 +18,9 @@ from vertebra.agent import (
     TurnRequest,
 )
 from vertebra.agent.agents import ProviderReplay
+from vertebra.agent.core.context import AgentContext
+from vertebra.agent.providers.google import _AsyncHopStream
+from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -241,7 +245,8 @@ def test_google_interactions_rejects_single_region_vertex_configuration() -> Non
     [
         (None, False, "gemini-4-hydrogen", "LOW"),
         (None, True, "gemini-4-neon", "HIGH"),
-        ("custom-model", True, "custom-model", None),
+        ("gemini-2.5-pro", True, "gemini-2.5-pro", "HIGH"),
+        ("custom-model", False, "custom-model", None),
     ],
 )
 async def test_google_model_selection_and_authoritative_terminal_output(
@@ -546,3 +551,290 @@ async def test_google_unauthorized_invalidates_token_generation() -> None:
             async for _ in provider.stream_chat((AgentMessage(role="user", content="Hi"),), (), ""):
                 pass
     assert cache.invalidated == [1]
+
+
+def test_google_replay_key_incorporates_base_url() -> None:
+    first = GoogleGenAIProvider(api_key="test-token-placeholder", base_url="https://one.example.invalid/")
+    second = GoogleGenAIProvider(api_key="test-token-placeholder", base_url="https://two.example.invalid")
+    assert first.replay_key != second.replay_key
+    assert "https://one.example.invalid" in first.replay_key
+    assert "https://two.example.invalid" in second.replay_key
+
+
+class _RotatingTokenCache:
+    """Async token cache double advancing token generation on invalidation."""
+
+    def __init__(self, tokens: Sequence[str]) -> None:
+        self._tokens = list(tokens)
+        self.generation = 1
+        self.invalidated: list[int] = []
+
+    async def get_token(self) -> GcpTokenSnapshot:
+        index = min(self.generation - 1, len(self._tokens) - 1)
+        return GcpTokenSnapshot(
+            access_token=self._tokens[index],
+            expires_at_unix_ms=2**62,
+            generation=self.generation,
+            quota_project_id=None,
+        )
+
+    def invalidate(self, generation: int) -> None:
+        self.invalidated.append(generation)
+        if generation == self.generation:
+            self.generation += 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("double_401", [False, True], ids=["retry-succeeds", "double-401-raises"])
+async def test_google_retries_once_on_401_and_refreshes_next_hop_auth(double_401: bool) -> None:
+    cache = _RotatingTokenCache(("test-token-placeholder-1", "test-token-placeholder-2", "test-token-placeholder-3"))
+    seen_auth: list[str | None] = []
+
+    def handler(request: WireRequest) -> WireResponse:
+        seen_auth.append(request.header("authorization"))
+        attempt = len(seen_auth)
+        if attempt == 1 or (double_401 and attempt == 2):
+            return WireResponse(status=401, chunks=(b"{}",))
+        if attempt == 2:
+            cache.invalidate(cache.generation)
+            return _gemini_sse(
+                [
+                    {
+                        "candidates": [
+                            {
+                                "content": {"role": "model", "parts": [{"text": "part one "}]},
+                                "finishReason": "CONTINUATION",
+                                "continuationToken": "hop-1",
+                            }
+                        ],
+                        "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2},
+                    }
+                ]
+            )
+        return _gemini_sse(
+            [
+                {
+                    "candidates": [
+                        {"content": {"role": "model", "parts": [{"text": "part two"}]}, "finishReason": "STOP"}
+                    ],
+                    "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 4},
+                }
+            ]
+        )
+
+    async with WireServer(handler) as server:
+        provider = GoogleGenAIProvider(
+            "gemini-3.8-flash",
+            vertexai=True,
+            project="fixture-project",
+            location="global",
+            base_url=server.url,
+            client=AsyncHttpClient(trust_env=False),
+            token_cache=cast("Any", cache),
+        )
+        if double_401:
+            with pytest.raises(ProviderHttpError):
+                async for _ in provider.stream_chat((AgentMessage(role="user", content="Go."),), (), ""):
+                    pass
+            assert cache.invalidated == [1]
+            assert seen_auth == ["Bearer test-token-placeholder-1", "Bearer test-token-placeholder-2"]
+            return
+        events = [event async for event in provider.stream_chat((AgentMessage(role="user", content="Go."),), (), "")]
+
+    assert cache.invalidated == [1, 2]
+    assert seen_auth == [
+        "Bearer test-token-placeholder-1",
+        "Bearer test-token-placeholder-2",
+        "Bearer test-token-placeholder-3",
+    ]
+    assert "".join(event.text for event in events) == "part one part two"
+
+
+@pytest.mark.anyio
+async def test_google_401_after_started_stream_does_not_retry() -> None:
+    cache = _RotatingTokenCache(("test-token-placeholder-1", "test-token-placeholder-2"))
+    seen_auth: list[str | None] = []
+
+    def handler(request: WireRequest) -> WireResponse:
+        seen_auth.append(request.header("authorization"))
+        if len(seen_auth) == 1:
+            return _gemini_sse(
+                [
+                    {
+                        "candidates": [
+                            {
+                                "content": {"role": "model", "parts": [{"text": "partial "}]},
+                                "finishReason": "CONTINUATION",
+                                "continuationToken": "hop-1",
+                            }
+                        ]
+                    }
+                ]
+            )
+        return WireResponse(status=401, chunks=(b"{}",))
+
+    async with WireServer(handler) as server:
+        provider = GoogleGenAIProvider(
+            "gemini-3.8-flash",
+            vertexai=True,
+            project="fixture-project",
+            location="global",
+            base_url=server.url,
+            client=AsyncHttpClient(trust_env=False),
+            token_cache=cast("Any", cache),
+        )
+        emitted = ""
+        with pytest.raises(ProviderHttpError):
+            async for event in provider.stream_chat((AgentMessage(role="user", content="Go."),), (), ""):
+                emitted += event.text
+
+    assert emitted == "partial "
+    assert seen_auth == ["Bearer test-token-placeholder-1", "Bearer test-token-placeholder-1"]
+    assert cache.invalidated == [1]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("api_mode", ["generate_content", "interactions"])
+async def test_google_generation_options_override_defaults(
+    api_mode: Literal["generate_content", "interactions"],
+) -> None:
+    def reply(request: WireRequest, payload: dict[str, Any], count: int) -> list[dict[str, Any]]:
+        if api_mode == "generate_content":
+            return [{"candidates": [{"content": {"role": "model", "parts": [{"text": "Ok"}]}, "finishReason": "STOP"}]}]
+        return [
+            {
+                "event_type": "interaction.completed",
+                "interaction": {
+                    "status": "completed",
+                    "steps": [{"type": "model_output", "content": [{"type": "text", "text": "Ok"}]}],
+                },
+            }
+        ]
+
+    capture = _GoogleCapture(reply)
+    async with WireServer(capture) as server:
+        provider = GoogleGenAIProvider(
+            "gemini-2.5-pro",
+            api_key="test-token-placeholder",
+            api_mode=api_mode,
+            thinking=True,
+            base_url=server.url,
+            client=AsyncHttpClient(trust_env=False),
+            temperature=0.8,
+            max_tokens=200,
+            top_p=0.95,
+            top_k=30,
+            stop_sequences=("HALT",),
+        )
+        runtime = AgentRuntime(agent=Agent(name="test"), model_provider=provider)
+        await runtime.run_turn(TurnRequest(prompt="Default."))
+        await runtime.run_turn(
+            TurnRequest(
+                prompt="Override.",
+                generation=GenerationOptions(
+                    temperature=0.1,
+                    max_tokens=64,
+                    top_p=0.5,
+                    top_k=12,
+                    stop_sequences=("DONE", "STOP"),
+                ),
+            )
+        )
+        context = AgentContext(metadata={GENERATION_OPTIONS_CONTEXT_KEY: GenerationOptions(temperature=0.3)})
+        async for _ in provider.stream_chat((AgentMessage(role="user", content="Context."),), (), "", context=context):
+            pass
+
+    if api_mode == "generate_content":
+        assert capture.requests[0]["generationConfig"] == {
+            "thinkingConfig": {"thinkingLevel": "HIGH"},
+            "temperature": 0.8,
+            "maxOutputTokens": 200,
+            "topP": 0.95,
+            "topK": 30,
+            "stopSequences": ["HALT"],
+        }
+        assert capture.requests[1]["generationConfig"] == {
+            "thinkingConfig": {"thinkingLevel": "HIGH"},
+            "temperature": 0.1,
+            "maxOutputTokens": 64,
+            "topP": 0.5,
+            "topK": 12,
+            "stopSequences": ["DONE", "STOP"],
+        }
+        assert capture.requests[2]["generationConfig"]["temperature"] == 0.3
+        assert capture.requests[2]["generationConfig"]["maxOutputTokens"] == 200
+    else:
+        assert capture.requests[0]["generation_config"] == {
+            "thinking_level": "high",
+            "temperature": 0.8,
+            "max_output_tokens": 200,
+            "top_p": 0.95,
+            "top_k": 30,
+            "stop_sequences": ["HALT"],
+        }
+        assert capture.requests[1]["generation_config"] == {
+            "thinking_level": "high",
+            "temperature": 0.1,
+            "max_output_tokens": 64,
+            "top_p": 0.5,
+            "top_k": 12,
+            "stop_sequences": ["DONE", "STOP"],
+        }
+        assert capture.requests[2]["generation_config"]["temperature"] == 0.3
+        assert capture.requests[2]["generation_config"]["max_output_tokens"] == 200
+
+
+@pytest.mark.anyio
+async def test_async_hop_stream_closes_opened_stream_if_closed_before_or_during_open() -> None:
+    """_AsyncHopStream closes any late-opened stream when closed before or during _opener()."""
+
+    class _FakeStream:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def next_batch(self) -> Any:
+            raise AssertionError("should not be called")
+
+    pre_closed_opener_calls = 0
+
+    async def _never_called() -> Any:
+        nonlocal pre_closed_opener_calls
+        pre_closed_opener_calls += 1
+        return _FakeStream()
+
+    pre_closed = _AsyncHopStream(_never_called)
+    pre_closed.close()
+    with pytest.raises(HttpClientError, match="Provider stream is closed"):
+        await pre_closed.next_batch()
+    assert pre_closed_opener_calls == 0
+
+    opened_event = anyio.Event()
+    release_event = anyio.Event()
+    late_stream = _FakeStream()
+
+    async def _slow_opener() -> Any:
+        opened_event.set()
+        await release_event.wait()
+        return late_stream
+
+    hop = _AsyncHopStream(_slow_opener)
+    caught: list[HttpClientError] = []
+
+    async def _consumer() -> None:
+        try:
+            await hop.next_batch()
+        except HttpClientError as exc:
+            caught.append(exc)
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(_consumer)
+        await opened_event.wait()
+        hop.close()
+        release_event.set()
+
+    assert len(caught) == 1
+    assert "Provider stream is closed" in str(caught[0])
+    assert late_stream.closed is True

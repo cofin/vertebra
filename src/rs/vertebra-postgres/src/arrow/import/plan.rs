@@ -668,13 +668,30 @@ fn validate_import_target_oid(
         }
         Some(TypeInfo {
             name,
-            kind: TypeKind::Array { .. } | TypeKind::Composite { .. },
+            kind: TypeKind::Array { element_oid, .. },
             ..
         }) => {
             if !crate::codecs::supports_binary_with_catalog(base_oid, catalog) {
                 return Err(PostgresError::Data(format!(
                     "PostgreSQL container type `{name}` (OID {base_oid}) contains non-binary fields unsupported by binary COPY"
                 )));
+            }
+            let _ = validate_import_target_oid(*element_oid, catalog, depth + 1)?;
+            return Ok(base_oid);
+        }
+        Some(TypeInfo {
+            name,
+            kind: TypeKind::Composite { fields },
+            ..
+        }) => {
+            if fields.is_empty() || !crate::codecs::supports_binary_with_catalog(base_oid, catalog)
+            {
+                return Err(PostgresError::Data(format!(
+                    "PostgreSQL container type `{name}` (OID {base_oid}) contains non-binary fields unsupported by binary COPY"
+                )));
+            }
+            for attr in fields {
+                let _ = validate_import_target_oid(attr.type_oid, catalog, depth + 1)?;
             }
             return Ok(base_oid);
         }
@@ -784,12 +801,7 @@ fn compile_field_importer(
     }
 
     if let Some(raw_oid) = field.metadata().get(POSTGRES_FIELD_OID_KEY) {
-        let parsed = raw_oid.parse::<u32>().map_err(|_| {
-            PostgresError::Data(format!(
-                "invalid {POSTGRES_FIELD_OID_KEY}={raw_oid:?} on Arrow field `{field_name}`"
-            ))
-        })?;
-        let src_base = catalog.resolve_domain_base(parsed).unwrap_or(parsed);
+        let (src_oid, src_base) = resolve_field_metadata_oids(field, raw_oid, catalog)?;
         let unk_to_text = src_base == UNKNOWN_OID
             && matches!(
                 base_target_oid,
@@ -797,7 +809,7 @@ fn compile_field_importer(
             );
         if src_base != base_target_oid && !unk_to_text {
             return Err(PostgresError::Data(format!(
-                "Arrow field `{field_name}` metadata OID {parsed} disagrees with COPY target OID {target_oid}"
+                "Arrow field `{field_name}` metadata OID {src_oid} disagrees with COPY target OID {target_oid}"
             )));
         }
     }
@@ -813,24 +825,15 @@ fn compile_field_importer(
     )
 }
 
-fn compile_pg_tagged_importer(
+fn resolve_field_metadata_oids(
     field: &Field,
-    enc: &str,
-    target_oid: u32,
-    base_target_oid: u32,
-    target_typmod: i32,
+    raw_oid: &str,
     catalog: &TypeCatalog,
-    depth: usize,
-) -> Result<FieldImporter, PostgresError> {
+) -> Result<(u32, u32), PostgresError> {
     let field_name = field.name();
-    let raw_oid = field.metadata().get(POSTGRES_FIELD_OID_KEY).ok_or_else(|| {
-        PostgresError::Data(format!(
-            "Arrow field `{field_name}` has `{POSTGRES_FIELD_ENCODING_KEY}={enc}` without `{POSTGRES_FIELD_OID_KEY}`"
-        ))
-    })?;
     let src_oid = raw_oid.parse::<u32>().map_err(|_| {
         PostgresError::Data(format!(
-            "Arrow field `{field_name}` has invalid `{POSTGRES_FIELD_OID_KEY}`={raw_oid:?}"
+            "invalid `{POSTGRES_FIELD_OID_KEY}`={raw_oid:?} on Arrow field `{field_name}`"
         ))
     })?;
     if src_oid == 0 {
@@ -849,10 +852,29 @@ fn compile_pg_tagged_importer(
                 "Arrow field `{field_name}` has zero `{POSTGRES_FIELD_BASE_OID_KEY}`"
             )));
         }
-        parsed
+        catalog.resolve_domain_base(parsed)?
     } else {
-        catalog.resolve_domain_base(src_oid).unwrap_or(src_oid)
+        catalog.resolve_domain_base(src_oid)?
     };
+    Ok((src_oid, src_base_oid))
+}
+
+fn compile_pg_tagged_importer(
+    field: &Field,
+    enc: &str,
+    target_oid: u32,
+    base_target_oid: u32,
+    target_typmod: i32,
+    catalog: &TypeCatalog,
+    depth: usize,
+) -> Result<FieldImporter, PostgresError> {
+    let field_name = field.name();
+    let raw_oid = field.metadata().get(POSTGRES_FIELD_OID_KEY).ok_or_else(|| {
+        PostgresError::Data(format!(
+            "Arrow field `{field_name}` has `{POSTGRES_FIELD_ENCODING_KEY}={enc}` without `{POSTGRES_FIELD_OID_KEY}`"
+        ))
+    })?;
+    let (src_oid, src_base_oid) = resolve_field_metadata_oids(field, raw_oid, catalog)?;
 
     let unk_to_text = src_base_oid == UNKNOWN_OID
         && enc == "scalar"
@@ -1203,6 +1225,7 @@ fn string_target_for_oid(
     match base_target_oid {
         TEXT_OID | VARCHAR_OID | BPCHAR_OID | NAME_OID | XML_OID => Some(StringTargetKind::Text),
         JSON_OID | JSONB_OID => Some(StringTargetKind::Json),
+        NUMERIC_OID => Some(StringTargetKind::NumericDecimal),
         _ => match catalog.type_info(base_target_oid) {
             Some(TypeInfo {
                 kind: TypeKind::Enum,
@@ -1507,4 +1530,651 @@ fn incompatible_arrow_type(field_name: &str, dt: &DataType, target_oid: u32) -> 
     PostgresError::Data(format!(
         "Arrow field `{field_name}` with DataType {dt:?} is incompatible with PostgreSQL COPY target OID {target_oid}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::{
+        BinaryViewArray, Decimal128Array, Decimal256Array, LargeBinaryArray, LargeListArray,
+        LargeStringArray, ListArray, StringArray, StringViewArray, Time64MicrosecondArray,
+        TimestampMicrosecondArray, TimestampNanosecondArray, UInt32Array,
+    };
+    use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer, i256};
+    use arrow_schema::Fields;
+
+    use super::super::super::builder::PostgresArrowBatchBuilder;
+    use super::super::super::schema::{
+        DEFAULT_ARROW_BATCH_BYTES, DEFAULT_ARROW_BATCH_ROWS, PostgresArrowSchema,
+    };
+    use super::*;
+    use crate::codecs::decode_value_with_catalog;
+    use crate::codecs::numeric::decode_numeric_text;
+    use crate::copy::{BinaryCopyDecoder, BinaryCopyEncoder};
+    use crate::result::{Format, PgNumeric, PgValue};
+    use crate::types::{
+        CID_ARRAY_OID, NUMERIC_ARRAY_OID, OID_ARRAY_OID, REGPROC_ARRAY_OID, TEXT_ARRAY_OID,
+        TIMESTAMPTZ_ARRAY_OID, XID_ARRAY_OID,
+    };
+
+    const DOM_SCALAR_INNER: u32 = 61_001;
+    const DOM_SCALAR_OUTER: u32 = 61_002;
+    const DOM_ARRAY_INNER: u32 = 61_003;
+    const DOM_ARRAY_OUTER: u32 = 61_004;
+    const DOM_ELEM_ARRAY: u32 = 61_005;
+    const DOM_BOX: u32 = 61_006;
+    const DOM_RECORD: u32 = 61_007;
+    const UNKNOWN_ARRAY_OID: u32 = 61_008;
+
+    fn col(name: &str, oid: u32, format: Format, typmod: i32) -> Column {
+        Column::try_new(name, oid, format, typmod, 0, 0).unwrap()
+    }
+
+    fn test_catalog() -> TypeCatalog {
+        let mut catalog = TypeCatalog::new_with_builtins();
+        catalog.insert_custom_type(TypeInfo {
+            oid: DOM_SCALAR_INNER,
+            schema: "public".to_string(),
+            name: "dom_tstz_inner".to_string(),
+            kind: TypeKind::Domain {
+                base_oid: TIMESTAMPTZ_OID,
+            },
+            delimiter: b',',
+        });
+        catalog.insert_custom_type(TypeInfo {
+            oid: DOM_SCALAR_OUTER,
+            schema: "public".to_string(),
+            name: "dom_tstz_outer".to_string(),
+            kind: TypeKind::Domain {
+                base_oid: DOM_SCALAR_INNER,
+            },
+            delimiter: b',',
+        });
+        catalog.insert_custom_type(TypeInfo {
+            oid: DOM_ARRAY_INNER,
+            schema: "public".to_string(),
+            name: "dom_oid_arr_inner".to_string(),
+            kind: TypeKind::Domain {
+                base_oid: OID_ARRAY_OID,
+            },
+            delimiter: b',',
+        });
+        catalog.insert_custom_type(TypeInfo {
+            oid: DOM_ARRAY_OUTER,
+            schema: "public".to_string(),
+            name: "dom_oid_arr_outer".to_string(),
+            kind: TypeKind::Domain {
+                base_oid: DOM_ARRAY_INNER,
+            },
+            delimiter: b',',
+        });
+        catalog.insert_custom_type(TypeInfo {
+            oid: DOM_ELEM_ARRAY,
+            schema: "public".to_string(),
+            name: "_dom_tstz_outer".to_string(),
+            kind: TypeKind::Array {
+                element_oid: DOM_SCALAR_OUTER,
+                delimiter: b',',
+            },
+            delimiter: b',',
+        });
+        catalog.insert_custom_type(TypeInfo {
+            oid: DOM_BOX,
+            schema: "public".to_string(),
+            name: "dom_box".to_string(),
+            kind: TypeKind::Domain { base_oid: BOX_OID },
+            delimiter: b';',
+        });
+        catalog.insert_custom_type(TypeInfo {
+            oid: DOM_RECORD,
+            schema: "public".to_string(),
+            name: "dom_record".to_string(),
+            kind: TypeKind::Domain {
+                base_oid: RECORD_OID,
+            },
+            delimiter: b',',
+        });
+        catalog.insert_custom_type(TypeInfo {
+            oid: UNKNOWN_ARRAY_OID,
+            schema: "public".to_string(),
+            name: "_unknown".to_string(),
+            kind: TypeKind::Array {
+                element_oid: UNKNOWN_OID,
+                delimiter: b',',
+            },
+            delimiter: b',',
+        });
+        catalog
+    }
+
+    fn decode_pgcopy_rows(
+        wire: &[u8],
+        cols: &[Column],
+        ctx: &CodecContext,
+        catalog: &TypeCatalog,
+    ) -> Vec<Vec<PgValue>> {
+        let mut dec = BinaryCopyDecoder::new(cols.len());
+        dec.push(wire).unwrap();
+        let mut out = Vec::new();
+        while let Some(raw_fields) = dec.next_row().unwrap() {
+            let mut vals = Vec::with_capacity(cols.len());
+            for (c, cell) in cols.iter().zip(raw_fields.iter()) {
+                vals.push(
+                    decode_value_with_catalog(
+                        c.type_oid,
+                        Format::Binary,
+                        cell.as_deref(),
+                        ctx,
+                        catalog,
+                    )
+                    .unwrap(),
+                );
+            }
+            out.push(vals);
+        }
+        assert_eq!(dec.finish().unwrap() as usize, out.len());
+        out
+    }
+
+    #[test]
+    fn arrow_lossless_nested_domains_u32_numeric_and_all_null_roundtrip() {
+        let catalog = test_catalog();
+        let ctx = CodecContext::default();
+        let num_typmod = ((38 << 16) | 4) + 4;
+        let columns = vec![
+            col("dom_tstz", DOM_SCALAR_OUTER, Format::Binary, 6),
+            col("dom_oid_arr", DOM_ARRAY_OUTER, Format::Binary, -1),
+            col("dom_elem_arr", DOM_ELEM_ARRAY, Format::Binary, 6),
+            col("c_oid", OID_OID, Format::Binary, -1),
+            col("c_xid", XID_OID, Format::Binary, -1),
+            col("c_cid", CID_OID, Format::Binary, -1),
+            col("c_regproc", REGPROC_OID, Format::Binary, -1),
+            col("c_xid_arr", XID_ARRAY_OID, Format::Binary, -1),
+            col("c_cid_arr", CID_ARRAY_OID, Format::Binary, -1),
+            col("c_regproc_arr", REGPROC_ARRAY_OID, Format::Binary, -1),
+            col("c_time", TIME_OID, Format::Binary, 6),
+            col("c_num", NUMERIC_OID, Format::Binary, num_typmod),
+        ];
+
+        let schema = PostgresArrowSchema::from_columns(&columns, &catalog).unwrap();
+        let dom_tstz_field = schema.field_with_name("dom_tstz").unwrap();
+        assert!(dom_tstz_field.is_nullable());
+        assert_eq!(
+            dom_tstz_field
+                .metadata()
+                .get(POSTGRES_FIELD_OID_KEY)
+                .map(String::as_str),
+            Some("61002")
+        );
+        assert_eq!(
+            dom_tstz_field
+                .metadata()
+                .get(POSTGRES_FIELD_BASE_OID_KEY)
+                .map(String::as_str),
+            Some("1184")
+        );
+
+        let dom_arr_field = schema.field_with_name("dom_oid_arr").unwrap();
+        assert!(dom_arr_field.is_nullable());
+        assert_eq!(
+            dom_arr_field
+                .metadata()
+                .get(POSTGRES_FIELD_BASE_OID_KEY)
+                .map(String::as_str),
+            Some("1028")
+        );
+
+        let dom_elem_arr_field = schema.field_with_name("dom_elem_arr").unwrap();
+        assert!(dom_elem_arr_field.is_nullable());
+        let DataType::Struct(arr_children) = dom_elem_arr_field.data_type() else {
+            panic!("expected pg-array Struct");
+        };
+        let DataType::List(elem_item) = arr_children[2].data_type() else {
+            panic!("expected List values");
+        };
+        assert!(elem_item.is_nullable());
+        assert_eq!(
+            elem_item
+                .metadata()
+                .get(POSTGRES_FIELD_OID_KEY)
+                .map(String::as_str),
+            Some("61002")
+        );
+        assert_eq!(
+            elem_item
+                .metadata()
+                .get(POSTGRES_FIELD_BASE_OID_KEY)
+                .map(String::as_str),
+            Some("1184")
+        );
+
+        let mut all_null_builder = PostgresArrowBatchBuilder::try_new(
+            &columns,
+            &catalog,
+            DEFAULT_ARROW_BATCH_ROWS,
+            DEFAULT_ARROW_BATCH_BYTES,
+        )
+        .unwrap();
+        let null_row = vec![PgValue::Null; columns.len()];
+        all_null_builder.append_pg_row(&null_row).unwrap();
+        all_null_builder.append_pg_row(&null_row).unwrap();
+        let null_batch = all_null_builder.flush_batch().unwrap().unwrap();
+        assert_eq!(null_batch.schema().as_ref(), schema.as_ref());
+
+        let mut data_builder = PostgresArrowBatchBuilder::try_new(
+            &columns,
+            &catalog,
+            DEFAULT_ARROW_BATCH_ROWS,
+            DEFAULT_ARROW_BATCH_BYTES,
+        )
+        .unwrap();
+        let data_row = vec![
+            PgValue::TimestampTz(123_456_789),
+            PgValue::Array {
+                element_oid: OID_OID,
+                dimensions: vec![2],
+                lower_bounds: vec![1],
+                values: vec![PgValue::Int8(i64::from(u32::MAX)), PgValue::Null],
+            },
+            PgValue::Array {
+                element_oid: DOM_SCALAR_OUTER,
+                dimensions: vec![],
+                lower_bounds: vec![],
+                values: vec![],
+            },
+            PgValue::Int8(i64::from(u32::MAX)),
+            PgValue::Int8(4_000_000_000),
+            PgValue::Int8(7),
+            PgValue::Int8(1247),
+            PgValue::Array {
+                element_oid: XID_OID,
+                dimensions: vec![1],
+                lower_bounds: vec![1],
+                values: vec![PgValue::Int8(99)],
+            },
+            PgValue::Array {
+                element_oid: CID_OID,
+                dimensions: vec![1],
+                lower_bounds: vec![1],
+                values: vec![PgValue::Int8(3)],
+            },
+            PgValue::Array {
+                element_oid: REGPROC_OID,
+                dimensions: vec![1],
+                lower_bounds: vec![1],
+                values: vec![PgValue::Int8(24)],
+            },
+            PgValue::Time(43_200_123_456),
+            PgValue::Numeric(decode_numeric_text("9876543210.1234").unwrap()),
+        ];
+        data_builder.append_pg_row(&data_row).unwrap();
+        let data_batch = data_builder.flush_batch().unwrap().unwrap();
+        assert_eq!(data_batch.schema().as_ref(), schema.as_ref());
+
+        let plan = PostgresArrowImportPlan::from_schema(&schema, &columns, &catalog).unwrap();
+        let mut encoder = BinaryCopyEncoder::new(columns.len()).unwrap();
+        let mut wire = BytesMut::new();
+        plan.encode_batch(&null_batch, &mut encoder, &ctx, &catalog, &mut wire)
+            .unwrap();
+        plan.encode_batch(&data_batch, &mut encoder, &ctx, &catalog, &mut wire)
+            .unwrap();
+        encoder.finish_trailer(&mut wire).unwrap();
+
+        let decoded = decode_pgcopy_rows(&wire, &columns, &ctx, &catalog);
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(decoded[0], null_row);
+        assert_eq!(decoded[1], null_row);
+        assert_eq!(decoded[2], data_row);
+    }
+
+    #[test]
+    fn arrow_ordinary_large_views_numeric_utf8_timezone_and_arrays_roundtrip() {
+        let catalog = test_catalog();
+        let ctx = CodecContext::default();
+        let bytea_array_oid = 1001_u32;
+        let target_cols = vec![
+            col("num_utf8", NUMERIC_OID, Format::Binary, -1),
+            col("num_large", NUMERIC_OID, Format::Binary, -1),
+            col("num_view", NUMERIC_OID, Format::Binary, -1),
+            col("num_d128", NUMERIC_OID, Format::Binary, -1),
+            col("num_d256", NUMERIC_OID, Format::Binary, -1),
+            col("num_arr_utf8", NUMERIC_ARRAY_OID, Format::Binary, -1),
+            col("txt_arr_large", TEXT_ARRAY_OID, Format::Binary, -1),
+            col("txt_large_list_view", TEXT_ARRAY_OID, Format::Binary, -1),
+            col("bin_arr_large", bytea_array_oid, Format::Binary, -1),
+            col("bin_large_list_view", bytea_array_oid, Format::Binary, -1),
+            col("tstz_offset", DOM_SCALAR_OUTER, Format::Binary, -1),
+            col("tstz_arr_iana", TIMESTAMPTZ_ARRAY_OID, Format::Binary, -1),
+            col("time_us", TIME_OID, Format::Binary, -1),
+            col("oid_arr_list", DOM_ARRAY_OUTER, Format::Binary, -1),
+        ];
+
+        let num_item = Arc::new(Field::new("item", DataType::Utf8, true));
+        let large_str_item = Arc::new(Field::new("item", DataType::LargeUtf8, true));
+        let str_view_item = Arc::new(Field::new("item", DataType::Utf8View, true));
+        let large_bin_item = Arc::new(Field::new("item", DataType::LargeBinary, true));
+        let bin_view_item = Arc::new(Field::new("item", DataType::BinaryView, true));
+        let tstz_item = Arc::new(Field::new(
+            "item",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("Europe/Berlin".into())),
+            true,
+        ));
+        let oid_item = Arc::new(Field::new("item", DataType::UInt32, true));
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("num_utf8", DataType::Utf8, true),
+            Field::new("num_large", DataType::LargeUtf8, true),
+            Field::new("num_view", DataType::Utf8View, true),
+            Field::new("num_d128", DataType::Decimal128(18, 4), true),
+            Field::new("num_d256", DataType::Decimal256(42, 3), true),
+            Field::new("num_arr_utf8", DataType::List(Arc::clone(&num_item)), true),
+            Field::new(
+                "txt_arr_large",
+                DataType::List(Arc::clone(&large_str_item)),
+                true,
+            ),
+            Field::new(
+                "txt_large_list_view",
+                DataType::LargeList(Arc::clone(&str_view_item)),
+                true,
+            ),
+            Field::new(
+                "bin_arr_large",
+                DataType::List(Arc::clone(&large_bin_item)),
+                true,
+            ),
+            Field::new(
+                "bin_large_list_view",
+                DataType::LargeList(Arc::clone(&bin_view_item)),
+                true,
+            ),
+            Field::new(
+                "tstz_offset",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("+05:30".into())),
+                true,
+            ),
+            Field::new(
+                "tstz_arr_iana",
+                DataType::List(Arc::clone(&tstz_item)),
+                true,
+            ),
+            Field::new("time_us", DataType::Time64(TimeUnit::Microsecond), true),
+            Field::new(
+                "oid_arr_list",
+                DataType::LargeList(Arc::clone(&oid_item)),
+                true,
+            ),
+        ]));
+
+        let empty_batch = RecordBatch::new_empty(Arc::clone(&schema));
+
+        let list_offsets_3 = OffsetBuffer::new(ScalarBuffer::from(vec![0_i32, 2, 2, 2]));
+        let large_offsets_3 = OffsetBuffer::new(ScalarBuffer::from(vec![0_i64, 2, 2, 2]));
+        let row_nulls = Some(NullBuffer::from(vec![true, true, false]));
+
+        let unix_us = 1_700_000_000_123_456_i64;
+        let expected_pg_us = unix_us - UNIX_TO_PG_EPOCH_MICROS as i64;
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec![Some("123.4500"), Some("NaN"), None])),
+                Arc::new(LargeStringArray::from(vec![
+                    Some("-0.0001"),
+                    Some("Infinity"),
+                    None,
+                ])),
+                Arc::new(StringViewArray::from(vec![
+                    Some("42"),
+                    Some("-Infinity"),
+                    None,
+                ])),
+                Arc::new(
+                    Decimal128Array::from(vec![Some(123_450_i128), Some(-5_i128), None])
+                        .with_precision_and_scale(18, 4)
+                        .unwrap(),
+                ),
+                Arc::new(
+                    Decimal256Array::from(vec![
+                        Some(i256::from_i128(1_234_567_i128)),
+                        Some(i256::from_i128(0)),
+                        None,
+                    ])
+                    .with_precision_and_scale(42, 3)
+                    .unwrap(),
+                ),
+                Arc::new(ListArray::new(
+                    num_item,
+                    list_offsets_3.clone(),
+                    Arc::new(StringArray::from(vec![Some("1.25"), None])),
+                    row_nulls.clone(),
+                )),
+                Arc::new(ListArray::new(
+                    large_str_item,
+                    list_offsets_3.clone(),
+                    Arc::new(LargeStringArray::from(vec![Some("alpha"), None])),
+                    row_nulls.clone(),
+                )),
+                Arc::new(LargeListArray::new(
+                    str_view_item,
+                    large_offsets_3.clone(),
+                    Arc::new(StringViewArray::from(vec![Some("view-a"), Some("view-b")])),
+                    row_nulls.clone(),
+                )),
+                Arc::new(ListArray::new(
+                    large_bin_item,
+                    list_offsets_3.clone(),
+                    Arc::new(LargeBinaryArray::from(vec![
+                        Some(b"\x00\x01".as_slice()),
+                        None,
+                    ])),
+                    row_nulls.clone(),
+                )),
+                Arc::new(LargeListArray::new(
+                    bin_view_item,
+                    large_offsets_3.clone(),
+                    Arc::new(BinaryViewArray::from(vec![
+                        Some(b"\xaa\xbb".as_slice()),
+                        Some(b"".as_slice()),
+                    ])),
+                    row_nulls.clone(),
+                )),
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![Some(unix_us), None, None])
+                        .with_timezone("+05:30"),
+                ),
+                Arc::new(ListArray::new(
+                    tstz_item,
+                    list_offsets_3,
+                    Arc::new(
+                        TimestampMicrosecondArray::from(vec![Some(unix_us), None])
+                            .with_timezone("Europe/Berlin"),
+                    ),
+                    row_nulls.clone(),
+                )),
+                Arc::new(Time64MicrosecondArray::from(vec![
+                    Some(65_432_100),
+                    None,
+                    None,
+                ])),
+                Arc::new(LargeListArray::new(
+                    oid_item,
+                    large_offsets_3,
+                    Arc::new(UInt32Array::from(vec![Some(u32::MAX), Some(42)])),
+                    row_nulls,
+                )),
+            ],
+        )
+        .unwrap();
+
+        let plan = PostgresArrowImportPlan::from_schema(&schema, &target_cols, &catalog).unwrap();
+        let mut encoder = BinaryCopyEncoder::new(target_cols.len()).unwrap();
+        let mut wire = BytesMut::new();
+        plan.encode_batch(&empty_batch, &mut encoder, &ctx, &catalog, &mut wire)
+            .unwrap();
+        assert!(wire.is_empty());
+        plan.encode_batch(&batch, &mut encoder, &ctx, &catalog, &mut wire)
+            .unwrap();
+        encoder.finish_trailer(&mut wire).unwrap();
+
+        let rows = decode_pgcopy_rows(&wire, &target_cols, &ctx, &catalog);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[0][0],
+            PgValue::Numeric(decode_numeric_text("123.4500").unwrap())
+        );
+        assert_eq!(rows[1][0], PgValue::Numeric(PgNumeric::NaN));
+        assert_eq!(rows[2][0], PgValue::Null);
+        assert_eq!(rows[1][1], PgValue::Numeric(PgNumeric::PosInf));
+        assert_eq!(rows[1][2], PgValue::Numeric(PgNumeric::NegInf));
+        assert_eq!(
+            rows[0][3],
+            PgValue::Numeric(decode_numeric_text("12.3450").unwrap())
+        );
+        assert_eq!(
+            rows[0][4],
+            PgValue::Numeric(decode_numeric_text("1234.567").unwrap())
+        );
+        assert_eq!(
+            rows[0][5],
+            PgValue::Array {
+                element_oid: NUMERIC_OID,
+                dimensions: vec![2],
+                lower_bounds: vec![1],
+                values: vec![
+                    PgValue::Numeric(decode_numeric_text("1.25").unwrap()),
+                    PgValue::Null,
+                ],
+            }
+        );
+        assert_eq!(
+            rows[1][5],
+            PgValue::Array {
+                element_oid: NUMERIC_OID,
+                dimensions: vec![],
+                lower_bounds: vec![],
+                values: vec![],
+            }
+        );
+        assert_eq!(rows[2][5], PgValue::Null);
+        assert_eq!(
+            rows[0][7],
+            PgValue::Array {
+                element_oid: TEXT_OID,
+                dimensions: vec![2],
+                lower_bounds: vec![1],
+                values: vec![
+                    PgValue::Text("view-a".to_string()),
+                    PgValue::Text("view-b".to_string()),
+                ],
+            }
+        );
+        assert_eq!(
+            rows[0][9],
+            PgValue::Array {
+                element_oid: BYTEA_OID,
+                dimensions: vec![2],
+                lower_bounds: vec![1],
+                values: vec![PgValue::Bytes(vec![0xaa, 0xbb]), PgValue::Bytes(Vec::new()),],
+            }
+        );
+        assert_eq!(rows[0][10], PgValue::TimestampTz(expected_pg_us));
+        assert_eq!(
+            rows[0][11],
+            PgValue::Array {
+                element_oid: TIMESTAMPTZ_OID,
+                dimensions: vec![2],
+                lower_bounds: vec![1],
+                values: vec![PgValue::TimestampTz(expected_pg_us), PgValue::Null],
+            }
+        );
+        assert_eq!(rows[0][12], PgValue::Time(65_432_100));
+        assert_eq!(
+            rows[0][13],
+            PgValue::Array {
+                element_oid: OID_OID,
+                dimensions: vec![2],
+                lower_bounds: vec![1],
+                values: vec![PgValue::Int8(i64::from(u32::MAX)), PgValue::Int8(42)],
+            }
+        );
+    }
+
+    #[test]
+    fn arrow_rejects_binary_record_box_domain_and_submicrosecond_truncation() {
+        let catalog = test_catalog();
+        for bad_oid in [RECORD_OID, BOX_OID, DOM_BOX, DOM_RECORD] {
+            assert!(
+                matches!(
+                    validate_import_target_oid(bad_oid, &catalog, 0),
+                    Err(PostgresError::Data(_))
+                ),
+                "OID {bad_oid} must be rejected"
+            );
+            assert!(
+                matches!(
+                    PostgresArrowSchema::from_columns(
+                        &[col("bad", bad_oid, Format::Binary, -1)],
+                        &catalog
+                    ),
+                    Err(PostgresError::Data(_))
+                ),
+                "binary schema for OID {bad_oid} must fail"
+            );
+        }
+        assert!(matches!(
+            validate_import_target_oid(UNKNOWN_ARRAY_OID, &catalog, 0),
+            Err(PostgresError::Data(_))
+        ));
+
+        let ns_schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            true,
+        )]));
+        let ns_batch = RecordBatch::try_new(
+            Arc::clone(&ns_schema),
+            vec![Arc::new(
+                TimestampNanosecondArray::from(vec![Some(1_700_000_000_000_000_123)])
+                    .with_timezone("UTC"),
+            )],
+        )
+        .unwrap();
+        let plan = PostgresArrowImportPlan::from_schema(
+            &ns_schema,
+            &[col("ts", TIMESTAMPTZ_OID, Format::Binary, -1)],
+            &catalog,
+        )
+        .unwrap();
+        let mut enc = BinaryCopyEncoder::new(1).unwrap();
+        let mut out = BytesMut::new();
+        assert!(matches!(
+            plan.encode_batch(
+                &ns_batch,
+                &mut enc,
+                &CodecContext::default(),
+                &catalog,
+                &mut out
+            ),
+            Err(PostgresError::Data(_))
+        ));
+
+        let mut drift_fields = Fields::from(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("America/New_York".into())),
+            true,
+        )]);
+        let _ = &mut drift_fields;
+        let drift_schema = Arc::new(Schema::new(drift_fields));
+        let drift_batch = RecordBatch::new_empty(drift_schema);
+        assert!(matches!(
+            plan.encode_batch(
+                &drift_batch,
+                &mut enc,
+                &CodecContext::default(),
+                &catalog,
+                &mut out
+            ),
+            Err(PostgresError::Data(_))
+        ));
+    }
 }

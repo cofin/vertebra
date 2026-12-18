@@ -169,6 +169,7 @@ class MCPCore(
         self._owned_app_di_contexts: dict[DIRegistry, DIContext] = {}
         self._owned_sync_cache = None
         self._owned_async_cache: AsyncCacheStore | None = None
+        self._owned_continuation_cache: AsyncCacheStore | None = None
         self._owned_stream_broker: CacheSseStreamBroker | None = None
         self._owns_task_store = False
         self._owned_session_store: CacheMCPSessionStore | None = None
@@ -396,6 +397,9 @@ class MCPCore(
         if self._owned_async_cache is not None:
             await self._owned_async_cache.aclose()
             self._owned_async_cache = None
+        if self._owned_continuation_cache is not None:
+            await self._owned_continuation_cache.aclose()
+            self._owned_continuation_cache = None
         for owned_di_ctx in list(self._owned_app_di_contexts.values()):
             await owned_di_ctx.aclose()
         self._owned_app_di_contexts.clear()

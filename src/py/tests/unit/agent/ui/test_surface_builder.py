@@ -34,6 +34,8 @@ from vertebra.agent.ui import (
     Tabs,
     Text,
     path_ref,
+    resolve_binding,
+    resolve_json_pointer,
     sanitize_url,
     validate_component_id,
 )
@@ -445,3 +447,127 @@ async def test_mcp_server_tool_ui_registers_dual_a2ui_and_sep1865_resources() ->
     assert "$450" in sep_item["text"]
 
     await mcp.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("pointer", "data_model", "expected_pointer", "expected_binding"),
+    [
+        ("", {"": "empty-key", "a": 1}, {"": "empty-key", "a": 1}, {"": "empty-key", "a": 1}),
+        ("/", {"": "empty-key", "a": 1}, "empty-key", "empty-key"),
+        ("/", {"a": 1}, None, ""),
+        ("/a", {"": "empty-key", "a": 1}, 1, 1),
+    ],
+)
+def test_rfc6901_root_and_empty_key_pointer_resolution(
+    pointer: str,
+    data_model: dict[str, Any],
+    expected_pointer: Any,
+    expected_binding: Any,
+) -> None:
+    """RFC 6901 '' returns the root data model while '/' resolves the empty-string member key."""
+    assert resolve_json_pointer(pointer, data_model) == expected_pointer
+    assert resolve_binding(path_ref(pointer), data_model) == expected_binding
+
+
+def test_html_fallback_emits_button_flex_tabs_and_form_field_attributes() -> None:
+    """HTML fallback renders button disabled/action_context, flex align/justify, inactive tab hidden, and FormField attrs."""
+    surface = Surface(
+        id="attr_surface",
+        data_model={"region": "eu-west1", "tab_note": "Panel 2"},
+        root=Row(
+            id="outer_row",
+            gap="16px",
+            align="center",
+            justify="between",
+            children=(
+                Column(
+                    id="inner_col",
+                    align="stretch",
+                    children=(
+                        Button(
+                            id="disabled_btn",
+                            label="Submit",
+                            action="submit_job",
+                            action_context={"region": path_ref("/region"), "attempt": 2},
+                            disabled=True,
+                        ),
+                        Button(
+                            id="disabled_link",
+                            label="External",
+                            action="open_docs",
+                            action_context={"source": "docs"},
+                            href="https://docs.example.test/ref",
+                            disabled=True,
+                        ),
+                    ),
+                ),
+                Tabs(
+                    id="view_tabs",
+                    active_tab=0,
+                    tabs=(
+                        TabItem(id="first_tab", label="First", content=Text(id="first_body", text="Active")),
+                        TabItem(
+                            id="second_tab",
+                            label="Second",
+                            content=Text(id="second_body", text=path_ref("/tab_note")),
+                        ),
+                    ),
+                ),
+                Form(
+                    id="cfg_form",
+                    action="save_cfg",
+                    fields=(
+                        FormField(
+                            id="count_field",
+                            name="count",
+                            label="Count",
+                            field_type="number",
+                            value=1,
+                            disabled=True,
+                            min=0,
+                            max=10,
+                            pattern="[0-9]+",
+                        ),
+                        FormField(
+                            id="notes_field",
+                            name="notes",
+                            field_type="textarea",
+                            disabled=True,
+                        ),
+                        FormField(
+                            id="tier_field",
+                            name="tier",
+                            field_type="select",
+                            options=("free", "pro"),
+                            disabled=True,
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    rendered = surface.to_sep1865_html()
+    assert 'style="gap:16px;align-items:center;justify-content:space-between"' in rendered
+    assert 'style="align-items:stretch"' in rendered
+    assert 'data-a2ui-id="disabled_btn" data-a2ui-component="Button" class="vtb-btn vtb-btn-primary"' in rendered
+    assert 'data-a2ui-action="submit_job"' in rendered
+    assert 'data-a2ui-action-context="{&quot;region&quot;:&quot;eu-west1&quot;,&quot;attempt&quot;:2}"' in rendered
+    assert 'disabled aria-disabled="true">Submit</button>' in rendered
+    assert 'href="https://docs.example.test/ref"' in rendered
+    assert (
+        'data-a2ui-action-context="{&quot;source&quot;:&quot;docs&quot;}" aria-disabled="true">External</a>' in rendered
+    )
+    assert '<div role="tabpanel" class="vtb-tab-panel" data-a2ui-tab-id="first_tab">' in rendered
+    assert '<div role="tabpanel" class="vtb-tab-panel" data-a2ui-tab-id="second_tab" hidden>' in rendered
+    assert 'name="count" value="1" disabled min="0" max="10" pattern="[0-9]+">' in rendered
+    assert '<textarea name="notes" disabled></textarea>' in rendered
+    assert '<select name="tier" disabled>' in rendered
+
+    messages = surface.to_a2ui_messages()
+    form_comp = next(c for c in messages[1]["updateComponents"]["components"] if c["id"] == "cfg_form")
+    count_wire = form_comp["fields"][0]
+    assert count_wire["disabled"] is True
+    assert count_wire["min"] == 0
+    assert count_wire["max"] == 10
+    assert count_wire["pattern"] == "[0-9]+"

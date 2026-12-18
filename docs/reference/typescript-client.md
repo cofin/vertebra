@@ -278,10 +278,11 @@ Import ACP primitives from `@vertebra/client` or `@vertebra/client/acp`:
 
 | Export | Kind | Description |
 | --- | --- | --- |
-| `ACPClient`, `ACPClientError` | Class | WebSocket ACP client (`protocolVersion: 1`) and protocol error preserving `code` and `data`. |
+| `ACPClient`, `ACPClientError` | Class | WebSocket and Streamable HTTP ACP client (`protocolVersion: 1`) and protocol error preserving `code` and `data`. |
 | `ACP_PROTOCOL_VERSION`, `ACP_DEFAULT_CONNECT_TOKEN_PARAM` | Const | Wire version (`1`) and single-use connect-token query parameter (`"connect_token"`). |
 | `ACP_AUTH_REQUIRED`, `ACP_RESOURCE_NOT_FOUND`, `ACP_REQUEST_CANCELLED`, `ACP_UNSUPPORTED_PROTOCOL_VERSION` | Const | JSON-RPC error codes (`-32000`, `-32002`, `-32800`, `-32022`). |
-| `ACPClientOptions`, `ACPWebSocketLike`, `ACPProtocolErrorHandler` | Type | Endpoint, connect token, custom WebSocket, and malformed-frame handler options. |
+| `ACPClientOptions`, `ACPTransportMode`, `ACPWebSocketLike`, `ACPProtocolErrorHandler` | Type | Endpoint, transport mode, connect token, custom WebSocket, and malformed-frame handler options. |
+| `ACPFilesystemHandler`, `ACPTerminalHandler` | Type | Reverse RPC handlers for client filesystem and terminal tool callbacks. |
 | `ACPInitializeOptions`, `ACPInitializeResult`, `ACPImplementationInfo`, `ACPAuthMethod`, `ACPAuthenticateResult`, `ACPAuthStatusResult` | Type | Handshake, peer identity, and authentication contracts. |
 | `ACPClientCapabilities`, `ACPAgentCapabilities`, `ACPFilesystemCapabilities`, `ACPMCPCapabilities`, `ACPPromptCapabilities`, `ACPSessionCapabilities`, `ACPMCPServerConfig` | Type | Client/agent capability flags and session MCP server configuration. |
 | `ACPNewSessionOptions`, `ACPLoadSessionOptions`, `ACPListSessionsOptions`, `ACPSessionResult`, `ACPSessionListResult`, `ACPSessionInfo` | Type | Session creation, replay, and listing contracts. |
@@ -310,7 +311,7 @@ Import A2UI v1.0 surface helpers from `@vertebra/client` or `@vertebra/client/ag
 
 `registerWebMCPTools` keeps one `MCPClient` per resolved tool endpoint for the life of the registration. A relative `mcpEndpoint` or tool `endpoint` in a manifest fetched from `manifestUrl` resolves against the manifest URL, so a manifest served by `https://api.example.com` with `mcpEndpoint: "/mcp"` sends tool calls to `https://api.example.com/mcp`. Relative endpoints in a manifest passed inline resolve against the page. An absolute MCP endpoint on another origin is used as given.
 
-The `headers` option goes with the manifest request and with tool calls to the manifest's own origin. When a fetched manifest names an MCP or tool endpoint on a different origin, tool calls to it carry no `headers` unless that origin appears in `trustedOrigins` (for example `trustedOrigins: ["https://mcp.example.com"]`). Endpoints from an inline manifest always receive `headers`. The signal that `fetchImpl` receives follows the caller's signal and is a different object, so compare its `aborted` state and not its identity.
+The `headers` option goes with the manifest request and with tool calls to the manifest's own origin. When a fetched or inline manifest names an MCP or tool endpoint on a different origin, tool calls to it carry no `headers` unless that origin appears in `trustedOrigins` (for example `trustedOrigins: ["https://mcp.example.com"]`). The signal that `fetchImpl` receives follows the caller's signal and is a different object, so compare its `aborted` state and not its identity.
 
 When `confirmationMode` is `"auto"` (default) or `"server"` and `MCPClient.callTool` raises an `MCPClientError` with JSON-RPC code `-32003` carrying `data.confirmationToken`, `registerWebMCPTools` handles the server confirmation challenge in a single retry:
 

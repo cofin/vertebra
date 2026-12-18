@@ -389,6 +389,7 @@ impl WsgiExecutor {
                     request_id,
                 } => {
                     Python::attach(|py| {
+                        let error_snapshot = Arc::clone(&snapshot);
                         if let Some(flushed) = execute_single_wsgi_item(
                             py,
                             app.bind(py),
@@ -409,8 +410,9 @@ impl WsgiExecutor {
                                     "WSGI",
                                     &err,
                                     AppExceptionContext {
+                                        method: Some(error_snapshot.method(index)),
+                                        path: Some(error_snapshot.path(index)),
                                         request_id: Some(flushed.request_id),
-                                        ..Default::default()
                                     },
                                 );
                             }

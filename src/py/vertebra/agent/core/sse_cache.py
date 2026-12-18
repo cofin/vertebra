@@ -6,14 +6,15 @@ workers can resume streams after ``Last-Event-ID``.
 """
 
 import asyncio
+import contextlib
 import logging
 import os
 import queue
 import secrets
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from functools import partial
-from typing import Final
+from typing import TYPE_CHECKING, Any, Final
 
 import msgspec
 
@@ -21,10 +22,13 @@ from vertebra.agent.core.sse import (
     RESYNC_FRAME,
     Follower,
     MarkedFrame,
+    ReplayMode,
     SseFrame,
     SseReplay,
     SseReplayBuffer,
     SseStreamBroker,
+    _call_on_loop,
+    _running_loop,
     frame_flags,
     mark_frame,
 )
@@ -32,6 +36,9 @@ from vertebra.agent.core.validation import require_positive_finite, require_posi
 from vertebra.cache import SyncCacheStore
 from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
+
+if TYPE_CHECKING:
+    from vertebra.agent.core.sse_hub import StreamBody
 
 __all__ = ("CacheSseStreamBroker",)
 
@@ -42,11 +49,11 @@ class CacheSseStreamBroker(SseStreamBroker):
     """SSE stream broker that also keeps each session's replay log in a shared ``SyncCacheStore``.
 
     Every frame takes one cache slot, claimed with ``SyncCacheStore.add`` so
-    two workers appending at once both keep their frames. Live fan-out stays
-    local to the worker; the shared log serves resume and
-    ``replay_after_checked``. Stores whose scheme is not ``memory`` or
-    ``shm`` are written from a writer thread, so ``publish`` never waits on
-    network or object I/O.
+    two workers appending at once both keep their frames. When local followers
+    attach, an adaptive shared-log poller relays remote frames in shared-log
+    order. Stores whose scheme is not ``memory`` or ``shm`` are written from a
+    writer thread and read off the event loop, so ``publish`` and polling never
+    block the event loop on network or object I/O.
 
     Shared keys under ``key_prefix``: ``h:{session_id}`` holds
     ``"{epoch}:{seq}"`` of the last written slot, and
@@ -64,6 +71,8 @@ class CacheSseStreamBroker(SseStreamBroker):
         ttl_seconds: float | None = 3600.0,
         store_capacity: int | None = None,
         max_pending_writes: int = 4096,
+        poll_interval_min_s: float = 0.02,
+        poll_interval_max_s: float = 0.5,
     ) -> None:
         """Create a broker over ``store``, or over a store it builds from ``cache_url``.
 
@@ -77,19 +86,27 @@ class CacheSseStreamBroker(SseStreamBroker):
                 Defaults to ``max(2048, replay_capacity * 16)``.
             max_pending_writes: Writer-thread queue bound. A frame published while
                 the queue is full fans out locally and leaves a tombstone in the shared log.
+            poll_interval_min_s: Initial and active shared-log poll interval in seconds.
+            poll_interval_max_s: Maximum idle shared-log poll interval in seconds.
 
         Raises:
-            ValueError: If ``max_pending_writes`` is less than ``1``.
+            ValueError: If numeric bounds are invalid or ``poll_interval_min_s > poll_interval_max_s``.
         """
         require_positive_int(max_pending_writes, "CacheSseStreamBroker.max_pending_writes")
         if ttl_seconds is not None:
             require_positive_finite(ttl_seconds, "CacheSseStreamBroker.ttl_seconds")
         if store_capacity is not None:
             require_positive_int(store_capacity, "CacheSseStreamBroker.store_capacity")
+        min_poll = require_positive_finite(poll_interval_min_s, "CacheSseStreamBroker.poll_interval_min_s")
+        max_poll = require_positive_finite(poll_interval_max_s, "CacheSseStreamBroker.poll_interval_max_s")
+        if min_poll > max_poll:
+            raise ValueError("CacheSseStreamBroker.poll_interval_min_s must not exceed poll_interval_max_s")
         super().__init__(replay_capacity=replay_capacity)
         self.key_prefix = key_prefix
         self.ttl_seconds = ttl_seconds
         self.max_pending_writes = max_pending_writes
+        self.poll_interval_min_s = min_poll
+        self.poll_interval_max_s = max_poll
         self._owns_store = store is None
         self._store: SyncCacheStore = (
             store
@@ -116,6 +133,14 @@ class CacheSseStreamBroker(SseStreamBroker):
         self._writer: threading.Thread | None = None
         self._writer_pid = 0
         self._writer_failing = False
+        self._closed = False
+        self._pollers: dict[str, _PollerState] = {}
+        self._polled_head: dict[str, tuple[str, int] | None] = {}
+        self._remote_slots: dict[str, dict[tuple[str, int], int]] = {}
+        self._buffer_slots: dict[str, dict[int, tuple[str, int]]] = {}
+        self._prefix_max: dict[int, tuple[str, int]] = {}
+        self._follower_sessions: dict[int, str] = {}
+        self._poller_failing: set[str] = set()
 
     def publish(self, session_id: str, frame: SseFrame, *, terminal: bool = False, pause: bool = False) -> bool:
         """Publish a frame to local streams and append it to the shared replay log."""
@@ -192,11 +217,63 @@ class CacheSseStreamBroker(SseStreamBroker):
             return await asyncio.to_thread(self.replay_after, session_id, last_event_id)
         return self.replay_after(session_id, last_event_id)
 
+    async def attach_async(
+        self,
+        stream_id: str,
+        *,
+        owner_id: str | None = None,
+        replay: ReplayMode = "live",
+        cursor: str = "",
+        prelude: Sequence[SseFrame] = (),
+        max_streams_per_owner: int = 0,
+        rejection: tuple[int, bytes] | None = None,
+        exceeded_frame: SseFrame | None = None,
+        envelope: tuple[bytes, bytes] | None = None,
+        heartbeat_seconds: float = 15.0,
+        on_detach: Callable[[str], None] | None = None,
+        evict_on_detach: bool = False,
+        end_on_pause: bool = False,
+    ) -> "StreamBody":
+        """Snapshot the live shared head off-loop when needed and attach the SSE stream."""
+        if replay == "live" and self._write_behind:
+            with self._lock:
+                needs_snapshot = stream_id not in self._polled_head and not self._followers.get(stream_id)
+            if needs_snapshot:
+                snap = await asyncio.to_thread(self._snapshot_head, stream_id)
+                with self._lock:
+                    if stream_id not in self._polled_head and not self._followers.get(stream_id):
+                        self._polled_head[stream_id] = snap
+        return self.attach(
+            stream_id,
+            owner_id=owner_id,
+            replay=replay,
+            cursor=cursor,
+            prelude=prelude,
+            max_streams_per_owner=max_streams_per_owner,
+            rejection=rejection,
+            exceeded_frame=exceeded_frame,
+            envelope=envelope,
+            heartbeat_seconds=heartbeat_seconds,
+            on_detach=on_detach,
+            evict_on_detach=evict_on_detach,
+            end_on_pause=end_on_pause,
+        )
+
     def close_session(self, session_id: str) -> None:
-        """Close active SSE streams and delete the session's shared replay log."""
+        """Close active SSE streams, stop the session poller, and delete the shared replay log."""
         super().close_session(session_id)
+        poller: _PollerState | None = None
         start_writer: threading.Thread | None = None
         with self._lock:
+            poller = self._pollers.pop(session_id, None)
+            self._polled_head.pop(session_id, None)
+            self._remote_slots.pop(session_id, None)
+            self._buffer_slots.pop(session_id, None)
+            self._poller_failing.discard(session_id)
+            for fid, sid in list(self._follower_sessions.items()):
+                if sid == session_id:
+                    self._follower_sessions.pop(fid, None)
+                    self._prefix_max.pop(fid, None)
             self._hints.pop(session_id, None)
             self._known_head.pop(session_id, None)
             self._warned.discard(session_id)
@@ -205,6 +282,8 @@ class CacheSseStreamBroker(SseStreamBroker):
             else:
                 self._pending.pop(session_id, None)
                 self._torn.pop(session_id, None)
+        if poller is not None:
+            _stop_poller(poller)
         if start_writer is not None:
             start_writer.start()
         if not self._write_behind:
@@ -222,7 +301,19 @@ class CacheSseStreamBroker(SseStreamBroker):
             return self._drained.wait_for(lambda: self._queued == 0, timeout)
 
     def close(self, timeout: float = 5.0) -> None:
-        """Drain and stop the writer thread, then release the store if this broker built it."""
+        """Stop active pollers, drain and stop the writer thread, and release an owned store."""
+        with self._lock:
+            self._closed = True
+            pollers = list(self._pollers.values())
+            self._pollers.clear()
+            self._polled_head.clear()
+            self._remote_slots.clear()
+            self._buffer_slots.clear()
+            self._prefix_max.clear()
+            self._follower_sessions.clear()
+            self._poller_failing.clear()
+        for poller in pollers:
+            _stop_poller(poller)
         self.flush(timeout)
         with self._lock:
             writer, work = self._writer, self._queue
@@ -233,6 +324,96 @@ class CacheSseStreamBroker(SseStreamBroker):
             writer.join(timeout)
         if self._owns_store:
             self._store.close()
+
+    def _attach_follower(
+        self,
+        session_id: str,
+        last_event_id: str | None,
+        *,
+        owner_id: str | None = None,
+        max_streams_per_owner: int | None = None,
+        resync: bool = False,
+    ) -> Follower:
+        """Register a follower and ensure an adaptive shared-log poller runs while active."""
+        if last_event_id is None and not self._write_behind:
+            with self._lock:
+                need_snapshot = session_id not in self._polled_head and not self._followers.get(session_id)
+            if need_snapshot:
+                snap = self._snapshot_head(session_id)
+                with self._lock:
+                    if session_id not in self._polled_head and not self._followers.get(session_id):
+                        self._polled_head[session_id] = snap
+        follower = super()._attach_follower(
+            session_id,
+            last_event_id,
+            owner_id=owner_id,
+            max_streams_per_owner=max_streams_per_owner,
+            resync=resync,
+        )
+        loop = _running_loop()
+        with self._lock:
+            self._follower_sessions[id(follower)] = session_id
+            if loop is not None and not self._closed:
+                self._ensure_poller_locked(session_id, loop)
+        return follower
+
+    def _bind_follower(self, follower: Follower) -> asyncio.Event:
+        """Bind a follower to the running loop and start the session poller if not yet started."""
+        event = super()._bind_follower(follower)
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            session_id = self._follower_sessions.get(id(follower))
+            if session_id is not None and session_id in self._followers and not self._closed:
+                self._ensure_poller_locked(session_id, loop)
+        return event
+
+    def _detach_follower(self, session_id: str, follower: Follower, *, wake: bool = True) -> None:
+        """Detach a follower and stop the session poller when no followers remain."""
+        super()._detach_follower(session_id, follower, wake=wake)
+        poller: _PollerState | None = None
+        with self._lock:
+            fid = id(follower)
+            self._follower_sessions.pop(fid, None)
+            self._prefix_max.pop(fid, None)
+            if not self._followers.get(session_id):
+                poller = self._pollers.pop(session_id, None)
+                self._polled_head.pop(session_id, None)
+                self._remote_slots.pop(session_id, None)
+                self._buffer_slots.pop(session_id, None)
+                self._poller_failing.discard(session_id)
+        if poller is not None:
+            _stop_poller(poller)
+
+    def _poll_follower(self, follower: Follower, *, resync: bool) -> list[SseFrame] | None:
+        """Advance a follower cursor while filtering frames already delivered by its shared prefix."""
+        with self._lock:
+            if follower.closed and not resync:
+                return None
+            buffer = follower.buffer
+            start_seq = follower.cursor
+            frames = None if follower.gap else buffer.read_after(start_seq)
+            if frames is None:
+                follower.gap = not resync
+                if resync:
+                    follower.cursor = buffer.first_seq - 1
+                return [RESYNC_FRAME]
+            if frames:
+                follower.cursor += len(frames)
+                prefix_max = self._prefix_max.get(id(follower))
+                if prefix_max is not None:
+                    session_id = self._follower_sessions.get(id(follower))
+                    slot_map = self._buffer_slots.get(session_id) if session_id is not None else None
+                    if slot_map:
+                        max_epoch, max_seq = prefix_max
+                        filtered: list[SseFrame] = []
+                        for offset, frame in enumerate(frames, start=1):
+                            shared_pos = slot_map.get(start_seq + offset)
+                            if shared_pos is not None and shared_pos[0] == max_epoch and shared_pos[1] <= max_seq:
+                                continue
+                            filtered.append(frame)
+                        return filtered
+                return frames
+            return None if follower.ended or follower.closed else frames
 
     def _position_follower(
         self,
@@ -246,15 +427,32 @@ class CacheSseStreamBroker(SseStreamBroker):
         if last_event_id is None:
             return super()._position_follower(session_id, buffer, last_event_id, resync=resync)
         follower = Follower(buffer, buffer.last_seq, gap=False)
-        follower.prefix_loader = partial(self._load_prefix, session_id, last_event_id, self._origin_seq, resync)
+        follower.prefix_loader = partial(
+            self._load_prefix,
+            session_id,
+            last_event_id,
+            self._origin_seq,
+            buffer.last_seq,
+            resync,
+            follower,
+        )
         follower.prefix_blocking = self._write_behind
         return follower
 
-    def _load_prefix(self, session_id: str, last_event_id: str, mark: int, resync: bool) -> list[SseFrame] | None:
+    def _load_prefix(
+        self,
+        session_id: str,
+        last_event_id: str,
+        mark: int,
+        mark_local_seq: int,
+        resync: bool,
+        follower: Follower,
+    ) -> list[SseFrame] | None:
         """Return the frames after a cursor that precede a follower's local cursor.
 
-        Records this broker published after ``mark`` are left out because they
-        arrive through the local log.
+        Records this broker published after ``mark`` and remote records already
+        ingested into the local buffer after ``mark_local_seq`` are left out
+        because they arrive through the local log.
 
         An empty cursor on a session with no shared head yet is not a gap: the
         prefix is this broker's unstored frames.
@@ -266,16 +464,265 @@ class CacheSseStreamBroker(SseStreamBroker):
         with self._lock:
             pending = [(seq, frame) for seq, frame in self._pending.get(session_id, {}).items() if seq <= mark]
         origin = self._origin
-        found, records = self._read_shared(session_id, last_event_id)
-        if found and records is not None:
-            kept = [record for record in records if record.origin != origin or record.origin_seq <= mark]
+        found, head_top, indexed = self._read_shared_with_top(session_id, last_event_id)
+        if found and indexed is not None and head_top is not None:
+            epoch, top = head_top
+            with self._lock:
+                remote_slots = self._remote_slots.get(session_id)
+                kept = [
+                    record
+                    for seq, record in indexed
+                    if (record.origin != origin or record.origin_seq <= mark)
+                    and (remote_slots is None or remote_slots.get((epoch, seq), 0) <= mark_local_seq)
+                ]
+                self._sync_prefix_cursor_locked(session_id, follower, epoch, top)
             return self._merge(kept, pending, last_event_id)
         frames = _pending_after(pending, last_event_id) if last_event_id or not found else None
         if frames is not None or not resync:
+            if not found and head_top is None:
+                with self._lock:
+                    if session_id not in self._polled_head:
+                        self._polled_head[session_id] = None
             return frames
-        window = self._read_window(session_id) or []
-        kept = [record for record in window if record.origin != origin or record.origin_seq <= mark]
+        head_top, indexed_window = self._read_window_with_top(session_id)
+        if head_top is not None:
+            epoch, top = head_top
+            with self._lock:
+                remote_slots = self._remote_slots.get(session_id)
+                kept = [
+                    record
+                    for seq, record in indexed_window
+                    if (record.origin != origin or record.origin_seq <= mark)
+                    and (remote_slots is None or remote_slots.get((epoch, seq), 0) <= mark_local_seq)
+                ]
+                self._sync_prefix_cursor_locked(session_id, follower, epoch, top)
+        else:
+            kept = []
         return [RESYNC_FRAME, *self._merge(kept, pending, "")]
+
+    def _sync_prefix_cursor_locked(self, session_id: str, follower: Follower, epoch: str, top: int) -> None:
+        has_active_live = any(
+            item is not follower and item.prefix_loader is None for item in self._followers.get(session_id, ())
+        )
+        if not has_active_live:
+            prev = self._polled_head.get(session_id)
+            if prev is None or prev[0] != epoch or top > prev[1]:
+                self._polled_head[session_id] = (epoch, top)
+        else:
+            self._prefix_max[id(follower)] = (epoch, top)
+
+    def _record_remote_slot_locked(self, session_id: str, epoch: str, shared_seq: int, local_seq: int) -> None:
+        limit = self.replay_capacity * 2
+        remote_map = self._remote_slots.setdefault(session_id, {})
+        remote_map[(epoch, shared_seq)] = local_seq
+        if len(remote_map) > limit:
+            remote_map.pop(next(iter(remote_map)))
+        buffer_map = self._buffer_slots.setdefault(session_id, {})
+        buffer_map[local_seq] = (epoch, shared_seq)
+        if len(buffer_map) > limit:
+            buffer_map.pop(next(iter(buffer_map)))
+
+    def _ensure_poller_locked(self, session_id: str, loop: asyncio.AbstractEventLoop) -> None:
+        if self._closed or loop.is_closed():
+            return
+        existing = self._pollers.get(session_id)
+        if (
+            existing is not None
+            and not existing.stop_event.is_set()
+            and not existing.loop.is_closed()
+            and (existing.task is None or not existing.task.done())
+        ):
+            return
+        stop_event = asyncio.Event()
+        poller = _PollerState(loop, stop_event)
+        self._pollers[session_id] = poller
+        if loop is _running_loop():
+            poller.task = loop.create_task(self._poll_loop(session_id, poller))
+        else:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._start_poller_on_loop, session_id, poller)
+
+    def _start_poller_on_loop(self, session_id: str, poller: "_PollerState") -> None:
+        if poller.stop_event.is_set():
+            return
+        with self._lock:
+            if self._closed or self._pollers.get(session_id) is not poller:
+                return
+            poller.task = poller.loop.create_task(self._poll_loop(session_id, poller))
+
+    def _snapshot_head(self, session_id: str) -> tuple[str, int] | None:
+        if self._closed:
+            return None
+        head = self._read_head(session_id)
+        if head is None:
+            return None
+        epoch, head_seq = head
+        top, _ = self._find_top(session_id, epoch, head_seq)
+        return epoch, top
+
+    def _poll_read_step(
+        self, session_id: str, polled: tuple[str, int] | None, has_baseline: bool
+    ) -> "tuple[str, tuple[str, int] | None, list[tuple[str, int, _StoredFrame | None]]]":
+        if not has_baseline:
+            return ("baseline", self._snapshot_head(session_id), [])
+        head = self._read_head(session_id)
+        if head is None:
+            return ("idle", polled, [])
+        epoch, head_seq = head
+        top, seen = self._find_top(session_id, epoch, head_seq)
+        if top <= 0:
+            return ("idle", polled, [])
+        floor = max(0, top - self.replay_capacity)
+        gap = False
+        if polled is None:
+            if floor > 0:
+                gap = True
+            start = floor + 1
+        elif polled[0] != epoch:
+            gap = True
+            start = floor + 1
+        else:
+            prev_seq = polled[1]
+            if top <= prev_seq:
+                return ("idle", polled, [])
+            if prev_seq < floor:
+                gap = True
+                start = floor + 1
+            else:
+                start = prev_seq + 1
+        items: list[tuple[str, int, _StoredFrame | None]] = []
+        if gap:
+            items.append(("gap", start - 1, None))
+        if start <= top:
+            seqs = range(start, top + 1)
+            self._fetch(session_id, epoch, seqs, seen)
+            for seq in seqs:
+                record = _decode_slot(seen.get(seq))
+                if record is None:
+                    items.append(("gap", seq, None))
+                else:
+                    items.append(("frame", seq, record))
+        return ("data", (epoch, top), items)
+
+    def _apply_poll_outcome(
+        self,
+        session_id: str,
+        poller: "_PollerState",
+        outcome: "tuple[str, tuple[str, int] | None, list[tuple[str, int, _StoredFrame | None]]]",
+    ) -> bool:
+        kind, new_head, items = outcome
+        to_fan_out: list[tuple[SseFrame, list[Follower] | None, list[Any] | None]] = []
+        gap_followers: list[Follower] = []
+        progressed = False
+        with self._lock:
+            if self._closed or self._pollers.get(session_id) is not poller:
+                return False
+            if kind == "baseline":
+                if session_id not in self._polled_head:
+                    self._polled_head[session_id] = new_head
+                return False
+            if kind != "data" or new_head is None:
+                return False
+            epoch, top = new_head
+            current = self._polled_head.get(session_id)
+            skip_up_to = current[1] if (current is not None and current[0] == epoch) else -1
+            if current is None or current[0] != epoch or top > current[1]:
+                self._polled_head[session_id] = (epoch, top)
+            prev_known = self._known_head.get(session_id)
+            if prev_known is None or prev_known[0] != epoch or top > prev_known[1]:
+                self._known_head[session_id] = (epoch, top)
+            has_gap = False
+            for item_kind, seq, record in items:
+                if seq <= skip_up_to:
+                    continue
+                progressed = True
+                if item_kind == "gap":
+                    has_gap = True
+                    for follower in self._followers.get(session_id, ()):
+                        follower.gap = True
+                    continue
+                if record is None or record.origin == self._origin:
+                    continue
+                frame = record.to_frame()
+                followers, subscribers = self._append_locked(session_id, frame)
+                buffer = self._buffers[session_id]
+                self._record_remote_slot_locked(session_id, epoch, seq, buffer.last_seq)
+                if followers or subscribers:
+                    to_fan_out.append(
+                        (
+                            frame,
+                            list(followers) if followers else None,
+                            list(subscribers) if subscribers else None,
+                        )
+                    )
+            if has_gap and not to_fan_out:
+                gap_followers = list(self._followers.get(session_id, ()))
+        for frame, followers, subscribers in to_fan_out:
+            self._fan_out(session_id, frame, followers, subscribers)
+        if gap_followers:
+            current_loop = _running_loop()
+            for follower in gap_followers:
+                event = follower.event
+                if event is not None:
+                    _call_on_loop(follower.loop, current_loop, event.set)
+        return progressed
+
+    async def _poll_loop(self, session_id: str, poller: "_PollerState") -> None:
+        interval = self.poll_interval_min_s
+        try:
+            while not poller.stop_event.is_set():
+                with self._lock:
+                    if self._closed or self._pollers.get(session_id) is not poller:
+                        return
+                    followers = self._followers.get(session_id)
+                    if not followers:
+                        return
+                    has_baseline = session_id in self._polled_head
+                    polled = self._polled_head.get(session_id)
+                    pending_only = not has_baseline and all(f.prefix_loader is not None for f in followers)
+                if pending_only:
+                    if await _wait_stop(poller.stop_event, interval):
+                        return
+                    interval = min(interval * 2.0, self.poll_interval_max_s)
+                    continue
+                try:
+                    if self._write_behind:
+                        outcome = await asyncio.to_thread(self._poll_read_step, session_id, polled, has_baseline)
+                    else:
+                        outcome = self._poll_read_step(session_id, polled, has_baseline)
+                    with self._lock:
+                        self._poller_failing.discard(session_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    with self._lock:
+                        active = self._pollers.get(session_id) is poller
+                        should_log = active and session_id not in self._poller_failing
+                        if should_log:
+                            self._poller_failing.add(session_id)
+                    if not active:
+                        return
+                    if should_log:
+                        logger.warning(
+                            "SSE shared-log poller failed for session %r; retrying with backoff",
+                            session_id,
+                            exc_info=True,
+                        )
+                    if await _wait_stop(poller.stop_event, interval):
+                        return
+                    interval = min(interval * 2.0, self.poll_interval_max_s)
+                    continue
+
+                progressed = self._apply_poll_outcome(session_id, poller, outcome)
+                interval = self.poll_interval_min_s if progressed else min(interval * 2.0, self.poll_interval_max_s)
+                if await _wait_stop(poller.stop_event, interval):
+                    return
+        except asyncio.CancelledError:
+            return
+        finally:
+            with self._lock:
+                if self._pollers.get(session_id) is poller:
+                    del self._pollers[session_id]
 
     def _merge(
         self, records: "Sequence[_StoredFrame]", pending: Sequence[tuple[int, SseFrame]], last_event_id: str
@@ -544,30 +991,38 @@ class CacheSseStreamBroker(SseStreamBroker):
             Whether the session has a head, and the records after the cursor or
             ``None`` when the cursor is unknown, evicted, or behind a tombstone.
         """
+        found, _, indexed = self._read_shared_with_top(session_id, last_event_id)
+        if not found or indexed is None:
+            return found, None
+        return True, [record for _, record in indexed]
+
+    def _read_shared_with_top(
+        self, session_id: str, last_event_id: str
+    ) -> "tuple[bool, tuple[str, int] | None, list[tuple[int, _StoredFrame]] | None]":
         head = self._read_head(session_id)
         if head is None:
-            return False, None
+            return False, None, None
         epoch, head_seq = head
         top, seen = self._find_top(session_id, epoch, head_seq)
         floor = max(0, top - self.replay_capacity)
         if not last_event_id:
             if floor > 0:
-                return True, None
+                return True, (epoch, top), None
             start = 1
         else:
             found = self._locate(session_id, epoch, last_event_id, top, floor, seen)
             if found is None:
-                return True, None
+                return True, (epoch, top), None
             start = found + 1
         self._fetch(session_id, epoch, range(start, top + 1), seen)
-        records: list[_StoredFrame] = []
+        indexed: list[tuple[int, _StoredFrame]] = []
         for seq in range(start, top + 1):
             record = _decode_slot(seen.get(seq))
             if record is None:
-                return True, None
-            records.append(record)
-        self._remember(session_id, epoch, start - 1, records)
-        return True, records
+                return True, (epoch, top), None
+            indexed.append((seq, record))
+        self._remember(session_id, epoch, start - 1, [record for _, record in indexed])
+        return True, (epoch, top), indexed
 
     def _remember(self, session_id: str, epoch: str, start_seq: int, records: "Sequence[_StoredFrame]") -> None:
         """Store the cursor hint for the newest returned record that has an id."""
@@ -581,14 +1036,23 @@ class CacheSseStreamBroker(SseStreamBroker):
 
     def _read_window(self, session_id: str) -> "list[_StoredFrame] | None":
         """Return every readable record in the retained window, or ``None`` when the session has no head."""
+        head_top, indexed = self._read_window_with_top(session_id)
+        if head_top is None:
+            return None
+        return [record for _, record in indexed]
+
+    def _read_window_with_top(self, session_id: str) -> "tuple[tuple[str, int] | None, list[tuple[int, _StoredFrame]]]":
         head = self._read_head(session_id)
         if head is None:
-            return None
+            return None, []
         epoch, head_seq = head
         top, seen = self._find_top(session_id, epoch, head_seq)
         seqs = range(max(0, top - self.replay_capacity) + 1, top + 1)
         self._fetch(session_id, epoch, seqs, seen)
-        return [record for seq in seqs if (record := _decode_slot(seen.get(seq))) is not None]
+        return (
+            (epoch, top),
+            [(seq, record) for seq in seqs if (record := _decode_slot(seen.get(seq))) is not None],
+        )
 
     def _delete_shared(self, session_id: str) -> None:
         """Delete the session head, every retained slot, and their id index keys in one ``delete_many`` call."""
@@ -642,6 +1106,43 @@ class _WriteOp(msgspec.Struct, frozen=True, gc=False, array_like=True):
     session_id: str
     frame: SseFrame | None
     origin_seq: int
+
+
+class _PollerState:
+    """Lifecycle state of one per-session shared-log polling task."""
+
+    __slots__ = ("loop", "stop_event", "task")
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, stop_event: asyncio.Event) -> None:
+        self.loop = loop
+        self.stop_event = stop_event
+        self.task: asyncio.Task[None] | None = None
+
+
+def _stop_poller(poller: _PollerState) -> None:
+    """Signal a session poller to exit and cancel its task on its owning loop."""
+
+    def _cancel() -> None:
+        poller.stop_event.set()
+        if poller.task is not None and not poller.task.done():
+            poller.task.cancel()
+
+    if poller.loop is _running_loop():
+        _cancel()
+    elif not poller.loop.is_closed():
+        with contextlib.suppress(RuntimeError):
+            poller.loop.call_soon_threadsafe(_cancel)
+
+
+async def _wait_stop(stop_event: asyncio.Event, timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for ``stop_event``, returning whether it fired."""
+    if stop_event.is_set():
+        return True
+    try:
+        await asyncio.wait_for(stop_event.wait(), timeout=timeout)
+    except TimeoutError:
+        return False
+    return True
 
 
 def _decode_slot(raw: bytes | None) -> _StoredFrame | None:

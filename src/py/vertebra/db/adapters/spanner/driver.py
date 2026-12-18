@@ -6,7 +6,7 @@ import inspect
 import time as _time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
-from typing import Any, ClassVar, Literal, Protocol, Self, overload
+from typing import Any, ClassVar, Literal, Protocol, Self, cast, overload
 
 import msgspec
 from anyio import CancelScope
@@ -26,6 +26,10 @@ from vertebra.db.adapters.spanner.mutations import (
     Mutation,
     MutationGroup,
     StalenessBound,
+)
+from vertebra.db.adapters.spanner.pipeline import (
+    AsyncSpannerPipeline,
+    SyncSpannerPipeline,
 )
 from vertebra.db.adapters.spanner.transactions import (
     AsyncSpannerSnapshot,
@@ -127,6 +131,12 @@ class _SpannerDriverBase[ClientT](CommonDriverMixin[SpannerConfig]):
     ) -> TxT | None:
         """Return the currently active interactive `ReadWrite` transaction, if any."""
         return self._active_transaction
+
+    @property
+    def in_transaction(self) -> bool:
+        """Return `True` when an interactive `ReadWrite` transaction is active on this driver."""
+        tx: Any = self._active_transaction
+        return tx is not None and bool(getattr(tx, "is_active", True))
 
     @property
     def transaction_id(self) -> bytes | None:
@@ -389,6 +399,21 @@ class SyncSpannerClientProtocol(Protocol):
         ...
 
 
+class _LazySyncSpannerClientProtocol(Protocol):
+    """Structural protocol for synchronous Spanner clients supporting `lazy_begin`."""
+
+    def begin_read_write_transaction(
+        self,
+        transaction_tag: str | None = None,
+        previous_transaction_id: bytes | None = None,
+        exclude_txn_from_change_streams: bool = False,
+        max_commit_delay_ms: int | None = None,
+        lazy_begin: bool = False,
+    ) -> SyncSpannerReadWriteTxProtocol:
+        """Open a stateful synchronous interactive ``ReadWrite`` transaction handle."""
+        ...
+
+
 class SyncSpannerDriver(
     _SpannerDriverBase[SyncSpannerClientProtocol],
     SyncDatabaseDriver[SpannerConfig],
@@ -432,6 +457,7 @@ class SyncSpannerDriver(
         transaction_tag: str | None = None,
         max_commit_delay_ms: int | None = None,
         exclude_txn_from_change_streams: bool = False,
+        lazy_begin: bool = False,
     ) -> None:
         """Begin an explicit interactive Spanner `ReadWrite` transaction scope."""
         if self._active_transaction is not None:
@@ -441,6 +467,7 @@ class SyncSpannerDriver(
             transaction_tag=transaction_tag,
             max_commit_delay_ms=max_commit_delay_ms,
             exclude_txn_from_change_streams=exclude_txn_from_change_streams,
+            lazy_begin=lazy_begin,
         )
 
     def commit(self) -> None:
@@ -466,6 +493,7 @@ class SyncSpannerDriver(
         transaction_tag: str | None = None,
         max_commit_delay_ms: int | None = None,
         exclude_txn_from_change_streams: bool = False,
+        lazy_begin: bool = False,
     ) -> Generator[Self]:
         """Execute a single-attempt block inside an interactive Spanner `ReadWrite` transaction."""
         if self._active_transaction is not None:
@@ -475,6 +503,7 @@ class SyncSpannerDriver(
             transaction_tag=transaction_tag,
             max_commit_delay_ms=max_commit_delay_ms,
             exclude_txn_from_change_streams=exclude_txn_from_change_streams,
+            lazy_begin=lazy_begin,
         )
         self._active_transaction = tx
         try:
@@ -500,6 +529,23 @@ class SyncSpannerDriver(
         """Create a lock-free `ReadOnly` `SyncSpannerSnapshot` bound to `staleness`."""
         return SyncSpannerSnapshot(self, staleness or StalenessBound.strong())
 
+    def pipeline(
+        self,
+        *,
+        transaction: bool = True,
+        transaction_tag: str | None = None,
+        max_commit_delay_ms: int | None = None,
+        exclude_txn_from_change_streams: bool = False,
+    ) -> SyncSpannerPipeline:
+        """Create a synchronous Cloud Spanner pipeline coalescing contiguous DML via `execute_batch_dml`."""
+        return SyncSpannerPipeline(
+            self,
+            transaction=transaction,
+            transaction_tag=transaction_tag,
+            max_commit_delay_ms=max_commit_delay_ms,
+            exclude_txn_from_change_streams=exclude_txn_from_change_streams,
+        )
+
     def cursor(
         self,
         *,
@@ -509,10 +555,16 @@ class SyncSpannerDriver(
         lazy_begin: bool = False,
     ) -> SyncSpannerCursorProtocol:
         """Create a PEP 249 cursor backed by the active transaction or Spanner client."""
-        if self._active_transaction is not None and staleness is None:
-            if lazy_begin:
-                msg = "Spanner cursors do not support lazy_begin"
-                raise NotSupportedError(msg)
+        if lazy_begin and staleness is not None and staleness.mode != "strong":
+            msg = "Spanner lazy_begin cursors cannot be combined with read-only staleness bounds"
+            raise NotSupportedError(msg)
+        if self._active_transaction is not None and (staleness is None or lazy_begin):
+            return self._active_transaction.cursor(request_tag=request_tag)
+        if lazy_begin:
+            self._active_transaction = self._open_rw_transaction(
+                transaction_tag=transaction_tag,
+                lazy_begin=True,
+            )
             return self._active_transaction.cursor(request_tag=request_tag)
         bound = staleness or StalenessBound.strong()
         return self._ensure_client().cursor(
@@ -521,7 +573,7 @@ class SyncSpannerDriver(
             request_tag=request_tag,
             transaction_tag=transaction_tag,
             param_encoder=self._encode_parameters,
-            lazy_begin=lazy_begin,
+            lazy_begin=False,
         )
 
     def execute(
@@ -1084,16 +1136,26 @@ class SyncSpannerDriver(
         previous_transaction_id: bytes | None = None,
         max_commit_delay_ms: int | None = None,
         exclude_txn_from_change_streams: bool = False,
+        lazy_begin: bool = False,
     ) -> SyncSpannerTransaction:
         client = self._ensure_client()
         effective_delay = max_commit_delay_ms if max_commit_delay_ms is not None else self.config.max_commit_delay_ms
-        handle = client.begin_read_write_transaction(
-            transaction_tag,
-            previous_transaction_id,
-            exclude_txn_from_change_streams,
-            effective_delay,
-        )
-        return SyncSpannerTransaction(self, handle, transaction_tag=transaction_tag)
+        if lazy_begin:
+            handle = cast("_LazySyncSpannerClientProtocol", client).begin_read_write_transaction(
+                transaction_tag,
+                previous_transaction_id,
+                exclude_txn_from_change_streams,
+                effective_delay,
+                lazy_begin=True,
+            )
+        else:
+            handle = client.begin_read_write_transaction(
+                transaction_tag,
+                previous_transaction_id,
+                exclude_txn_from_change_streams,
+                effective_delay,
+            )
+        return SyncSpannerTransaction(self, handle, transaction_tag=transaction_tag, lazy_begin=lazy_begin)
 
     def _execute_cursor(
         self,
@@ -1339,6 +1401,20 @@ class AsyncSpannerClientProtocol(Protocol):
         ...
 
 
+class _LazyAsyncSpannerClientProtocol(Protocol):
+    """Structural protocol for asynchronous Spanner clients supporting synchronous lazy transactions."""
+
+    def lazy_read_write_transaction(
+        self,
+        transaction_tag: str | None = None,
+        previous_transaction_id: bytes | None = None,
+        exclude_txn_from_change_streams: bool = False,
+        max_commit_delay_ms: int | None = None,
+    ) -> AsyncSpannerReadWriteTxProtocol:
+        """Create a stateful asynchronous lazy ``ReadWrite`` transaction handle without network I/O."""
+        ...
+
+
 class AsyncSpannerDriver(
     _SpannerDriverBase[AsyncSpannerClientProtocol],
     AsyncDatabaseDriver[SpannerConfig],
@@ -1384,6 +1460,7 @@ class AsyncSpannerDriver(
         transaction_tag: str | None = None,
         max_commit_delay_ms: int | None = None,
         exclude_txn_from_change_streams: bool = False,
+        lazy_begin: bool = False,
     ) -> None:
         """Begin an explicit interactive Spanner `ReadWrite` transaction scope."""
         if self._active_transaction is not None:
@@ -1393,6 +1470,7 @@ class AsyncSpannerDriver(
             transaction_tag=transaction_tag,
             max_commit_delay_ms=max_commit_delay_ms,
             exclude_txn_from_change_streams=exclude_txn_from_change_streams,
+            lazy_begin=lazy_begin,
         )
 
     async def commit(self) -> None:
@@ -1418,6 +1496,7 @@ class AsyncSpannerDriver(
         transaction_tag: str | None = None,
         max_commit_delay_ms: int | None = None,
         exclude_txn_from_change_streams: bool = False,
+        lazy_begin: bool = False,
     ) -> AsyncGenerator[Self]:
         """Execute a single-attempt block inside an interactive Spanner `ReadWrite` transaction."""
         if self._active_transaction is not None:
@@ -1427,6 +1506,7 @@ class AsyncSpannerDriver(
             transaction_tag=transaction_tag,
             max_commit_delay_ms=max_commit_delay_ms,
             exclude_txn_from_change_streams=exclude_txn_from_change_streams,
+            lazy_begin=lazy_begin,
         )
         self._active_transaction = tx
         try:
@@ -1452,6 +1532,23 @@ class AsyncSpannerDriver(
         """Create a lock-free `ReadOnly` `AsyncSpannerSnapshot` bound to `staleness`."""
         return AsyncSpannerSnapshot(self, staleness or StalenessBound.strong())
 
+    def pipeline(
+        self,
+        *,
+        transaction: bool = True,
+        transaction_tag: str | None = None,
+        max_commit_delay_ms: int | None = None,
+        exclude_txn_from_change_streams: bool = False,
+    ) -> AsyncSpannerPipeline:
+        """Create an asynchronous Cloud Spanner pipeline coalescing contiguous DML via `execute_batch_dml`."""
+        return AsyncSpannerPipeline(
+            self,
+            transaction=transaction,
+            transaction_tag=transaction_tag,
+            max_commit_delay_ms=max_commit_delay_ms,
+            exclude_txn_from_change_streams=exclude_txn_from_change_streams,
+        )
+
     def cursor(
         self,
         *,
@@ -1461,10 +1558,15 @@ class AsyncSpannerDriver(
         lazy_begin: bool = False,
     ) -> AsyncSpannerCursorProtocol:
         """Create an asynchronous PEP 249 cursor backed by the active transaction or Spanner client."""
-        if self._active_transaction is not None and staleness is None:
-            if lazy_begin:
-                msg = "Spanner cursors do not support lazy_begin"
-                raise NotSupportedError(msg)
+        if lazy_begin and staleness is not None and staleness.mode != "strong":
+            msg = "Spanner lazy_begin cursors cannot be combined with read-only staleness bounds"
+            raise NotSupportedError(msg)
+        if self._active_transaction is not None and (staleness is None or lazy_begin):
+            return self._active_transaction.cursor(request_tag=request_tag)
+        if lazy_begin:
+            self._active_transaction = self._open_lazy_rw_transaction(
+                transaction_tag=transaction_tag,
+            )
             return self._active_transaction.cursor(request_tag=request_tag)
         bound = staleness or StalenessBound.strong()
         return self._ensure_client().cursor(
@@ -1473,7 +1575,7 @@ class AsyncSpannerDriver(
             request_tag=request_tag,
             transaction_tag=transaction_tag,
             param_encoder=self._encode_parameters,
-            lazy_begin=lazy_begin,
+            lazy_begin=False,
         )
 
     async def execute(
@@ -2055,7 +2157,7 @@ class AsyncSpannerDriver(
             return created
         return self._client
 
-    async def _open_rw_transaction(
+    def _open_lazy_rw_transaction(
         self,
         *,
         transaction_tag: str | None = None,
@@ -2065,13 +2167,39 @@ class AsyncSpannerDriver(
     ) -> AsyncSpannerTransaction:
         client = self._ensure_client()
         effective_delay = max_commit_delay_ms if max_commit_delay_ms is not None else self.config.max_commit_delay_ms
+        handle = cast("_LazyAsyncSpannerClientProtocol", client).lazy_read_write_transaction(
+            transaction_tag,
+            previous_transaction_id,
+            exclude_txn_from_change_streams,
+            effective_delay,
+        )
+        return AsyncSpannerTransaction(self, handle, transaction_tag=transaction_tag, lazy_begin=True)
+
+    async def _open_rw_transaction(
+        self,
+        *,
+        transaction_tag: str | None = None,
+        previous_transaction_id: bytes | None = None,
+        max_commit_delay_ms: int | None = None,
+        exclude_txn_from_change_streams: bool = False,
+        lazy_begin: bool = False,
+    ) -> AsyncSpannerTransaction:
+        if lazy_begin:
+            return self._open_lazy_rw_transaction(
+                transaction_tag=transaction_tag,
+                previous_transaction_id=previous_transaction_id,
+                max_commit_delay_ms=max_commit_delay_ms,
+                exclude_txn_from_change_streams=exclude_txn_from_change_streams,
+            )
+        client = self._ensure_client()
+        effective_delay = max_commit_delay_ms if max_commit_delay_ms is not None else self.config.max_commit_delay_ms
         handle = await client.begin_read_write_transaction(
             transaction_tag,
             previous_transaction_id,
             exclude_txn_from_change_streams,
             effective_delay,
         )
-        return AsyncSpannerTransaction(self, handle, transaction_tag=transaction_tag)
+        return AsyncSpannerTransaction(self, handle, transaction_tag=transaction_tag, lazy_begin=False)
 
     async def _execute_cursor(
         self,

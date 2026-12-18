@@ -1,10 +1,12 @@
 """Zero-socket unit tests for OAuthProxy, OIDCProxy, RFC 7662 introspection, PKCE provider, and SEP-835 step-up."""
 
 import base64
+import hashlib
 import logging
 import sys
 from collections.abc import Buffer, Callable, Mapping, Sequence
-from typing import Any, Self
+from pathlib import Path
+from typing import Any, Literal, Self
 from urllib.parse import parse_qs, urlsplit
 
 import anyio
@@ -41,7 +43,9 @@ from vertebra.agent.mcp.oauth_proxy import (
 from vertebra.agent.mcp.oauth_proxy import models as oauth_proxy_mod
 from vertebra.agent.mcp.routes import AsgiMCPApp, MCPBindingsConfig, MCPHttpHandler, WsgiMCPApp
 from vertebra.agent.mcp.service import MCPCore
+from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.framework import Vertebra
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import MissingDependencyError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -1475,3 +1479,761 @@ async def test_cimd_loopback_opt_in_excludes_tunnels(address: str) -> None:
     with pytest.raises(MCPAuthError):
         await proxy.fetch_cimd("https://client.example/oauth/client.json")
     assert transport.requests == []
+
+
+def _build_shared_store(store_kind: str, clock: _Clock) -> SyncCacheStore | AsyncCacheStore:
+    if store_kind == "sync":
+        return SyncCacheStore("memory://", key_prefix="vtb:oauth:", _clock=clock)
+    return AsyncCacheStore("memory://", key_prefix="vtb:oauth:", _clock=clock)
+
+
+@pytest.mark.parametrize("bad_url", ["not-a-url", "ftp://cache.example/oauth", "http://cache.example/oauth"])
+def test_proxy_configs_validate_and_forward_cache_url(bad_url: str) -> None:
+    """OAuthProxyConfig and OIDCProxyConfig validate cache_url schemes and forward cache_url."""
+    with pytest.raises(ValueError, match="Unsupported cache URL scheme"):
+        _proxy_config(cache_url=bad_url)
+    with pytest.raises(ValueError, match="Unsupported cache URL scheme"):
+        OIDCProxyConfig(
+            issuer=PROXY_ISSUER,
+            oidc_issuer=UPSTREAM_ISSUER,
+            upstream_client_id=UPSTREAM_CLIENT_ID,
+            upstream_client_secret=UPSTREAM_CLIENT_SECRET,
+            cache_url=bad_url,
+        )
+    oidc_cfg = OIDCProxyConfig(
+        issuer=PROXY_ISSUER,
+        oidc_issuer=UPSTREAM_ISSUER,
+        upstream_client_id=UPSTREAM_CLIENT_ID,
+        upstream_client_secret=UPSTREAM_CLIENT_SECRET,
+        cache_url="memory://",
+    )
+    forwarded = oidc_cfg.to_proxy_config(
+        authorization_endpoint=UPSTREAM_AUTH_URL,
+        token_endpoint=UPSTREAM_TOKEN_URL,
+    )
+    assert forwarded.cache_url == "memory://"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("store_kind", ["sync", "async"])
+async def test_shared_store_dcr_authorize_exchange_verify_and_refresh_across_proxies(store_kind: str) -> None:
+    """Two OAuthProxy instances sharing SyncCacheStore or AsyncCacheStore complete the full OAuth lifecycle."""
+    clock = _Clock()
+    store = _build_shared_store(store_kind, clock)
+    transport = _MockTransport(_upstream_token_handler())
+    proxy_a = OAuthProxy(_proxy_config(), client=transport, clock=clock, cache_store=store)
+    proxy_b = OAuthProxy(_proxy_config(), client=transport, clock=clock, cache_store=store)
+
+    reg_resp = await proxy_a.handle_request(
+        "POST",
+        "/oauth/register",
+        body=encode_json_bytes(
+            {
+                "client_name": "Shared Confidential Client",
+                "redirect_uris": [CLIENT_REDIRECT],
+                "token_endpoint_auth_method": "client_secret_post",
+            }
+        ),
+    )
+    assert reg_resp.status == 201
+    reg_doc = decode_json(reg_resp.body)
+    client_id = reg_doc["client_id"]
+    client_secret = reg_doc["client_secret"]
+
+    resolved_on_b = await proxy_b.resolve_client(client_id)
+    assert resolved_on_b.client_id == client_id
+    assert resolved_on_b.is_dynamic is True
+    assert resolved_on_b.client_secret_hash is not None
+
+    verifier = generate_pkce_verifier()
+    auth_query = (
+        f"response_type=code&client_id={client_id}&redirect_uri={CLIENT_REDIRECT}"
+        f"&code_challenge={derive_pkce_challenge(verifier)}&code_challenge_method=S256&state=cli-state"
+    )
+    auth_resp = await proxy_a.handle_request("GET", "/oauth/authorize", query_string=auth_query)
+    assert auth_resp.status == 302
+    upstream_state = parse_qs(urlsplit(auth_resp.headers["Location"]).query)["state"][0]
+
+    cb_resp = await proxy_a.handle_request(
+        "GET",
+        "/oauth/callback",
+        query_string=f"code=upstream-code-1&state={upstream_state}",
+    )
+    assert cb_resp.status == 302
+    cb_query = parse_qs(urlsplit(cb_resp.headers["Location"]).query)
+    assert cb_query["state"] == ["cli-state"]
+    proxy_code = cb_query["code"][0]
+
+    replay_cb = await proxy_b.handle_request(
+        "GET",
+        "/oauth/callback",
+        query_string=f"code=upstream-code-1&state={upstream_state}",
+    )
+    assert replay_cb.status == 400
+    assert decode_json(replay_cb.body)["error"] == "invalid_request"
+
+    token_form = (
+        f"grant_type=authorization_code&client_id={client_id}&client_secret={client_secret}"
+        f"&code={proxy_code}&redirect_uri={CLIENT_REDIRECT}&code_verifier={verifier}"
+    ).encode()
+    tok_resp = await proxy_b.handle_request(
+        "POST",
+        "/oauth/token",
+        headers={"content-type": "application/x-www-form-urlencoded"},
+        body=token_form,
+    )
+    assert tok_resp.status == 200
+    tok_doc = decode_json(tok_resp.body)
+    access_token = tok_doc["access_token"]
+    refresh_token = tok_doc["refresh_token"]
+
+    principal_b = await proxy_b.verify_token_async(access_token)
+    principal_a = await proxy_a.verify_token_async(access_token)
+    assert principal_b.sub == "alice"
+    assert principal_a.sub == "alice"
+
+    if store_kind == "sync":
+        assert proxy_b.verify_token(access_token).sub == "alice"
+    else:
+        with pytest.raises(ImproperConfigurationError, match="verify_token_async"):
+            proxy_b.verify_token(access_token)
+
+    refresh_form = (
+        f"grant_type=refresh_token&client_id={client_id}&client_secret={client_secret}&refresh_token={refresh_token}"
+    ).encode()
+    refresh_resp = await proxy_b.handle_request(
+        "POST",
+        "/oauth/token",
+        headers={"content-type": "application/x-www-form-urlencoded"},
+        body=refresh_form,
+    )
+    assert refresh_resp.status == 200
+    refreshed_doc = decode_json(refresh_resp.body)
+    assert refreshed_doc["access_token"] != access_token
+    assert (await proxy_a.verify_token_async(refreshed_doc["access_token"])).sub == "alice"
+
+    replay_refresh = await proxy_a.handle_request(
+        "POST",
+        "/oauth/token",
+        headers={"content-type": "application/x-www-form-urlencoded"},
+        body=refresh_form,
+    )
+    assert replay_refresh.status == 400
+    assert decode_json(replay_refresh.body)["error"] == "invalid_grant"
+
+    await proxy_a.aclose()
+    await proxy_b.aclose()
+    assert (await proxy_b.verify_token_async(refreshed_doc["access_token"])).sub == "alice"
+    if isinstance(store, AsyncCacheStore):
+        await store.aclose()
+    else:
+        store.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("store_kind", ["sync", "async"])
+async def test_shared_store_concurrent_code_exchange_allows_single_winner(store_kind: str) -> None:
+    """Concurrent authorization code exchange across two instances allows one winner and rejects replay."""
+    clock = _Clock()
+    store = _build_shared_store(store_kind, clock)
+    transport = _MockTransport(_upstream_token_handler())
+    proxy_a = OAuthProxy(_proxy_config(), client=transport, clock=clock, cache_store=store)
+    proxy_b = OAuthProxy(_proxy_config(), client=transport, clock=clock, cache_store=store)
+
+    reg_resp = await proxy_a.handle_request(
+        "POST",
+        "/oauth/register",
+        body=encode_json_bytes({"redirect_uris": [CLIENT_REDIRECT]}),
+    )
+    client_id = decode_json(reg_resp.body)["client_id"]
+    verifier = generate_pkce_verifier()
+    auth_resp = await proxy_a.handle_request(
+        "GET",
+        "/oauth/authorize",
+        query_string=(
+            f"response_type=code&client_id={client_id}&redirect_uri={CLIENT_REDIRECT}"
+            f"&code_challenge={derive_pkce_challenge(verifier)}&code_challenge_method=S256"
+        ),
+    )
+    upstream_state = parse_qs(urlsplit(auth_resp.headers["Location"]).query)["state"][0]
+    cb_resp = await proxy_a.handle_request(
+        "GET",
+        "/oauth/callback",
+        query_string=f"code=upstream-code-1&state={upstream_state}",
+    )
+    proxy_code = parse_qs(urlsplit(cb_resp.headers["Location"]).query)["code"][0]
+
+    form_body = (
+        f"grant_type=authorization_code&client_id={client_id}"
+        f"&code={proxy_code}&redirect_uri={CLIENT_REDIRECT}&code_verifier={verifier}"
+    ).encode()
+    results: list[tuple[int, dict[str, Any]]] = []
+
+    async def _exchange(target: OAuthProxy) -> None:
+        resp = await target.handle_request(
+            "POST",
+            "/oauth/token",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+            body=form_body,
+        )
+        results.append((resp.status, decode_json(resp.body)))
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_exchange, proxy_a)
+        tg.start_soon(_exchange, proxy_b)
+
+    statuses = sorted(status for status, _ in results)
+    assert statuses == [200, 400]
+    errors = [payload["error"] for status, payload in results if status == 400]
+    assert errors == ["invalid_grant"]
+
+    if isinstance(store, AsyncCacheStore):
+        await store.aclose()
+    else:
+        store.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("store_kind", ["sync", "async"])
+async def test_shared_store_revoke_token_invalidates_access_and_refresh_across_proxies(store_kind: str) -> None:
+    """revoke_token deletes opaque access and refresh tokens across all proxy instances."""
+    clock = _Clock()
+    store = _build_shared_store(store_kind, clock)
+    transport = _MockTransport(_upstream_token_handler())
+    proxy_a = OAuthProxy(_proxy_config(), client=transport, clock=clock, cache_store=store)
+    proxy_b = OAuthProxy(_proxy_config(), client=transport, clock=clock, cache_store=store)
+
+    reg_resp = await proxy_a.handle_request(
+        "POST",
+        "/oauth/register",
+        body=encode_json_bytes({"redirect_uris": [CLIENT_REDIRECT]}),
+    )
+    client_id = decode_json(reg_resp.body)["client_id"]
+    verifier = generate_pkce_verifier()
+    auth_resp = await proxy_a.handle_request(
+        "GET",
+        "/oauth/authorize",
+        query_string=(
+            f"response_type=code&client_id={client_id}&redirect_uri={CLIENT_REDIRECT}"
+            f"&code_challenge={derive_pkce_challenge(verifier)}&code_challenge_method=S256"
+        ),
+    )
+    upstream_state = parse_qs(urlsplit(auth_resp.headers["Location"]).query)["state"][0]
+    cb_resp = await proxy_a.handle_request(
+        "GET",
+        "/oauth/callback",
+        query_string=f"code=upstream-code-1&state={upstream_state}",
+    )
+    proxy_code = parse_qs(urlsplit(cb_resp.headers["Location"]).query)["code"][0]
+    tok_resp = await proxy_a.handle_request(
+        "POST",
+        "/oauth/token",
+        headers={"content-type": "application/x-www-form-urlencoded"},
+        body=(
+            f"grant_type=authorization_code&client_id={client_id}"
+            f"&code={proxy_code}&redirect_uri={CLIENT_REDIRECT}&code_verifier={verifier}"
+        ).encode(),
+    )
+    tok_doc = decode_json(tok_resp.body)
+    access_token = tok_doc["access_token"]
+    refresh_token = tok_doc["refresh_token"]
+
+    assert await proxy_a.revoke_token("") is False
+    assert await proxy_a.revoke_token(access_token) is True
+    assert await proxy_b.revoke_token(access_token) is False
+
+    with pytest.raises(MCPAuthError, match="Invalid or expired"):
+        await proxy_b.verify_token_async(access_token)
+    if store_kind == "sync":
+        with pytest.raises(MCPAuthError, match="Invalid or expired"):
+            proxy_b.verify_token(access_token)
+
+    assert await proxy_a.revoke_token(refresh_token) is True
+    assert await proxy_b.revoke_token(refresh_token) is False
+
+    refresh_resp = await proxy_b.handle_request(
+        "POST",
+        "/oauth/token",
+        headers={"content-type": "application/x-www-form-urlencoded"},
+        body=(f"grant_type=refresh_token&client_id={client_id}&refresh_token={refresh_token}").encode(),
+    )
+    assert refresh_resp.status == 400
+    assert decode_json(refresh_resp.body)["error"] == "invalid_grant"
+
+    if isinstance(store, AsyncCacheStore):
+        await store.aclose()
+    else:
+        store.close()
+
+
+@pytest.mark.anyio
+async def test_cache_url_owned_sync_store_prefixes_ttls_and_idempotent_aclose(tmp_path: Path) -> None:
+    """cache_url constructs an owned SyncCacheStore supporting synchronous verify_token, prefixes, TTLs, and aclose."""
+    db_path = tmp_path / "oauth_proxy.db"
+    cache_url = f"sqlite:///{db_path}"
+    clock = _Clock()
+    transport = _MockTransport(_upstream_token_handler(expires_in=120))
+    proxy_a = OAuthProxy(_proxy_config(cache_url=cache_url, code_ttl_seconds=60.0), client=transport, clock=clock)
+    proxy_b = OAuthProxy(_proxy_config(cache_url=cache_url, code_ttl_seconds=60.0), client=transport, clock=clock)
+
+    try:
+        reg_resp = await proxy_a.handle_request(
+            "POST",
+            "/oauth/register",
+            body=encode_json_bytes({"redirect_uris": [CLIENT_REDIRECT]}),
+        )
+        client_id = decode_json(reg_resp.body)["client_id"]
+        verifier = generate_pkce_verifier()
+        auth_resp = await proxy_a.handle_request(
+            "GET",
+            "/oauth/authorize",
+            query_string=(
+                f"response_type=code&client_id={client_id}&redirect_uri={CLIENT_REDIRECT}"
+                f"&code_challenge={derive_pkce_challenge(verifier)}&code_challenge_method=S256"
+            ),
+        )
+        upstream_state = parse_qs(urlsplit(auth_resp.headers["Location"]).query)["state"][0]
+        cb_resp = await proxy_a.handle_request(
+            "GET",
+            "/oauth/callback",
+            query_string=f"code=upstream-code-1&state={upstream_state}",
+        )
+        proxy_code = parse_qs(urlsplit(cb_resp.headers["Location"]).query)["code"][0]
+
+        tok_resp = await proxy_b.handle_request(
+            "POST",
+            "/oauth/token",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+            body=(
+                f"grant_type=authorization_code&client_id={client_id}"
+                f"&code={proxy_code}&redirect_uri={CLIENT_REDIRECT}&code_verifier={verifier}"
+            ).encode(),
+        )
+        assert tok_resp.status == 200
+        tok_doc = decode_json(tok_resp.body)
+        access_token = tok_doc["access_token"]
+        assert proxy_b.verify_token(access_token).sub == "alice"
+
+        clock.now += 121.0
+        with pytest.raises(MCPAuthError, match="Invalid or expired"):
+            proxy_b.verify_token(access_token)
+    finally:
+        await proxy_a.aclose()
+        await proxy_a.aclose()
+        await proxy_b.aclose()
+
+
+@pytest.mark.anyio
+async def test_resolve_relative_key_prefix_avoids_double_prefix_and_oidc_forwards_store() -> None:
+    """Shared stores avoid double key prefixing and OIDCProxy forwards cache_store and cache_key_prefix."""
+    clock = _Clock()
+    store = SyncCacheStore("memory://", key_prefix="vtb:oauth:", _clock=clock)
+    try:
+
+        def handle(req: _CapturedRequest) -> HttpResponse:
+            if req.url == UPSTREAM_ISSUER + "/.well-known/openid-configuration":
+                return _json_reply(
+                    200,
+                    {
+                        "issuer": UPSTREAM_ISSUER,
+                        "authorization_endpoint": UPSTREAM_AUTH_URL,
+                        "token_endpoint": UPSTREAM_TOKEN_URL,
+                        "jwks_uri": UPSTREAM_JWKS_URL,
+                    },
+                )
+            return _upstream_token_handler()(req)
+
+        oidc_cfg = OIDCProxyConfig(
+            issuer=PROXY_ISSUER,
+            oidc_issuer=UPSTREAM_ISSUER,
+            upstream_client_id=UPSTREAM_CLIENT_ID,
+            upstream_client_secret=UPSTREAM_CLIENT_SECRET,
+            allowed_redirect_uris=(CLIENT_REDIRECT,),
+        )
+        oidc_proxy = await OIDCProxy.from_discovery(
+            oidc_cfg,
+            client=_MockTransport(handle),
+            clock=clock,
+            cache_store=store,
+            cache_key_prefix="vtb:oauth:",
+        )
+        reg_resp = await oidc_proxy.handle_request(
+            "POST",
+            "/oauth/register",
+            body=encode_json_bytes({"redirect_uris": [CLIENT_REDIRECT]}),
+        )
+        assert reg_resp.status == 201
+        client_id = decode_json(reg_resp.body)["client_id"]
+        digest = hashlib.sha256(client_id.encode("utf-8")).hexdigest()
+        assert store.get(f"client:{digest}") is not None
+        assert store.get(f"vtb:oauth:client:{digest}") is None
+    finally:
+        store.close()
+
+
+def _client_secret_hash(secret: str) -> bytes:
+    return hashlib.sha256(secret.encode("utf-8")).digest()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("auth_method", ["client_secret_basic", "client_secret_post"])
+@pytest.mark.parametrize("registration_mode", ["preregistered", "dcr"])
+async def test_client_credentials_issues_scoped_access_token_without_refresh_token(
+    auth_method: Literal["client_secret_basic", "client_secret_post"],
+    registration_mode: str,
+) -> None:
+    """Confidential clients obtain scoped access tokens via client_credentials without refresh_token."""
+    transport = _MockTransport(_upstream_token_handler())
+    clock = _Clock()
+    client_secret = "test-token-placeholder-secret"
+    preregistered: tuple[RegisteredOAuthClient, ...] = ()
+    if registration_mode == "preregistered":
+        preregistered = (
+            RegisteredOAuthClient(
+                client_id="m2m-worker",
+                token_endpoint_auth_method=auth_method,
+                grant_types=("client_credentials",),
+                response_types=(),
+                allowed_scopes=("mcp:read", "mcp:write"),
+                client_secret_hash=_client_secret_hash(client_secret),
+            ),
+        )
+    proxy = OAuthProxy(
+        _proxy_config(default_scopes=("mcp:read",)),
+        client=transport,
+        clock=clock,
+        preregistered_clients=preregistered,
+    )
+    assert "client_credentials" in proxy.metadata_document()["grant_types_supported"]
+    assert "client_credentials" in proxy.server_metadata().grant_types
+
+    async with AsyncTestClient(app=proxy.as_asgi(), base_url="https://mcp.example") as client:
+        if registration_mode == "dcr":
+            reg_resp = await client.post(
+                "/oauth/register",
+                json={
+                    "grant_types": ["client_credentials"],
+                    "token_endpoint_auth_method": auth_method,
+                },
+            )
+            assert reg_resp.status_code == 201
+            reg_doc = reg_resp.json()
+            assert reg_doc["redirect_uris"] == []
+            assert reg_doc["grant_types"] == ["client_credentials"]
+            assert reg_doc["response_types"] == []
+            client_id = reg_doc["client_id"]
+            client_secret = reg_doc["client_secret"]
+            requested_scope = "mcp:read"
+        else:
+            client_id = "m2m-worker"
+            requested_scope = "mcp:write"
+
+        headers: dict[str, str] = {}
+        form_data: dict[str, str] = {
+            "grant_type": "client_credentials",
+            "scope": requested_scope,
+            "resource": RESOURCE_URL,
+        }
+        if auth_method == "client_secret_basic":
+            encoded = base64.b64encode(f"{client_id}:{client_secret}".encode("ascii")).decode("ascii")
+            headers["Authorization"] = f"Basic {encoded}"
+        else:
+            form_data["client_id"] = client_id
+            form_data["client_secret"] = client_secret
+
+        token_resp = await client.post("/oauth/token", headers=headers, data=form_data)
+        assert token_resp.status_code == 200
+        assert token_resp.headers["cache-control"] == "no-store"
+        token_doc = token_resp.json()
+        assert token_doc["token_type"] == "Bearer"
+        assert "refresh_token" not in token_doc
+        assert token_doc["scope"] == requested_scope
+
+        principal = proxy.verify_token(token_doc["access_token"])
+        assert principal.sub == client_id
+        assert principal.scopes == (requested_scope,)
+        assert principal.claims["client_id"] == client_id
+        assert principal.claims["aud"] == RESOURCE_URL
+        assert transport.requests == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("allowed_scopes", "default_scopes", "requested_scope", "expected_scopes"),
+    [
+        (("mcp:read", "mcp:write"), ("mcp:read",), None, ("mcp:read", "mcp:write")),
+        (None, ("mcp:read",), None, ("mcp:read",)),
+        (None, (), "mcp:custom mcp:tools", ("mcp:custom", "mcp:tools")),
+        (None, (), None, ()),
+    ],
+)
+async def test_client_credentials_scope_fallbacks(
+    allowed_scopes: tuple[str, ...] | None,
+    default_scopes: tuple[str, ...],
+    requested_scope: str | None,
+    expected_scopes: tuple[str, ...],
+) -> None:
+    """client_credentials falls back cleanly across allowed_scopes, default_scopes, and requested scopes."""
+    secret = "test-token-placeholder-secret"
+    proxy = OAuthProxy(
+        _proxy_config(default_scopes=default_scopes),
+        client=_MockTransport(_upstream_token_handler()),
+        clock=_Clock(),
+        preregistered_clients=(
+            RegisteredOAuthClient(
+                client_id="m2m-scopes",
+                token_endpoint_auth_method="client_secret_post",
+                grant_types=("client_credentials",),
+                response_types=(),
+                allowed_scopes=allowed_scopes,
+                client_secret_hash=_client_secret_hash(secret),
+            ),
+        ),
+    )
+    form: dict[str, str] = {
+        "grant_type": "client_credentials",
+        "client_id": "m2m-scopes",
+        "client_secret": secret,
+    }
+    if requested_scope is not None:
+        form["scope"] = requested_scope
+
+    async with AsyncTestClient(app=proxy.as_asgi(), base_url="https://mcp.example") as client:
+        resp = await client.post("/oauth/token", data=form)
+        assert resp.status_code == 200
+        doc = resp.json()
+        assert "refresh_token" not in doc
+        principal = proxy.verify_token(doc["access_token"])
+        assert principal.scopes == expected_scopes
+        if expected_scopes:
+            assert doc["scope"] == " ".join(expected_scopes)
+        else:
+            assert "scope" not in doc
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("case", "expected_status", "expected_error"),
+    [
+        ("wrong_secret_post", 401, "invalid_client"),
+        ("wrong_secret_basic", 401, "invalid_client"),
+        ("auth_method_mismatch", 401, "invalid_client"),
+        ("public_none_client", 401, "invalid_client"),
+        ("unknown_client", 401, "invalid_client"),
+        ("missing_grant", 400, "unauthorized_client"),
+        ("disallowed_client_scope", 400, "invalid_scope"),
+        ("disallowed_default_scope", 400, "invalid_scope"),
+        ("invalid_scope_syntax", 400, "invalid_scope"),
+        ("mismatched_resource", 400, "invalid_target"),
+    ],
+)
+async def test_client_credentials_rejects_invalid_clients_grants_scopes_and_resources(
+    case: str,
+    expected_status: int,
+    expected_error: str,
+) -> None:
+    """client_credentials enforces confidential auth, grant authorization, scope bounds, and resource target."""
+    secret = "test-token-placeholder-secret"
+    secret_hash = _client_secret_hash(secret)
+    proxy = OAuthProxy(
+        _proxy_config(default_scopes=("mcp:read",)),
+        client=_MockTransport(_upstream_token_handler()),
+        clock=_Clock(),
+        preregistered_clients=(
+            RegisteredOAuthClient(
+                client_id="m2m-basic",
+                token_endpoint_auth_method="client_secret_basic",
+                grant_types=("client_credentials",),
+                response_types=(),
+                allowed_scopes=("mcp:read",),
+                client_secret_hash=secret_hash,
+            ),
+            RegisteredOAuthClient(
+                client_id="m2m-post",
+                token_endpoint_auth_method="client_secret_post",
+                grant_types=("client_credentials",),
+                response_types=(),
+                allowed_scopes=None,
+                client_secret_hash=secret_hash,
+            ),
+            RegisteredOAuthClient(
+                client_id="public-cli",
+                redirect_uris=(CLIENT_REDIRECT,),
+                token_endpoint_auth_method="none",
+                grant_types=("authorization_code", "client_credentials"),
+            ),
+            RegisteredOAuthClient(
+                client_id="auth-code-only",
+                redirect_uris=(CLIENT_REDIRECT,),
+                token_endpoint_auth_method="client_secret_post",
+                grant_types=("authorization_code", "refresh_token"),
+                client_secret_hash=secret_hash,
+            ),
+        ),
+    )
+
+    headers: dict[str, str] = {}
+    form: dict[str, str] = {"grant_type": "client_credentials"}
+    if case == "wrong_secret_post":
+        form.update({"client_id": "m2m-post", "client_secret": "wrong-secret"})
+    elif case == "wrong_secret_basic":
+        encoded = base64.b64encode(b"m2m-basic:wrong-secret").decode("ascii")
+        headers["Authorization"] = f"Basic {encoded}"
+    elif case == "auth_method_mismatch":
+        form.update({"client_id": "m2m-basic", "client_secret": secret})
+    elif case == "public_none_client":
+        form["client_id"] = "public-cli"
+    elif case == "unknown_client":
+        form.update({"client_id": "missing-client", "client_secret": secret})
+    elif case == "missing_grant":
+        form.update({"client_id": "auth-code-only", "client_secret": secret})
+    elif case == "disallowed_client_scope":
+        encoded = base64.b64encode(f"m2m-basic:{secret}".encode("ascii")).decode("ascii")
+        headers["Authorization"] = f"Basic {encoded}"
+        form["scope"] = "mcp:read mcp:admin"
+    elif case == "disallowed_default_scope":
+        form.update({"client_id": "m2m-post", "client_secret": secret, "scope": "mcp:admin"})
+    elif case == "invalid_scope_syntax":
+        form.update({"client_id": "m2m-post", "client_secret": secret, "scope": 'bad"scope'})
+    elif case == "mismatched_resource":
+        form.update({"client_id": "m2m-post", "client_secret": secret, "resource": "https://other.example/mcp"})
+
+    async with AsyncTestClient(app=proxy.as_asgi(), base_url="https://mcp.example") as client:
+        resp = await client.post("/oauth/token", headers=headers, data=form)
+        assert resp.status_code == expected_status
+        assert resp.json()["error"] == expected_error
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"grant_types": ["client_credentials"], "token_endpoint_auth_method": "none"},
+        {
+            "grant_types": ["authorization_code", "client_credentials"],
+            "token_endpoint_auth_method": "client_secret_basic",
+        },
+    ],
+)
+async def test_client_credentials_requires_redirect_uris_for_public_or_interactive_clients(
+    payload: dict[str, Any],
+) -> None:
+    """Omitting redirect_uris is rejected unless grant_types is strictly client_credentials on a confidential client."""
+    proxy = OAuthProxy(_proxy_config(), client=_MockTransport(_upstream_token_handler()), clock=_Clock())
+    async with AsyncTestClient(app=proxy.as_asgi(), base_url="https://mcp.example") as client:
+        resp = await client.post("/oauth/register", json=payload)
+        assert resp.status_code == 400
+        assert resp.json()["error"] == "invalid_redirect_uri"
+
+    with pytest.raises(MCPAuthError, match="redirect_uri"):
+        OAuthProxy(
+            _proxy_config(),
+            client=_MockTransport(_upstream_token_handler()),
+            clock=_Clock(),
+            preregistered_clients=(
+                RegisteredOAuthClient(
+                    client_id="invalid-preregistered",
+                    token_endpoint_auth_method=payload["token_endpoint_auth_method"],
+                    grant_types=tuple(payload["grant_types"]),
+                ),
+            ),
+        )
+
+
+@pytest.mark.anyio
+async def test_oauth_proxy_aclose_closes_owned_native_client_only_and_offloads_sync_cache(
+    tmp_path: Path,
+) -> None:
+    """aclose() closes an owned AsyncHttpClient even when cache close fails, leaving injected clients open."""
+
+    def _is_closed(client: AsyncHttpClient) -> bool:
+        return client.closed
+
+    class _FailingCloseSyncStore(SyncCacheStore):
+        def close(self) -> None:
+            super().close()
+            raise RuntimeError("cache close boom")
+
+    owned_proxy = OAuthProxy(_proxy_config(), clock=_Clock())
+    assert owned_proxy._uses_native_client is True
+    assert type(owned_proxy._client) is AsyncHttpClient
+    assert _is_closed(owned_proxy._client) is False
+    await owned_proxy.aclose()
+    assert _is_closed(owned_proxy._client) is True
+
+    injected_client = AsyncHttpClient(follow_redirects=False, trust_env=False)
+    try:
+        borrowed_proxy = OAuthProxy(_proxy_config(), client=injected_client, clock=_Clock())
+        await borrowed_proxy.aclose()
+        assert _is_closed(injected_client) is False
+    finally:
+        injected_client.close()
+
+    failing_store = _FailingCloseSyncStore(f"sqlite:///{tmp_path / 'fail.db'}", key_prefix="vtb:oauth:")
+    broken_cache_proxy = OAuthProxy(_proxy_config(), cache_store=failing_store, clock=_Clock())
+    broken_cache_proxy._owns_cache_store = True
+    with pytest.raises(RuntimeError, match="cache close boom"):
+        await broken_cache_proxy.aclose()
+    assert type(broken_cache_proxy._client) is AsyncHttpClient
+    assert _is_closed(broken_cache_proxy._client) is True
+
+
+@pytest.mark.anyio
+async def test_oauth_proxy_consume_cached_record_clamps_subsecond_claim_ttl(
+    tmp_path: Path,
+) -> None:
+    """_consume_cached_record clamps :consumed claim TTL to >= 1.0s and offloads non-memory SyncCacheStore."""
+    clock = _Clock()
+    seen_ttls: list[float | None] = []
+
+    class _RecordingSyncCacheStore(SyncCacheStore):
+        def add(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
+            seen_ttls.append(ttl)
+            return super().add(key, value, ttl=ttl)
+
+    store = _RecordingSyncCacheStore("sqlite:///" + str(tmp_path / "ttl.db"), key_prefix="vtb:oauth:", _clock=clock)
+    proxy = OAuthProxy(
+        _proxy_config(code_ttl_seconds=10.0),
+        client=_MockTransport(_upstream_token_handler()),
+        clock=clock,
+        cache_store=store,
+    )
+    try:
+        reg_resp = await proxy.handle_request(
+            "POST",
+            "/oauth/register",
+            body=encode_json_bytes({"redirect_uris": [CLIENT_REDIRECT]}),
+        )
+        client_id = decode_json(reg_resp.body)["client_id"]
+        verifier = generate_pkce_verifier()
+        auth_resp = await proxy.handle_request(
+            "GET",
+            "/oauth/authorize",
+            query_string=(
+                f"response_type=code&client_id={client_id}&redirect_uri={CLIENT_REDIRECT}"
+                f"&code_challenge={derive_pkce_challenge(verifier)}&code_challenge_method=S256"
+            ),
+        )
+        upstream_state = parse_qs(urlsplit(auth_resp.headers["Location"]).query)["state"][0]
+        cb_resp = await proxy.handle_request(
+            "GET",
+            "/oauth/callback",
+            query_string=f"code=upstream-code-1&state={upstream_state}",
+        )
+        proxy_code = parse_qs(urlsplit(cb_resp.headers["Location"]).query)["code"][0]
+
+        clock.now += 9.75
+        tok_resp = await proxy.handle_request(
+            "POST",
+            "/oauth/token",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+            body=(
+                f"grant_type=authorization_code&client_id={client_id}"
+                f"&code={proxy_code}&redirect_uri={CLIENT_REDIRECT}&code_verifier={verifier}"
+            ).encode(),
+        )
+        assert tok_resp.status == 200
+        assert seen_ttls[-1] == 1.0
+    finally:
+        await proxy.aclose()
+        store.close()

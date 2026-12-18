@@ -17,9 +17,10 @@ from sqlspec.migrations.runner import SyncMigrationRunner
 
 from tests.unit.db.adapters.spanner._doubles import (
     ClosableFakeSpannerClient,
+    FakeAsyncSpannerClient,
 )
 from tests.unit.extensions.sqlspec.adapters._doubles import StoreFakeSpannerClient
-from vertebra.db.adapters.spanner import SpannerConfig, SyncSpannerDriver
+from vertebra.db.adapters.spanner import AsyncSpannerDriver, SpannerConfig, SyncSpannerDriver
 from vertebra.extensions.sqlspec.adapters.spanner import (
     SpangresAsyncConfig,
     SpangresSyncConfig,
@@ -216,13 +217,13 @@ def test_spanner_sync_stores_adk_memory_artifact_kv_and_event_queue() -> None:
 @pytest.mark.anyio
 async def test_spanner_async_config_and_async_stores() -> None:
     """Verify SpannerAsyncConfig and all 5 async SQLSpec Spanner stores."""
-    core_driver = SyncSpannerDriver(
+    core_driver = AsyncSpannerDriver(
         SpannerConfig(
             project_id="test-proj",
             instance_id="test-inst",
             database_id="stores-async-db",
         ),
-        client=StoreFakeSpannerClient(),
+        client=FakeAsyncSpannerClient(StoreFakeSpannerClient()),
     )
     config = SpannerAsyncConfig(
         project_id="test-proj",
@@ -337,9 +338,11 @@ def test_spanner_adk_config_and_missing_dependency() -> None:
 async def test_spanner_adk_state_deltas_sql_ranking_and_owner_scoped_delete(is_async_mode: bool) -> None:
     """Verify app/user state delta merging, SQL-native vector/FTS/RRF ranking, and owner-scoped deletion."""
     client = StoreFakeSpannerClient()
-    core = SyncSpannerDriver(
-        SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id="spanner-adk-db"),
-        client=client,
+    spanner_cfg = SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id="spanner-adk-db")
+    core: SyncSpannerDriver | AsyncSpannerDriver = (
+        AsyncSpannerDriver(spanner_cfg, client=FakeAsyncSpannerClient(client))
+        if is_async_mode
+        else SyncSpannerDriver(spanner_cfg, client=client)
     )
     adk_ext: SpannerADKConfig = {
         "memory_use_fts": True,
@@ -620,7 +623,10 @@ async def test_spanner_adk_state_deltas_sql_ranking_and_owner_scoped_delete(is_a
             for sql in client.executed_queries
         )
     finally:
-        core.close()
+        if isinstance(core, AsyncSpannerDriver):
+            await core.close()
+        else:
+            core.close()
 
 
 @pytest.mark.anyio
@@ -646,10 +652,11 @@ async def test_spanner_adk_dialect_sql_shapes_and_missing_table_tolerance(
             self.executed_queries: list[str] = []
 
     client = _MissingTableClient()
-    core = SyncSpannerDriver(
-        SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id="missing-db", dialect=dialect),
-        client=client,
+    missing_cfg = SpannerConfig(
+        project_id="test-proj", instance_id="test-inst", database_id="missing-db", dialect=dialect
     )
+    core = SyncSpannerDriver(missing_cfg, client=client)
+    async_core = AsyncSpannerDriver(missing_cfg, client=FakeAsyncSpannerClient(client))
     try:
         cfg_cls = SpangresSyncConfig if dialect == "spangres" else SpannerSyncConfig
         async_cfg_cls = SpangresAsyncConfig if dialect == "spangres" else SpannerAsyncConfig
@@ -665,7 +672,7 @@ async def test_spanner_adk_dialect_sql_shapes_and_missing_table_tolerance(
             project_id="test-proj",
             instance_id="test-inst",
             database_id="missing-db",
-            connection_instance=core,
+            connection_instance=async_core,
             share_pool=False,
             extension_config={"adk": {"use_fts": True}},
         )
@@ -694,6 +701,7 @@ async def test_spanner_adk_dialect_sql_shapes_and_missing_table_tolerance(
             assert any("@app_name" in sql for sql in client.executed_queries)
     finally:
         core.close()
+        await async_core.close()
 
 
 class _ReconcileFakeSpannerClient(StoreFakeSpannerClient):
@@ -853,9 +861,13 @@ async def test_spanner_reconcile_and_downgrade_litestar_events_adk(
 ) -> None:
     """Verify Spanner GoogleSQL and Spangres reconcile, idempotent companion indexes, and reverse-order drops."""
     client = _ReconcileFakeSpannerClient()
-    core = SyncSpannerDriver(
-        SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id="reconcile-db", dialect=dialect),
-        client=client,
+    reconcile_cfg = SpannerConfig(
+        project_id="test-proj", instance_id="test-inst", database_id="reconcile-db", dialect=dialect
+    )
+    core: SyncSpannerDriver | AsyncSpannerDriver = (
+        AsyncSpannerDriver(reconcile_cfg, client=FakeAsyncSpannerClient(client))
+        if is_async_mode
+        else SyncSpannerDriver(reconcile_cfg, client=client)
     )
     ext_cfg: dict[str, Any] = {
         "litestar": {"session_table": "vtb_sessions"},
@@ -992,7 +1004,10 @@ async def test_spanner_reconcile_and_downgrade_litestar_events_adk(
         )
         assert drop_stmts == expected_drops
     finally:
-        core.close()
+        if isinstance(core, AsyncSpannerDriver):
+            await core.close()
+        else:
+            core.close()
 
 
 def test_spanner_add_extension_migrations_runner_discovery_and_errors(tmp_path: Path) -> None:
@@ -1140,7 +1155,7 @@ async def test_spanner_adk_memory_like_wildcard_escaping(dialect: Literal["googl
 
 
 def test_spanner_event_queue_table_and_index_options() -> None:
-    """SpannerEventQueueStore renders GoogleSQL table/index OPTIONS, omits on Spangres, and validates types."""
+    """SpannerEventQueueStore renders GoogleSQL table/index OPTIONS, rejects on Spangres, and normalizes blanks."""
     assert {"table_options", "index_options"} <= set(SpannerEventsConfig.__optional_keys__)
     assert {"table_options", "index_options"} <= SpannerEventQueueStore.extension_config_options
 
@@ -1167,24 +1182,25 @@ def test_spanner_event_queue_table_and_index_options() -> None:
         "STORING (payload_json, metadata_json, created_at, expires_at) OPTIONS (null_filtered = true)"
     )
 
-    spangres_cfg = SpangresSyncConfig(
-        project_id="test-proj",
-        instance_id="test-inst",
-        database_id="events-opts-pg",
-        share_pool=False,
-        extension_config={
-            "events": {
-                "queue_table": "vtb_events",
-                "table_options": "version_retention_period = '1d'",
-                "index_options": "null_filtered = true",
-            }
-        },
-    )
-    spangres_store = SpannerEventQueueStore(spangres_cfg)
-    spangres_ddl = spangres_store.ddl_statements()
-    assert len(spangres_ddl) == 2
-    assert "OPTIONS" not in spangres_ddl[0]
-    assert "OPTIONS" not in spangres_ddl[1]
+    for cfg_cls in (SpangresSyncConfig, SpangresAsyncConfig):
+        blank_spangres_cfg = cfg_cls(
+            project_id="test-proj",
+            instance_id="test-inst",
+            database_id="events-blank-pg",
+            share_pool=False,
+            extension_config={
+                "events": {
+                    "queue_table": "vtb_events",
+                    "table_options": "   ",
+                    "index_options": "\t\n ",
+                }
+            },
+        )
+        blank_spangres_store = SpannerEventQueueStore(blank_spangres_cfg)
+        blank_spangres_ddl = blank_spangres_store.ddl_statements()
+        assert len(blank_spangres_ddl) == 2
+        assert "OPTIONS" not in blank_spangres_ddl[0]
+        assert "OPTIONS" not in blank_spangres_ddl[1]
 
     blank_cfg = SpannerSyncConfig(
         project_id="test-proj",
@@ -1204,6 +1220,135 @@ def test_spanner_event_queue_table_and_index_options() -> None:
     assert len(blank_ddl) == 2
     assert blank_ddl[0].endswith("ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))")
     assert blank_ddl[1].endswith("STORING (payload_json, metadata_json, created_at, expires_at)")
+
+
+@pytest.mark.parametrize("cfg_cls", [SpangresSyncConfig, SpangresAsyncConfig])
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("table_options", "version_retention_period = '1d'"),
+        ("index_options", "null_filtered = true"),
+    ],
+)
+def test_spanner_event_queue_rejects_spangres_ddl_options(
+    cfg_cls: type[SpangresSyncConfig] | type[SpangresAsyncConfig],
+    key: str,
+    value: str,
+) -> None:
+    """SpannerEventQueueStore raises ImproperConfigurationError when GoogleSQL OPTIONS are given on Spangres."""
+    spangres_cfg = cfg_cls(
+        project_id="test-proj",
+        instance_id="test-inst",
+        database_id="events-opts-pg",
+        share_pool=False,
+        extension_config={
+            "events": {
+                "queue_table": "vtb_events",
+                key: value,
+            }
+        },
+    )
+    with pytest.raises(ImproperConfigurationError, match=f"{key}.*spangres"):
+        SpannerEventQueueStore(spangres_cfg)
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("option_key", "option_value", "store_kind"),
+    [
+        ("session_table_options", "version_retention_period = '1d'", "session"),
+        ("events_table_options", "version_retention_period = '1d'", "session"),
+        ("expires_index_options", "null_filtered = true", "session"),
+        ("memory_table_options", "version_retention_period = '1d'", "memory"),
+    ],
+)
+def test_spanner_adk_spangres_rejects_googlesql_options_and_preserves_googlesql(
+    is_async: bool,
+    option_key: str,
+    option_value: str,
+    store_kind: Literal["session", "memory"],
+) -> None:
+    """Spanner ADK stores reject GoogleSQL OPTIONS under Spangres, ignore whitespace, and render on GoogleSQL."""
+    gsql_cls = SpannerAsyncConfig if is_async else SpannerSyncConfig
+    spangres_cls = SpangresAsyncConfig if is_async else SpangresSyncConfig
+    session_store_cls = SpannerAsyncADKStore if is_async else SpannerSyncADKStore
+    memory_store_cls = SpannerAsyncADKMemoryStore if is_async else SpannerSyncADKMemoryStore
+    target_cls: Any = session_store_cls if store_kind == "session" else memory_store_cls
+
+    spangres_cfg = spangres_cls(
+        project_id="test-proj",
+        instance_id="test-inst",
+        database_id="adk-opts-pg",
+        share_pool=False,
+        extension_config={"adk": {option_key: option_value}},
+    )
+    with pytest.raises(ImproperConfigurationError, match=f"{option_key}.*spangres"):
+        target_cls(spangres_cfg)
+
+    blank_spangres_cfg = spangres_cls(
+        project_id="test-proj",
+        instance_id="test-inst",
+        database_id="adk-blank-pg",
+        share_pool=False,
+        extension_config={"adk": {option_key: "  \t\n "}},
+    )
+    blank_store = target_cls(blank_spangres_cfg)
+    blank_ddls = blank_store.ddl_statements() if store_kind == "session" else blank_store._build_memory_table_ddl()
+    assert all("OPTIONS (" not in stmt for stmt in blank_ddls)
+
+    gsql_cfg = gsql_cls(
+        project_id="test-proj",
+        instance_id="test-inst",
+        database_id="adk-opts-gsql",
+        share_pool=False,
+        extension_config={"adk": {option_key: option_value}},
+    )
+    gsql_store = target_cls(gsql_cfg)
+    gsql_ddls = gsql_store.ddl_statements() if store_kind == "session" else gsql_store._build_memory_table_ddl()
+    if option_key == "session_table_options":
+        assert f"OPTIONS ({option_value})" in gsql_ddls[0]
+    elif option_key == "events_table_options":
+        assert f"OPTIONS ({option_value})" in gsql_ddls[1]
+    elif option_key == "memory_table_options":
+        assert f"OPTIONS ({option_value})" in gsql_ddls[0]
+
+
+def test_spanner_adk_ddl_builders_guard_spangres_options_directly() -> None:
+    """Direct DDL builders raise ImproperConfigurationError when non-empty OPTIONS reach them on Spangres."""
+    spangres_cfg = SpangresSyncConfig(
+        project_id="test-proj",
+        instance_id="test-inst",
+        database_id="adk-direct-pg",
+        share_pool=False,
+    )
+    with pytest.raises(ImproperConfigurationError, match="session_table_options.*spangres"):
+        SpannerSyncADKStore._build_session_ddl(
+            spangres_cfg,
+            "adk_sessions",
+            None,
+            table_options="version_retention_period = '1d'",
+        )
+    with pytest.raises(ImproperConfigurationError, match="events_table_options.*spangres"):
+        SpannerSyncADKStore._render_events_ddl(
+            spangres_cfg,
+            "adk_sessions",
+            "adk_events",
+            table_options="version_retention_period = '1d'",
+        )
+    with pytest.raises(ImproperConfigurationError, match="memory_table_options.*spangres"):
+        SpannerSyncADKMemoryStore._memory_ddl_statements(
+            spangres_cfg,
+            "adk_memory",
+            None,
+            vector_dimensions=4,
+            scann_num_leaves=100,
+            scann_tree_depth=2,
+            vector_distance_type="COSINE",
+            use_fts=False,
+            graph_name=None,
+            table_options="version_retention_period = '1d'",
+            ttl_days=None,
+        )
 
 
 @pytest.mark.parametrize(

@@ -53,12 +53,10 @@ def inspect_app_summary(app: Any) -> tuple[int | None, tuple[str, ...]]:
     if app is None:
         return None, ()
 
-    route_count: int | None = None
     routes = getattr(app, "routes", None)
-    if routes is None:
-        routes = getattr(app, "_handlers", None)
-    if isinstance(routes, Sized):
-        route_count = len(routes)
+    handlers = getattr(app, "_handlers", None)
+    sized_counts = [len(candidate) for candidate in (routes, handlers) if isinstance(candidate, Sized)]
+    route_count: int | None = max(sized_counts) if sized_counts else None
 
     plugin_names: tuple[str, ...] = ()
     plugins = getattr(app, "plugins", None)

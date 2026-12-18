@@ -2,10 +2,13 @@
 
 import asyncio
 import logging
+import math
 import threading
 import time
+import uuid
 from collections.abc import Sequence
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
 
 import anyio
 import pytest
@@ -18,7 +21,12 @@ from vertebra.agent.core.sse import (
     SseReplayGapError,
 )
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
+from vertebra.agent.mcp import MCPConfig, MCPCore
+from vertebra.agent.mcp.routes import AsgiMCPApp
 from vertebra.cache import SyncCacheStore
+from vertebra.storage import SyncObjectStore
+from vertebra.typing import PreconditionError
+from vertebra.utils.serializers import encode_json_bytes
 
 
 def test_cache_sse_broker_round_trips_byte_payloads() -> None:
@@ -589,3 +597,484 @@ def test_object_store_cache_broker_claims_each_slot_once(tmp_path: Any) -> None:
     assert len(ids) == len(set(ids)) == 160
     for broker in brokers:
         broker.close()
+
+
+class _RacingSyncObjectStore:
+    """Object-store double forcing two writers to collide on one conditional ``put``."""
+
+    def __init__(self, inner: SyncObjectStore, *, conflict_mode: str) -> None:
+        self._inner = inner
+        self._conflict_mode = conflict_mode
+        self._gate_lock = threading.Lock()
+        self._barrier = threading.Barrier(2, timeout=5.0)
+        self._waiters = 0
+        self._barrier_claimed = False
+        self.file_exists_errors = 0
+        self.precondition_errors = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def _enter_once(self) -> None:
+        with self._gate_lock:
+            should_wait = not self._barrier_claimed and self._waiters < 2
+            if should_wait:
+                self._waiters += 1
+                if self._waiters == 2:
+                    self._barrier_claimed = True
+        if should_wait:
+            self._barrier.wait()
+
+    def put(self, path: str, data: bytes, **kwargs: Any) -> Any:
+        """Forward ``put`` after aligning the first contested conditional write across two writers."""
+        if (self._conflict_mode == "file_exists" and kwargs.get("if_not_exists")) or (
+            self._conflict_mode == "precondition" and kwargs.get("if_match") is not None
+        ):
+            self._enter_once()
+        try:
+            return self._inner.put(path, data, **kwargs)
+        except FileExistsError:
+            with self._gate_lock:
+                self.file_exists_errors += 1
+            raise
+        except PreconditionError:
+            with self._gate_lock:
+                self.precondition_errors += 1
+            raise
+
+
+@pytest.mark.parametrize("conflict_mode", ["file_exists", "precondition"])
+def test_object_store_add_contention_allows_single_writer(conflict_mode: str, tmp_path: Path) -> None:
+    """Contending object-store ``add`` calls trigger ``FileExistsError`` or ``PreconditionError`` with one winner."""
+    now = [100.0]
+    store = SyncCacheStore(f"file://{tmp_path}", capacity=65536, _clock=lambda: now[0])
+    if conflict_mode == "precondition":
+        store._store = SyncObjectStore(f"memory://sse-add-race-{uuid.uuid4().hex}")
+        assert store.add("contested", b"stale", ttl=5.0) is True
+        now[0] += 10.0
+
+    inner = store._store
+    assert inner is not None
+    racing = _RacingSyncObjectStore(inner, conflict_mode=conflict_mode)
+    store._store = cast("Any", racing)
+
+    results: list[bool] = []
+    results_lock = threading.Lock()
+
+    def claim(index: int) -> None:
+        won = store.add("contested", f"writer-{index}".encode(), ttl=60.0)
+        with results_lock:
+            results.append(won)
+
+    _run_threads(claim, 2)
+
+    assert sorted(results) == [False, True]
+    assert store.get("contested") in {b"writer-0", b"writer-1"}
+    if conflict_mode == "file_exists":
+        assert racing.file_exists_errors == 1
+    else:
+        assert racing.file_exists_errors == 2
+        assert racing.precondition_errors == 1
+    store.close()
+
+
+@pytest.mark.parametrize("conflict_mode", ["file_exists", "precondition"])
+def test_object_store_cache_broker_advances_past_contended_slots(conflict_mode: str, tmp_path: Path) -> None:
+    """Contending brokers hitting ``FileExistsError`` or ``PreconditionError`` advance to distinct ordered slots."""
+    now = [100.0]
+    store = SyncCacheStore(f"file://{tmp_path}", capacity=65536, _clock=lambda: now[0])
+    if conflict_mode == "precondition":
+        store._store = SyncObjectStore(f"memory://sse-broker-race-{uuid.uuid4().hex}")
+    seed_broker = CacheSseStreamBroker(store, replay_capacity=4096, ttl_seconds=60.0)
+    seed_broker.publish("s", SseFrame(id="seed", data=b"0"))
+    assert seed_broker.flush()
+    seed_broker.close()
+
+    if conflict_mode == "precondition":
+        head = store.get("vtb:sse:h:s")
+        assert head is not None
+        epoch = head.decode("ascii").partition(":")[0]
+        store.set(f"vtb:sse:f:s:{epoch}:2", b"\x00", ttl=5.0)
+        now[0] += 10.0
+
+    inner = store._store
+    assert inner is not None
+    racing = _RacingSyncObjectStore(inner, conflict_mode=conflict_mode)
+    store._store = cast("Any", racing)
+
+    brokers = [CacheSseStreamBroker(store, replay_capacity=4096, ttl_seconds=60.0) for _ in range(2)]
+
+    def publish_batch(index: int) -> None:
+        for n in range(25):
+            brokers[index].publish("s", SseFrame(id=f"b{index}-{n}", data=b"x"))
+
+    _run_threads(publish_batch, 2)
+    for broker in brokers:
+        assert broker.flush()
+
+    ids = _shared_ids(CacheSseStreamBroker(store, replay_capacity=4096, ttl_seconds=60.0), "s", "")
+    assert ids is not None
+    assert len(ids) == len(set(ids)) == 51
+    assert ids[0] == "seed"
+    for index in range(2):
+        prefix = f"b{index}-"
+        assert [item for item in ids if item.startswith(prefix)] == [f"{prefix}{n}" for n in range(25)]
+    if conflict_mode == "file_exists":
+        assert racing.file_exists_errors >= 1
+    else:
+        assert racing.precondition_errors >= 1
+    for broker in brokers:
+        broker.close()
+    store.close()
+
+
+@pytest.mark.parametrize(
+    ("min_s", "max_s"),
+    [
+        (0.0, 0.5),
+        (-0.01, 0.5),
+        (math.nan, 0.5),
+        (math.inf, 0.5),
+        (True, 0.5),
+        (0.02, 0.0),
+        (0.02, math.inf),
+        (0.6, 0.5),
+    ],
+)
+def test_cache_sse_poll_interval_validation(min_s: Any, max_s: Any) -> None:
+    """``CacheSseStreamBroker`` rejects non-positive, non-finite, boolean, or inverted poll intervals."""
+    with pytest.raises(ValueError):
+        CacheSseStreamBroker(
+            SyncCacheStore("memory://"),
+            poll_interval_min_s=min_s,
+            poll_interval_max_s=max_s,
+        )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("store_kind", ["memory", "file"])
+@pytest.mark.parametrize("surface", ["follow", "open_stream", "attach_async"])
+async def test_cache_sse_live_cross_worker_fanout_in_order(tmp_path: Path, store_kind: str, surface: str) -> None:
+    """Worker B receives live frames published on worker A in order, skips pre-attach frames, and stops cleanly."""
+    store = (
+        SyncCacheStore("memory://") if store_kind == "memory" else SyncCacheStore(f"file://{tmp_path}", capacity=65536)
+    )
+    worker_a = CacheSseStreamBroker(store, poll_interval_min_s=0.01, poll_interval_max_s=0.05)
+    worker_b = CacheSseStreamBroker(store, poll_interval_min_s=0.01, poll_interval_max_s=0.05)
+    try:
+        worker_a.publish("s", SseFrame(id="pre-0", data=b"old"))
+        assert worker_a.flush() is True
+
+        if surface == "follow":
+            stream: Any = worker_b.follow("s")
+        elif surface == "open_stream":
+            stream = worker_b.open_stream("s", heartbeat_seconds=2.0)
+        else:
+            stream = await worker_b.attach_async("s", replay="live", heartbeat_seconds=2.0)
+
+        if store_kind == "file" and surface != "attach_async":
+            await anyio.sleep(0.03)
+
+        worker_a.publish("s", SseFrame(id="live-1", data=b"one"))
+        worker_a.publish("s", SseFrame(id="live-2", data=b"two"))
+        assert worker_a.flush() is True
+
+        received: list[str] = []
+        async with asyncio.timeout(3.0):
+            if surface == "follow":
+                async with stream:
+                    while len(received) < 2:
+                        received.append((await anext(stream)).id)
+                    worker_b.publish("s", SseFrame(id="local-3", data=b"three"))
+                    assert worker_b.flush() is True
+                    worker_a.publish("s", SseFrame(id="final-4", data=b"four"), terminal=True)
+                    received.extend([frame.id async for frame in stream])
+            else:
+                try:
+                    while len(received) < 2:
+                        chunk = await anext(stream)
+                        received.extend(
+                            line[4:] for line in chunk.decode("utf-8").splitlines() if line.startswith("id: ")
+                        )
+                    worker_b.publish("s", SseFrame(id="local-3", data=b"three"))
+                    assert worker_b.flush() is True
+                    worker_a.publish("s", SseFrame(id="final-4", data=b"four"), terminal=True)
+                    async for chunk in stream:
+                        received.extend(
+                            line[4:] for line in chunk.decode("utf-8").splitlines() if line.startswith("id: ")
+                        )
+                finally:
+                    await stream.aclose()
+
+        await asyncio.sleep(0)
+        assert received == ["live-1", "live-2", "local-3", "final-4"]
+        assert worker_b._pollers == {}
+    finally:
+        worker_a.close()
+        worker_b.close()
+        store.close()
+
+
+@pytest.mark.anyio
+async def test_cache_sse_poller_backoff_off_loop_and_cleanup() -> None:
+    """Write-behind polling runs off-loop, backs off while idle, resets on new frames, and stops on close."""
+    store = _RemoteStore(delay=0.0)
+    writer = CacheSseStreamBroker(store, poll_interval_min_s=0.01, poll_interval_max_s=0.16)
+    reader = CacheSseStreamBroker(store, poll_interval_min_s=0.01, poll_interval_max_s=0.16)
+    try:
+        sub = reader.follow("s")
+        await anyio.sleep(0.03)
+        store.threads.clear()
+        calls_before_idle = store.calls if hasattr(store, "calls") else len(store.threads)
+        await anyio.sleep(0.25)
+        idle_calls = len(store.threads) - calls_before_idle
+        assert store.threads
+        assert threading.get_ident() not in store.threads
+        assert idle_calls < 14
+
+        writer.publish("s", SseFrame(id="wake-1", data=b"one"))
+        async with asyncio.timeout(1.0):
+            frame = await anext(sub)
+        assert frame.id == "wake-1"
+
+        writer.publish("s", SseFrame(id="wake-2", data=b"two"))
+        async with asyncio.timeout(0.2):
+            frame2 = await anext(sub)
+        assert frame2.id == "wake-2"
+
+        await sub.aclose()
+        await asyncio.sleep(0)
+        assert reader._pollers == {}
+
+        sub2 = reader.follow("s2")
+        await anyio.sleep(0.02)
+        assert "s2" in reader._pollers
+        reader.close_session("s2")
+        await asyncio.sleep(0)
+        assert reader._pollers == {}
+        await sub2.aclose()
+
+        reader.follow("s3")
+        await anyio.sleep(0.02)
+        assert "s3" in reader._pollers
+        reader.close()
+        await asyncio.sleep(0)
+        assert reader._pollers == {}
+    finally:
+        writer.close()
+        reader.close()
+        store.close()
+
+
+@pytest.mark.anyio
+async def test_cache_sse_poller_propagates_remote_pause_and_tombstone_gap() -> None:
+    """Remote pause marks and shared-log tombstones close or resync local streams cleanly."""
+    store = _SmallValueStore("memory://")
+    worker_a = CacheSseStreamBroker(store, poll_interval_min_s=0.01, poll_interval_max_s=0.05)
+    worker_b = CacheSseStreamBroker(store, poll_interval_min_s=0.01, poll_interval_max_s=0.05)
+    try:
+        pause_stream = await worker_b.attach_async("s-pause", replay="live", end_on_pause=True)
+        assert isinstance(pause_stream, SseAttachStream)
+        worker_a.publish("s-pause", SseFrame(id="p1", data=b"a"))
+        worker_a.publish("s-pause", SseFrame(id="p2", data=b"b"), pause=True)
+        chunks = [chunk async for chunk in pause_stream]
+        await asyncio.sleep(0)
+        assert chunks == [b"id: p1\ndata: a\n\n", b"id: p2\ndata: b\n\n"]
+        assert worker_b._pollers == {}
+
+        follow_sub = worker_b.follow("s-gap")
+        byte_stream = worker_b.open_stream("s-gap", heartbeat_seconds=2.0)
+        worker_a.publish("s-gap", SseFrame(id="ok-1", data=b"x"))
+        assert (await anext(follow_sub)).id == "ok-1"
+        assert await anext(byte_stream) == b"id: ok-1\ndata: x\n\n"
+
+        worker_a.publish("s-gap", SseFrame(id="oversize", data=b"x" * 200))
+        worker_a.publish("s-gap", SseFrame(id="ok-3", data=b"y"))
+
+        with pytest.raises(SseReplayGapError):
+            async with asyncio.timeout(1.0):
+                await anext(follow_sub)
+
+        async with asyncio.timeout(1.0):
+            resync_chunk = await anext(byte_stream)
+        assert resync_chunk.startswith(b"event: resync\n")
+        await byte_stream.aclose()
+        await asyncio.sleep(0)
+        assert worker_b._pollers == {}
+    finally:
+        worker_a.close()
+        worker_b.close()
+        store.close()
+
+
+@pytest.mark.anyio
+async def test_asgi_mcp_app_cross_worker_live_sse_and_reconnect(tmp_path: Path) -> None:
+    """Two AsgiMCPApp workers sharing a file:// cache deliver live SSE events and honor Last-Event-ID."""
+    cache_url = f"file://{tmp_path}"
+    core_a = MCPCore(config=MCPConfig(cache_url=cache_url, sse_heartbeat_seconds=5.0))
+    core_b = MCPCore(config=MCPConfig(cache_url=cache_url, sse_heartbeat_seconds=5.0))
+    app_a = AsgiMCPApp(core_a)
+    app_b = AsgiMCPApp(core_b)
+
+    async def _post_asgi(
+        app: AsgiMCPApp, payload: dict[str, Any], extra_headers: list[tuple[bytes, bytes]]
+    ) -> dict[str, str]:
+        body = encode_json_bytes(payload)
+        sent: list[dict[str, Any]] = []
+        scope: dict[str, Any] = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp",
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"accept", b"application/json, text/event-stream"),
+                *extra_headers,
+            ],
+        }
+
+        async def _receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        async def _send(msg: dict[str, Any]) -> None:
+            sent.append(msg)
+
+        await app(scope, _receive, _send)
+        assert sent[0]["status"] in (200, 202)
+        return {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in sent[0]["headers"]}
+
+    try:
+        init_headers = await _post_asgi(
+            app_a,
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "client", "version": "1.0"},
+                },
+            },
+            [],
+        )
+        sid = init_headers["mcp-session-id"]
+        await _post_asgi(
+            app_a,
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            [(b"mcp-session-id", sid.encode()), (b"mcp-protocol-version", b"2025-11-25")],
+        )
+
+        async def _run_get_stream(
+            last_event_id: str | None,
+            publish_after_start: Any,
+            expected_chunks: int,
+        ) -> list[bytes]:
+            started = anyio.Event()
+            done_chunks = anyio.Event()
+            disconnect = anyio.Event()
+            chunks: list[bytes] = []
+            headers: list[tuple[bytes, bytes]] = [
+                (b"accept", b"text/event-stream"),
+                (b"mcp-session-id", sid.encode()),
+                (b"mcp-protocol-version", b"2025-11-25"),
+            ]
+            if last_event_id is not None:
+                headers.append((b"last-event-id", last_event_id.encode()))
+            recv_calls = 0
+
+            async def _receive() -> dict[str, Any]:
+                nonlocal recv_calls
+                recv_calls += 1
+                if recv_calls == 1:
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                await disconnect.wait()
+                return {"type": "http.disconnect"}
+
+            async def _send(msg: dict[str, Any]) -> None:
+                if msg.get("type") == "http.response.start":
+                    assert msg["status"] == 200
+                    started.set()
+                elif msg.get("type") == "http.response.body" and msg.get("body"):
+                    chunks.append(bytes(msg["body"]))
+                    if len(chunks) >= expected_chunks:
+                        done_chunks.set()
+
+            scope: dict[str, Any] = {"type": "http", "method": "GET", "path": "/mcp", "headers": headers}
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(app_b, scope, _receive, _send)
+                async with asyncio.timeout(3.0):
+                    await started.wait()
+                    await publish_after_start()
+                    await done_chunks.wait()
+                disconnect.set()
+            return chunks
+
+        async def _publish_first_pair() -> None:
+            core_a.stream_broker.publish(
+                sid,
+                SseFrame(
+                    id="evt-1",
+                    event="message",
+                    data=encode_json_bytes(
+                        {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": "m1"}}
+                    ),
+                ),
+            )
+            core_a.stream_broker.publish(
+                sid,
+                SseFrame(
+                    id="evt-2",
+                    event="message",
+                    data=encode_json_bytes({"jsonrpc": "2.0", "method": "notifications/resources/list_changed"}),
+                ),
+            )
+
+        first_chunks = await _run_get_stream(None, _publish_first_pair, 2)
+        first_joined = b"".join(first_chunks)
+        assert b"id: evt-1" in first_joined
+        assert b"notifications/message" in first_joined
+        assert b"id: evt-2" in first_joined
+        assert b"notifications/resources/list_changed" in first_joined
+        assert first_joined.index(b"id: evt-1") < first_joined.index(b"id: evt-2")
+        assert isinstance(core_b.stream_broker, CacheSseStreamBroker)
+        await asyncio.sleep(0)
+        assert core_b.stream_broker._pollers == {}
+
+        core_a.stream_broker.publish(
+            sid,
+            SseFrame(
+                id="evt-3",
+                event="message",
+                data=encode_json_bytes(
+                    {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": "m3"}}
+                ),
+            ),
+        )
+        assert cast("CacheSseStreamBroker", core_a.stream_broker).flush() is True
+
+        async def _publish_fourth() -> None:
+            core_a.stream_broker.publish(
+                sid,
+                SseFrame(
+                    id="evt-4",
+                    event="message",
+                    data=encode_json_bytes({"jsonrpc": "2.0", "method": "notifications/resources/list_changed"}),
+                ),
+            )
+
+        replayed_chunks = await _run_get_stream("evt-1", _publish_fourth, 3)
+        replayed_joined = b"".join(replayed_chunks)
+        assert b"id: evt-1" not in replayed_joined
+        assert b"id: evt-2" in replayed_joined
+        assert b"id: evt-3" in replayed_joined
+        assert b"id: evt-4" in replayed_joined
+        assert (
+            replayed_joined.index(b"id: evt-2")
+            < replayed_joined.index(b"id: evt-3")
+            < replayed_joined.index(b"id: evt-4")
+        )
+        await asyncio.sleep(0)
+        assert core_b.stream_broker._pollers == {}
+    finally:
+        await core_a.aclose()
+        await core_b.aclose()

@@ -2157,29 +2157,42 @@ describe("WebMCP -32003 confirmation loop and cross-realm AbortSignal handling",
     }),
   );
 
-  it("sends developer headers to a cross-origin endpoint named by an inline manifest", () =>
+  it("omits developer headers on untrusted cross-origin inline manifest endpoints unless trustedOrigins allows them", () =>
     withPageGlobals({ location: APP_PAGE }, async () => {
-      const authorizations: Array<string | null> = [];
-      const handle = await registerWebMCPTools(
-        {
-          protocolVersion: MCP_PROTOCOL_VERSION,
-          mcpEndpoint: "https://mcp.example.com/mcp",
-          tools: [{ name: "ping", description: "Pings", inputSchema: { type: "object" } }],
-        },
-        {
-          modelContext: null,
-          headers: { Authorization: "Bearer dev" },
-          fetchImpl: async (_input, init) => {
-            authorizations.push(new Headers(init?.headers).get("authorization"));
-            const { id } = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
-            return Response.json({ jsonrpc: "2.0", id, result: { pong: true } });
-          },
-        },
-      );
+      const manifest = {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        mcpEndpoint: "https://mcp.example.com/mcp",
+        tools: [{ name: "ping", description: "Pings", inputSchema: { type: "object" } }],
+      };
 
-      expect(await handle.tools[0]?.execute({})).toEqual({ pong: true });
-      expect(authorizations).toEqual(["Bearer dev"]);
-      handle.dispose();
+      const untrustedAuthorizations: Array<string | null> = [];
+      const untrustedHandle = await registerWebMCPTools(manifest, {
+        modelContext: null,
+        headers: { Authorization: "Bearer dev" },
+        fetchImpl: async (_input, init) => {
+          untrustedAuthorizations.push(new Headers(init?.headers).get("authorization"));
+          const { id } = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+          return Response.json({ jsonrpc: "2.0", id, result: { pong: true } });
+        },
+      });
+      expect(await untrustedHandle.tools[0]?.execute({})).toEqual({ pong: true });
+      expect(untrustedAuthorizations).toEqual([null]);
+      untrustedHandle.dispose();
+
+      const trustedAuthorizations: Array<string | null> = [];
+      const trustedHandle = await registerWebMCPTools(manifest, {
+        modelContext: null,
+        headers: { Authorization: "Bearer dev" },
+        trustedOrigins: ["https://mcp.example.com"],
+        fetchImpl: async (_input, init) => {
+          trustedAuthorizations.push(new Headers(init?.headers).get("authorization"));
+          const { id } = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+          return Response.json({ jsonrpc: "2.0", id, result: { pong: true } });
+        },
+      });
+      expect(await trustedHandle.tools[0]?.execute({})).toEqual({ pong: true });
+      expect(trustedAuthorizations).toEqual(["Bearer dev"]);
+      trustedHandle.dispose();
     }));
 
   it.each([

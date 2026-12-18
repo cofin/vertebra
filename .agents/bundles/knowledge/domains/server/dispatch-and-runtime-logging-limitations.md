@@ -93,9 +93,10 @@ sources:
 ## PyO3 unhandled exception logging (`vertebra-py`)
 
 - `log_app_exception` puts `protocol`, `method`, `path`, and `request_id` on the `vertebra.server` record through `extra`. `path` is the full request path from the batch snapshot: no query string, mount prefix and `root_path` not stripped.
-- Native handlers log `request_id` only. `ProtocolFinalizer::Native` and `drive_native_batch` items carry no method or path.
-- A coroutine that fails after a native stream handoff (`ProtocolFinalizer::StreamDone`) logs with no request context.
-- The WSGI response-submit failure in `wsgi/pool.rs` logs `request_id` only, and no test covers it. The `NativeStream` inline error and the sync-raising ASGI/RSGI call paths are also untested.
+- Native handlers given 3-tuple `(request_id, coro, status)` items without a `Request` log `request_id` only (`method=None`, `path=None`). 4-tuple items `(request_id, coro, status, req)` propagate `method`, `path`, and `request_id` through `ProtocolFinalizer::Native`, `ProtocolFinalizer::StreamDone`, `ResponseStream`, and `try_submit_native_special`.
+- `ProtocolFinalizer::into_stream_done` consumes `self` by value (`clippy::wrong_self_convention`) to transfer `error_meta` without cloning. `try_submit_native_special`'s `AfterSubmit` arm accepts `error_meta: Option<(&str, &str)>`, though inline `AfterSubmit` with `Some((method, path))` is verified by code inspection while Rust unit tests pass `None` and suspended `AfterSubmit` is covered via `ProtocolFinalizer::Native::on_return`.
+- Rebuilding `_vertebra` after Rust edits requires `uv run --no-sync maturin develop --uv` (using root `pyproject.toml`) rather than `-m src/rs/vertebra-py/Cargo.toml`, which installs a separate `vertebra_py` wheel outside `src/py/vertebra/`.
+- The WSGI response-submit failure in `wsgi/pool.rs` logs `request_id` only, and no test covers it. The sync-raising ASGI/RSGI call paths remain untested.
 - `execute_single_wsgi_item` takes one extra `Arc::clone` of the batch snapshot per request so the error arm can read method and path. That is a refcount increment, not an allocation.
 - A logging failure inside `log_app_exception` is swallowed.
 - The Cargo package is `vertebra-py`; `_vertebra` is the lib name. `cargo clippy -p _vertebra` matches no package.
@@ -127,6 +128,11 @@ sources:
 - Streaming responses, `TopicSubscription`, `GrpcResponseStream`, and async `StreamingStorageResponse` pass through app and route middleware (including `BackgroundResponse` unwrapping) without collapsing into unary buffers [^vtb-responses] [^vtb-handler-spec] [^vtb-dispatch].
 - `Response.set_header` and `Response.append_header` validate header names against RFC 9110 `tchar` and reject control characters in header values via shared `validate_header_pair` [^vtb-py-response].
 
+## Worker CLI and banner summary (`cli/workers.py`, `cli/banner/renderer.py`)
+
+- `execute_worker_cli` returns `EXIT_STARTUP_FAILURE` (`78`) on `import_app` exceptions, pre-entry `enter_app_server_lifespan` failures, and post-entry `(WorkerStartupError, ImproperConfigurationError)` errors [^vtb-cli-workers]. Invalid `WorkerRunner.parse_lanes` inputs (`ValueError`) and other post-lifespan exceptions (such as `KeyError`/`ValueError` from `WorkerRunner.run_oneshot`) still propagate, and `Worker.startup()` / native `app.startup()` failures inside `_serve_workers` that do not wrap in `WorkerStartupError` or `ImproperConfigurationError` are not converted to `78`.
+- `inspect_app_summary` computes `max(len(routes), len(handlers))` across sized `routes` and `_handlers` attributes so `Vertebra` apps with handler-only routes (such as `ensure_dev_welcome_route`) include them [^vtb-cli-banner].
+
 [^vtb-dispatch]: `src/py/vertebra/server/dispatch/batch.py::dispatch_batch` — Native batch dispatch and exception policy routing.
 [^vtb-handler-spec]: `src/py/vertebra/server/dispatch/handlers.py::compile_handler_table` — Handler spec compilation and pre-merged route exception contexts.
 [^vtb-guards]: `src/py/vertebra/server/dispatch/guards.py::_GuardPlan` — Precompiled guard plans and security context resolution.
@@ -138,3 +144,5 @@ sources:
 [^vtb-http-access-log]: `src/rs/vertebra-http/src/access_log.rs` — Default `obfuscate_cookies` set including `vtb_csrf`, `__host-vtb-session-binding`, and `inertia_flash`.
 [^vtb-py-response]: `src/rs/vertebra-py/src/response.rs` — RFC 9110 `tchar` and CTL-free header validation in `set_header` and `append_header`.
 [^vtb-middleware-builtin]: `src/py/vertebra/framework/middleware/builtin.py` — Python `Forwarded` trust boundary, `AllowedHostsMiddleware` port matching, and `RequestLoggingMiddleware`.
+[^vtb-cli-workers]: `src/py/vertebra/cli/workers.py::execute_worker_cli` — Worker CLI import, lifespan, and startup error handling.
+[^vtb-cli-banner]: `src/py/vertebra/cli/banner/renderer.py::inspect_app_summary` — Startup banner route count and plugin inspection.

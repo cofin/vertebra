@@ -306,6 +306,7 @@ impl BrokerPoolBackend for OracleBrokerBackend {
                         out_binds: OutBindSpec::None,
                         fetch_decimals: false,
                         lowercase_column_names: true,
+                        suspend_on_success: false,
                     }
                 };
                 worker.dispatch_sync(cmd)
@@ -368,7 +369,10 @@ impl BrokerPoolBackend for OracleBrokerBackend {
                 &DbRpcEncodedResponse::ok_count(req_id, i64::try_from(n).unwrap_or(i64::MAX), None),
             )),
             Ok(
-                WorkerReply::Unit | WorkerReply::ArrowIpc { .. } | WorkerReply::PipelineOutcomes(_),
+                WorkerReply::Unit
+                | WorkerReply::Bytes(_)
+                | WorkerReply::ArrowIpc { .. }
+                | WorkerReply::PipelineOutcomes(_),
             ) => Ok(encode_dbrpc_response_frame(
                 &DbRpcEncodedResponse::ok_count(req_id, 0, None),
             )),

@@ -1,5 +1,6 @@
 //! Batch coroutine drivers (`drive_asgi_batch`, `drive_native_batch`) and loop callbacks.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use pyo3::exceptions::{PyIndexError, PyTypeError};
@@ -482,6 +483,19 @@ fn handle_inline_native_error(
     }
 }
 
+#[inline]
+fn extract_request_meta(
+    req_opt: Option<&Bound<'_, Request>>,
+) -> Option<(Cow<'static, str>, String)> {
+    req_opt.map(|rb| {
+        let r = rb.get();
+        (
+            r.batch.method_cow(r.index),
+            r.batch.path(r.index).to_owned(),
+        )
+    })
+}
+
 fn drive_native_items_inline(
     py: Python<'_>,
     items: &Bound<'_, PyAny>,
@@ -540,35 +554,59 @@ fn drive_native_items_inline(
 
         match step_coro_once(py, &coro) {
             CoroStep::Return(ret_bound) => {
-                match try_submit_native_special(py, request_id, default_status, &ret_bound) {
+                let special_meta = req_opt.map(|rb| {
+                    let r = rb.get();
+                    (r.batch.method(r.index), r.batch.path(r.index))
+                });
+                match try_submit_native_special(
+                    py,
+                    request_id,
+                    default_status,
+                    &ret_bound,
+                    special_meta,
+                ) {
                     Ok(SpecialOutcome::SubmittedInline) => {
                         completed_inline += 1;
                     }
                     Ok(SpecialOutcome::StreamCoro(stream_coro)) => {
+                        let req_meta = extract_request_meta(req_opt);
                         match step_coro_once(py, &stream_coro) {
                             CoroStep::Return(_) => {
                                 completed_inline += 1;
                             }
                             CoroStep::Error(err) => {
+                                let (method, path) =
+                                    req_meta.as_ref().map_or((None, None), |(m, p)| {
+                                        (Some(m.as_ref()), Some(p.as_str()))
+                                    });
                                 log_app_exception(
                                     py,
                                     "ResponseStream",
                                     &err,
                                     AppExceptionContext {
+                                        method,
+                                        path,
                                         request_id: Some(request_id),
-                                        ..AppExceptionContext::default()
                                     },
                                 );
                                 completed_inline += 1;
                             }
                             CoroStep::Yielded(first_yielded) => {
+                                let (method, path) = match req_meta {
+                                    Some((m, p)) => (Some(m), Some(p)),
+                                    None => (None, None),
+                                };
                                 let lp = resolve_inline_loop(py, active_loop)?;
                                 let task = spawn_stepped_coroutine(
                                     py,
                                     &lp,
                                     stream_coro.unbind(),
                                     first_yielded,
-                                    ProtocolFinalizer::StreamDone,
+                                    ProtocolFinalizer::StreamDone {
+                                        request_id: Some(request_id),
+                                        method,
+                                        path,
+                                    },
                                     "ResponseStream",
                                 )?;
                                 if crate::transport::shm_transport_initialized()
@@ -618,13 +656,7 @@ fn drive_native_items_inline(
                 completed_inline += 1;
             }
             CoroStep::Yielded(first_yielded) => {
-                let error_meta = req_opt.map(|rb| {
-                    let r = rb.get();
-                    (
-                        r.batch.method_cow(r.index),
-                        r.batch.path(r.index).to_owned(),
-                    )
-                });
+                let error_meta = extract_request_meta(req_opt);
                 let lp = resolve_inline_loop(py, active_loop)?;
                 let task = spawn_stepped_coroutine(
                     py,

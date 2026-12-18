@@ -1,10 +1,13 @@
 """Unit tests for Vertebra SQLSpec Oracle adapter, sessions, cache-hit, ADK, and event stores."""
 
+import asyncio
 import contextlib
 import subprocess
 import sys
-from collections.abc import AsyncGenerator, Callable, Generator, Mapping
-from datetime import UTC, datetime
+import threading
+from collections import deque
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Iterator, Mapping
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import pytest
@@ -17,9 +20,12 @@ from sqlspec.exceptions import MigrationError, UniqueViolationError
 
 import vertebra._oracle as _oracle_native
 from tests.unit.db.adapters.oracle._doubles import (
+    _reserve_closed_local_port,
     _StubAsyncOracleClient,
+    _StubAsyncOracleCursor,
     _StubAsyncOraclePool,
     _StubSyncOracleClient,
+    _StubSyncOracleCursor,
     _StubSyncOraclePool,
 )
 from tests.unit.extensions.sqlspec._doubles import TrackingStream
@@ -27,11 +33,17 @@ from tests.unit.extensions.sqlspec.adapters._doubles import ADKExecResult
 from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.oracle import AsyncOracleDriver, OracleConfig, SyncOracleDriver
+from vertebra.db.adapters.oracle.notify import (
+    AsyncOracleNotificationSource,
+    OracleNotifyConfig,
+)
+from vertebra.db.driver import NotificationEvent
 from vertebra.extensions.sqlspec.adapters.oracle import (
     OracleAsyncADKArtifactStore,
     OracleAsyncADKMemoryStore,
     OracleAsyncADKStore,
     OracleAsyncConfig,
+    OracleAsyncEventsBackend,
     OracleConnectionParams,
     OracleDriverFeatures,
     OracleEventQueueStore,
@@ -41,6 +53,7 @@ from vertebra.extensions.sqlspec.adapters.oracle import (
     OracleSyncADKMemoryStore,
     OracleSyncADKStore,
     OracleSyncConfig,
+    OracleSyncEventsBackend,
     build_duality_etag_update_sql,
     extract_duality_view_etag,
     inject_duality_view_etag,
@@ -53,6 +66,7 @@ from vertebra.extensions.sqlspec.adapters.oracle import (
 )
 from vertebra.extensions.sqlspec.adapters.oracle.adk import OracleADKConfig
 from vertebra.extensions.sqlspec.adapters.oracle.core import build_oracle_statement_config
+from vertebra.extensions.sqlspec.adapters.oracle.driver import _execute_accepts_suspend_on_success
 from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, decode_msgpack
@@ -649,8 +663,10 @@ async def test_oracle_26ai_sessionless_transaction_priority_and_unsupported_erro
 
     async_conn = _FakeAsyncOracleSessionlessClient()
     async_driver = SQLSpecOracleAsyncDriver(async_conn)
-    async_driver.set_transaction_priority("MEDIUM")
+    await async_driver.set_transaction_priority("MEDIUM")
     assert async_conn.transaction_priority == "MEDIUM"
+    with pytest.raises(ImproperConfigurationError):
+        await async_driver.set_transaction_priority("CRITICAL")
 
     async with async_driver.sessionless_transaction("async-tx-1", timeout=30) as txid:
         assert txid == b"async-tx-1"
@@ -1984,3 +2000,855 @@ def test_oracle_adk_memory_like_wildcard_escaping(
     assert params["pattern"] == "%100\\%\\_a\\\\b%"
     assert post_sort is False
     assert effective_limit == 10
+
+
+class _RealDriverSessionlessStubCursor(_StubSyncOracleCursor):
+    """Sync cursor double exposing `suspend_on_success` matching native `SyncOracleCursor`."""
+
+    def __init__(
+        self,
+        owner: "_RealDriverSessionlessSyncClient",
+        *,
+        enable_uuid_binary: bool = True,
+        fetch_decimals: bool = False,
+        vector_return_format: str = "list",
+        enable_lowercase_column_names: bool = True,
+        lazy_begin: bool = False,
+    ) -> None:
+        super().__init__(
+            owner,
+            enable_uuid_binary=enable_uuid_binary,
+            fetch_decimals=fetch_decimals,
+            vector_return_format=vector_return_format,
+            enable_lowercase_column_names=enable_lowercase_column_names,
+            lazy_begin=lazy_begin,
+        )
+        self._owner = owner
+
+    def execute(
+        self,
+        sql: str,
+        params: Any = (),
+        *,
+        out_binds: Any = None,
+        suspend_on_success: bool = False,
+    ) -> "_RealDriverSessionlessStubCursor":
+        _ = out_binds
+        self._owner.executed.append((sql, params, suspend_on_success))
+        self.rowcount = 1
+        if suspend_on_success:
+            self._owner.in_transaction = False
+        return self
+
+
+class _RealDriverSessionlessAsyncStubCursor(_StubAsyncOracleCursor):
+    """Async cursor double exposing `suspend_on_success` matching native `AsyncOracleCursor`."""
+
+    def __init__(self, sync_cursor: _RealDriverSessionlessStubCursor) -> None:
+        super().__init__(sync_cursor)
+        self._sessionless_cursor = sync_cursor
+
+    async def execute(
+        self,
+        sql: str,
+        params: Any = (),
+        *,
+        out_binds: Any = None,
+        suspend_on_success: bool = False,
+    ) -> "_RealDriverSessionlessAsyncStubCursor":
+        self._sessionless_cursor.execute(sql, params, out_binds=out_binds, suspend_on_success=suspend_on_success)
+        return self
+
+
+class _RealDriverSessionlessSyncClient(_StubSyncOracleClient):
+    """Sync client double backing real `SyncOracleDriver` sessionless/priority tests."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.executed: list[tuple[str, Any, bool]] = []
+        self.priorities: list[str] = []
+        self.sessionless_ops: list[tuple[str, Any]] = []
+
+    def cursor(
+        self,
+        *,
+        enable_uuid_binary: bool = True,
+        fetch_decimals: bool = False,
+        vector_return_format: str = "list",
+        enable_lowercase_column_names: bool = True,
+        lazy_begin: bool = False,
+    ) -> _RealDriverSessionlessStubCursor:
+        return _RealDriverSessionlessStubCursor(
+            self,
+            enable_uuid_binary=enable_uuid_binary,
+            fetch_decimals=fetch_decimals,
+            vector_return_format=vector_return_format,
+            enable_lowercase_column_names=enable_lowercase_column_names,
+            lazy_begin=lazy_begin,
+        )
+
+    def set_transaction_priority(self, priority: str) -> None:
+        self.priorities.append(priority)
+
+    def begin_sessionless_transaction(
+        self,
+        transaction_id: bytes | None = None,
+        *,
+        timeout: int = 60,
+        defer_round_trip: bool = True,
+    ) -> bytes:
+        txid = transaction_id or b"generated-txid"
+        self.in_transaction = True
+        self.sessionless_ops.append(("begin", (txid, timeout, defer_round_trip)))
+        return txid
+
+    def resume_sessionless_transaction(
+        self,
+        transaction_id: bytes,
+        *,
+        timeout: int = 60,
+        defer_round_trip: bool = True,
+    ) -> bytes:
+        self.in_transaction = True
+        self.sessionless_ops.append(("resume", (transaction_id, timeout, defer_round_trip)))
+        return transaction_id
+
+    def suspend_sessionless_transaction(self) -> None:
+        self.in_transaction = False
+        self.sessionless_ops.append(("suspend", None))
+
+
+class _RealDriverSessionlessAsyncClient(_StubAsyncOracleClient):
+    """Async client double backing real `AsyncOracleDriver` sessionless/priority tests."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._sessionless_sync = _RealDriverSessionlessSyncClient()
+        self._sync = self._sessionless_sync
+
+    def cursor(
+        self,
+        *,
+        enable_uuid_binary: bool = True,
+        fetch_decimals: bool = False,
+        vector_return_format: str = "list",
+        enable_lowercase_column_names: bool = True,
+        lazy_begin: bool = False,
+    ) -> _RealDriverSessionlessAsyncStubCursor:
+        return _RealDriverSessionlessAsyncStubCursor(
+            self._sessionless_sync.cursor(
+                enable_uuid_binary=enable_uuid_binary,
+                fetch_decimals=fetch_decimals,
+                vector_return_format=vector_return_format,
+                enable_lowercase_column_names=enable_lowercase_column_names,
+                lazy_begin=lazy_begin,
+            )
+        )
+
+    async def set_transaction_priority(self, priority: str) -> None:
+        self._sessionless_sync.set_transaction_priority(priority)
+
+    async def begin_sessionless_transaction(
+        self,
+        transaction_id: bytes | None = None,
+        *,
+        timeout: int = 60,
+        defer_round_trip: bool = True,
+    ) -> bytes:
+        return self._sessionless_sync.begin_sessionless_transaction(
+            transaction_id, timeout=timeout, defer_round_trip=defer_round_trip
+        )
+
+    async def resume_sessionless_transaction(
+        self,
+        transaction_id: bytes,
+        *,
+        timeout: int = 60,
+        defer_round_trip: bool = True,
+    ) -> bytes:
+        return self._sessionless_sync.resume_sessionless_transaction(
+            transaction_id, timeout=timeout, defer_round_trip=defer_round_trip
+        )
+
+    async def suspend_sessionless_transaction(self) -> None:
+        self._sessionless_sync.suspend_sessionless_transaction()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
+async def test_oracle_sqlspec_detects_native_suspend_on_success_and_priority(is_async_mode: bool) -> None:
+    """SQLSpec Oracle drivers detect native suspend_on_success and set_transaction_priority on real drivers."""
+    native_cfg = OracleConfig(
+        host="127.0.0.1",
+        port=_reserve_closed_local_port(),
+        service_name="FREEPDB1",
+        user="hr",
+        password="test-token-placeholder",
+    )
+
+    if not is_async_mode:
+        real_driver = SyncOracleDriver(native_cfg)
+        with real_driver.checkout_cursor() as native_cursor:
+            assert _execute_accepts_suspend_on_success(real_driver) is True
+            assert _execute_accepts_suspend_on_success(native_cursor) is True
+        real_driver.close()
+
+        stub_client = _RealDriverSessionlessSyncClient()
+        driver = SyncOracleDriver(OracleConfig(), client=stub_client)
+        sqlspec_driver = SQLSpecOracleSyncDriver(driver)
+        assert _execute_accepts_suspend_on_success(driver) is True
+        sqlspec_driver.set_transaction_priority("HIGH")
+        assert stub_client.priorities == ["HIGH"]
+
+        txid = sqlspec_driver.begin_sessionless_transaction("tx-real-sync")
+        assert txid == b"tx-real-sync"
+        sqlspec_driver.execute("UPDATE orders SET status = :s", s="done", suspend_on_success=True)
+        assert stub_client.executed[-1][2] is True
+        assert sqlspec_driver.sessionless_transaction_id is None
+        return
+
+    real_async_driver = AsyncOracleDriver(native_cfg)
+    async with real_async_driver.checkout_cursor() as native_async_cursor:
+        assert _execute_accepts_suspend_on_success(real_async_driver) is True
+        assert _execute_accepts_suspend_on_success(native_async_cursor) is True
+    await real_async_driver.close()
+
+    async_stub = _RealDriverSessionlessAsyncClient()
+    async_driver = AsyncOracleDriver(OracleConfig(), client=async_stub)
+    sqlspec_async_driver = SQLSpecOracleAsyncDriver(async_driver)
+    assert _execute_accepts_suspend_on_success(async_driver) is True
+    assert callable(getattr(async_driver, "set_transaction_priority", None))
+    await async_driver.set_transaction_priority("MEDIUM")
+    await sqlspec_async_driver.set_transaction_priority("HIGH")
+    assert async_stub._sessionless_sync.priorities == ["MEDIUM", "HIGH"]
+
+    async_txid = await sqlspec_async_driver.begin_sessionless_transaction("tx-real-async")
+    assert async_txid == b"tx-real-async"
+    await sqlspec_async_driver.execute("UPDATE orders SET status = :s", s="done", suspend_on_success=True)
+    assert async_stub._sessionless_sync.executed[-1][2] is True
+    assert sqlspec_async_driver.sessionless_transaction_id is None
+
+
+class _InMemoryOracleEventTableState:
+    """In-memory Oracle event queue table double for table-backed ack and nack tests."""
+
+    def __init__(self) -> None:
+        self.rows: list[dict[str, Any]] = []
+        self.commits: int = 0
+        self.rollbacks: int = 0
+        self.executed: list[tuple[str, dict[str, Any] | None]] = []
+
+    def select_pending(self, channel: str) -> dict[str, Any] | None:
+        now = datetime.now(UTC)
+        for row in sorted(self.rows, key=lambda r: r["available_at"]):
+            if row["channel"] == channel and row["status"] == "pending" and row["available_at"] <= now:
+                return dict(row)
+        return None
+
+    def execute(self, sql: str, params: dict[str, Any] | None = None) -> int:
+        self.executed.append((sql, params))
+        bind = params or {}
+        upper = sql.lstrip().upper()
+        if upper.startswith("INSERT INTO"):
+            now = datetime.now(UTC)
+            self.rows.append(
+                {
+                    "event_id": bind["event_id"],
+                    "channel": bind["channel"],
+                    "payload_json": bind["payload_json"],
+                    "metadata_json": bind["metadata_json"],
+                    "status": "pending",
+                    "attempts": 0,
+                    "available_at": now,
+                    "created_at": now,
+                }
+            )
+            return 1
+        if "SET STATUS = 'LEASED'" in upper:
+            ev_id = bind["event_id"]
+            for row in self.rows:
+                if row["event_id"] == ev_id and row["status"] == "pending":
+                    row["status"] = "leased"
+                    row["attempts"] += 1
+                    return 1
+            return 0
+        if "SET STATUS = 'ACKED'" in upper:
+            ev_id = bind["event_id"]
+            for row in self.rows:
+                if row["event_id"] == ev_id:
+                    row["status"] = "acked"
+                    return 1
+            return 0
+        if "SET STATUS = 'PENDING'" in upper:
+            ev_id = bind["event_id"]
+            backoff = float(bind.get("backoff_seconds", 0.0))
+            next_available = datetime.now(UTC) + timedelta(seconds=backoff)
+            for row in self.rows:
+                if row["event_id"] == ev_id:
+                    row["status"] = "pending"
+                    row["available_at"] = next_available
+                    return 1
+            return 0
+        return 0
+
+
+class _InMemoryOracleTableEventsSyncConfig:
+    """Sync config double providing sessions against `_InMemoryOracleEventTableState`."""
+
+    def __init__(self, state: _InMemoryOracleEventTableState, extension_config: dict[str, Any] | None = None) -> None:
+        self._state = state
+        self.extension_config: dict[str, Any] = extension_config or {}
+
+    def provide_session(self, *_args: Any, **_kwargs: Any) -> Any:
+        state = self._state
+
+        class _Driver:
+            def select_one_or_none(self, sql: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+                state.executed.append((sql, params))
+                channel = (params or {})["channel"]
+                return state.select_pending(channel)
+
+            def execute(self, sql: str, params: dict[str, Any] | None = None) -> int:
+                return state.execute(sql, params)
+
+            def commit(self) -> None:
+                state.commits += 1
+
+            def rollback(self) -> None:
+                state.rollbacks += 1
+
+        @contextlib.contextmanager
+        def _ctx() -> Iterator[_Driver]:
+            yield _Driver()
+
+        return _ctx()
+
+
+class _InMemoryOracleTableEventsAsyncConfig:
+    """Async config double providing sessions against `_InMemoryOracleEventTableState`."""
+
+    def __init__(self, state: _InMemoryOracleEventTableState, extension_config: dict[str, Any] | None = None) -> None:
+        self._state = state
+        self.extension_config: dict[str, Any] = extension_config or {}
+
+    def provide_session(self, *_args: Any, **_kwargs: Any) -> Any:
+        state = self._state
+
+        class _Driver:
+            async def select_one_or_none(self, sql: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+                state.executed.append((sql, params))
+                channel = (params or {})["channel"]
+                return state.select_pending(channel)
+
+            async def execute(self, sql: str, params: dict[str, Any] | None = None) -> int:
+                return state.execute(sql, params)
+
+            async def commit(self) -> None:
+                state.commits += 1
+
+            async def rollback(self) -> None:
+                state.rollbacks += 1
+
+        @contextlib.asynccontextmanager
+        async def _ctx() -> AsyncIterator[_Driver]:
+            yield _Driver()
+
+        return _ctx()
+
+
+class _TxAQSyncSource:
+    """Sync transactional AQ source double tracking commit, rollback, and publish_aq calls."""
+
+    def __init__(self, *, transactional: bool = True, expose_publish: bool = False) -> None:
+        self.queue: deque[NotificationEvent] = deque()
+        self.commits = 0
+        self.rollbacks = 0
+        self.publish_calls: list[tuple[str, bytes | str]] = []
+        self.publish_aq_calls: list[tuple[str, bytes | str]] = []
+        self._transactional = transactional
+        if transactional:
+            self.session = _SyncTxSession(self)
+        if expose_publish:
+            self.publish = self._publish_impl
+
+    def _publish_impl(self, channel: str, payload: bytes | str) -> None:
+        self.publish_calls.append((channel, payload))
+        raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
+        self.queue.append(NotificationEvent(channel=channel, payload=raw))
+
+    def publish_aq(self, queue_name: str, payload: bytes | str) -> str:
+        self.publish_aq_calls.append((queue_name, payload))
+        raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
+        self.queue.append(NotificationEvent(channel=queue_name, payload=raw))
+        return "MSG0001"
+
+    def subscribe(self, channels: Any) -> None:
+        _ = channels
+
+    def listen(self) -> Iterator[NotificationEvent]:
+        while self.queue:
+            yield self.queue.popleft()
+
+
+class _SyncTxSession:
+    """Sync transactional session double counting commit and rollback calls."""
+
+    def __init__(self, owner: "_TxAQSyncSource") -> None:
+        self._owner = owner
+
+    def commit(self) -> None:
+        self._owner.commits += 1
+
+    def rollback(self) -> None:
+        self._owner.rollbacks += 1
+
+
+class _TxAQAsyncSource:
+    """Async transactional AQ source double tracking commit, rollback, and publish_aq calls."""
+
+    def __init__(self, *, transactional: bool = True, expose_publish: bool = False) -> None:
+        self.queue: deque[NotificationEvent] = deque()
+        self.commits = 0
+        self.rollbacks = 0
+        self.publish_calls: list[tuple[str, bytes | str]] = []
+        self.publish_aq_calls: list[tuple[str, bytes | str]] = []
+        if transactional:
+            self.session = _AsyncTxSession(self)
+        if expose_publish:
+            self.publish = self._publish_impl
+
+    async def _publish_impl(self, channel: str, payload: bytes | str) -> None:
+        self.publish_calls.append((channel, payload))
+        raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
+        self.queue.append(NotificationEvent(channel=channel, payload=raw))
+
+    async def publish_aq(self, queue_name: str, payload: bytes | str) -> str:
+        self.publish_aq_calls.append((queue_name, payload))
+        raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
+        self.queue.append(NotificationEvent(channel=queue_name, payload=raw))
+        return "MSG0001"
+
+    async def subscribe(self, channels: Any) -> None:
+        _ = channels
+
+    async def listen(self) -> AsyncIterator[NotificationEvent]:
+        while self.queue:
+            yield self.queue.popleft()
+            await asyncio.sleep(0)
+
+
+class _AsyncTxSession:
+    """Async transactional session double counting commit and rollback calls."""
+
+    def __init__(self, owner: "_TxAQAsyncSource") -> None:
+        self._owner = owner
+
+    async def commit(self) -> None:
+        self._owner.commits += 1
+
+    async def rollback(self) -> None:
+        self._owner.rollbacks += 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_oracle_table_events_ack_and_nack_transactional_redelivery(is_async: bool) -> None:
+    """Table-backed nack resets status to pending without double-incrementing attempts or buffering locally."""
+    state = _InMemoryOracleEventTableState()
+    backoff_state = _InMemoryOracleEventTableState()
+
+    if not is_async:
+        cfg = cast("OracleSyncConfig", _InMemoryOracleTableEventsSyncConfig(state))
+        worker_a = OracleSyncEventsBackend(cfg)
+        worker_b = OracleSyncEventsBackend(cfg)
+        try:
+            event_id = worker_a.publish("orders", {"order_id": 10}, {"trace": "t1"})
+            claimed_a = worker_a.dequeue("orders", poll_interval=0.01)
+            assert claimed_a is not None
+            assert claimed_a.event_id == event_id
+            assert claimed_a.attempts == 1
+            assert state.rows[0]["status"] == "leased"
+            assert state.rows[0]["attempts"] == 1
+
+            worker_a.nack(event_id)
+            assert not hasattr(worker_a, "_buffers")
+            assert state.rows[0]["status"] == "pending"
+            assert state.rows[0]["attempts"] == 1
+            worker_a.nack(event_id)
+            worker_a.nack("unknown-event-id")
+
+            claimed_b = worker_b.dequeue("orders", poll_interval=0.01)
+            assert claimed_b is not None
+            assert claimed_b.event_id == event_id
+            assert claimed_b.payload == {"order_id": 10}
+            assert claimed_b.metadata == {"trace": "t1"}
+            assert claimed_b.attempts == 2
+            assert state.rows[0]["status"] == "leased"
+            assert state.rows[0]["attempts"] == 2
+
+            worker_b.ack(event_id)
+            assert state.rows[0]["status"] == "acked"
+            worker_b.ack("unknown-event-id")
+            assert state.rows[0]["status"] == "acked"
+            assert worker_a.dequeue("orders", poll_interval=0.0) is None
+
+            backoff_cfg = cast(
+                "OracleSyncConfig",
+                _InMemoryOracleTableEventsSyncConfig(
+                    backoff_state,
+                    extension_config={"events": {"retry_backoff_seconds": 5.0}},
+                ),
+            )
+            backoff_worker = OracleSyncEventsBackend(backoff_cfg)
+            try:
+                backoff_id = backoff_worker.publish("orders", {"order_id": 20})
+                claimed_backoff = backoff_worker.dequeue("orders", poll_interval=0.01)
+                assert claimed_backoff is not None
+                backoff_worker.nack(backoff_id)
+                assert backoff_state.rows[0]["status"] == "pending"
+                assert backoff_state.rows[0]["attempts"] == 1
+                last_sql, last_params = backoff_state.executed[-1]
+                assert "NUMTODSINTERVAL" in last_sql
+                assert last_params is not None and last_params["backoff_seconds"] == 5.0
+                assert backoff_worker.dequeue("orders", poll_interval=0.0) is None
+            finally:
+                backoff_worker.shutdown()
+        finally:
+            worker_a.shutdown()
+            worker_b.shutdown()
+        return
+
+    async_cfg = cast("OracleAsyncConfig", _InMemoryOracleTableEventsAsyncConfig(state))
+    async_worker_a = OracleAsyncEventsBackend(async_cfg)
+    async_worker_b = OracleAsyncEventsBackend(async_cfg)
+    try:
+        event_id = await async_worker_a.publish("orders", {"order_id": 10}, {"trace": "t1"})
+        claimed_a = await async_worker_a.dequeue("orders", poll_interval=0.01)
+        assert claimed_a is not None
+        assert claimed_a.event_id == event_id
+        assert claimed_a.attempts == 1
+        assert state.rows[0]["status"] == "leased"
+        assert state.rows[0]["attempts"] == 1
+
+        await async_worker_a.nack(event_id)
+        assert not hasattr(async_worker_a, "_buffers")
+        assert state.rows[0]["status"] == "pending"
+        assert state.rows[0]["attempts"] == 1
+        await async_worker_a.nack(event_id)
+        await async_worker_a.nack("unknown-event-id")
+
+        claimed_b = await async_worker_b.dequeue("orders", poll_interval=0.01)
+        assert claimed_b is not None
+        assert claimed_b.event_id == event_id
+        assert claimed_b.payload == {"order_id": 10}
+        assert claimed_b.metadata == {"trace": "t1"}
+        assert claimed_b.attempts == 2
+        assert state.rows[0]["status"] == "leased"
+        assert state.rows[0]["attempts"] == 2
+
+        await async_worker_b.ack(event_id)
+        assert state.rows[0]["status"] == "acked"
+        await async_worker_b.ack("unknown-event-id")
+        assert state.rows[0]["status"] == "acked"
+        assert await async_worker_a.dequeue("orders", poll_interval=0.0) is None
+
+        async_backoff_cfg = cast(
+            "OracleAsyncConfig",
+            _InMemoryOracleTableEventsAsyncConfig(
+                backoff_state,
+                extension_config={"events": {"retry_backoff_seconds": 5.0}},
+            ),
+        )
+        async_backoff_worker = OracleAsyncEventsBackend(async_backoff_cfg)
+        try:
+            backoff_id = await async_backoff_worker.publish("orders", {"order_id": 20})
+            claimed_backoff = await async_backoff_worker.dequeue("orders", poll_interval=0.01)
+            assert claimed_backoff is not None
+            await async_backoff_worker.nack(backoff_id)
+            assert backoff_state.rows[0]["status"] == "pending"
+            assert backoff_state.rows[0]["attempts"] == 1
+            last_sql, last_params = backoff_state.executed[-1]
+            assert "NUMTODSINTERVAL" in last_sql
+            assert last_params is not None and last_params["backoff_seconds"] == 5.0
+            assert await async_backoff_worker.dequeue("orders", poll_interval=0.0) is None
+        finally:
+            await async_backoff_worker.shutdown()
+    finally:
+        await async_worker_a.shutdown()
+        await async_worker_b.shutdown()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_oracle_aq_events_ack_commit_and_nack_rollback_or_reenqueue(is_async: bool) -> None:
+    """AQ ack commits transactional sessions; nack rolls back or re-enqueues with incremented attempts."""
+    notify_cfg = OracleNotifyConfig(poll_timeout=0.05)
+
+    if not is_async:
+        cfg = OracleSyncConfig(dsn="oracle://scott:tiger@localhost:1521/FREEPDB1", share_pool=False)
+        tx_source = _TxAQSyncSource(transactional=True, expose_publish=True)
+        tx_backend = OracleSyncEventsBackend(cfg, source=cast("Any", tx_source))
+        try:
+            ev1 = tx_backend.publish("orders", {"step": 1})
+            msg1 = tx_backend.dequeue("orders", poll_interval=0.2)
+            assert msg1 is not None and msg1.event_id == ev1
+            tx_backend.ack("unknown-event-id")
+            tx_backend.nack("unknown-event-id")
+            assert tx_source.commits == 0
+            assert tx_source.rollbacks == 0
+
+            tx_backend.nack(ev1)
+            assert tx_source.rollbacks == 1
+            assert len(tx_source.publish_calls) == 1
+
+            ev2 = tx_backend.publish("orders", {"step": 2})
+            msg2 = tx_backend.dequeue("orders", poll_interval=0.2)
+            assert msg2 is not None and msg2.event_id == ev2
+            tx_backend.ack(ev2)
+            assert tx_source.commits == 1
+            tx_backend.ack(ev2)
+            assert tx_source.commits == 1
+        finally:
+            tx_backend.shutdown()
+
+        shared_source = _TxAQSyncSource(transactional=False, expose_publish=True)
+        consumer1 = OracleSyncEventsBackend(cfg, source=cast("Any", shared_source))
+        consumer2 = OracleSyncEventsBackend(cfg, source=cast("Any", shared_source))
+        try:
+            ev_aq = consumer1.publish("orders", {"order_id": 42}, {"origin": "aq"})
+            first = consumer1.dequeue("orders", poll_interval=0.2)
+            assert first is not None
+            assert first.event_id == ev_aq
+            assert first.attempts == 1
+            consumer1.nack(ev_aq)
+            assert not hasattr(consumer1, "_buffers")
+        finally:
+            consumer1.shutdown()
+
+        try:
+            redelivered = consumer2.dequeue("orders", poll_interval=0.2)
+            assert redelivered is not None
+            assert redelivered.event_id == ev_aq
+            assert redelivered.payload == {"order_id": 42}
+            assert redelivered.metadata == {"origin": "aq"}
+            assert redelivered.attempts == 2
+            consumer2.ack(ev_aq)
+        finally:
+            consumer2.shutdown()
+
+        aq_only_source = _TxAQSyncSource(transactional=False, expose_publish=False)
+        aq_only_source.publish_aq("orders", '{"event_id": "aq-only-1", "payload": {"k": "v"}}')
+        aq_only_c1 = OracleSyncEventsBackend(cfg, source=cast("Any", aq_only_source))
+        aq_only_c2 = OracleSyncEventsBackend(cfg, source=cast("Any", aq_only_source))
+        try:
+            d1 = aq_only_c1.dequeue("orders", poll_interval=0.2)
+            assert d1 is not None and d1.attempts == 1
+            aq_only_c1.nack(d1.event_id)
+        finally:
+            aq_only_c1.shutdown()
+        try:
+            d2 = aq_only_c2.dequeue("orders", poll_interval=0.2)
+            assert d2 is not None and d2.event_id == "aq-only-1" and d2.attempts == 2
+            aq_only_c2.ack(d2.event_id)
+        finally:
+            aq_only_c2.shutdown()
+        return
+
+    async_cfg = OracleAsyncConfig(dsn="oracle://scott:tiger@localhost:1521/FREEPDB1", share_pool=False)
+    async_tx_source = _TxAQAsyncSource(transactional=True, expose_publish=True)
+    async_tx_backend = OracleAsyncEventsBackend(async_cfg, source=cast("Any", async_tx_source))
+    try:
+        ev1 = await async_tx_backend.publish("orders", {"step": 1})
+        msg1 = await async_tx_backend.dequeue("orders", poll_interval=0.2)
+        assert msg1 is not None and msg1.event_id == ev1
+        await async_tx_backend.ack("unknown-event-id")
+        await async_tx_backend.nack("unknown-event-id")
+        assert async_tx_source.commits == 0
+        assert async_tx_source.rollbacks == 0
+
+        await async_tx_backend.nack(ev1)
+        assert async_tx_source.rollbacks == 1
+        assert len(async_tx_source.publish_calls) == 1
+
+        ev2 = await async_tx_backend.publish("orders", {"step": 2})
+        msg2 = await async_tx_backend.dequeue("orders", poll_interval=0.2)
+        assert msg2 is not None and msg2.event_id == ev2
+        await async_tx_backend.ack(ev2)
+        assert async_tx_source.commits == 1
+        await async_tx_backend.ack(ev2)
+        assert async_tx_source.commits == 1
+    finally:
+        await async_tx_backend.shutdown()
+
+    async_client1 = _StubAsyncOracleClient()
+    async_client2 = _StubAsyncOracleClient()
+    async_client2._sync.aq_queues = async_client1._sync.aq_queues
+    async_src1 = AsyncOracleNotificationSource(
+        AsyncOracleDriver(OracleConfig(), client=async_client1),
+        config=notify_cfg,
+    )
+    async_src2 = AsyncOracleNotificationSource(
+        AsyncOracleDriver(OracleConfig(), client=async_client2),
+        config=notify_cfg,
+    )
+    async_consumer1 = OracleAsyncEventsBackend(async_cfg, source=async_src1)
+    async_consumer2 = OracleAsyncEventsBackend(async_cfg, source=async_src2)
+    try:
+        ev_aq = await async_consumer1.publish("orders", {"order_id": 42}, {"origin": "aq"})
+        first = await async_consumer1.dequeue("orders", poll_interval=0.2)
+        assert first is not None
+        assert first.event_id == ev_aq
+        assert first.attempts == 1
+        await async_consumer1.nack(ev_aq)
+        assert not hasattr(async_consumer1, "_buffers")
+    finally:
+        await async_consumer1.shutdown()
+
+    try:
+        redelivered = await async_consumer2.dequeue("orders", poll_interval=0.2)
+        assert redelivered is not None
+        assert redelivered.event_id == ev_aq
+        assert redelivered.payload == {"order_id": 42}
+        assert redelivered.metadata == {"origin": "aq"}
+        assert redelivered.attempts == 2
+        await async_consumer2.ack(ev_aq)
+    finally:
+        await async_consumer2.shutdown()
+
+    async_aq_only_source = _TxAQAsyncSource(transactional=False, expose_publish=False)
+    await async_aq_only_source.publish_aq("orders", '{"event_id": "aq-only-1", "payload": {"k": "v"}}')
+    async_aq_c1 = OracleAsyncEventsBackend(async_cfg, source=cast("Any", async_aq_only_source))
+    async_aq_c2 = OracleAsyncEventsBackend(async_cfg, source=cast("Any", async_aq_only_source))
+    try:
+        d1 = await async_aq_c1.dequeue("orders", poll_interval=0.2)
+        assert d1 is not None and d1.attempts == 1
+        await async_aq_c1.nack(d1.event_id)
+        assert len(async_aq_only_source.publish_aq_calls) == 2
+    finally:
+        await async_aq_c1.shutdown()
+    try:
+        d2 = await async_aq_c2.dequeue("orders", poll_interval=0.2)
+        assert d2 is not None and d2.event_id == "aq-only-1" and d2.attempts == 2
+        await async_aq_c2.ack(d2.event_id)
+    finally:
+        await async_aq_c2.shutdown()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_oracle_events_preserve_unacked_on_transient_failure_and_restart_pump(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+) -> None:
+    """Verify ack/nack preserve _unacked on transient failure and sync dequeue restarts finished pumps."""
+    if not is_async:
+        cfg = OracleSyncConfig(dsn="oracle://scott:tiger@localhost:1521/FREEPDB1", share_pool=False)
+        tx_source = _TxAQSyncSource(transactional=True, expose_publish=True)
+        backend = OracleSyncEventsBackend(cfg, source=cast("Any", tx_source))
+        try:
+            assert backend.dequeue("orders", poll_interval=0.05) is None
+            keep_alive = threading.Event()
+            alive_pump = threading.Thread(target=keep_alive.wait, args=(2.0,), daemon=True)
+            alive_pump.start()
+            with backend._cond:
+                backend._pump_thread = alive_pump
+                backend._pump_done = True
+            try:
+                ev_race = backend.publish("orders", {"step": "race"})
+                msg_race = backend.dequeue("orders", poll_interval=0.2)
+                assert msg_race is not None and msg_race.event_id == ev_race
+                backend.ack(ev_race)
+            finally:
+                keep_alive.set()
+                alive_pump.join(timeout=1.0)
+
+            ev1 = backend.publish("orders", {"step": 1})
+            msg1 = backend.dequeue("orders", poll_interval=0.2)
+            assert msg1 is not None and msg1.event_id == ev1
+
+            orig_commit = tx_source.session.commit
+            fail_once = {"commit": True, "rollback": True}
+
+            def _flaky_commit() -> None:
+                if fail_once["commit"]:
+                    fail_once["commit"] = False
+                    raise RuntimeError("transient commit error")
+                orig_commit()
+
+            monkeypatch.setattr(tx_source.session, "commit", _flaky_commit)
+            with pytest.raises(RuntimeError, match="transient commit error"):
+                backend.ack(ev1)
+            assert tx_source.commits == 1
+            backend.ack(ev1)
+            assert tx_source.commits == 2
+            backend.ack(ev1)
+            assert tx_source.commits == 2
+
+            ev2 = backend.publish("orders", {"step": 2})
+            msg2 = backend.dequeue("orders", poll_interval=0.2)
+            assert msg2 is not None and msg2.event_id == ev2
+
+            orig_rollback = tx_source.session.rollback
+
+            def _flaky_rollback() -> None:
+                if fail_once["rollback"]:
+                    fail_once["rollback"] = False
+                    raise RuntimeError("transient rollback error")
+                orig_rollback()
+
+            monkeypatch.setattr(tx_source.session, "rollback", _flaky_rollback)
+            with pytest.raises(RuntimeError, match="transient rollback error"):
+                backend.nack(ev2)
+            assert tx_source.rollbacks == 0
+            backend.nack(ev2)
+            assert tx_source.rollbacks == 1
+        finally:
+            backend.shutdown()
+        return
+
+    async_cfg = OracleAsyncConfig(dsn="oracle://scott:tiger@localhost:1521/FREEPDB1", share_pool=False)
+    async_source = _TxAQAsyncSource(transactional=True, expose_publish=True)
+    async_backend = OracleAsyncEventsBackend(async_cfg, source=cast("Any", async_source))
+    try:
+        ev1 = await async_backend.publish("orders", {"step": 1})
+        msg1 = await async_backend.dequeue("orders", poll_interval=0.2)
+        assert msg1 is not None and msg1.event_id == ev1
+
+        orig_commit_async = async_source.session.commit
+        fail_once_async = {"commit": True, "rollback": True}
+
+        async def _flaky_commit_async() -> None:
+            if fail_once_async["commit"]:
+                fail_once_async["commit"] = False
+                raise RuntimeError("transient async commit error")
+            await orig_commit_async()
+
+        monkeypatch.setattr(async_source.session, "commit", _flaky_commit_async)
+        with pytest.raises(RuntimeError, match="transient async commit error"):
+            await async_backend.ack(ev1)
+        assert async_source.commits == 0
+        await async_backend.ack(ev1)
+        assert async_source.commits == 1
+        await async_backend.ack(ev1)
+        assert async_source.commits == 1
+
+        ev2 = await async_backend.publish("orders", {"step": 2})
+        msg2 = await async_backend.dequeue("orders", poll_interval=0.2)
+        assert msg2 is not None and msg2.event_id == ev2
+
+        orig_rollback_async = async_source.session.rollback
+
+        async def _flaky_rollback_async() -> None:
+            if fail_once_async["rollback"]:
+                fail_once_async["rollback"] = False
+                raise RuntimeError("transient async rollback error")
+            await orig_rollback_async()
+
+        monkeypatch.setattr(async_source.session, "rollback", _flaky_rollback_async)
+        with pytest.raises(RuntimeError, match="transient async rollback error"):
+            await async_backend.nack(ev2)
+        assert async_source.rollbacks == 0
+        await async_backend.nack(ev2)
+        assert async_source.rollbacks == 1
+    finally:
+        await async_backend.shutdown()

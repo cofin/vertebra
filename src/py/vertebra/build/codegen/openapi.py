@@ -201,13 +201,11 @@ class OpenAPIGenerator(SchemaEmitter):
             if key == "ge":
                 result["minimum"] = value
             elif key == "gt":
-                result["minimum"] = value
-                result["exclusiveMinimum"] = True
+                result["exclusiveMinimum"] = value
             elif key == "le":
                 result["maximum"] = value
             elif key == "lt":
-                result["maximum"] = value
-                result["exclusiveMaximum"] = True
+                result["exclusiveMaximum"] = value
             elif key == "multiple_of":
                 result["multipleOf"] = value
             elif key == "min_length":

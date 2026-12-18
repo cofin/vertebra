@@ -1,24 +1,34 @@
 """Unit tests for Google Cloud Spanner sync and async drivers, Arrow scans, embedders, and DataFusion."""
 
+import contextlib
+import sqlite3
+from collections.abc import Callable, Iterator
 from typing import Any, Literal
 
 import pyarrow as pa
 import pytest
+from sqlspec.core import StatementStack
 
 from tests.unit.db._doubles import settle
-from tests.unit.db.adapters.spanner._doubles import FakeAsyncSpannerClient, FakeSpannerClient
+from tests.unit.db.adapters.spanner._doubles import (
+    FakeAsyncSpannerClient,
+    FakeSpannerClient,
+    FakeSyncReadWriteTransaction,
+)
 from tests.unit.db.adapters.spanner._doubles import in_process_spanner_wire_server as _in_process_spanner_wire_server
 from vertebra._spanner import (
     AsyncSpannerClient,
     SyncSpannerClient,
 )
 from vertebra._vertebra import (
+    NotSupportedError,
     SpannerAbortedError,
     SpannerError,
 )
 from vertebra.db.adapters.datafusion import DataFusionEngine
 from vertebra.db.adapters.spanner import (
     AsyncSpannerDriver,
+    AsyncSpannerPipeline,
     Mutation,
     MutationGroup,
     SpannerConfig,
@@ -26,12 +36,26 @@ from vertebra.db.adapters.spanner import (
     SpannerEmbeddingPushdown,
     StalenessBound,
     SyncSpannerDriver,
+    SyncSpannerPipeline,
     SyncSpannerTransaction,
 )
+from vertebra.db.adapters.spanner.pipeline import (
+    AsyncSpannerPipeline as DirectAsyncSpannerPipeline,
+)
+from vertebra.db.adapters.spanner.pipeline import (
+    SyncSpannerPipeline as DirectSyncSpannerPipeline,
+)
 from vertebra.db.arrow import ArrowCursor
-from vertebra.db.driver import DataError
+from vertebra.db.driver import AsyncPipelineCapable, DataError, SyncPipelineCapable
+from vertebra.extensions.sqlspec.adapters.spanner.driver import (
+    SpannerAsyncDriver as SQLSpecSpannerAsyncDriver,
+)
+from vertebra.extensions.sqlspec.adapters.spanner.driver import (
+    SpannerSyncDriver as SQLSpecSpannerSyncDriver,
+)
 from vertebra.storage import SyncObjectStore
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError, VertebraError
+from vertebra.utils.serializers import decode_json
 
 
 class _SingerRow(FrozenBaseStruct, frozen=True, gc=False):
@@ -797,3 +821,655 @@ async def test_spanner_load_from_arrow_routes_c_data_interface_and_wire_commit(s
             assert list(mutations[0].insert_or_update.columns) == ["metric_id", "label"]
         finally:
             wire_driver.close()
+
+
+@contextlib.contextmanager
+def _lazy_wire_server() -> Iterator[tuple[str, str, Any, dict[str, list[Any]]]]:
+    """Wrap the in-process Spanner wire server to record Begin/Rollback and emit streaming inline tx metadata."""
+    with _in_process_spanner_wire_server() as (endpoint, admin_endpoint, handler):
+        tracked: dict[str, list[Any]] = {
+            "begin_requests": [],
+            "rollback_requests": [],
+        }
+        orig_begin = handler._begin_transaction
+        orig_rollback = handler._rollback
+        orig_streaming = handler._execute_streaming_sql
+
+        def _wrapped_begin(request_bytes: bytes, context: Any) -> bytes:
+            req = handler._spanner_pb.BeginTransactionRequest.deserialize(request_bytes)
+            with handler.lock:
+                tracked["begin_requests"].append(req)
+            return bytes(orig_begin(request_bytes, context))
+
+        def _wrapped_rollback(request_bytes: bytes, context: Any) -> bytes:
+            req = handler._spanner_pb.RollbackRequest.deserialize(request_bytes)
+            with handler.lock:
+                tracked["rollback_requests"].append(req)
+            return bytes(orig_rollback(request_bytes, context))
+
+        def _wrapped_streaming(request_bytes: bytes, context: Any) -> Any:
+            pb = handler._spanner_pb
+            req = pb.ExecuteSqlRequest.deserialize(request_bytes)
+            selector = req.transaction._pb.WhichOneof("selector")
+            if selector != "begin":
+                yield from orig_streaming(request_bytes, context)
+                return
+            meta, values, row_count_exact = handler._handle_sql_common(req, context)
+            if meta is None:
+                meta = pb.ResultSetMetadata(transaction=pb.Transaction(id=b"tx-stream-1"))
+            else:
+                meta.transaction = pb.Transaction(id=b"tx-stream-1")
+            stats = pb.ResultSetStats(row_count_exact=row_count_exact) if row_count_exact is not None else None
+            chunk = pb.PartialResultSet(metadata=meta, stats=stats)
+            chunk._pb.values.extend(values)
+            yield bytes(pb.PartialResultSet.serialize(chunk))
+
+        handler._begin_transaction = _wrapped_begin
+        handler._rollback = _wrapped_rollback
+        handler._execute_streaming_sql = _wrapped_streaming
+        yield endpoint, admin_endpoint, handler, tracked
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("outcome", ["commit", "rollback"])
+async def test_spanner_driver_cursor_lazy_begin_lifecycle(
+    mode: Literal["sync", "async"],
+    outcome: Literal["commit", "rollback"],
+) -> None:
+    """Verify driver.cursor(lazy_begin=True) avoids BeginTransaction, sends inline begin, and commits or rolls back."""
+    driver_cls: Any = {"sync": SyncSpannerDriver, "async": AsyncSpannerDriver}[mode]
+    with _lazy_wire_server() as (endpoint, admin_endpoint, handler, tracked):
+        cfg = SpannerConfig(
+            project_id="p",
+            instance_id="i",
+            database_id="d",
+            endpoint=endpoint,
+            admin_endpoint=admin_endpoint,
+        )
+        driver = driver_cls(cfg)
+        cur = None
+        cur2 = None
+        noop_cur = None
+        try:
+            cur = driver.cursor(lazy_begin=True, transaction_tag="drv-lazy-tag")
+            assert handler.rpc_count == 0
+            assert tracked["begin_requests"] == []
+            assert driver.active_transaction is not None
+            assert driver.active_transaction.lazy_begin is True
+            assert driver.transaction_id == b""
+
+            await settle(mode, cur.execute("UPDATE t SET v = 1 WHERE true"))
+            assert cur.rowcount == 2
+            assert tracked["begin_requests"] == []
+            first_req = handler.sql_requests[-1]
+            assert first_req.transaction._pb.WhichOneof("selector") == "begin"
+            assert first_req.transaction.begin._pb.WhichOneof("mode") == "read_write"
+            assert first_req.request_options.transaction_tag == "drv-lazy-tag"
+            assert driver.transaction_id == b"tx-inline-1"
+
+            cur2 = driver.cursor(lazy_begin=True, request_tag="req-reuse")
+            await settle(mode, cur2.execute("SELECT @a AS a, 'x' AS b", {"a": 7}))
+            assert await settle(mode, cur2.fetchall()) == [(7, "x")]
+            follow_req = handler.sql_requests[-1]
+            assert follow_req.transaction._pb.WhichOneof("selector") == "id"
+            assert follow_req.transaction.id == b"tx-inline-1"
+            assert follow_req.request_options.request_tag == "req-reuse"
+            assert tracked["begin_requests"] == []
+
+            if outcome == "commit":
+                await settle(mode, driver.commit())
+                committed_tx = driver.active_transaction
+                assert committed_tx is None
+                assert handler.commit_requests[-1].transaction_id == b"tx-inline-1"
+            else:
+                await settle(mode, driver.rollback())
+                rolled_back_tx = driver.active_transaction
+                assert rolled_back_tx is None
+                assert tracked["rollback_requests"][-1].transaction_id == b"tx-inline-1"
+
+            rpc_before = handler.rpc_count
+            commits_before = len(handler.commit_requests)
+            rollbacks_before = len(tracked["rollback_requests"])
+            noop_cur = driver.cursor(lazy_begin=True)
+            noop_tx = driver.active_transaction
+            assert noop_tx is not None
+            if outcome == "commit":
+                await settle(mode, driver.commit())
+            else:
+                await settle(mode, driver.rollback())
+            cleared_tx = driver.active_transaction
+            assert cleared_tx is None
+            assert handler.rpc_count == rpc_before
+            assert len(handler.commit_requests) == commits_before
+            assert len(tracked["rollback_requests"]) == rollbacks_before
+            assert tracked["begin_requests"] == []
+        finally:
+            for c in (cur, cur2, noop_cur):
+                if c is not None:
+                    await settle(mode, c.close())
+            await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    "staleness_factory",
+    [
+        lambda: StalenessBound.max_staleness(5000),
+        lambda: StalenessBound.exact_staleness(1000),
+    ],
+    ids=["max-staleness", "exact-staleness"],
+)
+async def test_spanner_driver_cursor_lazy_begin_rejects_non_strong_staleness(
+    mode: Literal["sync", "async"],
+    staleness_factory: Callable[[], StalenessBound],
+) -> None:
+    """Verify driver.cursor(lazy_begin=True) rejects non-strong staleness bounds."""
+    driver_cls: Any = {"sync": SyncSpannerDriver, "async": AsyncSpannerDriver}[mode]
+    with _lazy_wire_server() as (endpoint, admin_endpoint, handler, _tracked):
+        cfg = SpannerConfig(
+            project_id="p",
+            instance_id="i",
+            database_id="d",
+            endpoint=endpoint,
+            admin_endpoint=admin_endpoint,
+        )
+        driver = driver_cls(cfg)
+        try:
+            with pytest.raises(NotSupportedError, match="lazy_begin"):
+                driver.cursor(staleness=staleness_factory(), lazy_begin=True)
+            assert driver.active_transaction is None
+            assert handler.rpc_count == 0
+        finally:
+            await settle(mode, driver.close())
+
+
+class _RecordingSyncReadWriteTx(FakeSyncReadWriteTransaction):
+    """FakeSyncReadWriteTransaction recording DML, batch-DML, and commit calls."""
+
+    def execute_dml(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        request_tag: str | None = None,
+    ) -> int:
+        cast_client = self._client
+        assert isinstance(cast_client, _RecordingSpannerClient)
+        cast_client.dml_calls.append(("tx_dml", sql))
+        return super().execute_dml(sql, params_json, request_tag)
+
+    def execute_batch_dml(
+        self,
+        statements_json: str,
+        request_tag: str | None = None,
+    ) -> list[int]:
+        cast_client = self._client
+        assert isinstance(cast_client, _RecordingSpannerClient)
+        decoded = decode_json(statements_json) if statements_json else []
+        cast_client.dml_calls.append(("tx_batch_dml", [str(item.get("sql", "")) for item in decoded]))
+        return super().execute_batch_dml(statements_json, request_tag)
+
+    def commit(self, mutations_json: str | None = None) -> dict[str, Any]:
+        cast_client = self._client
+        assert isinstance(cast_client, _RecordingSpannerClient)
+        cast_client.tx_commits.append(self._transaction_id)
+        return super().commit(mutations_json)
+
+
+class _RecordingSpannerClient(FakeSpannerClient):
+    """FakeSpannerClient recording client-level and transaction-level DML/batch/commit calls."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.dml_calls: list[tuple[str, Any]] = []
+        self.tx_commits: list[bytes] = []
+
+    def begin_read_write_transaction(
+        self,
+        transaction_tag: str | None = None,
+        previous_transaction_id: bytes | None = None,
+        exclude_txn_from_change_streams: bool = False,
+        max_commit_delay_ms: int | None = None,
+    ) -> FakeSyncReadWriteTransaction:
+        with self._lock:
+            self._tx_counter += 1
+            tx_id = f"fake-tx-{self._tx_counter}".encode()
+            self.begin_tx_calls.append(
+                {
+                    "transaction_id": tx_id,
+                    "transaction_tag": transaction_tag,
+                    "previous_transaction_id": previous_transaction_id,
+                    "exclude_txn_from_change_streams": exclude_txn_from_change_streams,
+                    "max_commit_delay_ms": max_commit_delay_ms,
+                }
+            )
+            return _RecordingSyncReadWriteTx(
+                self,
+                tx_id,
+                max_commit_delay_ms=max_commit_delay_ms,
+            )
+
+    def execute_dml(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        request_tag: str | None = None,
+        transaction_tag: str | None = None,
+    ) -> int:
+        self.dml_calls.append(("client_dml", sql))
+        return super().execute_dml(sql, params_json, request_tag, transaction_tag)
+
+    def execute_batch_dml(
+        self,
+        statements_json: str,
+        request_tag: str | None = None,
+        transaction_tag: str | None = None,
+    ) -> list[int]:
+        decoded = decode_json(statements_json) if statements_json else []
+        self.dml_calls.append(("client_batch_dml", [str(item.get("sql", "")) for item in decoded]))
+        return super().execute_batch_dml(statements_json, request_tag, transaction_tag)
+
+
+def _make_recording_spanner_driver(mode: Literal["sync", "async"]) -> tuple[Any, _RecordingSpannerClient]:
+    cfg = SpannerConfig(
+        project_id="test-proj",
+        instance_id="test-inst",
+        database_id="pipe-db",
+    )
+    sync_client = _RecordingSpannerClient()
+    driver: Any = (
+        SyncSpannerDriver(cfg, client=sync_client)
+        if mode == "sync"
+        else AsyncSpannerDriver(cfg, client=FakeAsyncSpannerClient(sync_client))
+    )
+    return driver, sync_client
+
+
+def test_spanner_pipeline_package_exports_and_capabilities() -> None:
+    """Spanner pipeline classes export identically from package root and satisfy pipeline protocols."""
+    assert SyncSpannerPipeline is DirectSyncSpannerPipeline
+    assert AsyncSpannerPipeline is DirectAsyncSpannerPipeline
+    cfg = SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id="cap-db")
+    sync_driver = SyncSpannerDriver(cfg, client=FakeSpannerClient())
+    async_driver = AsyncSpannerDriver(cfg, client=FakeAsyncSpannerClient())
+    try:
+        assert isinstance(sync_driver, SyncPipelineCapable)
+        assert isinstance(async_driver, AsyncPipelineCapable)
+        assert isinstance(sync_driver.pipeline(), SyncSpannerPipeline)
+        assert isinstance(async_driver.pipeline(), AsyncSpannerPipeline)
+    finally:
+        sync_driver.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_spanner_pipeline_coalesces_contiguous_dml_and_preserves_order(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Contiguous DML operations coalesce into execute_batch_dml while single ops, DDL, and selects keep FIFO order."""
+    driver, rec = _make_recording_spanner_driver(mode)
+    try:
+        await settle(
+            mode,
+            driver.update_ddl(
+                [
+                    """
+                    CREATE TABLE singers (
+                        singer_id INT64 NOT NULL,
+                        name STRING(256) NOT NULL
+                    ) PRIMARY KEY (singer_id)
+                    """
+                ]
+            ),
+        )
+
+        if mode == "sync":
+            with driver.pipeline() as pipe:
+                pipe.execute("INSERT INTO singers (singer_id, name) VALUES (@id, @name)", {"id": 1, "name": "Ada"})
+                pipe.execute("INSERT INTO singers (singer_id, name) VALUES (@id, @name)", {"id": 2, "name": "Grace"})
+                pipe.select("SELECT singer_id, name FROM singers ORDER BY singer_id", schema_type=_SingerRow)
+                pipe.execute("UPDATE singers SET name = @name WHERE singer_id = @id", {"id": 1, "name": "Ada L."})
+                pipe.select("SELECT singer_id, name FROM singers WHERE singer_id = @id", {"id": 1})
+                results = pipe.results()
+        else:
+            async with driver.pipeline() as pipe:
+                pipe.execute("INSERT INTO singers (singer_id, name) VALUES (@id, @name)", {"id": 1, "name": "Ada"})
+                pipe.execute("INSERT INTO singers (singer_id, name) VALUES (@id, @name)", {"id": 2, "name": "Grace"})
+                pipe.select("SELECT singer_id, name FROM singers ORDER BY singer_id", schema_type=_SingerRow)
+                pipe.execute("UPDATE singers SET name = @name WHERE singer_id = @id", {"id": 1, "name": "Ada L."})
+                pipe.select("SELECT singer_id, name FROM singers WHERE singer_id = @id", {"id": 1})
+                results = await pipe.results()
+
+        assert results == [
+            1,
+            1,
+            [_SingerRow(singer_id=1, name="Ada"), _SingerRow(singer_id=2, name="Grace")],
+            1,
+            [{"singer_id": 1, "name": "Ada L."}],
+        ]
+        assert rec.dml_calls == [
+            (
+                "tx_batch_dml",
+                [
+                    "INSERT INTO singers (singer_id, name) VALUES (@id, @name)",
+                    "INSERT INTO singers (singer_id, name) VALUES (@id, @name)",
+                ],
+            ),
+            ("tx_dml", "UPDATE singers SET name = @name WHERE singer_id = @id"),
+        ]
+
+        rec.dml_calls.clear()
+        begin_before = len(rec.begin_tx_calls)
+        if mode == "sync":
+            with driver.pipeline(transaction=False) as ddl_pipe:
+                ddl_pipe.execute("CREATE TABLE albums (album_id INT64 NOT NULL) PRIMARY KEY (album_id)")
+                ddl_pipe.execute("INSERT INTO albums (album_id) VALUES (@id)", {"id": 10})
+                ddl_pipe.execute("INSERT INTO albums (album_id) VALUES (@id)", {"id": 20})
+        else:
+            async with driver.pipeline(transaction=False) as ddl_pipe:
+                ddl_pipe.execute("CREATE TABLE albums (album_id INT64 NOT NULL) PRIMARY KEY (album_id)")
+                ddl_pipe.execute("INSERT INTO albums (album_id) VALUES (@id)", {"id": 10})
+                ddl_pipe.execute("INSERT INTO albums (album_id) VALUES (@id)", {"id": 20})
+
+        assert len(rec.begin_tx_calls) == begin_before
+        assert rec.dml_calls == [
+            ("client_dml", "INSERT INTO albums (album_id) VALUES (@id)"),
+            ("client_dml", "INSERT INTO albums (album_id) VALUES (@id)"),
+        ]
+        assert await settle(mode, driver.select_value("SELECT COUNT(*) FROM albums")) == 2
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_spanner_pipeline_transaction_lifecycle(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Pipeline opens RW transactions lazily, commits on clean exit, rolls back on error, and joins outer txs."""
+    driver, rec = _make_recording_spanner_driver(mode)
+    try:
+        await settle(
+            mode,
+            driver.update_ddl(
+                [
+                    """
+                    CREATE TABLE singers (
+                        singer_id INT64 NOT NULL,
+                        name STRING(256) NOT NULL
+                    ) PRIMARY KEY (singer_id)
+                    """
+                ]
+            ),
+        )
+
+        if mode == "sync":
+            with driver.pipeline() as empty_pipe:
+                assert empty_pipe.results() == []
+        else:
+            async with driver.pipeline() as empty_pipe:
+                assert await empty_pipe.results() == []
+        assert rec.begin_tx_calls == []
+        assert rec.tx_commits == []
+        assert rec.tx_rollbacks == []
+        assert not driver.in_transaction
+
+        if mode == "sync":
+            with driver.pipeline(
+                transaction_tag="pipe-tag",
+                max_commit_delay_ms=25,
+                exclude_txn_from_change_streams=True,
+            ) as lazy_pipe:
+                lazy_pipe.execute("INSERT INTO singers (singer_id, name) VALUES (1, 'Ada')")
+                assert not bool(driver.in_transaction)
+                assert rec.begin_tx_calls == []
+                assert lazy_pipe.results() == [1]
+                assert bool(driver.in_transaction)
+        else:
+            async with driver.pipeline(
+                transaction_tag="pipe-tag",
+                max_commit_delay_ms=25,
+                exclude_txn_from_change_streams=True,
+            ) as lazy_pipe:
+                lazy_pipe.execute("INSERT INTO singers (singer_id, name) VALUES (1, 'Ada')")
+                assert not bool(driver.in_transaction)
+                assert rec.begin_tx_calls == []
+                assert await lazy_pipe.results() == [1]
+                assert bool(driver.in_transaction)
+
+        assert not bool(driver.in_transaction)
+        assert len(rec.begin_tx_calls) == 1
+        assert rec.begin_tx_calls[0]["transaction_tag"] == "pipe-tag"
+        assert rec.begin_tx_calls[0]["max_commit_delay_ms"] == 25
+        assert rec.begin_tx_calls[0]["exclude_txn_from_change_streams"] is True
+        assert len(rec.tx_commits) == 1
+
+        if mode == "sync":
+            with pytest.raises(RuntimeError, match="abort-body"), driver.pipeline() as err_pipe:
+                err_pipe.execute("INSERT INTO singers (singer_id, name) VALUES (2, 'RolledBack')")
+                assert err_pipe.results() == [1]
+                raise RuntimeError("abort-body")
+        else:
+            with pytest.raises(RuntimeError, match="abort-body"):
+                async with driver.pipeline() as err_pipe:
+                    err_pipe.execute("INSERT INTO singers (singer_id, name) VALUES (2, 'RolledBack')")
+                    assert await err_pipe.results() == [1]
+                    raise RuntimeError("abort-body")
+        assert not bool(driver.in_transaction)
+        assert len(rec.tx_rollbacks) == 1
+        assert await settle(mode, driver.select_value("SELECT COUNT(*) FROM singers")) == 1
+
+        if mode == "sync":
+            with driver.pipeline() as sql_err_pipe:
+                sql_err_pipe.execute("INSERT INTO singers (singer_id, name) VALUES (3, 'PreFail')")
+                sql_err_pipe.execute("INSERT INTO missing_table (id) VALUES (1)")
+                with pytest.raises(sqlite3.OperationalError, match="missing_table"):
+                    sql_err_pipe.results()
+                sql_err_pipe.execute("INSERT INTO singers (singer_id, name) VALUES (4, 'NeverRuns')")
+                assert sql_err_pipe.results() == []
+        else:
+            async with driver.pipeline() as sql_err_pipe:
+                sql_err_pipe.execute("INSERT INTO singers (singer_id, name) VALUES (3, 'PreFail')")
+                sql_err_pipe.execute("INSERT INTO missing_table (id) VALUES (1)")
+                with pytest.raises(sqlite3.OperationalError, match="missing_table"):
+                    await sql_err_pipe.results()
+                sql_err_pipe.execute("INSERT INTO singers (singer_id, name) VALUES (4, 'NeverRuns')")
+                assert await sql_err_pipe.results() == []
+        assert not bool(driver.in_transaction)
+        assert len(rec.tx_rollbacks) == 2
+        assert await settle(mode, driver.select_value("SELECT COUNT(*) FROM singers")) == 1
+
+        begins_before_outer = len(rec.begin_tx_calls)
+        commits_before_outer = len(rec.tx_commits)
+        if mode == "sync":
+            with driver.transaction():
+                assert bool(driver.in_transaction)
+                with driver.pipeline() as nested_pipe:
+                    nested_pipe.execute("INSERT INTO singers (singer_id, name) VALUES (5, 'OuterA')")
+                    nested_pipe.execute("INSERT INTO singers (singer_id, name) VALUES (6, 'OuterB')")
+                assert bool(driver.in_transaction)
+                assert len(rec.tx_commits) == commits_before_outer
+        else:
+            async with driver.transaction():
+                assert bool(driver.in_transaction)
+                async with driver.pipeline() as nested_pipe:
+                    nested_pipe.execute("INSERT INTO singers (singer_id, name) VALUES (5, 'OuterA')")
+                    nested_pipe.execute("INSERT INTO singers (singer_id, name) VALUES (6, 'OuterB')")
+                assert bool(driver.in_transaction)
+                assert len(rec.tx_commits) == commits_before_outer
+
+        assert not bool(driver.in_transaction)
+        assert len(rec.begin_tx_calls) == begins_before_outer + 1
+        assert len(rec.tx_commits) == commits_before_outer + 1
+        assert await settle(mode, driver.select_value("SELECT COUNT(*) FROM singers")) == 3
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_spanner_pipeline_sqlspec_execute_stack_integration(
+    mode: Literal["sync", "async"],
+) -> None:
+    """SQLSpec execute_stack routes mixed StatementStacks through driver.pipeline() and coalesces contiguous DML."""
+    driver, rec = _make_recording_spanner_driver(mode)
+    sqlspec_driver: Any = (
+        SQLSpecSpannerSyncDriver(driver, read_only=False)
+        if mode == "sync"
+        else SQLSpecSpannerAsyncDriver(driver, read_only=False)
+    )
+    try:
+        await settle(
+            mode,
+            driver.update_ddl(
+                [
+                    """
+                    CREATE TABLE items (
+                        id INT64 NOT NULL,
+                        label STRING(128) NOT NULL
+                    ) PRIMARY KEY (id)
+                    """
+                ]
+            ),
+        )
+        stack = (
+            StatementStack()
+            .push_execute("INSERT INTO items (id, label) VALUES (1, 'alpha')")
+            .push_execute("INSERT INTO items (id, label) VALUES (2, 'beta')")
+            .push_execute("SELECT id, label FROM items ORDER BY id")
+            .push_execute("UPDATE items SET label = 'gamma' WHERE id = 1")
+            .push_execute("SELECT id, label FROM items WHERE id = 1")
+        )
+        results = await settle(mode, sqlspec_driver.execute_stack(stack))
+        assert len(results) == 5
+        assert results[0].rows_affected == 1
+        assert results[1].rows_affected == 1
+        assert results[2].get_result().get_data() == [{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}]
+        assert results[3].rows_affected == 1
+        assert results[4].get_result().get_data() == [{"id": 1, "label": "gamma"}]
+        assert rec.dml_calls == [
+            (
+                "tx_batch_dml",
+                [
+                    "INSERT INTO items (id, label) VALUES (1, 'alpha')",
+                    "INSERT INTO items (id, label) VALUES (2, 'beta')",
+                ],
+            ),
+            ("tx_dml", "UPDATE items SET label = 'gamma' WHERE id = 1"),
+        ]
+        assert len(rec.begin_tx_calls) == 1
+        assert len(rec.tx_commits) == 1
+        assert driver.in_transaction is False
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("INSERT INTO t (id) VALUES (1)", True),
+        ("  -- lead\n@{FORCE_INDEX=idx} /* c */ UPDATE t SET v = 1 WHERE true", True),
+        ("DELETE FROM t WHERE id = @id", True),
+        ("WITH cte AS (SELECT 1 AS id) INSERT INTO t (id) SELECT id FROM cte", True),
+        (
+            "@{OPTIMIZER_VERSION=1} WITH RECURSIVE c(id) AS (SELECT 1), \"update\" AS (SELECT ')' AS p, $$RETURNING$$ AS q) DELETE FROM t WHERE id IN (SELECT id FROM c)",
+            True,
+        ),
+        ("UPDATE t SET note = 'THEN RETURN id RETURNING *' WHERE id = 1", True),
+        ("SELECT 1", False),
+        ("WITH cte AS (SELECT 1) SELECT * FROM cte", False),
+        ("WITH cte AS (INSERT INTO t (id) VALUES (1) RETURNING id) SELECT * FROM cte", False),
+        ("@{LOCK_SCANNED_RANGES=exclusive} CREATE TABLE t2 (id INT64) PRIMARY KEY (id)", False),
+        ("ALTER TABLE t ADD COLUMN c STRING(MAX)", False),
+        ("DROP INDEX idx", False),
+        ("INSERT INTO t (id) VALUES (1) THEN RETURN id", False),
+        ("UPDATE t SET v = 1 WHERE true THEN RETURN v", False),
+        ("DELETE FROM t WHERE id = 1 RETURNING id", False),
+        ("WITH cte AS (SELECT 1 AS id) INSERT INTO t (id) SELECT id FROM cte THEN RETURN id", False),
+    ],
+)
+def test_spanner_pipeline_batch_dml_classifier(sql: str, expected: bool) -> None:
+    """Positive batch-DML classifier accepts only non-returning top-level DML and excludes selects, returning DML, and hinted DDL."""
+    from vertebra.db.adapters.spanner.pipeline import _is_batch_dml_eligible
+
+    assert _is_batch_dml_eligible(sql) is expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_spanner_pipeline_excludes_select_returning_dml_and_hinted_ddl_from_batch_dml(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Pipeline runs SELECT, THEN RETURN/RETURNING, and hinted DDL outside execute_batch_dml while batching plain DML."""
+    from vertebra.db.adapters.spanner.pipeline import _partition_pipeline_ops
+
+    ops = [
+        ("execute", "INSERT INTO t (id) VALUES (@a)", {"a": 1}, None),
+        ("execute", "WITH c AS (SELECT 2 AS id) INSERT INTO t (id) SELECT id FROM c", None, None),
+        ("execute", "SELECT 1", None, None),
+        ("execute", "INSERT INTO t (id) VALUES (@a)", {"a": 3}, None),
+        ("execute", "UPDATE t SET v = 1 WHERE id = @a THEN RETURN id", {"a": 3}, None),
+        ("execute", "DELETE FROM t WHERE id = @a RETURNING id", {"a": 4}, None),
+        ("execute", "@{OPTIMIZER_VERSION=1} CREATE TABLE extra (id INT64) PRIMARY KEY (id)", None, None),
+        ("execute", "UPDATE t SET note = 'RETURNING' WHERE id = @a", {"a": 5}, None),
+        ("execute", "DELETE FROM t WHERE id = @a", {"a": 6}, None),
+    ]
+    steps = _partition_pipeline_ops(ops, batch_dml=True)
+    assert [(kind, first if kind != "batch_dml" else [s for s, _ in first]) for kind, first, _, _ in steps] == [
+        (
+            "batch_dml",
+            ["INSERT INTO t (id) VALUES (@a)", "WITH c AS (SELECT 2 AS id) INSERT INTO t (id) SELECT id FROM c"],
+        ),
+        ("execute", "SELECT 1"),
+        ("execute", "INSERT INTO t (id) VALUES (@a)"),
+        ("execute", "UPDATE t SET v = 1 WHERE id = @a THEN RETURN id"),
+        ("execute", "DELETE FROM t WHERE id = @a RETURNING id"),
+        ("execute", "@{OPTIMIZER_VERSION=1} CREATE TABLE extra (id INT64) PRIMARY KEY (id)"),
+        ("batch_dml", ["UPDATE t SET note = 'RETURNING' WHERE id = @a", "DELETE FROM t WHERE id = @a"]),
+    ]
+
+    driver, rec = _make_recording_spanner_driver(mode)
+    try:
+        await settle(
+            mode,
+            driver.update_ddl(["CREATE TABLE items (id INT64 NOT NULL, label STRING(128)) PRIMARY KEY (id)"]),
+        )
+        if mode == "sync":
+            with driver.pipeline() as pipe:
+                pipe.execute("INSERT INTO items (id, label) VALUES (1, 'a')")
+                pipe.execute("INSERT INTO items (id, label) VALUES (2, 'b')")
+                pipe.execute("SELECT id, label FROM items ORDER BY id")
+                pipe.execute("INSERT INTO items (id, label) VALUES (3, 'c') RETURNING id")
+                pipe.execute("UPDATE items SET label = 'd' WHERE id = 1")
+                pipe.execute("DELETE FROM items WHERE id = 2")
+                _ = pipe.results()
+        else:
+            async with driver.pipeline() as pipe:
+                pipe.execute("INSERT INTO items (id, label) VALUES (1, 'a')")
+                pipe.execute("INSERT INTO items (id, label) VALUES (2, 'b')")
+                pipe.execute("SELECT id, label FROM items ORDER BY id")
+                pipe.execute("INSERT INTO items (id, label) VALUES (3, 'c') RETURNING id")
+                pipe.execute("UPDATE items SET label = 'd' WHERE id = 1")
+                pipe.execute("DELETE FROM items WHERE id = 2")
+                _ = await pipe.results()
+
+        assert rec.dml_calls == [
+            (
+                "tx_batch_dml",
+                [
+                    "INSERT INTO items (id, label) VALUES (1, 'a')",
+                    "INSERT INTO items (id, label) VALUES (2, 'b')",
+                ],
+            ),
+            ("tx_dml", "INSERT INTO items (id, label) VALUES (3, 'c') RETURNING id"),
+            (
+                "tx_batch_dml",
+                [
+                    "UPDATE items SET label = 'd' WHERE id = 1",
+                    "DELETE FROM items WHERE id = 2",
+                ],
+            ),
+        ]
+    finally:
+        await settle(mode, driver.close())

@@ -20,6 +20,7 @@ import msgspec
 
 from vertebra.build.assets import AssetManifest, ManifestEntry, escape_html_json
 from vertebra.build.config import BuildConfig, BuildEntryConfig
+from vertebra.build.executor import build_node_path_env
 from vertebra.build.import_map import ImportMapGenerator, load_client_subpaths
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json
@@ -461,13 +462,7 @@ def _bun_env(frontend_root: Path) -> dict[str, str] | None:
         A copy of ``os.environ`` whose ``NODE_PATH`` starts with ``<frontend_root>/node_modules``
         followed by any existing entries, or ``None`` when that directory does not exist.
     """
-    node_modules = frontend_root / "node_modules"
-    if not node_modules.is_dir():
-        return None
-    existing = [item for item in os.environ.get("NODE_PATH", "").split(os.pathsep) if item]
-    env = dict(os.environ)
-    env["NODE_PATH"] = os.pathsep.join([str(node_modules), *existing])
-    return env
+    return build_node_path_env(frontend_root)
 
 
 def _sdk_aliases(client: Path | None) -> dict[str, str]:

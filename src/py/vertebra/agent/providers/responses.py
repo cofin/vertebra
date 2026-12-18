@@ -15,7 +15,7 @@ from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import ProviderTransport, stream_batches
 from vertebra.agent.providers._stream import BatchStreamMixin
-from vertebra.agent.runtime import ModelDelta
+from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions, ModelDelta
 from vertebra.utils.serializers import encode_json
 
 __all__ = ("AzureOpenAIProvider", "OpenAIProvider", "OpenAIReasoning")
@@ -44,15 +44,22 @@ class OpenAIProvider(BatchStreamMixin):
         api_key: str | None = None,
         base_url: str = _OPENAI_BASE_URL,
         reasoning: OpenAIReasoning | None = None,
+        max_output_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
         client: AsyncHttpClient | None = None,
         replay_scope: str | None = None,
     ) -> None:
+        GenerationOptions(temperature=temperature, max_tokens=max_output_tokens, top_p=top_p)
         self.model = model
         base_url = base_url.rstrip("/")
         self.api_key = (
             api_key if api_key is not None else (os.getenv("OPENAI_API_KEY") if base_url == _OPENAI_BASE_URL else None)
         )
         self.reasoning = dict(reasoning) if reasoning is not None else None
+        self.max_output_tokens = max_output_tokens
+        self.temperature = temperature
+        self.top_p = top_p
         self.url = f"{base_url}/responses"
         scope = replay_scope if replay_scope is not None else (secrets.token_hex(8) if client is not None else "")
         self.replay_key = f"{self.provider_name}:{self.url}:{scope}"
@@ -69,6 +76,16 @@ class OpenAIProvider(BatchStreamMixin):
         context: AgentContext | None = None,
     ) -> AsyncGenerator[Sequence[ModelDelta]]:
         """Stream every ready delta per wake and completed tool calls from one Responses request."""
+        options = context.metadata.get(GENERATION_OPTIONS_CONTEXT_KEY) if context is not None else None
+        if options is not None and not isinstance(options, GenerationOptions):
+            raise TypeError("agent.generation_options context metadata must be a GenerationOptions instance")
+        max_output_tokens = (
+            options.max_tokens if options is not None and options.max_tokens is not None else self.max_output_tokens
+        )
+        temperature = (
+            options.temperature if options is not None and options.temperature is not None else self.temperature
+        )
+        top_p = options.top_p if options is not None and options.top_p is not None else self.top_p
         payload: dict[str, Any] = {
             "model": self.model,
             "input": self._history(messages),
@@ -80,6 +97,12 @@ class OpenAIProvider(BatchStreamMixin):
             payload["instructions"] = system_instruction
         if self.reasoning is not None:
             payload["reasoning"] = self.reasoning
+        if max_output_tokens is not None:
+            payload["max_output_tokens"] = max_output_tokens
+        if temperature is not None:
+            payload["temperature"] = temperature
+        if top_p is not None:
+            payload["top_p"] = top_p
         if tools:
             payload["tools"] = [
                 {
@@ -165,6 +188,9 @@ class AzureOpenAIProvider(OpenAIProvider):
         api_key: str | None = None,
         token_provider: Callable[[], str | Awaitable[str]] | None = None,
         reasoning: OpenAIReasoning | None = None,
+        max_output_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
         client: AsyncHttpClient | None = None,
         replay_scope: str | None = None,
     ) -> None:
@@ -192,6 +218,9 @@ class AzureOpenAIProvider(OpenAIProvider):
             api_key=key or "",
             base_url=base_url,
             reasoning=reasoning,
+            max_output_tokens=max_output_tokens,
+            temperature=temperature,
+            top_p=top_p,
             client=client,
             replay_scope=replay_scope,
         )

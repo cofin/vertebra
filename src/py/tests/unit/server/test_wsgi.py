@@ -1,7 +1,10 @@
 """Unit tests for the WSGI 1.0 (PEP 3333) server adapter."""
 
 import io
+import json
 import logging
+import os
+import subprocess
 import sys
 import threading
 import traceback
@@ -821,3 +824,67 @@ def test_wsgi_custom_method_round_trip(method: str) -> None:
     assert resp.status == 207
     assert bytes(resp.body) == method.encode("ascii")
     assert seen == [method]
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "request_id"),
+    [
+        pytest.param("POST", "/pool/submit-error", 9301, id="post"),
+        pytest.param("PUT", "/items/42", 9302, id="put"),
+    ],
+)
+def test_wsgi_pool_submit_error_logs_request_context(
+    method: str,
+    path: str,
+    request_id: int,
+) -> None:
+    """Verify WSGI pool response submission errors log protocol, method, path, request_id, and exc_info."""
+    script = (
+        "import json, logging\n"
+        "from vertebra._vertebra import Request, drive_wsgi_batch, shutdown_wsgi_executor\n"
+        "records = []\n"
+        "class _Capture(logging.Handler):\n"
+        "    def emit(self, record):\n"
+        "        records.append({\n"
+        "            'protocol': getattr(record, 'protocol', None),\n"
+        "            'method': getattr(record, 'method', None),\n"
+        "            'path': getattr(record, 'path', None),\n"
+        "            'request_id': getattr(record, 'request_id', None),\n"
+        "            'has_exc_info': record.exc_info is not None,\n"
+        "            'exc_type': record.exc_info[0].__name__ if record.exc_info and record.exc_info[0] else None,\n"
+        "            'message': record.getMessage(),\n"
+        "        })\n"
+        "logger = logging.getLogger('vertebra.server')\n"
+        "logger.handlers = [_Capture()]\n"
+        "logger.propagate = False\n"
+        "logger.setLevel(logging.ERROR)\n"
+        "def app(environ, start_response):\n"
+        "    start_response('200 OK', [('Content-Type', 'text/plain')])\n"
+        "    return [b'ok']\n"
+        f"req = Request.from_parts({method!r}, {path!r}, request_id={request_id})\n"
+        "drive_wsgi_batch(app, [req])\n"
+        "shutdown_wsgi_executor()\n"
+        "print(json.dumps(records))\n"
+    )
+    env = os.environ.copy()
+    env["VERTEBRA_WSGI_MODE"] = "concurrent"
+    env["VERTEBRA_WSGI_THREADS"] = "2"
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    records = json.loads(result.stdout.strip())
+    assert len(records) == 1
+    entry = records[0]
+    assert entry["protocol"] == "WSGI"
+    assert entry["method"] == method
+    assert entry["path"] == path
+    assert entry["request_id"] == request_id
+    assert entry["has_exc_info"] is True
+    assert entry["exc_type"] == "RuntimeError"
+    assert f"{method} {path}" in entry["message"]
+    assert f"request_id={request_id}" in entry["message"]

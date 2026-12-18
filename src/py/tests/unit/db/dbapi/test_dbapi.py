@@ -6,6 +6,7 @@ import inspect
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -20,6 +21,8 @@ import vertebra.db.driver._common as driver_common
 from tests.unit.db._doubles import settle
 from vertebra._duckdb import AsyncDuckDBCursor, SyncDuckDBCursor
 from vertebra._sqlite import AsyncSQLiteCursor, SyncSQLiteCursor
+from vertebra.db.adapters.databricks import AsyncDatabricksDriver, DatabricksConfig, SyncDatabricksDriver
+from vertebra.db.adapters.spanner import AsyncSpannerDriver, SpannerConfig, StalenessBound, SyncSpannerDriver
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
 from vertebra.db.dbapi import (
     BINARY,
@@ -83,6 +86,264 @@ def test_dbapi_standalone_imports_without_sqlalchemy_or_extensions() -> None:
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
+class _CloudBeginCursorDouble:
+    """Minimal cursor double recording executed operations for BigQuery and Databricks DB-API tests."""
+
+    def __init__(self, calls: list[tuple[str, Any]], *, is_async: bool) -> None:
+        self._calls = calls
+        self._is_async = is_async
+        self.description: tuple[tuple[str, None, None, None, None, None, None], ...] | None = None
+        self.rowcount: int = -1
+        self.lastrowid: Any = None
+        self.arraysize: int = 1
+        self.closed: bool = False
+        self._rows: list[tuple[Any, ...]] = []
+
+    def execute(
+        self,
+        operation: str,
+        parameters: Any = None,
+    ) -> Any:
+        """Record an execute operation synchronously or asynchronously."""
+        if self._is_async:
+            return self._async_execute(operation, parameters)
+        self._run_execute(operation, parameters)
+        return self
+
+    async def _async_execute(self, operation: str, parameters: Any = None) -> "_CloudBeginCursorDouble":
+        self._run_execute(operation, parameters)
+        return self
+
+    def _run_execute(self, operation: str, parameters: Any) -> None:
+        self._calls.append(("execute", (operation, parameters)))
+        self.description = (("value", None, None, None, None, None, None),)
+        self.rowcount = 1
+        self._rows = [(operation,)]
+
+    def executemany(self, operation: str, seq_of_parameters: Any) -> Any:
+        """Record an executemany operation synchronously or asynchronously."""
+        if self._is_async:
+            return self._async_executemany(operation, seq_of_parameters)
+        self._run_executemany(operation, seq_of_parameters)
+        return self
+
+    async def _async_executemany(self, operation: str, seq_of_parameters: Any) -> "_CloudBeginCursorDouble":
+        self._run_executemany(operation, seq_of_parameters)
+        return self
+
+    def _run_executemany(self, operation: str, seq_of_parameters: Any) -> None:
+        items = list(seq_of_parameters)
+        self._calls.append(("executemany", (operation, items)))
+        self.rowcount = len(items)
+        self._rows = []
+
+    def fetchone(self) -> Any:
+        """Fetch one row synchronously or asynchronously."""
+        if self._is_async:
+            return self._async_fetchone()
+        return self._rows.pop(0) if self._rows else None
+
+    async def _async_fetchone(self) -> Any:
+        return self._rows.pop(0) if self._rows else None
+
+    def fetchmany(self, size: int | None = None) -> Any:
+        """Fetch up to ``size`` rows synchronously or asynchronously."""
+        if self._is_async:
+            return self._async_fetchmany(size)
+        return self._pop_many(size)
+
+    async def _async_fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+        return self._pop_many(size)
+
+    def _pop_many(self, size: int | None) -> list[tuple[Any, ...]]:
+        count = self.arraysize if size is None else size
+        out = self._rows[:count]
+        self._rows = self._rows[count:]
+        return out
+
+    def fetchall(self) -> Any:
+        """Fetch all remaining rows synchronously or asynchronously."""
+        if self._is_async:
+            return self._async_fetchall()
+        out = list(self._rows)
+        self._rows.clear()
+        return out
+
+    async def _async_fetchall(self) -> list[tuple[Any, ...]]:
+        out = list(self._rows)
+        self._rows.clear()
+        return out
+
+    def close(self) -> Any:
+        """Close the cursor synchronously or asynchronously."""
+        if self._is_async:
+            return self._async_close()
+        self.closed = True
+        return None
+
+    async def _async_close(self) -> None:
+        self.closed = True
+
+
+class _CloudBeginSyncDriverDouble:
+    """Sync driver double modeling BigQuery and Databricks begin/commit/rollback routing."""
+
+    def __init__(self, dialect_name: str) -> None:
+        self.dialect = dialect_name
+        self.in_transaction = False
+        self.closed = False
+        self.calls: list[tuple[str, Any]] = []
+
+    def begin(self) -> None:
+        """Start a transaction and record the call."""
+        self.in_transaction = True
+        self.calls.append(("begin", None))
+
+    def commit(self) -> None:
+        """Commit the active transaction and record the call."""
+        self.in_transaction = False
+        self.calls.append(("commit", None))
+
+    def rollback(self) -> None:
+        """Roll back the active transaction and record the call."""
+        self.in_transaction = False
+        self.calls.append(("rollback", None))
+
+    def cursor(self) -> _CloudBeginCursorDouble:
+        """Return a sync cursor without accepting ``lazy_begin``."""
+        self.calls.append(("cursor", None))
+        return _CloudBeginCursorDouble(self.calls, is_async=False)
+
+    def close(self) -> None:
+        """Mark the driver closed."""
+        self.closed = True
+
+
+class _CloudBeginAsyncDriverDouble:
+    """Async driver double modeling BigQuery (sync cursor) and Databricks (async cursor) routing."""
+
+    cursor: Callable[..., Any]
+
+    def __init__(self, dialect_name: str, *, async_cursor: bool) -> None:
+        self.dialect = dialect_name
+        self.in_transaction = False
+        self.closed = False
+        self.calls: list[tuple[str, Any]] = []
+        if async_cursor:
+            self.cursor = self._async_cursor
+        else:
+            self.cursor = self._sync_cursor
+
+    async def begin(self) -> None:
+        """Start an async transaction and record the call."""
+        self.in_transaction = True
+        self.calls.append(("begin", None))
+
+    async def commit(self) -> None:
+        """Commit the active async transaction and record the call."""
+        self.in_transaction = False
+        self.calls.append(("commit", None))
+
+    async def rollback(self) -> None:
+        """Roll back the active async transaction and record the call."""
+        self.in_transaction = False
+        self.calls.append(("rollback", None))
+
+    def _sync_cursor(self) -> _CloudBeginCursorDouble:
+        self.calls.append(("cursor", None))
+        return _CloudBeginCursorDouble(self.calls, is_async=True)
+
+    async def _async_cursor(self) -> _CloudBeginCursorDouble:
+        self.calls.append(("cursor", None))
+        return _CloudBeginCursorDouble(self.calls, is_async=True)
+
+    async def close(self) -> None:
+        """Mark the async driver closed."""
+        self.closed = True
+
+
+class _CloudSpannerDriverDouble:
+    """Sync and async driver double modeling Spanner lazy_begin and _active_transaction routing."""
+
+    def __init__(self, dialect_name: str, *, is_async: bool) -> None:
+        self.dialect = dialect_name
+        self._is_async = is_async
+        self._active_transaction: object | None = None
+        self.closed = False
+        self.calls: list[tuple[str, Any]] = []
+
+    def begin(self) -> Any:
+        """Begin an explicit Spanner transaction synchronously or asynchronously."""
+        if self._is_async:
+            return self._async_begin()
+        self._active_transaction = object()
+        self.calls.append(("begin", None))
+        return None
+
+    async def _async_begin(self) -> None:
+        self._active_transaction = object()
+        self.calls.append(("begin", None))
+
+    def commit(self) -> Any:
+        """Commit the active Spanner transaction synchronously or asynchronously."""
+        if self._is_async:
+            return self._async_commit()
+        self._active_transaction = None
+        self.calls.append(("commit", None))
+        return None
+
+    async def _async_commit(self) -> None:
+        self._active_transaction = None
+        self.calls.append(("commit", None))
+
+    def rollback(self) -> Any:
+        """Roll back the active Spanner transaction synchronously or asynchronously."""
+        if self._is_async:
+            return self._async_rollback()
+        self._active_transaction = None
+        self.calls.append(("rollback", None))
+        return None
+
+    async def _async_rollback(self) -> None:
+        self._active_transaction = None
+        self.calls.append(("rollback", None))
+
+    def cursor(self, *, lazy_begin: bool = False) -> _CloudBeginCursorDouble:
+        """Create a cursor and record whether ``lazy_begin`` opened a lazy transaction."""
+        self.calls.append(("cursor", lazy_begin))
+        if lazy_begin and self._active_transaction is None:
+            self._active_transaction = object()
+        return _CloudBeginCursorDouble(self.calls, is_async=self._is_async)
+
+    def close(self) -> Any:
+        """Close the driver synchronously or asynchronously."""
+        if self._is_async:
+            return self._async_close()
+        self.closed = True
+        return None
+
+    async def _async_close(self) -> None:
+        self.closed = True
+
+
+class _FakeRestDatabricksClient:
+    """Minimal Databricks REST client double rejecting session transactions."""
+
+    protocol = "rest"
+
+    def __init__(self, *, is_async: bool) -> None:
+        self._is_async = is_async
+
+    def close(self) -> Any:
+        """Close the client double synchronously or asynchronously."""
+        if self._is_async:
+            return self._async_close()
+        return None
+
+    async def _async_close(self) -> None:
+        return None
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
@@ -91,21 +352,216 @@ def test_dbapi_standalone_imports_without_sqlalchemy_or_extensions() -> None:
         "bigquery://my-project/my_dataset",
         "spanner://my-project/my-instance/my-db",
         "spangres://my-project/my-instance/my-db",
+        "databricks://test-token-placeholder@adb-12345.cloud.databricks.com/main_cat/analytics?http_path=/sql/protocolv1/o/12345/0102-cluster&protocol=thrift",
     ],
 )
-async def test_dbapi_rejects_autocommit_false_for_autocommit_only_backends(
+async def test_dbapi_cloud_backends_allow_autocommit_false_and_toggle(
     mode: Literal["sync", "async"],
     url: str,
 ) -> None:
-    """Verify sync and async DB-API connections default autocommit=True and reject autocommit=False on cloud backends."""
+    """Verify sync and async DB-API connections default autocommit=False and allow toggling on cloud backends."""
     conn_cls: Any = {"sync": SyncDBAPIConnection, "async": AsyncDBAPIConnection}[mode]
-    conn = conn_cls(url, share_pool=False)
+    default_conn = conn_cls(url, share_pool=False)
     try:
-        assert conn.autocommit is True
-        with pytest.raises(NotSupportedError):
-            conn.autocommit = False
+        assert default_conn.autocommit is False
+    finally:
+        await settle(mode, default_conn.close())
+
+    toggled_conn = conn_cls(url, share_pool=False, autocommit=True)
+    try:
+        assert toggled_conn.autocommit is True
+        toggled_conn.autocommit = False
+        assert toggled_conn.autocommit is False
+    finally:
+        await settle(mode, toggled_conn.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("dialect_name", ["bigquery", "databricks", "googlesql", "spangres"])
+@pytest.mark.parametrize("outcome", ["commit", "rollback"])
+async def test_dbapi_cloud_begin_commit_rollback_lifecycle(
+    mode: Literal["sync", "async"],
+    dialect_name: str,
+    outcome: Literal["commit", "rollback"],
+) -> None:
+    """Verify explicit begin, implicit cursor transaction routing, commit, and rollback on cloud dialects."""
+    is_async = mode == "async"
+    is_begin_routed = dialect_name in {"bigquery", "databricks"}
+    driver: Any
+    if is_begin_routed:
+        driver = (
+            _CloudBeginAsyncDriverDouble(dialect_name, async_cursor=dialect_name == "databricks")
+            if is_async
+            else _CloudBeginSyncDriverDouble(dialect_name)
+        )
+    else:
+        driver = _CloudSpannerDriverDouble(dialect_name, is_async=is_async)
+
+    conn_cls: Any = {"sync": SyncDBAPIConnection, "async": AsyncDBAPIConnection}[mode]
+    conn = conn_cls(driver=driver, share_pool=False, autocommit=False)
+    try:
+        cur = conn.cursor()
+        if is_async and is_begin_routed:
+            assert [name for name, _ in driver.calls] == []
+        await settle(mode, cur.execute("INSERT INTO events VALUES (1)"))
+        await settle(mode, cur.fetchall())
+        await settle(mode, cur.close())
+
+        if is_begin_routed:
+            assert conn._in_transaction is True
+            assert driver.in_transaction is True
+            assert [name for name, _ in driver.calls] == ["begin", "cursor", "execute"]
+            cur2 = conn.cursor()
+            await settle(mode, cur2.execute("SELECT 2"))
+            await settle(mode, cur2.close())
+            assert [name for name, _ in driver.calls] == ["begin", "cursor", "execute", "cursor", "execute"]
+        else:
+            assert driver._active_transaction is not None
+            assert ("cursor", True) in driver.calls
+
+        if outcome == "commit":
+            await settle(mode, conn.commit())
+        else:
+            await settle(mode, conn.rollback())
+
+        assert conn._in_transaction is False
+        if is_begin_routed:
+            assert driver.in_transaction is False
+        else:
+            assert driver._active_transaction is None
+        assert driver.calls[-1] == (outcome, None)
+
+        await settle(mode, conn.begin())
+        assert bool(conn._in_transaction) is True
+        if is_begin_routed:
+            assert bool(driver.in_transaction) is True
+        else:
+            assert driver._active_transaction is not None
+
+        many_cur = conn.cursor()
+        await settle(mode, many_cur.executemany("INSERT INTO events VALUES (?)", [(2,), (3,)]))
+        await settle(mode, many_cur.close())
+        await settle(mode, conn.commit())
+        assert conn._in_transaction is False
+
+        if is_async and is_begin_routed:
+            deferred_many = conn.cursor()
+            await settle(mode, deferred_many.executemany("INSERT INTO events VALUES (?)", [(4,)]))
+            assert bool(conn._in_transaction) is True
+            await settle(mode, deferred_many.close())
+            await settle(mode, conn.rollback())
+            assert bool(conn._in_transaction) is False
     finally:
         await settle(mode, conn.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("dialect_name", ["bigquery", "databricks", "googlesql", "spangres"])
+@pytest.mark.parametrize("raise_error", [False, True], ids=["commit_on_exit", "rollback_on_error"])
+async def test_dbapi_cloud_context_manager_commit_and_rollback(
+    mode: Literal["sync", "async"],
+    dialect_name: str,
+    raise_error: bool,
+) -> None:
+    """Verify connection context managers commit or roll back active transactions across cloud dialects."""
+    is_async = mode == "async"
+    driver: Any
+    if dialect_name in {"bigquery", "databricks"}:
+        driver = (
+            _CloudBeginAsyncDriverDouble(dialect_name, async_cursor=dialect_name == "databricks")
+            if is_async
+            else _CloudBeginSyncDriverDouble(dialect_name)
+        )
+    else:
+        driver = _CloudSpannerDriverDouble(dialect_name, is_async=is_async)
+
+    conn_cls: Any = {"sync": SyncDBAPIConnection, "async": AsyncDBAPIConnection}[mode]
+    conn = conn_cls(driver=driver, share_pool=False, autocommit=False)
+    try:
+        if mode == "sync":
+            if raise_error:
+                with pytest.raises(RuntimeError, match="boom"), conn:
+                    cur = conn.cursor()
+                    cur.execute("INSERT INTO events VALUES (1)")
+                    raise RuntimeError("boom")
+            else:
+                with conn:
+                    cur = conn.cursor()
+                    cur.execute("INSERT INTO events VALUES (1)")
+        else:
+            if raise_error:
+                with pytest.raises(RuntimeError, match="boom"):
+                    async with conn:
+                        cur = conn.cursor()
+                        await cur.execute("INSERT INTO events VALUES (1)")
+                        raise RuntimeError("boom")
+            else:
+                async with conn:
+                    cur = conn.cursor()
+                    await cur.execute("INSERT INTO events VALUES (1)")
+
+        expected_exit = "rollback" if raise_error else "commit"
+        assert driver.calls[-1] == (expected_exit, None)
+        assert conn._in_transaction is False
+    finally:
+        await settle(mode, conn.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("backend", ["databricks-rest", "spanner-readonly"])
+async def test_dbapi_cloud_unsupported_transaction_modes_raise_not_supported(
+    mode: Literal["sync", "async"],
+    backend: Literal["databricks-rest", "spanner-readonly"],
+) -> None:
+    """Verify stateless Databricks REST and read-only Spanner snapshots raise NotSupportedError cleanly."""
+    conn_cls: Any = {"sync": SyncDBAPIConnection, "async": AsyncDBAPIConnection}[mode]
+    if backend == "databricks-rest":
+        cfg = DatabricksConfig(
+            host="https://adb-12345.cloud.databricks.com",
+            http_path="/sql/1.0/warehouses/wh1",
+            token="test-token-placeholder",
+            protocol="rest",
+        )
+        client = _FakeRestDatabricksClient(is_async=mode == "async")
+        driver: Any = (
+            AsyncDatabricksDriver(cfg, client=cast("Any", client))
+            if mode == "async"
+            else SyncDatabricksDriver(cfg, client=cast("Any", client))
+        )
+        conn = conn_cls(driver=driver, share_pool=False, autocommit=False)
+        try:
+            with pytest.raises(NotSupportedError, match="stateless"):
+                await settle(mode, conn.begin())
+            assert conn._in_transaction is False
+            if mode == "sync":
+                with pytest.raises(NotSupportedError, match="stateless"):
+                    conn.cursor()
+            else:
+                cur = conn.cursor()
+                with pytest.raises(NotSupportedError, match="stateless"):
+                    await cur.execute("SELECT 1")
+            assert conn._in_transaction is False
+        finally:
+            await settle(mode, conn.close())
+        return
+
+    spanner_cfg = SpannerConfig(
+        project_id="my-project",
+        instance_id="my-instance",
+        database_id="my-db",
+        endpoint="http://127.0.0.1:9010",
+    )
+    spanner_driver: Any = AsyncSpannerDriver(spanner_cfg) if mode == "async" else SyncSpannerDriver(spanner_cfg)
+    spanner_conn = conn_cls(driver=spanner_driver, share_pool=False, autocommit=False)
+    try:
+        with pytest.raises(NotSupportedError, match="lazy_begin"):
+            spanner_conn.cursor(staleness=StalenessBound.exact_staleness(1000))
+        assert spanner_conn._in_transaction is False
+    finally:
+        await settle(mode, spanner_conn.close())
 
 
 def test_dbapi_module_connect_and_invalid_url_errors() -> None:
@@ -497,6 +953,11 @@ def test_sync_dbapi_sqlite_uses_native_driver_and_has_no_sqlite_conn() -> None:
             {"database_role": "reader"},
             {"database_role": "reader"},
         ),
+        (
+            "databricks://test-token-placeholder@adb-12345.cloud.databricks.com/main_cat/analytics?http_path=/sql/protocolv1/o/12345/0102-cluster",
+            {"catalog": "override_cat", "protocol": "thrift"},
+            {"catalog": "override_cat", "protocol": "thrift"},
+        ),
     ],
 )
 async def test_dbapi_connect_args_forwarding_and_validation(
@@ -528,7 +989,7 @@ async def test_dbapi_connect_args_forwarding_and_validation(
         async def close(self) -> None:
             return None
 
-    use_stub = not url.startswith(("sqlite", "bigquery", "spanner"))
+    use_stub = not url.startswith(("sqlite", "bigquery", "spanner", "databricks"))
     sync_kwargs: dict[str, Any] = {"share_pool": False, **overrides}
     async_kwargs: dict[str, Any] = {"share_pool": False, **overrides}
     if use_stub:
@@ -1600,3 +2061,154 @@ async def test_dbapi_close_ownership_of_built_driver(
 def test_dbapi_package_exception_names_are_native_classes(dbapi_name: str, native_name: str) -> None:
     """Verify each PEP 249 error name on vertebra.db.dbapi binds directly to the native vertebra._vertebra class."""
     assert getattr(vertebra_dbapi, dbapi_name) is getattr(vertebra_native, native_name)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_dbapi_begin_skips_driver_begin_when_lazy_transaction_already_open(mode: str) -> None:
+    """Sync and async DBAPI begin() syncs _in_transaction without nested begin() if driver.in_transaction is True."""
+
+    class _LazyTxDriver:
+        dialect = "spanner"
+
+        def __init__(self) -> None:
+            self.in_transaction = False
+            self.begin_calls = 0
+            self.commit_calls = 0
+            self.rollback_calls = 0
+
+        def cursor(self, *, lazy_begin: bool = False) -> Any:
+            if lazy_begin:
+                self.in_transaction = True
+            return object()
+
+        def begin(self) -> Any:
+            self.begin_calls += 1
+            if mode == "async":
+
+                async def _coro() -> None:
+                    raise AssertionError("driver.begin() must not be called when transaction is already open")
+
+                return _coro()
+            raise AssertionError("driver.begin() must not be called when transaction is already open")
+
+        def commit(self) -> Any:
+            self.commit_calls += 1
+            self.in_transaction = False
+            if mode == "async":
+
+                async def _coro() -> None:
+                    return None
+
+                return _coro()
+            return None
+
+        def rollback(self) -> Any:
+            self.rollback_calls += 1
+            self.in_transaction = False
+            if mode == "async":
+
+                async def _coro() -> None:
+                    return None
+
+                return _coro()
+            return None
+
+        def close(self) -> Any:
+            if mode == "async":
+
+                async def _coro() -> None:
+                    return None
+
+                return _coro()
+            return None
+
+    drv = _LazyTxDriver()
+    if mode == "sync":
+        conn = SyncDBAPIConnection("spanner://projects/p/instances/i/databases/d", driver=drv, share_pool=False)
+        try:
+            assert not conn.autocommit
+            _ = conn.cursor()
+            assert drv.in_transaction
+            before_in_tx = conn._in_transaction
+            conn.begin()
+            assert (before_in_tx, conn._in_transaction, drv.begin_calls) == (False, True, 0)
+        finally:
+            conn.close()
+        return
+
+    async_conn = AsyncDBAPIConnection("spanner://projects/p/instances/i/databases/d", driver=drv, share_pool=False)
+    try:
+        assert async_conn.autocommit is False
+        drv.in_transaction = True
+        await async_conn.begin()
+        assert async_conn._in_transaction is True
+        assert drv.begin_calls == 0
+    finally:
+        await async_conn.close()
+
+
+@pytest.mark.anyio
+async def test_deferred_begin_async_cursor_resets_stale_cursor_on_new_transaction() -> None:
+    """Reusing a _DeferredBeginAsyncCursor after commit() closes the stale native cursor and opens a new one."""
+
+    class _RawCursor:
+        def __init__(self, tx_id: int) -> None:
+            self.tx_id = tx_id
+            self.closed = False
+            self.executed: list[tuple[str, int]] = []
+
+        async def execute(self, sql: str) -> "_RawCursor":
+            self.executed.append((sql, self.tx_id))
+            return self
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class _BeginRoutedDriver:
+        dialect = "bigquery"
+
+        def __init__(self) -> None:
+            self.tx_seq = 0
+            self.in_transaction = False
+            self.created_cursors: list[_RawCursor] = []
+
+        def cursor(self, **_kwargs: Any) -> _RawCursor:
+            cur = _RawCursor(self.tx_seq)
+            self.created_cursors.append(cur)
+            return cur
+
+        async def begin(self) -> None:
+            self.tx_seq += 1
+            self.in_transaction = True
+
+        async def commit(self) -> None:
+            self.in_transaction = False
+
+        async def rollback(self) -> None:
+            self.in_transaction = False
+
+        async def close(self) -> None:
+            return None
+
+    drv = _BeginRoutedDriver()
+    conn = AsyncDBAPIConnection("bigquery://test-proj/test_ds", driver=drv, share_pool=False)
+    try:
+        assert conn.autocommit is False
+        cur = conn.cursor()
+        await cur.execute("SELECT 1")
+        assert len(drv.created_cursors) == 1
+        first_raw = drv.created_cursors[0]
+        assert first_raw.executed == [("SELECT 1", 1)]
+        closed_before = first_raw.closed
+
+        await conn.commit()
+        await cur.execute("SELECT 2")
+        assert (closed_before, first_raw.closed) == (False, True)
+        assert len(drv.created_cursors) == 2
+        second_raw = drv.created_cursors[1]
+        assert second_raw.executed == [("SELECT 2", 2)]
+        assert cur._cursor is second_raw
+        await cur.close()
+    finally:
+        await conn.close()

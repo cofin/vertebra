@@ -261,6 +261,7 @@ def agent_to_a2a(
     | None = None,
     tenant_header: str | None = "X-A2A-Tenant",
     agent_card_route_opt: Mapping[str, Any] | None = None,
+    enable_rest: bool = True,
     name: str | None = None,
     description: str = "",
 ) -> A2AService:
@@ -272,18 +273,22 @@ def agent_to_a2a(
     if base_url:
         normalized_path = "/" + path.strip("/")
         agent_url = f"{base_url.rstrip('/')}{normalized_path}"
-        supported_interfaces = (
+        interfaces = [
             AgentInterface(
                 url=agent_url,
                 protocol_binding="JSONRPC",
                 protocol_version="1.0",
             ),
-            AgentInterface(
-                url=agent_url,
-                protocol_binding="HTTP+JSON",
-                protocol_version="1.0",
-            ),
-        )
+        ]
+        if enable_rest:
+            interfaces.append(
+                AgentInterface(
+                    url=agent_url,
+                    protocol_binding="HTTP+JSON",
+                    protocol_version="1.0",
+                )
+            )
+        supported_interfaces = tuple(interfaces)
 
     card_name = name or agent.name
     card_desc = description or (agent.description if isinstance(agent, Agent) else "")
@@ -352,6 +357,7 @@ def agent_to_a2a(
         path=path,
         base_url=base_url,
         agent_card=card,
+        enable_rest=enable_rest,
         task_store=task_store,
         tenant_header=tenant_header,
         agent_card_route_opt=dict(agent_card_route_opt) if agent_card_route_opt is not None else {},

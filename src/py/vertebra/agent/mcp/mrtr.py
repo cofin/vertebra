@@ -23,21 +23,19 @@ from typing import (
     Protocol,
     TypeGuard,
     Union,
-    cast,
     get_args,
     get_origin,
     runtime_checkable,
 )
 from urllib.parse import urlsplit
 
-import anyio
 import msgspec
 from msgspec.inspect import is_struct_type
 
 from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext, current_agent_context
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
-from vertebra.typing import ImproperConfigurationError
+from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.utils.serializers import decode_json, encode_json_bytes, schema_components
 
 if TYPE_CHECKING:
@@ -248,44 +246,39 @@ class CacheMRTRStore:
         key_prefix: str = "vtb:mcp:mrtr:",
         clock: Callable[[], float] = time.time,
     ) -> None:
-        if getattr(store, "_l1", None) is not None:
-            msg = "CacheMRTRStore does not support tiered L1+L2 AsyncCacheStore; use a single-level atomic store"
-            raise ImproperConfigurationError(msg)
         self._store = store
-        self._key_prefix = key_prefix
+        self._relative_prefix = resolve_relative_key_prefix(self._store, key_prefix, owns_store=False)
         self._clock = clock
-        self._lock: anyio.Lock | None = None
-
-    def _get_lock(self) -> anyio.Lock:
-        if self._lock is None:
-            self._lock = anyio.Lock()
-        return self._lock
 
     async def issue(self, identifier: str, record: MCPContinuationRecord, ttl_seconds: float) -> bool:
         """Insert a continuation record only if absent with the requested TTL."""
-        key = f"{self._key_prefix}{identifier}"
+        record_key = f"{self._relative_prefix}{identifier}"
         payload = encode_json_bytes(record)
-        return bool(await maybe_await(self._store.add(key, payload, ttl=ttl_seconds)))
+        return bool(await maybe_await(self._store.add(record_key, payload, ttl=ttl_seconds)))
 
     async def consume(self, identifier: str) -> MCPContinuationRecord | None:
         """Atomically remove and return an unexpired continuation record, or None."""
-        key = f"{self._key_prefix}{identifier}"
-        getdel_fn = getattr(self._store, "getdel", None) or getattr(self._store, "pop", None)
-        if callable(getdel_fn):
-            raw = await maybe_await(getdel_fn(key))
-            if raw is None:
-                return None
-        else:
-            async with self._get_lock():
-                raw = await maybe_await(self._store.get(key))
-                if raw is None:
-                    return None
-                removed = await maybe_await(self._store.delete(key))
-                if not removed:
-                    return None
-        payload_raw = raw if isinstance(raw, (bytes, str)) else bytes(cast("Any", raw))
-        record = decode_json(payload_raw, type=MCPContinuationRecord)
-        return record if record.expires_at > self._clock() else None
+        record_key = f"{self._relative_prefix}{identifier}"
+        raw = await maybe_await(self._store.get(record_key))
+        if raw is None:
+            return None
+        record = decode_json(raw, type=MCPContinuationRecord)
+        remaining = record.expires_at - self._clock()
+        if remaining <= 0:
+            return None
+        claimed = bool(
+            await maybe_await(
+                self._store.add(
+                    f"{record_key}:consumed",
+                    b"1",
+                    ttl=max(1.0, remaining),
+                )
+            )
+        )
+        if not claimed:
+            return None
+        await maybe_await(self._store.delete(record_key))
+        return record
 
 
 def normalize_elicit_schema(

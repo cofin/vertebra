@@ -682,9 +682,11 @@ def test_duckdb_sync_driver_rich_binds_and_execute_on_select() -> None:
         rows = sync_driver.execute_tuples(select_sql)
         assert rows == [expected_row] * 3
         assert rows[0][0] == params[0]
-        assert rows[0][1].replace(tzinfo=None) == params[1]
+        assert rows[0][1] == params[1]
+        assert rows[0][1].tzinfo is None
         assert rows[0][2] == params[2]
-        assert str(rows[0][3]) == str(params[3])
+        assert isinstance(rows[0][3], uuid.UUID)
+        assert rows[0][3] == params[3]
         with sync_driver.select_to_arrow(
             "SELECT id FROM drv_rich WHERE d = ? AND dt = ? ORDER BY id", (params[0], params[2])
         ) as arrow:
@@ -757,14 +759,23 @@ async def test_duckdb_driver_single_call_counts_and_schema_hydration(mode: Liter
             "id": 1,
             "name": "a",
         }
-        assert counter.calls == ["fetch_dicts"]
+        assert counter.calls == ["fetch_point_dict"]
 
         counter.calls.clear()
         assert await settle(mode, driver.select_one_or_none("SELECT id, name FROM sc_drv WHERE id = ?", (2,))) == {
             "id": 2,
             "name": "b",
         }
-        assert counter.calls == ["fetch_dicts"]
+        assert counter.calls == ["fetch_point_dict"]
+
+        counter.calls.clear()
+        assert await settle(mode, driver.select_one_or_none("SELECT id, name FROM sc_drv WHERE id = ?", (99,))) is None
+        assert counter.calls == ["fetch_point_dict"]
+
+        counter.calls.clear()
+        with pytest.raises(NotFoundError):
+            await settle(mode, driver.select_one("SELECT id, name FROM sc_drv WHERE id = ?", (99,)))
+        assert counter.calls == ["fetch_point_dict"]
 
         counter.calls.clear()
         assert await settle(mode, driver.select_value("SELECT count(*) FROM sc_drv")) == 2
@@ -800,7 +811,7 @@ async def test_duckdb_driver_single_call_counts_and_schema_hydration(mode: Liter
         )
         assert typed_one == _SingleCallRow(id=1, name="a")
         assert isinstance(typed_one, _SingleCallRow)
-        assert counter.calls == ["fetch_rows"]
+        assert counter.calls == ["fetch_point_row"]
 
         counter.calls.clear()
         typed_opt = await settle(
@@ -813,7 +824,7 @@ async def test_duckdb_driver_single_call_counts_and_schema_hydration(mode: Liter
         )
         assert typed_opt == _SingleCallRow(id=2, name="b")
         assert isinstance(typed_opt, _SingleCallRow)
-        assert counter.calls == ["fetch_rows"]
+        assert counter.calls == ["fetch_point_row"]
 
         counter.calls.clear()
         assert (
@@ -827,7 +838,7 @@ async def test_duckdb_driver_single_call_counts_and_schema_hydration(mode: Liter
             )
             is None
         )
-        assert counter.calls == ["fetch_rows"]
+        assert counter.calls == ["fetch_point_row"]
 
         counter.calls.clear()
         with pytest.raises(NotFoundError):
@@ -835,7 +846,7 @@ async def test_duckdb_driver_single_call_counts_and_schema_hydration(mode: Liter
                 mode,
                 driver.select_one("SELECT id, name FROM sc_drv WHERE id = ?", (99,), schema_type=_SingleCallRow),
             )
-        assert counter.calls == ["fetch_rows"]
+        assert counter.calls == ["fetch_point_row"]
 
         counter.calls.clear()
         assert await settle(mode, driver.select_with_total("SELECT id, name FROM sc_drv ORDER BY id")) == (
@@ -1091,6 +1102,8 @@ async def test_duckdb_bind_client_direct_plain_and_secret_wrapped_slots() -> Non
         assert async_client is not None
 
         assert sync_plain._fetch_dicts == sync_client.fetch_dicts
+        assert sync_plain._fetch_point_dict == sync_client.fetch_point_dict
+        assert sync_plain._fetch_point_row == sync_client.fetch_point_row
         assert sync_plain._fetch_rows == sync_client.fetch_rows
         assert sync_plain._fetch_value == sync_client.fetch_value
         assert sync_plain._run_dml == sync_client.execute_dml
@@ -1100,6 +1113,8 @@ async def test_duckdb_bind_client_direct_plain_and_secret_wrapped_slots() -> Non
         assert sync_plain._open_cursor == sync_client.cursor
 
         assert async_plain._fetch_dicts == async_client.fetch_dicts
+        assert async_plain._fetch_point_dict == async_client.fetch_point_dict
+        assert async_plain._fetch_point_row == async_client.fetch_point_row
         assert async_plain._fetch_rows == async_client.fetch_rows
         assert async_plain._fetch_value == async_client.fetch_value
         assert async_plain._run_dml == async_client.execute_dml
@@ -1110,11 +1125,15 @@ async def test_duckdb_bind_client_direct_plain_and_secret_wrapped_slots() -> Non
         sync_plain.close()
         await async_plain.close()
 
+    assert sync_plain._fetch_point_dict is duckdb_base_mod._raise_closed
+    assert sync_plain._fetch_point_row is duckdb_base_mod._raise_closed
     assert sync_plain._run_dml is duckdb_base_mod._raise_closed
     assert sync_plain._select_to_arrow is duckdb_base_mod._raise_closed
     assert sync_plain._stream_arrow_batches is duckdb_base_mod._raise_closed
     assert sync_plain._load_from_arrow is duckdb_base_mod._raise_closed
     assert sync_plain._open_cursor is duckdb_base_mod._raise_closed
+    assert async_plain._fetch_point_dict is duckdb_base_mod._raise_closed
+    assert async_plain._fetch_point_row is duckdb_base_mod._raise_closed
     assert async_plain._run_dml is duckdb_base_mod._raise_closed
     assert async_plain._select_to_arrow is duckdb_base_mod._raise_closed
     assert async_plain._stream_arrow_batches is duckdb_base_mod._raise_closed
@@ -1130,7 +1149,16 @@ async def test_duckdb_bind_client_direct_plain_and_secret_wrapped_slots() -> Non
     try:
         assert sync_sec._client is not None
         assert async_sec._client is not None
+        assert sync_sec._fetch_point_dict != sync_sec._client.fetch_point_dict
+        assert sync_sec._fetch_point_row != sync_sec._client.fetch_point_row
         assert sync_sec._run_dml != sync_sec._client.execute_dml
+        assert sync_sec._select_to_arrow != sync_sec._client.select_to_arrow
+        assert sync_sec._stream_arrow_batches != sync_sec._client.stream_arrow_batches
+        assert sync_sec._load_from_arrow != sync_sec._client.load_from_arrow
+        assert sync_sec._open_cursor != sync_sec._client.cursor
+        assert async_sec._fetch_point_dict != async_sec._client.fetch_point_dict
+        assert async_sec._fetch_point_row != async_sec._client.fetch_point_row
+        assert async_sec._run_dml != async_sec._client.execute_dml
         assert sync_sec._select_to_arrow != sync_sec._client.select_to_arrow
         assert sync_sec._stream_arrow_batches != sync_sec._client.stream_arrow_batches
         assert sync_sec._load_from_arrow != sync_sec._client.load_from_arrow
@@ -1772,3 +1800,403 @@ def test_duckdb_native_pool_rejects_invalid_options(
     """Invalid min_connections or pool_recycle_seconds values raise InterfaceError."""
     with pytest.raises(InterfaceError):
         client_cls(":memory:", **kwargs)
+
+
+class _TypedRow(msgspec.Struct):
+    v: Any
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("sql", "expected", "expected_type", "expected_tz"),
+    [
+        (
+            "SELECT TIMESTAMP '2024-05-06 07:08:09.123456' AS v",
+            datetime.datetime(2024, 5, 6, 7, 8, 9, 123456),
+            datetime.datetime,
+            None,
+        ),
+        (
+            "SELECT CAST('2024-05-06 07:08:09' AS TIMESTAMP_S) AS v",
+            datetime.datetime(2024, 5, 6, 7, 8, 9),
+            datetime.datetime,
+            None,
+        ),
+        (
+            "SELECT CAST('2024-05-06 07:08:09.123' AS TIMESTAMP_MS) AS v",
+            datetime.datetime(2024, 5, 6, 7, 8, 9, 123000),
+            datetime.datetime,
+            None,
+        ),
+        (
+            "SELECT CAST('2024-05-06 07:08:09.123456789' AS TIMESTAMP_NS) AS v",
+            datetime.datetime(2024, 5, 6, 7, 8, 9, 123456),
+            datetime.datetime,
+            None,
+        ),
+        (
+            "SELECT TIMESTAMPTZ '2024-05-06 07:08:09.123456+00' AS v",
+            datetime.datetime(2024, 5, 6, 7, 8, 9, 123456, tzinfo=datetime.UTC),
+            datetime.datetime,
+            datetime.UTC,
+        ),
+        (
+            "SELECT TIMESTAMP '1969-12-31 23:59:59.123456' AS v",
+            datetime.datetime(1969, 12, 31, 23, 59, 59, 123456),
+            datetime.datetime,
+            None,
+        ),
+        (
+            "SELECT CAST('1969-12-31 23:59:59.123456789' AS TIMESTAMP_NS) AS v",
+            datetime.datetime(1969, 12, 31, 23, 59, 59, 123456),
+            datetime.datetime,
+            None,
+        ),
+        (
+            "SELECT '12345678-1234-5678-1234-567812345678'::UUID AS v",
+            uuid.UUID("12345678-1234-5678-1234-567812345678"),
+            uuid.UUID,
+            None,
+        ),
+    ],
+    ids=[
+        "timestamp",
+        "timestamp_s",
+        "timestamp_ms",
+        "timestamp_ns",
+        "timestamptz",
+        "pre_1970_timestamp",
+        "pre_1970_timestamp_ns",
+        "uuid",
+    ],
+)
+async def test_duckdb_driver_timestamp_units_and_uuid_roundtrip(
+    mode: Literal["sync", "async"],
+    sql: str,
+    expected: datetime.datetime | uuid.UUID,
+    expected_type: type[Any],
+    expected_tz: datetime.tzinfo | None,
+) -> None:
+    """Sync and async drivers return exact `datetime` and `uuid.UUID` values across query methods."""
+    driver: Any = SyncDuckDBDriver() if mode == "sync" else AsyncDuckDBDriver()
+    try:
+        rows = await settle(mode, driver.select(sql))
+        one = await settle(mode, driver.select_one(sql))
+        scalar = await settle(mode, driver.select_value(sql))
+        tuples = await settle(mode, driver.execute_tuples(sql))
+        structs = await settle(mode, driver.fetch_structs(sql, None, _TypedRow))
+        for val in (rows[0]["v"], one["v"], scalar, tuples[0][0], structs[0].v):
+            assert isinstance(val, expected_type)
+            assert val == expected
+            if isinstance(val, datetime.datetime):
+                assert val.tzinfo is expected_tz
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("http_code", [401, 403])
+@pytest.mark.parametrize("failures_before_success", [1, 2])
+async def test_duckdb_driver_retries_once_after_401_or_403_secret_refresh(
+    mode: Literal["sync", "async"],
+    http_code: int,
+    failures_before_success: int,
+) -> None:
+    """Transient 401/403 errors refresh dynamic secrets and succeed on the single retry; persistent errors raise."""
+    recorder = _RecordingSecretProvider()
+    seen_generations: list[int] = []
+
+    class _SyncTransientClient:
+        def __init__(self, inner: SyncDuckDBClient) -> None:
+            self._inner = inner
+            self.attempts = 0
+
+        def __getattr__(self, name: str) -> Any:
+            method = getattr(self._inner, name)
+            if not name.startswith("fetch_") and name not in {"execute_dml", "execute_many"}:
+                return method
+
+            def _call(*args: Any, **kwargs: Any) -> Any:
+                self.attempts += 1
+                seen_generations.append(recorder.generation)
+                if self.attempts <= failures_before_success:
+                    msg = f"HTTP Error: rejected (HTTP {http_code})"
+                    raise RuntimeError(msg)
+                return method(*args, **kwargs)
+
+            return _call
+
+        def close(self) -> None:
+            self._inner.close()
+
+    class _AsyncTransientClient:
+        def __init__(self, inner: AsyncDuckDBClient) -> None:
+            self._inner = inner
+            self.attempts = 0
+
+        def __getattr__(self, name: str) -> Any:
+            method = getattr(self._inner, name)
+            if not name.startswith("fetch_") and name not in {"execute_dml", "execute_many"}:
+                return method
+
+            async def _call(*args: Any, **kwargs: Any) -> Any:
+                self.attempts += 1
+                seen_generations.append(recorder.generation)
+                if self.attempts <= failures_before_success:
+                    msg = f"HTTP Error: rejected (HTTP {http_code})"
+                    raise RuntimeError(msg)
+                return await method(*args, **kwargs)
+
+            return _call
+
+        async def close(self) -> None:
+            await self._inner.close()
+
+    secret = DuckDBSecretConfig(name=f"{mode}_retry_{http_code}", secret_type="http", value_provider=recorder)
+    proxy: Any = (
+        _SyncTransientClient(SyncDuckDBClient(":memory:"))
+        if mode == "sync"
+        else _AsyncTransientClient(AsyncDuckDBClient(":memory:"))
+    )
+    driver: Any = (
+        SyncDuckDBDriver(DuckDBConfig(secrets=(secret,)), _client=proxy)
+        if mode == "sync"
+        else AsyncDuckDBDriver(DuckDBConfig(secrets=(secret,)), _client=proxy)
+    )
+    try:
+        await settle(mode, driver.connect())
+        assert recorder.calls == 1
+        if failures_before_success == 1:
+            result = await settle(mode, driver.select("SELECT 42 AS answer"))
+            assert result == [{"answer": 42}]
+        else:
+            with pytest.raises(RuntimeError, match=f"HTTP {http_code}"):
+                await settle(mode, driver.select("SELECT 42 AS answer"))
+        assert proxy.attempts == 2
+        assert seen_generations == [1, 2]
+        assert recorder.invalidated == [1]
+        assert recorder.calls == 2
+        assert recorder.generation == 2
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_driver_bound_point_select_hits_misses_and_types(mode: Literal["sync", "async"]) -> None:
+    """Bound `select_one`, `select_one_or_none`, and `select_value` match hit/miss semantics across dict and typed rows."""
+    driver: Any = SyncDuckDBDriver() if mode == "sync" else AsyncDuckDBDriver()
+    try:
+        await settle(mode, driver.execute("CREATE TABLE pt_drv (id INTEGER, name VARCHAR)"))
+        await settle(mode, driver.execute_dml("INSERT INTO pt_drv VALUES (?, ?), (?, ?)", (1, "alpha", 2, None)))
+
+        assert await settle(mode, driver.select_one("SELECT id, name FROM pt_drv WHERE id = ?", (1,))) == {
+            "id": 1,
+            "name": "alpha",
+        }
+        assert await settle(
+            mode, driver.select_one("SELECT id, name FROM pt_drv WHERE id = :id", {"id": 2}, schema_type=dict)
+        ) == {"id": 2, "name": None}
+        assert await settle(
+            mode,
+            driver.select_one("SELECT id, name FROM pt_drv WHERE id = ?", (1,), schema_type=_SingleCallRow),
+        ) == _SingleCallRow(id=1, name="alpha")
+
+        assert await settle(
+            mode, driver.select_one_or_none("SELECT id, name FROM pt_drv WHERE id = :id", {"id": 1})
+        ) == {"id": 1, "name": "alpha"}
+        assert await settle(
+            mode,
+            driver.select_one_or_none("SELECT id, name FROM pt_drv WHERE id = ?", (1,), schema_type=_SingleCallRow),
+        ) == _SingleCallRow(id=1, name="alpha")
+        assert await settle(mode, driver.select_one_or_none("SELECT id, name FROM pt_drv WHERE id = ?", (99,))) is None
+        assert (
+            await settle(
+                mode,
+                driver.select_one_or_none(
+                    "SELECT id, name FROM pt_drv WHERE id = ?",
+                    (99,),
+                    schema_type=_SingleCallRow,
+                ),
+            )
+            is None
+        )
+
+        with pytest.raises(NotFoundError, match="Query returned no rows"):
+            await settle(mode, driver.select_one("SELECT id, name FROM pt_drv WHERE id = ?", (99,)))
+        with pytest.raises(NotFoundError, match="Query returned no rows"):
+            await settle(
+                mode,
+                driver.select_one("SELECT id, name FROM pt_drv WHERE id = ?", (99,), schema_type=_SingleCallRow),
+            )
+
+        assert await settle(mode, driver.select_value("SELECT name FROM pt_drv WHERE id = ?", (1,))) == "alpha"
+        assert await settle(mode, driver.select_value("SELECT name FROM pt_drv WHERE id = :id", {"id": 2})) is None
+        with pytest.raises(NotFoundError):
+            await settle(mode, driver.select_value("SELECT name FROM pt_drv WHERE id = ?", (99,)))
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("http_code", [401, 403])
+@pytest.mark.parametrize("include_point_methods", [True, False])
+async def test_duckdb_driver_point_select_fallback_and_secret_retry(
+    mode: Literal["sync", "async"],
+    http_code: int,
+    include_point_methods: bool,
+) -> None:
+    """Point-select calls support custom `_client` fallback and single 401/403 dynamic-secret retry."""
+    recorder = _RecordingSecretProvider()
+    method_calls: list[str] = []
+
+    class _PointFaultSyncClient(_FaultInjectingSyncClient):
+        def __init__(self, inner: SyncDuckDBClient) -> None:
+            super().__init__(inner)
+            self.fail_next = False
+
+        def __getattr__(self, name: str) -> Any:
+            if not include_point_methods and name in {"fetch_point_dict", "fetch_point_row"}:
+                raise AttributeError(name)
+            method = getattr(self._inner, name)
+            if not name.startswith("fetch_") and name not in {"execute_dml", "execute_many"}:
+                return method
+
+            def query(*args: Any, **kwargs: Any) -> Any:
+                method_calls.append(name)
+                if self.fail_next:
+                    self.fail_next = False
+                    msg = f"HTTP Error: rejected (HTTP {http_code})"
+                    raise RuntimeError(msg)
+                return method(*args, **kwargs)
+
+            return query
+
+    class _PointFaultAsyncClient(_FaultInjectingAsyncClient):
+        def __init__(self, inner: AsyncDuckDBClient) -> None:
+            super().__init__(inner)
+            self.fail_next = False
+
+        def __getattr__(self, name: str) -> Any:
+            if not include_point_methods and name in {"fetch_point_dict", "fetch_point_row"}:
+                raise AttributeError(name)
+            method = getattr(self._inner, name)
+            if not name.startswith("fetch_") and name not in {"execute_dml", "execute_many"}:
+                return method
+
+            async def query(*args: Any, **kwargs: Any) -> Any:
+                method_calls.append(name)
+                if self.fail_next:
+                    self.fail_next = False
+                    msg = f"HTTP Error: rejected (HTTP {http_code})"
+                    raise RuntimeError(msg)
+                return await method(*args, **kwargs)
+
+            return query
+
+    secret = DuckDBSecretConfig(
+        name=f"{mode}_pt_{http_code}_{include_point_methods}",
+        secret_type="http",
+        value_provider=recorder,
+    )
+    proxy: Any = (
+        _PointFaultSyncClient(SyncDuckDBClient(":memory:"))
+        if mode == "sync"
+        else _PointFaultAsyncClient(AsyncDuckDBClient(":memory:"))
+    )
+    driver: Any = (
+        SyncDuckDBDriver(DuckDBConfig(secrets=(secret,)), _client=proxy)
+        if mode == "sync"
+        else AsyncDuckDBDriver(DuckDBConfig(secrets=(secret,)), _client=proxy)
+    )
+    expected_dict_method = "fetch_point_dict" if include_point_methods else "fetch_dicts"
+    expected_row_method = "fetch_point_row" if include_point_methods else "fetch_rows"
+    try:
+        await settle(mode, driver.connect())
+        assert (driver._fetch_point_dict == driver._fallback_fetch_point_dict) is (not include_point_methods)
+        assert (driver._fetch_point_row == driver._fallback_fetch_point_row) is (not include_point_methods)
+        await settle(mode, driver.execute("CREATE TABLE pt_retry (id INTEGER, name VARCHAR)"))
+        await settle(mode, driver.execute_dml("INSERT INTO pt_retry VALUES (?, ?)", (1, "ok")))
+
+        method_calls.clear()
+        proxy.fail_next = True
+        assert await settle(mode, driver.select_one("SELECT id, name FROM pt_retry WHERE id = ?", (1,))) == {
+            "id": 1,
+            "name": "ok",
+        }
+        assert method_calls == [expected_dict_method, expected_dict_method]
+        assert recorder.generation == 2
+
+        method_calls.clear()
+        proxy.fail_next = True
+        assert await settle(
+            mode,
+            driver.select_one_or_none("SELECT id, name FROM pt_retry WHERE id = ?", (1,), schema_type=_SingleCallRow),
+        ) == _SingleCallRow(id=1, name="ok")
+        assert method_calls == [expected_row_method, expected_row_method]
+        assert recorder.generation == 3
+
+        method_calls.clear()
+        proxy.fail_next = True
+        assert await settle(mode, driver.select_value("SELECT name FROM pt_retry WHERE id = ?", (1,))) == "ok"
+        assert method_calls == ["fetch_value", "fetch_value"]
+        assert recorder.generation == 4
+
+        method_calls.clear()
+        assert (
+            await settle(mode, driver.select_one_or_none("SELECT id, name FROM pt_retry WHERE id = ?", (99,))) is None
+        )
+        assert method_calls == [expected_dict_method]
+        with pytest.raises(NotFoundError, match="Query returned no rows"):
+            await settle(mode, driver.select_one("SELECT id, name FROM pt_retry WHERE id = ?", (99,)))
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_select_one_decodes_json_with_schema_type(mode: Literal["sync", "async"]) -> None:
+    """Point-select fast path (`select_one` / `select_one_or_none`) decodes JSON columns for `schema_type`."""
+
+    class _JsonDocRow(msgspec.Struct):
+        id: int
+        payload: dict[str, Any] | None
+
+    driver: Any = SyncDuckDBDriver() if mode == "sync" else AsyncDuckDBDriver()
+    try:
+        await settle(mode, driver.execute("CREATE TABLE pt_json_docs (id INTEGER, payload JSON)"))
+        await settle(
+            mode, driver.execute_dml("INSERT INTO pt_json_docs VALUES (?, ?)", (1, '{"tags": ["a", "b"], "n": 2}'))
+        )
+        await settle(mode, driver.execute_dml("INSERT INTO pt_json_docs VALUES (?, ?)", (2, None)))
+
+        one = await settle(
+            mode,
+            driver.select_one("SELECT id, payload FROM pt_json_docs WHERE id = ?", (1,), schema_type=_JsonDocRow),
+        )
+        assert one == _JsonDocRow(id=1, payload={"tags": ["a", "b"], "n": 2})
+
+        opt_hit = await settle(
+            mode,
+            driver.select_one_or_none(
+                "SELECT id, payload FROM pt_json_docs WHERE id = ?",
+                (2,),
+                schema_type=_JsonDocRow,
+            ),
+        )
+        assert opt_hit == _JsonDocRow(id=2, payload=None)
+
+        opt_miss = await settle(
+            mode,
+            driver.select_one_or_none(
+                "SELECT id, payload FROM pt_json_docs WHERE id = ?",
+                (99,),
+                schema_type=_JsonDocRow,
+            ),
+        )
+        assert opt_miss is None
+    finally:
+        await settle(mode, driver.close())

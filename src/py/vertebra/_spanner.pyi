@@ -104,8 +104,12 @@ class SyncSpannerCursor:
         """Return up to `size` buffered row tuples, defaulting to `arraysize`."""
     def fetchall(self) -> list[tuple[Any, ...]]:
         """Return all remaining buffered row tuples."""
+    def commit(self) -> None:
+        """Commit the cursor's owned lazy transaction, or no-op if no statements ran."""
+    def rollback(self) -> None:
+        """Roll back the cursor's owned lazy transaction, or no-op if no statements ran."""
     def close(self) -> None:
-        """Close the cursor idempotently and release buffered rows."""
+        """Close the cursor, rolling back any active owned transaction, and release buffered rows."""
     def __enter__(self) -> SyncSpannerCursor:
         """Enter a context manager block returning this cursor."""
     def __exit__(
@@ -153,8 +157,12 @@ class AsyncSpannerCursor:
         """Return up to `size` buffered row tuples asynchronously, defaulting to `arraysize`."""
     def fetchall(self) -> Awaitable[list[tuple[Any, ...]]]:
         """Return all remaining buffered row tuples asynchronously."""
+    def commit(self) -> Awaitable[None]:
+        """Commit the cursor's owned lazy transaction asynchronously, or no-op if no statements ran."""
+    def rollback(self) -> Awaitable[None]:
+        """Roll back the cursor's owned lazy transaction asynchronously, or no-op if no statements ran."""
     def close(self) -> Awaitable[None]:
-        """Close the cursor idempotently and release buffered rows asynchronously."""
+        """Close the cursor asynchronously, rolling back any active owned transaction, and release rows."""
 
 @final
 class SyncSpannerReadWriteTransaction:
@@ -366,6 +374,7 @@ class SyncSpannerClient:
         previous_transaction_id: bytes | None = None,
         exclude_txn_from_change_streams: bool = False,
         max_commit_delay_ms: int | None = None,
+        lazy_begin: bool = False,
     ) -> SyncSpannerReadWriteTransaction:
         """Open a stateful synchronous interactive ReadWrite transaction handle."""
     def cursor(
@@ -508,8 +517,17 @@ class AsyncSpannerClient:
         previous_transaction_id: bytes | None = None,
         exclude_txn_from_change_streams: bool = False,
         max_commit_delay_ms: int | None = None,
+        lazy_begin: bool = False,
     ) -> Awaitable[AsyncSpannerReadWriteTransaction]:
         """Open a stateful asynchronous interactive ReadWrite transaction handle."""
+    def lazy_read_write_transaction(
+        self,
+        transaction_tag: str | None = None,
+        previous_transaction_id: bytes | None = None,
+        exclude_txn_from_change_streams: bool = False,
+        max_commit_delay_ms: int | None = None,
+    ) -> AsyncSpannerReadWriteTransaction:
+        """Create a stateful asynchronous lazy ReadWrite transaction handle without network I/O."""
     def cursor(
         self,
         *,

@@ -307,18 +307,22 @@ pub(super) fn try_submit_native_special<'py>(
     request_id: u64,
     default_status: u16,
     raw: &Bound<'py, PyAny>,
+    error_meta: Option<(&str, &str)>,
 ) -> PyResult<SpecialOutcome<'py>> {
     match try_submit_native_special_checked(py, request_id, default_status, raw) {
         Ok(outcome) => Ok(outcome),
         Err(SpecialSubmitError::BeforeSubmit(err)) => Err(err),
         Err(SpecialSubmitError::AfterSubmit(err)) => {
+            let (method, path) =
+                error_meta.map_or((None, None), |(method, path)| (Some(method), Some(path)));
             log_app_exception(
                 py,
                 "Native",
                 &err,
                 AppExceptionContext {
+                    method,
+                    path,
                     request_id: Some(request_id),
-                    ..AppExceptionContext::default()
                 },
             );
             Ok(SpecialOutcome::SubmittedInline)
@@ -546,10 +550,56 @@ pub(crate) enum ProtocolFinalizer {
         raw_header: Option<Py<PyBytes>>,
         content_type: Option<Py<PyAny>>,
     },
-    StreamDone,
+    StreamDone {
+        request_id: Option<u64>,
+        method: Option<Cow<'static, str>>,
+        path: Option<String>,
+    },
 }
 
 impl ProtocolFinalizer {
+    pub(super) fn into_stream_done(self, py: Python<'_>) -> Self {
+        match self {
+            Self::Asgi(proto) => {
+                let (method, path, request_id) = proto.bind(py).get().error_context();
+                Self::StreamDone {
+                    request_id: Some(request_id),
+                    method: method.map(|m| Cow::Owned(m.to_owned())),
+                    path: path.map(str::to_owned),
+                }
+            }
+            Self::Rsgi(proto) => {
+                let (method, path, request_id) = proto.bind(py).get().error_context();
+                Self::StreamDone {
+                    request_id: Some(request_id),
+                    method: method.map(|m| Cow::Owned(m.to_owned())),
+                    path: path.map(str::to_owned),
+                }
+            }
+            Self::Native {
+                request_id,
+                error_meta,
+                ..
+            } => {
+                let (method, path) = error_meta.map_or((None, None), |(m, p)| (Some(m), Some(p)));
+                Self::StreamDone {
+                    request_id: Some(request_id),
+                    method,
+                    path,
+                }
+            }
+            Self::StreamDone {
+                request_id,
+                method,
+                path,
+            } => Self::StreamDone {
+                request_id,
+                method,
+                path,
+            },
+        }
+    }
+
     pub(super) fn on_return(
         &self,
         py: Python<'_>,
@@ -564,7 +614,7 @@ impl ProtocolFinalizer {
                 proto.bind(py).get().finalize_async_return(py)?;
                 Ok(None)
             }
-            Self::StreamDone => Ok(None),
+            Self::StreamDone { .. } => Ok(None),
             Self::Native {
                 request_id,
                 default_status,
@@ -684,7 +734,15 @@ impl ProtocolFinalizer {
                 request_id: Some(*request_id),
                 ..AppExceptionContext::default()
             },
-            Self::StreamDone => AppExceptionContext::default(),
+            Self::StreamDone {
+                request_id,
+                method,
+                path,
+            } => AppExceptionContext {
+                method: method.as_deref(),
+                path: path.as_deref(),
+                request_id: *request_id,
+            },
         };
         log_app_exception(py, protocol_label, err, ctx);
     }
@@ -696,7 +754,7 @@ impl ProtocolFinalizer {
                 .get()
                 .finalize_async_error_status(py, is_payload_too_large(py, err)),
             Self::Rsgi(proto) => proto.bind(py).get().finalize_async_error(py),
-            Self::StreamDone => Ok(()),
+            Self::StreamDone { .. } => Ok(()),
             Self::Native {
                 request_id,
                 error_meta,
@@ -833,7 +891,7 @@ mod tests {
                 ),
             ] {
                 assert!(matches!(
-                    try_submit_native_special(py, 101, 201, &raw).unwrap(),
+                    try_submit_native_special(py, 101, 201, &raw, None).unwrap(),
                     SpecialOutcome::NotSpecial
                 ));
                 let response =
@@ -898,7 +956,8 @@ def make_unserializable():
             .expect("compile helper module");
 
             let order = helper.getattr("make_order").unwrap().call0().unwrap();
-            let outcome = try_submit_native_special(py, 101, 200, &order).expect("order special");
+            let outcome =
+                try_submit_native_special(py, 101, 200, &order, None).expect("order special");
             assert!(matches!(outcome, SpecialOutcome::NotSpecial));
 
             let flushed_order = prepare_native_flushed_response(py, 101, 200, &order, None, None)
@@ -920,7 +979,7 @@ def make_unserializable():
 
             let rich = helper.getattr("make_rich").unwrap().call0().unwrap();
             let rich_outcome =
-                try_submit_native_special(py, 102, 200, &rich).expect("rich special");
+                try_submit_native_special(py, 102, 200, &rich, None).expect("rich special");
             assert!(matches!(rich_outcome, SpecialOutcome::NotSpecial));
 
             let flushed_rich = prepare_native_flushed_response(py, 102, 200, &rich, None, None)
@@ -942,7 +1001,7 @@ def make_unserializable():
                 .call0()
                 .unwrap();
             let iter_outcome =
-                try_submit_native_special(py, 103, 200, &iter_struct).expect("iter struct");
+                try_submit_native_special(py, 103, 200, &iter_struct, None).expect("iter struct");
             assert!(matches!(iter_outcome, SpecialOutcome::NotSpecial));
 
             let bad = helper
@@ -1371,8 +1430,8 @@ def make_memoryview():
                 .get_type::<crate::sse::TopicSubscription>()
                 .call1(("events",))
                 .expect("TopicSubscription");
-            let outcome =
-                try_submit_native_special(py, 501, 202, &sub).expect("submit TopicSubscription");
+            let outcome = try_submit_native_special(py, 501, 202, &sub, None)
+                .expect("submit TopicSubscription");
             assert!(matches!(outcome, SpecialOutcome::SubmittedInline));
             let frames = captured.lock().unwrap();
             assert_eq!(frames.len(), 1);
@@ -1474,6 +1533,101 @@ def make_valid_items():
                 b"\x0ccontent-type\x19\x00text/plain; charset=utf-8"
             );
             assert_eq!(sent[5].body.as_ref(), b"");
+        });
+    }
+
+    #[test]
+    fn protocol_finalizer_into_stream_done_preserves_request_context_and_logs() {
+        Python::attach(|py| {
+            crate::ensure_embedded_vertebra_module(py);
+            let helper = PyModule::from_code(
+                py,
+                c_str!(
+                    r#"
+import logging
+
+class CaptureHandler(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+"#
+                ),
+                c_str!("test_stream_done_log.py"),
+                c_str!("test_stream_done_log"),
+            )
+            .expect("compile log capture helper");
+
+            let logging = py.import("logging").expect("logging");
+            let logger = logging
+                .call_method1("getLogger", ("vertebra.server",))
+                .expect("logger");
+            let handler = helper
+                .getattr("CaptureHandler")
+                .unwrap()
+                .call0()
+                .expect("handler");
+            logger.call_method1("addHandler", (&handler,)).unwrap();
+
+            let res = (|| -> PyResult<()> {
+                let native_with_meta = ProtocolFinalizer::Native {
+                    request_id: 707,
+                    default_status: 200,
+                    error_meta: Some((Cow::Borrowed("POST"), "/stream".to_owned())),
+                    raw_header: None,
+                    content_type: None,
+                };
+                let stream_done = native_with_meta.into_stream_done(py);
+                assert!(matches!(
+                    stream_done,
+                    ProtocolFinalizer::StreamDone {
+                        request_id: Some(707),
+                        method: Some(ref m),
+                        path: Some(ref p),
+                    } if m == "POST" && p == "/stream"
+                ));
+
+                let err = pyo3::exceptions::PyRuntimeError::new_err("stream boom");
+                stream_done.log_error(py, "ResponseStream", &err);
+
+                let records = handler.getattr("records")?;
+                assert_eq!(records.len()?, 1);
+                let rec = records.get_item(0)?;
+                let msg = rec.call_method0("getMessage")?.extract::<String>()?;
+                assert!(msg.contains("ResponseStream"));
+                assert!(msg.contains("POST /stream"));
+                assert!(msg.contains("request_id=707"));
+                assert!(msg.contains("stream boom"));
+                assert_eq!(
+                    rec.getattr("protocol")?.extract::<String>()?,
+                    "ResponseStream"
+                );
+                assert_eq!(rec.getattr("method")?.extract::<String>()?, "POST");
+                assert_eq!(rec.getattr("path")?.extract::<String>()?, "/stream");
+                assert_eq!(rec.getattr("request_id")?.extract::<u64>()?, 707);
+
+                let native_no_meta = ProtocolFinalizer::Native {
+                    request_id: 708,
+                    default_status: 200,
+                    error_meta: None,
+                    raw_header: None,
+                    content_type: None,
+                };
+                assert!(matches!(
+                    native_no_meta.into_stream_done(py),
+                    ProtocolFinalizer::StreamDone {
+                        request_id: Some(708),
+                        method: None,
+                        path: None,
+                    }
+                ));
+                Ok(())
+            })();
+
+            let _ = logger.call_method1("removeHandler", (&handler,));
+            res.expect("stream_done log verification");
         });
     }
 }

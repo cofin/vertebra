@@ -1,9 +1,11 @@
 """Unit tests for Workflow DAG execution, LiveState deltas, and checkpoint resumption."""
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
+import anyio
 import msgspec
 import pytest
 
@@ -26,7 +28,7 @@ from vertebra.agent import (
     WorkflowStep,
     WorkflowStepResult,
 )
-from vertebra.agent.workflow_store import MemoryWorkflowCheckpointStore
+from vertebra.agent.workflow_store import MemoryWorkflowCheckpointStore, StoredCheckpoint
 from vertebra.framework.realtime.live import LiveStateRoom
 
 
@@ -307,3 +309,362 @@ async def test_workflow_reconcile_plan_normalizes_recovered_outputs(
     if isinstance(source_output, _WorkflowPayload):
         normalized["nested"]["items"].append(99)
         assert source_output.nested["items"] == [3, 4]
+
+
+class _FailingCasStore:
+    """Checkpoint store wrapper that fails compare-and-swap updates after insert."""
+
+    def __init__(self, *, fail_updates_remaining: int | None = None) -> None:
+        self.inner = MemoryWorkflowCheckpointStore()
+        self.fail_updates_remaining = fail_updates_remaining
+        self.swap_attempts = 0
+        self.pruned_ages: list[float] = []
+
+    async def load(self, owner_id: str, run_id: str) -> StoredCheckpoint | None:
+        return await self.inner.load(owner_id, run_id)
+
+    async def compare_and_swap(
+        self,
+        owner_id: str,
+        run_id: str,
+        expected_revision: int | None,
+        state: bytes,
+        outputs: Mapping[str, bytes] | None = None,
+        plan: bytes | None = None,
+    ) -> bool:
+        self.swap_attempts += 1
+        if expected_revision is not None and (self.fail_updates_remaining is None or self.fail_updates_remaining > 0):
+            if self.fail_updates_remaining is not None:
+                self.fail_updates_remaining -= 1
+            return False
+        return await self.inner.compare_and_swap(owner_id, run_id, expected_revision, state, outputs, plan)
+
+    async def prune_expired(self, *, max_age_seconds: float, now_ms: int | None = None) -> int:
+        self.pruned_ages.append(max_age_seconds)
+        return await self.inner.prune_expired(max_age_seconds=max_age_seconds, now_ms=now_ms)
+
+
+class _BrokenPruneStore(MemoryWorkflowCheckpointStore):
+    """Store whose best-effort prune_expired raises an error."""
+
+    async def prune_expired(self, *, max_age_seconds: float, now_ms: int | None = None) -> int:
+        raise OSError("prune unavailable")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["run", "resume_run"])
+async def test_workflow_engine_run_timeout_raises_for_imperative_runs(mode: str) -> None:
+    """WorkflowEngine.run_timeout_seconds enforces an overall TimeoutError on run and resume_run."""
+
+    async def slow_step(ctx: WorkflowContext) -> str:
+        await anyio.sleep(0.5)
+        return "done"
+
+    wf = Workflow("slow_imperative")
+    wf.add_step("slow", slow_step)
+    engine = WorkflowEngine(run_timeout_seconds=0.05)
+
+    with pytest.raises(TimeoutError):
+        if mode == "run":
+            await engine.run(wf)
+        else:
+            checkpoint = WorkflowCheckpoint(run_id="r-slow", workflow_name="slow_imperative", status="running")
+            await engine.resume_run(wf, checkpoint)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["run_plan", "resume_plan"])
+async def test_workflow_engine_run_timeout_raises_for_plan_runs(mode: str) -> None:
+    """WorkflowEngine.run_timeout_seconds enforces TimeoutError on run_plan and resume_plan."""
+
+    async def slow_action() -> str:
+        await anyio.sleep(0.5)
+        return "done"
+
+    store = MemoryWorkflowCheckpointStore()
+    context = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+    actions = {"slow": WorkflowAction(tool=Tool(slow_action, name="slow"), version="1", side_effecting=False)}
+    plan = WorkflowPlan(name="slow_plan", steps=(WorkflowPlanStep(id="s1", action="slow"),))
+    engine = WorkflowEngine(run_timeout_seconds=0.05)
+
+    if mode == "run_plan":
+        with pytest.raises(TimeoutError):
+            await engine.run_plan(plan, actions=actions, store=store, context=context, run_id="plan-slow")
+        return
+
+    checkpoint = WorkflowPlanCheckpoint(
+        run_id="plan-resume-slow",
+        workflow_name=plan.name,
+        plan=plan,
+        action_versions={"s1": "1"},
+    )
+    assert await store.compare_and_swap("acme:alice", "plan-resume-slow", None, *checkpoint.to_stored())
+    with pytest.raises(TimeoutError):
+        await engine.resume_plan("plan-resume-slow", actions=actions, store=store, context=context)
+
+
+@pytest.mark.anyio
+async def test_workflow_engine_max_concurrent_steps_bounds_wave_parallelism() -> None:
+    """WorkflowEngine.max_concurrent_steps caps concurrent step execution inside a topological wave."""
+    active = 0
+    peak_active = 0
+    wf = Workflow("bounded_parallel")
+
+    async def parallel_step(ctx: WorkflowContext) -> int:
+        nonlocal active, peak_active
+        active += 1
+        peak_active = max(peak_active, active)
+        await anyio.sleep(0.02)
+        active -= 1
+        return peak_active
+
+    for idx in range(6):
+        wf.add_step(f"s{idx}", parallel_step)
+
+    ctx = await WorkflowEngine(max_concurrent_steps=2).run(wf)
+    assert len(ctx.completed_nodes) == 6
+    assert peak_active <= 2
+
+
+@pytest.mark.anyio
+async def test_workflow_engine_resume_run_rejects_mismatched_workflow_name() -> None:
+    """WorkflowEngine.resume_run raises ValueError when checkpoint.workflow_name differs from workflow.name."""
+    wf = Workflow("expected_workflow")
+    wf.add_step("step1", lambda ctx: "ok")
+    checkpoint = WorkflowCheckpoint(run_id="r-mismatch", workflow_name="other_workflow", status="completed")
+
+    with pytest.raises(ValueError, match="does not match workflow"):
+        await WorkflowEngine().resume_run(wf, checkpoint)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("initial_state", ["active", "paused_approval"])
+async def test_cancel_plan_transitions_to_cancelled_and_clears_approvals(initial_state: str) -> None:
+    """cancel_plan marks active or paused plans cancelled, clears approval reservations, and stays idempotent."""
+    entered = anyio.Event()
+    release = anyio.Event()
+
+    async def hold() -> str:
+        entered.set()
+        await release.wait()
+        return "held"
+
+    async def side_effect() -> str:
+        return "sent"
+
+    store = MemoryWorkflowCheckpointStore()
+    gate = ConfirmationGate()
+    context = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+    actions = {
+        "hold": WorkflowAction(tool=Tool(hold, name="hold"), version="1", side_effecting=False),
+        "send": WorkflowAction(tool=Tool(side_effect, name="send"), version="1", side_effecting=True),
+    }
+    engine = WorkflowEngine()
+
+    if initial_state == "paused_approval":
+        plan = WorkflowPlan(name="cancel_test", steps=(WorkflowPlanStep(id="send", action="send"),))
+        paused = await engine.run_plan(
+            plan, actions=actions, store=store, context=context, confirmation_gate=gate, run_id="run-cancel"
+        )
+        assert paused.status == "approval_required"
+        assert "send" in paused.reservations
+
+        cancelled = await engine.cancel_plan("run-cancel", store=store, context=context, reason="user cancelled")
+        assert cancelled.status == "cancelled"
+        assert cancelled.reservations == {}
+        assert cancelled.context_state["cancellation_reason"] == "user cancelled"
+    else:
+        plan = WorkflowPlan(name="cancel_active", steps=(WorkflowPlanStep(id="hold", action="hold"),))
+        results: list[WorkflowPlanCheckpoint] = []
+
+        async def execute() -> None:
+            results.append(
+                await engine.run_plan(plan, actions=actions, store=store, context=context, run_id="run-active-cancel")
+            )
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(execute)
+            await entered.wait()
+            cancelled = await engine.cancel_plan("run-active-cancel", store=store, context=context, reason="stopped")
+            assert cancelled.status == "cancelled"
+            assert "hold" in cancelled.reservations
+            release.set()
+
+        assert results[0].status == "cancelled"
+
+    idempotent = await engine.cancel_plan(
+        "run-cancel" if initial_state == "paused_approval" else "run-active-cancel",
+        store=store,
+        context=context,
+        reason="ignored second reason",
+    )
+    assert idempotent.status == "cancelled"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("terminal_status", ["completed", "failed", "cancelled"])
+async def test_revise_plan_rejects_terminal_plans(terminal_status: str) -> None:
+    """revise_plan raises ValueError for completed, failed, and cancelled plans."""
+    store = MemoryWorkflowCheckpointStore()
+    context = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+    actions = {"noop": WorkflowAction(tool=Tool(lambda: "ok", name="noop"), version="1", side_effecting=False)}
+    plan = WorkflowPlan(name="terminal_plan", steps=(WorkflowPlanStep(id="s1", action="noop"),))
+    revised_plan = WorkflowPlan(
+        name="terminal_plan",
+        steps=(WorkflowPlanStep(id="s1", action="noop"), WorkflowPlanStep(id="s2", action="noop")),
+    )
+    checkpoint = WorkflowPlanCheckpoint(
+        run_id=f"run-{terminal_status}",
+        workflow_name="terminal_plan",
+        status=terminal_status,
+        plan=plan,
+        action_versions={"s1": "1"},
+        completed_nodes=("s1",) if terminal_status == "completed" else (),
+        failed_nodes=("s1",) if terminal_status == "failed" else (),
+    )
+    assert await store.compare_and_swap("acme:alice", checkpoint.run_id, None, *checkpoint.to_stored())
+
+    engine = WorkflowEngine()
+    preserved = await engine.cancel_plan(checkpoint.run_id, store=store, context=context)
+    assert preserved.status == terminal_status
+
+    with pytest.raises(ValueError, match="terminal status"):
+        await engine.revise_plan(checkpoint.run_id, revised_plan, actions=actions, store=store, context=context)
+
+
+@pytest.mark.anyio
+async def test_cas_retry_exhaustion_raises_runtime_error() -> None:
+    """Exhausting CAS retries in _PlanRun._commit and advance raises RuntimeError instead of looping forever."""
+    store = _FailingCasStore()
+    context = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+    actions = {"noop": WorkflowAction(tool=Tool(lambda: "ok", name="noop"), version="1", side_effecting=False)}
+    plan = WorkflowPlan(name="cas_fail", steps=(WorkflowPlanStep(id="s1", action="noop"),))
+    engine = WorkflowEngine()
+
+    with pytest.raises(RuntimeError, match="compare_and_swap retry limit exceeded"):
+        await engine.run_plan(plan, actions=actions, store=store, context=context, run_id="run-cas-fail")
+
+    assert store.swap_attempts == 18
+
+    store.swap_attempts = 0
+    with pytest.raises(RuntimeError, match="compare_and_swap retry limit exceeded"):
+        await engine.cancel_plan("run-cas-fail", store=store, context=context)
+
+    assert store.swap_attempts == 17
+
+
+@pytest.mark.anyio
+async def test_lost_cas_swap_preserves_approval_ticket_and_crash_recovery_handles_token() -> None:
+    """Lost CAS swaps do not burn single-use tickets, and recovery handles recorded tokens idempotently."""
+    calls: list[str] = []
+
+    async def execute_action(value: str) -> str:
+        calls.append(value)
+        return f"ran:{value}"
+
+    store = _FailingCasStore(fail_updates_remaining=0)
+    gate = ConfirmationGate()
+    context = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+    actions = {
+        "act": WorkflowAction(tool=Tool(execute_action, name="act"), version="1", side_effecting=True),
+    }
+    plan = WorkflowPlan(
+        name="safe_approval",
+        steps=(WorkflowPlanStep(id="step1", action="act", arguments={"value": "first"}),),
+    )
+    engine = WorkflowEngine()
+
+    paused = await engine.run_plan(
+        plan, actions=actions, store=store, context=context, confirmation_gate=gate, run_id="run-cas-approval"
+    )
+    assert paused.status == "approval_required"
+    ticket_token = paused.reservations["step1"].confirmation_token
+    assert ticket_token is not None
+    assert gate.approve(ticket_token, owner_id="acme:alice")
+
+    store.fail_updates_remaining = 2
+    completed = await engine.resume_plan(
+        "run-cas-approval", actions=actions, store=store, context=context, confirmation_gate=gate
+    )
+    assert completed.status == "completed"
+    assert completed.node_outputs["step1"] == "ran:first"
+    assert calls == ["first"]
+    ticket = gate.get_ticket(ticket_token)
+    assert ticket is not None
+    assert ticket.status == "consumed"
+
+    crash_store = MemoryWorkflowCheckpointStore()
+    crash_gate = ConfirmationGate()
+    crash_plan = WorkflowPlan(
+        name="crash_approval",
+        steps=(WorkflowPlanStep(id="step1", action="act", arguments={"value": "second"}),),
+    )
+    crash_paused = await engine.run_plan(
+        crash_plan,
+        actions=actions,
+        store=crash_store,
+        context=context,
+        confirmation_gate=crash_gate,
+        run_id="run-crash-approval",
+    )
+    crash_token = crash_paused.reservations["step1"].confirmation_token
+    assert crash_token is not None
+    assert crash_gate.approve(crash_token, owner_id="acme:alice")
+    crashed_checkpoint = msgspec.structs.replace(
+        crash_paused,
+        status="running",
+        reservations={
+            "step1": WorkflowReservation(
+                idempotency_key=crash_paused.reservations["step1"].idempotency_key,
+                status="running",
+                attempt_id="crashed-before-consume",
+                confirmation_token=crash_token,
+                lease_expires_at=0.0,
+            )
+        },
+    )
+    assert await crash_store.compare_and_swap("acme:alice", "run-crash-approval", 2, *crashed_checkpoint.to_stored())
+
+    needs_reconcile = await engine.resume_plan(
+        "run-crash-approval", actions=actions, store=crash_store, context=context, confirmation_gate=crash_gate
+    )
+    assert needs_reconcile.status == "reconciliation_required"
+    assert calls == ["first"]
+
+    finalized = await engine.reconcile_plan(
+        "run-crash-approval",
+        "step1",
+        idempotency_key=crash_paused.reservations["step1"].idempotency_key,
+        outcome="completed",
+        output="recovered-output",
+        worker_stopped=True,
+        store=crash_store,
+        context=context,
+    )
+    assert finalized.status == "completed"
+    assert finalized.node_outputs["step1"] == "recovered-output"
+    assert calls == ["first"]
+
+
+@pytest.mark.anyio
+async def test_store_ttl_prunes_expired_best_effort() -> None:
+    """WorkflowEngine calls store.prune_expired best-effort using store_ttl_seconds."""
+    store = _FailingCasStore(fail_updates_remaining=0)
+    context = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+    actions = {"noop": WorkflowAction(tool=Tool(lambda: "ok", name="noop"), version="1", side_effecting=False)}
+    plan = WorkflowPlan(name="ttl_plan", steps=(WorkflowPlanStep(id="s1", action="noop"),))
+    engine = WorkflowEngine(store_ttl_seconds=45)
+
+    done = await engine.run_plan(plan, actions=actions, store=store, context=context, run_id="run-ttl")
+    assert done.status == "completed"
+    assert store.pruned_ages == [45]
+
+    resumed = await engine.resume_plan("run-ttl", actions=actions, store=store, context=context)
+    assert resumed.status == "completed"
+    assert store.pruned_ages == [45, 45]
+
+    broken_store = _BrokenPruneStore()
+    broken_done = await engine.run_plan(
+        plan, actions=actions, store=broken_store, context=context, run_id="run-ttl-err"
+    )
+    assert broken_done.status == "completed"

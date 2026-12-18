@@ -9,6 +9,7 @@ Hybrid Logical Clock (HLC) StateDeltaFrame broadcasting over vertebra.framework.
 import hashlib
 import logging
 import math
+import random
 import threading
 import time
 import uuid
@@ -503,7 +504,11 @@ class WorkflowEngine:
             workflow_name=workflow.name,
             state=dict(initial_state or {}),
         )
-        return await self._execute_waves(workflow, waves, ctx)
+        timeout_cm = (
+            anyio.fail_after(self.run_timeout_seconds) if self.run_timeout_seconds is not None else nullcontext()
+        )
+        with timeout_cm:
+            return await self._execute_waves(workflow, waves, ctx)
 
     async def resume_run(
         self,
@@ -511,6 +516,10 @@ class WorkflowEngine:
         checkpoint: WorkflowCheckpoint,
     ) -> WorkflowContext:
         """Resume execution of a workflow from a previously saved checkpoint."""
+        if checkpoint.workflow_name != workflow.name:
+            raise ValueError(
+                f"Checkpoint workflow '{checkpoint.workflow_name}' does not match workflow '{workflow.name}'"
+            )
         waves = workflow.topological_waves()
         ctx = WorkflowContext(
             run_id=checkpoint.run_id,
@@ -523,7 +532,21 @@ class WorkflowEngine:
         )
         if checkpoint.status in _TERMINAL_WORKFLOW_STATUSES:
             return ctx
-        return await self._execute_waves(workflow, waves, ctx)
+        timeout_cm = (
+            anyio.fail_after(self.run_timeout_seconds) if self.run_timeout_seconds is not None else nullcontext()
+        )
+        with timeout_cm:
+            return await self._execute_waves(workflow, waves, ctx)
+
+    async def _prune_expired_checkpoints(self, store: "WorkflowCheckpointStore") -> None:
+        """Perform best-effort retention cleanup when the store supports ``prune_expired``."""
+        prune = getattr(store, "prune_expired", None)
+        if not callable(prune):
+            return
+        try:
+            await maybe_await(prune(max_age_seconds=self.store_ttl_seconds))
+        except Exception:
+            _LOGGER.debug("Best-effort workflow checkpoint pruning failed", exc_info=True)
 
     async def run_plan(
         self,
@@ -536,19 +559,24 @@ class WorkflowEngine:
         run_id: str | None = None,
     ) -> WorkflowPlanCheckpoint:
         """Start or continue an owner-scoped executable plan using durable dispatch reservations."""
-        run = _PlanRun(self, store, context, actions, confirmation_gate)
-        plan.validate(run.actions, context)
-        checkpoint = WorkflowPlanCheckpoint(
-            run_id=run_id or f"run_{uuid.uuid4().hex}",
-            workflow_name=plan.name,
-            plan=plan,
-            action_versions={step.id: actions[step.action].version for step in plan.steps},
+        timeout_cm = (
+            anyio.fail_after(self.run_timeout_seconds) if self.run_timeout_seconds is not None else nullcontext()
         )
-        if not await run.insert(checkpoint):
-            _, existing = await run.load(checkpoint.run_id)
-            if not ConfirmationGate.arguments_equal(existing.plan, plan):
-                raise ValueError("Workflow run ID already belongs to a different plan")
-        return await run.advance(checkpoint.run_id)
+        with timeout_cm:
+            run = _PlanRun(self, store, context, actions, confirmation_gate)
+            plan.validate(run.actions, context)
+            await self._prune_expired_checkpoints(store)
+            checkpoint = WorkflowPlanCheckpoint(
+                run_id=run_id or f"run_{uuid.uuid4().hex}",
+                workflow_name=plan.name,
+                plan=plan,
+                action_versions={step.id: actions[step.action].version for step in plan.steps},
+            )
+            if not await run.insert(checkpoint):
+                _, existing = await run.load(checkpoint.run_id)
+                if not ConfirmationGate.arguments_equal(existing.plan, plan):
+                    raise ValueError("Workflow run ID already belongs to a different plan")
+            return await run.advance(checkpoint.run_id)
 
     async def resume_plan(
         self,
@@ -560,7 +588,45 @@ class WorkflowEngine:
         confirmation_gate: ConfirmationGate | None = None,
     ) -> WorkflowPlanCheckpoint:
         """Continue ready nodes and return unresolved reservations for reconciliation."""
-        return await _PlanRun(self, store, context, actions, confirmation_gate).advance(run_id)
+        timeout_cm = (
+            anyio.fail_after(self.run_timeout_seconds) if self.run_timeout_seconds is not None else nullcontext()
+        )
+        with timeout_cm:
+            await self._prune_expired_checkpoints(store)
+            return await _PlanRun(self, store, context, actions, confirmation_gate).advance(run_id)
+
+    async def cancel_plan(
+        self,
+        run_id: str,
+        *,
+        store: "WorkflowCheckpointStore",
+        context: AgentContext,
+        reason: str = "",
+    ) -> WorkflowPlanCheckpoint:
+        """Cancel a non-terminal plan run, clearing pending approval reservations idempotently."""
+        run = _PlanRun(self, store, context, {})
+
+        def cancel(current: WorkflowPlanCheckpoint) -> WorkflowPlanCheckpoint:
+            if current.status in _TERMINAL_WORKFLOW_STATUSES:
+                return current
+            reservations = {
+                step_id: record
+                for step_id, record in current.reservations.items()
+                if record.status != "approval_required"
+            }
+            state = dict(current.context_state)
+            if reason:
+                state["cancellation_reason"] = reason
+            return msgspec.structs.replace(
+                current,
+                status="cancelled",
+                reservations=reservations,
+                context_state=state,
+            )
+
+        cancelled = await run._commit(run_id, cancel)
+        assert cancelled is not None
+        return cancelled
 
     async def revise_plan(
         self,
@@ -579,6 +645,8 @@ class WorkflowEngine:
         versions = {step.id: run.actions[step.action].version for step in plan.steps}
 
         def revise(current: WorkflowPlanCheckpoint) -> WorkflowPlanCheckpoint:
+            if current.status in _TERMINAL_WORKFLOW_STATUSES:
+                raise ValueError(f"Cannot revise workflow plan in terminal status '{current.status}'")
             if expected_revision is not None and current.revision != expected_revision:
                 raise ValueError("Workflow plan revision changed")
             if plan.name != current.plan.name:
@@ -671,6 +739,7 @@ class WorkflowEngine:
             await _sync_and_broadcast()
 
         active_nodes: set[str] = set()
+        limiter = anyio.CapacityLimiter(self.max_concurrent_steps)
 
         try:
             for wave in waves:
@@ -693,43 +762,44 @@ class WorkflowEngine:
                     continue
 
                 async def _run_single_step(target_step: WorkflowStep) -> None:
-                    async with broadcast_lock:
-                        active_nodes.add(target_step.name)
-                        live_state.active_nodes = sorted(active_nodes)
-                    await _sync_and_broadcast()
-
-                    try:
-                        span = (
-                            self.telemetry.span_workflow_step(workflow.name, ctx.run_id, target_step.name)
-                            if self.telemetry is not None
-                            else nullcontext()
-                        )
-                        timeout_cm = (
-                            anyio.fail_after(target_step.timeout_seconds)
-                            if target_step.timeout_seconds is not None
-                            else nullcontext()
-                        )
-                        with span, timeout_cm:
-                            outcome = await maybe_await(target_step.fn(ctx))
-
-                        ctx.node_outputs[target_step.name] = outcome
-                        ctx.completed_nodes.add(target_step.name)
-
+                    async with limiter:
                         async with broadcast_lock:
-                            active_nodes.discard(target_step.name)
+                            active_nodes.add(target_step.name)
                             live_state.active_nodes = sorted(active_nodes)
-                            live_state.completed_nodes = sorted(ctx.completed_nodes)
-                            live_state.node_outputs = dict(ctx.node_outputs)
                         await _sync_and_broadcast()
 
-                    except BaseException as exc:
-                        ctx.failed_nodes.add(target_step.name)
-                        async with broadcast_lock:
-                            active_nodes.discard(target_step.name)
-                            live_state.active_nodes = sorted(active_nodes)
-                            live_state.status = "failed"
-                        await _sync_and_broadcast()
-                        raise exc
+                        try:
+                            span = (
+                                self.telemetry.span_workflow_step(workflow.name, ctx.run_id, target_step.name)
+                                if self.telemetry is not None
+                                else nullcontext()
+                            )
+                            timeout_cm = (
+                                anyio.fail_after(target_step.timeout_seconds)
+                                if target_step.timeout_seconds is not None
+                                else nullcontext()
+                            )
+                            with span, timeout_cm:
+                                outcome = await maybe_await(target_step.fn(ctx))
+
+                            ctx.node_outputs[target_step.name] = outcome
+                            ctx.completed_nodes.add(target_step.name)
+
+                            async with broadcast_lock:
+                                active_nodes.discard(target_step.name)
+                                live_state.active_nodes = sorted(active_nodes)
+                                live_state.completed_nodes = sorted(ctx.completed_nodes)
+                                live_state.node_outputs = dict(ctx.node_outputs)
+                            await _sync_and_broadcast()
+
+                        except BaseException as exc:
+                            ctx.failed_nodes.add(target_step.name)
+                            async with broadcast_lock:
+                                active_nodes.discard(target_step.name)
+                                live_state.active_nodes = sorted(active_nodes)
+                                live_state.status = "failed"
+                            await _sync_and_broadcast()
+                            raise exc
 
                 async with anyio.create_task_group() as tg:
                     for step in steps_to_run:
@@ -822,6 +892,8 @@ class _PlanRun:
         run_id: str,
         build: Callable[[WorkflowPlanCheckpoint], WorkflowPlanCheckpoint | None],
         changed_outputs: Sequence[str] = (),
+        *,
+        max_cas_retries: int = 16,
     ) -> WorkflowPlanCheckpoint | None:
         """Apply `build` to the head and swap the result in, reloading after each lost swap.
 
@@ -830,6 +902,7 @@ class _PlanRun:
         plan revision changes.
         """
         async with self._commit_lock:
+            retries = 0
             while True:
                 store_revision, current = self._head or await self.load(run_id)
                 updated = build(current)
@@ -843,6 +916,11 @@ class _PlanRun:
                     self._head = (store_revision + 1, updated)
                     await self._notify(updated)
                     return updated
+                if retries >= max_cas_retries:
+                    self._head = None
+                    raise RuntimeError("Workflow checkpoint compare_and_swap retry limit exceeded")
+                retries += 1
+                await anyio.sleep(random.uniform(0.001, 0.005))
                 await self.load(run_id)
 
     async def _swap(
@@ -871,6 +949,7 @@ class _PlanRun:
         the steps prepared before it finish.
         """
         limit = self.engine.max_concurrent_steps
+        cas_losses = 0
         while True:
             _, current = self._head or await self.load(run_id)
             if current.status in _TERMINAL_WORKFLOW_STATUSES:
@@ -889,6 +968,9 @@ class _PlanRun:
                 settled = await self._commit(run_id, self._against(current, self.settle))
                 if settled is not None:
                     return settled
+                cas_losses += 1
+                if cas_losses > 16:
+                    raise RuntimeError("Workflow checkpoint compare_and_swap retry limit exceeded")
                 continue
             batch: list[_PreparedStep] = []
             error: Exception | None = None
@@ -903,7 +985,13 @@ class _PlanRun:
                 self._reject_proposals(batch)
                 raise
             if batch:
-                await self._run_round(current, batch)
+                committed = await self._run_round(current, batch)
+                if committed:
+                    cas_losses = 0
+                else:
+                    cas_losses += 1
+                    if cas_losses > 16:
+                        raise RuntimeError("Workflow checkpoint compare_and_swap retry limit exceeded")
             if error is not None:
                 raise error
 
@@ -951,16 +1039,19 @@ class _PlanRun:
                 break
         reservations = {record.status for record in checkpoint.reservations.values()}
         remaining = {step.id for step in checkpoint.plan.steps} - blocked - set(checkpoint.completed_nodes)
-        status = "running"
-        if "uncertain" in reservations or any(
-            record.status == "running" and _dispatch_lease_expired(record)
-            for record in checkpoint.reservations.values()
-        ):
-            status = "reconciliation_required"
-        elif "approval_required" in reservations:
-            status = "approval_required"
-        elif not remaining:
-            status = "failed" if blocked else "completed"
+        if checkpoint.status == "cancelled":
+            status = "cancelled"
+        else:
+            status = "running"
+            if "uncertain" in reservations or any(
+                record.status == "running" and _dispatch_lease_expired(record)
+                for record in checkpoint.reservations.values()
+            ):
+                status = "reconciliation_required"
+            elif "approval_required" in reservations:
+                status = "approval_required"
+            elif not remaining:
+                status = "failed" if blocked else "completed"
         return msgspec.structs.replace(
             checkpoint, status=status, skipped_nodes=tuple(sorted(blocked - set(checkpoint.failed_nodes)))
         )
@@ -1021,12 +1112,13 @@ class _PlanRun:
             "Workflow action timeout",
         )
 
-        reservation: WorkflowReservation | None = WorkflowReservation(
+        running_reservation = WorkflowReservation(
             idempotency_key=key,
             status="running",
             attempt_id=uuid.uuid4().hex,
             lease_expires_at=time.time() + timeout + _RECONCILIATION_GRACE_SECONDS,
         )
+        reservation: WorkflowReservation | None = running_reservation
         confirmation_token = proposed_token = failure = None
         ambiguous_on_failure = action.side_effecting or action.tool.requires_confirmation
         if ambiguous_on_failure:
@@ -1045,6 +1137,7 @@ class _PlanRun:
                 scope=("workflow", current.run_id, key),
             ):
                 confirmation_token = ticket.token
+                reservation = msgspec.structs.replace(running_reservation, confirmation_token=ticket.token)
             else:
                 proposed = gate.request_confirmation(
                     step.action,
@@ -1075,7 +1168,7 @@ class _PlanRun:
             failure=failure,
         )
 
-    async def _run_round(self, current: WorkflowPlanCheckpoint, batch: Sequence[_PreparedStep]) -> None:
+    async def _run_round(self, current: WorkflowPlanCheckpoint, batch: Sequence[_PreparedStep]) -> bool:
         """Write every prepared result in one commit, then dispatch the running steps concurrently.
 
         Running attempt ids are registered before the write, so `reconcile_plan`
@@ -1103,16 +1196,17 @@ class _PlanRun:
         try:
             if await self._commit(current.run_id, self._against(current, apply)) is None:
                 self._reject_proposals(batch)
-                return
+                return False
             if len(running) == 1:
                 await self._run_prepared(current.run_id, running[0])
-                return
+                return True
             try:
                 async with anyio.create_task_group() as group:
                     for prepared in running:
                         group.start_soon(self._run_prepared, current.run_id, prepared)
             except BaseExceptionGroup as failures:
                 raise _first_failure(failures) from None
+            return True
         finally:
             with _ACTIVE_DISPATCH_LOCK:
                 _ACTIVE_DISPATCHES.difference_update(attempt_ids)

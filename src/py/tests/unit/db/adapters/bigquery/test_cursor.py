@@ -37,6 +37,7 @@ class _CursorBigQueryRestServer:
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
         self.job_counter: int = 0
+        self.session_counter: int = 0
         self.in_flight_started = threading.Event()
         self.release_in_flight = threading.Event()
         parent = self
@@ -44,6 +45,21 @@ class _CursorBigQueryRestServer:
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:
                 _ = (format, args)
+
+            def do_GET(self) -> None:
+                if "/queries/" in self.path:
+                    self._send_json(
+                        200,
+                        {
+                            "jobComplete": True,
+                            "jobReference": {"projectId": "test-proj", "jobId": "bq-cursor-job", "location": "US"},
+                            "schema": {"fields": []},
+                            "rows": [],
+                            "totalRows": "0",
+                        },
+                    )
+                    return
+                self._send_json(404, {"error": {"code": 404, "message": "Not found"}})
 
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -99,11 +115,15 @@ class _CursorBigQueryRestServer:
 
                 parent.job_counter += 1
                 job_id = f"bq-cursor-job-{parent.job_counter}"
+                create_session = bool(query_cfg.get("createSession") or body.get("createSession"))
                 conn_props = query_cfg.get("connectionProperties") or body.get("connectionProperties") or []
                 session_id = None
                 for prop in conn_props:
                     if prop.get("key") == "session_id":
                         session_id = prop.get("value")
+                if create_session and not session_id:
+                    parent.session_counter += 1
+                    session_id = f"bq-cursor-session-{parent.session_counter}"
                 if "ASSIGN_SESSION" in upper:
                     session_id = "bq-reply-session-99"
 
@@ -117,7 +137,31 @@ class _CursorBigQueryRestServer:
                 if session_id:
                     resp["sessionInfo"] = {"sessionId": session_id}
 
-                if "UNNEST([])" in upper:
+                if "MALFORMED_BOOL" in upper:
+                    resp["schema"] = {
+                        "fields": [{"name": "flag", "type": "BOOL", "mode": "NULLABLE"}],
+                    }
+                    resp["rows"] = [{"f": [{"v": "maybe"}]}]
+                    resp["totalRows"] = "1"
+                elif "MALFORMED_INT64" in upper:
+                    resp["schema"] = {
+                        "fields": [{"name": "cnt", "type": "INT64", "mode": "NULLABLE"}],
+                    }
+                    resp["rows"] = [{"f": [{"v": "not-an-int"}]}]
+                    resp["totalRows"] = "1"
+                elif "MALFORMED_FLOAT64" in upper:
+                    resp["schema"] = {
+                        "fields": [{"name": "score", "type": "FLOAT64", "mode": "NULLABLE"}],
+                    }
+                    resp["rows"] = [{"f": [{"v": "not-a-float"}]}]
+                    resp["totalRows"] = "1"
+                elif "MALFORMED_BYTES" in upper:
+                    resp["schema"] = {
+                        "fields": [{"name": "raw", "type": "BYTES", "mode": "NULLABLE"}],
+                    }
+                    resp["rows"] = [{"f": [{"v": "!not-base64!"}]}]
+                    resp["totalRows"] = "1"
+                elif "UNNEST([])" in upper:
                     resp["schema"] = {
                         "fields": [{"name": "a", "type": "INT64", "mode": "REQUIRED"}],
                     }
@@ -186,6 +230,13 @@ def _extract_request_session_id(req: dict[str, Any]) -> str | None:
         if prop.get("key") == "session_id":
             return str(prop.get("value"))
     return None
+
+
+def _extract_request_create_session(req: dict[str, Any]) -> bool:
+    """Return whether createSession is enabled in a BigQuery REST query or job request body."""
+    body = req["body"]
+    query_cfg = body.get("configuration", {}).get("query", {})
+    return bool(query_cfg.get("createSession") or body.get("createSession"))
 
 
 def test_sync_cursor_select_dml_ddl_empty_and_metadata() -> None:
@@ -622,6 +673,21 @@ class _DriverCursorMockServer:
             def log_message(self, format: str, *args: Any) -> None:
                 _ = (format, args)
 
+            def do_GET(self) -> None:
+                if "/queries/" in self.path:
+                    self._send_json(
+                        200,
+                        {
+                            "jobComplete": True,
+                            "jobReference": {"projectId": "test-proj", "jobId": "bq-cursor-job", "location": "US"},
+                            "schema": {"fields": []},
+                            "rows": [],
+                            "totalRows": "0",
+                        },
+                    )
+                    return
+                self._send_json(404, {"error": {"code": 404, "message": "Not found"}})
+
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
@@ -946,3 +1012,215 @@ async def test_bigquery_execute_cursor_closes_cursor_on_base_exception() -> None
     with pytest.raises(asyncio.CancelledError, match="async-cancelled"):
         await async_drv.execute("SELECT 1")
     assert async_cursor.closed is True
+
+
+@pytest.mark.parametrize(
+    "marker",
+    ["MALFORMED_BOOL", "MALFORMED_INT64", "MALFORMED_FLOAT64", "MALFORMED_BYTES"],
+)
+def test_sync_cursor_rejects_malformed_cell_values(marker: str) -> None:
+    """Verify strict BigQuery cell decoding fails loudly on malformed values."""
+    server = _CursorBigQueryRestServer()
+    try:
+        client = SyncBigQueryClient(
+            project_id="test-proj",
+            rest_endpoint=server.rest_endpoint,
+            storage_endpoint="http://127.0.0.1:9",
+        )
+        with client.cursor() as cur:
+            with pytest.raises(BigQueryError) as excinfo:
+                cur.execute(f"SELECT {marker}")
+            assert excinfo.value.code == 3
+        client.close()
+    finally:
+        server.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad_codec", ["SNAPPY", "GZIP", "BROTLI"])
+async def test_clients_reject_unknown_arrow_compression_codec(bad_codec: str) -> None:
+    """Verify unknown Arrow compression codecs raise BigQueryError instead of falling back."""
+    sync_client = SyncBigQueryClient(
+        project_id="test-proj",
+        rest_endpoint="http://127.0.0.1:9",
+        storage_endpoint="http://127.0.0.1:9",
+    )
+    try:
+        with pytest.raises(BigQueryError) as sync_exc:
+            sync_client.read_table_arrow("test-proj", "ds", "tbl", compression=bad_codec)
+        assert sync_exc.value.code == 3
+    finally:
+        sync_client.close()
+
+    async_client = AsyncBigQueryClient(
+        project_id="test-proj",
+        rest_endpoint="http://127.0.0.1:9",
+        storage_endpoint="http://127.0.0.1:9",
+    )
+    try:
+        with pytest.raises(BigQueryError) as async_exc:
+            await async_client.read_table_arrow("test-proj", "ds", "tbl", compression=bad_codec)
+        assert async_exc.value.code == 3
+    finally:
+        async_client.close()
+
+
+def test_sync_cursor_preserves_nested_rest_parameters_and_begin_transaction_promotion() -> None:
+    """Verify nested ARRAY/STRUCT/RANGE REST parameter descriptors and BEGIN TRANSACTION script promotion."""
+    server = _CursorBigQueryRestServer()
+    try:
+        client = SyncBigQueryClient(
+            project_id="test-proj",
+            rest_endpoint=server.rest_endpoint,
+            storage_endpoint="http://127.0.0.1:9",
+        )
+        nested_params: list[dict[str, Any]] = [
+            {
+                "name": "ids",
+                "parameterType": {"type": "ARRAY", "arrayType": {"type": "INT64"}},
+                "parameterValue": {"arrayValues": [{"value": "10"}, {"value": "20"}]},
+            },
+            {
+                "name": "meta",
+                "parameterType": {
+                    "type": "STRUCT",
+                    "structTypes": [
+                        {"name": "score", "type": {"type": "FLOAT64"}},
+                        {
+                            "name": "tags",
+                            "type": {"type": "ARRAY", "arrayType": {"type": "STRING"}},
+                        },
+                    ],
+                },
+                "parameterValue": {
+                    "structValues": {
+                        "score": {"value": "98.5"},
+                        "tags": {"arrayValues": [{"value": "alpha"}, {"value": "beta"}]},
+                    }
+                },
+            },
+            {
+                "name": "window",
+                "parameterType": {
+                    "type": "RANGE",
+                    "rangeElementType": {"type": "DATE"},
+                },
+                "parameterValue": {
+                    "rangeValue": {
+                        "start": {"value": "2025-01-01"},
+                        "end": {},
+                    }
+                },
+            },
+        ]
+        with client.cursor() as cur:
+            cur.execute("SELECT @ids, @meta, @window", json.dumps(nested_params))
+            wire_params = server.requests[-1]["body"].get("queryParameters")
+            assert wire_params is not None
+            assert wire_params[0] == nested_params[0]
+            assert wire_params[1] == nested_params[1]
+            assert wire_params[2]["name"] == "window"
+            assert wire_params[2]["parameterType"] == nested_params[2]["parameterType"]
+            assert wire_params[2]["parameterValue"]["rangeValue"] == nested_params[2]["parameterValue"]["rangeValue"]
+
+            cur.execute("BEGIN TRANSACTION")
+            assert server.requests[-1]["path"].endswith("/queries")
+
+            cur.execute("BEGIN TRANSACTION; INSERT INTO ds.t VALUES (1); COMMIT TRANSACTION;")
+            assert server.requests[-1]["path"].endswith("/jobs")
+        client.close()
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("client_cls", [SyncBigQueryClient, AsyncBigQueryClient])
+def test_cursor_rejects_session_id_with_create_session(
+    client_cls: type[SyncBigQueryClient] | type[AsyncBigQueryClient],
+) -> None:
+    """Verify combining session_id and create_session=True raises InterfaceError without requests."""
+    server = _CursorBigQueryRestServer()
+    try:
+        client = client_cls(
+            project_id="test-proj",
+            rest_endpoint=server.rest_endpoint,
+            storage_endpoint="http://127.0.0.1:9",
+        )
+        with pytest.raises(InterfaceError, match="cannot combine session_id and create_session"):
+            client.cursor(session_id="sess-explicit-1", create_session=True)
+        assert server.requests == []
+        client.close()
+    finally:
+        server.close()
+
+
+def test_sync_cursor_create_session_captures_and_reuses_session() -> None:
+    """Verify SyncBigQueryCursor(create_session=True) sends createSession once and reuses sessionId."""
+    server = _CursorBigQueryRestServer()
+    try:
+        client = SyncBigQueryClient(
+            project_id="test-proj",
+            rest_endpoint=server.rest_endpoint,
+            storage_endpoint="http://127.0.0.1:9",
+        )
+        with client.cursor(create_session=True) as cur:
+            cur.execute("SELECT 1 AS a, 'x' AS b")
+            assert cur.query_metadata is not None
+            assert cur.query_metadata["session_id"] == "bq-cursor-session-1"
+            assert _extract_request_create_session(server.requests[-1]) is True
+            assert _extract_request_session_id(server.requests[-1]) is None
+
+            cur.execute("SELECT 1 AS a, 'x' AS b")
+            assert _extract_request_create_session(server.requests[-1]) is False
+            assert _extract_request_session_id(server.requests[-1]) == "bq-cursor-session-1"
+
+        with client.cursor(create_session=True) as many_cur:
+            many_cur.executemany("UPDATE ds.t SET val = 'ok'", [(), ()])
+            assert _extract_request_create_session(server.requests[-2]) is True
+            assert _extract_request_session_id(server.requests[-2]) is None
+            assert _extract_request_create_session(server.requests[-1]) is False
+            assert _extract_request_session_id(server.requests[-1]) == "bq-cursor-session-2"
+
+            many_cur.execute("SELECT 1 AS a, 'x' AS b")
+            assert _extract_request_create_session(server.requests[-1]) is False
+            assert _extract_request_session_id(server.requests[-1]) == "bq-cursor-session-2"
+        client.close()
+    finally:
+        server.close()
+
+
+@pytest.mark.anyio
+async def test_async_cursor_create_session_captures_and_reuses_session() -> None:
+    """Verify AsyncBigQueryCursor(create_session=True) sends createSession once and reuses sessionId."""
+    server = _CursorBigQueryRestServer()
+    try:
+        client = AsyncBigQueryClient(
+            project_id="test-proj",
+            rest_endpoint=server.rest_endpoint,
+            storage_endpoint="http://127.0.0.1:9",
+        )
+        cur = client.cursor(create_session=True)
+        await cur.execute("SELECT 1 AS a, 'x' AS b")
+        assert cur.query_metadata is not None
+        assert cur.query_metadata["session_id"] == "bq-cursor-session-1"
+        assert _extract_request_create_session(server.requests[-1]) is True
+        assert _extract_request_session_id(server.requests[-1]) is None
+
+        await cur.execute("SELECT 1 AS a, 'x' AS b")
+        assert _extract_request_create_session(server.requests[-1]) is False
+        assert _extract_request_session_id(server.requests[-1]) == "bq-cursor-session-1"
+        await cur.close()
+
+        many_cur = client.cursor(create_session=True)
+        await many_cur.executemany("UPDATE ds.t SET val = 'ok'", [(), ()])
+        assert _extract_request_create_session(server.requests[-2]) is True
+        assert _extract_request_session_id(server.requests[-2]) is None
+        assert _extract_request_create_session(server.requests[-1]) is False
+        assert _extract_request_session_id(server.requests[-1]) == "bq-cursor-session-2"
+
+        await many_cur.execute("SELECT 1 AS a, 'x' AS b")
+        assert _extract_request_create_session(server.requests[-1]) is False
+        assert _extract_request_session_id(server.requests[-1]) == "bq-cursor-session-2"
+        await many_cur.close()
+        client.close()
+    finally:
+        server.close()

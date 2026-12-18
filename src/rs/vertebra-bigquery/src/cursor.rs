@@ -181,6 +181,7 @@ pub(crate) fn query_metadata_to_py(
 /// Pure-Rust query job options copied into background tasks for a BigQuery cursor.
 #[derive(Clone)]
 pub(crate) struct CursorQueryOptions {
+    pub(crate) create_session: bool,
     pub(crate) destination_table: Option<String>,
     pub(crate) write_disposition: Option<String>,
     pub(crate) maximum_bytes_billed: Option<i64>,
@@ -191,9 +192,11 @@ pub(crate) struct CursorQueryOptions {
 
 impl CursorQueryOptions {
     fn to_query_options(&self, session_id: Option<String>) -> BigQueryQueryOptions {
+        let normalized_session = session_id.filter(|s| !s.trim().is_empty());
+        let has_session = normalized_session.is_some();
         BigQueryQueryOptions {
-            session_id,
-            create_session: false,
+            session_id: normalized_session,
+            create_session: self.create_session && !has_session,
             dry_run: false,
             destination_table: self.destination_table.clone(),
             write_disposition: self.write_disposition.clone(),
@@ -843,8 +846,9 @@ mod tests {
     use crate::codec::{BigQueryCellValue, BigQueryFieldSchema, BigQueryQueryResult};
 
     use super::{
-        CursorState, NEED_ENCODER_MSG, cell_to_py, cursor_interface_err, cursor_programming_err,
-        describe_fields, encode_sql_and_params, query_metadata_to_py, rows_to_tuples,
+        CursorQueryOptions, CursorState, NEED_ENCODER_MSG, cell_to_py, cursor_interface_err,
+        cursor_programming_err, describe_fields, encode_sql_and_params, query_metadata_to_py,
+        rows_to_tuples,
     };
 
     fn make_row(py: Python<'_>, id: i64) -> Py<PyTuple> {
@@ -1330,5 +1334,37 @@ mod tests {
             assert!(nt_sql.ends_with(" /*enc*/"));
             assert!(nt_params.is_empty());
         });
+    }
+
+    #[test]
+    fn cursor_query_options_only_creates_session_when_unpinned() {
+        let opts = CursorQueryOptions {
+            create_session: true,
+            destination_table: None,
+            write_disposition: None,
+            maximum_bytes_billed: None,
+            job_timeout_ms: None,
+            priority: None,
+            labels: std::collections::HashMap::new(),
+        };
+        let first = opts.to_query_options(None);
+        assert!(first.create_session);
+        assert_eq!(first.session_id, None);
+
+        let blank = opts.to_query_options(Some("  ".to_string()));
+        assert!(blank.create_session);
+        assert_eq!(blank.session_id, None);
+
+        let pinned = opts.to_query_options(Some("sess-123".to_string()));
+        assert!(!pinned.create_session);
+        assert_eq!(pinned.session_id.as_deref(), Some("sess-123"));
+
+        let disabled = CursorQueryOptions {
+            create_session: false,
+            ..opts
+        };
+        let default_first = disabled.to_query_options(None);
+        assert!(!default_first.create_session);
+        assert_eq!(default_first.session_id, None);
     }
 }

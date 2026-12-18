@@ -18,7 +18,7 @@ from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import ProviderTransport, stream_batches
 from vertebra.agent.providers._stream import BatchStreamMixin
-from vertebra.agent.runtime import ModelDelta
+from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions, ModelDelta
 from vertebra.utils.module_loader import import_optional
 
 __all__ = ("AWSCredentials", "BedrockProvider")
@@ -49,7 +49,10 @@ class BedrockProvider(BatchStreamMixin):
         *,
         region: str | None = None,
         endpoint_url: str | None = None,
+        temperature: float | None = None,
         max_tokens: int | None = None,
+        top_p: float | None = None,
+        stop_sequences: Sequence[str] | None = None,
         access_key_id: str | None = None,
         secret_access_key: str | None = None,
         session_token: str | None = None,
@@ -63,14 +66,23 @@ class BedrockProvider(BatchStreamMixin):
             raise ValueError("Use one Bedrock credential source")
         if explicit_keys and (not access_key_id or not secret_access_key):
             raise ValueError("Bedrock access keys require both an access key ID and a secret access key")
+        resolved_region = region or os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
+        if not resolved_region:
+            raise ValueError("Bedrock requires a region")
         self.model = model
-        self.region = region or os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
+        self.region: str = resolved_region
         self.endpoint_url = endpoint_url
         self.max_tokens = max_tokens
+        self._generation_defaults = GenerationOptions(
+            temperature=temperature,
+            max_tokens=max_tokens,
+            top_p=top_p,
+            stop_sequences=tuple(stop_sequences) if stop_sequences is not None else None,
+        )
         base = (endpoint_url or f"https://bedrock-runtime.{self.region}.amazonaws.com").rstrip("/")
         self.url = f"{base}/model/{quote(model, safe='')}/converse-stream"
         scope = replay_scope if replay_scope is not None else (secrets.token_hex(8) if client is not None else "")
-        self.replay_key = f"{self.provider_name}:{region or ''}:{endpoint_url or ''}:{scope}"
+        self.replay_key = f"{self.provider_name}:{self.region or ''}:{endpoint_url or ''}:{scope}"
         self._api_key = api_key
         self._credentials_provider = credentials_provider
         self._static = (
@@ -110,8 +122,18 @@ class BedrockProvider(BatchStreamMixin):
                     for tool in tools
                 ]
             }
-        if self.max_tokens is not None:
-            payload["inferenceConfig"] = {"maxTokens": self.max_tokens}
+        options = self._generation_options(context)
+        inference_config: dict[str, Any] = {}
+        if options.temperature is not None:
+            inference_config["temperature"] = options.temperature
+        if options.max_tokens is not None:
+            inference_config["maxTokens"] = options.max_tokens
+        if options.top_p is not None:
+            inference_config["topP"] = options.top_p
+        if options.stop_sequences:
+            inference_config["stopSequences"] = list(options.stop_sequences)
+        if inference_config:
+            payload["inferenceConfig"] = inference_config
         headers, signer = await self._auth()
         stream = self._transport.open(
             self.url, headers=headers, payload=payload, dialect="bedrock_eventstream", aws_sigv4=signer
@@ -121,6 +143,18 @@ class BedrockProvider(BatchStreamMixin):
         ) as batches:
             async for batch in batches:
                 yield batch
+
+    def _generation_options(self, context: AgentContext | None) -> GenerationOptions:
+        raw = context.metadata.get(GENERATION_OPTIONS_CONTEXT_KEY) if context is not None else None
+        if not isinstance(raw, GenerationOptions):
+            return self._generation_defaults
+        defaults = self._generation_defaults
+        return GenerationOptions(
+            temperature=raw.temperature if raw.temperature is not None else defaults.temperature,
+            max_tokens=raw.max_tokens if raw.max_tokens is not None else defaults.max_tokens,
+            top_p=raw.top_p if raw.top_p is not None else defaults.top_p,
+            stop_sequences=raw.stop_sequences if raw.stop_sequences is not None else defaults.stop_sequences,
+        )
 
     async def aclose(self) -> None:
         """Release the internally owned HTTP client."""

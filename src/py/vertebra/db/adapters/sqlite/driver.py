@@ -361,10 +361,17 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
         *,
         threshold_rows: int = ARROW_SHM_THRESHOLD_ROWS,
+        schema: Any = None,
         **kwargs: Any,
     ) -> ArrowCursor:
         """Execute a query and return an ArrowCursor via zero-copy ShmRegion Arrow IPC."""
-        native: Any = self._require_client().select_to_arrow(sql, parameters)
+        client = self._require_client()
+        resolved_schema = schema if schema is not None else kwargs.get("schema_hints")
+        native: Any = (
+            client.select_to_arrow(sql, parameters)
+            if resolved_schema is None
+            else client.select_to_arrow(sql, parameters, schema=resolved_schema)
+        )
         return native if isinstance(native, ArrowCursor) else ArrowCursor(native)
 
     def stream_arrow_batches(
@@ -376,7 +383,7 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         **kwargs: Any,
     ) -> Iterator[Any]:
         """Execute a query and yield Arrow record batches."""
-        cursor = self.select_to_arrow(sql, parameters)
+        cursor = self.select_to_arrow(sql, parameters, **kwargs)
         table = cursor.to_arrow_table()
         chunk = max(1, int(batch_size))
         yield from table.to_batches(max_chunksize=chunk)
@@ -710,10 +717,17 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
         *,
         threshold_rows: int = ARROW_SHM_THRESHOLD_ROWS,
+        schema: Any = None,
         **kwargs: Any,
     ) -> ArrowCursor:
         """Execute a query asynchronously and return an ArrowCursor via zero-copy ShmRegion Arrow IPC."""
-        native: Any = await self._require_client().select_to_arrow(sql, parameters)
+        client = self._require_client()
+        resolved_schema = schema if schema is not None else kwargs.get("schema_hints")
+        native: Any = await (
+            client.select_to_arrow(sql, parameters)
+            if resolved_schema is None
+            else client.select_to_arrow(sql, parameters, schema=resolved_schema)
+        )
         return native if isinstance(native, ArrowCursor) else ArrowCursor(native)
 
     async def stream_arrow_batches(
@@ -725,7 +739,7 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         **kwargs: Any,
     ) -> AsyncIterator[Any]:
         """Execute a query asynchronously and yield Arrow record batches."""
-        cursor = await self.select_to_arrow(sql, parameters)
+        cursor = await self.select_to_arrow(sql, parameters, **kwargs)
         table = cursor.to_arrow_table()
         chunk = max(1, int(batch_size))
         for batch in table.to_batches(max_chunksize=chunk):

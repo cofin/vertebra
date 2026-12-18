@@ -31,7 +31,7 @@ class DatabricksConfig(BaseDatabaseConfig, frozen=True):
     driver_module: ClassVar[str] = "vertebra.db.adapters.databricks.driver"
     sync_driver_name: ClassVar[str] = "SyncDatabricksDriver"
     async_driver_name: ClassVar[str] = "AsyncDatabricksDriver"
-    requires_statement_autocommit: ClassVar[bool] = True
+    requires_statement_autocommit: ClassVar[bool] = False
 
     host: str = ""
     """Databricks workspace hostname or base URL (``https://...`` or loopback ``http://...``)."""
@@ -107,6 +107,12 @@ class DatabricksConfig(BaseDatabaseConfig, frozen=True):
 
     dsn: str | None = None
     """Optional ``databricks://`` connection URI."""
+
+    def __post_init__(self) -> None:
+        """Validate wire protocol selection on construction."""
+        if self.protocol not in _VALID_PROTOCOLS:
+            msg = f"Unsupported Databricks protocol {self.protocol!r}; expected 'auto', 'rest', or 'thrift'"
+            raise ImproperConfigurationError(msg)
 
     def __repr__(self) -> str:
         """Return a redacted representation omitting raw PATs, client secrets, and DSN tokens."""
@@ -244,6 +250,34 @@ class DatabricksConfig(BaseDatabaseConfig, frozen=True):
         normalized_host = _normalize_host_url(raw_host)
         normalized_path = _normalize_http_path(raw_path, raw_warehouse_id)
         return normalized_host, normalized_path
+
+    def resolved_protocol(self) -> Literal["rest", "thrift"]:
+        """Resolve the effective Databricks wire protocol (``"rest"`` or ``"thrift"``)."""
+        if self.protocol == "rest":
+            return "rest"
+        if self.protocol == "thrift":
+            return "thrift"
+        raw_path = self.http_path.strip()
+        raw_warehouse_id = (self.warehouse_id or "").strip()
+        if not raw_path and self.dsn:
+            parsed_dsn = type(self).from_url(self.dsn)
+            raw_path = parsed_dsn.http_path.strip()
+            if not raw_warehouse_id and parsed_dsn.warehouse_id:
+                raw_warehouse_id = parsed_dsn.warehouse_id.strip()
+        path = _normalize_path_prefix(raw_path) if raw_path else ""
+        if path:
+            segments = [seg for seg in path.split("/") if seg]
+            if (
+                len(segments) == 4
+                and segments[0] == "sql"
+                and segments[1] == "1.0"
+                and segments[2] in {"endpoints", "warehouses"}
+            ):
+                return "rest"
+            if len(segments) == 5 and segments[0] == "sql" and segments[1] == "protocolv1" and segments[2] == "o":
+                return "rest" if raw_warehouse_id else "thrift"
+            return "thrift"
+        return "rest"
 
     def _resolve_fields_for_key(self) -> tuple[str, str, str | None]:
         """Resolve normalized host, path, and effective token for ``pool_key()`` without leaking secrets."""

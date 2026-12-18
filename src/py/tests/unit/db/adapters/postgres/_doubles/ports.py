@@ -809,11 +809,14 @@ class FakeSyncPostgresCursor(_BaseFakePostgresCursor):
         self,
         sql: str,
         seq_of_params: Sequence[Sequence[Any] | Mapping[str, Any]],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
     ) -> "FakeSyncPostgresCursor":
         self._ensure_open()
         total = 0
         for item in seq_of_params:
-            self.execute(sql, item)
+            self.execute(sql, item, parameter_oids=parameter_oids, timeout=timeout)
             total += max(self._rowcount, 0)
         self._reset_many(total)
         return self
@@ -1450,11 +1453,14 @@ class FakeAsyncPostgresCursor(_BaseFakePostgresCursor):
         self,
         sql: str,
         seq_of_params: Sequence[Sequence[Any] | Mapping[str, Any]],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
     ) -> "FakeAsyncPostgresCursor":
         self._ensure_open()
         total = 0
         for item in seq_of_params:
-            await self.execute(sql, item)
+            await self.execute(sql, item, parameter_oids=parameter_oids, timeout=timeout)
             total += max(self._rowcount, 0)
         self._reset_many(total)
         return self

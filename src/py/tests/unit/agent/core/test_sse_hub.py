@@ -4,6 +4,7 @@ import asyncio
 import threading
 import time
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -13,7 +14,8 @@ from vertebra.agent.core.sse import (
     SseFrame,
     SseStreamBroker,
 )
-from vertebra.cache import SyncCacheStore
+from vertebra.agent.core.sse_cache import CacheSseStreamBroker
+from vertebra.cache import AsyncCacheStore, SyncCacheStore
 
 
 def test_hub_broker_publish_sends_one_frame_per_event() -> None:
@@ -387,3 +389,58 @@ def test_shared_mode_requires_a_redis_or_valkey_store(monkeypatch: pytest.Monkey
         None, namespace="mem2", native_mount=True, cache_store=SyncCacheStore("memory://")
     )
     assert isinstance(broker, sse_hub.HubStreamBroker) and broker.shared_store is None
+
+
+class _SchemeSyncStore(SyncCacheStore):
+    """Memory store reporting a specific cache URL scheme for broker selection checks."""
+
+    def __init__(self, scheme_name: str) -> None:
+        super().__init__("memory://")
+        self._scheme_name = scheme_name
+
+    @property
+    def scheme(self) -> str:
+        return self._scheme_name
+
+
+@pytest.mark.parametrize(
+    ("scheme_name", "expected_type"),
+    [
+        ("file", "CacheSseStreamBroker"),
+        ("shm", "CacheSseStreamBroker"),
+        ("sqlite", "CacheSseStreamBroker"),
+        ("memory", "HubStreamBroker"),
+        ("redis", "HubStreamBroker"),
+        ("valkey", "HubStreamBroker"),
+    ],
+)
+def test_resolve_stream_broker_falls_back_to_cache_for_non_redis_shared_stores(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scheme_name: str, expected_type: str
+) -> None:
+    """Native mounts use CacheSseStreamBroker for non-Redis shared stores and keep HubStreamBroker for Redis/memory."""
+    from vertebra.agent.core import sse_hub
+
+    monkeypatch.setattr(sse_hub, "hub_transport_ready", lambda: True)
+    monkeypatch.setattr(AsyncCacheStore, "from_sync", lambda _store: FakeSharedStore())
+    store = (
+        SyncCacheStore(f"file://{tmp_path}")
+        if scheme_name == "file"
+        else SyncCacheStore("memory://")
+        if scheme_name == "memory"
+        else _SchemeSyncStore(scheme_name)
+    )
+    broker = sse_hub.resolve_stream_broker(None, namespace="native-fallback", native_mount=True, cache_store=store)
+    try:
+        assert type(broker).__name__ == expected_type
+        if expected_type == "CacheSseStreamBroker":
+            assert isinstance(broker, CacheSseStreamBroker)
+        else:
+            assert isinstance(broker, sse_hub.HubStreamBroker)
+            if scheme_name == "memory":
+                assert broker.shared_store is None
+            else:
+                assert broker.shared_store is not None
+    finally:
+        if isinstance(broker, CacheSseStreamBroker):
+            broker.close()
+        store.close()

@@ -10,6 +10,9 @@ export interface SseClientOptions {
   maxDelayMs?: number;
   /** Time a stream must stay open before reconnect attempts reset. Defaults to 5 seconds; 0 resets on open. */
   stableConnectionMs?: number;
+  onError?: (error: unknown) => void;
+  onConnectionChange?: (connected: boolean) => void;
+  onReconnectExhausted?: () => void;
 }
 
 export interface SseMessageMeta {
@@ -30,8 +33,12 @@ export class SseClient {
   private readonly withCredentials: boolean;
   private readonly lastEventIdParam: string;
   private readonly reconnect: ReconnectScheduler;
+  private readonly onError?: (error: unknown) => void;
+  private readonly onConnectionChange?: (connected: boolean) => void;
+  private readonly onReconnectExhausted?: () => void;
 
   private es: EventSource | null = null;
+  private connected = false;
   private lastEventId: string | null;
   private manuallyClosed = false;
   private handlers = new Map<string, Set<SseEventHandler<unknown>>>();
@@ -43,6 +50,9 @@ export class SseClient {
     this.withCredentials = options.withCredentials ?? false;
     this.lastEventId = options.initialLastEventId ?? null;
     this.lastEventIdParam = options.lastEventIdQueryParam ?? "lastEventId";
+    this.onError = options.onError;
+    this.onConnectionChange = options.onConnectionChange;
+    this.onReconnectExhausted = options.onReconnectExhausted;
     this.reconnect = new ReconnectScheduler(
       options.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS,
       options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS,
@@ -104,13 +114,22 @@ export class SseClient {
     this.es = es;
 
     es.onopen = () => {
+      if (this.es !== es) return;
       this.reconnect.opened();
+      if (!this.connected) {
+        this.connected = true;
+        this.onConnectionChange?.(true);
+      }
     };
 
-    es.onerror = () => {
+    es.onerror = (event) => {
       if (this.manuallyClosed) return;
       this.cleanupEventSource();
-      this.reconnect.schedule(() => this.connect());
+      this.onError?.(event);
+      if (this.manuallyClosed) return;
+      if (!this.reconnect.schedule(() => this.connect())) {
+        this.onReconnectExhausted?.();
+      }
     };
 
     for (const eventName of this.handlers.keys()) {
@@ -129,8 +148,21 @@ export class SseClient {
     if (!this.lastEventId) {
       return this.baseUrl;
     }
-    const separator = this.baseUrl.includes("?") ? "&" : "?";
-    return `${this.baseUrl}${separator}${encodeURIComponent(this.lastEventIdParam)}=${encodeURIComponent(this.lastEventId)}`;
+    try {
+      const parsed = new URL(this.baseUrl);
+      parsed.searchParams.set(this.lastEventIdParam, this.lastEventId);
+      return parsed.toString();
+    } catch {
+      const hashIndex = this.baseUrl.indexOf("#");
+      const beforeHash = hashIndex >= 0 ? this.baseUrl.slice(0, hashIndex) : this.baseUrl;
+      const hash = hashIndex >= 0 ? this.baseUrl.slice(hashIndex) : "";
+      const queryIndex = beforeHash.indexOf("?");
+      const path = queryIndex >= 0 ? beforeHash.slice(0, queryIndex) : beforeHash;
+      const params = new URLSearchParams(queryIndex >= 0 ? beforeHash.slice(queryIndex + 1) : "");
+      params.set(this.lastEventIdParam, this.lastEventId);
+      const query = params.toString();
+      return query ? `${path}?${query}${hash}` : `${path}${hash}`;
+    }
   }
 
   private attachEventListener(es: EventSource, eventName: string): void {
@@ -163,7 +195,11 @@ export class SseClient {
       const set = this.handlers.get(eventName);
       if (set) {
         for (const handler of set) {
-          handler(parsed, meta);
+          try {
+            handler(parsed, meta);
+          } catch (error) {
+            this.onError?.(error);
+          }
         }
       }
     };
@@ -178,7 +214,13 @@ export class SseClient {
       this.es.removeEventListener(eventName, listener as EventListener);
     }
     this.boundDomListeners.clear();
+    this.es.onopen = null;
+    this.es.onerror = null;
     this.es.close();
     this.es = null;
+    if (this.connected) {
+      this.connected = false;
+      this.onConnectionChange?.(false);
+    }
   }
 }

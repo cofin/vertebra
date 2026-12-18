@@ -260,6 +260,42 @@ impl std::fmt::Debug for SpannerClient {
     }
 }
 
+fn spawn_arrow_stream_producer<I, E>(
+    input: I,
+) -> (
+    tokio::sync::mpsc::Receiver<Result<RecordBatch, String>>,
+    tokio::task::JoinHandle<()>,
+)
+where
+    I: Iterator<Item = Result<RecordBatch, E>> + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<RecordBatch, String>>(2);
+    let producer = tokio::task::spawn_blocking(move || {
+        for item in input {
+            let is_err = item.is_err();
+            let msg = item.map_err(|e| format!("Arrow C Data Interface stream error: {e}"));
+            if tx.blocking_send(msg).is_err() || is_err {
+                break;
+            }
+        }
+    });
+    (rx, producer)
+}
+
+async fn finish_arrow_stream_producer(
+    rx: tokio::sync::mpsc::Receiver<Result<RecordBatch, String>>,
+    producer: tokio::task::JoinHandle<()>,
+    loop_result: Result<(), SpannerError>,
+) -> Result<(), SpannerError> {
+    drop(rx);
+    let producer_result = producer.await.map_err(|e| {
+        SpannerError::Protocol(format!("Arrow C Data Interface producer task failed: {e}"))
+    });
+    loop_result?;
+    producer_result
+}
+
 impl SpannerClient {
     /// Construct a new [`SpannerClient`].
     pub fn new(config: SpannerClientConfig) -> Result<Self, SpannerError> {
@@ -1004,40 +1040,53 @@ impl SpannerClient {
         };
 
         if matches!(input, ArrowFfiInput::Stream(_)) {
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<RecordBatch, String>>(2);
-            let producer = tokio::task::spawn_blocking(move || {
-                for item in input {
-                    let msg = item.map_err(|e| format!("Arrow C Data Interface stream error: {e}"));
-                    if tx.blocking_send(msg).is_err() {
+            let (mut rx, producer) = spawn_arrow_stream_producer(input);
+            let mut loop_result: Result<(), SpannerError> = Ok(());
+            while let Some(item) = rx.recv().await {
+                let raw_batch = match item {
+                    Ok(batch) => batch,
+                    Err(msg) => {
+                        loop_result = Err(SpannerError::InvalidArgument(msg));
                         break;
                     }
-                }
-            });
-            while let Some(item) = rx.recv().await {
-                let raw_batch = item.map_err(SpannerError::InvalidArgument)?;
-                let mut batch_muts = process_batch(
+                };
+                let mut batch_muts = match process_batch(
                     raw_batch,
                     &mut col_indices,
                     &mut target_cols,
                     &mut rows_per_commit,
-                )?;
+                ) {
+                    Ok(muts) => muts,
+                    Err(err) => {
+                        loop_result = Err(err);
+                        break;
+                    }
+                };
                 for mut_item in batch_muts.drain(..) {
                     pending.push(mut_item);
                     if pending.len() >= rows_per_commit {
                         let chunk = std::mem::take(&mut pending);
                         let chunk_rows = chunk.len() as u64;
-                        self.commit_official_mutations(
-                            chunk,
-                            transaction_tag,
-                            exclude_txn_from_change_streams,
-                            max_commit_delay_ms,
-                        )
-                        .await?;
+                        if let Err(err) = self
+                            .commit_official_mutations(
+                                chunk,
+                                transaction_tag,
+                                exclude_txn_from_change_streams,
+                                max_commit_delay_ms,
+                            )
+                            .await
+                        {
+                            loop_result = Err(err);
+                            break;
+                        }
                         total_rows += chunk_rows;
                     }
                 }
+                if loop_result.is_err() {
+                    break;
+                }
             }
-            let _ = producer.await;
+            finish_arrow_stream_producer(rx, producer, loop_result).await?;
         } else {
             for item in input {
                 let raw_batch = item.map_err(|e| {
@@ -1361,5 +1410,106 @@ mod tests {
         let snap = cache.get_or_refresh().await.expect("snapshot");
         assert_eq!(snap.access_token, "shared-spanner-token");
         assert_eq!(snap.quota_project_id.as_deref(), Some("spanner-quota-proj"));
+    }
+
+    struct FailingBatchReader {
+        schema: arrow_schema::SchemaRef,
+        yielded: bool,
+    }
+
+    impl Iterator for FailingBatchReader {
+        type Item = Result<RecordBatch, arrow_schema::ArrowError>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.yielded {
+                return None;
+            }
+            self.yielded = true;
+            Some(Err(arrow_schema::ArrowError::ExternalError(Box::new(
+                std::io::Error::other("synthetic arrow stream failure"),
+            ))))
+        }
+    }
+
+    impl arrow_array::RecordBatchReader for FailingBatchReader {
+        fn schema(&self) -> arrow_schema::SchemaRef {
+            Arc::clone(&self.schema)
+        }
+    }
+
+    #[tokio::test]
+    async fn load_from_arrow_stream_propagates_stream_error() {
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int64,
+            false,
+        )]));
+        let ffi_stream =
+            arrow_array::ffi_stream::FFI_ArrowArrayStream::new(Box::new(FailingBatchReader {
+                schema,
+                yielded: false,
+            }));
+        let reader =
+            arrow_array::ffi_stream::RecordBatchStreamReader::try_new(ffi_stream).expect("reader");
+        let input = ArrowFfiInput::from_stream(reader);
+
+        let mut config = SpannerClientConfig::new("projects/p/instances/i/databases/d");
+        config.endpoint = "http://127.0.0.1:9".to_string();
+        let client = SpannerClient::new(config).expect("client");
+
+        let err = client
+            .load_from_arrow("t", input, None, "insert", None, false, None)
+            .await
+            .expect_err("stream error should propagate");
+        assert!(
+            matches!(err, SpannerError::InvalidArgument(ref msg) if msg.contains("synthetic arrow stream failure")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn arrow_stream_producer_panic_propagates_as_protocol_error() {
+        let iter = std::iter::once_with(|| -> Result<RecordBatch, String> {
+            panic!("synthetic arrow producer panic");
+        });
+        let (mut rx, producer) = spawn_arrow_stream_producer(iter);
+        assert!(rx.recv().await.is_none());
+        let err = finish_arrow_stream_producer(rx, producer, Ok(()))
+            .await
+            .expect_err("panic should propagate");
+        assert!(
+            matches!(err, SpannerError::Protocol(ref msg) if msg.contains("Arrow C Data Interface producer task failed")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn arrow_stream_producer_handles_early_receiver_exit() {
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(arrow_array::Int64Array::from(vec![1_i64]))],
+        )
+        .expect("batch");
+        let batches: Vec<Result<RecordBatch, String>> =
+            (0..16).map(|_| Ok(batch.clone())).collect();
+        let (mut rx, producer) = spawn_arrow_stream_producer(batches.into_iter());
+        let first = rx.recv().await.expect("first batch").expect("ok");
+        assert_eq!(first.num_rows(), 1);
+        let err = finish_arrow_stream_producer(
+            rx,
+            producer,
+            Err(SpannerError::InvalidArgument("early consumer abort".into())),
+        )
+        .await
+        .expect_err("early consumer error should propagate");
+        assert!(
+            matches!(err, SpannerError::InvalidArgument(ref msg) if msg == "early consumer abort"),
+            "unexpected error: {err:?}"
+        );
     }
 }

@@ -190,15 +190,18 @@ def run(
 
     Auto-reload on source changes is provided by `vtb dev`; `vtb run` starts a fixed set of processes.
     """
-    effective_log_level, effective_log_format, effective_access_log, effective_access_log_format = (
-        resolve_logging_options(
-            log_level=log_level,
-            log_format=log_format,
-            access_log=access_log,
-            access_log_format=access_log_format,
+    try:
+        effective_log_level, effective_log_format, effective_access_log, effective_access_log_format = (
+            resolve_logging_options(
+                log_level=log_level,
+                log_format=log_format,
+                access_log=access_log,
+                access_log_format=access_log_format,
+            )
         )
-    )
-    configure_logging(level=effective_log_level, mode="prod", log_format=effective_log_format)
+        configure_logging(level=effective_log_level, mode="prod", log_format=effective_log_format)
+    except ValueError as exc:
+        raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
 
     if stdio:
         _validate_stdio_flags(
@@ -306,7 +309,25 @@ def run(
         probe_host = health_host if health_host is not None else host
         probe_port = health_port if health_port is not None else port
         if not no_banner:
-            render_banner(mode="worker", host=probe_host, port=probe_port, workers=1, log_level=effective_log_level)
+            url_host = f"[{probe_host}]" if ":" in probe_host and not probe_host.startswith("[") else probe_host
+            worker_summary = StartupSummary(
+                app_path=resolved_app,
+                url=f"http://{url_host}:{probe_port}",
+                mode="worker",
+                topology="worker",
+                workers=1,
+                threads=1,
+                interface="worker",
+                loop="auto",
+            )
+            render_banner(
+                mode="worker",
+                host=probe_host,
+                port=probe_port,
+                workers=1,
+                summary=worker_summary,
+                log_level=effective_log_level,
+            )
         worker_exit = cli_workers_mod.execute_worker_cli(
             resolved_app,
             queues=queues_str,
@@ -366,7 +387,13 @@ def run(
 
     if config_path:
         env["VERTEBRA_CONFIG"] = config_path
-        load_config(Path(config_path))
+        try:
+            load_config(Path(config_path))
+        except (FileNotFoundError, OSError, ValueError, tomllib.TOMLDecodeError, msgspec.DecodeError) as exc:
+            raise CLIError(
+                f"Invalid config file {config_path!r}: {exc}",
+                exit_code=EXIT_CONFIG_ERROR,
+            ) from exc
 
     try:
         server_cmd = build_server_command()
@@ -617,6 +644,18 @@ def _build_protocol_stdout_writer(stream: BinaryIO) -> Callable[[bytes], Awaitab
     return _write_frame
 
 
+def _run_stdio_session(app_path: str, stdio_holder: list[Any], stdout_writer: Any) -> int:
+    if not stdio_holder:
+        raise CLIError(
+            f"Failed to load application {app_path!r}.",
+            exit_code=EXIT_CONFIG_ERROR,
+        )
+    try:
+        return anyio.run(lambda: run_agent_stdio(stdio_holder[0], stdout=stdout_writer))
+    except ImproperConfigurationError as exc:
+        raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
+
+
 def _execute_stdio_mode(app_path: str, *, native: bool) -> int:
     """Enter the application lifespan and serve ACP or MCP over stdin/stdout."""
     proto_stream = _open_protocol_stdout_stream()
@@ -626,21 +665,26 @@ def _execute_stdio_mode(app_path: str, *, native: bool) -> int:
         sys.stdout = sys.stderr
     try:
         stdio_holder: list[Any] = []
-        with enter_app_server_lifespan(
-            app_path,
-            app_path=app_path,
-            native=native,
-            on_app_resolved=stdio_holder.append,
-        ):
-            if not stdio_holder:
-                raise CLIError(
-                    f"Failed to load application {app_path!r}.",
-                    exit_code=EXIT_CONFIG_ERROR,
-                )
-            try:
-                return anyio.run(lambda: run_agent_stdio(stdio_holder[0], stdout=stdout_writer))
-            except ImproperConfigurationError as exc:
-                raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
+        lifespan_entered = False
+        try:
+            with enter_app_server_lifespan(
+                app_path,
+                app_path=app_path,
+                native=native,
+                on_app_resolved=stdio_holder.append,
+            ):
+                lifespan_entered = True
+                return _run_stdio_session(app_path, stdio_holder, stdout_writer)
+        except CLIError:
+            raise
+        except Exception as exc:
+            if lifespan_entered:
+                raise
+            logger.error("Application startup failed: %s", exc, exc_info=True)
+            raise CLIError(
+                f"Failed to load application {app_path!r}: {exc}",
+                exit_code=EXIT_STARTUP_FAILURE,
+            ) from exc
     finally:
         sys.stdout = prev_stdout
         if proto_stream is not None:

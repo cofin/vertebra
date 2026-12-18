@@ -1,6 +1,6 @@
 """Cloud Spanner synchronous and asynchronous SQLSpec drivers over pure-Rust Vertebra drivers."""
 
-import asyncio
+import inspect
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
@@ -13,10 +13,12 @@ from vertebra.db.adapters.spanner import (
     Mutation,
     MutationGroup,
     StalenessBound,
+    SyncSpannerDriver,
 )
 from vertebra.db.adapters.spanner.core import SpannerCore
 from vertebra.db.driver import NotSupportedError
 from vertebra.extensions.sqlspec.adapters.spanner.core import (
+    SpannerConnection,
     compile_spanner_statement,
     default_statement_config,
     encode_spanner_batch_parameters,
@@ -88,6 +90,7 @@ class _SpannerDriverMixin:
         _active_snapshot: Any
         _read_only: bool
         _in_transaction: bool
+        _lazy_begin: bool
         _spanner_dialect: Literal["googlesql", "spangres"]
         _cached_fetch_rows: Callable[..., Any]
         _cached_run_dml: Callable[..., Any]
@@ -98,6 +101,11 @@ class _SpannerDriverMixin:
     def in_transaction(self) -> bool:
         """Return whether this session is bound to an active ``ReadWrite`` transaction."""
         return self._in_transaction
+
+    @property
+    def lazy_begin(self) -> bool:
+        """Return whether this session defers ``BeginTransaction`` until the first statement."""
+        return self._lazy_begin
 
     @property
     def is_read_only(self) -> bool:
@@ -148,6 +156,13 @@ class _SpannerDriverMixin:
         transaction_tag = features.get("transaction_tag")
         if transaction_tag is not None:
             kwargs["transaction_tag"] = transaction_tag
+        active_tx = getattr(self.connection, "active_transaction", None)
+        if not self._read_only and (
+            self._lazy_begin
+            or (self._in_transaction and bool(features.get("lazy_begin", False)))
+            or bool(getattr(active_tx, "lazy_begin", False))
+        ):
+            kwargs["lazy_begin"] = True
         return kwargs
 
     def _require_writable(self, action: str) -> None:
@@ -164,6 +179,7 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
         "_data_dictionary",
         "_dialect_value",
         "_in_transaction",
+        "_lazy_begin",
         "_native_dml",
         "_native_fetch",
         "_read_only",
@@ -197,6 +213,7 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
         staleness: StalenessBound | None = None,
         active_snapshot: Any = None,
         storage_backend: ObjectStoreBackend | None = None,
+        lazy_begin: bool = False,
     ) -> None:
         _reject_tenant_isolation(tenant_predicate, tenant_id, driver_features)
         inferred = _infer_spanner_dialect(connection, statement_config)
@@ -216,6 +233,7 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
         self._read_only: bool = bool(read_only)
         self._in_transaction: bool = bool(in_transaction)
         self._session_managed_tx: bool = bool(in_transaction)
+        self._lazy_begin: bool = bool(lazy_begin)
         self._staleness: StalenessBound | None = staleness
         self._active_snapshot: Any = active_snapshot
         self._storage_backend: ObjectStoreBackend | None = storage_backend
@@ -612,12 +630,16 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
         self._check_pending_exception(exc_handler)
         return self._storage_job({"destination": table}, telemetry, status="failed")
 
-    def begin(self) -> None:
+    def begin(self, *, lazy_begin: bool = False) -> None:
         """Begin an explicit interactive Spanner ``ReadWrite`` transaction."""
         self._require_writable("ReadWrite transaction")
         if self._session_managed_tx and self._in_transaction:
             return
-        self.connection.begin()
+        if lazy_begin and _accepts_kwarg(self.connection.begin, "lazy_begin"):
+            self.connection.begin(lazy_begin=True)
+        else:
+            self.connection.begin()
+        self._lazy_begin = bool(lazy_begin)
         self._in_transaction = True
 
     def commit(self) -> None:
@@ -626,12 +648,14 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
             return
         self.connection.commit()
         self._in_transaction = False
+        self._lazy_begin = False
 
     def rollback(self) -> None:
         """Roll back the active interactive Spanner ``ReadWrite`` transaction."""
         if not self._read_only:
             self.connection.rollback()
             self._in_transaction = False
+            self._lazy_begin = False
 
     def create_savepoint(self, name: str) -> None:
         """Raise ``NotSupportedError`` because Cloud Spanner does not support SQL savepoints."""
@@ -685,6 +709,7 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
         "_data_dictionary",
         "_dialect_value",
         "_in_transaction",
+        "_lazy_begin",
         "_native_dml",
         "_native_fetch",
         "_read_only",
@@ -718,8 +743,15 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
         staleness: StalenessBound | None = None,
         active_snapshot: Any = None,
         storage_backend: ObjectStoreBackend | None = None,
+        lazy_begin: bool = False,
     ) -> None:
         _reject_tenant_isolation(tenant_predicate, tenant_id, driver_features)
+        if isinstance(connection, (SyncSpannerDriver, SpannerConnection)):
+            msg = (
+                f"{type(self).__name__} requires an AsyncSpannerDriver or native async connection; "
+                f"got {type(connection).__name__}"
+            )
+            raise ImproperConfigurationError(msg)
         inferred = _infer_spanner_dialect(connection, statement_config)
         resolved_stmt = statement_config or default_statement_config(inferred)
         if normalize_spanner_dialect(resolved_stmt.dialect) != inferred:
@@ -737,6 +769,7 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
         self._read_only: bool = bool(read_only)
         self._in_transaction: bool = bool(in_transaction)
         self._session_managed_tx: bool = bool(in_transaction)
+        self._lazy_begin: bool = bool(lazy_begin)
         self._staleness: StalenessBound | None = staleness
         self._active_snapshot: Any = active_snapshot
         self._storage_backend: ObjectStoreBackend | None = storage_backend
@@ -755,16 +788,11 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
     @asynccontextmanager
     async def with_cursor(self, connection: Any) -> AsyncGenerator[Any]:
         """Yield an async native Spanner cursor configured with session staleness and tags, closing on exit."""
-        cursor_fn = getattr(connection, "cursor", None)
-        cursor: Any
-        if callable(cursor_fn):
-            cursor = cursor_fn(**self._cursor_kwargs())
-        else:
-            sync_conn = getattr(connection, "_sync", None)
-            if sync_conn is None or not callable(getattr(sync_conn, "cursor", None)):
-                msg = f"{type(connection).__name__} does not provide cursor()"
-                raise AttributeError(msg)
-            cursor = _ThreadedAsyncCursor(sync_conn.cursor(**self._cursor_kwargs()))
+        cursor_fn: Any = getattr(connection, "cursor", None)
+        if not callable(cursor_fn):
+            msg = f"{type(connection).__name__} does not provide cursor()"
+            raise AttributeError(msg)
+        cursor: Any = cursor_fn(**self._cursor_kwargs())
         try:
             yield cursor
         finally:
@@ -1144,12 +1172,16 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
         self._check_pending_exception(exc_handler)
         return self._storage_job({"destination": table}, telemetry, status="failed")
 
-    async def begin(self) -> None:
+    async def begin(self, *, lazy_begin: bool = False) -> None:
         """Begin an interactive async Spanner ``ReadWrite`` transaction."""
         self._require_writable("ReadWrite transaction")
         if self._session_managed_tx and self._in_transaction:
             return
-        await self.connection.begin()
+        if lazy_begin and _accepts_kwarg(self.connection.begin, "lazy_begin"):
+            await self.connection.begin(lazy_begin=True)
+        else:
+            await self.connection.begin()
+        self._lazy_begin = bool(lazy_begin)
         self._in_transaction = True
 
     async def commit(self) -> None:
@@ -1158,12 +1190,14 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
             return
         await self.connection.commit()
         self._in_transaction = False
+        self._lazy_begin = False
 
     async def rollback(self) -> None:
         """Roll back the active interactive async Spanner ``ReadWrite`` transaction."""
         if not self._read_only:
             await self.connection.rollback()
             self._in_transaction = False
+            self._lazy_begin = False
 
     async def create_savepoint(self, name: str) -> None:
         """Raise ``NotSupportedError`` because Cloud Spanner does not support SQL savepoints."""
@@ -1274,36 +1308,16 @@ def _is_read_sql(sql: str) -> bool:
     return upper.startswith(("SELECT", "WITH", "GRAPH"))
 
 
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    """Return whether ``fn`` accepts keyword parameter ``name`` or ``**kwargs``."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
 def _decode_compiled_params(params_json: str | None) -> Any:
     if params_json is None:
         return None
     return decode_json(params_json)
-
-
-class _ThreadedAsyncCursor:
-    """Async adapter offloading a synchronous Spanner cursor onto worker threads."""
-
-    __slots__ = ("_cursor",)
-
-    def __init__(self, cursor: Any) -> None:
-        self._cursor = cursor
-
-    @property
-    def description(self) -> Any:
-        return self._cursor.description
-
-    @property
-    def rowcount(self) -> int:
-        return int(self._cursor.rowcount)
-
-    async def execute(self, sql: str, params: Any = None) -> Any:
-        return await asyncio.to_thread(self._cursor.execute, sql, params)
-
-    async def executemany(self, sql: str, seq_of_params: Any) -> Any:
-        return await asyncio.to_thread(self._cursor.executemany, sql, seq_of_params)
-
-    async def fetchall(self) -> list[Any]:
-        return list(await asyncio.to_thread(self._cursor.fetchall))
-
-    async def close(self) -> None:
-        await asyncio.to_thread(self._cursor.close)

@@ -2,11 +2,12 @@
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import msgspec
 import pyarrow as pa
 import pytest
+from sqlspec.core import StatementStack
 
 import vertebra.db.adapters.bigquery as bq_pkg
 import vertebra.db.adapters.bigquery.object_tables as bq_object_tables_mod
@@ -24,10 +25,24 @@ from vertebra.db import (
 )
 from vertebra.db.adapters.bigquery import (
     AsyncBigQueryDriver,
+    AsyncBigQueryPipeline,
     BigQueryConfig,
     BigQueryCore,
     BigQueryDryRunResult,
     SyncBigQueryDriver,
+    SyncBigQueryPipeline,
+)
+from vertebra.db.driver.capabilities import (
+    AsyncPipeline,
+    AsyncPipelineCapable,
+    SyncPipeline,
+    SyncPipelineCapable,
+)
+from vertebra.extensions.sqlspec.adapters.bigquery import (
+    BigQueryAsyncDriver as SQLSpecBigQueryAsyncDriver,
+)
+from vertebra.extensions.sqlspec.adapters.bigquery import (
+    BigQuerySyncDriver as SQLSpecBigQuerySyncDriver,
 )
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.storage import SyncObjectStore
@@ -802,3 +817,410 @@ def test_hydrate_query_rows_raises_on_invalid_schema_or_row() -> None:
 
     hydrated_camel = BigQueryCore.hydrate_query_rows(("rowId", "label"), [(7, "ok")], schema_type=_CamelRow)
     assert hydrated_camel == [_CamelRow(row_id=7, label="ok")]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_bigquery_driver_cursor_create_session_establishes_and_reuses_session(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify Sync/AsyncBigQueryDriver.cursor(create_session=True) forwards create_session and captures session_id."""
+    server = MockBigQueryRestServer()
+    try:
+        cfg = BigQueryConfig(project_id="test-proj", rest_endpoint=f"http://{server.host_port}")
+        driver: Any = SyncBigQueryDriver(cfg) if mode == "sync" else AsyncBigQueryDriver(cfg)
+        try:
+            cur = driver.cursor(create_session=True)
+            await settle(mode, cur.execute("SELECT id, name, score FROM metrics"))
+            assert cur.query_metadata is not None
+            assert cur.query_metadata["session_id"] == "bq-session-1"
+            assert bool(server.requests[-1]["body"].get("createSession", False)) is True
+            assert not server.requests[-1]["body"].get("connectionProperties")
+
+            await settle(mode, cur.execute("SELECT id, name, score FROM metrics"))
+            assert bool(server.requests[-1]["body"].get("createSession", False)) is False
+            assert server.requests[-1]["body"].get("connectionProperties") == [
+                {"key": "session_id", "value": "bq-session-1"}
+            ]
+            driver._after_query(cur.query_metadata)
+            assert driver.session_id == "bq-session-1"
+            await settle(mode, cur.close())
+
+            follow_cur = driver.cursor()
+            await settle(mode, follow_cur.execute("SELECT id, name, score FROM metrics"))
+            assert bool(server.requests[-1]["body"].get("createSession", False)) is False
+            assert server.requests[-1]["body"].get("connectionProperties") == [
+                {"key": "session_id", "value": "bq-session-1"}
+            ]
+            await settle(mode, follow_cur.close())
+
+            new_cur = driver.cursor(create_session=True)
+            await settle(mode, new_cur.execute("SELECT id, name, score FROM metrics"))
+            assert new_cur.query_metadata is not None
+            assert new_cur.query_metadata["session_id"] == "bq-session-2"
+            assert bool(server.requests[-1]["body"].get("createSession", False)) is True
+            driver._after_query(new_cur.query_metadata)
+            assert driver.session_id == "bq-session-2"
+            await settle(mode, new_cur.close())
+        finally:
+            await settle(mode, driver.close())
+    finally:
+        server.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_bigquery_driver_cursor_omits_create_session_when_falsy(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify default cursor() does not pass create_session to minimal ClientProtocol doubles."""
+
+    class _MinimalClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def query(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+        def dry_run(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+        def read_table_arrow(self, *args: Any, **kwargs: Any) -> Any:
+            _ = (args, kwargs)
+            raise NotImplementedError
+
+        def append_arrow(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+        def cursor(
+            self,
+            *,
+            session_id: str | None = None,
+            destination_table: str | None = None,
+            write_disposition: str | None = None,
+            maximum_bytes_billed: int | None = None,
+            job_timeout_ms: int | None = None,
+            priority: str | None = None,
+            labels: Any = None,
+            param_encoder: Any = None,
+            lazy_begin: bool = False,
+        ) -> Any:
+            self.calls.append({"session_id": session_id, "lazy_begin": lazy_begin})
+            return {
+                "session_id": session_id,
+                "destination_table": destination_table,
+                "write_disposition": write_disposition,
+                "maximum_bytes_billed": maximum_bytes_billed,
+                "job_timeout_ms": job_timeout_ms,
+                "priority": priority,
+                "labels": labels,
+                "param_encoder": param_encoder,
+                "lazy_begin": lazy_begin,
+            }
+
+        def close(self) -> None:
+            return None
+
+    client: Any = _MinimalClient()
+    cfg = BigQueryConfig(project_id="test-proj")
+    driver: Any = SyncBigQueryDriver(cfg, client=client) if mode == "sync" else AsyncBigQueryDriver(cfg, client=client)
+    try:
+        driver.cursor()
+        assert client.calls == [{"session_id": None, "lazy_begin": False}]
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_bigquery_pipeline_exports_and_protocol_capabilities(mode: Literal["sync", "async"]) -> None:
+    """BigQuery package exports pipeline classes and drivers satisfy pipeline capability protocols."""
+    assert "SyncBigQueryPipeline" in bq_pkg.__all__
+    assert "AsyncBigQueryPipeline" in bq_pkg.__all__
+    assert bq_pkg.SyncBigQueryPipeline is SyncBigQueryPipeline
+    assert bq_pkg.AsyncBigQueryPipeline is AsyncBigQueryPipeline
+
+    cfg = BigQueryConfig(project_id="test-proj", rest_endpoint="http://127.0.0.1:9")
+    if mode == "sync":
+        sync_driver = SyncBigQueryDriver(cfg)
+        try:
+            assert isinstance(sync_driver, SyncPipelineCapable)
+            sync_pipe = sync_driver.pipeline()
+            assert isinstance(sync_pipe, SyncBigQueryPipeline)
+            assert isinstance(sync_pipe, SyncPipeline)
+        finally:
+            sync_driver.close()
+    else:
+        async_driver = AsyncBigQueryDriver(cfg)
+        try:
+            assert isinstance(async_driver, AsyncPipelineCapable)
+            async_pipe = async_driver.pipeline()
+            assert isinstance(async_pipe, AsyncBigQueryPipeline)
+            assert isinstance(async_pipe, AsyncPipeline)
+        finally:
+            await async_driver.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_bigquery_pipeline_ordered_results_empty_and_failure_clearing(
+    mode: Literal["sync", "async"],
+) -> None:
+    """pipeline() executes execute + select in FIFO order, handles empty pipelines, and clears ops on failure."""
+    server = MockBigQueryRestServer()
+    try:
+        cfg = BigQueryConfig(
+            project_id="test-proj",
+            dataset_id="analytics",
+            rest_endpoint=f"http://{server.host_port}",
+        )
+        driver: Any = SyncBigQueryDriver(cfg) if mode == "sync" else AsyncBigQueryDriver(cfg)
+        try:
+            if mode == "sync":
+                with driver.pipeline() as empty_pipe:
+                    assert empty_pipe.results() == []
+            else:
+                async with driver.pipeline() as empty_pipe:
+                    assert await empty_pipe.results() == []
+            assert server.requests == []
+
+            if mode == "sync":
+                with driver.pipeline() as pipe:
+                    pipe.execute("INSERT INTO metrics (id, name, score) VALUES (3, 'gamma', 7.0)")
+                    pipe.select(
+                        "SELECT id, name, score FROM metrics WHERE id >= @min_id", {"min_id": 1}, schema_type=MetricRow
+                    )
+                    mid_results = pipe.results()
+                    assert mid_results == [
+                        1,
+                        [MetricRow(id=1, name="alpha", score=9.5), MetricRow(id=2, name="beta", score=4.25)],
+                    ]
+                    pipe.execute("UPDATE metrics SET score = 8.0 WHERE id = 1")
+            else:
+                async with driver.pipeline() as pipe:
+                    pipe.execute("INSERT INTO metrics (id, name, score) VALUES (3, 'gamma', 7.0)")
+                    pipe.select(
+                        "SELECT id, name, score FROM metrics WHERE id >= @min_id", {"min_id": 1}, schema_type=MetricRow
+                    )
+                    mid_results = await pipe.results()
+                    assert mid_results == [
+                        1,
+                        [MetricRow(id=1, name="alpha", score=9.5), MetricRow(id=2, name="beta", score=4.25)],
+                    ]
+                    pipe.execute("UPDATE metrics SET score = 8.0 WHERE id = 1")
+
+            assert driver.in_transaction is False
+            executed_queries = [req["body"].get("query", "") for req in server.requests]
+            assert len(executed_queries) == 3
+            assert executed_queries[0].startswith("INSERT INTO metrics")
+            assert executed_queries[1].startswith("SELECT id, name, score FROM metrics")
+            assert executed_queries[2].startswith("UPDATE metrics")
+            assert not any("BEGIN TRANSACTION" in q or "COMMIT TRANSACTION" in q for q in executed_queries)
+        finally:
+            await settle(mode, driver.close())
+    finally:
+        server.close()
+
+    tool_client = BigQueryToolClient()
+    fail_driver: Any = (
+        SyncBigQueryDriver(BigQueryConfig(project_id="test-proj"), client=cast("Any", tool_client))
+        if mode == "sync"
+        else AsyncBigQueryDriver(
+            BigQueryConfig(project_id="test-proj"), client=cast("Any", AsyncBigQueryToolClient(tool_client))
+        )
+    )
+    try:
+        if mode == "sync":
+            with fail_driver.pipeline() as fail_pipe:
+                fail_pipe.execute("DELETE FROM events WHERE id = 1")
+                fail_pipe.select("SELECT FAIL_QUERY")
+                fail_pipe.execute("INSERT INTO skipped VALUES (2)")
+                with pytest.raises(RuntimeError, match="BigQuery query failed"):
+                    fail_pipe.results()
+                assert fail_pipe._failed is True
+                assert fail_pipe.results() == []
+        else:
+            async with fail_driver.pipeline() as fail_pipe:
+                fail_pipe.execute("DELETE FROM events WHERE id = 1")
+                fail_pipe.select("SELECT FAIL_QUERY")
+                fail_pipe.execute("INSERT INTO skipped VALUES (2)")
+                with pytest.raises(RuntimeError, match="BigQuery query failed"):
+                    await fail_pipe.results()
+                assert fail_pipe._failed is True
+                assert await fail_pipe.results() == []
+
+        assert [sql for _, sql, _ in tool_client.requests] == [
+            "DELETE FROM events WHERE id = 1",
+            "SELECT FAIL_QUERY",
+        ]
+    finally:
+        await settle(mode, fail_driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_bigquery_pipeline_transaction_commit_rollback_and_nesting(
+    mode: Literal["sync", "async"],
+) -> None:
+    """pipeline(transaction=True) manages begin/commit/rollback and respects outer transactions."""
+    server = MockBigQueryRestServer()
+    try:
+        cfg = BigQueryConfig(
+            project_id="test-proj",
+            dataset_id="analytics",
+            rest_endpoint=f"http://{server.host_port}",
+        )
+        driver: Any = SyncBigQueryDriver(cfg) if mode == "sync" else AsyncBigQueryDriver(cfg)
+        try:
+            if mode == "sync":
+                with driver.pipeline(transaction=True) as pipe:
+                    assert bool(driver.in_transaction) is True
+                    pipe.execute("INSERT INTO metrics (id, name, score) VALUES (3, 'gamma', 7.0)")
+                    pipe.select("SELECT id, name, score FROM metrics")
+                assert bool(driver.in_transaction) is False
+
+                with pytest.raises(RuntimeError, match="abort"), driver.pipeline(transaction=True) as pipe:
+                    assert bool(driver.in_transaction) is True
+                    pipe.execute("INSERT INTO metrics (id, name, score) VALUES (4, 'delta', 1.0)")
+                    raise RuntimeError("abort")
+                assert bool(driver.in_transaction) is False
+
+                with driver.transaction():
+                    assert bool(driver.in_transaction) is True
+                    with driver.pipeline(transaction=True) as nested_pipe:
+                        nested_pipe.execute("UPDATE metrics SET score = 2.0 WHERE id = 1")
+                    assert bool(driver.in_transaction) is True
+                assert bool(driver.in_transaction) is False
+            else:
+                async with driver.pipeline(transaction=True) as pipe:
+                    assert bool(driver.in_transaction) is True
+                    pipe.execute("INSERT INTO metrics (id, name, score) VALUES (3, 'gamma', 7.0)")
+                    pipe.select("SELECT id, name, score FROM metrics")
+                assert bool(driver.in_transaction) is False
+
+                with pytest.raises(RuntimeError, match="abort"):
+                    async with driver.pipeline(transaction=True) as pipe:
+                        assert bool(driver.in_transaction) is True
+                        pipe.execute("INSERT INTO metrics (id, name, score) VALUES (4, 'delta', 1.0)")
+                        raise RuntimeError("abort")
+                assert bool(driver.in_transaction) is False
+
+                async with driver.transaction():
+                    assert bool(driver.in_transaction) is True
+                    async with driver.pipeline(transaction=True) as nested_pipe:
+                        nested_pipe.execute("UPDATE metrics SET score = 2.0 WHERE id = 1")
+                    assert bool(driver.in_transaction) is True
+                assert bool(driver.in_transaction) is False
+
+            queries = [req["body"].get("query", "") for req in server.requests]
+            assert queries == [
+                "BEGIN TRANSACTION",
+                "INSERT INTO metrics (id, name, score) VALUES (3, 'gamma', 7.0)",
+                "SELECT id, name, score FROM metrics",
+                "COMMIT TRANSACTION",
+                "BEGIN TRANSACTION",
+                "ROLLBACK TRANSACTION",
+                "BEGIN TRANSACTION",
+                "UPDATE metrics SET score = 2.0 WHERE id = 1",
+                "COMMIT TRANSACTION",
+            ]
+        finally:
+            await settle(mode, driver.close())
+    finally:
+        server.close()
+
+    tool_client = BigQueryToolClient()
+    fail_driver: Any = (
+        SyncBigQueryDriver(BigQueryConfig(project_id="test-proj"), client=cast("Any", tool_client))
+        if mode == "sync"
+        else AsyncBigQueryDriver(
+            BigQueryConfig(project_id="test-proj"), client=cast("Any", AsyncBigQueryToolClient(tool_client))
+        )
+    )
+    try:
+        if mode == "sync":
+            with (
+                pytest.raises(RuntimeError, match="BigQuery query failed"),
+                fail_driver.pipeline(transaction=True) as exit_fail_pipe,
+            ):
+                exit_fail_pipe.execute("DELETE FROM events WHERE id = 1")
+                exit_fail_pipe.select("SELECT FAIL_QUERY")
+                exit_fail_pipe.execute("INSERT INTO skipped VALUES (2)")
+            assert fail_driver.in_transaction is False
+
+            with fail_driver.pipeline(transaction=True) as caught_fail_pipe:
+                caught_fail_pipe.execute("DELETE FROM events WHERE id = 2")
+                caught_fail_pipe.select("SELECT FAIL_QUERY")
+                with pytest.raises(RuntimeError, match="BigQuery query failed"):
+                    caught_fail_pipe.results()
+                caught_fail_pipe.execute("INSERT INTO never_runs VALUES (3)")
+            assert fail_driver.in_transaction is False
+        else:
+            with pytest.raises(RuntimeError, match="BigQuery query failed"):
+                async with fail_driver.pipeline(transaction=True) as exit_fail_pipe:
+                    exit_fail_pipe.execute("DELETE FROM events WHERE id = 1")
+                    exit_fail_pipe.select("SELECT FAIL_QUERY")
+                    exit_fail_pipe.execute("INSERT INTO skipped VALUES (2)")
+            assert fail_driver.in_transaction is False
+
+            async with fail_driver.pipeline(transaction=True) as caught_fail_pipe:
+                caught_fail_pipe.execute("DELETE FROM events WHERE id = 2")
+                caught_fail_pipe.select("SELECT FAIL_QUERY")
+                with pytest.raises(RuntimeError, match="BigQuery query failed"):
+                    await caught_fail_pipe.results()
+                caught_fail_pipe.execute("INSERT INTO never_runs VALUES (3)")
+            assert fail_driver.in_transaction is False
+
+        assert [sql for _, sql, _ in tool_client.requests] == [
+            "BEGIN TRANSACTION",
+            "DELETE FROM events WHERE id = 1",
+            "SELECT FAIL_QUERY",
+            "ROLLBACK TRANSACTION",
+            "BEGIN TRANSACTION",
+            "DELETE FROM events WHERE id = 2",
+            "SELECT FAIL_QUERY",
+            "ROLLBACK TRANSACTION",
+        ]
+    finally:
+        await settle(mode, fail_driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_bigquery_pipeline_sqlspec_execute_stack_compatibility(
+    mode: Literal["sync", "async"],
+) -> None:
+    """SQLSpec execute_stack dispatches multi-statement stacks through driver.pipeline() without extra transactions."""
+    server = MockBigQueryRestServer()
+    try:
+        cfg = BigQueryConfig(
+            project_id="test-proj",
+            dataset_id="analytics",
+            rest_endpoint=f"http://{server.host_port}",
+        )
+        core: Any = SyncBigQueryDriver(cfg) if mode == "sync" else AsyncBigQueryDriver(cfg)
+        sqlspec_driver: Any = SQLSpecBigQuerySyncDriver(core) if mode == "sync" else SQLSpecBigQueryAsyncDriver(core)
+        try:
+            stack = (
+                StatementStack()
+                .push_execute("INSERT INTO metrics (id, name, score) VALUES (3, 'gamma', 7.0)")
+                .push_execute("SELECT id, name, score FROM metrics WHERE id >= @min_id", min_id=1)
+            )
+            results = await settle(mode, sqlspec_driver.execute_stack(stack))
+            assert len(results) == 2
+            assert results[0].rows_affected == 1
+            assert results[1].rows_affected == 2
+            assert results[1].get_result().get_data() == [
+                {"id": 1, "name": "alpha", "score": 9.5},
+                {"id": 2, "name": "beta", "score": 4.25},
+            ]
+            queries = [req["body"].get("query", "") for req in server.requests]
+            assert len(queries) == 2
+            assert not any("BEGIN TRANSACTION" in q or "COMMIT TRANSACTION" in q for q in queries)
+        finally:
+            await settle(mode, core.close())
+    finally:
+        server.close()

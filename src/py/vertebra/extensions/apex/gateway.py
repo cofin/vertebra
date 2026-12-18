@@ -16,6 +16,8 @@ from vertebra.extensions.apex.session import (
     OracleSessionManager,
 )
 from vertebra.typing import UnsupportedBackendError
+from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = (
     "ApexAccessPolicy",
@@ -145,13 +147,16 @@ class ApexGateway:
     """Exposes Oracle APEX page processes, regions, and ORDS services as MCP tools and A2A skills."""
 
     __slots__ = (
+        "_http_client",
         "_mcp_registry",
         "_ords_transport",
+        "_owned_http_client",
         "_page_tools",
         "_skills",
         "agent_name",
         "confirmation_gate",
         "endpoint_url",
+        "ords_base_url",
         "policy_evaluator",
     )
 
@@ -163,15 +168,27 @@ class ApexGateway:
         policy_evaluator: ApexPolicyEvaluator | None = None,
         confirmation_gate: ConfirmationGate | None = None,
         ords_transport: ORDSRestTransport | None = None,
+        ords_base_url: str | None = None,
+        http_client: AsyncHttpRequester | None = None,
     ) -> None:
         self.agent_name = agent_name
         self.endpoint_url = endpoint_url
         self.policy_evaluator = policy_evaluator or ApexPolicyEvaluator()
         self.confirmation_gate = confirmation_gate or ConfirmationGate()
-        self._ords_transport = ords_transport
+        self.ords_base_url = ords_base_url.rstrip("/") if ords_base_url else None
+        self._http_client: AsyncHttpRequester | None = http_client
+        self._owned_http_client: AsyncHttpClient | None = None
+        self._ords_transport: ORDSRestTransport = (
+            ords_transport if ords_transport is not None else self._default_ords_transport
+        )
         self._mcp_registry = ToolRegistry()
         self._skills: list[AgentSkill] = []
         self._page_tools: dict[str, ApexPageToolSpec] = {}
+
+    async def aclose(self) -> None:
+        """Close any internally created HTTP client."""
+        if self._owned_http_client is not None and not self._owned_http_client.closed:
+            self._owned_http_client.close()
 
     def register_skill(self, skill: AgentSkill, tool_spec: Any) -> None:
         """Register an APEX/ORDS capability as both an A2A skill and an MCP tool."""
@@ -383,7 +400,7 @@ class ApexGateway:
         service_alias: str,
         payload: dict[str, Any],
         *,
-        bearer_token: str,
+        bearer_token: str = "",
         context: ApexSessionContext | None = None,
         is_mutating: bool = False,
         amount: float = 0.0,
@@ -391,9 +408,6 @@ class ApexGateway:
         confirmation_token: str | None = None,
     ) -> dict[str, Any]:
         """Execute an Oracle ORDS REST endpoint or 26ai Duality View action with policy checks."""
-        if self._ords_transport is None:
-            msg = "ApexGateway.execute_ords_rest requires an explicit ords_transport callable"
-            raise UnsupportedBackendError(msg)
         decision = self.policy_evaluator.evaluate(
             policy,
             service_alias,
@@ -413,15 +427,61 @@ class ApexGateway:
                 "service_alias": service_alias,
             }
         headers: dict[str, str] = {
-            "Authorization": f"Bearer {bearer_token}",
             "X-APEX-App-Id": str(policy.app_id),
         }
+        token = bearer_token.strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         if policy.workspace_id is not None:
             headers["X-APEX-Workspace-Id"] = str(policy.workspace_id)
         if context is not None:
             headers["X-APEX-Session-Id"] = str(context.session_id)
             headers["X-APEX-User"] = context.app_user
         return await self._ords_transport(service_alias, payload, headers)
+
+    def _resolve_ords_url(self, service_alias: str) -> str:
+        if service_alias.startswith(("https://", "http://")):
+            return service_alias
+        if self.ords_base_url is None:
+            msg = (
+                "ApexGateway.execute_ords_rest requires ords_base_url or an explicit ords_transport "
+                f"for relative service_alias {service_alias!r}"
+            )
+            raise UnsupportedBackendError(msg)
+        return f"{self.ords_base_url}/{service_alias.lstrip('/')}"
+
+    async def _default_ords_transport(
+        self,
+        service_alias: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+    ) -> dict[str, Any]:
+        target_url = self._resolve_ords_url(service_alias)
+        client = self._http_client
+        if client is None:
+            owned = AsyncHttpClient(follow_redirects=False)
+            self._http_client = owned
+            self._owned_http_client = owned
+            client = owned
+        request_headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            **headers,
+        }
+        resp = await client.request(
+            "POST",
+            target_url,
+            headers=request_headers,
+            body=encode_json_bytes(payload),
+        )
+        status = int(resp.status)
+        if status >= 400:
+            detail = bytes(resp.content).decode("utf-8", errors="replace")
+            raise RuntimeError(f"ORDS REST {target_url} returned HTTP {status}: {detail}")
+        if not resp.content:
+            return {}
+        decoded = decode_json(resp.content)
+        return decoded if isinstance(decoded, dict) else {"data": decoded}
 
 
 _PLSQL_PROC_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]{0,63}(\.[A-Za-z][A-Za-z0-9_$#]{0,63}){1,2}$")

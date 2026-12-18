@@ -79,9 +79,7 @@ fn skip_hint_block(bytes: &[u8], start: usize) -> usize {
     i
 }
 
-fn classify_statement_uncached(sql: &str) -> StatementKind {
-    let bytes = sql.as_bytes();
-    let mut i = 0;
+fn skip_sql_trivia(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -111,12 +109,199 @@ fn classify_statement_uncached(sql: &str) -> StatementKind {
         }
         break;
     }
+    i
+}
 
-    let word_start = i;
+fn skip_quoted_literal(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
+    if matches!(quote, b'\'' | b'"')
+        && start + 2 < bytes.len()
+        && bytes[start + 1] == quote
+        && bytes[start + 2] == quote
+    {
+        let mut i = start + 3;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if i + 2 < bytes.len()
+                && bytes[i] == quote
+                && bytes[i + 1] == quote
+                && bytes[i + 2] == quote
+            {
+                return i + 3;
+            }
+            i += 1;
+        }
+        return bytes.len();
+    }
+
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && quote != b'`' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            i += 1;
+            if i < bytes.len() && bytes[i] == quote {
+                i += 1;
+                continue;
+            }
+            return i;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn skip_dollar_quoted(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut j = start + 1;
+    if j >= bytes.len() {
+        return None;
+    }
+    if bytes[j] == b'$' {
+        j += 1;
+    } else if bytes[j].is_ascii_alphabetic() || bytes[j] == b'_' {
+        j += 1;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b'$' {
+            return None;
+        }
+        j += 1;
+    } else {
+        return None;
+    }
+
+    let tag = &bytes[start..j];
+    let mut k = j;
+    while k + tag.len() <= bytes.len() {
+        if &bytes[k..k + tag.len()] == tag {
+            return Some(k + tag.len());
+        }
+        k += 1;
+    }
+    Some(bytes.len())
+}
+
+fn skip_parenthesized(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    let mut depth: usize = 1;
+    while i < bytes.len() && depth > 0 {
+        let next = skip_sql_trivia(bytes, i);
+        if next > i {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => {
+                i = skip_quoted_literal(bytes, i);
+            }
+            b'$' => {
+                if let Some(after) = skip_dollar_quoted(bytes, i) {
+                    i = after;
+                } else {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    i
+}
+
+fn read_sql_word(sql: &str, start: usize) -> (&str, usize) {
+    let bytes = sql.as_bytes();
+    let mut i = start;
     while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
         i += 1;
     }
-    let keyword = &sql[word_start..i];
+    (&sql[start..i], i)
+}
+
+fn skip_cte_prefix(sql: &str, mut i: usize) -> usize {
+    let bytes = sql.as_bytes();
+    i = skip_sql_trivia(bytes, i);
+    let (first_word, after_first) = read_sql_word(sql, i);
+    if first_word.eq_ignore_ascii_case("RECURSIVE") {
+        i = skip_sql_trivia(bytes, after_first);
+    }
+
+    loop {
+        i = skip_sql_trivia(bytes, i);
+        if i >= bytes.len() {
+            return i;
+        }
+        if matches!(bytes[i], b'"' | b'`' | b'\'') {
+            i = skip_quoted_literal(bytes, i);
+        } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let (_, after_name) = read_sql_word(sql, i);
+            i = after_name;
+        } else {
+            return i;
+        }
+
+        i = skip_sql_trivia(bytes, i);
+        if i < bytes.len() && bytes[i] == b'(' {
+            i = skip_parenthesized(bytes, i);
+            i = skip_sql_trivia(bytes, i);
+        }
+
+        let (as_word, after_as) = read_sql_word(sql, i);
+        if !as_word.eq_ignore_ascii_case("AS") {
+            return i;
+        }
+        i = skip_sql_trivia(bytes, after_as);
+
+        let (mod_word, after_mod) = read_sql_word(sql, i);
+        if mod_word.eq_ignore_ascii_case("NOT") {
+            let next = skip_sql_trivia(bytes, after_mod);
+            let (mat_word, after_mat) = read_sql_word(sql, next);
+            if mat_word.eq_ignore_ascii_case("MATERIALIZED") {
+                i = skip_sql_trivia(bytes, after_mat);
+            } else {
+                i = next;
+            }
+        } else if mod_word.eq_ignore_ascii_case("MATERIALIZED") {
+            i = skip_sql_trivia(bytes, after_mod);
+        }
+
+        if i < bytes.len() && bytes[i] == b'(' {
+            i = skip_parenthesized(bytes, i);
+        } else {
+            return i;
+        }
+
+        i = skip_sql_trivia(bytes, i);
+        if i < bytes.len() && bytes[i] == b',' {
+            i += 1;
+            continue;
+        }
+        return i;
+    }
+}
+
+fn classify_statement_uncached(sql: &str) -> StatementKind {
+    let bytes = sql.as_bytes();
+    let i = skip_sql_trivia(bytes, 0);
+    let (mut keyword, next_i) = read_sql_word(sql, i);
+    if keyword.eq_ignore_ascii_case("WITH") {
+        let post_cte = skip_cte_prefix(sql, next_i);
+        (keyword, _) = read_sql_word(sql, post_cte);
+    }
     if keyword.eq_ignore_ascii_case("INSERT")
         || keyword.eq_ignore_ascii_case("UPDATE")
         || keyword.eq_ignore_ascii_case("DELETE")
@@ -506,6 +691,7 @@ struct SpannerCursorCore {
     source: CursorSource,
     options: CursorRpcOptions,
     param_encoder: Option<Py<PyAny>>,
+    owns_tx: bool,
     state: Arc<Mutex<CursorState>>,
 }
 
@@ -514,12 +700,38 @@ impl SpannerCursorCore {
         source: CursorSource,
         options: CursorRpcOptions,
         param_encoder: Option<Py<PyAny>>,
+        owns_tx: bool,
     ) -> Self {
         Self {
             source,
             options,
             param_encoder,
+            owns_tx,
             state: Arc::new(Mutex::new(CursorState::new())),
+        }
+    }
+
+    fn owned_tx(&self) -> Option<&SpannerReadWriteTx> {
+        if !self.owns_tx {
+            return None;
+        }
+        match &self.source {
+            CursorSource::ReadWriteTx(tx) => Some(tx),
+            CursorSource::Client(_) => None,
+        }
+    }
+
+    fn owned_tx_or_err(&self, py: Python<'_>) -> PyResult<&SpannerReadWriteTx> {
+        match (&self.source, self.owns_tx) {
+            (CursorSource::ReadWriteTx(tx), true) => Ok(tx),
+            (CursorSource::ReadWriteTx(_), false) => Err(cursor_not_supported_err(
+                py,
+                "Spanner cursor does not own its transaction; call commit/rollback on the transaction handle",
+            )),
+            (CursorSource::Client(_), _) => Err(cursor_not_supported_err(
+                py,
+                "Spanner cursor does not own a transaction; call commit/rollback on a lazy_begin cursor",
+            )),
         }
     }
 
@@ -668,9 +880,10 @@ impl SyncSpannerCursor {
         source: CursorSource,
         options: CursorRpcOptions,
         param_encoder: Option<Py<PyAny>>,
+        owns_tx: bool,
     ) -> Self {
         Self {
-            core: SpannerCursorCore::new(source, options, param_encoder),
+            core: SpannerCursorCore::new(source, options, param_encoder, owns_tx),
             execute_lock: Mutex::new(()),
         }
     }
@@ -770,8 +983,36 @@ impl SyncSpannerCursor {
         self.core.fetchall(py)
     }
 
-    fn close(&self) {
+    fn commit(&self, py: Python<'_>) -> PyResult<()> {
+        self.core.state().ensure_open(py)?;
+        let tx = self.core.owned_tx_or_err(py)?.clone();
+        let execute_lock = &self.execute_lock;
+        py.detach(move || {
+            let _serial = execute_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            block_on_db(tx.commit(&[]))
+        })
+        .map_err(|e| spanner_error_to_py(py, e))?;
+        Ok(())
+    }
+
+    fn rollback(&self, py: Python<'_>) -> PyResult<()> {
+        self.core.state().ensure_open(py)?;
+        let tx = self.core.owned_tx_or_err(py)?.clone();
+        let execute_lock = &self.execute_lock;
+        py.detach(move || {
+            let _serial = execute_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            block_on_db(tx.rollback())
+        })
+        .map_err(|e| spanner_error_to_py(py, e))?;
+        Ok(())
+    }
+
+    fn close(&self, py: Python<'_>) {
         self.core.close();
+        if let Some(tx) = self.core.owned_tx() {
+            let tx = tx.clone();
+            let _ = py.detach(move || block_on_db(tx.rollback()));
+        }
     }
 
     fn __enter__<'py>(slf: Bound<'py, Self>) -> Bound<'py, Self> {
@@ -781,11 +1022,12 @@ impl SyncSpannerCursor {
     #[pyo3(signature = (_exc_type=None, _exc_value=None, _traceback=None))]
     fn __exit__(
         &self,
+        py: Python<'_>,
         _exc_type: Option<&Bound<'_, PyAny>>,
         _exc_value: Option<&Bound<'_, PyAny>>,
         _traceback: Option<&Bound<'_, PyAny>>,
     ) -> bool {
-        self.core.close();
+        self.close(py);
         false
     }
 }
@@ -808,9 +1050,10 @@ impl AsyncSpannerCursor {
         source: CursorSource,
         options: CursorRpcOptions,
         param_encoder: Option<Py<PyAny>>,
+        owns_tx: bool,
     ) -> Self {
         Self {
-            core: SpannerCursorCore::new(source, options, param_encoder),
+            core: SpannerCursorCore::new(source, options, param_encoder, owns_tx),
             executing: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -932,9 +1175,71 @@ impl AsyncSpannerCursor {
         ready_ok(py, rows.into_any())
     }
 
-    fn close(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
+    fn commit(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+        self.core.state().ensure_open(py)?;
+        let tx = self.core.owned_tx_or_err(py)?.clone();
+        let guard = self.begin_statement(py)?;
+        spawn_rust_db_task_with_attr(
+            py,
+            async move {
+                match tx.commit(&[]).await {
+                    Ok(_) => Ok(guard),
+                    Err(err) => Err((err, guard)),
+                }
+            },
+            |py, guard: BufferedExecutingGuard<CursorState>| {
+                guard.settle_with(|_| Ok(()))?;
+                Ok(py.None())
+            },
+            |py, (err, guard): (SpannerError, BufferedExecutingGuard<CursorState>)| {
+                guard.clear_and_settle();
+                spanner_error_to_py(py, err)
+            },
+            SPANNER_COMPLETION_DRAINER_ATTR,
+        )
+    }
+
+    fn rollback(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+        self.core.state().ensure_open(py)?;
+        let tx = self.core.owned_tx_or_err(py)?.clone();
+        let guard = self.begin_statement(py)?;
+        spawn_rust_db_task_with_attr(
+            py,
+            async move {
+                match tx.rollback().await {
+                    Ok(()) => Ok(guard),
+                    Err(err) => Err((err, guard)),
+                }
+            },
+            |py, guard: BufferedExecutingGuard<CursorState>| {
+                guard.settle_with(|_| Ok(()))?;
+                Ok(py.None())
+            },
+            |py, (err, guard): (SpannerError, BufferedExecutingGuard<CursorState>)| {
+                guard.clear_and_settle();
+                spanner_error_to_py(py, err)
+            },
+            SPANNER_COMPLETION_DRAINER_ATTR,
+        )
+    }
+
+    fn close(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.core.close();
-        ready_ok(py, py.None())
+        if let Some(tx) = self.core.owned_tx() {
+            let tx = tx.clone();
+            let task = spawn_rust_db_task_with_attr(
+                py,
+                async move {
+                    let _ = tx.rollback().await;
+                    Ok::<(), SpannerError>(())
+                },
+                |py, ()| Ok(py.None()),
+                spanner_error_to_py,
+                SPANNER_COMPLETION_DRAINER_ATTR,
+            )?;
+            return Ok(Py::new(py, task)?.into_any());
+        }
+        Ok(ready_ok(py, py.None())?.into_any())
     }
 }
 
@@ -1240,6 +1545,44 @@ mod tests {
             ),
             StatementKind::Dml
         );
+        assert_eq!(
+            statement_kind("WITH cte AS (SELECT 1 AS id) INSERT INTO t (id) SELECT id FROM cte"),
+            StatementKind::Dml
+        );
+        assert_eq!(
+            statement_kind(
+                "WITH cte AS (SELECT 1 AS id) INSERT INTO t (id) SELECT id FROM cte THEN RETURN id"
+            ),
+            StatementKind::Dml
+        );
+        assert_eq!(
+            statement_kind(
+                "WITH cte AS (SELECT 1 AS id) UPDATE t SET v = 1 FROM cte WHERE t.id = cte.id RETURNING t.id"
+            ),
+            StatementKind::Dml
+        );
+        assert_eq!(
+            statement_kind(
+                "@{OPTIMIZER_VERSION=1} /* lead */ WITH RECURSIVE c1(a) AS (SELECT 1), \"update\" AS (SELECT ')' AS p, /* ) */ $$) INSERT INTO$$ AS q) @{FORCE_INDEX=idx} DELETE FROM t WHERE id IN (SELECT a FROM c1)"
+            ),
+            StatementKind::Dml
+        );
+        assert_eq!(
+            statement_kind(
+                "WITH `delete` AS NOT MATERIALIZED (SELECT 1 AS id) SELECT * FROM `delete`"
+            ),
+            StatementKind::Query
+        );
+        assert_eq!(
+            statement_kind(
+                "WITH cte AS (INSERT INTO t (id) VALUES (1) RETURNING id) SELECT * FROM cte"
+            ),
+            StatementKind::Query
+        );
+        assert_eq!(
+            statement_kind("WITH cte AS (SELECT ''' ) ''' AS s) UPDATE t SET v = 1 WHERE true"),
+            StatementKind::Dml
+        );
     }
 
     #[test]
@@ -1447,5 +1790,87 @@ mod tests {
             assert_eq!(calls.len(), 1);
             assert!(calls.get_item(0).expect("item 0").eq(&nt).expect("eq nt"));
         });
+    }
+
+    #[tokio::test]
+    async fn cursor_lazy_begin_tx_sends_inline_begin_reuses_id_and_commits_cleanly() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::client::{SpannerBeginTransactionOptions, SpannerReadWriteTx};
+        use crate::codec::{SpannerBatchDmlStatement, SpannerStaleness};
+        use crate::rw_tx::test_support::{LazyWireState, spawn_lazy_tx_wire_server};
+
+        use super::{
+            CursorRpcOptions, CursorSource, SpannerCursorOutcome, run_execute_rpc,
+            run_executemany_rpc,
+        };
+
+        let state = Arc::new(Mutex::new(LazyWireState::default()));
+        let client = spawn_lazy_tx_wire_server(Arc::clone(&state)).await;
+
+        let tx = SpannerReadWriteTx::new_lazy(&client, SpannerBeginTransactionOptions::default());
+        let source = CursorSource::ReadWriteTx(Box::new(tx.clone()));
+        let options = CursorRpcOptions {
+            staleness: SpannerStaleness::Strong,
+            request_tag: Some("cur-req".to_string()),
+            transaction_tag: None,
+        };
+
+        let first = run_execute_rpc(
+            source.clone(),
+            options.clone(),
+            StatementKind::Dml,
+            "UPDATE t SET v = 1 WHERE true".to_string(),
+            Vec::new(),
+        )
+        .await
+        .expect("first DML");
+        assert!(matches!(first, SpannerCursorOutcome::DmlCount(2)));
+        assert_eq!(tx.transaction_id(), b"tx-inline-1");
+
+        let second = run_execute_rpc(
+            source.clone(),
+            options.clone(),
+            StatementKind::Query,
+            "SELECT 7 AS v".to_string(),
+            Vec::new(),
+        )
+        .await
+        .expect("second SELECT");
+        assert!(matches!(
+            second,
+            SpannerCursorOutcome::QueryResult(StatementKind::Query, _)
+        ));
+
+        let batch = run_executemany_rpc(
+            source,
+            options,
+            vec![SpannerBatchDmlStatement {
+                sql: "UPDATE t SET v = 2 WHERE true".to_string(),
+                params: Vec::new(),
+            }],
+        )
+        .await
+        .expect("executemany");
+        assert!(matches!(batch, SpannerCursorOutcome::DmlCount(1)));
+
+        tx.commit(&[]).await.expect("commit");
+
+        let noop_tx =
+            SpannerReadWriteTx::new_lazy(&client, SpannerBeginTransactionOptions::default());
+        noop_tx.rollback().await.expect("noop rollback");
+
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.begin_count(), 0);
+        assert_eq!(
+            guard.sql_selectors(),
+            vec!["begin".to_string(), "id:tx-inline-1".to_string()]
+        );
+        assert_eq!(
+            guard.batch_dml_selectors(),
+            vec!["id:tx-inline-1".to_string()]
+        );
+        assert_eq!(guard.commit_count(), 1);
+        assert_eq!(guard.rollback_count(), 0);
     }
 }

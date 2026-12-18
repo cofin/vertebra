@@ -8,6 +8,7 @@ cleanly with SEP-1865 ``ui://`` MCP Apps without clobbering existing metadata ke
 import secrets
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from vertebra.agent.a2a.models import AgentCapabilities, Artifact, DataPart
 from vertebra.agent.mcp.extensions import ExtensionBinding
@@ -145,6 +146,20 @@ def extract_a2ui_capabilities(
     return dict(settings)
 
 
+def _is_valid_catalog_id(catalog_id: str) -> bool:
+    if not catalog_id or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in catalog_id):
+        return False
+    if catalog_id in A2UI_STANDARD_CATALOG_IDS:
+        return True
+    parsed = urlsplit(catalog_id)
+    scheme = parsed.scheme.lower()
+    if not scheme or scheme in {"javascript", "data", "vbscript"}:
+        return False
+    if scheme in {"http", "https"}:
+        return bool(parsed.netloc)
+    return bool(parsed.netloc or parsed.path)
+
+
 def validate_a2ui_peer_settings(settings: Mapping[str, Any]) -> bool:
     """Validate a peer's ``org.a2ui/ui`` capability payload for A2UI v1.0 compatibility."""
     if "mimeTypes" in settings:
@@ -164,11 +179,17 @@ def validate_a2ui_peer_settings(settings: Mapping[str, Any]) -> bool:
         return False
 
     catalog_source = raw_renderer_caps if isinstance(raw_renderer_caps, Mapping) else settings
+    if "acceptInlineCatalogs" in catalog_source and not isinstance(catalog_source["acceptInlineCatalogs"], bool):
+        return False
+    if "acceptInlineCatalogs" in settings and not isinstance(settings["acceptInlineCatalogs"], bool):
+        return False
+
     if "supportedCatalogIds" in catalog_source:
         catalogs = catalog_source["supportedCatalogIds"]
-        accept_inline = bool(catalog_source.get("acceptInlineCatalogs", settings.get("acceptInlineCatalogs", False)))
+        raw_accept_inline = catalog_source.get("acceptInlineCatalogs", settings.get("acceptInlineCatalogs", False))
+        accept_inline = bool(raw_accept_inline)
         if not isinstance(catalogs, (list, tuple)) or not all(
-            isinstance(item, str) and item.strip() for item in catalogs
+            isinstance(item, str) and _is_valid_catalog_id(item) for item in catalogs
         ):
             return False
         if not catalogs and not accept_inline:
@@ -291,27 +312,29 @@ def with_a2ui_capabilities(
     accept_inline_catalogs: bool = False,
     required: bool = False,
 ) -> ExtendedAgentCapabilities:
-    """Return ``ExtendedAgentCapabilities`` preserving existing flags and adding A2UI v1.0."""
+    """Return ``ExtendedAgentCapabilities`` preserving existing flags and setting A2UI v1.0."""
     existing = tuple(getattr(capabilities, "extensions", ()))
-    if any(getattr(ext, "uri", None) == A2UI_A2A_EXTENSION for ext in existing):
-        if isinstance(capabilities, ExtendedAgentCapabilities):
-            return capabilities
-        return ExtendedAgentCapabilities(
-            streaming=capabilities.streaming,
-            push_notifications=capabilities.push_notifications,
-            extended_card=capabilities.extended_card,
-            extensions=existing,
-        )
     a2ui_ext = build_a2ui_a2a_extension(
         catalog_ids=catalog_ids,
         accept_inline_catalogs=accept_inline_catalogs,
         required=required,
     )
+    updated_extensions: list[A2AAgentExtension] = []
+    replaced = False
+    for ext in existing:
+        if getattr(ext, "uri", None) == A2UI_A2A_EXTENSION:
+            if not replaced:
+                updated_extensions.append(a2ui_ext)
+                replaced = True
+        else:
+            updated_extensions.append(ext)
+    if not replaced:
+        updated_extensions.append(a2ui_ext)
     return ExtendedAgentCapabilities(
         streaming=capabilities.streaming,
         push_notifications=capabilities.push_notifications,
         extended_card=capabilities.extended_card,
-        extensions=(*existing, a2ui_ext),
+        extensions=tuple(updated_extensions),
     )
 
 
@@ -364,11 +387,12 @@ def a2ui_artifact(
     metadata: Mapping[str, Any] | None = None,
 ) -> Artifact:
     """Build an A2A ``Artifact`` carrying A2UI v1.0 ``DataPart`` items and extension metadata."""
-    parts = a2ui_data_parts(payload)
+    parts = a2ui_data_parts(payload, metadata=metadata)
     resolved_id = artifact_id or f"a2ui-{secrets.token_hex(6)}"
     artifact_meta: dict[str, Any] = {"mimeType": A2UI_MIME_TYPE}
     if metadata is not None:
         artifact_meta.update(metadata)
+        artifact_meta["mimeType"] = A2UI_MIME_TYPE
     return Artifact(
         artifact_id=resolved_id,
         parts=parts,

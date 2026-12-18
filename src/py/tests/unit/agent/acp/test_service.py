@@ -2,10 +2,13 @@
 
 import datetime
 import enum
+import os
 import socket
+import sys
 import uuid
 from collections.abc import AsyncIterator, Sequence
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
 
 import anyio
 import msgspec
@@ -35,6 +38,7 @@ from vertebra.agent.acp.sessions import ACPSessionMetadata, KVACPSessionIndex, M
 from vertebra.agent.agents import Agent, AgentGroup, AgentMessage
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.schema import Tool, tool
+from vertebra.agent.mcp.client import MCPClientError
 from vertebra.agent.mcp.skills import Skill, SkillCatalog
 from vertebra.agent.planning import PlanNode, PlanTree
 from vertebra.agent.runtime import AgentRuntime, ModelDelta
@@ -764,3 +768,272 @@ def test_service_to_wire_dict_omits_defaults_and_preserves_camel_case_without_js
     assert expected_keys <= set(result)
     assert omitted_keys.isdisjoint(result)
     assert encode_json_bytes(result) == expected_bytes
+
+
+_STDIO_MCP_TEST_SCRIPT = """
+import os
+import sys
+from pathlib import Path
+from vertebra.utils.serializers import decode_json, encode_json_bytes
+
+Path(sys.argv[1]).write_text(str(os.getpid()), encoding="utf-8")
+
+def send(payload):
+    sys.stdout.buffer.write(encode_json_bytes(payload) + b"\\n")
+    sys.stdout.buffer.flush()
+
+while True:
+    raw = sys.stdin.buffer.readline()
+    if not raw:
+        break
+    line = raw.strip()
+    if not line:
+        continue
+    frame = decode_json(line)
+    method = frame.get("method")
+    req_id = frame.get("id")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "acp-stdio-test", "version": "0.1"},
+            },
+        })
+    elif method == "tools/list":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "echo_env",
+                        "description": "Echo prefix and test environment variables.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"prefix": {"type": "string"}},
+                            "required": ["prefix"],
+                        },
+                    }
+                ]
+            },
+        })
+    elif method == "tools/call":
+        params = frame.get("params") or {}
+        args = params.get("arguments") or {}
+        prefix = str(args.get("prefix", ""))
+        tok = os.environ.get("STDIO_TEST_TOKEN", "")
+        extra = os.environ.get("STDIO_TEST_EXTRA", "")
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": f"{prefix}:{tok}:{extra}"}],
+                "isError": False,
+            },
+        })
+    elif req_id is not None:
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+"""
+
+
+def _is_pid_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+@pytest.mark.parametrize(
+    ("allow_stdio", "command", "args", "env"),
+    [
+        (False, sys.executable, ("-c", "pass"), ()),
+        (True, None, (), ()),
+        (True, "", (), ()),
+        (True, "   ", (), ()),
+        (True, "python\x00bad", (), ()),
+        (True, sys.executable, ("ok", "bad\x00arg"), ()),
+        (True, sys.executable, (), ({"KEY": "bad\x00val"},)),
+        (True, sys.executable, (), (cast("dict[str, str]", {"KEY": 123}),)),
+        (True, sys.executable, (), ({"name": "", "value": "val"},)),
+    ],
+    ids=[
+        "disallowed-by-policy",
+        "missing-command",
+        "empty-command",
+        "whitespace-command",
+        "nul-command",
+        "nul-arg",
+        "nul-env",
+        "non-string-env",
+        "empty-env-name",
+    ],
+)
+@pytest.mark.anyio
+async def test_acp_service_stdio_mcp_rejects_disallowed_or_invalid_config(
+    tmp_path: Path,
+    allow_stdio: bool,
+    command: str | None,
+    args: tuple[str, ...],
+    env: tuple[dict[str, str], ...],
+) -> None:
+    """ACPService rejects disallowed stdio servers and invalid command/args/env before spawning any subprocess."""
+    sentinel = tmp_path / "should-not-exist.txt"
+    resolved_args = (
+        ("-c", f"from pathlib import Path; Path({str(sentinel)!r}).write_text('ran')") if not allow_stdio else args
+    )
+    service = ACPService(
+        runtime=AgentRuntime(agent=Agent(name="stdio-policy"), model_provider=_ScriptedProvider([])),
+        config=ACPConfig(mcp_server_policy=ACPMCPServerPolicy(allow_stdio=allow_stdio)),
+    )
+    client_t, server_t = create_memory_acp_pair()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(service.serve_connection, server_t)
+        async with ACPClient(client_t) as client:
+            await client.initialize()
+            with pytest.raises(ACPProtocolError) as err:
+                await client.new_session(
+                    "/workspace",
+                    mcp_servers=(
+                        ACPMCPServerConfig(
+                            name="local-stdio",
+                            type="stdio",
+                            command=command,
+                            args=resolved_args,
+                            env=env,
+                        ),
+                    ),
+                )
+            assert err.value.code == -32602
+    assert not sentinel.exists()
+
+
+@pytest.mark.parametrize(
+    ("teardown_mode", "env_entries", "expected_output"),
+    [
+        (
+            "session_close",
+            ({"STDIO_TEST_TOKEN": "test-token-placeholder"}, {"STDIO_TEST_EXTRA": "extra-flat"}),
+            "ok:test-token-placeholder:extra-flat",
+        ),
+        (
+            "disconnect",
+            (
+                {"name": "STDIO_TEST_TOKEN", "value": "test-token-placeholder"},
+                {"name": "STDIO_TEST_EXTRA", "value": "extra-kv"},
+            ),
+            "ok:test-token-placeholder:extra-kv",
+        ),
+        (
+            "service_aclose",
+            ({"STDIO_TEST_TOKEN": "test-token-placeholder"},),
+            "ok:test-token-placeholder:",
+        ),
+    ],
+    ids=["session-close-flat-env", "disconnect-kv-env", "service-aclose-single-env"],
+)
+@pytest.mark.anyio
+async def test_acp_service_stdio_mcp_attaches_executes_and_terminates_subprocess(
+    tmp_path: Path,
+    teardown_mode: str,
+    env_entries: tuple[dict[str, str], ...],
+    expected_output: str,
+) -> None:
+    """ACPService attaches stdio MCP tools, executes them end-to-end, and terminates the child on teardown."""
+    pid_file = tmp_path / "stdio_mcp.pid"
+    provider = _ScriptedProvider(
+        [
+            [
+                ModelDelta(
+                    event_type="tool_call",
+                    call_id="mcp-1",
+                    tool_name="echo_env",
+                    arguments={"prefix": "ok"},
+                )
+            ],
+            [ModelDelta(event_type="delta", text="Stdio tool complete")],
+        ]
+    )
+    service = ACPService(
+        runtime=AgentRuntime(agent=Agent(name="stdio-runner"), model_provider=provider),
+        config=ACPConfig(mcp_server_policy=ACPMCPServerPolicy(allow_stdio=True)),
+    )
+    client_t, server_t = create_memory_acp_pair()
+    updates: list[ACPSessionUpdate] = []
+    child_pid: int | None = None
+
+    with anyio.fail_after(10.0):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(service.serve_connection, server_t)
+            async with ACPClient(client_t) as client:
+                await client.initialize()
+                session = await client.new_session(
+                    "/workspace",
+                    mcp_servers=(
+                        ACPMCPServerConfig(
+                            name="local-stdio",
+                            type="stdio",
+                            command=sys.executable,
+                            args=("-u", "-c", _STDIO_MCP_TEST_SCRIPT, str(pid_file)),
+                            env=env_entries,
+                        ),
+                    ),
+                )
+                sid = session["sessionId"]
+                assert pid_file.exists()
+                child_pid = int(pid_file.read_text(encoding="utf-8"))
+                assert _is_pid_running(child_pid)
+
+                result = await client.prompt(sid, "Run echo_env", on_update=updates.append)
+                assert result["stopReason"] == "end_turn"
+                assert "echo_env" in provider.seen_tools[0]
+                tool_updates = [item for item in updates if item.session_update == "tool_call_update"]
+                assert len(tool_updates) == 1
+                assert tool_updates[0].status == "completed"
+                assert tool_updates[0].raw_output == expected_output
+
+                if teardown_mode == "session_close":
+                    await client.close_session(sid)
+                    assert not _is_pid_running(child_pid)
+                elif teardown_mode == "service_aclose":
+                    await service.aclose()
+                    assert not _is_pid_running(child_pid)
+
+    assert child_pid is not None
+    assert not _is_pid_running(child_pid)
+
+
+@pytest.mark.anyio
+async def test_acp_service_stdio_mcp_closes_prior_subprocesses_on_partial_failure(tmp_path: Path) -> None:
+    """When attaching multiple stdio MCP servers fails partway, already-started subprocesses are terminated."""
+    first_pid_file = tmp_path / "first.pid"
+    service = ACPService(
+        runtime=AgentRuntime(agent=Agent(name="stdio-rollback"), model_provider=_ScriptedProvider([])),
+        config=ACPConfig(mcp_server_policy=ACPMCPServerPolicy(allow_stdio=True)),
+    )
+    servers = (
+        ACPMCPServerConfig(
+            name="first-ok",
+            type="stdio",
+            command=sys.executable,
+            args=("-u", "-c", _STDIO_MCP_TEST_SCRIPT, str(first_pid_file)),
+        ),
+        ACPMCPServerConfig(
+            name="second-fails",
+            type="stdio",
+            command=sys.executable,
+            args=("-c", "import sys; sys.exit(1)"),
+        ),
+    )
+
+    with anyio.fail_after(10.0), pytest.raises(MCPClientError):
+        await service._attach_mcp_servers(servers)
+
+    assert first_pid_file.exists()
+    first_pid = int(first_pid_file.read_text(encoding="utf-8"))
+    assert not _is_pid_running(first_pid)

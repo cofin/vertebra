@@ -14,6 +14,7 @@ from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
 from vertebra.server.loops import LOOP_BACKEND_CHOICES
 from vertebra.server.mounts.spec import MountSpec, serialize_mount_specs
 from vertebra.server.platform import CgroupQuota
+from vertebra.telemetry.logger import VALID_LOG_FORMATS, VALID_LOG_LEVELS, _parse_strict_bool
 from vertebra.utils.config_tools import read_pyproject_section
 
 __all__ = (
@@ -129,7 +130,12 @@ def server_options[F: Callable[..., Any]](func: F) -> F:
             default=None,
             help="Log output format (auto, plain, json, or rich)",
         ),
-        click.option("--log-level", default=None, help="Log level (default: info)"),
+        click.option(
+            "--log-level",
+            type=click.Choice(["trace", "debug", "info", "warn", "warning", "error", "critical"], case_sensitive=False),
+            default=None,
+            help="Log level (default: info)",
+        ),
         click.option(
             "--stream-queue-depth",
             type=int,
@@ -213,18 +219,51 @@ def load_logging_pyproject_config(project_dir: Path | None = None) -> dict[str, 
     config: dict[str, Any] = {}
 
     if "level" in section:
-        level = str(section["level"]).strip().lower()
+        raw_level = section["level"]
+        level = raw_level.strip().lower() if isinstance(raw_level, str) else str(raw_level).strip().lower()
         if level:
+            if level not in VALID_LOG_LEVELS:
+                msg = (
+                    f"Invalid [tool.vertebra.logging] level {raw_level!r}; "
+                    f"expected one of {', '.join(sorted(VALID_LOG_LEVELS))}"
+                )
+                raise CLIError(msg, exit_code=EXIT_CONFIG_ERROR)
             config["level"] = level
 
-    log_format = str(section["format"]).strip().lower() if "format" in section else ""
+    parsed_json_format: bool | None = None
+    if "json_format" in section:
+        try:
+            parsed_json_format = _parse_strict_bool(section["json_format"], field="json_format")
+        except ValueError as exc:
+            raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
+
+    raw_format = section.get("format")
+    log_format = (
+        raw_format.strip().lower()
+        if isinstance(raw_format, str)
+        else str(raw_format).strip().lower()
+        if "format" in section
+        else ""
+    )
     if log_format:
+        if log_format not in VALID_LOG_FORMATS:
+            msg = (
+                f"Invalid [tool.vertebra.logging] format {raw_format!r}; "
+                f"expected one of {', '.join(sorted(VALID_LOG_FORMATS))}"
+            )
+            raise CLIError(msg, exit_code=EXIT_CONFIG_ERROR)
         config["log_format"] = log_format
-    elif "json_format" in section:
-        config["log_format"] = "json" if bool(section["json_format"]) else "plain"
+    elif parsed_json_format is not None:
+        config["log_format"] = "json" if parsed_json_format else "plain"
 
     if "access_log_enabled" in section:
-        config["access_log_enabled"] = bool(section["access_log_enabled"])
+        try:
+            config["access_log_enabled"] = _parse_strict_bool(
+                section["access_log_enabled"],
+                field="access_log_enabled",
+            )
+        except ValueError as exc:
+            raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
 
     if "access_log_format" in section:
         access_log_format = str(section["access_log_format"]).strip()
@@ -263,6 +302,12 @@ class ServerLaunchEnv(msgspec.Struct, frozen=True):
         """Validate server launch settings."""
         if self.stream_queue_depth is not None and self.stream_queue_depth < 1:
             msg = "stream_queue_depth must be >= 1"
+            raise ValueError(msg)
+        if self.log_level is not None and self.log_level.strip().lower() not in VALID_LOG_LEVELS:
+            msg = f"Unsupported log level {self.log_level!r}; expected one of {sorted(VALID_LOG_LEVELS)}"
+            raise ValueError(msg)
+        if self.log_format is not None and self.log_format.strip().lower() not in VALID_LOG_FORMATS:
+            msg = f"Unsupported log format {self.log_format!r}; expected one of {sorted(VALID_LOG_FORMATS)}"
             raise ValueError(msg)
 
     def to_environ(self, base: Mapping[str, str] | None = None) -> dict[str, str]:

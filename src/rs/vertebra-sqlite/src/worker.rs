@@ -1,9 +1,12 @@
 //! SQLite connection pool with 1 writer and N readers, executed on the calling thread.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
+
+use arrow_schema::DataType;
 
 use parking_lot::{Mutex, RwLock};
 use rusqlite::backup::Backup;
@@ -252,6 +255,7 @@ fn open_worker_connection(
     config: &SqliteClientConfig,
     is_writer: bool,
 ) -> Result<Connection, SqliteClientError> {
+    let trimmed = config.path.trim();
     let mut flags = if is_writer {
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
@@ -260,17 +264,31 @@ fn open_worker_connection(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
     };
 
-    if config.is_uri() {
+    let use_uri = config.is_uri() || config.is_shared_in_memory();
+    if use_uri {
         flags |= OpenFlags::SQLITE_OPEN_URI;
     }
 
-    let conn = Connection::open_with_flags(&config.path, flags)
+    let open_path: Cow<'_, str> = if use_uri {
+        let without_scheme = trimmed.strip_prefix("file:").unwrap_or(trimmed);
+        if config.is_shared_in_memory() && without_scheme.starts_with('?') {
+            Cow::Owned(format!("file::memory:{without_scheme}"))
+        } else if trimmed.starts_with("file:") {
+            Cow::Borrowed(trimmed)
+        } else {
+            Cow::Owned(format!("file:{trimmed}"))
+        }
+    } else {
+        Cow::Borrowed(trimmed)
+    };
+
+    let conn = Connection::open_with_flags(open_path.as_ref(), flags)
         .map_err(SqliteClientError::from_rusqlite)?;
 
     conn.busy_timeout(Duration::from_millis(u64::from(config.busy_timeout_ms)))
         .map_err(SqliteClientError::from_rusqlite)?;
 
-    let desired_mode = if config.is_plain_in_memory() {
+    let desired_mode = if config.is_in_memory() {
         None
     } else if config.wal_mode {
         Some("wal")
@@ -323,16 +341,23 @@ fn execute_statement(
     let mut stmt = conn
         .prepare_cached(sql)
         .map_err(SqliteClientError::from_rusqlite)?;
-    params.bind_to_stmt(&mut stmt)?;
+    if let Err(err) = params.bind_to_stmt(&mut stmt) {
+        stmt.clear_bindings();
+        return Err(err);
+    }
 
     // Step to completion (especially critical for statements with RETURNING)
-    let mut rows = stmt.raw_query();
-    while rows
-        .next()
-        .map_err(SqliteClientError::from_rusqlite)?
-        .is_some()
-    {}
-    drop(rows);
+    let step_res: Result<(), SqliteClientError> = (|| {
+        let mut rows = stmt.raw_query();
+        while rows
+            .next()
+            .map_err(SqliteClientError::from_rusqlite)?
+            .is_some()
+        {}
+        Ok(())
+    })();
+    stmt.clear_bindings();
+    step_res?;
 
     Ok(conn.changes() as usize)
 }
@@ -364,22 +389,26 @@ fn execute_many_statement(
 
         for params in params_seq {
             if let Err(e) = params.bind_to_stmt(&mut stmt) {
+                stmt.clear_bindings();
                 exec_result = Err(e);
                 break;
             }
-            let mut rows = stmt.raw_query();
-            let mut step_err = None;
-            loop {
-                match rows.next() {
-                    Ok(Some(_)) => {}
-                    Ok(None) => break,
-                    Err(e) => {
-                        step_err = Some(SqliteClientError::from_rusqlite(e));
-                        break;
+            let step_err = {
+                let mut rows = stmt.raw_query();
+                let mut err = None;
+                loop {
+                    match rows.next() {
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(e) => {
+                            err = Some(SqliteClientError::from_rusqlite(e));
+                            break;
+                        }
                     }
                 }
-            }
-            drop(rows);
+                err
+            };
+            stmt.clear_bindings();
             if let Some(e) = step_err {
                 exec_result = Err(e);
                 break;
@@ -408,22 +437,26 @@ fn execute_many_statement(
 fn collect_rows(
     stmt: &mut rusqlite::Statement<'_>,
 ) -> Result<Vec<Vec<SqliteValue>>, SqliteClientError> {
-    let mut rows_out = Vec::new();
-    let mut rows = stmt.raw_query();
-    // SQLite can reprepare a cached statement on its first step after a schema change.
-    let mut col_count = 0;
-    while let Some(row) = rows.next().map_err(SqliteClientError::from_rusqlite)? {
-        if col_count == 0 {
-            col_count = row.as_ref().column_count();
+    let result = (|| {
+        let mut rows_out = Vec::new();
+        let mut rows = stmt.raw_query();
+        // SQLite can reprepare a cached statement on its first step after a schema change.
+        let mut col_count = 0;
+        while let Some(row) = rows.next().map_err(SqliteClientError::from_rusqlite)? {
+            if col_count == 0 {
+                col_count = row.as_ref().column_count();
+            }
+            let mut row_values = Vec::with_capacity(col_count);
+            for i in 0..col_count {
+                let val_ref = row.get_ref(i).map_err(SqliteClientError::from_rusqlite)?;
+                row_values.push(SqliteValue::from(val_ref));
+            }
+            rows_out.push(row_values);
         }
-        let mut row_values = Vec::with_capacity(col_count);
-        for i in 0..col_count {
-            let val_ref = row.get_ref(i).map_err(SqliteClientError::from_rusqlite)?;
-            row_values.push(SqliteValue::from(val_ref));
-        }
-        rows_out.push(row_values);
-    }
-    Ok(rows_out)
+        Ok(rows_out)
+    })();
+    stmt.clear_bindings();
+    result
 }
 
 fn fetch_all_query(
@@ -435,7 +468,10 @@ fn fetch_all_query(
     let mut stmt = conn
         .prepare_cached(sql)
         .map_err(SqliteClientError::from_rusqlite)?;
-    params.bind_to_stmt(&mut stmt)?;
+    if let Err(err) = params.bind_to_stmt(&mut stmt) {
+        stmt.clear_bindings();
+        return Err(err);
+    }
 
     let rows_out = collect_rows(&mut stmt)?;
     if !stmt.readonly() && invalidates_sqlite_schema(sql) {
@@ -459,7 +495,10 @@ fn run_statement(
     let mut stmt = conn
         .prepare_cached(sql)
         .map_err(SqliteClientError::from_rusqlite)?;
-    params.bind_to_stmt(&mut stmt)?;
+    if let Err(err) = params.bind_to_stmt(&mut stmt) {
+        stmt.clear_bindings();
+        return Err(err);
+    }
 
     let read_only = stmt.readonly();
     let before = conn.total_changes();
@@ -823,8 +862,8 @@ impl SqlitePool {
         )?;
 
         let mut readers: Vec<WorkerSlot> = Vec::new();
-        // If not plain in-memory, spawn readers
-        if !config.is_plain_in_memory() && config.max_readers > 0 {
+        // Spawn reader connections for disk databases and shared in-memory URIs.
+        if (!config.is_in_memory() || config.is_shared_in_memory()) && config.max_readers > 0 {
             for _ in 0..config.max_readers {
                 match WorkerSlot::spawn(
                     config.clone(),
@@ -1182,6 +1221,23 @@ impl SqlitePool {
         self.select_to_arrow_with_op_id(self.sync_op_id(), sql, params, batch_size)
     }
 
+    /// Select to Arrow shared memory with explicit column schema hints.
+    pub fn select_to_arrow_with_schema(
+        &self,
+        sql: String,
+        params: BoundParams,
+        batch_size: usize,
+        schema_hints: Option<&[(String, DataType)]>,
+    ) -> Result<ArrowResultPayload, SqliteClientError> {
+        self.select_to_arrow_with_op_id_and_schema(
+            self.sync_op_id(),
+            sql,
+            params,
+            batch_size,
+            schema_hints,
+        )
+    }
+
     /// Select to Arrow shared memory using a caller-allocated `op_id`.
     pub fn select_to_arrow_with_op_id(
         &self,
@@ -1190,10 +1246,22 @@ impl SqlitePool {
         params: BoundParams,
         batch_size: usize,
     ) -> Result<ArrowResultPayload, SqliteClientError> {
+        self.select_to_arrow_with_op_id_and_schema(op_id, sql, params, batch_size, None)
+    }
+
+    /// Select to Arrow shared memory using a caller-allocated `op_id` and schema hints.
+    pub fn select_to_arrow_with_op_id_and_schema(
+        &self,
+        op_id: u64,
+        sql: String,
+        params: BoundParams,
+        batch_size: usize,
+        schema_hints: Option<&[(String, DataType)]>,
+    ) -> Result<ArrowResultPayload, SqliteClientError> {
         let is_ro = self.statement_facts(&sql).read_only;
         let run = |slot: &WorkerSlot| {
             slot.with_conn(op_id, |conn, _| {
-                execute_select_to_arrow(conn, &sql, &params, batch_size)
+                execute_select_to_arrow(conn, &sql, &params, batch_size, schema_hints)
             })
         };
         if is_ro {
@@ -1627,6 +1695,194 @@ mod tests {
             .fetch_all("SELECT 2".to_string(), BoundParams::default())
             .expect("subsequent query after cancel must succeed");
         assert_eq!(after.rows.len(), 1);
+        pool.close();
+    }
+
+    #[test]
+    fn shared_in_memory_pools_share_tables_and_skip_wal() {
+        let cfg = SqliteClientConfig {
+            path: "file:mem_shared_test?mode=memory&cache=shared".to_string(),
+            wal_mode: true,
+            max_readers: 4,
+            ..Default::default()
+        };
+        let pool_a = SqlitePool::open(cfg.clone()).expect("open shared pool A");
+        let pool_b = SqlitePool::open(cfg).expect("open shared pool B");
+
+        let mode_row = pool_a
+            .fetch_all("PRAGMA journal_mode".to_string(), BoundParams::Empty)
+            .expect("query journal_mode");
+        assert_eq!(
+            mode_row.rows,
+            vec![vec![SqliteValue::Text("memory".to_string())]]
+        );
+
+        pool_a
+            .execute(
+                "CREATE TABLE shared_items (id INTEGER PRIMARY KEY, label TEXT)".to_string(),
+                BoundParams::Empty,
+            )
+            .expect("create shared table on pool A");
+        pool_a
+            .execute(
+                "INSERT INTO shared_items VALUES (1, 'from_a')".to_string(),
+                BoundParams::Empty,
+            )
+            .expect("insert on pool A");
+
+        let from_a_reader = pool_a
+            .fetch_all(
+                "SELECT id, label FROM shared_items ORDER BY id".to_string(),
+                BoundParams::Empty,
+            )
+            .expect("read on pool A readers");
+        assert_eq!(
+            from_a_reader.rows,
+            vec![vec![
+                SqliteValue::Integer(1),
+                SqliteValue::Text("from_a".to_string())
+            ]]
+        );
+
+        let from_b_reader = pool_b
+            .fetch_all(
+                "SELECT id, label FROM shared_items ORDER BY id".to_string(),
+                BoundParams::Empty,
+            )
+            .expect("read on pool B");
+        assert_eq!(from_b_reader.rows, from_a_reader.rows);
+
+        pool_b
+            .execute(
+                "INSERT INTO shared_items VALUES (2, 'from_b')".to_string(),
+                BoundParams::Empty,
+            )
+            .expect("insert on pool B");
+        let both_from_a = pool_a
+            .fetch_all(
+                "SELECT id, label FROM shared_items ORDER BY id".to_string(),
+                BoundParams::Empty,
+            )
+            .expect("pool A sees pool B write");
+        assert_eq!(
+            both_from_a.rows,
+            vec![
+                vec![
+                    SqliteValue::Integer(1),
+                    SqliteValue::Text("from_a".to_string())
+                ],
+                vec![
+                    SqliteValue::Integer(2),
+                    SqliteValue::Text("from_b".to_string())
+                ],
+            ]
+        );
+
+        let hints = vec![("id".to_string(), DataType::Float64)];
+        let arrow_payload = pool_b
+            .select_to_arrow_with_schema(
+                "SELECT id FROM shared_items WHERE 1 = 0".to_string(),
+                BoundParams::Empty,
+                8192,
+                Some(&hints),
+            )
+            .expect("select_to_arrow_with_schema on shared pool");
+        assert!(matches!(
+            arrow_payload,
+            ArrowResultPayload::Shm { row_count: 0, .. }
+        ));
+
+        pool_a.close();
+        pool_b.close();
+
+        let bare_cfg = SqliteClientConfig {
+            path: "?mode=memory&cache=shared".to_string(),
+            wal_mode: true,
+            max_readers: 2,
+            ..Default::default()
+        };
+        let bare_a = SqlitePool::open(bare_cfg.clone()).expect("open bare shared A");
+        let bare_b = SqlitePool::open(bare_cfg).expect("open bare shared B");
+        bare_a
+            .execute(
+                "CREATE TABLE bare_shared (v INTEGER)".to_string(),
+                BoundParams::Empty,
+            )
+            .expect("create bare_shared");
+        bare_a
+            .execute(
+                "INSERT INTO bare_shared VALUES (99)".to_string(),
+                BoundParams::Empty,
+            )
+            .expect("insert bare_shared");
+        let bare_rows = bare_b
+            .fetch_all("SELECT v FROM bare_shared".to_string(), BoundParams::Empty)
+            .expect("read bare_shared from pool B");
+        assert_eq!(bare_rows.rows, vec![vec![SqliteValue::Integer(99)]]);
+        bare_a.close();
+        bare_b.close();
+    }
+
+    #[test]
+    fn cancelled_fetch_and_run_statement_reset_cached_statement_bindings() {
+        let pool = SqlitePool::open(SqliteClientConfig::default()).expect("open memory pool");
+        let sql = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < COALESCE(?3, 1)) SELECT ?1 AS a, ?2 AS b, x FROM c";
+        let big_params = BoundParams::Positional(vec![
+            SqliteValue::Integer(111),
+            SqliteValue::Integer(222),
+            SqliteValue::Integer(10_000_000),
+        ]);
+
+        let op_fetch = pool.next_op_id();
+        let err = pool
+            .writer
+            .with_conn(op_fetch, |conn, cache| {
+                assert!(pool.cancel_operation(op_fetch));
+                fetch_all_query(conn, cache, sql, &big_params)
+            })
+            .expect_err("interrupted fetch_all_query must fail");
+        assert!(matches!(
+            err,
+            SqliteClientError::Operational { code: Some(9), .. }
+        ));
+
+        let reused_fetch = pool
+            .fetch_all(sql.to_string(), BoundParams::Empty)
+            .expect("reused cached fetch_all_query must not leak dirty bindings");
+        assert_eq!(
+            reused_fetch.rows,
+            vec![vec![
+                SqliteValue::Null,
+                SqliteValue::Null,
+                SqliteValue::Integer(1),
+            ]]
+        );
+
+        let op_run = pool.next_op_id();
+        let err = pool
+            .writer
+            .with_conn(op_run, |conn, cache| {
+                assert!(pool.cancel_operation(op_run));
+                run_statement(conn, cache, sql, &big_params, || false, None)
+            })
+            .expect_err("interrupted run_statement must fail");
+        assert!(matches!(
+            err,
+            SqliteClientError::Operational { code: Some(9), .. }
+        ));
+
+        let reused_run = pool
+            .run(sql, BoundParams::Empty)
+            .expect("reused cached run_statement must not leak dirty bindings");
+        assert_eq!(
+            reused_run.rows,
+            vec![vec![
+                SqliteValue::Null,
+                SqliteValue::Null,
+                SqliteValue::Integer(1),
+            ]]
+        );
+
         pool.close();
     }
 }

@@ -1,5 +1,6 @@
 """Unit tests for vertebra.extensions.grpc @grpc_method, GrpcServiceRegistry, ProtobufSchemaGenerator, and WASMPluginHost."""
 
+import asyncio
 import gc
 import json
 import struct
@@ -32,7 +33,7 @@ from vertebra.extensions.grpc import (
     encode_lpm_frame,
     grpc_method,
 )
-from vertebra.extensions.grpc.routes import grpc_unary_route
+from vertebra.extensions.grpc.routes import grpc_stream_route, grpc_unary_route
 from vertebra.framework import Vertebra
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import TypeDependency
@@ -625,6 +626,7 @@ async def _invoke_asgi(
     *,
     path: str,
     body: bytes,
+    method: str = "POST",
     extra_headers: list[tuple[bytes, bytes]] | None = None,
     content_type: bytes | None = b"application/grpc+msgpack",
 ) -> list[dict[str, Any]]:
@@ -636,7 +638,7 @@ async def _invoke_asgi(
         headers.extend(extra_headers)
     scope: dict[str, Any] = {
         "type": "http",
-        "method": "POST",
+        "method": method,
         "path": path,
         "client": ("127.0.0.1", 50051),
         "headers": headers,
@@ -1043,3 +1045,224 @@ def test_grpc_structs_enable_gc_and_collect_cyclic_references(
     gc.collect()
 
     assert anchor_ref() is None
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(b"", id="empty"),
+        pytest.param(b"hello-grpc-gzip", id="short"),
+        pytest.param(b"repetitive-" * 200, id="compressible"),
+    ],
+)
+def test_encode_and_decode_lpm_frames_gzip_roundtrip(payload: bytes) -> None:
+    """Verify encode_lpm_frame(compressed=True) packs flag=1 gzip data and decode_lpm_frames restores it."""
+    framed = encode_lpm_frame(payload, compressed=True)
+    assert framed[0] == 1
+    assert struct.unpack_from(">I", framed, 1)[0] == len(framed) - 5
+    assert decode_lpm_frames(framed) == [payload]
+
+
+@pytest.mark.parametrize(
+    ("raw_frame", "max_bytes", "expected_status"),
+    [
+        pytest.param(
+            encode_lpm_frame(b"a" * 512, compressed=True),
+            64,
+            GrpcStatus.RESOURCE_EXHAUSTED,
+            id="zip-bomb-decompressed-exceeds-limit",
+        ),
+        pytest.param(
+            struct.pack(">BI", 1, 9) + b"not-gzip!",
+            1024,
+            GrpcStatus.INTERNAL,
+            id="corrupt-gzip-payload",
+        ),
+        pytest.param(
+            struct.pack(">BI", 1, 0),
+            1024,
+            GrpcStatus.INTERNAL,
+            id="empty-compressed-payload",
+        ),
+    ],
+)
+def test_decode_lpm_frames_compressed_validation(
+    raw_frame: bytes,
+    max_bytes: int,
+    expected_status: GrpcStatus,
+) -> None:
+    """Verify decode_lpm_frames enforces max_message_bytes after decompression and maps corrupt gzip to INTERNAL."""
+    with pytest.raises(GrpcError) as exc_info:
+        decode_lpm_frames(raw_frame, max_message_bytes=max_bytes)
+    assert exc_info.value.status is expected_status
+
+
+@pytest.mark.anyio
+async def test_grpc_registry_gzip_compression_negotiation_and_rejection() -> None:
+    """Verify GrpcServiceRegistry negotiates inbound/outbound gzip framing and rejects bad encodings."""
+
+    @grpc_method(service="ZipService", package="vertebra.zip")
+    async def zip_echo(req: EchoRequest) -> EchoResponse:
+        return EchoResponse(reply=req.message, sequence=req.count)
+
+    registry = GrpcServiceRegistry(max_message_bytes=256)
+    registry.register(zip_echo)
+
+    req_body = encode_lpm_frame(encode_msgpack_bytes(EchoRequest(message="compressed-ok", count=4)), compressed=True)
+    ok_events = await _invoke_asgi(
+        registry,
+        path="/vertebra.zip.ZipService/ZipEcho",
+        body=req_body,
+        extra_headers=[(b"grpc-encoding", b"gzip"), (b"grpc-accept-encoding", b"identity, gzip")],
+    )
+    assert dict(ok_events[0]["headers"])[b"grpc-encoding"] == b"gzip"
+    assert dict(ok_events[-1]["headers"])[b"grpc-status"] == b"0"
+    raw_resp_body = b"".join(e.get("body", b"") for e in ok_events if e["type"] == "http.response.body")
+    assert raw_resp_body[0] == 1
+    decoded = decode_msgpack(decode_lpm_frames(raw_resp_body)[0], type=EchoResponse)
+    assert decoded == EchoResponse(reply="compressed-ok", sequence=4)
+
+    unsupported_events = await _invoke_asgi(
+        registry,
+        path="/vertebra.zip.ZipService/ZipEcho",
+        body=req_body,
+        extra_headers=[(b"grpc-encoding", b"snappy")],
+    )
+    assert dict(unsupported_events[-1]["headers"])[b"grpc-status"] == b"12"
+    assert [e for e in unsupported_events if e["type"] == "http.response.body"] == []
+
+    missing_enc_events = await _invoke_asgi(
+        registry,
+        path="/vertebra.zip.ZipService/ZipEcho",
+        body=req_body,
+    )
+    assert dict(missing_enc_events[-1]["headers"])[b"grpc-status"] == b"12"
+
+    bomb_body = encode_lpm_frame(encode_msgpack_bytes(EchoRequest(message="z" * 1024, count=1)), compressed=True)
+    assert len(bomb_body) - 5 < 256
+    bomb_events = await _invoke_asgi(
+        registry,
+        path="/vertebra.zip.ZipService/ZipEcho",
+        body=bomb_body,
+        extra_headers=[(b"grpc-encoding", b"gzip")],
+    )
+    assert dict(bomb_events[-1]["headers"])[b"grpc-status"] == b"8"
+
+
+@pytest.mark.anyio
+async def test_grpc_registry_deadline_details_redaction_and_pre_dispatch_checks() -> None:
+    """Verify timeout enforcement, status_details trailers, INTERNAL redaction, and pre-dispatch rejection."""
+    invoked = False
+
+    @grpc_method(service="OpsService", package="vertebra.ops")
+    async def slow_op(req: EchoRequest) -> EchoResponse:
+        await asyncio.sleep(5)
+        return EchoResponse(reply=req.message, sequence=1)
+
+    @grpc_method(service="OpsService", package="vertebra.ops")
+    async def detail_op(_req: EchoRequest) -> EchoResponse:
+        raise GrpcError(GrpcStatus.NOT_FOUND, "missing item", status_details=b"\x08\x05")
+
+    @grpc_method(service="OpsService", package="vertebra.ops")
+    async def crash_op(_req: EchoRequest) -> EchoResponse:
+        raise RuntimeError("sensitive-database-secret")
+
+    @grpc_method(service="OpsService", package="vertebra.ops")
+    async def ok_op(req: EchoRequest) -> EchoResponse:
+        nonlocal invoked
+        invoked = True
+        return EchoResponse(reply=req.message, sequence=1)
+
+    registry = GrpcServiceRegistry()
+    registry.register(slow_op)
+    registry.register(detail_op)
+    registry.register(crash_op)
+    registry.register(ok_op)
+
+    req_body = encode_lpm_frame(encode_msgpack_bytes(EchoRequest(message="ping", count=1)))
+
+    timeout_events = await asyncio.wait_for(
+        _invoke_asgi(
+            registry,
+            path="/vertebra.ops.OpsService/SlowOp",
+            body=req_body,
+            extra_headers=[(b"grpc-timeout", b"30m")],
+        ),
+        2,
+    )
+    assert dict(timeout_events[-1]["headers"])[b"grpc-status"] == b"4"
+
+    detail_events = await _invoke_asgi(
+        registry,
+        path="/vertebra.ops.OpsService/DetailOp",
+        body=req_body,
+    )
+    detail_trailers = dict(detail_events[-1]["headers"])
+    assert detail_trailers[b"grpc-status"] == b"5"
+    assert detail_trailers[b"grpc-status-details-bin"] == b"CAU"
+
+    crash_events = await _invoke_asgi(
+        registry,
+        path="/vertebra.ops.OpsService/CrashOp",
+        body=req_body,
+    )
+    crash_trailers = dict(crash_events[-1]["headers"])
+    assert crash_trailers[b"grpc-status"] == b"13"
+    assert crash_trailers[b"grpc-message"] == b"internal%20server%20error"
+    assert b"sensitive-database-secret" not in crash_trailers[b"grpc-message"]
+
+    get_events = await _invoke_asgi(
+        registry,
+        path="/vertebra.ops.OpsService/OkOp",
+        body=req_body,
+        method="GET",
+    )
+    assert invoked is False
+    assert [e["type"] for e in get_events] == ["http.response.start", "http.response.trailers"]
+    assert dict(get_events[-1]["headers"])[b"grpc-status"] in (b"3", b"12")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("route_kind", ["unary", "stream"])
+async def test_native_grpc_routes_inbound_limits_bad_timeout_and_cancellation(
+    frame_capture: _FrameCapture,
+    route_kind: str,
+) -> None:
+    """Verify native unary and stream routes enforce inbound max_message_bytes, bad timeout, and cancellation."""
+    from google.protobuf import wrappers_pb2
+
+    started = asyncio.Event()
+
+    async def unary_call(_message: Any, _request: Any) -> bytes:
+        started.set()
+        await asyncio.sleep(5)
+        return b""
+
+    async def stream_call(_message: Any, _request: Any) -> AsyncIterator[bytes]:
+        started.set()
+        await asyncio.sleep(5)
+        yield b""
+
+    route = (
+        grpc_unary_route("/echo.Echo/Test", wrappers_pb2.StringValue, unary_call, max_message_bytes=8)
+        if route_kind == "unary"
+        else grpc_stream_route("/echo.Echo/Test", wrappers_pb2.StringValue, stream_call, max_message_bytes=8)
+    )
+
+    await route.handler(_grpc_request(_string_value("x" * 32)))
+    assert frame_capture.trailers is not None
+    assert frame_capture.trailers[b"grpc-status"] == b"8"
+
+    frame_capture.frames.clear()
+    await route.handler(_grpc_request(_string_value("ok"), timeout="bad-unit"))
+    assert frame_capture.trailers is not None
+    assert frame_capture.trailers[b"grpc-status"] == b"3"
+
+    frame_capture.frames.clear()
+    task = asyncio.create_task(route.handler(_grpc_request(_string_value("ok"))))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert frame_capture.trailers is not None
+    assert frame_capture.trailers[b"grpc-status"] == b"1"

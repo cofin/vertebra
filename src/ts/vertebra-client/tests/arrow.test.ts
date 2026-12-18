@@ -1,7 +1,12 @@
-import { describe, expect, it, vi } from "vitest";
-import { ARROW_FILE_MAGIC, ARROW_STREAM_MIME, ArrowStreamClient } from "../src/arrow";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ARROW_FILE_MAGIC, ARROW_FILE_MIME, ARROW_STREAM_MIME, ArrowStreamClient } from "../src/arrow";
 
 describe("ArrowStreamClient", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
   it("detects Apache Arrow IPC stream and file headers", () => {
     expect(ArrowStreamClient.hasIpcHeader(ARROW_FILE_MAGIC)).toBe(true);
     const continuation = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0x10, 0x00, 0x00, 0x00]);
@@ -13,6 +18,43 @@ describe("ArrowStreamClient", () => {
     const client = new ArrowStreamClient({ endpoint: "/api/analytics" });
     expect(client.url).toBe("/api/analytics");
     expect(client.headers.Accept).toBe(ARROW_STREAM_MIME);
+  });
+
+  it("normalizes Headers instances and tuple HeadersInit entries in constructor and per-call init", async () => {
+    const continuation = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0x10, 0x00, 0x00, 0x00]);
+    const fetchMock = vi.fn().mockResolvedValue(new Response(continuation));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const ctorHeaders = new Headers([
+      ["Authorization", "Bearer test-token-placeholder"],
+      ["X-Trace", "trace-1"],
+    ]);
+    const client = new ArrowStreamClient({
+      endpoint: "/api/analytics",
+      headers: ctorHeaders,
+    });
+    expect(client.headers.Accept).toBe(ARROW_STREAM_MIME);
+    expect(client.headers.authorization).toBe("Bearer test-token-placeholder");
+    expect(client.headers["x-trace"]).toBe("trace-1");
+
+    await client.fetchBytes({
+      headers: [
+        ["X-Trace", "trace-2"],
+        ["X-Batch", "42"],
+      ],
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/analytics",
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          Accept: ARROW_STREAM_MIME,
+          authorization: "Bearer test-token-placeholder",
+          "x-trace": "trace-2",
+          "x-batch": "42",
+        }),
+      }),
+    );
   });
 
   it("fetchBytes requests arrow stream mime and validates IPC header", async () => {
@@ -30,7 +72,6 @@ describe("ArrowStreamClient", () => {
         }),
       }),
     );
-    vi.unstubAllGlobals();
   });
 
   it("fetchBytes rejects non-Arrow responses", async () => {
@@ -39,6 +80,93 @@ describe("ArrowStreamClient", () => {
 
     const client = new ArrowStreamClient({ endpoint: "/api/stream" });
     await expect(client.fetchBytes()).rejects.toThrow("Invalid Arrow IPC payload");
-    vi.unstubAllGlobals();
+  });
+
+  it("streamChunks yields incremental chunks via getReader without calling arrayBuffer", async () => {
+    const chunk1 = new Uint8Array([0xff, 0xff, 0xff, 0xff]);
+    const chunk2 = new Uint8Array([0x10, 0x00, 0x00, 0x00]);
+    const chunk3 = new Uint8Array([0xaa, 0xbb, 0xcc, 0xdd]);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(chunk1);
+        controller.enqueue(chunk2);
+        controller.enqueue(chunk3);
+        controller.close();
+      },
+    });
+    const response = new Response(stream, {
+      status: 200,
+      headers: { "content-type": `${ARROW_STREAM_MIME}; charset=utf-8` },
+    });
+    const arrayBufferSpy = vi.spyOn(response, "arrayBuffer");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response));
+
+    const client = new ArrowStreamClient({ endpoint: "/api/stream" });
+    const received: Uint8Array[] = [];
+    for await (const chunk of client.streamChunks()) {
+      received.push(chunk);
+    }
+
+    expect(arrayBufferSpy).not.toHaveBeenCalled();
+    expect(received).toHaveLength(2);
+    expect(received[0]).toEqual(new Uint8Array([...chunk1, ...chunk2]));
+    expect(received[1]).toEqual(chunk3);
+  });
+
+  it("fetchStream accepts arrow file mime and streamChunks rejects invalid status, content-type, and IPC header", async () => {
+    const fileStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(ARROW_FILE_MAGIC);
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(new Response(fileStream, { status: 200, headers: { "content-type": ARROW_FILE_MIME } }))
+        .mockResolvedValueOnce(new Response("nope", { status: 502 }))
+        .mockResolvedValueOnce(
+          new Response(ARROW_FILE_MAGIC, { status: 200, headers: { "content-type": "text/html" } }),
+        )
+        .mockResolvedValueOnce(
+          new Response(new Uint8Array([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]), {
+            status: 200,
+            headers: { "content-type": ARROW_STREAM_MIME },
+          }),
+        ),
+    );
+
+    const client = new ArrowStreamClient({ endpoint: "/api/stream" });
+
+    const validChunks: Uint8Array[] = [];
+    for await (const chunk of client.fetchStream()) {
+      validChunks.push(chunk);
+    }
+    expect(validChunks).toEqual([ARROW_FILE_MAGIC]);
+
+    await expect(
+      (async () => {
+        for await (const _chunk of client.streamChunks()) {
+          // unreachable
+        }
+      })(),
+    ).rejects.toThrow("Failed to fetch Arrow IPC stream: HTTP 502");
+
+    await expect(
+      (async () => {
+        for await (const _chunk of client.streamChunks()) {
+          // unreachable
+        }
+      })(),
+    ).rejects.toThrow("Unexpected Arrow IPC content-type: text/html");
+
+    await expect(
+      (async () => {
+        for await (const _chunk of client.streamChunks()) {
+          // unreachable
+        }
+      })(),
+    ).rejects.toThrow("Invalid Arrow IPC payload");
   });
 });

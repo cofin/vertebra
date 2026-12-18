@@ -475,25 +475,37 @@ async def test_plan_run_loads_once_and_writes_twice_per_step(owner: AgentContext
 
 @pytest.mark.anyio
 async def test_plan_document_is_written_only_when_the_plan_changes(owner: AgentContext) -> None:
-    plan, actions = linear_plan("documented", 5)
+    base_plan, base_actions = linear_plan("documented", 5)
+    gated_step = WorkflowPlanStep(id="s04", action="confirm_echo", depends_on=("s03",), arguments={"value": 4})
+    plan = WorkflowPlan(name="documented", steps=base_plan.steps[:-1] + (gated_step,))
+    actions = {**base_actions, "confirm_echo": WorkflowAction(tool=Tool(lambda value: value), version="1")}
+    gate = ConfirmationGate()
     store = CountingStore()
     engine = WorkflowEngine()
-    result = await engine.run_plan(plan, actions=actions, store=store, context=owner, run_id="documented")
-    assert result.status == "completed"
-    assert store.swaps == 11
+    result = await engine.run_plan(
+        plan, actions=actions, store=store, context=owner, confirmation_gate=gate, run_id="documented"
+    )
+    assert result.status == "approval_required"
+    assert store.swaps == 10
     assert len(store.plans) == 1
     assert decode_json(store.plans[0]) == {
         "plan": decode_json(encode_json_bytes(plan)),
-        "action_versions": dict.fromkeys(result.node_outputs, "1"),
+        "action_versions": dict.fromkeys([*result.node_outputs, *result.reservations], "1"),
     }
     for state in store.states:
         assert decode_json(state).keys().isdisjoint({"plan", "action_versions", "node_outputs"})
 
-    longer, _ = linear_plan("documented", 7)
+    extended_plan, _ = linear_plan("documented", 7)
+    longer = WorkflowPlan(name="documented", steps=plan.steps + extended_plan.steps[5:])
     revised = await engine.revise_plan("documented", longer, actions=actions, store=store, context=owner)
     assert revised.revision == 2
     assert len(store.plans) == 2
-    finished = await engine.resume_plan("documented", actions=actions, store=store, context=owner)
+    ticket = revised.reservations["s04"].confirmation_token
+    assert ticket is not None
+    assert gate.approve(ticket, owner_id="orders:alice")
+    finished = await engine.resume_plan(
+        "documented", actions=actions, store=store, context=owner, confirmation_gate=gate
+    )
     assert finished.status == "completed"
     assert finished.plan == longer
     assert finished.node_outputs == {f"s{index:02d}": index for index in range(7)}

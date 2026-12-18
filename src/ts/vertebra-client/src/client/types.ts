@@ -1,3 +1,5 @@
+import type { WebSocketClientOptions } from "../websocket";
+
 interface ClientConfig {
   /** Base URL of the Vertebra Python server. */
   baseURL: string;
@@ -9,6 +11,8 @@ interface ClientConfig {
   retry?: RetryConfig;
   /** WebSocket URL for channel subscriptions. */
   wsURL?: string;
+  /** Options forwarded to the lazy-created WebSocketClient. */
+  wsOptions?: WebSocketClientOptions;
   /** Read the current bearer token before each HTTP request. */
   getAccessToken?: () => string | null | Promise<string | null>;
   /** Refresh credentials after a 401. Return true when refresh succeeds. */

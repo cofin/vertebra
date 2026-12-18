@@ -1,5 +1,7 @@
 """gRPC method decorator, service registry, and ASGI dispatcher."""
 
+import asyncio
+import base64
 import collections.abc
 import inspect
 import logging
@@ -23,6 +25,7 @@ from vertebra.extensions.grpc.status import (
     GrpcMethodSpec,
     GrpcStatus,
 )
+from vertebra.utils.grpc import _decompress_gzip_frame
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 from vertebra.utils.text import pascalize
 
@@ -105,7 +108,14 @@ def grpc_method(
 class GrpcServiceRegistry:
     """Registry and ASGI dispatcher for @grpc_method handlers."""
 
-    __slots__ = ("_auth_required", "_jwks_verifier", "_max_message_bytes", "_methods", "_proto_codecs")
+    __slots__ = (
+        "_auth_required",
+        "_compression",
+        "_jwks_verifier",
+        "_max_message_bytes",
+        "_methods",
+        "_proto_codecs",
+    )
 
     def __init__(
         self,
@@ -113,6 +123,7 @@ class GrpcServiceRegistry:
         max_message_bytes: int = _DEFAULT_MAX_MESSAGE_BYTES,
         jwks_verifier: "JWKSVerifier | None" = None,
         auth_required: bool = False,
+        compression: bool = True,
     ) -> None:
         if max_message_bytes < 1:
             msg = "max_message_bytes must be at least 1"
@@ -120,6 +131,7 @@ class GrpcServiceRegistry:
         self._max_message_bytes = int(max_message_bytes)
         self._jwks_verifier = jwks_verifier
         self._auth_required = auth_required
+        self._compression = compression
         self._methods: dict[str, GrpcMethodSpec] = {}
         self._proto_codecs: dict[type[Any], tuple[Callable[[Any], bytes], Callable[[bytes], Any]]] = {}
 
@@ -152,50 +164,110 @@ class GrpcServiceRegistry:
         send: "Callable[[dict[str, Any]], Awaitable[None]]",
     ) -> None:
         """Dispatch an inbound ASGI HTTP/2 gRPC request and emit LPM frames plus trailers."""
+        method = str(scope.get("method", "POST")).upper()
         path: str = scope.get("path", "")
         raw_headers: list[tuple[bytes, bytes]] = list(scope.get("headers", []))
         spec = self._methods.get(path)
         inbound_ct = self._extract_content_type(raw_headers)
         codec, response_ct, codec_error = self._resolve_codec(inbound_ct, spec)
+        inbound_encoding, accept_encodings = self._extract_encodings(raw_headers)
+
+        agent_ctx: AgentContext | None = None
+        principal: AuthenticatedPrincipal | None = None
+        pre_dispatch_error: GrpcError | None = None
+
+        if method != "POST":
+            pre_dispatch_error = GrpcError(GrpcStatus.UNIMPLEMENTED, f"unsupported HTTP method {method}")
+        elif self._jwks_verifier is not None or self._auth_required:
+            try:
+                agent_ctx, principal = await self._authenticate_request(raw_headers)
+            except GrpcError as exc:
+                pre_dispatch_error = exc
+
+        if pre_dispatch_error is None:
+            if spec is None:
+                pre_dispatch_error = GrpcError(GrpcStatus.UNIMPLEMENTED, f"unknown method {path}")
+            elif codec_error is not None or codec is None:
+                pre_dispatch_error = codec_error or GrpcError(
+                    GrpcStatus.UNIMPLEMENTED,
+                    f"unsupported codec for {path}",
+                )
+            elif inbound_encoding not in _SUPPORTED_ENCODINGS:
+                pre_dispatch_error = GrpcError(
+                    GrpcStatus.UNIMPLEMENTED,
+                    f"unsupported grpc-encoding: {inbound_encoding}",
+                )
+
+        if pre_dispatch_error is not None or spec is None or codec is None:
+            err = pre_dispatch_error or GrpcError(GrpcStatus.UNIMPLEMENTED, f"unknown method {path}")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", response_ct)],
+                    "trailers": True,
+                }
+            )
+            await self._send_trailers(
+                send,
+                err.status,
+                err.details,
+                status_details=err.status_details,
+            )
+            return
+
+        compress_response = self._compression and "gzip" in accept_encodings
+        response_headers: list[tuple[bytes, bytes]] = [(b"content-type", response_ct)]
+        if compress_response:
+            response_headers.append((b"grpc-encoding", b"gzip"))
 
         await send(
             {
                 "type": "http.response.start",
                 "status": 200,
-                "headers": [(b"content-type", response_ct)],
+                "headers": response_headers,
                 "trailers": True,
             }
         )
 
-        agent_ctx: AgentContext | None = None
-        principal: AuthenticatedPrincipal | None = None
-        if self._jwks_verifier is not None or self._auth_required:
-            try:
-                agent_ctx, principal = await self._authenticate_request(raw_headers)
-            except GrpcError as exc:
-                await self._send_trailers(send, exc.status, exc.details)
-                return
-
-        if spec is None:
-            await self._send_trailers(send, GrpcStatus.UNIMPLEMENTED, f"unknown method {path}")
-            return
-
-        if codec_error is not None or codec is None:
-            err = codec_error or GrpcError(GrpcStatus.UNIMPLEMENTED, f"unsupported codec for {path}")
-            await self._send_trailers(send, err.status, err.details)
-            return
-
         ctx = self._build_context(scope, raw_headers, agent_context=agent_ctx, principal=principal)
         ctx_token = bind_agent_context(agent_ctx) if agent_ctx is not None else None
         try:
-            await self._dispatch_spec(spec, receive, codec, ctx, send)
+            if ctx.timeout_seconds is None:
+                await self._dispatch_spec(
+                    spec,
+                    receive,
+                    codec,
+                    ctx,
+                    send,
+                    inbound_encoding=inbound_encoding,
+                    compress_response=compress_response,
+                )
+            else:
+                deadline_scope = asyncio.timeout(ctx.timeout_seconds)
+                try:
+                    async with deadline_scope:
+                        await self._dispatch_spec(
+                            spec,
+                            receive,
+                            codec,
+                            ctx,
+                            send,
+                            inbound_encoding=inbound_encoding,
+                            compress_response=compress_response,
+                        )
+                except TimeoutError:
+                    if not deadline_scope.expired():
+                        raise
+                    await self._send_trailers(send, GrpcStatus.DEADLINE_EXCEEDED, "deadline exceeded")
+                    return
         except GrpcError as exc:
-            await self._send_trailers(send, exc.status, exc.details)
+            await self._send_trailers(send, exc.status, exc.details, status_details=exc.status_details)
         except msgspec.DecodeError as exc:
             await self._send_trailers(send, GrpcStatus.INVALID_ARGUMENT, str(exc))
-        except Exception as exc:
+        except Exception:
             _logger.exception("gRPC handler raised unhandled exception")
-            await self._send_trailers(send, GrpcStatus.INTERNAL, str(exc))
+            await self._send_trailers(send, GrpcStatus.INTERNAL, "internal server error")
         else:
             await self._send_trailers(send, GrpcStatus.OK, "")
         finally:
@@ -229,36 +301,60 @@ class GrpcServiceRegistry:
         codec: str,
         ctx: GrpcContext,
         send: "Callable[[dict[str, Any]], Awaitable[None]]",
+        *,
+        inbound_encoding: str = "identity",
+        compress_response: bool = False,
     ) -> None:
         """Execute a GrpcMethodSpec across unary, server-streaming, client-streaming, or bidi-streaming modes."""
         buf = bytearray()
         eof_state = [False]
-        await self._prime_frame_header(receive, buf, eof_state)
+        await self._prime_frame_header(receive, buf, eof_state, inbound_encoding=inbound_encoding)
 
         if spec.kind is GrpcMethodKind.UNARY:
-            raw_frames = await self._collect_single_request_frames(receive, buf, eof_state, "unary RPC")
+            raw_frames = await self._collect_single_request_frames(
+                receive,
+                buf,
+                eof_state,
+                "unary RPC",
+                inbound_encoding=inbound_encoding,
+            )
             req_obj = self._decode_message(raw_frames[0], spec.input_type, codec)
             resp_obj = await (spec.handler(req_obj, ctx) if spec.accepts_context else spec.handler(req_obj))
-            encoded = encode_lpm_frame(self._encode_message(resp_obj, spec.output_type, codec))
+            encoded = encode_lpm_frame(
+                self._encode_message(resp_obj, spec.output_type, codec),
+                compressed=compress_response,
+            )
             await send({"type": "http.response.body", "body": encoded, "more_body": False})
             return
 
         if spec.kind is GrpcMethodKind.SERVER_STREAMING:
-            raw_frames = await self._collect_single_request_frames(receive, buf, eof_state, "server-streaming RPC")
+            raw_frames = await self._collect_single_request_frames(
+                receive,
+                buf,
+                eof_state,
+                "server-streaming RPC",
+                inbound_encoding=inbound_encoding,
+            )
             req_obj = self._decode_message(raw_frames[0], spec.input_type, codec)
             raw_stream = spec.handler(req_obj, ctx) if spec.accepts_context else spec.handler(req_obj)
             stream_out: AsyncIterable[Any] = await self._resolve_async_iterable(raw_stream)
             async for item in stream_out:
-                chunk = encode_lpm_frame(self._encode_message(item, spec.output_type, codec))
+                chunk = encode_lpm_frame(
+                    self._encode_message(item, spec.output_type, codec),
+                    compressed=compress_response,
+                )
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
             await send({"type": "http.response.body", "body": b"", "more_body": False})
             return
 
-        frame_iter = self._iter_lpm_frames(receive, buf, eof_state)
+        frame_iter = self._iter_lpm_frames(receive, buf, eof_state, inbound_encoding=inbound_encoding)
         if spec.kind is GrpcMethodKind.CLIENT_STREAMING:
             req_stream = self._iter_decoded_requests(frame_iter, spec.input_type, codec)
             resp_obj = await (spec.handler(req_stream, ctx) if spec.accepts_context else spec.handler(req_stream))
-            encoded = encode_lpm_frame(self._encode_message(resp_obj, spec.output_type, codec))
+            encoded = encode_lpm_frame(
+                self._encode_message(resp_obj, spec.output_type, codec),
+                compressed=compress_response,
+            )
             await send({"type": "http.response.body", "body": encoded, "more_body": False})
             return
 
@@ -266,7 +362,10 @@ class GrpcServiceRegistry:
         raw_bidi = spec.handler(req_stream, ctx) if spec.accepts_context else spec.handler(req_stream)
         bidi_out: AsyncIterable[Any] = await self._resolve_async_iterable(raw_bidi)
         async for item in bidi_out:
-            chunk = encode_lpm_frame(self._encode_message(item, spec.output_type, codec))
+            chunk = encode_lpm_frame(
+                self._encode_message(item, spec.output_type, codec),
+                compressed=compress_response,
+            )
             await send({"type": "http.response.body", "body": chunk, "more_body": True})
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
@@ -276,9 +375,11 @@ class GrpcServiceRegistry:
         buf: bytearray,
         eof_state: list[bool],
         rpc_label: str,
+        *,
+        inbound_encoding: str = "identity",
     ) -> list[bytes]:
         frames: list[bytes] = []
-        async for frame in self._iter_lpm_frames(receive, buf, eof_state):
+        async for frame in self._iter_lpm_frames(receive, buf, eof_state, inbound_encoding=inbound_encoding):
             frames.append(frame)
             if len(frames) > 1:
                 raise GrpcError(GrpcStatus.INVALID_ARGUMENT, f"{rpc_label} requires exactly one request frame")
@@ -291,6 +392,8 @@ class GrpcServiceRegistry:
         receive: "Callable[[], Awaitable[dict[str, Any]]]",
         buf: bytearray,
         eof_state: list[bool],
+        *,
+        inbound_encoding: str = "identity",
     ) -> None:
         while len(buf) < 5 and not eof_state[0]:
             message = await receive()
@@ -307,6 +410,11 @@ class GrpcServiceRegistry:
             compressed, length = _LPM_HEADER_STRUCT.unpack_from(buf, 0)
             if compressed not in (0, 1):
                 raise GrpcError(GrpcStatus.INTERNAL, f"invalid gRPC LPM compression flag: {compressed}")
+            if compressed == 1 and inbound_encoding != "gzip":
+                raise GrpcError(
+                    GrpcStatus.UNIMPLEMENTED,
+                    f"compressed frame received with grpc-encoding: {inbound_encoding}",
+                )
             if length > self._max_message_bytes:
                 raise GrpcError(
                     GrpcStatus.RESOURCE_EXHAUSTED,
@@ -318,9 +426,11 @@ class GrpcServiceRegistry:
         receive: "Callable[[], Awaitable[dict[str, Any]]]",
         buf: bytearray,
         eof_state: list[bool],
+        *,
+        inbound_encoding: str = "identity",
     ) -> "AsyncIterator[bytes]":
         while True:
-            await self._prime_frame_header(receive, buf, eof_state)
+            await self._prime_frame_header(receive, buf, eof_state, inbound_encoding=inbound_encoding)
             if not buf:
                 if eof_state[0]:
                     return
@@ -330,6 +440,11 @@ class GrpcServiceRegistry:
             compressed, length = _LPM_HEADER_STRUCT.unpack_from(buf, 0)
             if compressed not in (0, 1):
                 raise GrpcError(GrpcStatus.INTERNAL, f"invalid gRPC LPM compression flag: {compressed}")
+            if compressed == 1 and inbound_encoding != "gzip":
+                raise GrpcError(
+                    GrpcStatus.UNIMPLEMENTED,
+                    f"compressed frame received with grpc-encoding: {inbound_encoding}",
+                )
             if length > self._max_message_bytes:
                 raise GrpcError(
                     GrpcStatus.RESOURCE_EXHAUSTED,
@@ -350,6 +465,8 @@ class GrpcServiceRegistry:
                 raise GrpcError(GrpcStatus.INTERNAL, "truncated gRPC LPM frame")
             frame = bytes(buf[5 : 5 + length])
             del buf[: 5 + length]
+            if compressed == 1:
+                frame = _decompress_gzip_frame(frame, self._max_message_bytes)
             yield frame
 
     async def _resolve_async_iterable(self, result: Any) -> "AsyncIterable[Any]":
@@ -457,12 +574,31 @@ class GrpcServiceRegistry:
         send: "Callable[[dict[str, Any]], Awaitable[None]]",
         status: GrpcStatus,
         details: str,
+        *,
+        status_details: bytes | None = None,
     ) -> None:
-        """Emit the ASGI http.response.trailers event with grpc-status and grpc-message."""
+        """Emit the ASGI http.response.trailers event with grpc-status, grpc-message, and optional details."""
         headers: list[tuple[bytes, bytes]] = [(b"grpc-status", str(int(status)).encode("ascii"))]
         if details:
             headers.append((b"grpc-message", percent_encode_grpc_message(details)))
+        if status_details is not None:
+            headers.append((b"grpc-status-details-bin", base64.b64encode(status_details).rstrip(b"=")))
         await send({"type": "http.response.trailers", "headers": headers, "more_trailers": False})
+
+    def _extract_encodings(self, headers: list[tuple[bytes, bytes]]) -> tuple[str, set[str]]:
+        """Extract normalized inbound grpc-encoding and client grpc-accept-encoding tokens."""
+        inbound_encoding = "identity"
+        accept_encodings: set[str] = set()
+        for name, value in headers:
+            lowered = name.lower()
+            if lowered == b"grpc-encoding":
+                inbound_encoding = value.decode("latin-1").strip().lower()
+            elif lowered == b"grpc-accept-encoding":
+                for token in value.decode("latin-1").split(","):
+                    cleaned = token.strip().lower()
+                    if cleaned:
+                        accept_encodings.add(cleaned)
+        return inbound_encoding, accept_encodings
 
     def _extract_content_type(self, headers: list[tuple[bytes, bytes]]) -> bytes:
         """Extract and normalize the inbound gRPC content-type header or default to application/grpc."""
@@ -510,6 +646,7 @@ _ASYNC_STREAM_ORIGINS = (
     collections.abc.AsyncIterable,
     collections.abc.AsyncGenerator,
 )
+_SUPPORTED_ENCODINGS = ("identity", "gzip")
 _GRPC_TIMEOUT_UNITS: dict[str, float] = {
     "H": 3600.0,
     "M": 60.0,

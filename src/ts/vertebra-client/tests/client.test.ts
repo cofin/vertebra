@@ -4,13 +4,13 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import manifest from "../package.json";
 import { HttpClient } from "../src/client/client";
-import { TimeoutError } from "../src/client/errors";
+import { TimeoutError, ValidationError } from "../src/client/errors";
 import { computeBackoffDelay } from "../src/client/retry";
 import { HotReloadClient } from "../src/hmr/index";
 import { initHtmx } from "../src/htmx/index";
 import * as rootExports from "../src/index";
 import { QueryCache } from "../src/react/cache";
-import { WebSocketClient } from "../src/websocket";
+import { WebSocketClient, type WebSocketConnection, type WebSocketConnector } from "../src/websocket";
 
 const packageDir = fileURLToPath(new URL("../", import.meta.url));
 const dist = path.join(packageDir, "dist");
@@ -561,18 +561,32 @@ describe("HttpClient", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("normalizes and deduplicates mixed-case headers while keeping JSON content-type and accept authoritative", async () => {
+  it("normalizes and deduplicates mixed-case headers while preserving caller content-type and accept", async () => {
     const customClient = new HttpClient({
       baseURL: "https://api.test",
       headers: { "x-custom": "1", "Content-Type": "text/plain", Accept: "text/csv" },
     });
     const mockFetch = vi.mocked(fetch);
-    mockFetch.mockResolvedValueOnce(
-      new Response(JSON.stringify({ ok: true }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
-    );
+    mockFetch
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+
+    await customClient.call("POST", "/items", { name: "widget" });
+    expect(mockFetch.mock.calls[0]?.[1]?.headers).toEqual({
+      "x-custom": "1",
+      "content-type": "text/plain",
+      accept: "text/csv",
+    });
 
     await customClient.call(
       "POST",
@@ -588,12 +602,363 @@ describe("HttpClient", () => {
       },
     );
 
-    const headers = mockFetch.mock.calls[0]?.[1]?.headers as Record<string, string>;
+    const headers = mockFetch.mock.calls[1]?.[1]?.headers as Record<string, string>;
     expect(headers).toEqual({
       "x-custom": "2",
+      "content-type": "text/xml",
+      accept: "text/html",
+    });
+  });
+
+  it("defaults content-type and accept to application/json when omitted", async () => {
+    const mockFetch = vi.mocked(fetch);
+    mockFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    await client.call("POST", "/items", { name: "widget" });
+    expect(mockFetch.mock.calls[0]?.[1]?.headers).toEqual({
       "content-type": "application/json",
       accept: "application/json",
     });
+  });
+
+  it("passes non-JSON BodyInit payloads directly and drops default content-type for FormData", async () => {
+    const mockFetch = vi.mocked(fetch);
+    const formData = new FormData();
+    formData.append("file", "contents");
+    const blob = new Blob(["blob-body"], { type: "text/plain" });
+    const buffer = new ArrayBuffer(4);
+    const view = new Uint8Array([1, 2, 3]);
+    const searchParams = new URLSearchParams({ a: "1", b: "2" });
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.close();
+      },
+    });
+
+    const cases: Array<{ body: BodyInit; expectJsonContentType: boolean }> = [
+      { body: formData, expectJsonContentType: false },
+      { body: "plain-text", expectJsonContentType: true },
+      { body: blob, expectJsonContentType: true },
+      { body: buffer, expectJsonContentType: true },
+      { body: view, expectJsonContentType: true },
+      { body: searchParams, expectJsonContentType: true },
+      { body: stream, expectJsonContentType: true },
+    ];
+
+    for (const entry of cases) {
+      mockFetch.mockResolvedValueOnce(new Response("ok"));
+      await client.call("POST", "/upload", entry.body);
+      const call = mockFetch.mock.lastCall?.[1];
+      expect(call?.body).toBe(entry.body);
+      const headers = call?.headers as Record<string, string>;
+      if (entry.expectJsonContentType) {
+        expect(headers["content-type"]).toBe("application/json");
+      } else {
+        expect(headers["content-type"]).toBeUndefined();
+      }
+    }
+
+    mockFetch.mockResolvedValueOnce(new Response("ok"));
+    await client.call("POST", "/upload", formData, {
+      headers: { "Content-Type": "multipart/form-data; boundary=custom" },
+    });
+    expect((mockFetch.mock.lastCall?.[1]?.headers as Record<string, string> | undefined)?.["content-type"]).toBe(
+      "multipart/form-data; boundary=custom",
+    );
+  });
+
+  it.each([
+    { contentType: "application/json; charset=utf-8" },
+    { contentType: "application/problem+json" },
+    { contentType: "application/vnd.api+json; charset=utf-8" },
+  ])("decodes JSON responses for $contentType", async ({ contentType }) => {
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true, media: contentType }), {
+        status: 200,
+        headers: { "Content-Type": contentType },
+      }),
+    );
+
+    await expect(client.call("GET", "/resource")).resolves.toEqual({ ok: true, media: contentType });
+  });
+
+  it.each([
+    {
+      name: "RFC 9457 detail over title",
+      payload: { type: "about:blank", title: "Bad Request", detail: "Email must be valid", status: 400 },
+      expected: "Email must be valid",
+    },
+    {
+      name: "RFC 9457 title when detail absent",
+      payload: { type: "about:blank", title: "Resource Conflict", status: 409 },
+      expected: "Resource Conflict",
+    },
+    {
+      name: "legacy message and error fallback",
+      payload: { error: "Legacy failure" },
+      expected: "Legacy failure",
+    },
+    {
+      name: "non-string truthy detail falling back to title",
+      payload: { detail: { code: "E_INVALID" }, title: "Validation Failed", status: 400 },
+      expected: "Validation Failed",
+    },
+    {
+      name: "numeric detail falling back to message",
+      payload: { detail: 42, message: "Bad input", status: 400 },
+      expected: "Bad input",
+    },
+    {
+      name: "array detail falling back to error",
+      payload: { detail: ["ignored"], error: "Fallback error", status: 400 },
+      expected: "Fallback error",
+    },
+  ])("decodes $name in throwParsedError", async ({ payload, expected }) => {
+    const noRetry = new HttpClient({ baseURL: "http://api.test", retry: { maxAttempts: 0 } });
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response(JSON.stringify(payload), {
+        status: Number((payload as { status?: number }).status ?? 400),
+        headers: { "Content-Type": "application/problem+json" },
+      }),
+    );
+
+    await expect(noRetry.call("GET", "/fail")).rejects.toThrow(expected);
+  });
+
+  it.each([
+    {
+      name: "array field_errors",
+      payload: { detail: "Invalid payload", field_errors: ["bad"] },
+      expectedFields: {},
+    },
+    {
+      name: "string errors",
+      payload: { detail: "Invalid payload", errors: "invalid" },
+      expectedFields: {},
+    },
+    {
+      name: "plain object field_errors",
+      payload: { detail: "Invalid payload", field_errors: { email: ["required"] } },
+      expectedFields: { email: ["required"] },
+    },
+  ])("validates fieldErrors shape for 422 $name", async ({ payload, expectedFields }) => {
+    const noRetry = new HttpClient({ baseURL: "http://api.test", retry: { maxAttempts: 0 } });
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response(JSON.stringify(payload), {
+        status: 422,
+        headers: { "Content-Type": "application/problem+json" },
+      }),
+    );
+
+    let caught: unknown;
+    try {
+      await noRetry.call("POST", "/validate");
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ValidationError);
+    expect((caught as ValidationError).fieldErrors).toEqual(expectedFields);
+  });
+
+  it.each(["get", "head"])(
+    "normalizes lowercase %s method to serialize query parameters without body",
+    async (method) => {
+      vi.mocked(fetch).mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+
+      await client.call(method, "/search", { q: "vertebra", limit: 5 });
+
+      const [url, init] = vi.mocked(fetch).mock.calls[0] ?? [];
+      expect(url).toBe("http://api.test/search?q=vertebra&limit=5");
+      expect(init?.body).toBeUndefined();
+    },
+  );
+
+  it("interpolates router-style placeholders and excludes consumed keys from body and query", async () => {
+    const mockFetch = vi.mocked(fetch);
+    mockFetch
+      .mockResolvedValueOnce(new Response("ok"))
+      .mockResolvedValueOnce(new Response("ok"))
+      .mockResolvedValueOnce(new Response("ok"));
+
+    await client.call("get", "/users/:id/posts/{postId:int}", { id: 42, postId: 7, sort: "asc" });
+    await client.call("POST", "/users/:id", { id: "alice", role: "admin" });
+    await client.call("GET", "/files/{*filepath}", { filepath: "docs/a b/readme.md", raw: 1 });
+
+    expect(mockFetch.mock.calls[0]?.[0]).toBe("http://api.test/users/42/posts/7?sort=asc");
+    expect(mockFetch.mock.calls[0]?.[1]?.body).toBeUndefined();
+    expect(mockFetch.mock.calls[1]?.[0]).toBe("http://api.test/users/alice");
+    expect(mockFetch.mock.calls[1]?.[1]?.body).toBe(JSON.stringify({ role: "admin" }));
+    expect(mockFetch.mock.calls[2]?.[0]).toBe("http://api.test/files/docs/a%20b/readme.md?raw=1");
+  });
+
+  it.each([
+    { path: "/files/{*filepath}", input: { filepath: "docs/../secret" } },
+    { path: "/users/{id:int}", input: { id: ".." } },
+    { path: "/users/{id:int}", input: { id: "%2e%2e" } },
+    { path: "/users/:id", input: { id: ".." } },
+    { path: "/users/:id", input: { id: "" } },
+  ])("rejects invalid or traversal placeholder input for $path", async ({ path, input }) => {
+    await expect(client.call("GET", path, input)).rejects.toThrow(/Invalid route parameter/);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("disables timeout abort timers when timeout is 0 and rejects invalid timeouts", async () => {
+    expect(() => new HttpClient({ baseURL: "http://api.test", timeout: -1 })).toThrow(TypeError);
+    expect(() => new HttpClient({ baseURL: "http://api.test", timeout: Number.NaN })).toThrow(TypeError);
+    await expect(client.call("GET", "/items", undefined, { timeout: -5 })).rejects.toThrow(TypeError);
+
+    vi.useFakeTimers();
+    try {
+      const noTimeoutClient = new HttpClient({
+        baseURL: "http://api.test",
+        timeout: 0,
+        retry: { maxAttempts: 0 },
+      });
+      const mockFetch = vi.mocked(fetch);
+      mockFetch.mockImplementation(
+        (_url, init) =>
+          new Promise<Response>((resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+            setTimeout(() => resolve(new Response("ok")), 60_000);
+          }),
+      );
+
+      const noTimeoutCall = noTimeoutClient.call("GET", "/slow");
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(noTimeoutCall).resolves.toBe("ok");
+
+      const overrideZeroCall = client.call("GET", "/slow", undefined, { timeout: 0 });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(overrideZeroCall).resolves.toBe("ok");
+
+      const positiveTimeoutCall = noTimeoutClient.call("GET", "/slow", undefined, { timeout: 25 });
+      const assertion = expect(positiveTimeoutCall).rejects.toThrow(TimeoutError);
+      await vi.advanceTimersByTimeAsync(25);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { header: "-5", expectedDelay: 0 },
+    { header: "120", expectedDelay: 30_000 },
+    { header: "1.5", expectedDelay: 1_500 },
+  ])("clamps numeric Retry-After '$header' to $expectedDelay ms", async ({ header, expectedDelay }) => {
+    vi.useFakeTimers();
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const mockFetch = vi.mocked(fetch);
+      mockFetch
+        .mockResolvedValueOnce(new Response(null, { status: 429, headers: { "Retry-After": header } }))
+        .mockResolvedValueOnce(new Response("ok"));
+
+      const retryClient = new HttpClient({
+        baseURL: "http://api.test",
+        timeout: 0,
+        retry: { maxAttempts: 1, initialDelay: 500 },
+      });
+      const pending = retryClient.call("GET", "/rate-limited");
+      await vi.advanceTimersByTimeAsync(expectedDelay);
+      await expect(pending).resolves.toBe("ok");
+      expect(setTimeoutSpy.mock.calls.some(([, ms]) => ms === expectedDelay)).toBe(true);
+    } finally {
+      setTimeoutSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("derives absolute wsURL from relative baseURL, forwards wsOptions, and cleans up on close/dispose", async () => {
+    const originalLocation = globalThis.location;
+    vi.stubGlobal("location", { href: "https://app.test/dashboard" });
+    try {
+      const fakeSocket: WebSocketConnection = {
+        readyState: 1,
+        protocol: "",
+        binaryType: "blob",
+        onopen: null,
+        onclose: null,
+        onerror: null,
+        onmessage: null,
+        send: vi.fn(),
+        close: vi.fn(),
+      };
+      const connectSocket = vi.fn<WebSocketConnector>(() => fakeSocket);
+      const wsClient = new HttpClient({
+        baseURL: "/api",
+        wsOptions: { connectSocket },
+      });
+
+      const unsub = wsClient.subscribe("updates", () => undefined);
+      await vi.waitFor(() => expect(connectSocket).toHaveBeenCalledTimes(1));
+      expect(connectSocket.mock.calls[0]?.[0]).toBe("wss://app.test/api/__vertebra/ws");
+
+      wsClient.close();
+      expect(fakeSocket.close).toHaveBeenCalledTimes(1);
+      unsub();
+
+      const connectLate = vi.fn<WebSocketConnector>(() => fakeSocket);
+      const lateClient = new HttpClient({
+        baseURL: "",
+        wsOptions: { connectSocket: connectLate },
+      });
+      lateClient.subscribe("stale", () => undefined);
+      lateClient.dispose();
+      await import("../src/websocket");
+      await Promise.resolve();
+      expect(connectLate).not.toHaveBeenCalled();
+
+      lateClient.subscribe("fresh", () => undefined);
+      await vi.waitFor(() => expect(connectLate).toHaveBeenCalledTimes(1));
+      expect(connectLate.mock.calls[0]?.[0]).toBe("wss://app.test/__vertebra/ws");
+      lateClient.dispose();
+    } finally {
+      vi.stubGlobal("location", originalLocation);
+    }
+  });
+
+  it("falls back to http://localhost when deriving wsURL from relative baseURL without location", async () => {
+    const originalLocation = globalThis.location;
+    vi.stubGlobal("location", undefined);
+    try {
+      const fakeSocket: WebSocketConnection = {
+        readyState: 1,
+        protocol: "",
+        binaryType: "blob",
+        onopen: null,
+        onclose: null,
+        onerror: null,
+        onmessage: null,
+        send: vi.fn(),
+        close: vi.fn(),
+      };
+      const connectSocket = vi.fn<WebSocketConnector>(() => fakeSocket);
+      const ssrClient = new HttpClient({
+        baseURL: "/api",
+        wsOptions: { connectSocket },
+      });
+
+      ssrClient.subscribe("updates", () => undefined);
+      await vi.waitFor(() => expect(connectSocket).toHaveBeenCalledTimes(1));
+      expect(connectSocket.mock.calls[0]?.[0]).toBe("ws://localhost/api/__vertebra/ws");
+      ssrClient.close();
+    } finally {
+      vi.stubGlobal("location", originalLocation);
+    }
   });
 
   it.each([
@@ -868,7 +1233,7 @@ describe("initHtmx", () => {
     const postHeaders: Record<string, string> = {};
     doc.dispatchEvent(
       new CustomEvent("htmx:configRequest", {
-        detail: { verb: "POST", headers: postHeaders },
+        detail: { verb: "POST", path: "http://api.test/items", headers: postHeaders },
       }),
     );
     expect(postHeaders["X-Vertebra-Token"]).toBe("test-token-placeholder");
@@ -877,7 +1242,7 @@ describe("initHtmx", () => {
     const getHeaders: Record<string, string> = {};
     doc.dispatchEvent(
       new CustomEvent("htmx:configRequest", {
-        detail: { verb: "GET", headers: getHeaders },
+        detail: { verb: "GET", path: "http://api.test/items", headers: getHeaders },
       }),
     );
     expect(getHeaders["X-Vertebra-Token"]).toBe("test-token-placeholder");

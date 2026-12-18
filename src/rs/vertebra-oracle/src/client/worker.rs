@@ -1,11 +1,14 @@
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
+use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 use vertebra_core::notify::SyncCompletionQueue;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, resolve_column_indices};
@@ -70,6 +73,7 @@ pub(crate) fn spawn_cancel_sql_callback(
 pub struct OracleBreakHandle {
     in_flight: AtomicBool,
     cancelled: AtomicBool,
+    state_lock: Mutex<()>,
     wait_lock: Mutex<()>,
     wait_cvar: Condvar,
     callback: Mutex<Option<BreakCallback>>,
@@ -88,6 +92,7 @@ impl OracleBreakHandle {
         Self {
             in_flight: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            state_lock: Mutex::new(()),
             wait_lock: Mutex::new(()),
             wait_cvar: Condvar::new(),
             callback: Mutex::new(None),
@@ -102,22 +107,27 @@ impl OracleBreakHandle {
 
     /// Arm the break handle before dispatching an operation to the worker thread.
     pub fn begin_operation(&self) {
-        self.cancelled.store(false, Ordering::Release);
-        self.in_flight.store(true, Ordering::Release);
+        let _guard = self.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.cancelled.store(false, Ordering::SeqCst);
+        self.in_flight.store(true, Ordering::SeqCst);
     }
 
     /// Disarm the break handle when an operation completes on the worker thread.
     pub fn end_operation(&self) {
-        self.in_flight.store(false, Ordering::Release);
-        self.cancelled.store(false, Ordering::Release);
+        let _guard = self.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.in_flight.store(false, Ordering::SeqCst);
+        self.cancelled.store(false, Ordering::SeqCst);
     }
 
     /// Trigger an out-of-band `break_execution()` if an operation is currently in flight.
     pub fn break_execution(&self) {
-        if !self.in_flight.load(Ordering::Acquire) {
-            return;
+        {
+            let _guard = self.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.in_flight.load(Ordering::Acquire) {
+                return;
+            }
+            self.cancelled.store(true, Ordering::SeqCst);
         }
-        self.cancelled.store(true, Ordering::SeqCst);
         {
             let _guard = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.wait_cvar.notify_all();
@@ -234,6 +244,43 @@ fn try_build_uniform_batch_binds(
     Ok(Some(bound_rows))
 }
 
+pub(crate) const ORACLE_SESSIONLESS_TXID_MAX_BYTES: usize = 64;
+
+pub(crate) fn validate_sessionless_txid(txid: &[u8]) -> Result<(), OracleError> {
+    if txid.is_empty() || txid.len() > ORACLE_SESSIONLESS_TXID_MAX_BYTES {
+        return Err(OracleError::Config(
+            "Oracle sessionless transaction_id must contain 1..=64 bytes".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_transaction_priority(priority: &str) -> Result<&'static str, OracleError> {
+    match priority.trim().to_ascii_uppercase().as_str() {
+        "DEFAULT" => Ok("DEFAULT"),
+        "LOW" => Ok("LOW"),
+        "MEDIUM" => Ok("MEDIUM"),
+        "HIGH" => Ok("HIGH"),
+        _ => Err(OracleError::Config(
+            "Oracle transaction priority must be DEFAULT, LOW, MEDIUM, or HIGH".to_owned(),
+        )),
+    }
+}
+
+fn generate_sessionless_txid() -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    for idx in 0..4u64 {
+        let mut s = RandomState::new().build_hasher();
+        s.write_u64(NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed));
+        s.write_u64(idx);
+        hasher.update(s.finish().to_le_bytes());
+    }
+    if let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        hasher.update(dur.as_nanos().to_le_bytes());
+    }
+    hasher.finalize()[..16].to_vec()
+}
+
 pub(crate) enum WorkerCommand {
     Connect,
     Ping,
@@ -243,6 +290,18 @@ pub(crate) enum WorkerCommand {
     ResetIfDirty,
     Savepoint(String),
     RollbackToSavepoint(String),
+    BeginSessionless {
+        txid: Option<Vec<u8>>,
+        timeout: u32,
+        defer_round_trip: bool,
+    },
+    ResumeSessionless {
+        txid: Vec<u8>,
+        timeout: u32,
+        defer_round_trip: bool,
+    },
+    SuspendSessionless,
+    SetTransactionPriority(String),
     Query {
         sql: String,
         params: BindArgs,
@@ -257,6 +316,7 @@ pub(crate) enum WorkerCommand {
         out_binds: OutBindSpec,
         fetch_decimals: bool,
         lowercase_column_names: bool,
+        suspend_on_success: bool,
     },
     ExecuteMany {
         sql: String,
@@ -284,6 +344,7 @@ pub(crate) enum WorkerCommand {
 
 pub(crate) enum WorkerReply {
     Unit,
+    Bytes(Vec<u8>),
     RowCount(usize),
     QueryOutcome(WorkerQueryOutcome),
     ArrowIpc {
@@ -321,8 +382,12 @@ fn command_may_open_txn(cmd: &WorkerCommand) -> bool {
         | WorkerCommand::Commit
         | WorkerCommand::Rollback
         | WorkerCommand::ResetIfDirty
+        | WorkerCommand::SuspendSessionless
+        | WorkerCommand::SetTransactionPriority(_)
         | WorkerCommand::Close => false,
         WorkerCommand::Begin
+        | WorkerCommand::BeginSessionless { .. }
+        | WorkerCommand::ResumeSessionless { .. }
         | WorkerCommand::Savepoint(_)
         | WorkerCommand::RollbackToSavepoint(_)
         | WorkerCommand::Query { .. }
@@ -334,6 +399,12 @@ fn command_may_open_txn(cmd: &WorkerCommand) -> bool {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingSessionless {
+    Begin { txid: Vec<u8>, timeout: u32 },
+    Resume { txid: Vec<u8>, timeout: u32 },
+}
+
 struct WorkerSession {
     config: Arc<OracleClientConfig>,
     conn: Option<oracledb::Connection>,
@@ -341,6 +412,9 @@ struct WorkerSession {
     savepoints: Vec<String>,
     in_transaction: Arc<AtomicBool>,
     may_have_open_txn: bool,
+    pending_sessionless: Option<PendingSessionless>,
+    pending_txn_priority: Option<String>,
+    applied_txn_priority: Option<&'static str>,
     closed: Arc<AtomicBool>,
     break_handle: Arc<OracleBreakHandle>,
     pending_session_attrs: Arc<Mutex<Option<OracleSessionAttrs>>>,
@@ -384,6 +458,9 @@ impl WorkerSession {
             self.savepoints.clear();
             self.in_transaction.store(false, Ordering::Release);
             self.may_have_open_txn = false;
+            self.pending_sessionless = None;
+            self.pending_txn_priority = None;
+            self.applied_txn_priority = None;
         }
     }
 
@@ -394,6 +471,12 @@ impl WorkerSession {
     }
 
     fn run_rollback(&mut self) -> Result<WorkerReply, OracleError> {
+        if matches!(
+            self.pending_sessionless,
+            Some(PendingSessionless::Resume { .. })
+        ) {
+            let _ = self.ensure_connected_and_flush_attrs()?;
+        }
         let res = self.conn.as_ref().map(|conn| conn.rollback());
         if let Some(Err(e)) = res {
             return Err(self.map_call_err(&e));
@@ -401,7 +484,95 @@ impl WorkerSession {
         self.savepoints.clear();
         self.in_transaction.store(false, Ordering::Release);
         self.may_have_open_txn = false;
+        self.pending_sessionless = None;
         Ok(WorkerReply::Unit)
+    }
+
+    fn execute_sessionless_start(
+        conn: &oracledb::Connection,
+        txid: &dyn oracledb::ToDbValue,
+        timeout: &dyn oracledb::ToDbValue,
+        is_resume: bool,
+    ) -> Result<(), oracledb::Error> {
+        let flag_expr = if is_resume {
+            "DBMS_TRANSACTION.TRANSACTION_RESUME"
+        } else {
+            "DBMS_TRANSACTION.TRANSACTION_NEW"
+        };
+        let plsql = format!(
+            "DECLARE v_gtrid VARCHAR2(128); BEGIN v_gtrid := DBMS_TRANSACTION.START_TRANSACTION(:1, DBMS_TRANSACTION.TRANSACTION_TYPE_SESSIONLESS, :2, {flag_expr}); END;"
+        );
+        let binds: [&dyn oracledb::ToDbValue; 2] = [txid, timeout];
+        conn.execute(&plsql, &binds).map(|_| ())
+    }
+
+    fn execute_sessionless_suspend(conn: &oracledb::Connection) -> Result<(), oracledb::Error> {
+        conn.execute("BEGIN DBMS_TRANSACTION.SUSPEND_TRANSACTION; END;", &[])
+            .map(|_| ())
+    }
+
+    fn execute_txn_priority(
+        conn: &oracledb::Connection,
+        level: &str,
+    ) -> Result<(), oracledb::Error> {
+        let sql = format!("ALTER SESSION SET TXN_PRIORITY = {level}");
+        conn.execute(&sql, &[]).map(|_| ())
+    }
+
+    fn flush_pending_txn_priority(&mut self) -> Result<(), OracleError> {
+        if let Some(level) = self.pending_txn_priority.take() {
+            let res = self
+                .conn
+                .as_ref()
+                .map(|conn| Self::execute_txn_priority(conn, &level));
+            if let Some(Err(e)) = res {
+                return Err(self.map_call_err(&e));
+            }
+            if res.is_some() {
+                let normalized = normalize_transaction_priority(&level)?;
+                self.applied_txn_priority = (normalized != "DEFAULT").then_some(normalized);
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_pending_sessionless(&mut self) -> Result<(), OracleError> {
+        if let Some(pending) = self.pending_sessionless.take() {
+            let (txid, timeout, is_resume) = match pending {
+                PendingSessionless::Begin { txid, timeout } => (txid, timeout, false),
+                PendingSessionless::Resume { txid, timeout } => (txid, timeout, true),
+            };
+            let txid_bind = cell_to_oracledb_bind(&OracleCellValue::Bytes(txid))?;
+            let timeout_bind = cell_to_oracledb_bind(&OracleCellValue::Int(i64::from(timeout)))?;
+            let res = self.conn.as_ref().map(|conn| {
+                Self::execute_sessionless_start(
+                    conn,
+                    txid_bind.as_ref(),
+                    timeout_bind.as_ref(),
+                    is_resume,
+                )
+            });
+            if let Some(Err(e)) = res {
+                return Err(self.map_call_err(&e));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_suspend_sessionless(&mut self) -> Result<(), OracleError> {
+        if self.conn.is_some() {
+            let _ = self.ensure_connected_and_flush_attrs()?;
+            let res = self.conn.as_ref().map(Self::execute_sessionless_suspend);
+            if let Some(Err(e)) = res {
+                return Err(self.map_call_err(&e));
+            }
+        } else {
+            self.pending_sessionless = None;
+        }
+        self.savepoints.clear();
+        self.in_transaction.store(false, Ordering::Release);
+        self.may_have_open_txn = false;
+        Ok(())
     }
 
     fn map_call_err(&mut self, err: &oracledb::Error) -> OracleError {
@@ -489,19 +660,29 @@ impl WorkerSession {
                 }
             }
         }
+        self.flush_pending_txn_priority()?;
+        self.flush_pending_sessionless()?;
         self.conn.as_ref().ok_or_else(|| {
             OracleError::Interface("Oracle worker connection unavailable".to_owned())
         })
     }
 
     fn handle_command(&mut self, cmd: WorkerCommand) -> Result<WorkerReply, OracleError> {
-        self.break_handle.check_cancelled()?;
+        match &cmd {
+            WorkerCommand::Close => {}
+            WorkerCommand::ResetIfDirty => {
+                let _ = self.break_handle.check_cancelled();
+            }
+            _ => {
+                self.break_handle.check_cancelled()?;
+            }
+        }
         if command_may_open_txn(&cmd) {
             self.may_have_open_txn = true;
         }
         match cmd {
             WorkerCommand::Connect => {
-                let _ = self.ensure_connected()?;
+                let _ = self.ensure_connected_and_flush_attrs()?;
                 Ok(WorkerReply::Unit)
             }
             WorkerCommand::Ping => {
@@ -519,6 +700,12 @@ impl WorkerSession {
                 Ok(WorkerReply::Unit)
             }
             WorkerCommand::Commit => {
+                if matches!(
+                    self.pending_sessionless,
+                    Some(PendingSessionless::Resume { .. })
+                ) {
+                    let _ = self.ensure_connected_and_flush_attrs()?;
+                }
                 let res = self.conn.as_ref().map(|conn| conn.commit());
                 if let Some(Err(e)) = res {
                     return Err(self.map_call_err(&e));
@@ -526,19 +713,130 @@ impl WorkerSession {
                 self.savepoints.clear();
                 self.in_transaction.store(false, Ordering::Release);
                 self.may_have_open_txn = false;
+                self.pending_sessionless = None;
                 Ok(WorkerReply::Unit)
             }
             WorkerCommand::Rollback => self.run_rollback(),
             WorkerCommand::ResetIfDirty => {
+                self.pending_txn_priority = None;
                 if self.in_transaction.load(Ordering::Acquire) || self.may_have_open_txn {
                     #[cfg(test)]
                     {
                         self.reset_rollbacks += 1;
                     }
-                    self.run_rollback()
-                } else {
-                    Ok(WorkerReply::Unit)
+                    self.run_rollback()?;
                 }
+                if self.applied_txn_priority.is_some() {
+                    if let Some(ref conn) = self.conn
+                        && let Err(e) = Self::execute_txn_priority(conn, "DEFAULT")
+                    {
+                        return Err(self.map_call_err(&e));
+                    }
+                    self.applied_txn_priority = None;
+                }
+                Ok(WorkerReply::Unit)
+            }
+            WorkerCommand::BeginSessionless {
+                txid,
+                timeout,
+                defer_round_trip,
+            } => {
+                if timeout == 0 {
+                    return Err(OracleError::Config(
+                        "Oracle sessionless transaction timeout must be >= 1".to_owned(),
+                    ));
+                }
+                let resolved = match txid {
+                    Some(bytes) => {
+                        validate_sessionless_txid(&bytes)?;
+                        bytes
+                    }
+                    None => generate_sessionless_txid(),
+                };
+                if defer_round_trip {
+                    self.pending_sessionless = Some(PendingSessionless::Begin {
+                        txid: resolved.clone(),
+                        timeout,
+                    });
+                    self.in_transaction.store(true, Ordering::Release);
+                    self.may_have_open_txn = true;
+                    return Ok(WorkerReply::Bytes(resolved));
+                }
+                self.pending_sessionless = None;
+                let txid_bind = cell_to_oracledb_bind(&OracleCellValue::Bytes(resolved.clone()))?;
+                let timeout_bind =
+                    cell_to_oracledb_bind(&OracleCellValue::Int(i64::from(timeout)))?;
+                let res = {
+                    let conn = self.ensure_connected_and_flush_attrs()?;
+                    Self::execute_sessionless_start(
+                        conn,
+                        txid_bind.as_ref(),
+                        timeout_bind.as_ref(),
+                        false,
+                    )
+                };
+                if let Err(e) = res {
+                    return Err(self.map_call_err(&e));
+                }
+                self.in_transaction.store(true, Ordering::Release);
+                self.may_have_open_txn = true;
+                Ok(WorkerReply::Bytes(resolved))
+            }
+            WorkerCommand::ResumeSessionless {
+                txid,
+                timeout,
+                defer_round_trip,
+            } => {
+                validate_sessionless_txid(&txid)?;
+                if defer_round_trip {
+                    self.pending_sessionless = Some(PendingSessionless::Resume {
+                        txid: txid.clone(),
+                        timeout,
+                    });
+                    self.in_transaction.store(true, Ordering::Release);
+                    self.may_have_open_txn = true;
+                    return Ok(WorkerReply::Bytes(txid));
+                }
+                self.pending_sessionless = None;
+                let txid_bind = cell_to_oracledb_bind(&OracleCellValue::Bytes(txid.clone()))?;
+                let timeout_bind =
+                    cell_to_oracledb_bind(&OracleCellValue::Int(i64::from(timeout)))?;
+                let res = {
+                    let conn = self.ensure_connected_and_flush_attrs()?;
+                    Self::execute_sessionless_start(
+                        conn,
+                        txid_bind.as_ref(),
+                        timeout_bind.as_ref(),
+                        true,
+                    )
+                };
+                if let Err(e) = res {
+                    return Err(self.map_call_err(&e));
+                }
+                self.in_transaction.store(true, Ordering::Release);
+                self.may_have_open_txn = true;
+                Ok(WorkerReply::Bytes(txid))
+            }
+            WorkerCommand::SuspendSessionless => {
+                self.finish_suspend_sessionless()?;
+                Ok(WorkerReply::Unit)
+            }
+            WorkerCommand::SetTransactionPriority(priority) => {
+                let normalized = normalize_transaction_priority(&priority)?;
+                if self.conn.is_some() {
+                    self.pending_txn_priority = None;
+                    let res = {
+                        let conn = self.ensure_connected_and_flush_attrs()?;
+                        Self::execute_txn_priority(conn, normalized)
+                    };
+                    if let Err(e) = res {
+                        return Err(self.map_call_err(&e));
+                    }
+                    self.applied_txn_priority = (normalized != "DEFAULT").then_some(normalized);
+                } else {
+                    self.pending_txn_priority = Some(normalized.to_owned());
+                }
+                Ok(WorkerReply::Unit)
             }
             WorkerCommand::Savepoint(name) => {
                 validate_savepoint_identifier(&name)?;
@@ -602,6 +900,7 @@ impl WorkerSession {
                     lowercase_column_names,
                     max_rows,
                     true,
+                    false,
                 )?;
                 Ok(WorkerReply::QueryOutcome(outcome))
             }
@@ -611,6 +910,7 @@ impl WorkerSession {
                 out_binds,
                 fetch_decimals,
                 lowercase_column_names,
+                suspend_on_success,
             } => {
                 let outcome = self.run_query_or_execute(
                     &sql,
@@ -620,7 +920,11 @@ impl WorkerSession {
                     lowercase_column_names,
                     None,
                     false,
+                    suspend_on_success,
                 )?;
+                if suspend_on_success {
+                    self.finish_suspend_sessionless()?;
+                }
                 Ok(WorkerReply::QueryOutcome(outcome))
             }
             WorkerCommand::ExecuteMany { sql, params_seq } => {
@@ -688,6 +992,7 @@ impl WorkerSession {
                         false,
                         self.config.enable_lowercase_column_names,
                         None,
+                        false,
                         false,
                     )?;
                     total = total.saturating_add(outcome.rowcount);
@@ -844,6 +1149,7 @@ impl WorkerSession {
                     lowercase_column_names,
                     None,
                     true,
+                    false,
                 )?;
                 let (ipc_bytes, row_count) = crate::arrow::rows_to_arrow_ipc_chunked(
                     &outcome.columns,
@@ -881,6 +1187,7 @@ impl WorkerSession {
                         op.lowercase_column_names,
                         None,
                         is_query,
+                        false,
                     ) {
                         Ok(outcome) => outcomes.push(WorkerPipelineStepOutcome::Completed(outcome)),
                         Err(err) => {
@@ -901,6 +1208,9 @@ impl WorkerSession {
                 self.savepoints.clear();
                 self.in_transaction.store(false, Ordering::Release);
                 self.may_have_open_txn = false;
+                self.pending_sessionless = None;
+                self.pending_txn_priority = None;
+                self.applied_txn_priority = None;
                 self.closed.store(true, Ordering::Release);
                 Ok(WorkerReply::Unit)
             }
@@ -916,9 +1226,10 @@ impl WorkerSession {
         lowercase_column_names: bool,
         max_rows: Option<usize>,
         is_query: bool,
+        suspend_on_success: bool,
     ) -> Result<WorkerQueryOutcome, OracleError> {
         self.may_have_open_txn = true;
-        let auto_commit = !self.in_transaction.load(Ordering::Acquire);
+        let auto_commit = !suspend_on_success && !self.in_transaction.load(Ordering::Acquire);
         let break_handle = Arc::clone(&self.break_handle);
         let clean = strip_leading_sql_comments(sql);
         let starts_select = clean
@@ -1126,8 +1437,13 @@ impl WorkerSession {
                 if let OutBindSpec::Named(out_pairs) = out_binds {
                     let pairs = out_pairs
                         .iter()
-                        .map(|(k, _)| k.strip_prefix(':').unwrap_or(k).to_owned())
-                        .zip(first_row.iter().cloned())
+                        .enumerate()
+                        .map(|(idx, (k, _))| {
+                            (
+                                k.strip_prefix(':').unwrap_or(k).to_owned(),
+                                first_row.get(idx).cloned().unwrap_or(OracleCellValue::Null),
+                            )
+                        })
                         .collect();
                     out_payload = OutBindsPayload::Named(pairs);
                 } else if let Some(ref ret) = returning
@@ -1158,39 +1474,11 @@ impl WorkerSession {
                     .map(|m| OracleColumn::from_metadata(m, lowercase_column_names))
                     .collect();
                 let decoded = decode_oracledb_row(&mut out_row, &out_cols)?;
-                match out_binds {
-                    OutBindSpec::Named(out_pairs) => {
-                        let mut named = Vec::with_capacity(decoded.len());
-                        for (meta_name, val) in raw_names.into_iter().zip(decoded) {
-                            let key = out_pairs
-                                .iter()
-                                .find_map(|(k, _)| {
-                                    let clean = k.strip_prefix(':').unwrap_or(k);
-                                    clean
-                                        .eq_ignore_ascii_case(&meta_name)
-                                        .then(|| clean.to_owned())
-                                })
-                                .unwrap_or_else(|| meta_name.to_ascii_lowercase());
-                            named.push((key, val));
-                        }
-                        out_payload = OutBindsPayload::Named(named);
-                    }
-                    OutBindSpec::Positional(_) => {
-                        out_payload = OutBindsPayload::Positional(decoded);
-                    }
-                    OutBindSpec::None => {
-                        if raw_names.iter().any(|n| n.parse::<usize>().is_err()) {
-                            let named = raw_names
-                                .into_iter()
-                                .map(|n| n.to_ascii_lowercase())
-                                .zip(decoded)
-                                .collect();
-                            out_payload = OutBindsPayload::Named(named);
-                        } else {
-                            out_payload = OutBindsPayload::Positional(decoded);
-                        }
-                    }
-                }
+                out_payload = build_out_binds_payload(out_binds, raw_names, decoded);
+            } else if let OutBindSpec::Named(out_pairs) = out_binds
+                && !out_pairs.is_empty()
+            {
+                out_payload = build_out_binds_payload(out_binds, Vec::new(), Vec::new());
             }
         }
 
@@ -1202,6 +1490,56 @@ impl WorkerSession {
             lastrowid: None,
             fetch_decimals,
         })
+    }
+}
+
+fn build_out_binds_payload(
+    out_binds: &OutBindSpec,
+    raw_names: Vec<String>,
+    decoded: Vec<OracleCellValue>,
+) -> OutBindsPayload {
+    match out_binds {
+        OutBindSpec::Named(out_pairs) => {
+            if out_pairs.is_empty() && !raw_names.is_empty() {
+                let named = raw_names
+                    .into_iter()
+                    .map(|n| n.strip_prefix(':').unwrap_or(&n).to_ascii_lowercase())
+                    .zip(decoded)
+                    .collect();
+                return OutBindsPayload::Named(named);
+            }
+            let mut remaining: Vec<(String, OracleCellValue)> =
+                raw_names.into_iter().zip(decoded).collect();
+            let mut named = Vec::with_capacity(out_pairs.len());
+            for (k, _) in out_pairs {
+                let clean = k.strip_prefix(':').unwrap_or(k).to_owned();
+                let matched_val = remaining
+                    .iter()
+                    .position(|(meta_name, _)| {
+                        meta_name
+                            .strip_prefix(':')
+                            .unwrap_or(meta_name)
+                            .eq_ignore_ascii_case(&clean)
+                    })
+                    .map(|idx| remaining.remove(idx).1)
+                    .unwrap_or(OracleCellValue::Null);
+                named.push((clean, matched_val));
+            }
+            OutBindsPayload::Named(named)
+        }
+        OutBindSpec::Positional(_) => OutBindsPayload::Positional(decoded),
+        OutBindSpec::None => {
+            if raw_names.iter().any(|n| n.parse::<usize>().is_err()) {
+                let named = raw_names
+                    .into_iter()
+                    .map(|n| n.to_ascii_lowercase())
+                    .zip(decoded)
+                    .collect();
+                OutBindsPayload::Named(named)
+            } else {
+                OutBindsPayload::Positional(decoded)
+            }
+        }
     }
 }
 
@@ -1287,6 +1625,9 @@ impl OracleWorkerHandle {
             savepoints: Vec::new(),
             in_transaction: in_tx_clone,
             may_have_open_txn: false,
+            pending_sessionless: None,
+            pending_txn_priority: None,
+            applied_txn_priority: None,
             closed: closed_clone,
             break_handle: break_clone,
             pending_session_attrs: pending_clone,
@@ -1654,23 +1995,29 @@ impl OracleWorkerHandle {
     }
 
     pub(crate) fn dispatch_sync(&self, cmd: WorkerCommand) -> Result<WorkerReply, OracleError> {
-        if !matches!(cmd, WorkerCommand::Close) {
+        let is_close = matches!(cmd, WorkerCommand::Close);
+        if !is_close {
             self.ensure_open()?;
         }
         let tx = {
-            let guard = self.sender.lock().unwrap_or_else(|e| e.into_inner());
-            guard.clone()
-        };
-        let Some(sender) = tx else {
-            if matches!(cmd, WorkerCommand::Close) {
+            let mut guard = self.sender.lock().unwrap_or_else(|e| e.into_inner());
+            if is_close {
                 self.closed.store(true, Ordering::Release);
                 self.in_transaction.store(false, Ordering::Release);
+                guard.take()
+            } else {
+                guard.clone()
+            }
+        };
+        let Some(sender) = tx else {
+            if is_close {
+                self.break_handle.end_operation();
                 return Ok(WorkerReply::Unit);
             }
             return Err(OracleError::Interface("Oracle client is closed".to_owned()));
         };
 
-        if !matches!(cmd, WorkerCommand::Close) {
+        if !is_close {
             drop(sender);
             self.break_handle.begin_operation();
             let outcome = self
@@ -1696,7 +2043,9 @@ impl OracleWorkerHandle {
                 "Oracle worker thread terminated".to_owned(),
             ));
         }
-        queue.pop_blocking()
+        let outcome = queue.pop_blocking();
+        self.break_handle.end_operation();
+        outcome
     }
 
     pub(crate) fn dispatch_async<M>(
@@ -1838,11 +2187,27 @@ impl OracleWorkerHandle {
     }
 
     #[cfg(test)]
-    fn reset_rollbacks(&self) -> usize {
+    pub(crate) fn reset_rollbacks(&self) -> usize {
         self.session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset_rollbacks
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_may_have_open_txn(&self) {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .may_have_open_txn = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn may_have_open_txn(&self) -> bool {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .may_have_open_txn
     }
 
     fn dispatch_channel_with_timeout(
@@ -1872,9 +2237,14 @@ impl OracleWorkerHandle {
                 "Oracle worker thread terminated".to_owned(),
             ));
         }
-        match queue.pop_timeout(timeout) {
-            Some(Ok(_)) => Ok(()),
+        let reply = queue.pop_timeout(timeout);
+        match reply {
+            Some(Ok(_)) => {
+                self.break_handle.end_operation();
+                Ok(())
+            }
             Some(Err(err)) => {
+                self.break_handle.end_operation();
                 let _ = self.close_sync();
                 Err(err)
             }
@@ -1917,6 +2287,7 @@ impl OracleWorkerHandle {
         if let Some(handle) = join {
             let _ = handle.join();
         }
+        self.break_handle.end_operation();
         Ok(())
     }
 }
@@ -1929,19 +2300,20 @@ impl Drop for OracleWorkerHandle {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
 
     use tokio::sync::oneshot;
 
     use super::{
-        BindArgs, OracleBreakHandle, OracleWorkerHandle, OutBindSpec, ReplyChannel, WorkerCommand,
-        WorkerEnvelope, command_may_open_txn,
+        BindArgs, OracleBreakHandle, OracleWorkerHandle, OutBindSpec, OutBindsPayload,
+        ReplyChannel, WorkerCommand, WorkerEnvelope, build_out_binds_payload, command_may_open_txn,
     };
     use crate::config::{OracleClientConfig, RawOracleOptions};
     use crate::errors::OracleError;
+    use crate::types::OracleCellValue;
 
     #[test]
     fn worker_zero_io_spawn_session_attr_staging_and_break_handle_lifecycle() {
@@ -2137,8 +2509,22 @@ mod tests {
         assert!(!command_may_open_txn(&WorkerCommand::Rollback));
         assert!(!command_may_open_txn(&WorkerCommand::Close));
         assert!(!command_may_open_txn(&WorkerCommand::ResetIfDirty));
+        assert!(!command_may_open_txn(&WorkerCommand::SuspendSessionless));
+        assert!(!command_may_open_txn(
+            &WorkerCommand::SetTransactionPriority("HIGH".to_owned(),)
+        ));
 
         assert!(command_may_open_txn(&WorkerCommand::Begin));
+        assert!(command_may_open_txn(&WorkerCommand::BeginSessionless {
+            txid: None,
+            timeout: 60,
+            defer_round_trip: true,
+        }));
+        assert!(command_may_open_txn(&WorkerCommand::ResumeSessionless {
+            txid: b"tx-1".to_vec(),
+            timeout: 60,
+            defer_round_trip: true,
+        }));
         assert!(command_may_open_txn(&WorkerCommand::Savepoint(
             "sp1".to_owned()
         )));
@@ -2159,6 +2545,7 @@ mod tests {
             out_binds: OutBindSpec::None,
             fetch_decimals: false,
             lowercase_column_names: true,
+            suspend_on_success: false,
         }));
         assert!(command_may_open_txn(&WorkerCommand::ExecuteMany {
             sql: "INSERT INTO t VALUES (:1)".to_owned(),
@@ -2236,5 +2623,350 @@ mod tests {
         });
 
         worker.close_sync().expect("close worker");
+    }
+
+    #[test]
+    fn close_command_disarms_break_handle_and_ignores_stale_cancel() {
+        let worker = spawn_unconnected_worker();
+        worker.break_handle.begin_operation();
+        worker.break_handle.break_execution();
+        assert!(worker.break_handle.is_cancelled());
+
+        worker
+            .dispatch_sync(WorkerCommand::Close)
+            .expect("close succeeds even when cancelled bit was set");
+        assert!(worker.is_closed());
+        assert!(!worker.break_handle.is_cancelled());
+        assert!(!worker.break_handle.in_flight.load(Ordering::Acquire));
+
+        worker
+            .dispatch_sync(WorkerCommand::Close)
+            .expect("second close is idempotent");
+        assert!(!worker.break_handle.is_cancelled());
+        assert!(!worker.break_handle.in_flight.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn stale_cancel_flag_does_not_poison_reset_or_subsequent_commands() {
+        let worker = spawn_unconnected_worker();
+        worker
+            .dispatch_sync(WorkerCommand::Begin)
+            .expect("begin marks worker in transaction");
+        assert!(worker.is_in_transaction());
+
+        worker.break_handle.begin_operation();
+        worker.break_handle.break_execution();
+        assert!(worker.break_handle.is_cancelled());
+        worker.break_handle.end_operation();
+        assert!(!worker.break_handle.is_cancelled());
+
+        worker.break_handle.begin_operation();
+        worker.break_handle.break_execution();
+        let cancelled_res = worker
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handle_command(WorkerCommand::Ping);
+        assert!(matches!(
+            cancelled_res,
+            Err(OracleError::Server { code: 1013, .. })
+        ));
+
+        worker.break_handle.begin_operation();
+        worker.break_handle.break_execution();
+        worker
+            .reset_with_timeout(Duration::from_secs(2))
+            .expect("ResetIfDirty clears stale cancel bit and rolls back dirty session");
+        assert_eq!(worker.reset_rollbacks(), 1);
+        assert!(!worker.is_in_transaction());
+        assert!(!worker.break_handle.is_cancelled());
+
+        worker
+            .dispatch_sync(WorkerCommand::Begin)
+            .expect("subsequent begin after cancel succeeds without ORA-01013");
+        assert!(worker.is_in_transaction());
+        worker
+            .dispatch_sync(WorkerCommand::Commit)
+            .expect("commit clears transaction");
+        worker.close_sync().expect("close worker");
+    }
+
+    #[test]
+    fn out_bind_spec_named_preserves_insertion_order_and_omitted_columns() {
+        let spec = OutBindSpec::Named(vec![
+            (":second".to_owned(), "NUMBER".to_owned()),
+            ("FIRST".to_owned(), "VARCHAR2".to_owned()),
+            ("omitted".to_owned(), "NUMBER".to_owned()),
+        ]);
+
+        let payload = build_out_binds_payload(
+            &spec,
+            vec!["first".to_owned(), "SECOND".to_owned()],
+            vec![
+                OracleCellValue::Str("Ada".to_owned()),
+                OracleCellValue::Int(42),
+            ],
+        );
+        match payload {
+            OutBindsPayload::Named(pairs) => {
+                assert_eq!(pairs.len(), 3);
+                assert_eq!(pairs[0].0, "second");
+                assert!(matches!(pairs[0].1, OracleCellValue::Int(42)));
+                assert_eq!(pairs[1].0, "FIRST");
+                assert!(matches!(pairs[1].1, OracleCellValue::Str(ref s) if s == "Ada"));
+                assert_eq!(pairs[2].0, "omitted");
+                assert!(matches!(pairs[2].1, OracleCellValue::Null));
+            }
+            other => panic!("expected Named payload, got {other:?}"),
+        }
+
+        let empty_meta = build_out_binds_payload(&spec, Vec::new(), Vec::new());
+        match empty_meta {
+            OutBindsPayload::Named(pairs) => {
+                let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+                assert_eq!(keys, vec!["second", "FIRST", "omitted"]);
+                assert!(
+                    pairs
+                        .iter()
+                        .all(|(_, v)| matches!(v, OracleCellValue::Null))
+                );
+            }
+            other => {
+                panic!("expected Named payload when metadata omits all columns, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn sessionless_begin_resume_suspend_and_priority_state_transitions() {
+        use super::{PendingSessionless, WorkerReply};
+
+        let worker = spawn_unconnected_worker();
+
+        let generated_reply = worker
+            .dispatch_sync(WorkerCommand::BeginSessionless {
+                txid: None,
+                timeout: 60,
+                defer_round_trip: true,
+            })
+            .expect("deferred begin with generated txid succeeds");
+        let generated_txid = match generated_reply {
+            WorkerReply::Bytes(b) => b,
+            _ => panic!("expected Bytes reply"),
+        };
+        assert_eq!(generated_txid.len(), 16);
+        assert!(worker.is_in_transaction());
+        {
+            let session = worker.session.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                session.pending_sessionless,
+                Some(PendingSessionless::Begin {
+                    txid: generated_txid,
+                    timeout: 60,
+                })
+            );
+            assert!(session.may_have_open_txn);
+        }
+
+        worker
+            .dispatch_sync(WorkerCommand::SuspendSessionless)
+            .expect("suspend clears deferred sessionless transaction");
+        assert!(!worker.is_in_transaction());
+        {
+            let session = worker.session.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(session.pending_sessionless, None);
+            assert!(!session.may_have_open_txn);
+        }
+        worker
+            .reset_with_timeout(Duration::from_secs(2))
+            .expect("reset after suspend does not roll back");
+        assert_eq!(worker.reset_rollbacks(), 0);
+
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind port");
+        let closed_port = closed_listener.local_addr().expect("local addr").port();
+        drop(closed_listener);
+        let closed_cfg = OracleClientConfig::validate(RawOracleOptions {
+            host: "127.0.0.1".to_owned(),
+            port: i32::from(closed_port),
+            connect_timeout: 0.5,
+            ..Default::default()
+        })
+        .expect("valid closed-port oracle config");
+        let resume_worker = OracleWorkerHandle::spawn(closed_cfg).expect("zero-I/O worker spawn");
+
+        let custom_txid = b"custom-sessionless-tx-1".to_vec();
+        let resumed_reply = resume_worker
+            .dispatch_sync(WorkerCommand::ResumeSessionless {
+                txid: custom_txid.clone(),
+                timeout: 0,
+                defer_round_trip: true,
+            })
+            .expect("deferred resume with timeout=0 succeeds");
+        match resumed_reply {
+            WorkerReply::Bytes(b) => assert_eq!(b, custom_txid),
+            _ => panic!("expected Bytes reply"),
+        }
+        assert!(resume_worker.is_in_transaction());
+        {
+            let session = resume_worker
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                session.pending_sessionless,
+                Some(PendingSessionless::Resume {
+                    txid: custom_txid,
+                    timeout: 0,
+                })
+            );
+        }
+        let commit_res = resume_worker.dispatch_sync(WorkerCommand::Commit);
+        assert!(
+            commit_res.is_err(),
+            "commit with deferred resume must attempt server attach instead of no-op"
+        );
+        let rollback_res = resume_worker.dispatch_sync(WorkerCommand::Rollback);
+        assert!(
+            rollback_res.is_err(),
+            "rollback with deferred resume must attempt server attach instead of no-op"
+        );
+        resume_worker
+            .dispatch_sync(WorkerCommand::SuspendSessionless)
+            .expect("suspend clears deferred resume when unconnected");
+        assert!(!resume_worker.is_in_transaction());
+        {
+            let session = resume_worker
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(session.pending_sessionless, None);
+        }
+        resume_worker.close_sync().expect("close resume worker");
+
+        let begin_worker = spawn_unconnected_worker();
+        begin_worker
+            .dispatch_sync(WorkerCommand::BeginSessionless {
+                txid: Some(b"tx-start-noop".to_vec()),
+                timeout: 60,
+                defer_round_trip: true,
+            })
+            .expect("deferred begin succeeds");
+        begin_worker
+            .dispatch_sync(WorkerCommand::Commit)
+            .expect("commit with deferred begin remains a local no-op when unconnected");
+        assert!(!begin_worker.is_in_transaction());
+        begin_worker.close_sync().expect("close begin worker");
+
+        worker
+            .dispatch_sync(WorkerCommand::SetTransactionPriority(" medium ".to_owned()))
+            .expect("priority staged when unconnected");
+        {
+            let session = worker.session.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(session.pending_txn_priority.as_deref(), Some("MEDIUM"));
+        }
+        worker
+            .reset_with_timeout(Duration::from_secs(2))
+            .expect("ResetIfDirty clears staged transaction priority");
+        {
+            let session = worker.session.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(session.pending_txn_priority, None);
+            assert_eq!(session.applied_txn_priority, None);
+        }
+
+        for bad_txid in [Vec::new(), vec![b'x'; 65]] {
+            let begin_res = worker.dispatch_sync(WorkerCommand::BeginSessionless {
+                txid: Some(bad_txid.clone()),
+                timeout: 10,
+                defer_round_trip: true,
+            });
+            assert!(matches!(begin_res, Err(OracleError::Config(_))));
+
+            let resume_res = worker.dispatch_sync(WorkerCommand::ResumeSessionless {
+                txid: bad_txid,
+                timeout: 10,
+                defer_round_trip: true,
+            });
+            assert!(matches!(resume_res, Err(OracleError::Config(_))));
+        }
+
+        let zero_timeout_res = worker.dispatch_sync(WorkerCommand::BeginSessionless {
+            txid: Some(b"tx-valid".to_vec()),
+            timeout: 0,
+            defer_round_trip: true,
+        });
+        assert!(matches!(zero_timeout_res, Err(OracleError::Config(_))));
+
+        let bad_prio_res =
+            worker.dispatch_sync(WorkerCommand::SetTransactionPriority("URGENT".to_owned()));
+        assert!(matches!(bad_prio_res, Err(OracleError::Config(_))));
+
+        worker.close_sync().expect("close worker");
+    }
+
+    #[test]
+    fn reset_with_timeout_fires_break_handle_before_closing_on_timeout() {
+        use std::sync::Condvar;
+
+        let worker = Arc::new(spawn_unconnected_worker());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let cb_fired = Arc::new(AtomicBool::new(false));
+
+        let gate_cb = Arc::clone(&gate);
+        let fired_cb = Arc::clone(&cb_fired);
+        worker.break_handle.set_callback(Some(Arc::new(move || {
+            fired_cb.store(true, Ordering::SeqCst);
+            let (lock, cvar) = &*gate_cb;
+            let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *released = true;
+            cvar.notify_all();
+        })));
+
+        let session_lock_ready = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_holder = Arc::clone(&worker);
+        let ready_holder = Arc::clone(&session_lock_ready);
+        let gate_holder = Arc::clone(&gate);
+        let holder = thread::spawn(move || {
+            let _session_guard = worker_holder
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            {
+                let (lock, cvar) = &*ready_holder;
+                let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *ready = true;
+                cvar.notify_all();
+            }
+            let (lock, cvar) = &*gate_holder;
+            let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*released {
+                let (next, res) = cvar
+                    .wait_timeout(released, Duration::from_secs(2))
+                    .unwrap_or_else(|e| e.into_inner());
+                released = next;
+                if res.timed_out() {
+                    break;
+                }
+            }
+        });
+
+        {
+            let (lock, cvar) = &*session_lock_ready;
+            let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*ready {
+                ready = cvar.wait(ready).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        let err = worker
+            .reset_with_timeout(Duration::from_millis(20))
+            .expect_err("reset must time out while session mutex is held");
+        assert!(matches!(err, OracleError::Transport { .. }));
+        assert!(
+            cb_fired.load(Ordering::SeqCst),
+            "close_sync must see break_handle armed on timeout and invoke callback"
+        );
+        assert!(worker.is_closed());
+        assert!(!worker.break_handle.in_flight.load(Ordering::Acquire));
+        holder.join().expect("holder thread joined");
     }
 }

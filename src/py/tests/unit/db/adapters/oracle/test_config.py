@@ -1,9 +1,15 @@
 """Unit tests for Oracle adapter configuration, URLs, wallets, relay options, and TLS profiles."""
 
 import asyncio
+import hashlib
+import hmac as std_hmac
+import socket
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from cryptography.hazmat.decrepit.ciphers.algorithms import TripleDES
+from cryptography.hazmat.primitives.ciphers import Cipher, modes
+from cryptography.hazmat.primitives.padding import PKCS7
 
 import vertebra._oracle as _oracle
 from tests.unit.db.adapters.oracle._doubles import (
@@ -403,3 +409,207 @@ def test_oracle_config_session_callback_narrowed_catch(monkeypatch: pytest.Monke
     monkeypatch.setattr("vertebra.db.adapters.oracle.config.validate_identifier", _boom)
     with pytest.raises(RuntimeError, match="unexpected identifier validator failure"):
         OracleConfig(session_callback="pkg.init_session")
+
+
+def _der_tlv(tag: int, value: bytes) -> bytes:
+    length = len(value)
+    if length < 0x80:
+        header = bytes([tag, length])
+    elif length <= 0xFF:
+        header = bytes([tag, 0x81, length])
+    else:
+        header = bytes([tag, 0x82, (length >> 8) & 0xFF, length & 0xFF])
+    return header + value
+
+
+def _der_seq(items: list[bytes]) -> bytes:
+    return _der_tlv(0x30, b"".join(items))
+
+
+def _der_set(items: list[bytes]) -> bytes:
+    return _der_tlv(0x31, b"".join(items))
+
+
+def _der_int(val: int) -> bytes:
+    if val == 0:
+        return _der_tlv(0x02, b"\x00")
+    raw = bytearray()
+    cur = val
+    while cur > 0:
+        raw.append(cur & 0xFF)
+        cur >>= 8
+    raw.reverse()
+    if raw[0] & 0x80:
+        raw.insert(0, 0)
+    return _der_tlv(0x02, bytes(raw))
+
+
+def _der_oid(oid: str) -> bytes:
+    arcs = [int(part) for part in oid.split(".")]
+    out = bytearray([arcs[0] * 40 + arcs[1]])
+    for arc in arcs[2:]:
+        if arc < 0x80:
+            out.append(arc)
+        else:
+            buf: list[int] = []
+            cur = arc
+            while cur > 0:
+                buf.append(cur & 0x7F)
+                cur >>= 7
+            buf.reverse()
+            for idx, b in enumerate(buf):
+                out.append(b | 0x80 if idx < len(buf) - 1 else b)
+    return _der_tlv(0x06, bytes(out))
+
+
+def _pkcs12_kdf_sha1(key_id: int, password: str, salt: bytes, iterations: int, out_len: int) -> bytes:
+    v = 64
+    u = 20
+    bmp_pw = b"\x00\x00" if not password else password.encode("utf-16-be") + b"\x00\x00"
+    d = bytes([key_id]) * v
+    s_len = 0 if not salt else v * ((len(salt) + v - 1) // v)
+    s = bytes(salt[i % len(salt)] for i in range(s_len))
+    p_len = 0 if not bmp_pw else v * ((len(bmp_pw) + v - 1) // v)
+    p = bytes(bmp_pw[i % len(bmp_pw)] for i in range(p_len))
+    i_buf = bytearray(s + p)
+    c = (out_len + u - 1) // u
+    derived = bytearray()
+    for block_idx in range(c):
+        a = hashlib.sha1(d + i_buf).digest()
+        for _ in range(1, iterations):
+            a = hashlib.sha1(a).digest()
+        derived.extend(a)
+        if block_idx + 1 < c:
+            b = bytes(a[i % len(a)] for i in range(v))
+            for offset in range(0, len(i_buf), v):
+                carry = 1
+                for j in range(v - 1, -1, -1):
+                    total = i_buf[offset + j] + b[j] + carry
+                    i_buf[offset + j] = total & 0xFF
+                    carry = total >> 8
+    return bytes(derived[:out_len])
+
+
+def _build_3des_pkcs12_wallet(
+    *,
+    alias: str,
+    username: str,
+    password: str,
+    wallet_password: str,
+    pbe_oid: str,
+    key_len: int,
+    sso_prefix: bool,
+) -> bytes:
+    def _secret_bag(name: str, val: str) -> bytes:
+        bag_val = _der_seq([_der_oid("1.2.840.113549.1.9.20"), _der_tlv(0xA0, _der_tlv(0x0C, val.encode("utf-8")))])
+        attr = _der_seq([_der_oid("1.2.840.113549.1.9.20"), _der_set([_der_tlv(0x1E, name.encode("utf-16-be"))])])
+        return _der_seq([_der_oid("1.2.840.113549.1.12.10.1.5"), _der_tlv(0xA0, bag_val), _der_set([attr])])
+
+    safe_contents = _der_seq(
+        [
+            _secret_bag("oracle.security.client.connect_string1", alias),
+            _secret_bag("oracle.security.client.username1", username),
+            _secret_bag("oracle.security.client.password1", password),
+        ]
+    )
+    salt = b"3desSalt"
+    iterations = 1024
+    raw_key = _pkcs12_kdf_sha1(1, wallet_password, salt, iterations, key_len)
+    cipher_key = raw_key + raw_key[:8] if key_len == 16 else raw_key
+    iv = _pkcs12_kdf_sha1(2, wallet_password, salt, iterations, 8)
+    padder = PKCS7(64).padder()
+    padded = padder.update(safe_contents) + padder.finalize()
+    encryptor = Cipher(TripleDES(cipher_key), modes.CBC(iv)).encryptor()
+    ciphertext = encryptor.update(padded) + encryptor.finalize()
+
+    pbe_params = _der_seq([_der_tlv(0x04, salt), _der_int(iterations)])
+    content_enc_alg = _der_seq([_der_oid(pbe_oid), pbe_params])
+    enc_content_info = _der_seq([_der_oid("1.2.840.113549.1.7.1"), content_enc_alg, _der_tlv(0x80, ciphertext)])
+    encrypted_data = _der_seq([_der_int(0), enc_content_info])
+    content_info = _der_seq([_der_oid("1.2.840.113549.1.7.6"), _der_tlv(0xA0, encrypted_data)])
+    auth_safe_list = _der_seq([content_info])
+    auth_safe = _der_seq([_der_oid("1.2.840.113549.1.7.1"), _der_tlv(0xA0, _der_tlv(0x04, auth_safe_list))])
+
+    mac_key = _pkcs12_kdf_sha1(3, wallet_password, salt, iterations, 20)
+    mac_digest = std_hmac.new(mac_key, auth_safe_list, hashlib.sha1).digest()
+    digest_info = _der_seq([_der_seq([_der_oid("1.3.14.3.2.26"), _der_tlv(0x05, b"")]), _der_tlv(0x04, mac_digest)])
+    mac_data = _der_seq([digest_info, _der_tlv(0x04, salt), _der_int(iterations)])
+    pfx = _der_seq([_der_int(3), auth_safe, mac_data])
+    if sso_prefix:
+        return b"\xa1\xf8\x4e\x37" + (b"\x00" * 8) + pfx
+    return pfx
+
+
+@pytest.mark.parametrize(
+    ("pbe_oid", "key_len", "filename", "wallet_password"),
+    [
+        pytest.param("1.2.840.113549.1.12.1.3", 24, "ewallet.p12", "wallet-secret-placeholder", id="3key-ewallet"),
+        pytest.param("1.2.840.113549.1.12.1.4", 16, "ewallet.p12", "wallet-secret-placeholder", id="2key-ewallet"),
+        pytest.param("1.2.840.113549.1.12.1.3", 24, "cwallet.sso", "", id="3key-cwallet-sso"),
+        pytest.param("1.2.840.113549.1.12.1.4", 16, "cwallet.sso", "", id="2key-cwallet-sso"),
+    ],
+)
+def test_oracle_config_decrypts_3des_pkcs12_seps_wallet(
+    tmp_path: "Path",
+    pbe_oid: str,
+    key_len: int,
+    filename: str,
+    wallet_password: str,
+) -> None:
+    """`OracleConfig` decrypts legacy 3-Key and 2-Key 3DES PKCS#12 SEPS wallets (`ewallet.p12` and `cwallet.sso`)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        unused_port = sock.getsockname()[1]
+
+    alias = f"127.0.0.1:{unused_port}/FREEPDB1"
+    wallet_bytes = _build_3des_pkcs12_wallet(
+        alias=alias,
+        username="seps_user",
+        password="test-token-placeholder",
+        wallet_password=wallet_password,
+        pbe_oid=pbe_oid,
+        key_len=key_len,
+        sso_prefix=filename == "cwallet.sso",
+    )
+    wallet_file = tmp_path / filename
+    wallet_file.write_bytes(wallet_bytes)
+
+    mismatch_cfg = OracleConfig(
+        host="127.0.0.1",
+        port=unused_port,
+        service_name="UNKNOWN_PDB",
+        externalauth=True,
+        wallet_path=str(wallet_file),
+        wallet_password=wallet_password or None,
+    )
+    mismatch_client = _oracle.SyncOracleClient(**mismatch_cfg.to_client_kwargs())
+    with pytest.raises(Exception, match="does not contain credentials matching"):
+        mismatch_client.connect()
+
+    if wallet_password:
+        bad_pw_cfg = OracleConfig(
+            host="127.0.0.1",
+            port=unused_port,
+            service_name="FREEPDB1",
+            externalauth=True,
+            wallet_path=str(wallet_file),
+            wallet_password="wrong-wallet-password",
+        )
+        bad_pw_client = _oracle.SyncOracleClient(**bad_pw_cfg.to_client_kwargs())
+        with pytest.raises(Exception, match="failed to decrypt Oracle SEPS wallet"):
+            bad_pw_client.connect()
+
+    matched_cfg = OracleConfig(
+        host="127.0.0.1",
+        port=unused_port,
+        service_name="FREEPDB1",
+        externalauth=True,
+        wallet_path=str(wallet_file),
+        wallet_password=wallet_password or None,
+    )
+    matched_client = _oracle.SyncOracleClient(**matched_cfg.to_client_kwargs())
+    with pytest.raises(Exception) as exc_info:
+        matched_client.connect()
+    err_msg = str(exc_info.value)
+    assert "failed to decrypt Oracle SEPS wallet" not in err_msg
+    assert "does not contain credentials matching" not in err_msg

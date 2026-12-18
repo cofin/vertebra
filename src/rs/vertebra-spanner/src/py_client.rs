@@ -201,14 +201,15 @@ fn build_spanner_cursor_options(
     transaction_tag: Option<String>,
     lazy_begin: bool,
 ) -> PyResult<CursorRpcOptions> {
-    if lazy_begin {
+    let staleness = parse_staleness(staleness_mode, staleness_value);
+    if lazy_begin && !matches!(staleness, SpannerStaleness::Strong) {
         return Err(cursor_not_supported_err(
             py,
-            "Spanner client cursors require autocommit and do not support lazy_begin",
+            "Spanner lazy_begin cursors cannot be combined with read-only staleness bounds",
         ));
     }
     Ok(CursorRpcOptions {
-        staleness: parse_staleness(staleness_mode, staleness_value),
+        staleness,
         request_tag,
         transaction_tag,
     })
@@ -348,13 +349,31 @@ macro_rules! impl_spanner_client_pymethods {
                     staleness_mode,
                     staleness_value,
                     request_tag,
-                    transaction_tag,
+                    transaction_tag.clone(),
                     lazy_begin,
                 )?;
+                let (source, owns_tx) = if lazy_begin {
+                    self.inner
+                        .ensure_open()
+                        .map_err(|e| spanner_error_to_py(py, e))?;
+                    (
+                        CursorSource::ReadWriteTx(Box::new(SpannerReadWriteTx::new_lazy(
+                            &self.inner,
+                            SpannerBeginTransactionOptions {
+                                transaction_tag,
+                                ..Default::default()
+                            },
+                        ))),
+                        true,
+                    )
+                } else {
+                    (CursorSource::Client(Arc::clone(&self.inner)), false)
+                };
                 Ok($cursor::new(
-                    CursorSource::Client(Arc::clone(&self.inner)),
+                    source,
                     options,
                     param_encoder,
+                    owns_tx,
                 ))
             }
 
@@ -391,6 +410,7 @@ macro_rules! impl_spanner_rw_tx_pymethods {
                     CursorSource::ReadWriteTx(Box::new(self.inner.clone())),
                     options,
                     param_encoder,
+                    false,
                 )
             }
 
@@ -651,7 +671,8 @@ impl_spanner_client_pymethods!(
         transaction_tag=None,
         previous_transaction_id=None,
         exclude_txn_from_change_streams=false,
-        max_commit_delay_ms=None
+        max_commit_delay_ms=None,
+        lazy_begin=false
     ))]
         fn begin_read_write_transaction(
             &self,
@@ -660,6 +681,7 @@ impl_spanner_client_pymethods!(
             previous_transaction_id: Option<Vec<u8>>,
             exclude_txn_from_change_streams: bool,
             max_commit_delay_ms: Option<u64>,
+            lazy_begin: bool,
         ) -> PyResult<SyncSpannerReadWriteTransaction> {
             self.inner
                 .ensure_open()
@@ -670,9 +692,12 @@ impl_spanner_client_pymethods!(
                 exclude_txn_from_change_streams,
                 max_commit_delay_ms,
             };
-            let tx = py
-                .detach(|| block_on_db(self.inner.begin_read_write_transaction(options)))
-                .map_err(|e| spanner_error_to_py(py, e))?;
+            let tx = if lazy_begin {
+                SpannerReadWriteTx::new_lazy(&self.inner, options)
+            } else {
+                py.detach(|| block_on_db(self.inner.begin_read_write_transaction(options)))
+                    .map_err(|e| spanner_error_to_py(py, e))?
+            };
             Ok(SyncSpannerReadWriteTransaction { inner: tx })
         }
     }
@@ -988,7 +1013,8 @@ impl_spanner_client_pymethods!(
         transaction_tag=None,
         previous_transaction_id=None,
         exclude_txn_from_change_streams=false,
-        max_commit_delay_ms=None
+        max_commit_delay_ms=None,
+        lazy_begin=false
     ))]
         fn begin_read_write_transaction(
             &self,
@@ -997,6 +1023,7 @@ impl_spanner_client_pymethods!(
             previous_transaction_id: Option<Vec<u8>>,
             exclude_txn_from_change_streams: bool,
             max_commit_delay_ms: Option<u64>,
+            lazy_begin: bool,
         ) -> PyResult<TaskAwaitable> {
             self.inner
                 .ensure_open()
@@ -1010,7 +1037,13 @@ impl_spanner_client_pymethods!(
             let client = Arc::clone(&self.inner);
             spawn_rust_db_task_with_attr(
                 py,
-                async move { client.begin_read_write_transaction(options).await },
+                async move {
+                    if lazy_begin {
+                        Ok(SpannerReadWriteTx::new_lazy(&client, options))
+                    } else {
+                        client.begin_read_write_transaction(options).await
+                    }
+                },
                 |py, tx| {
                     let handle = Py::new(py, AsyncSpannerReadWriteTransaction { inner: tx })?;
                     Ok(handle.into_any())
@@ -1018,6 +1051,34 @@ impl_spanner_client_pymethods!(
                 spanner_error_to_py,
                 SPANNER_COMPLETION_DRAINER_ATTR,
             )
+        }
+
+        #[pyo3(signature = (
+        transaction_tag=None,
+        previous_transaction_id=None,
+        exclude_txn_from_change_streams=false,
+        max_commit_delay_ms=None
+    ))]
+        fn lazy_read_write_transaction(
+            &self,
+            py: Python<'_>,
+            transaction_tag: Option<String>,
+            previous_transaction_id: Option<Vec<u8>>,
+            exclude_txn_from_change_streams: bool,
+            max_commit_delay_ms: Option<u64>,
+        ) -> PyResult<AsyncSpannerReadWriteTransaction> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let options = SpannerBeginTransactionOptions {
+                transaction_tag,
+                previous_transaction_id,
+                exclude_txn_from_change_streams,
+                max_commit_delay_ms,
+            };
+            Ok(AsyncSpannerReadWriteTransaction {
+                inner: SpannerReadWriteTx::new_lazy(&self.inner, options),
+            })
         }
     }
 );

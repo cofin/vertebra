@@ -4,6 +4,8 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import math
+import weakref
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -16,11 +18,11 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager, contextmanager
 from operator import attrgetter
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, cast
 
 from anyio import CancelScope
 
-from vertebra._vertebra import InterfaceError, RawJsonResponse, RawMsgPackResponse
+from vertebra._vertebra import DataError, InterfaceError, RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.postgres.arrow import load_arrow_async, load_arrow_sync
 from vertebra.db.adapters.postgres.change_stream import (
     AsyncPostgresChangeStreamSource,
@@ -39,7 +41,7 @@ from vertebra.db.adapters.postgres.options import build_native_client_options, i
 from vertebra.db.adapters.postgres.pipeline import AsyncPostgresPipeline, SyncPostgresPipeline
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
 from vertebra.db.driver._async import AsyncDatabaseDriver
-from vertebra.db.driver._common import POSTGRES_DIALECT_TAG, CommonDriverMixin
+from vertebra.db.driver._common import POSTGRES_DIALECT_TAG, CommonDriverMixin, _release_lease
 from vertebra.db.driver._sync import SyncDatabaseDriver
 from vertebra.db.rls import TenantScopeConfig
 from vertebra.typing import ImproperConfigurationError
@@ -47,6 +49,7 @@ from vertebra.utils.schema import to_value_type
 
 if TYPE_CHECKING:
     from collections.abc import Buffer
+    from types import TracebackType
 
     from vertebra._postgres import (
         AsyncPostgresArrowStream,
@@ -73,6 +76,7 @@ if TYPE_CHECKING:
         PostgresValue,
     )
     from vertebra.db.cdc import ChangeFeed
+    from vertebra.db.driver._common import DriverBroker
 
 __all__ = (
     "AsyncPostgreSQLDriver",
@@ -89,6 +93,52 @@ _FETCH_ROWS = attrgetter("fetch_rows")
 _FETCH_DICTS = attrgetter("fetch_dicts")
 _FETCH_VALUE = attrgetter("fetch_value")
 _EXECUTE_DML = attrgetter("execute_dml")
+_U32_MAX = 0xFFFF_FFFF
+
+
+def _build_executemany_kwargs(*, parameter_oids: Any, timeout: Any) -> dict[str, Any]:
+    """Return optional keyword arguments for cursor ``executemany`` calls."""
+    exec_kwargs: dict[str, Any] = {}
+    if parameter_oids is not None:
+        exec_kwargs["parameter_oids"] = parameter_oids
+    if timeout is not None:
+        exec_kwargs["timeout"] = timeout
+    return exec_kwargs
+
+
+def _validate_empty_execute_many_options(sql: str, *, timeout: Any, parameter_oids: Any) -> None:
+    """Validate ``timeout`` and ``parameter_oids`` when ``execute_many`` receives an empty batch."""
+    if timeout is not None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            msg = "expected float or int"
+            raise InterfaceError(msg)
+        timeout_f = float(timeout)
+        if not math.isfinite(timeout_f) or timeout_f <= 0.0:
+            msg = f"timeout must be a finite positive float (> 0.0), got {timeout_f}"
+            raise InterfaceError(msg)
+        if int(timeout_f * 1_000_000_000) == 0:
+            msg = f"timeout {timeout_f} rounded down to a zero Duration"
+            raise InterfaceError(msg)
+    if parameter_oids is not None:
+        if isinstance(parameter_oids, (str, bytes, bytearray, Mapping)):
+            msg = "parameter_oids must be a sequence of unsigned 32-bit integers"
+            raise InterfaceError(msg)
+        try:
+            oid_items = list(parameter_oids)
+        except TypeError as exc:
+            msg = "parameter_oids must be a sequence of unsigned 32-bit integers"
+            raise InterfaceError(msg) from exc
+        for oid in oid_items:
+            if isinstance(oid, bool) or not isinstance(oid, int):
+                msg = "parameter_oid must be an integer (not bool)"
+                raise DataError(msg)
+            if oid < 0 or oid > _U32_MAX:
+                msg = "parameter_oid is outside 0..=4294967295"
+                raise DataError(msg)
+        param_count = PostgreSQLCore.resolve_native_module().plan_param_count(sql)
+        if len(oid_items) != param_count:
+            msg = f"parameter_oids length {len(oid_items)} does not match SQL parameter count {param_count}"
+            raise DataError(msg)
 
 
 class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
@@ -206,6 +256,13 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
         object.__setattr__(self, "_pool_validated", self._pool is not None)
         direct = self.config.token_provider is None and self._client_factory is None and not self._lease_at_checkout
         object.__setattr__(self, "_fast_pool", self._pool if direct else None)
+
+    def _native_cursor_if_available(self) -> Any | None:
+        """Return a native cursor from an already-bound session or pool without opening network connections."""
+        target: Any = self._tx_conn or self._tenant_conn or self._pool
+        if target is None or type(target).__module__ != "vertebra._postgres":
+            return None
+        return target.cursor()
 
     def _ensure_open(self) -> None:
         """Raise ``InterfaceError`` when an operation targets a closed driver."""
@@ -553,7 +610,7 @@ class SyncPostgreSQLDriver(
             raise first_error
 
     def cursor(self, *, lazy_begin: bool = False) -> "SyncPostgresCursor":
-        """Return a native synchronous cursor on the pinned session or pool without acquiring a lease."""
+        """Return a synchronous cursor on the pinned session or pool, leasing when configured."""
         self._ensure_open()
         if self._tx_conn is not None:
             tx_cursor: SyncPostgresCursor = self._tx_conn.cursor(lazy_begin=lazy_begin)
@@ -564,8 +621,19 @@ class SyncPostgreSQLDriver(
         if lazy_begin:
             msg = "lazy_begin needs a session; this driver is pooled"
             raise InterfaceError(msg)
-        pool_cursor: SyncPostgresCursor = self._ensure_pool().cursor()
-        return pool_cursor
+        if not self._lease_at_checkout:
+            pool_cursor: SyncPostgresCursor = self._ensure_pool().cursor()
+            return pool_cursor
+        lease = self._acquire_broker_lease()
+        try:
+            pool_cursor = self._ensure_pool().cursor()
+        except BaseException:
+            if lease is not None:
+                self._release_pid_lease(lease)
+            raise
+        if lease is None:
+            return pool_cursor
+        return cast("SyncPostgresCursor", _LeasedSyncPostgresCursor(pool_cursor, self._broker, lease))
 
     def execute(
         self,
@@ -707,11 +775,22 @@ class SyncPostgreSQLDriver(
     ) -> int:
         """Execute ``sql`` across all parameter sets using one leased session."""
         self._ensure_open()
-        if not parameter_sets:
-            return 0
-        kwargs.pop("timeout", None)
-        kwargs.pop("parameter_oids", None)
+        timeout = kwargs.pop("timeout", None)
+        parameter_oids = kwargs.pop("parameter_oids", None)
         annotated_sql = self._annotate_sql(sql, **kwargs)
+        exec_kwargs = _build_executemany_kwargs(parameter_oids=parameter_oids, timeout=timeout)
+        if not parameter_sets:
+            if exec_kwargs:
+                native_cursor = self._native_cursor_if_available()
+                if native_cursor is not None:
+                    native_cursor.executemany(annotated_sql, parameter_sets, **exec_kwargs)
+                else:
+                    _validate_empty_execute_many_options(
+                        annotated_sql,
+                        timeout=timeout,
+                        parameter_oids=parameter_oids,
+                    )
+            return 0
         client: SyncPostgresClient | None = None
         owns_client = False
         try:
@@ -720,7 +799,7 @@ class SyncPostgreSQLDriver(
             self._active_client = client
             try:
                 cursor: SyncPostgresCursor = client.cursor()
-                cursor.executemany(annotated_sql, parameter_sets)
+                cursor.executemany(annotated_sql, parameter_sets, **exec_kwargs)
             finally:
                 self._active_client = prev_active
         except BaseException:
@@ -1511,7 +1590,7 @@ class AsyncPostgreSQLDriver(
             raise first_error
 
     def cursor(self, *, lazy_begin: bool = False) -> "AsyncPostgresCursor":
-        """Return a native asynchronous cursor on the pinned session or pool without acquiring a lease."""
+        """Return an asynchronous cursor on the pinned session or pool, deferring leases when configured."""
         self._ensure_open()
         if self._tx_conn is not None:
             tx_cursor: AsyncPostgresCursor = self._tx_conn.cursor(lazy_begin=lazy_begin)
@@ -1523,7 +1602,9 @@ class AsyncPostgreSQLDriver(
             msg = "lazy_begin needs a session; this driver is pooled"
             raise InterfaceError(msg)
         pool_cursor: AsyncPostgresCursor = self._ensure_pool_sync().cursor()
-        return pool_cursor
+        if not self._lease_at_checkout:
+            return pool_cursor
+        return cast("AsyncPostgresCursor", _LeasedAsyncPostgresCursor(pool_cursor, self))
 
     async def execute(
         self,
@@ -1669,11 +1750,22 @@ class AsyncPostgreSQLDriver(
     ) -> int:
         """Asynchronously execute ``sql`` across all parameter sets using one leased session."""
         self._ensure_open()
-        if not parameter_sets:
-            return 0
-        kwargs.pop("timeout", None)
-        kwargs.pop("parameter_oids", None)
+        timeout = kwargs.pop("timeout", None)
+        parameter_oids = kwargs.pop("parameter_oids", None)
         annotated_sql = self._annotate_sql(sql, **kwargs)
+        exec_kwargs = _build_executemany_kwargs(parameter_oids=parameter_oids, timeout=timeout)
+        if not parameter_sets:
+            if exec_kwargs:
+                native_cursor = self._native_cursor_if_available()
+                if native_cursor is not None:
+                    await native_cursor.executemany(annotated_sql, parameter_sets, **exec_kwargs)
+                else:
+                    _validate_empty_execute_many_options(
+                        annotated_sql,
+                        timeout=timeout,
+                        parameter_oids=parameter_oids,
+                    )
+            return 0
         client: AsyncPostgresClient | None = None
         owns_client = False
         try:
@@ -1682,7 +1774,7 @@ class AsyncPostgreSQLDriver(
             self._active_client = client
             try:
                 cursor: AsyncPostgresCursor = client.cursor()
-                await cursor.executemany(annotated_sql, parameter_sets)
+                await cursor.executemany(annotated_sql, parameter_sets, **exec_kwargs)
             finally:
                 self._active_client = prev_active
         except BaseException:
@@ -2205,3 +2297,320 @@ class _AsyncPipelineLease:
         self._client = None
         if client is not None:
             await _maybe_await(self._release(client, evict))
+
+
+def _release_cursor_lease(broker: "DriverBroker | None", lease: Any) -> None:
+    """Release a cursor checkout lease without raising during teardown or garbage collection."""
+    with contextlib.suppress(RuntimeError, OSError, InterfaceError):
+        _release_lease(broker, lease)
+
+
+class _LeasedSyncPostgresCursor:
+    """Synchronous cursor wrapper releasing a broker checkout lease on close, exit, or GC."""
+
+    __slots__ = ("__weakref__", "_closed", "_cursor", "_finalizer")
+
+    def __init__(
+        self,
+        cursor: "SyncPostgresCursor",
+        broker: "DriverBroker | None",
+        lease: Any,
+    ) -> None:
+        """Bind a pooled synchronous cursor to a broker lease released on close or GC."""
+        self._cursor = cursor
+        self._closed = False
+        self._finalizer: weakref.finalize[Any, Any] | None = (
+            weakref.finalize(self, _release_cursor_lease, broker, lease) if lease is not None else None
+        )
+
+    @property
+    def description(self) -> tuple[tuple[str, int, None, None, None, None, None], ...] | None:
+        """Return column metadata from the underlying native cursor."""
+        return self._cursor.description
+
+    @property
+    def rowcount(self) -> int:
+        """Return affected or returned row count from the underlying native cursor."""
+        return self._cursor.rowcount
+
+    @property
+    def lastrowid(self) -> Any | None:
+        """Return lastrowid from the underlying native cursor."""
+        return self._cursor.lastrowid
+
+    @property
+    def arraysize(self) -> int:
+        """Return the default fetch batch size from the underlying native cursor."""
+        return self._cursor.arraysize
+
+    @arraysize.setter
+    def arraysize(self, value: int) -> None:
+        """Set the default fetch batch size on the underlying native cursor."""
+        self._cursor.arraysize = value
+
+    def execute(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> Self:
+        """Execute a statement on the underlying cursor and return this wrapper."""
+        kwargs: dict[str, Any] = {}
+        if parameter_oids is not None:
+            kwargs["parameter_oids"] = parameter_oids
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        self._cursor.execute(sql, params, **kwargs)
+        return self
+
+    def executemany(
+        self,
+        sql: str,
+        seq_of_params: Sequence[Sequence[Any] | Mapping[str, Any]],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> Self:
+        """Execute a statement across parameter batches on the underlying cursor."""
+        kwargs: dict[str, Any] = {}
+        if parameter_oids is not None:
+            kwargs["parameter_oids"] = parameter_oids
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        self._cursor.executemany(sql, seq_of_params, **kwargs)
+        return self
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        """Return the next buffered row tuple from the underlying cursor."""
+        return self._cursor.fetchone()
+
+    def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+        """Return up to ``size`` buffered row tuples from the underlying cursor."""
+        return self._cursor.fetchmany(size)
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        """Return all remaining buffered row tuples from the underlying cursor."""
+        return self._cursor.fetchall()
+
+    def _release_lease(self) -> None:
+        """Invoke the weakref finalizer at most once to return the broker lease."""
+        finalizer = self._finalizer
+        if finalizer is not None:
+            self._finalizer = None
+            finalizer()
+
+    def close(self) -> None:
+        """Close the underlying cursor and idempotently release the broker lease."""
+        if not self._closed:
+            self._closed = True
+            try:
+                self._cursor.close()
+            finally:
+                self._release_lease()
+            return
+        self._release_lease()
+
+    def __enter__(self) -> Self:
+        """Enter a synchronous context returning this leased cursor."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: "type[BaseException] | None" = None,
+        exc_val: BaseException | None = None,
+        exc_tb: "TracebackType | None" = None,
+    ) -> None:
+        """Close the cursor and release its broker lease on context exit."""
+        _ = (exc_type, exc_val, exc_tb)
+        self.close()
+
+    def __getattr__(self, name: str) -> Any:
+        """Delegate additional cursor attributes to the underlying cursor."""
+        return getattr(self._cursor, name)
+
+
+class _LeasedAsyncPostgresCursor:
+    """Asynchronous cursor wrapper acquiring broker checkout leases lazily on async operations."""
+
+    __slots__ = (
+        "__weakref__",
+        "_closed",
+        "_context_depth",
+        "_cursor",
+        "_driver",
+        "_lease",
+        "_lease_finalizer",
+    )
+
+    def __init__(
+        self,
+        cursor: "AsyncPostgresCursor",
+        driver: AsyncPostgreSQLDriver,
+    ) -> None:
+        """Bind a pooled asynchronous cursor without performing synchronous broker I/O."""
+        self._cursor = cursor
+        self._driver = driver
+        self._closed = False
+        self._context_depth = 0
+        self._lease: Any = None
+        self._lease_finalizer: weakref.finalize[Any, Any] | None = None
+
+    @property
+    def description(self) -> tuple[tuple[str, int, None, None, None, None, None], ...] | None:
+        """Return column metadata from the underlying native cursor."""
+        return self._cursor.description
+
+    @property
+    def rowcount(self) -> int:
+        """Return affected or returned row count from the underlying native cursor."""
+        return self._cursor.rowcount
+
+    @property
+    def lastrowid(self) -> Any | None:
+        """Return lastrowid from the underlying native cursor."""
+        return self._cursor.lastrowid
+
+    @property
+    def arraysize(self) -> int:
+        """Return the default fetch batch size from the underlying native cursor."""
+        return self._cursor.arraysize
+
+    @arraysize.setter
+    def arraysize(self, value: int) -> None:
+        """Set the default fetch batch size on the underlying native cursor."""
+        self._cursor.arraysize = value
+
+    def _release_lease(self) -> None:
+        """Release any context-held broker lease at most once."""
+        self._lease = None
+        finalizer = self._lease_finalizer
+        if finalizer is not None:
+            self._lease_finalizer = None
+            finalizer()
+
+    async def _acquire_context_lease(self) -> None:
+        """Acquire and attach a context-scoped broker lease asynchronously."""
+        if self._lease is not None:
+            return
+        self._driver._ensure_open()
+        lease = await self._driver._acquire_broker_lease_async()
+        if self._closed:
+            if lease is not None:
+                self._driver._release_pid_lease(lease)
+            msg = "Cursor is closed"
+            raise InterfaceError(msg)
+        self._lease = lease
+        if lease is not None:
+            self._lease_finalizer = weakref.finalize(self, _release_cursor_lease, self._driver._broker, lease)
+
+    async def _run_leased(self, fn: "Callable[..., Awaitable[Any]]", *args: Any, **kwargs: Any) -> Any:
+        """Execute an async cursor operation under the context lease or a transient operation lease."""
+        if self._closed or self._lease is not None:
+            return await fn(*args, **kwargs)
+        self._driver._ensure_open()
+        lease = await self._driver._acquire_broker_lease_async()
+        try:
+            return await fn(*args, **kwargs)
+        finally:
+            if lease is not None:
+                self._driver._release_pid_lease(lease)
+
+    async def execute(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> Self:
+        """Execute a statement asynchronously under a broker checkout lease and return this wrapper."""
+        kwargs: dict[str, Any] = {}
+        if parameter_oids is not None:
+            kwargs["parameter_oids"] = parameter_oids
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        await self._run_leased(self._cursor.execute, sql, params, **kwargs)
+        return self
+
+    async def executemany(
+        self,
+        sql: str,
+        seq_of_params: Sequence[Sequence[Any] | Mapping[str, Any]],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> Self:
+        """Execute a statement across parameter batches asynchronously under a broker checkout lease."""
+        kwargs: dict[str, Any] = {}
+        if parameter_oids is not None:
+            kwargs["parameter_oids"] = parameter_oids
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        await self._run_leased(self._cursor.executemany, sql, seq_of_params, **kwargs)
+        return self
+
+    async def fetchone(self) -> tuple[Any, ...] | None:
+        """Return the next buffered row tuple from the underlying cursor."""
+        return await self._cursor.fetchone()
+
+    async def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+        """Return up to ``size`` buffered row tuples from the underlying cursor."""
+        return await self._cursor.fetchmany(size)
+
+    async def fetchall(self) -> list[tuple[Any, ...]]:
+        """Return all remaining buffered row tuples from the underlying cursor."""
+        return await self._cursor.fetchall()
+
+    async def close(self) -> None:
+        """Close the underlying cursor and idempotently release any held broker lease."""
+        if not self._closed:
+            self._closed = True
+            try:
+                await self._cursor.close()
+            finally:
+                self._release_lease()
+            return
+        self._release_lease()
+
+    async def aclose(self) -> None:
+        """Alias for ``close()`` releasing any held broker lease."""
+        await self.close()
+
+    async def __aenter__(self) -> Self:
+        """Acquire a broker lease asynchronously for the duration of the cursor context."""
+        if self._closed:
+            msg = "Cursor is closed"
+            raise InterfaceError(msg)
+        self._context_depth += 1
+        try:
+            await self._acquire_context_lease()
+        except BaseException:
+            self._context_depth = max(0, self._context_depth - 1)
+            raise
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: "type[BaseException] | None" = None,
+        exc_val: BaseException | None = None,
+        exc_tb: "TracebackType | None" = None,
+    ) -> None:
+        """Close the cursor and release its context broker lease on exit."""
+        _ = (exc_type, exc_val, exc_tb)
+        self._context_depth = max(0, self._context_depth - 1)
+        if self._context_depth == 0:
+            await self.close()
+
+    def __getattr__(self, name: str) -> Any:
+        """Delegate attributes and wrap optional ``callproc`` methods with deferred lease management."""
+        attr = getattr(self._cursor, name)
+        if name == "callproc" and callable(attr):
+            callproc_fn = cast("Callable[..., Awaitable[Any]]", attr)
+
+            async def _leased_callproc(*args: Any, **kwargs: Any) -> Any:
+                return await self._run_leased(callproc_fn, *args, **kwargs)
+
+            return _leased_callproc
+        return attr

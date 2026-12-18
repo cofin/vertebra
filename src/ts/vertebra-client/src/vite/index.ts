@@ -21,6 +21,16 @@ export interface VitePluginOptions {
    * @default false
    */
   debug?: boolean;
+  /**
+   * Polling interval in milliseconds for checking type version updates in dev mode.
+   * @default 1000
+   */
+  pollIntervalMs?: number;
+  /**
+   * Throw when fetching the manifest fails instead of returning empty route stubs.
+   * @default false
+   */
+  failOnError?: boolean;
 }
 
 /**
@@ -32,12 +42,12 @@ export interface VitePluginOptions {
  * 3. HMR integration for type changes.
  * 4. Immediate type poll when .py files change.
  */
-interface ManifestRouteEntry {
+export interface ManifestRouteEntry {
   method?: string;
   route?: string;
 }
 
-interface ManifestPayload {
+export interface ManifestPayload {
   routes?: Record<string, ManifestRouteEntry>;
   websocketRoutes?: Record<string, ManifestRouteEntry>;
 }
@@ -62,6 +72,32 @@ function normalizeManifestRoutes(
   return routes;
 }
 
+function formatRouteTypeMap(entries: Record<string, { method: string; path: string }>): string {
+  const pairs = Object.entries(entries);
+  if (pairs.length === 0) {
+    return "Readonly<Record<never, { readonly method: string; readonly path: string }>>";
+  }
+  const lines = pairs.map(
+    ([name, entry]) =>
+      `    readonly ${JSON.stringify(name)}: { readonly method: ${JSON.stringify(entry.method)}; readonly path: ${JSON.stringify(entry.path)} };`,
+  );
+  return `{\n${lines.join("\n")}\n  }`;
+}
+
+export function generateManifestTypes(manifest: ManifestPayload, virtualModuleName = "virtual:vertebra-types"): string {
+  const routes = normalizeManifestRoutes(manifest.routes);
+  const websocketRoutes = normalizeManifestRoutes(manifest.websocketRoutes, "WS");
+  return [
+    `declare module ${JSON.stringify(virtualModuleName)} {`,
+    `  export const routes: ${formatRouteTypeMap(routes)};`,
+    `  export const websocketRoutes: ${formatRouteTypeMap(websocketRoutes)};`,
+    "  export type VertebraRouteName = keyof typeof routes;",
+    "  export type VertebraWebSocketRouteName = keyof typeof websocketRoutes;",
+    "}",
+    "",
+  ].join("\n");
+}
+
 function buildManifestModule(manifest: ManifestPayload): string {
   const routes = normalizeManifestRoutes(manifest.routes);
   const websocketRoutes = normalizeManifestRoutes(manifest.websocketRoutes, "WS");
@@ -74,11 +110,15 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
     hmr = true,
     virtualModuleName = "virtual:vertebra-types",
     debug = false,
+    pollIntervalMs = 1000,
+    failOnError = false,
   } = options;
   const cleanServerUrl = serverUrl.replace(/\/+$/, "");
+  const intervalMs = Number.isFinite(pollIntervalMs) && pollIntervalMs > 0 ? pollIntervalMs : 1000;
 
   const resolvedVirtualModuleId = `\0${virtualModuleName}`;
   let lastVersion = "";
+  let hadLoadError = false;
   let devServer: ViteDevServer | null = null;
 
   const pollTypes = async () => {
@@ -87,8 +127,12 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
       const response = await fetch(`${cleanServerUrl}/__vertebra/types/version`);
       if (!response.ok) return;
       const version = await response.text();
+      if (version === "") return;
 
-      if (lastVersion && version !== lastVersion) {
+      const isRecovery = hadLoadError;
+      const isVersionChange = lastVersion !== "" && version !== lastVersion;
+
+      if (isRecovery || isVersionChange) {
         if (debug) {
           console.log("[vertebra] Types updated, triggering HMR");
         }
@@ -107,6 +151,7 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
         });
       }
       lastVersion = version;
+      hadLoadError = false;
     } catch {
       // Server might be down, ignore
     }
@@ -130,8 +175,13 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
         const response = await fetch(`${cleanServerUrl}/__vertebra/manifest.json`);
         if (!response.ok) throw new Error(`Server returned ${response.status}`);
         const manifest = (await response.json()) as ManifestPayload;
+        hadLoadError = false;
         return buildManifestModule(manifest);
       } catch (err) {
+        hadLoadError = true;
+        if (failOnError) {
+          throw err instanceof Error ? err : new Error(String(err));
+        }
         console.warn("[vertebra] Failed to fetch manifest, using empty stubs:", err);
         return EMPTY_MANIFEST_MODULE;
       }
@@ -141,7 +191,7 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
       devServer = server;
       if (!hmr) return;
 
-      const interval = setInterval(pollTypes, 1000);
+      const interval = setInterval(pollTypes, intervalMs);
       server.httpServer?.once("close", () => clearInterval(interval));
     },
 

@@ -8,8 +8,17 @@ export interface HtmxConfig extends ClientConfig {
    * Enabled by default; pass `false` to opt out or a {@link CsrfFetchOptions} object to customize.
    */
   readonly csrf?: boolean | CsrfFetchOptions;
+  /**
+   * Additional exact HTTP(S) origins permitted to receive configured {@link ClientConfig.headers}.
+   */
+  readonly trustedOrigins?: readonly string[];
+  /**
+   * Optional error hook invoked when an `htmx:responseError` event fires.
+   */
+  readonly onError?: (detail: Record<string, unknown>) => void;
 }
 
+const BODY_METHODS: ReadonlySet<string> = new Set(["POST", "PUT", "PATCH"]);
 const FORM_ENCODINGS = ["multipart/form-data", "application/x-www-form-urlencoded"];
 
 function isFormContentType(value: unknown): boolean {
@@ -65,6 +74,42 @@ function hasHeaderCaseInsensitive(headers: Record<string, string>, headerName: s
   return Object.keys(headers).some((key) => key.toLowerCase() === lowerTarget);
 }
 
+function resolveBaseUrlOrigin(baseURL: string | undefined): string | null {
+  if (typeof baseURL !== "string" || baseURL.trim() === "") {
+    return null;
+  }
+  try {
+    const parsed = new URL(baseURL);
+    if (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.username === "" &&
+      parsed.password === "" &&
+      parsed.origin !== "null"
+    ) {
+      return parsed.origin;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function resolveHeaderTrustedOrigins(config: HtmxConfig): readonly string[] | undefined {
+  const csrfOptions = typeof config.csrf === "object" && config.csrf !== null ? config.csrf : undefined;
+  const origins: string[] = [];
+  const baseOrigin = resolveBaseUrlOrigin(config.baseURL);
+  if (baseOrigin !== null) {
+    origins.push(baseOrigin);
+  }
+  if (config.trustedOrigins) {
+    origins.push(...config.trustedOrigins);
+  }
+  if (csrfOptions?.trustedOrigins) {
+    origins.push(...csrfOptions.trustedOrigins);
+  }
+  return origins.length > 0 ? origins : undefined;
+}
+
 function applyHtmxCsrfHeader(
   config: HtmxConfig,
   detail: Record<string, unknown>,
@@ -94,14 +139,21 @@ function applyHtmxCsrfHeader(
 /**
  * Initialize HTMX 2 integration for Vertebra.
  *
- * Auto-intercepts HTMX requests to inject Vertebra headers,
+ * Auto-intercepts HTMX requests to inject Vertebra headers on trusted origins,
  * auto-attach CSRF headers on trusted unsafe mutations, and
- * handle JSON bodies for mutations.
+ * handle JSON bodies for body-bearing mutations.
+ *
+ * Returns a `dispose` callback that detaches both document event listeners.
  */
-export function initHtmx(config: HtmxConfig): void {
-  if (typeof document === "undefined") return;
+export function initHtmx(config: HtmxConfig): () => void {
+  if (typeof document === "undefined") {
+    return () => undefined;
+  }
 
-  document.addEventListener("htmx:configRequest", (event: Event) => {
+  const doc = document;
+  const headerTrustedOrigins = resolveHeaderTrustedOrigins(config);
+
+  const onConfigRequest = (event: Event): void => {
     if (!("detail" in event) || typeof event.detail !== "object" || event.detail === null) {
       return;
     }
@@ -111,24 +163,38 @@ export function initHtmx(config: HtmxConfig): void {
     }
     const headers = detail.headers as Record<string, string>;
 
-    if (config.headers) {
+    if (config.headers && typeof detail.path === "string" && isTrustedOrigin(detail.path, headerTrustedOrigins)) {
       Object.assign(headers, config.headers);
     }
 
     const rawVerb =
       typeof detail.verb === "string" ? detail.verb : typeof detail.method === "string" ? detail.method : "";
     const verb = rawVerb.toUpperCase();
-    if (verb !== "" && verb !== "GET" && !hasFormEncoding(detail, headers, event.target)) {
+    if (
+      BODY_METHODS.has(verb) &&
+      !hasHeaderCaseInsensitive(headers, "content-type") &&
+      !hasFormEncoding(detail, headers, event.target)
+    ) {
       headers["Content-Type"] = "application/json";
     }
 
     applyHtmxCsrfHeader(config, detail, headers, verb);
-  });
+  };
 
-  document.addEventListener("htmx:responseError", (event: Event) => {
+  const onResponseError = (event: Event): void => {
     if (!("detail" in event) || typeof event.detail !== "object" || event.detail === null) {
       return;
     }
-    console.error("[vertebra:htmx] request failed:", event.detail);
-  });
+    const detail = event.detail as Record<string, unknown>;
+    console.error("[vertebra:htmx] request failed:", detail);
+    config.onError?.(detail);
+  };
+
+  doc.addEventListener("htmx:configRequest", onConfigRequest);
+  doc.addEventListener("htmx:responseError", onResponseError);
+
+  return () => {
+    doc.removeEventListener("htmx:configRequest", onConfigRequest);
+    doc.removeEventListener("htmx:responseError", onResponseError);
+  };
 }

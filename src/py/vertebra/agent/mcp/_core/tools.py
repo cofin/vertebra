@@ -5,6 +5,7 @@ import functools
 import hashlib
 import inspect
 import logging
+import secrets
 import types
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Annotated, Any, Final, NoReturn, Union, cast, get_args, get_origin
@@ -48,6 +49,7 @@ from vertebra.agent.mcp.mrtr import (
     _CONFIRMATION_INPUT_KEY,
     _CONFIRMATION_STATE_KEY,
     CONTINUATION_CONTEXT_KEY,
+    CacheMRTRStore,
     ElicitParameter,
     MCPInputRequest,
     MCPInputRequired,
@@ -60,6 +62,7 @@ from vertebra.agent.mcp.mrtr import (
     extract_elicit_parameters,
     extract_elicit_value,
 )
+from vertebra.cache import AsyncCacheStore
 from vertebra.framework.di import (
     DependencyBinding,
     DependencyKey,
@@ -880,14 +883,34 @@ class ToolHandlers(CoreBase):
     def _get_continuation_manager(self, *, create_ephemeral: bool = False) -> MRTRManager | None:
         if self.config.continuation is not None:
             return self.config.continuation
-        if not create_ephemeral:
+        if self._ephemeral_continuation is not None:
             return self._ephemeral_continuation
-        if self._ephemeral_continuation is None:
-            logger.warning(
-                "Using process-local ephemeral MCP continuation manager; multi-worker deployments "
-                "require MCPConfig.continuation with a shared key and store"
+        if self.config.cache_url is not None:
+            if self._owned_continuation_cache is None:
+                self._owned_continuation_cache = AsyncCacheStore(
+                    self.config.cache_url,
+                    key_prefix="vtb:mcp:mrtr:",
+                )
+            signing_key = self.config.continuation_signing_key
+            if signing_key is None:
+                logger.warning(
+                    "MCPConfig.cache_url is set without MCPConfig.continuation_signing_key; "
+                    "generating a process-local signing key for single-worker MRTR continuations"
+                )
+                signing_key = secrets.token_bytes(32)
+            self._ephemeral_continuation = MRTRManager(
+                store=CacheMRTRStore(self._owned_continuation_cache, key_prefix="vtb:mcp:mrtr:"),
+                signing_key=signing_key,
+                ttl_seconds=self.config.confirmation_timeout_seconds,
             )
-            self._ephemeral_continuation = MRTRManager()
+            return self._ephemeral_continuation
+        if not create_ephemeral:
+            return None
+        logger.warning(
+            "Using process-local ephemeral MCP continuation manager; multi-worker deployments "
+            "require MCPConfig.continuation with a shared key and store"
+        )
+        self._ephemeral_continuation = MRTRManager()
         return self._ephemeral_continuation
 
     def _client_supports_form_elicitation(self, context: AgentContext | None) -> bool:

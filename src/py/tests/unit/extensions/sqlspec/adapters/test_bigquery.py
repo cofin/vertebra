@@ -1,10 +1,13 @@
 """Unit tests for Vertebra SQLSpec BigQuery adapter, driver, cursor, and cache-hit execution."""
 
 import asyncio
+import json
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Literal, NoReturn, cast
 
 import pyarrow as pa
@@ -1695,7 +1698,7 @@ def test_bigquery_native_cursor_invalid_query_maps_to_sql_parsing_error(mode: st
 
 def test_bigquery_dbapi_cursor_is_native() -> None:
     """BigQuery DB-API connect().cursor() returns SyncBigQueryCursor."""
-    conn = connect("bigquery://proj/ds?rest_endpoint=http://127.0.0.1:9050")
+    conn = connect("bigquery://proj/ds?rest_endpoint=http://127.0.0.1:9050", autocommit=True)
     cursor = conn.cursor()
     try:
         assert isinstance(cursor, SyncBigQueryCursor)
@@ -2034,3 +2037,337 @@ def test_bigquery_resolve_last_inserted_id_returns_none(mode: str) -> None:
     conn = _CountingBigQueryConnection(asynchronous=(mode == "async"))
     adapter: Any = BigQuerySyncDriver(conn) if mode == "sync" else BigQueryAsyncDriver(conn)
     assert adapter.resolve_last_inserted_id(FakeCursorWithRowId()) is None
+
+
+@pytest.mark.parametrize("config_cls", [BigQuerySyncConfig, BigQueryAsyncConfig])
+@pytest.mark.parametrize(
+    ("factory", "expected_session", "expected_key"),
+    [
+        (lambda cls: cls(project_id="test-proj", session_enabled=True), True, None),
+        (lambda cls: cls(dsn="bigquery://test-proj/app_ds", session_enabled=True), True, None),
+        (lambda cls: cls(project_id="test-proj", connection_config={"session_enabled": True}), True, None),
+        (lambda cls: cls({"project_id": "test-proj", "session_enabled": True}), True, None),
+        (
+            lambda cls: cls(
+                project_id="test-proj",
+                driver_features={"session_enabled": True, "tenant_session_key": "org_id"},
+            ),
+            True,
+            "org_id",
+        ),
+        (
+            lambda cls: cls(project_id="test-proj").derive_pool(session_enabled=True, tenant_session_key="org_id"),
+            True,
+            "org_id",
+        ),
+        (lambda cls: cls(project_id="test-proj", session_enabled=False), False, None),
+    ],
+    ids=["kwarg", "dsn", "connection_config", "mapping", "driver_features", "derive_pool", "disabled"],
+)
+def test_bigquery_config_preserves_session_enabled_and_tenant_key(
+    config_cls: type[BigQuerySyncConfig] | type[BigQueryAsyncConfig],
+    factory: Callable[[Any], Any],
+    expected_session: bool,
+    expected_key: str | None,
+) -> None:
+    """SQLSpec BigQuery configs persist session_enabled and tenant_session_key into driver_features."""
+    cfg = factory(config_cls)
+    assert cfg.driver_features.get("session_enabled") is expected_session
+    assert cfg.driver_features.get("tenant_session_key") == expected_key
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("use_dsn", [False, True])
+async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
+    mode: Literal["sync", "async"],
+    use_dsn: bool,
+) -> None:
+    """Session-enabled BigQuery SQLSpec drivers emit DECLARE once per session and SET on tenant switches."""
+    requests_log: list[dict[str, Any]] = []
+    session_counter = 0
+
+    class _SessionAwareHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+        def do_GET(self) -> None:
+            requests_log.append({"method": "GET", "path": self.path, "body": {}})
+            job_id = self.path.split("/queries/", 1)[-1].split("?", 1)[0]
+            resp: dict[str, Any] = {
+                "jobComplete": True,
+                "jobReference": {"projectId": "test-proj", "jobId": job_id, "location": "US"},
+                "schema": {"fields": []},
+                "rows": [],
+                "totalRows": "0",
+                "numDmlAffectedRows": "1",
+            }
+            self._send_json(200, resp)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+            body = json.loads(raw_body) if raw_body else {}
+            requests_log.append({"method": "POST", "path": self.path, "body": body})
+            query_cfg = body.get("configuration", {}).get("query", {})
+            sql = str(query_cfg.get("query") or body.get("query") or "")
+            create_session = bool(query_cfg.get("createSession") or body.get("createSession"))
+            conn_props = query_cfg.get("connectionProperties") or body.get("connectionProperties") or []
+            session_id = None
+            for prop in conn_props:
+                if prop.get("key") == "session_id":
+                    session_id = prop.get("value")
+            nonlocal session_counter
+            if create_session and not session_id:
+                session_counter += 1
+                session_id = f"bq-session-{session_counter}"
+            job_id = f"job-{len(requests_log)}"
+            resp: dict[str, Any] = {
+                "jobComplete": True,
+                "jobReference": {"projectId": "test-proj", "jobId": job_id, "location": "US"},
+                "totalBytesProcessed": "1024",
+                "cacheHit": False,
+            }
+            if session_id:
+                if self.path.rstrip("/").endswith("/jobs"):
+                    resp["statistics"] = {"sessionInfo": {"sessionId": session_id}}
+                else:
+                    resp["sessionInfo"] = {"sessionId": session_id}
+            if sql.lstrip().upper().startswith("SELECT"):
+                resp["schema"] = {
+                    "fields": [
+                        {"name": "id", "type": "INT64", "mode": "NULLABLE"},
+                        {"name": "name", "type": "STRING", "mode": "NULLABLE"},
+                    ]
+                }
+                resp["rows"] = [{"f": [{"v": "1"}, {"v": "alpha"}]}, {"f": [{"v": "2"}, {"v": "beta"}]}]
+                resp["totalRows"] = "2"
+            else:
+                resp["schema"] = {"fields": []}
+                resp["rows"] = []
+                resp["totalRows"] = "0"
+                resp["numDmlAffectedRows"] = "1"
+            self._send_json(200, resp)
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            encoded = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    server = HTTPServer(("127.0.0.1", 0), _SessionAwareHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        core_cls: type[Any] = CoreSyncBigQueryDriver if mode == "sync" else CoreAsyncBigQueryDriver
+        cfg_cls: type[Any] = BigQuerySyncConfig if mode == "sync" else BigQueryAsyncConfig
+        rest_endpoint = f"http://127.0.0.1:{server.server_port}"
+        core_cfg = BigQueryConfig(project_id="test-proj", dataset_id="app_ds", rest_endpoint=rest_endpoint)
+        core = core_cls(core_cfg)
+        try:
+            sqlspec_cfg = (
+                cfg_cls(
+                    dsn=f"bigquery://test-proj/app_ds?rest_endpoint={rest_endpoint}",
+                    session_enabled=True,
+                    connection_instance=core,
+                )
+                if use_dsn
+                else cfg_cls(
+                    project_id="test-proj",
+                    dataset_id="app_ds",
+                    rest_endpoint=rest_endpoint,
+                    session_enabled=True,
+                    tenant_session_key="org_id",
+                    connection_instance=core,
+                )
+            )
+            expected_var = "tenant_id" if use_dsn else "org_id"
+            driver: Any = sqlspec_cfg.create_driver()
+
+            first = await settle(mode, driver.select("SELECT id, name FROM metrics", tenant_id="tenant-a"))
+            assert len(first) == 2
+            assert core.session_id == "bq-session-1"
+
+            post_bodies = [req["body"] for req in requests_log if req["method"] == "POST"]
+            assert len(post_bodies) == 2
+            declare_cfg = post_bodies[0].get("configuration", {}).get("query", post_bodies[0])
+            assert bool(declare_cfg.get("createSession", False)) is True
+            assert declare_cfg.get("query") == f"DECLARE {expected_var} STRING DEFAULT @tenant_id"
+            assert declare_cfg["queryParameters"][0]["name"] == "tenant_id"
+            assert declare_cfg["queryParameters"][0]["parameterValue"]["value"] == "tenant-a"
+
+            query_cfg = post_bodies[1].get("configuration", {}).get("query", post_bodies[1])
+            assert bool(query_cfg.get("createSession", False)) is False
+            assert query_cfg.get("connectionProperties") == [{"key": "session_id", "value": "bq-session-1"}]
+            assert query_cfg.get("query") == "SELECT id, name FROM metrics"
+
+            second = await settle(mode, driver.execute("UPDATE metrics SET score = 1.0", tenant_id="tenant-b"))
+            assert second.rows_affected >= 0
+            post_bodies = [req["body"] for req in requests_log if req["method"] == "POST"]
+            set_cfg = post_bodies[2].get("configuration", {}).get("query", post_bodies[2])
+            assert bool(set_cfg.get("createSession", False)) is False
+            assert set_cfg.get("connectionProperties") == [{"key": "session_id", "value": "bq-session-1"}]
+            assert set_cfg.get("query") == f"SET {expected_var} = @tenant_id"
+            assert set_cfg["queryParameters"][0]["parameterValue"]["value"] == "tenant-b"
+
+            stack_res = await settle(
+                mode,
+                driver.execute_stack(
+                    StatementStack().push_execute("SELECT id FROM metrics"),
+                    tenant_id="tenant-c",
+                ),
+            )
+            assert len(stack_res) == 1
+            post_bodies = [req["body"] for req in requests_log if req["method"] == "POST"]
+            assert any(
+                (cfg := body.get("configuration", {}).get("query", body)).get("query")
+                == f"SET {expected_var} = @tenant_id"
+                and cfg["queryParameters"][0]["parameterValue"]["value"] == "tenant-c"
+                for body in post_bodies
+            )
+
+            many_res = await settle(
+                mode,
+                driver.execute_many(
+                    "INSERT INTO metrics (id, name, score) VALUES (@id, @name, @score)",
+                    [{"id": 3, "name": "gamma", "score": 7.5}],
+                    tenant_id="tenant-d",
+                ),
+            )
+            assert many_res.rows_affected == 1
+            post_bodies = [req["body"] for req in requests_log if req["method"] == "POST"]
+            assert any(
+                (cfg := body.get("configuration", {}).get("query", body)).get("query")
+                == f"SET {expected_var} = @tenant_id"
+                and cfg["queryParameters"][0]["parameterValue"]["value"] == "tenant-d"
+                for body in post_bodies
+            )
+
+            script_res = await settle(
+                mode,
+                driver.execute_script(
+                    "SELECT id FROM metrics; SELECT name FROM metrics",
+                    tenant_id="tenant-e",
+                ),
+            )
+            assert script_res.rows_affected >= 0
+            post_bodies = [req["body"] for req in requests_log if req["method"] == "POST"]
+            assert any(
+                (cfg := body.get("configuration", {}).get("query", body)).get("query")
+                == f"SET {expected_var} = @tenant_id"
+                and cfg["queryParameters"][0]["parameterValue"]["value"] == "tenant-e"
+                for body in post_bodies
+            )
+            assert not any(
+                (body.get("configuration", {}).get("query", body)).get("query", "").startswith("DECLARE ")
+                for body in post_bodies[1:]
+            )
+
+            with pytest.raises(NotSupportedError, match="metadata-only"):
+                await settle(mode, driver.dry_run("SELECT 1", tenant_id="tenant-a"))
+        finally:
+            await settle(mode, core.close())
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("bad_key", ["123bad", "bad-key", "tenant; DROP TABLE x"])
+async def test_bigquery_session_mode_rejects_invalid_tenant_session_key(
+    mode: Literal["sync", "async"],
+    bad_key: str,
+) -> None:
+    """Invalid tenant_session_key identifiers raise ImproperConfigurationError before issuing queries."""
+    engine = InMemoryBigQueryEngine()
+    core: Any = SimulatedSyncCoreDriver(engine) if mode == "sync" else SimulatedAsyncCoreDriver(engine)
+    driver: Any = (
+        BigQuerySyncDriver(core, driver_features={"session_enabled": True, "tenant_session_key": bad_key})
+        if mode == "sync"
+        else BigQueryAsyncDriver(core, driver_features={"session_enabled": True, "tenant_session_key": bad_key})
+    )
+    with pytest.raises(ImproperConfigurationError, match="Invalid BigQuery tenant_session_key"):
+        await settle(mode, driver.select("SELECT 1", tenant_id="tenant-a"))
+    assert engine.executed_sql == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_bigquery_session_disabled_config_rejects_tenant_id(mode: Literal["sync", "async"]) -> None:
+    """Explicit session_enabled=False on BigQuery configs keeps rejecting tenant_id calls."""
+    engine = InMemoryBigQueryEngine()
+    core: Any = SimulatedSyncCoreDriver(engine) if mode == "sync" else SimulatedAsyncCoreDriver(engine)
+    cfg: Any = (
+        BigQuerySyncConfig(project_id="test-proj", session_enabled=False, connection_instance=core)
+        if mode == "sync"
+        else BigQueryAsyncConfig(project_id="test-proj", session_enabled=False, connection_instance=core)
+    )
+    driver = cfg.create_driver()
+    with pytest.raises(NotSupportedError, match="Tenant session enforcement is unsupported for BigQuery"):
+        await settle(mode, driver.select("SELECT 1", tenant_id="tenant-a"))
+    assert engine.executed_sql == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_bigquery_pending_tenant_id_cleared_on_prepare_and_cursor_open_errors(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exceptions during prepare_statement or with_cursor setup must clear _pending_tenant_id."""
+    from vertebra.extensions.sqlspec.adapters.bigquery import driver as bq_driver_mod
+
+    engine = InMemoryBigQueryEngine()
+    core: Any = SimulatedSyncCoreDriver(engine) if mode == "sync" else SimulatedAsyncCoreDriver(engine)
+    driver: Any = (
+        BigQuerySyncDriver(core, driver_features={"session_enabled": True})
+        if mode == "sync"
+        else BigQueryAsyncDriver(core, driver_features={"session_enabled": True})
+    )
+
+    base_cls: type[Any] = BaseSyncDriver if mode == "sync" else BaseAsyncDriver
+
+    def _fail_prepare(*_args: Any, **_kwargs: Any) -> NoReturn:
+        raise ValueError("prepare boom")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(base_cls, "prepare_statement", _fail_prepare)
+        with pytest.raises(ValueError, match="prepare boom"):
+            driver.prepare_statement("SELECT 1", kwargs={"tenant_id": "tenant-leaked"})
+        assert driver._pending_tenant_id is None
+
+    bad_driver: Any = (
+        BigQuerySyncDriver(core, driver_features={"session_enabled": True, "tenant_session_key": "123bad"})
+        if mode == "sync"
+        else BigQueryAsyncDriver(core, driver_features={"session_enabled": True, "tenant_session_key": "123bad"})
+    )
+    bad_driver._pending_tenant_id = "tenant-leaked"
+    with pytest.raises(ImproperConfigurationError, match="Invalid BigQuery tenant_session_key"):
+        if mode == "sync":
+            with bad_driver.with_cursor(core):
+                pass
+        else:
+            async with bad_driver.with_cursor(core):
+                pass
+    assert bad_driver._pending_tenant_id is None
+
+    def _fail_open_cursor(*_args: Any, **_kwargs: Any) -> NoReturn:
+        raise RuntimeError("open cursor boom")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bq_driver_mod, "_open_cursor", _fail_open_cursor)
+        driver._pending_tenant_id = "tenant-leaked"
+        with pytest.raises(RuntimeError, match="open cursor boom"):
+            if mode == "sync":
+                with driver.with_cursor(core):
+                    pass
+            else:
+                async with driver.with_cursor(core):
+                    pass
+        assert driver._pending_tenant_id is None
+
+    await settle(mode, driver.select("SELECT 1 AS ok"))
+    assert not any("tenant_id" in sql for sql in engine.executed_sql)

@@ -125,6 +125,10 @@ class BigQueryDriverFeatures(TypedDict):
     """Hook invoked with each newly established connection."""
     connection_instance: NotRequired[Any]
     """Pre-constructed driver or pool instance override."""
+    session_enabled: NotRequired[bool]
+    """Enable BigQuery multi-statement session mode for SQLSpec drivers."""
+    tenant_session_key: NotRequired[str]
+    """Session variable identifier used to propagate SQLSpec ``tenant_id`` values."""
 
 
 class BigQuerySyncConnectionContext(_SyncConnectionBase):

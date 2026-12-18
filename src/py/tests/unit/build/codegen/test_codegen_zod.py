@@ -4,9 +4,12 @@ import datetime
 import enum
 import uuid
 from dataclasses import dataclass
+from typing import Annotated
 
 import msgspec
+import pytest
 
+from vertebra.build.codegen._ir import UnionType
 from vertebra.build.codegen.metadata import RouteCollector
 from vertebra.build.codegen.typescript import TypeScriptGenerator
 from vertebra.build.codegen.zod import ZodGenerator
@@ -113,3 +116,33 @@ def test_generate_zod_4_formats_enums_records_and_optional_params() -> None:
     assert 'status: z.enum(["open","closed"])' in output
     assert "counts: z.record(z.string(), z.int())" in output
     assert "z.object({ticket_id: z.int(), verbose: z.boolean().optional()})" in output
+
+
+@pytest.mark.parametrize(
+    ("pattern", "expected_literal"),
+    [
+        (r"^\d+/[a-z]+$", r"/^\d+\/[a-z]+$/"),
+        (r"\w+-\d{2,4}/item", r"/\w+-\d{2,4}\/item/"),
+        (r"^/api/v\d+/$", r"/^\/api\/v\d+\/$/"),
+    ],
+)
+def test_generate_zod_preserves_regex_escapes_and_escapes_slashes(pattern: str, expected_literal: str) -> None:
+    """Zod regex constraints preserve single backslashes and escape forward slashes."""
+    app = Vertebra()
+
+    @app.get("/items")
+    def list_items(slug: Annotated[str, msgspec.Meta(pattern=pattern)]) -> User:
+        return User(id=1, name=slug)
+
+    output = ZodGenerator().generate(RouteCollector().collect(app))
+
+    assert f".regex({expected_literal})" in output
+    assert "\\\\" not in output
+
+
+def test_generate_zod_empty_union_never_emits_empty_enum() -> None:
+    """Empty UnionType falls back to union emission instead of z.enum([])."""
+    output = ZodGenerator().emit_schema("EmptyChoice", UnionType(()))
+
+    assert "z.enum([])" not in output
+    assert "z.union([])" in output

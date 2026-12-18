@@ -13,7 +13,7 @@ from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import ProviderTransport, stream_batches
 from vertebra.agent.providers._stream import BatchStreamMixin
-from vertebra.agent.runtime import ModelDelta
+from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions, ModelDelta
 from vertebra.utils.serializers import encode_json
 
 __all__ = ("AnthropicOutputConfig", "AnthropicProvider", "AnthropicThinking")
@@ -56,11 +56,23 @@ class AnthropicProvider(BatchStreamMixin):
         base_url: str = _ANTHROPIC_BASE_URL,
         thinking: AnthropicThinking | None = None,
         output_config: AnthropicOutputConfig | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        stop_sequences: Sequence[str] | None = None,
         client: AsyncHttpClient | None = None,
         replay_scope: str | None = None,
     ) -> None:
-        if max_tokens <= 0:
+        if isinstance(max_tokens, bool) or max_tokens <= 0:
             raise ValueError("Anthropic max_tokens must be positive")
+        stops = tuple(stop_sequences) if stop_sequences is not None else None
+        GenerationOptions(
+            temperature=temperature,
+            max_tokens=max_tokens,
+            top_p=top_p,
+            top_k=top_k,
+            stop_sequences=stops,
+        )
         self.model = model
         base_url = base_url.rstrip("/")
         self.api_key = (
@@ -72,6 +84,10 @@ class AnthropicProvider(BatchStreamMixin):
         self.anthropic_version = anthropic_version
         self.thinking = dict(thinking) if thinking is not None else None
         self.output_config = dict(output_config) if output_config is not None else None
+        self.temperature = temperature
+        self.top_p = top_p
+        self.top_k = top_k
+        self.stop_sequences = stops
         self.url = f"{base_url}/messages"
         scope = replay_scope if replay_scope is not None else (secrets.token_hex(8) if client is not None else "")
         self.replay_key = f"{self.provider_name}:{self.url}:{scope}"
@@ -93,12 +109,34 @@ class AnthropicProvider(BatchStreamMixin):
         system = [message.content for message in messages if message.role == "system" and message.content]
         if system_instruction:
             system.insert(0, system_instruction)
+        options = context.metadata.get(GENERATION_OPTIONS_CONTEXT_KEY) if context is not None else None
+        if options is not None and not isinstance(options, GenerationOptions):
+            raise TypeError("agent.generation_options context metadata must be a GenerationOptions instance")
+        max_tokens = options.max_tokens if options is not None and options.max_tokens is not None else self.max_tokens
+        temperature = (
+            options.temperature if options is not None and options.temperature is not None else self.temperature
+        )
+        top_p = options.top_p if options is not None and options.top_p is not None else self.top_p
+        top_k = options.top_k if options is not None and options.top_k is not None else self.top_k
+        stop_sequences = (
+            options.stop_sequences
+            if options is not None and options.stop_sequences is not None
+            else self.stop_sequences
+        )
         payload: dict[str, Any] = {
             "model": self.model,
-            "max_tokens": self.max_tokens,
+            "max_tokens": max_tokens,
             "messages": self._history(messages),
             "stream": True,
         }
+        if temperature is not None:
+            payload["temperature"] = temperature
+        if top_p is not None:
+            payload["top_p"] = top_p
+        if top_k is not None:
+            payload["top_k"] = top_k
+        if stop_sequences:
+            payload["stop_sequences"] = list(stop_sequences)
         if system:
             payload["system"] = "\n\n".join(system)
         if self.thinking is not None:

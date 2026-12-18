@@ -81,7 +81,9 @@ class _BigQueryConfigMixin(_AdapterLifecycleMixin):
             "native_export_connection",
             "on_connection_create",
             "reset_session_on_release",
+            "session_enabled",
             "storage_backend",
+            "tenant_session_key",
         }
     )
     _INHERITED_DRIVER_ATTRS: ClassVar[tuple[str, ...]] = (
@@ -120,7 +122,7 @@ class _BigQueryConfigMixin(_AdapterLifecycleMixin):
         location: str = "US",
         credentials_path: str | None = None,
         scopes: Sequence[str] = BIGQUERY_DEFAULT_SCOPES,
-        session_enabled: bool = False,
+        session_enabled: bool | None = None,
         maximum_bytes_billed: int | None = None,
         rest_endpoint: str | None = None,
         storage_endpoint: str | None = None,
@@ -315,7 +317,7 @@ class _BigQueryConfigMixin(_AdapterLifecycleMixin):
         location: str,
         credentials_path: str | None,
         scopes: Sequence[str] | None,
-        session_enabled: bool,
+        session_enabled: bool | None,
         maximum_bytes_billed: int | None,
         rest_endpoint: str | None,
         storage_endpoint: str | None,
@@ -340,6 +342,29 @@ class _BigQueryConfigMixin(_AdapterLifecycleMixin):
             features.setdefault("reset_session_on_release", bool(kwargs.pop("reset_session_on_release")))
         if "storage_backend" in kwargs:
             features.setdefault("storage_backend", kwargs.pop("storage_backend"))
+        config_mapping = config if isinstance(config, Mapping) else None
+        if session_enabled is not None:
+            resolved_session_enabled = bool(session_enabled)
+        elif "session_enabled" in raw_conn:
+            resolved_session_enabled = bool(raw_conn["session_enabled"])
+        elif config_mapping is not None and "session_enabled" in config_mapping:
+            resolved_session_enabled = bool(config_mapping["session_enabled"])
+        elif "session_enabled" in features:
+            resolved_session_enabled = bool(features["session_enabled"])
+        else:
+            resolved_session_enabled = False
+        features["session_enabled"] = resolved_session_enabled
+        if "tenant_session_key" in kwargs:
+            tenant_key = kwargs.pop("tenant_session_key")
+            if tenant_key is not None:
+                features["tenant_session_key"] = tenant_key
+        elif "tenant_session_key" not in features:
+            for mapping in (raw_conn, config_mapping):
+                if mapping is not None:
+                    mapped_tenant_key = mapping.get("tenant_session_key")
+                    if mapped_tenant_key is not None:
+                        features["tenant_session_key"] = mapped_tenant_key
+                        break
         features_conn_instance = features.pop("connection_instance", None)
         user_hook = features.pop("on_connection_create", None)
         resolved_instance = (
@@ -359,7 +384,7 @@ class _BigQueryConfigMixin(_AdapterLifecycleMixin):
             location=location,
             credentials_path=credentials_path,
             scopes=scopes,
-            session_enabled=session_enabled,
+            session_enabled=resolved_session_enabled,
             maximum_bytes_billed=maximum_bytes_billed,
             rest_endpoint=rest_endpoint,
             storage_endpoint=storage_endpoint,
@@ -532,5 +557,7 @@ def _merge_connection_config(
         cfg_dict.setdefault("project", resolved.project_id)
     if resolved.dataset_id:
         cfg_dict.setdefault("dataset_id", resolved.dataset_id)
+    if session_enabled:
+        cfg_dict.setdefault("session_enabled", True)
     cfg_dict.setdefault("location", resolved.location)
     return resolved, cfg_dict

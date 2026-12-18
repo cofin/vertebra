@@ -7,6 +7,8 @@ from typing import Any
 import pytest
 
 import vertebra.extensions.apex as apex_mod
+from tests.unit._wire import StubRequester, WireRequest, WireResponse, WireServer
+from vertebra._vertebra import AsyncHttpClient, HttpResponse
 from vertebra.agent.confirmation import ConfirmationGate as RuntimeConfirmationGate
 from vertebra.extensions.apex import (
     ApexAccessPolicy,
@@ -23,14 +25,17 @@ from vertebra.extensions.apex import (
     ApexSessionAuth,
     ApexSessionContext,
     ConfirmationGate,
+    DualityViewMCPHandler,
     DualityViewSpec,
     OracleSessionManager,
+    ORDSMCPSynthesizer,
     ORDSRestTransport,
 )
 from vertebra.extensions.apex import gateway as apex_gateway_mod
 from vertebra.extensions.apex.gateway import ConfirmationGate as GatewayConfirmationGate
 from vertebra.framework.realtime.live import LiveState
 from vertebra.typing import UnsupportedBackendError
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
 class FakeOracleConn:
@@ -105,16 +110,26 @@ async def test_oracle_session_manager_attach_vpd_and_guaranteed_detach() -> None
     assert len(pool.conn.executed) == 2
     attach_sql, attach_binds = pool.conn.executed[0]
     assert "DBMS_SESSION.SET_IDENTIFIER(:app_user);" in attach_sql
+    assert "APEX_UTIL.SET_SECURITY_GROUP_ID(p_security_group_id => :workspace_id);" in attach_sql
     assert "DBMS_APPLICATION_INFO.SET_CLIENT_INFO(:client_info);" in attach_sql
     assert "DBMS_SESSION.SET_CONTEXT(" in attach_sql
     assert "APEX_SESSION.ATTACH" in attach_sql
     assert "APEX_UTIL.SET_SESSION_STATE" in attach_sql
+    assert attach_binds["workspace_id"] == 1001
     assert attach_binds["vpd_ns_0"] == "APEX_TENANT_CTX"
     assert attach_binds["vpd_val_0"] == "ACME"
 
-    detach_sql, _ = pool.conn.executed[1]
+    detach_sql, detach_binds = pool.conn.executed[1]
     assert "APEX_SESSION.DETACH;" in detach_sql
     assert "DBMS_SESSION.CLEAR_IDENTIFIER;" in detach_sql
+    assert "DBMS_SESSION.CLEAR_CONTEXT(:vpd_ns_0, NULL, :vpd_attr_0);" in detach_sql
+    assert "DBMS_SESSION.CLEAR_CONTEXT(:vpd_ns_1, NULL, :vpd_attr_1);" in detach_sql
+    assert detach_binds == {
+        "vpd_ns_0": "APEX_TENANT_CTX",
+        "vpd_attr_0": "TENANT_ID",
+        "vpd_ns_1": "APEX_TENANT_CTX",
+        "vpd_attr_1": "REGION",
+    }
     assert pool.conn.client_identifier is None
     assert pool.conn.ecid is None
 
@@ -147,6 +162,8 @@ def test_apex_session_auth_handoff_token_verification_and_expiry() -> None:
     ctx = auth.authenticate_headers({"X-APEX-Handoff-Token": token}, now_epoch=1500)
     assert ctx is not None
     assert ctx.app_id == 105
+    assert ctx.workspace_id == 1001
+    assert ctx.roles == ("APEX_APPROVER",)
     assert ctx.page_items["P12_ORDER_ID"] == "45001"
 
 
@@ -255,7 +272,18 @@ async def test_apex_offline_sync_engine_hlc_lww_and_etag_conflicts() -> None:
     assert result.updated_context.page_items["P12_STATUS"] == "SUBMITTED"
     assert result.updated_context.page_items["P12_STALE_ITEM"] == "SERVER_NEW"
     assert row_events == ["mut-row-ok"]
-    assert len(pool.conn.executed) == 2
+    assert len(pool.conn.executed) == 3
+    attach_sql, attach_binds = pool.conn.executed[0]
+    assert "APEX_SESSION.ATTACH" in attach_sql
+    assert attach_binds["item_k_0"] == "P12_STATUS"
+    assert attach_binds["item_v_0"] == "DRAFT"
+
+    sync_sql, sync_binds = pool.conn.executed[1]
+    assert "APEX_UTIL.SET_SESSION_STATE(:item_k_0, :item_v_0);" in sync_sql
+    assert sync_binds == {"item_k_0": "P12_STATUS", "item_v_0": "SUBMITTED"}
+
+    detach_sql, _ = pool.conn.executed[2]
+    assert "APEX_SESSION.DETACH;" in detach_sql
 
 
 def test_apex_federated_query_plan_with_session_bindings() -> None:
@@ -385,8 +413,8 @@ async def test_apex_gateway_policy_page_tools_and_confirmation_gate() -> None:
     with pytest.raises(ValueError, match="Invalid PL/SQL bind variable identifier"):
         await gateway.execute_plsql_process(pool, policy, ctx, "APEX_ORDER_PKG.APPROVE", {"bad-bind": 1})
 
-    with pytest.raises(UnsupportedBackendError, match="requires an explicit ords_transport"):
-        await gateway.execute_ords_rest(policy, "ORDS_ORDERS", {"id": 1}, bearer_token="tok")
+    with pytest.raises(UnsupportedBackendError, match="requires ords_base_url or an explicit ords_transport"):
+        await gateway.execute_ords_rest(policy, "ORDS_ORDERS", {"id": 1}, bearer_token="test-token-placeholder")
 
 
 def test_apex_confirmation_gate_unification_wildcard_and_owner_isolation() -> None:
@@ -569,3 +597,554 @@ def test_ords_rest_transport_clean_break_export() -> None:
     assert "ORDSRestTransport" in apex_gateway_mod.__all__
     assert not hasattr(apex_mod, "OrdsRestTransport")
     assert not hasattr(apex_gateway_mod, "OrdsRestTransport")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("ords_base_url", "service_alias", "expected_url"),
+    [
+        ("https://ords.example.com/ords/hr/", "/orders/approve", "https://ords.example.com/ords/hr/orders/approve"),
+        ("https://ords.example.com/ords/hr", "orders/approve", "https://ords.example.com/ords/hr/orders/approve"),
+        (None, "https://ords.example.com/ords/hr/orders/approve", "https://ords.example.com/ords/hr/orders/approve"),
+        (None, "http://127.0.0.1:8080/ords/hr/orders", "http://127.0.0.1:8080/ords/hr/orders"),
+    ],
+)
+async def test_apex_gateway_execute_ords_rest_default_http_transport_urls(
+    ords_base_url: str | None,
+    service_alias: str,
+    expected_url: str,
+) -> None:
+    """Verify ApexGateway resolves ORDS URLs and dispatches POST requests via AsyncHttpRequester."""
+    stub = StubRequester(
+        lambda *_args: HttpResponse(
+            200,
+            [("content-type", "application/json")],
+            encode_json_bytes({"orderId": 45001, "status": "APPROVED"}),
+        )
+    )
+    gateway = ApexGateway(
+        agent_name="apex-order-agent",
+        endpoint_url="https://agents.example.com/a2a",
+        ords_base_url=ords_base_url,
+        http_client=stub,
+    )
+    policy = ApexAccessPolicy(
+        principal_email="buyer@example.com",
+        app_id=105,
+        workspace_id=1001,
+        allowed_targets=(service_alias,),
+    )
+    ctx = ApexSessionContext(app_id=105, page_id=12, session_id=777, app_user="BUYER")
+    result = await gateway.execute_ords_rest(
+        policy,
+        service_alias,
+        {"order_id": 45001},
+        bearer_token="test-token-placeholder",
+        context=ctx,
+    )
+    assert result == {"orderId": 45001, "status": "APPROVED"}
+    assert len(stub.calls) == 1
+    method, url, raw_headers, body = stub.calls[0]
+    headers = dict(raw_headers)
+    assert method == "POST"
+    assert url == expected_url
+    assert headers["Authorization"] == "Bearer test-token-placeholder"
+    assert headers["Content-Type"] == "application/json"
+    assert headers["Accept"] == "application/json"
+    assert headers["X-APEX-App-Id"] == "105"
+    assert headers["X-APEX-Workspace-Id"] == "1001"
+    assert headers["X-APEX-Session-Id"] == "777"
+    assert headers["X-APEX-User"] == "BUYER"
+    assert decode_json(body) == {"order_id": 45001}
+    await gateway.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status", "content", "expected"),
+    [
+        (200, encode_json_bytes([1, 2, 3]), {"data": [1, 2, 3]}),
+        (204, b"", {}),
+    ],
+)
+async def test_apex_gateway_execute_ords_rest_payload_shapes(
+    status: int,
+    content: bytes,
+    expected: dict[str, Any],
+) -> None:
+    """Verify non-dict JSON and empty bodies are normalized cleanly by execute_ords_rest."""
+    stub = StubRequester(lambda *_args: HttpResponse(status, [], content))
+    gateway = ApexGateway(
+        agent_name="apex-order-agent",
+        endpoint_url="https://agents.example.com/a2a",
+        ords_base_url="https://ords.example.com/ords/hr",
+        http_client=stub,
+    )
+    policy = ApexAccessPolicy(
+        principal_email="buyer@example.com",
+        app_id=105,
+        allowed_targets=("orders",),
+    )
+    assert (
+        await gateway.execute_ords_rest(policy, "orders", {"id": 1}, bearer_token="test-token-placeholder") == expected
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [400, 403, 500])
+async def test_apex_gateway_execute_ords_rest_http_errors(status: int) -> None:
+    """Verify HTTP status >= 400 raises RuntimeError from default ORDS transport."""
+    stub = StubRequester(lambda *_args: HttpResponse(status, [], b"error-body"))
+    gateway = ApexGateway(
+        agent_name="apex-order-agent",
+        endpoint_url="https://agents.example.com/a2a",
+        ords_base_url="https://ords.example.com/ords/hr",
+        http_client=stub,
+    )
+    policy = ApexAccessPolicy(
+        principal_email="buyer@example.com",
+        app_id=105,
+        allowed_targets=("orders",),
+    )
+    with pytest.raises(RuntimeError, match=f"returned HTTP {status}"):
+        await gateway.execute_ords_rest(policy, "orders", {"id": 1}, bearer_token="test-token-placeholder")
+
+
+@pytest.mark.anyio
+async def test_apex_gateway_custom_ords_transport_precedence() -> None:
+    """Verify explicit ords_transport overrides default AsyncHttpClient transport."""
+    stub = StubRequester(lambda *_args: HttpResponse(500))
+    custom_calls: list[tuple[str, dict[str, Any], dict[str, str]]] = []
+
+    async def custom_transport(alias: str, payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
+        custom_calls.append((alias, payload, headers))
+        return {"custom": True, "alias": alias}
+
+    gateway = ApexGateway(
+        agent_name="apex-order-agent",
+        endpoint_url="https://agents.example.com/a2a",
+        ords_base_url="https://ords.example.com/ords/hr",
+        http_client=stub,
+        ords_transport=custom_transport,
+    )
+    policy = ApexAccessPolicy(
+        principal_email="buyer@example.com",
+        app_id=105,
+        allowed_targets=("orders",),
+    )
+    result = await gateway.execute_ords_rest(policy, "orders", {"id": 7}, bearer_token="test-token-placeholder")
+    assert result == {"custom": True, "alias": "orders"}
+    assert len(custom_calls) == 1
+    assert stub.calls == []
+    assert gateway._owned_http_client is None
+
+
+@pytest.mark.anyio
+async def test_duality_view_handler_default_http_transport() -> None:
+    """Verify DualityViewMCPHandler performs real GET/PUT HTTP requests through AsyncHttpRequester."""
+    spec = DualityViewSpec(view_name="ORDER_DV", root_table="ORDERS", etag_checked=True)
+
+    def handle(method: str, url: str, headers: list[tuple[str, str]], body: bytes) -> HttpResponse:
+        if method == "GET":
+            return HttpResponse(200, [], encode_json_bytes({"orderId": 45001, "url": url}))
+        if method == "PUT":
+            return HttpResponse(
+                200, [], encode_json_bytes({"updated": True, "headers": dict(headers), "body": decode_json(body)})
+            )
+        return HttpResponse(404, [], b"not found")
+
+    stub = StubRequester(handle)
+    handler = DualityViewMCPHandler("https://ords.example.com/ords/hr/", spec, http_client=stub)
+
+    got = await handler.get_document(45001)
+    assert got == {"orderId": 45001, "url": "https://ords.example.com/ords/hr/duality/ORDER_DV/45001"}
+
+    put = await handler.put_document(45001, {"status": "APPROVED"}, etag="etag-1")
+    assert put["updated"] is True
+    assert put["headers"]["If-Match"] == "etag-1"
+    assert put["headers"]["Content-Type"] == "application/json"
+    assert put["body"] == {"status": "APPROVED"}
+    assert len(stub.calls) == 2
+
+    error_stub = StubRequester(lambda *_args: HttpResponse(412, [], b"etag mismatch"))
+    error_handler = DualityViewMCPHandler("https://ords.example.com/ords/hr", spec, http_client=error_stub)
+    with pytest.raises(RuntimeError, match="HTTP 412"):
+        await error_handler.put_document(45001, {"status": "APPROVED"}, etag="stale")
+    await handler.aclose()
+
+
+@pytest.mark.anyio
+async def test_ords_mcp_synthesizer_default_http_transport() -> None:
+    """Verify ORDSMCPSynthesizer executes endpoint and duality view tools via AsyncHttpRequester."""
+    gen = ApexOpenAPIGenerator("https://ords.example.com/ords/hr/")
+    gen.load_ords_openapi(
+        "hr",
+        {
+            "paths": {
+                "/employees/{id}": {
+                    "get": {
+                        "operationId": "get_employee",
+                        "summary": "Get employee",
+                        "parameters": [
+                            {"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}},
+                        ],
+                    },
+                    "post": {
+                        "operationId": "update_employee",
+                        "summary": "Update employee",
+                        "parameters": [
+                            {"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}},
+                        ],
+                    },
+                }
+            }
+        },
+    )
+    gen.register_duality_view(DualityViewSpec(view_name="ORDER_DV", root_table="ORDERS"))
+
+    def handle(method: str, url: str, headers: list[tuple[str, str]], body: bytes) -> HttpResponse:
+        if method == "GET" and "/employees/" in url:
+            return HttpResponse(200, [], encode_json_bytes({"employeeId": 42, "url": url}))
+        if method == "POST" and "/employees/" in url:
+            return HttpResponse(200, [], encode_json_bytes({"saved": decode_json(body)}))
+        if method == "GET" and "/duality/ORDER_DV/" in url:
+            return HttpResponse(200, [], encode_json_bytes({"id": 99, "status": "OPEN"}))
+        return HttpResponse(500, [], b"unexpected")
+
+    stub = StubRequester(handle)
+    synthesizer = ORDSMCPSynthesizer(gen, http_client=stub)
+    tools = {tool.name: tool for tool in synthesizer.build_tools()}
+
+    emp = await tools["get_employee"].invoke({"id": 42, "dept": "ENG"})
+    assert emp == {"employeeId": 42, "url": "https://ords.example.com/ords/hr/employees/42?dept=ENG"}
+
+    saved = await tools["update_employee"].invoke({"id": 42, "role": "STAFF"})
+    assert saved == {"saved": {"role": "STAFF"}}
+
+    dv_doc = await tools["duality_order_dv"].invoke({"id": 99})
+    assert dv_doc == {"id": 99, "status": "OPEN"}
+    assert len(stub.calls) == 3
+    await synthesizer.aclose()
+
+
+@pytest.mark.anyio
+async def test_apex_owned_async_http_client_lifecycle_with_wire_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify default owned AsyncHttpClient executes live HTTP calls and closes cleanly on aclose."""
+    for env_var in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(env_var, raising=False)
+
+    def handle(req: WireRequest) -> WireResponse:
+        if req.method == "POST" and req.target == "/ords/hr/orders":
+            return WireResponse(200, chunks=(encode_json_bytes({"ok": True, "body": decode_json(req.body)}),))
+        if req.method == "GET" and req.target == "/ords/hr/duality/ORDER_DV/7":
+            return WireResponse(200, chunks=(encode_json_bytes({"id": 7}),))
+        if req.method == "GET" and req.target == "/ords/hr/employees/5":
+            return WireResponse(200, chunks=(encode_json_bytes({"id": 5}),))
+        return WireResponse(404, chunks=(b"not found",))
+
+    async with WireServer(handle) as server:
+        gateway = ApexGateway(
+            agent_name="apex-order-agent",
+            endpoint_url="https://agents.example.com/a2a",
+            ords_base_url=f"{server.url}/ords/hr",
+        )
+        policy = ApexAccessPolicy(principal_email="buyer@example.com", app_id=105, allowed_targets=("orders",))
+        res = await gateway.execute_ords_rest(policy, "orders", {"item": "book"}, bearer_token="test-token-placeholder")
+        assert res == {"ok": True, "body": {"item": "book"}}
+        owned_client = gateway._owned_http_client
+        assert isinstance(owned_client, AsyncHttpClient)
+        was_closed_before = owned_client.closed
+        assert not was_closed_before
+        await gateway.aclose()
+        assert owned_client.closed
+
+        injected = AsyncHttpClient(trust_env=False)
+        injected_gateway = ApexGateway(
+            agent_name="apex-order-agent",
+            endpoint_url="https://agents.example.com/a2a",
+            ords_base_url=f"{server.url}/ords/hr",
+            http_client=injected,
+        )
+        await injected_gateway.execute_ords_rest(
+            policy, "orders", {"item": "pen"}, bearer_token="test-token-placeholder"
+        )
+        await injected_gateway.aclose()
+        assert not injected.closed
+        injected.close()
+
+        dv_handler = DualityViewMCPHandler(
+            f"{server.url}/ords/hr",
+            DualityViewSpec(view_name="ORDER_DV", root_table="ORDERS"),
+        )
+        assert await dv_handler.get_document(7) == {"id": 7}
+        await dv_handler.aclose()
+
+        gen = ApexOpenAPIGenerator(f"{server.url}/ords/hr")
+        gen.load_ords_openapi(
+            "hr",
+            {"paths": {"/employees/{id}": {"get": {"operationId": "get_employee"}}}},
+        )
+        synth = ORDSMCPSynthesizer(gen)
+        emp_tool = synth.build_tools()[0]
+        assert await emp_tool.invoke({"id": 5}) == {"id": 5}
+        await synth.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("offset", "expected_applied", "expected_conflict"),
+    [
+        (0, (), ("mut-eq",)),
+        (-1, (), ("mut-eq",)),
+        (1, ("mut-eq",), ()),
+    ],
+)
+async def test_apex_offline_sync_engine_strict_watermark_rejection(
+    offset: int,
+    expected_applied: tuple[str, ...],
+    expected_conflict: tuple[str, ...],
+) -> None:
+    """Verify ApexOfflineSyncEngine rejects mutations with hlc_timestamp <= watermark."""
+    engine = ApexOfflineSyncEngine()
+    watermark = engine.record_server_item_write("P12_ITEM", hlc_timestamp=5000)
+    ctx = ApexSessionContext(app_id=105, page_id=12, session_id=1, app_user="CODY.FINCHER")
+    res = await engine.sync_batch(
+        ctx,
+        [
+            ApexOfflineMutation(
+                mutation_id="mut-eq",
+                region_id="orders_ig",
+                operation="set_item",
+                hlc_timestamp=watermark + offset,
+                item_name="P12_ITEM",
+                value="UPDATED",
+            )
+        ],
+    )
+    assert res.applied_ids == expected_applied
+    assert res.conflict_ids == expected_conflict
+
+
+@pytest.mark.anyio
+async def test_apex_offline_sync_engine_etag_bump_and_row_handler_required() -> None:
+    """Verify applied mutations bump tracked ETags and non-set_item mutations reject without row_handler."""
+    pool = FakeOraclePool()
+    engine = ApexOfflineSyncEngine(max_tracked_entries=2)
+    engine.register_etag("orders_ig:P12_STATUS", "etag-v1")
+    ctx = ApexSessionContext(
+        app_id=105,
+        page_id=12,
+        session_id=1,
+        app_user="CODY.FINCHER",
+        page_items={"P12_STATUS": "DRAFT", "P12_CLEARED": "OLD"},
+    )
+
+    first = await engine.sync_batch(
+        ctx,
+        [
+            ApexOfflineMutation(
+                mutation_id="mut-ok",
+                region_id="orders_ig",
+                operation="set_item",
+                hlc_timestamp=100,
+                item_name="P12_STATUS",
+                value={"state": "SUBMITTED"},
+                etag="etag-v1",
+            ),
+            ApexOfflineMutation(
+                mutation_id="mut-clear",
+                region_id="orders_ig",
+                operation="set_item",
+                hlc_timestamp=101,
+                item_name="P12_CLEARED",
+                value=None,
+            ),
+            ApexOfflineMutation(
+                mutation_id="mut-no-handler",
+                region_id="orders_ig",
+                operation="row_upsert",
+                hlc_timestamp=102,
+                value={"id": 1},
+            ),
+        ],
+        pool=pool,
+    )
+    assert first.applied_ids == ("mut-ok", "mut-clear")
+    assert first.conflict_ids == ("mut-no-handler",)
+    assert first.updated_context.page_items == {"P12_STATUS": '{"state":"SUBMITTED"}'}
+    assert "P12_CLEARED" not in first.updated_context.page_items
+    assert len(pool.conn.executed) == 3
+    sync_sql, sync_binds = pool.conn.executed[1]
+    assert "APEX_UTIL.SET_SESSION_STATE(:item_k_0, :item_v_0);" in sync_sql
+    assert "APEX_UTIL.SET_SESSION_STATE(:item_k_1, :item_v_1);" in sync_sql
+    assert sync_binds == {
+        "item_k_0": "P12_STATUS",
+        "item_v_0": '{"state":"SUBMITTED"}',
+        "item_k_1": "P12_CLEARED",
+        "item_v_1": None,
+    }
+
+    second = await engine.sync_batch(
+        first.updated_context,
+        [
+            ApexOfflineMutation(
+                mutation_id="mut-stale-etag",
+                region_id="orders_ig",
+                operation="set_item",
+                hlc_timestamp=200,
+                item_name="P12_STATUS",
+                value="REPLAYED",
+                etag="etag-v1",
+            )
+        ],
+    )
+    assert second.applied_ids == ()
+    assert second.conflict_ids == ("mut-stale-etag",)
+
+    engine.register_etag("r:k1", "e1")
+    engine.register_etag("r:k2", "e2")
+    engine.register_etag("r:k3", "e3")
+    assert len(engine._etags) == 2
+    assert list(engine._etags.keys()) == ["r:k2", "r:k3"]
+
+    engine.record_server_item_write("P12_A", hlc_timestamp=10)
+    engine.record_server_item_write("P12_B", hlc_timestamp=20)
+    engine.record_server_item_write("P12_C", hlc_timestamp=30)
+    assert len(engine._item_watermarks) == 2
+    assert list(engine._item_watermarks.keys()) == ["P12_B", "P12_C"]
+
+
+@pytest.mark.parametrize(
+    ("workspace_id", "vpd_context", "expect_str_detach"),
+    [
+        (None, {}, True),
+        (1001, {"APEX_CTX": {"TENANT": "ACME"}}, False),
+    ],
+)
+def test_oracle_session_manager_workspace_and_default_vpd_detach(
+    workspace_id: int | None,
+    vpd_context: dict[str, dict[str, str]],
+    expect_str_detach: bool,
+) -> None:
+    """Verify attach wires workspace_id and detach clears VPD attributes by default when present."""
+    ctx = ApexSessionContext(
+        app_id=105,
+        page_id=12,
+        session_id=99,
+        app_user="CODY.FINCHER",
+        workspace_id=workspace_id,
+        vpd_context=vpd_context,
+    )
+    attach_sql, attach_binds = OracleSessionManager.build_attach_plsql(ctx)
+    if workspace_id is not None:
+        assert "APEX_UTIL.SET_SECURITY_GROUP_ID(p_security_group_id => :workspace_id);" in attach_sql
+        assert attach_sql.index("SET_SECURITY_GROUP_ID") < attach_sql.index("APEX_SESSION.ATTACH")
+        assert attach_binds["workspace_id"] == workspace_id
+    else:
+        assert "SET_SECURITY_GROUP_ID" not in attach_sql
+        assert "workspace_id" not in attach_binds
+
+    detach_res = OracleSessionManager.build_detach_plsql(ctx)
+    if expect_str_detach:
+        assert isinstance(detach_res, str)
+        assert "CLEAR_CONTEXT" not in detach_res
+    else:
+        assert isinstance(detach_res, tuple)
+        detach_sql, detach_binds = detach_res
+        assert "DBMS_SESSION.CLEAR_CONTEXT(:vpd_ns_0, NULL, :vpd_attr_0);" in detach_sql
+        assert detach_binds == {"vpd_ns_0": "APEX_CTX", "vpd_attr_0": "TENANT"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("bearer_token", "expected_auth"),
+    [
+        ("", None),
+        ("   ", None),
+        ("test-token-placeholder", "Bearer test-token-placeholder"),
+        ("  test-token-placeholder  ", "Bearer test-token-placeholder"),
+    ],
+)
+async def test_apex_gateway_execute_ords_rest_bearer_header_guard(
+    bearer_token: str,
+    expected_auth: str | None,
+) -> None:
+    """Verify ApexGateway.execute_ords_rest omits Authorization when bearer_token is empty."""
+    stub = StubRequester(lambda *_args: HttpResponse(200, [], encode_json_bytes({"ok": True})))
+    gateway = ApexGateway(
+        agent_name="apex-order-agent",
+        endpoint_url="https://agents.example.com/a2a",
+        ords_base_url="https://ords.example.com/ords/hr",
+        http_client=stub,
+    )
+    policy = ApexAccessPolicy(principal_email="buyer@example.com", app_id=105, allowed_targets=("orders",))
+    res = await gateway.execute_ords_rest(policy, "orders", {"id": 1}, bearer_token=bearer_token)
+    assert res == {"ok": True}
+    headers = dict(stub.calls[0][2])
+    assert headers.get("Authorization") == expected_auth
+    await gateway.aclose()
+
+
+@pytest.mark.anyio
+async def test_apex_offline_sync_engine_retries_after_oracle_execute_failure() -> None:
+    """Verify transient Oracle SQL failures leave watermarks, ETags, and live_state unmutated for retry."""
+
+    class FlakyOracleConn(FakeOracleConn):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_offline_sync = True
+
+        async def execute(
+            self,
+            statement: str,
+            parameters: dict[str, Any] | list[Any] | None = None,
+        ) -> None:
+            if self.fail_offline_sync and "APEX_UTIL.SET_SESSION_STATE" in statement:
+                self.fail_offline_sync = False
+                raise RuntimeError("transient ORA-00054")
+            await super().execute(statement, parameters)
+
+    class FlakyOraclePool(FakeOraclePool):
+        def __init__(self) -> None:
+            self.conn = FlakyOracleConn()
+
+    class _OfflineLiveState(LiveState):
+        p12_status: str = "DRAFT"
+
+    pool = FlakyOraclePool()
+    engine = ApexOfflineSyncEngine()
+    engine.register_etag("orders_ig:P12_STATUS", "etag-v1")
+    ctx = ApexSessionContext(
+        app_id=105,
+        page_id=12,
+        session_id=987654321,
+        app_user="CODY.FINCHER",
+        page_items={"P12_STATUS": "DRAFT"},
+    )
+    live = _OfflineLiveState(p12_status="DRAFT")
+    mutations = [
+        ApexOfflineMutation(
+            mutation_id="mut-retry-1",
+            region_id="orders_ig",
+            operation="set_item",
+            hlc_timestamp=500,
+            item_name="P12_STATUS",
+            value="SUBMITTED",
+            etag="etag-v1",
+        )
+    ]
+
+    with pytest.raises(RuntimeError, match="transient ORA-00054"):
+        await engine.sync_batch(ctx, mutations, pool=pool, live_state=live)
+
+    assert "P12_STATUS" not in engine._item_watermarks
+    assert engine._etags["orders_ig:P12_STATUS"] == "etag-v1"
+    assert live.p12_status == "DRAFT"
+
+    retried = await engine.sync_batch(ctx, mutations, pool=pool, live_state=live)
+    assert retried.applied_ids == ("mut-retry-1",)
+    assert retried.conflict_ids == ()
+    assert retried.updated_context.page_items["P12_STATUS"] == "SUBMITTED"
+    assert live.p12_status == "SUBMITTED"
+    assert engine._item_watermarks["P12_STATUS"] == 500
+    assert engine._etags["orders_ig:P12_STATUS"] == "hlc:500:mut-retry-1"

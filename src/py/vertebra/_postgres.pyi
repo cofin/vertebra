@@ -324,6 +324,9 @@ class SyncPostgresCursor:
         self,
         sql: str,
         seq_of_params: Sequence[Sequence[Any] | Mapping[str, Any]],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
     ) -> SyncPostgresCursor:
         """Execute a single SQL statement once per parameter set and sum affected rows."""
 
@@ -671,6 +674,9 @@ class AsyncPostgresCursor:
         self,
         sql: str,
         seq_of_params: Sequence[Sequence[Any] | Mapping[str, Any]],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
     ) -> Awaitable[Self]:
         """Execute a single SQL statement asynchronously once per parameter set and sum affected rows."""
 
@@ -1372,6 +1378,48 @@ class AsyncPostgresReplication:
     ) -> Awaitable[None]:
         """Idempotently close the replication stream on async context exit without suppressing exceptions."""
 
+    @staticmethod
+    def create_replication_slot(
+        config: AsyncPostgresClient | Mapping[str, Any],
+        slot: str,
+        *,
+        plugin: str = "pgoutput",
+        temporary: bool = False,
+        if_not_exists: bool = False,
+    ) -> Awaitable[None]:
+        """Create a logical PostgreSQL replication slot over a standalone direct/session connection."""
+
+    @staticmethod
+    def drop_replication_slot(
+        config: AsyncPostgresClient | Mapping[str, Any],
+        slot: str,
+        *,
+        if_exists: bool = False,
+        wait: bool = False,
+    ) -> Awaitable[None]:
+        """Drop a PostgreSQL replication slot over a standalone direct/session connection."""
+
+    @staticmethod
+    def create_publication(
+        config: AsyncPostgresClient | Mapping[str, Any],
+        publication: str,
+        *,
+        tables: Sequence[str] | None = None,
+        all_tables: bool = False,
+        if_not_exists: bool = False,
+    ) -> Awaitable[None]:
+        """Create a PostgreSQL publication for explicit tables or ALL TABLES over a standalone connection."""
+
+    @staticmethod
+    def drop_publication(
+        config: AsyncPostgresClient | Mapping[str, Any],
+        publication: str,
+        *,
+        if_exists: bool = False,
+        cascade: bool = False,
+    ) -> Awaitable[None]:
+        """Drop a PostgreSQL publication over a standalone direct/session connection."""
+
 __all__ = [
     "FREE_THREADED",
     "GIL_USED",
@@ -1395,6 +1443,7 @@ __all__ = [
     "__version__",
     "broker_engine_capsule",
     "compile_binds",
+    "plan_param_count",
 ]
 
 def broker_engine_capsule() -> object: ...
@@ -1402,3 +1451,4 @@ def compile_binds(
     sql: str,
     parameters: Sequence[Any] | Mapping[str, Any] | None = None,
 ) -> tuple[str, tuple[Any, ...]]: ...
+def plan_param_count(sql: str) -> int: ...

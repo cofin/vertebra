@@ -11,6 +11,7 @@ from vertebra.agent.a2a.models import AgentSkill
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.mcp.models import ResourceEntry
 from vertebra.telemetry.genai import inject_w3c_trace_context
+from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = (
@@ -58,6 +59,48 @@ class DualityViewSpec(msgspec.Struct, frozen=True, kw_only=True):
     json_schema: dict[str, Any] = msgspec.field(default_factory=dict)
 
 
+class _DefaultAsyncHttpORDSTransport:
+    """Default ORDS HTTP transport backed by ``AsyncHttpRequester``."""
+
+    __slots__ = ("_client", "_owns_client", "_timeout_s")
+
+    def __init__(
+        self,
+        client: AsyncHttpRequester | None = None,
+        *,
+        timeout_s: float = 30.0,
+    ) -> None:
+        self._client: AsyncHttpRequester | None = client
+        self._owns_client = client is None
+        self._timeout_s = timeout_s
+
+    async def send_request(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        """Dispatch an ORDS HTTP request via ``AsyncHttpRequester``."""
+        client = self._client
+        if client is None:
+            client = AsyncHttpClient(follow_redirects=False)
+            self._client = client
+        resp = await client.request(
+            method,
+            url,
+            headers=headers,
+            body=body,
+            timeout_s=self._timeout_s,
+        )
+        return (int(resp.status), {k: v for k, v in resp.headers}, bytes(resp.content))
+
+    def close(self) -> None:
+        """Close the internally created ``AsyncHttpClient`` if owned."""
+        if self._owns_client and isinstance(self._client, AsyncHttpClient) and not self._client.closed:
+            self._client.close()
+
+
 class DualityViewMCPHandler:
     """Handles CRUD operations over Oracle 26ai JSON Relational Duality Views with ETag checks."""
 
@@ -66,10 +109,19 @@ class DualityViewMCPHandler:
         base_url: str,
         spec: DualityViewSpec,
         transport: ORDSTransportProtocol | None = None,
+        *,
+        http_client: AsyncHttpRequester | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.spec = spec
-        self.transport = transport
+        self.transport: ORDSTransportProtocol = (
+            transport if transport is not None else _DefaultAsyncHttpORDSTransport(client=http_client)
+        )
+
+    async def aclose(self) -> None:
+        """Close any internally owned HTTP client."""
+        if isinstance(self.transport, _DefaultAsyncHttpORDSTransport):
+            self.transport.close()
 
     async def get_document(self, id: str | int, context: Any = None) -> dict[str, Any]:
         """Fetch a duality view document by its root key."""
@@ -78,15 +130,15 @@ class DualityViewMCPHandler:
         if context is not None and getattr(context, "trace_context", None) is not None:
             inject_w3c_trace_context(context.trace_context, headers=headers)
 
-        if self.transport is not None:
-            status, _, body = await self.transport.send_request("GET", url, headers)
-            if status >= 400:
-                raise RuntimeError(
-                    f"ORDS Duality View GET returned HTTP {status}: {body.decode('utf-8', errors='replace')}"
-                )
-            res = decode_json(body)
-            return dict(res) if isinstance(res, dict) else {}
-        return {"view": self.spec.view_name, "id": str(id), "root_table": self.spec.root_table}
+        status, _, body = await self.transport.send_request("GET", url, headers)
+        if status >= 400:
+            raise RuntimeError(
+                f"ORDS Duality View GET returned HTTP {status}: {body.decode('utf-8', errors='replace')}"
+            )
+        if not body:
+            return {}
+        res = decode_json(body)
+        return dict(res) if isinstance(res, dict) else {"data": res}
 
     async def put_document(
         self,
@@ -104,15 +156,15 @@ class DualityViewMCPHandler:
             inject_w3c_trace_context(context.trace_context, headers=headers)
 
         body_bytes = encode_json_bytes(document)
-        if self.transport is not None:
-            status, _, body = await self.transport.send_request("PUT", url, headers, body=body_bytes)
-            if status >= 400:
-                raise RuntimeError(
-                    f"ORDS Duality View PUT returned HTTP {status}: {body.decode('utf-8', errors='replace')}"
-                )
-            res = decode_json(body)
-            return dict(res) if isinstance(res, dict) else {}
-        return {"status": "updated", "view": self.spec.view_name, "id": str(id)}
+        status, _, body = await self.transport.send_request("PUT", url, headers, body=body_bytes)
+        if status >= 400:
+            raise RuntimeError(
+                f"ORDS Duality View PUT returned HTTP {status}: {body.decode('utf-8', errors='replace')}"
+            )
+        if not body:
+            return {}
+        res = decode_json(body)
+        return dict(res) if isinstance(res, dict) else {"data": res}
 
 
 class ORDSMCPSynthesizer:
@@ -122,9 +174,18 @@ class ORDSMCPSynthesizer:
         self,
         generator: "ApexOpenAPIGenerator",
         transport: ORDSTransportProtocol | None = None,
+        *,
+        http_client: AsyncHttpRequester | None = None,
     ) -> None:
         self.generator = generator
-        self.transport = transport
+        self.transport: ORDSTransportProtocol = (
+            transport if transport is not None else _DefaultAsyncHttpORDSTransport(client=http_client)
+        )
+
+    async def aclose(self) -> None:
+        """Close any internally owned HTTP client."""
+        if isinstance(self.transport, _DefaultAsyncHttpORDSTransport):
+            self.transport.close()
 
     def build_tools(self) -> list[Tool]:
         """Construct executable Tool instances for all registered endpoints and duality views."""
@@ -155,14 +216,12 @@ class ORDSMCPSynthesizer:
                     headers = {"Content-Type": "application/json", "Accept": "application/json"}
                     body_bytes = encode_json_bytes(body_data) if body_data else None
 
-                    if self.transport is not None:
-                        status, _, resp_body = await self.transport.send_request(
-                            endpoint.method, url, headers, body=body_bytes
-                        )
-                        if status >= 400:
-                            raise RuntimeError(f"ORDS request {endpoint.method} {url} returned HTTP {status}")
-                        return decode_json(resp_body) if resp_body else {}
-                    return {"status": "dispatched", "url": url, "method": endpoint.method, "params": kwargs}
+                    status, _, resp_body = await self.transport.send_request(
+                        endpoint.method, url, headers, body=body_bytes
+                    )
+                    if status >= 400:
+                        raise RuntimeError(f"ORDS request {endpoint.method} {url} returned HTTP {status}")
+                    return decode_json(resp_body) if resp_body else {}
 
                 return _endpoint_fn
 

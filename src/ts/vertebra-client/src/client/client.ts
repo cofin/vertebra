@@ -4,15 +4,13 @@ import { NetworkError, TimeoutError, throwParsedError } from "./errors";
 import { computeBackoffDelay } from "./retry";
 import type { ClientCallOptions, ClientConfig, RouteResponse } from "./types";
 
-type AuthOptions = Pick<ClientConfig, "getAccessToken" | "onUnauthorized">;
-type ResolvedConfig = Required<Omit<ClientConfig, keyof AuthOptions | "credentials">> &
-  AuthOptions &
-  Pick<ClientConfig, "credentials">;
+type OptionalConfig = Pick<ClientConfig, "getAccessToken" | "onUnauthorized" | "credentials" | "wsOptions">;
+type ResolvedConfig = Required<Omit<ClientConfig, keyof OptionalConfig>> & OptionalConfig;
 
 interface BasePreparedRequest {
   url: string;
   method: string;
-  body: string | undefined;
+  body: BodyInit | undefined;
   requireBearer: boolean;
   canReplayUnauthorized: boolean;
   credentials: RequestCredentials;
@@ -38,15 +36,21 @@ class HttpClient {
   >();
   private ws: WebSocketClient | null = null;
   private wsPromise: Promise<WebSocketClient> | null = null;
+  private wsEpoch = 0;
   private parsedBase: { origin: string; protocol: string; loopback: boolean; hasUserInfo: boolean } | null = null;
 
   constructor(config: ClientConfig) {
     const baseURL = config.baseURL.replace(/\/$/, "");
+    const timeout = config.timeout ?? 30_000;
+    if (!Number.isFinite(timeout) || timeout < 0) {
+      throw new TypeError("Request timeout must be a finite non-negative number");
+    }
     this.config = {
       baseURL,
       headers: config.headers || {},
-      timeout: config.timeout || 30000,
-      wsURL: config.wsURL || `${baseURL.replace(/^http/, "ws")}/__vertebra/ws`,
+      timeout,
+      wsURL: config.wsURL || deriveWsUrl(baseURL),
+      wsOptions: config.wsOptions,
       getAccessToken: config.getAccessToken,
       onUnauthorized: config.onUnauthorized,
       credentials: config.credentials,
@@ -92,6 +96,10 @@ class HttpClient {
     input?: TInput,
     options: ClientCallOptions = {},
   ): Promise<RouteResponse<TOutput>> {
+    const timeoutMs = options.timeout ?? this.config.timeout;
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+      throw new TypeError("Request timeout must be a finite non-negative number");
+    }
     const req = this.prepareRequest(method, path, input, options);
     let lastError: Error | undefined;
     let authRetried = false;
@@ -99,7 +107,7 @@ class HttpClient {
     for (let attempt = 0; attempt <= req.maxAttempts; attempt++) {
       options.signal?.throwIfAborted();
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), options.timeout || this.config.timeout);
+      const timeoutId = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
       const detach = options.signal && forwardAbort(options.signal, controller);
 
       try {
@@ -128,7 +136,9 @@ class HttpClient {
         }
         throw lastError;
       } finally {
-        clearTimeout(timeoutId);
+        if (timeoutId !== undefined) {
+          clearTimeout(timeoutId);
+        }
         detach?.();
       }
     }
@@ -143,20 +153,32 @@ class HttpClient {
   subscribe<T>(channel: string, callback: (data: T) => void): () => void {
     if (this.ws) return this.ws.subscribe<T>(channel, (data) => callback(data));
 
+    const epoch = this.wsEpoch;
     let cancelled = false;
     let unsubscribe: (() => void) | undefined;
-    this.wsPromise ??= import("../websocket")
-      .then(({ WebSocketClient }) => {
-        this.ws = new WebSocketClient(this.config.wsURL);
-        return this.ws;
-      })
-      .catch((error: unknown) => {
-        this.wsPromise = null;
-        throw error;
-      });
+    if (!this.wsPromise) {
+      const pending = import("../websocket")
+        .then(({ WebSocketClient }) => {
+          if (this.wsEpoch !== epoch) {
+            throw new Error("HttpClient closed");
+          }
+          const client = new WebSocketClient(this.config.wsURL, this.config.wsOptions);
+          this.ws = client;
+          return client;
+        })
+        .catch((error: unknown) => {
+          if (this.wsPromise === pending) {
+            this.wsPromise = null;
+          }
+          throw error;
+        });
+      this.wsPromise = pending;
+    }
     void this.wsPromise.then(
       (ws) => {
-        if (!cancelled) unsubscribe = ws.subscribe<T>(channel, (data) => callback(data));
+        if (!cancelled && this.wsEpoch === epoch) {
+          unsubscribe = ws.subscribe<T>(channel, (data) => callback(data));
+        }
       },
       () => undefined,
     );
@@ -166,6 +188,22 @@ class HttpClient {
       unsubscribe?.();
       unsubscribe = undefined;
     };
+  }
+
+  /** Close the lazy WebSocket connection, cancel pending subscriptions, and reset auth refresh state. */
+  close(): void {
+    this.wsEpoch += 1;
+    this.wsPromise = null;
+    const ws = this.ws;
+    this.ws = null;
+    ws?.close();
+    this.authGeneration += 1;
+    this.authRefreshes.clear();
+  }
+
+  /** Alias for {@link close}. */
+  dispose(): void {
+    this.close();
   }
 
   /** Parse the configured base URL on first use and reuse the result. */
@@ -234,7 +272,7 @@ class HttpClient {
 
   private prepareRequest(method: string, path: string, input: unknown, options: ClientCallOptions): PreparedRequest {
     const { url, fullPath, bodyInput } = this.buildUrl(path, method, input);
-    const hasExplicitAuth = this.defaultHasAuth || hasAuthorizationHeader(options.headers);
+    const hasExplicitAuth = this.defaultHasAuth || hasHeader(options.headers, "authorization");
     const managedAuth = !hasExplicitAuth && Boolean(this.config.getAccessToken || this.config.onUnauthorized);
     const bearerProtected = Boolean(this.config.getAccessToken) || hasExplicitAuth;
     if (options.requireBearer && (!this.config.getAccessToken || hasExplicitAuth)) {
@@ -248,9 +286,18 @@ class HttpClient {
     if (options.headers) {
       validateHeaders(options.headers);
     }
-    const mergedHeaders = options.headers
+    let mergedHeaders = options.headers
       ? mergeNormalizedHeaders(this.defaultHeaders, options.headers)
       : this.defaultHeaders;
+    if (
+      isFormDataBody(bodyInput) &&
+      mergedHeaders["content-type"] === "application/json" &&
+      !hasHeader(options.headers, "content-type")
+    ) {
+      const nextHeaders = { ...mergedHeaders };
+      delete nextHeaders["content-type"];
+      mergedHeaders = nextHeaders;
+    }
     if (managedAuth) {
       return { ...base, managedAuth: true, reqHeaders: new Headers(mergedHeaders) };
     }
@@ -273,7 +320,7 @@ class HttpClient {
     return {
       url,
       method,
-      body: bodyInput !== undefined ? JSON.stringify(bodyInput) : undefined,
+      body: serializeRequestBody(bodyInput),
       requireBearer: Boolean(options.requireBearer),
       canReplayUnauthorized: options.retryUnauthorized ?? safeMethod,
       credentials: options.requireBearer ? "omit" : (this.config.credentials ?? defaultCredentials),
@@ -352,13 +399,14 @@ class HttpClient {
     method: string,
     input?: unknown,
   ): { url: string; fullPath: string; bodyInput?: unknown } {
-    const isGetOrHead = method === "GET" || method === "HEAD";
-    if (!input || typeof input !== "object" || Array.isArray(input)) {
+    const upperMethod = method.toUpperCase();
+    const isGetOrHead = upperMethod === "GET" || upperMethod === "HEAD";
+    if (!input || typeof input !== "object" || Array.isArray(input) || isRawBodyInit(input)) {
       return { url: this.joinUrl(path), fullPath: path, bodyInput: isGetOrHead ? undefined : input };
     }
 
     const record = input as Record<string, unknown>;
-    if (path.indexOf("{") === -1) {
+    if (path.indexOf("{") === -1 && path.indexOf(":") === -1) {
       if (!isGetOrHead) {
         return { url: this.joinUrl(path), fullPath: path, bodyInput: hasOwnKeys(record) ? input : undefined };
       }
@@ -388,6 +436,14 @@ function shouldRetryStatus(req: PreparedRequest, attempt: number, status: number
   return attempt < req.maxAttempts && req.retryableStatuses.includes(status) && !(req.managedAuth && status === 401);
 }
 
+function isJsonMediaType(contentType: string | null): boolean {
+  if (!contentType) {
+    return false;
+  }
+  const mediaType = (contentType.split(";", 1)[0] ?? "").trim().toLowerCase();
+  return mediaType === "application/json" || mediaType === "application/problem+json" || mediaType.endsWith("+json");
+}
+
 async function decodeResponseBody<TOutput>(response: Response): Promise<TOutput> {
   const contentLength = response.headers.get("content-length");
   const contentType = response.headers.get("content-type");
@@ -395,7 +451,7 @@ async function decodeResponseBody<TOutput>(response: Response): Promise<TOutput>
   if (response.status === 204 || contentLength === "0") {
     return undefined as TOutput;
   }
-  if (contentType?.includes("application/json")) {
+  if (isJsonMediaType(contentType)) {
     const text = await response.text();
     return (text.length > 0 ? JSON.parse(text) : undefined) as TOutput;
   }
@@ -452,8 +508,12 @@ function buildNormalizedHeaders(headers?: Record<string, string>): Readonly<Reco
       normalized[key.toLowerCase()] = value;
     }
   }
-  normalized["content-type"] = "application/json";
-  normalized.accept = "application/json";
+  if (!Object.hasOwn(normalized, "content-type")) {
+    normalized["content-type"] = "application/json";
+  }
+  if (!Object.hasOwn(normalized, "accept")) {
+    normalized.accept = "application/json";
+  }
   return normalized;
 }
 
@@ -465,19 +525,63 @@ function mergeNormalizedHeaders(
   for (const [key, value] of Object.entries(overrides)) {
     merged[key.toLowerCase()] = value;
   }
-  merged["content-type"] = "application/json";
-  merged.accept = "application/json";
+  if (!Object.hasOwn(merged, "content-type")) {
+    merged["content-type"] = "application/json";
+  }
+  if (!Object.hasOwn(merged, "accept")) {
+    merged.accept = "application/json";
+  }
   return merged;
 }
 
-function hasAuthorizationHeader(headers?: Record<string, string>): boolean {
+function hasHeader(headers: Record<string, string> | undefined, target: string): boolean {
   if (!headers) return false;
   for (const key in headers) {
-    if (Object.hasOwn(headers, key) && key.toLowerCase() === "authorization") {
+    if (Object.hasOwn(headers, key) && key.toLowerCase() === target) {
       return true;
     }
   }
   return false;
+}
+
+function isFormDataBody(value: unknown): value is FormData {
+  return typeof FormData !== "undefined" && value instanceof FormData;
+}
+
+function isRawBodyInit(value: unknown): value is BodyInit {
+  if (typeof value === "string" || value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+    return true;
+  }
+  if (isFormDataBody(value)) {
+    return true;
+  }
+  if (typeof Blob !== "undefined" && value instanceof Blob) {
+    return true;
+  }
+  if (typeof URLSearchParams !== "undefined" && value instanceof URLSearchParams) {
+    return true;
+  }
+  if (typeof ReadableStream !== "undefined" && value instanceof ReadableStream) {
+    return true;
+  }
+  return false;
+}
+
+function serializeRequestBody(bodyInput: unknown): BodyInit | undefined {
+  if (bodyInput === undefined) {
+    return undefined;
+  }
+  return isRawBodyInit(bodyInput) ? bodyInput : JSON.stringify(bodyInput);
+}
+
+function deriveWsUrl(baseURL: string): string {
+  if (/^https?:\/\//i.test(baseURL)) {
+    return `${baseURL.replace(/^http/i, "ws")}/__vertebra/ws`;
+  }
+  const resolved = new URL(baseURL || "/", globalThis.location?.href ?? "http://localhost");
+  const protocol = resolved.protocol === "https:" ? "wss:" : resolved.protocol === "http:" ? "ws:" : resolved.protocol;
+  const pathname = resolved.pathname.replace(/\/$/, "");
+  return `${protocol}//${resolved.host}${pathname}/__vertebra/ws`;
 }
 
 function isSimpleOriginPath(path: string): boolean {
@@ -515,31 +619,116 @@ function appendQueryParams(path: string, input: Record<string, unknown>): string
   return queryParams ? `${path}?${queryParams.toString()}` : path;
 }
 
+const PLACEHOLDER_PATTERN =
+  /\{\*([^{}:/\s]+)\}|\{([^{}:/\s]+)(?::([^{}\s]+))?\}|(^|\/):([A-Za-z_][A-Za-z0-9_]*)(?=\/|$)/g;
+
+function decodeSegmentSafely(segment: string): string {
+  let current = segment;
+  for (let i = 0; i < 4; i++) {
+    try {
+      const next = decodeURIComponent(current);
+      if (next === current) {
+        return current;
+      }
+      current = next;
+    } catch {
+      return current;
+    }
+  }
+  return current;
+}
+
+function hasForbiddenSegmentChars(value: string, decoded: string): boolean {
+  return value.includes("\\") || value.includes("\0") || decoded.includes("\\") || decoded.includes("\0");
+}
+
+function encodeSingleSegment(name: string, rawValue: string): string {
+  if (rawValue.length === 0) {
+    throw new Error(`Invalid route parameter "${name}": value must not be empty`);
+  }
+  const decoded = decodeSegmentSafely(rawValue);
+  if (
+    rawValue === "." ||
+    rawValue === ".." ||
+    decoded === "." ||
+    decoded === ".." ||
+    hasForbiddenSegmentChars(rawValue, decoded)
+  ) {
+    throw new Error(`Invalid route parameter "${name}": path traversal segment "${rawValue}" is not allowed`);
+  }
+  return encodeURIComponent(rawValue);
+}
+
+function encodeCatchAllPath(name: string, rawValue: string): string {
+  const segments = rawValue.split("/");
+  const encoded: string[] = [];
+  for (const segment of segments) {
+    if (segment.length === 0) {
+      throw new Error(`Invalid route parameter "${name}": catch-all path must not contain empty segments`);
+    }
+    const decoded = decodeSegmentSafely(segment);
+    if (
+      segment === "." ||
+      segment === ".." ||
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      hasForbiddenSegmentChars(segment, decoded)
+    ) {
+      throw new Error(`Invalid route parameter "${name}": path traversal segment "${segment}" is not allowed`);
+    }
+    encoded.push(encodeURIComponent(segment));
+  }
+  return encoded.join("/");
+}
+
 function interpolatePathAndQuery(
   path: string,
   input: Record<string, unknown>,
   isGetOrHead: boolean,
 ): { fullPath: string; consumedKeys: Set<string> | null } {
-  let interpolatedPath = path;
   let queryParams: URLSearchParams | null = null;
-  let consumedKeys: Set<string> | null = null;
+  const consumedKeys = new Set<string>();
 
-  for (const key in input) {
-    if (!Object.hasOwn(input, key)) continue;
-    const value = input[key];
-    const placeholder = `{${key}}`;
-    if (interpolatedPath.includes(placeholder)) {
-      interpolatedPath = interpolatedPath.replaceAll(placeholder, encodeURIComponent(String(value)));
-      consumedKeys ??= new Set<string>();
-      consumedKeys.add(key);
-    } else if (isGetOrHead && value !== undefined && value !== null) {
-      queryParams ??= new URLSearchParams();
-      queryParams.append(key, String(value));
+  const interpolatedPath = path.replace(
+    PLACEHOLDER_PATTERN,
+    (
+      match: string,
+      wildcardName: string | undefined,
+      braceName: string | undefined,
+      braceType: string | undefined,
+      colonPrefix: string | undefined,
+      colonName: string | undefined,
+    ): string => {
+      const name = wildcardName ?? braceName ?? colonName ?? "";
+      if (!Object.hasOwn(input, name)) {
+        return match;
+      }
+      const value = input[name];
+      if (value === undefined || value === null) {
+        return match;
+      }
+      const strVal = String(value);
+      const isCatchAll = wildcardName !== undefined || braceType === "path";
+      const encoded = isCatchAll ? encodeCatchAllPath(name, strVal) : encodeSingleSegment(name, strVal);
+      consumedKeys.add(name);
+      return colonName !== undefined ? `${colonPrefix ?? ""}${encoded}` : encoded;
+    },
+  );
+
+  if (isGetOrHead) {
+    for (const key in input) {
+      if (!Object.hasOwn(input, key) || consumedKeys.has(key)) continue;
+      const value = input[key];
+      if (value !== undefined && value !== null) {
+        queryParams ??= new URLSearchParams();
+        queryParams.append(key, String(value));
+      }
     }
   }
 
   const fullPath = queryParams ? `${interpolatedPath}?${queryParams.toString()}` : interpolatedPath;
-  return { fullPath, consumedKeys };
+  return { fullPath, consumedKeys: consumedKeys.size > 0 ? consumedKeys : null };
 }
 
 function extractRemainingBody(
@@ -571,18 +760,28 @@ async function fetchResponse(url: string, init: RequestInit): Promise<Response> 
   }
 }
 
+const MAX_RETRY_AFTER_MS = 30_000;
+
 /** Parse retry delay from response headers or compute exponential backoff. */
-function parseRetryDelay(response: Response, initialDelay: number, attempt: number): number {
+function parseRetryDelay(
+  response: Response,
+  initialDelay: number,
+  attempt: number,
+  maxRetryAfterMs = MAX_RETRY_AFTER_MS,
+): number {
   const retryAfter = response.headers.get("Retry-After");
   if (retryAfter) {
-    const seconds = Number(retryAfter);
-    if (!Number.isNaN(seconds)) {
-      return seconds * 1000;
-    }
-    // Try HTTP date format
-    const date = Date.parse(retryAfter);
-    if (!Number.isNaN(date)) {
-      return Math.max(0, date - Date.now());
+    const trimmed = retryAfter.trim();
+    if (trimmed.length > 0) {
+      const seconds = Number(trimmed);
+      if (Number.isFinite(seconds)) {
+        return Math.min(maxRetryAfterMs, Math.max(0, seconds * 1000));
+      }
+      // Try HTTP date format
+      const date = Date.parse(trimmed);
+      if (!Number.isNaN(date)) {
+        return Math.min(maxRetryAfterMs, Math.max(0, date - Date.now()));
+      }
     }
   }
   return computeBackoffDelay(attempt, initialDelay);

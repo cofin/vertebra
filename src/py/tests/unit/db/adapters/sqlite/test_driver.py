@@ -1,6 +1,8 @@
 """Unit tests for SQLite sync and async drivers, RETURNING transactions, hydration, and Arrow loads."""
 
 import asyncio
+import datetime as dt
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -901,3 +903,295 @@ async def test_async_sqlite_unawaited_call_does_not_block_later_queries() -> Non
         assert await asyncio.wait_for(client.fetch_value("SELECT 1"), 5) == 1
     finally:
         await client.close()
+
+
+class _LegacyArrowClientDouble:
+    """Client double wrapping a native SQLite client while omitting `schema` on `select_to_arrow`."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.calls: list[tuple[str, Any]] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def select_to_arrow(
+        self,
+        sql: str,
+        params: Any = None,
+    ) -> Any:
+        self.calls.append((sql, params))
+        return self._inner.select_to_arrow(sql, params)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_shared_in_memory_uri_shares_tables_across_drivers(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Shared in-memory URI shares tables across multiple pooled and concurrent SQLite drivers."""
+    driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
+    uri = f"file:vtb_shared_mem_{mode}?mode=memory&cache=shared"
+    config = SQLiteConfig(path=uri, wal_mode=True, max_readers=3)
+    primary = driver_cls(config)
+    peer = driver_cls(config)
+    try:
+        journal = await settle(mode, primary.select_value("PRAGMA journal_mode"))
+        assert str(journal).lower() == "memory"
+
+        await settle(mode, primary.execute("CREATE TABLE shared_items (id INTEGER PRIMARY KEY, label TEXT)"))
+        await settle(mode, primary.execute("INSERT INTO shared_items VALUES (?, ?)", (1, "from_primary")))
+        await settle(mode, peer.execute("INSERT INTO shared_items VALUES (?, ?)", (2, "from_peer")))
+
+        if mode == "async":
+            await asyncio.gather(
+                primary.execute("INSERT INTO shared_items VALUES (?, ?)", (3, "concurrent_a")),
+                peer.execute("INSERT INTO shared_items VALUES (?, ?)", (4, "concurrent_b")),
+            )
+        else:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut_a = pool.submit(primary.execute, "INSERT INTO shared_items VALUES (?, ?)", (3, "concurrent_a"))
+                fut_b = pool.submit(peer.execute, "INSERT INTO shared_items VALUES (?, ?)", (4, "concurrent_b"))
+                fut_a.result()
+                fut_b.result()
+
+        expected = [(1, "from_primary"), (2, "from_peer"), (3, "concurrent_a"), (4, "concurrent_b")]
+        assert await settle(mode, primary.execute_tuples("SELECT id, label FROM shared_items ORDER BY id")) == expected
+        assert await settle(mode, peer.execute_tuples("SELECT id, label FROM shared_items ORDER BY id")) == expected
+        arrow_table = (
+            await settle(
+                mode,
+                peer.select_to_arrow("SELECT id, label FROM shared_items ORDER BY id", schema={"id": "int64"}),
+            )
+        ).to_arrow_table()
+        assert arrow_table.num_rows == 4
+        assert arrow_table.schema.field("id").type == pa.int64()
+    finally:
+        await settle(mode, peer.close())
+        await settle(mode, primary.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("schema_kind", ["mapping", "pyarrow", "pairs"])
+async def test_sqlite_select_to_arrow_honors_schema_hints(
+    mode: Literal["sync", "async"],
+    schema_kind: Literal["mapping", "pyarrow", "pairs"],
+) -> None:
+    """Explicit schema hints shape empty results, all-NULL columns, and mixed-type expressions."""
+    driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
+    driver = driver_cls()
+    try:
+        await settle(
+            mode,
+            driver.execute(
+                "CREATE TABLE typed_src (idx INTEGER PRIMARY KEY, raw_num, flag TEXT, label TEXT, raw_bin BLOB, d TEXT, ts TEXT)"
+            ),
+        )
+        await settle(
+            mode,
+            driver.execute(
+                "INSERT INTO typed_src VALUES (1, NULL, NULL, NULL, NULL, NULL, NULL)",
+            ),
+        )
+        await settle(
+            mode,
+            driver.execute(
+                "INSERT INTO typed_src VALUES (2, '42', 'true', 99, X'DEADBEEF', '2026-01-15', '2026-01-15T12:30:45Z')",
+            ),
+        )
+        await settle(
+            mode,
+            driver.execute(
+                "INSERT INTO typed_src VALUES (3, 7.5, '0', 'hello', 'raw', '2024-02-29', '2024-02-29 23:59:59')",
+            ),
+        )
+
+        schema_spec: Any
+        if schema_kind == "mapping":
+            schema_spec = {
+                "raw_num": "float64",
+                "flag": "bool",
+                "label": "utf8",
+                "raw_bin": "binary",
+                "d": "date32",
+                "ts": "timestamp[us, tz=UTC]",
+            }
+        elif schema_kind == "pyarrow":
+            schema_spec = pa.schema(
+                [
+                    ("raw_num", pa.float64()),
+                    ("flag", pa.bool_()),
+                    ("label", pa.string()),
+                    ("raw_bin", pa.binary()),
+                    ("d", pa.date32()),
+                    ("ts", pa.timestamp("us", tz="UTC")),
+                ]
+            )
+        else:
+            schema_spec = [
+                ("raw_num", "float64"),
+                ("flag", "bool"),
+                ("label", "string"),
+                ("raw_bin", "binary"),
+                ("d", "date32"),
+                ("ts", "timestamp[us, tz=UTC]"),
+            ]
+
+        empty_cursor = await settle(
+            mode,
+            driver.select_to_arrow(
+                "SELECT raw_num, flag, label, raw_bin, d, ts FROM typed_src WHERE 1 = 0",
+                schema=schema_spec,
+            ),
+        )
+        empty_table = empty_cursor.to_arrow_table()
+        assert empty_table.num_rows == 0
+        assert empty_table.schema.field("raw_num").type == pa.float64()
+        assert empty_table.schema.field("flag").type == pa.bool_()
+        assert empty_table.schema.field("label").type == pa.string()
+        assert empty_table.schema.field("raw_bin").type == pa.binary()
+        assert empty_table.schema.field("d").type == pa.date32()
+        assert empty_table.schema.field("ts").type == pa.timestamp("us", tz="UTC")
+
+        null_cursor = await settle(
+            mode,
+            driver.select_to_arrow(
+                "SELECT NULL AS raw_num, NULL AS flag, NULL AS label, NULL AS raw_bin, NULL AS d, NULL AS ts",
+                schema=schema_spec,
+            ),
+        )
+        null_table = null_cursor.to_arrow_table()
+        assert null_table.num_rows == 1
+        assert null_table.schema.field("raw_num").type == pa.float64()
+        assert null_table.schema.field("flag").type == pa.bool_()
+        assert null_table.schema.field("d").type == pa.date32()
+        assert null_table.schema.field("ts").type == pa.timestamp("us", tz="UTC")
+        assert null_table["raw_num"].to_pylist() == [None]
+
+        mixed_cursor = await settle(
+            mode,
+            driver.select_to_arrow(
+                "SELECT CASE WHEN idx = 1 THEN NULL ELSE raw_num END AS raw_num, flag, label, raw_bin, d, ts "
+                "FROM typed_src ORDER BY idx",
+                schema=schema_spec,
+            ),
+        )
+        mixed_table = mixed_cursor.to_arrow_table()
+        assert mixed_table["raw_num"].to_pylist() == [None, 42.0, 7.5]
+        assert mixed_table["flag"].to_pylist() == [None, True, False]
+        assert mixed_table["label"].to_pylist() == [None, "99", "hello"]
+        assert mixed_table["raw_bin"].to_pylist() == [None, b"\xde\xad\xbe\xef", b"raw"]
+        assert mixed_table["d"].to_pylist() == [None, dt.date(2026, 1, 15), dt.date(2024, 2, 29)]
+        assert mixed_table["ts"].to_pylist() == [
+            None,
+            dt.datetime(2026, 1, 15, 12, 30, 45, tzinfo=dt.UTC),
+            dt.datetime(2024, 2, 29, 23, 59, 59, tzinfo=dt.UTC),
+        ]
+
+        forwarded_cursor = await settle(
+            mode,
+            driver.select_to_arrow("SELECT NULL AS id", schema_hints={"id": "int64"}),
+        )
+        assert forwarded_cursor.to_arrow_table().schema.field("id").type == pa.int64()
+
+        for bad_schema in (
+            {"v": "unsupported_type"},
+            pa.schema([("v", pa.list_(pa.int64()))]),
+            "int64",
+        ):
+            with pytest.raises((ValueError, InterfaceError)):
+                await settle(mode, driver.select_to_arrow("SELECT 1 AS v", schema=bad_schema))
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_driver_select_to_arrow_preserves_legacy_client_double(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Drivers omit `schema` when invoking `_client` doubles unless a schema is explicitly supplied."""
+    client_cls: Any = {"sync": SyncSQLiteClient, "async": AsyncSQLiteClient}[mode]
+    driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
+    double = _LegacyArrowClientDouble(client_cls(":memory:"))
+    driver = driver_cls(_client=double)
+    try:
+        cursor = await settle(mode, driver.select_to_arrow("SELECT 1 AS id, 'ok' AS label"))
+        assert cursor.to_pylist() == [{"id": 1, "label": "ok"}]
+        assert double.calls == [("SELECT 1 AS id, 'ok' AS label", None)]
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_mid_iteration_cancelled_fetch_leaves_driver_and_cursor_clean(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Cancelling an active fetch mid-iteration resets cursor state so subsequent driver and cursor queries succeed."""
+    driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
+    driver = driver_cls()
+    sql = (
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < COALESCE(?2, 3)) "
+        "SELECT ?1 AS tag, x FROM c"
+    )
+    try:
+        cursor = driver.cursor()
+        await settle(mode, cursor.execute(sql, ("seed", 3)))
+        first_row = await settle(mode, cursor.fetchone())
+        assert first_row == ("seed", 1)
+
+        if mode == "sync":
+            client = driver._require_client()
+            cancel_error = threading.Event()
+
+            def _cancel_later() -> None:
+                cancel_error.wait(0.05)
+                while not cancel_error.is_set():
+                    client.cancel()
+                    cancel_error.wait(0.01)
+
+            canceller = threading.Thread(target=_cancel_later, daemon=True)
+            canceller.start()
+            with pytest.raises(DatabaseError):
+                driver.select_to_arrow(sql, ("cancelled", 10_000_000))
+            cancel_error.set()
+            canceller.join(timeout=2.0)
+        else:
+            started = asyncio.Event()
+
+            async def _run_cursor_query() -> Any:
+                started.set()
+                return await cursor.execute(sql, ("cancelled", 10_000_000))
+
+            task = asyncio.create_task(_run_cursor_query())
+            await asyncio.wait_for(started.wait(), timeout=5.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert cursor.description is None
+            assert cursor.rowcount == -1
+
+            arrow_started = asyncio.Event()
+
+            async def _run_arrow_query() -> Any:
+                arrow_started.set()
+                return await driver.select_to_arrow(sql, ("cancelled_arrow", 10_000_000))
+
+            arrow_task = asyncio.create_task(_run_arrow_query())
+            await asyncio.wait_for(arrow_started.wait(), timeout=5.0)
+            arrow_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await arrow_task
+
+        await settle(mode, cursor.execute(sql))
+        assert await settle(mode, cursor.fetchall()) == [(None, 1), (None, 2), (None, 3)]
+        assert await settle(mode, driver.execute_tuples("SELECT 42")) == [(42,)]
+        clean_arrow = await settle(
+            mode,
+            driver.select_to_arrow(sql, schema={"tag": "utf8", "x": "int64"}),
+        )
+        assert clean_arrow.to_arrow_table().num_rows == 3
+    finally:
+        await settle(mode, driver.close())

@@ -28,6 +28,10 @@ if TYPE_CHECKING:
         MutationGroup,
         StalenessBound,
     )
+    from vertebra.db.adapters.spanner.pipeline import (
+        AsyncSpannerPipeline,
+        SyncSpannerPipeline,
+    )
     from vertebra.db.adapters.spanner.queue import (
         AsyncSpannerQueueStore,
         SyncSpannerQueueStore,
@@ -46,6 +50,7 @@ __all__ = (
     "SPANNER_GOOGLESQL_DIALECT_TAG",
     "AsyncSpannerChangeStreamSource",
     "AsyncSpannerDriver",
+    "AsyncSpannerPipeline",
     "AsyncSpannerQueueStore",
     "AsyncSpannerSnapshot",
     "AsyncSpannerTransaction",
@@ -60,6 +65,7 @@ __all__ = (
     "StalenessBound",
     "SyncSpannerChangeStreamSource",
     "SyncSpannerDriver",
+    "SyncSpannerPipeline",
     "SyncSpannerQueueStore",
     "SyncSpannerSnapshot",
     "SyncSpannerTransaction",
@@ -75,6 +81,7 @@ __lazy_modules__ = [
     "vertebra.db.adapters.spanner.queue",
     "vertebra.db.adapters.spanner.transactions",
     "vertebra.db.adapters.spanner.driver",
+    "vertebra.db.adapters.spanner.pipeline",
 ]
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
@@ -82,6 +89,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "SpannerEmbeddingPushdown": ("vertebra.db.adapters.spanner.embeddings", "SpannerEmbeddingPushdown"),
     "AsyncSpannerChangeStreamSource": ("vertebra.db.adapters.spanner.change_stream", "AsyncSpannerChangeStreamSource"),
     "AsyncSpannerDriver": ("vertebra.db.adapters.spanner.driver", "AsyncSpannerDriver"),
+    "AsyncSpannerPipeline": ("vertebra.db.adapters.spanner.pipeline", "AsyncSpannerPipeline"),
     "AsyncSpannerQueueStore": ("vertebra.db.adapters.spanner.queue", "AsyncSpannerQueueStore"),
     "AsyncSpannerSnapshot": ("vertebra.db.adapters.spanner.transactions", "AsyncSpannerSnapshot"),
     "AsyncSpannerTransaction": ("vertebra.db.adapters.spanner.transactions", "AsyncSpannerTransaction"),
@@ -97,6 +105,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "StalenessBound": ("vertebra.db.adapters.spanner.mutations", "StalenessBound"),
     "SyncSpannerChangeStreamSource": ("vertebra.db.adapters.spanner.change_stream", "SyncSpannerChangeStreamSource"),
     "SyncSpannerDriver": ("vertebra.db.adapters.spanner.driver", "SyncSpannerDriver"),
+    "SyncSpannerPipeline": ("vertebra.db.adapters.spanner.pipeline", "SyncSpannerPipeline"),
     "SyncSpannerQueueStore": ("vertebra.db.adapters.spanner.queue", "SyncSpannerQueueStore"),
     "SyncSpannerSnapshot": ("vertebra.db.adapters.spanner.transactions", "SyncSpannerSnapshot"),
     "SyncSpannerTransaction": ("vertebra.db.adapters.spanner.transactions", "SyncSpannerTransaction"),

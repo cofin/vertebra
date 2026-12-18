@@ -23,6 +23,7 @@ arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }
 cbc = "0.2"
 chrono = { workspace = true }
+des = "0.8"
 hmac = "0.13"
 oracledb = { version = "=26.0.0-beta.6", features = ["arrow"] }
 pbkdf2 = "0.13"

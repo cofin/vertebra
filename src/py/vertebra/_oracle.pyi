@@ -213,6 +213,22 @@ class SyncOracleClient:
     def rollback(self) -> None: ...
     def savepoint(self, name: str) -> None: ...
     def rollback_to_savepoint(self, name: str) -> None: ...
+    def begin_sessionless_transaction(
+        self,
+        transaction_id: str | bytes | None = None,
+        *,
+        timeout: int = 60,
+        defer_round_trip: bool = True,
+    ) -> bytes: ...
+    def resume_sessionless_transaction(
+        self,
+        transaction_id: str | bytes,
+        *,
+        timeout: int = 60,
+        defer_round_trip: bool = True,
+    ) -> bytes: ...
+    def suspend_sessionless_transaction(self) -> None: ...
+    def set_transaction_priority(self, priority: Any) -> None: ...
     def execute(
         self,
         sql: str,
@@ -221,6 +237,7 @@ class SyncOracleClient:
         out_binds: Sequence[str] | Mapping[str, str] | None = None,
         fetch_decimals: bool = False,
         enable_lowercase_column_names: bool | None = None,
+        suspend_on_success: bool = False,
     ) -> OracleQueryResult: ...
     def execute_many(
         self,
@@ -366,6 +383,7 @@ class SyncOracleCursor:
         params: Sequence[Any] | Mapping[str, Any] | None = (),
         *,
         out_binds: Mapping[str, str] | Sequence[str] | None = None,
+        suspend_on_success: bool = False,
     ) -> SyncOracleCursor: ...
     def executemany(
         self,
@@ -481,6 +499,22 @@ class AsyncOracleClient:
     def rollback(self) -> Awaitable[None]: ...
     def savepoint(self, name: str) -> Awaitable[None]: ...
     def rollback_to_savepoint(self, name: str) -> Awaitable[None]: ...
+    def begin_sessionless_transaction(
+        self,
+        transaction_id: str | bytes | None = None,
+        *,
+        timeout: int = 60,
+        defer_round_trip: bool = True,
+    ) -> Awaitable[bytes]: ...
+    def resume_sessionless_transaction(
+        self,
+        transaction_id: str | bytes,
+        *,
+        timeout: int = 60,
+        defer_round_trip: bool = True,
+    ) -> Awaitable[bytes]: ...
+    def suspend_sessionless_transaction(self) -> Awaitable[None]: ...
+    def set_transaction_priority(self, priority: Any) -> Awaitable[None]: ...
     def execute(
         self,
         sql: str,
@@ -489,6 +523,7 @@ class AsyncOracleClient:
         out_binds: Sequence[str] | Mapping[str, str] | None = None,
         fetch_decimals: bool = False,
         enable_lowercase_column_names: bool | None = None,
+        suspend_on_success: bool = False,
     ) -> Awaitable[OracleQueryResult]: ...
     def execute_many(
         self,
@@ -617,6 +652,7 @@ class AsyncOracleCursor:
         params: Sequence[Any] | Mapping[str, Any] | None = (),
         *,
         out_binds: Mapping[str, str] | Sequence[str] | None = None,
+        suspend_on_success: bool = False,
     ) -> Awaitable[AsyncOracleCursor]: ...
     def executemany(
         self,

@@ -4,21 +4,40 @@ import asyncio
 import inspect
 import sys
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
+import msgspec
+import pyarrow as pa
+import pyarrow.ipc as pa_ipc
+import pyarrow.parquet as pq
 import pytest
 
 from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
-from vertebra._vertebra import InterfaceError
-from vertebra.db.adapters.databricks import AsyncDatabricksDriver, SyncDatabricksDriver
+from vertebra._vertebra import InterfaceError, NotSupportedError
+from vertebra.db.adapters.databricks import (
+    AsyncDatabricksDriver,
+    AsyncDatabricksPipeline,
+    SyncDatabricksDriver,
+    SyncDatabricksPipeline,
+)
 from vertebra.db.adapters.databricks.config import DatabricksConfig
 from vertebra.db.adapters.databricks.core import DatabricksCore
 from vertebra.db.adapters.databricks.driver import _DatabricksDriverBase
+from vertebra.db.adapters.databricks.pipeline import (
+    AsyncDatabricksPipeline as DirectAsyncDatabricksPipeline,
+)
+from vertebra.db.adapters.databricks.pipeline import (
+    SyncDatabricksPipeline as DirectSyncDatabricksPipeline,
+)
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._sync import SyncDatabaseDriver
+from vertebra.storage import SyncObjectStore
 from vertebra.typing import MissingDependencyError, reset_dependency_cache
 from vertebra.utils.serializers import decode_json
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 class _FakeSyncCursor:
@@ -240,7 +259,9 @@ class _FakeAsyncCursor:
 class _FakeSyncClient:
     """In-memory synchronous client double conforming to SyncDatabricksClientProtocol."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, protocol: str = "rest", fail_on_sql: set[str] | None = None) -> None:
+        self.protocol = protocol
+        self.fail_on_sql = set(fail_on_sql or ())
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.close_count = 0
         self.lease_releasers: list[Callable[[], None]] = []
@@ -438,6 +459,9 @@ class _FakeSyncClient:
                 },
             )
         )
+        if sql in self.fail_on_sql:
+            msg = f"Simulated failure for {sql}"
+            raise RuntimeError(msg)
         return 3, None
 
     def cancel(self, statement_id: str | None = None) -> None:
@@ -487,11 +511,22 @@ class _FakeSyncClient:
 class _FakeAsyncClient:
     """In-memory asynchronous client double conforming to AsyncDatabricksClientProtocol."""
 
-    def __init__(self, *, slow_fetch_event: asyncio.Event | None = None) -> None:
-        self._inner = _FakeSyncClient()
+    def __init__(
+        self,
+        *,
+        protocol: str = "rest",
+        fail_on_sql: set[str] | None = None,
+        slow_fetch_event: asyncio.Event | None = None,
+    ) -> None:
+        self._inner = _FakeSyncClient(protocol=protocol, fail_on_sql=fail_on_sql)
         self._slow_fetch_event = slow_fetch_event
         self.fetch_started = asyncio.Event()
         self.last_cursor: _FakeAsyncCursor | None = None
+
+    @property
+    def protocol(self) -> str:
+        """Expose active fake wire protocol."""
+        return self._inner.protocol
 
     @property
     def calls(self) -> list[tuple[str, dict[str, Any]]]:
@@ -887,3 +922,537 @@ def test_async_driver_close_awaits_directly_without_isawaitable_probe() -> None:
     source = inspect.getsource(AsyncDatabricksDriver.close)
     assert "await client.close()" in source
     assert "isawaitable" not in source
+
+
+def _make_tx_config(
+    *,
+    protocol: Literal["auto", "rest", "thrift"] = "thrift",
+    http_path: str = "/sql/1.0/warehouses/wh1",
+) -> DatabricksConfig:
+    """Build a DatabricksConfig for session transaction tests."""
+    return DatabricksConfig(
+        host="adb-123.azuredatabricks.net",
+        http_path=http_path,
+        token="test-token-placeholder",
+        protocol=protocol,
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_session_transactions_begin_commit_rollback_lifecycle(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Thrift/session drivers support ``begin()``, ``commit()``, ``rollback()``, ``transaction()``, and ``in_transaction``."""
+    fake: Any = _FakeSyncClient(protocol="thrift") if mode == "sync" else _FakeAsyncClient(protocol="thrift")
+    cfg = _make_tx_config(protocol="thrift")
+    driver: Any = SyncDatabricksDriver(cfg, client=fake) if mode == "sync" else AsyncDatabricksDriver(cfg, client=fake)
+
+    assert not driver.in_transaction
+    await settle(mode, driver.commit())
+    await settle(mode, driver.rollback())
+    assert fake.calls == []
+
+    await settle(mode, driver.begin())
+    assert driver.in_transaction
+    with pytest.raises(NotSupportedError, match="Nested Databricks transactions"):
+        await settle(mode, driver.begin())
+    assert driver.in_transaction
+
+    await settle(mode, driver.commit())
+    assert not driver.in_transaction
+
+    await settle(mode, driver.begin())
+    assert driver.in_transaction
+    await settle(mode, driver.rollback())
+    assert not driver.in_transaction
+
+    if mode == "sync":
+        with driver.transaction():
+            assert driver.in_transaction
+        assert not driver.in_transaction
+        with pytest.raises(RuntimeError, match="boom"), driver.transaction():
+            assert driver.in_transaction
+            raise RuntimeError("boom")
+        assert not driver.in_transaction
+    else:
+        async with driver.transaction():
+            assert driver.in_transaction
+        assert not driver.in_transaction
+        with pytest.raises(RuntimeError, match="boom"):
+            async with driver.transaction():
+                assert driver.in_transaction
+                raise RuntimeError("boom")
+        assert not driver.in_transaction
+
+    dml_sqls = [payload["sql"] for name, payload in fake.calls if name == "execute_dml"]
+    assert dml_sqls == [
+        "BEGIN TRANSACTION",
+        "COMMIT",
+        "BEGIN TRANSACTION",
+        "ROLLBACK",
+        "BEGIN TRANSACTION",
+        "COMMIT",
+        "BEGIN TRANSACTION",
+        "ROLLBACK",
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_close_rolls_back_active_transaction_cleanly(
+    mode: Literal["sync", "async"],
+) -> None:
+    """``close()`` rolls back any active transaction before closing the client and handles rollback errors."""
+    fake: Any = _FakeSyncClient(protocol="thrift") if mode == "sync" else _FakeAsyncClient(protocol="thrift")
+    cfg = _make_tx_config(protocol="auto", http_path="/sql/protocolv1/o/12345/0102-cluster")
+    driver: Any = SyncDatabricksDriver(cfg, client=fake) if mode == "sync" else AsyncDatabricksDriver(cfg, client=fake)
+
+    await settle(mode, driver.begin())
+    assert driver.in_transaction
+    await settle(mode, driver.close())
+
+    assert driver.closed
+    assert not driver.in_transaction
+    assert fake.close_count == 1
+    dml_sqls = [payload["sql"] for name, payload in fake.calls if name == "execute_dml"]
+    assert dml_sqls == ["BEGIN TRANSACTION", "ROLLBACK"]
+
+    with pytest.raises(InterfaceError, match="closed"):
+        await settle(mode, driver.begin())
+
+    failing_fake: Any = (
+        _FakeSyncClient(protocol="thrift", fail_on_sql={"ROLLBACK"})
+        if mode == "sync"
+        else _FakeAsyncClient(protocol="thrift", fail_on_sql={"ROLLBACK"})
+    )
+    failing_driver: Any = (
+        SyncDatabricksDriver(cfg, client=failing_fake)
+        if mode == "sync"
+        else AsyncDatabricksDriver(cfg, client=failing_fake)
+    )
+    await settle(mode, failing_driver.begin())
+    await settle(mode, failing_driver.close())
+    assert failing_driver.closed is True
+    assert failing_driver.in_transaction is False
+    assert failing_fake.close_count == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("protocol", "http_path", "client_protocol"),
+    [
+        ("rest", "/sql/1.0/warehouses/wh1", "rest"),
+        ("auto", "/sql/1.0/warehouses/wh1", "rest"),
+        ("rest", "/sql/1.0/warehouses/wh1", "thrift"),
+    ],
+)
+async def test_stateless_rest_mode_rejects_transactions_with_not_supported_error(
+    mode: Literal["sync", "async"],
+    protocol: Literal["auto", "rest", "thrift"],
+    http_path: str,
+    client_protocol: str,
+) -> None:
+    """Stateless REST mode raises ``NotSupportedError`` on ``begin()`` without starting a transaction."""
+    fake: Any = (
+        _FakeSyncClient(protocol=client_protocol) if mode == "sync" else _FakeAsyncClient(protocol=client_protocol)
+    )
+    cfg = _make_tx_config(protocol=protocol, http_path=http_path)
+    driver: Any = SyncDatabricksDriver(cfg, client=fake) if mode == "sync" else AsyncDatabricksDriver(cfg, client=fake)
+
+    with pytest.raises(NotSupportedError, match="stateless"):
+        await settle(mode, driver.begin())
+
+    assert driver.in_transaction is False
+    assert fake.calls == []
+    await settle(mode, driver.commit())
+    await settle(mode, driver.rollback())
+    assert fake.calls == []
+
+
+class _PipelineItem(msgspec.Struct, frozen=True):
+    """Schema projection model for Databricks pipeline ``select(..., schema_type=...)`` tests."""
+
+    id: int
+    name: str
+
+
+class _PolarsLikeFrame:
+    """Minimal duck-typed Polars DataFrame exposing ``to_dicts()`` without requiring polars."""
+
+    def __init__(self, rows: Sequence[dict[str, Any]]) -> None:
+        self._rows = list(rows)
+
+    def to_dicts(self) -> list[dict[str, Any]]:
+        """Return row dictionaries matching ``polars.DataFrame.to_dicts()``."""
+        return list(self._rows)
+
+
+def test_databricks_pipeline_package_exports_match_direct_imports() -> None:
+    """``SyncDatabricksPipeline`` and ``AsyncDatabricksPipeline`` resolve identically from package root."""
+    assert SyncDatabricksPipeline is DirectSyncDatabricksPipeline
+    assert AsyncDatabricksPipeline is DirectAsyncDatabricksPipeline
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_pipeline_queues_ordered_results_handles_empty_and_clears_on_failure(
+    mode: Literal["sync", "async"],
+) -> None:
+    """``pipeline()`` executes queued operations in FIFO order, handles empty pipelines, and clears ops on failure."""
+    fake: Any = (
+        _FakeSyncClient(protocol="rest", fail_on_sql={"DELETE FROM bad"})
+        if mode == "sync"
+        else _FakeAsyncClient(protocol="rest", fail_on_sql={"DELETE FROM bad"})
+    )
+    driver = _make_driver(mode, client=fake)
+
+    if mode == "sync":
+        with driver.pipeline() as empty_pipe:
+            assert empty_pipe.results() == []
+    else:
+        async with driver.pipeline() as empty_pipe:
+            assert await empty_pipe.results() == []
+    assert fake.calls == []
+
+    if mode == "sync":
+        with driver.pipeline() as pipe:
+            pipe.execute("INSERT INTO items VALUES (?)", [1])
+            pipe.select("SELECT id, name FROM items WHERE id = ?", [1], schema_type=_PipelineItem)
+            mid_results = pipe.results()
+            assert mid_results == [3, [_PipelineItem(id=1, name="alpha"), _PipelineItem(id=2, name="beta")]]
+            pipe.execute("UPDATE items SET name = ? WHERE id = ?", ["gamma", 1])
+    else:
+        async with driver.pipeline() as pipe:
+            pipe.execute("INSERT INTO items VALUES (?)", [1])
+            pipe.select("SELECT id, name FROM items WHERE id = ?", [1], schema_type=_PipelineItem)
+            mid_results = await pipe.results()
+            assert mid_results == [3, [_PipelineItem(id=1, name="alpha"), _PipelineItem(id=2, name="beta")]]
+            pipe.execute("UPDATE items SET name = ? WHERE id = ?", ["gamma", 1])
+
+    dml_and_queries = [(name, payload["sql"]) for name, payload in fake.calls]
+    assert dml_and_queries == [
+        ("execute_dml", "INSERT INTO items VALUES (?)"),
+        ("query", "SELECT id, name FROM items WHERE id = ?"),
+        ("execute_dml", "UPDATE items SET name = ? WHERE id = ?"),
+    ]
+
+    fake.calls.clear()
+    if mode == "sync":
+        with driver.pipeline() as fail_pipe:
+            fail_pipe.execute("INSERT INTO ok VALUES (?)", [1])
+            fail_pipe.execute("DELETE FROM bad")
+            fail_pipe.execute("INSERT INTO skipped VALUES (?)", [2])
+            with pytest.raises(RuntimeError, match="Simulated failure"):
+                fail_pipe.results()
+            assert fail_pipe.results() == []
+    else:
+        async with driver.pipeline() as fail_pipe:
+            fail_pipe.execute("INSERT INTO ok VALUES (?)", [1])
+            fail_pipe.execute("DELETE FROM bad")
+            fail_pipe.execute("INSERT INTO skipped VALUES (?)", [2])
+            with pytest.raises(RuntimeError, match="Simulated failure"):
+                await fail_pipe.results()
+            assert await fail_pipe.results() == []
+
+    assert [payload["sql"] for name, payload in fake.calls if name == "execute_dml"] == [
+        "INSERT INTO ok VALUES (?)",
+        "DELETE FROM bad",
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_pipeline_transaction_delegation_and_rest_mode_rejection(
+    mode: Literal["sync", "async"],
+) -> None:
+    """``pipeline(transaction=True)`` delegates to driver begin/commit/rollback in Thrift mode and rejects REST mode."""
+    rest_fake: Any = _FakeSyncClient(protocol="rest") if mode == "sync" else _FakeAsyncClient(protocol="rest")
+    rest_driver = _make_driver(mode, client=rest_fake)
+    if mode == "sync":
+        with pytest.raises(NotSupportedError, match="stateless"), rest_driver.pipeline(transaction=True) as pipe:
+            pipe.execute("INSERT INTO t VALUES (1)")
+    else:
+        with pytest.raises(NotSupportedError, match="stateless"):
+            async with rest_driver.pipeline(transaction=True) as pipe:
+                pipe.execute("INSERT INTO t VALUES (1)")
+    assert rest_fake.calls == []
+
+    thrift_fake: Any = _FakeSyncClient(protocol="thrift") if mode == "sync" else _FakeAsyncClient(protocol="thrift")
+    thrift_cfg = _make_tx_config(protocol="thrift")
+    thrift_driver: Any = (
+        SyncDatabricksDriver(thrift_cfg, client=thrift_fake)
+        if mode == "sync"
+        else AsyncDatabricksDriver(thrift_cfg, client=thrift_fake)
+    )
+
+    if mode == "sync":
+        with thrift_driver.pipeline(transaction=True) as pipe:
+            pipe.execute("INSERT INTO t VALUES (?)", [1])
+            assert thrift_driver.in_transaction
+        assert not thrift_driver.in_transaction
+        with pytest.raises(RuntimeError, match="boom"), thrift_driver.pipeline(transaction=True) as pipe:
+            pipe.execute("INSERT INTO t VALUES (?)", [2])
+            raise RuntimeError("boom")
+        assert not thrift_driver.in_transaction
+    else:
+        async with thrift_driver.pipeline(transaction=True) as pipe:
+            pipe.execute("INSERT INTO t VALUES (?)", [1])
+            assert thrift_driver.in_transaction
+        assert not thrift_driver.in_transaction
+        with pytest.raises(RuntimeError, match="boom"):
+            async with thrift_driver.pipeline(transaction=True) as pipe:
+                pipe.execute("INSERT INTO t VALUES (?)", [2])
+                raise RuntimeError("boom")
+        assert not thrift_driver.in_transaction
+
+    assert [payload["sql"] for name, payload in thrift_fake.calls if name == "execute_dml"] == [
+        "BEGIN TRANSACTION",
+        "INSERT INTO t VALUES (?)",
+        "COMMIT",
+        "BEGIN TRANSACTION",
+        "ROLLBACK",
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    "source_kind",
+    [
+        "arrow_cursor",
+        "pyarrow_table",
+        "pyarrow_record_batch",
+        "pyarrow_reader",
+        "arrow_ipc_bytes",
+        "polars_frame",
+        "dict_rows",
+        "tuple_rows",
+    ],
+)
+async def test_load_from_arrow_ingests_supported_sources_and_batches_inserts(
+    mode: Literal["sync", "async"],
+    source_kind: str,
+) -> None:
+    """``load_from_arrow`` accepts Arrow, Polars, IPC bytes, and row sequences and emits chunked parameterized inserts."""
+    fake: Any = _FakeSyncClient() if mode == "sync" else _FakeAsyncClient()
+    driver = _make_driver(mode, client=fake)
+
+    base_table = pa.table(
+        {
+            "id": pa.array([1, 2, 3], type=pa.int64()),
+            "name": pa.array(["alpha", "beta", "gamma"], type=pa.string()),
+        }
+    )
+    columns: tuple[str, ...] | None = None
+    if source_kind == "arrow_cursor":
+        data: Any = ArrowCursor.from_rows([(1, "alpha"), (2, "beta"), (3, "gamma")], columns=("id", "name"))
+    elif source_kind == "pyarrow_table":
+        data = base_table
+    elif source_kind == "pyarrow_record_batch":
+        data = base_table.to_batches()[0]
+    elif source_kind == "pyarrow_reader":
+        data = pa.RecordBatchReader.from_batches(base_table.schema, base_table.to_batches())
+    elif source_kind == "arrow_ipc_bytes":
+        sink = pa.BufferOutputStream()
+        with pa_ipc.new_stream(sink, base_table.schema) as writer:
+            writer.write_table(base_table)
+        data = sink.getvalue().to_pybytes()
+    elif source_kind == "polars_frame":
+        data = _PolarsLikeFrame(
+            [
+                {"id": 1, "name": "alpha"},
+                {"id": 2, "name": "beta"},
+                {"id": 3, "name": "gamma"},
+            ]
+        )
+    elif source_kind == "dict_rows":
+        data = [
+            {"id": 1, "name": "alpha"},
+            {"id": 2, "name": "beta"},
+            {"id": 3, "name": "gamma"},
+        ]
+    else:
+        data = [(1, "alpha"), (2, "beta"), (3, "gamma")]
+        columns = ("id", "name")
+
+    inserted = await settle(
+        mode,
+        driver.load_from_arrow(
+            "main.analytics.events",
+            data,
+            columns=columns,
+            catalog="main",
+            schema="analytics",
+            batch_size=2,
+        ),
+    )
+    assert inserted == 3
+    dml_calls = [payload for name, payload in fake.calls if name == "execute_dml"]
+    assert len(dml_calls) == 2
+    assert dml_calls[0]["sql"] == "INSERT INTO main.analytics.events (id, name) VALUES (?, ?), (?, ?)"
+    assert dml_calls[0]["catalog"] == "main"
+    assert dml_calls[0]["schema"] == "analytics"
+    assert decode_json(dml_calls[0]["parameters_json"]) == [
+        {"type": "BIGINT", "value": "1"},
+        {"type": "STRING", "value": "alpha"},
+        {"type": "BIGINT", "value": "2"},
+        {"type": "STRING", "value": "beta"},
+    ]
+    assert dml_calls[1]["sql"] == "INSERT INTO main.analytics.events (id, name) VALUES (?, ?)"
+    assert decode_json(dml_calls[1]["parameters_json"]) == [
+        {"type": "BIGINT", "value": "3"},
+        {"type": "STRING", "value": "gamma"},
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_load_from_arrow_handles_empty_sources_and_validates_identifiers(
+    mode: Literal["sync", "async"],
+) -> None:
+    """``load_from_arrow`` returns ``0`` for empty sources and rejects unsafe SQL identifiers before I/O."""
+    fake: Any = _FakeSyncClient() if mode == "sync" else _FakeAsyncClient()
+    driver = _make_driver(mode, client=fake)
+
+    empty_table = pa.table({"id": pa.array([], type=pa.int64()), "name": pa.array([], type=pa.string())})
+    empty_sources: list[Any] = [
+        [],
+        b"",
+        empty_table,
+        pa.RecordBatchReader.from_batches(empty_table.schema, []),
+        ArrowCursor(b"", rows=[], columns=("id", "name")),
+    ]
+    for source in empty_sources:
+        assert await settle(mode, driver.load_from_arrow("events", source)) == 0
+    assert fake.calls == []
+
+    with pytest.raises(ValueError, match="Invalid SQL identifier"):
+        await settle(mode, driver.load_from_arrow("events; DROP TABLE users", [(1,)], columns=("id",)))
+    with pytest.raises(ValueError, match="Invalid SQL identifier"):
+        await settle(mode, driver.load_from_arrow("events", [(1,)], columns=("bad-col",)))
+    with pytest.raises(ValueError, match="Invalid SQL identifier"):
+        await settle(mode, driver.load_from_arrow("events", [{"bad col": 1}]))
+    with pytest.raises(ValueError, match="Invalid SQL identifier"):
+        await settle(mode, driver.load_from_arrow("events", [(1,)], columns=("id",), catalog="bad.cat"))
+    assert fake.calls == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_load_from_arrow_stages_parquet_and_executes_copy_into(
+    mode: Literal["sync", "async"],
+    tmp_path: "Path",
+) -> None:
+    """``load_from_arrow(..., staging_uri=...)`` writes Parquet to staging storage and issues ``COPY INTO``."""
+    fake: Any = _FakeSyncClient() if mode == "sync" else _FakeAsyncClient()
+    driver = _make_driver(mode, client=fake)
+    table = pa.table({"id": pa.array([10, 20], type=pa.int64()), "name": pa.array(["x", "y"], type=pa.string())})
+
+    mem_store = SyncObjectStore("memory://")
+    mem_uri = "memory://stage-bucket/events.parquet"
+    inserted = await settle(
+        mode,
+        driver.load_from_arrow(
+            "main.default.events",
+            table,
+            staging_uri=mem_uri,
+            store=mem_store,
+            format_options={"mergeSchema": "true"},
+        ),
+    )
+    assert inserted == 2
+    staged_bytes = bytes(mem_store.get("stage-bucket/events.parquet"))
+    roundtrip = pq.read_table(pa.py_buffer(staged_bytes))
+    assert roundtrip.to_pydict() == {"id": [10, 20], "name": ["x", "y"]}
+
+    file_target = tmp_path / "staged.parquet"
+    file_uri = f"file://{file_target}"
+    inserted_file = await settle(
+        mode,
+        driver.load_from_arrow("events", table, staging_uri=file_uri),
+    )
+    assert inserted_file == 2
+    assert pq.read_table(file_target).to_pydict() == {"id": [10, 20], "name": ["x", "y"]}
+
+    dml_sqls = [payload["sql"] for name, payload in fake.calls if name == "execute_dml"]
+    assert dml_sqls == [
+        (
+            "COPY INTO main.default.events FROM 'memory://stage-bucket/events.parquet' "
+            "FILEFORMAT = PARQUET FORMAT_OPTIONS ('mergeSchema' = 'true')"
+        ),
+        f"COPY INTO events FROM '{file_uri}' FILEFORMAT = PARQUET",
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_load_from_arrow_closes_owned_staging_cursor_and_enables_gc(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``load_from_arrow`` enables GC on ``_PreparedDatabricksArrowLoad`` and closes only owned staging cursors."""
+    from vertebra.db.adapters.databricks import driver as databricks_driver_mod
+    from vertebra.db.arrow import ArrowCursor
+    from vertebra.db.staging import ObjectStoreStaging
+
+    assert databricks_driver_mod._PreparedDatabricksArrowLoad.__struct_config__.gc is True
+
+    fake: Any = _FakeSyncClient() if mode == "sync" else _FakeAsyncClient()
+    driver = _make_driver(mode, client=fake)
+    mem_store = SyncObjectStore("memory://")
+    mem_uri = "memory://stage-bucket/owned-close.parquet"
+
+    closed_cursors: list[ArrowCursor] = []
+    orig_close = ArrowCursor.close
+
+    def _tracking_close(self: ArrowCursor) -> bool:
+        closed_cursors.append(self)
+        return orig_close(self)
+
+    monkeypatch.setattr(ArrowCursor, "close", _tracking_close)
+
+    table = pa.table({"id": pa.array([1, 2], type=pa.int64())})
+    inserted = await settle(
+        mode,
+        driver.load_from_arrow("events", table, staging_uri=mem_uri, store=mem_store),
+    )
+    assert inserted == 2
+    assert len(closed_cursors) == 1
+    assert closed_cursors[0]._released is True
+
+    closed_cursors.clear()
+
+    def _fail_write_sync(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("staging failure")
+
+    async def _fail_write_async(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("staging failure")
+
+    monkeypatch.setattr(ObjectStoreStaging, "write_cursor_sync", _fail_write_sync)
+    monkeypatch.setattr(ObjectStoreStaging, "write_cursor_async", _fail_write_async)
+
+    with pytest.raises(RuntimeError, match="staging failure"):
+        await settle(
+            mode,
+            driver.load_from_arrow("events", [(3,), (4,)], columns=("id",), staging_uri=mem_uri, store=mem_store),
+        )
+    assert len(closed_cursors) == 1
+    assert closed_cursors[0]._released is True
+
+    monkeypatch.undo()
+    monkeypatch.setattr(ArrowCursor, "close", _tracking_close)
+    closed_cursors.clear()
+
+    caller_cursor = ArrowCursor.from_rows([(5,)], columns=("id",), threshold_rows=1)
+    try:
+        inserted_caller = await settle(
+            mode,
+            driver.load_from_arrow("events", caller_cursor, staging_uri=mem_uri, store=mem_store),
+        )
+        assert inserted_caller == 1
+        assert closed_cursors == []
+        assert caller_cursor._released is False
+    finally:
+        orig_close(caller_cursor)

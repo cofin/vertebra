@@ -26,6 +26,7 @@ from vertebra.extensions.sqlspec.adapters.postgres._typing import (
     PostgresPoolParams,
     PostgresSyncConnectionContext,
     PostgresSyncSessionContext,
+    _normalize_session_reset_statement,
 )
 from vertebra.extensions.sqlspec.adapters.postgres.driver import PostgresAsyncDriver, PostgresSyncDriver
 from vertebra.extensions.sqlspec.adapters.postgres.events import (
@@ -507,6 +508,13 @@ class _PostgresConfigMixin(_AdapterLifecycleMixin):
         merged_conn.update(kwargs)
 
         features_dict = dict(driver_features) if driver_features is not None else None
+        if features_dict is not None:
+            if "session_reset_statement" in features_dict:
+                features_dict["session_reset_statement"] = _normalize_session_reset_statement(
+                    features_dict["session_reset_statement"]
+                )
+            elif features_dict.get("reset_session_on_release"):
+                features_dict["session_reset_statement"] = "RESET ALL"
         if isinstance(config, PostgreSQLConfig):
             cfg_updates = dict(kwargs)
             if features_dict is not None:

@@ -1,8 +1,9 @@
 """Streaming Ollama adapter using the native NDJSON chat API."""
 
 import secrets
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import aclosing
+from copy import deepcopy
 from functools import partial
 from typing import Any, Literal
 
@@ -13,7 +14,7 @@ from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import ProviderTransport, stream_batches
 from vertebra.agent.providers._stream import BatchStreamMixin
-from vertebra.agent.providers.chat import scoped_replay, tool_result_content, tool_schema
+from vertebra.agent.providers.chat import context_generation_options, scoped_replay, tool_result_content, tool_schema
 from vertebra.agent.runtime import ModelDelta
 
 __all__ = ("OllamaProvider",)
@@ -33,6 +34,7 @@ class OllamaProvider(BatchStreamMixin):
         api_key: str | None = None,
         client: AsyncHttpClient | None = None,
         think: bool | Literal["low", "medium", "high"] | None = None,
+        options: Mapping[str, Any] | None = None,
         replay_scope: str | None = None,
     ) -> None:
         self.model = model
@@ -42,6 +44,7 @@ class OllamaProvider(BatchStreamMixin):
         scope = replay_scope if replay_scope is not None else (secrets.token_hex(8) if client is not None else "")
         self.replay_key = f"ollama:chat:{self.url}:{scope}"
         self._think = think
+        self._options = deepcopy(dict(options or {}))
         self._transport = ProviderTransport(client)
         self._history_memo = WireHistoryMemo()
 
@@ -59,6 +62,23 @@ class OllamaProvider(BatchStreamMixin):
             "messages": self._history(messages, system_instruction),
             "stream": True,
         }
+        request_options = deepcopy(self._options)
+        if (generation := context_generation_options(context)) is not None:
+            if generation.temperature is not None:
+                request_options["temperature"] = generation.temperature
+            if generation.max_tokens is not None:
+                request_options["num_predict"] = generation.max_tokens
+            if generation.top_p is not None:
+                request_options["top_p"] = generation.top_p
+            if generation.top_k is not None:
+                request_options["top_k"] = generation.top_k
+            if generation.stop_sequences is not None:
+                if generation.stop_sequences:
+                    request_options["stop"] = list(generation.stop_sequences)
+                else:
+                    request_options.pop("stop", None)
+        if request_options:
+            payload["options"] = request_options
         if self._think is not None:
             payload["think"] = self._think
         if tools:

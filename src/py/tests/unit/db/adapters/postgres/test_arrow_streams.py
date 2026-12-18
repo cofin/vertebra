@@ -2516,3 +2516,84 @@ def test_native_arrow_cursor_c_stream_errors() -> None:
             corrupt_cursor.__arrow_c_stream__()
     finally:
         corrupt_cursor.release()
+
+
+@pytest.mark.parametrize("tz_name", ("UTC", "America/New_York", "+05:30"))
+@pytest.mark.parametrize("batch_mode", ("all_null", "empty_and_data"))
+def test_arrow_cursor_timezone_decimal_u32_and_large_view_schema_roundtrip(
+    tz_name: str,
+    batch_mode: str,
+) -> None:
+    """Verify ArrowCursor SHM/IPC round-trip preserves timezone metadata, Decimal128/256 precision, UInt32, Large/View types, and nullable=True across all-NULL and empty batches."""
+    schema = pa.schema(
+        [
+            pa.field("tstz", pa.timestamp("us", tz=tz_name), nullable=True),
+            pa.field("ts_naive", pa.timestamp("us", tz=None), nullable=True),
+            pa.field("tod", pa.time64("us"), nullable=True),
+            pa.field("num_d128", pa.decimal128(18, 4), nullable=True),
+            pa.field("num_d256", pa.decimal256(42, 3), nullable=True),
+            pa.field("oid_col", pa.uint32(), nullable=True),
+            pa.field("txt_large", pa.list_(pa.large_string()), nullable=True),
+            pa.field("bin_view", pa.large_list(pa.binary_view()), nullable=True),
+        ]
+    )
+    if batch_mode == "all_null":
+        batches = [
+            pa.RecordBatch.from_arrays(
+                [pa.array([None, None], type=field.type) for field in schema],
+                schema=schema,
+            )
+        ]
+        expected_len = 2
+    else:
+        dt_utc = datetime.datetime(2026, 5, 1, 12, 30, 45, 123456, tzinfo=datetime.UTC)
+        dt_naive = datetime.datetime(2026, 5, 1, 12, 30, 45, 654321)
+        batches = [
+            pa.RecordBatch.from_pylist([], schema=schema),
+            pa.record_batch(
+                {
+                    "tstz": pa.array([dt_utc, None], type=pa.timestamp("us", tz=tz_name)),
+                    "ts_naive": pa.array([dt_naive, None], type=pa.timestamp("us", tz=None)),
+                    "tod": pa.array([datetime.time(14, 30, 5, 123456), None], type=pa.time64("us")),
+                    "num_d128": pa.array(
+                        [decimal.Decimal("12.3450"), None],
+                        type=pa.decimal128(18, 4),
+                    ),
+                    "num_d256": pa.array(
+                        [decimal.Decimal("12345678901234567890.125"), None],
+                        type=pa.decimal256(42, 3),
+                    ),
+                    "oid_col": pa.array([4_294_967_295, None], type=pa.uint32()),
+                    "txt_large": pa.array([["alpha", None], []], type=pa.list_(pa.large_string())),
+                    "bin_view": pa.array([[b"\x00\x01"], []], type=pa.large_list(pa.binary_view())),
+                },
+                schema=schema,
+            ),
+        ]
+        expected_len = 2
+
+    payload = _serialize_ipc_stream(batches, schema)
+    shm_name = f"vtb-t03-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    native_cursor = NativeArrowCursor.write_ipc_to_shm(shm_name, payload, expected_len)
+    try:
+        wrapper = ArrowCursor(native_cursor)
+        roundtrip_table = wrapper.to_arrow_table()
+        assert roundtrip_table.schema.equals(schema, check_metadata=True)
+        for field in roundtrip_table.schema:
+            assert field.nullable is True
+        assert roundtrip_table.schema.field("tstz").type == pa.timestamp("us", tz=tz_name)
+        assert roundtrip_table.schema.field("ts_naive").type == pa.timestamp("us", tz=None)
+        assert roundtrip_table.schema.field("num_d128").type == pa.decimal128(18, 4)
+        assert roundtrip_table.schema.field("num_d256").type == pa.decimal256(42, 3)
+        assert roundtrip_table.num_rows == expected_len
+        if batch_mode == "all_null":
+            assert all(val is None for row in roundtrip_table.to_pylist() for val in row.values())
+        else:
+            row0 = roundtrip_table.to_pylist()[0]
+            assert row0["oid_col"] == 4_294_967_295
+            assert row0["num_d128"] == decimal.Decimal("12.3450")
+            assert row0["num_d256"] == decimal.Decimal("12345678901234567890.125")
+            assert row0["txt_large"] == ["alpha", None]
+            assert row0["bin_view"] == [b"\x00\x01"]
+    finally:
+        native_cursor.release()

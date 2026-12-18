@@ -74,10 +74,11 @@ impl BigQueryParamValue {
                 "rangeElementType": { "type": elem_type }
             }),
             Self::Array { elem_type, values } => {
-                let array_type = if let Some(first @ Self::Struct { .. }) = values.first() {
-                    first.to_parameter_type_json()
-                } else {
-                    json!({ "type": elem_type })
+                let array_type = match values.first() {
+                    Some(
+                        first @ (Self::Struct { .. } | Self::Range { .. } | Self::Array { .. }),
+                    ) => first.to_parameter_type_json(),
+                    _ => json!({ "type": elem_type }),
                 };
                 json!({
                     "type": "ARRAY",
@@ -179,9 +180,32 @@ impl BigQueryParamValue {
                 "BOOL" | "BOOLEAN" => {
                     let b = match raw_val {
                         Value::Bool(b) => *b,
-                        Value::String(s) => s.eq_ignore_ascii_case("true") || s == "1",
-                        Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
-                        _ => false,
+                        Value::String(s) => {
+                            let trimmed = s.trim();
+                            if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+                                true
+                            } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
+                                false
+                            } else {
+                                return Err(BigQueryError::InvalidArgument(format!(
+                                    "invalid BOOL parameter string: {s:?}"
+                                )));
+                            }
+                        }
+                        Value::Number(n) => match n.as_i64() {
+                            Some(0) => false,
+                            Some(1) => true,
+                            _ => {
+                                return Err(BigQueryError::InvalidArgument(format!(
+                                    "invalid BOOL numeric parameter: {n}"
+                                )));
+                            }
+                        },
+                        other => {
+                            return Err(BigQueryError::InvalidArgument(format!(
+                                "invalid BOOL parameter: {other}"
+                            )));
+                        }
                     };
                     Ok(Self::Bool(b))
                 }
@@ -221,11 +245,19 @@ impl BigQueryParamValue {
                 "BIGNUMERIC" => Ok(Self::BigNumeric(value_to_string(raw_val))),
                 "STRING" => Ok(Self::String(value_to_string(raw_val))),
                 "BYTES" => {
-                    let s = raw_val.as_str().unwrap_or("");
+                    let s = raw_val.as_str().ok_or_else(|| {
+                        BigQueryError::InvalidArgument(format!(
+                            "invalid BYTES parameter: expected base64 string, got {raw_val}"
+                        ))
+                    })?;
                     let decoded = BASE64_STD
                         .decode(s)
                         .or_else(|_| BASE64_NO_PAD.decode(s))
-                        .unwrap_or_else(|_| s.as_bytes().to_vec());
+                        .map_err(|e| {
+                            BigQueryError::InvalidArgument(format!(
+                                "invalid base64 BYTES parameter: {e}"
+                            ))
+                        })?;
                     Ok(Self::Bytes(decoded))
                 }
                 "DATE" => Ok(Self::Date(value_to_string(raw_val))),
@@ -428,6 +460,208 @@ impl BigQueryQueryParameter {
     }
 }
 
+fn parse_range_endpoint(endpoint: Option<&Value>) -> Result<Option<String>, BigQueryError> {
+    let Some(val) = endpoint else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    if let Some(obj) = val.as_object() {
+        if obj.is_empty() {
+            return Ok(None);
+        }
+        return match obj.get("value") {
+            Some(v) if v.is_null() => Ok(None),
+            Some(v) => Ok(Some(value_to_string(v))),
+            None => Err(BigQueryError::InvalidArgument(format!(
+                "invalid RANGE endpoint object: {val}"
+            ))),
+        };
+    }
+    Ok(Some(value_to_string(val)))
+}
+
+fn parse_range_literal(raw: &str) -> Result<(Option<String>, Option<String>), BigQueryError> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or_else(|| {
+            BigQueryError::InvalidArgument(format!("invalid RANGE literal string: {raw:?}"))
+        })?;
+    let (left, right) = inner.split_once(',').ok_or_else(|| {
+        BigQueryError::InvalidArgument(format!("invalid RANGE literal string: {raw:?}"))
+    })?;
+    let parse_bound = |part: &str| {
+        let p = part.trim();
+        if p.is_empty() || p.eq_ignore_ascii_case("UNBOUNDED") {
+            None
+        } else {
+            Some(p.to_string())
+        }
+    };
+    Ok((parse_bound(left), parse_bound(right)))
+}
+
+fn parse_rest_parameter_value(
+    param_type: &Value,
+    param_value: &Value,
+) -> Result<BigQueryParamValue, BigQueryError> {
+    let ptype = param_type
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("STRING")
+        .to_ascii_uppercase();
+
+    if param_value.is_null() {
+        return Ok(BigQueryParamValue::Null(ptype));
+    }
+
+    if let Some(obj) = param_value.as_object()
+        && obj.is_empty()
+    {
+        return Ok(BigQueryParamValue::Null(ptype));
+    }
+
+    match ptype.as_str() {
+        "ARRAY" => {
+            let default_elem = json!({ "type": "STRING" });
+            let array_type = param_type.get("arrayType").unwrap_or(&default_elem);
+            let elem_type = array_type
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("STRING")
+                .to_ascii_uppercase();
+            let raw_items = param_value
+                .get("arrayValues")
+                .or_else(|| param_value.get("values"))
+                .or_else(|| param_value.get("value"));
+            let Some(items_val) = raw_items else {
+                return Err(BigQueryError::InvalidArgument(format!(
+                    "ARRAY parameterValue must contain 'arrayValues': {param_value}"
+                )));
+            };
+            if items_val.is_null() {
+                return Ok(BigQueryParamValue::Null("ARRAY".to_string()));
+            }
+            let items = items_val.as_array().ok_or_else(|| {
+                BigQueryError::InvalidArgument(format!(
+                    "ARRAY parameterValue.arrayValues must be a JSON array: {items_val}"
+                ))
+            })?;
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(parse_rest_parameter_value(array_type, item)?);
+            }
+            Ok(BigQueryParamValue::Array { elem_type, values })
+        }
+        "STRUCT" | "RECORD" => {
+            let sv_val = param_value
+                .get("structValues")
+                .or_else(|| param_value.get("fields"))
+                .ok_or_else(|| {
+                    BigQueryError::InvalidArgument(format!(
+                        "STRUCT parameterValue must contain 'structValues': {param_value}"
+                    ))
+                })?;
+            if sv_val.is_null() {
+                return Ok(BigQueryParamValue::Null("STRUCT".to_string()));
+            }
+            let sv_map = sv_val.as_object().ok_or_else(|| {
+                BigQueryError::InvalidArgument(format!(
+                    "STRUCT parameterValue.structValues must be a JSON object: {sv_val}"
+                ))
+            })?;
+            let mut fields = Vec::new();
+            if let Some(struct_types) = param_type.get("structTypes").and_then(Value::as_array) {
+                fields.reserve(struct_types.len());
+                for st in struct_types {
+                    let fname = st.get("name").and_then(Value::as_str).ok_or_else(|| {
+                        BigQueryError::InvalidArgument(format!(
+                            "STRUCT structTypes entry missing 'name': {st}"
+                        ))
+                    })?;
+                    let raw_ftype = st.get("type").unwrap_or(&Value::Null);
+                    let owned_ftype;
+                    let ftype = if let Some(s) = raw_ftype.as_str() {
+                        owned_ftype = json!({ "type": s });
+                        &owned_ftype
+                    } else {
+                        raw_ftype
+                    };
+                    let fval = sv_map.get(fname).unwrap_or(&Value::Null);
+                    fields.push((fname.to_string(), parse_rest_parameter_value(ftype, fval)?));
+                }
+            } else {
+                fields.reserve(sv_map.len());
+                for (fname, fval) in sv_map {
+                    let parsed = if fval
+                        .as_object()
+                        .is_some_and(|m| m.contains_key("value") || m.is_empty())
+                    {
+                        parse_rest_parameter_value(&json!({ "type": "STRING" }), fval)?
+                    } else {
+                        BigQueryParamValue::from_json_descriptor(fval)?
+                    };
+                    fields.push((fname.clone(), parsed));
+                }
+            }
+            Ok(BigQueryParamValue::Struct { fields })
+        }
+        "RANGE" => {
+            let elem_type = param_type
+                .get("rangeElementType")
+                .and_then(|t| t.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("DATE")
+                .to_ascii_uppercase();
+            if let Some(rv) = param_value.get("rangeValue") {
+                if rv.is_null() {
+                    return Ok(BigQueryParamValue::Null("RANGE".to_string()));
+                }
+                let rv_obj = rv.as_object().ok_or_else(|| {
+                    BigQueryError::InvalidArgument(format!(
+                        "RANGE parameterValue.rangeValue must be a JSON object: {rv}"
+                    ))
+                })?;
+                let start = parse_range_endpoint(rv_obj.get("start"))?;
+                let end = parse_range_endpoint(rv_obj.get("end"))?;
+                Ok(BigQueryParamValue::Range {
+                    elem_type,
+                    start,
+                    end,
+                })
+            } else if let Some(raw) = param_value.get("value").and_then(Value::as_str) {
+                let (start, end) = parse_range_literal(raw)?;
+                Ok(BigQueryParamValue::Range {
+                    elem_type,
+                    start,
+                    end,
+                })
+            } else {
+                Err(BigQueryError::InvalidArgument(format!(
+                    "RANGE parameterValue must contain 'rangeValue' or 'value': {param_value}"
+                )))
+            }
+        }
+        _ => {
+            if let Some(v) = param_value.get("value") {
+                if v.is_null() {
+                    Ok(BigQueryParamValue::Null(ptype))
+                } else {
+                    BigQueryParamValue::from_json_descriptor(&json!({
+                        "type": ptype,
+                        "value": v
+                    }))
+                }
+            } else {
+                Ok(BigQueryParamValue::Null(ptype))
+            }
+        }
+    }
+}
+
 /// Parse a JSON string of query parameters into `Vec<BigQueryQueryParameter>`.
 pub fn parse_query_parameters_json(
     params_json: Option<&str>,
@@ -453,20 +687,9 @@ pub fn parse_query_parameters_json(
                         .get("name")
                         .and_then(Value::as_str)
                         .map(|s| s.strip_prefix('@').unwrap_or(s).to_string());
-                    let ptype = obj
-                        .get("parameterType")
-                        .and_then(|t| t.get("type"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("STRING");
+                    let ptype_obj = obj.get("parameterType").unwrap_or(&Value::Null);
                     let pval = obj.get("parameterValue").unwrap_or(&Value::Null);
-                    let val = if let Some(v) = pval.get("value") {
-                        BigQueryParamValue::from_json_descriptor(&json!({
-                            "type": ptype,
-                            "value": v
-                        }))?
-                    } else {
-                        BigQueryParamValue::Null(ptype.to_string())
-                    };
+                    let val = parse_rest_parameter_value(ptype_obj, pval)?;
                     out.push(BigQueryQueryParameter { name, value: val });
                 } else if let Some(obj) = item.as_object()
                     && obj.contains_key("type")
@@ -487,7 +710,15 @@ pub fn parse_query_parameters_json(
         Value::Object(map) => {
             let mut out = Vec::with_capacity(map.len());
             for (k, v) in &map {
-                let val = BigQueryParamValue::from_json_descriptor(v)?;
+                let val = if let Some(obj) = v.as_object()
+                    && (obj.contains_key("parameterType") || obj.contains_key("parameterValue"))
+                {
+                    let ptype_obj = obj.get("parameterType").unwrap_or(&Value::Null);
+                    let pval = obj.get("parameterValue").unwrap_or(&Value::Null);
+                    parse_rest_parameter_value(ptype_obj, pval)?
+                } else {
+                    BigQueryParamValue::from_json_descriptor(v)?
+                };
                 out.push(BigQueryQueryParameter::named(k.clone(), val));
             }
             Ok(out)
@@ -634,12 +865,14 @@ pub enum BigQueryArrowCompression {
 
 impl BigQueryArrowCompression {
     /// Parse an optional compression codec name (`LZ4_FRAME`, `ZSTD`, `UNSPECIFIED`).
-    pub fn from_str_opt(val: Option<&str>) -> Self {
+    pub fn from_str_opt(val: Option<&str>) -> Result<Self, BigQueryError> {
         match val.unwrap_or("").trim().to_ascii_uppercase().as_str() {
-            "LZ4_FRAME" | "LZ4" => Self::Lz4Frame,
-            "ZSTD" => Self::Zstd,
-            "UNSPECIFIED" | "NONE" | "" => Self::Unspecified,
-            _ => Self::Lz4Frame,
+            "LZ4_FRAME" | "LZ4" => Ok(Self::Lz4Frame),
+            "ZSTD" => Ok(Self::Zstd),
+            "UNSPECIFIED" | "NONE" | "" => Ok(Self::Unspecified),
+            other => Err(BigQueryError::InvalidArgument(format!(
+                "unsupported BigQuery Arrow compression codec: {other}"
+            ))),
         }
     }
 }
@@ -800,7 +1033,7 @@ pub(crate) fn decode_single_query_response(
     if let Some(raw_rows) = resp.get("rows").and_then(Value::as_array) {
         rows.reserve(raw_rows.len());
         for raw_row in raw_rows {
-            rows.push(decode_table_row(raw_row, &schema));
+            rows.push(decode_table_row(raw_row, &schema)?);
         }
     }
 
@@ -867,39 +1100,48 @@ pub(crate) fn decode_single_query_response(
 pub(crate) fn decode_table_row(
     row_val: &Value,
     schema: &[BigQueryFieldSchema],
-) -> Vec<BigQueryCellValue> {
+) -> Result<Vec<BigQueryCellValue>, BigQueryError> {
     let Some(cells) = row_val.get("f").and_then(Value::as_array) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut decoded = Vec::with_capacity(cells.len());
     for (idx, cell) in cells.iter().enumerate() {
         let v = cell.get("v").unwrap_or(&Value::Null);
         if let Some(field_schema) = schema.get(idx) {
-            decoded.push(decode_cell_value(v, field_schema));
+            decoded.push(decode_cell_value(v, field_schema)?);
         } else {
             decoded.push(decode_untyped_cell(v));
         }
     }
-    decoded
+    Ok(decoded)
 }
 
-pub(crate) fn decode_cell_value(v: &Value, field: &BigQueryFieldSchema) -> BigQueryCellValue {
+pub(crate) fn decode_cell_value(
+    v: &Value,
+    field: &BigQueryFieldSchema,
+) -> Result<BigQueryCellValue, BigQueryError> {
     if field.mode.eq_ignore_ascii_case("REPEATED") {
-        let Some(arr) = v.as_array() else {
-            return BigQueryCellValue::Array(Vec::new());
-        };
+        if v.is_null() {
+            return Ok(BigQueryCellValue::Array(Vec::new()));
+        }
+        let arr = v.as_array().ok_or_else(|| {
+            BigQueryError::InvalidArgument(format!(
+                "expected JSON array for REPEATED field '{}', got: {v}",
+                field.name
+            ))
+        })?;
         let mut scalar_field = field.clone();
         scalar_field.mode = "NULLABLE".to_string();
         let mut items = Vec::with_capacity(arr.len());
         for item in arr {
             let inner = item.get("v").unwrap_or(item);
-            items.push(decode_cell_value(inner, &scalar_field));
+            items.push(decode_cell_value(inner, &scalar_field)?);
         }
-        return BigQueryCellValue::Array(items);
+        return Ok(BigQueryCellValue::Array(items));
     }
 
     if v.is_null() {
-        return BigQueryCellValue::Null;
+        return Ok(BigQueryCellValue::Null);
     }
 
     match field.field_type.as_str() {
@@ -911,47 +1153,113 @@ pub(crate) fn decode_cell_value(v: &Value, field: &BigQueryFieldSchema) -> BigQu
                         .get(idx)
                         .and_then(|c| c.get("v"))
                         .unwrap_or(&Value::Null);
-                    fields_out.push((sub_field.name.clone(), decode_cell_value(sub_v, sub_field)));
+                    fields_out.push((sub_field.name.clone(), decode_cell_value(sub_v, sub_field)?));
                 }
+                Ok(BigQueryCellValue::Struct(fields_out))
             } else if let Some(obj) = v.as_object() {
                 for sub_field in &field.fields {
                     let sub_v = obj.get(&sub_field.name).unwrap_or(&Value::Null);
-                    fields_out.push((sub_field.name.clone(), decode_cell_value(sub_v, sub_field)));
+                    fields_out.push((sub_field.name.clone(), decode_cell_value(sub_v, sub_field)?));
                 }
+                Ok(BigQueryCellValue::Struct(fields_out))
+            } else {
+                Err(BigQueryError::InvalidArgument(format!(
+                    "expected STRUCT/RECORD object for field '{}', got: {v}",
+                    field.name
+                )))
             }
-            BigQueryCellValue::Struct(fields_out)
         }
         "BOOL" | "BOOLEAN" => match v {
-            Value::Bool(b) => BigQueryCellValue::Bool(*b),
-            Value::String(s) => BigQueryCellValue::Bool(s.eq_ignore_ascii_case("true") || s == "1"),
-            Value::Number(n) => BigQueryCellValue::Bool(n.as_i64().unwrap_or(0) != 0),
-            _ => BigQueryCellValue::Bool(false),
+            Value::Bool(b) => Ok(BigQueryCellValue::Bool(*b)),
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+                    Ok(BigQueryCellValue::Bool(true))
+                } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
+                    Ok(BigQueryCellValue::Bool(false))
+                } else {
+                    Err(BigQueryError::InvalidArgument(format!(
+                        "invalid BOOL cell value for field '{}': {s:?}",
+                        field.name
+                    )))
+                }
+            }
+            Value::Number(n) => match n.as_i64() {
+                Some(0) => Ok(BigQueryCellValue::Bool(false)),
+                Some(1) => Ok(BigQueryCellValue::Bool(true)),
+                _ => Err(BigQueryError::InvalidArgument(format!(
+                    "invalid BOOL numeric cell value for field '{}': {n}",
+                    field.name
+                ))),
+            },
+            other => Err(BigQueryError::InvalidArgument(format!(
+                "invalid BOOL cell value for field '{}': {other}",
+                field.name
+            ))),
         },
         "INT64" | "INTEGER" => match v {
-            Value::Number(n) => BigQueryCellValue::Int64(n.as_i64().unwrap_or(0)),
+            Value::Number(n) => n.as_i64().map(BigQueryCellValue::Int64).ok_or_else(|| {
+                BigQueryError::InvalidArgument(format!(
+                    "invalid INT64 numeric cell value for field '{}': {n}",
+                    field.name
+                ))
+            }),
             Value::String(s) => s
+                .trim()
                 .parse::<i64>()
                 .map(BigQueryCellValue::Int64)
-                .unwrap_or_else(|_| BigQueryCellValue::String(s.clone())),
-            other => BigQueryCellValue::String(other.to_string()),
+                .map_err(|e| {
+                    BigQueryError::InvalidArgument(format!(
+                        "invalid INT64 cell value for field '{}' ({s:?}): {e}",
+                        field.name
+                    ))
+                }),
+            other => Err(BigQueryError::InvalidArgument(format!(
+                "invalid INT64 cell value for field '{}': {other}",
+                field.name
+            ))),
         },
         "FLOAT64" | "FLOAT" => match v {
-            Value::Number(n) => BigQueryCellValue::Float64(n.as_f64().unwrap_or(0.0)),
+            Value::Number(n) => n.as_f64().map(BigQueryCellValue::Float64).ok_or_else(|| {
+                BigQueryError::InvalidArgument(format!(
+                    "invalid FLOAT64 numeric cell value for field '{}': {n}",
+                    field.name
+                ))
+            }),
             Value::String(s) => s
+                .trim()
                 .parse::<f64>()
                 .map(BigQueryCellValue::Float64)
-                .unwrap_or_else(|_| BigQueryCellValue::String(s.clone())),
-            other => BigQueryCellValue::String(other.to_string()),
+                .map_err(|e| {
+                    BigQueryError::InvalidArgument(format!(
+                        "invalid FLOAT64 cell value for field '{}' ({s:?}): {e}",
+                        field.name
+                    ))
+                }),
+            other => Err(BigQueryError::InvalidArgument(format!(
+                "invalid FLOAT64 cell value for field '{}': {other}",
+                field.name
+            ))),
         },
         "BYTES" => {
-            let raw = v.as_str().unwrap_or("");
+            let raw = v.as_str().ok_or_else(|| {
+                BigQueryError::InvalidArgument(format!(
+                    "invalid BYTES cell value for field '{}': expected base64 string, got {v}",
+                    field.name
+                ))
+            })?;
             let bytes = BASE64_STD
                 .decode(raw)
                 .or_else(|_| BASE64_NO_PAD.decode(raw))
-                .unwrap_or_else(|_| raw.as_bytes().to_vec());
-            BigQueryCellValue::Bytes(bytes)
+                .map_err(|e| {
+                    BigQueryError::InvalidArgument(format!(
+                        "invalid base64 BYTES cell value for field '{}': {e}",
+                        field.name
+                    ))
+                })?;
+            Ok(BigQueryCellValue::Bytes(bytes))
         }
-        "TIMESTAMP" => match v {
+        "TIMESTAMP" => Ok(match v {
             Value::Number(n) => {
                 if let Some(i) = n.as_i64() {
                     BigQueryCellValue::Int64(i)
@@ -971,12 +1279,12 @@ pub(crate) fn decode_cell_value(v: &Value, field: &BigQueryFieldSchema) -> BigQu
                 }
             }
             other => BigQueryCellValue::String(other.to_string()),
-        },
-        "JSON" => match v {
+        }),
+        "JSON" => Ok(match v {
             Value::String(s) => BigQueryCellValue::Json(s.clone()),
             other => BigQueryCellValue::Json(serde_json::to_string(other).unwrap_or_default()),
-        },
-        _ => BigQueryCellValue::String(value_to_string(v)),
+        }),
+        _ => Ok(BigQueryCellValue::String(value_to_string(v))),
     }
 }
 
@@ -1015,16 +1323,22 @@ pub fn requires_jobs_insert_sql(sql: &str) -> bool {
     {
         return true;
     }
-    if upper.starts_with("BEGIN")
-        && !upper.starts_with("BEGIN TRANSACTION")
+    if let Some(rest) = upper.strip_prefix("BEGIN TRANSACTION")
+        && rest
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || c == ';')
+    {
+        if let Some((_, after_semi)) = rest.split_once(';') {
+            return !after_semi.trim().is_empty();
+        }
+        return false;
+    }
+    upper.starts_with("BEGIN")
         && upper != "BEGIN"
         && upper != "BEGIN;"
         && upper.contains(';')
         && (upper.ends_with("END") || upper.ends_with("END;"))
-    {
-        return true;
-    }
-    false
 }
 
 #[cfg(test)]
@@ -1050,5 +1364,202 @@ mod tests {
         ));
         assert!(!requires_jobs_insert_sql("SELECT 1"));
         assert!(!requires_jobs_insert_sql("BEGIN TRANSACTION"));
+        assert!(!requires_jobs_insert_sql("BEGIN TRANSACTION;"));
+        assert!(requires_jobs_insert_sql(
+            "BEGIN TRANSACTION; INSERT INTO ds.t VALUES (1); COMMIT TRANSACTION;"
+        ));
+        assert!(requires_jobs_insert_sql(
+            "BEGIN DECLARE x INT64 DEFAULT 1; SELECT x; END;"
+        ));
+    }
+
+    #[test]
+    fn arrow_compression_from_str_opt_rejects_unknown_codec() {
+        assert_eq!(
+            BigQueryArrowCompression::from_str_opt(Some("LZ4_FRAME")).unwrap(),
+            BigQueryArrowCompression::Lz4Frame
+        );
+        assert_eq!(
+            BigQueryArrowCompression::from_str_opt(Some("zstd")).unwrap(),
+            BigQueryArrowCompression::Zstd
+        );
+        assert_eq!(
+            BigQueryArrowCompression::from_str_opt(None).unwrap(),
+            BigQueryArrowCompression::Unspecified
+        );
+        let err = BigQueryArrowCompression::from_str_opt(Some("SNAPPY")).unwrap_err();
+        assert!(matches!(err, BigQueryError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn decode_cell_value_rejects_malformed_scalar_cells() {
+        let bool_field = BigQueryFieldSchema {
+            name: "flag".to_string(),
+            field_type: "BOOL".to_string(),
+            mode: "NULLABLE".to_string(),
+            fields: vec![],
+        };
+        assert_eq!(
+            decode_cell_value(&json!("true"), &bool_field).unwrap(),
+            BigQueryCellValue::Bool(true)
+        );
+        assert_eq!(
+            decode_cell_value(&json!("0"), &bool_field).unwrap(),
+            BigQueryCellValue::Bool(false)
+        );
+        assert!(matches!(
+            decode_cell_value(&json!("maybe"), &bool_field),
+            Err(BigQueryError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            decode_cell_value(&json!([]), &bool_field),
+            Err(BigQueryError::InvalidArgument(_))
+        ));
+
+        let int_field = BigQueryFieldSchema {
+            name: "cnt".to_string(),
+            field_type: "INT64".to_string(),
+            mode: "NULLABLE".to_string(),
+            fields: vec![],
+        };
+        assert_eq!(
+            decode_cell_value(&json!("42"), &int_field).unwrap(),
+            BigQueryCellValue::Int64(42)
+        );
+        assert!(matches!(
+            decode_cell_value(&json!("not-an-int"), &int_field),
+            Err(BigQueryError::InvalidArgument(_))
+        ));
+
+        let float_field = BigQueryFieldSchema {
+            name: "score".to_string(),
+            field_type: "FLOAT64".to_string(),
+            mode: "NULLABLE".to_string(),
+            fields: vec![],
+        };
+        assert_eq!(
+            decode_cell_value(&json!("3.5"), &float_field).unwrap(),
+            BigQueryCellValue::Float64(3.5)
+        );
+        assert!(
+            decode_cell_value(&json!("NaN"), &float_field)
+                .unwrap()
+                .eq(&BigQueryCellValue::Float64(f64::NAN))
+                || matches!(
+                    decode_cell_value(&json!("NaN"), &float_field).unwrap(),
+                    BigQueryCellValue::Float64(v) if v.is_nan()
+                )
+        );
+        assert!(matches!(
+            decode_cell_value(&json!("not-a-float"), &float_field),
+            Err(BigQueryError::InvalidArgument(_))
+        ));
+
+        let bytes_field = BigQueryFieldSchema {
+            name: "raw".to_string(),
+            field_type: "BYTES".to_string(),
+            mode: "NULLABLE".to_string(),
+            fields: vec![],
+        };
+        assert_eq!(
+            decode_cell_value(&json!("aGVsbG8="), &bytes_field).unwrap(),
+            BigQueryCellValue::Bytes(b"hello".to_vec())
+        );
+        assert!(matches!(
+            decode_cell_value(&json!("!not_valid_base64!"), &bytes_field),
+            Err(BigQueryError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn parse_query_parameters_json_preserves_nested_rest_descriptors() {
+        let rest_params = json!([
+            {
+                "name": "@ids",
+                "parameterType": {
+                    "type": "ARRAY",
+                    "arrayType": { "type": "INT64" }
+                },
+                "parameterValue": {
+                    "arrayValues": [{ "value": "1" }, { "value": "2" }]
+                }
+            },
+            {
+                "name": "meta",
+                "parameterType": {
+                    "type": "STRUCT",
+                    "structTypes": [
+                        { "name": "score", "type": { "type": "FLOAT64" } },
+                        {
+                            "name": "tags",
+                            "type": {
+                                "type": "ARRAY",
+                                "arrayType": { "type": "STRING" }
+                            }
+                        }
+                    ]
+                },
+                "parameterValue": {
+                    "structValues": {
+                        "score": { "value": "98.5" },
+                        "tags": { "arrayValues": [{ "value": "a" }, { "value": "b" }] }
+                    }
+                }
+            },
+            {
+                "name": "window",
+                "parameterType": {
+                    "type": "RANGE",
+                    "rangeElementType": { "type": "DATE" }
+                },
+                "parameterValue": {
+                    "rangeValue": {
+                        "start": { "value": "2025-01-01" },
+                        "end": {}
+                    }
+                }
+            }
+        ]);
+
+        let parsed = parse_query_parameters_json(Some(&rest_params.to_string())).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].name.as_deref(), Some("ids"));
+        assert_eq!(
+            parsed[0].value,
+            BigQueryParamValue::Array {
+                elem_type: "INT64".to_string(),
+                values: vec![BigQueryParamValue::Int64(1), BigQueryParamValue::Int64(2)],
+            }
+        );
+        assert_eq!(
+            parsed[1].value,
+            BigQueryParamValue::Struct {
+                fields: vec![
+                    ("score".to_string(), BigQueryParamValue::Float64(98.5)),
+                    (
+                        "tags".to_string(),
+                        BigQueryParamValue::Array {
+                            elem_type: "STRING".to_string(),
+                            values: vec![
+                                BigQueryParamValue::String("a".to_string()),
+                                BigQueryParamValue::String("b".to_string()),
+                            ],
+                        },
+                    ),
+                ],
+            }
+        );
+        assert_eq!(
+            parsed[2].value,
+            BigQueryParamValue::Range {
+                elem_type: "DATE".to_string(),
+                start: Some("2025-01-01".to_string()),
+                end: None,
+            }
+        );
+
+        let reserialized = Value::Array(parsed.iter().map(|p| p.to_rest_json()).collect());
+        let reparsed = parse_query_parameters_json(Some(&reserialized.to_string())).unwrap();
+        assert_eq!(reparsed, parsed);
     }
 }

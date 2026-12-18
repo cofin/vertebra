@@ -199,6 +199,9 @@ class AsyncPostgresNotificationSource(
         "_generation",
         "_orphaned_listeners",
         "_pending_closes",
+        "_ready_event",
+        "_reconciled_generation",
+        "_startup_error",
         "_subscription_lock",
     )
 
@@ -221,9 +224,12 @@ class AsyncPostgresNotificationSource(
         )
         self._subscription_lock = asyncio.Lock()
         self._generation = 0
+        self._reconciled_generation = 0
         self._close_generation = 0
         self._pending_closes: set[asyncio.Task[None]] = set()
         self._orphaned_listeners: list[AsyncPostgresListener] = []
+        self._ready_event = asyncio.Event()
+        self._startup_error: tuple[int, BaseException] | None = None
 
     async def publish(self, channel: str, payload: bytes | str) -> None:
         """Publish a raw, base64-prefixed binary, or ChangeFeed payload through the driver."""
@@ -240,29 +246,65 @@ class AsyncPostgresNotificationSource(
         )
         if callable(open_listener):
             self._validate_direct_session_config()
-        async with self._subscription_lock:
-            self._subscribed_channels.update(dict.fromkeys(validated))
-            listener = self._listener
-            if listener is not None and not listener.closed:
-                await listener.subscribe(validated)
-                return
-            if self._listening or not callable(open_listener):
-                return
-            self._listener = None
-            close_gen = self._close_generation
-            await self._drain_pending_closes()
+        close_gen = self._close_generation
+        waited = False
+        waited_generation: int | None = None
+        while True:
+            ready_event: asyncio.Event | None = None
+            listen_generation = 0
+            async with self._subscription_lock:
+                if self._close_generation != close_gen:
+                    return
+                if not waited:
+                    self._subscribed_channels.update(dict.fromkeys(validated))
+                    target_channels = validated
+                else:
+                    target_channels = tuple(ch for ch in validated if ch in self._subscribed_channels)
+                    if not target_channels:
+                        return
+                listener = self._listener
+                if listener is not None and not listener.closed:
+                    if (
+                        waited_generation is not None
+                        and self._reconciled_generation == waited_generation
+                        and self._generation == waited_generation
+                    ):
+                        return
+                    await listener.subscribe(target_channels)
+                    return
+                if not callable(open_listener):
+                    return
+                if self._listening:
+                    if listener is not None and listener.closed and self._ready_event.is_set():
+                        await listener.subscribe(target_channels)
+                        return
+                    ready_event = self._ready_event
+                    listen_generation = self._generation
+                else:
+                    self._listener = None
+                    await self._drain_pending_closes()
+                    if self._close_generation != close_gen:
+                        return
+                    initial_channels = tuple(self._subscribed_channels)
+                    opened = await open_listener(
+                        initial_channels,
+                        queue_capacity=self._queue_capacity,
+                        reconnect=self._reconnect,
+                    )
+                    if self._close_generation != close_gen:
+                        await opened.aclose()
+                        return
+                    self._listener = opened
+                    self._ready_event.set()
+                    return
+            await ready_event.wait()
             if self._close_generation != close_gen:
                 return
-            initial_channels = tuple(self._subscribed_channels)
-            opened = await open_listener(
-                initial_channels,
-                queue_capacity=self._queue_capacity,
-                reconnect=self._reconnect,
-            )
-            if self._close_generation != close_gen:
-                await opened.aclose()
-                return
-            self._listener = opened
+            startup_err = self._startup_error
+            if startup_err is not None and startup_err[0] == listen_generation:
+                raise startup_err[1]
+            waited = True
+            waited_generation = listen_generation
 
     async def unsubscribe(self, channels: Sequence[str]) -> None:
         """Atomically validate channels and synchronize both desired and active UNLISTEN state."""
@@ -285,6 +327,7 @@ class AsyncPostgresNotificationSource(
         self._generation += 1
         self._close_generation += 1
         self._listening = False
+        self._ready_event.set()
         listener = self._listener
         self._listener = None
         if listener is not None:
@@ -316,6 +359,16 @@ class AsyncPostgresNotificationSource(
             raise NotSupportedError(msg)
         return open_listener
 
+    def _record_startup_failure(self, generation: int, error: BaseException) -> None:
+        """Record a listener startup error for waiting ``subscribe()`` callers on the same generation."""
+        if self._generation == generation:
+            recorded: BaseException = (
+                InterfaceError("PostgreSQL notification listener startup cancelled")
+                if isinstance(error, asyncio.CancelledError)
+                else error
+            )
+            self._startup_error = (generation, recorded)
+
     async def _reconcile_initial_channels(
         self,
         listener: "AsyncPostgresListener",
@@ -324,13 +377,18 @@ class AsyncPostgresNotificationSource(
     ) -> None:
         """Converge subscribe or unsubscribe deltas raced across open_listener before activation."""
         async with self._subscription_lock:
-            if self._generation != generation or listener.closed:
+            if self._generation != generation:
                 return
+            if listener.closed:
+                msg = "PostgreSQL notification listener closed before LISTEN completed"
+                raise InterfaceError(msg)
             self._listener = listener
             desired = tuple(self._subscribed_channels)
             initial_set = set(initial_channels)
             desired_set = set(desired)
             if desired_set == initial_set:
+                self._reconciled_generation = generation
+                self._ready_event.set()
                 return
             added = tuple(ch for ch in desired if ch not in initial_set)
             removed = tuple(ch for ch in initial_channels if ch not in desired_set)
@@ -343,6 +401,9 @@ class AsyncPostgresNotificationSource(
                 if self._generation != generation:
                     return
                 raise
+            if self._generation == generation:
+                self._reconciled_generation = generation
+                self._ready_event.set()
 
     def _schedule_detached_close(self, listener: "AsyncPostgresListener") -> None:
         """Schedule asynchronous listener teardown when an async-for loop exits via break or raise."""
@@ -380,7 +441,15 @@ class SyncPostgresNotificationSource(
 ):
     """Publish PostgreSQL notifications and stream live SyncPostgresListener frames."""
 
-    __slots__ = ("_close_generation", "_generation", "_state_lock", "_subscription_lock")
+    __slots__ = (
+        "_close_generation",
+        "_generation",
+        "_ready_event",
+        "_reconciled_generation",
+        "_startup_error",
+        "_state_lock",
+        "_subscription_lock",
+    )
 
     def __init__(
         self,
@@ -402,7 +471,10 @@ class SyncPostgresNotificationSource(
         self._subscription_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._generation = 0
+        self._reconciled_generation = 0
         self._close_generation = 0
+        self._ready_event = threading.Event()
+        self._startup_error: tuple[int, BaseException] | None = None
 
     def publish(self, channel: str, payload: bytes | str) -> None:
         """Publish a raw, base64-prefixed binary, or ChangeFeed payload through the driver."""
@@ -419,34 +491,80 @@ class SyncPostgresNotificationSource(
         )
         if callable(open_listener):
             self._validate_direct_session_config()
-        with self._subscription_lock:
-            self._subscribed_channels.update(dict.fromkeys(validated))
-            with self._state_lock:
-                listener = self._listener
-            if listener is not None and not listener.closed:
-                listener.subscribe(validated)
-                return
-            if not callable(open_listener):
-                return
-            with self._state_lock:
-                if self._listening:
+        with self._state_lock:
+            close_gen = self._close_generation
+        waited = False
+        waited_generation: int | None = None
+        while True:
+            ready_event: threading.Event | None = None
+            listen_generation = 0
+            with self._subscription_lock:
+                with self._state_lock:
+                    if self._close_generation != close_gen:
+                        return
+                    listener = self._listener
+                    listening = self._listening
+                    ready_is_set = self._ready_event.is_set()
+                    listen_generation = self._generation
+                    reconciled_generation = self._reconciled_generation
+                if not waited:
+                    self._subscribed_channels.update(dict.fromkeys(validated))
+                    target_channels = validated
+                else:
+                    target_channels = tuple(ch for ch in validated if ch in self._subscribed_channels)
+                    if not target_channels:
+                        return
+                if listener is not None and not listener.closed:
+                    if (
+                        waited_generation is not None
+                        and reconciled_generation == waited_generation
+                        and listen_generation == waited_generation
+                    ):
+                        return
+                    listener.subscribe(target_channels)
                     return
-                self._listener = None
-                close_gen = self._close_generation
-            initial_channels = tuple(self._subscribed_channels)
-            opened = open_listener(
-                initial_channels,
-                queue_capacity=self._queue_capacity,
-                reconnect=self._reconnect,
-            )
-            close_opened = False
+                if not callable(open_listener):
+                    return
+                if listening:
+                    if listener is not None and listener.closed and ready_is_set:
+                        listener.subscribe(target_channels)
+                        return
+                    ready_event = self._ready_event
+                else:
+                    with self._state_lock:
+                        if self._close_generation != close_gen:
+                            return
+                        if self._listening:
+                            ready_event = self._ready_event
+                            listen_generation = self._generation
+                        else:
+                            self._listener = None
+                    if ready_event is None:
+                        initial_channels = tuple(self._subscribed_channels)
+                        opened = open_listener(
+                            initial_channels,
+                            queue_capacity=self._queue_capacity,
+                            reconnect=self._reconnect,
+                        )
+                        close_opened = False
+                        with self._state_lock:
+                            if self._close_generation != close_gen:
+                                close_opened = True
+                            else:
+                                self._listener = opened
+                                self._ready_event.set()
+                        if close_opened:
+                            opened.close()
+                        return
+            ready_event.wait()
             with self._state_lock:
                 if self._close_generation != close_gen:
-                    close_opened = True
-                else:
-                    self._listener = opened
-            if close_opened:
-                opened.close()
+                    return
+                startup_err = self._startup_error
+            if startup_err is not None and startup_err[0] == listen_generation:
+                raise startup_err[1]
+            waited = True
+            waited_generation = listen_generation
 
     def unsubscribe(self, channels: Sequence[str]) -> None:
         """Atomically validate channels and synchronize both desired and active UNLISTEN state."""
@@ -471,6 +589,7 @@ class SyncPostgresNotificationSource(
             self._generation += 1
             self._close_generation += 1
             self._listening = False
+            self._ready_event.set()
             listener = self._listener
             self._listener = None
         if listener is not None:
@@ -501,6 +620,12 @@ class SyncPostgresNotificationSource(
             raise NotSupportedError(msg)
         return open_listener
 
+    def _record_startup_failure(self, generation: int, error: BaseException) -> None:
+        """Record a listener startup error for waiting ``subscribe()`` callers on the same generation."""
+        with self._state_lock:
+            if self._generation == generation:
+                self._startup_error = (generation, error)
+
     def _reconcile_initial_channels(
         self,
         listener: "SyncPostgresListener",
@@ -510,13 +635,20 @@ class SyncPostgresNotificationSource(
         """Converge subscribe or unsubscribe deltas raced across open_listener before activation."""
         with self._subscription_lock:
             with self._state_lock:
-                if self._generation != generation or listener.closed:
+                if self._generation != generation:
                     return
+                if listener.closed:
+                    msg = "PostgreSQL notification listener closed before LISTEN completed"
+                    raise InterfaceError(msg)
                 self._listener = listener
             desired = tuple(self._subscribed_channels)
             initial_set = set(initial_channels)
             desired_set = set(desired)
             if desired_set == initial_set:
+                with self._state_lock:
+                    if self._generation == generation:
+                        self._reconciled_generation = generation
+                        self._ready_event.set()
                 return
             added = tuple(ch for ch in desired if ch not in initial_set)
             removed = tuple(ch for ch in initial_channels if ch not in desired_set)
@@ -536,6 +668,10 @@ class SyncPostgresNotificationSource(
                     if self._generation != generation:
                         return
                 raise
+            with self._state_lock:
+                if self._generation == generation:
+                    self._reconciled_generation = generation
+                    self._ready_event.set()
 
 
 _MAX_CHANNEL_BYTES: Final[int] = 63
@@ -573,6 +709,8 @@ class _PostgresNotificationStream(AsyncIterator[NotificationEvent]):
             self._generation = self._source._generation
             self._started = True
             self._source._listening = True
+            self._source._startup_error = None
+            self._source._ready_event.clear()
             stale = False
             adopted: AsyncPostgresListener | None = None
             initial_channels: tuple[str, ...] = ()
@@ -587,7 +725,9 @@ class _PostgresNotificationStream(AsyncIterator[NotificationEvent]):
                         if existing is not None and not existing.closed:
                             adopted = existing
                             self._listener = existing
+                            self._source._ready_event.set()
                         else:
+                            self._source._listener = None
                             initial_channels = tuple(self._source._subscribed_channels)
                 if not stale and adopted is None:
                     listener = await open_listener(
@@ -605,7 +745,8 @@ class _PostgresNotificationStream(AsyncIterator[NotificationEvent]):
                         if self._source._generation != self._generation:
                             await self.aclose()
                             stale = True
-            except BaseException:
+            except BaseException as exc:
+                self._source._record_startup_failure(self._generation, exc)
                 await self.aclose()
                 raise
             if stale:
@@ -662,6 +803,7 @@ class _PostgresNotificationStream(AsyncIterator[NotificationEvent]):
                 if listener is not None and self._source._listener is listener:
                     self._source._listener = None
                 self._source._listening = False
+                self._source._ready_event.set()
         return listener
 
 
@@ -704,6 +846,8 @@ class _SyncPostgresNotificationStream(Iterator[NotificationEvent]):
                 self._generation = self._source._generation
                 self._started = True
                 self._source._listening = True
+                self._source._startup_error = None
+                self._source._ready_event.clear()
             stale = False
             adopted: SyncPostgresListener | None = None
             initial_channels: tuple[str, ...] = ()
@@ -717,7 +861,9 @@ class _SyncPostgresNotificationStream(Iterator[NotificationEvent]):
                         if existing is not None and not existing.closed:
                             adopted = existing
                             self._listener = existing
+                            self._source._ready_event.set()
                         else:
+                            self._source._listener = None
                             initial_channels = tuple(self._source._subscribed_channels)
                 if not stale and adopted is None:
                     listener = open_listener(
@@ -741,7 +887,8 @@ class _SyncPostgresNotificationStream(Iterator[NotificationEvent]):
                             stale = True
             except StopIteration:
                 raise
-            except BaseException:
+            except BaseException as exc:
+                self._source._record_startup_failure(self._generation, exc)
                 self.close()
                 raise
             if stale:
@@ -787,6 +934,7 @@ class _SyncPostgresNotificationStream(Iterator[NotificationEvent]):
                     if listener is not None and self._source._listener is listener:
                         self._source._listener = None
                     self._source._listening = False
+                    self._source._ready_event.set()
         if listener is not None:
             listener.close()
 

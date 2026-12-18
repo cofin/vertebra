@@ -34,6 +34,96 @@ describe("AgentStreamClient", () => {
     await client.rejectConfirmation("token-abc", "Too risky");
     expect(capturedBody).toEqual({ decision: "reject", reason: "Too risky" });
   });
+
+  it("encodes token and sessionId path segments with /, ?, and #", async () => {
+    const requestedUrls: string[] = [];
+    const client = new AgentStreamClient({
+      baseUrl: "https://agent.example.com",
+      transport: async (req) => {
+        requestedUrls.push(req.url);
+        return Response.json({ ok: true });
+      },
+    });
+
+    await client.approveConfirmation("tok/1?a=1#frag");
+    await client.rejectConfirmation("tok/2?b=2#end", "no");
+    await client.getSessionHistory("sess/3?c=3#top");
+
+    expect(requestedUrls).toEqual([
+      "https://agent.example.com/agent/confirmations/tok%2F1%3Fa%3D1%23frag",
+      "https://agent.example.com/agent/confirmations/tok%2F2%3Fb%3D2%23end",
+      "https://agent.example.com/agent/sessions/sess%2F3%3Fc%3D3%23top",
+    ]);
+  });
+
+  it.each([
+    {
+      label: "JSON detail",
+      body: JSON.stringify({ detail: "Invalid confirmation token" }),
+      status: 404,
+      expected: "404",
+      detail: "Invalid confirmation token",
+    },
+    {
+      label: "JSON message",
+      body: JSON.stringify({ message: "Turn rate limited" }),
+      status: 429,
+      expected: "429",
+      detail: "Turn rate limited",
+    },
+    {
+      label: "JSON error",
+      body: JSON.stringify({ error: "Upstream unavailable" }),
+      status: 502,
+      expected: "502",
+      detail: "Upstream unavailable",
+    },
+    {
+      label: "plain-text error body",
+      body: "Bad Gateway",
+      status: 502,
+      expected: "502",
+      detail: "Bad Gateway",
+    },
+  ])("rejects non-OK requestJson responses with $label", async (scenario) => {
+    const client = new AgentStreamClient({
+      baseUrl: "https://agent.example.com",
+      transport: async () =>
+        new Response(scenario.body, {
+          status: scenario.status,
+          headers: { "content-type": scenario.label.startsWith("JSON") ? "application/json" : "text/plain" },
+        }),
+    });
+
+    const err = await client.runTurn({ message: "hi" }).catch((caught: unknown) => caught);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain(scenario.expected);
+    expect((err as Error).message).toContain(scenario.detail);
+  });
+
+  it("forwards AbortSignal on runTurn, approveConfirmation, rejectConfirmation, and getSessionHistory", async () => {
+    const signals: Array<{ url: string; aborted: boolean }> = [];
+    const controller = new AbortController();
+    const client = new AgentStreamClient({
+      baseUrl: "https://agent.example.com",
+      transport: async (req) => {
+        signals.push({ url: req.url, aborted: req.signal.aborted });
+        return Response.json({ ok: true });
+      },
+    });
+
+    await client.runTurn({ message: "hi" }, { signal: controller.signal });
+    await client.approveConfirmation("tok-1", { signal: controller.signal });
+    await client.rejectConfirmation("tok-2", "nope", { signal: controller.signal });
+    await client.getSessionHistory("sess-1", { signal: controller.signal });
+
+    expect(signals).toHaveLength(4);
+    expect(signals.every((entry) => entry.aborted === false)).toBe(true);
+
+    controller.abort(new Error("cancelled"));
+    await client.getSessionHistory("sess-2", { signal: controller.signal });
+    expect(signals[4]?.aborted).toBe(true);
+  });
 });
 
 describe("AgentStreamClient.streamChat", () => {
@@ -90,6 +180,27 @@ describe("AgentStreamClient.streamChat", () => {
     await expect(client.streamChat({ message: "hi" }, onFrame)).rejects.toThrow("frame failed");
     expect(onFrame).toHaveBeenCalledTimes(1);
     expect(response.body?.locked).toBe(false);
+    expect(cancel).toHaveBeenCalled();
+  });
+
+  it("cancels the body and throws when an OK streamChat body has a non-SSE content-type", async () => {
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(utf8('{"error":"not sse"}'));
+      },
+      cancel,
+    });
+    const client = new AgentStreamClient({
+      baseUrl: "https://agent.example.com",
+      transport: async () =>
+        new Response(body, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+
+    await expect(client.streamChat({ message: "hi" }, vi.fn())).rejects.toThrow("text/event-stream");
     expect(cancel).toHaveBeenCalled();
   });
 

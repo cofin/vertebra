@@ -22,7 +22,7 @@ describe("HTMX adapter", () => {
     const getHeaders: Record<string, string> = {};
     doc.dispatchEvent(
       new CustomEvent("htmx:configRequest", {
-        detail: { verb: "GET", headers: getHeaders },
+        detail: { verb: "GET", path: "/items", headers: getHeaders },
       }),
     );
     expect(getHeaders.Authorization).toBe("Bearer test-token-placeholder");
@@ -31,7 +31,7 @@ describe("HTMX adapter", () => {
     const postHeaders: Record<string, string> = {};
     doc.dispatchEvent(
       new CustomEvent("htmx:configRequest", {
-        detail: { method: "post", headers: postHeaders },
+        detail: { method: "post", path: "http://api.test/items", headers: postHeaders },
       }),
     );
     expect(postHeaders.Authorization).toBe("Bearer test-token-placeholder");
@@ -40,7 +40,7 @@ describe("HTMX adapter", () => {
     const multipartDetailHeaders: Record<string, string> = {};
     doc.dispatchEvent(
       new CustomEvent("htmx:configRequest", {
-        detail: { verb: "POST", encoding: "multipart/form-data", headers: multipartDetailHeaders },
+        detail: { verb: "POST", path: "/upload", encoding: "multipart/form-data", headers: multipartDetailHeaders },
       }),
     );
     expect(multipartDetailHeaders["Content-Type"]).toBeUndefined();
@@ -48,7 +48,7 @@ describe("HTMX adapter", () => {
     const multipartHeaderHeaders: Record<string, string> = { "Content-Type": "multipart/form-data; boundary=abc" };
     doc.dispatchEvent(
       new CustomEvent("htmx:configRequest", {
-        detail: { verb: "POST", headers: multipartHeaderHeaders },
+        detail: { verb: "POST", path: "/upload", headers: multipartHeaderHeaders },
       }),
     );
     expect(multipartHeaderHeaders["Content-Type"]).toBe("multipart/form-data; boundary=abc");
@@ -63,7 +63,7 @@ describe("HTMX adapter", () => {
     const eltHeaders: Record<string, string> = {};
     doc.dispatchEvent(
       new CustomEvent("htmx:configRequest", {
-        detail: { verb: "POST", headers: eltHeaders, elt: formChildElement },
+        detail: { verb: "POST", path: "/upload", headers: eltHeaders, elt: formChildElement },
       }),
     );
     expect(eltHeaders.Authorization).toBe("Bearer test-token-placeholder");
@@ -199,5 +199,141 @@ describe("HTMX adapter", () => {
       }),
     );
     expect(skippedPostHeaders["x-csrf-token"]).toBeUndefined();
+  });
+
+  it("returns dispose() that removes both listeners and handles missing document", () => {
+    vi.stubGlobal("document", undefined);
+    const noopDispose = initHtmx({ baseURL: "http://api.test" });
+    expect(() => noopDispose()).not.toThrow();
+
+    const doc = new EventTarget();
+    vi.stubGlobal("document", doc);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const onError = vi.fn();
+
+    const dispose = initHtmx({
+      baseURL: "http://api.test",
+      headers: { Authorization: "Bearer test-token-placeholder" },
+      onError,
+    });
+
+    const activeHeaders: Record<string, string> = {};
+    doc.dispatchEvent(
+      new CustomEvent("htmx:configRequest", {
+        detail: { verb: "POST", path: "/items", headers: activeHeaders },
+      }),
+    );
+    expect(activeHeaders.Authorization).toBe("Bearer test-token-placeholder");
+
+    const activeError = { xhr: { status: 500 } };
+    doc.dispatchEvent(new CustomEvent("htmx:responseError", { detail: activeError }));
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith(activeError);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+
+    dispose();
+
+    const afterDisposeHeaders: Record<string, string> = {};
+    doc.dispatchEvent(
+      new CustomEvent("htmx:configRequest", {
+        detail: { verb: "POST", path: "/items", headers: afterDisposeHeaders },
+      }),
+    );
+    expect(afterDisposeHeaders.Authorization).toBeUndefined();
+    expect(afterDisposeHeaders["Content-Type"]).toBeUndefined();
+
+    doc.dispatchEvent(new CustomEvent("htmx:responseError", { detail: { xhr: { status: 503 } } }));
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("omits config.headers when detail.path is missing, non-string, or untrusted", () => {
+    const doc = new EventTarget();
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("location", { origin: "https://app.test", href: "https://app.test/" });
+
+    initHtmx({
+      baseURL: "https://app.test",
+      headers: { Authorization: "Bearer test-token-placeholder" },
+      trustedOrigins: ["https://partner.test"],
+    });
+
+    const missingPathHeaders: Record<string, string> = {};
+    doc.dispatchEvent(
+      new CustomEvent("htmx:configRequest", {
+        detail: { verb: "POST", headers: missingPathHeaders },
+      }),
+    );
+    expect(missingPathHeaders.Authorization).toBeUndefined();
+
+    const nonStringPathHeaders: Record<string, string> = {};
+    doc.dispatchEvent(
+      new CustomEvent("htmx:configRequest", {
+        detail: { verb: "POST", path: 42, headers: nonStringPathHeaders },
+      }),
+    );
+    expect(nonStringPathHeaders.Authorization).toBeUndefined();
+
+    const crossOriginHeaders: Record<string, string> = {};
+    doc.dispatchEvent(
+      new CustomEvent("htmx:configRequest", {
+        detail: { verb: "POST", path: "https://evil.test/steal", headers: crossOriginHeaders },
+      }),
+    );
+    expect(crossOriginHeaders.Authorization).toBeUndefined();
+
+    const protocolRelativeHeaders: Record<string, string> = {};
+    doc.dispatchEvent(
+      new CustomEvent("htmx:configRequest", {
+        detail: { verb: "POST", path: "//evil.test/steal", headers: protocolRelativeHeaders },
+      }),
+    );
+    expect(protocolRelativeHeaders.Authorization).toBeUndefined();
+
+    const trustedPartnerHeaders: Record<string, string> = {};
+    doc.dispatchEvent(
+      new CustomEvent("htmx:configRequest", {
+        detail: { verb: "GET", path: "https://partner.test/items", headers: trustedPartnerHeaders },
+      }),
+    );
+    expect(trustedPartnerHeaders.Authorization).toBe("Bearer test-token-placeholder");
+  });
+
+  it("defaults Content-Type only for body-bearing verbs without an existing content-type header", () => {
+    const doc = new EventTarget();
+    vi.stubGlobal("document", doc);
+
+    initHtmx({
+      baseURL: "http://api.test",
+    });
+
+    for (const verb of ["GET", "HEAD", "OPTIONS", "DELETE", "TRACE"]) {
+      const headers: Record<string, string> = {};
+      doc.dispatchEvent(
+        new CustomEvent("htmx:configRequest", {
+          detail: { verb, path: "/items", headers },
+        }),
+      );
+      expect(headers["Content-Type"]).toBeUndefined();
+    }
+
+    for (const verb of ["POST", "PUT", "PATCH"]) {
+      const headers: Record<string, string> = {};
+      doc.dispatchEvent(
+        new CustomEvent("htmx:configRequest", {
+          detail: { verb, path: "/items", headers },
+        }),
+      );
+      expect(headers["Content-Type"]).toBe("application/json");
+    }
+
+    const customLowerCase: Record<string, string> = { "content-type": "text/plain" };
+    doc.dispatchEvent(
+      new CustomEvent("htmx:configRequest", {
+        detail: { verb: "POST", path: "/items", headers: customLowerCase },
+      }),
+    );
+    expect(customLowerCase["content-type"]).toBe("text/plain");
+    expect(customLowerCase["Content-Type"]).toBeUndefined();
   });
 });

@@ -1,5 +1,6 @@
 """Tests for JS/TS test discovery and runner dispatch in vertebra.build.testrunner."""
 
+import os
 import sys
 from pathlib import Path
 from typing import Any, cast
@@ -220,6 +221,65 @@ def test_run_js_test_suite_subprocess_cwd_tracks_frontend_root(
     payload = decode_json(outcome.stdout)
     assert Path(payload["cwd"]).resolve() == expected_cwd
     assert str(test_file.resolve()) in payload["argv"]
+
+
+@pytest.mark.parametrize(
+    ("runner_kind", "frontend_subpath", "caller_node_path"),
+    [
+        ("bun", "", None),
+        ("bun", "", f"/custom/a{os.pathsep}/custom/b"),
+        ("bun", "frontend", None),
+        ("bun", "frontend", f"/custom/a{os.pathsep}/custom/b"),
+        ("node", "", None),
+        ("node", "", f"/custom/a{os.pathsep}/custom/b"),
+        ("node", "frontend", None),
+        ("node", "frontend", f"/custom/a{os.pathsep}/custom/b"),
+    ],
+)
+def test_run_js_test_suite_subprocess_injects_frontend_node_modules_into_node_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runner_kind: str,
+    frontend_subpath: str,
+    caller_node_path: str | None,
+) -> None:
+    """Verify bun and node runners prepend <frontend_root>/node_modules to child NODE_PATH without mutating os.environ."""
+    if caller_node_path is None:
+        monkeypatch.delenv("NODE_PATH", raising=False)
+    else:
+        monkeypatch.setenv("NODE_PATH", caller_node_path)
+
+    if frontend_subpath:
+        (tmp_path / "pyproject.toml").write_text(
+            f'[tool.vertebra]\nfrontend_root = "{frontend_subpath}"\n',
+            encoding="utf-8",
+        )
+        frontend_root = (tmp_path / frontend_subpath).resolve()
+    else:
+        frontend_root = tmp_path.resolve()
+
+    node_modules = frontend_root / "node_modules"
+    node_modules.mkdir(parents=True)
+    test_file = frontend_root / "app.test.ts"
+    test_file.write_text("export {};\n", encoding="utf-8")
+
+    fake_bin = _make_fake_runner(
+        tmp_path / f"fake-{runner_kind}-env",
+        "import json, os, sys\nprint(json.dumps({'node_path': os.environ.get('NODE_PATH')}))\nsys.exit(0)\n",
+    )
+    with patch("shutil.which", side_effect=lambda name: str(fake_bin) if name == runner_kind else None):
+        outcome = run_js_test_suite(
+            tmp_path,
+            runner=cast("Any", runner_kind),
+        )
+
+    assert outcome.ok is True
+    payload = decode_json(outcome.stdout)
+    expected_parts = [str(node_modules)]
+    if caller_node_path:
+        expected_parts.extend(caller_node_path.split(os.pathsep))
+    assert payload["node_path"] == os.pathsep.join(expected_parts)
+    assert os.environ.get("NODE_PATH") == caller_node_path
 
 
 @pytest.mark.parametrize("create_frontend_dir", [True, False])

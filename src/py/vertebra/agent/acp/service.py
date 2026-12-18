@@ -5,9 +5,10 @@ import ipaddress
 import logging
 import secrets
 import socket
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Literal, Protocol, cast, runtime_checkable
 from urllib.parse import urlsplit
+from weakref import WeakKeyDictionary
 
 import anyio
 import anyio.to_thread
@@ -50,12 +51,14 @@ from vertebra.agent.acp.sessions import (
 from vertebra.agent.agents import AgentGroup
 from vertebra.agent.bridges.mcp import DiscoveredMCPTools, discover_mcp_tools
 from vertebra.agent.confirmation import ConfirmationTicket
+from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext, CallerIdentity, CancellationToken
 from vertebra.agent.core.schema import Tool, ToolAnnotations, ToolCall, ToolSpec
 from vertebra.agent.core.validation import match_allowed_host
-from vertebra.agent.mcp.client import MCPStreamableHttpClient
+from vertebra.agent.mcp.client import MCPClient, MCPStreamableHttpClient
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.agent.mcp.skills import SkillCatalog
+from vertebra.agent.mcp.transports.stdio import StdioMCPTransport, StdioServerConfig
 from vertebra.agent.planning import PlanNodeStatus, PlanTree
 from vertebra.agent.runtime import AgentRuntime, AgentStreamFrame, TurnRequest, TurnResponse
 from vertebra.agent.sessions import AgentSessionStore, MemorySessionStore
@@ -65,11 +68,22 @@ from vertebra.utils.serializers import to_json_builtins
 
 __all__ = (
     "ACPAuthHandler",
+    "ACPConnectionStateSnapshot",
     "ACPService",
     "plan_tree_to_acp_entries",
 )
 
 logger = logging.getLogger(__name__)
+
+
+class ACPConnectionStateSnapshot(msgspec.Struct, frozen=True, kw_only=True):
+    """Immutable snapshot of ACP connection initialization and authentication state."""
+
+    initialized: bool = False
+    authenticated: bool = False
+    client_capabilities: ACPClientCapabilities = msgspec.field(default_factory=ACPClientCapabilities)
+    client_info: ACPImplementationInfo | None = None
+    connection_id: str | None = None
 
 
 @runtime_checkable
@@ -110,6 +124,7 @@ class ACPService:
         self.telemetry = telemetry if telemetry is not None else runtime.telemetry
         self.auth_handler = auth_handler
         self._active_sessions: dict[str, _SessionState] = {}
+        self._connection_states: WeakKeyDictionary[ACPConnection, _ConnectionState] = WeakKeyDictionary()
         self._lock = anyio.Lock()
 
     def build_connection(
@@ -117,9 +132,15 @@ class ACPService:
         transport: ACPTransport,
         *,
         context: AgentContext | None = None,
+        initial_state: ACPConnectionStateSnapshot | None = None,
+        on_state_change: Callable[[ACPConnectionStateSnapshot], Awaitable[None] | None] | None = None,
     ) -> ACPConnection:
         """Create an ``ACPConnection`` bound to this service for one client transport lifetime."""
-        conn_state = _ConnectionState(context=context or AgentContext())
+        conn_state = _ConnectionState(
+            context=context or AgentContext(),
+            initial_state=initial_state,
+            on_state_change=on_state_change,
+        )
 
         async def handle_request(method: str, params: dict[str, Any]) -> Any:
             return await self._dispatch_request(conn, conn_state, method, params)
@@ -135,7 +156,30 @@ class ACPService:
             max_pending_requests=self.config.max_pending_requests,
             default_request_timeout_s=self.config.client_rpc_timeout_s,
         )
+        self._connection_states[conn] = conn_state
         return conn
+
+    def get_connection_state(self, connection: ACPConnection) -> ACPConnectionStateSnapshot | None:
+        """Return the current state snapshot for a connection built by this service."""
+        conn_state = self._connection_states.get(connection)
+        return conn_state.snapshot() if conn_state is not None else None
+
+    def restore_connection_state(
+        self,
+        connection: ACPConnection,
+        snapshot: ACPConnectionStateSnapshot,
+    ) -> bool:
+        """Refresh mutable connection state fields for an existing connection from a shared snapshot."""
+        conn_state = self._connection_states.get(connection)
+        if conn_state is None:
+            return False
+        conn_state.initialized = snapshot.initialized
+        conn_state.authenticated = snapshot.authenticated or conn_state.context.identity.is_authenticated
+        conn_state.client_capabilities = snapshot.client_capabilities
+        conn_state.client_info = snapshot.client_info
+        if snapshot.connection_id is not None:
+            conn_state.connection_id = snapshot.connection_id
+        return True
 
     async def serve_connection(
         self,
@@ -261,13 +305,17 @@ class ACPService:
     ) -> Any:
         with self.telemetry.span_rpc("acp", method, params=params):
             if method == "initialize":
-                return self._handle_initialize(conn_state, params)
+                result = self._handle_initialize(conn_state, params)
+                await self._notify_state_change(conn_state)
+                return result
 
             if not conn_state.initialized:
                 raise ACPProtocolError(-32600, "ACP connection must be initialized before invoking session methods")
 
             if method in ("authenticate", "auth/login"):
-                return await self._handle_authenticate(conn_state, params)
+                result = await self._handle_authenticate(conn_state, params)
+                await self._notify_state_change(conn_state)
+                return result
             if method == "auth/status":
                 return self._handle_auth_status(conn_state)
 
@@ -369,6 +417,10 @@ class ACPService:
             "userId": conn_state.context.identity.user_id,
         }
 
+    async def _notify_state_change(self, conn_state: "_ConnectionState") -> None:
+        if conn_state.on_state_change is not None:
+            await maybe_await(conn_state.on_state_change(conn_state.snapshot()))
+
     def _require_authenticated(self, conn_state: "_ConnectionState") -> None:
         if not self.config.require_authentication:
             return
@@ -406,8 +458,16 @@ class ACPService:
             created_at=timestamp,
             updated_at=timestamp,
         )
-        await self.session_store.save(owner, session_id, ())
-        await self.session_index.put(metadata)
+        try:
+            await self.session_store.save(owner, session_id, ())
+            await self.session_index.put(metadata)
+        except BaseException:
+            for item in discovered_mcp:
+                try:
+                    await item.aclose()
+                except Exception:
+                    logger.debug("Failed to close MCP attachment after session/new error", exc_info=True)
+            raise
 
         session_state = _SessionState(
             session_id=session_id,
@@ -1117,7 +1177,7 @@ class ACPService:
         if not servers:
             return []
         policy = self.config.mcp_server_policy
-        validated_urls: list[tuple[str, str | None]] = []
+        validated_specs: list[StdioServerConfig | tuple[str, str | None]] = []
         for server in servers:
             if server.type == "stdio":
                 if not policy.allow_stdio:
@@ -1125,10 +1185,8 @@ class ACPService:
                         -32602,
                         f"Client-supplied stdio MCP server {server.name!r} is disallowed by server policy",
                     )
-                raise ACPProtocolError(
-                    -32602,
-                    f"Stdio MCP server attachment for {server.name!r} is not supported in-process",
-                )
+                validated_specs.append(_build_stdio_server_config(server))
+                continue
             if not policy.allow_http:
                 raise ACPProtocolError(
                     -32602,
@@ -1140,27 +1198,44 @@ class ACPService:
                 allowed_hosts=policy.allowed_hosts,
                 allow_private_addresses=policy.allow_private_addresses,
             )
-            validated_urls.append((url, _extract_bearer_from_headers(server.headers)))
+            validated_specs.append((url, _extract_bearer_from_headers(server.headers)))
 
         attached: list[DiscoveredMCPTools] = []
         try:
-            for url, bearer_token in validated_urls:
+            for spec in validated_specs:
+                if isinstance(spec, StdioServerConfig):
+                    transport = StdioMCPTransport(spec)
+                    mcp_client = MCPClient(transport)
+                    try:
+                        discovered = await discover_mcp_tools(cast("MCPStreamableHttpClient", transport))
+                    except BaseException:
+                        await mcp_client.aclose()
+                        raise
+                    attached.append(_OwnedDiscoveredMCP(discovered, mcp_client=mcp_client, http_client=None))
+                    continue
+
+                url, bearer_token = spec
                 http_client = AsyncHttpClient(follow_redirects=False)
-                mcp_client = MCPStreamableHttpClient(
+                http_mcp_client = MCPStreamableHttpClient(
                     url,
                     bearer_token=bearer_token,
                     client=http_client,
                 )
                 try:
-                    discovered = await discover_mcp_tools(mcp_client)
+                    discovered = await discover_mcp_tools(http_mcp_client)
                 except BaseException:
-                    await mcp_client.aclose()
-                    http_client.close()
+                    try:
+                        await http_mcp_client.aclose()
+                    finally:
+                        http_client.close()
                     raise
-                attached.append(_OwnedDiscoveredMCP(discovered, mcp_client=mcp_client, http_client=http_client))
+                attached.append(_OwnedDiscoveredMCP(discovered, mcp_client=http_mcp_client, http_client=http_client))
         except BaseException:
             for item in attached:
-                await item.aclose()
+                try:
+                    await item.aclose()
+                except Exception:
+                    logger.debug("Failed to close MCP attachment during rollback", exc_info=True)
             raise
         return attached
 
@@ -1223,15 +1298,50 @@ def plan_tree_to_acp_entries(plan: PlanTree) -> tuple[ACPPlanEntry, ...]:
 class _ConnectionState:
     """Mutable per-connection state initialized during ``initialize`` and ``authenticate``."""
 
-    __slots__ = ("authenticated", "client_capabilities", "client_info", "connection_id", "context", "initialized")
+    __slots__ = (
+        "authenticated",
+        "client_capabilities",
+        "client_info",
+        "connection_id",
+        "context",
+        "initialized",
+        "on_state_change",
+    )
 
-    def __init__(self, *, context: AgentContext) -> None:
-        self.connection_id = secrets.token_hex(16)
+    def __init__(
+        self,
+        *,
+        context: AgentContext,
+        initial_state: ACPConnectionStateSnapshot | None = None,
+        on_state_change: Callable[[ACPConnectionStateSnapshot], Awaitable[None] | None] | None = None,
+    ) -> None:
+        self.connection_id = (
+            initial_state.connection_id
+            if initial_state is not None and initial_state.connection_id is not None
+            else secrets.token_hex(16)
+        )
         self.context = context
-        self.initialized = False
-        self.authenticated = context.identity.is_authenticated
-        self.client_capabilities = ACPClientCapabilities()
-        self.client_info: ACPImplementationInfo | None = None
+        self.initialized = initial_state.initialized if initial_state is not None else False
+        self.authenticated = context.identity.is_authenticated or (
+            initial_state.authenticated if initial_state is not None else False
+        )
+        self.client_capabilities = (
+            initial_state.client_capabilities if initial_state is not None else ACPClientCapabilities()
+        )
+        self.client_info: ACPImplementationInfo | None = (
+            initial_state.client_info if initial_state is not None else None
+        )
+        self.on_state_change = on_state_change
+
+    def snapshot(self) -> ACPConnectionStateSnapshot:
+        """Return an immutable snapshot of the current connection state."""
+        return ACPConnectionStateSnapshot(
+            initialized=self.initialized,
+            authenticated=self.authenticated,
+            client_capabilities=self.client_capabilities,
+            client_info=self.client_info,
+            connection_id=self.connection_id,
+        )
 
 
 class _SessionState:
@@ -1276,26 +1386,28 @@ class _SessionState:
 
 
 class _OwnedDiscoveredMCP(DiscoveredMCPTools):
-    """Discovered MCP tools wrapper that closes both the MCP client and its native HTTP client."""
+    """Discovered MCP tools wrapper that closes the owned MCP client and optional HTTP client."""
 
     def __init__(
         self,
         tools: Sequence[Tool],
         *,
-        mcp_client: MCPStreamableHttpClient,
-        http_client: AsyncHttpClient,
+        mcp_client: MCPClient | MCPStreamableHttpClient,
+        http_client: AsyncHttpClient | None = None,
     ) -> None:
         super().__init__(tools)
-        self._mcp_client: MCPStreamableHttpClient | None = mcp_client
+        self._mcp_client: MCPClient | MCPStreamableHttpClient | None = mcp_client
         self._http_client: AsyncHttpClient | None = http_client
 
     async def aclose(self) -> None:
         mcp_client, self._mcp_client = self._mcp_client, None
         http_client, self._http_client = self._http_client, None
-        if mcp_client is not None:
-            await mcp_client.aclose()
-        if http_client is not None:
-            http_client.close()
+        try:
+            if mcp_client is not None:
+                await mcp_client.aclose()
+        finally:
+            if http_client is not None:
+                http_client.close()
 
 
 def _to_wire_dict(value: Any) -> dict[str, Any]:
@@ -1449,6 +1561,45 @@ async def _validate_mcp_server_url(
                     -32602,
                     f"MCP server host {host!r} resolved to blocked address {raw_ip!r}",
                 )
+
+
+def _flatten_mcp_env(env_entries: Sequence[Mapping[str, str]], *, server_name: str) -> dict[str, str] | None:
+    if not env_entries:
+        return None
+    merged: dict[str, str] = {}
+    for entry in env_entries:
+        if set(entry.keys()) == {"name", "value"}:
+            key = entry["name"]
+            if not key:
+                raise ACPProtocolError(
+                    -32602,
+                    f"Client-supplied stdio MCP server {server_name!r} env variable name must be non-empty",
+                )
+            merged[key] = entry["value"]
+            continue
+        merged.update(entry)
+    return merged or None
+
+
+def _build_stdio_server_config(server: ACPMCPServerConfig) -> StdioServerConfig:
+    command = server.command
+    if not isinstance(command, str) or not command.strip() or "\x00" in command:
+        raise ACPProtocolError(
+            -32602,
+            f"Client-supplied stdio MCP server {server.name!r} requires a non-empty command without NUL bytes",
+        )
+    merged_env = _flatten_mcp_env(server.env, server_name=server.name)
+    try:
+        return StdioServerConfig(
+            command=command,
+            args=server.args,
+            env=merged_env,
+        )
+    except (TypeError, ValueError) as exc:
+        raise ACPProtocolError(
+            -32602,
+            f"Invalid stdio MCP server configuration for {server.name!r}: {exc}",
+        ) from exc
 
 
 def _extract_bearer_from_headers(headers: Sequence[Mapping[str, str]]) -> str | None:

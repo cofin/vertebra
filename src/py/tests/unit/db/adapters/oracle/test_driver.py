@@ -3,6 +3,7 @@
 import asyncio
 import gc
 import importlib
+import inspect
 import io
 import sys
 import time
@@ -2639,3 +2640,621 @@ async def test_oracle_embedding_pushdown_batches_via_utl_to_embeddings() -> None
     assert batch[0].to_list() == pytest.approx([0.6, 0.8, 0.0, 0.0])
     assert batch[1].to_list() == pytest.approx([0.0, 5.0 / 13.0, 12.0 / 13.0, 0.0])
     assert batch[2].to_list() == pytest.approx([8.0 / 17.0, 0.0, 15.0 / 17.0, 0.0])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("use_pool", [False, True])
+async def test_oracle_session_callback_runs_before_query_set_session_attrs(
+    mode: Literal["sync", "async"],
+    use_pool: bool,
+) -> None:
+    """Verify config session attrs flush before session_callback and query set_session_attrs overrides apply after."""
+    callback_snapshots: list[tuple[dict[str, str | None] | None, dict[str, str | None]]] = []
+
+    def _sync_cb(conn: Any, tag: str | None) -> None:
+        _ = tag
+        staged = dict(conn.pending_session_attrs) if conn.pending_session_attrs is not None else None
+        conn.execute("BEGIN init_ctx(); END;")
+        callback_snapshots.append((staged, dict(conn.active_session_attrs)))
+
+    async def _async_cb(conn: Any, tag: str | None) -> None:
+        _ = tag
+        staged = dict(conn.pending_session_attrs) if conn.pending_session_attrs is not None else None
+        await conn.execute("BEGIN init_ctx(); END;")
+        callback_snapshots.append((staged, dict(conn.active_session_attrs)))
+
+    cfg = OracleConfig(
+        client_identifier="cfg-cid",
+        module="cfg-mod",
+        action="cfg-act",
+        ecid="cfg-ecid",
+        session_callback=_sync_cb if mode == "sync" else _async_cb,
+    )
+
+    pool: SyncOraclePool | AsyncOraclePool | None = None
+    client: _StubSyncOracleClient | _StubAsyncOracleClient
+    driver: SyncOracleDriver | AsyncOracleDriver
+
+    if use_pool:
+        if mode == "sync":
+            raw_sync = _StubSyncOraclePool(min_size=0, max_size=2)
+            pool = SyncOraclePool(cfg, native_pool=raw_sync)
+            driver = SyncOracleDriver(cfg, pool=pool)
+            raw_pool: _StubSyncOraclePool | _StubAsyncOraclePool = raw_sync
+        else:
+            raw_async = _StubAsyncOraclePool(min_size=0, max_size=2)
+            pool = AsyncOraclePool(cfg, native_pool=raw_async)
+            driver = AsyncOracleDriver(cfg, pool=pool)
+            raw_pool = raw_async
+    else:
+        if mode == "sync":
+            client = _StubSyncOracleClient()
+            driver = SyncOracleDriver(cfg, client=client)
+        else:
+            client = _StubAsyncOracleClient()
+            driver = AsyncOracleDriver(cfg, client=client)
+
+    driver.set_session_attrs(module="query-mod", action="query-act")
+    if not use_pool:
+        await settle(mode, cast("Any", driver).connect())
+
+    target_client = client if not use_pool else None
+    if target_client is not None:
+        target_client.queued_results.append(
+            _oracle.OracleQueryResult([_oracle.OracleColumn("A", "NUMBER")], [(1,)], rowcount=1)
+        )
+    else:
+        assert pool is not None
+        assert len(raw_pool.created_clients) == 0
+
+    if use_pool:
+        assert await settle(mode, driver.execute("UPDATE items SET n = 1")) == 1
+        target_client = raw_pool.created_clients[0]
+    else:
+        assert await settle(mode, driver.select("SELECT 1 AS a FROM dual")) == [{"a": 1}]
+
+    assert len(callback_snapshots) == 1
+    cb_pending, cb_active = callback_snapshots[0]
+    assert cb_pending == {
+        "client_identifier": "cfg-cid",
+        "module": "cfg-mod",
+        "action": "cfg-act",
+        "ecid": "cfg-ecid",
+    }
+    assert cb_active == {
+        "client_identifier": "cfg-cid",
+        "module": "cfg-mod",
+        "action": "cfg-act",
+        "ecid": "cfg-ecid",
+    }
+    assert target_client is not None
+    assert target_client.active_session_attrs == {
+        "client_identifier": "cfg-cid",
+        "module": "query-mod",
+        "action": "query-act",
+        "ecid": "cfg-ecid",
+    }
+    await settle(mode, driver.close())
+    if pool is not None:
+        await settle(mode, pool.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("method_name", ["select", "execute_tuples", "execute_with_description", "select_value"])
+async def test_oracle_driver_out_binds_preserved_when_supplied_and_reset_when_none(
+    mode: Literal["sync", "async"],
+    method_name: str,
+) -> None:
+    """Verify query methods capture fresh out_binds when supplied and reset to None when absent."""
+    stub: _StubSyncOracleClient | _StubAsyncOracleClient = (
+        _StubSyncOracleClient() if mode == "sync" else _StubAsyncOracleClient()
+    )
+    stub.queued_results.extend(
+        [
+            _oracle.OracleQueryResult([], [], rowcount=1, out_binds={"out": 99}),
+            _oracle.OracleQueryResult(
+                [_oracle.OracleColumn("A", "NUMBER")], [(1,)], rowcount=1, out_binds={"out": 123}
+            ),
+            _oracle.OracleQueryResult([_oracle.OracleColumn("A", "NUMBER")], [(2,)], rowcount=1),
+            _oracle.OracleQueryResult([], [], rowcount=1, out_binds={"out": 77}),
+            _oracle.OracleQueryResult([_oracle.OracleColumn("A", "NUMBER")], [(3,)], rowcount=1),
+        ]
+    )
+    driver: SyncOracleDriver | AsyncOracleDriver = (
+        SyncOracleDriver(client=stub) if mode == "sync" else AsyncOracleDriver(client=stub)
+    )
+
+    out_var = _oracle.OracleOutBindVar("NUMBER")
+    assert await settle(mode, driver.execute("BEGIN :out := 99; END;", {"out": out_var})) == 1
+    assert driver.out_binds == {"out": 99}
+
+    call = getattr(driver, method_name)
+    await settle(mode, call("SELECT 1 AS a FROM dual", out_binds={"out": "NUMBER"}))
+    captured: Any = driver.out_binds
+    assert captured == {"out": 123}
+
+    await settle(mode, call("SELECT 2 AS a FROM dual", out_binds={"out": "NUMBER"}))
+    cleared: Any = driver.out_binds
+    assert cleared is None
+
+    assert await settle(mode, driver.execute("BEGIN :out := 77; END;", {"out": out_var})) == 1
+    refreshed: Any = driver.out_binds
+    assert refreshed == {"out": 77}
+
+    await settle(mode, call("SELECT 3 AS a FROM dual"))
+    final_out_binds: Any = driver.out_binds
+    assert final_out_binds is None
+    await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("rollback_fails", [False, True])
+async def test_oracle_driver_close_rolls_back_uncommitted_pooled_transaction(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["sync", "async"],
+    rollback_fails: bool,
+) -> None:
+    """Verify driver.close() rolls back pinned uncommitted pooled transactions before releasing to the pool."""
+    raw_pool: _StubSyncOraclePool | _StubAsyncOraclePool = (
+        _StubSyncOraclePool(min_size=0, max_size=2) if mode == "sync" else _StubAsyncOraclePool(min_size=0, max_size=2)
+    )
+    pool: SyncOraclePool | AsyncOraclePool = (
+        SyncOraclePool(native_pool=raw_pool) if mode == "sync" else AsyncOraclePool(native_pool=raw_pool)
+    )
+    driver: SyncOracleDriver | AsyncOracleDriver = (
+        SyncOracleDriver(pool=pool) if mode == "sync" else AsyncOracleDriver(pool=pool)
+    )
+
+    await settle(mode, driver.begin())
+    await settle(mode, driver.execute("INSERT INTO items (n) VALUES (1)"))
+    pinned_client = raw_pool.created_clients[0]
+    assert pinned_client.in_transaction is True
+
+    events: list[str] = []
+    orig_rollback = pinned_client.rollback
+    orig_release = raw_pool.release_to_pool
+    release_discards: list[bool] = []
+
+    if mode == "sync":
+
+        def _spy_rollback_sync() -> None:
+            events.append("rollback")
+            if rollback_fails:
+                raise OperationalError("ORA-03113: rollback transport lost")
+            orig_rollback()
+
+        def _spy_release_sync(client: Any, **kwargs: Any) -> None:
+            events.append("release")
+            release_discards.append(bool(kwargs.get("discard", False)))
+            orig_release(client, **kwargs)
+
+        monkeypatch.setattr(pinned_client, "rollback", _spy_rollback_sync)
+        monkeypatch.setattr(raw_pool, "release_to_pool", _spy_release_sync)
+    else:
+
+        async def _spy_rollback_async() -> None:
+            events.append("rollback")
+            if rollback_fails:
+                raise OperationalError("ORA-03113: rollback transport lost")
+            await cast("Any", orig_rollback())
+
+        async def _spy_release_async(client: Any, **kwargs: Any) -> None:
+            events.append("release")
+            release_discards.append(bool(kwargs.get("discard", False)))
+            await cast("Any", orig_release(client, **kwargs))
+
+        monkeypatch.setattr(pinned_client, "rollback", _spy_rollback_async)
+        monkeypatch.setattr(raw_pool, "release_to_pool", _spy_release_async)
+
+    await settle(mode, driver.close())
+
+    assert events == ["rollback", "release"]
+    assert release_discards == [rollback_fails]
+    assert bool(pinned_client.closed) is rollback_fails
+    if rollback_fails:
+        assert pool.idle_size == 0
+    else:
+        assert pool.idle_size == 1
+        assert pinned_client.in_transaction is False
+
+    await settle(mode, pool.close())
+
+
+class _SessionlessSyncClient(_StubSyncOracleClient):
+    """Sync stub client recording sessionless transaction, TXN_PRIORITY, and suspend_on_success calls."""
+
+    def __init__(self, *, fail_execute: bool = False) -> None:
+        super().__init__()
+        self.sessionless_calls: list[tuple[str, Any]] = []
+        self.txn_priorities: list[str] = []
+        self.rollback_calls: int = 0
+        self.fail_execute = fail_execute
+
+    def rollback(self) -> None:
+        self.rollback_calls += 1
+        super().rollback()
+
+    def begin_sessionless_transaction(
+        self,
+        transaction_id: bytes | None = None,
+        *,
+        timeout: int = 60,
+        defer_round_trip: bool = True,
+    ) -> bytes:
+        self._ensure_open()
+        resolved = transaction_id if transaction_id is not None else b"generated-txid-16"
+        self.in_transaction = True
+        self.sessionless_calls.append(("begin", (resolved, timeout, defer_round_trip)))
+        return resolved
+
+    def resume_sessionless_transaction(
+        self,
+        transaction_id: bytes,
+        *,
+        timeout: int = 60,
+        defer_round_trip: bool = True,
+    ) -> bytes:
+        self._ensure_open()
+        self.in_transaction = True
+        self.sessionless_calls.append(("resume", (transaction_id, timeout, defer_round_trip)))
+        return transaction_id
+
+    def suspend_sessionless_transaction(self) -> None:
+        self._ensure_open()
+        self.in_transaction = False
+        self.sessionless_calls.append(("suspend", None))
+
+    def set_transaction_priority(self, priority: str) -> None:
+        self._ensure_open()
+        self.txn_priorities.append(priority)
+        self.calls.append(("set_transaction_priority", priority))
+
+    def execute(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        out_binds: Any = None,
+        fetch_decimals: bool = False,
+        enable_lowercase_column_names: bool | None = None,
+        suspend_on_success: bool = False,
+    ) -> _oracle.OracleQueryResult:
+        if self.fail_execute:
+            raise OperationalError("ORA-00942: table or view does not exist")
+        self.calls.append(
+            (
+                "execute",
+                {
+                    "sql": sql,
+                    "params": params,
+                    "out_binds": out_binds,
+                    "fetch_decimals": fetch_decimals,
+                    "enable_lowercase_column_names": enable_lowercase_column_names,
+                    "suspend_on_success": suspend_on_success,
+                },
+            )
+        )
+        if suspend_on_success:
+            self.in_transaction = False
+        return self._pop_result(enable_lowercase_column_names)
+
+
+class _SessionlessAsyncClient(_StubAsyncOracleClient):
+    """Async stub client recording sessionless transaction, TXN_PRIORITY, and suspend_on_success calls."""
+
+    def __init__(self, *, fail_execute: bool = False) -> None:
+        super().__init__()
+        self._sync = _SessionlessSyncClient(fail_execute=fail_execute)
+
+    @property
+    def sessionless_calls(self) -> list[tuple[str, Any]]:
+        """Recorded sessionless operations on the underlying sync stub."""
+        return cast("_SessionlessSyncClient", self._sync).sessionless_calls
+
+    @property
+    def txn_priorities(self) -> list[str]:
+        """Recorded transaction priority changes on the underlying sync stub."""
+        return cast("_SessionlessSyncClient", self._sync).txn_priorities
+
+    @property
+    def rollback_calls(self) -> int:
+        """Number of rollback calls observed on the underlying sync stub."""
+        return cast("_SessionlessSyncClient", self._sync).rollback_calls
+
+    async def rollback(self) -> None:
+        self._sync.rollback()
+
+    async def begin_sessionless_transaction(
+        self,
+        transaction_id: bytes | None = None,
+        *,
+        timeout: int = 60,
+        defer_round_trip: bool = True,
+    ) -> bytes:
+        return cast("_SessionlessSyncClient", self._sync).begin_sessionless_transaction(
+            transaction_id, timeout=timeout, defer_round_trip=defer_round_trip
+        )
+
+    async def resume_sessionless_transaction(
+        self,
+        transaction_id: bytes,
+        *,
+        timeout: int = 60,
+        defer_round_trip: bool = True,
+    ) -> bytes:
+        return cast("_SessionlessSyncClient", self._sync).resume_sessionless_transaction(
+            transaction_id, timeout=timeout, defer_round_trip=defer_round_trip
+        )
+
+    async def suspend_sessionless_transaction(self) -> None:
+        cast("_SessionlessSyncClient", self._sync).suspend_sessionless_transaction()
+
+    async def set_transaction_priority(self, priority: str) -> None:
+        cast("_SessionlessSyncClient", self._sync).set_transaction_priority(priority)
+
+    async def execute(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        out_binds: Any = None,
+        fetch_decimals: bool = False,
+        enable_lowercase_column_names: bool | None = None,
+        suspend_on_success: bool = False,
+    ) -> _oracle.OracleQueryResult:
+        return cast("_SessionlessSyncClient", self._sync).execute(
+            sql,
+            params,
+            out_binds=out_binds,
+            fetch_decimals=fetch_decimals,
+            enable_lowercase_column_names=enable_lowercase_column_names,
+            suspend_on_success=suspend_on_success,
+        )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_native_client_sessionless_and_priority_validation(mode: Literal["sync", "async"]) -> None:
+    """Verify native SyncOracleClient/AsyncOracleClient sessionless validation and deferred state."""
+    closed_port = _reserve_closed_local_port()
+    client: Any = (
+        _oracle.SyncOracleClient(host="127.0.0.1", port=closed_port, service_name="FREEPDB1", user="hr", password="pw")
+        if mode == "sync"
+        else _oracle.AsyncOracleClient(
+            host="127.0.0.1", port=closed_port, service_name="FREEPDB1", user="hr", password="pw"
+        )
+    )
+    assert "suspend_on_success" in inspect.signature(client.execute).parameters
+
+    try:
+        generated = await settle(mode, client.begin_sessionless_transaction(defer_round_trip=True))
+        assert isinstance(generated, bytes)
+        assert len(generated) == 16
+        assert bool(client.in_transaction) is True
+
+        await settle(mode, client.suspend_sessionless_transaction())
+        assert bool(client.in_transaction) is False
+
+        resumed = await settle(
+            mode,
+            client.resume_sessionless_transaction("tx-resume-1", timeout=0, defer_round_trip=True),
+        )
+        assert resumed == b"tx-resume-1"
+        assert bool(client.in_transaction) is True
+
+        await settle(mode, client.set_transaction_priority("medium"))
+        with pytest.raises(ConnectionFailure):
+            await settle(mode, client.commit())
+        with pytest.raises(ConnectionFailure):
+            await settle(mode, client.rollback())
+        await settle(mode, client.suspend_sessionless_transaction())
+        assert bool(client.in_transaction) is False
+
+        await settle(mode, client.begin_sessionless_transaction(b"tx-noop-commit", defer_round_trip=True))
+        await settle(mode, client.commit())
+        assert bool(client.in_transaction) is False
+
+        for bad_txid in ("", b"", "x" * 65):
+            with pytest.raises(InterfaceError, match="transaction_id"):
+                await settle(mode, client.begin_sessionless_transaction(bad_txid))
+            with pytest.raises(InterfaceError, match="transaction_id"):
+                await settle(mode, client.resume_sessionless_transaction(bad_txid))
+
+        with pytest.raises(InterfaceError, match="timeout"):
+            await settle(mode, client.begin_sessionless_transaction(b"tx-ok", timeout=0))
+        with pytest.raises(InterfaceError, match="timeout"):
+            await settle(mode, client.resume_sessionless_transaction(b"tx-ok", timeout=-1))
+        with pytest.raises(InterfaceError, match="priority"):
+            await settle(mode, client.set_transaction_priority("URGENT"))
+    finally:
+        await settle(mode, client.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_driver_sessionless_lifecycle_priority_and_pool_release_without_rollback(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify pooled Sync/AsyncOracleDriver sessionless begin/resume/suspend, TXN_PRIORITY, and suspend_on_success."""
+    stub_client: _SessionlessSyncClient | _SessionlessAsyncClient = (
+        _SessionlessSyncClient() if mode == "sync" else _SessionlessAsyncClient()
+    )
+    stub_client.queued_results.extend(
+        [
+            _oracle.OracleQueryResult([], [], rowcount=3),
+            _oracle.OracleQueryResult([], [], rowcount=2),
+        ]
+    )
+    raw_pool: _StubSyncOraclePool | _StubAsyncOraclePool = (
+        _StubSyncOraclePool(min_size=0, max_size=2) if mode == "sync" else _StubAsyncOraclePool(min_size=0, max_size=2)
+    )
+    raw_pool._idle.append(cast("Any", stub_client))
+    pool: SyncOraclePool | AsyncOraclePool = (
+        SyncOraclePool(native_pool=raw_pool) if mode == "sync" else AsyncOraclePool(native_pool=raw_pool)
+    )
+    driver: SyncOracleDriver | AsyncOracleDriver = (
+        SyncOracleDriver(pool=pool) if mode == "sync" else AsyncOracleDriver(pool=pool)
+    )
+
+    assert "suspend_on_success" in inspect.signature(driver.execute).parameters
+
+    await settle(mode, driver.set_transaction_priority("low"))
+    txid = await settle(mode, driver.begin_sessionless_transaction("tx-pooled-1", timeout=45, defer_round_trip=True))
+    assert txid == b"tx-pooled-1"
+    assert bool(driver.in_transaction) is True
+    assert pool.borrowed_size == 1
+    assert stub_client.txn_priorities == ["LOW"]
+
+    await settle(mode, driver.suspend_sessionless_transaction())
+    assert bool(driver.in_transaction) is False
+    assert pool.borrowed_size == 0
+    assert pool.idle_size == 1
+    assert stub_client.rollback_calls == 0
+
+    resumed_id = await settle(mode, driver.resume_sessionless_transaction(txid, timeout=15, defer_round_trip=False))
+    assert resumed_id == b"tx-pooled-1"
+    assert bool(driver.in_transaction) is True
+    assert pool.borrowed_size == 1
+
+    affected = await settle(mode, driver.execute("UPDATE items SET n = n + 1", suspend_on_success=True))
+    assert affected == 3
+    assert bool(driver.in_transaction) is False
+    assert pool.borrowed_size == 0
+    assert pool.idle_size == 1
+    assert stub_client.rollback_calls == 0
+    assert stub_client.sessionless_calls == [
+        ("begin", (b"tx-pooled-1", 45, True)),
+        ("suspend", None),
+        ("resume", (b"tx-pooled-1", 15, False)),
+    ]
+    assert (
+        "execute",
+        {
+            "sql": "UPDATE items SET n = n + 1",
+            "params": None,
+            "out_binds": None,
+            "fetch_decimals": False,
+            "enable_lowercase_column_names": True,
+            "suspend_on_success": True,
+        },
+    ) in stub_client.calls
+
+    with pytest.raises(InterfaceError, match="priority"):
+        await settle(mode, driver.set_transaction_priority("URGENT"))
+
+    await settle(mode, driver.close())
+    await settle(mode, pool.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_driver_unpooled_sessionless_and_priority_lifecycle(mode: Literal["sync", "async"]) -> None:
+    """Verify unpooled Sync/AsyncOracleDriver sessionless lifecycle, priority, and suspend_on_success."""
+    stub_client: _SessionlessSyncClient | _SessionlessAsyncClient = (
+        _SessionlessSyncClient() if mode == "sync" else _SessionlessAsyncClient()
+    )
+    stub_client.queued_results.append(_oracle.OracleQueryResult([], [], rowcount=4))
+    driver: SyncOracleDriver | AsyncOracleDriver = (
+        SyncOracleDriver(client=stub_client) if mode == "sync" else AsyncOracleDriver(client=stub_client)
+    )
+
+    await settle(mode, driver.set_transaction_priority("HIGH"))
+    assert stub_client.txn_priorities == ["HIGH"]
+
+    txid = await settle(mode, driver.begin_sessionless_transaction())
+    assert txid == b"generated-txid-16"
+    assert bool(driver.in_transaction) is True
+
+    affected = await settle(mode, driver.execute("DELETE FROM items WHERE id = 1", suspend_on_success=True))
+    assert affected == 4
+    assert bool(driver.in_transaction) is False
+
+    await settle(mode, driver.resume_sessionless_transaction(txid))
+    assert bool(driver.in_transaction) is True
+    await settle(mode, driver.suspend_sessionless_transaction())
+    assert bool(driver.in_transaction) is False
+    assert stub_client.rollback_calls == 0
+
+    await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_driver_suspend_on_success_preserves_pinned_lease_on_error(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify failed execute(..., suspend_on_success=True) keeps the sessionless transaction pinned for rollback."""
+    stub_client: _SessionlessSyncClient | _SessionlessAsyncClient = (
+        _SessionlessSyncClient(fail_execute=True) if mode == "sync" else _SessionlessAsyncClient(fail_execute=True)
+    )
+    raw_pool: _StubSyncOraclePool | _StubAsyncOraclePool = (
+        _StubSyncOraclePool(min_size=0, max_size=1) if mode == "sync" else _StubAsyncOraclePool(min_size=0, max_size=1)
+    )
+    raw_pool._idle.append(cast("Any", stub_client))
+    pool: SyncOraclePool | AsyncOraclePool = (
+        SyncOraclePool(native_pool=raw_pool) if mode == "sync" else AsyncOraclePool(native_pool=raw_pool)
+    )
+    driver: SyncOracleDriver | AsyncOracleDriver = (
+        SyncOracleDriver(pool=pool) if mode == "sync" else AsyncOracleDriver(pool=pool)
+    )
+
+    await settle(mode, driver.begin_sessionless_transaction(b"tx-fail-1"))
+    with pytest.raises(OperationalError, match="ORA-00942"):
+        await settle(mode, driver.execute("UPDATE missing_tbl SET n = 1", suspend_on_success=True))
+
+    assert bool(driver.in_transaction) is True
+    assert pool.borrowed_size == 1
+    assert stub_client.rollback_calls == 0
+
+    await settle(mode, driver.rollback())
+    assert bool(driver.in_transaction) is False
+    assert pool.borrowed_size == 0
+    assert stub_client.rollback_calls == 1
+
+    await settle(mode, driver.close())
+    await settle(mode, pool.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_driver_suspend_on_success_tracks_session_context(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify execute_dml(..., suspend_on_success=True) updates session context tracking."""
+    stub_client: _SessionlessSyncClient | _SessionlessAsyncClient = (
+        _SessionlessSyncClient() if mode == "sync" else _SessionlessAsyncClient()
+    )
+    stub_client.queued_results.extend(
+        [
+            _oracle.OracleQueryResult([], [], rowcount=1),
+            _oracle.OracleQueryResult([], [], rowcount=1),
+        ]
+    )
+    driver: SyncOracleDriver | AsyncOracleDriver = (
+        SyncOracleDriver(client=stub_client) if mode == "sync" else AsyncOracleDriver(client=stub_client)
+    )
+
+    await settle(mode, driver.begin_sessionless_transaction(b"tx-ctx-1"))
+    await settle(
+        mode,
+        driver.execute(
+            "BEGIN DBMS_SESSION.SET_IDENTIFIER(:identifier); END;",
+            {"identifier": "tenant-42"},
+            suspend_on_success=True,
+        ),
+    )
+    assert driver._session_context[("USERENV", "CLIENT_IDENTIFIER")] == "tenant-42"
+
+    await settle(mode, driver.begin_sessionless_transaction(b"tx-ctx-2"))
+    await settle(
+        mode,
+        driver.execute(
+            "BEGIN DBMS_SESSION.CLEAR_IDENTIFIER; END;",
+            suspend_on_success=True,
+        ),
+    )
+    assert ("USERENV", "CLIENT_IDENTIFIER") not in driver._session_context
+    await settle(mode, driver.close())

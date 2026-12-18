@@ -2,6 +2,7 @@
 
 import inspect
 import re
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -40,11 +41,10 @@ __all__ = (
     "ProtobufParser",
 )
 
-_PROTO_COMMENT_RE = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/")
-_PROTO_PACKAGE_RE = re.compile(r"\bpackage\s+([a-zA-Z0-9_.]+)\s*;")
-_PROTO_MESSAGE_RE = re.compile(r"\bmessage\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^{}]*)\}")
-_PROTO_ENUM_RE = re.compile(r"\benum\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^{}]*)\}")
-_PROTO_SERVICE_RE = re.compile(r"\bservice\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^{}]*)\}")
+_PROTO_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PROTO_PACKAGE_STMT_RE = re.compile(r"^package\s+([a-zA-Z0-9_.]+)$")
+_PROTO_BLOCK_HEADER_RE = re.compile(r"^(message|enum|oneof|service)\s+([A-Za-z_][A-Za-z0-9_]*)$")
+_PROTO_SKIP_STMT_RE = re.compile(r"^(?:option|reserved|extensions|syntax|package|import)\b")
 _PROTO_RPC_RE = re.compile(
     r"\brpc\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)"
     r"\s*returns\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)"
@@ -155,78 +155,461 @@ class ProtoSpec(msgspec.Struct, frozen=True):
     routes: list[RouteMetadata]
 
 
+class _RawProtoField(msgspec.Struct, frozen=True, gc=False):
+    name: str
+    raw_type: str
+    number: int
+    repeated: bool = False
+    optional: bool = False
+    map_value_raw_type: str | None = None
+
+
+class _RawProtoEnum(msgspec.Struct, frozen=True, gc=False):
+    short_name: str
+    scope_path: tuple[str, ...]
+    members: tuple[str, ...]
+
+
+class _RawProtoMessage(msgspec.Struct, frozen=True, gc=False):
+    short_name: str
+    scope_path: tuple[str, ...]
+    fields: tuple[_RawProtoField, ...]
+
+
+def _strip_proto_comments(text: str) -> str:
+    """Strip line and block comments while preserving string literals and line numbers."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_string: str | None = None
+    escaped = False
+
+    while i < n:
+        ch = text[i]
+        if in_string is not None:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_string:
+                in_string = None
+            i += 1
+            continue
+
+        if ch in ('"', "'"):
+            in_string = ch
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == "/" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "/":
+                i += 2
+                while i < n and text[i] != "\n":
+                    i += 1
+                continue
+            if nxt == "*":
+                start_line = text[:i].count("\n") + 1
+                i += 2
+                out.append(" ")
+                closed = False
+                while i < n:
+                    if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                        i += 2
+                        closed = True
+                        break
+                    if text[i] == "\n":
+                        out.append("\n")
+                    i += 1
+                if not closed:
+                    msg = f"Unterminated block comment in .proto schema at line {start_line}"
+                    raise ValueError(msg)
+                continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out)
+
+
+def _find_matching_brace(text: str, open_idx: int) -> int:
+    """Return the index of the '}' matching the '{' at open_idx, ignoring string literals."""
+    depth = 1
+    i = open_idx + 1
+    n = len(text)
+    in_string: str | None = None
+    escaped = False
+
+    while i < n:
+        ch = text[i]
+        if in_string is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_string:
+                in_string = None
+            i += 1
+            continue
+
+        if ch in ('"', "'"):
+            in_string = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+
+    line_no = text[:open_idx].count("\n") + 1
+    msg = f"Unbalanced '{{' in .proto schema at line {line_no}"
+    raise ValueError(msg)
+
+
+def _iter_scope_items(text: str) -> list[tuple[str, str | None]]:
+    """Split a comment-stripped proto scope into (statement, block_body | None) pairs."""
+    items: list[tuple[str, str | None]] = []
+    n = len(text)
+    i = 0
+    start = 0
+    bracket_depth = 0
+    in_string: str | None = None
+    escaped = False
+
+    while i < n:
+        ch = text[i]
+        if in_string is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_string:
+                in_string = None
+            i += 1
+            continue
+
+        if ch in ('"', "'"):
+            in_string = ch
+            i += 1
+            continue
+
+        if ch == "[":
+            bracket_depth += 1
+            i += 1
+            continue
+
+        if ch == "]":
+            if bracket_depth == 0:
+                line_no = text[:i].count("\n") + 1
+                msg = f"Unbalanced ']' in .proto schema at line {line_no}"
+                raise ValueError(msg)
+            bracket_depth -= 1
+            i += 1
+            continue
+
+        if ch == "}":
+            line_no = text[:i].count("\n") + 1
+            msg = f"Unbalanced '}}' in .proto schema at line {line_no}"
+            raise ValueError(msg)
+
+        if ch == "{":
+            close_idx = _find_matching_brace(text, i)
+            if bracket_depth > 0:
+                i = close_idx + 1
+                continue
+            header = text[start:i].strip()
+            if "=" in header:
+                i = close_idx + 1
+                continue
+            items.append((header, text[i + 1 : close_idx]))
+            start = close_idx + 1
+            i = close_idx + 1
+            continue
+
+        if ch == ";" and bracket_depth == 0:
+            stmt = text[start:i].strip()
+            if stmt:
+                items.append((stmt, None))
+            start = i + 1
+
+        i += 1
+
+    if in_string is not None:
+        msg = "Unterminated string literal in .proto schema"
+        raise ValueError(msg)
+    if bracket_depth != 0:
+        msg = "Unbalanced '[' in .proto schema"
+        raise ValueError(msg)
+
+    trailing = text[start:].strip()
+    if trailing:
+        items.append((trailing, None))
+
+    return items
+
+
+def _parse_enum_body(body: str) -> tuple[str, ...]:
+    """Extract enum member identifiers from a comment-stripped enum block body."""
+    members: list[str] = []
+    for stmt, block_body in _iter_scope_items(body):
+        if block_body is not None or _PROTO_SKIP_STMT_RE.match(stmt):
+            continue
+        if "=" in stmt:
+            member_name = stmt.split("=", 1)[0].strip()
+            if _PROTO_IDENT_RE.fullmatch(member_name):
+                members.append(member_name)
+    return tuple(members)
+
+
+def _parse_field_statement(stmt: str, *, force_optional: bool = False) -> _RawProtoField | None:
+    """Parse a field or map declaration statement inside a message or oneof block."""
+    if not stmt or _PROTO_SKIP_STMT_RE.match(stmt):
+        return None
+    map_m = _PROTO_MAP_FIELD_RE.match(stmt)
+    if map_m:
+        key_t, val_t, fname, fnum = map_m.groups()
+        return _RawProtoField(
+            name=fname,
+            raw_type=key_t,
+            number=int(fnum),
+            optional=force_optional,
+            map_value_raw_type=val_t,
+        )
+    field_m = _PROTO_FIELD_RE.match(stmt)
+    if field_m:
+        qualifier, ftype, fname, fnum = field_m.groups()
+        return _RawProtoField(
+            name=fname,
+            raw_type=ftype,
+            number=int(fnum),
+            repeated=(qualifier == "repeated"),
+            optional=force_optional or (qualifier == "optional"),
+        )
+    return None
+
+
+def _collect_message_definitions(
+    msg_name: str,
+    body: str,
+    scope_path: tuple[str, ...],
+    raw_messages: list[_RawProtoMessage],
+    raw_enums: list[_RawProtoEnum],
+) -> None:
+    """Recursively collect nested enums, nested messages, oneof fields, and fields from a message body."""
+    child_scope = (*scope_path, msg_name)
+    fields: list[_RawProtoField] = []
+
+    for header, block_body in _iter_scope_items(body):
+        if block_body is None:
+            parsed_field = _parse_field_statement(header)
+            if parsed_field is not None:
+                fields.append(parsed_field)
+            continue
+
+        block_match = _PROTO_BLOCK_HEADER_RE.match(header)
+        if block_match is None:
+            _iter_scope_items(block_body)
+            continue
+
+        kw, block_name = block_match.groups()
+        if kw == "message":
+            _collect_message_definitions(block_name, block_body, child_scope, raw_messages, raw_enums)
+        elif kw == "enum":
+            raw_enums.append(
+                _RawProtoEnum(
+                    short_name=block_name,
+                    scope_path=child_scope,
+                    members=_parse_enum_body(block_body),
+                )
+            )
+        elif kw == "oneof":
+            for oneof_stmt, oneof_sub_body in _iter_scope_items(block_body):
+                if oneof_sub_body is not None:
+                    _iter_scope_items(oneof_sub_body)
+                    continue
+                oneof_field = _parse_field_statement(oneof_stmt, force_optional=True)
+                if oneof_field is not None:
+                    fields.append(oneof_field)
+
+    raw_messages.append(
+        _RawProtoMessage(
+            short_name=msg_name,
+            scope_path=scope_path,
+            fields=tuple(fields),
+        )
+    )
+
+
+def _resolve_proto_type(
+    raw_type: str,
+    package: str,
+    current_scope: tuple[str, ...],
+    qualified_to_id: "Mapping[str, str]",
+    short_to_id: "Mapping[str, str]",
+) -> str:
+    """Resolve a proto type reference from current_scope to its registered Python-valid identifier."""
+    if raw_type in _PROTO_TO_PRIMITIVE:
+        return raw_type
+    cleaned = raw_type.lstrip(".")
+    if package and cleaned.startswith(f"{package}."):
+        cleaned = cleaned[len(package) + 1 :]
+    for depth in range(len(current_scope), -1, -1):
+        candidate = ".".join((*current_scope[:depth], cleaned))
+        if candidate in qualified_to_id:
+            return qualified_to_id[candidate]
+    tail = cleaned.rsplit(".", 1)[-1]
+    if tail in short_to_id:
+        return short_to_id[tail]
+    return tail
+
+
 class ProtobufParser:
     """Parse .proto v3 files into ProtoSpec, codegen IR (ObjectType + RouteMetadata), and runtime msgspec types."""
+
+    @staticmethod
+    def _extract_named_blocks(text: str, keyword: str) -> list[tuple[str, str]]:
+        """Extract top-level balanced `{ ... }` blocks matching `<keyword> <Name> { ... }`."""
+        pattern = re.compile(rf"^{re.escape(keyword)}\s+([A-Za-z_][A-Za-z0-9_]*)$")
+        blocks: list[tuple[str, str]] = []
+        for header, body in _iter_scope_items(text):
+            if body is None:
+                continue
+            match = pattern.match(header)
+            if match is not None:
+                blocks.append((match.group(1), body))
+        return blocks
 
     @classmethod
     def parse(cls, proto_source: str | Path) -> ProtoSpec:
         """Parse a .proto source string or file path into a ProtoSpec."""
         text = proto_source.read_text(encoding="utf-8") if isinstance(proto_source, Path) else str(proto_source)
-        cleaned = _PROTO_COMMENT_RE.sub("", text)
+        cleaned = _strip_proto_comments(text)
 
-        pkg_match = _PROTO_PACKAGE_RE.search(cleaned)
-        package = pkg_match.group(1) if pkg_match else "vertebra.v1"
+        top_items = _iter_scope_items(cleaned)
+        package = "vertebra.v1"
+        for stmt, block_body in top_items:
+            if block_body is not None:
+                continue
+            pkg_match = _PROTO_PACKAGE_STMT_RE.match(stmt)
+            if pkg_match is not None:
+                package = pkg_match.group(1)
+                break
+
+        raw_enums: list[_RawProtoEnum] = []
+        for enum_name, enum_body in cls._extract_named_blocks(cleaned, "enum"):
+            raw_enums.append(
+                _RawProtoEnum(
+                    short_name=enum_name,
+                    scope_path=(),
+                    members=_parse_enum_body(enum_body),
+                )
+            )
+
+        raw_messages: list[_RawProtoMessage] = []
+        for msg_name, msg_body in cls._extract_named_blocks(cleaned, "message"):
+            _collect_message_definitions(msg_name, msg_body, (), raw_messages, raw_enums)
+
+        short_name_counts: Counter[str] = Counter(
+            [item.short_name for item in raw_messages] + [item.short_name for item in raw_enums]
+        )
+        used_ids: set[str] = set()
+        qualified_to_id: dict[str, str] = {}
+        short_to_id: dict[str, str] = {}
+
+        def _assign_id(short_name: str, scope_path: tuple[str, ...]) -> str:
+            qname = ".".join((*scope_path, short_name))
+            if not scope_path or (short_name_counts[short_name] == 1 and short_name not in used_ids):
+                ident = short_name
+            else:
+                base = "_".join((*scope_path, short_name))
+                ident = base
+                suffix = 2
+                while ident in used_ids:
+                    ident = f"{base}_{suffix}"
+                    suffix += 1
+            used_ids.add(ident)
+            qualified_to_id[qname] = ident
+            if short_name_counts[short_name] == 1:
+                short_to_id[short_name] = ident
+            return ident
+
+        for raw_msg in raw_messages:
+            if not raw_msg.scope_path:
+                _assign_id(raw_msg.short_name, raw_msg.scope_path)
+        for raw_enum in raw_enums:
+            if not raw_enum.scope_path:
+                _assign_id(raw_enum.short_name, raw_enum.scope_path)
 
         enums: dict[str, tuple[str, ...]] = {}
-        for enum_match in _PROTO_ENUM_RE.finditer(cleaned):
-            enum_name = enum_match.group(1)
-            body = enum_match.group(2)
-            members: list[str] = []
-            for raw_line in body.split(";"):
-                line = raw_line.strip()
-                if "=" in line:
-                    member_name = line.split("=", 1)[0].strip()
-                    if member_name:
-                        members.append(member_name)
-            enums[enum_name] = tuple(members)
+        for raw_enum in raw_enums:
+            qname = ".".join((*raw_enum.scope_path, raw_enum.short_name))
+            enum_id = (
+                qualified_to_id[qname]
+                if qname in qualified_to_id
+                else _assign_id(raw_enum.short_name, raw_enum.scope_path)
+            )
+            enums[enum_id] = raw_enum.members
+
+        for raw_msg in raw_messages:
+            qname = ".".join((*raw_msg.scope_path, raw_msg.short_name))
+            if qname not in qualified_to_id:
+                _assign_id(raw_msg.short_name, raw_msg.scope_path)
 
         messages: dict[str, ProtoMessageSpec] = {}
-        for msg_match in _PROTO_MESSAGE_RE.finditer(cleaned):
-            msg_name = msg_match.group(1)
-            body = msg_match.group(2)
-            fields: list[ProtoFieldSpec] = []
-            for raw_stmt in body.split(";"):
-                stmt = raw_stmt.strip()
-                if not stmt or stmt.startswith(("option ", "reserved ")):
-                    continue
-                map_m = _PROTO_MAP_FIELD_RE.match(stmt)
-                if map_m:
-                    key_t, val_t, fname, fnum = map_m.groups()
-                    fields.append(
-                        ProtoFieldSpec(
-                            name=fname,
-                            proto_type=key_t,
-                            number=int(fnum),
-                            map_value_type=val_t,
-                        )
+        for raw_msg in raw_messages:
+            qname = ".".join((*raw_msg.scope_path, raw_msg.short_name))
+            msg_id = qualified_to_id[qname]
+            current_scope = (*raw_msg.scope_path, raw_msg.short_name)
+            resolved_fields_list: list[ProtoFieldSpec] = []
+            for raw_field in raw_msg.fields:
+                resolved_type = _resolve_proto_type(
+                    raw_field.raw_type,
+                    package,
+                    current_scope,
+                    qualified_to_id,
+                    short_to_id,
+                )
+                resolved_map_val = (
+                    _resolve_proto_type(
+                        raw_field.map_value_raw_type,
+                        package,
+                        current_scope,
+                        qualified_to_id,
+                        short_to_id,
                     )
-                    continue
-                field_m = _PROTO_FIELD_RE.match(stmt)
-                if field_m:
-                    qualifier, ftype, fname, fnum = field_m.groups()
-                    fields.append(
-                        ProtoFieldSpec(
-                            name=fname,
-                            proto_type=ftype.split(".")[-1],
-                            number=int(fnum),
-                            repeated=(qualifier == "repeated"),
-                            optional=(qualifier == "optional"),
-                        )
+                    if raw_field.map_value_raw_type is not None
+                    else None
+                )
+                resolved_fields_list.append(
+                    ProtoFieldSpec(
+                        name=raw_field.name,
+                        proto_type=resolved_type,
+                        number=raw_field.number,
+                        repeated=raw_field.repeated,
+                        optional=raw_field.optional,
+                        map_value_type=resolved_map_val,
                     )
-            messages[msg_name] = ProtoMessageSpec(name=msg_name, fields=tuple(fields))
+                )
+            messages[msg_id] = ProtoMessageSpec(name=msg_id, fields=tuple(resolved_fields_list))
 
         services: dict[str, ProtoServiceSpec] = {}
-        for svc_match in _PROTO_SERVICE_RE.finditer(cleaned):
-            svc_name = svc_match.group(1)
-            svc_body = svc_match.group(2)
+        for svc_name, svc_body in cls._extract_named_blocks(cleaned, "service"):
             methods: list[ProtoMethodSpec] = []
-            for rpc_match in _PROTO_RPC_RE.finditer(svc_body):
+            for header, rpc_block in _iter_scope_items(svc_body):
+                if rpc_block is not None:
+                    _iter_scope_items(rpc_block)
+                rpc_match = _PROTO_RPC_RE.search(header)
+                if rpc_match is None:
+                    continue
                 m_name, c_stream, in_type, s_stream, out_type = rpc_match.groups()
                 methods.append(
                     ProtoMethodSpec(
                         name=m_name,
-                        input_type=in_type.split(".")[-1],
-                        output_type=out_type.split(".")[-1],
+                        input_type=_resolve_proto_type(in_type, package, (), qualified_to_id, short_to_id),
+                        output_type=_resolve_proto_type(out_type, package, (), qualified_to_id, short_to_id),
                         client_streaming=bool(c_stream),
                         server_streaming=bool(s_stream),
                     )
@@ -249,18 +632,9 @@ class ProtobufParser:
             )
 
         for msg_name, obj_type in list(declared_types.items()):
-            resolved_fields: dict[str, TypeNode] = {}
-            for fname, fnode in obj_type.fields.items():
-                if isinstance(fnode, NamedTypeRef) and fnode.name in declared_types:
-                    resolved_fields[fname] = declared_types[fnode.name]
-                elif (
-                    isinstance(fnode, ArrayType)
-                    and isinstance(fnode.item, NamedTypeRef)
-                    and fnode.item.name in declared_types
-                ):
-                    resolved_fields[fname] = ArrayType(declared_types[fnode.item.name])
-                else:
-                    resolved_fields[fname] = fnode
+            resolved_fields: dict[str, TypeNode] = {
+                fname: cls._resolve_ir_forward_refs(fnode, declared_types) for fname, fnode in obj_type.fields.items()
+            }
             declared_types[msg_name] = ObjectType(
                 name=msg_name,
                 fields=resolved_fields,
@@ -300,6 +674,32 @@ class ProtobufParser:
             declared_types=declared_types,
             routes=routes,
         )
+
+    @classmethod
+    def _resolve_ir_forward_refs(
+        cls,
+        node: TypeNode,
+        declared_types: "Mapping[str, ObjectType]",
+    ) -> TypeNode:
+        if isinstance(node, NamedTypeRef) and node.name in declared_types:
+            return declared_types[node.name]
+        if isinstance(node, ArrayType) and isinstance(node.item, NamedTypeRef) and node.item.name in declared_types:
+            return ArrayType(declared_types[node.item.name])
+        if isinstance(node, UnionType):
+            resolved_variants = tuple(
+                declared_types[v.name] if isinstance(v, NamedTypeRef) and v.name in declared_types else v
+                for v in node.variants
+            )
+            return UnionType(resolved_variants)
+        if (
+            isinstance(node, GenericType)
+            and node.name == "Record"
+            and len(node.params) == 2
+            and isinstance(node.params[1], NamedTypeRef)
+            and node.params[1].name in declared_types
+        ):
+            return GenericType(name="Record", params=(node.params[0], declared_types[node.params[1].name]))
+        return node
 
     @classmethod
     def _field_to_ir_node(
@@ -595,12 +995,14 @@ class ProtobufGenerator(SchemaEmitter):
             prefix = "optional " if is_optional else ""
             return f"{prefix}{node.name}"
         if isinstance(node, PrimitiveType):
-            scalar = self._primitive_to_proto(node.kind)
+            scalar = self._primitive_to_proto(node.kind, node.format)
             return f"optional {scalar}" if is_optional else scalar
         return "string"
 
     @staticmethod
-    def _primitive_to_proto(kind: str) -> str:
+    def _primitive_to_proto(kind: str, fmt: str | None = None) -> str:
+        if kind == "number" and fmt == "integer":
+            return "int64"
         mapping = {
             "string": "string",
             "number": "double",

@@ -14,8 +14,6 @@ use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyT
 #[cfg(unix)]
 use pyo3::types::{PyWeakrefMethods, PyWeakrefReference};
 #[cfg(unix)]
-use vertebra_db::CancelHandle;
-#[cfg(unix)]
 use vertebra_db::py_async::db_runtime_handle;
 use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, WireResult, block_on_db, raw_status, ready_err, ready_ok,
@@ -29,9 +27,11 @@ use crate::Parameter;
 use crate::async_client::POSTGRES_COMPLETION_DRAINER_ATTR;
 use crate::bind_plan::{order_parameters, plan_for};
 use crate::errors::{PostgresError, instantiate_exc, postgres_error_to_py, resolve_py_exceptions};
-use crate::pool::PostgresPool;
 #[cfg(unix)]
 use crate::pool::{LoopReaderSlot, PooledConnection, is_clean_oneshot_query};
+use crate::pool::{
+    OneshotCancelToken, PostgresPool, is_lease_clean_idle, return_untouched_oneshot_lease,
+};
 use crate::python_values::{
     CachedPythonTypes, JsonDecodeMode, extract_parameters, pg_value_to_python,
     pg_value_to_python_with_types_and_mode, resolve_python_types,
@@ -558,28 +558,74 @@ fn store_if_open(
     }
 }
 
+struct PreparedBatchCall {
+    sql: String,
+    param_batches: Vec<Vec<Parameter>>,
+    oids: Option<Vec<u32>>,
+    timeout: Option<Duration>,
+}
+
 fn prepare_param_batches(
     py: Python<'_>,
     sql: &str,
     seq_of_params: &Bound<'_, PyAny>,
-) -> PyResult<(String, Vec<Vec<Parameter>>)> {
+    parameter_oids: Option<&Bound<'_, PyAny>>,
+    timeout: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PreparedBatchCall> {
+    let timeout_secs = extract_strict_opt_f64(timeout).map_err(|e| convert_param_err(py, e))?;
+    let timeout_dur = CommandBudget::validate_optional_seconds(timeout_secs)
+        .map_err(|e| postgres_error_to_py(py, e))?;
     let plan = plan_for(sql).map_err(|e| postgres_error_to_py(py, e))?;
     let iter = seq_of_params
         .try_iter()
         .map_err(|e| convert_param_err(py, e))?;
     let mut param_batches = Vec::new();
+    let mut resolved_oids: Option<Vec<u32>> = None;
+    let mut oids_tuple: Option<Py<PyTuple>> = None;
     for entry in iter {
         let item = entry.map_err(|e| convert_param_err(py, e))?;
-        let (bound_params, _) = extract_cursor_parameters(py, &plan, &item, None)?;
-        param_batches.push(bound_params);
+        if param_batches.is_empty() {
+            let (bound_params, oids) = extract_cursor_parameters(py, &plan, &item, parameter_oids)?;
+            if let Some(ref vec) = oids {
+                oids_tuple = Some(PyTuple::new(py, vec)?.unbind());
+            }
+            resolved_oids = oids;
+            param_batches.push(bound_params);
+        } else {
+            let oids_bound = oids_tuple.as_ref().map(|t| t.bind(py).as_any());
+            let (bound_params, _) = extract_cursor_parameters(py, &plan, &item, oids_bound)?;
+            param_batches.push(bound_params);
+        }
     }
-    Ok((plan.sql.to_string(), param_batches))
+    if param_batches.is_empty()
+        && let Some(oids_obj) = parameter_oids.filter(|o| !o.is_none())
+    {
+        let dummy_params = if plan.param_count == 0 {
+            PyTuple::empty(py)
+        } else {
+            PyTuple::new(
+                py,
+                std::iter::repeat_n(py.None().into_bound(py), plan.param_count),
+            )?
+        };
+        let (_, oids) = extract_parameters(py, dummy_params.as_any(), Some(oids_obj))
+            .map_err(|e| postgres_error_to_py(py, e))?;
+        resolved_oids = oids;
+    }
+    Ok(PreparedBatchCall {
+        sql: plan.sql.to_string(),
+        param_batches,
+        oids: resolved_oids,
+        timeout: timeout_dur,
+    })
 }
 
 async fn run_executemany_cancellable(
     source: CursorSource,
     sql_owned: String,
     param_batches: Vec<Vec<Parameter>>,
+    parameter_oids: Option<Vec<u32>>,
+    budget: CommandBudget,
     lazy_begin: bool,
     control: Option<Arc<AsyncOpControl>>,
 ) -> Result<Option<i64>, PostgresError> {
@@ -617,19 +663,14 @@ async fn run_executemany_cancellable(
                     session.unreserve_operation_generation(op_gen);
                     return Ok(None);
                 }
-                let budget = match CommandBudget::start_from_duration(None) {
-                    Ok(b) => b,
-                    Err(err) => {
-                        if let Some(ctrl) = control.as_deref() {
-                            ctrl.clear_op_gen();
-                        }
-                        session.unreserve_operation_generation(op_gen);
-                        return Err(err);
-                    }
-                };
                 let query_res = session
                     .query_as_with_generation_and_budget(
-                        op_gen, None, &sql_owned, params, None, budget,
+                        op_gen,
+                        None,
+                        &sql_owned,
+                        params,
+                        parameter_oids.as_deref(),
+                        budget,
                     )
                     .await;
                 if let Some(ctrl) = control.as_deref() {
@@ -644,23 +685,154 @@ async fn run_executemany_cancellable(
             Ok(Some(total_rows))
         }
         CursorSource::Pool(pool) => {
+            let Some(ctrl) = control.as_deref() else {
+                let mut lease = pool.acquire().await?;
+                let mut total_rows: i64 = 0;
+                for params in &param_batches {
+                    let (res, timed_out) = {
+                        let mut dl_guard = lease.enter_session_command_deadline(budget.deadline());
+                        let res = dl_guard
+                            .query(&sql_owned, params, parameter_oids.as_deref())
+                            .await;
+                        (res, dl_guard.timed_out())
+                    };
+                    match res {
+                        Ok(query_result) => {
+                            let count = rowcount_for_result(&query_result);
+                            if count > 0 {
+                                total_rows = total_rows.saturating_add(count);
+                            }
+                        }
+                        Err(err) => {
+                            if timed_out || lease.is_closed() {
+                                lease.mark_retire();
+                            }
+                            let _ = lease.release().await;
+                            return Err(err);
+                        }
+                    }
+                }
+                let _ = lease.release().await;
+                return Ok(Some(total_rows));
+            };
+            if ctrl.is_cancelled() {
+                return Ok(None);
+            }
             let mut lease = pool.acquire().await?;
+            let had_ambient = lease.transaction_status != TransactionStatus::Idle
+                || !lease.open_portals.is_empty()
+                || !lease.notifications.is_empty();
+            let reset_timeout = pool.options().reset_timeout;
             let mut total_rows: i64 = 0;
+            let mut any_batch_executed = false;
             for params in &param_batches {
-                if control.as_deref().is_some_and(AsyncOpControl::is_cancelled) {
-                    lease.mark_retire();
-                    let _ = lease.release().await;
+                if !ctrl
+                    .pool_token()
+                    .register_handle(lease.postgres_cancel_handle())
+                {
+                    release_executemany_lease(lease, any_batch_executed, had_ambient).await;
                     return Ok(None);
                 }
-                match lease.query(&sql_owned, params, None).await {
-                    Ok(query_result) => {
+                let (res, timed_out, wire_started, write_uncertain) = {
+                    let mut dl_guard = lease.enter_session_command_deadline(budget.deadline());
+                    let res = dl_guard
+                        .query_cancellable(
+                            &sql_owned,
+                            params,
+                            parameter_oids.as_deref(),
+                            Some((ctrl.pool_token(), reset_timeout)),
+                        )
+                        .await;
+                    (
+                        res,
+                        dl_guard.timed_out(),
+                        dl_guard.wire_started(),
+                        dl_guard.write_uncertain(),
+                    )
+                };
+                any_batch_executed |= wire_started;
+                ctrl.pool_token().clear();
+                let cancel_dispatched = ctrl.pool_token().cancel_dispatched();
+                match res {
+                    Ok(None) => {
+                        release_executemany_lease(lease, any_batch_executed, had_ambient).await;
+                        return Ok(None);
+                    }
+                    Ok(Some(query_result)) => {
+                        any_batch_executed = true;
+                        if cancel_dispatched {
+                            let wait_ok = ctrl
+                                .pool_token()
+                                .wait_cancel_dispatched(tokio::time::Instant::now() + reset_timeout)
+                                .await;
+                            if wait_ok && is_lease_clean_idle(&lease, had_ambient) {
+                                lease.reset_standalone_cancel_for_reuse();
+                            } else {
+                                lease.mark_retire();
+                            }
+                            let _ = lease.release().await;
+                            return Ok(None);
+                        }
                         let count = rowcount_for_result(&query_result);
                         if count > 0 {
                             total_rows = total_rows.saturating_add(count);
                         }
                     }
                     Err(err) => {
-                        if lease.is_closed() {
+                        if write_uncertain {
+                            lease.mark_retire();
+                            let _ = lease.release().await;
+                            return Err(err);
+                        }
+                        if timed_out {
+                            if cancel_dispatched {
+                                let _ = ctrl
+                                    .pool_token()
+                                    .wait_cancel_dispatched(
+                                        tokio::time::Instant::now() + reset_timeout,
+                                    )
+                                    .await;
+                                lease.mark_retire();
+                            } else if !wire_started {
+                                release_executemany_lease(lease, any_batch_executed, had_ambient)
+                                    .await;
+                                return Err(err);
+                            } else {
+                                let reset_deadline = tokio::time::Instant::now() + reset_timeout;
+                                let cancel_handle = lease.postgres_cancel_handle();
+                                let _ = cancel_handle.cancel_until(reset_deadline).await;
+                                let drained = if !lease.is_closed()
+                                    && (lease.exchange_state != crate::session::ExchangeState::Idle
+                                        || lease.in_standalone_exchange())
+                                {
+                                    lease
+                                        .drain_to_ready_for_query_until(Some(reset_deadline))
+                                        .await
+                                        .is_ok()
+                                } else {
+                                    !lease.is_closed()
+                                };
+                                if drained && is_lease_clean_idle(&lease, had_ambient) {
+                                    lease.reset_standalone_cancel_for_reuse();
+                                } else {
+                                    lease.mark_retire();
+                                }
+                            }
+                            let _ = lease.release().await;
+                            return Err(err);
+                        }
+                        let wait_ok = if cancel_dispatched {
+                            ctrl.pool_token()
+                                .wait_cancel_dispatched(tokio::time::Instant::now() + reset_timeout)
+                                .await
+                        } else {
+                            true
+                        };
+                        if wait_ok && is_lease_clean_idle(&lease, had_ambient) {
+                            if cancel_dispatched {
+                                lease.reset_standalone_cancel_for_reuse();
+                            }
+                        } else {
                             lease.mark_retire();
                         }
                         let _ = lease.release().await;
@@ -671,6 +843,18 @@ async fn run_executemany_cancellable(
             let _ = lease.release().await;
             Ok(Some(total_rows))
         }
+    }
+}
+
+async fn release_executemany_lease(
+    lease: PooledConnection,
+    any_batch_executed: bool,
+    had_ambient: bool,
+) {
+    if any_batch_executed {
+        let _ = lease.release().await;
+    } else {
+        return_untouched_oneshot_lease(lease, had_ambient).await;
     }
 }
 
@@ -825,21 +1009,27 @@ impl SyncPostgresCursor {
     }
 
     /// Execute one SQL statement once per parameter set and sum the affected row counts.
+    #[pyo3(
+        signature = (sql, seq_of_params, *, parameter_oids = None, timeout = None),
+        text_signature = "($self, sql, seq_of_params, *, parameter_oids=None, timeout=None)"
+    )]
     pub fn executemany<'py>(
         slf: &Bound<'py, Self>,
         sql: &str,
         seq_of_params: &Bound<'py, PyAny>,
+        parameter_oids: Option<&Bound<'py, PyAny>>,
+        timeout: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, Self>> {
         let py = slf.py();
         let this = slf.get();
         this.lock_state().ensure_open(py)?;
 
-        let (sql_owned, param_batches) = prepare_param_batches(py, sql, seq_of_params)
+        let prepared = prepare_param_batches(py, sql, seq_of_params, parameter_oids, timeout)
             .inspect_err(|_| {
                 this.clear_state();
             })?;
 
-        if param_batches.is_empty() {
+        if prepared.param_batches.is_empty() {
             store_if_open(&mut this.lock_state(), None, Vec::new(), 0);
             return Ok(slf.clone());
         }
@@ -853,15 +1043,27 @@ impl SyncPostgresCursor {
             this.clear_state();
         })?;
 
+        let budget = CommandBudget::start_from_duration(prepared.timeout).map_err(|err| {
+            this.clear_state();
+            postgres_error_to_py(py, err)
+        })?;
+
         let source = this.source.clone();
         let exec_lock = Arc::clone(&this.execute_lock);
         let lazy_begin = this.lazy_begin;
         let (gate, res) = py.detach(move || {
             block_on_db(async move {
                 let gate = exec_lock.lock_owned().await;
-                let outcome =
-                    run_executemany_cancellable(source, sql_owned, param_batches, lazy_begin, None)
-                        .await;
+                let outcome = run_executemany_cancellable(
+                    source,
+                    prepared.sql,
+                    prepared.param_batches,
+                    prepared.oids,
+                    budget,
+                    lazy_begin,
+                    None,
+                )
+                .await;
                 (gate, outcome)
             })
         });
@@ -919,6 +1121,7 @@ fn lock_cursor_state(
 pub(crate) struct AsyncOpControl {
     active_gen: Mutex<Option<OperationGeneration>>,
     cancelled: AtomicBool,
+    pool_token: OneshotCancelToken,
 }
 
 impl AsyncOpControl {
@@ -926,11 +1129,16 @@ impl AsyncOpControl {
         Self {
             active_gen: Mutex::new(None),
             cancelled: AtomicBool::new(false),
+            pool_token: OneshotCancelToken::new(),
         }
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn pool_token(&self) -> &OneshotCancelToken {
+        &self.pool_token
     }
 
     pub(crate) fn register_op_gen(&self, op_gen: OperationGeneration) -> bool {
@@ -964,6 +1172,8 @@ impl AsyncOpControl {
         };
         if let (Some(session), Some(op_gen)) = (session, active) {
             session.trigger_async_cancel(op_gen);
+        } else if session.is_none() {
+            self.pool_token.cancel();
         }
     }
 }
@@ -979,7 +1189,7 @@ pub(crate) async fn run_statement_cancellable(
     if control.is_cancelled() {
         return Ok(None);
     }
-    let query_res = match source {
+    match source {
         CursorSource::Session(session) => {
             if lazy_begin && session.transaction_status() == TransactionStatus::Idle {
                 let begin_gen = session.reserve_operation_generation();
@@ -1010,14 +1220,19 @@ pub(crate) async fn run_statement_cancellable(
                 )
                 .await;
             control.clear_op_gen();
-            res
+            res.map(Some)
         }
         CursorSource::Pool(pool) => {
-            pool.query_oneshot(&call.sql, &call.params, call.oids.as_deref(), budget)
-                .await
+            pool.query_oneshot_cancellable(
+                &call.sql,
+                &call.params,
+                call.oids.as_deref(),
+                budget,
+                Some(control.pool_token()),
+            )
+            .await
         }
-    };
-    query_res.map(Some)
+    }
 }
 
 /// Prepare and spawn one asynchronous single-call statement that materializes its result on completion.
@@ -1212,11 +1427,30 @@ fn detach_lease_reader_on_loop(
 }
 
 #[cfg(unix)]
-fn cancel_and_retire_loop_lease(mut lease: PooledConnection) {
+fn cancel_and_drain_loop_lease(mut lease: PooledConnection) {
     let cancel_handle = lease.postgres_cancel_handle();
-    lease.mark_retire();
+    let reset_timeout = lease.pool().options().reset_timeout;
+    let had_ambient = lease.transaction_status != TransactionStatus::Idle
+        || !lease.open_portals.is_empty()
+        || !lease.notifications.is_empty();
     db_runtime_handle().spawn(async move {
-        let _ = cancel_handle.cancel().await;
+        let reset_deadline = tokio::time::Instant::now() + reset_timeout;
+        let _ = cancel_handle.cancel_until(reset_deadline).await;
+        let drained = if !lease.is_closed()
+            && (lease.exchange_state != ExchangeState::Idle || lease.in_standalone_exchange())
+        {
+            lease
+                .drain_to_ready_for_query_until(Some(reset_deadline))
+                .await
+                .is_ok()
+        } else {
+            !lease.is_closed()
+        };
+        if drained && is_lease_clean_idle(&lease, had_ambient) {
+            lease.reset_standalone_cancel_for_reuse();
+        } else {
+            lease.mark_retire();
+        }
         let _ = lease.release().await;
     });
 }
@@ -1281,7 +1515,7 @@ impl PgLoopOneshot {
                     && let Some(mut lease) = in_flight.lease.take()
                 {
                     detach_lease_reader_on_loop(py, &mut lease, in_flight.loop_obj.bind(py));
-                    cancel_and_retire_loop_lease(lease);
+                    cancel_and_drain_loop_lease(lease);
                 }
             }
             return Ok(());
@@ -1311,7 +1545,7 @@ impl PgLoopOneshot {
         if fut_is_done {
             if let Some(mut lease) = in_flight.lease.take() {
                 detach_lease_reader_on_loop(py, &mut lease, in_flight.loop_obj.bind(py));
-                cancel_and_retire_loop_lease(lease);
+                cancel_and_drain_loop_lease(lease);
             }
             return Ok(());
         }
@@ -1505,21 +1739,46 @@ pub(crate) fn spawn_pool_single_call<'py>(
                         }
                         LoopWriteOutcome::PartialWrite => {
                             detach_lease_reader_on_loop(py, &mut lease, &loop_obj);
-                            let cancel_handle = lease.postgres_cancel_handle();
+                            let token = Arc::new(OneshotCancelToken::new());
+                            let _ = token.register_handle(lease.postgres_cancel_handle());
+                            let _ = token.mark_on_wire();
+                            let token_task = Arc::clone(&token);
+                            let token_cancel = Arc::clone(&token);
+                            let had_ambient = lease.transaction_status != TransactionStatus::Idle
+                                || !lease.open_portals.is_empty();
+                            let reset_timeout = lease.pool().options().reset_timeout;
                             let sql_owned = exchange.sql.clone();
                             let awaitable = spawn_rust_db_task_with_attr_and_cancel(
                                 py,
                                 async move {
-                                    let outcome =
-                                        lease.finish_partial_loop_cached_query(*exchange).await;
+                                    let outcome = lease
+                                        .finish_partial_loop_cached_query(
+                                            *exchange,
+                                            Some((token_task.as_ref(), reset_timeout)),
+                                        )
+                                        .await;
+                                    token_task.clear();
+                                    let cancel_dispatched = token_task.cancel_dispatched();
                                     match outcome {
                                         Ok((query_result, saw_change)) => {
+                                            if cancel_dispatched {
+                                                let wait_ok = token_task
+                                                    .wait_cancel_dispatched(
+                                                        tokio::time::Instant::now() + reset_timeout,
+                                                    )
+                                                    .await;
+                                                if wait_ok
+                                                    && is_lease_clean_idle(&lease, had_ambient)
+                                                {
+                                                    lease.reset_standalone_cancel_for_reuse();
+                                                } else {
+                                                    lease.mark_retire();
+                                                }
+                                                let _ = lease.release().await;
+                                                return Ok(query_result);
+                                            }
                                             let is_clean = !saw_change
-                                                && !lease.is_closed()
-                                                && lease.exchange_state == ExchangeState::Idle
-                                                && lease.transaction_status
-                                                    == TransactionStatus::Idle
-                                                && lease.open_portals.is_empty()
+                                                && is_lease_clean_idle(&lease, had_ambient)
                                                 && lease.notifications.is_empty()
                                                 && is_clean_oneshot_query(
                                                     &sql_owned,
@@ -1533,7 +1792,20 @@ pub(crate) fn spawn_pool_single_call<'py>(
                                             Ok(query_result)
                                         }
                                         Err(err) => {
-                                            if lease.is_closed() {
+                                            let wait_ok = if cancel_dispatched {
+                                                token_task
+                                                    .wait_cancel_dispatched(
+                                                        tokio::time::Instant::now() + reset_timeout,
+                                                    )
+                                                    .await
+                                            } else {
+                                                true
+                                            };
+                                            if wait_ok && is_lease_clean_idle(&lease, had_ambient) {
+                                                if cancel_dispatched {
+                                                    lease.reset_standalone_cancel_for_reuse();
+                                                }
+                                            } else {
                                                 lease.mark_retire();
                                             }
                                             let _ = lease.release().await;
@@ -1544,9 +1816,7 @@ pub(crate) fn spawn_pool_single_call<'py>(
                                 move |py, result| build(py, &result),
                                 postgres_error_to_py,
                                 move || {
-                                    db_runtime_handle().spawn(async move {
-                                        let _ = cancel_handle.cancel().await;
-                                    });
+                                    token_cancel.cancel();
                                 },
                                 POSTGRES_COMPLETION_DRAINER_ATTR,
                             )?;
@@ -1867,22 +2137,28 @@ impl AsyncPostgresCursor {
     }
 
     /// Execute one SQL statement asynchronously once per parameter set and sum affected row counts.
+    #[pyo3(
+        signature = (sql, seq_of_params, *, parameter_oids = None, timeout = None),
+        text_signature = "($self, sql, seq_of_params, *, parameter_oids=None, timeout=None)"
+    )]
     pub fn executemany<'py>(
         slf: &Bound<'py, Self>,
         sql: &str,
         seq_of_params: &Bound<'py, PyAny>,
+        parameter_oids: Option<&Bound<'py, PyAny>>,
+        timeout: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let py = slf.py();
         let this = slf.get();
         this.lock_state().ensure_open(py)?;
         this.ensure_not_executing(py)?;
 
-        let (sql_owned, param_batches) = prepare_param_batches(py, sql, seq_of_params)
+        let prepared = prepare_param_batches(py, sql, seq_of_params, parameter_oids, timeout)
             .inspect_err(|_| {
                 this.clear_state();
             })?;
 
-        if !param_batches.is_empty() {
+        if !prepared.param_batches.is_empty() {
             ensure_source_ready(
                 py,
                 &this.source,
@@ -1895,6 +2171,14 @@ impl AsyncPostgresCursor {
 
         let guard = this.try_claim_execute(py)?;
         let exec_id = guard.exec_id;
+        let budget = match CommandBudget::start_from_duration(prepared.timeout) {
+            Ok(b) => b,
+            Err(err) => {
+                drop(guard);
+                this.clear_state();
+                return Err(postgres_error_to_py(py, err));
+            }
+        };
         let source = this.source.clone();
         let cancel_session = this.cancel_session();
         let exec_lock = Arc::clone(&this.execute_lock);
@@ -1911,14 +2195,16 @@ impl AsyncPostgresCursor {
         spawn_rust_db_task_with_attr_and_cancel(
             py,
             async move {
-                if param_batches.is_empty() {
+                if prepared.param_batches.is_empty() {
                     return Ok((Some(0i64), guard));
                 }
                 let _wire_gate = exec_lock.lock_owned().await;
                 match run_executemany_cancellable(
                     source,
-                    sql_owned,
-                    param_batches,
+                    prepared.sql,
+                    prepared.param_batches,
+                    prepared.oids,
+                    budget,
                     lazy_begin,
                     Some(control),
                 )

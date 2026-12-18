@@ -12,7 +12,7 @@ import time
 from collections.abc import Awaitable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 from urllib.parse import urlparse
 
@@ -416,6 +416,7 @@ def test_native_listener_requires_running_loop_closed_client_check_and_standalon
 
             asyncio.run(_standalone_sync())
             assert srv.wait_for_live_connections(0, timeout=2.0)
+
         else:
 
             async def _closed_and_standalone_async() -> None:
@@ -1574,7 +1575,9 @@ def test_notification_source_startup_reconciliation_and_concurrent_subscriptions
                     first_waiter = asyncio.create_task(_as_coro(anext(stream)))
                     try:
                         assert await _wait_threading_event(entered_startup, timeout=3.0)
-                        await source.subscribe(["b"])
+                        sub_b = asyncio.create_task(source.subscribe(["b"]))
+                        await asyncio.sleep(0)
+                        assert not sub_b.done()
                         await source.unsubscribe(["a"])
                         assert source.subscribed_channels == ["b"]
 
@@ -1588,7 +1591,7 @@ def test_notification_source_startup_reconciliation_and_concurrent_subscriptions
                             await source.subscribe(["bad;drop"])
 
                         release_listen_b.set()
-                        await asyncio.wait_for(resub_a, timeout=3.0)
+                        await asyncio.wait_for(asyncio.gather(sub_b, resub_a), timeout=3.0)
 
                         listener_sess = srv.session(gated_startup_idx - 1)
                         assert await listener_sess.wait_for_query_count_async(4, timeout=3.0)
@@ -1643,9 +1646,12 @@ def test_notification_source_startup_reconciliation_and_concurrent_subscriptions
                     try:
                         assert await _wait_threading_event(entered_startup, timeout=3.0)
                         await reorder_source.unsubscribe(["x"])
-                        await reorder_source.subscribe(["z", "x"])
+                        sub_zx = asyncio.create_task(reorder_source.subscribe(["z", "x"]))
+                        await asyncio.sleep(0)
+                        assert not sub_zx.done()
                         assert reorder_source.subscribed_channels == ["y", "z", "x"]
                         release_startup.set()
+                        await asyncio.wait_for(sub_zx, timeout=3.0)
 
                         reorder_sess = srv.session(gated_startup_idx - 1)
                         assert await reorder_sess.wait_for_query_count_async(3, timeout=3.0)
@@ -1678,9 +1684,12 @@ def test_notification_source_startup_reconciliation_and_concurrent_subscriptions
                     try:
                         assert await _wait_threading_event(entered_startup, timeout=3.0)
                         await same_set_source.unsubscribe(["m"])
-                        await same_set_source.subscribe(["m"])
+                        sub_m = asyncio.create_task(same_set_source.subscribe(["m"]))
+                        await asyncio.sleep(0)
+                        assert not sub_m.done()
                         assert same_set_source.subscribed_channels == ["n", "m"]
                         release_startup.set()
+                        await asyncio.wait_for(sub_m, timeout=3.0)
 
                         same_set_sess = srv.session(gated_startup_idx - 1)
                         assert await same_set_sess.wait_for_query_count_async(2, timeout=3.0)
@@ -1708,11 +1717,14 @@ def test_notification_source_startup_reconciliation_and_concurrent_subscriptions
                 closing_waiter = asyncio.create_task(_as_coro(anext(closing_stream, sentinel)))
                 try:
                     assert await _wait_threading_event(entered_startup, timeout=3.0)
-                    await closing_source.subscribe(["closing_ch"])
+                    sub_closing = asyncio.create_task(closing_source.subscribe(["closing_ch"]))
+                    await asyncio.sleep(0)
+                    assert not sub_closing.done()
                     release_startup.set()
                     assert await _wait_threading_event(entered_listen_aclose, timeout=3.0)
 
                     await asyncio.wait_for(closing_source.aclose(), timeout=1.0)
+                    await asyncio.wait_for(sub_closing, timeout=1.0)
                     assert await asyncio.wait_for(closing_waiter, timeout=1.0) is sentinel
                 finally:
                     release_startup.set()
@@ -2060,3 +2072,360 @@ def test_sync_notification_source_subscribe_establishes_eager_listen_and_reuses_
             concrete_port.close()
 
         assert srv.wait_for_live_connections(0, timeout=2.0)
+
+
+@pytest.mark.parametrize("phase", ("initial_startup", "redial", "startup_failure"))
+def test_async_notification_source_subscribe_waits_for_listen_readiness(phase: str) -> None:
+    """Async subscribe waits for LISTEN completion across startup and redial, and propagates startup failures."""
+    gate_lock = threading.Lock()
+    gated_idx = 0
+    fail_idx = -1
+    entered_startup = threading.Event()
+    release_startup = threading.Event()
+    entered_listen = threading.Event()
+    release_listen = threading.Event()
+
+    def _startup_hook(idx: int, _conn: socket.socket) -> bytes | None:
+        with gate_lock:
+            should_gate = idx == gated_idx
+            should_fail = idx == fail_idx
+        if should_gate:
+            entered_startup.set()
+            release_startup.wait(timeout=3.0)
+        if should_fail:
+            return _pg_frame(b"E", b"SERROR\x00C28P01\x00Mauth failed\x00\x00")
+        return None
+
+    def _query_hook(_sess: _ServerSession, sql: str) -> bool:
+        if sql in ('LISTEN "orders"', 'LISTEN "redial_ch"') and not entered_listen.is_set():
+            entered_listen.set()
+            release_listen.wait(timeout=3.0)
+        return False
+
+    with _running_pg_server(startup_hook=_startup_hook, query_hook=_query_hook) as srv:
+
+        async def _run() -> None:
+            nonlocal gated_idx, fail_idx
+            cfg = PostgreSQLConfig(dsn=f"postgresql://postgres@127.0.0.1:{srv.port}/appdb", max_size=1)
+            concrete_port = NativeNotificationDriverPort(cfg)
+            port: AsyncPostgresNotificationDriver = concrete_port
+            try:
+                async with AsyncPostgresNotificationSource(port, queue_capacity=16) as source:
+                    if phase == "initial_startup":
+                        with gate_lock:
+                            gated_idx = 1
+                        stream = source.listen()
+                        waiter = asyncio.create_task(_as_coro(anext(stream)))
+                        try:
+                            assert await _wait_threading_event(entered_startup, timeout=3.0)
+                            sub_task = asyncio.create_task(source.subscribe(["orders"]))
+                            await asyncio.sleep(0.05)
+                            assert not sub_task.done()
+
+                            release_startup.set()
+                            assert await _wait_threading_event(entered_listen, timeout=3.0)
+                            await asyncio.sleep(0.02)
+                            assert not sub_task.done()
+
+                            release_listen.set()
+                            await asyncio.wait_for(sub_task, timeout=3.0)
+                            await source.publish("orders", "immediate-after-sub")
+                            evt = await asyncio.wait_for(waiter, timeout=3.0)
+                            assert evt == _expected_evt("orders", b"immediate-after-sub", evt.sender_id)
+                        finally:
+                            release_startup.set()
+                            release_listen.set()
+                            if not waiter.done():
+                                waiter.cancel()
+                                with contextlib.suppress(BaseException):
+                                    await waiter
+                    elif phase == "redial":
+                        release_listen.set()
+                        await source.subscribe(["orders"])
+                        await source.aclose()
+                        assert await asyncio.to_thread(srv.wait_for_live_connections, 0, timeout=2.0)
+
+                        entered_startup.clear()
+                        release_startup.clear()
+                        entered_listen.clear()
+                        release_listen.clear()
+                        with gate_lock:
+                            gated_idx = srv.accept_count + 1
+                        stream2 = source.listen()
+                        waiter2 = asyncio.create_task(_as_coro(anext(stream2)))
+                        try:
+                            assert await _wait_threading_event(entered_startup, timeout=3.0)
+                            sub_task = asyncio.create_task(source.subscribe(["redial_ch"]))
+                            await asyncio.sleep(0.05)
+                            assert not sub_task.done()
+
+                            release_startup.set()
+                            assert await _wait_threading_event(entered_listen, timeout=3.0)
+                            await asyncio.sleep(0.02)
+                            assert not sub_task.done()
+
+                            release_listen.set()
+                            await asyncio.wait_for(sub_task, timeout=3.0)
+                            await source.publish("redial_ch", "after-redial-sub")
+                            evt = await asyncio.wait_for(waiter2, timeout=3.0)
+                            assert evt == _expected_evt("redial_ch", b"after-redial-sub", evt.sender_id)
+                        finally:
+                            release_startup.set()
+                            release_listen.set()
+                            if not waiter2.done():
+                                waiter2.cancel()
+                                with contextlib.suppress(BaseException):
+                                    await waiter2
+                    else:
+                        with gate_lock:
+                            gated_idx = 1
+                            fail_idx = 1
+                        stream = source.listen()
+                        waiter = asyncio.create_task(_as_coro(anext(stream)))
+                        assert await _wait_threading_event(entered_startup, timeout=3.0)
+                        sub_task = asyncio.create_task(source.subscribe(["fail_ch"]))
+                        await asyncio.sleep(0.05)
+                        assert not sub_task.done()
+                        release_startup.set()
+                        with pytest.raises((InterfaceError, DatabaseError)):
+                            await asyncio.wait_for(waiter, timeout=3.0)
+                        with pytest.raises((InterfaceError, DatabaseError)):
+                            await asyncio.wait_for(sub_task, timeout=3.0)
+            finally:
+                release_startup.set()
+                release_listen.set()
+                await concrete_port.aclose()
+
+        asyncio.run(_run())
+        assert srv.wait_for_live_connections(0, timeout=2.0)
+
+
+@pytest.mark.parametrize("phase", ("initial_startup", "redial", "startup_failure"))
+def test_sync_notification_source_subscribe_waits_for_listen_readiness(phase: str) -> None:
+    """Sync subscribe waits for LISTEN completion across startup and redial, and propagates startup failures."""
+    gate_lock = threading.Lock()
+    gated_idx = 0
+    fail_idx = -1
+    entered_startup = threading.Event()
+    release_startup = threading.Event()
+    entered_listen = threading.Event()
+    release_listen = threading.Event()
+
+    def _startup_hook(idx: int, _conn: socket.socket) -> bytes | None:
+        with gate_lock:
+            should_gate = idx == gated_idx
+            should_fail = idx == fail_idx
+        if should_gate:
+            entered_startup.set()
+            release_startup.wait(timeout=3.0)
+        if should_fail:
+            return _pg_frame(b"E", b"SERROR\x00C28P01\x00Mauth failed\x00\x00")
+        return None
+
+    def _query_hook(_sess: _ServerSession, sql: str) -> bool:
+        if sql in ('LISTEN "orders"', 'LISTEN "redial_ch"') and not entered_listen.is_set():
+            entered_listen.set()
+            release_listen.wait(timeout=3.0)
+        return False
+
+    with _running_pg_server(startup_hook=_startup_hook, query_hook=_query_hook) as srv:
+        cfg = PostgreSQLConfig(dsn=f"postgresql://postgres@127.0.0.1:{srv.port}/appdb", max_size=1)
+        concrete_port = NativeSyncNotificationDriverPort(cfg)
+        concrete_port.connect_control()
+        port: SyncPostgresNotificationDriver = concrete_port
+        try:
+            with (
+                SyncPostgresNotificationSource(port, queue_capacity=16) as source,
+                ThreadPoolExecutor(max_workers=2) as pool,
+            ):
+                if phase == "initial_startup":
+                    with gate_lock:
+                        gated_idx = srv.accept_count + 1
+                    listen_future = pool.submit(next, source.listen())
+                    assert entered_startup.wait(timeout=3.0)
+                    sub_future = pool.submit(source.subscribe, ["orders"])
+                    time.sleep(0.05)
+                    assert not sub_future.done()
+
+                    release_startup.set()
+                    assert entered_listen.wait(timeout=3.0)
+                    time.sleep(0.02)
+                    assert not sub_future.done()
+
+                    release_listen.set()
+                    sub_future.result(timeout=3.0)
+                    source.publish("orders", "sync-immediate-after-sub")
+                    evt = listen_future.result(timeout=3.0)
+                    assert evt.sender_id is not None
+                    assert evt == _expected_evt("orders", b"sync-immediate-after-sub", evt.sender_id)
+                elif phase == "redial":
+                    release_listen.set()
+                    source.subscribe(["orders"])
+                    source.close()
+                    assert srv.wait_for_live_connections(1, timeout=2.0)
+
+                    entered_startup.clear()
+                    release_startup.clear()
+                    entered_listen.clear()
+                    release_listen.clear()
+                    with gate_lock:
+                        gated_idx = srv.accept_count + 1
+                    listen_future2 = pool.submit(next, source.listen())
+                    assert entered_startup.wait(timeout=3.0)
+                    sub_future = pool.submit(source.subscribe, ["redial_ch"])
+                    time.sleep(0.05)
+                    assert not sub_future.done()
+
+                    release_startup.set()
+                    assert entered_listen.wait(timeout=3.0)
+                    time.sleep(0.02)
+                    assert not sub_future.done()
+
+                    release_listen.set()
+                    sub_future.result(timeout=3.0)
+                    source.publish("redial_ch", "sync-after-redial-sub")
+                    evt = listen_future2.result(timeout=3.0)
+                    assert evt.sender_id is not None
+                    assert evt == _expected_evt("redial_ch", b"sync-after-redial-sub", evt.sender_id)
+                else:
+                    with gate_lock:
+                        gated_idx = srv.accept_count + 1
+                        fail_idx = gated_idx
+                    listen_future = pool.submit(next, source.listen())
+                    assert entered_startup.wait(timeout=3.0)
+                    sub_future = pool.submit(source.subscribe, ["fail_ch"])
+                    time.sleep(0.05)
+                    assert not sub_future.done()
+                    release_startup.set()
+                    with pytest.raises((InterfaceError, DatabaseError)):
+                        listen_future.result(timeout=3.0)
+                    with pytest.raises((InterfaceError, DatabaseError)):
+                        sub_future.result(timeout=3.0)
+        finally:
+            release_startup.set()
+            release_listen.set()
+            concrete_port.close()
+
+        assert srv.wait_for_live_connections(0, timeout=2.0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_notification_source_skips_redundant_subscribe_after_startup_reconciliation(
+    is_async: bool,
+) -> None:
+    """Verify subscribe() after waiting on startup reconciliation skips duplicate listener.subscribe calls."""
+    if not is_async:
+        entered_open = threading.Event()
+        release_open = threading.Event()
+        subscribe_calls: list[tuple[str, ...]] = []
+
+        class _FakeSyncListener:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def subscribe(self, channels: Sequence[str]) -> None:
+                subscribe_calls.append(tuple(channels))
+
+            def unsubscribe(self, channels: Sequence[str]) -> None:
+                _ = channels
+
+            def next(self, timeout: float | None = None) -> Any:
+                _ = timeout
+                return None
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _FakeSyncDriver:
+            def __init__(self) -> None:
+                self.config = PostgreSQLConfig(dsn="postgresql://postgres@127.0.0.1:1/appdb")
+
+            def _open_sync_notification_listener(
+                self,
+                channels: Sequence[str],
+                *,
+                queue_capacity: int = 1024,
+                reconnect: bool = False,
+            ) -> _FakeSyncListener:
+                _ = channels, queue_capacity, reconnect
+                entered_open.set()
+                assert release_open.wait(timeout=3.0)
+                return _FakeSyncListener()
+
+            def _publish_notification_sync(self, channel: str, payload: str) -> None:
+                _ = channel, payload
+
+        source = SyncPostgresNotificationSource(cast("Any", _FakeSyncDriver()), queue_capacity=16)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            listen_fut = pool.submit(lambda: list(source.listen()))
+            assert entered_open.wait(timeout=3.0)
+            sub_fut = pool.submit(source.subscribe, ["orders"])
+            time.sleep(0.05)
+            assert not sub_fut.done()
+            release_open.set()
+            sub_fut.result(timeout=3.0)
+            source.close()
+            listen_fut.result(timeout=3.0)
+
+        assert subscribe_calls == [("orders",)]
+        return
+
+    entered_open_async = asyncio.Event()
+    release_open_async = asyncio.Event()
+    async_subscribe_calls: list[tuple[str, ...]] = []
+
+    class _FakeAsyncListener:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def subscribe(self, channels: Sequence[str]) -> None:
+            async_subscribe_calls.append(tuple(channels))
+
+        async def unsubscribe(self, channels: Sequence[str]) -> None:
+            _ = channels
+
+        async def next(self, timeout: float | None = None) -> Any:
+            _ = timeout
+            await asyncio.sleep(0.01)
+            return None
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    class _FakeAsyncDriver:
+        def __init__(self) -> None:
+            self.config = PostgreSQLConfig(dsn="postgresql://postgres@127.0.0.1:1/appdb")
+
+        async def _open_notification_listener(
+            self,
+            channels: Sequence[str],
+            *,
+            queue_capacity: int = 1024,
+            reconnect: bool = False,
+        ) -> _FakeAsyncListener:
+            _ = channels, queue_capacity, reconnect
+            entered_open_async.set()
+            await release_open_async.wait()
+            return _FakeAsyncListener()
+
+        async def _publish_notification(self, channel: str, payload: str) -> None:
+            _ = channel, payload
+
+    async_source = AsyncPostgresNotificationSource(cast("Any", _FakeAsyncDriver()), queue_capacity=16)
+
+    async def _consume() -> None:
+        async for _ in async_source.listen():
+            break
+
+    listen_task = asyncio.create_task(_consume())
+    await asyncio.wait_for(entered_open_async.wait(), timeout=3.0)
+    sub_task = asyncio.create_task(async_source.subscribe(["orders"]))
+    await asyncio.sleep(0)
+    assert not sub_task.done()
+    release_open_async.set()
+    await asyncio.wait_for(sub_task, timeout=3.0)
+    await async_source.aclose()
+    await asyncio.wait_for(listen_task, timeout=3.0)
+
+    assert async_subscribe_calls == [("orders",)]

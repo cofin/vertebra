@@ -5,7 +5,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from operator import attrgetter
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, Self
 
 from anyio import CancelScope
 
@@ -25,7 +25,13 @@ from vertebra.db.arrow import (
     _table_to_rows_and_cols,
     is_arrow_bulk_input,
 )
-from vertebra.db.driver import AsyncDatabaseDriver, InterfaceError, NotificationEvent, SyncDatabaseDriver
+from vertebra.db.driver import (
+    AsyncDatabaseDriver,
+    InterfaceError,
+    NotFoundError,
+    NotificationEvent,
+    SyncDatabaseDriver,
+)
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.rls import TenantScopeConfig
 from vertebra.typing import ImproperConfigurationError
@@ -69,6 +75,57 @@ _FETCH_ROWS = attrgetter("fetch_rows")
 _FETCH_DICTS = attrgetter("fetch_dicts")
 _FETCH_VALUE = attrgetter("fetch_value")
 _EXECUTE_DML = attrgetter("execute_dml")
+_VALID_TXN_PRIORITIES: Final[frozenset[str]] = frozenset({"DEFAULT", "LOW", "MEDIUM", "HIGH"})
+_SESSIONLESS_TXID_MAX_BYTES: Final[int] = 64
+
+
+def _normalize_txn_priority(priority: Any) -> str:
+    """Validate and normalize an Oracle 26ai transaction priority name."""
+    if isinstance(priority, str):
+        upper = priority.strip().upper()
+    else:
+        name = getattr(priority, "name", None)
+        if not isinstance(name, str):
+            raise InterfaceError("Oracle transaction priority must be DEFAULT, LOW, MEDIUM, or HIGH")
+        upper = name.strip().upper()
+    if upper not in _VALID_TXN_PRIORITIES:
+        raise InterfaceError("Oracle transaction priority must be DEFAULT, LOW, MEDIUM, or HIGH")
+    return upper
+
+
+def _normalize_sessionless_txid(transaction_id: str | bytes | None, *, required: bool) -> bytes | None:
+    """Validate and encode a sessionless transaction identifier into 1..64 bytes."""
+    if transaction_id is None:
+        if required:
+            raise InterfaceError("Oracle sessionless transaction_id is required")
+        return None
+    resolved = transaction_id.encode("utf-8") if isinstance(transaction_id, str) else transaction_id
+    if not 1 <= len(resolved) <= _SESSIONLESS_TXID_MAX_BYTES:
+        raise InterfaceError("Oracle sessionless transaction_id must contain 1..64 bytes")
+    return resolved
+
+
+def _validate_sessionless_timeout(timeout: int, *, is_resume: bool) -> int:
+    """Validate a sessionless transaction timeout value."""
+    if isinstance(timeout, bool) or timeout < (0 if is_resume else 1):
+        raise InterfaceError("Oracle sessionless timeout must be a positive integer (nonnegative on resume)")
+    return timeout
+
+
+def _call_client_hook(client: Any, method_name: str, *args: Any, **kwargs: Any) -> Any:
+    """Invoke a sessionless or priority method on the underlying native or stub Oracle client."""
+    method = getattr(client, method_name, None)
+    if not callable(method):
+        raise InterfaceError(f"Underlying Oracle client does not support {method_name}()")
+    return method(*args, **kwargs)
+
+
+def _has_out_bind_vars(parameters: Sequence[Any] | Mapping[str, Any] | None) -> bool:
+    """Return True when `parameters` includes at least one `OracleOutBindVar` placeholder."""
+    if parameters is None or isinstance(parameters, (str, bytes, bytearray)):
+        return False
+    values = parameters.values() if isinstance(parameters, Mapping) else parameters
+    return any(callable(getattr(v, "setvalue", None)) and hasattr(v, "type_code") for v in values)
 
 
 class _OraclePoolShape(Protocol):
@@ -213,6 +270,38 @@ class _OraclePoolBase[NativePoolT: _OraclePoolShape]:
                 positional += 1
         return positional >= 2
 
+    def _will_run_checkout_session_callback(self, client: Any, connection_tag: str | None) -> bool:
+        if self._config.session_callback is None:
+            return False
+        was_created = bool(client.was_created)
+        eff_req_tag = connection_tag if connection_tag is not None else client.requested_tag
+        tag_matched = bool(client.tag_matched)
+        return was_created or (eff_req_tag is not None and not tag_matched)
+
+    def _stage_config_attrs_before_callback(self, client: Any) -> None:
+        cfg_attrs = self._config.session_attrs()
+        if not any((cfg_attrs.client_identifier, cfg_attrs.module, cfg_attrs.action, cfg_attrs.ecid)):
+            return
+        pending = getattr(client, "pending_session_attrs", None)
+        active = getattr(client, "active_session_attrs", None) or {}
+        if pending is None and not any(active.values()):
+            client.set_session_attrs(
+                client_identifier=cfg_attrs.client_identifier,
+                module=cfg_attrs.module,
+                action=cfg_attrs.action,
+                ecid=cfg_attrs.ecid,
+            )
+
+    @staticmethod
+    def _split_session_attr_kwargs(kwargs: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+        base_kwargs = dict(kwargs)
+        attr_overrides: dict[str, str] = {}
+        for key in ("client_identifier", "module", "action", "ecid"):
+            val = base_kwargs.pop(key, None)
+            if val is not None:
+                attr_overrides[key] = str(val)
+        return base_kwargs, attr_overrides
+
 
 class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _OracleClientShape](
     CommonDriverMixin[OracleConfig]
@@ -234,10 +323,12 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
     _lease_at_checkout: bool
     _native_pool: NativePoolT | None
     _pending_session_attrs: OracleSessionAttrs | None
+    _pending_txn_priority: str | None
     _pipe_savepoint_seq: int
     _pipeline_active: bool
     _pool: PoolT | NativePoolT | None
     _pool_target: NativePoolT | None
+    _query_session_attrs: OracleSessionAttrs | None
     _session_callback_ran: bool
     _session_context: dict[tuple[str, str], str]
     _tx_events: list[str]
@@ -265,6 +356,7 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
             else None,
         )
         object.__setattr__(self, "_last_piggyback_frame", None)
+        object.__setattr__(self, "_pending_txn_priority", None)
         object.__setattr__(self, "_pipe_savepoint_seq", 0)
         object.__setattr__(self, "_pipeline_active", False)
         object.__setattr__(self, "_last_pipeline_outcomes", ())
@@ -291,6 +383,7 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
             None if (lease_at_checkout or self.config.session_callback is not None) else native_pool,
         )
         object.__setattr__(self, "_session_callback_ran", False)
+        object.__setattr__(self, "_query_session_attrs", None)
 
     @property
     def out_binds(self) -> Any:
@@ -357,8 +450,18 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
             ecid=ecid if ecid is not None else (prev.ecid if prev else None),
         )
         object.__setattr__(self, "_pending_session_attrs", merged)
+        prev_query = self._query_session_attrs
+        merged_query = OracleSessionAttrs(
+            client_identifier=client_identifier
+            if client_identifier is not None
+            else (prev_query.client_identifier if prev_query else None),
+            module=module if module is not None else (prev_query.module if prev_query else None),
+            action=action if action is not None else (prev_query.action if prev_query else None),
+            ecid=ecid if ecid is not None else (prev_query.ecid if prev_query else None),
+        )
+        object.__setattr__(self, "_query_session_attrs", merged_query)
         active = self._get_pinned_lease() or (self._client if self._pool is None else None)
-        if active is not None:
+        if active is not None and (self.config.session_callback is None or self._session_callback_ran):
             active.set_session_attrs(
                 client_identifier=client_identifier,
                 module=module,
@@ -369,19 +472,23 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
     def _cursor_options(self) -> dict[str, Any]:
         return self._cursor_opts
 
-    def _get_pinned_lease(self) -> ClientT | None:
+    def _get_pinned_entry(self) -> tuple[int, int | None, ClientT, bool] | None:
         mapping = self._pinned_tx_var.get()
         if not mapping:
             return None
         entry = mapping.get(id(self))
         if entry is None:
             return None
-        stored_thread, stored_task, lease, _ = entry
+        stored_thread, stored_task, _, _ = entry
         curr_thread, curr_task = OracleCore.current_execution_identity()
         if stored_thread != curr_thread or stored_task != curr_task:
             return None
-        typed_lease: ClientT = lease
-        return typed_lease
+        typed_entry: tuple[int, int | None, ClientT, bool] = entry
+        return typed_entry
+
+    def _get_pinned_lease(self) -> ClientT | None:
+        entry = self._get_pinned_entry()
+        return entry[2] if entry is not None else None
 
     def _set_pinned_lease(self, lease: ClientT, *, from_pool: bool) -> None:
         curr_thread, curr_task = OracleCore.current_execution_identity()
@@ -412,6 +519,7 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
             return
         attrs = self._pending_session_attrs
         object.__setattr__(self, "_pending_session_attrs", None)
+        object.__setattr__(self, "_query_session_attrs", None)
         if any((attrs.client_identifier, attrs.module, attrs.action, attrs.ecid)):
             client.set_session_attrs(
                 client_identifier=attrs.client_identifier,
@@ -419,6 +527,32 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
                 action=attrs.action,
                 ecid=attrs.ecid,
             )
+
+    def _stage_config_session_attrs_for_callback(self) -> None:
+        if self._pool is not None or self.config.session_callback is None or self._session_callback_ran:
+            return
+        cfg_attrs = self.config.session_attrs()
+        if any((cfg_attrs.client_identifier, cfg_attrs.module, cfg_attrs.action, cfg_attrs.ecid)):
+            self._client.set_session_attrs(
+                client_identifier=cfg_attrs.client_identifier,
+                module=cfg_attrs.module,
+                action=cfg_attrs.action,
+                ecid=cfg_attrs.ecid,
+            )
+
+    def _finish_non_pooled_session_callback(self) -> None:
+        object.__setattr__(self, "_session_callback_ran", True)
+        object.__setattr__(self, "_pending_session_attrs", self._query_session_attrs)
+        object.__setattr__(self, "_query_session_attrs", None)
+
+    def _prepare_pool_acquire_attrs(self) -> OracleSessionAttrs | None:
+        if self.config.session_callback is not None and isinstance(self._pool, _OraclePoolBase):
+            attrs = self._query_session_attrs
+        else:
+            attrs = self._pending_session_attrs
+        object.__setattr__(self, "_pending_session_attrs", None)
+        object.__setattr__(self, "_query_session_attrs", None)
+        return attrs
 
     def _capture_piggyback(self, client: ClientT) -> None:
         frame = client.last_piggyback_frame
@@ -486,7 +620,7 @@ class SyncOraclePool(_OraclePoolBase["NativeSyncOraclePool"]):
         ecid: str | None = None,
     ) -> "NativeSyncOracleClient":
         """Acquire a `SyncOracleClient` lease from the pool."""
-        client = self._pool.acquire(
+        return self.acquire_from_pool(
             timeout=timeout,
             connection_tag=connection_tag,
             purity=purity,
@@ -495,16 +629,24 @@ class SyncOraclePool(_OraclePoolBase["NativeSyncOraclePool"]):
             action=action,
             ecid=ecid,
         )
-        self._run_checkout_session_callback(client, connection_tag)
-        return client
 
     def acquire_from_pool(self, **kwargs: Any) -> "NativeSyncOracleClient":
         """Acquire a `SyncOracleClient` lease from the pool with DRCP tag and TTC piggyback options."""
-        if hasattr(self._pool, "acquire_from_pool"):
-            client = self._pool.acquire_from_pool(**kwargs)
-        else:
-            client = self._pool.acquire(**kwargs)
-        self._run_checkout_session_callback(client, kwargs.get("connection_tag"))
+        acquire_method = (
+            self._pool.acquire_from_pool if hasattr(self._pool, "acquire_from_pool") else self._pool.acquire
+        )
+        if self._config.session_callback is None:
+            client = acquire_method(**kwargs)
+            self._run_checkout_session_callback(client, kwargs.get("connection_tag"))
+            return client
+        base_kwargs, attr_overrides = self._split_session_attr_kwargs(kwargs)
+        client = acquire_method(**base_kwargs)
+        connection_tag = base_kwargs.get("connection_tag")
+        if self._will_run_checkout_session_callback(client, connection_tag):
+            self._stage_config_attrs_before_callback(client)
+        self._run_checkout_session_callback(client, connection_tag)
+        if attr_overrides:
+            client.set_session_attrs(**attr_overrides)
         return client
 
     def release(
@@ -552,8 +694,9 @@ class SyncOraclePool(_OraclePoolBase["NativeSyncOraclePool"]):
         )
         drv = SyncOracleDriver(self._config, client=client)
         drv._session_callback_ran = self._config.session_callback is not None
-        if any((client_identifier, module, action, ecid)):
+        if self._config.session_callback is not None or any((client_identifier, module, action, ecid)):
             drv._pending_session_attrs = None
+            drv._query_session_attrs = None
         discard = False
         try:
             yield drv
@@ -653,9 +796,21 @@ class SyncOracleDriver(
             raise InterfaceError("An Oracle pipeline is already active on this driver")
         return SyncOraclePipeline(self)
 
+    def _ensure_non_pooled_session_callback(self) -> None:
+        if self._pool is not None or self.config.session_callback is None or self._session_callback_ran:
+            return
+        self._stage_config_session_attrs_for_callback()
+        SyncOraclePool.invoke_session_callback(
+            self.config.session_callback,
+            self._client,
+            self.config.drcp.connection_tag,
+        )
+        self._finish_non_pooled_session_callback()
+
     def connect(self) -> Self:
         """Establish or validate the underlying Oracle session."""
         if self._pool is None:
+            self._stage_config_session_attrs_for_callback()
             self._client.connect()
             if self._lease_at_checkout:
                 try:
@@ -670,7 +825,7 @@ class SyncOracleDriver(
                     self._client,
                     self.config.drcp.connection_tag,
                 )
-                self._session_callback_ran = True
+                self._finish_non_pooled_session_callback()
         self._closed = False
         return self
 
@@ -679,10 +834,34 @@ class SyncOracleDriver(
         with self._checkout_client() as active_client:
             active_client.ping()
 
+    def _apply_pending_txn_priority(self, client: "NativeSyncOracleClient") -> None:
+        if self._pending_txn_priority is None:
+            return
+        priority = self._pending_txn_priority
+        object.__setattr__(self, "_pending_txn_priority", None)
+        _call_client_hook(client, "set_transaction_priority", priority)
+
+    def set_transaction_priority(self, priority: Any) -> None:
+        """Set Oracle 26ai `TXN_PRIORITY` (`DEFAULT`, `LOW`, `MEDIUM`, `HIGH`) on the active or next session."""
+        normalized = _normalize_txn_priority(priority)
+        pinned = self._get_pinned_lease()
+        if pinned is not None:
+            object.__setattr__(self, "_pending_txn_priority", None)
+            _call_client_hook(pinned, "set_transaction_priority", normalized)
+            return
+        if self._pool is None:
+            object.__setattr__(self, "_pending_txn_priority", None)
+            self._ensure_non_pooled_session_callback()
+            self._apply_pending_session_attrs(self._client)
+            _call_client_hook(self._client, "set_transaction_priority", normalized)
+            return
+        object.__setattr__(self, "_pending_txn_priority", normalized)
+
     def begin(self) -> None:
         """Begin an explicit Oracle transaction and pin the connection lease in a guarded `ContextVar`."""
         pinned = self._get_pinned_lease()
         if pinned is not None:
+            self._apply_pending_txn_priority(pinned)
             pinned.begin()
             self._in_transaction = True
             self._tx_events.append("BEGIN")
@@ -692,6 +871,7 @@ class SyncOracleDriver(
             lease = self._acquire_pool_client()
             try:
                 self._apply_pending_session_attrs(lease)
+                self._apply_pending_txn_priority(lease)
                 lease.begin()
             except BaseException as exc:
                 self._release_pool_client(
@@ -704,11 +884,174 @@ class SyncOracleDriver(
             self._tx_events.append("BEGIN")
             return
 
+        self._ensure_non_pooled_session_callback()
         self._apply_pending_session_attrs(self._client)
+        self._apply_pending_txn_priority(self._client)
         self._client.begin()
         self._set_pinned_lease(self._client, from_pool=False)
         self._in_transaction = True
         self._tx_events.append("BEGIN")
+
+    def begin_sessionless_transaction(
+        self,
+        transaction_id: str | bytes | None = None,
+        *,
+        timeout: int = 60,
+        defer_round_trip: bool = True,
+    ) -> bytes:
+        """Begin an Oracle 26ai sessionless transaction and pin any pooled lease until suspended or ended."""
+        resolved_txid = _normalize_sessionless_txid(transaction_id, required=False)
+        resolved_timeout = _validate_sessionless_timeout(timeout, is_resume=False)
+        pinned = self._get_pinned_lease()
+        if pinned is not None:
+            self._apply_pending_txn_priority(pinned)
+            txid: bytes = bytes(
+                _call_client_hook(
+                    pinned,
+                    "begin_sessionless_transaction",
+                    resolved_txid,
+                    timeout=resolved_timeout,
+                    defer_round_trip=defer_round_trip,
+                )
+            )
+            self._in_transaction = True
+            self._tx_events.append("BEGIN_SESSIONLESS")
+            return txid
+
+        if self._pool is not None:
+            lease = self._acquire_pool_client()
+            try:
+                self._apply_pending_session_attrs(lease)
+                self._apply_pending_txn_priority(lease)
+                txid = bytes(
+                    _call_client_hook(
+                        lease,
+                        "begin_sessionless_transaction",
+                        resolved_txid,
+                        timeout=resolved_timeout,
+                        defer_round_trip=defer_round_trip,
+                    )
+                )
+            except BaseException as exc:
+                self._release_pool_client(
+                    lease,
+                    discard=bool(lease.closed) or OracleCore.is_fatal_transport_error(exc),
+                )
+                raise
+            self._set_pinned_lease(lease, from_pool=True)
+            self._in_transaction = True
+            self._tx_events.append("BEGIN_SESSIONLESS")
+            return txid
+
+        self._ensure_non_pooled_session_callback()
+        self._apply_pending_session_attrs(self._client)
+        self._apply_pending_txn_priority(self._client)
+        txid = bytes(
+            _call_client_hook(
+                self._client,
+                "begin_sessionless_transaction",
+                resolved_txid,
+                timeout=resolved_timeout,
+                defer_round_trip=defer_round_trip,
+            )
+        )
+        self._set_pinned_lease(self._client, from_pool=False)
+        self._in_transaction = True
+        self._tx_events.append("BEGIN_SESSIONLESS")
+        return txid
+
+    def resume_sessionless_transaction(
+        self,
+        transaction_id: str | bytes,
+        *,
+        timeout: int = 60,
+        defer_round_trip: bool = True,
+    ) -> bytes:
+        """Resume a suspended Oracle 26ai sessionless transaction and pin any pooled lease."""
+        resolved_txid = _normalize_sessionless_txid(transaction_id, required=True)
+        resolved_timeout = _validate_sessionless_timeout(timeout, is_resume=True)
+        pinned = self._get_pinned_lease()
+        if pinned is not None:
+            self._apply_pending_txn_priority(pinned)
+            txid: bytes = bytes(
+                _call_client_hook(
+                    pinned,
+                    "resume_sessionless_transaction",
+                    resolved_txid,
+                    timeout=resolved_timeout,
+                    defer_round_trip=defer_round_trip,
+                )
+            )
+            self._in_transaction = True
+            self._tx_events.append("RESUME_SESSIONLESS")
+            return txid
+
+        if self._pool is not None:
+            lease = self._acquire_pool_client()
+            try:
+                self._apply_pending_session_attrs(lease)
+                self._apply_pending_txn_priority(lease)
+                txid = bytes(
+                    _call_client_hook(
+                        lease,
+                        "resume_sessionless_transaction",
+                        resolved_txid,
+                        timeout=resolved_timeout,
+                        defer_round_trip=defer_round_trip,
+                    )
+                )
+            except BaseException as exc:
+                self._release_pool_client(
+                    lease,
+                    discard=bool(lease.closed) or OracleCore.is_fatal_transport_error(exc),
+                )
+                raise
+            self._set_pinned_lease(lease, from_pool=True)
+            self._in_transaction = True
+            self._tx_events.append("RESUME_SESSIONLESS")
+            return txid
+
+        self._ensure_non_pooled_session_callback()
+        self._apply_pending_session_attrs(self._client)
+        self._apply_pending_txn_priority(self._client)
+        txid = bytes(
+            _call_client_hook(
+                self._client,
+                "resume_sessionless_transaction",
+                resolved_txid,
+                timeout=resolved_timeout,
+                defer_round_trip=defer_round_trip,
+            )
+        )
+        self._set_pinned_lease(self._client, from_pool=False)
+        self._in_transaction = True
+        self._tx_events.append("RESUME_SESSIONLESS")
+        return txid
+
+    def suspend_sessionless_transaction(self) -> None:
+        """Suspend the active Oracle 26ai sessionless transaction and release any pooled lease without rollback."""
+        entry = self._pop_pinned_entry()
+        self._in_transaction = False
+        self._tx_events.append("SUSPEND_SESSIONLESS")
+        if entry is not None:
+            _, _, active_client, from_pool = entry
+            discard = False
+            try:
+                _call_client_hook(active_client, "suspend_sessionless_transaction")
+            except BaseException as exc:
+                discard = bool(active_client.closed) or OracleCore.is_fatal_transport_error(exc)
+                raise
+            finally:
+                self._capture_piggyback(active_client)
+                if from_pool and self._pool is not None:
+                    self._release_pool_client(active_client, discard=discard)
+            return
+
+        if self._pool is None:
+            try:
+                _call_client_hook(self._client, "suspend_sessionless_transaction")
+            finally:
+                self._capture_piggyback(self._client)
 
     def commit(self) -> None:
         """Commit the active Oracle transaction and release any pinned pool lease."""
@@ -788,14 +1131,34 @@ class SyncOracleDriver(
 
     def close(self) -> None:
         """Close the underlying native Oracle client and release any pinned lease."""
+        was_in_tx = self._in_transaction
         self._closed = True
         self._in_transaction = False
         entry = self._pop_pinned_entry()
         if entry is not None:
             _, _, active_client, from_pool = entry
             if from_pool and self._pool is not None:
+                discard = False
+                if was_in_tx or getattr(active_client, "in_transaction", False):
+                    discard = True
+                    with suppress(Exception):
+                        active_client.rollback()
+                        self._tx_events.append("ROLLBACK")
+                        discard = False
                 with suppress(Exception):
-                    self._release_pool_client(active_client, discard=False)
+                    self._release_pool_client(active_client, discard=discard)
+            elif (was_in_tx or getattr(active_client, "in_transaction", False)) and not getattr(
+                active_client, "closed", False
+            ):
+                with suppress(Exception):
+                    active_client.rollback()
+        elif (
+            self._pool is None
+            and (was_in_tx or getattr(self._client, "in_transaction", False))
+            and not getattr(self._client, "closed", False)
+        ):
+            with suppress(Exception):
+                self._client.rollback()
         if self._pool is None and self._lease_at_checkout:
             with suppress(Exception):
                 self._client.release_lease()
@@ -863,25 +1226,108 @@ class SyncOracleDriver(
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        suspend_on_success: bool = False,
         **kwargs: Any,
     ) -> tuple[int, Any]:
         """Execute a statement and return its row count and last row id."""
-        rowcount, lastrowid, out_values, touches = self._single_call(
-            _EXECUTE_DML, sql, parameters, kwargs.get("out_binds")
-        )
-        self._last_out_binds = out_values
-        if touches:
+        if not suspend_on_success:
+            rowcount, lastrowid, out_values, touches = self._single_call(
+                _EXECUTE_DML, sql, parameters, kwargs.get("out_binds")
+            )
+            self._last_out_binds = out_values
+            if touches:
+                OracleCore.track_session_context_sql(self._session_context, sql, parameters)
+            return rowcount, lastrowid
+
+        out_binds = kwargs.get("out_binds")
+        entry = self._get_pinned_entry()
+        if entry is not None:
+            _, _, active_client, from_pool = entry
+            self._apply_pending_session_attrs(active_client)
+            self._apply_pending_txn_priority(active_client)
+            try:
+                result = _call_client_hook(
+                    active_client,
+                    "execute",
+                    sql,
+                    parameters,
+                    out_binds=out_binds,
+                    fetch_decimals=bool(self._cursor_opts["fetch_decimals"]),
+                    enable_lowercase_column_names=bool(self._cursor_opts["enable_lowercase_column_names"]),
+                    suspend_on_success=True,
+                )
+            finally:
+                self._capture_piggyback(active_client)
             OracleCore.track_session_context_sql(self._session_context, sql, parameters)
-        return rowcount, lastrowid
+            self._pop_pinned_entry()
+            self._in_transaction = False
+            self._tx_events.append("SUSPEND_SESSIONLESS")
+            if from_pool and self._pool is not None:
+                self._release_pool_client(active_client, discard=False)
+            self._last_out_binds = result.out_binds
+            return int(result.rowcount), result.lastrowid
+
+        if self._pool is None:
+            self._ensure_non_pooled_session_callback()
+            self._apply_pending_session_attrs(self._client)
+            self._apply_pending_txn_priority(self._client)
+            try:
+                result = _call_client_hook(
+                    self._client,
+                    "execute",
+                    sql,
+                    parameters,
+                    out_binds=out_binds,
+                    fetch_decimals=bool(self._cursor_opts["fetch_decimals"]),
+                    enable_lowercase_column_names=bool(self._cursor_opts["enable_lowercase_column_names"]),
+                    suspend_on_success=True,
+                )
+            finally:
+                self._capture_piggyback(self._client)
+            OracleCore.track_session_context_sql(self._session_context, sql, parameters)
+            self._in_transaction = False
+            self._tx_events.append("SUSPEND_SESSIONLESS")
+            self._last_out_binds = result.out_binds
+            return int(result.rowcount), result.lastrowid
+
+        lease = self._acquire_pool_client()
+        discard = False
+        try:
+            self._apply_pending_session_attrs(lease)
+            self._apply_pending_txn_priority(lease)
+            result = _call_client_hook(
+                lease,
+                "execute",
+                sql,
+                parameters,
+                out_binds=out_binds,
+                fetch_decimals=bool(self._cursor_opts["fetch_decimals"]),
+                enable_lowercase_column_names=bool(self._cursor_opts["enable_lowercase_column_names"]),
+                suspend_on_success=True,
+            )
+        except BaseException as exc:
+            discard = bool(lease.closed) or OracleCore.is_fatal_transport_error(exc)
+            raise
+        finally:
+            self._capture_piggyback(lease)
+            self._release_pool_client(lease, discard=discard)
+        OracleCore.track_session_context_sql(self._session_context, sql, parameters)
+        self._in_transaction = False
+        self._tx_events.append("SUSPEND_SESSIONLESS")
+        self._last_out_binds = result.out_binds
+        return int(result.rowcount), result.lastrowid
 
     def execute(
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        suspend_on_success: bool = False,
         **kwargs: Any,
     ) -> int:
         """Execute a DML, DDL, or PL/SQL statement and return the affected row count."""
-        return self.execute_dml(sql, parameters, **kwargs)[0]
+        return self.execute_dml(sql, parameters, suspend_on_success=suspend_on_success, **kwargs)[0]
 
     def execute_many(
         self,
@@ -903,8 +1349,11 @@ class SyncOracleDriver(
         **kwargs: Any,
     ) -> list[tuple[Any, ...]]:
         """Execute a query or `DML ... RETURNING ... INTO` statement and return positional tuples."""
+        out_binds = kwargs.get("out_binds")
+        if out_binds is not None or _has_out_bind_vars(parameters):
+            return self._execute_query_with_out_binds(sql, parameters, out_binds)[0]
         self._last_out_binds = None
-        rows: list[tuple[Any, ...]] = self._single_call(_FETCH_ROWS, sql, parameters, kwargs.get("out_binds"))[0]
+        rows: list[tuple[Any, ...]] = self._single_call(_FETCH_ROWS, sql, parameters, None)[0]
         return rows
 
     def execute_with_description(
@@ -914,10 +1363,11 @@ class SyncOracleDriver(
         **kwargs: Any,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Execute SQL and return `(rows, column_names)` with configured column-casing and cell coercion."""
+        out_binds = kwargs.get("out_binds")
+        if out_binds is not None or _has_out_bind_vars(parameters):
+            return self._execute_query_with_out_binds(sql, parameters, out_binds)
         self._last_out_binds = None
-        result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = self._single_call(
-            _FETCH_ROWS, sql, parameters, kwargs.get("out_binds")
-        )
+        result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = self._single_call(_FETCH_ROWS, sql, parameters, None)
         return result
 
     def select(
@@ -929,12 +1379,17 @@ class SyncOracleDriver(
         **kwargs: Any,
     ) -> list[Any]:
         """Execute a `SELECT` or `DML ... RETURNING` query and hydrate dictionaries or `schema_type` instances."""
-        self._last_out_binds = None
         out_binds = kwargs.get("out_binds")
+        if out_binds is not None or _has_out_bind_vars(parameters):
+            rows, names = self._execute_query_with_out_binds(sql, parameters, out_binds)
+            if schema_type is None:
+                return [dict(zip(names, row, strict=False)) for row in rows] if rows and names else []
+            return _hydrate_rows_with_schema(rows, names, schema_type) if rows else []
+        self._last_out_binds = None
         if schema_type is None:
-            dicts: list[Any] = self._single_call(_FETCH_DICTS, sql, parameters, out_binds)
+            dicts: list[Any] = self._single_call(_FETCH_DICTS, sql, parameters, None)
             return dicts
-        rows, names = self._single_call(_FETCH_ROWS, sql, parameters, out_binds)
+        rows, names = self._single_call(_FETCH_ROWS, sql, parameters, None)
         return _hydrate_rows_with_schema(rows, names, schema_type) if rows else []
 
     def select_value(
@@ -946,8 +1401,18 @@ class SyncOracleDriver(
         **kwargs: Any,
     ) -> Any:
         """Execute a query and return the first scalar column, raising `NotFoundError` when 0 rows match."""
+        out_binds = kwargs.get("out_binds")
+        if out_binds is not None or _has_out_bind_vars(parameters):
+            rows, _ = self._execute_query_with_out_binds(sql, parameters, out_binds)
+            if not rows:
+                msg = "Query returned no rows"
+                raise NotFoundError(msg)
+            value = rows[0][0] if rows[0] else None
+            if value_type is not None and value is not None:
+                return to_value_type(value, value_type)
+            return value
         self._last_out_binds = None
-        value = self._single_call(_FETCH_VALUE, sql, parameters, kwargs.get("out_binds"))
+        value = self._single_call(_FETCH_VALUE, sql, parameters, None)
         if value_type is not None and value is not None:
             return to_value_type(value, value_type)
         return value
@@ -1090,6 +1555,23 @@ class SyncOracleDriver(
         source.subscribe(channels)
         yield from source.listen()
 
+    def _execute_query_with_out_binds(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None,
+        out_binds: Any,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        """Execute a query via cursor so fresh `out_binds` are captured onto `_last_out_binds`."""
+        self._last_out_binds = None
+        with self.checkout_cursor() as cur:
+            cur.execute(sql, parameters, out_binds=out_binds)
+            self._last_out_binds = cur.out_binds
+            if getattr(cur, "touches_session_context", False):
+                OracleCore.track_session_context_sql(self._session_context, sql, parameters)
+            rows = cur.fetchall()
+            names = tuple(str(col[0]) for col in cur.description) if cur.description else ()
+            return rows, names
+
     def _single_call(
         self,
         pick: Callable[[Any], Callable[..., Any]],
@@ -1098,7 +1580,11 @@ class SyncOracleDriver(
         out_binds: Any,
     ) -> Any:
         """Run one statement through one native single-call method and return its result."""
-        if self._pending_session_attrs is None:
+        if (
+            self._pending_session_attrs is None
+            and self._pending_txn_priority is None
+            and (self._pool is not None or self.config.session_callback is None or self._session_callback_ran)
+        ):
             target: Any = self._get_pinned_lease()
             if target is None:
                 target = self._client if self._pool is None else self._pool_target
@@ -1116,9 +1602,11 @@ class SyncOracleDriver(
         """Run one statement on a client after applying session attributes or checking it out of the pool."""
         active = self._get_pinned_lease()
         if active is None and self._pool is None:
+            self._ensure_non_pooled_session_callback()
             active = self._client
         if active is not None:
             self._apply_pending_session_attrs(active)
+            self._apply_pending_txn_priority(active)
             try:
                 return pick(active)(sql, parameters or (), out_binds=out_binds, **self._cursor_opts)
             finally:
@@ -1126,6 +1614,7 @@ class SyncOracleDriver(
         lease = self._acquire_pool_client()
         discard = False
         try:
+            self._apply_pending_txn_priority(lease)
             return pick(lease)(sql, parameters or (), out_binds=out_binds, **self._cursor_opts)
         except BaseException as exc:
             discard = bool(lease.closed) or OracleCore.is_fatal_transport_error(exc)
@@ -1136,8 +1625,7 @@ class SyncOracleDriver(
     def _acquire_pool_client(self) -> "NativeSyncOracleClient":
         if self._pool is None:
             raise InterfaceError("Oracle connection pool is not configured")
-        attrs = self._pending_session_attrs
-        self._pending_session_attrs = None
+        attrs = self._prepare_pool_acquire_attrs()
         acquire_kwargs = OracleCore.build_session_attr_acquire_kwargs(attrs)
         if hasattr(self._pool, "acquire_from_pool"):
             client = self._pool.acquire_from_pool(**acquire_kwargs)
@@ -1169,6 +1657,7 @@ class SyncOracleDriver(
         pinned = self._get_pinned_lease()
         if pinned is not None:
             self._apply_pending_session_attrs(pinned)
+            self._apply_pending_txn_priority(pinned)
             try:
                 yield pinned
             finally:
@@ -1176,7 +1665,9 @@ class SyncOracleDriver(
             return
 
         if self._pool is None:
+            self._ensure_non_pooled_session_callback()
             self._apply_pending_session_attrs(self._client)
+            self._apply_pending_txn_priority(self._client)
             try:
                 yield self._client
             finally:
@@ -1186,6 +1677,7 @@ class SyncOracleDriver(
         lease = self._acquire_pool_client()
         discard = False
         try:
+            self._apply_pending_txn_priority(lease)
             yield lease
         except BaseException as exc:
             discard = bool(lease.closed) or OracleCore.is_fatal_transport_error(exc)
@@ -1252,7 +1744,7 @@ class AsyncOraclePool(_OraclePoolBase["NativeAsyncOraclePool"]):
         ecid: str | None = None,
     ) -> "NativeAsyncOracleClient":
         """Acquire an `AsyncOracleClient` lease from the pool asynchronously."""
-        client = await self._pool.acquire(
+        return await self.acquire_from_pool(
             timeout=timeout,
             connection_tag=connection_tag,
             purity=purity,
@@ -1261,16 +1753,24 @@ class AsyncOraclePool(_OraclePoolBase["NativeAsyncOraclePool"]):
             action=action,
             ecid=ecid,
         )
-        await self._run_checkout_session_callback(client, connection_tag)
-        return client
 
     async def acquire_from_pool(self, **kwargs: Any) -> "NativeAsyncOracleClient":
         """Acquire an `AsyncOracleClient` lease from the pool with DRCP tag and TTC piggyback options."""
-        if hasattr(self._pool, "acquire_from_pool"):
-            client = await self._pool.acquire_from_pool(**kwargs)
-        else:
-            client = await self._pool.acquire(**kwargs)
-        await self._run_checkout_session_callback(client, kwargs.get("connection_tag"))
+        acquire_method = (
+            self._pool.acquire_from_pool if hasattr(self._pool, "acquire_from_pool") else self._pool.acquire
+        )
+        if self._config.session_callback is None:
+            client = await acquire_method(**kwargs)
+            await self._run_checkout_session_callback(client, kwargs.get("connection_tag"))
+            return client
+        base_kwargs, attr_overrides = self._split_session_attr_kwargs(kwargs)
+        client = await acquire_method(**base_kwargs)
+        connection_tag = base_kwargs.get("connection_tag")
+        if self._will_run_checkout_session_callback(client, connection_tag):
+            self._stage_config_attrs_before_callback(client)
+        await self._run_checkout_session_callback(client, connection_tag)
+        if attr_overrides:
+            client.set_session_attrs(**attr_overrides)
         return client
 
     async def release(
@@ -1318,8 +1818,9 @@ class AsyncOraclePool(_OraclePoolBase["NativeAsyncOraclePool"]):
         )
         drv = AsyncOracleDriver(self._config, client=client)
         drv._session_callback_ran = self._config.session_callback is not None
-        if any((client_identifier, module, action, ecid)):
+        if self._config.session_callback is not None or any((client_identifier, module, action, ecid)):
             drv._pending_session_attrs = None
+            drv._query_session_attrs = None
         discard = False
         try:
             yield drv
@@ -1421,9 +1922,21 @@ class AsyncOracleDriver(
             raise InterfaceError("An Oracle pipeline is already active on this driver")
         return AsyncOraclePipeline(self)
 
+    async def _ensure_non_pooled_session_callback(self) -> None:
+        if self._pool is not None or self.config.session_callback is None or self._session_callback_ran:
+            return
+        self._stage_config_session_attrs_for_callback()
+        await AsyncOraclePool.invoke_session_callback(
+            self.config.session_callback,
+            self._client,
+            self.config.drcp.connection_tag,
+        )
+        self._finish_non_pooled_session_callback()
+
     async def connect(self) -> Self:
         """Establish or validate the underlying asynchronous Oracle session."""
         if self._pool is None:
+            self._stage_config_session_attrs_for_callback()
             await self._client.connect()
             if self._lease_at_checkout:
                 try:
@@ -1438,7 +1951,7 @@ class AsyncOracleDriver(
                     self._client,
                     self.config.drcp.connection_tag,
                 )
-                self._session_callback_ran = True
+                self._finish_non_pooled_session_callback()
         self._closed = False
         return self
 
@@ -1447,10 +1960,34 @@ class AsyncOracleDriver(
         async with self._checkout_client() as active_client:
             await active_client.ping()
 
+    async def _apply_pending_txn_priority(self, client: "NativeAsyncOracleClient") -> None:
+        if self._pending_txn_priority is None:
+            return
+        priority = self._pending_txn_priority
+        object.__setattr__(self, "_pending_txn_priority", None)
+        await _call_client_hook(client, "set_transaction_priority", priority)
+
+    async def set_transaction_priority(self, priority: Any) -> None:
+        """Set Oracle 26ai `TXN_PRIORITY` (`DEFAULT`, `LOW`, `MEDIUM`, `HIGH`) asynchronously."""
+        normalized = _normalize_txn_priority(priority)
+        pinned = self._get_pinned_lease()
+        if pinned is not None:
+            object.__setattr__(self, "_pending_txn_priority", None)
+            await _call_client_hook(pinned, "set_transaction_priority", normalized)
+            return
+        if self._pool is None:
+            object.__setattr__(self, "_pending_txn_priority", None)
+            await self._ensure_non_pooled_session_callback()
+            self._apply_pending_session_attrs(self._client)
+            await _call_client_hook(self._client, "set_transaction_priority", normalized)
+            return
+        object.__setattr__(self, "_pending_txn_priority", normalized)
+
     async def begin(self) -> None:
         """Begin an explicit asynchronous Oracle transaction and pin the connection lease in a guarded `ContextVar`."""
         pinned = self._get_pinned_lease()
         if pinned is not None:
+            await self._apply_pending_txn_priority(pinned)
             await pinned.begin()
             self._in_transaction = True
             self._tx_events.append("BEGIN")
@@ -1460,6 +1997,7 @@ class AsyncOracleDriver(
             lease = await self._acquire_pool_client()
             try:
                 self._apply_pending_session_attrs(lease)
+                await self._apply_pending_txn_priority(lease)
                 await lease.begin()
             except BaseException as exc:
                 await self._release_pool_client(
@@ -1472,11 +2010,174 @@ class AsyncOracleDriver(
             self._tx_events.append("BEGIN")
             return
 
+        await self._ensure_non_pooled_session_callback()
         self._apply_pending_session_attrs(self._client)
+        await self._apply_pending_txn_priority(self._client)
         await self._client.begin()
         self._set_pinned_lease(self._client, from_pool=False)
         self._in_transaction = True
         self._tx_events.append("BEGIN")
+
+    async def begin_sessionless_transaction(
+        self,
+        transaction_id: str | bytes | None = None,
+        *,
+        timeout: int = 60,
+        defer_round_trip: bool = True,
+    ) -> bytes:
+        """Asynchronously begin an Oracle 26ai sessionless transaction and pin any pooled lease."""
+        resolved_txid = _normalize_sessionless_txid(transaction_id, required=False)
+        resolved_timeout = _validate_sessionless_timeout(timeout, is_resume=False)
+        pinned = self._get_pinned_lease()
+        if pinned is not None:
+            await self._apply_pending_txn_priority(pinned)
+            txid = bytes(
+                await _call_client_hook(
+                    pinned,
+                    "begin_sessionless_transaction",
+                    resolved_txid,
+                    timeout=resolved_timeout,
+                    defer_round_trip=defer_round_trip,
+                )
+            )
+            self._in_transaction = True
+            self._tx_events.append("BEGIN_SESSIONLESS")
+            return txid
+
+        if self._pool is not None:
+            lease = await self._acquire_pool_client()
+            try:
+                self._apply_pending_session_attrs(lease)
+                await self._apply_pending_txn_priority(lease)
+                txid = bytes(
+                    await _call_client_hook(
+                        lease,
+                        "begin_sessionless_transaction",
+                        resolved_txid,
+                        timeout=resolved_timeout,
+                        defer_round_trip=defer_round_trip,
+                    )
+                )
+            except BaseException as exc:
+                await self._release_pool_client(
+                    lease,
+                    discard=bool(lease.closed) or OracleCore.is_fatal_transport_error(exc),
+                )
+                raise
+            self._set_pinned_lease(lease, from_pool=True)
+            self._in_transaction = True
+            self._tx_events.append("BEGIN_SESSIONLESS")
+            return txid
+
+        await self._ensure_non_pooled_session_callback()
+        self._apply_pending_session_attrs(self._client)
+        await self._apply_pending_txn_priority(self._client)
+        txid = bytes(
+            await _call_client_hook(
+                self._client,
+                "begin_sessionless_transaction",
+                resolved_txid,
+                timeout=resolved_timeout,
+                defer_round_trip=defer_round_trip,
+            )
+        )
+        self._set_pinned_lease(self._client, from_pool=False)
+        self._in_transaction = True
+        self._tx_events.append("BEGIN_SESSIONLESS")
+        return txid
+
+    async def resume_sessionless_transaction(
+        self,
+        transaction_id: str | bytes,
+        *,
+        timeout: int = 60,
+        defer_round_trip: bool = True,
+    ) -> bytes:
+        """Asynchronously resume a suspended Oracle 26ai sessionless transaction and pin any pooled lease."""
+        resolved_txid = _normalize_sessionless_txid(transaction_id, required=True)
+        resolved_timeout = _validate_sessionless_timeout(timeout, is_resume=True)
+        pinned = self._get_pinned_lease()
+        if pinned is not None:
+            await self._apply_pending_txn_priority(pinned)
+            txid = bytes(
+                await _call_client_hook(
+                    pinned,
+                    "resume_sessionless_transaction",
+                    resolved_txid,
+                    timeout=resolved_timeout,
+                    defer_round_trip=defer_round_trip,
+                )
+            )
+            self._in_transaction = True
+            self._tx_events.append("RESUME_SESSIONLESS")
+            return txid
+
+        if self._pool is not None:
+            lease = await self._acquire_pool_client()
+            try:
+                self._apply_pending_session_attrs(lease)
+                await self._apply_pending_txn_priority(lease)
+                txid = bytes(
+                    await _call_client_hook(
+                        lease,
+                        "resume_sessionless_transaction",
+                        resolved_txid,
+                        timeout=resolved_timeout,
+                        defer_round_trip=defer_round_trip,
+                    )
+                )
+            except BaseException as exc:
+                await self._release_pool_client(
+                    lease,
+                    discard=bool(lease.closed) or OracleCore.is_fatal_transport_error(exc),
+                )
+                raise
+            self._set_pinned_lease(lease, from_pool=True)
+            self._in_transaction = True
+            self._tx_events.append("RESUME_SESSIONLESS")
+            return txid
+
+        await self._ensure_non_pooled_session_callback()
+        self._apply_pending_session_attrs(self._client)
+        await self._apply_pending_txn_priority(self._client)
+        txid = bytes(
+            await _call_client_hook(
+                self._client,
+                "resume_sessionless_transaction",
+                resolved_txid,
+                timeout=resolved_timeout,
+                defer_round_trip=defer_round_trip,
+            )
+        )
+        self._set_pinned_lease(self._client, from_pool=False)
+        self._in_transaction = True
+        self._tx_events.append("RESUME_SESSIONLESS")
+        return txid
+
+    async def suspend_sessionless_transaction(self) -> None:
+        """Asynchronously suspend the active sessionless transaction and release any pooled lease without rollback."""
+        entry = self._pop_pinned_entry()
+        self._in_transaction = False
+        self._tx_events.append("SUSPEND_SESSIONLESS")
+        if entry is not None:
+            _, _, active_client, from_pool = entry
+            discard = False
+            try:
+                await _call_client_hook(active_client, "suspend_sessionless_transaction")
+            except BaseException as exc:
+                discard = bool(active_client.closed) or OracleCore.is_fatal_transport_error(exc)
+                raise
+            finally:
+                self._capture_piggyback(active_client)
+                if from_pool and self._pool is not None:
+                    await self._release_pool_client(active_client, discard=discard)
+            return
+
+        if self._pool is None:
+            try:
+                await _call_client_hook(self._client, "suspend_sessionless_transaction")
+            finally:
+                self._capture_piggyback(self._client)
 
     async def commit(self) -> None:
         """Commit the active asynchronous Oracle transaction and release any pinned pool lease."""
@@ -1556,14 +2257,34 @@ class AsyncOracleDriver(
 
     async def close(self) -> None:
         """Close the underlying native asynchronous Oracle client and release any pinned lease."""
+        was_in_tx = self._in_transaction
         self._closed = True
         self._in_transaction = False
         entry = self._pop_pinned_entry()
         if entry is not None:
             _, _, active_client, from_pool = entry
             if from_pool and self._pool is not None:
+                discard = False
+                if was_in_tx or getattr(active_client, "in_transaction", False):
+                    discard = True
+                    with suppress(Exception):
+                        await active_client.rollback()
+                        self._tx_events.append("ROLLBACK")
+                        discard = False
                 with suppress(Exception):
-                    await self._release_pool_client(active_client, discard=False)
+                    await self._release_pool_client(active_client, discard=discard)
+            elif (was_in_tx or getattr(active_client, "in_transaction", False)) and not getattr(
+                active_client, "closed", False
+            ):
+                with suppress(Exception):
+                    await active_client.rollback()
+        elif (
+            self._pool is None
+            and (was_in_tx or getattr(self._client, "in_transaction", False))
+            and not getattr(self._client, "closed", False)
+        ):
+            with suppress(Exception):
+                await self._client.rollback()
         if self._pool is None and self._lease_at_checkout:
             with suppress(Exception):
                 self._client.release_lease()
@@ -1631,25 +2352,108 @@ class AsyncOracleDriver(
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        suspend_on_success: bool = False,
         **kwargs: Any,
     ) -> tuple[int, Any]:
         """Execute a statement and return its row count and last row id."""
-        rowcount, lastrowid, out_values, touches = await self._single_call(
-            _EXECUTE_DML, sql, parameters, kwargs.get("out_binds")
-        )
-        self._last_out_binds = out_values
-        if touches:
+        if not suspend_on_success:
+            rowcount, lastrowid, out_values, touches = await self._single_call(
+                _EXECUTE_DML, sql, parameters, kwargs.get("out_binds")
+            )
+            self._last_out_binds = out_values
+            if touches:
+                OracleCore.track_session_context_sql(self._session_context, sql, parameters)
+            return rowcount, lastrowid
+
+        out_binds = kwargs.get("out_binds")
+        entry = self._get_pinned_entry()
+        if entry is not None:
+            _, _, active_client, from_pool = entry
+            self._apply_pending_session_attrs(active_client)
+            await self._apply_pending_txn_priority(active_client)
+            try:
+                result = await _call_client_hook(
+                    active_client,
+                    "execute",
+                    sql,
+                    parameters,
+                    out_binds=out_binds,
+                    fetch_decimals=bool(self._cursor_opts["fetch_decimals"]),
+                    enable_lowercase_column_names=bool(self._cursor_opts["enable_lowercase_column_names"]),
+                    suspend_on_success=True,
+                )
+            finally:
+                self._capture_piggyback(active_client)
             OracleCore.track_session_context_sql(self._session_context, sql, parameters)
-        return rowcount, lastrowid
+            self._pop_pinned_entry()
+            self._in_transaction = False
+            self._tx_events.append("SUSPEND_SESSIONLESS")
+            if from_pool and self._pool is not None:
+                await self._release_pool_client(active_client, discard=False)
+            self._last_out_binds = result.out_binds
+            return int(result.rowcount), result.lastrowid
+
+        if self._pool is None:
+            await self._ensure_non_pooled_session_callback()
+            self._apply_pending_session_attrs(self._client)
+            await self._apply_pending_txn_priority(self._client)
+            try:
+                result = await _call_client_hook(
+                    self._client,
+                    "execute",
+                    sql,
+                    parameters,
+                    out_binds=out_binds,
+                    fetch_decimals=bool(self._cursor_opts["fetch_decimals"]),
+                    enable_lowercase_column_names=bool(self._cursor_opts["enable_lowercase_column_names"]),
+                    suspend_on_success=True,
+                )
+            finally:
+                self._capture_piggyback(self._client)
+            OracleCore.track_session_context_sql(self._session_context, sql, parameters)
+            self._in_transaction = False
+            self._tx_events.append("SUSPEND_SESSIONLESS")
+            self._last_out_binds = result.out_binds
+            return int(result.rowcount), result.lastrowid
+
+        lease = await self._acquire_pool_client()
+        discard = False
+        try:
+            self._apply_pending_session_attrs(lease)
+            await self._apply_pending_txn_priority(lease)
+            result = await _call_client_hook(
+                lease,
+                "execute",
+                sql,
+                parameters,
+                out_binds=out_binds,
+                fetch_decimals=bool(self._cursor_opts["fetch_decimals"]),
+                enable_lowercase_column_names=bool(self._cursor_opts["enable_lowercase_column_names"]),
+                suspend_on_success=True,
+            )
+        except BaseException as exc:
+            discard = bool(lease.closed) or OracleCore.is_fatal_transport_error(exc)
+            raise
+        finally:
+            self._capture_piggyback(lease)
+            await self._release_pool_client(lease, discard=discard)
+        OracleCore.track_session_context_sql(self._session_context, sql, parameters)
+        self._in_transaction = False
+        self._tx_events.append("SUSPEND_SESSIONLESS")
+        self._last_out_binds = result.out_binds
+        return int(result.rowcount), result.lastrowid
 
     async def execute(
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        suspend_on_success: bool = False,
         **kwargs: Any,
     ) -> int:
         """Execute a DML, DDL, or PL/SQL statement asynchronously and return affected row count."""
-        rowcount, _ = await self.execute_dml(sql, parameters, **kwargs)
+        rowcount, _ = await self.execute_dml(sql, parameters, suspend_on_success=suspend_on_success, **kwargs)
         return rowcount
 
     async def execute_many(
@@ -1672,8 +2476,11 @@ class AsyncOracleDriver(
         **kwargs: Any,
     ) -> list[tuple[Any, ...]]:
         """Execute a query or `DML ... RETURNING ... INTO` statement and return positional tuples."""
+        out_binds = kwargs.get("out_binds")
+        if out_binds is not None or _has_out_bind_vars(parameters):
+            return (await self._execute_query_with_out_binds(sql, parameters, out_binds))[0]
         self._last_out_binds = None
-        rows, _ = await self._single_call(_FETCH_ROWS, sql, parameters, kwargs.get("out_binds"))
+        rows, _ = await self._single_call(_FETCH_ROWS, sql, parameters, None)
         result: list[tuple[Any, ...]] = rows
         return result
 
@@ -1684,9 +2491,12 @@ class AsyncOracleDriver(
         **kwargs: Any,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Execute SQL asynchronously and return `(rows, column_names)`."""
+        out_binds = kwargs.get("out_binds")
+        if out_binds is not None or _has_out_bind_vars(parameters):
+            return await self._execute_query_with_out_binds(sql, parameters, out_binds)
         self._last_out_binds = None
         result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = await self._single_call(
-            _FETCH_ROWS, sql, parameters, kwargs.get("out_binds")
+            _FETCH_ROWS, sql, parameters, None
         )
         return result
 
@@ -1699,12 +2509,17 @@ class AsyncOracleDriver(
         **kwargs: Any,
     ) -> list[Any]:
         """Execute a `SELECT` or `DML ... RETURNING` query asynchronously and hydrate rows."""
-        self._last_out_binds = None
         out_binds = kwargs.get("out_binds")
+        if out_binds is not None or _has_out_bind_vars(parameters):
+            rows, names = await self._execute_query_with_out_binds(sql, parameters, out_binds)
+            if schema_type is None:
+                return [dict(zip(names, row, strict=False)) for row in rows] if rows and names else []
+            return _hydrate_rows_with_schema(rows, names, schema_type) if rows else []
+        self._last_out_binds = None
         if schema_type is None:
-            dicts: list[Any] = await self._single_call(_FETCH_DICTS, sql, parameters, out_binds)
+            dicts: list[Any] = await self._single_call(_FETCH_DICTS, sql, parameters, None)
             return dicts
-        rows, names = await self._single_call(_FETCH_ROWS, sql, parameters, out_binds)
+        rows, names = await self._single_call(_FETCH_ROWS, sql, parameters, None)
         return _hydrate_rows_with_schema(rows, names, schema_type) if rows else []
 
     async def select_value(
@@ -1716,8 +2531,18 @@ class AsyncOracleDriver(
         **kwargs: Any,
     ) -> Any:
         """Execute a query and return the first scalar column, raising `NotFoundError` when 0 rows match."""
+        out_binds = kwargs.get("out_binds")
+        if out_binds is not None or _has_out_bind_vars(parameters):
+            rows, _ = await self._execute_query_with_out_binds(sql, parameters, out_binds)
+            if not rows:
+                msg = "Query returned no rows"
+                raise NotFoundError(msg)
+            value = rows[0][0] if rows[0] else None
+            if value_type is not None and value is not None:
+                return to_value_type(value, value_type)
+            return value
         self._last_out_binds = None
-        value = await self._single_call(_FETCH_VALUE, sql, parameters, kwargs.get("out_binds"))
+        value = await self._single_call(_FETCH_VALUE, sql, parameters, None)
         if value_type is not None and value is not None:
             return to_value_type(value, value_type)
         return value
@@ -1875,6 +2700,23 @@ class AsyncOracleDriver(
         finally:
             await source.close()
 
+    async def _execute_query_with_out_binds(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None,
+        out_binds: Any,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        """Execute an async query via cursor so fresh `out_binds` are captured onto `_last_out_binds`."""
+        self._last_out_binds = None
+        async with self.checkout_cursor() as cur:
+            await cur.execute(sql, parameters, out_binds=out_binds)
+            self._last_out_binds = cur.out_binds
+            if getattr(cur, "touches_session_context", False):
+                OracleCore.track_session_context_sql(self._session_context, sql, parameters)
+            rows = await cur.fetchall()
+            names = tuple(str(col[0]) for col in cur.description) if cur.description else ()
+            return rows, names
+
     def _single_call(
         self,
         pick: Callable[[Any], Callable[..., Awaitable[Any]]],
@@ -1883,7 +2725,11 @@ class AsyncOracleDriver(
         out_binds: Any,
     ) -> Awaitable[Any]:
         """Return the awaitable of one native single-call method for one statement."""
-        if self._pending_session_attrs is None:
+        if (
+            self._pending_session_attrs is None
+            and self._pending_txn_priority is None
+            and (self._pool is not None or self.config.session_callback is None or self._session_callback_ran)
+        ):
             target: Any = self._get_pinned_lease()
             if target is None:
                 target = self._client if self._pool is None else self._pool_target
@@ -1901,9 +2747,11 @@ class AsyncOracleDriver(
         """Run one statement on a client after applying session attributes or checking it out of the pool."""
         active = self._get_pinned_lease()
         if active is None and self._pool is None:
+            await self._ensure_non_pooled_session_callback()
             active = self._client
         if active is not None:
             self._apply_pending_session_attrs(active)
+            await self._apply_pending_txn_priority(active)
             try:
                 return await pick(active)(sql, parameters or (), out_binds=out_binds, **self._cursor_opts)
             finally:
@@ -1911,6 +2759,7 @@ class AsyncOracleDriver(
         lease = await self._acquire_pool_client()
         discard = False
         try:
+            await self._apply_pending_txn_priority(lease)
             return await pick(lease)(sql, parameters or (), out_binds=out_binds, **self._cursor_opts)
         except BaseException as exc:
             discard = bool(lease.closed) or OracleCore.is_fatal_transport_error(exc)
@@ -1921,8 +2770,7 @@ class AsyncOracleDriver(
     async def _acquire_pool_client(self) -> "NativeAsyncOracleClient":
         if self._pool is None:
             raise InterfaceError("Oracle connection pool is not configured")
-        attrs = self._pending_session_attrs
-        self._pending_session_attrs = None
+        attrs = self._prepare_pool_acquire_attrs()
         acquire_kwargs = OracleCore.build_session_attr_acquire_kwargs(attrs)
         if hasattr(self._pool, "acquire_from_pool"):
             client = await self._pool.acquire_from_pool(**acquire_kwargs)
@@ -1955,6 +2803,7 @@ class AsyncOracleDriver(
         pinned = self._get_pinned_lease()
         if pinned is not None:
             self._apply_pending_session_attrs(pinned)
+            await self._apply_pending_txn_priority(pinned)
             try:
                 yield pinned
             finally:
@@ -1962,7 +2811,9 @@ class AsyncOracleDriver(
             return
 
         if self._pool is None:
+            await self._ensure_non_pooled_session_callback()
             self._apply_pending_session_attrs(self._client)
+            await self._apply_pending_txn_priority(self._client)
             try:
                 yield self._client
             finally:
@@ -1972,6 +2823,7 @@ class AsyncOracleDriver(
         lease = await self._acquire_pool_client()
         discard = False
         try:
+            await self._apply_pending_txn_priority(lease)
             yield lease
         except BaseException as exc:
             discard = bool(lease.closed) or OracleCore.is_fatal_transport_error(exc)

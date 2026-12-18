@@ -1,20 +1,36 @@
 """In-process WebSocket and HTTP mount tests for ACPMount via SyncTestClient and AsyncTestClient."""
 
-from collections.abc import AsyncIterator, Sequence
+import hashlib
+import math
+from collections.abc import AsyncIterator, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 import anyio
 import pytest
 
 from vertebra import Vertebra, WebSocketDisconnect
-from vertebra.agent.acp.models import ACP_RESOURCE_NOT_FOUND, ACPConfig
+from vertebra.agent.acp.connection import InMemoryACPTransport, create_memory_acp_pair
+from vertebra.agent.acp.models import (
+    ACP_RESOURCE_NOT_FOUND,
+    ACPClientCapabilities,
+    ACPConfig,
+    ACPFilesystemCapabilities,
+    ACPImplementationInfo,
+)
+from vertebra.agent.acp.routes import ACPMount
+from vertebra.agent.acp.service import ACPConnectionStateSnapshot, ACPService
+from vertebra.agent.acp.sessions import MemoryACPSessionIndex
 from vertebra.agent.agents import Agent, AgentMessage
-from vertebra.agent.core.context import CallerIdentity
+from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.identity import CallableIdentitySource, IdentityRequest
 from vertebra.agent.core.schema import Tool
+from vertebra.agent.core.sse import SseStreamBroker
+from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import AgentRuntime, ModelDelta
 from vertebra.agent.sessions import MemorySessionStore
+from vertebra.cache import AsyncCacheStore
 from vertebra.framework.security.websocket import (
     MemoryWebSocketConnectTokenStore,
     WebSocketConnectTokenService,
@@ -647,3 +663,552 @@ async def test_acp_http_transport_enforces_max_message_bytes_and_get_accept_head
 
         missing_delete_session = await client.delete("/acp")
         assert missing_delete_session.status_code == 400
+
+
+def _build_shared_acp_worker(
+    *,
+    cache_url: str | None,
+    session_store: MemorySessionStore,
+    session_index: MemoryACPSessionIndex,
+    provider: _CountingProvider,
+    http_session_ttl_seconds: float = 3600.0,
+) -> tuple[Vertebra, ACPMount]:
+    service = ACPService(
+        runtime=AgentRuntime(agent=Agent(name="shared-http-acp"), model_provider=provider),
+        config=ACPConfig(
+            path="/acp",
+            agent_name="shared-http-acp",
+            enable_http_transport=True,
+            cache_url=cache_url,
+            http_session_ttl_seconds=http_session_ttl_seconds,
+            identity_source=CallableIdentitySource(resolver=_resolve_test_user),
+        ),
+        session_store=session_store,
+        session_index=session_index,
+    )
+    mount = ACPMount(service)
+    app = Vertebra()
+    app.mount("/acp", mount, protocol="asgi")
+    return app, mount
+
+
+def _parse_sse_blocks(body: str) -> list[tuple[str, dict[str, Any]]]:
+    parsed: list[tuple[str, dict[str, Any]]] = []
+    for block in body.split("\n\n"):
+        event_id = ""
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("id:"):
+                event_id = line[3:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+        if data_lines:
+            parsed.append((event_id, decode_json("\n".join(data_lines))))
+    return parsed
+
+
+async def _read_sse_events_once(
+    mount: ACPMount,
+    *,
+    headers: Mapping[str, str],
+    min_events: int = 1,
+) -> list[tuple[str, dict[str, Any]]]:
+    raw_headers = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()]
+    scope: dict[str, Any] = {
+        "type": "http",
+        "method": "GET",
+        "path": "/acp",
+        "raw_path": b"/acp",
+        "headers": raw_headers,
+    }
+    disconnect = anyio.Event()
+    chunks: list[bytes] = []
+    status_holder: list[int] = []
+
+    async def receive() -> dict[str, Any]:
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Mapping[str, Any]) -> None:
+        msg_type = message.get("type")
+        if msg_type == "http.response.start":
+            status_holder.append(int(message["status"]))
+        elif msg_type == "http.response.body":
+            body = bytes(message.get("body") or b"")
+            if body:
+                chunks.append(body)
+                if len(_parse_sse_blocks(b"".join(chunks).decode("utf-8"))) >= min_events:
+                    disconnect.set()
+            if not message.get("more_body", False):
+                disconnect.set()
+
+    with anyio.move_on_after(5.0):
+        await mount(scope, receive, send)
+    assert status_holder == [200]
+    return _parse_sse_blocks(b"".join(chunks).decode("utf-8"))
+
+
+@pytest.mark.parametrize(
+    ("cache_url", "ttl_seconds", "should_fail"),
+    [
+        (None, 3600.0, False),
+        ("memory://", 60.0, False),
+        ("file:///tmp/acp-cache-test", 0.5, False),
+        ("http://unsupported.example", 60.0, True),
+        ("invalid-url", 60.0, True),
+        ("memory://", 0.0, True),
+        ("memory://", -5.0, True),
+        ("memory://", math.nan, True),
+        ("memory://", math.inf, True),
+    ],
+)
+def test_acp_config_cache_url_and_http_session_ttl_validation(
+    cache_url: str | None,
+    ttl_seconds: float,
+    should_fail: bool,
+) -> None:
+    """ACPConfig validates cache_url schemes and requires positive finite http_session_ttl_seconds."""
+    if should_fail:
+        with pytest.raises(ValueError):
+            ACPConfig(cache_url=cache_url, http_session_ttl_seconds=ttl_seconds)
+        return
+    cfg = ACPConfig(cache_url=cache_url, http_session_ttl_seconds=ttl_seconds)
+    assert cfg.cache_url == cache_url
+    assert cfg.http_session_ttl_seconds == ttl_seconds
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("initialized", [False, True])
+async def test_acp_service_connection_state_snapshot_and_restore_seam(initialized: bool) -> None:
+    """build_connection restores state snapshots without bypassing -32600 for uninitialized connections."""
+    service = ACPService(
+        runtime=AgentRuntime(agent=Agent(name="seam-acp"), model_provider=_CountingProvider()),
+    )
+    observed: list[ACPConnectionStateSnapshot] = []
+    client_transport, server_transport = create_memory_acp_pair()
+
+    async def on_state_change(snapshot: ACPConnectionStateSnapshot) -> None:
+        observed.append(snapshot)
+
+    restored = ACPConnectionStateSnapshot(
+        initialized=initialized,
+        client_capabilities=ACPClientCapabilities(
+            fs=ACPFilesystemCapabilities(read_text_file=True),
+            terminal=True,
+        ),
+        client_info=ACPImplementationInfo(name="peer-cli", version="2.0.0"),
+    )
+    conn = service.build_connection(
+        server_transport,
+        initial_state=restored,
+        on_state_change=on_state_change,
+    )
+    before = service.get_connection_state(conn)
+    assert before is not None
+    assert before.initialized is initialized
+    assert before.client_capabilities.fs.read_text_file is True
+    assert before.client_capabilities.terminal is True
+    assert before.client_info == ACPImplementationInfo(name="peer-cli", version="2.0.0")
+
+    assert conn._on_request is not None
+    if not initialized:
+        with pytest.raises(Exception, match="initialized"):
+            await conn._on_request("session/list", {})
+        await conn._on_request(
+            "initialize",
+            {
+                "protocolVersion": 1,
+                "clientCapabilities": {"fs": {"writeTextFile": True}},
+                "clientInfo": {"name": "fresh-cli", "version": "1.0.0"},
+            },
+        )
+        after = service.get_connection_state(conn)
+        assert after is not None
+        assert after.initialized is True
+        assert after.client_capabilities.fs.write_text_file is True
+        assert after.client_info == ACPImplementationInfo(name="fresh-cli", version="1.0.0")
+        assert len(observed) == 1
+        assert observed[0] == after
+    else:
+        listed = await conn._on_request("session/list", {})
+        assert listed == {"sessions": []}
+        assert observed == []
+
+    await conn.aclose()
+    assert isinstance(client_transport, InMemoryACPTransport)
+    await client_transport.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cache_url", [None, "memory://"])
+async def test_acp_mount_cache_url_memory_and_default_process_local(cache_url: str | None) -> None:
+    """Default cache_url=None keeps process-local state; cache_url='memory://' hashes keys and isolates workers."""
+    shared_store = MemorySessionStore()
+    shared_index = MemoryACPSessionIndex()
+    provider = _CountingProvider()
+    app_a, mount_a = _build_shared_acp_worker(
+        cache_url=cache_url,
+        session_store=shared_store,
+        session_index=shared_index,
+        provider=provider,
+    )
+    app_b, mount_b = _build_shared_acp_worker(
+        cache_url=cache_url,
+        session_store=shared_store,
+        session_index=shared_index,
+        provider=provider,
+    )
+
+    async with AsyncTestClient(app_a) as client_a, AsyncTestClient(app_b) as client_b:
+        if cache_url is None:
+            assert mount_a._http_session_store is None
+            assert type(mount_a._sse_broker) is SseStreamBroker
+        else:
+            assert isinstance(mount_a._http_session_store, AsyncCacheStore)
+            assert mount_a._http_session_store.key_prefix == "vtb:acp:http:"
+            assert isinstance(mount_a._sse_broker, CacheSseStreamBroker)
+            assert mount_a._sse_broker.key_prefix == "vtb:acp:sse:"
+
+        init_resp = await client_a.post(
+            "/acp",
+            headers={"X-Test-User": "alice"},
+            content=encode_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+        )
+        assert init_resp.status_code == 200
+        token = init_resp.headers["acp-session-id"]
+
+        if cache_url == "memory://":
+            digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+            assert mount_a._http_session_store is not None
+            assert await mount_a._http_session_store.get(digest) is not None
+            assert await mount_a._http_session_store.get(token) is None
+
+        peer_resp = await client_b.post(
+            "/acp",
+            headers={"X-Test-User": "alice", "ACP-Session-Id": token},
+            content=encode_json({"jsonrpc": "2.0", "id": 2, "method": "session/list", "params": {}}),
+        )
+        assert peer_resp.status_code == 404
+        assert mount_b._http_sessions == {}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cache_kind", ["file", "sqlite"])
+async def test_acp_mount_shared_http_sessions_and_sse_resume_across_workers(
+    cache_kind: str,
+    tmp_path: Path,
+) -> None:
+    """Two ACPMount workers sharing cache_url route POST/GET/SSE-resume across instances and survive worker A shutdown."""
+    cache_url = f"file://{tmp_path}" if cache_kind == "file" else f"sqlite:///{tmp_path / 'acp.sqlite'}"
+    shared_store = MemorySessionStore()
+    shared_index = MemoryACPSessionIndex()
+    provider = _CountingProvider()
+    app_a, mount_a = _build_shared_acp_worker(
+        cache_url=cache_url,
+        session_store=shared_store,
+        session_index=shared_index,
+        provider=provider,
+    )
+    app_b, mount_b = _build_shared_acp_worker(
+        cache_url=cache_url,
+        session_store=shared_store,
+        session_index=shared_index,
+        provider=provider,
+    )
+
+    alice_headers = {"X-Test-User": "alice"}
+    async with AsyncTestClient(app_b) as client_b:
+        async with AsyncTestClient(app_a) as client_a:
+            init_resp = await client_a.post(
+                "/acp",
+                headers=alice_headers,
+                content=encode_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": 1,
+                            "clientCapabilities": {"fs": {"readTextFile": True}, "terminal": True},
+                            "clientInfo": {"name": "multi-worker-client", "version": "1.2.3"},
+                        },
+                    }
+                ),
+            )
+            assert init_resp.status_code == 200
+            http_session_id = init_resp.headers["acp-session-id"]
+            assert mount_b._http_sessions == {}
+
+            session_headers = {**alice_headers, "ACP-Session-Id": http_session_id}
+            new_resp = await client_b.post(
+                "/acp",
+                headers=session_headers,
+                content=encode_json({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/repo"}}),
+            )
+            assert new_resp.status_code == 200
+            acp_session_id = new_resp.json()["result"]["sessionId"]
+            assert http_session_id in mount_b._http_sessions
+
+            restored_conn = mount_b._http_sessions[http_session_id].connection
+            restored_state = mount_b.service.get_connection_state(restored_conn)
+            assert restored_state is not None
+            assert restored_state.initialized is True
+            assert restored_state.client_capabilities.fs.read_text_file is True
+            assert restored_state.client_capabilities.terminal is True
+            assert restored_state.client_info == ACPImplementationInfo(name="multi-worker-client", version="1.2.3")
+
+            prompt_1 = await client_a.post(
+                "/acp",
+                headers=session_headers,
+                content=encode_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "session/prompt",
+                        "params": {
+                            "sessionId": acp_session_id,
+                            "prompt": [{"type": "text", "text": "turn one"}],
+                        },
+                    }
+                ),
+            )
+            assert prompt_1.status_code == 200
+            assert prompt_1.json()["result"]["stopReason"] == "end_turn"
+
+            events_first = await _read_sse_events_once(
+                mount_b,
+                headers={**session_headers, "Accept": "text/event-stream"},
+                min_events=1,
+            )
+            turn_1_event = next(
+                (event_id, payload)
+                for event_id, payload in events_first
+                if payload.get("method") == "session/update"
+                and payload.get("params", {}).get("update", {}).get("content", {}).get("text") == "reply-turn-1"
+            )
+            first_event_id = turn_1_event[0]
+            assert first_event_id
+
+            prompt_2 = await client_a.post(
+                "/acp",
+                headers=session_headers,
+                content=encode_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "session/prompt",
+                        "params": {
+                            "sessionId": acp_session_id,
+                            "prompt": [{"type": "text", "text": "turn two"}],
+                        },
+                    }
+                ),
+            )
+            assert prompt_2.status_code == 200
+
+            events_resumed = await _read_sse_events_once(
+                mount_b,
+                headers={**session_headers, "Accept": "text/event-stream", "Last-Event-ID": first_event_id},
+                min_events=1,
+            )
+            resumed_texts = [
+                payload.get("params", {}).get("update", {}).get("content", {}).get("text")
+                for _, payload in events_resumed
+            ]
+            assert "reply-turn-2" in resumed_texts
+            assert "reply-turn-1" not in resumed_texts
+
+            bob_headers = {"X-Test-User": "bob", "ACP-Session-Id": http_session_id}
+            assert (
+                await client_b.post(
+                    "/acp",
+                    headers=bob_headers,
+                    content=encode_json({"jsonrpc": "2.0", "id": 5, "method": "session/list", "params": {}}),
+                )
+            ).status_code == 404
+            assert (
+                await client_b.get("/acp", headers={**bob_headers, "Accept": "text/event-stream"})
+            ).status_code == 404
+            assert (await client_b.delete("/acp", headers=bob_headers)).status_code == 404
+
+        after_a_shutdown = await client_b.post(
+            "/acp",
+            headers={**alice_headers, "ACP-Session-Id": http_session_id},
+            content=encode_json({"jsonrpc": "2.0", "id": 6, "method": "session/list", "params": {}}),
+        )
+        assert after_a_shutdown.status_code == 200
+        assert any(item["sessionId"] == acp_session_id for item in after_a_shutdown.json()["result"]["sessions"])
+        assert mount_a._shared_closed is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("invalidation_mode", ["delete", "ttl_expiry"])
+async def test_acp_mount_shared_http_sessions_delete_and_ttl_expiry_reject_on_both_workers(
+    invalidation_mode: str,
+    tmp_path: Path,
+) -> None:
+    """DELETE or TTL expiry invalidates shared HTTP sessions across both worker instances with 404."""
+    cache_url = f"file://{tmp_path}"
+    ttl_seconds = 0.05 if invalidation_mode == "ttl_expiry" else 60.0
+    shared_store = MemorySessionStore()
+    shared_index = MemoryACPSessionIndex()
+    provider = _CountingProvider()
+    app_a, _ = _build_shared_acp_worker(
+        cache_url=cache_url,
+        session_store=shared_store,
+        session_index=shared_index,
+        provider=provider,
+        http_session_ttl_seconds=ttl_seconds,
+    )
+    app_b, _ = _build_shared_acp_worker(
+        cache_url=cache_url,
+        session_store=shared_store,
+        session_index=shared_index,
+        provider=provider,
+        http_session_ttl_seconds=ttl_seconds,
+    )
+
+    alice_headers = {"X-Test-User": "alice"}
+    async with AsyncTestClient(app_a) as client_a, AsyncTestClient(app_b) as client_b:
+        init_resp = await client_a.post(
+            "/acp",
+            headers=alice_headers,
+            content=encode_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+        )
+        assert init_resp.status_code == 200
+        http_session_id = init_resp.headers["acp-session-id"]
+        session_headers = {**alice_headers, "ACP-Session-Id": http_session_id}
+
+        warm_b = await client_b.post(
+            "/acp",
+            headers=session_headers,
+            content=encode_json({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/repo"}}),
+        )
+        assert warm_b.status_code == 200
+
+        if invalidation_mode == "delete":
+            del_resp = await client_b.delete("/acp", headers=session_headers)
+            assert del_resp.status_code == 204
+        else:
+            await anyio.sleep(0.08)
+
+        for client in (client_a, client_b):
+            post_gone = await client.post(
+                "/acp",
+                headers=session_headers,
+                content=encode_json({"jsonrpc": "2.0", "id": 3, "method": "session/list", "params": {}}),
+            )
+            assert post_gone.status_code == 404
+            assert post_gone.json()["error"]["code"] == ACP_RESOURCE_NOT_FOUND
+
+            sse_gone = await client.get("/acp", headers={**session_headers, "Accept": "text/event-stream"})
+            assert sse_gone.status_code == 404
+
+            del_gone = await client.delete("/acp", headers=session_headers)
+            assert del_gone.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_acp_mount_shared_http_session_refreshes_local_conn_state_across_workers(tmp_path: Path) -> None:
+    """Worker A refreshes its cached local session state from the shared store after Worker B authenticates."""
+    cache_url = f"sqlite:///{tmp_path / 'acp_auth.sqlite'}"
+    shared_store = MemorySessionStore()
+    shared_index = MemoryACPSessionIndex()
+    provider = _CountingProvider()
+
+    class _StaticAuthHandler:
+        async def authenticate(
+            self,
+            method_id: str,
+            params: Mapping[str, Any],
+            context: AgentContext,
+        ) -> CallerIdentity | None:
+            _ = (method_id, params)
+            return context.identity
+
+    def _build_auth_worker() -> tuple[Vertebra, ACPMount]:
+        service = ACPService(
+            runtime=AgentRuntime(agent=Agent(name="auth-http-acp"), model_provider=provider),
+            config=ACPConfig(
+                path="/acp",
+                agent_name="auth-http-acp",
+                enable_http_transport=True,
+                require_authentication=True,
+                cache_url=cache_url,
+                identity_source=CallableIdentitySource(resolver=_resolve_test_user),
+            ),
+            session_store=shared_store,
+            session_index=shared_index,
+            auth_handler=_StaticAuthHandler(),
+        )
+        mount = ACPMount(service)
+        app = Vertebra()
+        app.mount("/acp", mount, protocol="asgi")
+        return app, mount
+
+    app_a, mount_a = _build_auth_worker()
+    app_b, mount_b = _build_auth_worker()
+    alice_headers = {"X-Test-User": "alice"}
+
+    async with AsyncTestClient(app_a) as client_a, AsyncTestClient(app_b) as client_b:
+        init_resp = await client_a.post(
+            "/acp",
+            headers=alice_headers,
+            content=encode_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": 1,
+                        "clientInfo": {"name": "client-v1", "version": "1.0.0"},
+                    },
+                }
+            ),
+        )
+        assert init_resp.status_code == 200
+        http_session_id = init_resp.headers["acp-session-id"]
+        session_headers = {**alice_headers, "ACP-Session-Id": http_session_id}
+
+        local_conn_a = mount_a._http_sessions[http_session_id].connection
+        mount_a.service._connection_states[local_conn_a].authenticated = False
+
+        auth_resp = await client_b.post(
+            "/acp",
+            headers=session_headers,
+            content=encode_json({"jsonrpc": "2.0", "id": 2, "method": "authenticate", "params": {"methodId": "test"}}),
+        )
+        assert auth_resp.status_code == 200
+        assert auth_resp.json()["result"] == {"authenticated": True}
+        assert http_session_id in mount_b._http_sessions
+
+        reinit_b = await client_b.post(
+            "/acp",
+            headers=session_headers,
+            content=encode_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": 1,
+                        "clientInfo": {"name": "client-v2", "version": "2.0.0"},
+                        "clientCapabilities": {"terminal": True},
+                    },
+                }
+            ),
+        )
+        assert reinit_b.status_code == 200
+
+        new_resp = await client_a.post(
+            "/acp",
+            headers=session_headers,
+            content=encode_json({"jsonrpc": "2.0", "id": 4, "method": "session/new", "params": {"cwd": "/repo"}}),
+        )
+        assert new_resp.status_code == 200
+        assert "sessionId" in new_resp.json()["result"]
+        refreshed_state = mount_a.service.get_connection_state(local_conn_a)
+        assert refreshed_state is not None
+        assert refreshed_state.authenticated is True
+        assert refreshed_state.client_capabilities.terminal is True
+        assert refreshed_state.client_info == ACPImplementationInfo(name="client-v2", version="2.0.0")

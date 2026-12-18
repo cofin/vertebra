@@ -48,9 +48,25 @@ export async function throwParsedError(response: Response): Promise<never> {
   let fieldErrors: Record<string, string[]> = {};
 
   try {
-    const data = await response.json();
-    message = data.message || data.error || message;
-    fieldErrors = data.field_errors || data.errors || {};
+    const data: unknown = await response.json();
+    if (data && typeof data === "object" && !Array.isArray(data)) {
+      const record = data as Record<string, unknown>;
+      const candidate = [record.detail, record.title, record.message, record.error].find(
+        (value): value is string => typeof value === "string" && value.length > 0,
+      );
+      if (candidate !== undefined) {
+        message = candidate;
+      } else if (response.statusText) {
+        message = response.statusText;
+      }
+      const rawFieldErrors = record.field_errors || record.errors;
+      fieldErrors =
+        rawFieldErrors !== null && typeof rawFieldErrors === "object" && !Array.isArray(rawFieldErrors)
+          ? (rawFieldErrors as Record<string, string[]>)
+          : {};
+    } else if (response.statusText) {
+      message = response.statusText;
+    }
   } catch {
     // If not JSON, use the status text
     message = response.statusText || message;

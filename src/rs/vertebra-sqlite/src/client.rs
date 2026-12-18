@@ -3,9 +3,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use arrow_schema::{DataType, TimeUnit};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PySequence, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PySequence, PyString, PyTuple};
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::arrow_shm::write_shm_arrow_region_unregistered;
 use vertebra_db::py_async::{
@@ -131,6 +132,229 @@ pub(crate) fn extract_params_sequence(
         out.push(BoundParams::from_py(Some(&item))?);
     }
     Ok(out)
+}
+
+fn parse_timestamp_hint(inner: &str) -> Result<DataType, SqliteClientError> {
+    let mut parts = inner.split(',').map(str::trim);
+    let unit_part = parts.next().unwrap_or("");
+    let unit = match unit_part.to_ascii_lowercase().as_str() {
+        "s" | "sec" | "second" | "seconds" => TimeUnit::Second,
+        "ms" | "milli" | "millisecond" | "milliseconds" => TimeUnit::Millisecond,
+        "us" | "micro" | "microsecond" | "microseconds" => TimeUnit::Microsecond,
+        "ns" | "nano" | "nanosecond" | "nanoseconds" => TimeUnit::Nanosecond,
+        _ => {
+            return Err(SqliteClientError::InvalidInput(format!(
+                "unsupported Arrow timestamp unit in schema hint: timestamp[{inner}]"
+            )));
+        }
+    };
+    let mut tz: Option<Arc<str>> = None;
+    if let Some(tz_part) = parts.next() {
+        if parts.next().is_some() {
+            return Err(SqliteClientError::InvalidInput(format!(
+                "unsupported Arrow timestamp options in schema hint: timestamp[{inner}]"
+            )));
+        }
+        let tz_val = tz_part
+            .strip_prefix("tz=")
+            .or_else(|| tz_part.strip_prefix("TZ="))
+            .unwrap_or(tz_part)
+            .trim()
+            .trim_matches(|c| c == '\'' || c == '"');
+        if !tz_val.is_empty() && !tz_val.eq_ignore_ascii_case("none") {
+            tz = Some(Arc::from(tz_val));
+        }
+    }
+    Ok(DataType::Timestamp(unit, tz))
+}
+
+fn parse_arrow_type_hint(
+    raw: &str,
+    is_arrow_type_obj: bool,
+) -> Result<DataType, SqliteClientError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SqliteClientError::InvalidInput(
+            "Arrow schema hint type must not be empty".to_string(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "int8" | "i8" | "tinyint" => Ok(DataType::Int8),
+        "int16" | "i16" | "smallint" => Ok(DataType::Int16),
+        "int32" | "i32" => Ok(DataType::Int32),
+        "int64" | "i64" | "int" | "integer" | "bigint" | "signed" => Ok(DataType::Int64),
+        "uint8" | "u8" => Ok(DataType::UInt8),
+        "uint16" | "u16" => Ok(DataType::UInt16),
+        "uint32" | "u32" => Ok(DataType::UInt32),
+        "uint64" | "u64" => Ok(DataType::UInt64),
+        "float32" | "f32" => Ok(DataType::Float32),
+        "float" => Ok(if is_arrow_type_obj {
+            DataType::Float32
+        } else {
+            DataType::Float64
+        }),
+        "float64" | "f64" | "double" | "double precision" | "real" => Ok(DataType::Float64),
+        "bool" | "boolean" => Ok(DataType::Boolean),
+        "utf8" | "string" | "str" | "text" | "varchar" | "char" | "clob" | "large_utf8"
+        | "large_string" | "utf8_view" | "string_view" => Ok(DataType::Utf8),
+        "binary" | "bytes" | "blob" | "bytea" | "varbinary" | "large_binary" | "binary_view" => {
+            Ok(DataType::Binary)
+        }
+        "date32" | "date32[day]" | "date" => Ok(DataType::Date32),
+        "timestamp" | "datetime" | "timestamp_us" => {
+            Ok(DataType::Timestamp(TimeUnit::Microsecond, None))
+        }
+        "timestamptz" | "timestamp with time zone" => Ok(DataType::Timestamp(
+            TimeUnit::Microsecond,
+            Some(Arc::from("UTC")),
+        )),
+        "timestamp_s" => Ok(DataType::Timestamp(TimeUnit::Second, None)),
+        "timestamp_ms" => Ok(DataType::Timestamp(TimeUnit::Millisecond, None)),
+        "timestamp_ns" => Ok(DataType::Timestamp(TimeUnit::Nanosecond, None)),
+        _ => {
+            if (lower.starts_with("timestamp[") && trimmed.ends_with(']'))
+                || (lower.starts_with("timestamp(") && trimmed.ends_with(')'))
+            {
+                let inner = &trimmed[10..trimmed.len() - 1];
+                return parse_timestamp_hint(inner);
+            }
+            if (lower.starts_with("varchar(")
+                || lower.starts_with("char(")
+                || lower.starts_with("nvarchar("))
+                && trimmed.ends_with(')')
+            {
+                return Ok(DataType::Utf8);
+            }
+            Err(SqliteClientError::InvalidInput(format!(
+                "unsupported Arrow schema hint type `{trimmed}`"
+            )))
+        }
+    }
+}
+
+fn parse_py_arrow_type(val: &Bound<'_, PyAny>) -> Result<DataType, SqliteClientError> {
+    if let Ok(s) = val.extract::<String>() {
+        return parse_arrow_type_hint(&s, false);
+    }
+    let is_arrow_type_obj = val.hasattr("__arrow_c_schema__").unwrap_or(false)
+        || (val.hasattr("id").unwrap_or(false) && val.hasattr("bit_width").unwrap_or(false));
+    let py_str = val.str().map_err(|e| {
+        SqliteClientError::InvalidInput(format!("invalid Arrow schema hint type: {e}"))
+    })?;
+    let text = py_str.to_str().map_err(|e| {
+        SqliteClientError::InvalidInput(format!("invalid Arrow schema hint type: {e}"))
+    })?;
+    parse_arrow_type_hint(text, is_arrow_type_obj)
+}
+
+fn extract_field_or_pair(item: &Bound<'_, PyAny>) -> Result<(String, DataType), SqliteClientError> {
+    if item.hasattr("name").unwrap_or(false) && item.hasattr("type").unwrap_or(false) {
+        let name: String = item
+            .getattr("name")
+            .and_then(|n| n.extract())
+            .map_err(|e| {
+                SqliteClientError::InvalidInput(format!("schema field missing string name: {e}"))
+            })?;
+        let dtype = item.getattr("type").map_err(|e| {
+            SqliteClientError::InvalidInput(format!("schema field `{name}` missing type: {e}"))
+        })?;
+        return Ok((name, parse_py_arrow_type(&dtype)?));
+    }
+    if item.is_instance_of::<PyString>() || item.is_instance_of::<PyBytes>() {
+        return Err(SqliteClientError::InvalidInput(
+            "schema entries must be (name, type) pairs".to_string(),
+        ));
+    }
+    let pair = item.cast::<PySequence>().map_err(|_| {
+        SqliteClientError::InvalidInput(
+            "schema entries must be (name, type) pairs or Arrow fields".to_string(),
+        )
+    })?;
+    if pair.len().unwrap_or(0) != 2 {
+        return Err(SqliteClientError::InvalidInput(
+            "schema entries must be (name, type) pairs".to_string(),
+        ));
+    }
+    let name: String = pair.get_item(0).and_then(|k| k.extract()).map_err(|e| {
+        SqliteClientError::InvalidInput(format!("schema column name must be str: {e}"))
+    })?;
+    let val = pair
+        .get_item(1)
+        .map_err(|e| SqliteClientError::InvalidInput(format!("failed to read schema type: {e}")))?;
+    Ok((name, parse_py_arrow_type(&val)?))
+}
+
+fn parse_schema_hints(
+    schema: Option<&Bound<'_, PyAny>>,
+) -> Result<Option<Vec<(String, DataType)>>, SqliteClientError> {
+    let Some(obj) = schema else {
+        return Ok(None);
+    };
+    if obj.is_none() {
+        return Ok(None);
+    }
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+        return Err(SqliteClientError::InvalidInput(
+            "schema must be a mapping, pyarrow.Schema, or sequence of (name, type) pairs"
+                .to_string(),
+        ));
+    }
+
+    let mut hints = Vec::new();
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        hints.reserve(dict.len());
+        for (k, v) in dict.iter() {
+            let name: String = k.extract().map_err(|e| {
+                SqliteClientError::InvalidInput(format!("schema column name must be str: {e}"))
+            })?;
+            hints.push((name, parse_py_arrow_type(&v)?));
+        }
+        return Ok((!hints.is_empty()).then_some(hints));
+    }
+
+    if obj.hasattr("names").unwrap_or(false) && obj.hasattr("types").unwrap_or(false) {
+        let iter = obj.try_iter().map_err(|e| {
+            SqliteClientError::InvalidInput(format!("failed to iterate schema fields: {e}"))
+        })?;
+        for item_res in iter {
+            let field = item_res.map_err(|e| {
+                SqliteClientError::InvalidInput(format!("failed to read schema field: {e}"))
+            })?;
+            hints.push(extract_field_or_pair(&field)?);
+        }
+        return Ok((!hints.is_empty()).then_some(hints));
+    }
+
+    if obj.hasattr("items").unwrap_or(false) {
+        let items = obj.call_method0("items").map_err(|e| {
+            SqliteClientError::InvalidInput(format!("failed to read schema mapping items: {e}"))
+        })?;
+        let iter = items.try_iter().map_err(|e| {
+            SqliteClientError::InvalidInput(format!("failed to iterate schema items: {e}"))
+        })?;
+        for item_res in iter {
+            let item = item_res.map_err(|e| {
+                SqliteClientError::InvalidInput(format!("failed to read schema item: {e}"))
+            })?;
+            hints.push(extract_field_or_pair(&item)?);
+        }
+        return Ok((!hints.is_empty()).then_some(hints));
+    }
+
+    let iter = obj.try_iter().map_err(|_| {
+        SqliteClientError::InvalidInput(
+            "schema must be a mapping, pyarrow.Schema, or sequence of (name, type) pairs"
+                .to_string(),
+        )
+    })?;
+    for item_res in iter {
+        let item = item_res.map_err(|e| {
+            SqliteClientError::InvalidInput(format!("failed to read schema item: {e}"))
+        })?;
+        hints.push(extract_field_or_pair(&item)?);
+    }
+    Ok((!hints.is_empty()).then_some(hints))
 }
 
 fn arrow_payload_to_py_cursor(py: Python<'_>, payload: ArrowResultPayload) -> PyResult<Py<PyAny>> {
@@ -468,19 +692,28 @@ impl SyncSQLiteClient {
         pipeline_to_py(py, results)
     }
 
-    #[pyo3(signature = (sql, params = None, *, batch_size = 8192))]
+    #[pyo3(signature = (sql, params = None, *, batch_size = 8192, schema = None))]
     pub fn select_to_arrow(
         &self,
         py: Python<'_>,
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
         batch_size: usize,
+        schema: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let bound = BoundParams::from_py(params).map_err(|e| e.into_py_err(py))?;
+        let schema_hints = parse_schema_hints(schema).map_err(|e| e.into_py_err(py))?;
         let pool = Arc::clone(&self.pool);
         let sql_owned = sql.to_string();
         let payload = py
-            .detach(move || pool.select_to_arrow(sql_owned, bound, batch_size))
+            .detach(move || {
+                pool.select_to_arrow_with_schema(
+                    sql_owned,
+                    bound,
+                    batch_size,
+                    schema_hints.as_deref(),
+                )
+            })
             .map_err(|e| e.into_py_err(py))?;
         arrow_payload_to_py_cursor(py, payload)
     }
@@ -908,20 +1141,30 @@ impl AsyncSQLiteClient {
         )
     }
 
-    #[pyo3(signature = (sql, params = None, *, batch_size = 8192))]
+    #[pyo3(signature = (sql, params = None, *, batch_size = 8192, schema = None))]
     pub fn select_to_arrow<'py>(
         &self,
         py: Python<'py>,
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
         batch_size: usize,
+        schema: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let bound = BoundParams::from_py(params).map_err(|e| e.into_py_err(py))?;
+        let schema_hints = parse_schema_hints(schema).map_err(|e| e.into_py_err(py))?;
         let sql_owned = sql.to_string();
 
         self.spawn_operation(
             py,
-            move |pool, op_id| pool.select_to_arrow_with_op_id(op_id, sql_owned, bound, batch_size),
+            move |pool, op_id| {
+                pool.select_to_arrow_with_op_id_and_schema(
+                    op_id,
+                    sql_owned,
+                    bound,
+                    batch_size,
+                    schema_hints.as_deref(),
+                )
+            },
             arrow_payload_to_py_cursor,
         )
     }
