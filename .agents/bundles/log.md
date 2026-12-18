@@ -2,11 +2,17 @@
 
 ## 2026-12-18
 
+- 2026-12-18 `archive`: agent-runtime-overhaul (Native Agent Runtime, Decisions, Dynamic Workflows, and Bot Suite Overhaul) — 33 task(s) closed; removed from specs/
+- 2026-12-18 `sync`: Closed 0 task(s), recorded 0 commit(s), freed 0 claim(s), updated 7 file(s).
+- 2026-12-18 `sync`: Closed 0 task(s), recorded 33 commit(s), freed 0 claim(s), updated 7 file(s).
+- 2026-12-18 `sync`: Closed 0 task(s), recorded 0 commit(s), freed 0 claim(s), updated 1 file(s).
+- 2026-12-18 `plan`: Approved `agent-runtime-overhaul` at revision 2 (6 chapters, 33 tasks) atop `59bad1d` (`origin/main`, including PRs #565-#572); stamped `status: stable` and `plan_commit: 59bad1d` on branch `feat/agent-runtime-overhaul`.
 - 2026-12-18 `archive`: backlog-large-features (Backlog Large Features Stacked PR Suite) — 109 task(s) closed; removed from specs/
 - 2026-12-18 `learn`: Synced product/product.md, product/tech-stack.md, and knowledge/domains/framework/distributed-queues-and-email.md with merged backlog-large-features and SQLSpec ADK removal changes at 59bad1dcc.
 
 ## 2026-12-17
 
+- 2026-12-17 `plan`: Carry forward the approved `agent-runtime-overhaul` plan from `512d911`.
 - 2026-12-17 `sync`: Closed 0 task(s), recorded 11 commit(s), freed 0 claim(s), updated 4 file(s).
 - 2026-12-17 `sync`: Closed 0 task(s), recorded 35 commit(s), freed 0 claim(s), updated 3 file(s).
 - 2026-12-17 `sync`: Closed 0 task(s), recorded 10 commit(s), freed 0 claim(s), updated 3 file(s).
