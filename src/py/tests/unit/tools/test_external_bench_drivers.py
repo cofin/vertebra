@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import os
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,6 +46,7 @@ from tools.benchmarks.apps.db.seed import fortune_seed_rows, item_seed_rows
 from tools.benchmarks.apps.db.sqlite import Sqlite3WorldDriver, SQLiteWorldDriver
 from tools.benchmarks.runner import BrokerHookConfig, BrokerHostHook
 
+from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.sqlalchemy.dialects.postgresql import AsyncPostgreSQLDialect, SyncPostgreSQLDialect
 from vertebra.extensions.sqlspec import plugin as sqlspec_plugin
 from vertebra.extensions.sqlspec.plugin import ProxyAsyncConfig
@@ -920,6 +922,14 @@ def test_broker_host_hook_exports_max_overflow_and_shm_name(
     assert captured[0][0].max_overflow == 0
     assert captured[1][0].shm_name == "/vtb_name_only"
     assert captured[1][0].max_overflow == 0
+
+    captured.clear()
+    monkeypatch.setattr(db_core, "LeaseBroker", SimpleNamespace(probe_owner_pid=lambda _name: os.getpid()))
+    sentinel_broker = object()
+    monkeypatch.setattr(DatabaseRegistry, "default_broker", classmethod(lambda cls, **_kw: sentinel_broker))
+    assert resolve_sync_broker_transport("shm_broker", pool_size=40) is not None
+    assert resolve_async_broker_transport("shm_broker", pool_size=40) is not None
+    assert captured == [(None, sentinel_broker), (None, sentinel_broker)]
 
 
 def test_world_drivers_close_owned_broker_transports(monkeypatch: pytest.MonkeyPatch) -> None:

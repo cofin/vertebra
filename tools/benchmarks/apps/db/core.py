@@ -17,6 +17,7 @@ from tools.benchmarks.apps._data_backend import (
     FortuneRow,
     WorldRow,
 )
+from vertebra._vertebra import LeaseBroker
 from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.broker import (
     AsyncBrokerTransport,
@@ -302,12 +303,17 @@ def _resolve_broker_source(
     """Resolve worker ``BrokerConfig`` or process-local native broker when ``broker_mode == 'shm_broker'``."""
     if broker_mode.strip().lower() != "shm_broker":
         return None
-    shm_name = (
-        os.environ.get("VERTEBRA_BROKER_SHM", "").strip() or os.environ.get("VERTEBRA_BROKER_SHM_NAME", "").strip()
-    )
-    shm_fd = os.environ.get("VERTEBRA_BROKER_SHM_FD", "").strip()
-    if shm_name and not shm_fd:
-        return _worker_broker_config(shm_name, pool_size=pool_size), None
+    if os.environ.get("VERTEBRA_BROKER_SHM_FD", "").strip():
+        return None, DatabaseRegistry.default_broker(pool_size=max(1, pool_size))
+    legacy_shm = os.environ.get("VERTEBRA_BROKER_SHM", "").strip()
+    if legacy_shm:
+        return _worker_broker_config(legacy_shm, pool_size=pool_size), None
+    named_shm = os.environ.get("VERTEBRA_BROKER_SHM_NAME", "").strip()
+    if named_shm:
+        normalized_named = named_shm if named_shm.startswith("/") else f"/{named_shm}"
+        if LeaseBroker.probe_owner_pid(normalized_named) == os.getpid():
+            return None, DatabaseRegistry.default_broker(pool_size=max(1, pool_size))
+        return _worker_broker_config(normalized_named, pool_size=pool_size), None
     return None, DatabaseRegistry.default_broker(pool_size=max(1, pool_size))
 
 
