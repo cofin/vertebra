@@ -21,7 +21,7 @@ from sqlspec import SQLSpec
 
 from tests.unit.framework._queue_doubles import StatefulAsyncQueueStore
 from vertebra._vertebra import SharedQueue
-from vertebra.db.driver.capabilities import AsyncQueueStore, QueueEntry, QueueReservation
+from vertebra.db.driver.capabilities import AsyncQueueStore, QueueEntry, QueueHeartbeatResult, QueueReservation
 from vertebra.extensions.litestar.queues import (
     DITaskDependencyProvider,
     SharedExecutionBackend,
@@ -1066,7 +1066,9 @@ async def test_framework_shm_queue_backend_cross_handle_persistence() -> None:
         assert len(claimed) == 1
         assert claimed[0].task_id == "fw-task-1"
         assert claimed[0].receipt_handle is not None
-        assert await consumer.heartbeat(claimed[0], lease_seconds=1.0) is True
+        assert await consumer.heartbeat(claimed[0], lease_seconds=1.0) == QueueHeartbeatResult(
+            touched_job_ids=frozenset({"fw-task-1"})
+        )
         await consumer.ack(claimed[0])
 
         assert await consumer.reserve_identity("fw-id", owner_id="worker-a") is True

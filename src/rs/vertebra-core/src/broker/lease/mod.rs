@@ -4,13 +4,14 @@ mod reclaim;
 #[cfg(unix)]
 use super::map_shm_error;
 use crate::broker::{
-    BROKER_ABI_VERSION, BROKER_MAGIC, BrokerError, DEFAULT_CHANNEL_CAPACITY, LeaseGrant, LeaseSlot,
-    MAX_BROKER_SLOTS, MAX_POOL_PARTITIONS, MAX_STATEMENT_CAPACITY, NO_PARTITION, PARTITION_EMPTY,
-    PARTITION_INIT, PARTITION_READY, PartitionStats, PoolPartitionSpec, ReleaseKind,
-    SLOT_STATE_CLAIMING, SLOT_STATE_FREE, SLOT_STATE_OVERFLOW, SLOT_STATE_PRIMARY,
-    SLOT_STATE_QUARANTINED, SLOT_STATE_RECLAIMING, ShmChannelHeader, ShmChannelSlot,
-    ShmLeaseHeader, ShmStatementCache, ShmStatementHeader, WaitGuard, checked_aligned_section,
-    monotonic_now_ns, next_lease_region_id, pack_state_pid, unpack_state_pid,
+    BROKER_ABI_VERSION, BROKER_MAGIC, BrokerError, DEFAULT_CHANNEL_CAPACITY,
+    DEFAULT_POOL_PARTITIONS, LeaseGrant, LeaseSlot, MAX_BROKER_SLOTS, MAX_CONFIGURABLE_PARTITIONS,
+    MAX_STATEMENT_CAPACITY, NO_PARTITION, PARTITION_EMPTY, PARTITION_INIT, PARTITION_READY,
+    PartitionStats, PoolPartitionSpec, ReleaseKind, SLOT_STATE_CLAIMING, SLOT_STATE_FREE,
+    SLOT_STATE_OVERFLOW, SLOT_STATE_PRIMARY, SLOT_STATE_QUARANTINED, SLOT_STATE_RECLAIMING,
+    ShmChannelHeader, ShmChannelSlot, ShmLeaseHeader, ShmPartitionEntry, ShmStatementCache,
+    ShmStatementHeader, WaitGuard, checked_aligned_section, monotonic_now_ns, next_lease_region_id,
+    pack_state_pid, unpack_state_pid,
 };
 use crate::shm::ShmRegion;
 #[cfg(unix)]
@@ -22,6 +23,8 @@ use std::time::{Duration, Instant};
 pub struct ShmLeaseTable {
     region: Arc<ShmRegion>,
     header: *mut ShmLeaseHeader,
+    partitions: *mut ShmPartitionEntry,
+    max_partitions: u32,
     slots: *mut LeaseSlot,
 }
 
@@ -55,9 +58,29 @@ impl ShmLeaseTable {
             .ok_or(BrokerError::InvalidCapacity)
     }
 
-    const fn lease_section_size(pool_size: u32, max_overflow: u32) -> usize {
+    pub fn validate_capacities_with_partitions(
+        pool_size: u32,
+        max_overflow: u32,
+        stmt_capacity: u32,
+        max_partitions: u32,
+        require_stmts: bool,
+    ) -> Result<u32, BrokerError> {
+        if max_partitions == 0 || max_partitions > MAX_CONFIGURABLE_PARTITIONS {
+            return Err(BrokerError::InvalidCapacity);
+        }
+        Self::validate_capacities(pool_size, max_overflow, stmt_capacity, require_stmts)
+    }
+
+    const fn lease_section_size_with_partitions(
+        pool_size: u32,
+        max_overflow: u32,
+        max_partitions: u32,
+    ) -> usize {
         let total = (pool_size as usize).saturating_add(max_overflow as usize);
         let raw = std::mem::size_of::<ShmLeaseHeader>()
+            .saturating_add(
+                (max_partitions as usize).saturating_mul(std::mem::size_of::<ShmPartitionEntry>()),
+            )
             .saturating_add(total.saturating_mul(std::mem::size_of::<LeaseSlot>()));
         raw.saturating_add(63) & !63
     }
@@ -69,13 +92,15 @@ impl ShmLeaseTable {
         raw.saturating_add(63) & !63
     }
 
-    pub const fn required_size_with_statements(
+    pub const fn required_size_with_partitions(
         pool_size: u32,
         max_overflow: u32,
         stmt_capacity: u32,
+        max_partitions: u32,
     ) -> usize {
-        let base = Self::lease_section_size(pool_size, max_overflow)
-            .saturating_add(Self::channel_section_size(DEFAULT_CHANNEL_CAPACITY));
+        let base =
+            Self::lease_section_size_with_partitions(pool_size, max_overflow, max_partitions)
+                .saturating_add(Self::channel_section_size(DEFAULT_CHANNEL_CAPACITY));
         if stmt_capacity == 0 {
             base
         } else {
@@ -83,31 +108,96 @@ impl ShmLeaseTable {
         }
     }
 
-    pub fn init_in_region_with_statements(
+    pub const fn required_size_with_config(
+        pool_size: u32,
+        max_overflow: u32,
+        stmt_capacity: u32,
+        max_partitions: u32,
+    ) -> usize {
+        Self::required_size_with_partitions(pool_size, max_overflow, stmt_capacity, max_partitions)
+    }
+
+    pub const fn required_size_with_statements(
+        pool_size: u32,
+        max_overflow: u32,
+        stmt_capacity: u32,
+    ) -> usize {
+        Self::required_size_with_partitions(
+            pool_size,
+            max_overflow,
+            stmt_capacity,
+            DEFAULT_POOL_PARTITIONS,
+        )
+    }
+
+    pub fn init_in_region_with_partitions(
         mut region: ShmRegion,
         pool_size: u32,
         max_overflow: u32,
         stmt_capacity: u32,
+        max_partitions: u32,
     ) -> Result<Self, BrokerError> {
-        Self::init_region_slice_with_statements(
+        Self::init_region_slice_with_partitions(
             &mut region,
             pool_size,
             max_overflow,
             stmt_capacity,
+            max_partitions,
         )?;
         Self::attach_region(region)
     }
 
-    fn init_region_slice_with_statements(
+    pub fn init_in_region_with_config(
+        region: ShmRegion,
+        pool_size: u32,
+        max_overflow: u32,
+        stmt_capacity: u32,
+        max_partitions: u32,
+    ) -> Result<Self, BrokerError> {
+        Self::init_in_region_with_partitions(
+            region,
+            pool_size,
+            max_overflow,
+            stmt_capacity,
+            max_partitions,
+        )
+    }
+
+    pub fn init_in_region_with_statements(
+        region: ShmRegion,
+        pool_size: u32,
+        max_overflow: u32,
+        stmt_capacity: u32,
+    ) -> Result<Self, BrokerError> {
+        Self::init_in_region_with_partitions(
+            region,
+            pool_size,
+            max_overflow,
+            stmt_capacity,
+            DEFAULT_POOL_PARTITIONS,
+        )
+    }
+
+    fn init_region_slice_with_partitions(
         region: &mut ShmRegion,
         pool_size: u32,
         max_overflow: u32,
         stmt_capacity: u32,
+        max_partitions: u32,
     ) -> Result<(), BrokerError> {
-        let eff_stmt_cap_checked =
-            Self::validate_capacities(pool_size, max_overflow, stmt_capacity, false)?;
-        let req_size =
-            Self::required_size_with_statements(pool_size, max_overflow, eff_stmt_cap_checked);
+        let eff_stmt_cap_checked = Self::validate_capacities_with_partitions(
+            pool_size,
+            max_overflow,
+            stmt_capacity,
+            max_partitions,
+            false,
+        )?;
+        let req_size = Self::required_size_with_partitions(
+            pool_size,
+            max_overflow,
+            eff_stmt_cap_checked,
+            max_partitions,
+        );
         let region_len = region.len();
         if region_len < req_size {
             return Err(BrokerError::RegionTooSmall {
@@ -117,13 +207,26 @@ impl ShmLeaseTable {
         }
 
         let base = region.as_ptr() as *const u8;
-        let lease_bytes = Self::lease_section_size(pool_size, max_overflow);
+        let lease_bytes =
+            Self::lease_section_size_with_partitions(pool_size, max_overflow, max_partitions);
         let header_ptr =
             checked_aligned_section::<ShmLeaseHeader>(base, 0, lease_bytes, region_len)?;
+        let partition_offset_usize = std::mem::size_of::<ShmLeaseHeader>();
+        let partitions_bytes = (max_partitions as usize)
+            .checked_mul(std::mem::size_of::<ShmPartitionEntry>())
+            .ok_or(BrokerError::InvalidCapacity)?;
+        let _partitions_ptr = checked_aligned_section::<ShmPartitionEntry>(
+            base,
+            partition_offset_usize,
+            partitions_bytes,
+            region_len,
+        )?;
         let total_slots = (pool_size as usize)
             .checked_add(max_overflow as usize)
             .ok_or(BrokerError::InvalidCapacity)?;
-        let slots_offset = std::mem::size_of::<ShmLeaseHeader>();
+        let slots_offset = partition_offset_usize
+            .checked_add(partitions_bytes)
+            .ok_or(BrokerError::InvalidCapacity)?;
         let slots_bytes = total_slots
             .checked_mul(std::mem::size_of::<LeaseSlot>())
             .ok_or(BrokerError::InvalidCapacity)?;
@@ -189,7 +292,9 @@ impl ShmLeaseTable {
             hdr.stmt_offset = stmt_offset_usize as u64;
             hdr.total_size = region_len as u64;
             hdr.channel_capacity = DEFAULT_CHANNEL_CAPACITY;
+            hdr.max_partitions = max_partitions;
             hdr.channel_offset = channel_offset_usize as u64;
+            hdr.partition_offset = partition_offset_usize as u64;
             hdr.region_id = next_lease_region_id();
             hdr.active_leases.0.store(0, Ordering::Release);
             hdr.waiters.0.store(0, Ordering::Release);
@@ -223,7 +328,15 @@ impl ShmLeaseTable {
             .owner_alive()
             .then(|| region.owner_pid().unwrap_or(0));
         // SAFETY: `header_ptr` was validated for bounds and alignment by `checked_aligned_section`.
-        let (pool_size, max_overflow, stmt_capacity) = unsafe {
+        let (
+            pool_size,
+            max_overflow,
+            stmt_capacity,
+            max_partitions,
+            partition_offset_u64,
+            channel_offset_u64,
+            channel_capacity,
+        ) = unsafe {
             let hdr = &*header_ptr;
             if hdr.magic != BROKER_MAGIC {
                 if let Some(owner_pid) = live_owner {
@@ -237,18 +350,37 @@ impl ShmLeaseTable {
                 }
                 return Err(BrokerError::UnsupportedAbi(hdr.abi_version));
             }
-            if Self::validate_capacities(hdr.pool_size, hdr.max_overflow, hdr.stmt_capacity, false)
-                .is_err()
+            if Self::validate_capacities_with_partitions(
+                hdr.pool_size,
+                hdr.max_overflow,
+                hdr.stmt_capacity,
+                hdr.max_partitions,
+                false,
+            )
+            .is_err()
             {
                 if let Some(owner_pid) = live_owner {
                     return Err(BrokerError::SegmentInUse { owner_pid });
                 }
                 return Err(BrokerError::InvalidCapacity);
             }
-            (hdr.pool_size, hdr.max_overflow, hdr.stmt_capacity)
+            (
+                hdr.pool_size,
+                hdr.max_overflow,
+                hdr.stmt_capacity,
+                hdr.max_partitions,
+                hdr.partition_offset,
+                hdr.channel_offset,
+                hdr.channel_capacity,
+            )
         };
 
-        let req_size = Self::required_size_with_statements(pool_size, max_overflow, stmt_capacity);
+        let req_size = Self::required_size_with_partitions(
+            pool_size,
+            max_overflow,
+            stmt_capacity,
+            max_partitions,
+        );
         if region_len < req_size {
             if let Some(owner_pid) = live_owner {
                 return Err(BrokerError::SegmentInUse { owner_pid });
@@ -259,35 +391,105 @@ impl ShmLeaseTable {
             });
         }
 
+        let partition_offset =
+            usize::try_from(partition_offset_u64).map_err(|_| BrokerError::InvalidCapacity)?;
+        if partition_offset != std::mem::size_of::<ShmLeaseHeader>() {
+            return Err(BrokerError::InvalidCapacity);
+        }
+        let partitions_bytes = (max_partitions as usize)
+            .checked_mul(std::mem::size_of::<ShmPartitionEntry>())
+            .ok_or(BrokerError::InvalidCapacity)?;
+        let partitions_ptr = checked_aligned_section::<ShmPartitionEntry>(
+            base,
+            partition_offset,
+            partitions_bytes,
+            region_len,
+        )?;
+
         let total_slots = (pool_size as usize)
             .checked_add(max_overflow as usize)
             .ok_or(BrokerError::InvalidCapacity)?;
-        let slots_offset = std::mem::size_of::<ShmLeaseHeader>();
+        let slots_offset = partition_offset
+            .checked_add(partitions_bytes)
+            .ok_or(BrokerError::InvalidCapacity)?;
         let slots_bytes = total_slots
             .checked_mul(std::mem::size_of::<LeaseSlot>())
             .ok_or(BrokerError::InvalidCapacity)?;
         let slots_ptr =
             checked_aligned_section::<LeaseSlot>(base, slots_offset, slots_bytes, region_len)?;
+        let slots_end = slots_offset
+            .checked_add(slots_bytes)
+            .ok_or(BrokerError::InvalidCapacity)?;
+        let lease_bytes =
+            Self::lease_section_size_with_partitions(pool_size, max_overflow, max_partitions);
+        let min_channel_offset = if stmt_capacity > 0 {
+            lease_bytes
+                .checked_add(ShmStatementCache::required_size(stmt_capacity))
+                .ok_or(BrokerError::InvalidCapacity)?
+        } else {
+            slots_end
+        };
+        let channel_offset =
+            usize::try_from(channel_offset_u64).map_err(|_| BrokerError::InvalidCapacity)?;
+        if channel_capacity == 0 || channel_offset < min_channel_offset {
+            return Err(BrokerError::InvalidCapacity);
+        }
+        let channel_slots_bytes = (channel_capacity as usize)
+            .checked_mul(std::mem::size_of::<ShmChannelSlot>())
+            .ok_or(BrokerError::InvalidCapacity)?;
+        let channel_section_bytes = std::mem::size_of::<ShmChannelHeader>()
+            .checked_add(channel_slots_bytes)
+            .and_then(|raw| raw.checked_add(63))
+            .map(|aligned| aligned & !63)
+            .ok_or(BrokerError::InvalidCapacity)?;
+        if channel_offset
+            .checked_add(channel_section_bytes)
+            .is_none_or(|end| end > region_len)
+        {
+            return Err(BrokerError::InvalidCapacity);
+        }
+        let _chan_hdr_ptr = checked_aligned_section::<ShmChannelHeader>(
+            base,
+            channel_offset,
+            channel_section_bytes,
+            region_len,
+        )?;
 
         Ok(Self {
             region: Arc::new(region),
             header: header_ptr,
+            partitions: partitions_ptr,
+            max_partitions,
             slots: slots_ptr,
         })
     }
 
     #[cfg(unix)]
-    pub fn create_with_statements(
+    pub fn create_with_partitions(
         name: &str,
         pool_size: u32,
         max_overflow: u32,
         stmt_capacity: u32,
+        max_partitions: u32,
     ) -> Result<(Self, ShmStatementCache), BrokerError> {
-        let eff_cap = Self::validate_capacities(pool_size, max_overflow, stmt_capacity, true)?;
-        let req_size = Self::required_size_with_statements(pool_size, max_overflow, eff_cap);
+        let eff_cap = Self::validate_capacities_with_partitions(
+            pool_size,
+            max_overflow,
+            stmt_capacity,
+            max_partitions,
+            true,
+        )?;
+        let req_size =
+            Self::required_size_with_partitions(pool_size, max_overflow, eff_cap, max_partitions);
         let region = ShmRegion::create_named_with(name, req_size, |region| {
-            Self::init_region_slice_with_statements(region, pool_size, max_overflow, eff_cap)
-                .map_err(|_| ShmError::InvalidSize)
+            Self::init_region_slice_with_partitions(
+                region,
+                pool_size,
+                max_overflow,
+                eff_cap,
+                max_partitions,
+            )
+            .map_err(|_| ShmError::InvalidSize)
         })
         .map_err(|e| map_shm_error(e, name))?;
         let table = Self::attach_region(region)?;
@@ -298,11 +500,39 @@ impl ShmLeaseTable {
     }
 
     #[cfg(unix)]
-    pub fn open_with_statements(
+    pub fn create_with_config(
+        name: &str,
+        pool_size: u32,
+        max_overflow: u32,
+        stmt_capacity: u32,
+        max_partitions: u32,
+    ) -> Result<(Self, ShmStatementCache), BrokerError> {
+        Self::create_with_partitions(name, pool_size, max_overflow, stmt_capacity, max_partitions)
+    }
+
+    #[cfg(unix)]
+    pub fn create_with_statements(
+        name: &str,
+        pool_size: u32,
+        max_overflow: u32,
+        stmt_capacity: u32,
+    ) -> Result<(Self, ShmStatementCache), BrokerError> {
+        Self::create_with_partitions(
+            name,
+            pool_size,
+            max_overflow,
+            stmt_capacity,
+            DEFAULT_POOL_PARTITIONS,
+        )
+    }
+
+    #[cfg(unix)]
+    pub fn open_with_partitions(
         name: &str,
         pool_size: Option<u32>,
         max_overflow: Option<u32>,
         stmt_capacity: Option<u32>,
+        max_partitions: Option<u32>,
     ) -> Result<(Self, ShmStatementCache), BrokerError> {
         let probe = ShmRegion::open_named(name, std::mem::size_of::<ShmLeaseHeader>())
             .map_err(|e| map_shm_error(e, name))?;
@@ -328,16 +558,22 @@ impl ShmLeaseTable {
                 }
                 return Err(BrokerError::UnsupportedAbi(hdr.abi_version));
             }
-            if Self::validate_capacities(hdr.pool_size, hdr.max_overflow, hdr.stmt_capacity, false)
-                .is_err()
+            if Self::validate_capacities_with_partitions(
+                hdr.pool_size,
+                hdr.max_overflow,
+                hdr.stmt_capacity,
+                hdr.max_partitions,
+                false,
+            )
+            .is_err()
             {
                 if let Some(owner_pid) = live_owner {
                     return Err(BrokerError::SegmentInUse { owner_pid });
                 }
                 return Err(BrokerError::InvalidCapacity);
             }
-            let (exp_pool_opt, exp_ovf_opt, exp_stmt_opt) =
-                (pool_size, max_overflow, stmt_capacity);
+            let (exp_pool_opt, exp_ovf_opt, exp_stmt_opt, exp_part_opt) =
+                (pool_size, max_overflow, stmt_capacity, max_partitions);
             if let Some(exp_pool) = exp_pool_opt {
                 if exp_pool == 0 || exp_pool > MAX_BROKER_SLOTS {
                     return Err(BrokerError::InvalidCapacity);
@@ -378,10 +614,22 @@ impl ShmLeaseTable {
                     return Err(BrokerError::InvalidCapacity);
                 }
             }
-            let min_total = Self::required_size_with_statements(
+            if let Some(exp_parts) = exp_part_opt {
+                if exp_parts == 0 || exp_parts > MAX_CONFIGURABLE_PARTITIONS {
+                    return Err(BrokerError::InvalidCapacity);
+                }
+                if hdr.max_partitions != exp_parts {
+                    if let Some(owner_pid) = live_owner {
+                        return Err(BrokerError::SegmentInUse { owner_pid });
+                    }
+                    return Err(BrokerError::InvalidCapacity);
+                }
+            }
+            let min_total = Self::required_size_with_partitions(
                 hdr.pool_size,
                 hdr.max_overflow,
                 hdr.stmt_capacity,
+                hdr.max_partitions,
             );
             usize::try_from(hdr.total_size)
                 .ok()
@@ -398,17 +646,52 @@ impl ShmLeaseTable {
     }
 
     #[cfg(unix)]
-    pub fn open_or_create_with_statements(
+    pub fn open_with_config(
+        name: &str,
+        pool_size: Option<u32>,
+        max_overflow: Option<u32>,
+        stmt_capacity: Option<u32>,
+        max_partitions: Option<u32>,
+    ) -> Result<(Self, ShmStatementCache), BrokerError> {
+        Self::open_with_partitions(name, pool_size, max_overflow, stmt_capacity, max_partitions)
+    }
+
+    #[cfg(unix)]
+    pub fn open_with_statements(
+        name: &str,
+        pool_size: Option<u32>,
+        max_overflow: Option<u32>,
+        stmt_capacity: Option<u32>,
+    ) -> Result<(Self, ShmStatementCache), BrokerError> {
+        Self::open_with_partitions(name, pool_size, max_overflow, stmt_capacity, None)
+    }
+
+    #[cfg(unix)]
+    pub fn open_or_create_with_partitions(
         name: &str,
         pool_size: u32,
         max_overflow: u32,
         stmt_capacity: u32,
+        max_partitions: u32,
     ) -> Result<(Self, ShmStatementCache, bool), BrokerError> {
-        let eff_cap = Self::validate_capacities(pool_size, max_overflow, stmt_capacity, true)?;
-        let req_size = Self::required_size_with_statements(pool_size, max_overflow, eff_cap);
+        let eff_cap = Self::validate_capacities_with_partitions(
+            pool_size,
+            max_overflow,
+            stmt_capacity,
+            max_partitions,
+            true,
+        )?;
+        let req_size =
+            Self::required_size_with_partitions(pool_size, max_overflow, eff_cap, max_partitions);
         let attach = ShmRegion::open_or_create_named(name, req_size, |region| {
-            Self::init_region_slice_with_statements(region, pool_size, max_overflow, eff_cap)
-                .map_err(|_| ShmError::InvalidSize)
+            Self::init_region_slice_with_partitions(
+                region,
+                pool_size,
+                max_overflow,
+                eff_cap,
+                max_partitions,
+            )
+            .map_err(|_| ShmError::InvalidSize)
         })
         .map_err(|e| map_shm_error(e, name))?;
 
@@ -420,7 +703,8 @@ impl ShmLeaseTable {
         if !created
             && (table.pool_size() != pool_size
                 || table.max_overflow() != max_overflow
-                || table.stmt_capacity() != eff_cap)
+                || table.stmt_capacity() != eff_cap
+                || table.max_partitions() != max_partitions)
         {
             return Err(BrokerError::SegmentInUse {
                 owner_pid: table.owner_pid().unwrap_or(0),
@@ -430,6 +714,39 @@ impl ShmLeaseTable {
             .statement_cache()
             .ok_or(BrokerError::InvalidCapacity)?;
         Ok((table, cache, created))
+    }
+
+    #[cfg(unix)]
+    pub fn open_or_create_with_config(
+        name: &str,
+        pool_size: u32,
+        max_overflow: u32,
+        stmt_capacity: u32,
+        max_partitions: u32,
+    ) -> Result<(Self, ShmStatementCache, bool), BrokerError> {
+        Self::open_or_create_with_partitions(
+            name,
+            pool_size,
+            max_overflow,
+            stmt_capacity,
+            max_partitions,
+        )
+    }
+
+    #[cfg(unix)]
+    pub fn open_or_create_with_statements(
+        name: &str,
+        pool_size: u32,
+        max_overflow: u32,
+        stmt_capacity: u32,
+    ) -> Result<(Self, ShmStatementCache, bool), BrokerError> {
+        Self::open_or_create_with_partitions(
+            name,
+            pool_size,
+            max_overflow,
+            stmt_capacity,
+            DEFAULT_POOL_PARTITIONS,
+        )
     }
 
     pub fn statement_cache(&self) -> Option<ShmStatementCache> {
@@ -460,6 +777,17 @@ impl ShmLeaseTable {
     fn header(&self) -> &ShmLeaseHeader {
         // SAFETY: self.header points to the valid shared-memory region initialized on creation/attach.
         unsafe { &*self.header }
+    }
+
+    #[inline]
+    pub fn partitions_slice(&self) -> &[ShmPartitionEntry] {
+        // SAFETY: `self.partitions` and `self.max_partitions` were validated in `attach_region`.
+        unsafe { std::slice::from_raw_parts(self.partitions, self.max_partitions as usize) }
+    }
+
+    #[inline]
+    pub fn max_partitions(&self) -> u32 {
+        self.max_partitions
     }
 
     #[inline]
@@ -522,10 +850,11 @@ impl ShmLeaseTable {
             return Err(BrokerError::InvalidCapacity);
         }
         let hdr = self.header();
+        let partitions = self.partitions_slice();
         let deadline = Instant::now() + Duration::from_millis(200);
         'outer: loop {
             let mut saw_init = false;
-            for (idx, entry) in hdr.partitions.iter().enumerate() {
+            for (idx, entry) in partitions.iter().enumerate() {
                 match entry.state.load(Ordering::Acquire) {
                     PARTITION_READY => {
                         if entry.pool_key_hash.load(Ordering::Relaxed) == spec.pool_key_hash {
@@ -547,7 +876,7 @@ impl ShmLeaseTable {
             }
 
             let mut claimed = None;
-            for (idx, entry) in hdr.partitions.iter().enumerate() {
+            for (idx, entry) in partitions.iter().enumerate() {
                 if entry
                     .state
                     .compare_exchange(
@@ -564,8 +893,7 @@ impl ShmLeaseTable {
             }
 
             let Some((idx, entry)) = claimed else {
-                let pending = hdr
-                    .partitions
+                let pending = partitions
                     .iter()
                     .any(|e| e.state.load(Ordering::SeqCst) == PARTITION_INIT);
                 if pending {
@@ -579,7 +907,7 @@ impl ShmLeaseTable {
             };
 
             if (0..idx)
-                .any(|other| hdr.partitions[other].state.load(Ordering::SeqCst) == PARTITION_INIT)
+                .any(|other| partitions[other].state.load(Ordering::SeqCst) == PARTITION_INIT)
             {
                 entry.state.store(PARTITION_EMPTY, Ordering::Release);
                 if Instant::now() >= deadline {
@@ -589,8 +917,8 @@ impl ShmLeaseTable {
                 continue 'outer;
             }
 
-            while ((idx + 1)..MAX_POOL_PARTITIONS)
-                .any(|other| hdr.partitions[other].state.load(Ordering::SeqCst) == PARTITION_INIT)
+            while ((idx + 1)..partitions.len())
+                .any(|other| partitions[other].state.load(Ordering::SeqCst) == PARTITION_INIT)
             {
                 if Instant::now() >= deadline {
                     entry.state.store(PARTITION_EMPTY, Ordering::Release);
@@ -600,8 +928,7 @@ impl ShmLeaseTable {
                 std::thread::yield_now();
             }
 
-            let duplicate = hdr
-                .partitions
+            let duplicate = partitions
                 .iter()
                 .enumerate()
                 .find_map(|(other_idx, other)| {
@@ -637,8 +964,7 @@ impl ShmLeaseTable {
 
     /// Look up the partition slot matching `pool_key_hash` in the shared header.
     pub fn lookup_partition(&self, pool_key_hash: u64) -> Option<u16> {
-        let hdr = self.header();
-        for (idx, entry) in hdr.partitions.iter().enumerate() {
+        for (idx, entry) in self.partitions_slice().iter().enumerate() {
             if entry.state.load(Ordering::Acquire) == PARTITION_READY
                 && entry.pool_key_hash.load(Ordering::Relaxed) == pool_key_hash
             {
@@ -651,7 +977,7 @@ impl ShmLeaseTable {
     /// Read atomic cross-process counters for the registered partition matching `pool_key_hash`.
     pub fn partition_stats(&self, pool_key_hash: u64) -> Option<PartitionStats> {
         let pool_id = self.lookup_partition(pool_key_hash)?;
-        let entry = &self.header().partitions[usize::from(pool_id)];
+        let entry = &self.partitions_slice()[usize::from(pool_id)];
         let quarantined = entry.quarantined.load(Ordering::Acquire);
         let active_leases = entry
             .active_leases
@@ -682,8 +1008,8 @@ impl ShmLeaseTable {
         let hdr = self.header();
 
         let part_entry = if let Some(part_idx) = partition {
-            let entry = hdr
-                .partitions
+            let entry = self
+                .partitions_slice()
                 .get(part_idx as usize)
                 .ok_or(BrokerError::InvalidPartition(part_idx))?;
             if entry.state.load(Ordering::Acquire) != PARTITION_READY {
@@ -1125,8 +1451,8 @@ impl ShmLeaseTable {
 
         let hdr = self.header();
         hdr.active_leases.0.fetch_sub(1, Ordering::SeqCst);
-        if part_id < MAX_POOL_PARTITIONS as u32 {
-            let entry = &hdr.partitions[part_id as usize];
+        if part_id < hdr.max_partitions {
+            let entry = &self.partitions_slice()[part_id as usize];
             entry.active_leases.fetch_sub(1, Ordering::SeqCst);
             match kind {
                 ReleaseKind::DisposeQuarantined => {

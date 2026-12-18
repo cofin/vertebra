@@ -917,3 +917,50 @@ def test_broker_host_pool_shutdown_continues_and_records_close_errors(
     finally:
         if host.started:
             host.stop(timeout=1.0)
+
+
+@pytest.mark.parametrize("method", ["reclaim_worker", "reclaim_worker_leases"])
+def test_reclaim_worker_updates_pinned_sessions_and_pool_counters_parity(method: str) -> None:
+    """Verify reclaim_worker clears _pinned_sessions and updates _pool_counters identically to reclaim_worker_leases."""
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=3, max_overflow=1))
+    try:
+        part_id = transport.register_partition("orders", pool_size=2, max_overflow=1)
+        pinned_lease = transport.pin_session("sess-reclaim", bind_key="orders", partition=part_id)
+        other_pid = os.getpid() + 50_000
+        other_lease = transport.acquire(worker_id=other_pid, bind_key="orders", partition=part_id)
+
+        assert transport.get_pinned_session("sess-reclaim") is pinned_lease
+        assert transport._pool_counters["orders"]["active_leases"] == 2
+        assert transport._pool_counters["orders"]["quarantined"] == 0
+
+        if method == "reclaim_worker":
+            reclaimed_count = transport.reclaim_worker(os.getpid())
+            assert reclaimed_count == 1
+        else:
+            reclaimed_leases = transport.reclaim_worker_leases(os.getpid())
+            assert len(reclaimed_leases) == 1
+
+        assert pinned_lease.quarantined is True
+        assert pinned_lease.is_released is True
+        assert transport.get_pinned_session("sess-reclaim") is None
+        assert transport._pinned_sessions == {}
+        assert transport._pool_counters["orders"]["active_leases"] == 1
+        assert transport._pool_counters["orders"]["quarantined"] == 1
+        assert transport._pool_counters["orders"]["total_reclaimed"] == 1
+        assert transport._pool_counters["orders"]["total_quarantined"] == 1
+
+        snap = transport.metrics()
+        pool_snap = snap.pools["orders"]
+        assert pool_snap.active_leases == 1
+        assert pool_snap.quarantined == 1
+        assert pool_snap.total_reclaimed == 1
+        assert pool_snap.total_quarantined == 1
+
+        assert transport.release(other_lease.lease_id) is True
+        transport.dispose_quarantined(pinned_lease.slot_index, pinned_lease.generation + 1)
+        end_snap = transport.metrics().pools["orders"]
+        assert end_snap.active_leases == 0
+        assert end_snap.quarantined == 0
+        assert end_snap.total_disposed == 1
+    finally:
+        transport.close()

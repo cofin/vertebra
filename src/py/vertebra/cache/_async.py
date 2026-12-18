@@ -17,12 +17,14 @@ from vertebra.cache.backends import (
     _AsyncObjectBackend,
     _AsyncRespBackend,
     _AsyncSharedBackend,
+    _BaseSharedBackend,
 )
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 
+    from vertebra._vertebra import LeaseBroker
     from vertebra.cache._memory import _MemoryState
     from vertebra.cache._types import CacheStats
     from vertebra.db.adapters.redis import AsyncRedisDriver
@@ -52,6 +54,7 @@ class AsyncCacheStore(_BaseCacheStore):
         key_prefix: str = "vtb:cache:",
         max_value_bytes: int | None = None,
         arena_bytes: int | None = None,
+        broker: "LeaseBroker | None" = None,
         _clock: "Callable[[], float] | None" = None,
     ) -> None:
         """Initialize an asynchronous cache store for the configured backend URL and optional L1 tier.
@@ -77,6 +80,8 @@ class AsyncCacheStore(_BaseCacheStore):
                 dropped whatever their TTL, so it holds about ``arena_bytes / value size`` large
                 values regardless of ``capacity``. The segment occupies about
                 ``capacity * 1 KiB + arena_bytes`` of shared memory from creation.
+            broker: Optional ``LeaseBroker`` used for cross-handle ``shm://`` invalidation
+                channels (defaults to ``DatabaseRegistry.default_broker()`` for ``shm://``).
             _clock: Optional injectable clock callable returning seconds as ``float``.
 
         Raises:
@@ -91,6 +96,7 @@ class AsyncCacheStore(_BaseCacheStore):
             key_prefix=key_prefix,
             max_value_bytes=max_value_bytes,
             arena_bytes=arena_bytes,
+            broker=broker,
             _clock=_clock,
             shared_state=None,
             l1_store=None,
@@ -187,22 +193,16 @@ class AsyncCacheStore(_BaseCacheStore):
             )
         return instance
 
-    def invalidate_l1(self, keys: "Iterable[str | bytes]") -> None:
-        """Evict logical or driver-prefixed keys from local memory."""
-        state = self._l1._state if self._l1 is not None else self._state
-        if state is not None:
-            for key in keys:
-                text = key.decode() if isinstance(key, bytes) else key
-                state.delete(text.removeprefix(self._key_prefix))
-
     def l1_snapshot(self) -> dict[str, tuple[bytes, float | None]]:
         """Return live prefixed keys and their local values and deadlines in LRU order."""
+        self._sync_shm_invalidations()
         state = self._l1._state if self._l1 is not None else self._state
         return state.snapshot_entries(key_prefix=self._key_prefix) if state is not None else {}
 
     async def remaining_ttl(self, key: str) -> float | None:
         """Inspect the lifetime in seconds without changing recency or hit counters."""
         if self._l1 is not None and self._l1._state is not None:
+            self._sync_shm_invalidations()
             hit = self._l1._state.get_with_expiry(key, record_stats=False)
             if hit is not None:
                 return None if hit[1] is None else max(0.0, hit[1] - self._l1._clock())
@@ -219,7 +219,11 @@ class AsyncCacheStore(_BaseCacheStore):
             if value is not None and await self.remaining_ttl(key) is not None:
                 await self.touch(key, ttl=renew_for)
             return value
-        value = await self._l1.get(key) if self._l1 is not None else None
+        if self._l1 is not None:
+            self._sync_shm_invalidations()
+            value = await self._l1.get(key)
+        else:
+            value = None
         if value is None:
             value = await self._get(key)
         else:
@@ -255,6 +259,7 @@ class AsyncCacheStore(_BaseCacheStore):
             key_prefix=sync_store._key_prefix,
             max_value_bytes=sync_store._max_value_bytes,
             arena_bytes=sync_store._arena_bytes,
+            broker=sync_store._broker,
             _clock=sync_store._raw_clock,
             shared_state=sync_store._state,
             l1_store=l1_store,
@@ -265,6 +270,7 @@ class AsyncCacheStore(_BaseCacheStore):
         """Retrieve cached bytes for ``key`` or return ``None`` on miss or expiration."""
         if self._l1 is None:
             return await self._get(key)
+        self._sync_shm_invalidations()
         l1_val = await self._l1.get(key)
         if l1_val is not None:
             self._backend.record_hit()
@@ -315,8 +321,10 @@ class AsyncCacheStore(_BaseCacheStore):
 
     async def has(self, key: str) -> bool:
         """Return True if ``key`` exists and has not expired."""
-        if self._l1 is not None and await self._l1.has(key):
-            return True
+        if self._l1 is not None:
+            self._sync_shm_invalidations()
+            if await self._l1.has(key):
+                return True
         return await self._backend.has(key)
 
     async def touch(self, key: str, *, ttl: float | None = None) -> bool:
@@ -350,6 +358,7 @@ class AsyncCacheStore(_BaseCacheStore):
         """Retrieve all live entries among ``keys`` as a key-to-bytes dictionary."""
         if self._l1 is None:
             return await self._backend.get_many(keys)
+        self._sync_shm_invalidations()
         result: dict[str, bytes] = {}
         for key in keys:
             val = await self.get(key)
@@ -439,6 +448,7 @@ class AsyncCacheStore(_BaseCacheStore):
 
     async def aclose(self) -> None:
         """Asynchronously release underlying backend connections or shared-memory handles."""
+        self._unregister_shm_invalidation_listener()
         if self._l1 is not None:
             await self._l1.aclose()
         await self._backend.aclose()
@@ -484,6 +494,7 @@ class AsyncCacheStore(_BaseCacheStore):
         key_prefix: str,
         max_value_bytes: int | None,
         arena_bytes: int | None,
+        broker: "LeaseBroker | None" = None,
         _clock: "Callable[[], float] | None",
         shared_state: "_MemoryState | None",
         l1_store: "AsyncCacheStore | None",
@@ -497,10 +508,14 @@ class AsyncCacheStore(_BaseCacheStore):
             clock=_clock,
             max_value_bytes=max_value_bytes,
             arena_bytes=arena_bytes,
+            broker=broker,
             shared_state=shared_state,
             l1_store=l1_store,
         )
-        self._bind_backend(self._build_backend(scheme=scheme, url=url))
+        backend = self._build_backend(scheme=scheme, url=url)
+        if isinstance(backend, _BaseSharedBackend) and self._broker is not None:
+            backend.attach_lease_table(self._broker)
+        self._bind_backend(backend)
 
         if l1_url is not None and self._l1 is None:
             self._l1 = AsyncCacheStore(
@@ -510,8 +525,10 @@ class AsyncCacheStore(_BaseCacheStore):
                 key_prefix=validated_prefix,
                 max_value_bytes=max_value_bytes,
                 arena_bytes=arena_bytes,
+                broker=broker,
                 _clock=_clock,
             )
+        self._register_shm_invalidation_listener()
 
     def _init_sql_from_sync(
         self,

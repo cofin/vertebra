@@ -13,6 +13,7 @@ from vertebra.db.driver.sql_queue import (
     _BaseSqlQueueStore,
     parse_table_identifier,
     serialize_headers,
+    serialize_metadata,
     validate_positive_limit,
 )
 
@@ -34,7 +35,13 @@ class _BasePostgresQueueStore(_BaseSqlQueueStore):
 
     __slots__ = ()
 
-    _sql_dialect = SqlQueueDialect("postgres", "dollar", list_predicate="any", supports_returning=True)
+    _sql_dialect = SqlQueueDialect(
+        "postgres",
+        "dollar",
+        list_predicate="any",
+        supports_returning=True,
+        boolean_cancel_flag=True,
+    )
 
     def _expire_overdue_sql(self, now_ms: int, limit: int | None) -> SqlStatement:
         if limit is None:
@@ -114,6 +121,7 @@ class _BasePostgresQueueStore(_BaseSqlQueueStore):
             worker_id = $4,
             lease_until_ms = $5,
             attempt = CASE WHEN u.status = 'claimed' THEN u.attempt + 1 ELSE u.attempt END,
+            cancel_requested = FALSE,
             updated_at_ms = $2
         FROM next_jobs
         WHERE u.job_id = next_jobs.job_id
@@ -131,6 +139,7 @@ class _BasePostgresQueueStore(_BaseSqlQueueStore):
             worker_id = $3,
             lease_until_ms = $4,
             attempt = CASE WHEN u.status = 'claimed' THEN u.attempt + 1 ELSE u.attempt END,
+            cancel_requested = FALSE,
             updated_at_ms = $2
         WHERE u.job_id = $1
           AND (
@@ -377,13 +386,13 @@ class AsyncPostgresQueueStore(_BasePostgresQueueStore, BaseAsyncSqlQueueStore):
 
 _QUALIFIED_ENTRY_SELECT_COLUMNS = (
     "u.job_id, u.queue, u.task_name, u.payload, u.attempt, u.max_attempts, "
-    "u.lease_until_ms, u.scheduled_at_ms, u.headers, u.priority, u.expires_at_ms, "
+    "u.lease_until_ms, u.scheduled_at_ms, u.headers, u.metadata, u.priority, u.expires_at_ms, "
     "u.completed_at_ms, u.worker_id, u.heartbeat_at_ms, u.result, u.error, u.last_error"
 )
 
 _JOINED_ENTRY_SELECT_COLUMNS = (
     "j.job_id, j.queue, j.task_name, j.payload, j.attempt, j.max_attempts, "
-    "j.lease_until_ms, j.scheduled_at_ms, j.headers, j.priority, j.expires_at_ms, "
+    "j.lease_until_ms, j.scheduled_at_ms, j.headers, j.metadata, j.priority, j.expires_at_ms, "
     "j.completed_at_ms, j.worker_id, j.heartbeat_at_ms, j.result, j.error, j.last_error"
 )
 
@@ -411,6 +420,8 @@ def _build_schema_ddl(
         lease_until_ms BIGINT NOT NULL DEFAULT 0,
         worker_id VARCHAR(128),
         headers TEXT,
+        metadata JSONB,
+        cancel_requested BOOLEAN NOT NULL DEFAULT FALSE,
         last_error TEXT,
         priority INT NOT NULL DEFAULT 0,
         expires_at_ms BIGINT,
@@ -427,6 +438,8 @@ def _build_schema_ddl(
     ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS heartbeat_at_ms BIGINT;
     ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS result BYTEA;
     ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS error TEXT;
+    ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS metadata JSONB;
+    ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS cancel_requested BOOLEAN NOT NULL DEFAULT FALSE;
     CREATE INDEX IF NOT EXISTS idx_{bare_table}_claim
         ON {table_name} (queue, status, scheduled_at_ms, lease_until_ms);
     CREATE INDEX IF NOT EXISTS idx_{bare_table}_stale
@@ -468,8 +481,8 @@ def _build_enqueue_sql_and_params(
         job_id, queue, task_name, payload, attempt, max_attempts,
         status, scheduled_at_ms, lease_until_ms, headers, priority,
         expires_at_ms, completed_at_ms, worker_id, heartbeat_at_ms,
-        result, error, last_error, created_at_ms, updated_at_ms
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+        result, error, last_error, created_at_ms, updated_at_ms, metadata
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21::jsonb)
     """
     params = (
         job_id,
@@ -492,6 +505,7 @@ def _build_enqueue_sql_and_params(
         entry.error,
         now_ms,
         now_ms,
+        serialize_metadata(entry.metadata),
     )
     return sql, params
 

@@ -6,7 +6,7 @@ title: "Lift 256-byte SHM pubsub_publish cap in PyO3 bridge and verify large pay
 description: "Route SHM channel pubsub_publish_bytes through encode_shm_pubsub_channel_frame in broker.rs and verify large payloads in test_pubsub_bridge.py."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -25,7 +25,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: pyo3-pubsub
     resource: "repo:src/rs/vertebra-py/src/broker.rs::pubsub_publish_bytes"
@@ -38,6 +38,8 @@ tags:
   - shm
   - pyo3
   - issue-498
+completed_at: 2026-12-16T22:43:34Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -79,3 +81,9 @@ Scope boundaries:
 
 - SHM `pubsub_publish` delivers payloads above `256` bytes up to `MAX_PUBSUB_MESSAGE_BYTES` while preserving the inline `<= 256`-byte fast path.
 - Clippy, Ruff, and `test_pubsub_bridge.py` pass.
+
+## Notes & Discoveries
+
+- `pubsub_publish_bytes` resolves `resolve_env_lease_table()?` before calling `encode_shm_pubsub_channel_frame` and uses `validate_shm_pubsub_limits` when no lease table is attached so oversized messages and `u16::MAX` field limits fail with `ValueError` without allocating overflow SHM segments.
+- `LeaseBroker` from Python always initializes a default channel ring that overwrites the oldest ready slot when full, so the `publish_channel == false` overflow-unlink branch in `broker.rs` is verified by inspection alongside `unlink_shm_pubsub_overflow_frame` tests in `vertebra-core`.
+- Scoped lint (`cargo fmt`, `cargo clippy -p vertebra-py`, `ruff check/format`, `mypy`, `pyright`, `mypy.stubtest vertebra._vertebra`) was run instead of `make lint` (`_lint-fix`) to avoid mutating files owned by concurrent `ch08:t27`.

@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import attrs
 import msgspec
@@ -962,3 +962,130 @@ def test_arguments_identity_rejects_v1_dict_only_objects(payload: Any) -> None:
     """Synthetic Pydantic v1-like objects exposing only .dict() raise TaskIdentityError."""
     with pytest.raises(TaskIdentityError):
         arguments_identity("v1.bad", _IDENTITY_SIGNATURE, (payload,), {})
+
+
+class _AsyncOnlyTaskBackend:
+    """Async-only QueueBackend implementation without enqueue_sync or sync_store."""
+
+    def __init__(self) -> None:
+        self.items: list[TaskEnvelope] = []
+
+    async def enqueue(self, envelope: TaskEnvelope) -> TaskEnvelope:
+        await asyncio.sleep(0)
+        self.items.append(envelope)
+        return envelope
+
+    async def dequeue(
+        self,
+        lanes: Any,
+        *,
+        batch_size: int = 1,
+        timeout_seconds: float = 0.0,
+    ) -> list[TaskEnvelope]:
+        del timeout_seconds
+        claimed = [env for env in self.items if env.lane in lanes][:batch_size]
+        claimed_ids = {env.task_id for env in claimed}
+        self.items = [env for env in self.items if env.task_id not in claimed_ids]
+        return claimed
+
+    async def ack(self, envelope: TaskEnvelope) -> bool:
+        del envelope
+        return True
+
+    async def nack(
+        self,
+        envelope: TaskEnvelope,
+        *,
+        error: Exception | str,
+        delay_seconds: float | None = None,
+        send_to_dlq: bool = False,
+    ) -> Any:
+        del envelope, error, delay_seconds, send_to_dlq
+        return None
+
+    async def promote_scheduled(self, *, now: float | None = None, batch_size: int = 100) -> int:
+        del now, batch_size
+        return 0
+
+    async def list_dlq(self, *, limit: int = 100) -> list[Any]:
+        del limit
+        return []
+
+    async def replay_dlq(self, dlq_id: str) -> TaskEnvelope | None:
+        del dlq_id
+        return None
+
+    async def acquire_lease(
+        self,
+        lease_key: str,
+        owner_id: str,
+        ttl_seconds: float,
+        *,
+        slot: str | None = None,
+    ) -> bool:
+        del lease_key, owner_id, ttl_seconds, slot
+        return True
+
+    async def release_lease(self, lease_key: str, owner_id: str) -> bool:
+        del lease_key, owner_id
+        return True
+
+    async def close(self) -> None:
+        return None
+
+
+@pytest.mark.parametrize(
+    "loop_mode",
+    ["no_loop", "other_thread_loop", "caller_thread_loop"],
+    ids=["no-loop", "other-thread-loop", "caller-thread-loop"],
+)
+def test_task_enqueue_sync_on_async_only_backend(loop_mode: str) -> None:
+    """Task.enqueue_sync succeeds on an async-only backend outside and alongside active asyncio loops."""
+    backend = _AsyncOnlyTaskBackend()
+    service = QueueService(backend=cast("Any", backend))
+
+    @task(name=f"async_only.task.{loop_mode}", lane="io")
+    async def compute_async(value: str) -> str:
+        return f"ok:{value}"
+
+    service.register(compute_async)
+    bound_task = compute_async.using(service=service)
+
+    if loop_mode == "no_loop":
+        result = bound_task.enqueue_sync("alpha")
+    elif loop_mode == "other_thread_loop":
+        loop_ready = threading.Event()
+        stop_loop = threading.Event()
+
+        def _run_background_loop() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+
+            async def _keepalive() -> None:
+                loop_ready.set()
+                while not stop_loop.is_set():
+                    await asyncio.sleep(0.01)
+
+            try:
+                loop.run_until_complete(_keepalive())
+            finally:
+                loop.close()
+
+        thread = threading.Thread(target=_run_background_loop, daemon=True)
+        thread.start()
+        assert loop_ready.wait(timeout=5.0)
+        try:
+            result = bound_task.enqueue_sync("alpha")
+        finally:
+            stop_loop.set()
+            thread.join(timeout=5.0)
+    else:
+
+        async def _call_inside_loop() -> TaskResult[str]:
+            return bound_task.enqueue_sync("alpha")
+
+        result = asyncio.run(_call_inside_loop())
+
+    assert len(backend.items) == 1
+    assert backend.items[0].task_id == result.task_id
+    assert asyncio.run(service.run_next()) == "ok:alpha"

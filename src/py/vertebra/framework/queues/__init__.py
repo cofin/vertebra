@@ -14,7 +14,11 @@ if TYPE_CHECKING:
     from vertebra.framework.queues.backends.core import (
         SharedQueueBackend,
     )
+    from vertebra.framework.queues.backends.duckdb import DuckDBQueueBackend
     from vertebra.framework.queues.backends.memory import MemoryQueueBackend
+    from vertebra.framework.queues.backends.mongodb import MongoDBQueueBackend
+    from vertebra.framework.queues.backends.mssql import MSSQLQueueBackend
+    from vertebra.framework.queues.backends.mysql import MySQLQueueBackend
     from vertebra.framework.queues.backends.oracle import OracleQueueBackend
     from vertebra.framework.queues.backends.postgres import PostgreSQLQueueBackend
     from vertebra.framework.queues.backends.redis import RedisQueueBackend
@@ -119,11 +123,15 @@ __all__ = (
     "CronSchedule",
     "CronScheduler",
     "DeadLetterEntry",
+    "DuckDBQueueBackend",
     "EnvelopeOutcome",
     "JobCancelledError",
     "LaneConfig",
     "LaneMetrics",
+    "MSSQLQueueBackend",
     "MemoryQueueBackend",
+    "MongoDBQueueBackend",
+    "MySQLQueueBackend",
     "NonRetryableError",
     "OracleQueueBackend",
     "PostgreSQLQueueBackend",
@@ -203,11 +211,15 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "CronSchedule": ("vertebra.framework.queues.base", "CronSchedule"),
     "CronScheduler": ("vertebra.framework.queues.scheduler", "CronScheduler"),
     "DeadLetterEntry": ("vertebra.framework.queues.base", "DeadLetterEntry"),
+    "DuckDBQueueBackend": ("vertebra.framework.queues.backends.duckdb", "DuckDBQueueBackend"),
     "EnvelopeOutcome": ("vertebra.framework.queues.base", "EnvelopeOutcome"),
     "JobCancelledError": ("vertebra.framework.queues.base", "JobCancelledError"),
     "LaneConfig": ("vertebra.framework.queues.runner", "LaneConfig"),
     "LaneMetrics": ("vertebra.framework.queues.runner", "LaneMetrics"),
+    "MSSQLQueueBackend": ("vertebra.framework.queues.backends.mssql", "MSSQLQueueBackend"),
     "MemoryQueueBackend": ("vertebra.framework.queues.backends.memory", "MemoryQueueBackend"),
+    "MongoDBQueueBackend": ("vertebra.framework.queues.backends.mongodb", "MongoDBQueueBackend"),
+    "MySQLQueueBackend": ("vertebra.framework.queues.backends.mysql", "MySQLQueueBackend"),
     "NonRetryableError": ("vertebra.framework.queues.base", "NonRetryableError"),
     "OracleQueueBackend": ("vertebra.framework.queues.backends.oracle", "OracleQueueBackend"),
     "PostgreSQLQueueBackend": ("vertebra.framework.queues.backends.postgres", "PostgreSQLQueueBackend"),

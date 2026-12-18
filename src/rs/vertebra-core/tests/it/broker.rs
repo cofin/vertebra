@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use vertebra_core::broker::{
-    BrokerError, PoolPartitionSpec, ShmLeaseTable, ShmStatementCache, stable_hash64,
+    BrokerError, DEFAULT_POOL_PARTITIONS, MAX_CONFIGURABLE_PARTITIONS, PoolPartitionSpec,
+    ShmLeaseTable, ShmStatementCache, stable_hash64,
 };
 use vertebra_core::shm::ShmRegion;
 
@@ -630,4 +631,138 @@ fn test_shm_lease_table_aba_cross_partition_release_and_partition_wakeup() {
     table
         .release(acquired_b.slot_index, acquired_b.generation)
         .unwrap();
+}
+
+#[test]
+fn test_configurable_max_partitions_bounds_and_accounting() {
+    let invalid_zero =
+        ShmRegion::create(ShmLeaseTable::required_size_with_config(4, 0, 0, 1)).unwrap();
+    assert_eq!(
+        ShmLeaseTable::init_in_region_with_config(invalid_zero, 4, 0, 0, 0).err(),
+        Some(BrokerError::InvalidCapacity)
+    );
+
+    let invalid_over =
+        ShmRegion::create(ShmLeaseTable::required_size_with_config(4, 0, 0, 1)).unwrap();
+    assert_eq!(
+        ShmLeaseTable::init_in_region_with_config(
+            invalid_over,
+            4,
+            0,
+            0,
+            MAX_CONFIGURABLE_PARTITIONS + 1
+        )
+        .err(),
+        Some(BrokerError::InvalidCapacity)
+    );
+
+    let small_size = ShmLeaseTable::required_size_with_config(4, 0, 0, 4);
+    let small_region = ShmRegion::create(small_size).unwrap();
+    let small_table = ShmLeaseTable::init_in_region_with_config(small_region, 4, 0, 0, 4).unwrap();
+    assert_eq!(small_table.max_partitions(), 4);
+    assert_eq!(small_table.partitions_slice().len(), 4);
+    for idx in 0..4 {
+        let key = format!("small_part_{idx}");
+        let part_id = small_table
+            .register_partition(PoolPartitionSpec {
+                pool_key_hash: stable_hash64(key.as_bytes()),
+                pool_size: 1,
+                max_overflow: 0,
+            })
+            .unwrap();
+        assert_eq!(part_id, idx as u16);
+    }
+    assert_eq!(
+        small_table.register_partition(PoolPartitionSpec {
+            pool_key_hash: stable_hash64(b"small_part_overflow"),
+            pool_size: 1,
+            max_overflow: 0,
+        }),
+        Err(BrokerError::PartitionsExhausted)
+    );
+
+    let large_size = ShmLeaseTable::required_size_with_config(8, 2, 0, 128);
+    let large_region = ShmRegion::create(large_size).unwrap();
+    let large_table =
+        ShmLeaseTable::init_in_region_with_config(large_region, 8, 2, 0, 128).unwrap();
+    assert_eq!(large_table.max_partitions(), 128);
+    assert_eq!(large_table.partitions_slice().len(), 128);
+
+    let mut last_hash = 0u64;
+    let mut last_part = 0u16;
+    for idx in 0..100u32 {
+        let key = format!("large_part_{idx}");
+        let h = stable_hash64(key.as_bytes());
+        let p = large_table
+            .register_partition(PoolPartitionSpec {
+                pool_key_hash: h,
+                pool_size: 2,
+                max_overflow: 1,
+            })
+            .unwrap();
+        assert_eq!(p, idx as u16);
+        last_hash = h;
+        last_part = p;
+    }
+    assert!(u32::from(last_part) >= DEFAULT_POOL_PARTITIONS);
+
+    let grant_rel = large_table
+        .try_acquire_in(last_part, 7001, 0, last_hash)
+        .unwrap()
+        .unwrap();
+    large_table
+        .release(grant_rel.slot_index, grant_rel.generation)
+        .unwrap();
+    let stats_rel = large_table.partition_stats(last_hash).unwrap();
+    assert_eq!(stats_rel.total_acquired, 1);
+    assert_eq!(stats_rel.total_released, 1);
+
+    let grant_quar = large_table
+        .try_acquire_in(last_part, 7002, 0, last_hash)
+        .unwrap()
+        .unwrap();
+    large_table
+        .quarantine(grant_quar.slot_index, grant_quar.generation)
+        .unwrap();
+    let stats_quar = large_table.partition_stats(last_hash).unwrap();
+    assert_eq!(stats_quar.quarantined, 1);
+    assert_eq!(stats_quar.total_quarantined, 1);
+    large_table
+        .dispose_quarantined(grant_quar.slot_index, grant_quar.generation)
+        .unwrap();
+    let stats_disp = large_table.partition_stats(last_hash).unwrap();
+    assert_eq!(stats_disp.quarantined, 0);
+    assert_eq!(stats_disp.total_disposed, 1);
+
+    let _grant_reclaim = large_table
+        .try_acquire_in(last_part, 7003, 0, last_hash)
+        .unwrap()
+        .unwrap();
+    let reclaimed = large_table.reclaim_worker_leases(7003);
+    assert_eq!(reclaimed.len(), 1);
+    assert_eq!(reclaimed[0].pool_id, Some(last_part));
+    large_table
+        .dispose_quarantined(reclaimed[0].slot_index, reclaimed[0].generation)
+        .unwrap();
+
+    #[cfg(unix)]
+    {
+        let shm_name = crate::unique_shm_name("/vtb-part-cfg");
+        if let Ok((created_table, _)) = ShmLeaseTable::create_with_config(&shm_name, 4, 1, 16, 96) {
+            assert_eq!(created_table.max_partitions(), 96);
+            let (opened_table, _) =
+                ShmLeaseTable::open_with_config(&shm_name, Some(4), Some(1), Some(16), Some(96))
+                    .unwrap();
+            assert_eq!(opened_table.max_partitions(), 96);
+            assert!(matches!(
+                ShmLeaseTable::open_with_config(&shm_name, Some(4), Some(1), Some(16), Some(64)),
+                Err(BrokerError::SegmentInUse { .. })
+            ));
+            assert_eq!(
+                ShmLeaseTable::open_with_config(&shm_name, Some(4), Some(1), Some(16), Some(0))
+                    .err(),
+                Some(BrokerError::InvalidCapacity)
+            );
+        }
+    }
 }

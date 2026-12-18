@@ -6,7 +6,7 @@ title: "Wire BrokerPlugin state keys/shutdown/unlink, transport close(), and rec
 description: "Honor config.state_key and register shutdown/unlink hooks in BrokerPlugin, implement transport close(), and update _pool_counters and _pinned_sessions in reclaim_worker."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: broker-plugin
     resource: "repo:src/py/vertebra/extensions/broker/plugin.py::BrokerPlugin"
@@ -43,6 +43,8 @@ tags:
   - lifecycle
   - bugfix
   - issue-549
+completed_at: 2026-12-16T21:29:33Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -93,3 +95,5 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Delegating `reclaim_worker` through `_reclaim_worker_leases_impl` eliminates divergence between `reclaim_worker` and `reclaim_worker_leases`.
+- Updated `test_broker_plugin_vertebra_app_config_persists_di_and_state` and `test_broker_plugin_host_framework_attribute_state_and_zpages` in `src/py/tests/unit/extensions/broker/test_transport.py` to assert `{state_key}_plugin` and non-clobbering `"db_broker"` isolation when `state_key != "db_broker"`.
+- Verified with scoped `ruff check`, `ruff format --check`, `mypy`, `pyright`, and `pytest` on the owned broker modules and tests; skipped repo-wide `make lint` auto-fixes to avoid mutating files owned by parallel `ch08` tasks.

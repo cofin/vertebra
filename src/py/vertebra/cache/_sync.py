@@ -1,14 +1,18 @@
 """Synchronous framework-neutral cache store across memory, SHM, Valkey, Redis, object storage, and SQL."""
 
+import collections
 import logging
+import threading
 import time
-from typing import TYPE_CHECKING, Any, Self
+import weakref
+from typing import TYPE_CHECKING, Any, Final, Self
 
-from vertebra._vertebra import SharedCache
+from vertebra._vertebra import LeaseBroker, SharedCache
 from vertebra.cache import keys as _keys
 from vertebra.cache._memory import _MemoryState
 from vertebra.cache._sql import _open_sync_sql_driver, _SyncSqlBackend, get_sql_dialect
 from vertebra.cache.backends import (
+    _BaseSharedBackend,
     _SyncCacheBackend,
     _SyncMemoryBackend,
     _SyncObjectBackend,
@@ -18,7 +22,7 @@ from vertebra.cache.backends import (
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from vertebra.cache._types import CacheStats
     from vertebra.db.adapters.redis import SyncRedisDriver
@@ -32,7 +36,9 @@ class _BaseCacheStore:
     """Shared cache metadata and initialization logic."""
 
     __slots__ = (
+        "__weakref__",
         "_arena_bytes",
+        "_broker",
         "_capacity",
         "_clock",
         "_default_ttl",
@@ -41,6 +47,7 @@ class _BaseCacheStore:
         "_l1_url",
         "_max_value_bytes",
         "_ns_dir",
+        "_pending_shm_invalidations",
         "_raw_clock",
         "_scheme",
         "_shm",
@@ -75,6 +82,7 @@ class _BaseCacheStore:
         clock: "Callable[[], float] | None",
         max_value_bytes: int | None = None,
         arena_bytes: int | None = None,
+        broker: LeaseBroker | None = None,
         shared_state: _MemoryState | None = None,
         l1_store: Any = None,
         min_capacity: int = 1,
@@ -118,6 +126,8 @@ class _BaseCacheStore:
         self._clock: Callable[[], float] = clock if clock is not None else default_clock
         self._state: _MemoryState | None = None
         self._shm: SharedCache | None = None
+        self._broker: LeaseBroker | None = None
+        self._pending_shm_invalidations: collections.deque[bytes] = collections.deque()
         self._shm_name: str | None = None
         self._shm_max_value_bytes = _keys._SHM_DEFAULT_MAX_VALUE_BYTES
         self._shm_arena_bytes = 0
@@ -152,6 +162,11 @@ class _BaseCacheStore:
             )
             self._shm_max_value_bytes = self._shm.max_value_bytes
             self._shm_arena_bytes = self._shm.arena_bytes
+            if broker is not None:
+                self._broker = broker
+            else:
+                registry_mod = import_optional("vertebra.db.registry")
+                self._broker = registry_mod.DatabaseRegistry.default_broker() if registry_mod is not None else None
             if req_max_value is not None and self._shm_max_value_bytes < resolved_max_value:
                 _logger.warning(
                     "shm cache segment %r already exists with max_value_bytes=%d; the requested %d "
@@ -167,6 +182,116 @@ class _BaseCacheStore:
 
     def _driver_key(self, key: str) -> str:
         return f"{self._key_prefix}{key}"
+
+    def invalidate_l1(self, keys: "Iterable[str | bytes]") -> None:
+        """Evict logical or driver-prefixed keys from local memory."""
+        state = self._l1._state if self._l1 is not None else self._state
+        if state is not None:
+            for key in keys:
+                text = key.decode() if isinstance(key, bytes) else key
+                state.delete(text.removeprefix(self._key_prefix))
+
+    def _register_shm_invalidation_listener(self) -> None:
+        if self._shm is None or self._l1 is None or self._shm_name is None:
+            return
+        listener_key = (self._shm_name, self._key_prefix)
+        with _SHM_FANOUT_LOCK:
+            bucket = _SHM_LISTENERS.setdefault(listener_key, [])
+            alive: list[weakref.ref[_BaseCacheStore]] = []
+            already_registered = False
+            for ref in bucket:
+                target = ref()
+                if target is None:
+                    continue
+                if target is self:
+                    already_registered = True
+                alive.append(ref)
+            if not already_registered:
+                alive.append(weakref.ref(self))
+            _SHM_LISTENERS[listener_key] = alive
+
+    def _unregister_shm_invalidation_listener(self) -> None:
+        if self._shm_name is None:
+            self._pending_shm_invalidations.clear()
+            return
+        listener_key = (self._shm_name, self._key_prefix)
+        with _SHM_FANOUT_LOCK:
+            self._pending_shm_invalidations.clear()
+            bucket = _SHM_LISTENERS.get(listener_key)
+            if bucket is None:
+                return
+            alive = [ref for ref in bucket if (target := ref()) is not None and target is not self]
+            if alive:
+                _SHM_LISTENERS[listener_key] = alive
+            else:
+                _SHM_LISTENERS.pop(listener_key, None)
+
+    def _evict_l1_clear(self) -> None:
+        if self._l1 is None:
+            return
+        if self._l1._state is not None:
+            self._l1._state.clear()
+        elif isinstance(self._l1, SyncCacheStore):
+            self._l1.clear()
+
+    def _evict_l1_prefix(self, prefix: str) -> None:
+        if self._l1 is None:
+            return
+        if self._l1._state is not None:
+            self._l1._state.delete_prefix(prefix)
+        elif isinstance(self._l1, SyncCacheStore):
+            self._l1.delete_prefix(prefix)
+
+    def _evict_l1_key(self, key: str) -> bool:
+        if self._l1 is None:
+            return False
+        if self._l1._state is not None:
+            return bool(self._l1._state.delete(key))
+        if isinstance(self._l1, SyncCacheStore):
+            return self._l1.delete(key)
+        return False
+
+    def _evict_l1_hashed_key(self, shm_key: bytes) -> None:
+        if self._l1 is None or self._l1._state is None:
+            return
+        state = self._l1._state
+        with state.lock:
+            matches = [k for k in state.entries if _keys._encode_shm_key(self._key_prefix, k) == shm_key]
+            for k in matches:
+                del state.entries[k]
+
+    def _sync_shm_invalidations(self) -> None:
+        """Drain SHM invalidation frames and evict matching local L1 entries."""
+        if self._l1 is None or self._shm is None:
+            return
+        backend = getattr(self, "_backend", None)
+        with _SHM_FANOUT_LOCK:
+            frames = list(self._pending_shm_invalidations)
+            self._pending_shm_invalidations.clear()
+            shm_frames = (
+                backend.drain_invalidations()
+                if isinstance(backend, _BaseSharedBackend)
+                else self._shm.drain_invalidations()
+            )
+            if shm_frames:
+                _fanout_shm_frames_locked(self, shm_frames)
+                frames.extend(shm_frames)
+        for frame in frames:
+            if not frame:
+                self._evict_l1_clear()
+                continue
+            if frame.startswith(b"\xff"):
+                raw_prefix = frame[1:]
+                if self._shm_ns_prefix.startswith(raw_prefix):
+                    self._evict_l1_clear()
+                elif raw_prefix.startswith(self._shm_ns_prefix):
+                    logical_prefix = raw_prefix[len(self._shm_ns_prefix) :].decode("utf-8", errors="ignore")
+                    self._evict_l1_prefix(logical_prefix)
+                continue
+            if frame.startswith(self._shm_ns_prefix):
+                logical_key = frame[len(self._shm_ns_prefix) :].decode("utf-8", errors="ignore")
+                if not self._evict_l1_key(logical_key) and len(frame) == _keys._SHM_MAX_KEY_BYTES:
+                    self._evict_l1_hashed_key(frame)
 
 
 class SyncCacheStore(_BaseCacheStore):
@@ -189,6 +314,7 @@ class SyncCacheStore(_BaseCacheStore):
         key_prefix: str = "vtb:cache:",
         max_value_bytes: int | None = None,
         arena_bytes: int | None = None,
+        broker: LeaseBroker | None = None,
         _clock: "Callable[[], float] | None" = None,
     ) -> None:
         """Initialize a synchronous cache store for the configured backend URL and optional L1 tier.
@@ -214,6 +340,8 @@ class SyncCacheStore(_BaseCacheStore):
                 dropped whatever their TTL, so it holds about ``arena_bytes / value size`` large
                 values regardless of ``capacity``. The segment occupies about
                 ``capacity * 1 KiB + arena_bytes`` of shared memory from creation.
+            broker: Optional ``LeaseBroker`` used for cross-handle ``shm://`` invalidation
+                channels (defaults to ``DatabaseRegistry.default_broker()`` for ``shm://``).
             _clock: Optional injectable clock callable returning seconds as ``float``.
 
         Raises:
@@ -229,11 +357,12 @@ class SyncCacheStore(_BaseCacheStore):
             clock=_clock,
             max_value_bytes=max_value_bytes,
             arena_bytes=arena_bytes,
+            broker=broker,
         )
         backend = self._build_backend(scheme=scheme, url=url)
-        self._backend = backend
-        self._get = backend.get
-        self._set = backend.set
+        if isinstance(backend, _BaseSharedBackend) and self._broker is not None:
+            backend.attach_lease_table(self._broker)
+        self._bind_backend(backend)
 
         if l1_url is not None:
             self._l1 = SyncCacheStore(
@@ -243,8 +372,10 @@ class SyncCacheStore(_BaseCacheStore):
                 key_prefix=validated_prefix,
                 max_value_bytes=max_value_bytes,
                 arena_bytes=arena_bytes,
+                broker=broker,
                 _clock=_clock,
             )
+        self._register_shm_invalidation_listener()
 
     @classmethod
     def from_sql_driver(
@@ -300,6 +431,7 @@ class SyncCacheStore(_BaseCacheStore):
         """Retrieve cached bytes for ``key`` or return ``None`` on miss or expiration."""
         if self._l1 is None:
             return self._get(key)
+        self._sync_shm_invalidations()
         l1_val = self._l1.get(key)
         if l1_val is not None:
             self._backend.record_hit()
@@ -351,8 +483,10 @@ class SyncCacheStore(_BaseCacheStore):
 
     def has(self, key: str) -> bool:
         """Return True if ``key`` exists and has not expired."""
-        if self._l1 is not None and self._l1.has(key):
-            return True
+        if self._l1 is not None:
+            self._sync_shm_invalidations()
+            if self._l1.has(key):
+                return True
         return self._backend.has(key)
 
     def touch(self, key: str, *, ttl: float | None = None) -> bool:
@@ -389,6 +523,7 @@ class SyncCacheStore(_BaseCacheStore):
         """
         if self._l1 is None:
             return self._backend.get_many(keys)
+        self._sync_shm_invalidations()
         result: dict[str, bytes] = {}
         for key in keys:
             val = self.get(key)
@@ -480,6 +615,7 @@ class SyncCacheStore(_BaseCacheStore):
 
     def close(self) -> None:
         """Release underlying backend connections or shared-memory handles."""
+        self._unregister_shm_invalidation_listener()
         if self._l1 is not None:
             self._l1.close()
         self._backend.close()
@@ -607,3 +743,37 @@ class SyncCacheStore(_BaseCacheStore):
 
 
 _logger = logging.getLogger(__name__)
+_SHM_FANOUT_LOCK = threading.Lock()
+_SHM_LISTENERS: dict[tuple[str, str], list[weakref.ref[_BaseCacheStore]]] = {}
+_MAX_PENDING_SHM_INVALIDATIONS: Final[int] = 4096
+
+
+def _enqueue_pending_shm_frames(queue: collections.deque[bytes], frames: "Sequence[bytes]") -> None:
+    if not frames:
+        return
+    if len(queue) == 1 and not queue[0]:
+        return
+    if len(queue) + len(frames) > _MAX_PENDING_SHM_INVALIDATIONS or any(not frame for frame in frames):
+        queue.clear()
+        queue.append(b"")
+        return
+    queue.extend(frames)
+
+
+def _fanout_shm_frames_locked(source: _BaseCacheStore, frames: list[bytes]) -> None:
+    empty_keys: list[tuple[str, str]] = []
+    for key, bucket in _SHM_LISTENERS.items():
+        alive: list[weakref.ref[_BaseCacheStore]] = []
+        for ref in bucket:
+            target = ref()
+            if target is None:
+                continue
+            alive.append(ref)
+            if target is not source and (target._broker is source._broker or target._shm_name == source._shm_name):
+                _enqueue_pending_shm_frames(target._pending_shm_invalidations, frames)
+        if alive:
+            _SHM_LISTENERS[key] = alive
+        else:
+            empty_keys.append(key)
+    for key in empty_keys:
+        _SHM_LISTENERS.pop(key, None)

@@ -6,8 +6,11 @@ import os
 import threading
 import time
 from collections import deque
-from typing import TYPE_CHECKING, Any, Self
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Self
 from weakref import WeakKeyDictionary
+
+import msgspec
 
 from vertebra._vertebra import (
     BrokerAttachClient,
@@ -72,6 +75,35 @@ __all__ = (
 )
 
 
+class _PoolRoute(msgspec.Struct, frozen=True, kw_only=True):
+    """Primary and named read-replica route metadata for a broker pool."""
+
+    pool_name: str
+    primary_url: str
+    replica_map: dict[str, str]
+    replica_urls: dict[str, str]
+    replica_bind_keys: tuple[str, ...]
+
+
+def _normalize_replica_urls(
+    pool_name: str,
+    replica_urls: Mapping[str, str] | Sequence[str],
+) -> list[tuple[str, str, str]]:
+    """Normalize mapping or sequence replica URL declarations into ``(name, bind_key, url)`` tuples."""
+    if isinstance(replica_urls, Mapping):
+        raw_items = [(str(name), url) for name, url in replica_urls.items()]
+    elif isinstance(replica_urls, str):
+        raw_items = [("0", replica_urls)]
+    else:
+        raw_items = [(str(idx), url) for idx, url in enumerate(replica_urls)]
+    entries: list[tuple[str, str, str]] = []
+    for replica_name, url in raw_items:
+        if not replica_name:
+            raise ValueError("replica name must not be empty")
+        entries.append((replica_name, f"{pool_name}:replica:{replica_name}", url))
+    return entries
+
+
 class _BaseBrokerTransport:
     """Shared base for shared-memory connection broker transports."""
 
@@ -88,6 +120,9 @@ class _BaseBrokerTransport:
         "bigquery": 7,
         "spanner": 8,
         "spangres": 9,
+        "db2": 15,
+        "sybase": 16,
+        "ase": 16,
     }
 
     def __init__(
@@ -121,6 +156,8 @@ class _BaseBrokerTransport:
                     self._config.pool_size,
                     self._config.max_overflow,
                     self._config.statement_cache_capacity,
+                    max_partitions=self._config.max_partitions,
+                    max_tracked_segments=self._config.max_tracked_segments,
                 )
                 self._created = True
 
@@ -132,12 +169,15 @@ class _BaseBrokerTransport:
         self._pinned_sessions: dict[str, _BaseConnectionLease] = {}
         self._partitions: dict[str, int] = {}
         self._partition_names: dict[int, str] = {}
+        self._pool_routes: dict[str, _PoolRoute] = {}
+        self._route_cursors: dict[str, int] = {}
         self._pool_counters: dict[str, dict[str, int]] = {}
         self._lease_partitions: dict[tuple[int, int], str] = {}
         self._lease_partition_ids: dict[tuple[int, int], int] = {}
         self._quarantined_partitions: dict[tuple[int, int], str] = {}
         self._quarantined_partition_ids: dict[tuple[int, int], int] = {}
         self._request_seq = 0
+        self._closed = False
         self._lock = threading.Lock()
 
     @property
@@ -211,13 +251,78 @@ class _BaseBrokerTransport:
             self._pool_counters.setdefault(pool_key, self._empty_pool_counters())
         return part_id
 
+    def register_pool_routes(
+        self,
+        pool_name: str,
+        *,
+        primary_url: str,
+        replica_urls: Mapping[str, str] | Sequence[str] = (),
+        pool_size: int | None = None,
+        max_overflow: int | None = None,
+    ) -> dict[str, int]:
+        """Register primary and read-replica partitions and routing metadata for ``pool_name``."""
+        if not pool_name:
+            raise ValueError("pool_name must not be empty")
+        replica_entries = _normalize_replica_urls(pool_name, replica_urls)
+        routes: dict[str, int] = {
+            pool_name: self.register_partition(pool_name, pool_size=pool_size, max_overflow=max_overflow),
+        }
+        for _, bind_key, _ in replica_entries:
+            routes[bind_key] = self.register_partition(bind_key, pool_size=pool_size, max_overflow=max_overflow)
+        route_state = _PoolRoute(
+            pool_name=pool_name,
+            primary_url=primary_url,
+            replica_map={rname: bind_key for rname, bind_key, _ in replica_entries},
+            replica_urls={rname: url for rname, _, url in replica_entries},
+            replica_bind_keys=tuple(bind_key for _, bind_key, _ in replica_entries),
+        )
+        with self._lock:
+            self._pool_routes[pool_name] = route_state
+            self._route_cursors[pool_name] = 0
+        return routes
+
+    def resolve_route_bind_key(
+        self,
+        pool_name: str,
+        *,
+        role: str = "primary",
+        replica_name: str | None = None,
+    ) -> str:
+        """Resolve the partition bind key for ``pool_name`` using ``role`` and optional ``replica_name``."""
+        if role not in ("primary", "read"):
+            raise ValueError(f"unsupported broker route role: {role!r}")
+        with self._lock:
+            route = self._pool_routes.get(pool_name)
+            if replica_name is not None:
+                if route is not None:
+                    resolved = route.replica_map.get(replica_name)
+                    if resolved is None:
+                        raise KeyError(f"unknown replica {replica_name!r} for pool {pool_name!r}")
+                    return resolved
+                candidate = f"{pool_name}:replica:{replica_name}"
+                if candidate in self._partitions:
+                    return candidate
+            elif role == "primary":
+                return pool_name
+            else:
+                if route is not None and route.replica_bind_keys:
+                    idx = self._route_cursors.get(pool_name, 0) % len(route.replica_bind_keys)
+                    self._route_cursors[pool_name] = idx + 1
+                    return route.replica_bind_keys[idx]
+                return pool_name
+
+        candidate = f"{pool_name}:replica:{replica_name}"
+        if (
+            self._native.partition_count() > 0
+            and self._native.lookup_partition(self._bind_key_hash(candidate)) is not None
+        ):
+            return candidate
+        raise KeyError(f"unknown replica {replica_name!r} for pool {pool_name!r}")
+
     def reclaim_worker(self, worker_pid: int) -> int:
         """Reclaim all leases held by a dead worker process."""
-        with self._lock:
-            to_remove = [lid for lid, lease in self._active_leases.items() if lease.worker_id == worker_pid]
-            for lid in to_remove:
-                del self._active_leases[lid]
-        return self._native.reclaim_worker(worker_pid)
+        reclaimed = self._reclaim_worker_leases_impl(worker_pid)
+        return len(reclaimed)
 
     def active_leases_for_worker(self, worker_pid: int) -> list[tuple[int, int, int]]:
         """Return active (pool_id, slot_index, generation) tuples for worker_pid."""
@@ -238,7 +343,9 @@ class _BaseBrokerTransport:
         compiler: "Callable[[str], tuple[str, tuple[str, ...]]]",
     ) -> StatementPlan:
         """Query statement plan from shared memory or compile and publish it."""
-        dialect_tag = self._DIALECT_TAGS.get(dialect, 0)
+        dialect_tag = self._DIALECT_TAGS.get(dialect.lower())
+        if dialect_tag is None:
+            raise ValueError(f"unsupported broker statement dialect: {dialect!r}")
         raw_bytes = raw_sql.encode("utf-8")
 
         cached = self._stmt_cache.lookup(dialect_tag, raw_bytes)
@@ -370,6 +477,8 @@ class _BaseBrokerTransport:
                     self._config.pool_size,
                     self._config.max_overflow,
                     self._config.statement_cache_capacity,
+                    max_partitions=self._config.max_partitions,
+                    max_tracked_segments=self._config.max_tracked_segments,
                 )
             except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
                 owner_pid = self._extract_owner_pid(name, exc)
@@ -383,6 +492,7 @@ class _BaseBrokerTransport:
                 self._config.pool_size,
                 self._config.max_overflow,
                 self._config.statement_cache_capacity,
+                max_partitions=self._config.max_partitions,
             )
         except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
             owner_pid = self._extract_owner_pid(name, exc)
@@ -433,6 +543,29 @@ class _BaseBrokerTransport:
                 self._partition_names.setdefault(looked_up, bind_key)
             return looked_up
         return None
+
+    def _resolve_acquire_target(
+        self,
+        bind_key: str | None,
+        partition: int | None,
+        role: Literal["primary", "read"] | None,
+        replica_name: str | None,
+    ) -> tuple[str | None, str, int, int | None]:
+        """Resolve effective bind key, hash, and partition for sync and async ``acquire``."""
+        effective_bind_key = bind_key
+        if role is not None or replica_name is not None:
+            if bind_key is None:
+                raise ValueError("bind_key must not be None when routing by role or replica_name")
+            effective_role = role if role is not None else "read"
+            effective_bind_key = self.resolve_route_bind_key(
+                bind_key,
+                role=effective_role,
+                replica_name=replica_name,
+            )
+        resolved_bind_key = effective_bind_key if effective_bind_key is not None else ""
+        bind_hash = self._bind_key_hash(effective_bind_key)
+        resolved_partition = self._resolve_partition(partition, effective_bind_key, bind_hash)
+        return effective_bind_key, resolved_bind_key, bind_hash, resolved_partition
 
     def _register_acquired_lease(
         self,
@@ -717,6 +850,30 @@ class _BaseBrokerTransport:
                 lease._pinned_session_id = None
             return lease
 
+    def _close_common(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._active_leases.clear()
+            self._pinned_sessions.clear()
+        self._release_native_handles()
+
+    def _release_native_handles(self) -> None:
+        if self._created:
+            unlink_fn = getattr(self._native, "unlink", None)
+            if callable(unlink_fn):
+                with contextlib.suppress(OSError, RuntimeError):
+                    unlink_fn()
+        native_close = getattr(self._native, "close", None)
+        if callable(native_close):
+            with contextlib.suppress(OSError, RuntimeError):
+                native_close()
+        stmt_close = getattr(self._stmt_cache, "close", None)
+        if callable(stmt_close):
+            with contextlib.suppress(OSError, RuntimeError):
+                stmt_close()
+
 
 class SyncBrokerTransport(_BaseBrokerTransport):
     """Production synchronous shared-memory connection broker and statement cache transport."""
@@ -728,19 +885,23 @@ class SyncBrokerTransport(_BaseBrokerTransport):
         bind_key: str | None = "default",
         timeout: float | None = None,
         partition: int | None = None,
+        role: Literal["primary", "read"] | None = None,
+        replica_name: str | None = None,
     ) -> SyncConnectionLease:
         """Acquire a connection lease synchronously, detaching GIL during wait."""
         worker = worker_id if worker_id is not None else os.getpid()
-        resolved_bind_key = bind_key if bind_key is not None else ""
         effective_timeout = (
             int(timeout * 1000)
             if timeout is not None
             else (timeout_ms if timeout_ms is not None else self._config.acquire_timeout_ms)
         )
         ttl_ns = self._config.lease_ttl_ms * 1_000_000
-        bind_hash = self._bind_key_hash(bind_key)
-
-        resolved_partition = self._resolve_partition(partition, bind_key, bind_hash)
+        _, resolved_bind_key, bind_hash, resolved_partition = self._resolve_acquire_target(
+            bind_key,
+            partition,
+            role,
+            replica_name,
+        )
 
         if resolved_partition is not None:
             grant = self._native.acquire_in(
@@ -947,6 +1108,7 @@ class SyncBrokerTransport(_BaseBrokerTransport):
 
     def close(self) -> None:
         """Release broker resources."""
+        self._close_common()
 
     def _resolve_tx_lease(self, session_or_lease: SyncConnectionLease | str) -> SyncConnectionLease:
         if isinstance(session_or_lease, SyncConnectionLease):
@@ -980,14 +1142,18 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
         bind_key: str | None = "default",
         timeout: float | None = None,
         partition: int | None = None,
+        role: Literal["primary", "read"] | None = None,
+        replica_name: str | None = None,
     ) -> AsyncConnectionLease:
         """Acquire a connection lease asynchronously without event loop blocking."""
         worker = worker_id if worker_id is not None else os.getpid()
         ttl_ns = self._config.lease_ttl_ms * 1_000_000
-        bind_hash = self._bind_key_hash(bind_key)
-        resolved_bind_key = bind_key if bind_key is not None else ""
-
-        resolved_partition = self._resolve_partition(partition, bind_key, bind_hash)
+        _, resolved_bind_key, bind_hash, resolved_partition = self._resolve_acquire_target(
+            bind_key,
+            partition,
+            role,
+            replica_name,
+        )
 
         grant = self._try_acquire_once(resolved_partition, worker, ttl_ns, bind_hash)
         if grant is not None:
@@ -1269,8 +1435,63 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
         """Drain buffered messages across all channels asynchronously."""
         return await SyncPool.default().submit_async(self._drain_all_channels_impl)
 
+    async def aclose(self) -> None:
+        """Cancel active waiter watchers, clear pending waiters, and release broker resources."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._active_leases.clear()
+            self._pinned_sessions.clear()
+
+        tasks_to_cancel: list[asyncio.Task[None]] = []
+        pending_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[bool]]] = []
+        with self._waiter_lock:
+            for loop, loop_queues in list(self._waiter_queues.items()):
+                for queue in loop_queues.values():
+                    if queue.watcher_task is not None and not queue.watcher_task.done():
+                        tasks_to_cancel.append(queue.watcher_task)
+                    queue.watcher_active = False
+                    queue.watcher_task = None
+                    queue.local_wakes = 0
+                    while queue.waiters:
+                        fut = queue.waiters.popleft()
+                        if not fut.done():
+                            pending_waiters.append((loop, fut))
+            self._waiter_queues.clear()
+
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        for loop, fut in pending_waiters:
+            if loop is running_loop:
+                if not fut.done():
+                    fut.cancel()
+            elif not loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(fut.cancel)
+
+        for task in tasks_to_cancel:
+            task_loop = task.get_loop()
+            if task_loop is running_loop:
+                if not task.done():
+                    task.cancel()
+            elif not task_loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    task_loop.call_soon_threadsafe(task.cancel)
+
+        for task in tasks_to_cancel:
+            if task.get_loop() is running_loop:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+        self._release_native_handles()
+
     async def close(self) -> None:
         """Release broker resources asynchronously."""
+        await self.aclose()
 
     @staticmethod
     def _resolve_future(fut: asyncio.Future[bool], from_broker: bool) -> None:

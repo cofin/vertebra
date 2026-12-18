@@ -29,6 +29,7 @@ pub struct SharedCache {
     arena_size: usize,
     _region: Option<Arc<ShmRegion>>,
     lease_table: std::sync::RwLock<Option<Arc<ShmLeaseTable>>>,
+    last_channel_dropped: AtomicU64,
 }
 
 // SAFETY: All `ShmCacheHeader`, `ShmCacheSlot`, and overflow arena words accessed after
@@ -160,6 +161,7 @@ impl SharedCache {
             arena_size: resolved_arena_sz,
             _region: Some(region),
             lease_table: std::sync::RwLock::new(None),
+            last_channel_dropped: AtomicU64::new(0),
         })
     }
 

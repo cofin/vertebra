@@ -144,7 +144,13 @@ def decode_dbrpc_request(frame: bytes | bytearray | memoryview) -> tuple[DBRPCHe
     view = memoryview(frame)
     hdr = DBRPCHeader.decode(view[:DBRPC_HEADER_SIZE])
     req = decode_msgpack(view[DBRPC_HEADER_SIZE:], type=DBRPCRequest)
-    if req.version != hdr.version or req.op != hdr.op or req.request_id != hdr.request_id:
+    if (
+        req.version != hdr.version
+        or req.op != hdr.op
+        or req.request_id != hdr.request_id
+        or req.lease_slot != hdr.lease_slot
+        or req.lease_generation != hdr.lease_generation
+    ):
         raise ValueError("dbrpc header metadata does not match body payload")
     return hdr, req
 

@@ -7,7 +7,7 @@ from functools import lru_cache
 from typing import Any, Final
 
 from vertebra.db.driver.capabilities import QueueEntry
-from vertebra.db.driver.sql_queue import parse_headers
+from vertebra.db.driver.sql_queue import parse_headers, parse_metadata
 
 __all__ = (
     "_build_ack_dml",
@@ -40,6 +40,8 @@ __all__ = (
     "_build_overdue_select",
     "_build_reap_stale_dml",
     "_build_release_dml",
+    "_build_renew_claims_dml",
+    "_build_request_cancel_dml",
     "_build_reschedule_job",
     "_build_reservation_for_update",
     "_build_reset_identity",
@@ -160,6 +162,7 @@ def _row_to_entry(row: Mapping[str, Any]) -> QueueEntry:
         heartbeat_at_ms=int(row["heartbeat_at_ms"]) if row.get("heartbeat_at_ms") is not None else None,
         result=_decode_payload(raw_result) if raw_result is not None else None,
         error=str(raw_error) if raw_error is not None else None,
+        metadata=parse_metadata(row.get("metadata")),
     )
 
 
@@ -194,19 +197,20 @@ def _build_insert_job(
     heartbeat_at_ms: int | None,
     result: str | None,
     error: str | None,
+    metadata: str | None = None,
     is_pg: bool,
 ) -> tuple[str, Any]:
     cols = (
         "shard_id, task_id, task_name, lane, payload, status, "
         "attempt, max_retries, scheduled_at, enqueued_at, locked_until, "
         "consumer_name, receipt_handle, idempotency_key, traceparent, headers, "
-        "priority, expires_at_ms, completed_at_ms, worker_id, heartbeat_at_ms, result, error"
+        "priority, expires_at_ms, completed_at_ms, worker_id, heartbeat_at_ms, result, error, metadata"
     )
     vals = (
         "@shard_id, @task_id, @task_name, @lane, @payload, @status, "
         "@attempt, @max_retries, @scheduled_at, @enqueued_at, @locked_until, "
         "@consumer_name, @receipt_handle, @idempotency_key, @traceparent, @headers, "
-        "@priority, @expires_at_ms, @completed_at_ms, @worker_id, @heartbeat_at_ms, @result, @error"
+        "@priority, @expires_at_ms, @completed_at_ms, @worker_id, @heartbeat_at_ms, @result, @error, @metadata"
     )
     return _render_spanner_sql(
         f"INSERT INTO {table_name} ({cols}) VALUES ({vals})",
@@ -234,6 +238,7 @@ def _build_insert_job(
             "heartbeat_at_ms": heartbeat_at_ms,
             "result": result,
             "error": error,
+            "metadata": metadata,
         },
         is_pg=is_pg,
     )
@@ -279,7 +284,8 @@ def _build_claim_update(
         locked_until = @locked_until,
         consumer_name = @consumer_name,
         worker_id = @consumer_name,
-        receipt_handle = @receipt_handle
+        receipt_handle = @receipt_handle,
+        cancel_requested = FALSE
     WHERE shard_id = @shard_id AND task_id = @task_id
     THEN RETURN *
     """
@@ -328,7 +334,7 @@ def _build_ack_dml(
         pg_order = ("shard_id", "task_id", "attempt", "completed_at_ms", "worker_id")
     return _render_spanner_sql(
         f"UPDATE {table_name} SET status = 'acked', locked_until = NULL, "
-        "worker_id = NULL, consumer_name = NULL, completed_at_ms = @completed_at_ms "
+        "worker_id = NULL, consumer_name = NULL, cancel_requested = FALSE, completed_at_ms = @completed_at_ms "
         f"WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt AND status = 'running'{worker_clause}",
         params,
         is_pg=is_pg,
@@ -401,7 +407,8 @@ def _build_mark_dead_letter(
         pg_order = ("last_error", "shard_id", "task_id", "attempt", "completed_at_ms", "worker_id")
     return _render_spanner_sql(
         f"UPDATE {table_name} SET status = 'dead_letter', locked_until = NULL, worker_id = NULL, "
-        "consumer_name = NULL, receipt_handle = NULL, last_error = @last_error, error = @last_error, "
+        "consumer_name = NULL, receipt_handle = NULL, cancel_requested = FALSE, "
+        "last_error = @last_error, error = @last_error, "
         "completed_at_ms = @completed_at_ms "
         f"WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt{worker_clause}",
         params,
@@ -434,7 +441,7 @@ def _build_reschedule_job(
     return _render_spanner_sql(
         f"UPDATE {table_name} SET status = 'pending', scheduled_at = @scheduled_at, "
         "locked_until = NULL, consumer_name = NULL, worker_id = NULL, receipt_handle = NULL, "
-        "last_error = @last_error, error = @last_error "
+        "cancel_requested = FALSE, last_error = @last_error, error = @last_error "
         f"WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt{worker_clause}",
         params,
         is_pg=is_pg,
@@ -464,7 +471,8 @@ def _build_release_dml(
         params["worker_id"] = worker_id
     return _render_spanner_sql(
         f"UPDATE {table_name} SET status = 'pending', attempt = @released_attempt, scheduled_at = @scheduled_at, "
-        "locked_until = NULL, consumer_name = NULL, worker_id = NULL, receipt_handle = NULL "
+        "locked_until = NULL, consumer_name = NULL, worker_id = NULL, receipt_handle = NULL, "
+        "cancel_requested = FALSE "
         f"WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt AND status = 'running'{worker_clause}",
         params,
         is_pg=is_pg,
@@ -488,10 +496,32 @@ def _build_heartbeat_dml(
     )
 
 
+def _build_request_cancel_dml(table_name: str, *, shard_id: int, task_id: str, is_pg: bool) -> tuple[str, Any]:
+    return _render_spanner_sql(
+        f"UPDATE {table_name} SET cancel_requested = TRUE "
+        "WHERE shard_id = @shard_id AND task_id = @task_id AND status = 'running'",
+        {"shard_id": shard_id, "task_id": task_id},
+        is_pg=is_pg,
+    )
+
+
+def _build_renew_claims_dml(
+    table_name: str, *, task_ids: list[str], worker_id: str, locked_until: float, is_pg: bool
+) -> tuple[str, Any]:
+    return _render_spanner_sql(
+        f"UPDATE {table_name} SET locked_until = @locked_until "
+        "WHERE task_id IN UNNEST(@task_ids) AND consumer_name = @worker_id AND status = 'running' "
+        "THEN RETURN task_id, cancel_requested",
+        {"locked_until": locked_until, "task_ids": task_ids, "worker_id": worker_id},
+        is_pg=is_pg,
+    )
+
+
 def _build_reap_stale_dml(table_name: str, *, now_ts: float, is_pg: bool) -> tuple[str, Any]:
     return _render_spanner_sql(
         f"UPDATE {table_name} SET status = 'pending', locked_until = NULL, consumer_name = NULL, "
-        "worker_id = NULL, receipt_handle = NULL WHERE status = 'running' AND locked_until <= @now_ts",
+        "worker_id = NULL, receipt_handle = NULL, cancel_requested = FALSE "
+        "WHERE status = 'running' AND locked_until <= @now_ts",
         {"now_ts": now_ts},
         is_pg=is_pg,
     )

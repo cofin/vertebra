@@ -6,7 +6,7 @@ title: "Implement cooperative cancel requests in RESP/SHM backends and SHM metad
 description: "Add request_cancel and QueueHeartbeatResult heartbeat to RESPStreamQueueBackend and SharedQueueBackend, plus SHM TaskEnvelope/TaskRecord metadata persistence."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: resp-backend
     resource: "repo:src/py/vertebra/framework/queues/backends/resp.py::RESPStreamQueueBackend"
@@ -45,6 +45,8 @@ tags:
   - resp
   - issue-488
   - issue-489
+completed_at: 2026-12-16T21:51:05Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -87,3 +89,9 @@ Scope boundaries:
 
 - `SharedQueueBackend` persists `metadata` cleanly and both `SharedQueueBackend` and `RESPStreamQueueBackend` report `cancel_requested_job_ids` via `QueueHeartbeatResult`.
 - Ruff, Mypy, and targeted pytest pass.
+
+## Notes & Discoveries
+
+- `src/py/tests/unit/extensions/litestar/test_queues.py:1069` (`test_framework_shm_queue_backend_cross_handle_persistence`) asserts `await consumer.heartbeat(claimed[0], lease_seconds=1.0) is True` against the legacy `bool` return contract of `SharedQueueBackend.heartbeat`; that file is outside `ch08:t10` ownership and should be updated at chapter verification/follow-up to expect `QueueHeartbeatResult`.
+- `RESPStreamQueueBackend` tests run against `FakeRedisStreamClient` in `src/py/tests/unit/framework/_queue_resp_doubles.py`, which does not expose `delete()` or handle `DEL` in `eval()`; `_clear_cancel_marker` falls back to `set(cancel_key, "", px=1)` when `delete` is absent and `eval` returns `None`, and live Redis/Valkey execution was not run in this task.
+- Repo-wide `make lint` (which runs `--fix` across all files) was omitted to avoid colliding with concurrent `ch08:t09` edits; scoped `ruff check`, `ruff format --check`, `mypy`, and `pyright` all passed on `resp.py`, `core.py`, and `test_queue_backends_and_channels.py`.

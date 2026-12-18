@@ -2,6 +2,7 @@
 
 import os
 import time
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Final, Self, cast
 
 import msgspec
@@ -12,6 +13,7 @@ from vertebra.db.adapters.sqlite.queue import (
     AsyncSQLiteQueueStore,
     SyncSQLiteQueueStore,
 )
+from vertebra.db.driver.capabilities import QueueHeartbeatResult
 from vertebra.framework.queues.backends.sql import (
     _SqlQueueBackendBase,
     decode_envelope_bytes,
@@ -34,7 +36,7 @@ from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Mapping
 
     from vertebra.framework.queues.base import TaskLane
 
@@ -247,14 +249,17 @@ class SQLiteQueueBackend(_SqlQueueBackendBase):
 
     async def heartbeat(
         self,
-        task_ids: "Sequence[str]",
+        envelope_or_ids: TaskEnvelope | Sequence[str],
         *,
         worker_id: str | None = None,
         lease_seconds: float | None = None,
-    ) -> int:
+    ) -> QueueHeartbeatResult:
         """Extend visibility leases for active claimed tasks."""
         store = await self._ensure_ready()
-        return await store.heartbeat(
+        task_ids: Sequence[str] = (
+            (envelope_or_ids.task_id,) if isinstance(envelope_or_ids, TaskEnvelope) else envelope_or_ids
+        )
+        return await store.renew_claims(
             task_ids,
             worker_id=worker_id or self._claim_id,
             lease_seconds=lease_seconds if lease_seconds is not None else self._config.visibility_timeout_seconds,
@@ -331,10 +336,19 @@ class SQLiteQueueBackend(_SqlQueueBackendBase):
         store = await self._ensure_ready()
         return await store.get_statistics(queue=queue)
 
+    async def request_cancel(self, task_id: str) -> bool:
+        """Flag an active claimed task as cancel-requested in the backing SQLite store."""
+        await self._ensure_ready()
+        return await super().request_cancel(task_id)
+
     async def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
         """Cancel a pending or scheduled task, optionally including currently running claims."""
         store = await self._ensure_ready()
-        return await store.cancel_task(task_id, include_running=include_running)
+        if await store.cancel_task(task_id, include_running=include_running):
+            return True
+        if include_running:
+            return await store.request_cancel(task_id)
+        return False
 
     async def retry_task(self, task_id: str) -> TaskEnvelope | None:
         """Requeue a dead-lettered, cancelled, or expired task and return its decoded envelope."""

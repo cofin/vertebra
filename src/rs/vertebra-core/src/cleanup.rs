@@ -1,10 +1,13 @@
 //! Async-signal-safe owned shared-memory registry and stale segment reaping.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
-/// Maximum number of owned shared-memory segments tracked for process cleanup.
+/// Maximum number of owned shared-memory segments tracked in the lock-free async-signal-safe table.
 pub const MAX_OWNED_SEGMENTS: usize = 256;
+/// Upper bound for configurable tracked owned shared-memory segments.
+pub const MAX_CONFIGURABLE_TRACKED_SEGMENTS: usize = 4096;
 
 const MAX_SEGMENT_NAME_BYTES: usize = 256;
 
@@ -36,7 +39,33 @@ unsafe impl Sync for OwnedSegmentSlot {}
 
 static OWNED_SEGMENTS: [OwnedSegmentSlot; MAX_OWNED_SEGMENTS] =
     [const { OwnedSegmentSlot::new() }; MAX_OWNED_SEGMENTS];
+static MAX_TRACKED_SEGMENTS: AtomicUsize = AtomicUsize::new(MAX_OWNED_SEGMENTS);
+static OVERFLOW_OWNED_SEGMENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static OVERFLOW_COUNT: AtomicUsize = AtomicUsize::new(0);
 static OVERFLOW_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Configure the process-wide tracked owned-segment limit (`1..=MAX_CONFIGURABLE_TRACKED_SEGMENTS`).
+pub fn set_max_tracked_segments(limit: usize) -> Result<(), usize> {
+    if limit == 0 || limit > MAX_CONFIGURABLE_TRACKED_SEGMENTS {
+        return Err(MAX_CONFIGURABLE_TRACKED_SEGMENTS);
+    }
+    MAX_TRACKED_SEGMENTS.store(limit, Ordering::Release);
+    Ok(())
+}
+
+/// Return the currently configured tracked owned-segment limit.
+pub fn max_tracked_segments() -> usize {
+    MAX_TRACKED_SEGMENTS.load(Ordering::Acquire)
+}
+
+/// Return the current count of tracked owned shared-memory segments across fixed and overflow storage.
+pub fn tracked_segment_count() -> usize {
+    let fixed = OWNED_SEGMENTS
+        .iter()
+        .filter(|slot| slot.state.load(Ordering::Acquire) != SLOT_EMPTY)
+        .count();
+    fixed.saturating_add(OVERFLOW_COUNT.load(Ordering::Acquire))
+}
 
 /// Register a named POSIX shared-memory segment owned by this process for cleanup on panic or signal.
 pub fn register_owned(name: &str) {
@@ -49,7 +78,14 @@ pub fn register_owned(name: &str) {
         return;
     }
 
+    let limit = MAX_TRACKED_SEGMENTS.load(Ordering::Acquire);
+    let mut non_empty_fixed = 0usize;
+
     for slot in &OWNED_SEGMENTS {
+        let state = slot.state.load(Ordering::Acquire);
+        if state != SLOT_EMPTY {
+            non_empty_fixed += 1;
+        }
         if slot
             .state
             .compare_exchange(
@@ -73,32 +109,61 @@ pub fn register_owned(name: &str) {
         }
     }
 
-    for slot in &OWNED_SEGMENTS {
-        if slot
-            .state
-            .compare_exchange(
-                SLOT_EMPTY,
-                SLOT_WRITING,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            // SAFETY: Holding `SLOT_WRITING` gives exclusive access to `slot.bytes`.
-            unsafe {
-                let buf = &mut *slot.bytes.get();
-                buf[..raw.len()].copy_from_slice(raw);
-                buf[raw.len()] = 0;
+    if OVERFLOW_COUNT.load(Ordering::Acquire) > 0
+        && let Ok(overflow) = OVERFLOW_OWNED_SEGMENTS.lock()
+        && overflow.iter().any(|existing| existing == name)
+    {
+        return;
+    }
+
+    let overflow_count = OVERFLOW_COUNT.load(Ordering::Acquire);
+    if non_empty_fixed.saturating_add(overflow_count) < limit {
+        if non_empty_fixed < MAX_OWNED_SEGMENTS {
+            for slot in &OWNED_SEGMENTS {
+                if slot
+                    .state
+                    .compare_exchange(
+                        SLOT_EMPTY,
+                        SLOT_WRITING,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    // SAFETY: Holding `SLOT_WRITING` gives exclusive access to `slot.bytes`.
+                    unsafe {
+                        let buf = &mut *slot.bytes.get();
+                        buf[..raw.len()].copy_from_slice(raw);
+                        buf[raw.len()] = 0;
+                    }
+                    slot.len.store(raw.len() as u16, Ordering::Relaxed);
+                    slot.state.store(SLOT_ACTIVE, Ordering::Release);
+                    return;
+                }
             }
-            slot.len.store(raw.len() as u16, Ordering::Relaxed);
-            slot.state.store(SLOT_ACTIVE, Ordering::Release);
-            return;
+        }
+
+        if limit > MAX_OWNED_SEGMENTS
+            && let Ok(mut overflow) = OVERFLOW_OWNED_SEGMENTS.lock()
+        {
+            if overflow.iter().any(|existing| existing == name) {
+                return;
+            }
+            let current_fixed = OWNED_SEGMENTS
+                .iter()
+                .filter(|slot| slot.state.load(Ordering::Acquire) != SLOT_EMPTY)
+                .count();
+            if current_fixed.saturating_add(overflow.len()) < limit {
+                overflow.push(name.to_owned());
+                OVERFLOW_COUNT.store(overflow.len(), Ordering::Release);
+                return;
+            }
         }
     }
 
     if !OVERFLOW_LOGGED.swap(true, Ordering::Relaxed) {
         eprintln!(
-            "vertebra-core: owned SHM cleanup table full ({MAX_OWNED_SEGMENTS} entries); skipping registration for {name}"
+            "vertebra-core: owned SHM cleanup table full ({limit} entries); skipping registration for {name}"
         );
     }
 }
@@ -135,6 +200,47 @@ pub fn unregister_owned(name: &str) {
             }
         }
     }
+
+    if OVERFLOW_COUNT.load(Ordering::Acquire) > 0
+        && let Ok(mut overflow) = OVERFLOW_OWNED_SEGMENTS.lock()
+    {
+        if let Some(pos) = overflow.iter().position(|entry| entry == name) {
+            overflow.swap_remove(pos);
+        }
+        OVERFLOW_COUNT.store(overflow.len(), Ordering::Release);
+    }
+}
+
+/// Unlink overflow owned segments tracked outside the fixed async-signal-safe table.
+pub fn cleanup_overflow() {
+    let entries = match OVERFLOW_OWNED_SEGMENTS.lock() {
+        Ok(mut overflow) => {
+            let drained = core::mem::take(&mut *overflow);
+            OVERFLOW_COUNT.store(0, Ordering::Release);
+            drained
+        }
+        Err(_) => return,
+    };
+
+    #[cfg(unix)]
+    for name in entries {
+        let Ok(cstr) = std::ffi::CString::new(name.as_str()) else {
+            continue;
+        };
+        if name.starts_with("/tmp/vtb-") {
+            // SAFETY: `cstr` is a valid NUL-terminated path.
+            unsafe {
+                let _ = libc::unlink(cstr.as_ptr());
+            }
+        } else {
+            // SAFETY: `cstr` is a valid NUL-terminated POSIX SHM name.
+            unsafe {
+                let _ = libc::shm_unlink(cstr.as_ptr());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = entries;
 }
 
 /// Unlink every active owned shared-memory segment without allocating or acquiring locks.
@@ -382,8 +488,19 @@ fn reap_named_candidates(prefixes: &[&str]) -> u32 {
 mod tests {
     use super::*;
 
+    static TEST_TRACKING_LOCK: Mutex<()> = Mutex::new(());
+
+    struct LimitGuard(usize);
+
+    impl Drop for LimitGuard {
+        fn drop(&mut self) {
+            let _ = set_max_tracked_segments(self.0);
+        }
+    }
+
     #[test]
     fn registration_handles_overflow_without_panicking() {
+        let _lock = TEST_TRACKING_LOCK.lock().unwrap();
         let mut names = Vec::new();
         for idx in 0..(MAX_OWNED_SEGMENTS + 8) {
             let name = crate::shm::unique_test_shm_name(&format!("/vtb-reg-cap-{idx}"));
@@ -392,6 +509,123 @@ mod tests {
         }
         for name in &names {
             unregister_owned(name);
+        }
+    }
+
+    #[cfg(test)]
+    fn is_tracked(name: &str) -> bool {
+        let raw = name.as_bytes();
+        for slot in &OWNED_SEGMENTS {
+            if slot
+                .state
+                .compare_exchange(
+                    SLOT_ACTIVE,
+                    SLOT_WRITING,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                let cur_len = slot.len.load(Ordering::Relaxed) as usize;
+                // SAFETY: Holding `SLOT_WRITING` gives exclusive access to `slot.bytes`.
+                let same = cur_len == raw.len()
+                    && unsafe {
+                        core::slice::from_raw_parts(slot.bytes.get().cast::<u8>(), cur_len) == raw
+                    };
+                slot.state.store(SLOT_ACTIVE, Ordering::Release);
+                if same {
+                    return true;
+                }
+            }
+        }
+        OVERFLOW_OWNED_SEGMENTS
+            .lock()
+            .is_ok_and(|overflow| overflow.iter().any(|entry| entry == name))
+    }
+
+    #[test]
+    fn set_max_tracked_segments_validates_and_enforces_custom_bounds() {
+        if std::env::var("VTB_TRACKED_BOUNDS_CHILD").as_deref() != Ok("1") {
+            let exe = std::env::current_exe().expect("current_exe");
+            let status = std::process::Command::new(&exe)
+                .env("VTB_TRACKED_BOUNDS_CHILD", "1")
+                .arg("--exact")
+                .arg(
+                    "cleanup::tests::set_max_tracked_segments_validates_and_enforces_custom_bounds",
+                )
+                .status()
+                .expect("spawn tracked bounds child");
+            assert!(status.success());
+            return;
+        }
+        let _lock = TEST_TRACKING_LOCK.lock().unwrap();
+        let _restore = LimitGuard(max_tracked_segments());
+
+        assert_eq!(max_tracked_segments(), MAX_OWNED_SEGMENTS);
+        assert_eq!(
+            set_max_tracked_segments(0),
+            Err(MAX_CONFIGURABLE_TRACKED_SEGMENTS)
+        );
+        assert_eq!(
+            set_max_tracked_segments(MAX_CONFIGURABLE_TRACKED_SEGMENTS + 1),
+            Err(MAX_CONFIGURABLE_TRACKED_SEGMENTS)
+        );
+        assert_eq!(max_tracked_segments(), MAX_OWNED_SEGMENTS);
+
+        let low_limit = tracked_segment_count() + 4;
+        assert!(low_limit < MAX_OWNED_SEGMENTS);
+        assert_eq!(set_max_tracked_segments(low_limit), Ok(()));
+        assert_eq!(max_tracked_segments(), low_limit);
+
+        let mut low_names = Vec::new();
+        for idx in 0..16 {
+            let name = crate::shm::unique_test_shm_name(&format!("/vtb-low-cap-{idx}"));
+            register_owned(&name);
+            low_names.push(name);
+        }
+        assert!(is_tracked(&low_names[0]));
+        assert!(!is_tracked(&low_names[15]));
+        let low_tracked_count = low_names.iter().filter(|name| is_tracked(name)).count();
+        assert!((1..=low_limit).contains(&low_tracked_count));
+        for name in &low_names {
+            unregister_owned(name);
+            assert!(!is_tracked(name));
+        }
+
+        let high_limit = MAX_OWNED_SEGMENTS + 32;
+        assert_eq!(set_max_tracked_segments(high_limit), Ok(()));
+        assert_eq!(max_tracked_segments(), high_limit);
+
+        let mut high_names = Vec::new();
+        for idx in 0..(high_limit + 64) {
+            let name = crate::shm::unique_test_shm_name(&format!("/vtb-hi-cap-{idx}"));
+            register_owned(&name);
+            high_names.push(name);
+        }
+        assert!(is_tracked(&high_names[0]));
+        assert!(!is_tracked(&high_names[high_names.len() - 1]));
+        assert!(OVERFLOW_COUNT.load(Ordering::Acquire) > 0);
+
+        let overflow_snapshot: Vec<String> = OVERFLOW_OWNED_SEGMENTS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|name| name.contains("vtb-hi-cap-"))
+            .cloned()
+            .collect();
+        assert!(overflow_snapshot.len() >= 2);
+        let overflow_name = &overflow_snapshot[0];
+        assert!(is_tracked(overflow_name));
+        unregister_owned(overflow_name);
+        assert!(!is_tracked(overflow_name));
+
+        cleanup_overflow();
+        for name in &overflow_snapshot[1..] {
+            assert!(!is_tracked(name));
+        }
+        for name in &high_names {
+            unregister_owned(name);
+            assert!(!is_tracked(name));
         }
     }
 
@@ -435,5 +669,59 @@ mod tests {
         assert!(crate::shm::ShmRegion::open_named(&dead_name, 4096).is_err());
         assert!(crate::shm::ShmRegion::open_named(&live_name, 4096).is_ok());
         drop(live_seg);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_overflow_unlinks_registered_overflow_segments_idempotently() {
+        if std::env::var("VTB_CLEANUP_OVF_CHILD").as_deref() != Ok("1") {
+            let exe = std::env::current_exe().expect("current_exe");
+            let status = std::process::Command::new(&exe)
+                .env("VTB_CLEANUP_OVF_CHILD", "1")
+                .arg("--exact")
+                .arg("cleanup::tests::cleanup_overflow_unlinks_registered_overflow_segments_idempotently")
+                .status()
+                .expect("spawn cleanup overflow child");
+            assert!(status.success());
+            return;
+        }
+        let _lock = TEST_TRACKING_LOCK.lock().unwrap();
+        let _restore = LimitGuard(max_tracked_segments());
+
+        set_max_tracked_segments(MAX_OWNED_SEGMENTS + 8).expect("set limit");
+        let mut fixed_names = Vec::new();
+        for idx in 0..MAX_OWNED_SEGMENTS {
+            let name = crate::shm::unique_test_shm_name(&format!("/vtb-ovf-fill-{idx}"));
+            register_owned(&name);
+            fixed_names.push(name);
+        }
+
+        let ovf_path = format!(
+            "/tmp/vtb-ovf-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        );
+        let region = crate::shm::ShmRegion::create_file_backed(&ovf_path, 4096)
+            .expect("create_file_backed overflow");
+        std::mem::forget(region);
+
+        assert!(std::path::Path::new(&ovf_path).exists());
+        assert!(is_tracked(&ovf_path));
+        assert!(OVERFLOW_COUNT.load(Ordering::Acquire) >= 1);
+
+        cleanup_overflow();
+        assert!(!std::path::Path::new(&ovf_path).exists());
+        assert!(!is_tracked(&ovf_path));
+        assert_eq!(OVERFLOW_COUNT.load(Ordering::Acquire), 0);
+
+        cleanup_overflow();
+        assert_eq!(OVERFLOW_COUNT.load(Ordering::Acquire), 0);
+
+        for name in &fixed_names {
+            unregister_owned(name);
+        }
     }
 }

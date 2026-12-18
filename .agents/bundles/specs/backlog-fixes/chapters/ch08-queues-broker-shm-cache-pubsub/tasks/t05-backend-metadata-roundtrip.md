@@ -6,7 +6,7 @@ title: "Round-trip job metadata across SQL, memory, and RESP stream queue backen
 description: "Propagate TaskEnvelope.metadata through envelope_to_queue_entry, _entry_to_task_record, MemoryQueueBackend, and RESPStreamQueueBackend."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: sql-backend
     resource: "repo:src/py/vertebra/framework/queues/backends/sql.py::envelope_to_queue_entry"
@@ -45,6 +45,8 @@ tags:
   - metadata
   - backends
   - issue-488
+completed_at: 2026-12-16T21:26:59Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -88,3 +90,10 @@ Scope boundaries:
 
 - Job `metadata` survives `enqueue -> dequeue -> get_task -> list_tasks` across SQL, memory, and RESP backends.
 - Ruff, Mypy, and targeted pytest suites pass.
+
+## Notes & Discoveries
+
+- `MemoryQueueBackend.enqueue_sync` copies `metadata=dict(envelope.metadata)` onto both the stored `TaskEnvelope` and `TaskRecord` so caller dictionary mutations after enqueue do not leak into subsequent `dequeue`, `release`, `nack`, or `replay_dlq` calls.
+- `decode_entry_envelope` overlays non-empty `entry.metadata` onto `env.metadata`, and `_entry_to_task_record` sets `TaskRecord(metadata=dict(env.metadata))` so `TaskRecord.metadata` and `TaskRecord.envelope.metadata` stay consistent across stores with `metadata` columns, `QueueExtraColumn`, and legacy schemas.
+- `test_queue_backends_roundtrip_job_metadata` uses `create_backend_by_url` test doubles (`memory://`, `postgres://fake`, `oracle://fake`, `redis://`, `valkey://`) instead of `sqlite://` because `SQLiteQueueStore` `metadata` persistence is owned by `ch08:t03` and `SQLiteQueueBackend.get_task`/`list_tasks` delegate directly to the store rather than `_entry_to_task_record`.
+- Scoped `ruff check`, `ruff format --check`, `mypy`, `pyright`, and `pytest` ran instead of global `make lint` because parallel workers are editing other files in `ch08`.

@@ -1,9 +1,11 @@
 """Broker host supervision, session cleanup, and Click CLI commands."""
 
+import contextlib
 import logging
 import queue
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -18,7 +20,7 @@ from vertebra.extensions.broker.dbrpc import (
 )
 from vertebra.extensions.broker.engines import BrokerEngineDiscovery
 from vertebra.extensions.broker.errors import BrokerAttachError, BrokerAuthenticationError
-from vertebra.extensions.broker.transport import BrokerConfig, SyncBrokerTransport
+from vertebra.extensions.broker.transport import BrokerConfig, SyncBrokerTransport, _normalize_replica_urls
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -195,6 +197,98 @@ class BrokerHost:
             return engine_pool_id
 
         return int(self._executor.submit(_open))
+
+    def open_multi_url_pool(
+        self,
+        pool_name: str,
+        dialect_tag: int,
+        *,
+        primary_url: str,
+        replica_urls: Mapping[str, str] | Sequence[str] = (),
+        max_size: int | None = None,
+        replica_max_size: int | None = None,
+    ) -> dict[str, int]:
+        """Open native engine pools on the owning thread for primary and replica URLs and register partitions."""
+        if not pool_name:
+            raise ValueError("pool_name must not be empty")
+        if max_size is not None and max_size <= 0:
+            raise ValueError(f"max_size must be >= 1, got {max_size}")
+        if replica_max_size is not None and replica_max_size <= 0:
+            raise ValueError(f"replica_max_size must be >= 1, got {replica_max_size}")
+
+        replica_entries = _normalize_replica_urls(pool_name, replica_urls)
+        if (
+            not self._started
+            and hasattr(BrokerEngineRegistry, "registered_tags")
+            and dialect_tag not in BrokerEngineRegistry.registered_tags()
+        ):
+            BrokerEngineDiscovery.register_installed()
+
+        self._executor.start()
+        eff_primary_size = (
+            max_size if max_size is not None else max(1, self._config.pool_size + self._config.max_overflow)
+        )
+        eff_replica_size = replica_max_size if replica_max_size is not None else eff_primary_size
+
+        with self._transport._lock:
+            had_route = pool_name in self._transport._pool_routes
+            prev_route = self._transport._pool_routes.get(pool_name)
+            had_cursor = pool_name in self._transport._route_cursors
+            prev_cursor = self._transport._route_cursors.get(pool_name)
+
+        def _restore_pool_routes() -> None:
+            with self._transport._lock:
+                if had_route and prev_route is not None:
+                    self._transport._pool_routes[pool_name] = prev_route
+                else:
+                    self._transport._pool_routes.pop(pool_name, None)
+                if had_cursor and prev_cursor is not None:
+                    self._transport._route_cursors[pool_name] = prev_cursor
+                else:
+                    self._transport._route_cursors.pop(pool_name, None)
+
+        pool_targets: list[tuple[str, str, int]] = [
+            (pool_name, primary_url, eff_primary_size),
+            *((bind_key, url, eff_replica_size) for _, bind_key, url in replica_entries),
+        ]
+
+        def _open_all() -> dict[str, int]:
+            opened: list[tuple[str, int]] = []
+            try:
+                for bind_key, url, size in pool_targets:
+                    engine_pool_id = BrokerEngineRegistry.open_pool(dialect_tag, url, size)
+                    opened.append((bind_key, int(engine_pool_id)))
+                if replica_max_size is not None:
+                    for _, bind_key, _ in replica_entries:
+                        self._transport.register_partition(bind_key, pool_size=replica_max_size)
+                partition_map = self._transport.register_pool_routes(
+                    pool_name,
+                    primary_url=primary_url,
+                    replica_urls=replica_urls,
+                    pool_size=max_size,
+                )
+            except Exception:
+                _restore_pool_routes()
+                for _, engine_pool_id in opened:
+                    with contextlib.suppress(Exception):
+                        BrokerEngineRegistry.close_pool(dialect_tag, engine_pool_id)
+                raise
+
+            replaced: list[tuple[int, int]] = []
+            with self._lock:
+                for bind_key, engine_pool_id in opened:
+                    part_id = partition_map[bind_key]
+                    previous = self._pools.get(part_id)
+                    if previous is not None and previous != (dialect_tag, engine_pool_id):
+                        replaced.append(previous)
+                    self._pools[part_id] = (dialect_tag, engine_pool_id)
+            for old_tag, old_engine_pool_id in replaced:
+                with contextlib.suppress(Exception):
+                    BrokerEngineRegistry.close_pool(old_tag, old_engine_pool_id)
+            return dict(opened)
+
+        result: dict[str, int] = self._executor.submit(_open_all)
+        return result
 
     def register_session_hooks(
         self,

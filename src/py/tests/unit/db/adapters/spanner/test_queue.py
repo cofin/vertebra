@@ -9,6 +9,7 @@ from typing import Any, Literal, cast
 
 import pytest
 
+from tests.unit.db._doubles import settle
 from vertebra._vertebra import NotSupportedError, SpannerAbortedError
 from vertebra.db.adapters.spanner import (
     AsyncSpannerDriver,
@@ -17,6 +18,20 @@ from vertebra.db.adapters.spanner import (
     SpannerCore,
     SyncSpannerDriver,
     SyncSpannerQueueStore,
+)
+from vertebra.db.adapters.spanner._queue_schema import (
+    SPANNER_QUEUE_STORE_DDL_GOOGLESQL,
+    SPANNER_QUEUE_STORE_DDL_SPANGRES,
+)
+from vertebra.db.adapters.spanner._queue_sql import (
+    _build_claim_update,
+    _build_get_entry_by_key,
+    _build_get_job,
+    _build_insert_job,
+    _build_list_jobs,
+    _build_renew_claims_dml,
+    _build_request_cancel_dml,
+    _row_to_entry,
 )
 from vertebra.db.adapters.spanner.queue import (
     _build_ack_dml,
@@ -27,13 +42,17 @@ from vertebra.db.adapters.spanner.queue import (
     farm_fingerprint64,
 )
 from vertebra.db.driver.capabilities import (
+    AsyncQueueCancelRequestCapable,
     AsyncQueueReleaseCapable,
     AsyncQueueStore,
     QueueEntry,
+    QueueHeartbeatResult,
     QueueReservation,
+    SyncQueueCancelRequestCapable,
     SyncQueueReleaseCapable,
     SyncQueueStore,
 )
+from vertebra.db.driver.sql_queue import serialize_metadata
 from vertebra.extensions.django.tasks import TaskBackend as DjangoVertebraTaskBackend
 from vertebra.extensions.litestar.queues.backend import StoreQueueBackend
 from vertebra.framework.queues import (
@@ -705,6 +724,8 @@ class _InMemorySpannerQueueWire:
                 "result": _p("result", 22),
                 "error": _p("error", 23),
                 "last_error": _p("error", 23),
+                "metadata": _p("metadata", 24),
+                "cancel_requested": False,
             }
             return self._result_from_dicts([], row_count=1)
 
@@ -755,6 +776,7 @@ class _InMemorySpannerQueueWire:
             claimed_job["consumer_name"] = consumer_name
             claimed_job["worker_id"] = consumer_name
             claimed_job["receipt_handle"] = receipt_handle
+            claimed_job["cancel_requested"] = False
             return self._result_from_dicts([dict(claimed_job)])
 
         if upper.startswith("DELETE FROM VERTEBRA_QUEUE_JOBS"):
@@ -808,6 +830,7 @@ class _InMemorySpannerQueueWire:
                 acked_job["locked_until"] = None
                 acked_job["worker_id"] = None
                 acked_job["consumer_name"] = None
+                acked_job["cancel_requested"] = False
                 acked_job["completed_at_ms"] = completed_at_ms
                 return self._result_from_dicts([], row_count=1)
             return self._result_from_dicts([], row_count=0)
@@ -910,6 +933,7 @@ class _InMemorySpannerQueueWire:
                 dlq_job["worker_id"] = None
                 dlq_job["consumer_name"] = None
                 dlq_job["receipt_handle"] = None
+                dlq_job["cancel_requested"] = False
                 dlq_job["last_error"] = last_err
                 dlq_job["error"] = last_err
                 dlq_job["completed_at_ms"] = completed_at_ms
@@ -930,12 +954,65 @@ class _InMemorySpannerQueueWire:
                 retry_job["consumer_name"] = None
                 retry_job["worker_id"] = None
                 retry_job["receipt_handle"] = None
+                retry_job["cancel_requested"] = False
                 retry_job["last_error"] = last_err
                 retry_job["error"] = last_err
                 return self._result_from_dicts([], row_count=1)
             return self._result_from_dicts([], row_count=0)
 
+        if upper.startswith("UPDATE VERTEBRA_QUEUE_JOBS SET STATUS = 'PENDING', ATTEMPT ="):
+            released_attempt = int(_p("released_attempt", 1))
+            scheduled_at = _p("scheduled_at", 2)
+            shard_id = int(_p("shard_id", 3))
+            task_id = str(_p("task_id", 4))
+            attempt = int(_p("attempt", 5))
+            rel_job = jobs.get((shard_id, task_id))
+            if rel_job is not None and rel_job["status"] == "running" and int(rel_job["attempt"]) == attempt:
+                if "CONSUMER_NAME = " in upper:
+                    worker_id = str(_p("worker_id", 6))
+                    if rel_job.get("consumer_name") != worker_id:
+                        return self._result_from_dicts([], row_count=0)
+                rel_job["status"] = "pending"
+                rel_job["attempt"] = released_attempt
+                rel_job["scheduled_at"] = scheduled_at
+                rel_job["locked_until"] = None
+                rel_job["consumer_name"] = None
+                rel_job["worker_id"] = None
+                rel_job["receipt_handle"] = None
+                rel_job["cancel_requested"] = False
+                return self._result_from_dicts([], row_count=1)
+            return self._result_from_dicts([], row_count=0)
+
+        if upper.startswith("UPDATE VERTEBRA_QUEUE_JOBS SET CANCEL_REQUESTED = TRUE"):
+            shard_id = int(_p("shard_id", 1))
+            task_id = str(_p("task_id", 2))
+            target_job = jobs.get((shard_id, task_id))
+            if target_job is not None and target_job["status"] == "running":
+                target_job["cancel_requested"] = True
+                return self._result_from_dicts([], row_count=1)
+            return self._result_from_dicts([], row_count=0)
+
         if upper.startswith("UPDATE VERTEBRA_QUEUE_JOBS SET LOCKED_UNTIL"):
+            if "THEN RETURN" in upper or "RETURNING" in upper:
+                assert tx_id is not None
+                locked_until = float(_p("locked_until", 1))
+                task_ids = {str(tid) for tid in _p("task_ids", 2)}
+                worker_id = str(_p("worker_id", 3))
+                returned: list[dict[str, Any]] = []
+                for job in jobs.values():
+                    if (
+                        job["task_id"] in task_ids
+                        and job.get("consumer_name") == worker_id
+                        and job["status"] == "running"
+                    ):
+                        job["locked_until"] = locked_until
+                        returned.append(
+                            {
+                                "task_id": job["task_id"],
+                                "cancel_requested": bool(job.get("cancel_requested", False)),
+                            }
+                        )
+                return self._result_from_dicts(returned)
             locked_until = float(_p("locked_until", 1))
             shard_id = int(_p("shard_id", 2))
             task_id = str(_p("task_id", 3))
@@ -960,6 +1037,7 @@ class _InMemorySpannerQueueWire:
                     job["consumer_name"] = None
                     job["worker_id"] = None
                     job["receipt_handle"] = None
+                    job["cancel_requested"] = False
                     reaped += 1
             return self._result_from_dicts([], row_count=reaped)
 
@@ -1781,3 +1859,383 @@ async def test_spanner_queue_stores_release_returns_the_attempt_and_fences_on_wo
         assert sync_params["worker_id"] == "w-1"
         assert async_params["released_attempt"] == 0
         assert async_params["worker_id"] == "w-1"
+
+
+@pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
+def test_spanner_queue_metadata_schema_insert_and_row_decoding(dialect: Literal["googlesql", "spangres"]) -> None:
+    """Verify Spanner DDL, insert binding, read builders, and _row_to_entry decode metadata across dialects."""
+    is_pg = dialect == "spangres"
+    ddls = SPANNER_QUEUE_STORE_DDL_SPANGRES if is_pg else SPANNER_QUEUE_STORE_DDL_GOOGLESQL
+    expected_col = "metadata TEXT" if is_pg else "metadata STRING(MAX)"
+    expected_index_kw = "INCLUDE (" if is_pg else "STORING ("
+    assert expected_col in ddls[0]
+    assert expected_index_kw in ddls[1]
+    assert "metadata," in ddls[1]
+
+    serialized = serialize_metadata({"trace": "t-1", "nested": {"count": 2}, "tags": ["a", "b"]})
+    sql, params = _build_insert_job(
+        "vertebra_queue_jobs",
+        shard_id=3,
+        task_id="sp-meta-1",
+        task_name="jobs.meta",
+        lane="default",
+        payload="{}",
+        attempt=0,
+        max_retries=3,
+        scheduled_at=None,
+        enqueued_at=100.0,
+        idempotency_key=None,
+        traceparent=None,
+        headers=None,
+        priority=0,
+        expires_at_ms=None,
+        completed_at_ms=None,
+        worker_id=None,
+        heartbeat_at_ms=None,
+        result=None,
+        error=None,
+        metadata=serialized,
+        is_pg=is_pg,
+    )
+    assert "metadata" in sql
+    if is_pg:
+        assert "$24" in sql
+        assert params[23] == serialized
+    else:
+        assert "@metadata" in sql
+        assert params["metadata"] == serialized
+
+    get_sql, _ = _build_get_job("vertebra_queue_jobs", shard_id=3, task_id="sp-meta-1", is_pg=is_pg)
+    list_sql, _ = _build_list_jobs("vertebra_queue_jobs", lane="default", status=None, limit=10, is_pg=is_pg)
+    key_sql, _ = _build_get_entry_by_key("vertebra_queue_jobs", key="k-1", lane=None, is_pg=is_pg)
+    assert "SELECT *" in get_sql
+    assert "SELECT *" in list_sql
+    assert "SELECT j.*" in key_sql
+
+    decoded = _row_to_entry(
+        {
+            "task_id": "sp-meta-1",
+            "lane": "default",
+            "task_name": "jobs.meta",
+            "payload": "{}",
+            "status": "pending",
+            "attempt": 0,
+            "max_retries": 3,
+            "metadata": serialized,
+        }
+    )
+    assert decoded.metadata == {"trace": "t-1", "nested": {"count": 2}, "tags": ["a", "b"]}
+
+    decoded_null = _row_to_entry(
+        {
+            "task_id": "sp-meta-2",
+            "lane": "default",
+            "task_name": "jobs.meta",
+            "payload": "{}",
+            "status": "pending",
+            "attempt": 0,
+            "max_retries": 3,
+            "metadata": None,
+        }
+    )
+    assert decoded_null.metadata == {}
+
+
+@pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
+def test_spanner_queue_cancel_requested_schema_and_dml_builders(
+    dialect: Literal["googlesql", "spangres"],
+) -> None:
+    """Verify cancel_requested DDL, request_cancel/renew_claims builders, and FALSE resets across dialects."""
+    is_pg = dialect == "spangres"
+    ddls = SPANNER_QUEUE_STORE_DDL_SPANGRES if is_pg else SPANNER_QUEUE_STORE_DDL_GOOGLESQL
+    expected_col = (
+        "cancel_requested BOOLEAN NOT NULL DEFAULT FALSE" if is_pg else "cancel_requested BOOL NOT NULL DEFAULT (FALSE)"
+    )
+    assert expected_col in ddls[0]
+    assert "cancel_requested" in ddls[1]
+
+    req_sql, req_params = _build_request_cancel_dml("vertebra_queue_jobs", shard_id=2, task_id="job-1", is_pg=is_pg)
+    assert "cancel_requested = TRUE" in req_sql
+    assert "status = 'running'" in req_sql
+    if is_pg:
+        assert req_params == (2, "job-1")
+    else:
+        assert req_params == {"shard_id": 2, "task_id": "job-1"}
+
+    renew_sql, renew_params = _build_renew_claims_dml(
+        "vertebra_queue_jobs",
+        task_ids=["job-1", "job-2"],
+        worker_id="w-1",
+        locked_until=500.0,
+        is_pg=is_pg,
+    )
+    if is_pg:
+        assert "= ANY($2)" in renew_sql
+        assert "RETURNING task_id, cancel_requested" in renew_sql
+        assert renew_params == (500.0, ["job-1", "job-2"], "w-1")
+    else:
+        assert "IN UNNEST(@task_ids)" in renew_sql
+        assert "THEN RETURN task_id, cancel_requested" in renew_sql
+        assert renew_params == {"locked_until": 500.0, "task_ids": ["job-1", "job-2"], "worker_id": "w-1"}
+
+    claim_sql, _ = _build_claim_update(
+        "vertebra_queue_jobs",
+        shard_id=2,
+        task_id="job-1",
+        locked_until=500.0,
+        consumer_name="w-1",
+        receipt_handle="spn:2:job-1:1",
+        is_pg=is_pg,
+    )
+    ack_sql, _ = _build_ack_dml(
+        "vertebra_queue_jobs",
+        shard_id=2,
+        task_id="job-1",
+        attempt=1,
+        cleanup=False,
+        completed_at_ms=1000,
+        is_pg=is_pg,
+    )
+    dlq_sql, _ = _build_mark_dead_letter(
+        "vertebra_queue_jobs",
+        shard_id=2,
+        task_id="job-1",
+        attempt=1,
+        last_error="boom",
+        completed_at_ms=1000,
+        is_pg=is_pg,
+    )
+    retry_sql, _ = _build_reschedule_job(
+        "vertebra_queue_jobs",
+        shard_id=2,
+        task_id="job-1",
+        attempt=1,
+        scheduled_at=200.0,
+        last_error="retry",
+        is_pg=is_pg,
+    )
+    release_sql, _ = _build_release_dml(
+        "vertebra_queue_jobs",
+        shard_id=2,
+        task_id="job-1",
+        attempt=1,
+        released_attempt=0,
+        scheduled_at=None,
+        is_pg=is_pg,
+    )
+    for dml in (claim_sql, ack_sql, dlq_sql, retry_sql, release_sql):
+        assert "cancel_requested = FALSE" in dml
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
+async def test_spanner_queue_stores_request_cancel_and_renew_claims(
+    dialect: Literal["googlesql", "spangres"],
+) -> None:
+    """SyncSpannerQueueStore and AsyncSpannerQueueStore implement cooperative cancel requests and renew_claims across dialects."""
+    wire = _InMemorySpannerQueueWire(dialect)
+    cfg = SpannerConfig(
+        project_id="p",
+        instance_id="i",
+        database_id="d",
+        dialect=dialect,
+        endpoint="http://localhost:9010",
+    )
+    sync_drv = SyncSpannerDriver(cfg, client=wire.sync_client())
+    async_drv = AsyncSpannerDriver(cfg, client=wire.async_client())
+    sync_store = SyncSpannerQueueStore(sync_drv, shard_count=8, cleanup_on_ack=False)
+    async_store = AsyncSpannerQueueStore(async_drv, shard_count=8, cleanup_on_ack=False)
+
+    assert isinstance(sync_store, SyncQueueCancelRequestCapable)
+    assert isinstance(async_store, AsyncQueueCancelRequestCapable)
+
+    await async_store.ensure_schema()
+
+    j_running_sync = sync_store.enqueue(
+        QueueEntry(job_id="cancel-sync-1", queue="q-cancel", task_name="t.run", payload=b"1", max_attempts=3)
+    )
+    j_running_async = await async_store.enqueue(
+        QueueEntry(job_id="cancel-async-1", queue="q-cancel", task_name="t.run", payload=b"2", max_attempts=3)
+    )
+    j_other_worker = sync_store.enqueue(
+        QueueEntry(job_id="cancel-other-1", queue="q-cancel", task_name="t.run", payload=b"3", max_attempts=3)
+    )
+    j_pending = await async_store.enqueue(
+        QueueEntry(job_id="cancel-pending-1", queue="q-pending", task_name="t.pending", payload=b"4", max_attempts=2)
+    )
+
+    assert sync_store.request_cancel(j_pending) is False
+    assert await async_store.request_cancel("does-not-exist") is False
+    assert sync_store.renew_claims([], worker_id="w-1", lease_seconds=30.0) == QueueHeartbeatResult()
+    assert await async_store.renew_claims(["", ""], worker_id="w-1", lease_seconds=30.0) == QueueHeartbeatResult()
+
+    claimed_w1 = sync_store.claim(["q-cancel"], limit=2, worker_id="w-1", lease_seconds=30.0)
+    assert {e.job_id for e in claimed_w1} == {j_running_sync, j_running_async}
+    claimed_w2 = await async_store.claim(["q-cancel"], limit=1, worker_id="w-2", lease_seconds=30.0)
+    assert [e.job_id for e in claimed_w2] == [j_other_worker]
+
+    assert sync_store.request_cancel(j_running_sync) is True
+    assert sync_store.request_cancel(j_running_sync) is True
+    assert await async_store.request_cancel(j_running_async) is True
+
+    sync_key = (sync_store._shard_for(j_running_sync), j_running_sync)
+    assert wire.jobs[sync_key]["status"] == "running"
+    assert wire.jobs[sync_key]["cancel_requested"] is True
+    prev_locked_until = float(wire.jobs[sync_key]["locked_until"])
+
+    wire.abort_remaining = 1
+    sync_res = sync_store.renew_claims(
+        [j_running_sync, j_other_worker, j_pending, "missing-id", j_running_sync],
+        worker_id="w-1",
+        lease_seconds=120.0,
+    )
+    assert sync_res == QueueHeartbeatResult(
+        touched_job_ids=frozenset({j_running_sync}),
+        missed_job_ids=frozenset({j_other_worker, j_pending, "missing-id"}),
+        cancel_requested_job_ids=frozenset({j_running_sync}),
+    )
+    assert float(wire.jobs[sync_key]["locked_until"]) > prev_locked_until
+
+    async_res = await async_store.renew_claims(
+        [j_running_async, j_other_worker],
+        worker_id="w-1",
+        lease_seconds=90.0,
+    )
+    assert async_res == QueueHeartbeatResult(
+        touched_job_ids=frozenset({j_running_async}),
+        missed_job_ids=frozenset({j_other_worker}),
+        cancel_requested_job_ids=frozenset({j_running_async}),
+    )
+
+    renew_tx_id = wire.commits[-1]
+    renew_sqls = [s for tid, s, _ in wire.tx_statements if tid == renew_tx_id]
+    assert len(renew_sqls) == 1
+    if dialect == "googlesql":
+        assert "THEN RETURN TASK_ID, CANCEL_REQUESTED" in renew_sqls[0].upper()
+    else:
+        assert "RETURNING TASK_ID, CANCEL_REQUESTED" in renew_sqls[0].upper()
+
+    assert sync_store.heartbeat([j_other_worker], worker_id="w-2", lease_seconds=60.0) == 1
+    w2_res = await async_store.renew_claims([j_other_worker], worker_id="w-2", lease_seconds=60.0)
+    assert w2_res == QueueHeartbeatResult(
+        touched_job_ids=frozenset({j_other_worker}),
+        missed_job_ids=frozenset(),
+        cancel_requested_job_ids=frozenset(),
+    )
+
+    assert sync_store.release(j_running_sync, attempt=1, worker_id="w-1") is True
+    assert wire.jobs[sync_key]["cancel_requested"] is False
+    reclaimed = sync_store.claim(["q-cancel"], limit=1, worker_id="w-1", lease_seconds=30.0)
+    assert [e.job_id for e in reclaimed] == [j_running_sync]
+    assert sync_store.request_cancel(j_running_sync) is True
+    assert sync_store.nack(j_running_sync, attempt=1, error="unwound", retry_delay_s=0.0, worker_id="w-1") is True
+    assert wire.jobs[sync_key]["cancel_requested"] is False
+
+    reclaimed_retry = await async_store.claim(["q-cancel"], limit=1, worker_id="w-1", lease_seconds=30.0)
+    assert [e.job_id for e in reclaimed_retry] == [j_running_sync]
+    assert await async_store.request_cancel(j_running_sync) is True
+    assert await async_store.ack(j_running_sync, attempt=2, worker_id="w-1") is True
+    assert wire.jobs[sync_key]["cancel_requested"] is False
+    assert await async_store.request_cancel(j_running_sync) is False
+
+    async_key = (async_store._shard_for(j_running_async), j_running_async)
+    assert (
+        await async_store.nack(j_running_async, attempt=1, error="fatal", retry_delay_s=None, worker_id="w-1") is True
+    )
+    assert wire.jobs[async_key]["cancel_requested"] is False
+    assert await async_store.request_cancel(j_running_async) is False
+
+    await async_store.aclose()
+    sync_store.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
+async def test_spanner_queue_store_enqueue_preserves_metadata(
+    mode: Literal["sync", "async"],
+    dialect: Literal["googlesql", "spangres"],
+) -> None:
+    """Verify Sync/AsyncSpannerQueueStore serialize metadata on enqueue/enqueue_many and decode on read/claim."""
+    wire = _InMemorySpannerQueueWire(dialect)
+    cfg = SpannerConfig(
+        project_id="p",
+        instance_id="i",
+        database_id="d",
+        dialect=dialect,
+        endpoint="http://localhost:9010",
+    )
+    if mode == "sync":
+        sync_drv = SyncSpannerDriver(cfg, client=wire.sync_client())
+        store: Any = SyncSpannerQueueStore(sync_drv, shard_count=8, cleanup_on_ack=False)
+    else:
+        async_drv = AsyncSpannerDriver(cfg, client=wire.async_client())
+        store = AsyncSpannerQueueStore(async_drv, shard_count=8, cleanup_on_ack=False)
+
+    try:
+        await settle(mode, store.ensure_schema())
+        single_meta = {"tenant": "acme", "nested": {"count": 2}, "tags": ["a", "b"]}
+        batch_meta = {"batch": {"index": 1}}
+
+        await settle(
+            mode,
+            store.enqueue(
+                QueueEntry(
+                    job_id="sp-enqueue-meta-1",
+                    queue="q-meta",
+                    task_name="tasks.single",
+                    payload=b"{}",
+                    metadata=single_meta,
+                )
+            ),
+        )
+        await settle(
+            mode,
+            store.enqueue_many(
+                [
+                    QueueEntry(
+                        job_id="sp-enqueue-meta-2",
+                        queue="q-meta",
+                        task_name="tasks.batch",
+                        payload=b"{}",
+                        metadata=batch_meta,
+                    ),
+                    QueueEntry(
+                        job_id="sp-enqueue-meta-3",
+                        queue="q-meta",
+                        task_name="tasks.empty",
+                        payload=b"{}",
+                    ),
+                ]
+            ),
+        )
+
+        fetched_single = await settle(mode, store.get_entry("sp-enqueue-meta-1"))
+        assert fetched_single is not None
+        assert fetched_single.metadata == single_meta
+
+        fetched_batch = await settle(mode, store.get_entry("sp-enqueue-meta-2"))
+        assert fetched_batch is not None
+        assert fetched_batch.metadata == batch_meta
+
+        fetched_empty = await settle(mode, store.get_entry("sp-enqueue-meta-3"))
+        assert fetched_empty is not None
+        assert fetched_empty.metadata == {}
+
+        listed = await settle(mode, store.list_entries("q-meta", limit=10))
+        listed_by_id = {entry.job_id: entry.metadata for entry in listed}
+        assert listed_by_id == {
+            "sp-enqueue-meta-1": single_meta,
+            "sp-enqueue-meta-2": batch_meta,
+            "sp-enqueue-meta-3": {},
+        }
+
+        claimed = await settle(mode, store.claim(["q-meta"], limit=10, worker_id="w-meta"))
+        claimed_by_id = {entry.job_id: entry.metadata for entry in claimed}
+        assert claimed_by_id == {
+            "sp-enqueue-meta-1": single_meta,
+            "sp-enqueue-meta-2": batch_meta,
+            "sp-enqueue-meta-3": {},
+        }
+    finally:
+        await settle(mode, store.close() if mode == "sync" else store.aclose())

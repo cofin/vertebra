@@ -16,9 +16,11 @@ from vertebra.db.driver.sql_queue import (
     BaseSyncSqlQueueStore,
     SqlQueueDialect,
     _BaseSqlQueueStore,
+    normalize_job_ids,
     parse_table_identifier,
     row_to_queue_entry,
     serialize_headers,
+    serialize_metadata,
     validate_positive_limit,
 )
 from vertebra.utils.text import validate_identifier
@@ -63,6 +65,9 @@ class _BaseOracleQueueStore(_BaseSqlQueueStore):
         """Return the cancel-request flag column, or None when cooperative cancellation is not configured."""
         return self._cancel_request_column
 
+    def _cancel_request_column_name(self) -> str | None:
+        return self._cancel_request_column
+
     def _init_store(
         self,
         driver: Any,
@@ -72,7 +77,7 @@ class _BaseOracleQueueStore(_BaseSqlQueueStore):
         lease_table_name: str | None = None,
         unique_keys_table_name: str | None = None,
         extra_columns: Sequence[QueueExtraColumn] = (),
-        cancel_request_column: str | None = None,
+        cancel_request_column: str | None = "cancel_requested",
     ) -> None:
         self._init_sql_store(
             driver,
@@ -124,11 +129,16 @@ class _BaseOracleQueueStore(_BaseSqlQueueStore):
         *,
         lease_table_name: str = "vertebra_queue_leases",
         unique_keys_table_name: str = "vertebra_queue_unique_keys",
-        cancel_request_column: str | None = None,
+        cancel_request_column: str | None = "cancel_requested",
     ) -> tuple[str, ...]:
         """Build idempotent DDL creation and migration statements for Oracle queue storage."""
         schema, bare_table = parse_table_identifier(table_name, "table_name")
         index_prefix = f"{schema}.idx_{bare_table}" if schema is not None else f"idx_{bare_table}"
+        create_cancel_col = (
+            f"\n                {cancel_request_column} NUMBER(1) DEFAULT 0 NOT NULL,"
+            if cancel_request_column is not None
+            else ""
+        )
         cancel_request_ddl = (
             (f"ALTER TABLE {table_name} ADD ({cancel_request_column} NUMBER(1) DEFAULT 0 NOT NULL)",)
             if cancel_request_column is not None
@@ -148,13 +158,14 @@ class _BaseOracleQueueStore(_BaseSqlQueueStore):
                 lease_until_ms NUMBER(19) DEFAULT 0 NOT NULL,
                 worker_id VARCHAR2(128),
                 headers CLOB,
+                metadata CLOB,
                 last_error CLOB,
                 priority NUMBER(10) DEFAULT 0 NOT NULL,
                 expires_at_ms NUMBER(19),
                 completed_at_ms NUMBER(19),
                 heartbeat_at_ms NUMBER(19),
                 result BLOB,
-                error CLOB,
+                error CLOB,{create_cancel_col}
                 created_at_ms NUMBER(19) NOT NULL,
                 updated_at_ms NUMBER(19) NOT NULL
             )
@@ -165,6 +176,7 @@ class _BaseOracleQueueStore(_BaseSqlQueueStore):
             f"ALTER TABLE {table_name} ADD (heartbeat_at_ms NUMBER(19))",
             f"ALTER TABLE {table_name} ADD (result BLOB)",
             f"ALTER TABLE {table_name} ADD (error CLOB)",
+            f"ALTER TABLE {table_name} ADD (metadata CLOB)",
             *cancel_request_ddl,
             f"CREATE INDEX {index_prefix}_claim ON {table_name} (queue, status, scheduled_at_ms, lease_until_ms)",
             f"CREATE INDEX {index_prefix}_stale ON {table_name} (status, lease_until_ms)",
@@ -214,6 +226,7 @@ class _BaseOracleQueueStore(_BaseSqlQueueStore):
             "scheduled_at_ms": entry.scheduled_at_ms,
             "lease_until_ms": entry.lease_until_ms,
             "headers": serialize_headers(entry.headers),
+            "metadata": serialize_metadata(entry.metadata),
             "priority": entry.priority,
             "expires_at_ms": entry.expires_at_ms,
             "completed_at_ms": entry.completed_at_ms,
@@ -281,22 +294,6 @@ class _BaseOracleQueueStore(_BaseSqlQueueStore):
             return f"{sql} RETURNING job_id INTO :out_job_id", params
         return f"{sql} RETURNING job_id, {self._cancel_request_column} INTO :out_job_id, :out_cancel", params
 
-    def _renewal_result(self, job_ids: Sequence[str], rows: Sequence[dict[str, Any]]) -> QueueHeartbeatResult:
-        flag = self._cancel_request_column.lower() if self._cancel_request_column is not None else None
-        touched: set[str] = set()
-        cancel_requested: set[str] = set()
-        for row in rows:
-            lowered = {k.lower(): v for k, v in row.items()}
-            job_id = str(lowered["job_id"])
-            touched.add(job_id)
-            if flag is not None and int(lowered.get(flag) or 0) != 0:
-                cancel_requested.add(job_id)
-        return QueueHeartbeatResult(
-            touched_job_ids=frozenset(touched),
-            missed_job_ids=frozenset(job_ids) - touched,
-            cancel_requested_job_ids=frozenset(cancel_requested),
-        )
-
     def _claim_select_sql(self, queues: Sequence[str], *, now_ms: int, limit: int) -> tuple[str, dict[str, Any]]:
         in_clause = ", ".join(f":q{i}" for i in range(len(queues)))
         params: dict[str, Any] = {f"q{i}": q for i, q in enumerate(queues)}
@@ -321,9 +318,10 @@ class _BaseOracleQueueStore(_BaseSqlQueueStore):
     ) -> tuple[str, dict[str, Any], dict[str, Any]]:
         lowered = {k.lower(): v for k, v in row.items()}
         next_attempt = int(lowered["attempt"]) + 1 if str(lowered["status"]) == "claimed" else int(lowered["attempt"])
+        cancel_clear = f", {self._cancel_request_column} = 0" if self._cancel_request_column is not None else ""
         sql = (
             f"UPDATE {self._table_name} SET status = 'claimed', worker_id = :worker_id, "
-            "lease_until_ms = :lease_until_ms, attempt = :next_attempt, updated_at_ms = :now_ms "
+            f"lease_until_ms = :lease_until_ms, attempt = :next_attempt{cancel_clear}, updated_at_ms = :now_ms "
             "WHERE job_id = :job_id"
         )
         params = {
@@ -363,6 +361,9 @@ class _BaseOracleQueueStore(_BaseSqlQueueStore):
         return sql, params
 
     def _reap_stale_sql(self) -> tuple[str, dict[str, int]]:
+        cancel_clear = (
+            f",\n            {self._cancel_request_column} = 0" if self._cancel_request_column is not None else ""
+        )
         sql = f"""
         UPDATE {self._table_name}
         SET status = CASE WHEN attempt >= max_attempts THEN 'dead_letter' ELSE 'ready' END,
@@ -372,7 +373,7 @@ class _BaseOracleQueueStore(_BaseSqlQueueStore):
                 ELSE last_error
             END,
             worker_id = NULL,
-            lease_until_ms = 0,
+            lease_until_ms = 0{cancel_clear},
             updated_at_ms = :now_ms
         WHERE status = 'claimed' AND lease_until_ms <= :now_ms
         """
@@ -426,7 +427,7 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, BaseSyncSqlQueueStore):
         lease_table_name: str | None = None,
         unique_keys_table_name: str | None = None,
         extra_columns: Sequence[QueueExtraColumn] = (),
-        cancel_request_column: str | None = None,
+        cancel_request_column: str | None = "cancel_requested",
     ) -> None:
         """Initialize the queue store with a synchronous Oracle driver.
 
@@ -438,7 +439,8 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, BaseSyncSqlQueueStore):
             unique_keys_table_name: Companion unique-keys table; defaults next to ``table_name``.
             extra_columns: Application-owned jobs-table columns written from ``QueueEntry.metadata`` on enqueue
                 and returned in ``QueueEntry.metadata`` on read. ``ensure_schema`` does not create them.
-            cancel_request_column: Flag column enabling ``request_cancel``; ``ensure_schema`` adds it when missing.
+            cancel_request_column: Flag column enabling ``request_cancel`` (defaults to ``"cancel_requested"``;
+                pass ``None`` to disable); ``ensure_schema`` adds it when missing.
         """
         self._init_store(
             driver,
@@ -511,10 +513,11 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, BaseSyncSqlQueueStore):
 
     def renew_claims(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> QueueHeartbeatResult:
         """Renew leases for (job_ids, worker_id) claims and report cancel-requested jobs in the same round trip."""
-        if not job_ids:
+        ids = normalize_job_ids(job_ids)
+        if not ids:
             return QueueHeartbeatResult()
-        rows = self._driver.select(*self._renew_claims_sql(job_ids, worker_id=worker_id, lease_seconds=lease_seconds))
-        return self._renewal_result(job_ids, rows)
+        rows = self._driver.select(*self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))
+        return self._renewal_result(ids, rows)
 
     def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
         """Atomically remove and return a dead-lettered queue entry by job_id."""
@@ -567,7 +570,7 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, BaseAsyncSqlQueueStore):
         lease_table_name: str | None = None,
         unique_keys_table_name: str | None = None,
         extra_columns: Sequence[QueueExtraColumn] = (),
-        cancel_request_column: str | None = None,
+        cancel_request_column: str | None = "cancel_requested",
     ) -> None:
         """Initialize the queue store with an asynchronous Oracle driver.
 
@@ -579,7 +582,8 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, BaseAsyncSqlQueueStore):
             unique_keys_table_name: Companion unique-keys table; defaults next to ``table_name``.
             extra_columns: Application-owned jobs-table columns written from ``QueueEntry.metadata`` on enqueue
                 and returned in ``QueueEntry.metadata`` on read. ``ensure_schema`` does not create them.
-            cancel_request_column: Flag column enabling ``request_cancel``; ``ensure_schema`` adds it when missing.
+            cancel_request_column: Flag column enabling ``request_cancel`` (defaults to ``"cancel_requested"``;
+                pass ``None`` to disable); ``ensure_schema`` adds it when missing.
         """
         self._init_store(
             driver,
@@ -654,12 +658,11 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, BaseAsyncSqlQueueStore):
         self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
     ) -> QueueHeartbeatResult:
         """Renew leases for (job_ids, worker_id) claims and report cancel-requested jobs in the same round trip."""
-        if not job_ids:
+        ids = normalize_job_ids(job_ids)
+        if not ids:
             return QueueHeartbeatResult()
-        rows = await self._driver.select(
-            *self._renew_claims_sql(job_ids, worker_id=worker_id, lease_seconds=lease_seconds)
-        )
-        return self._renewal_result(job_ids, rows)
+        rows = await self._driver.select(*self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))
+        return self._renewal_result(ids, rows)
 
     async def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
         """Atomically remove and return a dead-lettered queue entry by job_id."""
@@ -700,7 +703,7 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, BaseAsyncSqlQueueStore):
 
 _ENTRY_SELECT_COLUMNS = (
     "job_id, queue, task_name, payload, attempt, max_attempts, status, "
-    "lease_until_ms, scheduled_at_ms, headers, priority, expires_at_ms, "
+    "lease_until_ms, scheduled_at_ms, headers, metadata, priority, expires_at_ms, "
     "completed_at_ms, worker_id, heartbeat_at_ms, result, error, last_error"
 )
 
@@ -715,6 +718,7 @@ _INSERT_COLUMNS = (
     "scheduled_at_ms",
     "lease_until_ms",
     "headers",
+    "metadata",
     "priority",
     "expires_at_ms",
     "completed_at_ms",

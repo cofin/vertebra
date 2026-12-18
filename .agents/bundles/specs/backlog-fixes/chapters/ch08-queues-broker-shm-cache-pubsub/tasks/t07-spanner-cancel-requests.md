@@ -6,7 +6,7 @@ title: "Implement request_cancel and renew_claims across Spanner queue stores (#
 description: "Add cancel_requested schema column and SyncQueueCancelRequestCapable / AsyncQueueCancelRequestCapable support to SyncSpannerQueueStore and AsyncSpannerQueueStore."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: spanner-queue
     resource: "repo:src/py/vertebra/db/adapters/spanner/queue.py::SyncSpannerQueueStore"
@@ -41,6 +41,8 @@ tags:
   - spanner
   - cancel
   - issue-489
+completed_at: 2026-12-16T21:30:43Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

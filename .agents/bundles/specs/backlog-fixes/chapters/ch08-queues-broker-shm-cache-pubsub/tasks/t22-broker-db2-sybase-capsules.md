@@ -6,7 +6,7 @@ title: "Load Db2 and Sybase engine capsules in BrokerEngineDiscovery (#495)"
 description: "Add vertebra._db2 and vertebra._sybase to BrokerEngineDiscovery.ENGINE_MODULES and register db2 (15) and sybase/ase (16) dialect tags in transport."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -27,7 +27,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: broker-engines
     resource: "repo:src/py/vertebra/extensions/broker/engines.py::BrokerEngineDiscovery"
@@ -41,6 +41,8 @@ tags:
   - sybase
   - capsules
   - issue-495
+completed_at: 2026-12-16T21:17:55Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

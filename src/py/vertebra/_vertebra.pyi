@@ -1349,6 +1349,8 @@ class LeaseBroker:
         pool_size: int = 20,
         max_overflow: int = 10,
         stmt_capacity: int = 512,
+        max_partitions: int = 64,
+        max_tracked_segments: int | None = None,
     ) -> Self: ...
     @staticmethod
     def create_named(
@@ -1356,6 +1358,8 @@ class LeaseBroker:
         pool_size: int = 20,
         max_overflow: int = 10,
         stmt_capacity: int = 512,
+        max_partitions: int = 64,
+        max_tracked_segments: int | None = None,
     ) -> LeaseBroker: ...
     @staticmethod
     def open_named(
@@ -1363,6 +1367,7 @@ class LeaseBroker:
         pool_size: int | None = None,
         max_overflow: int | None = None,
         stmt_capacity: int | None = None,
+        max_partitions: int | None = None,
     ) -> LeaseBroker: ...
     @staticmethod
     def open_or_create_named(
@@ -1370,6 +1375,8 @@ class LeaseBroker:
         pool_size: int = 20,
         max_overflow: int = 10,
         stmt_capacity: int = 512,
+        max_partitions: int = 64,
+        max_tracked_segments: int | None = None,
     ) -> tuple[LeaseBroker, bool]: ...
     @staticmethod
     def probe_owner_pid(name: str) -> int | None: ...
@@ -1449,6 +1456,10 @@ class LeaseBroker:
     def max_overflow(self) -> int: ...
     @property
     def total_capacity(self) -> int: ...
+    @property
+    def max_partitions(self) -> int: ...
+    @staticmethod
+    def max_tracked_segments() -> int: ...
     @property
     def stmt_capacity(self) -> int: ...
     @property
@@ -1589,7 +1600,8 @@ class SharedQueue:
         cls,
         name: str,
         capacity: int = 4096,
-        slot_bytes: int = 4096,
+        slot_bytes: int = 8192,
+        spill_dir: str | None = None,
     ) -> Self: ...
     @property
     def name(self) -> str: ...
@@ -1597,6 +1609,8 @@ class SharedQueue:
     def capacity(self) -> int: ...
     @property
     def slot_bytes(self) -> int: ...
+    @property
+    def spill_dir(self) -> str | None: ...
     def push(self, payload: bytes) -> int: ...
     def pop(self) -> bytes | None: ...
     def put_record(self, task_id: str, data: bytes) -> bool: ...

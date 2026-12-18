@@ -13,7 +13,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use vertebra_core::bridge::SHM_PUBSUB_CHANNEL;
 use vertebra_core::broker::ShmLeaseTable;
-use vertebra_core::ipc::decode_pubsub_message;
+use vertebra_core::ipc::decode_shm_pubsub_channel_frame;
 
 use crate::sse::{SseEvent, SseHub};
 
@@ -633,8 +633,10 @@ impl PubSubBroker {
                 } else {
                     backoff = std::time::Duration::from_millis(1);
                     for frame in frames {
-                        if let Some((topic, payload, key)) = decode_pubsub_message(&frame.payload) {
-                            broker.pubsub_publish(topic, Bytes::copy_from_slice(payload), key);
+                        if let Some((topic, payload, key)) =
+                            decode_shm_pubsub_channel_frame(&frame.payload)
+                        {
+                            broker.pubsub_publish(&topic, Bytes::from(payload), key.as_deref());
                         }
                     }
                     if shutdown.is_cancelled() {

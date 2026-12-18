@@ -25,10 +25,12 @@ pub use statement_cache::{
 };
 
 pub const BROKER_MAGIC: u64 = u64::from_le_bytes(*b"VTBBRKR1");
-const BROKER_ABI_VERSION: u32 = 2;
+const BROKER_ABI_VERSION: u32 = 3;
 const MAX_BROKER_SLOTS: u32 = 4096;
 const MAX_STATEMENT_CAPACITY: u32 = 1 << 20;
 pub const MAX_POOL_PARTITIONS: usize = 64;
+pub const DEFAULT_POOL_PARTITIONS: u32 = MAX_POOL_PARTITIONS as u32;
+pub const MAX_CONFIGURABLE_PARTITIONS: u32 = 4096;
 const NO_PARTITION: u32 = u32::MAX;
 const PARTITION_EMPTY: u32 = 0;
 const PARTITION_INIT: u32 = 1;
@@ -286,7 +288,7 @@ pub fn monotonic_now_ns() -> u64 {
 #[cfg_attr(target_arch = "aarch64", repr(align(128)))]
 #[cfg_attr(not(target_arch = "aarch64"), repr(align(64)))]
 pub struct ShmLeaseHeader {
-    // Cache line 0 (64B): Immutable configuration
+    // Cache lines 0..1 (128B): Immutable configuration
     pub magic: u64,
     pub abi_version: u32,
     pub pool_size: u32,
@@ -295,24 +297,26 @@ pub struct ShmLeaseHeader {
     pub stmt_offset: u64,
     pub total_size: u64,
     pub channel_capacity: u32,
-    pub _pad0_reserved: u32,
+    pub max_partitions: u32,
     pub channel_offset: u64,
+    pub partition_offset: u64,
     /// Identity assigned when the region is initialized, unique per region across processes.
     pub region_id: u64,
+    pub _pad0: [u64; 7],
 
-    // Cache line 1 (64B): Active lease counter
+    // Cache line 2 (64B): Active lease counter
     pub active_leases: CacheLine<AtomicU32>,
 
-    // Cache line 2 (64B): Waiters counter
+    // Cache line 3 (64B): Waiters counter
     pub waiters: CacheLine<AtomicU32>,
 
-    // Cache line 3 (64B): Futex wake sequence
+    // Cache line 4 (64B): Futex wake sequence
     pub wake_seq: CacheLine<WaitWord>,
 
-    // Cache line 4 (64B): Round-robin acquisition cursor
+    // Cache line 5 (64B): Round-robin acquisition cursor
     pub rr_cursor: CacheLine<AtomicU32>,
 
-    // Cache line 5 (64B): Cumulative telemetry counters
+    // Cache line 6 (64B): Cumulative telemetry counters
     pub total_acquired: AtomicU64,
     pub total_released: AtomicU64,
     pub total_expired: AtomicU64,
@@ -322,17 +326,14 @@ pub struct ShmLeaseHeader {
     pub total_disposed: AtomicU64,
     pub _pad1: [u8; 8],
 
-    // Cache line 6 (64B): Partition directory count
+    // Cache line 7 (64B): Partition directory count
     pub partition_count: CacheLine<AtomicU32>,
-
-    // Cache lines 7..70 (4096B): Partition directory entries
-    pub partitions: [ShmPartitionEntry; MAX_POOL_PARTITIONS],
 }
 
 #[cfg(target_arch = "aarch64")]
-const _: () = assert!(std::mem::size_of::<ShmLeaseHeader>() == 4992);
+const _: () = assert!(std::mem::size_of::<ShmLeaseHeader>() == 896);
 #[cfg(not(target_arch = "aarch64"))]
-const _: () = assert!(std::mem::size_of::<ShmLeaseHeader>() == 4544);
+const _: () = assert!(std::mem::size_of::<ShmLeaseHeader>() == 512);
 const _: () = assert!(std::mem::align_of::<ShmLeaseHeader>() == crate::layout::CACHELINE_BYTES);
 
 #[repr(C, align(64))]

@@ -106,6 +106,46 @@ impl ShmLeaseTable {
                 )
                 .is_ok()
             {
+                let evicted_len = slot.payload_len.load(Ordering::Relaxed) as usize;
+                if evicted_len > 0 && evicted_len <= CHAN_MAX_PAYLOAD_BYTES {
+                    let mut evicted_payload = [0u8; CHAN_MAX_PAYLOAD_BYTES];
+                    for (i, chunk) in evicted_payload
+                        .as_chunks_mut::<8>()
+                        .0
+                        .iter_mut()
+                        .take(evicted_len.div_ceil(8))
+                        .enumerate()
+                    {
+                        *chunk = slot.payload_words[i].load(Ordering::Relaxed).to_ne_bytes();
+                    }
+                    let evicted_slice = &evicted_payload[..evicted_len];
+                    crate::ipc::unlink_shm_pubsub_overflow_frame(evicted_slice);
+                    #[cfg(unix)]
+                    {
+                        let evicted_ch_len = slot.channel_len.load(Ordering::Relaxed) as usize;
+                        if evicted_ch_len == crate::bridge::SHM_DISCOVERY_CHANNEL.len() {
+                            let mut ch_buf = [0u8; CHAN_MAX_NAME_BYTES];
+                            for (i, chunk) in ch_buf
+                                .as_chunks_mut::<8>()
+                                .0
+                                .iter_mut()
+                                .take(evicted_ch_len.div_ceil(8))
+                                .enumerate()
+                            {
+                                *chunk =
+                                    slot.channel_words[i].load(Ordering::Relaxed).to_ne_bytes();
+                            }
+                            if &ch_buf[..evicted_ch_len] == crate::bridge::SHM_DISCOVERY_CHANNEL
+                                && let Some(crate::bridge::ShmDiscoveryFrame::PublishOverflow {
+                                    shm_name,
+                                    ..
+                                }) = crate::bridge::decode_shm_discovery_event(evicted_slice)
+                            {
+                                let _ = crate::shm::shm_unlink_named(&shm_name);
+                            }
+                        }
+                    }
+                }
                 ch_hdr.total_dropped.fetch_add(1, Ordering::Relaxed);
                 claimed_idx = Some(oldest_idx);
             }
@@ -177,6 +217,13 @@ impl ShmLeaseTable {
         slot.state.store(CHAN_SLOT_READY, Ordering::Release);
         ch_hdr.total_published.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    /// Return the cumulative count of unread channel frames overwritten due to ring overflow.
+    pub fn channel_total_dropped(&self) -> u64 {
+        self.channel_header_and_slots().map_or(0, |(ch_hdr, _, _)| {
+            ch_hdr.total_dropped.load(Ordering::Acquire)
+        })
     }
 
     pub fn drain_channel(&self, channel: &[u8]) -> Vec<ChannelFrame> {

@@ -701,3 +701,120 @@ fn test_wait_for_wake_immediate_timeout_and_release_modes() {
     assert_ne!(w2.join().unwrap(), multi_seq);
     assert_eq!(table.stats().waiting_threads, 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn test_publish_channel_evicting_ready_slot_unlinks_overflow_frame() {
+    let req = ShmLeaseTable::required_size_with_statements(2, 0, 0);
+    let region = ShmRegion::create(req).unwrap();
+    let table = ShmLeaseTable::init_in_region_with_statements(region, 2, 0, 0).unwrap();
+
+    let payload = vec![b'x'; 1024];
+    let overflow_frame =
+        crate::ipc::encode_shm_pubsub_channel_frame("events", &payload, None).unwrap();
+    let (ovf_len, ovf_name) = crate::ipc::parse_shm_pubsub_overflow_frame(&overflow_frame).unwrap();
+    let ovf_name = ovf_name.to_owned();
+    assert!(ShmRegion::open_named(&ovf_name, ovf_len).is_ok());
+
+    assert!(table.publish_channel(crate::bridge::SHM_PUBSUB_CHANNEL, &overflow_frame, 1, None));
+    for seq in 2..=(DEFAULT_CHANNEL_CAPACITY as u64) {
+        let inline = crate::ipc::encode_shm_pubsub_channel_frame("events", b"ok", None).unwrap();
+        assert!(table.publish_channel(crate::bridge::SHM_PUBSUB_CHANNEL, &inline, seq, None));
+    }
+    assert!(ShmRegion::open_named(&ovf_name, ovf_len).is_ok());
+
+    let evictor = crate::ipc::encode_shm_pubsub_channel_frame("events", b"evict", None).unwrap();
+    assert!(table.publish_channel(
+        crate::bridge::SHM_PUBSUB_CHANNEL,
+        &evictor,
+        DEFAULT_CHANNEL_CAPACITY as u64 + 1,
+        None,
+    ));
+
+    assert!(ShmRegion::open_named(&ovf_name, ovf_len).is_err());
+    let drained = table.drain_channel(crate::bridge::SHM_PUBSUB_CHANNEL);
+    assert_eq!(drained.len(), DEFAULT_CHANNEL_CAPACITY as usize);
+    assert_eq!(
+        drained.last().unwrap().timestamp_ns,
+        DEFAULT_CHANNEL_CAPACITY as u64 + 1
+    );
+}
+
+#[test]
+fn test_attach_region_validates_partition_and_channel_offsets() {
+    let req = ShmLeaseTable::required_size_with_statements(2, 0, 8);
+    let align = std::mem::align_of::<ShmLeaseHeader>();
+    let mut backing = vec![0u8; req + align];
+    let raw_ptr = backing.as_mut_ptr();
+    let pad = (align - (raw_ptr as usize % align)) % align;
+    // SAFETY: `backing` has `req + align` bytes, so `raw_ptr.add(pad)` is `align`-aligned and spans `req` bytes.
+    let aligned_ptr = unsafe { raw_ptr.add(pad) };
+
+    // SAFETY: `aligned_ptr` points into `backing` and spans `req` valid bytes.
+    let init_region = unsafe { ShmRegion::from_raw(aligned_ptr, req) };
+    let table = ShmLeaseTable::init_in_region_with_statements(init_region, 2, 0, 8).unwrap();
+    drop(table);
+
+    // SAFETY: No `ShmLeaseTable` is alive; `aligned_ptr` holds an initialized `ShmLeaseHeader`.
+    let hdr = unsafe { &mut *(aligned_ptr as *mut ShmLeaseHeader) };
+    let orig_part_off = hdr.partition_offset;
+    let orig_chan_off = hdr.channel_offset;
+    let orig_chan_cap = hdr.channel_capacity;
+
+    hdr.partition_offset = orig_part_off - 8;
+    // SAFETY: `aligned_ptr` spans `req` valid bytes in `backing`.
+    let r1 = unsafe { ShmRegion::from_raw(aligned_ptr, req) };
+    assert_eq!(
+        ShmLeaseTable::attach_region(r1).err(),
+        Some(BrokerError::InvalidCapacity)
+    );
+
+    // SAFETY: No `ShmLeaseTable` is alive; `aligned_ptr` holds `ShmLeaseHeader`.
+    let hdr = unsafe { &mut *(aligned_ptr as *mut ShmLeaseHeader) };
+    hdr.partition_offset = orig_part_off + 64;
+    // SAFETY: `aligned_ptr` spans `req` valid bytes in `backing`.
+    let r2 = unsafe { ShmRegion::from_raw(aligned_ptr, req) };
+    assert_eq!(
+        ShmLeaseTable::attach_region(r2).err(),
+        Some(BrokerError::InvalidCapacity)
+    );
+
+    // SAFETY: No `ShmLeaseTable` is alive; `aligned_ptr` holds `ShmLeaseHeader`.
+    let hdr = unsafe { &mut *(aligned_ptr as *mut ShmLeaseHeader) };
+    hdr.partition_offset = orig_part_off;
+    hdr.channel_offset = orig_chan_off - 64;
+    // SAFETY: `aligned_ptr` spans `req` valid bytes in `backing`.
+    let r3 = unsafe { ShmRegion::from_raw(aligned_ptr, req) };
+    assert_eq!(
+        ShmLeaseTable::attach_region(r3).err(),
+        Some(BrokerError::InvalidCapacity)
+    );
+
+    // SAFETY: No `ShmLeaseTable` is alive; `aligned_ptr` holds `ShmLeaseHeader`.
+    let hdr = unsafe { &mut *(aligned_ptr as *mut ShmLeaseHeader) };
+    hdr.channel_offset = req as u64;
+    // SAFETY: `aligned_ptr` spans `req` valid bytes in `backing`.
+    let r4 = unsafe { ShmRegion::from_raw(aligned_ptr, req) };
+    assert_eq!(
+        ShmLeaseTable::attach_region(r4).err(),
+        Some(BrokerError::InvalidCapacity)
+    );
+
+    // SAFETY: No `ShmLeaseTable` is alive; `aligned_ptr` holds `ShmLeaseHeader`.
+    let hdr = unsafe { &mut *(aligned_ptr as *mut ShmLeaseHeader) };
+    hdr.channel_offset = orig_chan_off;
+    hdr.channel_capacity = 0;
+    // SAFETY: `aligned_ptr` spans `req` valid bytes in `backing`.
+    let r5 = unsafe { ShmRegion::from_raw(aligned_ptr, req) };
+    assert_eq!(
+        ShmLeaseTable::attach_region(r5).err(),
+        Some(BrokerError::InvalidCapacity)
+    );
+
+    // SAFETY: No `ShmLeaseTable` is alive; `aligned_ptr` holds `ShmLeaseHeader`.
+    let hdr = unsafe { &mut *(aligned_ptr as *mut ShmLeaseHeader) };
+    hdr.channel_capacity = orig_chan_cap;
+    // SAFETY: `aligned_ptr` spans `req` valid bytes in `backing`.
+    let r6 = unsafe { ShmRegion::from_raw(aligned_ptr, req) };
+    assert!(ShmLeaseTable::attach_region(r6).is_ok());
+}

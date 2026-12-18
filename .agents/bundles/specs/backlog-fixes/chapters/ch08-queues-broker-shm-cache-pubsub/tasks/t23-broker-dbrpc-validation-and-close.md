@@ -6,7 +6,7 @@ title: "Verify DBRPC lease_slot/lease_generation, emit DBRPCOp.CLOSE on stream c
 description: "Check lease_slot and lease_generation in decode_dbrpc_request, send DBRPCOp.CLOSE on _BaseBrokerStream close/aclose, and reject unknown dialects in transport."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: broker-dbrpc
     resource: "repo:src/py/vertebra/extensions/broker/dbrpc.py::decode_dbrpc_request"
@@ -45,6 +45,8 @@ tags:
   - streaming
   - bugfix
   - issue-549
+completed_at: 2026-12-16T21:22:35Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -100,3 +102,4 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Rejecting unknown dialects before `ShmStatementCache.lookup` prevents unrelated SQL statements from colliding under `dialect_tag = 0`.
+- **Rust capsule `DbRpcOp::Close` behavior**: All native Rust broker capsules (`vertebra-duckdb`, `vertebra-sqlite`, `vertebra-postgres`, `vertebra-mysql`, `vertebra-mssql`, `vertebra-oracle`, `vertebra-db2`, `vertebra-sybase`) currently implement `DbRpcOp::Close` by calling `self.close_pool(pool_id)` (removing the entire engine pool) rather than closing a single stream cursor. Consequently, calling `close()` or `aclose()` on a started native `SyncBrokerStream`/`AsyncBrokerStream` tears down `self._engine_pool_id` on the Rust side, so callers sharing one `pool_id` across multiple sequential streams cannot reuse that `pool_id` after closing a started stream until Rust capsules scope `DbRpcOp::Close` to a cursor/request rather than the whole pool.

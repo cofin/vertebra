@@ -3,10 +3,12 @@
 import collections
 import time
 import uuid
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import msgspec
 
+from vertebra.db.driver.capabilities import QueueHeartbeatResult
 from vertebra.framework.queues.base import (
     TERMINAL_STATUSES,
     CronLease,
@@ -18,8 +20,6 @@ from vertebra.framework.queues.base import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from vertebra.framework.queues.base import TaskLane
 
 __all__ = ("MemoryQueueBackend",)
@@ -29,6 +29,7 @@ class MemoryQueueBackend:
     """In-memory reference QueueBackend implementation supporting visibility timeout, introspection, and DLQ."""
 
     __slots__ = (
+        "_cancel_requested",
         "_config",
         "_dlq",
         "_idempotency_envelopes",
@@ -58,40 +59,45 @@ class MemoryQueueBackend:
         self._leases: dict[str, CronLease] = {}
         self._records: dict[str, TaskRecord] = {}
         self._results: dict[str, TaskResultRecord] = {}
+        self._cancel_requested: set[str] = set()
 
     def enqueue_sync(self, envelope: TaskEnvelope) -> TaskEnvelope:
         """Synchronously enqueue an envelope into scheduled storage or active lane deque."""
-        if envelope.idempotency_key:
-            if envelope.idempotency_key in self._idempotency_keys:
-                return self._idempotency_envelopes.get(envelope.idempotency_key, envelope)
-            self._idempotency_keys.add(envelope.idempotency_key)
-            self._idempotency_envelopes[envelope.idempotency_key] = envelope
+        if envelope.idempotency_key and envelope.idempotency_key in self._idempotency_keys:
+            return self._idempotency_envelopes.get(envelope.idempotency_key, envelope)
+        stored_envelope = (
+            msgspec.structs.replace(envelope, metadata=dict(envelope.metadata)) if envelope.metadata else envelope
+        )
+        if stored_envelope.idempotency_key:
+            self._idempotency_keys.add(stored_envelope.idempotency_key)
+            self._idempotency_envelopes[stored_envelope.idempotency_key] = stored_envelope
 
         now = time.time()
-        is_scheduled = envelope.scheduled_at is not None and envelope.scheduled_at > now
+        is_scheduled = stored_envelope.scheduled_at is not None and stored_envelope.scheduled_at > now
         if is_scheduled:
-            self._scheduled.append(envelope)
+            self._scheduled.append(stored_envelope)
             self._scheduled.sort(key=lambda env: env.scheduled_at or 0.0)
         else:
-            lane = envelope.lane if envelope.lane in self._lanes else self._config.default_lane
-            self._insert_lane_envelope(lane, envelope)
+            lane = stored_envelope.lane if stored_envelope.lane in self._lanes else self._config.default_lane
+            self._insert_lane_envelope(lane, stored_envelope)
 
-        self._records[envelope.task_id] = TaskRecord(
-            task_id=envelope.task_id,
-            task_name=envelope.task_name,
+        self._records[stored_envelope.task_id] = TaskRecord(
+            task_id=stored_envelope.task_id,
+            task_name=stored_envelope.task_name,
             status="scheduled" if is_scheduled else "ready",
-            lane=envelope.lane,
-            queue=envelope.queue,
-            priority=envelope.priority,
-            attempt=envelope.attempt,
-            max_retries=envelope.max_retries,
-            enqueued_at=envelope.enqueued_at or now,
-            scheduled_at=envelope.scheduled_at,
-            expires_at=envelope.expires_at,
-            idempotency_key=envelope.idempotency_key,
-            envelope=envelope,
+            lane=stored_envelope.lane,
+            queue=stored_envelope.queue,
+            priority=stored_envelope.priority,
+            attempt=stored_envelope.attempt,
+            max_retries=stored_envelope.max_retries,
+            enqueued_at=stored_envelope.enqueued_at or now,
+            scheduled_at=stored_envelope.scheduled_at,
+            expires_at=stored_envelope.expires_at,
+            idempotency_key=stored_envelope.idempotency_key,
+            envelope=stored_envelope,
+            metadata=dict(stored_envelope.metadata),
         )
-        return envelope
+        return stored_envelope
 
     async def enqueue(self, envelope: TaskEnvelope) -> TaskEnvelope:
         """Enqueue an envelope into scheduled storage or active lane deque."""
@@ -122,6 +128,7 @@ class MemoryQueueBackend:
             if len(claimed) >= batch_size:
                 break
             env, _ = self._in_flight.pop(handle)
+            self._cancel_requested.discard(env.task_id)
             new_handle = uuid.uuid4().hex
             reclaimed_env = msgspec.structs.replace(
                 env,
@@ -138,6 +145,7 @@ class MemoryQueueBackend:
                 attempt=reclaimed_env.attempt,
                 worker_id=self._config.consumer_name,
                 envelope=reclaimed_env,
+                metadata=dict(reclaimed_env.metadata),
             )
             claimed.append(reclaimed_env)
 
@@ -164,6 +172,7 @@ class MemoryQueueBackend:
                     attempt=active_env.attempt,
                     worker_id=self._config.consumer_name,
                     envelope=active_env,
+                    metadata=dict(active_env.metadata),
                 )
                 claimed.append(active_env)
 
@@ -175,6 +184,7 @@ class MemoryQueueBackend:
             return False
         removed = self._in_flight.pop(envelope.receipt_handle, None) is not None
         if removed:
+            self._cancel_requested.discard(envelope.task_id)
             self._update_record(
                 envelope.task_id,
                 status="completed",
@@ -182,6 +192,61 @@ class MemoryQueueBackend:
                 worker_id=None,
             )
         return removed
+
+    async def heartbeat(
+        self,
+        envelope_or_ids: TaskEnvelope | Sequence[str],
+        *,
+        lease_seconds: float | None = None,
+    ) -> QueueHeartbeatResult:
+        """Extend visibility leases for active in-flight handles and report cancel requests."""
+        ttl = self._config.visibility_timeout_seconds if lease_seconds is None else lease_seconds
+        new_locked_until = time.time() + ttl
+        if isinstance(envelope_or_ids, TaskEnvelope):
+            handle = envelope_or_ids.receipt_handle
+            entry = self._in_flight.get(handle) if handle else None
+            if entry is not None and entry[0].task_id == envelope_or_ids.task_id:
+                assert handle is not None
+                self._in_flight[handle] = (entry[0], new_locked_until)
+                cancelled = (
+                    frozenset({envelope_or_ids.task_id})
+                    if envelope_or_ids.task_id in self._cancel_requested
+                    else frozenset()
+                )
+                return QueueHeartbeatResult(
+                    touched_job_ids=frozenset({envelope_or_ids.task_id}),
+                    cancel_requested_job_ids=cancelled,
+                )
+            return QueueHeartbeatResult(missed_job_ids=frozenset({envelope_or_ids.task_id}))
+
+        by_task_id = {env.task_id: (handle, env) for handle, (env, _) in self._in_flight.items()}
+        touched: set[str] = set()
+        missed: set[str] = set()
+        cancel_requested: set[str] = set()
+        for task_id in envelope_or_ids:
+            if not task_id:
+                continue
+            found = by_task_id.get(task_id)
+            if found is not None:
+                handle, env = found
+                self._in_flight[handle] = (env, new_locked_until)
+                touched.add(task_id)
+                if task_id in self._cancel_requested:
+                    cancel_requested.add(task_id)
+            else:
+                missed.add(task_id)
+        return QueueHeartbeatResult(
+            touched_job_ids=frozenset(touched),
+            missed_job_ids=frozenset(missed),
+            cancel_requested_job_ids=frozenset(cancel_requested),
+        )
+
+    async def request_cancel(self, task_id: str) -> bool:
+        """Flag an active in-flight task as cancel-requested without clearing its lease."""
+        if any(env.task_id == task_id for env, _ in self._in_flight.values()):
+            self._cancel_requested.add(task_id)
+            return True
+        return False
 
     async def release(
         self,
@@ -192,6 +257,7 @@ class MemoryQueueBackend:
         """Release an in-flight task back to ready or scheduled status without incrementing attempt."""
         if not envelope.receipt_handle or self._in_flight.pop(envelope.receipt_handle, None) is None:
             return False
+        self._cancel_requested.discard(envelope.task_id)
         now = time.time()
         has_delay = delay_seconds is not None and delay_seconds > 0
         released_env = msgspec.structs.replace(
@@ -211,6 +277,7 @@ class MemoryQueueBackend:
             scheduled_at=released_env.scheduled_at,
             worker_id=None,
             envelope=released_env,
+            metadata=dict(released_env.metadata),
         )
         return True
 
@@ -225,6 +292,7 @@ class MemoryQueueBackend:
         """Negatively acknowledge task, routing to DLQ when exhausted or re-enqueuing for retry."""
         if not envelope.receipt_handle or self._in_flight.pop(envelope.receipt_handle, None) is None:
             return None
+        self._cancel_requested.discard(envelope.task_id)
 
         err_type = type(error).__name__ if isinstance(error, Exception) else "TaskExecutionError"
         err_msg = str(error)
@@ -273,6 +341,7 @@ class MemoryQueueBackend:
             error=formatted_err,
             worker_id=None,
             envelope=rescheduled_env,
+            metadata=dict(rescheduled_env.metadata),
         )
         return None
 
@@ -327,6 +396,7 @@ class MemoryQueueBackend:
             error=None,
             worker_id=None,
             envelope=replayed_env,
+            metadata=dict(replayed_env.metadata),
         )
         return replayed_env
 
@@ -419,6 +489,7 @@ class MemoryQueueBackend:
             for handle, (env, _) in list(self._in_flight.items()):
                 if env.task_id == task_id:
                     self._in_flight.pop(handle, None)
+                    self._cancel_requested.add(task_id)
                     self._update_record(task_id, status="cancelled", completed_at=now, worker_id=None)
                     return True
 
@@ -434,6 +505,7 @@ class MemoryQueueBackend:
             return None
         if rec.status not in {"dead_letter", "failed", "cancelled", "expired"}:
             return None
+        self._cancel_requested.discard(task_id)
         replayed_env = msgspec.structs.replace(
             rec.envelope,
             attempt=1,
@@ -452,6 +524,7 @@ class MemoryQueueBackend:
             error=None,
             worker_id=None,
             envelope=replayed_env,
+            metadata=dict(replayed_env.metadata),
         )
         return replayed_env
 
@@ -476,6 +549,7 @@ class MemoryQueueBackend:
         for rec in candidates:
             self._records.pop(rec.task_id, None)
             self._results.pop(rec.task_id, None)
+            self._cancel_requested.discard(rec.task_id)
             purged_ids.add(rec.task_id)
 
         for dlq_id, entry in list(self._dlq.items()):
@@ -593,6 +667,7 @@ class MemoryQueueBackend:
         self._leases.clear()
         self._records.clear()
         self._results.clear()
+        self._cancel_requested.clear()
 
     def _insert_lane_envelope(self, lane: "TaskLane", envelope: TaskEnvelope) -> None:
         lane_queue = self._lanes[lane]

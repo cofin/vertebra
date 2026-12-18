@@ -1,14 +1,17 @@
 """Shared RESP3 Streams and Lua script queue backend and durable queue store primitives."""
 
+import inspect
 import logging
 import time
 import urllib.parse
 import uuid
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast, runtime_checkable
 
 import msgspec
 
 from vertebra._vertebra import DatabaseError
+from vertebra.db.driver.capabilities import QueueHeartbeatResult
 from vertebra.db.driver.resp_queue import (
     AsyncRESPQueueStore,
     RESPQueueStoreBase,
@@ -30,7 +33,7 @@ from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Mapping
 
 __all__ = (
     "REDIS_QUEUE_DIALECT",
@@ -471,6 +474,129 @@ class RESPStreamQueueBackend:
         if int(acked or 0) <= 0:
             return False
         await self._client.xdel(stream_key, envelope.receipt_handle)
+        await self._clear_cancel_marker(envelope.task_id)
+        return True
+
+    async def release(
+        self,
+        envelope: TaskEnvelope,
+        *,
+        delay_seconds: float | None = None,
+    ) -> bool:
+        """Release a claimed stream entry back to ready or scheduled status without incrementing attempt."""
+        if not envelope.receipt_handle:
+            return False
+        consumer_group = getattr(self._config, "consumer_group", "vertebra-workers")
+        stream_key = f"{self._prefix}:lane:{envelope.lane}"
+        acked = await self._client.xack(
+            stream_key,
+            consumer_group,
+            envelope.receipt_handle,
+        )
+        if int(acked or 0) <= 0:
+            return False
+        await self._client.xdel(stream_key, envelope.receipt_handle)
+        await self._clear_cancel_marker(envelope.task_id)
+        now = time.time()
+        has_delay = delay_seconds is not None and delay_seconds > 0.0
+        sched_at = now + delay_seconds if has_delay and delay_seconds is not None else None
+        released_env = msgspec.structs.replace(
+            envelope,
+            scheduled_at=sched_at,
+            receipt_handle=None,
+        )
+        await self.enqueue(released_env)
+        return True
+
+    async def heartbeat(
+        self,
+        envelope_or_ids: TaskEnvelope | Sequence[str],
+        *,
+        lease_seconds: float | None = None,
+    ) -> QueueHeartbeatResult:
+        """Check active stream entries and cancel markers, returning a ``QueueHeartbeatResult``."""
+        if isinstance(envelope_or_ids, TaskEnvelope):
+            task_ids: tuple[str, ...] = (envelope_or_ids.task_id,)
+        elif isinstance(envelope_or_ids, str):
+            task_ids = (envelope_or_ids,)
+        else:
+            task_ids = tuple(dict.fromkeys(str(tid) for tid in envelope_or_ids if tid))
+        if not task_ids:
+            return QueueHeartbeatResult()
+
+        store = getattr(self._config, "store", None)
+        if isinstance(store, RESPQueueStoreBase):
+            renew_fn: Callable[..., Any] | None = getattr(store, "renew_claims", None)
+            if callable(renew_fn):
+                effective_lease = (
+                    lease_seconds
+                    if lease_seconds is not None
+                    else float(getattr(self._config, "visibility_timeout_seconds", 60.0))
+                )
+                res = renew_fn(task_ids, worker_id=self._claim_id, lease_seconds=effective_lease)
+                if inspect.isawaitable(res):
+                    return cast("QueueHeartbeatResult", await res)
+                return cast("QueueHeartbeatResult", res)
+
+        del lease_seconds
+        active_ids: set[str] = set()
+        default_lane = str(getattr(self._config, "default_lane", "io"))
+        for lane in dict.fromkeys(("cpu", "io", "agent", default_lane)):
+            stream_key = f"{self._prefix}:lane:{lane}"
+            for entry_id, fields in await self._client.xrange(stream_key, count=10_000):
+                env = self._decode_envelope(fields, entry_id)
+                active_ids.add(env.task_id)
+
+        touched: set[str] = set()
+        missed: set[str] = set()
+        cancel_requested: set[str] = set()
+        for tid in task_ids:
+            raw_marker = await self._client.get(self._cancel_key(tid))
+            marker_str = (
+                (raw_marker.decode("utf-8") if isinstance(raw_marker, bytes) else str(raw_marker))
+                if raw_marker is not None
+                else ""
+            )
+            is_cancelled = bool(marker_str and marker_str != "0")
+            if tid in active_ids:
+                touched.add(tid)
+                if is_cancelled:
+                    cancel_requested.add(tid)
+            else:
+                missed.add(tid)
+                if is_cancelled:
+                    cancel_requested.add(tid)
+        return QueueHeartbeatResult(
+            touched_job_ids=frozenset(touched),
+            missed_job_ids=frozenset(missed),
+            cancel_requested_job_ids=frozenset(cancel_requested),
+        )
+
+    async def request_cancel(self, task_id: str) -> bool:
+        """Flag an active task with a short-TTL cancel marker in RESP or forward to bound store."""
+        store = getattr(self._config, "store", None)
+        if isinstance(store, RESPQueueStoreBase):
+            req_fn: Callable[..., Any] | None = getattr(store, "request_cancel", None)
+            if callable(req_fn):
+                res = req_fn(task_id)
+                return bool(await res if inspect.isawaitable(res) else res)
+        if not task_id:
+            return False
+        default_lane = str(getattr(self._config, "default_lane", "io"))
+        found = False
+        for lane in dict.fromkeys(("cpu", "io", "agent", default_lane)):
+            stream_key = f"{self._prefix}:lane:{lane}"
+            for entry_id, fields in await self._client.xrange(stream_key, count=10_000):
+                env = self._decode_envelope(fields, entry_id)
+                if env.task_id == task_id:
+                    found = True
+                    break
+            if found:
+                break
+        if not found:
+            return False
+        ttl_seconds = max(60.0, float(getattr(self._config, "visibility_timeout_seconds", 60.0)) * 2.0)
+        await self._client.set(self._cancel_key(task_id), "1", px=max(1, int(ttl_seconds * 1000)))
         return True
 
     async def nack(
@@ -493,6 +619,7 @@ class RESPStreamQueueBackend:
             if int(acked or 0) <= 0:
                 return None
             await self._client.xdel(stream_key, envelope.receipt_handle)
+        await self._clear_cancel_marker(envelope.task_id)
 
         err_type = type(error).__name__ if isinstance(error, Exception) else "TaskExecutionError"
         err_msg = str(error)
@@ -650,6 +777,7 @@ class RESPStreamQueueBackend:
                     idempotency_key=env.idempotency_key,
                     error=f"{entry.error_type}: {entry.error_message}",
                     envelope=env,
+                    metadata=dict(env.metadata),
                 )
         for lane in ("cpu", "io", "agent"):
             stream_key = f"{self._prefix}:lane:{lane}"
@@ -671,6 +799,7 @@ class RESPStreamQueueBackend:
                         expires_at=env.expires_at,
                         idempotency_key=env.idempotency_key,
                         envelope=env,
+                        metadata=dict(env.metadata),
                     )
         if result_rec is not None:
             return TaskRecord(
@@ -716,6 +845,7 @@ class RESPStreamQueueBackend:
                             expires_at=env.expires_at,
                             idempotency_key=env.idempotency_key,
                             envelope=env,
+                            metadata=dict(env.metadata),
                         )
                     )
         if status in (None, "dead_letter"):
@@ -738,6 +868,7 @@ class RESPStreamQueueBackend:
                         idempotency_key=env.idempotency_key,
                         error=f"{dlq_entry.error_type}: {dlq_entry.error_message}",
                         envelope=env,
+                        metadata=dict(env.metadata),
                     )
                 )
         filtered: list[TaskRecord] = []
@@ -770,12 +901,14 @@ class RESPStreamQueueBackend:
     async def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
         """Cancel a queued task in a lane stream and record cancelled result metadata."""
         consumer_group = getattr(self._config, "consumer_group", "vertebra-workers")
-        for lane in ("cpu", "io", "agent"):
+        default_lane = str(getattr(self._config, "default_lane", "io"))
+        for lane in dict.fromkeys(("cpu", "io", "agent", default_lane)):
             stream_key = f"{self._prefix}:lane:{lane}"
             for entry_id, fields in await self._client.xrange(stream_key, count=10_000):
                 env = self._decode_envelope(fields, entry_id)
                 if env.task_id == task_id:
                     if include_running:
+                        await self.request_cancel(task_id)
                         await self._client.xack(stream_key, consumer_group, entry_id)
                     await self._client.xdel(stream_key, entry_id)
                     await self.astore_result(
@@ -867,6 +1000,19 @@ class RESPStreamQueueBackend:
         await self._client.aclose()
         if self._sync_client is not None:
             self._sync_client.close()
+
+    def _cancel_key(self, task_id: str) -> str:
+        return f"{self._prefix}:cancel:{task_id}"
+
+    async def _clear_cancel_marker(self, task_id: str) -> None:
+        cancel_key = self._cancel_key(task_id)
+        delete_fn: Callable[..., Any] | None = getattr(self._client, "delete", None)
+        if callable(delete_fn):
+            await delete_fn(cancel_key)
+            return
+        result = await self._client.eval("return redis.call('DEL', KEYS[1])", 1, cancel_key)
+        if result is None:
+            await self._client.set(cancel_key, "", px=1)
 
     def _get_sync_client(self) -> SyncRESPStreamClient:
         if self._sync_client is not None:

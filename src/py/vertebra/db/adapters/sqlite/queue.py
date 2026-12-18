@@ -21,10 +21,12 @@ from vertebra.db.driver.sql_queue import (
     _BaseSqlQueueStore,
     normalize_job_ids,
     parse_headers,
+    parse_metadata,
     parse_table_identifier,
     resolve_companion_table,
     row_to_queue_entry,
     serialize_headers,
+    serialize_metadata,
     to_optional_bytes,
     to_optional_int,
     validate_positive_limit,
@@ -180,6 +182,15 @@ class _BaseSQLiteQueueStore(_BaseSqlQueueStore):
             events_table_name, "events_table_name", schema, "vertebra_queue_events"
         )
 
+    def _pragma_table_info_sql(self) -> str:
+        schema, bare_table = parse_table_identifier(self._table_name, "table_name")
+        if schema is not None:
+            return f"PRAGMA {schema}.table_info({bare_table})"
+        return f"PRAGMA table_info({bare_table})"
+
+    def _add_metadata_column_sql(self) -> str:
+        return f"ALTER TABLE {self._table_name} ADD COLUMN metadata TEXT"
+
     def _schema_script(self) -> str:
         busy_timeout = max(int(getattr(self._driver.config, "busy_timeout_ms", 5000)), 5000)
         wal_enabled = not bool(self._driver.is_in_memory)
@@ -200,6 +211,7 @@ class _BaseSQLiteQueueStore(_BaseSqlQueueStore):
         idem_key = entry.headers.get("idempotency_key") or entry.headers.get("key")
         status = "scheduled" if entry.scheduled_at_ms is not None and entry.scheduled_at_ms > now_ms else "ready"
         headers_json = serialize_headers(entry.headers)
+        metadata_json = serialize_metadata(entry.metadata)
         row_values = (
             jid,
             lane,
@@ -219,6 +231,7 @@ class _BaseSQLiteQueueStore(_BaseSqlQueueStore):
             entry.result,
             entry.error,
             headers_json,
+            metadata_json,
             0,
             now_ms,
             now_ms,
@@ -230,9 +243,9 @@ class _BaseSQLiteQueueStore(_BaseSqlQueueStore):
                 task_id, lane, queue, task_name, priority, status, payload,
                 idempotency_key, attempt, max_retries, scheduled_at_ms,
                 expires_at_ms, lease_until_ms, worker_id, heartbeat_at_ms,
-                result, error, headers, cancel_requested,
+                result, error, headers, metadata, cancel_requested,
                 created_at_ms, updated_at_ms, completed_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """
             return None, [("execute", sql, row_values)]
         check_res_sql = (
@@ -250,10 +263,10 @@ class _BaseSQLiteQueueStore(_BaseSqlQueueStore):
             task_id, lane, queue, task_name, priority, status, payload,
             idempotency_key, attempt, max_retries, scheduled_at_ms,
             expires_at_ms, lease_until_ms, worker_id, heartbeat_at_ms,
-            result, error, headers, cancel_requested,
+            result, error, headers, metadata, cancel_requested,
             created_at_ms, updated_at_ms, completed_at_ms
         )
-        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         WHERE NOT EXISTS (
             SELECT 1 FROM {self._unique_keys_table_name}
             WHERE unique_key = ? AND task_id != '' AND task_id != ?
@@ -887,6 +900,8 @@ class SyncSQLiteQueueStore(
     def ensure_schema(self) -> None:
         """Apply WAL and busy_timeout pragmas and idempotently create queue tables and indexes."""
         self._driver.execute_script(self._schema_script())
+        if not _has_column(self._driver.select(self._pragma_table_info_sql()), "metadata"):
+            self._driver.execute(self._add_metadata_column_sql())
 
     def enqueue(self, entry: QueueEntry) -> str:
         """Enqueue a single job entry, deduplicating by idempotency key when active."""
@@ -1204,6 +1219,8 @@ class AsyncSQLiteQueueStore(
     async def ensure_schema(self) -> None:
         """Apply WAL and busy_timeout pragmas and idempotently create queue tables and indexes."""
         await self._driver.execute_script(self._schema_script())
+        if not _has_column(await self._driver.select(self._pragma_table_info_sql()), "metadata"):
+            await self._driver.execute(self._add_metadata_column_sql())
 
     async def enqueue(self, entry: QueueEntry) -> str:
         """Enqueue a single job entry, deduplicating by idempotency key when active."""
@@ -1496,7 +1513,7 @@ class AsyncSQLiteQueueStore(
 
 _ENTRY_SELECT_COLUMNS = (
     "task_id, lane, queue, task_name, payload, attempt, max_retries, "
-    "lease_until_ms, scheduled_at_ms, headers, priority, expires_at_ms, "
+    "lease_until_ms, scheduled_at_ms, headers, metadata, priority, expires_at_ms, "
     "completed_at_ms, worker_id, heartbeat_at_ms, result, error, created_at_ms"
 )
 
@@ -1505,11 +1522,16 @@ _JOINED_ENTRY_SELECT_COLUMNS = ", ".join(f"j.{name}" for name in _ENTRY_SELECT_C
 _FULL_TASK_COLUMNS = (
     "task_id, lane, queue, task_name, priority, status, payload, idempotency_key, "
     "attempt, max_retries, scheduled_at_ms, expires_at_ms, lease_until_ms, "
-    "worker_id, heartbeat_at_ms, result, error, headers, cancel_requested, "
+    "worker_id, heartbeat_at_ms, result, error, headers, metadata, cancel_requested, "
     "created_at_ms, updated_at_ms, completed_at_ms"
 )
 
 _STANDARD_STATUSES = ("ready", "scheduled", "claimed", "completed", "dead_letter", "cancelled", "expired")
+
+
+def _has_column(rows: Sequence[Mapping[str, Any]], column_name: str) -> bool:
+    """Return True when PRAGMA table_info rows already contain column_name."""
+    return any(str(row.get("name") or "") == column_name for row in rows)
 
 
 def _placeholders(count: int) -> str:
@@ -1605,6 +1627,7 @@ def _normalize_task_row(row: dict[str, Any]) -> dict[str, Any]:
         "result": to_optional_bytes(row.get("result")),
         "error": str(row["error"]) if row.get("error") is not None else None,
         "headers": parse_headers(row.get("headers")),
+        "metadata": parse_metadata(row.get("metadata")),
         "cancel_requested": bool(row.get("cancel_requested")),
         "created_at_ms": int(row["created_at_ms"]),
         "updated_at_ms": int(row["updated_at_ms"]),
@@ -1683,6 +1706,7 @@ def _build_schema_ddl(
         result BLOB,
         error TEXT,
         headers TEXT,
+        metadata TEXT,
         cancel_requested INTEGER NOT NULL DEFAULT 0,
         created_at_ms INTEGER NOT NULL,
         updated_at_ms INTEGER NOT NULL,

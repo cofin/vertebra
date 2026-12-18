@@ -5,8 +5,9 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import pytest
 from litestar_queues import QueueConfig as LitestarQueueConfig
@@ -21,6 +22,7 @@ from tests.unit.framework._queue_doubles import (
     StatefulAsyncQueueStore,
     create_backend_by_url,
 )
+from vertebra.db.driver.capabilities import QueueHeartbeatResult
 from vertebra.extensions.django.management.commands.vertebra_worker import (
     Command as DjangoVertebraWorkerCommand,
 )
@@ -50,7 +52,9 @@ from vertebra.framework.queues import (
     queue_lifespan,
     task,
 )
+from vertebra.framework.queues.backends.sqlite import SQLiteQueueBackend
 from vertebra.framework.queues.base import DeadLetterEntry
+from vertebra.framework.queues.runner import _detect_heartbeat_claim_loss
 from vertebra.framework.queues.scheduler import CronScheduler
 from vertebra.server.lanes import LaneConfig, WorkerRunner
 from vertebra.server.platform import LameDuckController
@@ -1251,3 +1255,140 @@ async def test_queue_service_cancellation_releases_claim_and_marks_outcome_cance
     assert len(reclaimed) == 1
     assert reclaimed[0].task_id == claimed.task_id
     assert reclaimed[0].attempt == 1
+
+
+@pytest.mark.anyio
+async def test_worker_runner_cancels_running_task_on_store_request_cancel(tmp_path: Path) -> None:
+    """Verify WorkerRunner observes store.request_cancel via renew_claims and cancels the running task."""
+    backend = SQLiteQueueBackend(dsn=f"sqlite:///{tmp_path / 'runner_cancel.db'}", auto_create_schema=True)
+    queue_service = QueueService(backend=backend)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    @task(lane="io")
+    async def long_running_job() -> str:
+        started.set()
+        try:
+            await asyncio.sleep(10.0)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return "done"
+
+    queue_service.register(long_running_job)
+    runner = WorkerRunner(
+        lanes=(LaneConfig(queue_name="io", concurrency=1),),
+        queue_service=queue_service,
+        heartbeat_interval_seconds=0.02,
+    )
+    try:
+        env = await queue_service.enqueue("long_running_job")
+        runner_task = runner.submit("io", lambda: runner.process_once())
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        store = await backend._ensure_ready()
+        assert await store.request_cancel(env.task_id) is True
+
+        await asyncio.wait_for(cancelled.wait(), timeout=2.0)
+        await runner.stop()
+        with pytest.raises(asyncio.CancelledError):
+            await runner_task
+
+        task_row = await backend.get_task(env.task_id)
+        assert task_row is not None
+        assert task_row["status"] == "cancelled"
+    finally:
+        await runner.stop()
+        await backend.close()
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (True, (False, "")),
+        (False, (True, "Worker lost visibility claim")),
+        (1, (False, "")),
+        (0, (True, "Worker lost visibility claim")),
+        (QueueHeartbeatResult(touched_job_ids=frozenset({"t-1"})), (False, "")),
+        (QueueHeartbeatResult(missed_job_ids=frozenset({"t-1"})), (True, "Worker lost visibility claim")),
+        (
+            QueueHeartbeatResult(touched_job_ids=frozenset({"t-1"}), cancel_requested_job_ids=frozenset({"t-1"})),
+            (True, "Cancellation requested by backend"),
+        ),
+    ],
+)
+def test_detect_heartbeat_claim_loss_handles_all_return_shapes(
+    result: Any,
+    expected: tuple[bool, str],
+) -> None:
+    """Verify _detect_heartbeat_claim_loss normalizes bool, int, and QueueHeartbeatResult outcomes."""
+    assert _detect_heartbeat_claim_loss(result, "t-1") == expected
+
+
+@pytest.mark.anyio
+async def test_worker_runner_prefers_store_renew_claims_over_heartbeat() -> None:
+    """Verify WorkerRunner prefers store.renew_claims over store.heartbeat when both are present."""
+    renew_calls: list[tuple[Sequence[str], str, float]] = []
+    heartbeat_calls: list[tuple[Sequence[str], str, float]] = []
+
+    class _DualHeartbeatStore(StatefulAsyncQueueStore):
+        async def heartbeat(
+            self,
+            job_ids: Sequence[str],
+            *,
+            worker_id: str,
+            lease_seconds: float,
+        ) -> int:
+            heartbeat_calls.append((tuple(job_ids), worker_id, lease_seconds))
+            return len(job_ids)
+
+        async def renew_claims(
+            self,
+            job_ids: Sequence[str],
+            *,
+            worker_id: str,
+            lease_seconds: float,
+        ) -> QueueHeartbeatResult:
+            renew_calls.append((tuple(job_ids), worker_id, lease_seconds))
+            return QueueHeartbeatResult(
+                touched_job_ids=frozenset(job_ids),
+                cancel_requested_job_ids=frozenset(job_ids),
+            )
+
+    store = _DualHeartbeatStore()
+    backend = PostgreSQLQueueBackend(store=cast("Any", store))
+    queue_service = QueueService(backend=backend)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    @task(lane="io")
+    async def wait_for_cancel() -> str:
+        started.set()
+        try:
+            await asyncio.sleep(10.0)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return "done"
+
+    queue_service.register(wait_for_cancel)
+    runner = WorkerRunner(
+        lanes=(LaneConfig(queue_name="io", concurrency=1),),
+        queue_service=queue_service,
+        heartbeat_interval_seconds=0.02,
+    )
+    try:
+        env = await queue_service.enqueue("wait_for_cancel")
+        runner_task = runner.submit("io", lambda: runner.process_once())
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        await asyncio.wait_for(cancelled.wait(), timeout=2.0)
+        await runner.stop()
+        with pytest.raises(asyncio.CancelledError):
+            await runner_task
+
+        assert len(renew_calls) >= 1
+        assert renew_calls[0][0] == (env.task_id,)
+        assert heartbeat_calls == []
+    finally:
+        await runner.stop()
+        await backend.close()

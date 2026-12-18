@@ -19,13 +19,16 @@ if TYPE_CHECKING:
     )
     from vertebra.db.adapters.mongodb.driver import AsyncMongoDBDriver, SyncMongoDBDriver
     from vertebra.db.adapters.mongodb.pipeline import AsyncMongoDBPipeline, SyncMongoDBPipeline
+    from vertebra.db.adapters.mongodb.queue import AsyncMongoDBQueueStore, SyncMongoDBQueueStore
 
 __all__ = (
     "AsyncMongoDBDriver",
     "AsyncMongoDBPipeline",
+    "AsyncMongoDBQueueStore",
     "MongoDBConfig",
     "SyncMongoDBDriver",
     "SyncMongoDBPipeline",
+    "SyncMongoDBQueueStore",
     "bson_size",
     "bson_type_name",
     "decode_bson",
@@ -40,14 +43,17 @@ __lazy_modules__ = [
     "vertebra.db.adapters.mongodb.core",
     "vertebra.db.adapters.mongodb.driver",
     "vertebra.db.adapters.mongodb.pipeline",
+    "vertebra.db.adapters.mongodb.queue",
 ]
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "AsyncMongoDBDriver": ("vertebra.db.adapters.mongodb.driver", "AsyncMongoDBDriver"),
     "AsyncMongoDBPipeline": ("vertebra.db.adapters.mongodb.pipeline", "AsyncMongoDBPipeline"),
+    "AsyncMongoDBQueueStore": ("vertebra.db.adapters.mongodb.queue", "AsyncMongoDBQueueStore"),
     "MongoDBConfig": ("vertebra.db.adapters.mongodb.config", "MongoDBConfig"),
     "SyncMongoDBDriver": ("vertebra.db.adapters.mongodb.driver", "SyncMongoDBDriver"),
     "SyncMongoDBPipeline": ("vertebra.db.adapters.mongodb.pipeline", "SyncMongoDBPipeline"),
+    "SyncMongoDBQueueStore": ("vertebra.db.adapters.mongodb.queue", "SyncMongoDBQueueStore"),
     "bson_size": ("vertebra.db.adapters.mongodb.core", "bson_size"),
     "bson_type_name": ("vertebra.db.adapters.mongodb.core", "bson_type_name"),
     "decode_bson": ("vertebra.db.adapters.mongodb.core", "decode_bson"),

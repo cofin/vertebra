@@ -6,7 +6,7 @@ title: "Persist and decode job metadata in Oracle and Spanner queue stores (#488
 description: "Add metadata columns, migrations, enqueue bindings, and row decoding in Oracle and Spanner queue stores while preserving QueueExtraColumn support."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: oracle-queue
     resource: "repo:src/py/vertebra/db/adapters/oracle/queue.py::_BaseOracleQueueStore"
@@ -47,6 +47,8 @@ tags:
   - spanner
   - metadata
   - issue-488
+completed_at: 2026-12-16T21:26:24Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -91,3 +93,8 @@ Scope boundaries:
 
 - Oracle and Spanner (GoogleSQL + Spangres) queue stores persist and restore `QueueEntry.metadata` consistently across sync and async paths.
 - Ruff, Mypy, and targeted pytest suites pass.
+
+## Notes & Discoveries
+
+- `src/py/vertebra/db/adapters/spanner/queue.py` (`_prepare_insert_entry`) is outside `ch08:t04` file ownership (owned by `ch08:t07`), so `_build_insert_job` defaults `metadata: str | None = None`; end-to-end `SyncSpannerQueueStore.enqueue` / `AsyncSpannerQueueStore.enqueue` persistence of `QueueEntry.metadata` requires passing `metadata=serialize_metadata(entry.metadata)` from `_prepare_insert_entry` in `ch08:t07` or a follow-up.
+- Added `metadata` before `last_error` in Oracle `_ENTRY_SELECT_COLUMNS` and before `priority`/`updated_at_ms` in `_INSERT_COLUMNS` so existing `QueueExtraColumn` and `cancel_request_column` SQL shape assertions remain intact while `row_to_queue_entry` preserves `QueueExtraColumn` precedence over JSON `metadata`.

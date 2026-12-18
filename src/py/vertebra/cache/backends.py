@@ -12,7 +12,7 @@ from vertebra.utils.module_loader import ensure_module
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Sequence
 
-    from vertebra._vertebra import SharedCache
+    from vertebra._vertebra import LeaseBroker, SharedCache
     from vertebra.cache._memory import _MemoryState
     from vertebra.db.adapters.redis import AsyncRedisDriver, SyncRedisDriver
     from vertebra.db.adapters.valkey import AsyncValkeyDriver, SyncValkeyDriver
@@ -500,6 +500,14 @@ class _BaseSharedBackend:
 
     def record_hit(self) -> None:
         """No-op L1 hit hook because SHM stats come directly from the shared segment."""
+
+    def attach_lease_table(self, broker: "LeaseBroker") -> None:
+        """Attach a ``LeaseBroker`` shared-memory channel table for invalidation frames."""
+        self._shm.attach_lease_table(broker)
+
+    def drain_invalidations(self, max_frames: int = 64) -> list[bytes]:
+        """Drain pending invalidation frames from the attached SHM channel ring."""
+        return self._shm.drain_invalidations(max_frames)
 
     def _get_sync(self, key: str) -> bytes | None:
         return self._shm.get(_keys._encode_shm_key(self._key_prefix, key))

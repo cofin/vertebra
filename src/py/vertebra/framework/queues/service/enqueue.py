@@ -1,10 +1,12 @@
 """Construct queue backends and submit prepared task envelopes."""
 
+import asyncio
+import concurrent.futures
 import inspect
 import time
 import urllib.parse
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from vertebra.framework.queues.backends.memory import MemoryQueueBackend
@@ -33,10 +35,16 @@ __all__ = ("build_backend", "enqueue_sync_with_options", "enqueue_with_options",
 _QUEUE_BACKEND_KIND_PATHS: Final[dict[str, str]] = {
     "shm": "vertebra.framework.queues.backends.core.SharedQueueBackend",
     "sqlite": "vertebra.framework.queues.backends.sqlite.SQLiteQueueBackend",
+    "duckdb": "vertebra.framework.queues.backends.duckdb.DuckDBQueueBackend",
+    "mongodb": "vertebra.framework.queues.backends.mongodb.MongoDBQueueBackend",
     "redis": "vertebra.framework.queues.backends.redis.RedisQueueBackend",
     "valkey": "vertebra.framework.queues.backends.valkey.ValkeyQueueBackend",
     "postgres": "vertebra.framework.queues.backends.postgres.PostgreSQLQueueBackend",
     "postgresql": "vertebra.framework.queues.backends.postgres.PostgreSQLQueueBackend",
+    "mysql": "vertebra.framework.queues.backends.mysql.MySQLQueueBackend",
+    "mariadb": "vertebra.framework.queues.backends.mysql.MySQLQueueBackend",
+    "mssql": "vertebra.framework.queues.backends.mssql.MSSQLQueueBackend",
+    "sqlserver": "vertebra.framework.queues.backends.mssql.MSSQLQueueBackend",
     "oracle": "vertebra.framework.queues.backends.oracle.OracleQueueBackend",
     "spanner": "vertebra.framework.queues.backends.spanner.SpannerQueueBackend",
     "spanner+googlesql": "vertebra.framework.queues.backends.spanner.SpannerQueueBackend",
@@ -46,6 +54,7 @@ _QUEUE_BACKEND_KIND_PATHS: Final[dict[str, str]] = {
 
 _QUEUE_BACKEND_SCHEME_PATHS: Final[dict[str, str]] = {
     **_QUEUE_BACKEND_KIND_PATHS,
+    "mongodb+srv": "vertebra.framework.queues.backends.mongodb.MongoDBQueueBackend",
     "rediss": "vertebra.framework.queues.backends.redis.RedisQueueBackend",
     "valkeys": "vertebra.framework.queues.backends.valkey.ValkeyQueueBackend",
 }
@@ -171,8 +180,7 @@ def enqueue_sync_with_options(
         if callable(sync_fn):
             enqueued = cast("TaskEnvelope", sync_fn(envelope))
         else:
-            _enqueue_via_store(service._backend, envelope)
-            enqueued = envelope
+            enqueued = _enqueue_via_store(service._backend, envelope)
     except BaseException:
         if reserved_key is not None:
             identity.rollback_reservation_sync(service, reserved_key, envelope.task_id)
@@ -257,11 +265,37 @@ def build_backend(config: QueueConfig | QueueBackendSettings) -> "QueueBackend":
     return cast("QueueBackend", backend)
 
 
-def _enqueue_via_store(backend: "QueueBackend", envelope: TaskEnvelope) -> None:
-    """Delegate synchronous inserts to a backend exposing only its native store."""
-    store = getattr(backend, "sync_store", None) or getattr(backend, "store", None)
-    enqueue = getattr(store, "enqueue", None)
-    if not callable(enqueue) or inspect.iscoroutinefunction(enqueue):
-        msg = f"Queue backend {type(backend).__name__} does not support synchronous enqueue"
-        raise UnsupportedBackendError(msg)
-    enqueue(envelope_to_queue_entry(envelope))
+def _run_enqueue_coro_sync(
+    enqueue_fn: Callable[[TaskEnvelope], Any],
+    envelope: TaskEnvelope,
+) -> TaskEnvelope:
+    """Run an async backend enqueue on a dedicated event loop, offloading if a loop is active."""
+
+    async def _invoke() -> TaskEnvelope:
+        result = enqueue_fn(envelope)
+        if inspect.isawaitable(result):
+            resolved = await result
+            return envelope if resolved is None else cast("TaskEnvelope", resolved)
+        return envelope if result is None else cast("TaskEnvelope", result)
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(_invoke())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, _invoke()).result()
+
+
+def _enqueue_via_store(backend: "QueueBackend", envelope: TaskEnvelope) -> TaskEnvelope:
+    """Delegate synchronous inserts to a native store or bridge an async-only backend."""
+    for store_attr in ("sync_store", "_sync_store", "store"):
+        store = getattr(backend, store_attr, None)
+        enqueue = getattr(store, "enqueue", None) if store is not None else None
+        if callable(enqueue) and not inspect.iscoroutinefunction(enqueue):
+            enqueue(envelope_to_queue_entry(envelope))
+            return envelope
+    async_enqueue = getattr(backend, "enqueue", None)
+    if callable(async_enqueue):
+        return _run_enqueue_coro_sync(async_enqueue, envelope)
+    msg = f"Queue backend {type(backend).__name__} does not support synchronous enqueue"
+    raise UnsupportedBackendError(msg)

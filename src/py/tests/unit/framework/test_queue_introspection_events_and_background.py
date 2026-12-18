@@ -8,7 +8,9 @@ from typing import Any
 
 import pytest
 
+from tests.unit.framework._queue_store_doubles import StatefulAsyncQueueStore
 from vertebra import Vertebra
+from vertebra.db.driver.capabilities import QueueHeartbeatResult
 from vertebra.framework.queues import (
     BackgroundResponse,
     CronExpression,
@@ -46,6 +48,7 @@ from vertebra.framework.queues import (
     require_current_task_context,
     task,
 )
+from vertebra.framework.queues.backends.sql import _SqlQueueBackendBase
 from vertebra.framework.queues.base import (
     QueueCancelTaskCapable,
     QueueGetTaskCapable,
@@ -453,9 +456,15 @@ async def test_cron_scheduler_aliases_question_mark_and_intervals() -> None:
 class _ClaimLossBackend(MemoryQueueBackend):
     """Memory backend whose heartbeat reports claim loss after the first check."""
 
-    async def heartbeat(self, envelope: Any, *, lease_seconds: float | None = None) -> bool:
-        del envelope, lease_seconds
-        return False
+    async def heartbeat(
+        self,
+        envelope_or_ids: TaskEnvelope | Sequence[str],
+        *,
+        lease_seconds: float | None = None,
+    ) -> QueueHeartbeatResult:
+        del lease_seconds
+        task_ids = (envelope_or_ids.task_id,) if isinstance(envelope_or_ids, TaskEnvelope) else tuple(envelope_or_ids)
+        return QueueHeartbeatResult(missed_job_ids=frozenset(task_ids))
 
 
 @pytest.mark.anyio
@@ -863,3 +872,376 @@ async def test_partial_capability_backend_dispatches_implemented_methods_and_fal
     assert replayed is not None
     assert replayed.task_id == env_fail.task_id
     await service.close()
+
+
+class _RenewClaimsQueueStore(StatefulAsyncQueueStore):
+    """Async store double supporting request_cancel and renew_claims with queued-only cancel."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancel_requested: set[str] = set()
+        self.cancel_calls: list[str] = []
+        self.request_cancel_calls: list[str] = []
+
+    async def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
+        acked = await super().ack(job_id, attempt=attempt, worker_id=worker_id)
+        if acked:
+            self.cancel_requested.discard(job_id)
+        return acked
+
+    async def release(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        delay_seconds: float | None = None,
+    ) -> bool:
+        released = await super().release(job_id, attempt=attempt, worker_id=worker_id, delay_seconds=delay_seconds)
+        if released:
+            self.cancel_requested.discard(job_id)
+        return released
+
+    async def nack(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        error: str,
+        retry_delay_s: float | None = None,
+        worker_id: str | None = None,
+    ) -> bool:
+        nacked = await super().nack(
+            job_id,
+            attempt=attempt,
+            error=error,
+            retry_delay_s=retry_delay_s,
+            worker_id=worker_id,
+        )
+        if nacked:
+            self.cancel_requested.discard(job_id)
+        return nacked
+
+    async def cancel(self, job_id: str) -> bool:
+        self.cancel_calls.append(job_id)
+        item = self._rows.get(job_id)
+        if item is None or item[1] != "ready":
+            return False
+        self._rows[job_id] = (item[0], "cancelled", None)
+        return True
+
+    async def request_cancel(self, job_id: str) -> bool:
+        self.request_cancel_calls.append(job_id)
+        item = self._rows.get(job_id)
+        if item is None or item[1] != "claimed":
+            return False
+        self.cancel_requested.add(job_id)
+        return True
+
+    async def renew_claims(
+        self,
+        job_ids: Sequence[str],
+        *,
+        worker_id: str,
+        lease_seconds: float,
+    ) -> QueueHeartbeatResult:
+        del lease_seconds
+        touched: set[str] = set()
+        missed: set[str] = set()
+        cancelled: set[str] = set()
+        for job_id in job_ids:
+            if not job_id:
+                continue
+            item = self._rows.get(job_id)
+            if item is not None and item[1] == "claimed" and item[2] == worker_id:
+                touched.add(job_id)
+                if job_id in self.cancel_requested:
+                    cancelled.add(job_id)
+            else:
+                missed.add(job_id)
+        return QueueHeartbeatResult(
+            touched_job_ids=frozenset(touched),
+            missed_job_ids=frozenset(missed),
+            cancel_requested_job_ids=frozenset(cancelled),
+        )
+
+
+class _LegacyHeartbeatQueueStore(StatefulAsyncQueueStore):
+    """Async store double exposing legacy heartbeat() -> int without renew_claims."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancel_calls: list[str] = []
+        self.request_cancel_calls: list[str] = []
+
+    async def cancel(self, job_id: str) -> bool:
+        self.cancel_calls.append(job_id)
+        item = self._rows.get(job_id)
+        if item is None or item[1] != "ready":
+            return False
+        self._rows[job_id] = (item[0], "cancelled", None)
+        return True
+
+    async def request_cancel(self, job_id: str) -> bool:
+        self.request_cancel_calls.append(job_id)
+        item = self._rows.get(job_id)
+        return item is not None and item[1] == "claimed"
+
+
+class _NoCancelQueueStore:
+    """Async store double exposing request_cancel without cancel or cancel_task."""
+
+    def __init__(self) -> None:
+        self._delegate = _LegacyHeartbeatQueueStore()
+        self.cancel_calls = self._delegate.cancel_calls
+        self.request_cancel_calls = self._delegate.request_cancel_calls
+
+    async def enqueue(self, entry: Any) -> Any:
+        return await self._delegate.enqueue(entry)
+
+    async def claim(
+        self,
+        queues: Sequence[str],
+        *,
+        limit: int = 1,
+        worker_id: str = "worker",
+        lease_seconds: float = 30.0,
+    ) -> list[Any]:
+        return await self._delegate.claim(queues, limit=limit, worker_id=worker_id, lease_seconds=lease_seconds)
+
+    async def request_cancel(self, job_id: str) -> bool:
+        return await self._delegate.request_cancel(job_id)
+
+    async def aclose(self) -> None:
+        await self._delegate.aclose()
+
+
+class _SqlHarnessBackend(_SqlQueueBackendBase):
+    """Concrete _SqlQueueBackendBase subclass for unit-testing shared SQL backend behavior."""
+
+    def __init__(self, store: Any, *, config: QueueConfig | None = None) -> None:
+        self._config = config or QueueConfig(consumer_name="sql-harness-worker")
+        self._claim_id = self._config.consumer_name
+        self._store = store
+        self._sync_store = None
+
+
+def _build_backend_for_cancel_test(kind: str) -> MemoryQueueBackend | _SqlHarnessBackend:
+    if kind == "memory":
+        return MemoryQueueBackend(QueueConfig(consumer_name="mem-worker"))
+    if kind == "sql_renew":
+        return _SqlHarnessBackend(_RenewClaimsQueueStore())
+    return _SqlHarnessBackend(_LegacyHeartbeatQueueStore())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend_kind", ["memory", "sql_renew", "sql_legacy"])
+async def test_queue_backend_heartbeat_and_request_cancel_contract(backend_kind: str) -> None:
+    """Verify heartbeat() returns QueueHeartbeatResult and request_cancel flags active tasks."""
+    backend = _build_backend_for_cancel_test(backend_kind)
+    try:
+        await backend.enqueue(TaskEnvelope(task_id="hb-cancel", task_name="job.cancel", lane="io"))
+        await backend.enqueue(TaskEnvelope(task_id="hb-keep", task_name="job.keep", lane="io"))
+        claimed = await backend.dequeue(["io"], batch_size=2)
+        env_by_id = {env.task_id: env for env in claimed}
+        assert set(env_by_id) == {"hb-cancel", "hb-keep"}
+
+        assert await backend.request_cancel("missing") is False
+        single_res = await backend.heartbeat(env_by_id["hb-keep"])
+        assert single_res == QueueHeartbeatResult(touched_job_ids=frozenset({"hb-keep"}))
+
+        assert await backend.request_cancel("hb-cancel") is True
+        batch_res = await backend.heartbeat(["hb-cancel", "hb-keep", "missing"])
+        expected_cancelled = frozenset() if backend_kind == "sql_legacy" else frozenset({"hb-cancel"})
+        assert batch_res == QueueHeartbeatResult(
+            touched_job_ids=frozenset({"hb-cancel", "hb-keep"}),
+            missed_job_ids=frozenset({"missing"}),
+            cancel_requested_job_ids=expected_cancelled,
+        )
+
+        assert await backend.ack(env_by_id["hb-cancel"]) is True
+        after_ack = await backend.heartbeat(["hb-cancel", "hb-keep"])
+        if backend_kind == "sql_legacy":
+            assert len(after_ack.touched_job_ids) == 1
+            assert len(after_ack.missed_job_ids) == 1
+            assert after_ack.touched_job_ids | after_ack.missed_job_ids == frozenset({"hb-cancel", "hb-keep"})
+            assert await backend.heartbeat(env_by_id["hb-cancel"]) == QueueHeartbeatResult(
+                missed_job_ids=frozenset({"hb-cancel"})
+            )
+            assert await backend.heartbeat(env_by_id["hb-keep"]) == QueueHeartbeatResult(
+                touched_job_ids=frozenset({"hb-keep"})
+            )
+        else:
+            assert after_ack == QueueHeartbeatResult(
+                touched_job_ids=frozenset({"hb-keep"}),
+                missed_job_ids=frozenset({"hb-cancel"}),
+                cancel_requested_job_ids=frozenset(),
+            )
+    finally:
+        await backend.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    (
+        "claim_first",
+        "include_running",
+        "has_cancel",
+        "expected_result",
+        "expected_cancel_calls",
+        "expected_request_cancel_calls",
+    ),
+    [
+        (False, False, True, True, ["job-1"], []),
+        (True, False, True, False, ["job-1"], []),
+        (True, True, True, True, ["job-1"], ["job-1"]),
+        (False, True, True, True, ["job-1"], []),
+        (True, True, False, True, [], ["job-1"]),
+        (True, False, False, False, [], []),
+    ],
+    ids=[
+        "queued-include-running-false",
+        "running-include-running-false-never-calls-request-cancel",
+        "running-include-running-true-falls-through-to-request-cancel",
+        "queued-include-running-true-cancels-without-request-cancel",
+        "no-cancel-method-include-running-true-uses-request-cancel",
+        "no-cancel-method-include-running-false-returns-false",
+    ],
+)
+async def test_sql_queue_backend_cancel_task_routing(
+    claim_first: bool,
+    include_running: bool,
+    has_cancel: bool,
+    expected_result: bool,
+    expected_cancel_calls: list[str],
+    expected_request_cancel_calls: list[str],
+) -> None:
+    """Verify _SqlQueueBackendBase.cancel_task routes between store.cancel and store.request_cancel."""
+    store: _LegacyHeartbeatQueueStore | _NoCancelQueueStore = (
+        _LegacyHeartbeatQueueStore() if has_cancel else _NoCancelQueueStore()
+    )
+    backend = _SqlHarnessBackend(store)
+    try:
+        await backend.enqueue(TaskEnvelope(task_id="job-1", task_name="job.work", lane="io"))
+        if claim_first:
+            claimed = await backend.dequeue(["io"], batch_size=1)
+            assert [env.task_id for env in claimed] == ["job-1"]
+
+        result = await backend.cancel_task("job-1", include_running=include_running)
+        assert result is expected_result
+        assert store.cancel_calls == expected_cancel_calls
+        assert store.request_cancel_calls == expected_request_cancel_calls
+    finally:
+        await backend.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend_kind", ["memory", "sql_renew"])
+async def test_worker_runner_cancels_running_task_on_backend_request_cancel(backend_kind: str) -> None:
+    """Verify WorkerRunner cancels a running task when heartbeat returns cancel_requested_job_ids."""
+    backend = _build_backend_for_cancel_test(backend_kind)
+    service = QueueService(backend=backend)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    @task(lane="io")
+    async def wait_for_cancel(ctx: TaskExecutionContext) -> str:
+        started.set()
+        try:
+            await ctx.wait_cancelled()
+            cancelled.set()
+            ctx.raise_if_cancelled()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return "unreachable"
+
+    service.register(wait_for_cancel)
+    runner = WorkerRunner(
+        [LaneConfig(queue_name="io", concurrency=1, lane_kind="io")],
+        queue_service=service,
+        heartbeat_interval_seconds=0.02,
+        cancel_on_claim_loss=True,
+    )
+    try:
+        env = await service.enqueue("wait_for_cancel")
+        exec_future = asyncio.create_task(runner.process_once())
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        assert await backend.request_cancel(env.task_id) is True
+        with pytest.raises((asyncio.CancelledError, JobCancelledError)):
+            await asyncio.wait_for(exec_future, timeout=2.0)
+        assert cancelled.is_set()
+    finally:
+        await runner.stop()
+        await service.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("settlement", ["ack", "release", "nack", "reclaim"])
+async def test_memory_queue_backend_clears_cancel_requested_on_settlement_and_reclaim(
+    settlement: str,
+) -> None:
+    """Verify MemoryQueueBackend clears _cancel_requested on ack, nack, release, and reclaim."""
+    cfg = QueueConfig(
+        consumer_name="mem-worker",
+        visibility_timeout_seconds=0.02 if settlement == "reclaim" else 30.0,
+    )
+    backend = MemoryQueueBackend(cfg)
+    try:
+        await backend.enqueue(TaskEnvelope(task_id="mem-1", task_name="job.mem", lane="io", max_retries=2))
+        claimed = await backend.dequeue(["io"], batch_size=1)
+        assert len(claimed) == 1
+        env = claimed[0]
+
+        assert await backend.cancel_task(env.task_id, include_running=False) is False
+        assert await backend.request_cancel(env.task_id) is True
+        flagged = await backend.heartbeat(env)
+        assert flagged.cancel_requested_job_ids == frozenset({env.task_id})
+
+        if settlement == "ack":
+            assert await backend.ack(env) is True
+            assert await backend.heartbeat(env) == QueueHeartbeatResult(missed_job_ids=frozenset({env.task_id}))
+        elif settlement == "release":
+            assert await backend.release(env) is True
+            reclaimed = await backend.dequeue(["io"], batch_size=1)
+            assert len(reclaimed) == 1
+            assert await backend.heartbeat(reclaimed[0]) == QueueHeartbeatResult(
+                touched_job_ids=frozenset({env.task_id})
+            )
+        elif settlement == "nack":
+            assert await backend.nack(env, error="retryable") is None
+            reclaimed = await backend.dequeue(["io"], batch_size=1)
+            assert len(reclaimed) == 1
+            assert await backend.heartbeat(reclaimed[0]) == QueueHeartbeatResult(
+                touched_job_ids=frozenset({env.task_id})
+            )
+        else:
+            await asyncio.sleep(0.03)
+            reclaimed = await backend.dequeue(["io"], batch_size=1)
+            assert len(reclaimed) == 1
+            assert await backend.heartbeat(env) == QueueHeartbeatResult(missed_job_ids=frozenset({env.task_id}))
+            assert await backend.heartbeat(reclaimed[0]) == QueueHeartbeatResult(
+                touched_job_ids=frozenset({env.task_id})
+            )
+    finally:
+        await backend.close()
+
+
+@pytest.mark.anyio
+async def test_memory_queue_backend_cancel_task_include_running_marks_cancel_requested() -> None:
+    """Verify MemoryQueueBackend.cancel_task(..., include_running=True) marks active tasks as cancel-requested."""
+    backend = MemoryQueueBackend(QueueConfig(consumer_name="mem-worker"))
+    try:
+        await backend.enqueue(TaskEnvelope(task_id="mem-run", task_name="job.mem", lane="io"))
+        claimed = await backend.dequeue(["io"], batch_size=1)
+        assert len(claimed) == 1
+        assert await backend.cancel_task("mem-run", include_running=False) is False
+        assert "mem-run" not in backend._cancel_requested
+        assert await backend.cancel_task("mem-run", include_running=True) is True
+        assert "mem-run" in backend._cancel_requested
+        rec = await backend.get_task("mem-run")
+        assert rec is not None
+        assert rec.status == "cancelled"
+    finally:
+        await backend.close()
