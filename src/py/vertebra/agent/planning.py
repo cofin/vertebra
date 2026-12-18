@@ -5,6 +5,7 @@ complex objectives into parent-child dependency trees, persisting checkpoints,
 and compiling leaf steps into an executable ``Workflow`` DAG.
 """
 
+import copy
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
@@ -12,22 +13,25 @@ import msgspec
 
 from vertebra.agent.agents import Agent
 from vertebra.agent.core.context import AgentContext
-from vertebra.agent.runtime import AgentRuntime, TurnRequest
+from vertebra.agent.runtime import AgentRuntime, GenerationOptions, TurnRequest
 from vertebra.agent.workflow import (
+    Edge,
+    FunctionNode,
     Workflow,
     WorkflowAction,
     WorkflowContext,
     WorkflowPlan,
     WorkflowPlanCheckpoint,
     WorkflowPlanStep,
-    WorkflowStep,
 )
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
 __all__ = (
+    "WORKFLOW_PLAN_OUTPUT_SCHEMA",
     "PlanNode",
     "PlanNodeStatus",
     "PlanTree",
+    "WorkflowPlanDraft",
     "WorkflowPlanner",
 )
 
@@ -191,15 +195,21 @@ class PlanTree:
         *,
         executors: Mapping[str, Callable[[WorkflowContext], Any]] | None = None,
     ) -> Workflow:
-        """Compile a tree into a DAG, using explicit application executors when supplied."""
-        workflow = Workflow(name=f"workflow_{self.root_id}")
+        """Compile leaf nodes into a graph ``Workflow``, using explicit application executors when supplied."""
         agent_map = dict(agents or {})
+        leaf_nodes = [node for node in self._nodes.values() if not node.children]
+        leaf_ids = {node.id for node in leaf_nodes}
+        nodes: list[FunctionNode] = []
+        edges: list[Edge] = []
 
-        for node in self._nodes.values():
-            if node.children:
-                continue
-
+        for node in leaf_nodes:
             node_id = node.id
+            for dep_id in node.depends_on:
+                if dep_id not in leaf_ids:
+                    msg = f"PlanNode '{node_id}' references unknown or non-leaf dependency '{dep_id}'"
+                    raise ValueError(msg)
+                edges.append(Edge(source=dep_id, target=node_id))
+
             assigned_agent = agent_map.get(node.assigned_agent) if node.assigned_agent else None
 
             async def _executor(ctx: WorkflowContext, tid: str = node_id, ag: Agent | None = assigned_agent) -> Any:
@@ -210,15 +220,15 @@ class PlanTree:
             fn = _executor if executors is None else executors.get(node_id)
             if fn is None:
                 raise ValueError(f"No workflow executor registered for node '{node_id}'")
-            wf_step = WorkflowStep(
-                name=node.id,
-                fn=fn,
-                depends_on=node.depends_on,
-                description=node.description or node.title,
+            nodes.append(
+                FunctionNode(
+                    fn=fn,
+                    name=node_id,
+                    description=node.description or node.title,
+                )
             )
-            workflow.add(wf_step)
 
-        return workflow
+        return Workflow(name=f"workflow_{self.root_id}", edges=tuple(edges), nodes=tuple(nodes))
 
     def _update_status(self, node_id: str, status: PlanNodeStatus, output: Any = None) -> None:
         node = self._nodes.get(node_id)
@@ -243,12 +253,39 @@ class PlanTree:
                 self._update_status(parent.id, "completed")
 
 
+class WorkflowPlanDraft(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
+    """Typed structured output schema for model-authored workflow plans."""
+
+    steps: tuple[WorkflowPlanStep, ...]
+
+
+WORKFLOW_PLAN_OUTPUT_SCHEMA: dict[str, Any] = msgspec.json.schema(WorkflowPlanDraft)
+
+
+def _strip_exact_json_fence(text: str) -> str:
+    stripped = text.strip()
+    if not stripped.startswith("```") or not stripped.endswith("```"):
+        return stripped
+    first_newline = stripped.find("\n")
+    if first_newline == -1:
+        return stripped
+    header = stripped[3:first_newline].strip().lower()
+    if header not in ("", "json"):
+        return stripped
+    return stripped[first_newline + 1 : -3].strip()
+
+
 class WorkflowPlanner:
     """Produce typed workflow plans with a dedicated tool-free AgentRuntime."""
 
     def __init__(self, runtime: AgentRuntime, actions: Mapping[str, WorkflowAction]) -> None:
         self.runtime = runtime
         self.actions = dict(actions)
+
+    @staticmethod
+    def output_schema() -> dict[str, Any]:
+        """Return a deep copy of the JSON schema describing ``WorkflowPlanDraft``."""
+        return copy.deepcopy(WORKFLOW_PLAN_OUTPUT_SCHEMA)
 
     async def create_plan(self, objective: str, *, name: str, context: AgentContext) -> WorkflowPlan:
         """Request and validate an authored plan using the caller's visible catalog."""
@@ -279,7 +316,11 @@ class WorkflowPlanner:
             }
             for key, action in visible.items()
         ]
-        data: dict[str, Any] = {"objective": objective, "available_actions": catalog}
+        data: dict[str, Any] = {
+            "objective": objective,
+            "available_actions": catalog,
+            "output_schema": WORKFLOW_PLAN_OUTPUT_SCHEMA,
+        }
         if checkpoint is not None:
             hidden = {step.id for step in checkpoint.plan.steps if step.action not in visible}
             if hidden:
@@ -290,20 +331,24 @@ class WorkflowPlanner:
             )
         request = TurnRequest(
             prompt=(
-                'Return a single JSON object with a "steps" array. Each step has "id", "action", optional '
-                '"depends_on" with step IDs, optional "arguments" with literal JSON values, and optional '
-                '"bindings" mapping argument names to {"step_id": "dependency", "path": ["field", 0]}. '
+                'Return a single JSON object matching "output_schema" with a "steps" array. Each step has "id", '
+                '"action", optional "depends_on" with step IDs, optional "arguments" with literal JSON values, and '
+                'optional "bindings" mapping argument names to {"step_id": "dependency", "path": ["field", 0]}. '
                 "Use only available actions, bind outputs only from direct dependencies, and retain protected "
                 "steps unchanged. Do not execute actions.\n" + encode_json(data)
-            )
+            ),
+            generation_options=GenerationOptions(output_schema=WORKFLOW_PLAN_OUTPUT_SCHEMA),
         )
         response = await self.runtime.run_turn(request, context=context)
         if response.status != "completed":
             raise RuntimeError(f"Workflow planning did not complete ({response.status})")
-        payload = decode_json(response.text)
-        if not isinstance(payload, dict) or payload.keys() != {"steps"}:
-            raise ValueError("Workflow planner response must contain only a steps array")
-        plan = WorkflowPlan(name=name, steps=msgspec.convert(payload["steps"], tuple[WorkflowPlanStep, ...]))
+        raw_json = _strip_exact_json_fence(response.text)
+        try:
+            draft: WorkflowPlanDraft = decode_json(raw_json, type=WorkflowPlanDraft)
+        except (msgspec.DecodeError, msgspec.ValidationError) as exc:
+            msg = f"Workflow planner returned invalid plan JSON: {exc}"
+            raise ValueError(msg) from exc
+        plan = WorkflowPlan(name=name, steps=draft.steps)
         plan.validate(visible, context)
         return plan
 

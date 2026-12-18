@@ -13,6 +13,8 @@ from vertebra.agent import (
     AgentContext,
     CallerIdentity,
     ConfirmationGate,
+    Edge,
+    FunctionNode,
     Tool,
     Workflow,
     WorkflowAction,
@@ -25,30 +27,32 @@ from vertebra.agent import (
     WorkflowPlanCheckpoint,
     WorkflowPlanStep,
     WorkflowReservation,
-    WorkflowStep,
-    WorkflowStepResult,
 )
 from vertebra.agent.workflow_store import MemoryWorkflowCheckpointStore, StoredCheckpoint
 from vertebra.framework.realtime.live import LiveStateRoom
+from vertebra.utils.serializers import encode_json_bytes
 
 
 @pytest.mark.anyio
 async def test_dynamic_workflow_waves_and_cycle_refusal() -> None:
-    """Verify Workflow topological wave execution and cycle refusal."""
-    cyclic_wf = Workflow(name="bad_cycle")
-    cyclic_wf.add_step("stepA", lambda ctx: "A", depends_on=("stepB",))
-    cyclic_wf.add_step("stepB", lambda ctx: "B", depends_on=("stepA",))
+    """Verify graph Workflow execution, unknown endpoint refusal, and unconditional cycle refusal."""
+    with pytest.raises(ValueError, match="unconditional cycle"):
+        Workflow(
+            name="bad_cycle",
+            edges=(Edge(source="stepB", target="stepA"), Edge(source="stepA", target="stepB")),
+            nodes=(
+                FunctionNode(lambda ctx: "A", name="stepA"),
+                FunctionNode(lambda ctx: "B", name="stepB"),
+            ),
+        )
 
-    with pytest.raises(RuntimeError, match="Cycle detected"):
-        cyclic_wf.topological_waves()
+    with pytest.raises(ValueError, match="unknown source"):
+        Workflow(
+            name="missing_dep",
+            edges=(Edge(source="nonexistent", target="stepX"),),
+            nodes=(FunctionNode(lambda ctx: "X", name="stepX"),),
+        )
 
-    missing_wf = Workflow(name="missing_dep")
-    missing_wf.add_step("stepX", lambda ctx: "X", depends_on=("nonexistent",))
-
-    with pytest.raises(ValueError, match="Unknown dependency"):
-        missing_wf.topological_waves()
-
-    valid_wf = Workflow(name="data_pipeline")
     execution_order: list[str] = []
 
     async def step_fetch(ctx: WorkflowContext) -> int:
@@ -71,10 +75,21 @@ async def test_dynamic_workflow_waves_and_cycle_refusal() -> None:
         execution_order.append("export")
         return f"Exported: {ctx.get('cleaned_data')}"
 
-    valid_wf.add_step("fetch", step_fetch)
-    valid_wf.add_step("clean", step_clean, depends_on=("fetch",))
-    valid_wf.add_step("validate", step_validate, depends_on=("fetch",))
-    valid_wf.add_step("export", step_export, depends_on=("clean", "validate"))
+    valid_wf = Workflow(
+        name="data_pipeline",
+        nodes=(
+            FunctionNode(step_fetch, name="fetch"),
+            FunctionNode(step_clean, name="clean"),
+            FunctionNode(step_validate, name="validate"),
+            FunctionNode(step_export, name="export"),
+        ),
+        edges=(
+            Edge(source="fetch", target="clean"),
+            Edge(source="fetch", target="validate"),
+            Edge(source="clean", target="export"),
+            Edge(source="validate", target="export"),
+        ),
+    )
 
     engine = WorkflowEngine()
     ctx = await engine.run(valid_wf)
@@ -95,12 +110,10 @@ async def test_workflow_live_state_delta_broadcasting() -> None:
     room = LiveStateRoom(channel="workflow:stream", state=live_state)
     engine = WorkflowEngine(live_room=room)
 
-    wf = Workflow(name="monitored_workflow")
-
     async def fast_step(ctx: WorkflowContext) -> str:
         return "done_fast"
 
-    wf.add_step("step1", fast_step)
+    wf = Workflow(name="monitored_workflow", nodes=(FunctionNode(fast_step, name="step1"),))
     ctx = await engine.run(wf)
 
     assert ctx.get_output("step1") == "done_fast"
@@ -122,8 +135,7 @@ def test_workflow_engine_store_ttl_default_and_explicit() -> None:
 async def test_workflow_engine_resume_skips_terminal_checkpoints(terminal_status: str) -> None:
     """Resuming a terminal WorkflowCheckpoint returns immediately without executing pending steps."""
     ran: list[str] = []
-    wf = Workflow("demo")
-    wf.add_step("step1", lambda ctx: ran.append("step1"))
+    wf = Workflow("demo", nodes=(FunctionNode(lambda ctx: ran.append("step1"), name="step1"),))
     checkpoint = WorkflowCheckpoint(run_id="r1", workflow_name="demo", status=terminal_status)
     engine = WorkflowEngine()
     ctx = await engine.resume_run(wf, checkpoint)
@@ -144,13 +156,11 @@ class _WorkflowPayload(msgspec.Struct, frozen=True):
 @pytest.mark.parametrize(
     ("struct_type", "expected_gc"),
     [
-        (WorkflowStepResult, True),
         (WorkflowCheckpoint, True),
         (WorkflowAction, True),
         (WorkflowPlanStep, True),
         (WorkflowPlan, True),
         (WorkflowPlanCheckpoint, True),
-        (WorkflowStep, True),
         (WorkflowOutputBinding, False),
         (WorkflowReservation, False),
     ],
@@ -319,6 +329,7 @@ class _FailingCasStore:
         self.fail_updates_remaining = fail_updates_remaining
         self.swap_attempts = 0
         self.pruned_ages: list[float] = []
+        self.recorded_ttls: list[float | None] = []
 
     async def load(self, owner_id: str, run_id: str) -> StoredCheckpoint | None:
         return await self.inner.load(owner_id, run_id)
@@ -331,13 +342,24 @@ class _FailingCasStore:
         state: bytes,
         outputs: Mapping[str, bytes] | None = None,
         plan: bytes | None = None,
+        *,
+        ttl_seconds: float | None = None,
     ) -> bool:
         self.swap_attempts += 1
+        self.recorded_ttls.append(ttl_seconds)
         if expected_revision is not None and (self.fail_updates_remaining is None or self.fail_updates_remaining > 0):
             if self.fail_updates_remaining is not None:
                 self.fail_updates_remaining -= 1
             return False
-        return await self.inner.compare_and_swap(owner_id, run_id, expected_revision, state, outputs, plan)
+        return await self.inner.compare_and_swap(
+            owner_id,
+            run_id,
+            expected_revision,
+            state,
+            outputs,
+            plan,
+            ttl_seconds=ttl_seconds,
+        )
 
     async def prune_expired(self, *, max_age_seconds: float, now_ms: int | None = None) -> int:
         self.pruned_ages.append(max_age_seconds)
@@ -360,15 +382,19 @@ async def test_workflow_engine_run_timeout_raises_for_imperative_runs(mode: str)
         await anyio.sleep(0.5)
         return "done"
 
-    wf = Workflow("slow_imperative")
-    wf.add_step("slow", slow_step)
+    wf = Workflow("slow_imperative", nodes=(FunctionNode(slow_step, name="slow"),))
     engine = WorkflowEngine(run_timeout_seconds=0.05)
 
     with pytest.raises(TimeoutError):
         if mode == "run":
             await engine.run(wf)
         else:
-            checkpoint = WorkflowCheckpoint(run_id="r-slow", workflow_name="slow_imperative", status="running")
+            checkpoint = WorkflowCheckpoint(
+                run_id="r-slow",
+                workflow_name="slow_imperative",
+                status="running",
+                ready=("slow",),
+            )
             await engine.resume_run(wf, checkpoint)
 
 
@@ -405,10 +431,9 @@ async def test_workflow_engine_run_timeout_raises_for_plan_runs(mode: str) -> No
 
 @pytest.mark.anyio
 async def test_workflow_engine_max_concurrent_steps_bounds_wave_parallelism() -> None:
-    """WorkflowEngine.max_concurrent_steps caps concurrent step execution inside a topological wave."""
+    """WorkflowEngine.max_concurrent_steps caps concurrent node execution across ready roots."""
     active = 0
     peak_active = 0
-    wf = Workflow("bounded_parallel")
 
     async def parallel_step(ctx: WorkflowContext) -> int:
         nonlocal active, peak_active
@@ -418,8 +443,10 @@ async def test_workflow_engine_max_concurrent_steps_bounds_wave_parallelism() ->
         active -= 1
         return peak_active
 
-    for idx in range(6):
-        wf.add_step(f"s{idx}", parallel_step)
+    wf = Workflow(
+        "bounded_parallel",
+        nodes=tuple(FunctionNode(parallel_step, name=f"s{idx}") for idx in range(6)),
+    )
 
     ctx = await WorkflowEngine(max_concurrent_steps=2).run(wf)
     assert len(ctx.completed_nodes) == 6
@@ -429,8 +456,7 @@ async def test_workflow_engine_max_concurrent_steps_bounds_wave_parallelism() ->
 @pytest.mark.anyio
 async def test_workflow_engine_resume_run_rejects_mismatched_workflow_name() -> None:
     """WorkflowEngine.resume_run raises ValueError when checkpoint.workflow_name differs from workflow.name."""
-    wf = Workflow("expected_workflow")
-    wf.add_step("step1", lambda ctx: "ok")
+    wf = Workflow("expected_workflow", nodes=(FunctionNode(lambda ctx: "ok", name="step1"),))
     checkpoint = WorkflowCheckpoint(run_id="r-mismatch", workflow_name="other_workflow", status="completed")
 
     with pytest.raises(ValueError, match="does not match workflow"):
@@ -668,3 +694,171 @@ async def test_store_ttl_prunes_expired_best_effort() -> None:
         plan, actions=actions, store=broken_store, context=context, run_id="run-ttl-err"
     )
     assert broken_done.status == "completed"
+    assert store.recorded_ttls == [45, 45, 45]
+
+
+@pytest.mark.anyio
+async def test_store_ttl_evicts_expired_runs_with_injected_clock() -> None:
+    """Advancing an injected clock past store_ttl_seconds evicts expired runs while keeping fresh runs."""
+    now = 100.0
+    store = MemoryWorkflowCheckpointStore(clock=lambda: now)
+    context = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+    actions = {"noop": WorkflowAction(tool=Tool(lambda: "ok", name="noop"), version="1", side_effecting=False)}
+    plan = WorkflowPlan(name="ttl_clock", steps=(WorkflowPlanStep(id="s1", action="noop"),))
+    engine = WorkflowEngine(store_ttl_seconds=30)
+
+    old_done = await engine.run_plan(plan, actions=actions, store=store, context=context, run_id="run-old")
+    assert old_done.status == "completed"
+
+    now = 120.0
+    fresh_done = await engine.run_plan(plan, actions=actions, store=store, context=context, run_id="run-fresh")
+    assert fresh_done.status == "completed"
+    assert await store.load("acme:alice", "run-old") is not None
+
+    now = 135.0
+    resumed = await engine.resume_plan("run-fresh", actions=actions, store=store, context=context)
+    assert resumed.status == "completed"
+    assert await store.load("acme:alice", "run-old") is None
+    assert await store.load("acme:alice", "run-fresh") is not None
+
+
+@pytest.mark.anyio
+async def test_cancel_plan_retains_uncertain_reservations_and_prevents_approval_revival() -> None:
+    """cancel_plan keeps uncertain reservations, clears approval_required, and prevents revival on resume."""
+    dispatched: list[str] = []
+
+    def side_effect() -> str:
+        dispatched.append("ran")
+        return "ok"
+
+    store = MemoryWorkflowCheckpointStore()
+    gate = ConfirmationGate()
+    context = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+    actions = {"send": WorkflowAction(tool=Tool(side_effect, name="send"), version="1", side_effecting=True)}
+    plan = WorkflowPlan(
+        name="mixed_cancel",
+        steps=(
+            WorkflowPlanStep(id="s_uncertain", action="send"),
+            WorkflowPlanStep(id="s_approval", action="send"),
+        ),
+    )
+    checkpoint = WorkflowPlanCheckpoint(
+        run_id="run-mixed-cancel",
+        workflow_name=plan.name,
+        status="reconciliation_required",
+        plan=plan,
+        action_versions={"s_uncertain": "1", "s_approval": "1"},
+        reservations={
+            "s_uncertain": WorkflowReservation(idempotency_key="k1", status="uncertain", attempt_id="a1"),
+            "s_approval": WorkflowReservation(
+                idempotency_key="k2",
+                status="approval_required",
+                confirmation_token="tok-2",
+            ),
+        },
+    )
+    assert await store.compare_and_swap("acme:alice", "run-mixed-cancel", None, *checkpoint.to_stored())
+
+    engine = WorkflowEngine()
+    cancelled = await engine.cancel_plan("run-mixed-cancel", store=store, context=context, reason="abort")
+    assert cancelled.status == "cancelled"
+    assert list(cancelled.reservations) == ["s_uncertain"]
+    assert cancelled.reservations["s_uncertain"].status == "uncertain"
+    assert cancelled.context_state["cancellation_reason"] == "abort"
+
+    resumed = await engine.resume_plan(
+        "run-mixed-cancel", actions=actions, store=store, context=context, confirmation_gate=gate
+    )
+    assert resumed == cancelled
+    assert dispatched == []
+
+
+@pytest.mark.parametrize(
+    ("case_kind", "expect_valid"),
+    [
+        ("whitespace", True),
+        ("legacy_combined", True),
+        ("duplicate_field", False),
+        ("non_object_state", False),
+        ("non_object_plan", False),
+        ("strict_revision_type", False),
+    ],
+)
+def test_workflow_plan_checkpoint_from_stored_handles_documents_and_rejects_ambiguity(
+    case_kind: str,
+    expect_valid: bool,
+) -> None:
+    """WorkflowPlanCheckpoint.from_stored decodes valid split/legacy documents and rejects conflicts or invalid JSON."""
+    plan = WorkflowPlan(name="decode_plan", steps=(WorkflowPlanStep(id="s1", action="noop"),))
+    checkpoint = WorkflowPlanCheckpoint(
+        run_id="run-decode",
+        workflow_name="decode_plan",
+        status="completed",
+        completed_nodes=("s1",),
+        node_outputs={"s1": {"ok": True}},
+        plan=plan,
+        action_versions={"s1": "1"},
+    )
+    state_bytes, output_bytes, plan_bytes = checkpoint.to_stored()
+    assert plan_bytes is not None
+
+    if case_kind == "whitespace":
+        stored = StoredCheckpoint(
+            revision=1,
+            state=b"  \n" + state_bytes + b" \t ",
+            outputs=output_bytes,
+            plan=b" \t" + plan_bytes + b"\n ",
+        )
+    elif case_kind == "legacy_combined":
+        stored = StoredCheckpoint(
+            revision=1,
+            state=checkpoint.to_bytes(),
+            outputs=output_bytes,
+            plan=b"",
+        )
+    elif case_kind == "duplicate_field":
+        stored = StoredCheckpoint(
+            revision=1,
+            state=encode_json_bytes({"run_id": "run-decode", "workflow_name": "decode_plan", "plan": plan}),
+            outputs=output_bytes,
+            plan=plan_bytes,
+        )
+    elif case_kind == "non_object_state":
+        stored = StoredCheckpoint(revision=1, state=b"[]", outputs={}, plan=plan_bytes)
+    elif case_kind == "non_object_plan":
+        stored = StoredCheckpoint(revision=1, state=state_bytes, outputs={}, plan=b"[]")
+    else:
+        stored = StoredCheckpoint(
+            revision=1,
+            state=encode_json_bytes({"run_id": "run-decode", "workflow_name": "decode_plan", "revision": "1"}),
+            outputs=output_bytes,
+            plan=plan_bytes,
+        )
+
+    if expect_valid:
+        decoded = WorkflowPlanCheckpoint.from_stored(stored)
+        assert decoded == checkpoint
+    else:
+        with pytest.raises(msgspec.ValidationError):
+            WorkflowPlanCheckpoint.from_stored(stored)
+
+
+@pytest.mark.anyio
+async def test_live_notification_publishes_node_errors() -> None:
+    """_PlanRun._notify populates WorkflowLiveState.node_errors from checkpoint.errors."""
+
+    async def fail_step() -> str:
+        raise ValueError("boom")
+
+    room = LiveStateRoom(channel="acme:alice/run-err", state=WorkflowLiveState())
+    store = MemoryWorkflowCheckpointStore()
+    context = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+    actions = {"fail": WorkflowAction(tool=Tool(fail_step, name="fail"), version="1", side_effecting=False)}
+    plan = WorkflowPlan(name="live_errors", steps=(WorkflowPlanStep(id="bad", action="fail"),))
+    engine = WorkflowEngine(plan_live_room=lambda _owner_id, _run_id: room)
+
+    failed = await engine.run_plan(plan, actions=actions, store=store, context=context, run_id="run-err")
+    assert failed.status == "failed"
+    assert failed.errors == {"bad": "ValueError"}
+    assert isinstance(room.state, WorkflowLiveState)
+    assert room.state.node_errors == {"bad": "ValueError"}

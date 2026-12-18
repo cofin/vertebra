@@ -234,6 +234,7 @@ async def begin_message(
     on_task: Callable[[str], None] | None = None,
 ) -> tuple[TaskReservation, SseFrame | None]:
     service._validate_incoming_message(message)
+    message = service._sanitize_incoming_message(message)
 
     push_config = options.push_notification_config
     if push_config is not None:
@@ -366,6 +367,15 @@ async def run_message(
         with service.telemetry.span_a2a_task(task_id, "working"):
             service._dispatch_update(reservation.key[0], initial_event)
             status, artifacts = await execute_settled_message(service, task)
+            policy = service.config.file_uri_policy
+            if policy is not None:
+                if status.message is not None:
+                    status = msgspec.structs.replace(
+                        status,
+                        message=policy.sanitize_message(status.message),
+                    )
+                if artifacts:
+                    artifacts = tuple(policy.sanitize_artifact(artifact) for artifact in artifacts)
     except asyncio.CancelledError:
         current = await service._store(service.task_store.get, task_id, reservation.key[0])
         if current.status.state == "canceled":

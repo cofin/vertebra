@@ -1,5 +1,6 @@
 """Owner-scoped persistence for revisioned workflow checkpoints."""
 
+import hashlib
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -9,14 +10,19 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 import anyio
 import msgspec
 
-from vertebra.agent.core.validation import require_non_negative_finite, require_positive_int
+from vertebra.agent.core.cache_lease import CLAIM_LEASE_S, claim_revision
+from vertebra.agent.core.validation import require_non_negative_finite, require_positive_finite, require_positive_int
+from vertebra.cache import AsyncCacheStore, SyncCacheStore
+from vertebra.cache.keys import parse_url_scheme, resolve_relative_key_prefix
 from vertebra.db import OperationalError
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
     from vertebra._sqlite import AsyncSQLiteClient
 
 __all__ = (
+    "CacheWorkflowCheckpointStore",
     "MemoryWorkflowCheckpointStore",
     "SQLiteWorkflowCheckpointStore",
     "StoredCheckpoint",
@@ -89,6 +95,27 @@ _PRUNE_RUNS = (
 )
 
 
+_PREFIX_WILDCARDS = frozenset("*?[")
+_SUPPORTED_CACHE_SCHEMES = frozenset(
+    {
+        "duckdb",
+        "mariadb",
+        "memory",
+        "mssql",
+        "mysql",
+        "oracle",
+        "postgres",
+        "postgresql",
+        "redis",
+        "rediss",
+        "sqlite",
+        "sqlite3",
+        "valkey",
+        "valkeys",
+    }
+)
+
+
 def _compute_expires_at_ms(now_ms: int, ttl_seconds: float | None) -> int | None:
     if ttl_seconds is None:
         return None
@@ -124,6 +151,8 @@ class WorkflowCheckpointStore(Protocol):
         state: bytes,
         outputs: Mapping[str, bytes] | None = None,
         plan: bytes | None = None,
+        *,
+        ttl_seconds: float | None = None,
     ) -> bool:
         """Atomically write state at the expected revision, or insert when it is None.
 
@@ -426,3 +455,182 @@ class SQLiteWorkflowCheckpointStore:
         except OperationalError as exc:
             if "duplicate column" not in str(exc).lower():
                 raise
+
+
+class CacheWorkflowCheckpointStore:
+    """Owner-scoped checkpoint store backed by a shared cache with time-limited revision leases."""
+
+    __slots__ = ("_closed", "_owns_store", "_relative_prefix", "_store", "key_prefix", "ttl_seconds")
+
+    def __init__(
+        self,
+        store: AsyncCacheStore | SyncCacheStore | None = None,
+        *,
+        cache_url: str = "memory://",
+        key_prefix: str = "vtb:workflow:cp:",
+        ttl_seconds: float = 86400.0,
+    ) -> None:
+        """Initialize a cache-backed workflow checkpoint store.
+
+        Args:
+            store: Shared ``AsyncCacheStore`` or ``SyncCacheStore`` (converted via
+                ``AsyncCacheStore.from_sync`` when supported). When omitted, a store is
+                constructed from ``cache_url``.
+            cache_url: Cache backend URL used when ``store`` is ``None``. Memory URLs
+                are local to the current process.
+            key_prefix: Namespace prefix applied to checkpoint keys.
+            ttl_seconds: Default checkpoint lifetime in seconds applied on writes.
+
+        Raises:
+            ValueError: When ``ttl_seconds`` is not positive finite, ``key_prefix`` is
+                invalid, or the backing store uses local L1 caching or lacks atomic
+                ``add`` and TTL support.
+        """
+        validated_ttl = require_positive_finite(ttl_seconds, "ttl_seconds")
+        if not key_prefix or not key_prefix.strip():
+            msg = "key_prefix must not be empty"
+            raise ValueError(msg)
+        if not _PREFIX_WILDCARDS.isdisjoint(key_prefix):
+            msg = f"key_prefix must not contain glob wildcards: {key_prefix!r}"
+            raise ValueError(msg)
+        if store is None:
+            _validate_cache_scheme(parse_url_scheme(cache_url))
+            resolved_store = AsyncCacheStore(cache_url, key_prefix=key_prefix)
+            owns_client = True
+        elif isinstance(store, SyncCacheStore):
+            _validate_cache_store(store)
+            resolved_store = AsyncCacheStore.from_sync(store)
+            _validate_cache_store(resolved_store)
+            owns_client = True
+        else:
+            _validate_cache_store(store)
+            resolved_store = store
+            owns_client = False
+        self.key_prefix = key_prefix
+        self.ttl_seconds = validated_ttl
+        self._store: AsyncCacheStore = resolved_store
+        self._owns_store = owns_client
+        self._relative_prefix = resolve_relative_key_prefix(resolved_store, key_prefix, owns_store=store is None)
+        self._closed = False
+
+    async def load(self, owner_id: str, run_id: str) -> StoredCheckpoint | None:
+        """Load the state, outputs, and plan of the owner's run from the cache."""
+        self._ensure_open()
+        return await self._load_key(self._checkpoint_key(owner_id, run_id))
+
+    async def compare_and_swap(
+        self,
+        owner_id: str,
+        run_id: str,
+        expected_revision: int | None,
+        state: bytes,
+        outputs: Mapping[str, bytes] | None = None,
+        plan: bytes | None = None,
+        *,
+        ttl_seconds: float | None = None,
+    ) -> bool:
+        """Write state, named outputs, and any plan under a time-limited revision lease.
+
+        This lease does not provide transactional CAS: a delayed write, early eviction,
+        or expired claim can lose updates. Use ``SQLiteWorkflowCheckpointStore`` when
+        transactional persistence is required, and never reuse run IDs.
+
+        Raises:
+            RuntimeError: When the store is closed or a write's completion is uncertain
+                after ``set`` (expired lease or failed readback verification).
+            ValueError: When an explicit ``ttl_seconds`` override is not positive finite.
+        """
+        self._ensure_open()
+        write_ttl = self.ttl_seconds if ttl_seconds is None else require_positive_finite(ttl_seconds, "ttl_seconds")
+        key = self._checkpoint_key(owner_id, run_id)
+        if expected_revision is None:
+            candidate = StoredCheckpoint(
+                revision=1,
+                state=state,
+                outputs=dict(outputs) if outputs else {},
+                plan=b"" if plan is None else plan,
+            )
+            return await self._store.add(key, encode_json_bytes(candidate), ttl=write_ttl)
+        if isinstance(expected_revision, bool) or expected_revision < 1:
+            return False
+        prior = await self._load_key(key)
+        if prior is None or prior.revision != expected_revision:
+            return False
+        remaining = await self._store.remaining_ttl(key)
+        if remaining is None or remaining <= 0:
+            return False
+        lease_seconds = min(CLAIM_LEASE_S, remaining, write_ttl)
+        claimed_at = time.monotonic()
+        next_revision = expected_revision + 1
+        if not await claim_revision(self._store, key, next_revision, ttl=lease_seconds):
+            return False
+        reread = await self._load_key(key)
+        if reread is None or reread != prior:
+            return False
+        if time.monotonic() - claimed_at >= lease_seconds / 2:
+            return False
+        merged_outputs = dict(reread.outputs)
+        if outputs:
+            merged_outputs.update(outputs)
+        candidate = StoredCheckpoint(
+            revision=next_revision,
+            state=state,
+            outputs=merged_outputs,
+            plan=reread.plan if plan is None else plan,
+        )
+        await self._store.set(key, encode_json_bytes(candidate), ttl=write_ttl)
+        if time.monotonic() - claimed_at >= lease_seconds:
+            msg = f"Workflow checkpoint lease expired during write for run {run_id!r}"
+            raise RuntimeError(msg)
+        observed = await self._load_key(key)
+        if observed != candidate:
+            msg = f"Workflow checkpoint write could not be verified on readback for run {run_id!r}"
+            raise RuntimeError(msg)
+        return True
+
+    async def aclose(self) -> None:
+        """Close any owned cache client; caller-supplied ``AsyncCacheStore`` instances remain open."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._owns_store:
+            await self._store.aclose()
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("Workflow checkpoint store is closed")
+
+    def _checkpoint_key(self, owner_id: str, run_id: str) -> str:
+        digest = hashlib.sha256(encode_json_bytes([owner_id, run_id])).hexdigest()
+        return f"{self._relative_prefix}{digest}"
+
+    async def _load_key(self, key: str) -> StoredCheckpoint | None:
+        raw = await self._store.get(key)
+        if raw is None:
+            return None
+        checkpoint = decode_json(raw, type=StoredCheckpoint)
+        if checkpoint.revision < 1:
+            msg = "Stored checkpoint revision must be >= 1"
+            raise msgspec.ValidationError(msg)
+        return checkpoint
+
+
+def _validate_cache_scheme(scheme: str) -> None:
+    if scheme not in _SUPPORTED_CACHE_SCHEMES:
+        msg = f"CacheWorkflowCheckpointStore requires atomic add and TTL support; unsupported scheme {scheme!r}"
+        raise ValueError(msg)
+
+
+def _validate_cache_store(candidate: Any) -> None:
+    if getattr(candidate, "_l1", None) is not None or getattr(candidate, "_l1_url", None) is not None:
+        msg = "CacheWorkflowCheckpointStore requires authoritative reads without local L1 caching"
+        raise ValueError(msg)
+    scheme = getattr(candidate, "scheme", None)
+    if not isinstance(scheme, str):
+        msg = "CacheWorkflowCheckpointStore requires a cache store with a supported scheme"
+        raise ValueError(msg)
+    _validate_cache_scheme(scheme)
+    for method in ("get", "set", "add", "remaining_ttl"):
+        if not callable(getattr(candidate, method, None)) and not isinstance(candidate, SyncCacheStore):
+            msg = f"CacheWorkflowCheckpointStore requires a cache store implementing {method!r}"
+            raise ValueError(msg)

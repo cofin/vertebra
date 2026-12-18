@@ -225,13 +225,13 @@ class ToolHandlers(CoreBase):
         allow_continuation: bool,
     ) -> tuple[bool, dict[str, Any] | None]:
         confirmed = await target_tool.should_confirm(arguments, caller)
-        if confirmed and not self._consume_confirmation(tool_name, arguments, meta, caller):
+        if confirmed and not await self._consume_confirmation(tool_name, arguments, meta, caller):
             has_explicit_token = isinstance(meta, Mapping) and CONFIRMATION_TOKEN_META_KEY in meta
             if has_explicit_token or not self._client_supports_form_elicitation(caller):
-                self._raise_confirmation_required(tool_name, call_id, arguments, caller)
+                await self._raise_confirmation_required(tool_name, call_id, arguments, caller)
             elif stateless or not self._has_stateful_request_channel(caller):
                 if not allow_continuation:
-                    self._raise_confirmation_required(tool_name, call_id, arguments, caller)
+                    await self._raise_confirmation_required(tool_name, call_id, arguments, caller)
                 else:
                     return confirmed, await self._issue_confirmation_continuation(
                         "tools/call", params, caller, tool_name, arguments
@@ -1205,7 +1205,7 @@ class ToolHandlers(CoreBase):
             payload["structuredContent"] = structured
         return payload
 
-    def _consume_confirmation(
+    async def _consume_confirmation(
         self,
         tool_name: str,
         arguments: dict[str, Any],
@@ -1219,14 +1219,14 @@ class ToolHandlers(CoreBase):
         approvals from the tool arguments is honored before any elicitation round starts.
         """
         token = meta.get(CONFIRMATION_TOKEN_META_KEY) if isinstance(meta, Mapping) else None
-        return self.confirmation_gate.consume_call_approval(
+        return await self.confirmation_gate.aconsume_call_approval(
             token if isinstance(token, str) else None,
             tool_name=tool_name,
             arguments=arguments,
             owner_id=self.caller_owner(context),
         )
 
-    def _raise_confirmation_required(
+    async def _raise_confirmation_required(
         self,
         tool_name: str,
         call_id: str,
@@ -1235,7 +1235,7 @@ class ToolHandlers(CoreBase):
     ) -> NoReturn:
         """Issue a pending confirmation ticket and raise ``CONFIRMATION_REQUIRED`` carrying its token."""
         owner_id = self.caller_owner(context)
-        issued = self.confirmation_gate.request_confirmation(
+        issued = await self.confirmation_gate.arequest_confirmation(
             tool_name,
             call_id,
             dict(arguments),

@@ -35,6 +35,7 @@ from vertebra.agent.a2a.models import (
     TaskStatus,
     TaskStatusUpdateEvent,
 )
+from vertebra.agent.a2a.policy import FileUriPolicyError
 from vertebra.agent.a2a.service import execution, streaming, v03
 from vertebra.agent.a2a.service.shared import get_owner_key, serialize_struct
 from vertebra.agent.a2a.tasks import (
@@ -364,6 +365,7 @@ class A2AService(StreamHostMixin):
             return None
         self._validate_incoming_message(message)
         self._validate_history_length(resolved.history_length)
+        message = self._sanitize_incoming_message(message)
         if context is not None:
             context.cancellation_token.raise_if_cancelled()
         responder_context = execution.execution_context(
@@ -389,7 +391,11 @@ class A2AService(StreamHostMixin):
                 JSONRPCError(code=INTERNAL_ERROR, message="The standalone response context differs from the request")
             )
         context_id = message.context_id or reply.context_id or f"ctx-{secrets.token_hex(12)}"
-        return msgspec.structs.replace(reply, context_id=context_id, task_id=None)
+        reply = msgspec.structs.replace(reply, context_id=context_id, task_id=None)
+        policy = self.config.file_uri_policy
+        if policy is not None:
+            reply = policy.sanitize_message(reply)
+        return reply
 
     async def send_message(
         self,
@@ -829,6 +835,15 @@ class A2AService(StreamHostMixin):
             raise JSONRPCException(
                 JSONRPCError(code=INVALID_PARAMS, message="Expected a user message with ID and parts")
             )
+
+    def _sanitize_incoming_message(self, message: Message) -> Message:
+        policy = self.config.file_uri_policy
+        if policy is None:
+            return message
+        try:
+            return policy.sanitize_message(message)
+        except FileUriPolicyError as exc:
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
 
     def _forget_job(
         self, key: MessageKey, task_id: str, listener: CancellationListener, job: asyncio.Task[Task]

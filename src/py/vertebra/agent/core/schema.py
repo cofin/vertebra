@@ -238,6 +238,8 @@ class ToolSpec(FrozenBaseStruct, frozen=True, kw_only=True):
     """Protocol surfaces where this tool is advertised (`"mcp"`, `"webmcp"`, `"a2a"`)."""
     requires_confirmation: bool = False
     """Whether invoking this tool requires an approved human confirmation ticket."""
+    skip_summarization: bool = False
+    """Whether runtime execution returns this tool's output directly without a follow-up model turn."""
     guards: tuple[Any, ...] = ()
     """Ordered sequence of authorization guards enforced before tool execution."""
     timeout_seconds: float | None = None
@@ -302,6 +304,8 @@ class ToolResult(msgspec.Struct, frozen=True, kw_only=True):
     """Error message string when tool execution failed (`is_error` is `True`)."""
     is_error: bool = False
     """Whether the tool invocation raised an exception or failed validation."""
+    skip_summarization: bool = False
+    """Whether the runtime should skip a follow-up model summarization step."""
 
 
 class ToolArgumentError(Exception):
@@ -679,6 +683,7 @@ class Tool:
         output_schema: dict[str, Any] | None = None,
         requires_confirmation: bool | ConfirmationPredicate = False,
         confirmation_predicate: ConfirmationPredicate | None = None,
+        skip_summarization: bool = False,
         timeout_seconds: float | None = None,
         webmcp: bool | None = None,
         exposure: Iterable[ToolExposure] | None = None,
@@ -733,6 +738,8 @@ class Tool:
                 resolved_spec = msgspec.structs.replace(resolved_spec, icons=coerce_icons(icons))
             if meta is not None:
                 resolved_spec = msgspec.structs.replace(resolved_spec, meta=dict(meta))
+            if skip_summarization and not resolved_spec.skip_summarization:
+                resolved_spec = msgspec.structs.replace(resolved_spec, skip_summarization=True)
             self.spec = resolved_spec
             self.name = self.spec.name
             self.title = self.spec.title
@@ -741,6 +748,7 @@ class Tool:
             self.output_schema = self.spec.output_schema
             self.requires_confirmation = self.spec.requires_confirmation
             self.confirmation_predicate: ConfirmationPredicate | None = resolved_predicate
+            self.skip_summarization = self.spec.skip_summarization
             self.timeout_seconds = self.spec.timeout_seconds
             self.exposure = self.spec.exposure
             self.webmcp = "webmcp" in self.spec.exposure
@@ -814,6 +822,7 @@ class Tool:
             else (output_schema if output_schema is not None else meta_dict.get("output_schema"))
         )
         resolved_guards = tuple(guards or meta_dict.get("guards", ()))
+        resolved_skip_summarization = bool(skip_summarization or meta_dict.get("skip_summarization", False))
 
         self.spec = ToolSpec(
             name=resolved_name,
@@ -824,6 +833,7 @@ class Tool:
             annotations=struct_annotations,
             exposure=resolved_exposure,
             requires_confirmation=resolved_confirmation,
+            skip_summarization=resolved_skip_summarization,
             guards=resolved_guards,
             timeout_seconds=resolved_timeout,
             icons=resolved_icons,
@@ -836,6 +846,7 @@ class Tool:
         self.output_schema = self.spec.output_schema
         self.requires_confirmation = self.spec.requires_confirmation
         self.confirmation_predicate = resolved_predicate
+        self.skip_summarization = self.spec.skip_summarization
         self.timeout_seconds = self.spec.timeout_seconds
         self.exposure = self.spec.exposure
         self.webmcp = "webmcp" in self.spec.exposure
@@ -1089,6 +1100,7 @@ def tool(
     *,
     title: str | None = None,
     requires_confirmation: bool | ConfirmationPredicate = False,
+    skip_summarization: bool = False,
     timeout_seconds: float | None = None,
     webmcp: bool | None = None,
     exposure: Iterable[ToolExposure] | None = None,
@@ -1107,6 +1119,7 @@ def tool(
             title=title,
             description=description,
             requires_confirmation=requires_confirmation,
+            skip_summarization=skip_summarization,
             timeout_seconds=timeout_seconds,
             webmcp=webmcp,
             exposure=exposure,
@@ -1153,6 +1166,7 @@ async def execute_tool_calls(
                     name=call.name,
                     output=output,
                     is_error=False,
+                    skip_summarization=target_tool.skip_summarization,
                 )
             except (ToolArgumentError, PermissionDeniedError, RateLimitExceededError, BudgetExceededError) as exc:
                 results[index] = ToolResult(

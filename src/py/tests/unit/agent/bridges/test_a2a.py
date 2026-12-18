@@ -9,9 +9,22 @@ from google.protobuf.json_format import MessageToDict, ParseDict
 
 from tests.unit._wire import StubRequester, WireRequest, WireResponse, WireServer
 from vertebra.agent.a2a.config import A2AConfig
-from vertebra.agent.a2a.models import AgentCard, AgentInterface, AgentSkill, DataPart, Message
+from vertebra.agent.a2a.models import (
+    AgentCard,
+    AgentInterface,
+    AgentSkill,
+    Artifact,
+    DataPart,
+    FileContent,
+    FilePart,
+    Message,
+    Task,
+    TaskStatus,
+)
+from vertebra.agent.a2a.policy import DisallowedAction, FileUriPolicy, FileUriPolicyError
 from vertebra.agent.a2a.service import A2AService
-from vertebra.agent.bridges import mcp_service_to_a2a
+from vertebra.agent.agents import Agent
+from vertebra.agent.bridges import a2a_to_tools, agent_to_a2a, mcp_service_to_a2a
 from vertebra.agent.bridges.a2a import A2AAgentBridge
 from vertebra.agent.bridges.mcp import MCPToolBridge, a2a_card_to_mcp_tools
 from vertebra.agent.core.context import AgentContext
@@ -19,6 +32,7 @@ from vertebra.agent.core.schema import Tool, tool
 from vertebra.agent.mcp.models import MCPConfig
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.agent.mcp.service import MCPCore
+from vertebra.agent.runtime import AgentRuntime, TurnRequest, TurnResponse
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.http_client import AsyncHttpClient, HttpResponse
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -294,3 +308,214 @@ def test_a2a_resolve_agent_card_and_bridge_deduplicate_skills_by_id() -> None:
     bridged = A2AAgentBridge.from_mcp_service(mcp_core)
     assert bridged.config.agent_card is not None
     assert [(s.id, s.name) for s in bridged.config.agent_card.skills] == [("lookup", "SkillLookup")]
+
+
+class _StubInteractionsTransport:
+    def __init__(self, task_response: Task) -> None:
+        self.sent_messages: list[Message] = []
+        self._task_response = task_response
+
+    async def send_message(self, message: Message) -> Task:
+        self.sent_messages.append(message)
+        return self._task_response
+
+
+class _StaticTurnRuntime(AgentRuntime):
+    def __init__(self, reply_text: str) -> None:
+        super().__init__()
+        self._reply_text = reply_text
+        self.requests: list[TurnRequest] = []
+
+    async def run_turn(
+        self,
+        request: TurnRequest,
+        *,
+        context: AgentContext | None = None,
+        extra_tools: Any = (),
+        approval_handler: Any = None,
+    ) -> TurnResponse:
+        del context, extra_tools, approval_handler
+        self.requests.append(request)
+        return TurnResponse(
+            turn_id=request.turn_id or "t-1",
+            session_id=request.session_id or "s-1",
+            agent_name="bounded-agent",
+            text=self._reply_text,
+            status="completed",
+        )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("target_mode", "action", "expect_error"),
+    [
+        ("card_with_skills", DisallowedAction.PLACEHOLDER, False),
+        ("card_without_skills", DisallowedAction.PLACEHOLDER, False),
+        ("url_string", DisallowedAction.DROP, False),
+        ("interactions_transport", DisallowedAction.REJECT, True),
+    ],
+)
+async def test_a2a_to_tools_card_url_interactions_and_file_uri_policy(
+    target_mode: str,
+    action: DisallowedAction,
+    expect_error: bool,
+) -> None:
+    """Outbound a2a_to_tools supports cards, URLs, and InteractionsApiTransport while enforcing FileUriPolicy."""
+    policy = FileUriPolicy.allow_prefixes("https://cdn.example.com/public/", disallowed_action=action)
+    captured_requests: list[dict[str, Any]] = []
+
+    async def jsonrpc_transport(payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
+        _ = headers
+        captured_requests.append(payload)
+        return {
+            "jsonrpc": "2.0",
+            "id": payload["id"],
+            "result": {
+                "task": {
+                    "id": "remote-task-1",
+                    "status": {"state": "TASK_STATE_COMPLETED"},
+                    "artifacts": [
+                        {
+                            "artifactId": "art-1",
+                            "parts": [
+                                {"url": "https://cdn.example.com/public/ok.txt"},
+                                {"url": "http://169.254.169.254/latest/meta-data/"},
+                            ],
+                        }
+                    ],
+                }
+            },
+        }
+
+    interactions = _StubInteractionsTransport(
+        Task(
+            task_id="inter-1",
+            status=TaskStatus(state="completed"),
+            artifacts=(
+                Artifact(
+                    artifact_id="art-inter",
+                    parts=(
+                        FilePart(file=FileContent(uri="https://cdn.example.com/public/report.pdf")),
+                        FilePart(file=FileContent(uri="file:///etc/passwd")),
+                    ),
+                ),
+            ),
+        )
+    )
+
+    if target_mode == "card_with_skills":
+        card = AgentCard(
+            name="Analyzer",
+            skills=(AgentSkill(id="analyze", name="Analyze"),),
+            supported_interfaces=(AgentInterface(url="https://remote.example.com/a2a"),),
+        )
+        tools = a2a_to_tools(card, transport=jsonrpc_transport, file_uri_policy=policy, prefix="ext")
+        assert [t.name for t in tools] == ["ext_analyze"]
+    elif target_mode == "card_without_skills":
+        card = AgentCard(
+            name="My Helper Agent!",
+            supported_interfaces=(AgentInterface(url="https://remote.example.com/a2a"),),
+        )
+        tools = a2a_to_tools(card, transport=jsonrpc_transport, file_uri_policy=policy)
+        assert [t.name for t in tools] == ["my_helper_agent"]
+    elif target_mode == "url_string":
+        tools = a2a_to_tools(
+            "https://remote.example.com/a2a",
+            transport=jsonrpc_transport,
+            file_uri_policy=policy,
+            name="remote_runner",
+        )
+        assert [t.name for t in tools] == ["remote_runner"]
+    else:
+        card = AgentCard(name="LiveAgent", skills=(AgentSkill(id="ask", name="Ask"),))
+        tools = a2a_to_tools(card, transport=interactions, file_uri_policy=policy)
+        assert [t.name for t in tools] == ["ask"]
+
+    if expect_error:
+        with pytest.raises(FileUriPolicyError):
+            await tools[0].invoke(
+                {
+                    "prompt": "Check attachment",
+                    "file_uris": ["file:///etc/shadow"],
+                }
+            )
+        assert interactions.sent_messages == []
+
+        allowed_tools = a2a_to_tools(
+            AgentCard(name="LiveAgent", skills=(AgentSkill(id="ask", name="Ask"),)),
+            transport=interactions,
+            file_uri_policy=FileUriPolicy.allow_prefixes(
+                "https://cdn.example.com/public/",
+                disallowed_action=DisallowedAction.PLACEHOLDER,
+            ),
+        )
+        res = await allowed_tools[0].invoke(
+            {
+                "prompt": "Read safe link",
+                "file_uris": ["https://cdn.example.com/public/input.txt"],
+            }
+        )
+        assert res["artifacts"][0]["parts"][0]["file"]["uri"] == "https://cdn.example.com/public/report.pdf"
+        assert res["artifacts"][0]["parts"][1] == {"kind": "text", "text": "[File URI blocked by policy]"}
+    else:
+        res = await tools[0].invoke(
+            {
+                "prompt": "Inspect",
+                "data": {"nested": {"file_uri": "http://127.0.0.1:8080/admin"}},
+                "file_uris": ["https://cdn.example.com/public/doc.md", "file:///etc/passwd"],
+            }
+        )
+        sent_parts = captured_requests[0]["params"]["message"]["parts"]
+        if action == DisallowedAction.PLACEHOLDER:
+            assert sent_parts[1]["data"] == {"nested": {"file_uri": "[File URI blocked by policy]"}}
+            assert sent_parts[2]["url"] == "https://cdn.example.com/public/doc.md"
+            assert sent_parts[3]["text"] == "[File URI blocked by policy]"
+            assert res["artifacts"][0]["parts"][0]["url"] == "https://cdn.example.com/public/ok.txt"
+            assert res["artifacts"][0]["parts"][1]["url"] == "[File URI blocked by policy]"
+        else:
+            assert sent_parts[1]["data"] == {"nested": {}}
+            assert [p.get("url") for p in sent_parts if "url" in p] == ["https://cdn.example.com/public/doc.md"]
+            assert res["artifacts"][0]["parts"][0]["url"] == "https://cdn.example.com/public/ok.txt"
+            assert "url" not in res["artifacts"][0]["parts"][1]
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "ftp://remote.example.com/a2a",
+        "https://user:pass@remote.example.com/a2a",
+        "https://remote.example.com/a2a\n",
+        "https://remote.example.com/a 2 a",
+    ],
+)
+def test_a2a_to_tools_rejects_invalid_endpoint_urls(bad_url: str) -> None:
+    """a2a_to_tools rejects non-HTTP(S), userinfo, whitespace, and control-char URLs."""
+    with pytest.raises(ValueError):
+        a2a_to_tools(bad_url)
+
+
+@pytest.mark.anyio
+async def test_agent_to_a2a_enforces_bounded_store_and_file_uri_policy() -> None:
+    """agent_to_a2a forwards max_tasks, task_ttl_seconds, and fail-closed FileUriPolicy."""
+    runtime = _StaticTurnRuntime("ok")
+    service = agent_to_a2a(
+        Agent(name="bounded-agent"),
+        runtime=runtime,
+        max_tasks=25,
+        task_ttl_seconds=120,
+        file_uri_policy=FileUriPolicy(disallowed_action=DisallowedAction.PLACEHOLDER),
+    )
+    try:
+        assert service.config.max_tasks == 25
+        assert service.config.task_ttl_seconds == 120
+        task = await service.send_message(
+            Message(
+                message_id="msg-policy",
+                role="user",
+                parts=(FilePart(file=FileContent(uri="file:///etc/passwd")),),
+            )
+        )
+        assert task.status.state == "completed"
+        assert runtime.requests[0].prompt == "[File URI blocked by policy]"
+    finally:
+        await service.aclose()

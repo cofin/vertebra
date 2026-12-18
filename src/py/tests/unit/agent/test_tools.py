@@ -254,7 +254,7 @@ def test_agent_planning_and_workflow_fresh_interpreter_import_order(import_order
         "tree.add_node(PlanNode(id='step1', title='Step 1')); "
         "wf = tree.to_workflow(); "
         "assert isinstance(wf, Workflow); "
-        "assert 'step1' in wf.steps"
+        "assert 'step1' in wf.nodes"
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr

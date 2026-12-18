@@ -8,7 +8,7 @@ opt-attribute handler discovery.
 
 import importlib.metadata
 import threading
-from collections.abc import AsyncIterable, Callable, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
@@ -17,9 +17,14 @@ from vertebra._vertebra import Request
 from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.routes import A2AHttpHandler
 from vertebra.agent.a2a.service import A2AService
+from vertebra.agent.bots.router import BotRouter
+from vertebra.agent.bots.types import BotAdapter
+from vertebra.agent.confirmation import ConfirmationGate, ConfirmationTicketStore
 from vertebra.agent.controller import AgentChatController
+from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
+from vertebra.agent.hooks import RuntimeHook
 from vertebra.agent.mcp.controllers import PromptController, SkillController
 from vertebra.agent.mcp.models import MCPConfig, PromptEntry, ResourceEntry, ResourceTemplateEntry
 from vertebra.agent.mcp.registry import ToolRegistry
@@ -31,6 +36,7 @@ from vertebra.agent.mcp.webmcp import WebMCPConfig
 from vertebra.agent.runtime import AgentRuntime
 from vertebra.agent.services import AgentServices
 from vertebra.agent.telemetry import AgentTelemetryRecorder
+from vertebra.agent.workflow import Workflow, WorkflowEngine
 from vertebra.framework.app import Vertebra
 from vertebra.framework.config import AppConfig
 from vertebra.framework.di import Provider
@@ -144,6 +150,20 @@ class AgentPluginConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Optional MCP skills configuration or pre-built SkillCatalog."""
     allow_client_dynamic_context: bool = False
     """Accept caller-supplied `dynamic_context` on chat and turn requests when true."""
+    hooks: tuple[RuntimeHook, ...] = ()
+    """Lifecycle hooks attached to `AgentRuntime`."""
+    workflows: Sequence[Workflow] = ()
+    """Graph `Workflow` definitions registered on the plugin's `WorkflowEngine`."""
+    workflow_store: Any = None
+    """Optional `WorkflowCheckpointStore` wired into the auto-created `WorkflowEngine`."""
+    workflow_engine: Any = None
+    """Optional pre-built `WorkflowEngine` handling `/workflows/{run_id}/resume` requests."""
+    confirmation_store: ConfirmationTicketStore | None = None
+    """Optional `ConfirmationTicketStore` wired into the default `ConfirmationGate`."""
+    bots: Sequence[BotAdapter] = ()
+    """Native Slack, Discord, and Google Chat bot adapters mounted as webhook routes."""
+    bot_router: BotRouter | None = None
+    """Optional pre-built `BotRouter` shared across configured chat bot adapters."""
 
 
 class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
@@ -155,6 +175,7 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
         ("POST", "/turns/async"),
         ("GET", "/turns/{turn_id}/stream"),
         ("POST", "/confirmations/{token}"),
+        ("POST", "/workflows/{run_id}/resume"),
         ("GET", "/sessions/{session_id}"),
         ("DELETE", "/sessions/{session_id}"),
     )
@@ -168,7 +189,36 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
         self.config = config or AgentPluginConfig()
         self.observability = self.config.observability or AgentTelemetryRecorder()
         recorder = getattr(self.observability, "recorder", self.observability)
-        self.runtime = self.config.runtime or AgentRuntime(telemetry=recorder)
+        self.confirmation_store: ConfirmationTicketStore | None = self.config.confirmation_store
+        if self.config.runtime is None:
+            confirmation_gate = (
+                ConfirmationGate(store=self.confirmation_store) if self.confirmation_store is not None else None
+            )
+            self.runtime = AgentRuntime(
+                telemetry=recorder,
+                confirmation_gate=confirmation_gate,
+                hooks=self.config.hooks,
+            )
+        else:
+            self.runtime = self.config.runtime
+            if self.config.hooks:
+                merged_hooks = list(self.runtime.hooks)
+                for hook in self.config.hooks:
+                    if hook not in merged_hooks:
+                        merged_hooks.append(hook)
+                self.runtime.hooks = tuple(merged_hooks)
+        self.workflow_store: Any = self.config.workflow_store
+        self.workflow_engine: Any = self.config.workflow_engine
+        if self.workflow_engine is None:
+            if self.workflow_store is not None or self.config.workflows:
+                self.workflow_engine = WorkflowEngine(
+                    store=self.workflow_store,
+                    workflows=self.config.workflows,
+                    telemetry=recorder,
+                )
+        else:
+            for workflow in self.config.workflows:
+                self.workflow_engine.register_workflow(workflow)
         raw_mcp = self.config.mcp
         if isinstance(raw_mcp, MCPServer):
             self.mcp_server: MCPServer | None = raw_mcp
@@ -269,7 +319,18 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             base_path=self.config.agent_base_path,
             queue_service=self.config.queue_service,
             allow_client_dynamic_context=self.config.allow_client_dynamic_context,
+            workflow_engine=self.workflow_engine,
         )
+        self.bots: tuple[BotAdapter, ...] = tuple(self.config.bots)
+        _validate_bot_webhook_paths(self.bots)
+        if self.bots:
+            self.bot_router: BotRouter | None = self.config.bot_router or BotRouter(
+                self.runtime,
+                session_store=self.chat_controller.session_store,
+                workflow_engine=self.workflow_engine,
+            )
+        else:
+            self.bot_router = self.config.bot_router
 
     def _native_chat_routes(self) -> tuple[Route, ...]:
         """Build native Route objects for the agent chat controller endpoints."""
@@ -289,6 +350,26 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             Route(method=method, path=f"{prefix}{path}", handler=_chat_endpoint)
             for method, path in self._CHAT_ENDPOINT_SPECS
         )
+
+    def _native_bot_routes(self) -> tuple[Route, ...]:
+        """Build native POST webhook Route objects for configured chat bot adapters."""
+        if not self.bots or self.bot_router is None:
+            return ()
+        router = self.bot_router
+        return tuple(
+            Route(
+                method="POST",
+                path=adapter.webhook_path,
+                handler=_make_bot_webhook_handler(adapter, router),
+            )
+            for adapter in self.bots
+        )
+
+    async def aclose(self) -> None:
+        """Close configured chat bot adapters and flush the shared bot router."""
+        for adapter in self.bots:
+            await aclose_quietly(adapter)
+        await aclose_quietly(self.bot_router)
 
     def _mount_native_protocols(self, app: Vertebra) -> None:
         """Mount native MCP and A2A protocol handlers and discovery documents onto ``app``."""
@@ -331,8 +412,12 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
 
         if not any(mounted is app for mounted in self._runtime_shutdown_apps):
             self._runtime_shutdown_apps.append(app)
+            if self.chat_controller.aclose not in app._shutdown_hooks:
+                app.on_shutdown(self.chat_controller.aclose)
             if self.runtime.aclose not in app._shutdown_hooks:
                 app.on_shutdown(self.runtime.aclose)
+            if self.aclose not in app._shutdown_hooks:
+                app.on_shutdown(self.aclose)
 
     def mount_native(self, app: Vertebra) -> None:
         """Mount agent routes and discovery endpoints on native Vertebra app."""
@@ -342,11 +427,15 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             a2a=self.a2a_service,
             acp=self.acp_service,
             runtime=self.runtime,
+            bots=self.bots,
+            bot_router=self.bot_router,
         )
         self.mcp_registry.discover_app_routes(app)
         self._mount_native_protocols(app)
         self.chat_controller.mark_native_mount()
         for route in self._native_chat_routes():
+            app.add_route(route)
+        for route in self._native_bot_routes():
             app.add_route(route)
 
     def receive_route(self, route: Route) -> None:
@@ -373,6 +462,8 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                 a2a=self.a2a_service,
                 acp=self.acp_service,
                 runtime=self.runtime,
+                bots=self.bots,
+                bot_router=self.bot_router,
             )
             app_config.state["mcp_registry"] = self.mcp_registry
             app_config.state["mcp_service"] = self.mcp_service
@@ -385,6 +476,12 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             app_config.state["agent_runtime"] = self.runtime
             app_config.state["agent_observability"] = self.observability
             app_config.state["agent_chat_controller"] = self.chat_controller
+            app_config.state["agent_hooks"] = self.runtime.hooks
+            app_config.state["workflow_store"] = self.workflow_store
+            app_config.state["workflow_engine"] = self.workflow_engine
+            app_config.state["confirmation_store"] = self.confirmation_store
+            app_config.state["agent_bots"] = self.bots
+            app_config.state["agent_bot_router"] = self.bot_router
 
             app_config.dependencies.setdefault(
                 ToolRegistry,
@@ -438,6 +535,7 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
 
             self.chat_controller.mark_native_mount()
             app_config.route_handlers.extend(self._native_chat_routes())
+            app_config.route_handlers.extend(self._native_bot_routes())
             app_config.on_app_ready.append(self._mount_native_protocols)
 
             if self.mcp_service is not None:
@@ -455,8 +553,12 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                     app_config.on_shutdown.append(self.a2a_service.aclose)
             if self.acp_service is not None and self.acp_service.aclose not in app_config.on_shutdown:
                 app_config.on_shutdown.append(self.acp_service.aclose)
+            if self.chat_controller.aclose not in app_config.on_shutdown:
+                app_config.on_shutdown.append(self.chat_controller.aclose)
             if self.runtime.aclose not in app_config.on_shutdown:
                 app_config.on_shutdown.append(self.runtime.aclose)
+            if self.aclose not in app_config.on_shutdown:
+                app_config.on_shutdown.append(self.aclose)
 
             return app_config
 
@@ -472,6 +574,8 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                 a2a=self.a2a_service,
                 acp=self.acp_service,
                 runtime=self.runtime,
+                bots=self.bots,
+                bot_router=self.bot_router,
             )
             app_config.state["mcp_registry"] = self.mcp_registry
             app_config.state["mcp_service"] = self.mcp_service
@@ -484,6 +588,12 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             app_config.state["agent_runtime"] = self.runtime
             app_config.state["agent_observability"] = self.observability
             app_config.state["agent_chat_controller"] = self.chat_controller
+            app_config.state["agent_hooks"] = self.runtime.hooks
+            app_config.state["workflow_store"] = self.workflow_store
+            app_config.state["workflow_engine"] = self.workflow_engine
+            app_config.state["confirmation_store"] = self.confirmation_store
+            app_config.state["agent_bots"] = self.bots
+            app_config.state["agent_bot_router"] = self.bot_router
 
         if hasattr(app_config, "dependencies") and isinstance(app_config.dependencies, dict):
             app_config.dependencies["mcp_registry"] = lambda: self.mcp_registry
@@ -505,8 +615,13 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                     shutdown.append(self.mcp_server.shutdown)
             elif isinstance(shutdown, list) and self.mcp_service.aclose not in shutdown:
                 shutdown.append(self.mcp_service.aclose)
-        if isinstance(shutdown, list) and self.runtime.aclose not in shutdown:
-            shutdown.append(self.runtime.aclose)
+        if isinstance(shutdown, list):
+            if self.chat_controller.aclose not in shutdown:
+                shutdown.append(self.chat_controller.aclose)
+            if self.runtime.aclose not in shutdown:
+                shutdown.append(self.runtime.aclose)
+            if self.aclose not in shutdown:
+                shutdown.append(self.aclose)
 
         return app_config
 
@@ -567,6 +682,33 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             sdk = ensure_module("vertebra.agent.a2a.sdk", package="a2a-sdk", extra="a2a")
             bindings = sdk.A2ABindingsConfig()
         return A2AHttpHandler(service, registry=self.mcp_registry, bindings=bindings)
+
+
+def _validate_bot_webhook_paths(bots: Sequence[BotAdapter]) -> None:
+    """Reject chat bot adapters sharing the same normalized webhook path."""
+    seen: set[str] = set()
+    for adapter in bots:
+        raw_path = adapter.webhook_path.strip()
+        normalized = raw_path if raw_path == "/" else raw_path.rstrip("/")
+        if not normalized.startswith("/"):
+            normalized = f"/{normalized}"
+        if normalized in seen:
+            msg = f"Duplicate bot webhook_path {adapter.webhook_path!r} across configured adapters"
+            raise ValueError(msg)
+        seen.add(normalized)
+
+
+def _make_bot_webhook_handler(
+    adapter: BotAdapter,
+    router: BotRouter,
+) -> Callable[[Request], Awaitable[tuple[int, dict[str, str], bytes]]]:
+    """Bind a single ``BotAdapter`` and ``BotRouter`` into an async native route handler."""
+
+    async def _bot_endpoint(request: Request) -> tuple[int, dict[str, str], bytes]:
+        resp = await adapter.handle_webhook(request.headers_dict(), request.body or b"", router)
+        return (resp.status_code, resp.headers, resp.body)
+
+    return _bot_endpoint
 
 
 def _advertise_confirmation_endpoint(config: MCPConfig, agent_base_path: str) -> MCPConfig:

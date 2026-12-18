@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
-import { AgentStreamClient } from "../../src/agent/index";
+import {
+  AgentStreamClient,
+  type AgentStreamFrame,
+  createLiveContextUpdateFrame,
+  isAgentStreamFrame,
+  isGeminiLiveGoAwayEvent,
+  isGeminiLiveSessionResumptionUpdateEvent,
+} from "../../src/agent/index";
 import { eventStreamResponse, utf8 } from "./helpers";
 
 function splitInsideEuro(text: string): Uint8Array[] {
@@ -123,6 +130,212 @@ describe("AgentStreamClient", () => {
     controller.abort(new Error("cancelled"));
     await client.getSessionHistory("sess-2", { signal: controller.signal });
     expect(signals[4]?.aborted).toBe(true);
+  });
+
+  it("serializes camelCase AgentChatRequest and GenerationOptions to snake-case for streamChat and runTurn", async () => {
+    const capturedBodies: Array<{ url: string; body: unknown }> = [];
+    const client = new AgentStreamClient({
+      baseUrl: "https://agent.example.com",
+      transport: async (req) => {
+        capturedBodies.push({ url: req.url, body: await req.json() });
+        if (req.url.endsWith("/agent/chat")) {
+          return eventStreamResponse([utf8('data: {"turn_id":"t1","event_type":"done","text":"ok"}\n\n')]).response;
+        }
+        return Response.json({ status: "completed" });
+      },
+    });
+
+    const request = {
+      message: "Hello",
+      sessionId: "sess_1",
+      agentName: "planner",
+      confirmationToken: "tok_1",
+      metadata: { trace: "abc" },
+      dynamicContext: { workspace: "main" },
+      serviceTier: "priority" as const,
+      generationOptions: {
+        temperature: 0.2,
+        topP: 0.9,
+        topK: 40,
+        maxTokens: 512,
+        stopSequences: ["END"],
+        seed: 7,
+        outputSchema: { type: "object", properties: { ok: { type: "boolean" } } },
+        serviceTier: "flex" as const,
+        toolChoice: "required" as const,
+        promptCacheKey: "cache_1",
+        extra: { custom: true },
+      },
+    };
+
+    await client.streamChat(request, vi.fn());
+    await client.runTurn(request);
+
+    const expectedWire = {
+      message: "Hello",
+      session_id: "sess_1",
+      agent_name: "planner",
+      confirmation_token: "tok_1",
+      metadata: { trace: "abc" },
+      dynamic_context: { workspace: "main" },
+      generation_options: {
+        temperature: 0.2,
+        top_p: 0.9,
+        top_k: 40,
+        max_tokens: 512,
+        stop_sequences: ["END"],
+        seed: 7,
+        output_schema: { type: "object", properties: { ok: { type: "boolean" } } },
+        service_tier: "flex",
+        tool_choice: "required",
+        prompt_cache_key: "cache_1",
+        extra: { custom: true },
+      },
+      service_tier: "priority",
+    };
+
+    expect(capturedBodies).toEqual([
+      { url: "https://agent.example.com/agent/chat", body: expectedWire },
+      { url: "https://agent.example.com/agent/turns", body: expectedWire },
+    ]);
+  });
+
+  it("resumes paused workflows with encoded runId, AbortSignal forwarding, and detail error propagation", async () => {
+    const requests: Array<{ url: string; method: string; body: unknown; aborted: boolean }> = [];
+    const controller = new AbortController();
+    const client = new AgentStreamClient({
+      baseUrl: "https://agent.example.com",
+      transport: async (req) => {
+        requests.push({
+          url: req.url,
+          method: req.method,
+          body: await req.json(),
+          aborted: req.signal.aborted,
+        });
+        return Response.json({
+          status: "ok",
+          run_id: "run/1",
+          interrupt_id: "int_1",
+          workflow_status: "completed",
+          output: { approved: true },
+          completed_nodes: ["approval", "finish"],
+          pending_interrupts: [],
+        });
+      },
+    });
+
+    const result = await client.resumeWorkflow("run/1", "int_1", { approved: true }, { signal: controller.signal });
+    expect(result.workflow_status).toBe("completed");
+    expect(result.completed_nodes).toEqual(["approval", "finish"]);
+    expect(requests).toEqual([
+      {
+        url: "https://agent.example.com/agent/workflows/run%2F1/resume",
+        method: "POST",
+        body: { interrupt_id: "int_1", response: { approved: true } },
+        aborted: false,
+      },
+    ]);
+
+    controller.abort(new Error("resume cancelled"));
+    await client.resumeWorkflow("run/1", "int_1", { approved: false }, { signal: controller.signal });
+    expect(requests[1]?.aborted).toBe(true);
+
+    const errorClient = new AgentStreamClient({
+      baseUrl: "https://agent.example.com",
+      transport: async () =>
+        new Response(JSON.stringify({ detail: "Workflow run not found" }), {
+          status: 404,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    await expect(errorClient.resumeWorkflow("missing", "int_1", null)).rejects.toThrow(
+      "Agent request failed (404): Workflow run not found",
+    );
+  });
+
+  it("validates and narrows all 12 AgentStreamFrame variants", async () => {
+    const ssePayloads: AgentStreamFrame[] = [
+      { turn_id: "t1", event_type: "delta", text: "Hi" },
+      { turn_id: "t1", event_type: "thought", text: "Thinking" },
+      { turn_id: "t1", event_type: "tool_call", tool_name: "search", call_id: "c1", payload: { q: "v" } },
+      { turn_id: "t1", event_type: "tool_result", tool_name: "search", call_id: "c1", payload: { ok: true } },
+      { turn_id: "t1", event_type: "agent_transfer", agent_name: "specialist" },
+      { turn_id: "t1", event_type: "confirmation_required", tool_name: "delete", call_id: "c2" },
+      { turn_id: "t1", event_type: "workflow_progress", payload: { node: "step1" } },
+      { turn_id: "t1", event_type: "request_input", payload: { interrupt_id: "int_1" } },
+      { turn_id: "t1", event_type: "screening_flush", agent_name: "assistant" },
+      { turn_id: "t1", event_type: "screening_replaced", text: "Blocked" },
+      { turn_id: "t1", event_type: "done", usage: { input_tokens: 10, output_tokens: 5 } },
+      { turn_id: "t1", event_type: "error", text: "Failed" },
+    ];
+    const chunks = ssePayloads.map((frame) => utf8(`data: ${JSON.stringify(frame)}\n\n`));
+    const narrowedEvents: string[] = [];
+
+    const client = new AgentStreamClient({
+      baseUrl: "https://agent.example.com",
+      transport: async () => eventStreamResponse(chunks).response,
+    });
+
+    await client.streamChat({ message: "hi" }, (frame) => {
+      expect(isAgentStreamFrame(frame)).toBe(true);
+      switch (frame.event_type) {
+        case "delta":
+        case "thought":
+        case "tool_call":
+        case "tool_result":
+        case "agent_transfer":
+        case "confirmation_required":
+        case "workflow_progress":
+        case "request_input":
+        case "screening_flush":
+        case "screening_replaced":
+        case "done":
+        case "error":
+          narrowedEvents.push(frame.event_type);
+          break;
+      }
+    });
+
+    expect(narrowedEvents).toEqual(ssePayloads.map((frame) => frame.event_type));
+    expect(isAgentStreamFrame({ turn_id: "t1", event_type: "unknown_event" })).toBe(false);
+    expect(isAgentStreamFrame({ event_type: "delta" })).toBe(false);
+    expect(isAgentStreamFrame(null)).toBe(false);
+  });
+
+  it("constructs and guards Gemini Live context update, goAway, and resumption events", () => {
+    expect(createLiveContextUpdateFrame("Updated policy")).toEqual({
+      clientContent: {
+        turns: [{ role: "user", parts: [{ text: "Updated policy" }] }],
+        turnComplete: false,
+      },
+    });
+    expect(createLiveContextUpdateFrame("System note", "system")).toEqual({
+      clientContent: {
+        turns: [{ role: "system", parts: [{ text: "System note" }] }],
+        turnComplete: false,
+      },
+    });
+
+    expect(isGeminiLiveGoAwayEvent({ type: "live.go_away", timeLeft: "30s", resumptionHandle: "h_1" })).toBe(true);
+    expect(isGeminiLiveGoAwayEvent({ type: "live.go_away", timeLeft: null, resumptionHandle: null })).toBe(true);
+    expect(isGeminiLiveGoAwayEvent({ goAway: { timeLeft: "10s" } })).toBe(true);
+    expect(isGeminiLiveGoAwayEvent({ goAway: {} })).toBe(true);
+    expect(isGeminiLiveGoAwayEvent({ type: "live.go_away", timeLeft: 123 })).toBe(false);
+    expect(isGeminiLiveGoAwayEvent({ goAway: null })).toBe(false);
+    expect(isGeminiLiveGoAwayEvent("bad")).toBe(false);
+
+    expect(
+      isGeminiLiveSessionResumptionUpdateEvent({
+        sessionResumptionUpdate: { newHandle: "h_2", resumable: true, lastConsumedClientMessageIndex: "5" },
+      }),
+    ).toBe(true);
+    expect(isGeminiLiveSessionResumptionUpdateEvent({ sessionResumptionUpdate: {} })).toBe(true);
+    expect(
+      isGeminiLiveSessionResumptionUpdateEvent({
+        sessionResumptionUpdate: { resumable: "yes" },
+      }),
+    ).toBe(false);
+    expect(isGeminiLiveSessionResumptionUpdateEvent({})).toBe(false);
   });
 });
 

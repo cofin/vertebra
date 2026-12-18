@@ -11,12 +11,13 @@ import anyio
 import pytest
 
 from tests.unit._wire import WireRequest, WireResponse, WireServer
-from vertebra._vertebra import AsyncHttpClient
+from vertebra._vertebra import AsyncHttpClient, ProviderHttpError
 from vertebra.agent import Agent, AgentRuntime, RetryPolicy, Tool, TurnBudget, TurnRequest
 from vertebra.agent.agents import AgentMessage, ProviderReplay
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import ToolCall, ToolResult
 from vertebra.agent.providers.bedrock import AWSCredentials, BedrockProvider
+from vertebra.agent.providers.types import BinaryPart, FileUriPart, ModelCapabilities, ServiceTier, TextPart
 from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
@@ -423,29 +424,57 @@ async def test_bedrock_without_credentials_raises_before_request(monkeypatch: py
     assert bedrock.requests == []
 
 
-@pytest.mark.parametrize("env_var", ["AWS_REGION", "AWS_DEFAULT_REGION"])
+@pytest.mark.parametrize("endpoint_url", [None, "https://bedrock.example.invalid"])
+@pytest.mark.parametrize(
+    ("aws_region", "default_region", "explicit_region", "expected_region"),
+    [
+        ("us-west-2", None, None, "us-west-2"),
+        (None, "eu-central-1", None, "eu-central-1"),
+        ("us-west-2", "eu-central-1", None, "us-west-2"),
+        ("us-west-2", "eu-central-1", "ap-southeast-1", "ap-southeast-1"),
+    ],
+)
 def test_bedrock_replay_key_matches_explicit_and_env_region(
     monkeypatch: pytest.MonkeyPatch,
-    env_var: str,
+    endpoint_url: str | None,
+    aws_region: str | None,
+    default_region: str | None,
+    explicit_region: str | None,
+    expected_region: str,
 ) -> None:
-    """Environment-derived and explicit regions produce identical replay keys."""
-    for name in ("AWS_REGION", "AWS_DEFAULT_REGION"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv(env_var, "us-west-2")
-    env_provider = BedrockProvider("test-model", api_key="test-token-placeholder", replay_scope="fixture")
-    explicit_provider = BedrockProvider(
-        "test-model", region="us-west-2", api_key="test-token-placeholder", replay_scope="fixture"
+    """Environment-derived and explicit regions respect precedence and produce identical replay keys."""
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+    if aws_region is not None:
+        monkeypatch.setenv("AWS_REGION", aws_region)
+    if default_region is not None:
+        monkeypatch.setenv("AWS_DEFAULT_REGION", default_region)
+    resolved_provider = BedrockProvider(
+        "test-model",
+        region=explicit_region,
+        endpoint_url=endpoint_url,
+        api_key="test-token-placeholder",
+        replay_scope="fixture",
     )
-    assert env_provider.region == "us-west-2"
-    assert env_provider.replay_key == explicit_provider.replay_key
+    explicit_provider = BedrockProvider(
+        "test-model",
+        region=expected_region,
+        endpoint_url=endpoint_url,
+        api_key="test-token-placeholder",
+        replay_scope="fixture",
+    )
+    assert resolved_provider.region == expected_region
+    assert f":{expected_region}:" in resolved_provider.replay_key
+    assert resolved_provider.replay_key == explicit_provider.replay_key
 
 
-def test_bedrock_requires_region_eagerly(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("endpoint_url", [None, "https://bedrock.example.invalid"])
+def test_bedrock_requires_region_eagerly(monkeypatch: pytest.MonkeyPatch, endpoint_url: str | None) -> None:
     """Constructing BedrockProvider without an explicit or environment region fails immediately."""
-    for name in ("AWS_REGION", "AWS_DEFAULT_REGION"):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
     with pytest.raises(ValueError, match="Bedrock requires a region"):
-        BedrockProvider("test-model", api_key="test-token-placeholder")
+        BedrockProvider("test-model", endpoint_url=endpoint_url, api_key="test-token-placeholder")
 
 
 @pytest.mark.anyio
@@ -464,7 +493,7 @@ async def test_bedrock_generation_options_populate_inference_config() -> None:
         await runtime.run_turn(
             TurnRequest(
                 prompt="Override",
-                generation=GenerationOptions(
+                generation_options=GenerationOptions(
                     temperature=0.2,
                     max_tokens=64,
                     top_p=0.5,
@@ -499,3 +528,178 @@ async def test_bedrock_generation_options_populate_inference_config() -> None:
         "stopSequences": ["END"],
     }
     assert "inferenceConfig" not in bedrock.requests[3]
+
+
+@pytest.mark.anyio
+async def test_bedrock_generation_options_and_multimodal_parts() -> None:
+    """Verify Bedrock capabilities, multimodal ContentParts, cachePoint, toolChoice, and aclose."""
+    raw_image = b"\x89PNG\r\n"
+    raw_pdf = b"%PDF-1.7"
+    expected_image = b64encode(raw_image).decode("ascii")
+    expected_pdf = b64encode(raw_pdf).decode("ascii")
+
+    def lookup(sku: str) -> str:
+        return sku
+
+    message = AgentMessage(
+        role="user",
+        content=(
+            TextPart(text="Inspect:", cache_control="ephemeral"),
+            BinaryPart(data=raw_image, mime_type="image/png"),
+            BinaryPart(data=raw_pdf, mime_type="application/pdf", filename="spec.pdf"),
+            FileUriPart(uri="s3://bucket/photo.jpg", mime_type="image/jpeg"),
+            FileUriPart(uri="s3://bucket/report.pdf", filename="report.pdf"),
+        ),
+    )
+
+    async with _endpoint([_final()]) as (bedrock, server):
+        injected_client = AsyncHttpClient(trust_env=False)
+        provider = BedrockProvider(
+            "test-model",
+            region="us-east-1",
+            endpoint_url=server.url,
+            api_key="test-token-placeholder",
+            max_tokens=512,
+            client=injected_client,
+        )
+        assert provider.capabilities == ModelCapabilities(
+            supports_streaming=True,
+            supports_tools=True,
+            supports_multimodal=True,
+            supports_structured_output=False,
+            supports_thinking=True,
+            supports_prompt_caching=True,
+            supported_service_tiers=("standard",),
+        )
+        events = [
+            event
+            async for event in provider.stream_chat(
+                (message,),
+                (Tool(lookup),),
+                "System",
+                generation_options=GenerationOptions(
+                    temperature=0.0,
+                    max_tokens=128,
+                    top_p=0.5,
+                    stop_sequences=("END",),
+                    tool_choice="lookup",
+                ),
+                service_tier="standard",
+            )
+        ]
+        await provider.aclose()
+        assert not injected_client.closed
+
+        owned_provider = BedrockProvider(
+            "test-model",
+            region="us-east-1",
+            endpoint_url=server.url,
+            api_key="test-token-placeholder",
+        )
+        owned_provider._transport.open(server.url, headers={}, payload={}, dialect="bedrock_eventstream").close()
+        owned_client = owned_provider._transport._client
+        assert owned_client is not None
+        await owned_provider.aclose()
+        assert owned_client.closed
+        assert owned_provider._transport._client is None
+
+    assert "".join(event.text for event in events if event.event_type == "delta") == "Done"
+    sent = bedrock.requests[0]
+    assert sent["inferenceConfig"] == {
+        "temperature": 0.0,
+        "maxTokens": 128,
+        "topP": 0.5,
+        "stopSequences": ["END"],
+    }
+    assert sent["toolConfig"]["toolChoice"] == {"tool": {"name": "lookup"}}
+    assert sent["messages"] == [
+        {
+            "role": "user",
+            "content": [
+                {"text": "Inspect:"},
+                {"cachePoint": {"type": "default"}},
+                {"image": {"format": "png", "source": {"bytes": expected_image}}},
+                {"document": {"format": "pdf", "name": "spec.pdf", "source": {"bytes": expected_pdf}}},
+                {"image": {"format": "jpeg", "source": {"s3Location": {"uri": "s3://bucket/photo.jpg"}}}},
+                {
+                    "document": {
+                        "format": "pdf",
+                        "name": "report.pdf",
+                        "source": {"s3Location": {"uri": "s3://bucket/report.pdf"}},
+                    }
+                },
+            ],
+        }
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("tool_choice", "expected_choice"),
+    [
+        ("auto", {"auto": {}}),
+        ("required", {"any": {}}),
+        ("lookup", {"tool": {"name": "lookup"}}),
+        ("none", None),
+    ],
+)
+async def test_bedrock_tool_choice_variants(tool_choice: str, expected_choice: dict[str, Any] | None) -> None:
+    """Map tool_choice modes onto Bedrock toolConfig.toolChoice or omit toolConfig for none."""
+
+    def lookup(sku: str) -> str:
+        return sku
+
+    async with _endpoint([_final()]) as (bedrock, server):
+        provider = _provider(server)
+        events = [
+            event
+            async for event in provider.stream_chat(
+                (AgentMessage(role="user", content="Check"),),
+                (Tool(lookup),),
+                "",
+                generation_options=GenerationOptions(tool_choice=tool_choice),
+            )
+        ]
+
+    assert "".join(event.text for event in events if event.event_type == "delta") == "Done"
+    if expected_choice is None:
+        assert "toolConfig" not in bedrock.requests[0]
+    else:
+        assert bedrock.requests[0]["toolConfig"]["toolChoice"] == expected_choice
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("bad_tier", "bad_uri"),
+    [
+        ("flex", None),
+        ("priority", None),
+        ("deferred", None),
+        (None, "https://example.invalid/doc.pdf"),
+        (None, "gs://bucket/doc.pdf"),
+    ],
+)
+async def test_bedrock_rejects_unsupported_tier_and_non_s3_uri(
+    bad_tier: ServiceTier | None,
+    bad_uri: str | None,
+) -> None:
+    """Reject unsupported ServiceTier values and non-s3:// FileUriPart URIs with ValueError."""
+    async with _endpoint([]) as (_, server):
+        provider = _provider(server)
+        messages = (
+            (AgentMessage(role="user", content=(FileUriPart(uri=bad_uri, mime_type="application/pdf"),)),)
+            if bad_uri is not None
+            else (AgentMessage(role="user", content="Hello"),)
+        )
+        with pytest.raises(ValueError):
+            _ = [event async for event in provider.stream_chat(messages, (), "", service_tier=bad_tier)]
+
+
+@pytest.mark.anyio
+async def test_bedrock_http_529_raises_provider_http_error() -> None:
+    """Surface HTTP 529 from Bedrock streams as ProviderHttpError(529)."""
+    async with _endpoint([WireResponse(status=529, chunks=(b"overloaded",))]) as (_, server):
+        provider = _provider(server)
+        with pytest.raises(ProviderHttpError) as error:
+            _ = [event async for event in provider.stream_chat((AgentMessage(role="user", content="Hi"),), (), "")]
+    assert error.value.status_code == 529

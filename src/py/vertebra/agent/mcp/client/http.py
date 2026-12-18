@@ -12,13 +12,14 @@ import msgspec
 
 from vertebra import __version__
 from vertebra.agent.core.awaitables import maybe_await
-from vertebra.agent.core.validation import require_non_negative_int, require_positive_finite
+from vertebra.agent.core.validation import require_non_negative_int, require_positive_finite, require_positive_int
 from vertebra.agent.mcp.client.models import (
     _INPUT_METHODS,
     _MAX_PAGINATION_PAGES,
     _SKILLS,
     _STATELESS_ERRORS,
     _TASKS,
+    MAX_OUTPUT_SCHEMA_CHARS,
     MCPClientError,
     MCPInputPending,
     MCPMode,
@@ -37,6 +38,7 @@ from vertebra.agent.mcp.client.models import (
     _result,
     _transport_accepts_http_method,
     mcp_request_headers,
+    sanitize_tools_list_result,
     validate_mcp_server_url,
 )
 from vertebra.agent.mcp.models import (
@@ -82,11 +84,13 @@ class MCPStreamableHttpClient:
         "_get_sse_task",
         "_handlers",
         "_headers",
+        "_include_output_schema",
         "_initial_result",
         "_invalid_tools",
         "_last_event_id",
         "_log_handler",
         "_max_input_rounds",
+        "_max_output_schema_chars",
         "_mode",
         "_on_notification",
         "_owned_client",
@@ -132,6 +136,8 @@ class MCPStreamableHttpClient:
         enable_get_sse: bool | None = None,
         allowed_hosts: Sequence[str] | None = None,
         allow_private_addresses: bool = True,
+        include_output_schema: bool = False,
+        max_output_schema_chars: int = MAX_OUTPUT_SCHEMA_CHARS,
     ) -> None:
         if protocol_version not in (MCP_PROTOCOL_VERSION, *SESSION_PROTOCOL_VERSIONS):
             raise ValueError("Unsupported MCP client protocol version")
@@ -145,6 +151,7 @@ class MCPStreamableHttpClient:
             )
         validated_timeout = require_positive_finite(timeout_s, "timeout_s")
         validated_rounds = require_non_negative_int(max_input_rounds, "max_input_rounds")
+        validated_max_output_schema_chars = require_positive_int(max_output_schema_chars, "max_output_schema_chars")
         self.base_url = base_url
         mode = mode or ("session" if protocol_version in SESSION_PROTOCOL_VERSIONS or session_id else "stateless")
         if mode not in ("stateless", "session", "auto"):
@@ -179,6 +186,8 @@ class MCPStreamableHttpClient:
             event_handler=event_handler,
         )
         self._max_input_rounds = validated_rounds
+        self._include_output_schema = bool(include_output_schema)
+        self._max_output_schema_chars = validated_max_output_schema_chars
         self._on_notification = on_notification
         self._log_handler = log_handler
         self._progress_handler = progress_handler
@@ -260,9 +269,22 @@ class MCPStreamableHttpClient:
             with anyio.CancelScope(shield=True), contextlib.suppress(asyncio.CancelledError):
                 await task
 
-    async def list_tools(self, cursor: str | None = None) -> dict[str, Any]:
+    async def list_tools(
+        self,
+        cursor: str | None = None,
+        *,
+        include_output_schema: bool | None = None,
+    ) -> dict[str, Any]:
         """Retrieve registered tools and their routing annotations."""
-        return await self.call("tools/list", {"cursor": cursor} if cursor else {})
+        result = await self.call("tools/list", {"cursor": cursor} if cursor else {})
+        effective_include = (
+            self._include_output_schema if include_output_schema is None else bool(include_output_schema)
+        )
+        return sanitize_tools_list_result(
+            result,
+            include_output_schema=effective_include,
+            max_chars=self._max_output_schema_chars,
+        )
 
     async def call_tool(
         self,
@@ -817,28 +839,40 @@ class MCPStreamableHttpClient:
                     self._set_server_capabilities(discovery, discovery=True)
                     self._connected = True
                     return discovery
-            result, session = await self._exchange(
-                "initialize",
-                {
-                    "protocolVersion": self.protocol_version,
-                    "capabilities": dict(self._capabilities),
-                    "clientInfo": self._client_info or {"name": "vertebra", "version": __version__},
-                },
-                secrets.token_hex(8),
-                handshake=True,
-            )
-            negotiated = result.get("protocolVersion")
-            if negotiated not in SESSION_PROTOCOL_VERSIONS:
-                raise MCPClientError("Unsupported session MCP revision selected by server")
-            self.protocol_version = negotiated
-            self.session_id = session
-            await self._exchange("notifications/initialized", {}, None)
-            self._set_server_capabilities(result)
-            self._initial_result = result
-            self._connected = True
-            if self._should_start_get_sse():
-                self._ensure_get_sse_task()
-            return result
+            return await self._initialize_session()
+
+    async def _initialize_session(self) -> dict[str, Any]:
+        result, session = await self._exchange(
+            "initialize",
+            {
+                "protocolVersion": self.protocol_version,
+                "capabilities": dict(self._capabilities),
+                "clientInfo": self._client_info or {"name": "vertebra", "version": __version__},
+            },
+            secrets.token_hex(8),
+            handshake=True,
+        )
+        negotiated = result.get("protocolVersion")
+        if negotiated not in SESSION_PROTOCOL_VERSIONS:
+            raise MCPClientError("Unsupported session MCP revision selected by server")
+        self.protocol_version = negotiated
+        self.session_id = session
+        await self._exchange("notifications/initialized", {}, None)
+        self._set_server_capabilities(result)
+        self._initial_result = result
+        self._connected = True
+        if self._should_start_get_sse():
+            self._ensure_get_sse_task()
+        return result
+
+    async def _reinitialize_session(self, failed_session_id: str | None) -> dict[str, Any] | None:
+        if self._connected and self.session_id is not None and self.session_id != failed_session_id:
+            return self._initial_result
+        await self.stop_get_sse_listener()
+        self.session_id = None
+        self._connected = False
+        self._initial_result = None
+        return await self._initialize_session()
 
     async def _call_ready(
         self,
@@ -849,17 +883,33 @@ class MCPStreamableHttpClient:
     ) -> dict[str, Any]:
         params = base
         refreshed_schema = False
+        reinitialized_session = False
         for attempt in range(self._max_input_rounds + 1):
+            sent_session_id = self.session_id
             try:
                 result, _ = await self._exchange(
                     method, params, req_id if attempt == 0 and req_id is not None else secrets.token_hex(8)
                 )
             except MCPClientError as error:
-                if self._session_mode or method != "tools/call" or error.code != -32020 or refreshed_schema:
+                if (
+                    self._session_mode
+                    and sent_session_id is not None
+                    and method != "initialize"
+                    and error.status in (404, 410)
+                    and not reinitialized_session
+                ):
+                    reinitialized_session = True
+                    async with self._start_lock:
+                        await self._reinitialize_session(sent_session_id)
+                    result, _ = await self._exchange(method, params, secrets.token_hex(8))
+                elif (
+                    not self._session_mode and method == "tools/call" and error.code == -32020 and not refreshed_schema
+                ):
+                    refreshed_schema = True
+                    await self._refresh_tool(base.get("name"))
+                    result, _ = await self._exchange(method, params, secrets.token_hex(8))
+                else:
                     raise
-                refreshed_schema = True
-                await self._refresh_tool(base.get("name"))
-                result, _ = await self._exchange(method, params, secrets.token_hex(8))
             kind = result.get("resultType", "complete")
             if kind == "complete":
                 if method == "tools/list":

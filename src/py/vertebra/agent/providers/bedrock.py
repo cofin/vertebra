@@ -1,13 +1,14 @@
 """Amazon Bedrock ConverseStream model adapter over REST with SigV4 signing in Rust."""
 
 import asyncio
+import base64
 import os
 import secrets
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from inspect import isawaitable
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import msgspec
 
@@ -18,10 +19,138 @@ from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import ProviderTransport, stream_batches
 from vertebra.agent.providers._stream import BatchStreamMixin
-from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions, ModelDelta
+from vertebra.agent.providers.chat import resolve_generation_options
+from vertebra.agent.providers.types import (
+    BinaryPart,
+    ContentPart,
+    ModelCapabilities,
+    ServiceTier,
+    TextPart,
+)
+from vertebra.agent.runtime import GenerationOptions, ModelDelta
 from vertebra.utils.module_loader import import_optional
 
 __all__ = ("AWSCredentials", "BedrockProvider")
+
+_BEDROCK_IMAGE_FORMATS: dict[str, str] = {
+    "png": "png",
+    "jpeg": "jpeg",
+    "jpg": "jpeg",
+    "gif": "gif",
+    "webp": "webp",
+}
+_BEDROCK_IMAGE_EXTENSIONS: dict[str, str] = {
+    ".png": "png",
+    ".jpg": "jpeg",
+    ".jpeg": "jpeg",
+    ".gif": "gif",
+    ".webp": "webp",
+}
+_BEDROCK_DOCUMENT_MIME_TYPES: dict[str, str] = {
+    "application/pdf": "pdf",
+    "text/csv": "csv",
+    "application/msword": "doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+    "application/vnd.ms-excel": "xls",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+    "text/html": "html",
+    "text/plain": "txt",
+    "text/markdown": "md",
+}
+_BEDROCK_DOCUMENT_EXTENSIONS: dict[str, str] = {
+    ".pdf": "pdf",
+    ".csv": "csv",
+    ".doc": "doc",
+    ".docx": "docx",
+    ".xls": "xls",
+    ".xlsx": "xlsx",
+    ".html": "html",
+    ".htm": "html",
+    ".txt": "txt",
+    ".md": "md",
+    ".markdown": "md",
+}
+_BEDROCK_DOCUMENT_FORMATS: frozenset[str] = frozenset(_BEDROCK_DOCUMENT_MIME_TYPES.values())
+
+
+def _uri_or_name_extension(value: str | None) -> str:
+    if not value:
+        return ""
+    path = urlsplit(value).path if "://" in value else value
+    _, dot, ext = path.rpartition(".")
+    return f".{ext.lower()}" if dot and ext else ""
+
+
+def _resolve_bedrock_document_format(mime_type: str, name_or_uri: str | None) -> str:
+    if mime_type in _BEDROCK_DOCUMENT_MIME_TYPES:
+        return _BEDROCK_DOCUMENT_MIME_TYPES[mime_type]
+    ext = _uri_or_name_extension(name_or_uri)
+    if ext in _BEDROCK_DOCUMENT_EXTENSIONS:
+        return _BEDROCK_DOCUMENT_EXTENSIONS[ext]
+    if not mime_type:
+        return "txt"
+    if mime_type.startswith("text/"):
+        return "txt"
+    subtype = mime_type.partition("/")[2]
+    if subtype in _BEDROCK_DOCUMENT_FORMATS:
+        return subtype
+    raise ValueError(f"Unsupported Bedrock document MIME type: {mime_type!r}")
+
+
+def _bedrock_document_name(filename: str | None) -> str:
+    if filename and filename.strip():
+        return filename.strip()
+    return "document"
+
+
+def _encode_bedrock_part(part: ContentPart) -> list[dict[str, Any]]:
+    if isinstance(part, TextPart):
+        blocks: list[dict[str, Any]] = []
+        if part.text:
+            blocks.append({"text": part.text})
+        if part.cache_control == "ephemeral":
+            blocks.append({"cachePoint": {"type": "default"}})
+        return blocks
+    if isinstance(part, BinaryPart):
+        mime = part.mime_type.partition(";")[0].strip().lower()
+        encoded = base64.b64encode(part.data).decode("ascii")
+        if mime.startswith("image/"):
+            fmt = _BEDROCK_IMAGE_FORMATS.get(mime.removeprefix("image/"))
+            if fmt is None:
+                raise ValueError(f"Unsupported Bedrock image MIME type: {part.mime_type!r}")
+            return [{"image": {"format": fmt, "source": {"bytes": encoded}}}]
+        doc_fmt = _resolve_bedrock_document_format(mime, part.filename)
+        return [
+            {
+                "document": {
+                    "format": doc_fmt,
+                    "name": _bedrock_document_name(part.filename),
+                    "source": {"bytes": encoded},
+                }
+            }
+        ]
+    if not part.uri.startswith("s3://"):
+        raise ValueError("Bedrock FileUriPart requires an s3:// URI")
+    mime = part.mime_type.partition(";")[0].strip().lower() if part.mime_type else ""
+    if mime.startswith("image/"):
+        fmt = _BEDROCK_IMAGE_FORMATS.get(mime.removeprefix("image/"))
+        if fmt is None:
+            raise ValueError(f"Unsupported Bedrock image MIME type: {part.mime_type!r}")
+        return [{"image": {"format": fmt, "source": {"s3Location": {"uri": part.uri}}}}]
+    if not mime:
+        ext = _uri_or_name_extension(part.filename or part.uri)
+        if ext in _BEDROCK_IMAGE_EXTENSIONS:
+            return [{"image": {"format": _BEDROCK_IMAGE_EXTENSIONS[ext], "source": {"s3Location": {"uri": part.uri}}}}]
+    doc_fmt = _resolve_bedrock_document_format(mime, part.filename or part.uri)
+    return [
+        {
+            "document": {
+                "format": doc_fmt,
+                "name": _bedrock_document_name(part.filename),
+                "source": {"s3Location": {"uri": part.uri}},
+            }
+        }
+    ]
 
 
 class AWSCredentials(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -96,6 +225,19 @@ class BedrockProvider(BatchStreamMixin):
         self._transport = ProviderTransport(client)
         self._history_memo = WireHistoryMemo()
 
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        """Return declared wire and runtime capabilities for this Bedrock provider."""
+        return ModelCapabilities(
+            supports_streaming=True,
+            supports_tools=True,
+            supports_multimodal=True,
+            supports_structured_output=False,
+            supports_thinking=True,
+            supports_prompt_caching=True,
+            supported_service_tiers=("standard",),
+        )
+
     async def stream_chat_batches(
         self,
         messages: Sequence[AgentMessage],
@@ -103,14 +245,20 @@ class BedrockProvider(BatchStreamMixin):
         system_instruction: str,
         *,
         context: AgentContext | None = None,
+        generation_options: GenerationOptions | None = None,
+        service_tier: ServiceTier | None = None,
     ) -> AsyncGenerator[Sequence[ModelDelta]]:
         """Stream every ready delta per wake and retain exact signed assistant blocks for replay in subsequent turns."""
+        options = self._generation_options(context, generation_options)
+        effective_tier = service_tier if service_tier is not None else options.service_tier
+        if effective_tier is not None and effective_tier != "standard":
+            raise ValueError(f"Unsupported Bedrock service tier: {effective_tier!r}")
         payload: dict[str, Any] = {"messages": self._transcript(messages)}
-        system = [system_instruction, *(item.content for item in messages if item.role == "system")]
-        if instructions := [{"text": text} for text in system if text]:
+        instructions = self._system_blocks(system_instruction, messages)
+        if instructions:
             payload["system"] = instructions
-        if tools:
-            payload["toolConfig"] = {
+        if tools and options.tool_choice != "none":
+            tool_config: dict[str, Any] = {
                 "tools": [
                     {
                         "toolSpec": {
@@ -122,7 +270,14 @@ class BedrockProvider(BatchStreamMixin):
                     for tool in tools
                 ]
             }
-        options = self._generation_options(context)
+            if options.tool_choice:
+                if options.tool_choice == "auto":
+                    tool_config["toolChoice"] = {"auto": {}}
+                elif options.tool_choice == "required":
+                    tool_config["toolChoice"] = {"any": {}}
+                else:
+                    tool_config["toolChoice"] = {"tool": {"name": options.tool_choice}}
+            payload["toolConfig"] = tool_config
         inference_config: dict[str, Any] = {}
         if options.temperature is not None:
             inference_config["temperature"] = options.temperature
@@ -144,17 +299,29 @@ class BedrockProvider(BatchStreamMixin):
             async for batch in batches:
                 yield batch
 
-    def _generation_options(self, context: AgentContext | None) -> GenerationOptions:
-        raw = context.metadata.get(GENERATION_OPTIONS_CONTEXT_KEY) if context is not None else None
-        if not isinstance(raw, GenerationOptions):
-            return self._generation_defaults
-        defaults = self._generation_defaults
-        return GenerationOptions(
-            temperature=raw.temperature if raw.temperature is not None else defaults.temperature,
-            max_tokens=raw.max_tokens if raw.max_tokens is not None else defaults.max_tokens,
-            top_p=raw.top_p if raw.top_p is not None else defaults.top_p,
-            stop_sequences=raw.stop_sequences if raw.stop_sequences is not None else defaults.stop_sequences,
-        )
+    def _generation_options(
+        self,
+        context: AgentContext | None,
+        generation_options: GenerationOptions | None = None,
+    ) -> GenerationOptions:
+        return resolve_generation_options(context, generation_options, self._generation_defaults)
+
+    @staticmethod
+    def _system_blocks(system_instruction: str, messages: Sequence[AgentMessage]) -> list[dict[str, Any]]:
+        blocks: list[dict[str, Any]] = []
+        if system_instruction:
+            blocks.append({"text": system_instruction})
+        for item in messages:
+            if item.role != "system":
+                continue
+            if isinstance(item.content, str):
+                if item.content:
+                    blocks.append({"text": item.content})
+            else:
+                for part in item.content:
+                    if isinstance(part, TextPart):
+                        blocks.extend(_encode_bedrock_part(part))
+        return blocks
 
     async def aclose(self) -> None:
         """Release the internally owned HTTP client."""
@@ -235,13 +402,16 @@ class BedrockProvider(BatchStreamMixin):
                 output = (
                     {"error": result.error}
                     if result is not None and result.is_error
-                    else (result.output if result is not None else message.content)
+                    else (result.output if result is not None else message.text_content)
                 )
                 content = [{"toolResult": {"toolUseId": message.tool_call_id, "content": [{"json": output}]}}]
             else:
                 if role != "assistant":
                     role = "user"
-                content = [{"text": message.content}] if message.content else []
+                if isinstance(message.content, str):
+                    content = [{"text": message.content}] if message.content else []
+                else:
+                    content = [block for part in message.content for block in _encode_bedrock_part(part)]
                 content.extend(
                     {"toolUse": {"toolUseId": call.id, "name": call.name, "input": call.arguments}}
                     for call in message.tool_calls

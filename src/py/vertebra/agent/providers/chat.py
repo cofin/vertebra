@@ -1,5 +1,6 @@
 """Streaming Chat Completions adapters for OpenRouter and compatible APIs."""
 
+import base64
 import os
 import secrets
 from collections.abc import AsyncGenerator, Mapping, Sequence
@@ -17,12 +18,43 @@ from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import ProviderTransport, stream_batches
 from vertebra.agent.providers._stream import BatchStreamMixin
+from vertebra.agent.providers.types import (
+    BinaryPart,
+    ContentPart,
+    ModelCapabilities,
+    ServiceTier,
+    TextPart,
+)
 from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions, ModelDelta
 from vertebra.utils.serializers import encode_json, encode_json_bytes
 
 __all__ = ("OpenAICompatibleProvider", "OpenRouterProvider")
 
 type ChatProfile = Literal["openai", "groq", "deepseek", "mistral", "xai", "vllm", "openrouter"]
+
+_OPENAI_CHAT_SERVICE_TIERS: dict[str, str] = {
+    "standard": "default",
+    "flex": "flex",
+    "priority": "priority",
+}
+
+
+def _encode_chat_part(part: ContentPart, *, supports_cache: bool) -> dict[str, Any]:
+    if isinstance(part, TextPart):
+        block: dict[str, Any] = {"type": "text", "text": part.text}
+        if supports_cache and part.cache_control == "ephemeral":
+            block["cache_control"] = {"type": "ephemeral"}
+        return block
+    if isinstance(part, BinaryPart):
+        mime = part.mime_type.partition(";")[0].strip().lower()
+        data_uri = f"data:{mime};base64,{base64.b64encode(part.data).decode('ascii')}"
+        if mime.startswith("image/"):
+            return {"type": "image_url", "image_url": {"url": data_uri}}
+        file_obj: dict[str, Any] = {"file_data": data_uri}
+        if part.filename is not None:
+            file_obj["filename"] = part.filename
+        return {"type": "file", "file": file_obj}
+    return {"type": "image_url", "image_url": {"url": part.uri}}
 
 
 class OpenAICompatibleProvider(BatchStreamMixin):
@@ -74,6 +106,22 @@ class OpenAICompatibleProvider(BatchStreamMixin):
         elif provider_policy is not None:
             raise ValueError("Provider routing policy is supported by OpenRouter")
 
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        """Return declared wire and runtime capabilities for this Chat Completions provider."""
+        tiers: tuple[ServiceTier, ...] = (
+            ("standard", "flex", "priority") if self.provider_name == "openai" else ("standard",)
+        )
+        return ModelCapabilities(
+            supports_streaming=True,
+            supports_tools=True,
+            supports_multimodal=True,
+            supports_structured_output=True,
+            supports_thinking=self._profile.reasoning_field is not None,
+            supports_prompt_caching=self.provider_name in ("openai", "openrouter"),
+            supported_service_tiers=tiers,
+        )
+
     async def stream_chat_batches(
         self,
         messages: Sequence[AgentMessage],
@@ -81,12 +129,27 @@ class OpenAICompatibleProvider(BatchStreamMixin):
         system_instruction: str,
         *,
         context: AgentContext | None = None,
+        generation_options: GenerationOptions | None = None,
+        service_tier: ServiceTier | None = None,
     ) -> AsyncGenerator[Sequence[ModelDelta]]:
         """Stream visible output as ready deltas per wake and release tool calls after complete accounting."""
+        options = merge_generation_options(context, generation_options)
+        effective_tier = (
+            service_tier if service_tier is not None else (options.service_tier if options is not None else None)
+        )
+        if effective_tier is not None and effective_tier not in self.capabilities.supported_service_tiers:
+            raise ValueError(f"Unsupported {self.provider_name} service tier: {effective_tier!r}")
         history = self._history(messages, system_instruction)
         payload = {**deepcopy(self._options), "model": self.model, "messages": history, "stream": True}
-        if (options := context_generation_options(context)) is not None:
-            _apply_chat_generation_options(payload, options)
+        if options is not None:
+            if options.extra:
+                if _REQUEST_FIELDS.intersection(options.extra):
+                    raise ValueError("Chat Completions options cannot override runtime request fields")
+                for key, value in options.extra.items():
+                    payload[key] = deepcopy(value)
+            _apply_chat_generation_options(payload, options, provider_name=self.provider_name)
+        if effective_tier is not None and self.provider_name == "openai":
+            payload["service_tier"] = _OPENAI_CHAT_SERVICE_TIERS[effective_tier]
         if tools:
             payload["tools"] = [tool_schema(tool) for tool in tools]
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
@@ -122,7 +185,24 @@ class OpenAICompatibleProvider(BatchStreamMixin):
         return history
 
     def _wire_message(self, message: AgentMessage, aliases: Mapping[str, str]) -> dict[str, Any]:
-        wire: dict[str, Any] = {"role": message.role, "content": message.content}
+        if message.role == "tool":
+            call_id = message.tool_call_id
+            return {
+                "role": message.role,
+                "content": tool_result_content(message),
+                "tool_call_id": aliases.get(call_id, call_id) if call_id is not None else None,
+            }
+        supports_cache = self.provider_name in ("openai", "openrouter")
+        content: str | list[dict[str, Any]]
+        if isinstance(message.content, str):
+            content = message.content
+        else:
+            content = [
+                _encode_chat_part(part, supports_cache=supports_cache)
+                for part in message.content
+                if not (isinstance(part, TextPart) and not part.text)
+            ]
+        wire: dict[str, Any] = {"role": message.role, "content": content}
         if message.role == "assistant":
             replay = scoped_replay(message, self.replay_key, self.model)
             if isinstance(replay.get("tool_calls"), list):
@@ -142,10 +222,6 @@ class OpenAICompatibleProvider(BatchStreamMixin):
                 wire["reasoning_details"] = replay["reasoning_details"]
             elif (field := self._profile.reasoning_field) is not None and isinstance(replay.get(field), str):
                 wire[field] = replay[field]
-        elif message.role == "tool":
-            wire["content"] = tool_result_content(message)
-            call_id = message.tool_call_id
-            wire["tool_call_id"] = aliases.get(call_id, call_id) if call_id is not None else None
         return wire
 
     def _mistral_call_aliases(self, messages: Sequence[AgentMessage]) -> dict[str, str]:
@@ -208,7 +284,61 @@ def context_generation_options(context: AgentContext | None) -> GenerationOption
     return options
 
 
-def _apply_chat_generation_options(payload: dict[str, Any], options: GenerationOptions) -> None:
+def resolve_generation_options(
+    context: AgentContext | None,
+    generation_options: GenerationOptions | None,
+    defaults: GenerationOptions,
+) -> GenerationOptions:
+    """Merge explicit, context, and default ``GenerationOptions`` without dropping zero or empty values."""
+    ctx_options = context_generation_options(context)
+    layers = tuple(layer for layer in (generation_options, ctx_options, defaults) if layer is not None)
+
+    def pick(attr: str) -> Any:
+        for layer in layers:
+            value = getattr(layer, attr)
+            if value is not None:
+                return value
+        return None
+
+    merged_extra: dict[str, Any] = {}
+    for layer in reversed(layers):
+        if layer.extra:
+            merged_extra.update(layer.extra)
+
+    return GenerationOptions(
+        temperature=pick("temperature"),
+        max_tokens=pick("max_tokens"),
+        top_p=pick("top_p"),
+        top_k=pick("top_k"),
+        stop_sequences=pick("stop_sequences"),
+        seed=pick("seed"),
+        output_schema=pick("output_schema"),
+        service_tier=pick("service_tier"),
+        tool_choice=pick("tool_choice"),
+        prompt_cache_key=pick("prompt_cache_key"),
+        extra=merged_extra,
+    )
+
+
+def merge_generation_options(
+    context: AgentContext | None,
+    generation_options: GenerationOptions | None,
+) -> GenerationOptions | None:
+    """Merge explicit per-call ``generation_options`` over context metadata options."""
+    ctx_options = context_generation_options(context)
+    if generation_options is None:
+        return ctx_options
+    if ctx_options is None:
+        return generation_options
+    return resolve_generation_options(context, generation_options, ctx_options)
+
+
+def _apply_chat_generation_options(
+    payload: dict[str, Any],
+    options: GenerationOptions,
+    *,
+    provider_name: str,
+) -> None:
     if options.temperature is not None:
         payload["temperature"] = options.temperature
     if options.max_tokens is not None:
@@ -220,6 +350,24 @@ def _apply_chat_generation_options(payload: dict[str, Any], options: GenerationO
             payload["stop"] = list(options.stop_sequences)
         else:
             payload.pop("stop", None)
+    if options.seed is not None:
+        payload["seed"] = options.seed
+    if options.tool_choice:
+        if options.tool_choice in ("auto", "none", "required"):
+            payload["tool_choice"] = options.tool_choice
+        else:
+            payload["tool_choice"] = {"type": "function", "function": {"name": options.tool_choice}}
+    if options.output_schema is not None:
+        schema_name = options.output_schema.get("title")
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": schema_name if isinstance(schema_name, str) and schema_name else "output",
+                "schema": dict(options.output_schema),
+            },
+        }
+    if options.prompt_cache_key and provider_name == "openai":
+        payload["prompt_cache_key"] = options.prompt_cache_key
 
 
 def tool_schema(tool: Tool) -> dict[str, Any]:
@@ -234,7 +382,7 @@ def tool_result_content(message: AgentMessage) -> str:
     """Serialize a tool result message into its wire text content."""
     result = message.tool_result
     if result is None:
-        return message.content
+        return message.text_content
     if result.is_error:
         return encode_json({"error": result.error})
     return result.output if isinstance(result.output, str) else encode_json(result.output)

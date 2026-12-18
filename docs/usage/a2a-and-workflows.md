@@ -171,7 +171,7 @@ and closes the client the dispatcher built. `A2AService.aclose` closes a dispatc
 ## Browser WebMCP & Protocol Bridges
 
 - **Browser WebMCP**: Use `@vertebra/client/webmcp` to register client-side tools on `document.modelContext` (falling back to `navigator.modelContext`) via `registerWebMCPTools`. Mark server tools with `@mcp_tool(webmcp=True)` to publish them in `/.well-known/webmcp.json`, including confirmation hints when `requires_confirmation=True`. The manifest also advertises the route the browser uses to approve or reject a confirmation challenge: `AgentPlugin` sets it to `{agent_base_path}/confirmations/{token}`, and `MCPConfig(webmcp=WebMCPConfig(confirmation_endpoint="/assist/confirmations/{token}"))` overrides it. The browser accepts a manifest-advertised route only on the manifest's own origin.
-- **Protocol bridges**: Expose any `Agent` or `AgentGroup` directly as an A2A service or MCP server with `agent_to_a2a` and `agent_to_mcp`, import MCP tools onto an agent with `mcp_to_tools` or `discover_mcp_tools`, or bridge remote A2A cards with `a2a_card_to_mcp_tools` (`dialect="0.3"` for 0.3 endpoints):
+- **Protocol bridges**: Expose any `Agent` or `AgentGroup` directly as an A2A service or MCP server with `agent_to_a2a`, `agent_to_mcp(agent, mode="catalog" | "tool")`, and `workflow_to_mcp(workflow, engine)`, import MCP tools onto an agent with `mcp_to_tools` or `discover_mcp_tools`, or bridge remote A2A cards and `InteractionsApiTransport` with `a2a_card_to_mcp_tools` (`dialect="0.3"` for 0.3 endpoints) and `a2a_to_tools` (sanitized by `FileUriPolicy`):
 
 ```python
 from vertebra.agent import Agent
@@ -188,43 +188,75 @@ mcp_core = agent_to_mcp(agent, path="/mcp")
 bridged_tools = mcp_to_tools(mcp_core)
 ```
 
-## PlanTree Decomposition & DAG Workflows
+## PlanTree Decomposition & Graph Workflows
 
-Break goals into dependency trees with `PlanTree`, or run parallel topological waves with `Workflow` and `WorkflowEngine`:
+Break goals into dependency trees with `PlanTree`, or run routed, event-driven graphs with `Workflow`, `@node`, `ClassifierNode`, `RequestInput`, and `WorkflowEngine`:
 
 ```python
-from vertebra.agent.planning import PlanTree
+from vertebra.agent.classifiers import Binary, GeminiDecisionsClassifier
 from vertebra.agent.workflow import (
+    DEFAULT_ROUTE,
+    ClassifierNode,
+    Edge,
+    RequestInput,
+    RetryConfig,
     Workflow,
+    WorkflowContext,
     WorkflowEngine,
-    WorkflowStep,
+    node,
 )
 
-tree = PlanTree(root_goal="Fulfill enterprise order")
-validate_node = tree.add_step(
-    "validate-inventory",
-    "Validate inventory",
-    description="Verify warehouse stock",
+
+@node(retry_config=RetryConfig(max_attempts=3))
+async def validate_order(ctx: WorkflowContext) -> dict[str, object]:
+    return {"order_id": ctx.input["order_id"], "amount": ctx.input["amount"]}
+
+
+@node
+async def approve_high_value(
+    ctx: WorkflowContext, order: dict[str, object]
+) -> object:
+    if "high_value_approval" not in ctx.resume_inputs:
+        return RequestInput(
+            interrupt_id="high_value_approval",
+            message=f"Approve order {order['order_id']}?",
+        )
+    return {"approved": ctx.resume_inputs["high_value_approval"], **order}
+
+
+@node
+async def auto_fulfill(
+    ctx: WorkflowContext, order: dict[str, object]
+) -> dict[str, object]:
+    return {"approved": True, **order}
+
+
+classifier = GeminiDecisionsClassifier(
+    vertexai=True, project="my-project", location="global"
 )
-ship_node = tree.add_step(
-    "create-shipment",
-    "Create shipment",
-    description="Book carrier label",
-    depends_on=(validate_node.id,),
+risk_gate = ClassifierNode(
+    "risk_gate",
+    classifier=classifier,
+    questions=Binary(
+        instructions="Return true if the order amount exceeds $10,000."
+    ),
+    input_fn=lambda _ctx, order: (
+        f"Order {order['order_id']} amount {order['amount']}"
+    ),
 )
 
 workflow = Workflow(
     name="order-fulfillment",
-    steps=[
-        WorkflowStep(name="validate", fn=lambda ctx: {"ok": True}),
-        WorkflowStep(
-            name="ship",
-            depends_on=("validate",),
-            fn=lambda ctx: {"shipped": ctx.get_output("validate")["ok"]},
-        ),
+    edges=[
+        Edge(source=validate_order, target=risk_gate),
+        Edge(source=risk_gate, target=approve_high_value, route=True),
+        Edge(source=risk_gate, target=auto_fulfill, route=(False, DEFAULT_ROUTE)),
     ],
 )
 engine = WorkflowEngine()
+ctx = await engine.run(workflow, input={"order_id": "A-23", "amount": 15_000})
+if ctx.status == "paused":
+    ctx = await engine.resume(ctx.run_id, "high_value_approval", {"ok": True})
 ```
 
 ### Model-authored workflows
@@ -280,9 +312,158 @@ Steps that become ready in the same round run concurrently. `WorkflowEngine(max_
 
 ### Checkpoint stores
 
-`SQLiteWorkflowCheckpointStore` requires the `vertebra-core[sqlite]` extra. It keeps one native SQLite client per store, which serves every event loop, so create one store per database file and close it at shutdown with `await store.aclose()`. `MemoryWorkflowCheckpointStore` serves process-local workflows.
+`CacheWorkflowCheckpointStore` coordinates multi-host checkpoints across `memory://`, `redis://`, `valkey://`, and SQL cache URLs using atomic `claim_revision` leases, alongside `CacheConfirmationStore` for distributed single-use `ConfirmationGate` claims. `SQLiteWorkflowCheckpointStore` requires the `vertebra-core[sqlite]` extra for single-host persistence. It keeps one native SQLite client per store, which serves every event loop, so create one store per database file and close it at shutdown with `await store.aclose()`. `MemoryWorkflowCheckpointStore` serves process-local workflows.
 
 A store keeps each run as a small state document with an integer store revision, the plan document, and one row per step output. A write succeeds only when the caller's revision matches, and it carries only the outputs that changed. To persist checkpoints elsewhere, implement `load` and `compare_and_swap` from `WorkflowCheckpointStore`, returning a `StoredCheckpoint` from `load`.
+
+## Decisions API Classifiers
+
+`vertebra.agent.classifiers` defines typed `Choice`, `Binary`, and `Score` questions backed by `GeminiDecisionsClassifier`, `OpenAIDecisionsClassifier`, `TypesafeDecisionsClassifier`, or `LlmClassifier` (wrapping any `ModelProvider`). Use `ClassifierToolGate` to enforce fail-closed `"allow"`, `"confirm"`, or `"block"` tool authorization decisions:
+
+```python
+from vertebra.agent.classifiers import (
+    Choice,
+    ClassifierToolGate,
+    GeminiDecisionsClassifier,
+)
+
+classifier = GeminiDecisionsClassifier(
+    vertexai=True, project="my-project", location="global"
+)
+response = await classifier.classify(
+    input="Refund order A-23 for $40",
+    questions={
+        "route": Choice(
+            instructions="Route the customer request.",
+            choices=("billing", "shipping", "support"),
+        )
+    },
+)
+gate = ClassifierToolGate(classifier, min_confidence=0.75)
+verdict = await gate.evaluate(
+    tool="issue_refund", args={"order_id": "A-23", "amount": 40}
+)
+```
+
+## Runtime Hooks & Buffered Sessions
+
+Attach `RuntimeHook` subclasses (`BaseRuntimeHook`) to `AgentPluginConfig(hooks=...)` or `AgentRuntime(hooks=...)` to intercept turns, model calls, tool invocations, errors, and streamed frames. Built-in hooks include `OutputScreeningHook`, `ReflectAndRetryHook`, `ToolCallIntegrityHook`, `ContextFilterHook`, `CompactionHook`, `ModelConsultTool`, and `ClassifierToolGateHook`. Wrap multiple providers in `FallbackModelProvider` for pre-delta failover on `{429, 500, 502, 503, 504, 529}`.
+
+Wrap any `AgentSessionStore` in `BufferedSessionStore` to batch write-behind saves, partition `app:`, `user:`, and `temp:` scoped state keys, enforce `expected_revision` checks, and call `rewind()` or `flush()`:
+
+```python
+from vertebra.agent import (
+    AgentPlugin,
+    AgentPluginConfig,
+    BaseRuntimeHook,
+    BufferedSessionStore,
+    MemorySessionStore,
+)
+
+
+class AuditHook(BaseRuntimeHook):
+    async def after_run(self, response, ctx):
+        return response
+
+
+sessions = BufferedSessionStore(MemorySessionStore(), flush_threshold=5)
+plugin = AgentPlugin(
+    AgentPluginConfig(
+        hooks=(AuditHook(),),
+        session_store=sessions,
+    )
+)
+```
+
+## Native Slack, Discord & Google Chat Bots
+
+Mount `SlackBotAdapter`, `DiscordBotAdapter`, and `GoogleChatBotAdapter` on `AgentPluginConfig(bots=...)` with a shared `BotRouter` to route channel threads and interactive HITL cards to `AgentRuntime`, `ConfirmationGate`, and `WorkflowEngine.resume`.
+
+Install optional extras when using Discord Ed25519 signature verification (`cryptography`) or local Slack Socket Mode and Discord Gateway dev loops (`acp`):
+
+=== "uv"
+
+    ```bash
+    uv add "vertebra-core[cryptography,acp]"
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install "vertebra-core[cryptography,acp]"
+    ```
+
+=== "pdm"
+
+    ```bash
+    pdm add "vertebra-core[cryptography,acp]"
+    ```
+
+=== "poetry"
+
+    ```bash
+    poetry add "vertebra-core[cryptography,acp]"
+    ```
+
+Configure the adapters and mount them on `Vertebra`:
+
+```python
+import os
+
+from vertebra import Vertebra
+from vertebra.agent import (
+    Agent,
+    AgentPlugin,
+    AgentPluginConfig,
+    AgentRuntime,
+    GoogleGenAIProvider,
+)
+from vertebra.agent.bots import (
+    BotRouter,
+    DiscordBotAdapter,
+    DiscordBotConfig,
+    GoogleChatBotAdapter,
+    GoogleChatBotConfig,
+    SlackBotAdapter,
+    SlackBotConfig,
+)
+
+runtime = AgentRuntime(
+    agent=Agent(name="ops", instructions="Triage incidents and runbooks."),
+    model_provider=GoogleGenAIProvider(),
+)
+router = BotRouter(runtime)
+
+app = Vertebra(
+    plugins=[
+        AgentPlugin(
+            AgentPluginConfig(
+                runtime=runtime,
+                bot_router=router,
+                bots=(
+                    SlackBotAdapter(
+                        SlackBotConfig(
+                            signing_secret=os.environ["SLACK_SIGNING_SECRET"],
+                            bot_token=os.environ["SLACK_BOT_TOKEN"],
+                        )
+                    ),
+                    DiscordBotAdapter(
+                        DiscordBotConfig(
+                            application_id=os.environ["DISCORD_APP_ID"],
+                            public_key=os.environ["DISCORD_PUBLIC_KEY"],
+                        )
+                    ),
+                    GoogleChatBotAdapter(
+                        GoogleChatBotConfig(audience=os.environ["GCHAT_AUDIENCE"])
+                    ),
+                ),
+            )
+        )
+    ]
+)
+```
+
+Verify bot configuration and signatures from the CLI with `vtb ai bot inspect --app app:app`, `vtb ai bot verify --app app:app --dry-run`, or start local Socket Mode and Gateway dev loops with `vtb ai bot dev --app app:app`.
 
 ## Agent Runtime, Confirmation Gates & Sessions
 

@@ -1,4 +1,12 @@
-import { LiveStateClient, type StateDeltaMessage } from "../live/index";
+import { fnv1aFieldId, LiveStateClient, type StateDeltaMessage, StateOpcode } from "../live/index";
+
+export interface PendingInterruptPayload {
+  interruptId: string;
+  nodeName: string;
+  message: string;
+  payload: Record<string, unknown>;
+  responseSchema: Record<string, unknown> | null;
+}
 
 export interface WorkflowLiveStatePayload {
   [key: string]: unknown;
@@ -8,6 +16,107 @@ export interface WorkflowLiveStatePayload {
   activeNodes: string[];
   completedNodes: string[];
   nodeOutputs: Record<string, unknown>;
+  activeRoutes: Record<string, string[]>;
+  pendingInterrupts: PendingInterruptPayload[];
+  nodeErrors: Record<string, string>;
+}
+
+const WORKFLOW_FIELD_MAP: Record<string, keyof WorkflowLiveStatePayload & string> = {
+  run_id: "runId",
+  workflow_name: "workflowName",
+  active_nodes: "activeNodes",
+  completed_nodes: "completedNodes",
+  node_outputs: "nodeOutputs",
+  active_routes: "activeRoutes",
+  pending_interrupts: "pendingInterrupts",
+  node_errors: "nodeErrors",
+};
+
+const SNAKE_FIELD_ID_TO_CAMEL = new Map<number, number>(
+  Object.entries(WORKFLOW_FIELD_MAP).map(([snakeKey, camelKey]) => [fnv1aFieldId(snakeKey), fnv1aFieldId(camelKey)]),
+);
+
+const PENDING_INTERRUPTS_FIELD_ID = fnv1aFieldId("pendingInterrupts");
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function normalizePendingInterrupt(entry: unknown): unknown {
+  if (!isPlainRecord(entry)) return entry;
+  if (
+    "interruptId" in entry &&
+    "nodeName" in entry &&
+    !("interrupt_id" in entry) &&
+    !("node_name" in entry) &&
+    !("response_schema" in entry)
+  ) {
+    return entry;
+  }
+  const interruptId =
+    typeof entry.interruptId === "string"
+      ? entry.interruptId
+      : typeof entry.interrupt_id === "string"
+        ? entry.interrupt_id
+        : "";
+  const nodeName =
+    typeof entry.nodeName === "string" ? entry.nodeName : typeof entry.node_name === "string" ? entry.node_name : "";
+  const message = typeof entry.message === "string" ? entry.message : "";
+  const payload = isPlainRecord(entry.payload) ? entry.payload : {};
+  let responseSchema: Record<string, unknown> | null = null;
+  if (isPlainRecord(entry.responseSchema)) {
+    responseSchema = entry.responseSchema;
+  } else if (isPlainRecord(entry.response_schema)) {
+    responseSchema = entry.response_schema;
+  }
+  return {
+    interruptId,
+    nodeName,
+    message,
+    payload,
+    responseSchema,
+  } satisfies PendingInterruptPayload;
+}
+
+function normalizePendingInterruptList(value: unknown): unknown {
+  return Array.isArray(value) ? value.map(normalizePendingInterrupt) : value;
+}
+
+function normalizeRecordPayload(record: Record<string, unknown>): Record<string, unknown> {
+  const normalized: Record<string, unknown> = {};
+  for (const [rawKey, rawValue] of Object.entries(record)) {
+    const mappedKey = WORKFLOW_FIELD_MAP[rawKey] ?? rawKey;
+    if (mappedKey === rawKey || !Object.hasOwn(record, mappedKey)) {
+      normalized[mappedKey] = mappedKey === "pendingInterrupts" ? normalizePendingInterruptList(rawValue) : rawValue;
+    }
+  }
+  return normalized;
+}
+
+function normalizeWorkflowDelta(delta: StateDeltaMessage): StateDeltaMessage {
+  if (
+    delta.opcode === StateOpcode.BatchPatch ||
+    delta.opcode === StateOpcode.SyncResponse ||
+    (delta.opcode === StateOpcode.ObjectReplace && delta.fieldId === undefined)
+  ) {
+    if (!isPlainRecord(delta.value)) return delta;
+    return { ...delta, value: normalizeRecordPayload(delta.value) };
+  }
+  if (
+    delta.fieldId !== undefined &&
+    (delta.opcode === StateOpcode.FieldSet ||
+      delta.opcode === StateOpcode.FieldDelete ||
+      delta.opcode === StateOpcode.ObjectReplace)
+  ) {
+    const nextFieldId = SNAKE_FIELD_ID_TO_CAMEL.get(delta.fieldId) ?? delta.fieldId;
+    if (delta.opcode !== StateOpcode.FieldDelete && nextFieldId === PENDING_INTERRUPTS_FIELD_ID) {
+      return { ...delta, fieldId: nextFieldId, value: normalizePendingInterruptList(delta.value) };
+    }
+    if (nextFieldId !== delta.fieldId) {
+      return { ...delta, fieldId: nextFieldId };
+    }
+  }
+  return delta;
 }
 
 export class WorkflowLiveSubscriber {
@@ -25,6 +134,9 @@ export class WorkflowLiveSubscriber {
       activeNodes: [],
       completedNodes: [],
       nodeOutputs: {},
+      activeRoutes: {},
+      pendingInterrupts: [],
+      nodeErrors: {},
     };
     this.liveClient = client ?? new LiveStateClient<WorkflowLiveStatePayload>("WorkflowLiveState", initial);
 
@@ -50,7 +162,7 @@ export class WorkflowLiveSubscriber {
   }
 
   applyDelta(delta: StateDeltaMessage): boolean {
-    return this.liveClient.applyServerDelta(delta);
+    return this.liveClient.applyServerDelta(normalizeWorkflowDelta(delta));
   }
 
   getState(): Readonly<WorkflowLiveStatePayload> {

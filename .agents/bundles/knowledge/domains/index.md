@@ -14,6 +14,7 @@ Vertebra names classes, structs, and functions directly after their domain role 
 
 ## Agent Protocols & Harness (`agent/`)
 
+- [Decisions API, Dynamic Workflows, Runtime Hooks & Native Chat Bots](agent/decisions-workflows-and-bots.md) — Decisions API classifiers, edges-first `WorkflowEngine`, ten-callback `RuntimeHook` pipelines, `BufferedSessionStore`, native artifacts, `LocalEnvironment`, Google Cloud hooks, evaluation helpers, and Slack, Discord, and Google Chat bots.
 - [Agentic Harness, MCP 2026-07-28 & A2A 1.0 Protocols](agent/mcp-and-a2a-protocol-harness.md) — Dual-mode MCP and A2A 1.0 protocol support, session/task/stream stores, identity verification, webhooks, and GenAI telemetry.
 - [A2UI Surfaces, AI Studio Export & Gemini Live Bridge](agent/a2ui-aistudio-and-gemini-live.md) — A2UI v1.0 surfaces over MCP and A2A with SEP-1865 HTML fallback, Google AI Studio Build export, and the server-side Gemini Live WebSocket bridge.
 - [MCP Implementation Limitations](agent/mcp-limitations.md) — Per-process default store bounds, live-stream push limits, client protocol scope, mTLS header constraints, and host shims.

@@ -1,6 +1,7 @@
 """Exercise the public MCP client against dated Streamable HTTP wire fixtures."""
 
 import asyncio
+import logging
 import sys
 import threading
 from typing import Any, cast
@@ -9,7 +10,13 @@ import anyio
 import pytest
 
 from tests.unit._wire import WireRequest, WireResponse, WireServer
-from vertebra.agent.mcp.client import MCPClientError, MCPStreamableHttpClient
+from vertebra.agent.bridges.mcp import discover_mcp_tools
+from vertebra.agent.mcp.client import (
+    MAX_OUTPUT_SCHEMA_CHARS,
+    MCPClient,
+    MCPClientError,
+    MCPStreamableHttpClient,
+)
 from vertebra.agent.mcp.stdio_bridge import PooledBridgeTransport
 from vertebra.utils.http_client import AsyncHttpClient
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
@@ -512,3 +519,177 @@ def test_server_url_rejects_non_public_addresses(host: str) -> None:
     with pytest.raises(ValueError, match="private-address policy"):
         validate_mcp_server_url(url)
     assert validate_mcp_server_url(url, allow_private_addresses=True) == url
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("include_output_schema", "use_oversized", "expect_schema"),
+    [
+        (False, False, False),
+        (True, False, True),
+        (True, True, False),
+    ],
+)
+async def test_mcp_client_output_schema_cap_filtering(
+    caplog: pytest.LogCaptureFixture,
+    include_output_schema: bool,
+    use_oversized: bool,
+    expect_schema: bool,
+) -> None:
+    """include_output_schema defaults to False, retains small schemas when True, and omits oversized schemas with a warning."""
+    small_schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+    oversized_schema = {
+        "type": "object",
+        "properties": {"payload": {"type": "string", "description": "x" * (MAX_OUTPUT_SCHEMA_CHARS + 64)}},
+    }
+    schema_to_send = oversized_schema if use_oversized else small_schema
+
+    async def transport(url: str, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], bytes]:
+        _ = url, headers
+        frame = decode_json(body)
+        if frame["method"] == "server/discover":
+            result: dict[str, Any] = {
+                "resultType": "complete",
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": {},
+            }
+        else:
+            result = {
+                "tools": [
+                    {
+                        "name": "sample_tool",
+                        "description": "Sample",
+                        "inputSchema": {"type": "object"},
+                        "outputSchema": schema_to_send,
+                    }
+                ]
+            }
+        return (
+            200,
+            {"Content-Type": "application/json"},
+            encode_json_bytes({"jsonrpc": "2.0", "id": frame["id"], "result": result}),
+        )
+
+    caplog.set_level(logging.WARNING, logger="vertebra.agent.mcp.client.models")
+    async with MCPStreamableHttpClient(
+        "https://mcp.example.com/rpc",
+        transport=transport,
+        include_output_schema=include_output_schema,
+    ) as raw_client:
+        listed = await raw_client.list_tools()
+        tool_entry = listed["tools"][0]
+        if expect_schema:
+            assert tool_entry["outputSchema"] == small_schema
+        else:
+            assert "outputSchema" not in tool_entry
+
+    async with MCPClient(
+        "https://mcp.example.com/rpc",
+        http_transport=transport,
+        include_output_schema=include_output_schema,
+    ) as facade_client:
+        facade_listed = await facade_client.list_tools()
+        if expect_schema:
+            assert facade_listed["tools"][0]["outputSchema"] == small_schema
+        else:
+            assert "outputSchema" not in facade_listed["tools"][0]
+
+        discovered = await discover_mcp_tools(facade_client, include_output_schema=include_output_schema)
+        if expect_schema:
+            assert discovered[0].output_schema == small_schema
+        else:
+            assert discovered[0].output_schema is None
+
+    if use_oversized and include_output_schema:
+        assert any("outputSchema" in rec.message and "sample_tool" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("expired_status", "consecutive_failures", "mode"),
+    [
+        (404, False, "session"),
+        (410, False, "session"),
+        (404, True, "session"),
+        (404, False, "stateless"),
+    ],
+)
+async def test_mcp_client_dropped_session_single_retry(
+    expired_status: int,
+    consecutive_failures: bool,
+    mode: str,
+) -> None:
+    """Session-mode HTTP 404/410 re-initializes once with fresh request ID; consecutive errors and stateless mode fail directly."""
+    session_counter = 0
+    call_ids: list[str] = []
+    methods: list[str] = []
+    seen_sessions: list[str | None] = []
+
+    def request(req: WireRequest) -> WireResponse:
+        nonlocal session_counter
+        if req.method == "GET":
+            return _text(405, "")
+        if req.method == "DELETE":
+            return _json(204)
+        body = decode_json(req.body)
+        method = body["method"]
+        methods.append(method)
+        seen_sessions.append(req.header("mcp-session-id"))
+        if method == "server/discover":
+            return _json(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {"resultType": "complete", "supportedVersions": ["2026-07-28"], "capabilities": {}},
+                },
+            )
+        if method == "initialize":
+            session_counter += 1
+            return _json(
+                200,
+                {"jsonrpc": "2.0", "id": body["id"], "result": {"protocolVersion": "2025-06-18"}},
+                {"Mcp-Session-Id": f"sess-{session_counter}"},
+            )
+        if method == "notifications/initialized":
+            return _json(202)
+        if method == "tools/call":
+            call_ids.append(str(body["id"]))
+            if mode == "stateless":
+                return _json(expired_status)
+            if len(call_ids) == 1 or consecutive_failures:
+                return _json(expired_status)
+            return _json(
+                200, {"jsonrpc": "2.0", "id": body["id"], "result": {"content": [{"type": "text", "text": "ok"}]}}
+            )
+        return _json(200, {"jsonrpc": "2.0", "id": body["id"], "result": {}})
+
+    async with WireServer(request) as server:
+        client = MCPStreamableHttpClient(
+            f"{server.url}/rpc",
+            mode=cast("Any", mode),
+            enable_get_sse=False,
+        )
+        try:
+            if consecutive_failures or mode == "stateless":
+                with pytest.raises(MCPClientError) as exc_info:
+                    await client.call_tool("echo")
+                assert exc_info.value.status == expired_status
+                if mode == "stateless":
+                    assert session_counter == 0
+                    assert len(call_ids) == 1
+                else:
+                    assert session_counter == 2
+                    assert len(call_ids) == 2
+                    assert call_ids[0] != call_ids[1]
+            else:
+                res = await client.call_tool("echo")
+                assert res == {"content": [{"type": "text", "text": "ok"}]}
+                assert session_counter == 2
+                assert client.session_id == "sess-2"
+                assert len(call_ids) == 2
+                assert call_ids[0] != call_ids[1]
+                assert seen_sessions[2] == "sess-1"
+                assert seen_sessions[5] == "sess-2"
+        finally:
+            await client.aclose()

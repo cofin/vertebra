@@ -13,11 +13,17 @@ import pytest
 import vertebra.agent.live as live_pkg
 from vertebra import Vertebra, WebSocketDisconnect
 from vertebra.agent.agents import Agent
-from vertebra.agent.confirmation import ConfirmationGate, ConfirmationTicket
+from vertebra.agent.confirmation import CacheConfirmationStore, ConfirmationGate, ConfirmationTicket
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.identity import CallableIdentitySource, IdentityRequest
 from vertebra.agent.core.schema import Tool, ToolCall
-from vertebra.agent.live.gemini import GeminiLiveBridge, GeminiLiveConfig, GeminiLiveUpstream
+from vertebra.agent.live.gemini import (
+    GeminiLiveBridge,
+    GeminiLiveConfig,
+    GeminiLiveSession,
+    GeminiLiveUpstream,
+    LiveContextUpdate,
+)
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.agent.runtime import AgentRuntime
 from vertebra.framework.security.websocket import (
@@ -270,9 +276,12 @@ async def test_gemini_live_bridge_tool_call_dispatch_unknown_and_confirmation_ga
                 }
             )
         )
-        tool_resp_raw = await upstream_fail_closed.next_from_bridge()
-        tool_resp = decode_json(tool_resp_raw)
-        responses = {item["id"]: item for item in tool_resp["toolResponse"]["functionResponses"]}
+        raw_responses = [
+            decode_json(await upstream_fail_closed.next_from_bridge())["toolResponse"]["functionResponses"][0],
+            decode_json(await upstream_fail_closed.next_from_bridge())["toolResponse"]["functionResponses"][0],
+            decode_json(await upstream_fail_closed.next_from_bridge())["toolResponse"]["functionResponses"][0],
+        ]
+        responses = {item["id"]: item for item in raw_responses}
 
         assert responses["call-quote"]["response"] == {"symbol": "GOOG", "price": 185.5}
         assert "Tool not found" in responses["call-missing"]["response"]["error"]
@@ -538,7 +547,11 @@ async def test_gemini_live_bridge_enforces_max_message_bytes_and_lazy_exports() 
     """Oversized client frames close the WebSocket with 1009 and tear down upstream; package exports resolve lazily."""
     assert live_pkg.GeminiLiveBridge is GeminiLiveBridge
     assert live_pkg.GeminiLiveConfig is GeminiLiveConfig
+    assert live_pkg.GeminiLiveSession is GeminiLiveSession
+    assert live_pkg.LiveContextUpdate is LiveContextUpdate
     assert "GeminiLiveBridge" in dir(live_pkg)
+    assert "GeminiLiveSession" in dir(live_pkg)
+    assert "LiveContextUpdate" in dir(live_pkg)
 
     fake_upstream = _FakeGeminiLiveUpstream()
     bridge = GeminiLiveBridge(
@@ -627,3 +640,502 @@ def test_gemini_live_normalize_tool_output_json_builtins(raw_output: Any, expect
     elif isinstance(raw_output, _LiveToolResult):
         normalized["items"].append(99)
         assert raw_output.items == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("enable_live_context_updates", "expect_updates"),
+    [
+        (True, True),
+        (False, False),
+    ],
+    ids=["enabled", "disabled"],
+)
+@pytest.mark.anyio
+async def test_live_context_update_manual_and_on_turn_complete(
+    enable_live_context_updates: bool,
+    expect_updates: bool,
+) -> None:
+    """Bridge sends deduplicated clientContent updates, updates active tools, and honors enable_live_context_updates."""
+
+    def initial_tool(query: str) -> dict[str, Any]:
+        """Initial query tool."""
+        return {"query": query}
+
+    def dynamic_tool(city: str) -> dict[str, Any]:
+        """Dynamically added weather tool."""
+        return {"city": city, "forecast": "sunny"}
+
+    registry = ToolRegistry()
+    registry.register_tool(Tool(initial_tool))
+    dynamic = Tool(dynamic_tool)
+    fake_upstream = _FakeGeminiLiveUpstream()
+    started_sessions: list[GeminiLiveSession] = []
+    provider_calls = 0
+
+    async def on_session_start(session: GeminiLiveSession) -> None:
+        started_sessions.append(session)
+
+    async def context_update_provider(_context: AgentContext) -> LiveContextUpdate | None:
+        nonlocal provider_calls
+        provider_calls += 1
+        return LiveContextUpdate(system_instruction="Turn-complete instruction")
+
+    bridge = GeminiLiveBridge(
+        GeminiLiveConfig(
+            path="/agent/live",
+            api_key="k-ctx",
+            enable_live_context_updates=enable_live_context_updates,
+        ),
+        tool_registry=registry,
+        upstream_factory=lambda _u, _h, _c: fake_upstream,
+        context_update_provider=context_update_provider,
+        on_session_start=on_session_start,
+    )
+    app = Vertebra()
+    app.mount("/agent/live", bridge, protocol="asgi")
+
+    async with AsyncTestClient(app) as client, client.websocket_connect("/agent/live") as ws:
+        setup_msg = decode_json(await fake_upstream.next_from_bridge())
+        assert "setup" in setup_msg
+        assert len(started_sessions) == 1
+        active_session = started_sessions[0]
+
+        with pytest.raises(KeyError):
+            await bridge.send_context_update("unknown-session-id", system_instruction="Nope")
+
+        first_sent = await bridge.send_context_update(
+            active_session.session_id,
+            system_instruction="Focus on travel",
+            tools=[dynamic],
+        )
+        duplicate_sent = await bridge.send_context_update(
+            active_session.session_id,
+            system_instruction="Focus on travel",
+            tools=[dynamic],
+        )
+        noop_sent = await active_session.send_context_update()
+        assert first_sent is expect_updates
+        assert duplicate_sent is False
+        assert noop_sent is False
+
+        if expect_updates:
+            update_frame = decode_json(await fake_upstream.next_from_bridge())
+            assert update_frame["clientContent"] == {
+                "turns": [{"role": "user", "parts": [{"text": "Focus on travel"}]}],
+                "turnComplete": False,
+            }
+            assert [decl["name"] for decl in update_frame["tools"][0]["functionDeclarations"]] == ["dynamic_tool"]
+
+            await fake_upstream.push_from_upstream(
+                encode_json(
+                    {
+                        "toolCall": {
+                            "functionCalls": [
+                                {"id": "call-dyn", "name": "dynamic_tool", "args": {"city": "Austin"}},
+                            ]
+                        }
+                    }
+                )
+            )
+            tool_resp = decode_json(await fake_upstream.next_from_bridge())
+            assert tool_resp["toolResponse"]["functionResponses"][0]["response"] == {
+                "city": "Austin",
+                "forecast": "sunny",
+            }
+            with anyio.fail_after(2.0):
+                turn_update_after_tool = decode_json(await fake_upstream.next_from_bridge())
+            assert turn_update_after_tool["clientContent"] == {
+                "turns": [{"role": "user", "parts": [{"text": "Turn-complete instruction"}]}],
+                "turnComplete": False,
+            }
+
+            await fake_upstream.push_from_upstream(
+                encode_json({"serverContent": {"modelTurn": {"parts": [{"text": "Done"}]}, "turnComplete": True}})
+            )
+            forwarded_turn = decode_json(await ws.receive_text())
+            assert forwarded_turn["serverContent"]["turnComplete"] is True
+            assert provider_calls >= 2
+        else:
+            await fake_upstream.push_from_upstream(
+                encode_json({"serverContent": {"modelTurn": {"parts": [{"text": "Done"}]}, "turnComplete": True}})
+            )
+            forwarded_turn = decode_json(await ws.receive_text())
+            assert forwarded_turn["serverContent"]["turnComplete"] is True
+            assert provider_calls == 0
+
+        expected_frame_count = 4 if expect_updates else 1
+        assert len(fake_upstream.sent_frames) == expected_frame_count
+
+    with pytest.raises(KeyError):
+        await bridge.send_context_update(started_sessions[0].session_id, system_instruction="After close")
+
+
+@pytest.mark.parametrize(
+    ("cancel_ids", "expected_fast_result"),
+    [
+        (["call-slow"], {"fast": "ok"}),
+        (["call-slow", "call-other-missing"], {"fast": "ok"}),
+    ],
+    ids=["single-cancel", "cancel-with-unknown-id"],
+)
+@pytest.mark.anyio
+async def test_live_background_tool_does_not_block_audio_and_cancels_on_barge_in(
+    cancel_ids: list[str],
+    expected_fast_result: dict[str, str],
+) -> None:
+    """Slow background tool does not block audio/interrupted streaming and cancels cleanly on toolCallCancellation."""
+    slow_started = anyio.Event()
+    slow_cancelled = anyio.Event()
+
+    async def slow_tool() -> dict[str, str]:
+        """Simulate a long-running background tool."""
+        slow_started.set()
+        try:
+            await anyio.sleep(10.0)
+        except anyio.get_cancelled_exc_class():
+            slow_cancelled.set()
+            raise
+        return {"slow": "completed"}
+
+    def fast_tool() -> dict[str, str]:
+        """Return immediately while slow_tool is running."""
+        return dict(expected_fast_result)
+
+    registry = ToolRegistry()
+    registry.register_tool(Tool(slow_tool))
+    registry.register_tool(Tool(fast_tool))
+    fake_upstream = _FakeGeminiLiveUpstream()
+    bridge = GeminiLiveBridge(
+        GeminiLiveConfig(path="/agent/live", api_key="k-bg", max_concurrent_tool_calls=4),
+        tool_registry=registry,
+        upstream_factory=lambda _u, _h, _c: fake_upstream,
+    )
+    app = Vertebra()
+    app.mount("/agent/live", bridge, protocol="asgi")
+
+    async with AsyncTestClient(app) as client, client.websocket_connect("/agent/live") as ws:
+        await fake_upstream.next_from_bridge()
+
+        await fake_upstream.push_from_upstream(
+            encode_json(
+                {
+                    "toolCall": {
+                        "functionCalls": [
+                            {"id": "call-slow", "name": "slow_tool", "args": {}},
+                            {"id": "call-fast", "name": "fast_tool", "args": {}},
+                        ]
+                    }
+                }
+            )
+        )
+        with anyio.fail_after(2.0):
+            await slow_started.wait()
+            fast_resp = decode_json(await fake_upstream.next_from_bridge())
+        assert fast_resp["toolResponse"]["functionResponses"][0]["id"] == "call-fast"
+        assert fast_resp["toolResponse"]["functionResponses"][0]["response"] == expected_fast_result
+
+        audio_frame = encode_json(
+            {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm", "data": "AA=="}}]}}}
+        )
+        interrupted_frame = encode_json({"serverContent": {"interrupted": True}})
+        await fake_upstream.push_from_upstream(audio_frame)
+        await fake_upstream.push_from_upstream(interrupted_frame)
+
+        with anyio.fail_after(2.0):
+            assert decode_json(await ws.receive_text()) == decode_json(audio_frame)
+            assert decode_json(await ws.receive_text()) == decode_json(interrupted_frame)
+
+        cancel_frame = encode_json({"toolCallCancellation": {"ids": cancel_ids}})
+        await fake_upstream.push_from_upstream(cancel_frame)
+        with anyio.fail_after(2.0):
+            assert decode_json(await ws.receive_text()) == decode_json(cancel_frame)
+            await slow_cancelled.wait()
+
+        await anyio.sleep(0.05)
+        tool_response_ids = [
+            resp["id"]
+            for frame in fake_upstream.sent_frames
+            if isinstance(frame, str) and "toolResponse" in frame
+            for resp in decode_json(frame)["toolResponse"]["functionResponses"]
+        ]
+        assert tool_response_ids == ["call-fast"]
+
+
+class _CloseOrderTrackingUpstream(_FakeGeminiLiveUpstream):
+    """Fake upstream capturing whether background tasks finished before upstream.close()."""
+
+    def __init__(self, cancelled_calls: list[str]) -> None:
+        super().__init__()
+        self._cancelled_calls = cancelled_calls
+        self.cancelled_at_close: list[str] = []
+
+    async def close(self) -> None:
+        """Snapshot cancelled call ids right as upstream closes."""
+        self.cancelled_at_close = list(self._cancelled_calls)
+        await super().close()
+
+
+@pytest.mark.parametrize(
+    ("call_ids", "max_concurrent_tool_calls"),
+    [
+        (("slow-1",), 2),
+        (("slow-1", "slow-2"), 2),
+    ],
+    ids=["single-tool", "two-tools"],
+)
+@pytest.mark.anyio
+async def test_live_background_tool_cancels_cleanly_on_disconnect(
+    call_ids: tuple[str, ...],
+    max_concurrent_tool_calls: int,
+) -> None:
+    """Client WebSocket disconnect cancels all active background tool scopes before closing upstream."""
+    started_calls: list[str] = []
+    all_started = anyio.Event()
+    cancelled_calls: list[str] = []
+
+    async def blocking_tool(label: str) -> dict[str, str]:
+        """Block until the session TaskGroup cancels on client disconnect."""
+        started_calls.append(label)
+        if len(started_calls) == len(call_ids):
+            all_started.set()
+        try:
+            await anyio.sleep(10.0)
+        except anyio.get_cancelled_exc_class():
+            cancelled_calls.append(label)
+            raise
+        return {"label": label}
+
+    registry = ToolRegistry()
+    registry.register_tool(Tool(blocking_tool))
+    fake_upstream = _CloseOrderTrackingUpstream(cancelled_calls)
+    bridge = GeminiLiveBridge(
+        GeminiLiveConfig(
+            path="/agent/live",
+            api_key="k-disc",
+            max_concurrent_tool_calls=max_concurrent_tool_calls,
+        ),
+        tool_registry=registry,
+        upstream_factory=lambda _u, _h, _c: fake_upstream,
+    )
+    app = Vertebra()
+    app.mount("/agent/live", bridge, protocol="asgi")
+
+    async with AsyncTestClient(app) as client:
+        async with client.websocket_connect("/agent/live"):
+            await fake_upstream.next_from_bridge()
+            await fake_upstream.push_from_upstream(
+                encode_json(
+                    {
+                        "toolCall": {
+                            "functionCalls": [
+                                {"id": call_id, "name": "blocking_tool", "args": {"label": call_id}}
+                                for call_id in call_ids
+                            ]
+                        }
+                    }
+                )
+            )
+            with anyio.fail_after(2.0):
+                await all_started.wait()
+
+        with anyio.fail_after(2.0):
+            await fake_upstream.closed_event.wait()
+
+    assert sorted(fake_upstream.cancelled_at_close) == sorted(call_ids)
+    tool_responses = [
+        frame for frame in fake_upstream.sent_frames if isinstance(frame, str) and "toolResponse" in frame
+    ]
+    assert tool_responses == []
+
+
+@pytest.mark.parametrize(
+    ("decision", "expected_invocations", "expected_status", "pre_approve_owner"),
+    [
+        ("approve", 1, "consumed", "alice"),
+        ("reject", 0, "rejected", None),
+        ("cancel", 0, "rejected", None),
+    ],
+    ids=["approve", "reject", "cancel"],
+)
+@pytest.mark.anyio
+async def test_live_confirmation_gate_uses_cache_tickets(
+    decision: Literal["approve", "reject", "cancel"],
+    expected_invocations: int,
+    expected_status: str,
+    pre_approve_owner: str | None,
+) -> None:
+    """GeminiLiveBridge executes confirmation gates via async a* methods over CacheConfirmationStore."""
+    store = CacheConfirmationStore()
+    gate = ConfirmationGate(store=store)
+    invocations: list[str] = []
+    seen_tickets: list[ConfirmationTicket] = []
+    wrong_owner_results: list[bool] = []
+
+    def transfer_funds(account: str, amount: int) -> dict[str, Any]:
+        """Execute a confirmed funds transfer."""
+        invocations.append(f"{account}:{amount}")
+        return {"transferred": True, "account": account, "amount": amount}
+
+    async def approval_handler(
+        ticket: ConfirmationTicket,
+        _tool: Tool,
+        _call: ToolCall,
+        _context: AgentContext,
+    ) -> Literal["approve", "reject", "cancel"]:
+        seen_tickets.append(ticket)
+        wrong_owner_results.append(await gate.aapprove(ticket.token, owner_id="default:bob"))
+        if pre_approve_owner is not None:
+            owner_approved = await gate.aapprove(ticket.token, owner_id=f"default:{pre_approve_owner}")
+            assert owner_approved is True
+        return decision
+
+    registry = ToolRegistry()
+    registry.register_tool(Tool(transfer_funds, requires_confirmation=True))
+    fake_upstream = _FakeGeminiLiveUpstream()
+    bridge = GeminiLiveBridge(
+        GeminiLiveConfig(
+            path="/agent/live",
+            api_key="k-cache",
+            require_authentication=True,
+            identity_source=CallableIdentitySource(resolver=_resolve_header_user),
+        ),
+        tool_registry=registry,
+        confirmation_gate=gate,
+        approval_handler=approval_handler,
+        upstream_factory=lambda _u, _h, _c: fake_upstream,
+    )
+    app = Vertebra()
+    app.mount("/agent/live", bridge, protocol="asgi")
+
+    try:
+        async with (
+            AsyncTestClient(app) as client,
+            client.websocket_connect("/agent/live", headers={"X-Test-User": "alice"}),
+        ):
+            await fake_upstream.next_from_bridge()
+            await fake_upstream.push_from_upstream(
+                encode_json(
+                    {
+                        "toolCall": {
+                            "functionCalls": [
+                                {
+                                    "id": "call-transfer",
+                                    "name": "transfer_funds",
+                                    "args": {"account": "acct-1", "amount": 50},
+                                }
+                            ]
+                        }
+                    }
+                )
+            )
+            with anyio.fail_after(2.0):
+                tool_resp = decode_json(await fake_upstream.next_from_bridge())
+
+        entry = tool_resp["toolResponse"]["functionResponses"][0]
+        assert len(invocations) == expected_invocations
+        assert wrong_owner_results == [False]
+        assert len(seen_tickets) == 1
+        issued_ticket = seen_tickets[0]
+        assert issued_ticket.owner_id == "default:alice"
+        persisted = await gate.aget_ticket(issued_ticket.token)
+        assert persisted is not None
+        assert persisted.status == expected_status
+
+        if decision == "approve":
+            assert entry["response"] == {"transferred": True, "account": "acct-1", "amount": 50}
+            replay_consumed = await gate.aconsume_call_approval(
+                issued_ticket.token,
+                tool_name="transfer_funds",
+                arguments={"account": "acct-1", "amount": 50},
+                owner_id="default:alice",
+            )
+            assert replay_consumed is False
+        else:
+            assert "rejected" in entry["response"]["error"].lower()
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("config_handle", "metadata_handle", "expected_setup_handle"),
+    [
+        ("cfg-handle-1", None, "cfg-handle-1"),
+        (None, "meta-handle-2", "meta-handle-2"),
+        ("cfg-handle-1", "meta-handle-2", "meta-handle-2"),
+        (None, None, None),
+    ],
+    ids=["config-handle", "metadata-handle", "metadata-overrides-config", "no-handle"],
+)
+@pytest.mark.anyio
+async def test_live_session_resumption_update_and_go_away_graceful_close(
+    config_handle: str | None,
+    metadata_handle: str | None,
+    expected_setup_handle: str | None,
+) -> None:
+    """Bridge configures sessionResumption, tracks sessionResumptionUpdate, and emits live.go_away before 1001 close."""
+    fake_upstream = _FakeGeminiLiveUpstream()
+    captured_sessions: list[GeminiLiveSession] = []
+
+    def upstream_factory(_url: str, _headers: Mapping[str, str], context: AgentContext) -> _FakeGeminiLiveUpstream:
+        if metadata_handle is not None:
+            context.metadata["live_resumption_handle"] = metadata_handle
+        return fake_upstream
+
+    async def on_session_start(session: GeminiLiveSession) -> None:
+        captured_sessions.append(session)
+
+    bridge = GeminiLiveBridge(
+        GeminiLiveConfig(
+            path="/agent/live",
+            api_key="k-resume",
+            session_resumption_handle=config_handle,
+        ),
+        upstream_factory=upstream_factory,
+        on_session_start=on_session_start,
+    )
+    app = Vertebra()
+    app.mount("/agent/live", bridge, protocol="asgi")
+
+    async with AsyncTestClient(app) as client, client.websocket_connect("/agent/live") as ws:
+        setup_msg = decode_json(await fake_upstream.next_from_bridge())
+        if expected_setup_handle is not None:
+            assert setup_msg["setup"]["sessionResumption"] == {"handle": expected_setup_handle}
+        else:
+            assert "sessionResumption" not in setup_msg["setup"]
+
+        assert len(captured_sessions) == 1
+        session = captured_sessions[0]
+        assert session.resumption_handle == expected_setup_handle
+        assert not bool(session.resumable)
+
+        resumption_update = {
+            "sessionResumptionUpdate": {
+                "newHandle": "handle-new-42",
+                "resumable": True,
+            }
+        }
+        await fake_upstream.push_from_upstream(encode_json(resumption_update))
+        with anyio.fail_after(2.0):
+            forwarded_resumption = decode_json(await ws.receive_text())
+        assert forwarded_resumption == resumption_update
+        assert session.resumption_handle == "handle-new-42"
+        assert bool(session.resumable) is True
+
+        await fake_upstream.push_from_upstream(encode_json({"goAway": {"timeLeft": "30s"}}))
+        with anyio.fail_after(2.0):
+            go_away_notice = decode_json(await ws.receive_text())
+        assert go_away_notice == {
+            "type": "live.go_away",
+            "timeLeft": "30s",
+            "resumptionHandle": "handle-new-42",
+        }
+        assert session.go_away_time_left == "30s"
+
+        with pytest.raises(WebSocketDisconnect) as disconnect_exc:
+            await ws.receive_text()
+        assert disconnect_exc.value.code == 1001
+        assert disconnect_exc.value.reason == "Server going away"
+
+    with anyio.fail_after(2.0):
+        await fake_upstream.closed_event.wait()
+    assert fake_upstream.closed is True

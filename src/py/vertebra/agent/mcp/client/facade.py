@@ -6,6 +6,7 @@ from typing import Any, Self, cast
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.agent.mcp.client.http import MCPStreamableHttpClient
 from vertebra.agent.mcp.client.models import (
+    MAX_OUTPUT_SCHEMA_CHARS,
     CallToolResult,
     MCPClientError,
     MCPMode,
@@ -13,6 +14,7 @@ from vertebra.agent.mcp.client.models import (
     RootsSpec,
     _InputHandler,
     _Observer,
+    sanitize_tools_list_result,
     validate_mcp_server_url,
 )
 from vertebra.utils.http_client import AsyncHttpClient
@@ -33,7 +35,7 @@ class MCPClient:
     - Any explicit ``MCPTransport`` instance directly
     """
 
-    __slots__ = ("_transport",)
+    __slots__ = ("_include_output_schema", "_max_output_schema_chars", "_transport")
 
     def __init__(
         self,
@@ -56,9 +58,14 @@ class MCPClient:
         http_client: AsyncHttpClient | None = None,
         http_transport: Callable[..., Any] | Mapping[str, Callable[..., Any]] | None = None,
         on_notification: _Observer | None = None,
+        include_output_schema: bool = False,
+        max_output_schema_chars: int = MAX_OUTPUT_SCHEMA_CHARS,
     ) -> None:
         validated_timeout = require_positive_finite(timeout_s, "timeout_s")
         validated_max_bytes = require_positive_int(max_message_bytes, "max_message_bytes")
+        validated_max_output_schema_chars = require_positive_int(max_output_schema_chars, "max_output_schema_chars")
+        self._include_output_schema = bool(include_output_schema)
+        self._max_output_schema_chars = validated_max_output_schema_chars
         self._transport: MCPTransport = self._resolve_transport(
             target,
             sampling_handler=sampling_handler,
@@ -78,6 +85,8 @@ class MCPClient:
             http_client=http_client,
             http_transport=http_transport,
             on_notification=on_notification,
+            include_output_schema=self._include_output_schema,
+            max_output_schema_chars=validated_max_output_schema_chars,
         )
 
     @property
@@ -96,9 +105,24 @@ class MCPClient:
         """Initialize or discover the connected MCP server."""
         return await self._transport.initialize()
 
-    async def list_tools(self, cursor: str | None = None) -> dict[str, Any]:
+    async def list_tools(
+        self,
+        cursor: str | None = None,
+        *,
+        include_output_schema: bool | None = None,
+    ) -> dict[str, Any]:
         """List available tools from the connected MCP server."""
-        return await self._transport.list_tools(cursor=cursor)
+        effective_include = (
+            self._include_output_schema if include_output_schema is None else bool(include_output_schema)
+        )
+        if isinstance(self._transport, MCPStreamableHttpClient):
+            return await self._transport.list_tools(cursor=cursor, include_output_schema=effective_include)
+        result = await self._transport.list_tools(cursor=cursor)
+        return sanitize_tools_list_result(
+            result,
+            include_output_schema=effective_include,
+            max_chars=self._max_output_schema_chars,
+        )
 
     async def call_tool(
         self,
@@ -278,6 +302,8 @@ class MCPClient:
         http_client: AsyncHttpClient | None,
         http_transport: Callable[..., Any] | Mapping[str, Callable[..., Any]] | None,
         on_notification: _Observer | None,
+        include_output_schema: bool,
+        max_output_schema_chars: int,
     ) -> MCPTransport:
         if isinstance(target, MCPTransport):
             return target
@@ -308,6 +334,8 @@ class MCPClient:
                 on_notification=on_notification,
                 allowed_hosts=allowed_hosts,
                 allow_private_addresses=allow_private_addresses,
+                include_output_schema=include_output_schema,
+                max_output_schema_chars=max_output_schema_chars,
             )
         if isinstance(target, Mapping):
             if "mcpServers" not in target:

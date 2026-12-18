@@ -639,6 +639,50 @@ vtb ai acp connect [OPTIONS] <TARGET>
 | `--timeout` | `float` | `300.0` | Per-request timeout in seconds |
 | `--json` | `flag` | `False` | Emit streamed updates and final result as JSON |
 
+#### `vtb ai bot inspect`
+
+Inspect configured Slack, Discord, and Google Chat bot adapters on the application.
+
+```bash
+vtb ai bot inspect [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
+| `--json` | `flag` | `False` | Emit configured bot adapters as JSON |
+
+#### `vtb ai bot verify`
+
+Verify configured chat bot credentials, signing keys, and webhook handling.
+
+```bash
+vtb ai bot verify [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
+| `--platform` | `choice(slack | discord | gchat)` | - | Verify only adapters matching the specified chat platform |
+| `--dry-run` | `flag` | `False` | Run an in-process webhook verification check against each adapter |
+| `--json` | `flag` | `False` | Emit verification results as JSON |
+
+#### `vtb ai bot dev`
+
+Start local Socket Mode or Gateway development loops for configured chat bots.
+
+```bash
+vtb ai bot dev [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
+| `--platform` | `choice(slack | discord)` | - | Run local dev loop only for the specified chat platform |
+
 #### `vtb ai bridge`
 
 Bridge newline-delimited JSON-RPC 2.0 stdio to a remote MCP HTTP/SSE or ACP WebSocket URL.

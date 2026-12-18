@@ -1,6 +1,9 @@
 """Unit tests for AgentPlugin dual-host mounting, WebMCP manifest, and skill catalogs."""
 
 import asyncio
+import hashlib
+import hmac
+import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -11,6 +14,7 @@ import msgspec
 import pytest
 from litestar.testing import create_test_client
 
+import vertebra.agent.providers as agent_providers
 from tests.unit.agent.mcp._doubles import (
     _stateless_request,
 )
@@ -25,6 +29,16 @@ from vertebra.agent import (
     Tool,
 )
 from vertebra.agent.a2a.service import A2AService
+from vertebra.agent.bots import (
+    BotRouter,
+    DiscordBotAdapter,
+    DiscordBotConfig,
+    GoogleChatBotAdapter,
+    GoogleChatBotConfig,
+    SlackBotAdapter,
+    SlackBotConfig,
+)
+from vertebra.agent.confirmation import CacheConfirmationStore
 from vertebra.agent.controller import ConfirmationDecisionRequest
 from vertebra.agent.core.context import (
     AgentContext,
@@ -39,6 +53,7 @@ from vertebra.agent.core.jsonrpc import (
     JSONRPCException,
 )
 from vertebra.agent.core.schema import ToolAnnotations, ToolSpec, tool
+from vertebra.agent.hooks import BaseRuntimeHook, HookContext
 from vertebra.agent.live import GeminiLiveBridge, GeminiLiveConfig
 from vertebra.agent.mcp import (
     CONFIRMATION_TOKEN_META_KEY,
@@ -60,8 +75,14 @@ from vertebra.agent.mcp import (
     resource,
 )
 from vertebra.agent.mcp.skills import MCPSkillsConfig
+from vertebra.agent.providers import __all__ as provider_all
 from vertebra.agent.runtime import AgentRuntime
+from vertebra.agent.services import AgentServices
+from vertebra.agent.sessions import BufferedSessionStore, MemorySessionStore
 from vertebra.agent.telemetry import AgentTelemetryRecorder
+from vertebra.agent.workflow import Edge, RequestInput, Workflow, WorkflowContext, WorkflowEngine, node
+from vertebra.agent.workflow_store import CacheWorkflowCheckpointStore
+from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mcp
 from vertebra.extensions.flask.mcp import attach_mcp_routes as attach_flask_mcp
 from vertebra.extensions.starlette.mcp import mount_mcp_routes as mount_starlette_mcp
@@ -934,3 +955,365 @@ async def test_agent_plugin_registers_deduplicated_runtime_shutdown_hook() -> No
     for hook in host_config.on_shutdown:
         await hook()
     assert host_provider.aclose_calls == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("engine_mode", "host_mode", "prebuilt_runtime"),
+    [
+        ("auto", "app_config", False),
+        ("prebuilt", "app_config", True),
+        ("auto", "mount_native", False),
+        ("prebuilt", "generic", True),
+    ],
+)
+async def test_agent_plugin_hooks_workflows_stores_and_shutdown_cleanup(
+    engine_mode: str,
+    host_mode: str,
+    prebuilt_runtime: bool,
+) -> None:
+    """AgentPlugin wires hooks, workflows, stores, /workflows/{run_id}/resume, and shutdown flush/close order."""
+    events: list[str] = []
+
+    class RecordingHook(BaseRuntimeHook):
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        async def before_run(self, request: Any, ctx: HookContext) -> None:
+            events.append(f"hook:{self.label}")
+
+        async def aclose(self) -> None:
+            events.append(f"hook:{self.label}:aclose")
+
+    class TrackingProvider:
+        async def aclose(self) -> None:
+            events.append("provider:aclose")
+
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            yield ModelDelta(event_type="delta", text="ok")
+
+    class TrackingConfirmationStore(CacheConfirmationStore):
+        def close(self) -> None:
+            events.append("confirm_store:close")
+            super().close()
+
+    class TrackingWorkflowStore(CacheWorkflowCheckpointStore):
+        async def aclose(self) -> None:
+            events.append("workflow_store:aclose")
+
+    class TrackingBufferedSessionStore(BufferedSessionStore):
+        async def flush(self, session_id: str | None = None, *, owner: str | None = None) -> None:
+            events.append("session_store:flush")
+            await super().flush(session_id, owner=owner)
+
+    @node
+    async def wait_step(ctx: WorkflowContext, seed: Any) -> RequestInput:
+        return RequestInput(interrupt_id="ask", message="Proceed?")
+
+    @node
+    async def done_step(ctx: WorkflowContext, reply: Any) -> dict[str, Any]:
+        return {"reply": reply, "run_id": ctx.run_id}
+
+    wf = Workflow("plugin_wf", (Edge(source=wait_step, target=done_step),))
+
+    wf_cache = AsyncCacheStore("memory://", key_prefix="vtb:test:plug_wf:")
+    confirm_cache = SyncCacheStore("memory://")
+    wf_store = TrackingWorkflowStore(wf_cache, key_prefix="vtb:test:plug_wf:")
+    confirm_store = TrackingConfirmationStore(confirm_cache)
+    backing_sessions = MemorySessionStore()
+    buffered_sessions = TrackingBufferedSessionStore(backing_sessions)
+
+    hook_a = RecordingHook("a")
+    hook_b = RecordingHook("b")
+    provider = TrackingProvider()
+    runtime_arg = AgentRuntime(model_provider=provider, hooks=(hook_a,)) if prebuilt_runtime else None
+    hooks_arg = (hook_a, hook_b) if prebuilt_runtime else (hook_a,)
+    prebuilt_engine = WorkflowEngine(store=wf_store) if engine_mode == "prebuilt" else None
+
+    try:
+        plugin = AgentPlugin(
+            AgentPluginConfig(
+                mcp=None,
+                runtime=runtime_arg,
+                session_store=buffered_sessions,
+                identity_source=CallableIdentitySource(
+                    resolver=lambda _scope: CallerIdentity(user_id="alice", tenant_id="acme")
+                ),
+                hooks=hooks_arg,
+                workflows=(wf,),
+                workflow_store=wf_store,
+                workflow_engine=prebuilt_engine,
+                confirmation_store=confirm_store,
+            )
+        )
+        assert plugin.workflow_store is wf_store
+        assert plugin.confirmation_store is confirm_store
+        assert plugin.workflow_engine is not None
+        assert plugin.chat_controller.workflow_engine is plugin.workflow_engine
+        if prebuilt_runtime:
+            assert plugin.runtime.hooks == (hook_a, hook_b)
+        else:
+            assert plugin.runtime.hooks == (hook_a,)
+            assert plugin.runtime.confirmation_gate._store is confirm_store
+            plugin.runtime.model_provider = provider
+
+        await buffered_sessions.save("anonymous", "s-shutdown", [AgentMessage(role="user", content="buffered")])
+
+        if host_mode == "app_config":
+            app = Vertebra(plugins=[plugin])
+            assert app.state["agent_hooks"] == plugin.runtime.hooks
+            assert app.state["workflow_store"] is wf_store
+            assert app.state["workflow_engine"] is plugin.workflow_engine
+            assert app.state["confirmation_store"] is confirm_store
+            assert app._shutdown_hooks.index(plugin.chat_controller.aclose) < app._shutdown_hooks.index(
+                plugin.runtime.aclose
+            )
+
+            anon_ctx = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+            paused = await plugin.workflow_engine.run(wf, input="go", run_id="run 1", context=anon_ctx)
+            assert paused.status == "paused"
+
+            async with AsyncTestClient(app) as client:
+                resp = await client.post(
+                    "/agent/workflows/run%201/resume",
+                    json={"interrupt_id": "ask", "response": "yes"},
+                )
+                assert resp.status_code == 200
+                payload = resp.json()
+                assert payload["workflow_status"] == "completed"
+                assert payload["output"] == {"reply": "yes", "run_id": "run 1"}
+        elif host_mode == "mount_native":
+            app = Vertebra()
+            plugin.mount_native(app)
+            assert any(r.method == "POST" and r.path == "/agent/workflows/{run_id}/resume" for r in app.routes)
+            assert app._shutdown_hooks.index(plugin.chat_controller.aclose) < app._shutdown_hooks.index(
+                plugin.runtime.aclose
+            )
+            await app.shutdown()
+        else:
+            host_config = SimpleNamespace(on_shutdown=[], state={}, dependencies={}, route_handlers=[])
+            plugin.on_app_init(host_config)
+            plugin.on_app_init(host_config)
+            assert host_config.state["agent_hooks"] == plugin.runtime.hooks
+            assert host_config.state["workflow_store"] is wf_store
+            assert host_config.state["workflow_engine"] is plugin.workflow_engine
+            assert host_config.state["confirmation_store"] is confirm_store
+            assert host_config.on_shutdown.count(plugin.chat_controller.aclose) == 1
+            assert host_config.on_shutdown.count(plugin.runtime.aclose) == 1
+            assert host_config.on_shutdown.index(plugin.chat_controller.aclose) < host_config.on_shutdown.index(
+                plugin.runtime.aclose
+            )
+            await host_config.on_shutdown[0]()
+            await host_config.on_shutdown[1]()
+
+        assert events[0] == "session_store:flush"
+        assert "provider:aclose" in events
+        assert "hook:a:aclose" in events
+
+        flushed = await backing_sessions.load("anonymous", "s-shutdown")
+        assert flushed is not None
+        assert [m.content for m in flushed] == ["buffered"]
+        assert "confirm_store:close" not in events
+        assert "workflow_store:aclose" not in events
+    finally:
+        await wf_cache.aclose()
+        confirm_cache.close()
+
+
+@pytest.mark.parametrize(
+    "export_name",
+    [
+        "BinaryPart",
+        "ContentPart",
+        "FallbackModelProvider",
+        "FileUriPart",
+        "GenerationOptions",
+        "ModelCapabilities",
+        "ServiceTier",
+        "TextPart",
+    ],
+)
+def test_providers_lazy_exports_resolve_and_are_sorted(export_name: str) -> None:
+    """vertebra.agent.providers lazily exports new provider/content symbols and keeps __all__ sorted."""
+    assert list(provider_all) == sorted(provider_all)
+    assert export_name in provider_all
+    assert getattr(agent_providers, export_name) is not None
+
+
+@pytest.mark.anyio
+async def test_agent_plugin_mounts_bot_routes_registers_services_and_closes_on_shutdown() -> None:
+    """AgentPlugin mounts Slack, Discord, and Google Chat webhook routes and closes adapters on shutdown."""
+    closed: list[str] = []
+
+    class TrackingSlackAdapter(SlackBotAdapter):
+        async def aclose(self) -> None:
+            closed.append("slack")
+            await super().aclose()
+
+    class TrackingDiscordAdapter(DiscordBotAdapter):
+        async def aclose(self) -> None:
+            closed.append("discord")
+            await super().aclose()
+
+    class TrackingGoogleChatAdapter(GoogleChatBotAdapter):
+        async def aclose(self) -> None:
+            closed.append("gchat")
+            await super().aclose()
+
+    class TrackingBotRouter(BotRouter):
+        async def aclose(self) -> None:
+            closed.append("router")
+            await super().aclose()
+
+    signing_secret = "test-token-placeholder"
+    slack_adapter = TrackingSlackAdapter(
+        SlackBotConfig(
+            signing_secret=signing_secret,
+            bot_token="test-token-placeholder",
+            webhook_path="/bots/slack",
+        )
+    )
+    discord_adapter = TrackingDiscordAdapter(
+        DiscordBotConfig(
+            application_id="app-1",
+            public_key="00" * 32,
+            bot_token="test-token-placeholder",
+            webhook_path="/bots/discord",
+        )
+    )
+    gchat_adapter = TrackingGoogleChatAdapter(
+        GoogleChatBotConfig(
+            audience="https://example.com/bots/gchat",
+            webhook_path="/bots/gchat",
+        )
+    )
+
+    runtime = AgentRuntime()
+    custom_router = TrackingBotRouter(runtime)
+    plugin = AgentPlugin(
+        AgentPluginConfig(
+            mcp=None,
+            runtime=runtime,
+            bots=(slack_adapter, discord_adapter, gchat_adapter),
+            bot_router=custom_router,
+        )
+    )
+    app = Vertebra(plugins=[plugin])
+
+    services = AgentServices.from_app(app)
+    assert services is not None
+    assert services.bots == (slack_adapter, discord_adapter, gchat_adapter)
+    assert services.bot_router is custom_router
+    assert app.state["agent_bots"] == (slack_adapter, discord_adapter, gchat_adapter)
+    assert app.state["agent_bot_router"] is custom_router
+    post_paths = {route.path for route in app.routes if route.method == "POST"}
+    assert {"/bots/slack", "/bots/discord", "/bots/gchat"} <= post_paths
+
+    timestamp = str(int(time.time()))
+    slack_body = encode_json_bytes({"type": "url_verification", "challenge": "hello-bot"})
+    basestring = b"v0:" + timestamp.encode("ascii") + b":" + slack_body
+    digest = hmac.new(signing_secret.encode("utf-8"), basestring, hashlib.sha256).hexdigest()
+
+    async with AsyncTestClient(app) as client:
+        slack_resp = await client.post(
+            "/bots/slack",
+            content=slack_body,
+            headers={
+                "content-type": "application/json",
+                "x-slack-signature": f"v0={digest}",
+                "x-slack-request-timestamp": timestamp,
+            },
+        )
+        assert slack_resp.status_code == 200
+        assert slack_resp.json() == {"challenge": "hello-bot"}
+
+        discord_resp = await client.post("/bots/discord", json={"type": 1})
+        assert discord_resp.status_code == 401
+
+        gchat_resp = await client.post(
+            "/bots/gchat",
+            json={"type": "MESSAGE", "message": {"text": "hi"}, "space": {"name": "spaces/s1"}},
+        )
+        assert gchat_resp.status_code == 401
+
+    assert closed == ["slack", "discord", "gchat", "router"]
+
+
+@pytest.mark.parametrize(
+    ("path_a", "path_b"),
+    [
+        ("/agent/bots/dup", "/agent/bots/dup"),
+        ("/agent/bots/dup", "/agent/bots/dup/"),
+    ],
+    ids=["exact-match", "trailing-slash-normalized"],
+)
+def test_agent_plugin_rejects_duplicate_bot_webhook_paths(path_a: str, path_b: str) -> None:
+    """AgentPlugin raises ValueError when two configured bot adapters share a webhook path."""
+    slack = SlackBotAdapter(
+        SlackBotConfig(
+            signing_secret="test-token-placeholder",
+            bot_token="test-token-placeholder",
+            webhook_path=path_a,
+        )
+    )
+    gchat = GoogleChatBotAdapter(
+        GoogleChatBotConfig(
+            audience="https://example.com/bots/gchat",
+            webhook_path=path_b,
+        )
+    )
+    with pytest.raises(ValueError, match="Duplicate bot webhook_path"):
+        AgentPlugin(AgentPluginConfig(mcp=None, bots=(slack, gchat)))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("host_mode", ["mount_native", "generic"])
+async def test_agent_plugin_bot_mounting_host_modes(host_mode: str) -> None:
+    """AgentPlugin registers bots on AgentServices and shuts down adapters across native and generic hosts."""
+    closed: list[str] = []
+
+    class TrackingSlackAdapter(SlackBotAdapter):
+        async def aclose(self) -> None:
+            closed.append("slack")
+            await super().aclose()
+
+    slack = TrackingSlackAdapter(
+        SlackBotConfig(
+            signing_secret="test-token-placeholder",
+            bot_token="test-token-placeholder",
+            webhook_path="/custom/slack",
+        )
+    )
+    plugin = AgentPlugin(AgentPluginConfig(mcp=None, bots=(slack,)))
+    assert plugin.bot_router is not None
+    assert plugin.bot_router.session_store is plugin.chat_controller.session_store
+
+    if host_mode == "mount_native":
+        app = Vertebra()
+        plugin.mount_native(app)
+        services = AgentServices.from_app(app)
+        assert services is not None
+        assert services.bots == (slack,)
+        assert services.bot_router is plugin.bot_router
+        assert any(r.method == "POST" and r.path == "/custom/slack" for r in app.routes)
+        await app.shutdown()
+    else:
+        host_config = SimpleNamespace(on_shutdown=[], state={}, dependencies={}, route_handlers=[])
+        plugin.on_app_init(host_config)
+        services = AgentServices.from_app(host_config)
+        assert services is not None
+        assert services.bots == (slack,)
+        assert services.bot_router is plugin.bot_router
+        assert host_config.state["agent_bots"] == (slack,)
+        assert host_config.state["agent_bot_router"] is plugin.bot_router
+        assert plugin.aclose in host_config.on_shutdown
+        await plugin.aclose()
+
+    assert closed == ["slack"]

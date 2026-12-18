@@ -21,6 +21,7 @@ from vertebra.agent.mcp.client import (
     _Observer,
     validate_mcp_server_url,
 )
+from vertebra.agent.mcp.client.models import sanitize_tools_list_result
 from vertebra.agent.mcp.models import MCP_LOG_LEVELS, MCP_SESSION_PROTOCOL_VERSION
 from vertebra.agent.mcp.transports.memory import InMemoryMCPTransport, is_in_memory_target
 from vertebra.agent.mcp.transports.stdio import StdioMCPTransport, StdioServerConfig
@@ -184,7 +185,12 @@ class MultiServerMCPTransport:
             "servers": results,
         }
 
-    async def list_tools(self, cursor: str | None = None) -> dict[str, Any]:
+    async def list_tools(
+        self,
+        cursor: str | None = None,
+        *,
+        include_output_schema: bool | None = None,
+    ) -> dict[str, Any]:
         """Aggregate tools from all servers with ``<server_name>_<tool_name>`` namespacing."""
         self._ensure_open()
         aggregated: list[dict[str, Any]] = []
@@ -203,7 +209,10 @@ class MultiServerMCPTransport:
                 new_routes[namespaced] = (server_name, orig_name)
                 aggregated.append(tool_entry)
         self._tool_routes = new_routes
-        return {"tools": aggregated}
+        result: dict[str, Any] = {"tools": aggregated}
+        if include_output_schema is None:
+            return result
+        return sanitize_tools_list_result(result, include_output_schema=include_output_schema)
 
     async def call_tool(
         self,

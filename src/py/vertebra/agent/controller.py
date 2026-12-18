@@ -6,6 +6,7 @@ human-in-the-loop confirmation gates, and owner-isolated session histories.
 """
 
 import asyncio
+import inspect
 import logging
 import time
 import uuid
@@ -13,17 +14,19 @@ from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
 from contextlib import aclosing
 from typing import Any, Final, Literal
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import msgspec
 
 from vertebra.agent.agents import AgentMessage
+from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.schema import ToolCall
 from vertebra.agent.core.sse import SseFrame, SseStreamBroker
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, resolve_stream_broker
 from vertebra.agent.core.stream_host import StreamHostMixin
+from vertebra.agent.providers.types import ServiceTier
 from vertebra.agent.runtime import (
     GENERATION_OPTIONS_CONTEXT_KEY,
     AgentRuntime,
@@ -38,7 +41,7 @@ from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.framework.queues.base import TaskDef
 from vertebra.framework.queues.service import QueueService
 from vertebra.telemetry.genai import GenAiUsage
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json_bytes, to_json_builtins
 from vertebra.utils.validation import FrozenDict
 
 __all__ = [
@@ -49,6 +52,7 @@ __all__ = [
     "SessionHistory",
     "SessionNotFoundError",
     "TurnResult",
+    "WorkflowResumeRequest",
     "agent_turn_channel",
 ]
 
@@ -91,6 +95,10 @@ class ChatRequest(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fiel
     """Arbitrary caller metadata attached to the turn request."""
     dynamic_context: dict[str, Any] | None = None
     """Optional caller-supplied dynamic context, ignored unless `allow_client_dynamic_context=True`."""
+    generation_options: GenerationOptions | None = None
+    """Optional per-turn generation controls forwarded to `TurnRequest`."""
+    service_tier: ServiceTier | None = None
+    """Optional per-turn provider service tier forwarded to `TurnRequest`."""
 
 
 class TurnResult(msgspec.Struct, frozen=True, kw_only=True):
@@ -122,6 +130,15 @@ class ConfirmationDecisionRequest(msgspec.Struct, frozen=True, gc=False, kw_only
     reason: str | None = None
 
 
+class WorkflowResumeRequest(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
+    """Payload to resume a paused workflow run on a pending interrupt."""
+
+    interrupt_id: str
+    """Identifier of the pending workflow interrupt to resolve."""
+    response: Any = None
+    """Caller response payload validated against the interrupt schema."""
+
+
 class SessionHistory(msgspec.Struct, frozen=True, kw_only=True):
     """Conversation history for an owner-scoped agent session."""
 
@@ -149,6 +166,7 @@ class AgentChatController(StreamHostMixin):
         cache_store: SyncCacheStore | AsyncCacheStore | None = None,
         turn_task_name: str = "vertebra.agent.turn",
         allow_client_dynamic_context: bool = False,
+        workflow_engine: Any = None,
     ) -> None:
         self.runtime = runtime
         self.session_store = session_store if session_store is not None else MemorySessionStore()
@@ -156,6 +174,7 @@ class AgentChatController(StreamHostMixin):
         self.queue_service = queue_service
         self.turn_task_name = turn_task_name
         self.allow_client_dynamic_context = bool(allow_client_dynamic_context)
+        self.workflow_engine = workflow_engine
         self._cache_store = cache_store
         self._configured_broker = stream_broker
         self._resolved_broker: SseStreamBroker | None = None
@@ -223,6 +242,7 @@ class AgentChatController(StreamHostMixin):
             turn_req = await self._load_turn(request, owner, session_id)
             response = await self.runtime.run_turn(turn_req, context=context)
             await self.session_store.save(owner, session_id, response.messages)
+        await _flush_session(self.session_store, owner, session_id)
 
         return TurnResult(
             session_id=session_id,
@@ -370,14 +390,54 @@ class AgentChatController(StreamHostMixin):
         context = context or AgentContext.current()
         owner = context.identity.owner_key() if context is not None else None
         if decision.decision == "approve":
-            success = self.runtime.confirmation_gate.approve(token, owner_id=owner)
+            success = await self.runtime.confirmation_gate.aapprove(token, owner_id=owner)
         else:
-            success = self.runtime.confirmation_gate.reject(token, reason=decision.reason or "", owner_id=owner)
+            success = await self.runtime.confirmation_gate.areject(token, reason=decision.reason or "", owner_id=owner)
 
         if not success:
             raise SessionNotFoundError(f"Confirmation ticket '{token}' not found or owner unauthorized")
 
         return {"status": "ok", "decision": decision.decision, "token": token}
+
+    async def resume_workflow(
+        self,
+        run_id: str,
+        request: WorkflowResumeRequest,
+        *,
+        context: AgentContext | None = None,
+    ) -> dict[str, Any]:
+        """Resume a paused graph workflow run with an interrupt response payload."""
+        context = context or AgentContext.current()
+        if self.workflow_engine is None:
+            raise SessionNotFoundError(f"Workflow run '{run_id}' not found")
+        try:
+            res = await self.workflow_engine.resume(
+                run_id,
+                request.interrupt_id,
+                request.response,
+                context=context,
+            )
+        except LookupError as err:
+            raise SessionNotFoundError(f"Workflow run '{run_id}' not found") from err
+        return {
+            "status": "ok",
+            "run_id": run_id,
+            "interrupt_id": request.interrupt_id,
+            "workflow_status": res.status,
+            "output": to_json_builtins(res.last_output),
+            "completed_nodes": list(res.completed_nodes),
+            "pending_interrupts": to_json_builtins(list(res.pending_interrupts.values())),
+        }
+
+    async def aclose(self) -> None:
+        """Cancel and await local background tasks and flush buffered session stores."""
+        tasks = list(self._background_tasks)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await _flush_session(self.session_store)
 
     async def get_session(
         self,
@@ -504,6 +564,32 @@ class AgentChatController(StreamHostMixin):
                 err_payload = {"error": "not_found", "message": str(err)}
                 return 404, {"content-type": "application/json"}, encode_json_bytes(err_payload)
 
+        workflows_prefix = f"{prefix}/workflows/"
+        if method == "POST" and normalized_path.startswith(workflows_prefix) and normalized_path.endswith("/resume"):
+            raw_run_id = normalized_path[len(workflows_prefix) : -len("/resume")]
+            if raw_run_id and "/" not in raw_run_id:
+                run_id = unquote(raw_run_id)
+                try:
+                    raw = decode_json(body)
+                    resume_req = msgspec.convert(raw, WorkflowResumeRequest)
+                except (msgspec.ValidationError, msgspec.DecodeError, ValueError):
+                    return (
+                        400,
+                        {"content-type": "application/json"},
+                        encode_json_bytes(
+                            {"error": "bad_request", "message": "Invalid workflow resume request payload"}
+                        ),
+                    )
+                try:
+                    res = await self.resume_workflow(run_id, resume_req, context=context)
+                    return 200, {"content-type": "application/json"}, encode_json_bytes(res)
+                except SessionNotFoundError as err:
+                    err_payload = {"error": "not_found", "message": str(err)}
+                    return 404, {"content-type": "application/json"}, encode_json_bytes(err_payload)
+                except ValueError as err:
+                    err_payload = {"error": "bad_request", "message": str(err)}
+                    return 400, {"content-type": "application/json"}, encode_json_bytes(err_payload)
+
         if normalized_path.startswith(f"{prefix}/sessions/"):
             session_id = normalized_path[len(f"{prefix}/sessions/") :]
             if method == "GET":
@@ -540,6 +626,8 @@ class AgentChatController(StreamHostMixin):
             history=tuple(history),
             metadata=request.metadata,
             dynamic_context=request.dynamic_context if self.allow_client_dynamic_context else None,
+            generation_options=request.generation_options,
+            service_tier=request.service_tier,
         )
 
     async def _stream_turn(
@@ -568,6 +656,7 @@ class AgentChatController(StreamHostMixin):
                         break
                     yield sse_frame
 
+        await _flush_session(self.session_store, owner, session_id)
         if terminal is not None:
             yield terminal
 
@@ -746,3 +835,27 @@ class _QueuedTurn(msgspec.Struct, kw_only=True):
     owner: str
     terminal: SseFrame | None = None
     expires_at: float | None = None
+
+
+async def _flush_session(
+    session_store: Any,
+    owner: str | None = None,
+    session_id: str | None = None,
+) -> None:
+    flush = getattr(session_store, "flush", None)
+    if not callable(flush):
+        return
+    if session_id is not None:
+        params: Mapping[str, inspect.Parameter]
+        try:
+            params = inspect.signature(flush).parameters
+        except (TypeError, ValueError):
+            params = {}
+        has_var_kw = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+        if ("session_id" in params and "owner" in params) or has_var_kw:
+            await maybe_await(flush(session_id, owner=owner))
+            return
+        if "session_id" in params:
+            await maybe_await(flush(session_id))
+            return
+    await maybe_await(flush())

@@ -40,6 +40,7 @@ Curated current-state engineering documentation for Vertebra (`src/py/vertebra/`
   - [Built-In Plugin Limitations](domains/framework/plugin-limitations.md)
   - [`vtb` Command-Line Interface](domains/framework/cli.md)
 - **Agent Protocols & Harness (`domains/agent/`)**:
+  - [Decisions API, Dynamic Workflows, Runtime Hooks & Native Chat Bots](domains/agent/decisions-workflows-and-bots.md)
   - [Agentic Harness, MCP 2026-07-28 & A2A 1.0 Protocols](domains/agent/mcp-and-a2a-protocol-harness.md)
   - [A2UI Surfaces, AI Studio Export & Gemini Live Bridge](domains/agent/a2ui-aistudio-and-gemini-live.md)
   - [MCP Implementation Limitations](domains/agent/mcp-limitations.md)

@@ -45,6 +45,18 @@ implements for event-driven streams, replay buffer cleanup, and indexed listing.
         - task_page
         - next_event_id
 
+::: vertebra.agent.a2a.policy.FileUriPolicy
+    options:
+      heading_level: 4
+      members: false
+      show_bases: false
+
+::: vertebra.agent.a2a.interactions.InteractionsApiTransport
+    options:
+      heading_level: 4
+      members: false
+      show_bases: false
+
 ::: vertebra.agent.a2a.push.PushNotificationDispatcher
     options:
       heading_level: 4
@@ -86,3 +98,11 @@ async with MCPToolBridge(card, prefix="inventory") as bridge:
       heading_level: 4
       members:
         - from_mcp_service
+
+::: vertebra.agent.bridges.a2a.a2a_to_tools
+    options:
+      heading_level: 4
+
+::: vertebra.agent.bridges.mcp.workflow_to_mcp
+    options:
+      heading_level: 4

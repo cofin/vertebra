@@ -544,22 +544,22 @@ class ACPService:
 
         if replay_history:
             for message in messages:
-                if message.role == "user" and message.content:
+                if message.role == "user" and message.text_content:
                     await _send_session_update(
                         connection,
                         session_id,
                         ACPSessionUpdate(
                             session_update="user_message_chunk",
-                            content=ACPContentBlock(type="text", text=message.content),
+                            content=ACPContentBlock(type="text", text=message.text_content),
                         ),
                     )
-                elif message.role == "assistant" and message.content:
+                elif message.role == "assistant" and message.text_content:
                     await _send_session_update(
                         connection,
                         session_id,
                         ACPSessionUpdate(
                             session_update="agent_message_chunk",
-                            content=ACPContentBlock(type="text", text=message.content),
+                            content=ACPContentBlock(type="text", text=message.text_content),
                         ),
                     )
 

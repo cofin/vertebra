@@ -1,22 +1,24 @@
 """Wire tests for Chat Completions and native Ollama model adapters."""
 
+from base64 import b64encode
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from hashlib import sha256
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import msgspec
 import pytest
 
 from tests.unit._wire import WireRequest, WireResponse, WireServer
-from vertebra._vertebra import AsyncHttpClient
+from vertebra._vertebra import AsyncHttpClient, ProviderHttpError
 from vertebra.agent.agents import Agent, AgentMessage, ProviderReplay
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool, ToolCall, ToolResult
 from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers.chat import ChatProfile, OpenAICompatibleProvider, OpenRouterProvider
 from vertebra.agent.providers.ollama import OllamaProvider
+from vertebra.agent.providers.types import BinaryPart, FileUriPart, ModelCapabilities, ServiceTier, TextPart
 from vertebra.agent.runtime import (
     GENERATION_OPTIONS_CONTEXT_KEY,
     AgentRuntime,
@@ -661,13 +663,13 @@ def test_wire_history_memo_is_bounded_and_identity_keyed() -> None:
 
     def build_for(variant: str) -> Callable[[AgentMessage], dict[str, str]]:
         def build(message: AgentMessage) -> dict[str, str]:
-            built.append((message.content, variant))
-            return {"content": message.content, "variant": variant}
+            built.append((message.text_content, variant))
+            return {"content": message.text_content, "variant": variant}
 
         return build
 
     def fail(message: AgentMessage) -> dict[str, str]:
-        raise RuntimeError(message.content)
+        raise RuntimeError(message.text_content)
 
     memo = WireHistoryMemo(capacity=2)
     cached = memo.fragment(first, "x", build_for("x"))
@@ -762,7 +764,7 @@ async def test_chat_providers_forward_generation_options_without_mutation(
             )
         )
         runtime = AgentRuntime(Agent(name="chat"), model_provider=provider)
-        first = await runtime.run_turn(TurnRequest(prompt="First", generation=generation))
+        first = await runtime.run_turn(TurnRequest(prompt="First", generation_options=generation))
         second = await runtime.run_turn(TurnRequest(prompt="Second"))
 
     assert first.status == second.status == "completed"
@@ -834,7 +836,7 @@ async def test_ollama_forwards_generation_options_without_mutation(
     async with _served(handle) as served:
         provider = OllamaProvider("qwen3", base_url=served.url, client=served.client, options=caller_options)
         runtime = AgentRuntime(Agent(name="local"), model_provider=provider)
-        first = await runtime.run_turn(TurnRequest(prompt="First", generation=generation))
+        first = await runtime.run_turn(TurnRequest(prompt="First", generation_options=generation))
         second = await runtime.run_turn(TurnRequest(prompt="Second"))
 
     assert first.status == second.status == "completed"
@@ -886,3 +888,273 @@ async def test_chat_and_ollama_reject_non_generation_options_context_metadata(pr
         with pytest.raises(TypeError, match="GenerationOptions"):
             async for _ in provider.stream_chat([], (), "", context=context):
                 pass
+
+
+class _ChatSchema(msgspec.Struct):
+    """Structured schema target for Chat Completions and Ollama parity checks."""
+
+    title: str
+    ok: bool
+
+
+def _make_chat_or_ollama_provider(
+    provider_kind: ChatProfile | Literal["ollama"],
+    base_url: str,
+    client: AsyncHttpClient | None,
+) -> OpenAICompatibleProvider | OllamaProvider:
+    if provider_kind == "ollama":
+        return OllamaProvider("qwen3", base_url=base_url, client=client)
+    if provider_kind == "openrouter":
+        return OpenRouterProvider(
+            "fixture", api_key="test-token-placeholder", base_url=f"{base_url}/api/v1", client=client
+        )
+    return OpenAICompatibleProvider(
+        "fixture",
+        profile=provider_kind,
+        api_key="test-token-placeholder",
+        base_url=f"{base_url}/v1",
+        client=client,
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("provider_kind", "expected_thinking", "expected_caching", "expected_tiers", "tier", "expected_wire_tier"),
+    [
+        ("openai", False, True, ("standard", "flex", "priority"), "flex", "flex"),
+        ("openai", False, True, ("standard", "flex", "priority"), "standard", "default"),
+        ("deepseek", True, False, ("standard",), "standard", None),
+        ("groq", False, False, ("standard",), "standard", None),
+        ("openrouter", True, True, ("standard",), "standard", None),
+        ("ollama", True, False, ("standard",), "standard", None),
+    ],
+)
+async def test_chat_openrouter_and_ollama_options_multimodal_and_capabilities(
+    provider_kind: ChatProfile | Literal["ollama"],
+    expected_thinking: bool,
+    expected_caching: bool,
+    expected_tiers: tuple[ServiceTier, ...],
+    tier: ServiceTier,
+    expected_wire_tier: str | None,
+) -> None:
+    """Verify capabilities, output schemas, options, ServiceTier, multimodal parts, HTTP 529, and aclose."""
+    bodies: list[dict[str, Any]] = []
+    return_529 = False
+    raw_image = b"\x89PNG\r\n"
+    raw_pdf = b"%PDF-1.7"
+    image_b64 = b64encode(raw_image).decode("ascii")
+    pdf_b64 = b64encode(raw_pdf).decode("ascii")
+    schema = GenerationOptions.schema_from(_ChatSchema)
+
+    def lookup(item: str) -> str:
+        return item
+
+    def handle(request: WireRequest) -> WireResponse:
+        if return_529:
+            return WireResponse(status=529, chunks=(b"overloaded upstream",))
+        bodies.append(decode_json(request.body))
+        if provider_kind == "ollama":
+            return _reply(200, text=_OLLAMA_STOP[0], headers={"Content-Type": _OLLAMA_STOP[1]})
+        return _reply(200, text=_CHAT_STOP[0], headers={"Content-Type": _CHAT_STOP[1]})
+
+    if provider_kind == "ollama":
+        multimodal_message = AgentMessage(
+            role="user",
+            content=(
+                TextPart(text="Inspect "),
+                TextPart(text="image:"),
+                BinaryPart(data=raw_image, mime_type="image/png"),
+            ),
+        )
+    else:
+        multimodal_message = AgentMessage(
+            role="user",
+            content=(
+                TextPart(text="Inspect:", cache_control="ephemeral"),
+                BinaryPart(data=raw_image, mime_type="image/png"),
+                BinaryPart(data=raw_pdf, mime_type="application/pdf", filename="spec.pdf"),
+                FileUriPart(uri="https://example.invalid/photo.jpg", mime_type="image/jpeg"),
+            ),
+        )
+    plain_assistant = AgentMessage(role="assistant", content="Plain text stays str.")
+
+    async with _served(handle) as served:
+        provider = _make_chat_or_ollama_provider(provider_kind, served.url, served.client)
+        assert provider.capabilities == ModelCapabilities(
+            supports_streaming=True,
+            supports_tools=True,
+            supports_multimodal=True,
+            supports_structured_output=True,
+            supports_thinking=expected_thinking,
+            supports_prompt_caching=expected_caching,
+            supported_service_tiers=expected_tiers,
+        )
+
+        options = GenerationOptions(
+            temperature=0.0,
+            max_tokens=96,
+            top_p=0.5,
+            top_k=12,
+            stop_sequences=("HALT",),
+            seed=0,
+            output_schema=schema,
+            tool_choice="lookup",
+        )
+        _ = [
+            event
+            async for event in provider.stream_chat(
+                (multimodal_message, plain_assistant),
+                (Tool(lookup),),
+                "System.",
+                generation_options=options,
+                service_tier=tier,
+            )
+        ]
+
+        return_529 = True
+        with pytest.raises(ProviderHttpError) as http_error:
+            _ = [event async for event in provider.stream_chat((AgentMessage(role="user", content="Retry?"),), (), "")]
+        assert http_error.value.status_code == 529
+
+        await provider.aclose()
+        assert not served.client.closed
+
+        owned = _make_chat_or_ollama_provider(provider_kind, served.url, None)
+        owned._transport.open(
+            served.url,
+            headers={},
+            payload={},
+            dialect="ollama_ndjson" if provider_kind == "ollama" else "openai_chat",
+        ).close()
+        owned_client = owned._transport._client
+        assert owned_client is not None
+        await owned.aclose()
+        assert owned_client.closed
+        assert owned._transport._client is None
+
+    sent = bodies[0]
+    if provider_kind == "ollama":
+        assert sent["format"] == schema
+        assert sent["options"] == {
+            "temperature": 0.0,
+            "num_predict": 96,
+            "top_p": 0.5,
+            "top_k": 12,
+            "seed": 0,
+            "stop": ["HALT"],
+        }
+        assert sent["messages"] == [
+            {"role": "system", "content": "System."},
+            {"role": "user", "content": "Inspect image:", "images": [image_b64]},
+            {"role": "assistant", "content": "Plain text stays str."},
+        ]
+    else:
+        assert sent["temperature"] == 0.0
+        assert sent["max_tokens"] == 96
+        assert sent["top_p"] == 0.5
+        assert sent["stop"] == ["HALT"]
+        assert sent["seed"] == 0
+        assert sent["tool_choice"] == {"type": "function", "function": {"name": "lookup"}}
+        assert sent["response_format"] == {
+            "type": "json_schema",
+            "json_schema": {"name": "output", "schema": schema},
+        }
+        if expected_wire_tier is not None:
+            assert sent["service_tier"] == expected_wire_tier
+        else:
+            assert "service_tier" not in sent
+        expected_text_block: dict[str, Any] = {"type": "text", "text": "Inspect:"}
+        if expected_caching:
+            expected_text_block["cache_control"] = {"type": "ephemeral"}
+        assert sent["messages"] == [
+            {"role": "system", "content": "System."},
+            {
+                "role": "user",
+                "content": [
+                    expected_text_block,
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}"}},
+                    {
+                        "type": "file",
+                        "file": {"file_data": f"data:application/pdf;base64,{pdf_b64}", "filename": "spec.pdf"},
+                    },
+                    {"type": "image_url", "image_url": {"url": "https://example.invalid/photo.jpg"}},
+                ],
+            },
+            {"role": "assistant", "content": "Plain text stays str."},
+        ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("provider_kind", "bad_tier"),
+    [
+        ("openai", "deferred"),
+        ("openrouter", "flex"),
+        ("openrouter", "priority"),
+        ("openrouter", "deferred"),
+        ("deepseek", "priority"),
+        ("ollama", "flex"),
+        ("ollama", "priority"),
+        ("ollama", "deferred"),
+    ],
+)
+async def test_chat_and_ollama_reject_unsupported_service_tiers(
+    provider_kind: ChatProfile | Literal["ollama"],
+    bad_tier: ServiceTier,
+) -> None:
+    """Reject unsupported ServiceTier values across Chat Completions, OpenRouter, and Ollama."""
+    async with _served(lambda _: _reply(200, text=_CHAT_STOP[0], headers={"Content-Type": _CHAT_STOP[1]})) as served:
+        provider = _make_chat_or_ollama_provider(provider_kind, served.url, served.client)
+        with pytest.raises(ValueError, match="service tier"):
+            _ = [
+                event
+                async for event in provider.stream_chat(
+                    (AgentMessage(role="user", content="Hi"),), (), "", service_tier=bad_tier
+                )
+            ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider_kind", ["openai", "openrouter"])
+@pytest.mark.parametrize(
+    "field", ["model", "messages", "stream", "n", "tools", "functions", "function_call", "provider"]
+)
+async def test_chat_providers_reject_reserved_fields_in_generation_options_extra(
+    provider_kind: ChatProfile,
+    field: str,
+) -> None:
+    """Refuse _REQUEST_FIELDS overrides supplied inside generation_options.extra."""
+    async with _served(lambda _: _reply(200, text=_CHAT_STOP[0], headers={"Content-Type": _CHAT_STOP[1]})) as served:
+        provider = _make_chat_or_ollama_provider(provider_kind, served.url, served.client)
+        with pytest.raises(ValueError, match="runtime request fields"):
+            _ = [
+                event
+                async for event in provider.stream_chat(
+                    (AgentMessage(role="user", content="Hi"),),
+                    (),
+                    "",
+                    generation_options=GenerationOptions(extra={field: "override"}),
+                )
+            ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "bad_part",
+    [
+        BinaryPart(data=b"%PDF-1.7", mime_type="application/pdf"),
+        FileUriPart(uri="https://example.invalid/photo.png", mime_type="image/png"),
+    ],
+)
+async def test_ollama_rejects_non_image_binary_and_file_uri_parts(
+    bad_part: BinaryPart | FileUriPart,
+) -> None:
+    """Ollama raises ValueError for non-image BinaryPart or any FileUriPart content."""
+    async with _served(
+        lambda _: _reply(200, text=_OLLAMA_STOP[0], headers={"Content-Type": _OLLAMA_STOP[1]})
+    ) as served:
+        provider = OllamaProvider("qwen3", base_url=served.url, client=served.client)
+        with pytest.raises(ValueError):
+            _ = [
+                event async for event in provider.stream_chat((AgentMessage(role="user", content=(bad_part,)),), (), "")
+            ]

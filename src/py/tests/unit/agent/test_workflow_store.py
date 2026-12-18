@@ -1,14 +1,18 @@
 """Workflow checkpoint persistence, revisions, and owner isolation."""
 
-from collections.abc import AsyncGenerator, Callable
+import hashlib
+import time
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import anyio
+import msgspec
 import pytest
 
+from tests.unit.agent._cache_doubles import YieldingCacheStore
 from vertebra.agent import (
     AgentContext,
     CallerIdentity,
@@ -20,14 +24,19 @@ from vertebra.agent import (
     WorkflowPlanStep,
     workflow_store,
 )
+from vertebra.agent.core import cache_lease
+from vertebra.agent.mcp import _cache_index
 from vertebra.agent.workflow_store import (
+    CacheWorkflowCheckpointStore,
     MemoryWorkflowCheckpointStore,
     SQLiteWorkflowCheckpointStore,
     StoredCheckpoint,
     WorkflowCheckpointStore,
 )
+from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.db import OperationalError
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import encode_json_bytes
 
 backends = pytest.mark.parametrize("persistent", [False, True], ids=["memory", "sqlite"])
 
@@ -538,3 +547,388 @@ async def test_checkpoint_list_runs_delete_and_prune_expired(tmp_path: Path, per
         )
         assert await store.compare_and_swap("alice", "run-a", None, b"reborn")
         assert await peer.load("alice", "run-a") == StoredCheckpoint(revision=1, state=b"reborn", outputs={}, plan=b"")
+
+
+class _HookedCacheStore(YieldingCacheStore):
+    """Memory cache store that runs optional hooks around cache operations for lease testing."""
+
+    def __init__(self, url: str = "memory://", **kwargs: Any) -> None:
+        super().__init__(url, **kwargs)
+        self.set_calls = 0
+        self.on_get: Callable[[str, bytes | None, int], Awaitable[bytes | None]] | None = None
+        self.on_set: Callable[[str, bytes, float | None, int], Awaitable[None]] | None = None
+        self._get_count = 0
+
+    async def get(self, key: str) -> bytes | None:
+        value = await super().get(key)
+        self._get_count += 1
+        if self.on_get is not None:
+            return await self.on_get(key, value, self._get_count)
+        return value
+
+    async def set(self, key: str, value: bytes, *, ttl: float | None = None) -> None:
+        self.set_calls += 1
+        await super().set(key, value, ttl=ttl)
+        if self.on_set is not None:
+            await self.on_set(key, value, ttl, self.set_calls)
+
+
+def test_cache_lease_constants_and_reexport() -> None:
+    """Verify claim_revision and both CLAIM constants live in core.cache_lease and re-export from mcp._cache_index."""
+    assert cache_lease.CLAIM_LEASE_S == 5.0
+    assert cache_lease.CLAIM_WRITE_WINDOW_S == 2.5
+    assert _cache_index.CLAIM_LEASE_S is cache_lease.CLAIM_LEASE_S
+    assert _cache_index.CLAIM_WRITE_WINDOW_S is cache_lease.CLAIM_WRITE_WINDOW_S
+    assert _cache_index.claim_revision is cache_lease.claim_revision
+
+
+@pytest.mark.anyio
+async def test_cache_checkpoint_store_race_and_partial_updates() -> None:
+    """Two clients racing insert then update over YieldingCacheStore elect one winner and preserve untouched fields."""
+    shared = YieldingCacheStore("memory://", key_prefix="shared:")
+    store_a = CacheWorkflowCheckpointStore(shared)
+    store_b = CacheWorkflowCheckpointStore(shared)
+    try:
+        inserts = await race((store_a, store_b), 0, [])
+        assert inserts == []
+
+        insert_outcomes = [False, False]
+
+        async def insert_at(index: int, client: CacheWorkflowCheckpointStore, state: bytes) -> None:
+            insert_outcomes[index] = await client.compare_and_swap(
+                "owner",
+                "run",
+                None,
+                state,
+                {"init": b'"ok"'},
+                b"initial-plan",
+            )
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(insert_at, 0, store_a, b"\x00init-a")
+            group.start_soon(insert_at, 1, store_b, b"\x00init-b")
+        assert sorted(insert_outcomes) == [False, True]
+        winning_insert = b"\x00init-a" if insert_outcomes[0] else b"\x00init-b"
+        assert await store_a.load("owner", "run") == StoredCheckpoint(
+            revision=1,
+            state=winning_insert,
+            outputs={"init": b'"ok"'},
+            plan=b"initial-plan",
+        )
+
+        writes = [
+            (b"\x00next-a", {"step_a": b'"a"', "shared": b"1"}),
+            (b"\x00next-b", {"step_b": b'"b"', "shared": b"2"}),
+        ]
+        applied = await race((store_a, store_b), 1, writes)
+        assert sorted(applied) == [False, True]
+        win_state, win_outputs = writes[applied.index(True)]
+        expected_outputs = {"init": b'"ok"', **win_outputs}
+        assert await store_b.load("owner", "run") == StoredCheckpoint(
+            revision=2,
+            state=win_state,
+            outputs=expected_outputs,
+            plan=b"initial-plan",
+        )
+
+        assert await store_a.compare_and_swap("owner", "run", 2, b"three", {"step_c": b"\x00\xff"}, b"new-plan")
+        assert await store_b.load("owner", "run") == StoredCheckpoint(
+            revision=3,
+            state=b"three",
+            outputs={**expected_outputs, "step_c": b"\x00\xff"},
+            plan=b"new-plan",
+        )
+        assert await store_b.compare_and_swap("owner", "run", 3, b"four", None, b"")
+        assert await store_a.load("owner", "run") == StoredCheckpoint(
+            revision=4,
+            state=b"four",
+            outputs={**expected_outputs, "step_c": b"\x00\xff"},
+            plan=b"",
+        )
+    finally:
+        await store_a.aclose()
+        await store_b.aclose()
+        await shared.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("store_prefix", "cp_prefix", "expected_relative"),
+    [
+        ("vtb:cache:", "vtb:workflow:cp:", "vtb:workflow:cp:"),
+        ("app:", "app:cp:", "cp:"),
+        ("app:cp:", "app:cp:", ""),
+    ],
+    ids=["unrelated-prefix", "nested-prefix", "equal-prefix"],
+)
+async def test_cache_checkpoint_store_key_prefix_and_owner_isolation(
+    store_prefix: str,
+    cp_prefix: str,
+    expected_relative: str,
+) -> None:
+    """Verify resolve_relative_key_prefix, SHA-256 JSON [owner_id, run_id] keys, and stale-revision refusal."""
+    backend = AsyncCacheStore("memory://", key_prefix=store_prefix)
+    store = CacheWorkflowCheckpointStore(backend, key_prefix=cp_prefix)
+    assert await store.compare_and_swap("a:b", "c", None, b"first", {"s": b"1"}, b"plan-1")
+    assert await store.compare_and_swap("a", "b:c", None, b"second", {"s": b"2"}, b"plan-2")
+
+    digest_one = hashlib.sha256(encode_json_bytes(["a:b", "c"])).hexdigest()
+    digest_two = hashlib.sha256(encode_json_bytes(["a", "b:c"])).hexdigest()
+    assert digest_one != digest_two
+    assert await backend.get(f"{expected_relative}{digest_one}") is not None
+    assert await backend.get(f"{expected_relative}{digest_two}") is not None
+
+    assert await store.load("a:b", "c") == StoredCheckpoint(
+        revision=1, state=b"first", outputs={"s": b"1"}, plan=b"plan-1"
+    )
+    assert await store.load("a", "b:c") == StoredCheckpoint(
+        revision=1, state=b"second", outputs={"s": b"2"}, plan=b"plan-2"
+    )
+    assert not await store.compare_and_swap("a:b", "c", 2, b"wrong-rev")
+    assert not await store.compare_and_swap("a:b", "c", 0, b"zero-rev")
+    assert not await store.compare_and_swap("a:b", "c", -1, b"neg-rev")
+    assert not await store.compare_and_swap("a:b", "c", True, b"bool-rev")
+    assert not await store.compare_and_swap("unknown", "c", 1, b"missing")
+    assert await store.load("unknown", "c") is None
+    await store.aclose()
+    await backend.aclose()
+
+
+@pytest.mark.anyio
+async def test_cache_checkpoint_store_ttl_refresh_and_backend_eviction() -> None:
+    """Advancing fake backend clock past refreshed TTL evicts state, outputs, and plan together without affecting others."""
+    now = [1_000.0]
+    backend = AsyncCacheStore("memory://", _clock=lambda: now[0])
+    store = CacheWorkflowCheckpointStore(backend, ttl_seconds=10.0)
+    try:
+        assert await store.compare_and_swap("alice", "run-1", None, b"s1", {"o1": b"1"}, b"plan-1")
+        now[0] = 1_006.0
+        assert await store.load("alice", "run-1") is not None
+        assert await store.compare_and_swap("alice", "run-1", 1, b"s2", {"o2": b"2"}, ttl_seconds=20.0)
+
+        now[0] = 1_015.0
+        loaded = await store.load("alice", "run-1")
+        assert loaded == StoredCheckpoint(revision=2, state=b"s2", outputs={"o1": b"1", "o2": b"2"}, plan=b"plan-1")
+        now[0] = 1_020.0
+        assert await store.compare_and_swap("bob", "run-1", None, b"bob-state", {"b1": b"9"}, b"bob-plan")
+
+        now[0] = 1_026.0
+        assert await store.load("alice", "run-1") is None
+        assert not await store.compare_and_swap("alice", "run-1", 2, b"resurrect")
+        assert await store.load("alice", "run-1") is None
+        assert await store.load("bob", "run-1") == StoredCheckpoint(
+            revision=1, state=b"bob-state", outputs={"b1": b"9"}, plan=b"bob-plan"
+        )
+    finally:
+        await store.aclose()
+        await backend.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("scenario", "record_ttl", "override_ttl", "advance_s", "expected_result"),
+    [
+        ("before_set_default_lease", 60.0, None, cache_lease.CLAIM_LEASE_S / 2, False),
+        ("before_set_bounded_by_remaining", 1.2, None, 0.6, False),
+        ("before_set_bounded_by_requested", 60.0, 0.8, 0.4, False),
+        ("reread_evicted", 60.0, None, 0.0, False),
+        ("reread_mutated_same_revision", 60.0, None, 0.0, False),
+        ("after_set_expired_lease", 60.0, None, cache_lease.CLAIM_LEASE_S, RuntimeError),
+        ("after_set_bounded_expired_lease", 1.2, None, 1.2, RuntimeError),
+        ("after_set_readback_evicted", 60.0, None, 0.0, RuntimeError),
+        ("after_set_readback_overwritten", 60.0, None, 0.0, RuntimeError),
+    ],
+)
+async def test_cache_checkpoint_store_lease_bounds_and_delays(
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    record_ttl: float,
+    override_ttl: float | None,
+    advance_s: float,
+    expected_result: bool | type[Exception],
+) -> None:
+    """Verify monotonic lease bounds, half-lease pre-set refusal, and RuntimeError on uncertain writes."""
+    mono = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: mono[0])
+    backend = _HookedCacheStore("memory://", key_prefix="lease-test:")
+    store = CacheWorkflowCheckpointStore(backend, ttl_seconds=record_ttl)
+    assert await store.compare_and_swap("owner", "run", None, b"initial", {"a": b"1"}, b"plan")
+
+    mutated_payload = encode_json_bytes(StoredCheckpoint(revision=1, state=b"other", outputs={"a": b"1"}, plan=b"plan"))
+    overwritten_payload = encode_json_bytes(StoredCheckpoint(revision=99, state=b"raced", outputs={}, plan=b""))
+
+    async def handle_get(_key: str, value: bytes | None, count: int) -> bytes | None:
+        if count == 2:
+            if scenario.startswith("before_set_"):
+                mono[0] += advance_s
+            elif scenario == "reread_evicted":
+                return None
+            elif scenario == "reread_mutated_same_revision":
+                return mutated_payload
+        if count == 3:
+            if scenario == "after_set_readback_evicted":
+                return None
+            if scenario == "after_set_readback_overwritten":
+                return overwritten_payload
+        return value
+
+    async def handle_set(_key: str, _value: bytes, _ttl: float | None, _count: int) -> None:
+        if scenario in {"after_set_expired_lease", "after_set_bounded_expired_lease"}:
+            mono[0] += advance_s
+
+    backend.on_get = handle_get
+    backend.on_set = handle_set
+    backend._get_count = 0
+    backend.set_calls = 0
+
+    if isinstance(expected_result, type):
+        with pytest.raises(expected_result):
+            await store.compare_and_swap("owner", "run", 1, b"next", ttl_seconds=override_ttl)
+        assert backend.set_calls == 1
+    else:
+        outcome = await store.compare_and_swap("owner", "run", 1, b"next", ttl_seconds=override_ttl)
+        assert outcome is expected_result
+        assert backend.set_calls == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"not-json",
+        b"{}",
+        b'{"revision":0,"state":"","outputs":{}}',
+        b'{"revision":"bad","state":"","outputs":{}}',
+    ],
+    ids=["invalid-json", "missing-fields", "zero-revision", "wrong-revision-type"],
+)
+async def test_cache_checkpoint_store_rejects_corrupt_records(payload: bytes) -> None:
+    """Corrupt checkpoint JSON raises on load and compare_and_swap rather than being silently ignored."""
+    backend = AsyncCacheStore("memory://", key_prefix="vtb:workflow:cp:")
+    store = CacheWorkflowCheckpointStore(backend)
+    digest = hashlib.sha256(encode_json_bytes(["owner", "run"])).hexdigest()
+    await backend.set(digest, payload, ttl=60.0)
+
+    with pytest.raises((msgspec.DecodeError, msgspec.ValidationError)):
+        await store.load("owner", "run")
+    with pytest.raises((msgspec.DecodeError, msgspec.ValidationError)):
+        await store.compare_and_swap("owner", "run", 1, b"next")
+    await backend.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad_ttl", [0.0, -1.0, float("nan"), float("inf"), True])
+async def test_cache_checkpoint_store_rejects_invalid_ttl(bad_ttl: float | bool) -> None:
+    """Non-positive, non-finite, or boolean ttl_seconds values are rejected."""
+    with pytest.raises(ValueError, match="ttl_seconds"):
+        CacheWorkflowCheckpointStore(ttl_seconds=bad_ttl)
+    store = CacheWorkflowCheckpointStore()
+    try:
+        with pytest.raises(ValueError, match="ttl_seconds"):
+            await store.compare_and_swap("owner", "run", None, b"state", ttl_seconds=bad_ttl)
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.parametrize("bad_prefix", ["", "   ", "bad:*", "bad:?", "bad:["])
+def test_cache_checkpoint_store_rejects_invalid_key_prefix(bad_prefix: str) -> None:
+    """Empty, whitespace, or wildcard key prefixes are rejected."""
+    with pytest.raises(ValueError, match="key_prefix"):
+        CacheWorkflowCheckpointStore(AsyncCacheStore("memory://"), key_prefix=bad_prefix)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("url", "l1_url"),
+    [
+        ("memory://", "memory://"),
+        ("shm://vertebra-cp-test", None),
+    ],
+    ids=["l1-local-cache", "shm-backend"],
+)
+async def test_cache_checkpoint_store_rejects_l1_and_non_server_ttl_backends(
+    url: str,
+    l1_url: str | None,
+) -> None:
+    """Stores with local L1 caching or without server TTL / atomic add are rejected."""
+    store = AsyncCacheStore(url, l1_url=l1_url)
+    try:
+        with pytest.raises(ValueError, match="CacheWorkflowCheckpointStore"):
+            CacheWorkflowCheckpointStore(store)
+    finally:
+        await store.aclose()
+
+
+def test_cache_checkpoint_store_rejects_object_store_urls(tmp_path: Path) -> None:
+    """Object-storage cache URLs are rejected without creating an owned client."""
+    with pytest.raises(ValueError, match="CacheWorkflowCheckpointStore"):
+        CacheWorkflowCheckpointStore(cache_url=f"file://{tmp_path}")
+    sync_file = SyncCacheStore(f"file://{tmp_path}")
+    try:
+        with pytest.raises(ValueError, match="CacheWorkflowCheckpointStore"):
+            CacheWorkflowCheckpointStore(sync_file)
+    finally:
+        sync_file.close()
+
+
+@pytest.mark.anyio
+async def test_cache_checkpoint_store_ownership_aclose_and_from_sync(tmp_path: Path) -> None:
+    """Verify aclose closes only owned clients and AsyncCacheStore.from_sync works for supported sync stores."""
+    closed_calls = 0
+
+    class _CountingCloseStore(AsyncCacheStore):
+        async def aclose(self) -> None:
+            nonlocal closed_calls
+            closed_calls += 1
+            await super().aclose()
+
+    external = _CountingCloseStore("memory://")
+    wrapper = CacheWorkflowCheckpointStore(external)
+    await wrapper.compare_and_swap("owner", "run", None, b"state")
+    await wrapper.aclose()
+    assert closed_calls == 0
+    digest = hashlib.sha256(encode_json_bytes(["owner", "run"])).hexdigest()
+    assert await external.get(f"vtb:workflow:cp:{digest}") is not None
+    with pytest.raises(RuntimeError, match="Workflow checkpoint store is closed"):
+        await wrapper.load("owner", "run")
+    await external.aclose()
+
+    owned = CacheWorkflowCheckpointStore(cache_url="memory://")
+    assert await owned.compare_and_swap("owner", "run", None, b"owned")
+    await owned.aclose()
+    await owned.aclose()
+    with pytest.raises(RuntimeError, match="Workflow checkpoint store is closed"):
+        await owned.load("owner", "run")
+    with pytest.raises(RuntimeError, match="Workflow checkpoint store is closed"):
+        await owned.compare_and_swap("owner", "run", 1, b"late")
+
+    sync_mem = SyncCacheStore("memory://", key_prefix="sync:")
+    from_sync_mem = CacheWorkflowCheckpointStore(sync_mem)
+    try:
+        assert await from_sync_mem.compare_and_swap("owner", "run", None, b"via-sync", {"s1": b"1"}, b"plan")
+        assert await from_sync_mem.load("owner", "run") == StoredCheckpoint(
+            revision=1, state=b"via-sync", outputs={"s1": b"1"}, plan=b"plan"
+        )
+    finally:
+        await from_sync_mem.aclose()
+        sync_mem.set("still-open", b"yes")
+        assert sync_mem.get("still-open") == b"yes"
+        sync_mem.close()
+
+    sync_sql = SyncCacheStore(f"sqlite:///{tmp_path / 'cache.db'}", key_prefix="sql:")
+    from_sync_sql = CacheWorkflowCheckpointStore(sync_sql)
+    try:
+        assert await from_sync_sql.compare_and_swap("owner", "run", None, b"sql-sync")
+        assert await from_sync_sql.compare_and_swap("owner", "run", 1, b"sql-sync-2", {"x": b"2"})
+        assert await from_sync_sql.load("owner", "run") == StoredCheckpoint(
+            revision=2, state=b"sql-sync-2", outputs={"x": b"2"}, plan=b""
+        )
+    finally:
+        await from_sync_sql.aclose()
+        sync_sql.set("sync-alive", b"ok")
+        assert sync_sql.get("sync-alive") == b"ok"
+        sync_sql.close()
+
+    unsupported_sync = SyncCacheStore.from_sql_driver(SimpleNamespace(dialect="sqlite"))
+    with pytest.raises(ValueError, match="without config"):
+        CacheWorkflowCheckpointStore(unsupported_sync)

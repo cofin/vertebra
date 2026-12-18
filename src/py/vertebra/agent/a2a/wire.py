@@ -11,6 +11,7 @@ import msgspec
 from msgspec import UNSET, UnsetType
 
 from vertebra.agent.a2a import models
+from vertebra.agent.a2a.policy import FileUriPolicy
 from vertebra.utils.serializers import encode_json_bytes
 
 __all__ = (
@@ -308,13 +309,13 @@ class RpcEnvelope(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     params: msgspec.Raw = msgspec.Raw(b"{}")
 
 
-def message_from_wire(value: MessageJson) -> models.Message:
+def message_from_wire(value: MessageJson, file_uri_policy: FileUriPolicy | None = None) -> models.Message:
     """Convert a decoded ProtoJSON message into the service model.
 
     Raises:
         WireShapeError: If a part, its bytes, or metadata is outside the direct form.
     """
-    return models.Message(
+    message = models.Message(
         message_id=value.message_id,
         role="user" if value.role == "ROLE_USER" else "agent",
         parts=tuple(_part_from_wire(part) for part in value.parts),
@@ -324,6 +325,9 @@ def message_from_wire(value: MessageJson) -> models.Message:
         extensions=value.extensions,
         reference_task_ids=value.reference_task_ids,
     )
+    if file_uri_policy is not None:
+        return file_uri_policy.sanitize_message(message)
+    return message
 
 
 def send_options_from_wire(params: SendMessageParams) -> models.A2ASendOptions:
@@ -371,12 +375,14 @@ def state_from_wire(value: str) -> models.TaskState | None:
         raise WireShapeError("Unknown A2A task state") from None
 
 
-def message_to_wire(message: models.Message) -> MessageJson:
+def message_to_wire(message: models.Message, file_uri_policy: FileUriPolicy | None = None) -> MessageJson:
     """Convert a service message into its ProtoJSON struct.
 
     Raises:
         WireShapeError: If the message has no id or parts, or holds a value outside the direct form.
     """
+    if file_uri_policy is not None:
+        message = file_uri_policy.sanitize_message(message)
     return MessageJson(
         message_id=_required(message.message_id),
         role="ROLE_USER" if message.role == "user" else "ROLE_AGENT",

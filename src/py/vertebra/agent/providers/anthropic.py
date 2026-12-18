@@ -1,5 +1,6 @@
 """Anthropic Messages streaming with signed assistant content replay."""
 
+import base64
 import os
 import secrets
 from collections.abc import AsyncGenerator, Sequence
@@ -13,12 +14,43 @@ from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import ProviderTransport, stream_batches
 from vertebra.agent.providers._stream import BatchStreamMixin
-from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions, ModelDelta
+from vertebra.agent.providers.chat import resolve_generation_options
+from vertebra.agent.providers.types import (
+    BinaryPart,
+    ContentPart,
+    ModelCapabilities,
+    ServiceTier,
+    TextPart,
+)
+from vertebra.agent.runtime import GenerationOptions, ModelDelta
 from vertebra.utils.serializers import encode_json
 
 __all__ = ("AnthropicOutputConfig", "AnthropicProvider", "AnthropicThinking")
 
 _ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
+_ANTHROPIC_SERVICE_TIERS: dict[str, str] = {
+    "standard": "standard_only",
+    "priority": "auto",
+}
+
+
+def _encode_anthropic_part(part: ContentPart) -> dict[str, Any]:
+    if isinstance(part, TextPart):
+        block: dict[str, Any] = {"type": "text", "text": part.text}
+        if part.cache_control == "ephemeral":
+            block["cache_control"] = {"type": "ephemeral"}
+        return block
+    if isinstance(part, BinaryPart):
+        mime = part.mime_type.partition(";")[0].strip().lower()
+        encoded = base64.b64encode(part.data).decode("ascii")
+        if mime.startswith("image/"):
+            return {"type": "image", "source": {"type": "base64", "media_type": mime, "data": encoded}}
+        if mime == "application/pdf":
+            return {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": encoded}}
+        raise ValueError(f"Unsupported Anthropic binary MIME type: {part.mime_type!r}")
+    mime = part.mime_type.partition(";")[0].strip().lower() if part.mime_type else ""
+    block_type = "image" if mime.startswith("image/") else "document"
+    return {"type": block_type, "source": {"type": "url", "url": part.uri}}
 
 
 class AnthropicThinking(TypedDict, total=False):
@@ -66,7 +98,7 @@ class AnthropicProvider(BatchStreamMixin):
         if isinstance(max_tokens, bool) or max_tokens <= 0:
             raise ValueError("Anthropic max_tokens must be positive")
         stops = tuple(stop_sequences) if stop_sequences is not None else None
-        GenerationOptions(
+        self._generation_defaults = GenerationOptions(
             temperature=temperature,
             max_tokens=max_tokens,
             top_p=top_p,
@@ -95,6 +127,19 @@ class AnthropicProvider(BatchStreamMixin):
         self._client_supplies_auth = client is not None
         self._history_memo = WireHistoryMemo()
 
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        """Return declared wire and runtime capabilities for this Anthropic provider."""
+        return ModelCapabilities(
+            supports_streaming=True,
+            supports_tools=True,
+            supports_multimodal=True,
+            supports_structured_output=True,
+            supports_thinking=True,
+            supports_prompt_caching=True,
+            supported_service_tiers=("standard", "priority"),
+        )
+
     async def stream_chat_batches(
         self,
         messages: Sequence[AgentMessage],
@@ -102,52 +147,63 @@ class AnthropicProvider(BatchStreamMixin):
         system_instruction: str,
         *,
         context: AgentContext | None = None,
+        generation_options: GenerationOptions | None = None,
+        service_tier: ServiceTier | None = None,
     ) -> AsyncGenerator[Sequence[ModelDelta]]:
         """Stream every ready delta per wake for one Messages request and release calls only after message_stop."""
         if not self.api_key and not self._client_supplies_auth:
             raise ValueError("Anthropic requires an API key")
-        system = [message.content for message in messages if message.role == "system" and message.content]
+        options = self._generation_options(context, generation_options)
+        effective_tier = service_tier if service_tier is not None else options.service_tier
+        if effective_tier is not None and effective_tier not in _ANTHROPIC_SERVICE_TIERS:
+            raise ValueError(f"Unsupported Anthropic service tier: {effective_tier!r}")
+        system = [message.text_content for message in messages if message.role == "system" and message.text_content]
         if system_instruction:
             system.insert(0, system_instruction)
-        options = context.metadata.get(GENERATION_OPTIONS_CONTEXT_KEY) if context is not None else None
-        if options is not None and not isinstance(options, GenerationOptions):
-            raise TypeError("agent.generation_options context metadata must be a GenerationOptions instance")
-        max_tokens = options.max_tokens if options is not None and options.max_tokens is not None else self.max_tokens
-        temperature = (
-            options.temperature if options is not None and options.temperature is not None else self.temperature
-        )
-        top_p = options.top_p if options is not None and options.top_p is not None else self.top_p
-        top_k = options.top_k if options is not None and options.top_k is not None else self.top_k
-        stop_sequences = (
-            options.stop_sequences
-            if options is not None and options.stop_sequences is not None
-            else self.stop_sequences
-        )
+        max_tokens = options.max_tokens if options.max_tokens is not None else self.max_tokens
         payload: dict[str, Any] = {
             "model": self.model,
             "max_tokens": max_tokens,
             "messages": self._history(messages),
             "stream": True,
         }
-        if temperature is not None:
-            payload["temperature"] = temperature
-        if top_p is not None:
-            payload["top_p"] = top_p
-        if top_k is not None:
-            payload["top_k"] = top_k
-        if stop_sequences:
-            payload["stop_sequences"] = list(stop_sequences)
+        if options.temperature is not None:
+            payload["temperature"] = options.temperature
+        if options.top_p is not None:
+            payload["top_p"] = options.top_p
+        if options.top_k is not None:
+            payload["top_k"] = options.top_k
+        if options.stop_sequences:
+            payload["stop_sequences"] = list(options.stop_sequences)
         if system:
-            payload["system"] = "\n\n".join(system)
+            system_text = "\n\n".join(system)
+            if options.prompt_cache_key:
+                payload["system"] = [{"type": "text", "text": system_text, "cache_control": {"type": "ephemeral"}}]
+            else:
+                payload["system"] = system_text
         if self.thinking is not None:
             payload["thinking"] = self.thinking
-        if self.output_config is not None:
-            payload["output_config"] = self.output_config
+        output_config = dict(self.output_config) if self.output_config is not None else {}
+        if options.output_schema is not None:
+            output_config["format"] = {"type": "json_schema", "schema": dict(options.output_schema)}
+        if output_config:
+            payload["output_config"] = output_config
         if tools:
             payload["tools"] = [
                 {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema}
                 for tool in tools
             ]
+        if options.tool_choice:
+            if options.tool_choice == "auto":
+                payload["tool_choice"] = {"type": "auto"}
+            elif options.tool_choice == "none":
+                payload["tool_choice"] = {"type": "none"}
+            elif options.tool_choice == "required":
+                payload["tool_choice"] = {"type": "any"}
+            else:
+                payload["tool_choice"] = {"type": "tool", "name": options.tool_choice}
+        if effective_tier is not None:
+            payload["service_tier"] = _ANTHROPIC_SERVICE_TIERS[effective_tier]
 
         headers = {"anthropic-version": self.anthropic_version}
         if self.api_key:
@@ -156,6 +212,13 @@ class AnthropicProvider(BatchStreamMixin):
         async with aclosing(stream_batches(stream, "Anthropic did not complete successfully", ModelDelta)) as batches:
             async for batch in batches:
                 yield batch
+
+    def _generation_options(
+        self,
+        context: AgentContext | None,
+        generation_options: GenerationOptions | None = None,
+    ) -> GenerationOptions:
+        return resolve_generation_options(context, generation_options, self._generation_defaults)
 
     async def aclose(self) -> None:
         """Release the internally owned HTTP client."""
@@ -193,7 +256,14 @@ class AnthropicProvider(BatchStreamMixin):
         ):
             signed: list[dict[str, Any]] = replay.state["content"]
             return role, signed
-        content: list[dict[str, Any]] = [{"type": "text", "text": message.content}] if message.content else []
+        if isinstance(message.content, str):
+            content: list[dict[str, Any]] = [{"type": "text", "text": message.content}] if message.content else []
+        else:
+            content = [
+                _encode_anthropic_part(part)
+                for part in message.content
+                if not (isinstance(part, TextPart) and not part.text)
+            ]
         content.extend(
             {"type": "tool_use", "id": call.id, "name": call.name, "input": call.arguments}
             for call in message.tool_calls
@@ -205,7 +275,7 @@ class AnthropicProvider(BatchStreamMixin):
         if message.tool_call_id is None:
             raise ValueError("Anthropic tool output requires a call ID")
         result = message.tool_result
-        block = {"type": "tool_result", "tool_use_id": message.tool_call_id, "content": message.content}
+        block = {"type": "tool_result", "tool_use_id": message.tool_call_id, "content": message.text_content}
         if result is not None:
             if result.is_error:
                 return {**block, "content": result.error or "Tool failed", "is_error": True}

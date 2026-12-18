@@ -1,5 +1,6 @@
 """OpenAI and Azure OpenAI adapters for streaming stateless Responses."""
 
+import base64
 import os
 import secrets
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
@@ -15,12 +16,46 @@ from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import ProviderTransport, stream_batches
 from vertebra.agent.providers._stream import BatchStreamMixin
-from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions, ModelDelta
+from vertebra.agent.providers.chat import resolve_generation_options
+from vertebra.agent.providers.types import (
+    BinaryPart,
+    ContentPart,
+    ModelCapabilities,
+    ServiceTier,
+    TextPart,
+)
+from vertebra.agent.runtime import GenerationOptions, ModelDelta
 from vertebra.utils.serializers import encode_json
 
 __all__ = ("AzureOpenAIProvider", "OpenAIProvider", "OpenAIReasoning")
 
 _OPENAI_BASE_URL = "https://api.openai.com/v1"
+_RESPONSES_SERVICE_TIERS: dict[str, str] = {
+    "standard": "default",
+    "flex": "flex",
+    "priority": "priority",
+}
+
+
+def _encode_responses_part(part: ContentPart, *, text_type: str) -> dict[str, Any]:
+    if isinstance(part, TextPart):
+        return {"type": text_type, "text": part.text}
+    if isinstance(part, BinaryPart):
+        mime = part.mime_type.partition(";")[0].strip().lower()
+        data_uri = f"data:{mime};base64,{base64.b64encode(part.data).decode('ascii')}"
+        if mime.startswith("image/"):
+            return {"type": "input_image", "image_url": data_uri}
+        file_item: dict[str, Any] = {"type": "input_file", "file_data": data_uri}
+        if part.filename is not None:
+            file_item["filename"] = part.filename
+        return file_item
+    mime = part.mime_type.partition(";")[0].strip().lower() if part.mime_type else ""
+    if mime.startswith("image/"):
+        return {"type": "input_image", "image_url": part.uri}
+    file_url_item: dict[str, Any] = {"type": "input_file", "file_url": part.uri}
+    if part.filename is not None:
+        file_url_item["filename"] = part.filename
+    return file_url_item
 
 
 class OpenAIReasoning(TypedDict, total=False):
@@ -50,7 +85,11 @@ class OpenAIProvider(BatchStreamMixin):
         client: AsyncHttpClient | None = None,
         replay_scope: str | None = None,
     ) -> None:
-        GenerationOptions(temperature=temperature, max_tokens=max_output_tokens, top_p=top_p)
+        self._generation_defaults = GenerationOptions(
+            temperature=temperature,
+            max_tokens=max_output_tokens,
+            top_p=top_p,
+        )
         self.model = model
         base_url = base_url.rstrip("/")
         self.api_key = (
@@ -67,6 +106,19 @@ class OpenAIProvider(BatchStreamMixin):
         self._client_supplies_auth = client is not None
         self._history_memo = WireHistoryMemo()
 
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        """Return declared wire and runtime capabilities for this Responses provider."""
+        return ModelCapabilities(
+            supports_streaming=True,
+            supports_tools=True,
+            supports_multimodal=True,
+            supports_structured_output=True,
+            supports_thinking=True,
+            supports_prompt_caching=True,
+            supported_service_tiers=("standard", "flex", "priority"),
+        )
+
     async def stream_chat_batches(
         self,
         messages: Sequence[AgentMessage],
@@ -74,18 +126,14 @@ class OpenAIProvider(BatchStreamMixin):
         system_instruction: str,
         *,
         context: AgentContext | None = None,
+        generation_options: GenerationOptions | None = None,
+        service_tier: ServiceTier | None = None,
     ) -> AsyncGenerator[Sequence[ModelDelta]]:
         """Stream every ready delta per wake and completed tool calls from one Responses request."""
-        options = context.metadata.get(GENERATION_OPTIONS_CONTEXT_KEY) if context is not None else None
-        if options is not None and not isinstance(options, GenerationOptions):
-            raise TypeError("agent.generation_options context metadata must be a GenerationOptions instance")
-        max_output_tokens = (
-            options.max_tokens if options is not None and options.max_tokens is not None else self.max_output_tokens
-        )
-        temperature = (
-            options.temperature if options is not None and options.temperature is not None else self.temperature
-        )
-        top_p = options.top_p if options is not None and options.top_p is not None else self.top_p
+        options = self._generation_options(context, generation_options)
+        effective_tier = service_tier if service_tier is not None else options.service_tier
+        if effective_tier is not None and effective_tier not in _RESPONSES_SERVICE_TIERS:
+            raise ValueError(f"Unsupported Responses service tier: {effective_tier!r}")
         payload: dict[str, Any] = {
             "model": self.model,
             "input": self._history(messages),
@@ -97,12 +145,25 @@ class OpenAIProvider(BatchStreamMixin):
             payload["instructions"] = system_instruction
         if self.reasoning is not None:
             payload["reasoning"] = self.reasoning
-        if max_output_tokens is not None:
-            payload["max_output_tokens"] = max_output_tokens
-        if temperature is not None:
-            payload["temperature"] = temperature
-        if top_p is not None:
-            payload["top_p"] = top_p
+        if options.max_tokens is not None:
+            payload["max_output_tokens"] = options.max_tokens
+        if options.temperature is not None:
+            payload["temperature"] = options.temperature
+        if options.top_p is not None:
+            payload["top_p"] = options.top_p
+        if options.prompt_cache_key:
+            payload["prompt_cache_key"] = options.prompt_cache_key
+        if options.output_schema is not None:
+            schema_name = options.output_schema.get("title")
+            payload["text"] = {
+                "format": {
+                    "type": "json_schema",
+                    "name": schema_name if isinstance(schema_name, str) and schema_name else "output",
+                    "schema": dict(options.output_schema),
+                }
+            }
+        if effective_tier is not None:
+            payload["service_tier"] = _RESPONSES_SERVICE_TIERS[effective_tier]
         if tools:
             payload["tools"] = [
                 {
@@ -114,6 +175,11 @@ class OpenAIProvider(BatchStreamMixin):
                 }
                 for tool in tools
             ]
+        if options.tool_choice:
+            if options.tool_choice in ("auto", "none", "required"):
+                payload["tool_choice"] = options.tool_choice
+            else:
+                payload["tool_choice"] = {"type": "function", "name": options.tool_choice}
 
         stream = self._transport.open(
             self.url, headers=await self._auth_headers(), payload=payload, dialect="responses"
@@ -121,6 +187,13 @@ class OpenAIProvider(BatchStreamMixin):
         async with aclosing(stream_batches(stream, "Responses did not complete successfully", ModelDelta)) as batches:
             async for batch in batches:
                 yield batch
+
+    def _generation_options(
+        self,
+        context: AgentContext | None,
+        generation_options: GenerationOptions | None = None,
+    ) -> GenerationOptions:
+        return resolve_generation_options(context, generation_options, self._generation_defaults)
 
     async def aclose(self) -> None:
         """Release the internally owned HTTP client."""
@@ -158,11 +231,22 @@ class OpenAIProvider(BatchStreamMixin):
             if message.tool_call_id is None:
                 raise ValueError("Responses tool output requires a call ID")
             result = message.tool_result
-            text = message.content
+            text = message.text_content
             if result is not None:
                 text = encode_json({"error": result.error}) if result.is_error else encode_json(result.output)
             return [{"type": "function_call_output", "call_id": message.tool_call_id, "output": text}]
-        items: list[dict[str, Any]] = [{"role": message.role, "content": message.content}] if message.content else []
+        if isinstance(message.content, str):
+            items: list[dict[str, Any]] = (
+                [{"role": message.role, "content": message.content}] if message.content else []
+            )
+        else:
+            text_type = "output_text" if message.role == "assistant" else "input_text"
+            parts = [
+                _encode_responses_part(part, text_type=text_type)
+                for part in message.content
+                if not (isinstance(part, TextPart) and not part.text)
+            ]
+            items = [{"role": message.role, "content": parts}] if parts else []
         items.extend(
             {
                 "type": "function_call",

@@ -12,14 +12,27 @@ import anyio
 import msgspec
 import pytest
 
-from vertebra.agent import workflow as workflow_module
 from vertebra.agent.agents import Agent
-from vertebra.agent.confirmation import ConfirmationGate
+from vertebra.agent.confirmation import CacheConfirmationStore, ConfirmationGate
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.schema import Tool
-from vertebra.agent.planning import PlanNode, PlanTree, WorkflowPlanner
-from vertebra.agent.runtime import AgentRuntime, ModelDelta
+from vertebra.agent.planning import (
+    WORKFLOW_PLAN_OUTPUT_SCHEMA,
+    PlanNode,
+    PlanTree,
+    WorkflowPlanDraft,
+    WorkflowPlanner,
+)
+from vertebra.agent.runtime import (
+    GENERATION_OPTIONS_CONTEXT_KEY,
+    AgentRuntime,
+    GenerationOptions,
+    ModelDelta,
+    TurnRequest,
+)
 from vertebra.agent.workflow import (
+    Edge,
+    FunctionNode,
     Workflow,
     WorkflowAction,
     WorkflowEngine,
@@ -29,13 +42,14 @@ from vertebra.agent.workflow import (
     WorkflowPlanCheckpoint,
     WorkflowPlanStep,
     WorkflowReservation,
-    WorkflowStep,
 )
+from vertebra.agent.workflow import plan as workflow_plan
 from vertebra.agent.workflow_store import (
     MemoryWorkflowCheckpointStore,
     SQLiteWorkflowCheckpointStore,
     StoredCheckpoint,
 )
+from vertebra.cache import SyncCacheStore
 from vertebra.framework.realtime.live import LiveStateRoom
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -71,6 +85,8 @@ class CountingStore:
         state: bytes,
         outputs: Mapping[str, bytes] | None = None,
         plan: bytes | None = None,
+        *,
+        ttl_seconds: float | None = None,
     ) -> bool:
         self.swaps += 1
         self.states.append(state)
@@ -79,8 +95,12 @@ class CountingStore:
         if self.swaps == self.lose_swap:
             stored = await self.inner.load(owner_id, run_id)
             assert stored is not None
-            assert await self.inner.compare_and_swap(owner_id, run_id, stored.revision, stored.state)
-        return await self.inner.compare_and_swap(owner_id, run_id, expected_revision, state, outputs, plan)
+            assert await self.inner.compare_and_swap(
+                owner_id, run_id, stored.revision, stored.state, ttl_seconds=ttl_seconds
+            )
+        return await self.inner.compare_and_swap(
+            owner_id, run_id, expected_revision, state, outputs, plan, ttl_seconds=ttl_seconds
+        )
 
 
 def linear_plan(name: str, size: int) -> tuple[WorkflowPlan, dict[str, WorkflowAction]]:
@@ -270,7 +290,7 @@ async def test_revisions_preserve_running_reservations_and_refresh_ready_steps(
         expiration = reservation.lease_expires_at
         assert expiration is not None
         with monkeypatch.context() as clock:
-            clock.setattr(workflow_module, "time", SimpleNamespace(time=lambda: expiration + 1))
+            clock.setattr(workflow_plan, "time", SimpleNamespace(time=lambda: expiration + 1))
             with pytest.raises(ValueError, match="dispatch must stop"):
                 await peer.reconcile_plan(
                     "orders",
@@ -832,7 +852,7 @@ async def test_round_size_is_capped_and_leases_start_at_reservation(owner: Agent
         for reservation in running.reservations.values():
             assert reservation.status == "running"
             assert reservation.lease_expires_at is not None
-            assert not workflow_module._dispatch_lease_expired(reservation)
+            assert not workflow_plan._dispatch_lease_expired(reservation)
         release.set()
 
     assert peak == 2
@@ -1049,7 +1069,8 @@ async def test_plantree_decomposition_and_checkpoint() -> None:
     assert restored_node.output == {"tables": ["users", "orders"]}
 
     wf = tree.to_workflow()
-    assert len(wf.steps) >= 3
+    assert len(wf.nodes) >= 3
+    assert len(wf.edges) == 2
 
     ergonomic = PlanTree(root_goal="Fulfill enterprise order")
     validate = ergonomic.add_step("validate-inventory", description="Verify warehouse stock")
@@ -1067,18 +1088,317 @@ async def test_plantree_decomposition_and_checkpoint() -> None:
     assert ergonomic.ready_nodes() == []
 
     ergonomic_wf = ergonomic.to_workflow()
-    assert set(ergonomic_wf.steps) == {"validate-inventory", "create-shipment"}
+    assert set(ergonomic_wf.nodes) == {"validate-inventory", "create-shipment"}
+    assert [(edge.source_name, edge.target_name) for edge in ergonomic_wf.edges] == [
+        ("validate-inventory", "create-shipment")
+    ]
+    ergonomic_ctx = await WorkflowEngine().run(ergonomic_wf)
+    assert ergonomic_ctx.get_output("validate-inventory") == "Executed validate-inventory"
+    assert ergonomic_ctx.get_output("create-shipment") == "Executed create-shipment"
 
     declarative = Workflow(
         name="order-fulfillment",
-        steps=[
-            WorkflowStep(name="validate", fn=lambda ctx: {"ok": True}),
-            WorkflowStep(
+        nodes=(
+            FunctionNode(lambda ctx: {"ok": True}, name="validate"),
+            FunctionNode(
+                lambda ctx: {"shipped": ctx.get_output("validate")["ok"]},
                 name="ship",
-                depends_on=("validate",),
-                fn=lambda ctx: {"shipped": ctx.get_output("validate")["ok"]},
             ),
-        ],
+        ),
+        edges=(Edge(source="validate", target="ship"),),
     )
     dec_ctx = await WorkflowEngine().run(declarative)
     assert dec_ctx.get_output("ship") == {"shipped": True}
+
+
+@pytest.mark.anyio
+async def test_shared_cache_approval_across_engines_and_lost_swap(owner: AgentContext) -> None:
+    """Two engines sharing a CacheConfirmationStore consume a single approval once even after a lost CAS swap."""
+    calls: list[str] = []
+
+    async def execute_action(value: str) -> str:
+        calls.append(value)
+        return f"done:{value}"
+
+    shared_cache = SyncCacheStore("memory://")
+    gate_a = ConfirmationGate(store=CacheConfirmationStore(shared_cache))
+    gate_b = ConfirmationGate(store=CacheConfirmationStore(shared_cache))
+    engine_a = WorkflowEngine()
+    engine_b = WorkflowEngine()
+    store = CountingStore()
+    actions = {"act": WorkflowAction(tool=Tool(execute_action, name="act"), version="1", side_effecting=True)}
+    plan = WorkflowPlan(
+        name="shared_approval",
+        steps=(WorkflowPlanStep(id="step1", action="act", arguments={"value": "alpha"}),),
+    )
+
+    paused = await engine_a.run_plan(
+        plan, actions=actions, store=store, context=owner, confirmation_gate=gate_a, run_id="shared-run"
+    )
+    assert paused.status == "approval_required"
+    token = paused.reservations["step1"].confirmation_token
+    assert token is not None
+    assert await gate_b.aapprove(token, owner_id="orders:alice")
+
+    store.lose_swap = 3
+    completed = await engine_b.resume_plan(
+        "shared-run", actions=actions, store=store, context=owner, confirmation_gate=gate_b
+    )
+    assert completed.status == "completed"
+    assert completed.node_outputs == {"step1": "done:alpha"}
+    assert calls == ["alpha"]
+    assert store.loads >= 1
+
+    ticket = await gate_a.aget_ticket(token)
+    assert ticket is not None
+    assert ticket.status == "consumed"
+    assert not await gate_a.aconsume_call_approval(
+        token,
+        tool_name="act",
+        arguments={"value": "alpha"},
+        owner_id="orders:alice",
+        scope=("workflow", "shared-run", paused.reservations["step1"].idempotency_key),
+    )
+    shared_cache.close()
+
+
+@pytest.mark.anyio
+async def test_lost_swap_rejects_uncommitted_proposal_tickets(owner: AgentContext) -> None:
+    """When a round fails to commit its reservation, proposed confirmation tickets are rejected via areject."""
+    issued_tokens: list[str] = []
+
+    class TrackingGate(ConfirmationGate):
+        async def arequest_confirmation(self, *args: Any, **kwargs: Any) -> Any:
+            ticket = await super().arequest_confirmation(*args, **kwargs)
+            issued_tokens.append(ticket.token)
+            return ticket
+
+    class ExhaustedCasStore(CountingStore):
+        async def compare_and_swap(
+            self,
+            owner_id: str,
+            run_id: str,
+            expected_revision: int | None,
+            state: bytes,
+            outputs: Mapping[str, bytes] | None = None,
+            plan: bytes | None = None,
+            *,
+            ttl_seconds: float | None = None,
+        ) -> bool:
+            if expected_revision is not None:
+                self.swaps += 1
+                return False
+            return await super().compare_and_swap(
+                owner_id,
+                run_id,
+                expected_revision,
+                state,
+                outputs,
+                plan,
+                ttl_seconds=ttl_seconds,
+            )
+
+    store = ExhaustedCasStore()
+    gate = TrackingGate()
+    actions = {"act": WorkflowAction(tool=Tool(lambda: "ok", name="act"), version="1", side_effecting=True)}
+    plan = WorkflowPlan(name="reject_proposals", steps=(WorkflowPlanStep(id="step1", action="act"),))
+
+    with pytest.raises(RuntimeError, match="compare_and_swap retry limit exceeded"):
+        await WorkflowEngine().run_plan(
+            plan, actions=actions, store=store, context=owner, confirmation_gate=gate, run_id="reject-run"
+        )
+
+    assert len(issued_tokens) == 17
+    first_ticket = await gate.aget_ticket(issued_tokens[0])
+    last_ticket = await gate.aget_ticket(issued_tokens[-1])
+    assert first_ticket is not None and first_ticket.status == "rejected"
+    assert last_ticket is not None and last_ticket.status == "rejected"
+
+    retry_store = CountingStore()
+    retry_store.lose_swap = 2
+    retry_gate = TrackingGate()
+    issued_tokens.clear()
+    paused = await WorkflowEngine().run_plan(
+        plan, actions=actions, store=retry_store, context=owner, confirmation_gate=retry_gate, run_id="retry-prop"
+    )
+    assert paused.status == "approval_required"
+    assert len(issued_tokens) == 2
+    rejected_ticket = await retry_gate.aget_ticket(issued_tokens[0])
+    active_ticket = await retry_gate.aget_ticket(issued_tokens[1])
+    assert rejected_ticket is not None and rejected_ticket.status == "rejected"
+    assert active_ticket is not None and active_ticket.status == "pending"
+    assert paused.reservations["step1"].confirmation_token == issued_tokens[1]
+
+
+@pytest.mark.anyio
+async def test_plantree_to_workflow_compiles_executors_and_rejects_invalid_graph() -> None:
+    """PlanTree.to_workflow compiles leaf nodes/edges, preserves executor precedence, and validates deps."""
+    single_tree = PlanTree(root_id="solo")
+    single_tree.add_node(PlanNode(id="only", title="Only step", assigned_agent="helper"))
+    single_wf = single_tree.to_workflow(agents={"helper": Agent(name="helper")})
+    assert single_wf.name == "workflow_solo"
+    assert list(single_wf.nodes) == ["only"]
+    assert single_wf.edges == ()
+    single_ctx = await WorkflowEngine().run(single_wf)
+    assert single_ctx.get_output("only") == "Executed only with helper"
+
+    dep_tree = PlanTree(root_id="custom")
+    dep_tree.add_step("fetch", "Fetch")
+    dep_tree.add_step("transform", "Transform", depends_on=("fetch",))
+    exec_wf = dep_tree.to_workflow(
+        agents={"unused": Agent(name="unused")},
+        executors={
+            "fetch": lambda ctx: {"rows": [1, 2]},
+            "transform": lambda ctx: sum(ctx.get_output("fetch")["rows"]),
+        },
+    )
+    assert set(exec_wf.nodes) == {"fetch", "transform"}
+    assert [(edge.source_name, edge.target_name) for edge in exec_wf.edges] == [("fetch", "transform")]
+    exec_ctx = await WorkflowEngine().run(exec_wf)
+    assert exec_ctx.get_output("transform") == 3
+
+    with pytest.raises(ValueError, match="No workflow executor registered"):
+        dep_tree.to_workflow(executors={"fetch": lambda ctx: 1})
+
+    bad_unknown = PlanTree(root_id="bad_unknown")
+    bad_unknown.add_node(PlanNode(id="leaf", title="Leaf", depends_on=("missing",)))
+    with pytest.raises(ValueError, match="unknown or non-leaf"):
+        bad_unknown.to_workflow()
+
+    bad_non_leaf = PlanTree(root_goal="Parent goal")
+    bad_non_leaf.add_step("child", "Child")
+    bad_non_leaf.add_node(PlanNode(id="late", title="Late", parent_id="root", depends_on=("root",)))
+    with pytest.raises(ValueError, match="unknown or non-leaf"):
+        bad_non_leaf.to_workflow()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("raw_response", "expect_valid"),
+    [
+        ('{"steps":[{"id":"find","action":"lookup"}]}', True),
+        ('```json\n{"steps":[{"id":"find","action":"lookup"}]}\n```', True),
+        ('```\n{"steps":[{"id":"find","action":"lookup"}]}\n```', True),
+        ('Here is your plan:\n```json\n{"steps":[{"id":"find","action":"lookup"}]}\n```', False),
+        ('{"steps":[{"id":"find","action":"lookup"}]}\nDone.', False),
+        ('{"steps":[{"id":"find","action":"lookup"}],"extra":1}', False),
+        ('{"steps":[{"id":"find","action":"lookup","unexpected":true}]}', False),
+    ],
+    ids=[
+        "raw-json",
+        "exact-json-fence",
+        "exact-plain-fence",
+        "prose-before-fence",
+        "prose-after-json",
+        "unknown-top-level-key",
+        "invalid-step-field",
+    ],
+)
+async def test_workflow_planner_structured_schema_prompt_and_validation(
+    owner: AgentContext,
+    raw_response: str,
+    expect_valid: bool,
+) -> None:
+    """WorkflowPlanner includes WorkflowPlanDraft schema in prompt, copies schema safely, and parses strictly."""
+    schema_copy = WorkflowPlanner.output_schema()
+    assert schema_copy == WORKFLOW_PLAN_OUTPUT_SCHEMA
+    assert WorkflowPlanDraft.__struct_config__.gc is True
+    assert WorkflowPlanDraft.__struct_config__.forbid_unknown_fields is True
+    schema_copy["title"] = "mutated"
+    assert WorkflowPlanner.output_schema() == WORKFLOW_PLAN_OUTPUT_SCHEMA
+
+    captured_requests: list[TurnRequest] = []
+
+    class RecordingRuntime(AgentRuntime):
+        async def run_turn(
+            self,
+            request: TurnRequest,
+            context: AgentContext | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            captured_requests.append(request)
+            return await super().run_turn(request, context=context, **kwargs)
+
+    actions = {"lookup": WorkflowAction(tool=Tool(lambda: "ok"), version="1", side_effecting=False)}
+    planner = WorkflowPlanner(
+        RecordingRuntime(Agent(name="planner"), model_provider=PlanningModel(raw_response)),
+        actions,
+    )
+
+    if expect_valid:
+        plan = await planner.create_plan("Lookup order", name="orders", context=owner)
+        assert plan.name == "orders"
+        assert len(plan.steps) == 1
+        assert plan.steps[0].id == "find"
+    else:
+        with pytest.raises(ValueError):
+            await planner.create_plan("Lookup order", name="orders", context=owner)
+
+    assert len(captured_requests) == 1
+    assert "output_schema" in captured_requests[0].prompt
+    assert "WorkflowPlanDraft" in captured_requests[0].prompt
+    assert captured_requests[0].metadata == {}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["create", "revise"])
+async def test_workflow_planner_sets_native_generation_options(mode: str) -> None:
+    """WorkflowPlanner passes native GenerationOptions without duplicating output_schema in TurnRequest metadata."""
+    caller_metadata = {"trace_id": "plan-trace-1"}
+    owner_context = AgentContext(
+        identity=CallerIdentity(user_id="alice", tenant_id="orders"),
+        metadata=dict(caller_metadata),
+    )
+    captured_requests: list[TurnRequest] = []
+    captured_provider_contexts: list[AgentContext | None] = []
+
+    class RecordingModel(PlanningModel):
+        async def stream_chat(
+            self,
+            messages: Any,
+            tools: Any,
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            captured_provider_contexts.append(context)
+            async for delta in super().stream_chat(messages, tools, system_instruction, context=context):
+                yield delta
+
+    class RecordingRuntime(AgentRuntime):
+        async def run_turn(
+            self,
+            request: TurnRequest,
+            context: AgentContext | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            captured_requests.append(request)
+            return await super().run_turn(request, context=context, **kwargs)
+
+    actions = {"lookup": WorkflowAction(tool=Tool(lambda: "ok"), version="1", side_effecting=False)}
+    model = RecordingModel('{"steps":[{"id":"find","action":"lookup"}]}')
+    planner = WorkflowPlanner(RecordingRuntime(Agent(name="planner"), model_provider=model), actions)
+
+    if mode == "create":
+        plan = await planner.create_plan("Lookup order", name="orders", context=owner_context)
+    else:
+        initial = WorkflowPlan(name="orders", steps=(WorkflowPlanStep(id="seed", action="lookup"),))
+        checkpoint = WorkflowPlanCheckpoint(
+            run_id="order-run-1",
+            workflow_name="orders",
+            plan=initial,
+            completed_nodes=("seed",),
+        )
+        plan = await planner.revise_plan("Revise order", checkpoint, context=owner_context)
+
+    assert plan.name == "orders"
+    assert len(captured_requests) == 1
+    expected_options = GenerationOptions(output_schema=WORKFLOW_PLAN_OUTPUT_SCHEMA)
+    assert captured_requests[0].generation_options == expected_options
+    assert captured_requests[0].metadata == {}
+    assert owner_context.metadata == caller_metadata
+    assert len(captured_provider_contexts) == 1
+    provider_ctx = captured_provider_contexts[0]
+    assert provider_ctx is not None
+    assert provider_ctx.metadata["trace_id"] == "plan-trace-1"
+    assert provider_ctx.metadata[GENERATION_OPTIONS_CONTEXT_KEY] == expected_options

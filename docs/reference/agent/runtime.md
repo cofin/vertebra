@@ -23,7 +23,9 @@
       members:
         - request_confirmation
         - approve
+        - aapprove
         - reject
+        - areject
         - consume_call_approvals
 
 ::: vertebra.agent.core.schema.Tool
@@ -50,7 +52,76 @@ drives `stream_chat_batches` in place of `stream_chat` for such a provider.
       heading_level: 4
       show_bases: false
 
+::: vertebra.agent.providers.fallback.FallbackModelProvider
+    options:
+      heading_level: 4
+      members: false
+      show_bases: false
+
 See the [provider table](../../usage/a2a-and-workflows.md#other-model-providers) for the available classes and optional extras.
+
+## Runtime Hooks & Classifiers
+
+::: vertebra.agent.hooks.RuntimeHook
+    options:
+      heading_level: 4
+      show_bases: false
+
+::: vertebra.agent.hooks.BaseRuntimeHook
+    options:
+      heading_level: 4
+      members: false
+      show_bases: false
+
+::: vertebra.agent.classifiers.types.Classifier
+    options:
+      heading_level: 4
+      show_bases: false
+
+::: vertebra.agent.classifiers.gate.ClassifierToolGate
+    options:
+      heading_level: 4
+      members:
+        - evaluate
+      show_bases: false
+
+## Artifacts, Environments & Native Bots
+
+::: vertebra.agent.artifacts.AgentArtifactService
+    options:
+      heading_level: 4
+      members: false
+      show_bases: false
+
+::: vertebra.agent.environments.LocalEnvironment
+    options:
+      heading_level: 4
+      members: false
+      show_bases: false
+
+::: vertebra.agent.bots.router.BotRouter
+    options:
+      heading_level: 4
+      members: false
+      show_bases: false
+
+::: vertebra.agent.bots.slack.SlackBotAdapter
+    options:
+      heading_level: 4
+      members: false
+      show_bases: false
+
+::: vertebra.agent.bots.discord.DiscordBotAdapter
+    options:
+      heading_level: 4
+      members: false
+      show_bases: false
+
+::: vertebra.agent.bots.gchat.GoogleChatBotAdapter
+    options:
+      heading_level: 4
+      members: false
+      show_bases: false
 
 ## Provider Tools
 

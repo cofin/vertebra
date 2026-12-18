@@ -1,6 +1,7 @@
 """Native provider transport, stream framing, and batch delivery tests."""
 
 import asyncio
+from collections.abc import AsyncGenerator, Sequence
 from typing import Any
 
 import pytest
@@ -8,14 +9,24 @@ import pytest
 from tests.unit._wire import WireRequest, WireResponse, WireServer
 from vertebra.agent import Agent, AgentRuntime, TurnRequest
 from vertebra.agent.agents import AgentMessage
-from vertebra.agent.providers._http import ProviderTransport
+from vertebra.agent.core.context import AgentContext
+from vertebra.agent.core.schema import Tool
+from vertebra.agent.providers._http import (
+    RETRYABLE_PROVIDER_STATUS_CODES,
+    ProviderTransport,
+    is_provider_http_status_retryable,
+    is_retryable_provider_status,
+)
+from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.providers.chat import OpenAICompatibleProvider
 from vertebra.agent.providers.ollama import OllamaProvider
-from vertebra.agent.runtime import BatchedModelProvider, RetryPolicy
+from vertebra.agent.providers.types import ServiceTier
+from vertebra.agent.runtime import BatchedModelProvider, GenerationOptions, ModelDelta, RetryPolicy
 from vertebra.utils.http_client import (
     AsyncHttpClient,
     HttpClientError,
     HttpPoolTimeoutError,
+    HttpStatusError,
     ProviderHttpError,
     ProviderStreamError,
 )
@@ -196,3 +207,140 @@ async def test_ollama_runs_batched_through_stream_turn() -> None:
     assert [delta.text for batch in batches for delta in batch if delta.event_type == "delta"] == ["Hel", "lo"]
     assert "".join(frame.text for frame in frames if frame.event_type == "delta") == "Hello"
     assert frames[-1].event_type == "done"
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected"),
+    [
+        (408, True),
+        (429, True),
+        (500, True),
+        (502, True),
+        (503, True),
+        (504, True),
+        (529, True),
+        (400, False),
+        (401, False),
+        (404, False),
+    ],
+)
+async def test_provider_http_529_classification_and_request_json(status_code: int, expected: bool) -> None:
+    """Classify HTTP 529 and retryable status codes on provider_stream and ProviderTransport.request_json."""
+    assert 529 in RETRYABLE_PROVIDER_STATUS_CODES
+    assert is_retryable_provider_status(status_code) is expected
+    assert is_provider_http_status_retryable(ProviderHttpError(status_code)) is expected
+    assert is_provider_http_status_retryable(HttpStatusError("err", status_code)) is expected
+    assert not is_provider_http_status_retryable(ValueError("not-http"))
+    assert is_provider_http_status_retryable(ProviderHttpError(529), status_codes=(529,))
+
+    def handle(request: WireRequest) -> WireResponse:
+        if request.target == "/stream-529":
+            return WireResponse(status=529, chunks=(b"overloaded upstream body",))
+        if request.target == "/json-529":
+            return WireResponse(status=529, chunks=(b"secret upstream error",))
+        if request.target == "/json-list":
+            return WireResponse(status=200, chunks=(b"[1, 2, 3]",))
+        if request.target == "/redirect":
+            return WireResponse(status=302, headers=(("location", "https://example.invalid/"),), chunks=(b"{}",))
+        if request.target == "/json-ok":
+            assert request.method == "POST"
+            assert request.header("content-type") == "application/json"
+            assert request.header("x-api-key") == "test-token-placeholder"
+            return WireResponse(status=200, chunks=(b'{"id":"int-1","status":"in_progress"}',))
+        return WireResponse(status=200, chunks=(b'{"ok":true}',))
+
+    async with WireServer(handle) as server:
+        transport = ProviderTransport()
+        try:
+            stream = transport.open(f"{server.url}/stream-529", headers={}, payload={}, dialect="openai_chat")
+            with pytest.raises(ProviderHttpError) as stream_error:
+                await stream.next_batch()
+            assert stream_error.value.status_code == 529
+            assert is_provider_http_status_retryable(stream_error.value)
+            assert "overloaded" not in str(stream_error.value)
+
+            with pytest.raises(ProviderHttpError) as json_error:
+                await transport.request_json("GET", f"{server.url}/json-529", headers={})
+            assert json_error.value.status_code == 529
+            assert is_provider_http_status_retryable(json_error.value)
+            assert "secret" not in str(json_error.value)
+
+            with pytest.raises(ProviderHttpError) as redirect_error:
+                await transport.request_json("GET", f"{server.url}/redirect", headers={})
+            assert redirect_error.value.status_code == 302
+
+            with pytest.raises(ValueError, match="Expected JSON object"):
+                await transport.request_json("GET", f"{server.url}/json-list", headers={})
+
+            decoded = await transport.request_json(
+                "POST",
+                f"{server.url}/json-ok",
+                headers={"x-api-key": "test-token-placeholder"},
+                payload={"stream": False},
+            )
+            assert decoded == {"id": "int-1", "status": "in_progress"}
+        finally:
+            await transport.aclose()
+
+
+@pytest.mark.parametrize(
+    ("generation_options", "service_tier"),
+    [
+        (None, None),
+        (GenerationOptions(temperature=0.2), None),
+        (None, "priority"),
+        (GenerationOptions(temperature=0.5, max_tokens=32), "flex"),
+    ],
+)
+async def test_batch_stream_mixin_forwards_options_and_keeps_legacy_compatibility(
+    generation_options: GenerationOptions | None,
+    service_tier: ServiceTier | None,
+) -> None:
+    """Forward non-None generation_options and service_tier while keeping 4-arg subclasses working."""
+
+    class _FourArgProvider(BatchStreamMixin):
+        async def stream_chat_batches(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncGenerator[Sequence[ModelDelta]]:
+            yield [ModelDelta(event_type="delta", text="legacy")]
+
+    class _CapableProvider(BatchStreamMixin):
+        def __init__(self) -> None:
+            self.seen: tuple[GenerationOptions | None, ServiceTier | None] | None = None
+
+        async def stream_chat_batches(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+            generation_options: GenerationOptions | None = None,
+            service_tier: ServiceTier | None = None,
+        ) -> AsyncGenerator[Sequence[ModelDelta]]:
+            self.seen = (generation_options, service_tier)
+            yield [ModelDelta(event_type="delta", text="modern")]
+
+    legacy_events = [
+        event async for event in _FourArgProvider().stream_chat((AgentMessage(role="user", content="hi"),), (), "")
+    ]
+    assert [event.text for event in legacy_events] == ["legacy"]
+
+    capable = _CapableProvider()
+    modern_events = [
+        event
+        async for event in capable.stream_chat(
+            (AgentMessage(role="user", content="hi"),),
+            (),
+            "",
+            generation_options=generation_options,
+            service_tier=service_tier,
+        )
+    ]
+    assert [event.text for event in modern_events] == ["modern"]
+    assert capable.seen == (generation_options, service_tier)

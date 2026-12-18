@@ -28,6 +28,7 @@ from vertebra.agent.mcp.client import (
     _response_envelope,
     mcp_request_headers,
 )
+from vertebra.agent.mcp.client.models import sanitize_tools_list_result
 from vertebra.agent.mcp.models import (
     MCP_LOG_LEVELS,
     MCP_PROTOCOL_VERSION,
@@ -185,9 +186,17 @@ class InMemoryMCPTransport:
                 await self._ensure_session_relay()
             return result
 
-    async def list_tools(self, cursor: str | None = None) -> dict[str, Any]:
+    async def list_tools(
+        self,
+        cursor: str | None = None,
+        *,
+        include_output_schema: bool | None = None,
+    ) -> dict[str, Any]:
         """List registered tools directly from the in-process server."""
-        return await self._rpc("tools/list", {"cursor": cursor} if cursor else {})
+        result = await self._rpc("tools/list", {"cursor": cursor} if cursor else {})
+        if include_output_schema is None:
+            return result
+        return sanitize_tools_list_result(result, include_output_schema=include_output_schema)
 
     async def call_tool(
         self,

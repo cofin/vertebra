@@ -85,6 +85,16 @@ vtb ai mcp bridge \
   --timeout 30
 ```
 
+### Native Chat Bots
+
+Inspect configured Slack, Discord, and Google Chat bot adapters, verify webhook signing keys, or start local Socket Mode and Gateway dev loops:
+
+```bash
+vtb ai bot inspect --app app:app
+vtb ai bot verify --app app:app --dry-run
+vtb ai bot dev --app app:app --platform slack
+```
+
 ### Standalone Binaries
 
 Package your app, extensions, and static assets into a standalone directory or single-file executable (add `--include-agent-skills` to bundle `.agents/skills`):

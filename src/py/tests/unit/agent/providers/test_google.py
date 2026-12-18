@@ -1,9 +1,11 @@
 """Unit tests for GoogleGenAIProvider across generateContent and Interactions APIs."""
 
+import base64
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, cast
 
 import anyio
+import msgspec
 import pytest
 
 from tests.unit._wire import WireRequest, WireResponse, WireServer
@@ -20,6 +22,7 @@ from vertebra.agent import (
 from vertebra.agent.agents import ProviderReplay
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.providers.google import _AsyncHopStream
+from vertebra.agent.providers.types import BinaryPart, FileUriPart, ModelCapabilities, ServiceTier, TextPart
 from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import decode_json, encode_json
@@ -246,6 +249,7 @@ def test_google_interactions_rejects_single_region_vertex_configuration() -> Non
         (None, False, "gemini-4-hydrogen", "LOW"),
         (None, True, "gemini-4-neon", "HIGH"),
         ("gemini-2.5-pro", True, "gemini-2.5-pro", "HIGH"),
+        ("gemini-2.5-pro", False, "gemini-2.5-pro", None),
         ("custom-model", False, "custom-model", None),
     ],
 )
@@ -731,7 +735,7 @@ async def test_google_generation_options_override_defaults(
         await runtime.run_turn(
             TurnRequest(
                 prompt="Override.",
-                generation=GenerationOptions(
+                generation_options=GenerationOptions(
                     temperature=0.1,
                     max_tokens=64,
                     top_p=0.5,
@@ -838,3 +842,373 @@ async def test_async_hop_stream_closes_opened_stream_if_closed_before_or_during_
     assert len(caught) == 1
     assert "Provider stream is closed" in str(caught[0])
     assert late_stream.closed is True
+
+
+class _StructuredResult(msgspec.Struct):
+    """Structured schema target for GenerationOptions wire serialization tests."""
+
+    answer: str
+    score: int
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("api_mode", ["generate_content", "interactions"])
+@pytest.mark.parametrize(
+    ("tier", "expected_wire_tier", "vertexai"),
+    [
+        ("standard", "STANDARD", False),
+        ("flex", "FLEX", False),
+        ("priority", "PRIORITY", True),
+    ],
+)
+async def test_google_generation_options_and_service_tier_wire_payloads(
+    api_mode: Literal["generate_content", "interactions"],
+    tier: ServiceTier,
+    expected_wire_tier: str,
+    vertexai: bool,
+) -> None:
+    """Verify GenerationOptions, ServiceTier, Vertex priority header, capabilities, and replay_key."""
+
+    def lookup(key: str) -> str:
+        return key
+
+    def reply(request: WireRequest, payload: dict[str, Any], count: int) -> list[dict[str, Any]]:
+        if api_mode == "generate_content":
+            return [{"candidates": [{"content": {"role": "model", "parts": [{"text": "Ok"}]}, "finishReason": "STOP"}]}]
+        return [
+            {
+                "event_type": "interaction.completed",
+                "interaction": {
+                    "status": "completed",
+                    "steps": [{"type": "model_output", "content": [{"type": "text", "text": "Ok"}]}],
+                },
+            }
+        ]
+
+    schema = GenerationOptions.schema_from(_StructuredResult)
+    capture = _GoogleCapture(reply)
+    async with WireServer(capture) as server:
+        provider = GoogleGenAIProvider(
+            "gemini-2.5-pro",
+            api_key=None if vertexai else "test-token-placeholder",
+            vertexai=vertexai,
+            project="fixture-project" if vertexai else None,
+            location="global" if vertexai else None,
+            base_url=f"{server.url}/",
+            api_mode=api_mode,
+            client=AsyncHttpClient(trust_env=False),
+            token_cache=cast("Any", _FixtureTokenCache()) if vertexai else None,
+            replay_scope="stable",
+            temperature=0.7,
+            max_tokens=150,
+            stop_sequences=("DEFAULT_STOP",),
+        )
+        assert provider.capabilities == ModelCapabilities(
+            supports_streaming=True,
+            supports_tools=True,
+            supports_multimodal=True,
+            supports_structured_output=True,
+            supports_thinking=True,
+            supports_prompt_caching=True,
+            supported_service_tiers=(
+                ("standard", "flex", "priority", "deferred")
+                if api_mode == "interactions"
+                else ("standard", "flex", "priority")
+            ),
+        )
+        assert server.url in provider.replay_key
+        assert not provider.replay_key.endswith("/")
+
+        context_opts = GenerationOptions(
+            temperature=0.4,
+            top_p=0.8,
+            top_k=24,
+            prompt_cache_key="cached-ctx-key",
+            tool_choice="required",
+        )
+        context_metadata: dict[str, Any] = {GENERATION_OPTIONS_CONTEXT_KEY: context_opts}
+        context = AgentContext(metadata=context_metadata)
+        typed_opts = GenerationOptions(
+            temperature=0.0,
+            max_tokens=64,
+            stop_sequences=(),
+            seed=0,
+            output_schema=schema,
+            prompt_cache_key="cached-typed-key",
+            tool_choice="lookup",
+            service_tier="standard",
+        )
+        events = [
+            event
+            async for event in provider.stream_chat(
+                (AgentMessage(role="user", content="Structured."),),
+                (Tool(lookup),),
+                "Be brief.",
+                context=context,
+                generation_options=typed_opts,
+                service_tier=tier,
+            )
+        ]
+
+    assert "".join(event.text for event in events if event.event_type == "delta") == "Ok"
+    assert context.metadata == {GENERATION_OPTIONS_CONTEXT_KEY: context_opts}
+    assert provider._generation_defaults.temperature == 0.7
+    assert provider._generation_defaults.stop_sequences == ("DEFAULT_STOP",)
+
+    sent_payload = capture.requests[0]
+    sent_wire = capture.wire[0]
+    if vertexai and tier == "priority":
+        assert sent_wire.header("x-vertex-ai-llm-shared-request-type") == "priority"
+    else:
+        assert sent_wire.header("x-vertex-ai-llm-shared-request-type") is None
+
+    if api_mode == "generate_content":
+        assert sent_payload["generationConfig"] == {
+            "temperature": 0.0,
+            "maxOutputTokens": 64,
+            "topP": 0.8,
+            "topK": 24,
+            "seed": 0,
+            "responseMimeType": "application/json",
+            "responseJsonSchema": schema,
+        }
+        assert sent_payload["toolConfig"] == {
+            "functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["lookup"]}
+        }
+        assert sent_payload["cachedContent"] == "cached-typed-key"
+        assert sent_payload["serviceTier"] == expected_wire_tier
+    else:
+        assert sent_payload["generation_config"] == {
+            "temperature": 0.0,
+            "max_output_tokens": 64,
+            "top_p": 0.8,
+            "top_k": 24,
+            "seed": 0,
+        }
+        assert sent_payload["response_format"] == schema
+        assert sent_payload["response_mime_type"] == "application/json"
+        assert sent_payload["cached_content"] == "cached-typed-key"
+        assert sent_payload["service_tier"] == tier
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("terminal_status", "expect_error"),
+    [
+        ("completed", False),
+        ("requires_action", False),
+        ("failed", True),
+        ("cancelled", True),
+        ("incomplete", True),
+    ],
+)
+async def test_google_interactions_deferred_polling_backoff_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    terminal_status: str,
+    expect_error: bool,
+) -> None:
+    """Verify deferred Interactions POST, capped 5s->30s polling, 401 refresh, tool calls, and errors."""
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(anyio, "sleep", fake_sleep)
+
+    with pytest.raises(ValueError, match="deferred_poll_initial_s"):
+        GoogleGenAIProvider(api_key="test-token-placeholder", deferred_poll_initial_s=0.0)
+    with pytest.raises(ValueError, match="greater than or equal"):
+        GoogleGenAIProvider(api_key="test-token-placeholder", deferred_poll_initial_s=10.0, deferred_poll_max_s=5.0)
+
+    cache = _RotatingTokenCache(("test-token-placeholder-1", "test-token-placeholder-2", "test-token-placeholder-3"))
+    seen_requests: list[tuple[str, str, str | None, str | None]] = []
+    seen_post_bodies: list[dict[str, Any]] = []
+    poll_count = 0
+
+    def handler(request: WireRequest) -> WireResponse:
+        nonlocal poll_count
+        seen_requests.append(
+            (request.method, request.target, request.header("accept"), request.header("authorization"))
+        )
+        if request.method == "POST":
+            seen_post_bodies.append(decode_json(request.body))
+            return WireResponse(
+                status=200, chunks=(encode_json({"id": "int-deferred-1", "status": "in_progress"}).encode(),)
+            )
+        poll_count += 1
+        if poll_count == 2:
+            return WireResponse(status=401, chunks=(b"{}",))
+        if poll_count < 6:
+            return WireResponse(
+                status=200, chunks=(encode_json({"id": "int-deferred-1", "status": "in_progress"}).encode(),)
+            )
+        steps: list[dict[str, Any]] = [
+            {"type": "thought", "summary": [{"type": "text", "text": "Thinking."}]},
+            {"type": "model_output", "content": [{"type": "text", "text": "Done."}]},
+        ]
+        if terminal_status == "requires_action":
+            steps.append({"type": "function_call", "id": "call-def-1", "name": "lookup", "arguments": {"key": "z"}})
+        payload = {
+            "id": "int-deferred-1",
+            "status": terminal_status,
+            "model": "gemini-4-hydrogen-resolved",
+            "steps": steps,
+            "usage": {
+                "total_input_tokens": 12,
+                "total_output_tokens": 7,
+                "total_thought_tokens": 2,
+                "total_cached_tokens": 3,
+            },
+        }
+        return WireResponse(status=200, chunks=(encode_json(payload).encode(),))
+
+    async with WireServer(handler) as server:
+        gc_provider = GoogleGenAIProvider(
+            api_key="test-token-placeholder",
+            api_mode="generate_content",
+            base_url=server.url,
+            client=AsyncHttpClient(trust_env=False),
+        )
+        with pytest.raises(ValueError, match="deferred"):
+            async for _ in gc_provider.stream_chat(
+                (AgentMessage(role="user", content="No deferred"),), (), "", service_tier="deferred"
+            ):
+                pass
+
+        provider = GoogleGenAIProvider(
+            "gemini-4-hydrogen",
+            vertexai=True,
+            project="fixture-project",
+            location="global",
+            api_mode="interactions",
+            base_url=server.url,
+            client=AsyncHttpClient(trust_env=False),
+            token_cache=cast("Any", cache),
+        )
+        if expect_error:
+            with pytest.raises(ValueError, match=terminal_status):
+                async for _ in provider.stream_chat_batches(
+                    (AgentMessage(role="user", content="Run deferred."),), (), "", service_tier="deferred"
+                ):
+                    pass
+            return
+        batches = [
+            batch
+            async for batch in provider.stream_chat_batches(
+                (AgentMessage(role="user", content="Run deferred."),), (), "", service_tier="deferred"
+            )
+        ]
+
+    assert sleeps == [5.0, 10.0, 20.0, 30.0, 30.0]
+    assert len(seen_post_bodies) == 1
+    assert seen_post_bodies[0]["stream"] is False
+    assert seen_post_bodies[0]["store"] is True
+    assert seen_post_bodies[0]["background"] is True
+    assert seen_post_bodies[0]["service_tier"] == "deferred"
+    assert all(accept != "text/event-stream" for _, _, accept, _ in seen_requests)
+    assert seen_requests[0][:2] == ("POST", "/v1beta1/projects/fixture-project/locations/global/interactions")
+    assert all(
+        method == "GET" and target == "/v1beta1/projects/fixture-project/locations/global/interactions/int-deferred-1"
+        for method, target, _, _ in seen_requests[1:]
+    )
+    assert cache.invalidated == [1]
+    assert seen_requests[2][3] == "Bearer test-token-placeholder-1"
+    assert seen_requests[3][3] == "Bearer test-token-placeholder-2"
+
+    flat = [delta for batch in batches for delta in batch]
+    assert flat[0].raw_started is True
+    assert [(delta.event_type, delta.text) for delta in flat if delta.event_type in ("thought", "delta")] == [
+        ("thought", "Thinking."),
+        ("delta", "Done."),
+    ]
+    usage_delta = next(delta for delta in flat if delta.usage is not None)
+    assert usage_delta.usage == GenAiUsage(input_tokens=12, output_tokens=7, thought_tokens=2, cached_input_tokens=3)
+    assert usage_delta.response_model == "gemini-4-hydrogen-resolved"
+    assert usage_delta.finish_reason == terminal_status
+    calls = [delta for delta in flat if delta.event_type == "tool_call"]
+    if terminal_status == "requires_action":
+        assert [(c.call_id, c.tool_name, c.arguments) for c in calls] == [("call-def-1", "lookup", {"key": "z"})]
+    else:
+        assert calls == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("api_mode", ["generate_content", "interactions"])
+async def test_google_multimodal_content_parts_encoding(
+    api_mode: Literal["generate_content", "interactions"],
+) -> None:
+    """Encode TextPart, BinaryPart, and FileUriPart into exact wire blocks for both Google APIs."""
+
+    def reply(request: WireRequest, payload: dict[str, Any], count: int) -> list[dict[str, Any]]:
+        if api_mode == "generate_content":
+            return [
+                {"candidates": [{"content": {"role": "model", "parts": [{"text": "Seen."}]}, "finishReason": "STOP"}]}
+            ]
+        return [
+            {
+                "event_type": "interaction.completed",
+                "interaction": {
+                    "status": "completed",
+                    "steps": [{"type": "model_output", "content": [{"type": "text", "text": "Seen."}]}],
+                },
+            }
+        ]
+
+    raw_image = b"\x89PNG\r\n"
+    raw_audio = b"ID3audio"
+    raw_pdf = b"%PDF-1.7"
+    expected_image_b64 = base64.b64encode(raw_image).decode("ascii")
+    expected_audio_b64 = base64.b64encode(raw_audio).decode("ascii")
+    expected_pdf_b64 = base64.b64encode(raw_pdf).decode("ascii")
+
+    message = AgentMessage(
+        role="user",
+        content=(
+            TextPart(text="Inspect these:"),
+            BinaryPart(data=raw_image, mime_type="image/png"),
+            BinaryPart(data=raw_audio, mime_type="audio/mpeg"),
+            BinaryPart(data=raw_pdf, mime_type="application/pdf"),
+            FileUriPart(uri="https://example.invalid/clip.mp4", mime_type="video/mp4"),
+            FileUriPart(uri="https://example.invalid/notes.bin"),
+        ),
+    )
+
+    capture = _GoogleCapture(reply)
+    async with WireServer(capture) as server:
+        provider = GoogleGenAIProvider(
+            api_key="test-token-placeholder",
+            api_mode=api_mode,
+            base_url=server.url,
+            client=AsyncHttpClient(trust_env=False),
+        )
+        events = [event async for event in provider.stream_chat((message,), (), "")]
+
+    assert "".join(event.text for event in events if event.event_type == "delta") == "Seen."
+    if api_mode == "generate_content":
+        assert capture.requests[0]["contents"] == [
+            {
+                "role": "user",
+                "parts": [
+                    {"text": "Inspect these:"},
+                    {"inlineData": {"mimeType": "image/png", "data": expected_image_b64}},
+                    {"inlineData": {"mimeType": "audio/mpeg", "data": expected_audio_b64}},
+                    {"inlineData": {"mimeType": "application/pdf", "data": expected_pdf_b64}},
+                    {"fileData": {"fileUri": "https://example.invalid/clip.mp4", "mimeType": "video/mp4"}},
+                    {"fileData": {"fileUri": "https://example.invalid/notes.bin"}},
+                ],
+            }
+        ]
+    else:
+        assert capture.requests[0]["input"] == [
+            {
+                "type": "user_input",
+                "content": [
+                    {"type": "text", "text": "Inspect these:"},
+                    {"type": "image", "mime_type": "image/png", "data": expected_image_b64},
+                    {"type": "audio", "mime_type": "audio/mpeg", "data": expected_audio_b64},
+                    {"type": "document", "mime_type": "application/pdf", "data": expected_pdf_b64},
+                    {"type": "video", "uri": "https://example.invalid/clip.mp4", "mime_type": "video/mp4"},
+                    {"type": "document", "uri": "https://example.invalid/notes.bin"},
+                ],
+            }
+        ]

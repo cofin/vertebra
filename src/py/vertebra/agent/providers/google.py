@@ -1,11 +1,13 @@
 """Gemini Developer and Vertex AI streaming provider on the native HTTP stream."""
 
+import base64
 import os
 import secrets
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing
 from typing import Any, Literal, cast
 
+import anyio
 import msgspec
 
 from vertebra._vertebra import (
@@ -19,9 +21,12 @@ from vertebra._vertebra import (
 from vertebra.agent.agents import DEFAULT_AGENT_MODEL, AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
+from vertebra.agent.core.validation import require_positive_finite
 from vertebra.agent.providers._http import ProviderHttpError, ProviderTransport, stream_batches
 from vertebra.agent.providers._stream import BatchStreamMixin
+from vertebra.agent.providers.types import BinaryPart, ModelCapabilities, ServiceTier, TextPart
 from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions, ModelDelta
+from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import encode_json
 
 __all__ = ("GoogleGenAIProvider",)
@@ -31,7 +36,91 @@ _GOOGLE_GENERATION_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("max_tokens", "maxOutputTokens", "max_output_tokens"),
     ("top_p", "topP", "top_p"),
     ("top_k", "topK", "top_k"),
+    ("seed", "seed", "seed"),
 )
+_GENERATE_CONTENT_TIERS: dict[str, str] = {
+    "standard": "STANDARD",
+    "flex": "FLEX",
+    "priority": "PRIORITY",
+}
+_DEFERRED_SUCCESS_STATUSES: frozenset[str] = frozenset({"completed", "requires_action"})
+_DEFERRED_ERROR_STATUSES: frozenset[str] = frozenset({"failed", "cancelled", "incomplete"})
+_DEFERRED_TERMINAL_STATUSES: frozenset[str] = _DEFERRED_SUCCESS_STATUSES | _DEFERRED_ERROR_STATUSES
+
+
+def _function_calling_config(tool_choice: str) -> dict[str, Any]:
+    if tool_choice == "auto":
+        return {"mode": "AUTO"}
+    if tool_choice == "none":
+        return {"mode": "NONE"}
+    if tool_choice == "required":
+        return {"mode": "ANY"}
+    return {"mode": "ANY", "allowedFunctionNames": [tool_choice]}
+
+
+def _interaction_media_type(mime_type: str | None) -> str:
+    if not mime_type:
+        return "document"
+    normalized = mime_type.partition(";")[0].strip().lower()
+    if normalized.startswith("image/"):
+        return "image"
+    if normalized.startswith("audio/"):
+        return "audio"
+    if normalized.startswith("video/"):
+        return "video"
+    return "document"
+
+
+def _encode_generate_content_parts(message: AgentMessage) -> list[dict[str, Any]]:
+    if isinstance(message.content, str):
+        return [{"text": message.content}] if message.content else []
+    parts: list[dict[str, Any]] = []
+    for part in message.content:
+        if isinstance(part, TextPart):
+            if part.text:
+                parts.append({"text": part.text})
+        elif isinstance(part, BinaryPart):
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": part.mime_type,
+                        "data": base64.b64encode(part.data).decode("ascii"),
+                    }
+                }
+            )
+        else:
+            file_data: dict[str, Any] = {"fileUri": part.uri}
+            if part.mime_type is not None:
+                file_data["mimeType"] = part.mime_type
+            parts.append({"fileData": file_data})
+    return parts
+
+
+def _encode_interaction_blocks(message: AgentMessage) -> list[dict[str, Any]]:
+    if isinstance(message.content, str):
+        return [{"type": "text", "text": message.content}] if message.content else []
+    blocks: list[dict[str, Any]] = []
+    for part in message.content:
+        if isinstance(part, TextPart):
+            if part.text:
+                blocks.append({"type": "text", "text": part.text})
+        elif isinstance(part, BinaryPart):
+            blocks.append(
+                {
+                    "type": _interaction_media_type(part.mime_type),
+                    "mime_type": part.mime_type,
+                    "data": base64.b64encode(part.data).decode("ascii"),
+                }
+            )
+        else:
+            block: dict[str, Any] = {
+                "type": _interaction_media_type(part.mime_type),
+                "uri": part.uri,
+            }
+            if part.mime_type is not None:
+                block["mime_type"] = part.mime_type
+            blocks.append(block)
+    return blocks
 
 
 class _AsyncHopStream:
@@ -84,9 +173,17 @@ class GoogleGenAIProvider(BatchStreamMixin):
         top_p: float | None = None,
         top_k: int | None = None,
         stop_sequences: Sequence[str] | None = None,
+        deferred_poll_initial_s: float = 5.0,
+        deferred_poll_max_s: float = 30.0,
+        deferred_poll_timeout_s: float = 3600.0,
     ) -> None:
         if api_mode not in ("generate_content", "interactions"):
             raise ValueError("Unknown Gemini API mode")
+        initial_s = require_positive_finite(deferred_poll_initial_s, "deferred_poll_initial_s")
+        max_s = require_positive_finite(deferred_poll_max_s, "deferred_poll_max_s")
+        timeout_s = require_positive_finite(deferred_poll_timeout_s, "deferred_poll_timeout_s")
+        if max_s < initial_s:
+            raise ValueError("deferred_poll_max_s must be greater than or equal to deferred_poll_initial_s")
         self.model = model if model is not None else ("gemini-4-neon" if thinking else DEFAULT_AGENT_MODEL)
         self._thinking_level = "HIGH" if thinking else ("LOW" if model is None else None)
         if vertexai is None:
@@ -117,12 +214,33 @@ class GoogleGenAIProvider(BatchStreamMixin):
         )
         self._token_cache = token_cache
         self._transport = ProviderTransport(client)
+        self._deferred_poll_initial_s = initial_s
+        self._deferred_poll_max_s = max_s
+        self._deferred_poll_timeout_s = timeout_s
         self._generation_defaults = GenerationOptions(
             temperature=temperature,
             max_tokens=max_tokens,
             top_p=top_p,
             top_k=top_k,
             stop_sequences=tuple(stop_sequences) if stop_sequences is not None else None,
+        )
+
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        """Return declared wire and runtime capabilities for this Gemini provider."""
+        tiers: tuple[ServiceTier, ...] = (
+            ("standard", "flex", "priority", "deferred")
+            if self.api_mode == "interactions"
+            else ("standard", "flex", "priority")
+        )
+        return ModelCapabilities(
+            supports_streaming=True,
+            supports_tools=True,
+            supports_multimodal=True,
+            supports_structured_output=True,
+            supports_thinking=True,
+            supports_prompt_caching=True,
+            supported_service_tiers=tiers,
         )
 
     async def stream_chat_batches(
@@ -132,19 +250,36 @@ class GoogleGenAIProvider(BatchStreamMixin):
         system_instruction: str,
         *,
         context: AgentContext | None = None,
+        generation_options: GenerationOptions | None = None,
+        service_tier: ServiceTier | None = None,
     ) -> AsyncGenerator[Sequence[ModelDelta]]:
         """Stream every ready delta per wake, complete tool calls, and measured usage with opaque replay."""
         instruction = "\n\n".join(
-            part for part in (system_instruction, *(msg.content for msg in messages if msg.role == "system")) if part
+            part
+            for part in (system_instruction, *(msg.text_content for msg in messages if msg.role == "system"))
+            if part
         )
         interactions = self.api_mode == "interactions"
-        options = self._generation_options(context)
-        payload = (
-            self._interactions_payload(messages, tools, instruction, options)
-            if interactions
-            else self._generate_content_payload(messages, tools, instruction, options)
-        )
+        options = self._generation_options(context, generation_options)
+        effective_tier = service_tier if service_tier is not None else options.service_tier
+        if effective_tier is not None:
+            if effective_tier not in ("standard", "flex", "priority", "deferred"):
+                raise ValueError(f"Unsupported Google service tier: {effective_tier!r}")
+            if effective_tier == "deferred" and not interactions:
+                raise ValueError("Service tier 'deferred' requires api_mode='interactions'")
         url = self._url()
+        if interactions and effective_tier == "deferred":
+            payload = self._interactions_payload(
+                messages, tools, instruction, options, service_tier=effective_tier, deferred=True
+            )
+            yield await self._poll_deferred_interaction(url, payload, service_tier=effective_tier)
+            return
+
+        payload = (
+            self._interactions_payload(messages, tools, instruction, options, service_tier=effective_tier)
+            if interactions
+            else self._generate_content_payload(messages, tools, instruction, options, service_tier=effective_tier)
+        )
         dialect: Literal["gemini_interactions", "gemini_generate_content"] = (
             "gemini_interactions" if interactions else "gemini_generate_content"
         )
@@ -159,7 +294,7 @@ class GoogleGenAIProvider(BatchStreamMixin):
 
         async def open_stream(request_payload: dict[str, Any]) -> ProviderStream:
             nonlocal snapshot
-            headers, snapshot = await self._auth_headers()
+            headers, snapshot = await self._auth_headers(service_tier=effective_tier)
             if interactions:
                 headers["Accept"] = "text/event-stream"
             return self._transport.open(url, headers=headers, payload=request_payload, dialect=dialect)
@@ -218,12 +353,17 @@ class GoogleGenAIProvider(BatchStreamMixin):
             return f"{base}{scope}/interactions"
         return f"{base}{scope}/publishers/google/models/{self.model}:streamGenerateContent?alt=sse"
 
-    async def _auth_headers(self) -> tuple[dict[str, str], GcpTokenSnapshot | None]:
+    async def _auth_headers(
+        self, *, service_tier: ServiceTier | None = None
+    ) -> tuple[dict[str, str], GcpTokenSnapshot | None]:
         api_key = self.api_key or (
             None if self.vertexai else os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
         )
         if api_key:
-            return {"x-goog-api-key": api_key}, None
+            headers: dict[str, str] = {"x-goog-api-key": api_key}
+            if self.vertexai and service_tier == "priority":
+                headers["X-Vertex-AI-LLM-Shared-Request-Type"] = "priority"
+            return headers, None
         if not self.vertexai:
             raise ValueError("Gemini requires an API key")
         if self._token_cache is None:
@@ -232,19 +372,210 @@ class GoogleGenAIProvider(BatchStreamMixin):
         headers = {"Authorization": f"Bearer {snapshot.access_token}"}
         if snapshot.quota_project_id:
             headers["x-goog-user-project"] = snapshot.quota_project_id
+        if service_tier == "priority":
+            headers["X-Vertex-AI-LLM-Shared-Request-Type"] = "priority"
         return headers, snapshot
 
-    def _generation_options(self, context: AgentContext | None) -> GenerationOptions:
+    async def _request_json_with_auth_retry(
+        self,
+        method: str,
+        url: str,
+        *,
+        payload: Mapping[str, Any] | None = None,
+        service_tier: ServiceTier | None = None,
+    ) -> dict[str, Any]:
+        retried = False
+        while True:
+            headers, snapshot = await self._auth_headers(service_tier=service_tier)
+            try:
+                return await self._transport.request_json(method, url, headers=headers, payload=payload)
+            except ProviderHttpError as error:
+                if error.status_code == 401 and snapshot is not None and self._token_cache is not None and not retried:
+                    self._token_cache.invalidate(snapshot.generation)
+                    retried = True
+                    continue
+                raise
+
+    async def _poll_deferred_interaction(
+        self,
+        url: str,
+        payload: Mapping[str, Any],
+        *,
+        service_tier: ServiceTier | None,
+    ) -> list[ModelDelta]:
+        with anyio.fail_after(self._deferred_poll_timeout_s):
+            interaction = await self._request_json_with_auth_retry(
+                "POST", url, payload=payload, service_tier=service_tier
+            )
+            status = interaction.get("status")
+            if status not in _DEFERRED_TERMINAL_STATUSES:
+                interaction_id = interaction.get("id")
+                if not isinstance(interaction_id, str) or not interaction_id:
+                    raise ValueError("Gemini Interactions deferred response missing interaction id")
+                poll_url = f"{url.rstrip('/')}/{interaction_id}"
+                delay = self._deferred_poll_initial_s
+                while status not in _DEFERRED_TERMINAL_STATUSES:
+                    await anyio.sleep(delay)
+                    delay = min(self._deferred_poll_max_s, delay * 2.0)
+                    interaction = await self._request_json_with_auth_retry("GET", poll_url, service_tier=service_tier)
+                    status = interaction.get("status")
+        if status in _DEFERRED_ERROR_STATUSES:
+            raise ValueError(f"Gemini Interactions deferred request {status}")
+        return self._decode_deferred_interaction(interaction, str(status))
+
+    @staticmethod
+    def _decode_deferred_interaction(interaction: Mapping[str, Any], status: str) -> list[ModelDelta]:
+        content_deltas: list[ModelDelta] = []
+        tool_call_deltas: list[ModelDelta] = []
+        replay_steps: list[dict[str, Any]] = []
+        raw_steps = interaction.get("steps")
+        if isinstance(raw_steps, list):
+            for step in raw_steps:
+                if not isinstance(step, dict):
+                    continue
+                step_type = step.get("type")
+                if step_type == "user_input":
+                    continue
+                replay_steps.append(step)
+                if step_type == "model_output":
+                    content = step.get("content")
+                    if isinstance(content, list):
+                        for part in content:
+                            if isinstance(part, dict) and part.get("type") == "text":
+                                text = part.get("text")
+                                if isinstance(text, str) and text:
+                                    content_deltas.append(ModelDelta(event_type="delta", text=text))
+                elif step_type == "thought":
+                    summary = step.get("summary")
+                    items = summary if isinstance(summary, list) else step.get("content")
+                    if isinstance(items, list):
+                        for part in items:
+                            if isinstance(part, dict) and part.get("type") == "text":
+                                text = part.get("text")
+                                if isinstance(text, str) and text:
+                                    content_deltas.append(ModelDelta(event_type="thought", text=text))
+                elif step_type == "function_call":
+                    tool_call_deltas.append(GoogleGenAIProvider._decode_interaction_call(step))
+        elif isinstance(raw_outputs := interaction.get("outputs"), list):
+            for item in raw_outputs:
+                if not isinstance(item, dict):
+                    continue
+                item_type = item.get("type")
+                if item_type == "text":
+                    text = item.get("text")
+                    if isinstance(text, str) and text:
+                        content_deltas.append(ModelDelta(event_type="delta", text=text))
+                        replay_steps.append({"type": "model_output", "content": [{"type": "text", "text": text}]})
+                elif item_type == "thought":
+                    text = item.get("text")
+                    if isinstance(text, str) and text:
+                        content_deltas.append(ModelDelta(event_type="thought", text=text))
+                    replay_steps.append(item)
+                elif item_type == "function_call":
+                    tool_call_deltas.append(GoogleGenAIProvider._decode_interaction_call(item))
+                    replay_steps.append(item)
+
+        usage = GoogleGenAIProvider._decode_interaction_usage(interaction.get("usage"))
+        replay = {"steps": replay_steps} if replay_steps else None
+        raw_model = interaction.get("model")
+        response_model = raw_model if isinstance(raw_model, str) else None
+        usage_delta = ModelDelta(
+            event_type="usage",
+            usage=usage,
+            response_model=response_model,
+            finish_reason=status,
+            cost_usd=None,
+            provider_metadata=replay,
+        )
+        return [
+            ModelDelta(event_type="usage", raw_started=True),
+            *content_deltas,
+            usage_delta,
+            *tool_call_deltas,
+        ]
+
+    @staticmethod
+    def _decode_interaction_call(step: Mapping[str, Any]) -> ModelDelta:
+        call_id = step.get("id")
+        name = step.get("name")
+        arguments = step.get("arguments")
+        if not isinstance(call_id, str) or not call_id or not isinstance(name, str) or not name:
+            raise ValueError("Gemini Interactions returned an invalid function_call step")
+        if arguments is None:
+            parsed_args: dict[str, Any] = {}
+        elif isinstance(arguments, dict):
+            parsed_args = dict(arguments)
+        else:
+            raise ValueError("Gemini Interactions function arguments must be a JSON object")
+        return ModelDelta(
+            event_type="tool_call",
+            call_id=call_id,
+            tool_name=name,
+            arguments=parsed_args,
+        )
+
+    @staticmethod
+    def _decode_interaction_usage(raw_usage: Any) -> GenAiUsage | None:
+        if not isinstance(raw_usage, Mapping):
+            return None
+        input_tokens = raw_usage.get("total_input_tokens")
+        output_tokens = raw_usage.get("total_output_tokens")
+        if (
+            not isinstance(input_tokens, int)
+            or isinstance(input_tokens, bool)
+            or not isinstance(output_tokens, int)
+            or isinstance(output_tokens, bool)
+        ):
+            return None
+        thought_tokens = raw_usage.get("total_thought_tokens", 0)
+        cached_tokens = raw_usage.get("total_cached_tokens", 0)
+        return GenAiUsage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            thought_tokens=(
+                thought_tokens if isinstance(thought_tokens, int) and not isinstance(thought_tokens, bool) else 0
+            ),
+            cached_input_tokens=(
+                cached_tokens if isinstance(cached_tokens, int) and not isinstance(cached_tokens, bool) else 0
+            ),
+            cache_write_input_tokens=None,
+        )
+
+    def _generation_options(
+        self,
+        context: AgentContext | None,
+        generation_options: GenerationOptions | None = None,
+    ) -> GenerationOptions:
         raw = context.metadata.get(GENERATION_OPTIONS_CONTEXT_KEY) if context is not None else None
-        if not isinstance(raw, GenerationOptions):
-            return self._generation_defaults
-        defaults = self._generation_defaults
+        ctx_opts = raw if isinstance(raw, GenerationOptions) else None
+        layers = tuple(
+            layer for layer in (generation_options, ctx_opts, self._generation_defaults) if layer is not None
+        )
+
+        def pick(attr: str) -> Any:
+            for layer in layers:
+                value = getattr(layer, attr)
+                if value is not None:
+                    return value
+            return None
+
+        merged_extra: dict[str, Any] = {}
+        for layer in reversed(layers):
+            if layer.extra:
+                merged_extra.update(layer.extra)
+
         return GenerationOptions(
-            temperature=raw.temperature if raw.temperature is not None else defaults.temperature,
-            max_tokens=raw.max_tokens if raw.max_tokens is not None else defaults.max_tokens,
-            top_p=raw.top_p if raw.top_p is not None else defaults.top_p,
-            top_k=raw.top_k if raw.top_k is not None else defaults.top_k,
-            stop_sequences=raw.stop_sequences if raw.stop_sequences is not None else defaults.stop_sequences,
+            temperature=pick("temperature"),
+            max_tokens=pick("max_tokens"),
+            top_p=pick("top_p"),
+            top_k=pick("top_k"),
+            stop_sequences=pick("stop_sequences"),
+            seed=pick("seed"),
+            output_schema=pick("output_schema"),
+            service_tier=pick("service_tier"),
+            tool_choice=pick("tool_choice"),
+            prompt_cache_key=pick("prompt_cache_key"),
+            extra=merged_extra,
         )
 
     def _build_generation_config(self, options: GenerationOptions, *, interactions: bool) -> dict[str, Any]:
@@ -260,6 +591,9 @@ class GoogleGenAIProvider(BatchStreamMixin):
                 config[ic_key if interactions else gc_key] = value
         if options.stop_sequences:
             config["stop_sequences" if interactions else "stopSequences"] = list(options.stop_sequences)
+        if not interactions and options.output_schema is not None:
+            config["responseMimeType"] = "application/json"
+            config["responseJsonSchema"] = dict(options.output_schema)
         return config
 
     def _generate_content_payload(
@@ -268,6 +602,8 @@ class GoogleGenAIProvider(BatchStreamMixin):
         tools: Sequence[Tool],
         instruction: str,
         options: GenerationOptions,
+        *,
+        service_tier: ServiceTier | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"contents": self._generate_content_history(messages)}
         if instruction:
@@ -281,6 +617,12 @@ class GoogleGenAIProvider(BatchStreamMixin):
                     ]
                 }
             ]
+        if options.tool_choice:
+            payload["toolConfig"] = {"functionCallingConfig": _function_calling_config(options.tool_choice)}
+        if options.prompt_cache_key:
+            payload["cachedContent"] = options.prompt_cache_key
+        if service_tier is not None:
+            payload["serviceTier"] = _GENERATE_CONTENT_TIERS[service_tier]
         payload["generationConfig"] = self._build_generation_config(options, interactions=False)
         return payload
 
@@ -290,6 +632,9 @@ class GoogleGenAIProvider(BatchStreamMixin):
         tools: Sequence[Tool],
         instruction: str,
         options: GenerationOptions,
+        *,
+        service_tier: ServiceTier | None = None,
+        deferred: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.model,
@@ -303,13 +648,22 @@ class GoogleGenAIProvider(BatchStreamMixin):
                 }
                 for tool in tools
             ],
-            "store": False,
-            "stream": True,
+            "store": deferred,
+            "stream": not deferred,
         }
+        if deferred:
+            payload["background"] = True
         if instruction:
             payload["system_instruction"] = instruction
         if config := self._build_generation_config(options, interactions=True):
             payload["generation_config"] = config
+        if options.output_schema is not None:
+            payload["response_format"] = dict(options.output_schema)
+            payload["response_mime_type"] = "application/json"
+        if options.prompt_cache_key:
+            payload["cached_content"] = options.prompt_cache_key
+        if service_tier is not None:
+            payload["service_tier"] = service_tier
         return payload
 
     @staticmethod
@@ -346,7 +700,7 @@ class GoogleGenAIProvider(BatchStreamMixin):
                 else:
                     contents.append({"role": "user", "parts": [part]})
             else:
-                parts: list[dict[str, Any]] = [{"text": message.content}] if message.content else []
+                parts = _encode_generate_content_parts(message)
                 parts.extend(
                     {"functionCall": {"id": call.id, "name": call.name, "args": call.arguments}}
                     for call in message.tool_calls
@@ -374,9 +728,10 @@ class GoogleGenAIProvider(BatchStreamMixin):
                     }
                 )
             elif message.role in ("user", "assistant"):
-                if message.content:
+                content_blocks = _encode_interaction_blocks(message)
+                if content_blocks:
                     kind = "user_input" if message.role == "user" else "model_output"
-                    steps.append({"type": kind, "content": [{"type": "text", "text": message.content}]})
+                    steps.append({"type": kind, "content": content_blocks})
                 steps.extend(
                     {"type": "function_call", "name": call.name, "id": call.id, "arguments": call.arguments}
                     for call in message.tool_calls
@@ -394,4 +749,4 @@ class GoogleGenAIProvider(BatchStreamMixin):
         result = message.tool_result
         if result is not None:
             return result.name, result.call_id, result.error if result.is_error else result.output, result.is_error
-        return message.name or "", message.tool_call_id or "", message.content, False
+        return message.name or "", message.tool_call_id or "", message.text_content, False

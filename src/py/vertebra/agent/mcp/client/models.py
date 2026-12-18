@@ -15,6 +15,7 @@ from vertebra.agent.core.validation import (
     is_disallowed_ip,
     match_allowed_host,
     parse_literal_ip,
+    require_positive_int,
     validate_allowed_host_patterns,
 )
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, SESSION_PROTOCOL_VERSIONS
@@ -29,10 +30,11 @@ from vertebra.agent.mcp.protocol import MCP_NAME_FIELDS as CORE_NAME_FIELDS
 from vertebra.agent.mcp.sse_text import sse_events
 from vertebra.telemetry.genai import inject_w3c_trace_context
 from vertebra.utils.http_client import HttpResponseStream
-from vertebra.utils.serializers import decode_json
+from vertebra.utils.serializers import decode_json, encode_json
 from vertebra.utils.validation import contains_control_or_whitespace
 
 __all__ = (
+    "MAX_OUTPUT_SCHEMA_CHARS",
     "CallToolResult",
     "MCPClientError",
     "MCPInputPending",
@@ -51,10 +53,13 @@ __all__ = (
     "decode_mcp_header_value",
     "encode_mcp_header_value",
     "mcp_request_headers",
+    "sanitize_output_schema",
+    "sanitize_tools_list_result",
     "validate_mcp_server_url",
 )
 
 logger = logging.getLogger(__name__)
+MAX_OUTPUT_SCHEMA_CHARS: Final[int] = 16_384
 _TASK_METHODS = {f"tasks/{operation}": "taskId" for operation in ("get", "update", "cancel")}
 _EVENT_METHODS = {f"events/{operation}": "name" for operation in ("poll", "subscribe", "stream")}
 MCP_NAME_FIELDS = {**CORE_NAME_FIELDS, **_TASK_METHODS, **_EVENT_METHODS}
@@ -207,7 +212,12 @@ class MCPTransport(Protocol):
         """Initialize or discover the remote MCP endpoint."""
         ...
 
-    async def list_tools(self, cursor: str | None = None) -> dict[str, Any]:
+    async def list_tools(
+        self,
+        cursor: str | None = None,
+        *,
+        include_output_schema: bool | None = None,
+    ) -> dict[str, Any]:
         """List available tools."""
         ...
 
@@ -673,3 +683,63 @@ def _response_envelope(frame: Any, status: int, req_id: str | int | None) -> dic
     ):
         raise MCPClientError("Invalid MCP JSON-RPC response", status=status)
     return result
+
+
+def sanitize_output_schema(
+    schema: Any,
+    *,
+    tool_name: str = "",
+    include_output_schema: bool = False,
+    max_chars: int = MAX_OUTPUT_SCHEMA_CHARS,
+) -> dict[str, Any] | None:
+    """Validate and optionally omit an MCP tool ``outputSchema`` exceeding ``max_chars``."""
+    require_positive_int(max_chars, "max_chars")
+    if not include_output_schema or schema is None or not isinstance(schema, Mapping):
+        return None
+    schema_dict = dict(schema)
+    serialized = encode_json(schema_dict)
+    if len(serialized) > max_chars:
+        logger.warning(
+            "Omitting oversized MCP outputSchema for tool %r (%d chars > %d max_chars)",
+            tool_name or "<unknown>",
+            len(serialized),
+            max_chars,
+        )
+        return None
+    return schema_dict
+
+
+def sanitize_tools_list_result(
+    result: dict[str, Any],
+    *,
+    include_output_schema: bool = False,
+    max_chars: int = MAX_OUTPUT_SCHEMA_CHARS,
+) -> dict[str, Any]:
+    """Strip or size-cap ``outputSchema`` entries across a ``tools/list`` response payload."""
+    require_positive_int(max_chars, "max_chars")
+    raw_tools = result.get("tools")
+    if not isinstance(raw_tools, list):
+        return result
+    sanitized_tools: list[Any] = []
+    for entry in raw_tools:
+        if not isinstance(entry, Mapping):
+            sanitized_tools.append(entry)
+            continue
+        copied = dict(entry)
+        tool_name = str(copied.get("name") or "")
+        if "outputSchema" in copied or "output_schema" in copied:
+            raw_schema = copied.pop("outputSchema", None)
+            if raw_schema is None:
+                raw_schema = copied.pop("output_schema", None)
+            else:
+                copied.pop("output_schema", None)
+            cleaned = sanitize_output_schema(
+                raw_schema,
+                tool_name=tool_name,
+                include_output_schema=include_output_schema,
+                max_chars=max_chars,
+            )
+            if cleaned is not None:
+                copied["outputSchema"] = cleaned
+        sanitized_tools.append(copied)
+    return {**result, "tools": sanitized_tools}
