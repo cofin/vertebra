@@ -213,7 +213,9 @@ async def validate_order(ctx: WorkflowContext) -> dict[str, object]:
 
 
 @node
-async def approve_high_value(ctx: WorkflowContext, order: dict[str, object]) -> object:
+async def approve_high_value(
+    ctx: WorkflowContext, order: dict[str, object]
+) -> object:
     if "high_value_approval" not in ctx.resume_inputs:
         return RequestInput(
             interrupt_id="high_value_approval",
@@ -223,16 +225,24 @@ async def approve_high_value(ctx: WorkflowContext, order: dict[str, object]) -> 
 
 
 @node
-async def auto_fulfill(ctx: WorkflowContext, order: dict[str, object]) -> dict[str, object]:
+async def auto_fulfill(
+    ctx: WorkflowContext, order: dict[str, object]
+) -> dict[str, object]:
     return {"approved": True, **order}
 
 
-classifier = GeminiDecisionsClassifier(vertexai=True, project="my-project", location="global")
+classifier = GeminiDecisionsClassifier(
+    vertexai=True, project="my-project", location="global"
+)
 risk_gate = ClassifierNode(
     "risk_gate",
     classifier=classifier,
-    questions=Binary(instructions="Return true if the order amount exceeds $10,000."),
-    input_fn=lambda _ctx, order: f"Order {order['order_id']} amount {order['amount']}",
+    questions=Binary(
+        instructions="Return true if the order amount exceeds $10,000."
+    ),
+    input_fn=lambda _ctx, order: (
+        f"Order {order['order_id']} amount {order['amount']}"
+    ),
 )
 
 workflow = Workflow(
@@ -317,7 +327,9 @@ from vertebra.agent.classifiers import (
     GeminiDecisionsClassifier,
 )
 
-classifier = GeminiDecisionsClassifier(vertexai=True, project="my-project", location="global")
+classifier = GeminiDecisionsClassifier(
+    vertexai=True, project="my-project", location="global"
+)
 response = await classifier.classify(
     input="Refund order A-23 for $40",
     questions={
@@ -328,7 +340,9 @@ response = await classifier.classify(
     },
 )
 gate = ClassifierToolGate(classifier, min_confidence=0.75)
-verdict = await gate.evaluate(tool="issue_refund", args={"order_id": "A-23", "amount": 40})
+verdict = await gate.evaluate(
+    tool="issue_refund", args={"order_id": "A-23", "amount": 40}
+)
 ```
 
 ## Runtime Hooks & Buffered Sessions
@@ -397,7 +411,13 @@ Configure the adapters and mount them on `Vertebra`:
 import os
 
 from vertebra import Vertebra
-from vertebra.agent import Agent, AgentPlugin, AgentPluginConfig, AgentRuntime, GoogleGenAIProvider
+from vertebra.agent import (
+    Agent,
+    AgentPlugin,
+    AgentPluginConfig,
+    AgentRuntime,
+    GoogleGenAIProvider,
+)
 from vertebra.agent.bots import (
     BotRouter,
     DiscordBotAdapter,
@@ -425,19 +445,16 @@ app = Vertebra(
                         SlackBotConfig(
                             signing_secret=os.environ["SLACK_SIGNING_SECRET"],
                             bot_token=os.environ["SLACK_BOT_TOKEN"],
-                        ),
-                        router=router,
+                        )
                     ),
                     DiscordBotAdapter(
                         DiscordBotConfig(
                             application_id=os.environ["DISCORD_APP_ID"],
                             public_key=os.environ["DISCORD_PUBLIC_KEY"],
-                        ),
-                        router=router,
+                        )
                     ),
                     GoogleChatBotAdapter(
-                        GoogleChatBotConfig(audience=os.environ["GCHAT_AUDIENCE"]),
-                        router=router,
+                        GoogleChatBotConfig(audience=os.environ["GCHAT_AUDIENCE"])
                     ),
                 ),
             )
