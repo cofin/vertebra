@@ -54,5 +54,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-bigquery
 
 ## Acceptance Criteria
 
-- [ ] Check two distinct stream failures and a repeat appear in order in one exception.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Check two distinct stream failures and a repeat appear in order in one exception.
+- [x] Run the listed checks and identify any skipped live cases.

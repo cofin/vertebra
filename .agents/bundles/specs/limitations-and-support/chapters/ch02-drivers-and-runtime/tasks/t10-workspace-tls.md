@@ -57,5 +57,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-databricks
 
 ## Acceptance Criteria
 
-- [ ] Reject unpaired, malformed and plaintext identity inputs and strict HTTP.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Reject unpaired, malformed and plaintext identity inputs and strict HTTP.
+- [x] Run the listed checks and identify any skipped live cases.

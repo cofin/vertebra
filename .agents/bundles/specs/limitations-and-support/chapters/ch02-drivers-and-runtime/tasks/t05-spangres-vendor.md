@@ -55,5 +55,5 @@ uv run --no-sync ruff check src/py/tests/integration/db/test_gcp_cloud_db_live.p
 
 ## Acceptance Criteria
 
-- [ ] Check each successful query returns both ordered values.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Check each successful query returns both ordered values.
+- [x] Run the listed checks and identify any skipped live cases.

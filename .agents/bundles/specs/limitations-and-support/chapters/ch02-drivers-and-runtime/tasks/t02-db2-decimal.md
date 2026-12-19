@@ -54,5 +54,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-db2
 
 ## Acceptance Criteria
 
-- [ ] Decode two SHM batches and compare schemas and mantissas for negative fractions, zeros, null and a 31-digit value.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Decode two SHM batches and compare schemas and mantissas for negative fractions, zeros, null and a 31-digit value.
+- [x] Run the listed checks and identify any skipped live cases.

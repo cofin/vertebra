@@ -54,5 +54,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-spanner
 
 ## Acceptance Criteria
 
-- [ ] Assert unknown scalar and array tags fail through parse_spanner_parameters_json in list and object forms.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Assert unknown scalar and array tags fail through parse_spanner_parameters_json in list and object forms.
+- [x] Run the listed checks and identify any skipped live cases.

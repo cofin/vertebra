@@ -52,5 +52,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-sybase
 
 ## Acceptance Criteria
 
-- [ ] Assert rows_to_record_batch converts both signs of 1.230 to scale two and rejects both signs of 1.231.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Assert rows_to_record_batch converts both signs of 1.230 to scale two and rejects both signs of 1.231.
+- [x] Run the listed checks and identify any skipped live cases.

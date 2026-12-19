@@ -6,7 +6,7 @@ title: "Check native SQLSpec isolation before first import"
 description: "Check native SQLSpec isolation before first import."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: bcca37b7
 sources:
   - id: sqlspec-import
     resource: "repo:src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin"
@@ -55,5 +55,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/native.py src/py/
 
 ## Acceptance Criteria
 
-- [ ] Require subprocess success and zero attempts even when ImportError is caught.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Require subprocess success and zero attempts even when ImportError is caught.
+- [x] Run the listed checks and identify any skipped live cases.

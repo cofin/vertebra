@@ -55,5 +55,5 @@ uv run --no-sync ruff check src/py/tests/unit/db/adapters/duckdb/test_cursor.py
 
 ## Acceptance Criteria
 
-- [ ] Read mixed TIMESTAMP and TIMESTAMPTZ children with fetchone, fetchmany and fetchall.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Read mixed TIMESTAMP and TIMESTAMPTZ children with fetchone, fetchmany and fetchall.
+- [x] Run the listed checks and identify any skipped live cases.

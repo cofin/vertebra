@@ -59,5 +59,5 @@ uv run --no-sync ruff check src/py/tests/unit/db/adapters/duckdb/test_driver.py
 
 ## Acceptance Criteria
 
-- [ ] Open the same name twice in a temporary working directory and read committed rows across sessions without creating files.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Open the same name twice in a temporary working directory and read committed rows across sessions without creating files.
+- [x] Run the listed checks and identify any skipped live cases.

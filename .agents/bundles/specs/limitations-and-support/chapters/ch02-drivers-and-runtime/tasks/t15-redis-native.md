@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/_redis.pyi
 
 ## Acceptance Criteria
 
-- [ ] Assert all four flag combinations reach RespConfig independently.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Assert all four flag combinations reach RespConfig independently.
+- [x] Run the listed checks and identify any skipped live cases.

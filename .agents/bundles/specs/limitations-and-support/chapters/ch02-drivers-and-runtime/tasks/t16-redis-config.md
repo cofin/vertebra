@@ -6,7 +6,7 @@ title: "Expose Redis routing flags in Python"
 description: "Expose Redis routing flags in Python."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t15"]
@@ -22,7 +22,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: bcca37b7
 sources:
   - id: redis-config
     resource: "repo:src/py/vertebra/db/adapters/redis/config.py::RedisConfig"
@@ -60,5 +60,5 @@ uv run --no-sync ruff check src/py/vertebra/db/adapters/redis/config.py src/py/v
 
 ## Acceptance Criteria
 
-- [ ] Check default, individual and combined overrides reach both client factories for URL and node configurations.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Check default, individual and combined overrides reach both client factories for URL and node configurations.
+- [x] Run the listed checks and identify any skipped live cases.

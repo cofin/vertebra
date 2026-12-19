@@ -54,5 +54,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-databricks
 
 ## Acceptance Criteria
 
-- [ ] Check type, transient flag, state, vendor code and redaction for timeouts and disconnects.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Check type, transient flag, state, vendor code and redaction for timeouts and disconnects.
+- [x] Run the listed checks and identify any skipped live cases.

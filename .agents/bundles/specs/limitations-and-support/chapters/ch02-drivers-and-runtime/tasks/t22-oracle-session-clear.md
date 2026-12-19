@@ -53,4 +53,4 @@ gmake dev-ext EXT=oracle
 
 ## Acceptance Criteria
 
-- [ ] Clearing staged Oracle session attributes flushes empty resets cleanly.
+- [x] Clearing staged Oracle session attributes flushes empty resets cleanly.

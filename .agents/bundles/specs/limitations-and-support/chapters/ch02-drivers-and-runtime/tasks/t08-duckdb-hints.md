@@ -57,5 +57,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-duckdb
 
 ## Acceptance Criteria
 
-- [ ] Exercise point results with mixed naive and aware leaves and verify UTC offsets and pre-epoch instants.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Exercise point results with mixed naive and aware leaves and verify UTC offsets and pre-epoch instants.
+- [x] Run the listed checks and identify any skipped live cases.

@@ -52,5 +52,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-spanner
 
 ## Acceptance Criteria
 
-- [ ] Assert local classification returns Dml for outer INSERT, UPDATE and DELETE and query routing for SELECT.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Assert local classification returns Dml for outer INSERT, UPDATE and DELETE and query routing for SELECT.
+- [x] Run the listed checks and identify any skipped live cases.

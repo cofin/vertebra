@@ -6,7 +6,7 @@ title: "Separate Databricks pools by TLS identity"
 description: "Separate Databricks pools by TLS identity."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t11"]
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: bcca37b7
 sources:
   - id: workspace-config
     resource: "repo:src/py/vertebra/db/adapters/databricks/config.py::DatabricksConfig"
@@ -55,5 +55,5 @@ uv run --no-sync ruff check src/py/vertebra/db/adapters/databricks/config.py src
 
 ## Acceptance Criteria
 
-- [ ] Check equal text and bytes share a key and changes to either PEM component or profile separate pools.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Check equal text and bytes share a key and changes to either PEM component or profile separate pools.
+- [x] Run the listed checks and identify any skipped live cases.

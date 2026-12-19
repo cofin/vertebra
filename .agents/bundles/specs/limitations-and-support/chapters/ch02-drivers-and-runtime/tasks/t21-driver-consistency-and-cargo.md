@@ -71,4 +71,4 @@ cargo check --manifest-path src/rs/Cargo.toml --workspace
 
 ## Acceptance Criteria
 
-- [ ] MongoDB rejects lossy `Int64 -> Float64` and preserves all bulk write errors; Databricks rejects malformed decimals; all 17 unused Cargo deps removed with green `cargo check --workspace`.
+- [x] MongoDB rejects lossy `Int64 -> Float64` and preserves all bulk write errors; Databricks rejects malformed decimals; all 17 unused Cargo deps removed with green `cargo check --workspace`.

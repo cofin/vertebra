@@ -57,5 +57,5 @@ uv run --no-sync ruff check src/py/vertebra/_databricks.pyi
 
 ## Acceptance Criteria
 
-- [ ] Construct both native clients with defaults and invalid pairs without requests.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Construct both native clients with defaults and invalid pairs without requests.
+- [x] Run the listed checks and identify any skipped live cases.
