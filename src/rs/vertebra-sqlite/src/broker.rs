@@ -448,6 +448,10 @@ impl SqliteBrokerBackend {
     ) -> Result<Option<PinnedSqliteConn>, ()> {
         let mut guard = self.pinned.lock();
         let Some(state) = guard.get_mut(&(pool_id, lease_slot)) else {
+            if lease_generation > 0 {
+                drop(guard);
+                self.retire_cursors_below(pool_id, lease_slot, lease_generation);
+            }
             return Ok(None);
         };
         if lease_generation < state.high_water_gen {
@@ -525,6 +529,8 @@ impl SqliteBrokerBackend {
                         interrupt_handle: None,
                     },
                 );
+                drop(guard);
+                self.retire_cursors_below(target.pool_id, target.slot, target.generation);
             }
             return PinnedActionLookup::Missing {
                 allow: allow_missing_or_unleased,
@@ -541,6 +547,8 @@ impl SqliteBrokerBackend {
                 if target.generation >= state.high_water_gen && target.generation > 0 {
                     state.high_water_gen = target.generation;
                     state.begin_seq = state.begin_seq.wrapping_add(1);
+                    drop(guard);
+                    self.retire_cursors_below(target.pool_id, target.slot, target.generation);
                 }
                 return PinnedActionLookup::Missing { allow: true };
             }
@@ -1140,6 +1148,8 @@ impl SqliteDbrpcDispatch<'_> {
                         state.begin_seq = state.begin_seq.wrapping_add(1);
                         retire_gen = req.lease_generation;
                     }
+                } else if req.lease_generation > 0 {
+                    retire_gen = req.lease_generation;
                 }
                 if !is_owner && is_mutating {
                     let other_active = guard
@@ -1565,13 +1575,27 @@ impl BrokerDbrpcHandler for SqliteDbrpcDispatch<'_> {
             req.lease_generation,
             req.request_id,
         );
-        let (schema, next_batch, cols, old_shm, has_more) = {
+        let (schema, next_batch, cols, has_more) = {
             let mut cursors = self.backend.arrow_cursors.lock();
             let Some(cursor) = cursors.get_mut(&key) else {
                 return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
                     req.request_id,
                     "DataError",
                     "unknown or exhausted Arrow cursor for FETCH_CHUNK",
+                )));
+            };
+            if cursor.remaining.is_empty() {
+                return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                    req.request_id,
+                    "DataError",
+                    "exhausted Arrow cursor for FETCH_CHUNK",
+                )));
+            }
+            let Some(schema) = cursor.schema.clone() else {
+                return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                    req.request_id,
+                    "DataError",
+                    "Arrow cursor has no remaining paged schema",
                 )));
             };
             let Some(mut batch) = cursor.remaining.pop_front() else {
@@ -1591,23 +1615,19 @@ impl BrokerDbrpcHandler for SqliteDbrpcDispatch<'_> {
                 batch = batch.slice(0, req_limit);
                 cursor.remaining.push_front(tail);
             }
-            let Some(schema) = cursor.schema.clone() else {
-                return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
-                    req.request_id,
-                    "DataError",
-                    "Arrow cursor has no remaining paged schema",
-                )));
-            };
             let has_more = !cursor.remaining.is_empty();
             let cols = cursor.columns.clone();
-            let old_shm = cursor.current_shm.clone();
-            (schema, batch, cols, old_shm, has_more)
+            (schema, batch, cols, has_more)
         };
 
         let page_rows = next_batch.num_rows();
         let page_ipc = match serialize_arrow_page(&schema, Some(&next_batch)) {
             Ok(bytes) => bytes,
             Err(err) => {
+                let mut cursors = self.backend.arrow_cursors.lock();
+                if let Some(cursor) = cursors.get_mut(&key) {
+                    cursor.remaining.push_front(next_batch);
+                }
                 return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
                     req.request_id,
                     "OperationalError",
@@ -1619,6 +1639,10 @@ impl BrokerDbrpcHandler for SqliteDbrpcDispatch<'_> {
         let retained_name = match write_shm_arrow_region_unregistered(&candidate, &page_ipc) {
             Ok((name, _, region)) => self.backend.retain_shm(self.pool_id, &name, region),
             Err(err) => {
+                let mut cursors = self.backend.arrow_cursors.lock();
+                if let Some(cursor) = cursors.get_mut(&key) {
+                    cursor.remaining.push_front(next_batch);
+                }
                 return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
                     req.request_id,
                     "OperationalError",
@@ -1627,13 +1651,20 @@ impl BrokerDbrpcHandler for SqliteDbrpcDispatch<'_> {
             }
         };
 
-        {
+        let prev_shm = {
             let mut cursors = self.backend.arrow_cursors.lock();
-            if let Some(cursor) = cursors.get_mut(&key) {
-                cursor.current_shm = retained_name.clone();
-            }
-        }
-        self.backend.release_shm(&old_shm);
+            let Some(cursor) = cursors.get_mut(&key) else {
+                drop(cursors);
+                self.backend.release_shm(&retained_name);
+                return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                    req.request_id,
+                    "DataError",
+                    "Arrow cursor was closed or retired during FETCH_CHUNK",
+                )));
+            };
+            std::mem::replace(&mut cursor.current_shm, retained_name.clone())
+        };
+        self.backend.release_shm(&prev_shm);
 
         Ok(encode_dbrpc_response_frame(
             &DbRpcEncodedResponse::ok_arrow_shm(

@@ -797,6 +797,213 @@ fn postgres_broker_row_paging_pages_without_replaying_sql() {
     assert_eq!(fetch_b.status, 1);
     assert_eq!(fetch_b.err_class.as_deref(), Some("DataError"));
 
+    // 6. Unpinned paged cursor on a missing slot is retired when ROLLBACK(slot, g+1) arrives.
+    let c_miss = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame_with_chunk_rows(
+                    DbRpcOp::Execute,
+                    610,
+                    4,
+                    1,
+                    Some("SELECT /* SELECT_FIVE */ id"),
+                    None,
+                    None,
+                    2,
+                ),
+            )
+            .expect("unpinned cursor on missing slot"),
+    );
+    assert_eq!(c_miss.status, 0);
+    assert!(c_miss.has_more);
+    assert_eq!(backend.active_cursor_count(), 1);
+
+    let rb_missing_advance = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame(DbRpcOp::Rollback, 611, 4, 2, None, None),
+            )
+            .expect("rollback missing slot g+1"),
+    );
+    assert_eq!(rb_missing_advance.status, 0);
+    assert_eq!(
+        backend.active_cursor_count(),
+        0,
+        "ROLLBACK(slot, g+1) on missing slot must retire unpinned paged cursors"
+    );
+
+    let fetch_retired_missing = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame_with_chunk_rows(
+                    DbRpcOp::FetchChunk,
+                    610,
+                    4,
+                    1,
+                    None,
+                    None,
+                    None,
+                    2,
+                ),
+            )
+            .expect("fetch retired cursor"),
+    );
+    assert_eq!(fetch_retired_missing.status, 1);
+    assert_eq!(
+        fetch_retired_missing.err_class.as_deref(),
+        Some("OperationalError")
+    );
+
+    // 7. Unpinned paged cursor created after a prior committed tx (state.entry.is_none()) is
+    //    retired when ROLLBACK(slot, g+1) arrives.
+    assert_eq!(
+        decode_response_status(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Begin, 620, 5, 1, None, None),
+                )
+                .unwrap()
+        ),
+        (0, None)
+    );
+    assert_eq!(
+        decode_response_status(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Commit, 621, 5, 1, None, None),
+                )
+                .unwrap()
+        ),
+        (0, None)
+    );
+    let c_idle = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame_with_chunk_rows(
+                    DbRpcOp::Execute,
+                    622,
+                    5,
+                    1,
+                    Some("SELECT /* SELECT_FIVE */ id"),
+                    None,
+                    None,
+                    2,
+                ),
+            )
+            .expect("unpinned cursor after commit"),
+    );
+    assert_eq!(c_idle.status, 0);
+    assert!(c_idle.has_more);
+    assert_eq!(backend.active_cursor_count(), 1);
+
+    let rb_idle_advance = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame(DbRpcOp::Rollback, 623, 5, 2, None, None),
+            )
+            .expect("rollback idle slot g+1"),
+    );
+    assert_eq!(rb_idle_advance.status, 0);
+    assert_eq!(
+        backend.active_cursor_count(),
+        0,
+        "ROLLBACK(slot, g+1) on idle slot must retire unpinned paged cursors"
+    );
+
+    let fetch_retired_idle = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame_with_chunk_rows(
+                    DbRpcOp::FetchChunk,
+                    622,
+                    5,
+                    1,
+                    None,
+                    None,
+                    None,
+                    2,
+                ),
+            )
+            .expect("fetch retired idle cursor"),
+    );
+    assert_eq!(fetch_retired_idle.status, 1);
+    assert_eq!(
+        fetch_retired_idle.err_class.as_deref(),
+        Some("OperationalError")
+    );
+
+    // 8. Unpinned paged cursor on a missing slot is also retired when unpinned EXECUTE(slot, g+1) arrives.
+    let c_exec = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame_with_chunk_rows(
+                    DbRpcOp::Execute,
+                    630,
+                    6,
+                    1,
+                    Some("SELECT /* SELECT_FIVE */ id"),
+                    None,
+                    None,
+                    2,
+                ),
+            )
+            .expect("unpinned cursor before higher-gen execute"),
+    );
+    assert_eq!(c_exec.status, 0);
+    assert!(c_exec.has_more);
+    assert_eq!(backend.active_cursor_count(), 1);
+
+    let exec_g2 = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame(
+                    DbRpcOp::Execute,
+                    631,
+                    6,
+                    2,
+                    Some("SELECT /* SELECT_ZERO */ id"),
+                    None,
+                ),
+            )
+            .expect("unpinned execute g+1"),
+    );
+    assert_eq!(exec_g2.status, 0);
+    assert_eq!(
+        backend.active_cursor_count(),
+        0,
+        "EXECUTE(slot, g+1) on missing slot must retire unpinned paged cursors"
+    );
+
+    let fetch_retired_exec = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame_with_chunk_rows(
+                    DbRpcOp::FetchChunk,
+                    630,
+                    6,
+                    1,
+                    None,
+                    None,
+                    None,
+                    2,
+                ),
+            )
+            .expect("fetch cursor retired by unpinned execute g+1"),
+    );
+    assert_eq!(fetch_retired_exec.status, 1);
+    assert_eq!(fetch_retired_exec.err_class.as_deref(), Some("DataError"));
+
     backend.close_pool(pool_id);
 }
 

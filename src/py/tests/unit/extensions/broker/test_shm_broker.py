@@ -1401,12 +1401,16 @@ def test_broker_host_startup_rejects_worker_timeout_and_cleans_up(monkeypatch: p
     host = BrokerHost(
         BrokerConfig(pool_size=1, max_overflow=0, socket_path="/tmp/vtb-never-bound.sock", attach_secret="s")
     )
-    wait_timeouts: list[float | None] = []
+    wait_entered = threading.Event()
+    wait_release = threading.Event()
+    wait_timeouts: list[float] = []
     discovery_called = False
     attach_server_created = False
 
-    def _fake_wait(timeout: float | None = None) -> bool:
+    def _fake_wait(_ready_evt: threading.Event, timeout: float = 5.0) -> bool:
         wait_timeouts.append(timeout)
+        wait_entered.set()
+        wait_release.wait(timeout=2.0)
         return False
 
     def _fake_discover() -> tuple[int, ...]:
@@ -1419,18 +1423,38 @@ def test_broker_host_startup_rejects_worker_timeout_and_cleans_up(monkeypatch: p
         attach_server_created = True
         raise AssertionError("attach server must not be created after executor timeout")
 
-    monkeypatch.setattr(host._executor._ready, "wait", _fake_wait)
+    monkeypatch.setattr(host._executor, "_wait_ready", _fake_wait)
     monkeypatch.setattr(
         "vertebra.extensions.broker.host.BrokerEngineDiscovery.register_installed",
         staticmethod(_fake_discover),
     )
     monkeypatch.setattr("vertebra.extensions.broker.host.BrokerAttachServer", _fake_attach_server)
 
-    with pytest.raises(BrokerAttachError, match="ready"):
-        host.start()
+    start_errors: list[BaseException] = []
+
+    def _run_start() -> None:
+        try:
+            host.start()
+        except BaseException as exc:  # noqa: BLE001
+            start_errors.append(exc)
+
+    starter = threading.Thread(target=_run_start, daemon=True)
+    starter.start()
+    assert wait_entered.wait(timeout=2.0)
+
+    status_while_waiting = host.status()
+    assert status_while_waiting["started"] is False
+    wait_release.set()
+    starter.join(timeout=2.0)
+    assert not starter.is_alive()
+    assert len(start_errors) == 1
+    assert isinstance(start_errors[0], BrokerAttachError)
+    assert "ready" in str(start_errors[0])
 
     assert wait_timeouts == [5.0]
     assert host.started is False
+    assert host.owning_thread_id is None
+    assert host._executor._thread is None
     assert discovery_called is False
     assert attach_server_created is False
 
@@ -1438,6 +1462,33 @@ def test_broker_host_startup_rejects_worker_timeout_and_cleans_up(monkeypatch: p
     report2 = host.stop(timeout=1.0)
     assert report1.completed is True
     assert report2.completed is True
+
+    attach_fail_host = BrokerHost(
+        BrokerConfig(pool_size=1, max_overflow=0, socket_path="/tmp/vtb-fail-attach.sock", attach_secret="s")
+    )
+    attach_stop_calls: list[bool] = []
+
+    class _FailingAttachServer:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        def start(self) -> None:
+            raise BrokerAttachError("mock attach bind failure")
+
+        def stop(self) -> None:
+            attach_stop_calls.append(True)
+
+    monkeypatch.setattr("vertebra.extensions.broker.host.BrokerAttachServer", _FailingAttachServer)
+    try:
+        with pytest.raises(BrokerAttachError, match="mock attach bind failure"):
+            attach_fail_host.start()
+        assert attach_stop_calls == [True]
+        assert attach_fail_host.started is False
+        assert attach_fail_host._attach_server is None
+        assert attach_fail_host.owning_thread_id is None
+        assert attach_fail_host._executor._thread is None
+    finally:
+        attach_fail_host.stop(timeout=1.0)
 
 
 def test_broker_host_recovery_counters_fencing_and_sanitization(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1558,13 +1609,19 @@ def test_sqlite_broker_v2_named_params_transaction_and_arrow_streaming() -> None
             lease=lease,
         )
         assert sel.rowcount == 1
-        if sel.rows is not None:
-            assert sel.rows == (("keep", 10),)
-        else:
-            assert sel.arrow_shm is not None
-            from vertebra.extensions.broker._stream import _release_arrow_shm
-
-            _release_arrow_shm(sel.arrow_shm)
+        assert _extract_broker_rows(sel) == (("keep", 10),)
+        close_sel = _exec_broker_rpc(
+            3,
+            pool_id,
+            DBRPCRequest(
+                version=DBRPC_VERSION,
+                op=int(DBRPCOp.CLOSE),
+                request_id=sel.request_id,
+                lease_slot=lease.slot_index,
+                lease_generation=lease.generation,
+            ),
+        )
+        assert close_sel.status == 0
 
         stream = transport.stream_dbrpc(
             3,
@@ -1573,10 +1630,48 @@ def test_sqlite_broker_v2_named_params_transaction_and_arrow_streaming() -> None
             lease=lease,
             chunk_size=2,
         )
-        pages = list(stream)
-        assert len(pages) >= 1
-        assert pages[-1].has_more is False
+        decoded_pages: list[list[tuple[Any, ...]]] = []
+        last_has_more: bool | None = None
+        for page in stream:
+            decoded_pages.append(list(_extract_broker_rows(page)))
+            last_has_more = page.has_more
+        assert decoded_pages == [[(1,), (2,)], [(3,), (4,)], [(5,)]]
+        assert last_has_more is False
         stream.close()
+
+        bad_req = DBRPCRequest(
+            version=DBRPC_VERSION,
+            op=int(DBRPCOp.EXECUTE),
+            request_id=999,
+            lease_slot=lease.slot_index,
+            lease_generation=lease.generation,
+            sql="INSERT INTO kv (k, v) VALUES ('mutated', 99)",
+        )
+        mutated_frame = bytearray(encode_dbrpc_request(bad_req))
+        mutated_frame[11:15] = struct.pack("<I", lease.slot_index + 7)
+        with pytest.raises(RuntimeError):
+            BrokerEngineRegistry.execute(3, pool_id, bytes(mutated_frame))
+
+        verify = transport.execute_dbrpc(
+            3,
+            pool_id,
+            DBRPCOp.EXECUTE,
+            sql="SELECT k, v FROM kv ORDER BY k",
+            lease=lease,
+        )
+        assert _extract_broker_rows(verify) == (("keep", 10),)
+        close_verify = _exec_broker_rpc(
+            3,
+            pool_id,
+            DBRPCRequest(
+                version=DBRPC_VERSION,
+                op=int(DBRPCOp.CLOSE),
+                request_id=verify.request_id,
+                lease_slot=lease.slot_index,
+                lease_generation=lease.generation,
+            ),
+        )
+        assert close_verify.status == 0
     finally:
         lease.release()
         transport.close()

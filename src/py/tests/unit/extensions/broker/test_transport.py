@@ -1152,6 +1152,7 @@ async def test_broker_plugin_and_zpages_plugin_order_independent_composition(bro
     assert app.dependency_context.solve_sync(SyncBrokerTransport) is broker_plugin.transport
     assert app.dependency_context.solve_sync(ZPagesRegistry) is zpages_plugin.registry
 
+    assert isinstance(broker_plugin.transport, SyncBrokerTransport)
     lease = broker_plugin.transport.acquire(worker_id=91001, partition=broker_plugin.partition_id)
     try:
         brokerz_status, brokerz_raw = zpages_plugin.registry.handle_zpage("/brokerz")
@@ -1444,6 +1445,7 @@ async def test_sync_and_async_broker_transport_close_cleanup_and_idempotency() -
     assert "async-sess" in async_transport._pinned_sessions
 
     waiter_task = asyncio.create_task(async_transport.acquire(worker_id=95010, timeout_ms=5000))
+    has_waiter = False
     for _ in range(100):
         with async_transport._waiter_lock:
             has_waiter = any(
@@ -1697,6 +1699,13 @@ async def test_execute_dbrpc_named_params_typed_errors_and_dialect_validation(
         assert captured[1].params == (10, 20)
         assert captured[1].named_params is None
 
+        await settle(
+            mode,
+            transport.execute_dbrpc(3, 1, DBRPCOp.EXECUTE, sql="SELECT 1", params={}, lease=lease),
+        )
+        assert captured[2].params is None
+        assert captured[2].named_params == {}
+
         for bad_tag in (7, 8, 9, 0, -1, True):
             before_count = len(captured)
             with pytest.raises(NotSupportedError):
@@ -1935,6 +1944,30 @@ async def test_async_partition_waiters_do_not_cross_wake_and_drain_on_close() ->
         acquired_b1 = await asyncio.wait_for(waiter_b1, timeout=0.5)
         assert acquired_b1.pool_id == part_b
         await acquired_b1.release()
+
+        lease_a2 = await transport.acquire(worker_id=43006, partition=part_a)
+        lease_b2 = await transport.acquire(worker_id=43007, partition=part_b)
+        global_waiter = asyncio.create_task(transport.acquire(worker_id=43008, timeout_ms=500))
+        await asyncio.sleep(0.02)
+        assert global_waiter.done() is False
+
+        await lease_a2.release()
+        acquired_global = await asyncio.wait_for(global_waiter, timeout=0.5)
+        assert acquired_global.slot_index == lease_a2.slot_index
+
+        blocked_part_a = asyncio.create_task(transport.acquire(worker_id=43009, partition=part_a, timeout_ms=5000))
+        blocked_global = asyncio.create_task(transport.acquire(worker_id=43010, timeout_ms=5000))
+        await asyncio.sleep(0.02)
+        assert blocked_part_a.done() is False
+        assert blocked_global.done() is False
+
+        await asyncio.wait_for(transport.aclose(), timeout=1.0)
+        assert transport._waiter_queues == {}
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(blocked_part_a, timeout=0.5)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(blocked_global, timeout=0.5)
+        _ = lease_b2
     finally:
         await transport.aclose()
 

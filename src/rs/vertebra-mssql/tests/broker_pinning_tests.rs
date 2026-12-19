@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,8 +12,9 @@ use tokio::sync::Notify;
 use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_db::BrokerPoolBackend;
 use vertebra_db::dbrpc_test_codec::{
-    BrokerContractOptions, assert_broker_tx_pinning_contract, assert_broker_v2_wire_contract,
-    decode_response, decode_response_status, encode_request_frame,
+    BrokerContractOptions, assert_broker_concurrent_slot_pinning_and_begin_race,
+    assert_broker_higher_gen_eviction_contract, assert_broker_tx_pinning_contract,
+    assert_broker_v2_wire_contract, decode_response, decode_response_status, encode_request_frame,
 };
 
 const PKT_SQL_BATCH: u8 = 0x01;
@@ -281,6 +283,14 @@ impl MockMssqlServer {
                                         }
                                         PKT_RPC => {
                                             let search = decode_utf16le_search_text(&payload);
+                                            if search.contains("DROP_CONN") {
+                                                events_conn
+                                                    .lock()
+                                                    .unwrap()
+                                                    .push((conn_id, "R:DROP_CONN".to_string()));
+                                                drop(stream);
+                                                break;
+                                            }
                                             if search.contains("SLOW_QUERY") {
                                                 events_conn
                                                     .lock()
@@ -326,7 +336,13 @@ impl MockMssqlServer {
                                                 }
                                                 continue;
                                             }
-                                            let label = if search.contains("INSERT INTO items VALUES (1)") {
+                                            let label = if search.contains("SELECT 42") {
+                                                "R:SELECT 42"
+                                            } else if search.contains("SELECT 99") {
+                                                "R:SELECT 99"
+                                            } else if search.contains("SELECT 7") {
+                                                "R:SELECT 7"
+                                            } else if search.contains("INSERT INTO items VALUES (1)") {
                                                 "R:INSERT INTO items VALUES (1)"
                                             } else if search.contains("SELECT 1") {
                                                 "R:SELECT 1"
@@ -479,6 +495,114 @@ fn mssql_broker_v2_wire_and_tx_pinning_contract() {
         assert_eq!(commit_ev.0, begin_ev.0);
     }
 
+    // Verify higher-gen eviction issues server-side TM:ROLLBACK.
+    let ev_before_evict = srv.events.lock().unwrap().len();
+    assert_broker_higher_gen_eviction_contract(&backend, pool_id, 0, 6, &opts);
+    {
+        let ev = srv.events.lock().unwrap();
+        assert!(
+            ev[ev_before_evict..]
+                .iter()
+                .any(|(_, s)| s == "TM:ROLLBACK"),
+            "expected server-side TM:ROLLBACK during higher-gen eviction"
+        );
+    }
+
+    // Verify barrier-synchronized concurrent slots pin distinct TDS sessions + Begin race.
+    let conc_ev_start = srv.events.lock().unwrap().len();
+    assert_broker_concurrent_slot_pinning_and_begin_race(&backend, pool_id, 2, 3, 4, &opts);
+    {
+        let ev = srv.events.lock().unwrap();
+        let distinct_cids: BTreeMap<usize, usize> = ev[conc_ev_start..]
+            .iter()
+            .filter(|(_, s)| s == "TM:BEGIN")
+            .fold(BTreeMap::new(), |mut acc, (cid, _)| {
+                *acc.entry(*cid).or_insert(0) += 1;
+                acc
+            });
+        assert!(
+            distinct_cids.len() >= 2,
+            "concurrent slots must pin distinct TDS sessions"
+        );
+    }
+
+    backend.close_pool(pool_id);
+}
+
+#[test]
+fn mssql_broker_evicts_broken_sessions_and_shares_clone_state() {
+    let srv = MockMssqlServer::start();
+    let backend = MssqlBrokerBackend::new_capsule_backend();
+    let backend_clone = backend.clone();
+    let dsn = format!(
+        "mssql://sa:Secret123!@{}:{}/tempdb?encrypt=disabled",
+        srv.addr.ip(),
+        srv.addr.port()
+    );
+    let pool_id = backend.open_pool(&dsn, 1).expect("open 1-session pool");
+
+    let begin1 = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Begin, 400, 0, 1, None, None),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&begin1), (0, None));
+
+    let broken_exec = backend_clone
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Execute, 401, 0, 1, Some("SELECT DROP_CONN"), None),
+        )
+        .unwrap();
+    assert_ne!(decode_response_status(&broken_exec).0, 0);
+
+    // Broken session must be evicted and its semaphore permit returned so gen=2 acquires a fresh session.
+    let begin2 = backend_clone
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Begin, 402, 0, 2, None, None),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&begin2), (0, None));
+
+    let ok_exec = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Execute, 403, 0, 2, Some("SELECT 7"), None),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&ok_exec), (0, None));
+
+    let commit2 = backend_clone
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Commit, 404, 0, 2, None, None),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&commit2), (0, None));
+
+    {
+        let ev = srv.events.lock().unwrap();
+        let drop_cid = ev
+            .iter()
+            .find(|(_, s)| s == "R:DROP_CONN")
+            .map(|(cid, _)| *cid)
+            .expect("DROP_CONN logged");
+        let fresh_cid = ev
+            .iter()
+            .find(|(_, s)| s == "R:SELECT 7")
+            .map(|(cid, _)| *cid)
+            .expect("SELECT 7 logged");
+        let begin_cids: BTreeSet<usize> = ev
+            .iter()
+            .filter(|(_, s)| s == "TM:BEGIN")
+            .map(|(cid, _)| *cid)
+            .collect();
+        assert_ne!(drop_cid, fresh_cid, "broken session must not be reused");
+        assert_eq!(begin_cids.len(), 2);
+    }
+
     backend.close_pool(pool_id);
 }
 
@@ -541,6 +665,16 @@ fn mssql_broker_cancel_isolates_per_slot_and_fences_stale() {
             .unwrap_or_default()
             .contains("stale lease generation")
     );
+    assert_eq!(
+        srv.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, s)| s == "ATTENTION")
+            .count(),
+        0,
+        "stale Cancel must not send TDS ATTENTION"
+    );
 
     let cancel_slot0 = backend
         .execute(
@@ -551,11 +685,175 @@ fn mssql_broker_cancel_isolates_per_slot_and_fences_stale() {
     assert_eq!(decode_response_status(&cancel_slot0), (0, None));
 
     let resp_a = handle_a.join().expect("slot 0 thread join");
-    assert_ne!(decode_response_status(&resp_a).0, 0);
+    let (status_a, msg_a) = decode_response_status(&resp_a);
+    assert_ne!(status_a, 0, "slot 0 query must fail after targeted Cancel");
+    assert!(
+        msg_a.unwrap_or_default().to_lowercase().contains("cancel"),
+        "slot 0 error should indicate cancellation"
+    );
     assert!(!handle_b.is_finished());
     srv.release_slow.notify_waiters();
 
     let resp_b = handle_b.join().expect("slot 1 thread join");
     assert_eq!(decode_response_status(&resp_b), (0, None));
+
+    let commit_b = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Commit, 506, 1, 2, None, None),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&commit_b), (0, None));
+    {
+        let ev = srv.events.lock().unwrap();
+        let attn_cids: Vec<usize> = ev
+            .iter()
+            .filter(|(_, s)| s == "ATTENTION")
+            .map(|(cid, _)| *cid)
+            .collect();
+        assert_eq!(attn_cids.len(), 1);
+        let commit_cid = ev
+            .iter()
+            .find(|(_, s)| s == "TM:COMMIT")
+            .map(|(cid, _)| *cid)
+            .expect("slot 1 TM:COMMIT logged");
+        assert_ne!(attn_cids[0], commit_cid);
+    }
+
+    let rb_slot0 = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Rollback, 507, 0, 2, None, None),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&rb_slot0), (0, None));
+
+    // Malformed savepoint names with higher generation must be rejected before evicting active pin.
+    let begin_sp = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Begin, 510, 2, 1, None, None),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&begin_sp), (0, None));
+    for (req_id, op) in [
+        (511, DbRpcOp::Savepoint),
+        (512, DbRpcOp::RollbackToSavepoint),
+    ] {
+        let bad = decode_response(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(op, req_id, 2, 99, None, Some("bad; DROP TABLE x")),
+                )
+                .unwrap(),
+        );
+        assert_eq!(bad.status, 1);
+        assert_eq!(bad.err_class.as_deref(), Some("ProgrammingError"));
+        assert!(
+            bad.err_msg
+                .as_deref()
+                .unwrap_or("")
+                .contains("invalid savepoint name")
+        );
+    }
+    let commit_sp = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Commit, 513, 2, 1, None, None),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&commit_sp), (0, None));
+
+    backend.close_pool(pool_id);
+}
+
+#[test]
+fn mssql_concurrent_unpinned_slot_cancels_do_not_overwrite() {
+    let srv = MockMssqlServer::start();
+    let backend = MssqlBrokerBackend::new_capsule_backend();
+    let dsn = format!(
+        "mssql://sa:Pass123!@127.0.0.1:{}/master?encrypt=false&trust_server_certificate=true",
+        srv.addr.port()
+    );
+    let pool_id = backend.open_pool(&dsn, 4).expect("open pool");
+
+    // Two concurrent unpinned Execute calls on the same (slot=3, gen=1) must BOTH retain cancel
+    // handles and BOTH receive TDS ATTENTION when Cancel(slot=3, gen=1) arrives.
+    let (res_a, res_b) = std::thread::scope(|scope| {
+        let be1 = &backend;
+        let h1 = scope.spawn(move || {
+            let resp = be1
+                .execute(
+                    pool_id,
+                    &encode_request_frame(
+                        DbRpcOp::Execute,
+                        610,
+                        3,
+                        1,
+                        Some("SELECT 1 /* SLOW_QUERY */"),
+                        None,
+                    ),
+                )
+                .unwrap();
+            decode_response_status(&resp)
+        });
+        let be2 = &backend;
+        let h2 = scope.spawn(move || {
+            let resp = be2
+                .execute(
+                    pool_id,
+                    &encode_request_frame(
+                        DbRpcOp::Execute,
+                        611,
+                        3,
+                        1,
+                        Some("SELECT 1 /* SLOW_QUERY */"),
+                        None,
+                    ),
+                )
+                .unwrap();
+            decode_response_status(&resp)
+        });
+
+        for _ in 0..200 {
+            if srv.slow_entered.load(Ordering::Acquire) >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            srv.slow_entered.load(Ordering::Acquire),
+            2,
+            "both concurrent unpinned queries must be in flight"
+        );
+
+        let cancel_resp = backend
+            .execute(
+                pool_id,
+                &encode_request_frame(DbRpcOp::Cancel, 612, 3, 1, None, None),
+            )
+            .unwrap();
+        assert_eq!(decode_response_status(&cancel_resp), (0, None));
+
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
+
+    assert_ne!(res_a.0, 0, "first concurrent query must be cancelled");
+    assert_ne!(res_b.0, 0, "second concurrent query must be cancelled");
+    {
+        let ev = srv.events.lock().unwrap();
+        let attn_cids: BTreeSet<usize> = ev
+            .iter()
+            .filter(|(_, s)| s == "ATTENTION")
+            .map(|(cid, _)| *cid)
+            .collect();
+        assert_eq!(
+            attn_cids.len(),
+            2,
+            "both concurrent unpinned connections on slot=3 must receive TDS ATTENTION"
+        );
+    }
+
     backend.close_pool(pool_id);
 }

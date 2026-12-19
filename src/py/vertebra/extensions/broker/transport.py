@@ -878,7 +878,7 @@ class _BaseBrokerTransport:
         req_id = request_id if request_id is not None else self._next_request_id()
         if isinstance(params, dict):
             resolved_params: tuple[Any, ...] | None = None
-            resolved_named_params: dict[str, Any] | None = dict(params) if params else None
+            resolved_named_params: dict[str, Any] | None = dict(params)
         else:
             resolved_params = tuple(params) or None
             resolved_named_params = None

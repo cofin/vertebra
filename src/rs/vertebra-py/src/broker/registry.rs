@@ -111,8 +111,10 @@ impl BrokerEngineRegistry {
                     frame,
                     |slice| Python::attach(|py| PyBytes::new(py, slice).unbind()),
                     |err_bytes| {
-                        Python::attach(|py| {
-                            String::from_utf8_lossy(err_bytes.as_bytes(py)).into_owned()
+                        Python::attach(move |py| {
+                            let msg = String::from_utf8_lossy(err_bytes.as_bytes(py)).into_owned();
+                            drop(err_bytes);
+                            msg
                         })
                     },
                 )

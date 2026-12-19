@@ -848,6 +848,236 @@ pub fn assert_broker_tx_pinning_contract<B: crate::BrokerPoolBackend>(
     );
 }
 
+/// Shared DBRPC v2 higher-generation eviction assertions runnable against any
+/// [`crate::BrokerPoolBackend`].
+#[cfg(feature = "broker")]
+pub fn assert_broker_higher_gen_eviction_contract<B: crate::BrokerPoolBackend>(
+    backend: &B,
+    pool_id: u64,
+    slot: u32,
+    start_gen: u64,
+    opts: &BrokerContractOptions,
+) {
+    struct EvictionCase<'a> {
+        base_req: u64,
+        stale_gen: u64,
+        newer_gen: u64,
+        op: DbRpcOp,
+        savepoint: Option<&'a str>,
+        expected: &'a str,
+    }
+
+    let mut cases = vec![EvictionCase {
+        base_req: 8110,
+        stale_gen: start_gen,
+        newer_gen: start_gen + 1,
+        op: DbRpcOp::Commit,
+        savepoint: None,
+        expected: "cannot COMMIT: no transaction is in progress for lease generation",
+    }];
+    if opts.supports_savepoints {
+        cases.push(EvictionCase {
+            base_req: 8120,
+            stale_gen: start_gen + 2,
+            newer_gen: start_gen + 3,
+            op: DbRpcOp::Savepoint,
+            savepoint: Some("sp_newer"),
+            expected: "cannot SAVEPOINT: no transaction is in progress for lease generation",
+        });
+        cases.push(EvictionCase {
+            base_req: 8130,
+            stale_gen: start_gen + 4,
+            newer_gen: start_gen + 5,
+            op: DbRpcOp::RollbackToSavepoint,
+            savepoint: Some("sp_newer"),
+            expected: "cannot ROLLBACK TO SAVEPOINT: no transaction is in progress for lease generation",
+        });
+    }
+
+    for EvictionCase {
+        base_req,
+        stale_gen,
+        newer_gen,
+        op,
+        savepoint: sp,
+        expected,
+    } in cases
+    {
+        let b = decode_response(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Begin, base_req, slot, stale_gen, None, None),
+                )
+                .expect("begin stale_gen"),
+        );
+        assert_eq!(b.status, 0, "Begin gen={stale_gen} failed: {:?}", b.err_msg);
+
+        let newer = decode_response(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(op, base_req + 1, slot, newer_gen, None, sp),
+                )
+                .expect("newer gen eviction op"),
+        );
+        assert_eq!(newer.status, 1, "newer {op:?} must report missing tx");
+        assert!(
+            newer.err_msg.as_deref().unwrap_or("").contains(expected),
+            "expected {expected:?} for {op:?}(gen={newer_gen}), got {:?}",
+            newer.err_msg
+        );
+        let cls = newer.err_class.as_deref().unwrap_or("");
+        assert!(
+            CANONICAL_ERROR_CLASSES.contains(&cls),
+            "expected canonical error class, got {cls:?}"
+        );
+
+        let stale_commit = decode_response(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(
+                        DbRpcOp::Commit,
+                        base_req + 2,
+                        slot,
+                        stale_gen,
+                        None,
+                        None,
+                    ),
+                )
+                .expect("stale commit after eviction"),
+        );
+        assert_eq!(stale_commit.status, 1);
+        assert!(
+            stale_commit
+                .err_msg
+                .as_deref()
+                .unwrap_or("")
+                .contains("stale lease generation"),
+            "evicted stale gen={stale_gen} must remain fenced, got {:?}",
+            stale_commit.err_msg
+        );
+
+        let newer_idle_commit = decode_response(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(
+                        DbRpcOp::Commit,
+                        base_req + 3,
+                        slot,
+                        newer_gen,
+                        None,
+                        None,
+                    ),
+                )
+                .expect("idle commit on newer gen"),
+        );
+        assert_eq!(newer_idle_commit.status, 1);
+        assert!(
+            newer_idle_commit
+                .err_msg
+                .as_deref()
+                .unwrap_or("")
+                .contains("cannot COMMIT: no transaction")
+        );
+    }
+}
+
+/// Shared barrier-synchronized concurrent multi-slot pinning and same-slot generation `Begin`
+/// race assertions runnable against any multi-connection [`crate::BrokerPoolBackend`].
+#[cfg(feature = "broker")]
+pub fn assert_broker_concurrent_slot_pinning_and_begin_race<B: crate::BrokerPoolBackend + Sync>(
+    backend: &B,
+    pool_id: u64,
+    slot_a: u32,
+    slot_b: u32,
+    race_slot: u32,
+    opts: &BrokerContractOptions,
+) {
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for slot in [slot_a, slot_b] {
+            let barrier_ref = &barrier;
+            scope.spawn(move || {
+                let req_base = 8200 + u64::from(slot) * 10;
+                barrier_ref.wait();
+                let b = backend
+                    .execute(
+                        pool_id,
+                        &encode_request_frame(DbRpcOp::Begin, req_base, slot, 1, None, None),
+                    )
+                    .expect("concurrent begin");
+                assert_eq!(decode_response_status(&b), (0, None));
+                barrier_ref.wait();
+                let e = backend
+                    .execute(
+                        pool_id,
+                        &encode_request_frame(
+                            DbRpcOp::Execute,
+                            req_base + 1,
+                            slot,
+                            1,
+                            Some(opts.probe_sql),
+                            None,
+                        ),
+                    )
+                    .expect("concurrent execute");
+                assert_eq!(decode_response_status(&e), (0, None));
+                barrier_ref.wait();
+                let c = backend
+                    .execute(
+                        pool_id,
+                        &encode_request_frame(DbRpcOp::Commit, req_base + 2, slot, 1, None, None),
+                    )
+                    .expect("concurrent commit");
+                assert_eq!(decode_response_status(&c), (0, None));
+            });
+        }
+    });
+
+    let race_barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let b1 = &race_barrier;
+        scope.spawn(move || {
+            b1.wait();
+            let _ = backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Begin, 8300, race_slot, 10, None, None),
+                )
+                .expect("race begin gen=10");
+        });
+        let b2 = &race_barrier;
+        scope.spawn(move || {
+            b2.wait();
+            let resp = backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Begin, 8301, race_slot, 11, None, None),
+                )
+                .expect("race begin gen=11");
+            assert_eq!(decode_response_status(&resp), (0, None));
+        });
+    });
+
+    let commit_gen10 = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Commit, 8302, race_slot, 10, None, None),
+        )
+        .expect("stale commit gen=10");
+    assert_ne!(decode_response_status(&commit_gen10).0, 0);
+    let commit_gen11 = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Commit, 8303, race_slot, 11, None, None),
+        )
+        .expect("commit gen=11");
+    assert_eq!(decode_response_status(&commit_gen11), (0, None));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

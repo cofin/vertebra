@@ -25,6 +25,7 @@ from vertebra.extensions.broker.dbrpc import (
     decode_dbrpc_request,
     encode_dbrpc_response,
 )
+from vertebra.utils.concurrency import SyncPool
 
 
 def _ok_frame(
@@ -334,16 +335,151 @@ async def test_async_stream_inflight_cancellation_retains_quarantine_and_release
 
         assert unlinked_regions == ["/vtb-late-arrow-region"]
         assert cancel_count == 1
-        assert close_count == 0
+        assert close_count == 1
 
         await stream.cancel()
         await stream.aclose()
         assert cancel_count == 1
-        assert close_count == 0
+        assert close_count == 1
 
         with pytest.raises(LeaseQuarantinedError):
             await anext(stream)
 
         await transport.dispose_quarantined(lease)
+    finally:
+        await transport.close()
+
+
+async def test_async_stream_late_row_cursor_before_lock_handoff_and_chunk_iter_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify late Postgres row cursors, pre-lock completions, and chunk_iter cancellation all release resources."""
+    entered = threading.Event()
+    release_barrier = threading.Event()
+    worker_finished = threading.Event()
+    close_calls: list[int] = []
+    unlinked_regions: list[str] = []
+
+    def _fake_unlink(name: str) -> None:
+        unlinked_regions.append(name)
+
+    def _pg_row_cursor_execute(dialect_tag: int, engine_pool_id: int, frame: bytes) -> bytes:
+        hdr, _ = decode_dbrpc_request(frame)
+        if hdr.op == int(DBRPCOp.CANCEL):
+            return _ok_frame(hdr.request_id, has_more=False)
+        if hdr.op == int(DBRPCOp.CLOSE):
+            close_calls.append(hdr.request_id)
+            return _ok_frame(hdr.request_id, has_more=False)
+        entered.set()
+        assert release_barrier.wait(timeout=5.0)
+        try:
+            return _ok_frame(hdr.request_id, rows=((1,), (2,)), rowcount=2, has_more=True)
+        finally:
+            worker_finished.set()
+
+    fake_pg_reg = SimpleNamespace(execute=_pg_row_cursor_execute)
+    monkeypatch.setattr(broker_transport_mod, "BrokerEngineRegistry", fake_pg_reg)
+    monkeypatch.setattr(broker_stream_mod, "BrokerEngineRegistry", fake_pg_reg)
+    monkeypatch.setattr(broker_stream_mod, "_release_arrow_shm", _fake_unlink)
+
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=100))
+    lease_after = await transport.acquire(worker_id=41010)
+    try:
+        pg_stream = transport.stream_dbrpc(1, 7, "SELECT id FROM items", lease=lease_after, chunk_size=2)
+        consumer = asyncio.create_task(anext(pg_stream))
+        while not entered.is_set():
+            await asyncio.sleep(0.005)
+        consumer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        assert close_calls == []
+
+        release_barrier.set()
+        assert worker_finished.wait(timeout=5.0)
+        await asyncio.sleep(0.02)
+        assert close_calls == [pg_stream._request_id]
+        assert unlinked_regions == []
+        await transport.dispose_quarantined(lease_after)
+
+        before_lock_closes: list[int] = []
+
+        def _immediate_arrow_execute(dialect_tag: int, engine_pool_id: int, frame: bytes) -> bytes:
+            hdr, _ = decode_dbrpc_request(frame)
+            if hdr.op == int(DBRPCOp.CLOSE):
+                before_lock_closes.append(hdr.request_id)
+                return _ok_frame(hdr.request_id, has_more=False)
+            if hdr.op == int(DBRPCOp.CANCEL):
+                return _ok_frame(hdr.request_id, has_more=False)
+            return _ok_frame(
+                hdr.request_id,
+                arrow_shm="/vtb-before-lock-arrow",
+                rowcount=4,
+                has_more=True,
+            )
+
+        fake_arrow_reg = SimpleNamespace(execute=_immediate_arrow_execute)
+        monkeypatch.setattr(broker_transport_mod, "BrokerEngineRegistry", fake_arrow_reg)
+        monkeypatch.setattr(broker_stream_mod, "BrokerEngineRegistry", fake_arrow_reg)
+
+        real_pool = SyncPool.default()
+        injected_cancel = False
+
+        class _CancelAfterCompletePool:
+            async def submit_async(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+                nonlocal injected_cancel
+                result = await real_pool.submit_async(fn, *args, **kwargs)
+                if not injected_cancel and getattr(fn, "__name__", "") == "_execute_next_dbrpc_guarded":
+                    injected_cancel = True
+                    raise asyncio.CancelledError
+                return result
+
+        proxy_pool = _CancelAfterCompletePool()
+        monkeypatch.setattr(broker_stream_mod, "SyncPool", SimpleNamespace(default=lambda: proxy_pool))
+        lease_before = await transport.acquire(worker_id=41011)
+        arrow_stream = transport.stream_dbrpc(3, 9, "SELECT x", lease=lease_before, chunk_size=2)
+        with pytest.raises(asyncio.CancelledError):
+            await anext(arrow_stream)
+        assert lease_before.quarantined is True
+        assert before_lock_closes == [arrow_stream._request_id]
+        assert unlinked_regions == ["/vtb-before-lock-arrow"]
+        assert arrow_stream._pending_late_resp is None
+        await transport.dispose_quarantined(lease_before)
+
+        monkeypatch.setattr(broker_stream_mod, "SyncPool", SyncPool)
+        chunk_entered = threading.Event()
+        chunk_release = threading.Event()
+        chunk_closed = threading.Event()
+
+        class _ClosableBlockingChunkIter:
+            def __iter__(self) -> _ClosableBlockingChunkIter:
+                return self
+
+            def __next__(self) -> str:
+                chunk_entered.set()
+                chunk_release.wait(timeout=5.0)
+                return "/vtb-chunk-after-cancel"
+
+            def close(self) -> None:
+                chunk_closed.set()
+                raise RuntimeError("close error logged via debug")
+
+        lease_chunk = await transport.acquire(worker_id=41012)
+        chunk_stream = transport.stream_dbrpc(
+            3,
+            None,
+            lease=lease_chunk,
+            chunk_source=_ClosableBlockingChunkIter(),
+        )
+        chunk_task = asyncio.create_task(anext(chunk_stream))
+        while not chunk_entered.is_set():
+            await asyncio.sleep(0.005)
+        chunk_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await chunk_task
+        chunk_release.set()
+        assert chunk_closed.is_set() is True
+        assert chunk_stream._chunk_iter is None
+        assert lease_chunk.quarantined is True
+        await transport.dispose_quarantined(lease_chunk)
     finally:
         await transport.close()

@@ -426,6 +426,15 @@ impl PostgresBrokerBackend {
         cursors.retain(|&(pid, _, _, _), _| pid != pool_id);
     }
 
+    /// Return the number of active paged row cursors currently retained by this backend.
+    #[must_use]
+    pub fn active_cursor_count(&self) -> usize {
+        self.row_cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
     fn check_not_stale_generation(
         &self,
         pool_id: u64,
@@ -587,6 +596,10 @@ impl PostgresBrokerBackend {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(state) = guard.get_mut(&(pool_id, lease_slot)) else {
+            if lease_generation > 0 {
+                drop(guard);
+                self.retire_cursors_below(pool_id, lease_slot, lease_generation);
+            }
             return Ok(None);
         };
         if lease_generation < state.high_water_gen {
@@ -752,6 +765,8 @@ impl PostgresBrokerBackend {
                         active_cancel: None,
                     },
                 );
+                drop(guard);
+                self.retire_cursors_below(target.pool_id, target.slot, target.generation);
             }
             return PinnedActionLookup::Missing {
                 allow: allow_missing_or_unleased,
@@ -768,6 +783,8 @@ impl PostgresBrokerBackend {
                 if target.generation >= state.high_water_gen && target.generation > 0 {
                     state.high_water_gen = target.generation;
                     state.begin_seq = state.begin_seq.wrapping_add(1);
+                    drop(guard);
+                    self.retire_cursors_below(target.pool_id, target.slot, target.generation);
                 }
                 return PinnedActionLookup::Missing { allow: true };
             }

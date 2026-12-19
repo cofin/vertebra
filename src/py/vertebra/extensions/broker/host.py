@@ -75,6 +75,8 @@ class BrokerHost:
         self._default_dispose: Callable[[ReclaimedLease], None] | None = None
         self._default_disposal_error: Callable[[ReclaimedLease, Exception], None] | None = on_disposal_error
         self._lock = threading.Lock()
+        self._start_lock = threading.Lock()
+        self._stop_gen = 0
         self._started = False
         self._stopped = False
         self._closed_pools = 0
@@ -177,25 +179,49 @@ class BrokerHost:
 
     def start(self) -> None:
         """Start the owning session executor, discover installed engines, and bind UDS attach."""
-        with self._lock:
-            if self._started and not self._stopped:
-                return
-            self._stopped = False
+        with self._start_lock:
+            with self._lock:
+                if self._started and not self._stopped:
+                    return
+                self._stopped = False
+                stop_gen = self._stop_gen
             self._executor.start()
             server: BrokerAttachServer | None = None
             try:
+                with self._lock:
+                    aborted = self._stopped or self._stop_gen != stop_gen
+                if aborted:
+                    self._executor.stop(timeout=1.0)
+                    return
                 BrokerEngineDiscovery.register_installed()
                 server = self._build_attach_server()
                 if server is not None:
                     server.start()
-                    self._attach_server = server
-                self._started = True
+                with self._lock:
+                    if self._stopped or self._stop_gen != stop_gen:
+                        aborted = True
+                    else:
+                        self._attach_server = server
+                        self._started = True
+                        aborted = False
+                if aborted:
+                    if server is not None:
+                        try:
+                            server.stop()
+                        except Exception:
+                            logger.debug("Broker attach server stop during aborted startup failed", exc_info=True)
+                    self._executor.stop(timeout=1.0)
+                    return
             except BaseException:
                 if server is not None:
-                    with contextlib.suppress(Exception):
+                    try:
                         server.stop()
-                self._attach_server = None
-                self._started = False
+                    except Exception:
+                        logger.debug("Broker attach server cleanup after startup failure failed", exc_info=True)
+                with self._lock:
+                    if self._attach_server is server:
+                        self._attach_server = None
+                    self._started = False
                 self._executor.stop(timeout=1.0)
                 raise
 
@@ -365,6 +391,7 @@ class BrokerHost:
             self._attach_server = None
             self._stopped = True
             self._started = False
+            self._stop_gen += 1
 
         if server is not None:
             with contextlib.suppress(Exception):
@@ -653,43 +680,62 @@ class _HostExecutor:
         self._thread: threading.Thread | None = None
         self._thread_id: int | None = None
         self._ready = threading.Event()
+        self._aborted = threading.Event()
         self._lock = threading.Lock()
 
     @property
     def owning_thread_id(self) -> int | None:
         """Return OS thread identifier of the dedicated broker host thread."""
-        return self._thread_id
+        with self._lock:
+            return self._thread_id
+
+    def _wait_ready(self, ready_evt: threading.Event, timeout: float = 5.0) -> bool:
+        return ready_evt.wait(timeout=timeout)
 
     def start(self) -> None:
         """Start the dedicated single-thread executor if not already active."""
         with self._lock:
             if self._thread is not None and self._thread.is_alive() and self._ready.is_set():
                 return
-            self._queue = queue.Queue()
-            self._ready.clear()
-            self._thread_id = None
-            thread = threading.Thread(
-                target=self._run_loop,
-                name="vtb-broker-host",
-                daemon=True,
-            )
-            self._thread = thread
-            thread.start()
-        if not self._ready.wait(timeout=5.0):
+            if self._thread is not None and self._thread.is_alive():
+                thread = self._thread
+                q = self._queue
+                ready_evt = self._ready
+                aborted_evt = self._aborted
+            else:
+                q = queue.Queue()
+                ready_evt = threading.Event()
+                aborted_evt = threading.Event()
+                self._queue = q
+                self._ready = ready_evt
+                self._aborted = aborted_evt
+                self._thread_id = None
+                thread = threading.Thread(
+                    target=self._run_loop,
+                    args=(q, ready_evt, aborted_evt),
+                    name="vtb-broker-host",
+                    daemon=True,
+                )
+                self._thread = thread
+                thread.start()
+        if not self._wait_ready(ready_evt, timeout=5.0):
             with self._lock:
+                aborted_evt.set()
                 if self._thread is thread:
-                    self._queue.put(None)
                     self._thread = None
                     self._thread_id = None
+            q.put(None)
             raise BrokerAttachError("broker host executor failed to become ready within 5.0s")
 
     def submit(self, fn: "Callable[[], Any]", *, timeout: float | None = 10.0) -> Any:
         """Execute ``fn`` synchronously on the owning executor thread."""
         self.start()
+        with self._lock:
+            q = self._queue
         done = threading.Event()
         result_box: list[Any] = []
         error_box: list[BaseException] = []
-        self._queue.put((fn, done, result_box, error_box))
+        q.put((fn, done, result_box, error_box))
         if not done.wait(timeout=timeout):
             raise TimeoutError("broker host executor task timed out")
         if error_box:
@@ -700,28 +746,45 @@ class _HostExecutor:
         """Drain queued work and terminate the owning thread within ``timeout``."""
         with self._lock:
             thread = self._thread
+            q = self._queue
         if thread is None or not thread.is_alive():
-            pending = self._drain_pending_count()
-            self._thread = None
-            self._thread_id = None
+            pending = self._drain_pending_count(q)
+            with self._lock:
+                if self._thread is thread:
+                    self._thread = None
+                    self._thread_id = None
             return True, pending
-        self._queue.put(None)
+        q.put(None)
         thread.join(timeout=max(0.0, timeout))
         if thread.is_alive():
-            pending = 1 + self._drain_pending_count()
+            pending = 1 + self._drain_pending_count(q)
             return False, pending
         with self._lock:
-            self._thread = None
-            self._thread_id = None
+            if self._thread is thread:
+                self._thread = None
+                self._thread_id = None
         return True, 0
 
-    def _run_loop(self) -> None:
-        self._thread_id = threading.get_ident()
-        self._ready.set()
+    def _run_loop(
+        self,
+        q: "queue.Queue[tuple[Callable[[], Any], threading.Event, list[Any], list[BaseException]] | None]",
+        ready_evt: threading.Event,
+        aborted_evt: threading.Event,
+    ) -> None:
+        with self._lock:
+            if aborted_evt.is_set():
+                return
+            self._thread_id = threading.get_ident()
+            ready_evt.set()
         while True:
-            item = self._queue.get()
+            if aborted_evt.is_set():
+                return
+            item = q.get()
             if item is None:
-                self._queue.task_done()
+                q.task_done()
+                break
+            if aborted_evt.is_set():
+                q.task_done()
                 break
             fn, done, result_box, error_box = item
             try:
@@ -731,13 +794,16 @@ class _HostExecutor:
                 error_box.append(exc)
             finally:
                 done.set()
-                self._queue.task_done()
+                q.task_done()
 
-    def _drain_pending_count(self) -> int:
+    @staticmethod
+    def _drain_pending_count(
+        q: "queue.Queue[tuple[Callable[[], Any], threading.Event, list[Any], list[BaseException]] | None]",
+    ) -> int:
         count = 0
         while True:
             try:
-                item = self._queue.get_nowait()
+                item = q.get_nowait()
             except queue.Empty:
                 break
             if item is not None:

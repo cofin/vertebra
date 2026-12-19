@@ -229,7 +229,7 @@ impl DuckDBBrokerBackend {
     }
 
     fn stale_generation_err() -> DuckDBClientError {
-        DuckDBClientError::Transaction(
+        DuckDBClientError::Operational(
             "stale lease generation for active pinned transaction".to_string(),
         )
     }
@@ -340,7 +340,7 @@ impl DuckDBBrokerBackend {
         {
             Self::stale_generation_err()
         } else {
-            DuckDBClientError::Transaction(
+            DuckDBClientError::Operational(
                 "pinned transaction was closed or superseded".to_string(),
             )
         }
@@ -565,7 +565,7 @@ impl DuckDBBrokerBackend {
         let lookup = self.lookup_pinned_action(&target, allow_missing_or_unleased, &control);
         match lookup {
             PinnedActionLookup::Missing { allow: true } => Ok(()),
-            PinnedActionLookup::Missing { allow: false } => Err(DuckDBClientError::Transaction(
+            PinnedActionLookup::Missing { allow: false } => Err(DuckDBClientError::Programming(
                 format!("cannot {op_name}: no transaction is in progress"),
             )),
             PinnedActionLookup::Stale => Err(Self::stale_generation_err()),
@@ -578,7 +578,7 @@ impl DuckDBBrokerBackend {
                 if allow_missing_or_unleased {
                     Ok(())
                 } else {
-                    Err(DuckDBClientError::Transaction(format!(
+                    Err(DuckDBClientError::Programming(format!(
                         "cannot {op_name}: no transaction is in progress for lease generation"
                     )))
                 }
@@ -589,7 +589,7 @@ impl DuckDBBrokerBackend {
                 if allow_missing_or_unleased {
                     Ok(())
                 } else {
-                    Err(DuckDBClientError::Transaction(format!(
+                    Err(DuckDBClientError::Programming(format!(
                         "cannot {op_name}: no transaction is in progress"
                     )))
                 }
@@ -605,7 +605,7 @@ impl DuckDBBrokerBackend {
                     return if allow_missing_or_unleased {
                         Ok(())
                     } else {
-                        Err(DuckDBClientError::Transaction(format!(
+                        Err(DuckDBClientError::Programming(format!(
                             "cannot {op_name}: no transaction is in progress"
                         )))
                     };

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,8 +20,9 @@ use tokio::sync::Notify;
 use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_db::BrokerPoolBackend;
 use vertebra_db::dbrpc_test_codec::{
-    BrokerContractOptions, assert_broker_tx_pinning_contract, assert_broker_v2_wire_contract,
-    decode_response_status, encode_request_frame,
+    BrokerContractOptions, assert_broker_concurrent_slot_pinning_and_begin_race,
+    assert_broker_higher_gen_eviction_contract, assert_broker_tx_pinning_contract,
+    assert_broker_v2_wire_contract, decode_response_status, encode_request_frame,
 };
 
 async fn read_mysql_packet(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
@@ -430,6 +431,168 @@ fn mysql_broker_v2_wire_and_tx_pinning_contract() {
         assert_eq!(commit_ev.0, begin_ev.0);
     }
 
+    // Verify higher-gen eviction issues server-side ROLLBACK.
+    let ev_before_evict = srv.events.lock().unwrap().len();
+    assert_broker_higher_gen_eviction_contract(&backend, pool_id, 0, 6, &opts);
+    {
+        let ev = srv.events.lock().unwrap();
+        assert!(
+            ev[ev_before_evict..].iter().any(|(_, s)| s == "Q:ROLLBACK"),
+            "expected server-side ROLLBACK during higher-gen eviction"
+        );
+    }
+
+    // Verify barrier-synchronized concurrent slots pin distinct backend connections + Begin race.
+    let conc_ev_start = srv.events.lock().unwrap().len();
+    assert_broker_concurrent_slot_pinning_and_begin_race(&backend, pool_id, 2, 3, 4, &opts);
+    {
+        let ev = srv.events.lock().unwrap();
+        let distinct_cids: BTreeMap<usize, usize> = ev[conc_ev_start..]
+            .iter()
+            .filter(|(_, s)| s == "Q:START TRANSACTION")
+            .fold(BTreeMap::new(), |mut acc, (cid, _)| {
+                *acc.entry(*cid).or_insert(0) += 1;
+                acc
+            });
+        assert!(
+            distinct_cids.len() >= 2,
+            "concurrent slots must pin distinct backend connections"
+        );
+    }
+
+    // close_pool drains active pinned transaction cleanly.
+    let b_close = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Begin, 300, 5, 1, None, None),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&b_close), (0, None));
+    let ev_before_close = srv.events.lock().unwrap().len();
+    backend.close_pool(pool_id);
+    {
+        let ev = srv.events.lock().unwrap();
+        assert!(
+            ev[ev_before_close..].iter().any(|(_, s)| s == "Q:ROLLBACK"),
+            "close_pool must roll back active pinned transaction"
+        );
+    }
+}
+
+#[test]
+fn mysql_broker_disconnects_dirty_conn_on_failed_commit_and_rollback() {
+    let srv = MockMySqlServer::start();
+    let backend = MySQLBrokerBackend::new();
+    let dsn = format!(
+        "mysql://root@{}:{}/prod?ssl_mode=disable",
+        srv.addr.ip(),
+        srv.addr.port()
+    );
+    let pool_id = backend.open_pool(&dsn, 1).expect("open pool");
+
+    // 1. Failed COMMIT must disconnect the connection rather than returning it to the pool.
+    let b1 = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Begin, 1, 0, 1, None, None),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&b1), (0, None));
+    let arm_c = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Execute, 2, 0, 1, Some("ARM_FAIL_COMMIT"), None),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&arm_c), (0, None));
+    let failed_commit = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Commit, 3, 0, 1, None, None),
+        )
+        .unwrap();
+    let (fc_status, fc_msg) = decode_response_status(&failed_commit);
+    assert_ne!(fc_status, 0);
+    assert!(fc_msg.unwrap_or_default().contains("mock commit failure"));
+
+    let next_after_commit = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Execute, 4, 0, 0, Some("SELECT 101"), None),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&next_after_commit), (0, None));
+
+    // 2. Failed ROLLBACK must also disconnect the connection rather than returning it to the pool.
+    let b2 = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Begin, 5, 0, 2, None, None),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&b2), (0, None));
+    let arm_rb = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Execute, 6, 0, 2, Some("ARM_FAIL_ROLLBACK"), None),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&arm_rb), (0, None));
+    let failed_rb = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Rollback, 7, 0, 2, None, None),
+        )
+        .unwrap();
+    let (frb_status, frb_msg) = decode_response_status(&failed_rb);
+    assert_ne!(frb_status, 0);
+    assert!(
+        frb_msg
+            .unwrap_or_default()
+            .contains("mock rollback failure")
+    );
+
+    let next_after_rb = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Execute, 8, 0, 0, Some("SELECT 102"), None),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&next_after_rb), (0, None));
+
+    {
+        let ev = srv.events.lock().unwrap();
+        let dirty_commit_cid = ev
+            .iter()
+            .find(|(_, s)| s == "E:ARM_FAIL_COMMIT")
+            .expect("ARM_FAIL_COMMIT logged")
+            .0;
+        let clean_after_commit_cid = ev
+            .iter()
+            .find(|(_, s)| s == "E:SELECT 101")
+            .expect("SELECT 101 logged")
+            .0;
+        assert_ne!(
+            dirty_commit_cid, clean_after_commit_cid,
+            "failed COMMIT connection must be disconnected, not reused"
+        );
+
+        let dirty_rb_cid = ev
+            .iter()
+            .find(|(_, s)| s == "E:ARM_FAIL_ROLLBACK")
+            .expect("ARM_FAIL_ROLLBACK logged")
+            .0;
+        let clean_after_rb_cid = ev
+            .iter()
+            .find(|(_, s)| s == "E:SELECT 102")
+            .expect("SELECT 102 logged")
+            .0;
+        assert_ne!(
+            dirty_rb_cid, clean_after_rb_cid,
+            "failed ROLLBACK connection must be disconnected, not reused"
+        );
+    }
+
     backend.close_pool(pool_id);
 }
 
@@ -497,6 +660,7 @@ fn mysql_broker_cancel_is_per_lease_scoped_and_fences_stale_generations() {
         .unwrap();
     assert_eq!(decode_response_status(&b0_g2), (0, None));
 
+    let ev_before_stale = srv.events.lock().unwrap().len();
     let stale_cancel = backend
         .execute(
             pool_id,
@@ -510,6 +674,15 @@ fn mysql_broker_cancel_is_per_lease_scoped_and_fences_stale_generations() {
             .unwrap_or_default()
             .contains("stale lease generation")
     );
+    {
+        let ev = srv.events.lock().unwrap();
+        assert!(
+            !ev[ev_before_stale..]
+                .iter()
+                .any(|(_, s)| s.starts_with("Q:KILL QUERY ")),
+            "stale Cancel must not issue KILL QUERY"
+        );
+    }
 
     let ev_before_cancel1 = srv.events.lock().unwrap().len();
     let cancel1 = backend
