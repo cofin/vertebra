@@ -12,6 +12,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:bb-learn
+    at: "2026-12-19T01:40:00Z"
+    commit: "d8aee2ad7"
   - by: agent:flow-learn
     at: "2026-12-10T22:36:00Z"
     commit: 045964f1
@@ -89,7 +92,7 @@ sources:
 - `ServerLaunchEnv` resolves `[tool.vertebra]` (`[tool.vtb]` fallback) settings, auto-selects `shm` vs `embedded` topology, and propagates `VERTEBRA_*` and `PYTHONPATH` (`app_dir`) to child processes.
 <!-- truth: end -->
 
-[`vertebra.cli`](../../../../../src/py/vertebra/cli/__init__.py)[^src-cli-init-py] (`[project.scripts] vtb = "vertebra.cli:cli"` in `pyproject.toml`, `@click.version_option(version=__version__, package_name="vertebra-core", prog_name="vertebra")`, and `importlib.metadata.version("vertebra-core")` in [`cli/banner/renderer.py`](../../../../../src/py/vertebra/cli/banner/renderer.py)[^src-cli-banner-renderer-py]) is a `rich-click` command group driving production server execution, HMR development, application inspection (`info`, `routes`, `schema`, `shell`), frontend package management, standalone/onefile and static/Tauri builds, readiness diagnostics, agent protocol inspection and bridging, background task queue management, and third-party CLI plugins.
+[`vertebra.cli`](../../../../../src/py/vertebra/cli/__init__.py)[^src-cli-init-py] (`[project.scripts] vtb = "vertebra:main_cli"` in `pyproject.toml`, which imports `vertebra.cli:cli` and exits with an install hint when `vertebra-server` is missing, `@click.version_option(version=__version__, package_name="vertebra-core", prog_name="vertebra")`, and `importlib.metadata.version("vertebra-core")` in [`cli/banner/renderer.py`](../../../../../src/py/vertebra/cli/banner/renderer.py)[^src-cli-banner-renderer-py]) is a `rich-click` command group driving production server execution, HMR development, application inspection (`info`, `routes`, `schema`, `shell`), frontend package management, standalone/onefile and static/Tauri builds, readiness diagnostics, agent protocol inspection and bridging, background task queue management, and third-party CLI plugins.
 
 ## 1. Command Matrix
 

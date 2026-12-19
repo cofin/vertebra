@@ -2,6 +2,7 @@
 
 ## 2026-12-19
 
+- 2026-12-19 `learn`: Synced the bundle with `main` at `d8aee2ad7`. `knowledge/domains/extensions/alchemy-limitations.md` describes the DuckDB dialect as built on SQLAlchemy `PGDialect` without `duckdb_engine` and links `dialects/duckdb/dialect.py`. `knowledge/domains/framework/cli.md` cites `vtb = "vertebra:main_cli"`. `research/cli-deps-and-package-topology_20261218.md` treats the `anyio` removal as shipped, cites `cli/ai/inspect.py` and `cli/sqlspec.py` in place of removed modules, and stays open for the `rich`, `rich-click`, `pyyaml`, worker import, install path, and package topology decisions.
 - 2026-12-19 `archive`: native-asyncio-and-loops (Native AsyncIO Migration and Universal Event-Loop Auto-Detection) — 10 task(s) closed; removed from specs/
 - 2026-12-19 `review`: Completed independent conformance and quality reviews of `native-asyncio-and-loops` on branch `feat/native-asyncio-and-loops` (base `0f13ddb`); resolved TaskGroup outer cancellation and eager child failure edge cases, MemoryReceiveStream/MemorySendStream waiter cleanup and cancel-vs-send requeue, shield_cleanup same-tick completion and child task-id isolation, SyncPool StopIteration translation and free-threaded WeakKeyDictionary locking, PortalProvider startup error handling, CancelScope cross-thread locking and deadline cleanup, cold-start AnyIO worker-thread resolution in `extensions/web/threadpool.py`, HubStreamBroker `aclose()` flush race, and pytest scope-runner finalizer binding in `conftest.py`.
 
