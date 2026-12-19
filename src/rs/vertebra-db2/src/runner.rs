@@ -155,10 +155,7 @@ pub(crate) fn infer_columns_from_values(values: &[justybase_db2::Db2Value]) -> V
                 justybase_db2::Db2Value::Boolean(_) => crate::codecs::Db2SqlType::Boolean,
                 justybase_db2::Db2Value::Integer(_) => crate::codecs::Db2SqlType::Integer,
                 justybase_db2::Db2Value::Float(_) => crate::codecs::Db2SqlType::Double,
-                justybase_db2::Db2Value::Decimal(_) => crate::codecs::Db2SqlType::Decimal {
-                    precision: 31,
-                    scale: 0,
-                },
+                justybase_db2::Db2Value::Decimal(_) => crate::codecs::Db2SqlType::DecFloat,
                 justybase_db2::Db2Value::Bytes(_) => crate::codecs::Db2SqlType::VarBinary,
                 justybase_db2::Db2Value::Lob(_)
                 | justybase_db2::Db2Value::ProgressiveLobReference { .. } => {

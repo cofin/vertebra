@@ -9,8 +9,9 @@ use std::future::Future;
 use std::sync::Arc;
 
 use arrow_array::builder::{
-    BinaryBuilder, BooleanBuilder, Date32Builder, Float32Builder, Float64Builder, Int16Builder,
-    Int32Builder, Int64Builder, StringBuilder, TimestampMicrosecondBuilder,
+    BinaryBuilder, BooleanBuilder, Date32Builder, Decimal128Builder, Float32Builder,
+    Float64Builder, Int16Builder, Int32Builder, Int64Builder, StringBuilder,
+    TimestampMicrosecondBuilder,
 };
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
@@ -43,6 +44,11 @@ pub enum Db2ColumnBuilder {
     Int64(Int64Builder),
     Float32(Float32Builder),
     Float64(Float64Builder),
+    Decimal128 {
+        builder: Decimal128Builder,
+        precision: u8,
+        scale: i8,
+    },
     Binary(BinaryBuilder),
     Date32(Date32Builder),
     TimestampMicros(TimestampMicrosecondBuilder),
@@ -59,6 +65,7 @@ impl Db2ColumnBuilder {
             Self::Int64(b) => b.append_null(),
             Self::Float32(b) => b.append_null(),
             Self::Float64(b) => b.append_null(),
+            Self::Decimal128 { builder, .. } => builder.append_null(),
             Self::Binary(b) => b.append_null(),
             Self::Date32(b) => b.append_null(),
             Self::TimestampMicros(b) => b.append_null(),
@@ -75,6 +82,16 @@ impl Db2ColumnBuilder {
             Self::Int64(b) => Arc::new(b.finish()),
             Self::Float32(b) => Arc::new(b.finish()),
             Self::Float64(b) => Arc::new(b.finish()),
+            Self::Decimal128 {
+                builder,
+                precision,
+                scale,
+            } => {
+                let arr = builder
+                    .finish()
+                    .with_data_type(DataType::Decimal128(*precision, *scale));
+                Arc::new(arr)
+            }
             Self::Binary(b) => Arc::new(b.finish()),
             Self::Date32(b) => Arc::new(b.finish()),
             Self::TimestampMicros(b) => Arc::new(b.finish()),
@@ -108,6 +125,11 @@ pub fn sql_type_to_arrow(sql_type: Db2SqlType) -> DataType {
         Db2SqlType::Binary | Db2SqlType::VarBinary | Db2SqlType::Blob => DataType::Binary,
         Db2SqlType::Date => DataType::Date32,
         Db2SqlType::Timestamp { .. } => DataType::Timestamp(TimeUnit::Microsecond, None),
+        Db2SqlType::Decimal { precision, scale }
+            if (1..=38).contains(&precision) && scale <= precision =>
+        {
+            DataType::Decimal128(precision, scale as i8)
+        }
         Db2SqlType::Decimal { .. }
         | Db2SqlType::DecFloat
         | Db2SqlType::Char
@@ -143,6 +165,15 @@ pub fn new_column_builders(columns: &[Db2ColumnMeta], capacity: usize) -> Vec<Db
             DataType::Int64 => Db2ColumnBuilder::Int64(Int64Builder::with_capacity(cap)),
             DataType::Float32 => Db2ColumnBuilder::Float32(Float32Builder::with_capacity(cap)),
             DataType::Float64 => Db2ColumnBuilder::Float64(Float64Builder::with_capacity(cap)),
+            DataType::Decimal128(precision, scale) => {
+                let builder = Decimal128Builder::with_capacity(cap)
+                    .with_data_type(DataType::Decimal128(precision, scale));
+                Db2ColumnBuilder::Decimal128 {
+                    builder,
+                    precision,
+                    scale,
+                }
+            }
             DataType::Binary => {
                 Db2ColumnBuilder::Binary(BinaryBuilder::with_capacity(cap, cap.saturating_mul(16)))
             }
@@ -216,6 +247,28 @@ pub fn append_upstream_value(
         (Db2ColumnBuilder::Float64(b), justybase_db2::Db2ValueRef::Integer(v)) => {
             b.append_value(*v as f64);
         }
+        (
+            Db2ColumnBuilder::Decimal128 {
+                builder,
+                precision,
+                scale,
+            },
+            justybase_db2::Db2ValueRef::Decimal(s) | justybase_db2::Db2ValueRef::Text(s),
+        ) => {
+            let mantissa = parse_decimal128_str(s, *precision, *scale, &column.name)?;
+            builder.append_value(mantissa);
+        }
+        (
+            Db2ColumnBuilder::Decimal128 {
+                builder,
+                precision,
+                scale,
+            },
+            justybase_db2::Db2ValueRef::Integer(v),
+        ) => {
+            let mantissa = scale_int_to_decimal128(*v, *precision, *scale, &column.name)?;
+            builder.append_value(mantissa);
+        }
         (Db2ColumnBuilder::Binary(b), justybase_db2::Db2ValueRef::Bytes(bytes)) => {
             b.append_value(bytes);
         }
@@ -257,6 +310,131 @@ pub fn append_upstream_value(
     }
 
     Ok(())
+}
+
+fn parse_decimal128_str(
+    raw: &str,
+    precision: u8,
+    scale: i8,
+    col_name: &str,
+) -> Result<i128, Db2Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Db2Error::data(format!(
+            "empty decimal value in column `{col_name}`"
+        )));
+    }
+    let (negative, rest) = match trimmed.as_bytes()[0] {
+        b'-' => (true, &trimmed[1..]),
+        b'+' => (false, &trimmed[1..]),
+        _ => (false, trimmed),
+    };
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((int_p, frac_p)) => {
+            if frac_p.contains('.') {
+                return Err(Db2Error::data(format!(
+                    "malformed decimal `{raw}` in column `{col_name}`"
+                )));
+            }
+            (int_p, frac_p)
+        }
+        None => (rest, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return Err(Db2Error::data(format!(
+            "malformed decimal `{raw}` in column `{col_name}`"
+        )));
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(Db2Error::data(format!(
+            "malformed decimal `{raw}` in column `{col_name}`"
+        )));
+    }
+    let scale_usize = usize::try_from(scale).map_err(|_| {
+        Db2Error::data(format!(
+            "unsupported negative scale {scale} in column `{col_name}`"
+        ))
+    })?;
+    let (kept_frac, pad_zeros) = if frac_part.len() > scale_usize {
+        if frac_part.as_bytes()[scale_usize..]
+            .iter()
+            .any(|&b| b != b'0')
+        {
+            return Err(Db2Error::data(format!(
+                "lossy decimal `{raw}` exceeds scale {scale} in column `{col_name}`"
+            )));
+        }
+        (&frac_part.as_bytes()[..scale_usize], 0)
+    } else {
+        (frac_part.as_bytes(), scale_usize - frac_part.len())
+    };
+
+    let mut acc: i128 = 0;
+    for &b in int_part.as_bytes().iter().chain(kept_frac.iter()) {
+        let digit = i128::from(b - b'0');
+        acc = acc.checked_mul(10).ok_or_else(|| {
+            Db2Error::data(format!(
+                "decimal `{raw}` overflows i128 in column `{col_name}`"
+            ))
+        })?;
+        acc = if negative {
+            acc.checked_sub(digit)
+        } else {
+            acc.checked_add(digit)
+        }
+        .ok_or_else(|| {
+            Db2Error::data(format!(
+                "decimal `{raw}` overflows i128 in column `{col_name}`"
+            ))
+        })?;
+    }
+    for _ in 0..pad_zeros {
+        acc = acc.checked_mul(10).ok_or_else(|| {
+            Db2Error::data(format!(
+                "decimal `{raw}` overflows i128 in column `{col_name}`"
+            ))
+        })?;
+    }
+
+    let limit = 10_i128.pow(u32::from(precision));
+    if acc <= -limit || acc >= limit {
+        return Err(Db2Error::data(format!(
+            "decimal `{raw}` overflows DECIMAL({precision}, {scale}) in column `{col_name}`"
+        )));
+    }
+    Ok(acc)
+}
+
+fn scale_int_to_decimal128(
+    val: i64,
+    precision: u8,
+    scale: i8,
+    col_name: &str,
+) -> Result<i128, Db2Error> {
+    let scale_u32 = u32::try_from(scale).map_err(|_| {
+        Db2Error::data(format!(
+            "unsupported negative scale {scale} in column `{col_name}`"
+        ))
+    })?;
+    let factor = 10_i128.checked_pow(scale_u32).ok_or_else(|| {
+        Db2Error::data(format!(
+            "decimal scale {scale} overflow in column `{col_name}`"
+        ))
+    })?;
+    let scaled = i128::from(val).checked_mul(factor).ok_or_else(|| {
+        Db2Error::data(format!(
+            "integer `{val}` overflows DECIMAL({precision}, {scale}) in column `{col_name}`"
+        ))
+    })?;
+    let limit = 10_i128.pow(u32::from(precision));
+    if scaled <= -limit || scaled >= limit {
+        return Err(Db2Error::data(format!(
+            "integer `{val}` overflows DECIMAL({precision}, {scale}) in column `{col_name}`"
+        )));
+    }
+    Ok(scaled)
 }
 
 /// Finish `builders` into a [`RecordBatch`] matching `schema`, resetting each builder for reuse.
@@ -507,6 +685,27 @@ mod tests {
                 precision: 18,
                 scale: 4
             }),
+            DataType::Decimal128(18, 4)
+        );
+        assert_eq!(
+            sql_type_to_arrow(Db2SqlType::Decimal {
+                precision: 0,
+                scale: 0
+            }),
+            DataType::Utf8
+        );
+        assert_eq!(
+            sql_type_to_arrow(Db2SqlType::Decimal {
+                precision: 39,
+                scale: 2
+            }),
+            DataType::Utf8
+        );
+        assert_eq!(
+            sql_type_to_arrow(Db2SqlType::Decimal {
+                precision: 5,
+                scale: 6
+            }),
             DataType::Utf8
         );
         assert_eq!(sql_type_to_arrow(Db2SqlType::DecFloat), DataType::Utf8);
@@ -667,5 +866,226 @@ mod tests {
         )
         .expect_err("i32 overflow");
         assert_eq!(err32.kind, Db2ErrorKind::Data);
+    }
+
+    #[tokio::test]
+    async fn test_decimal128_two_shm_batches_and_decfloat_text() {
+        use arrow_array::{Array, Decimal128Array, StringArray};
+
+        let cols = vec![
+            make_col(
+                "amt",
+                Db2SqlType::Decimal {
+                    precision: 31,
+                    scale: 4,
+                },
+            ),
+            make_col("flt", Db2SqlType::DecFloat),
+        ];
+        let rows = vec![
+            vec![
+                justybase_db2::Db2Value::Decimal("-12.3400".to_string()),
+                justybase_db2::Db2Value::Decimal("1.23E+5".to_string()),
+            ],
+            vec![
+                justybase_db2::Db2Value::Decimal("0".to_string()),
+                justybase_db2::Db2Value::Decimal("-0.0".to_string()),
+            ],
+            vec![justybase_db2::Db2Value::Null, justybase_db2::Db2Value::Null],
+            vec![
+                justybase_db2::Db2Value::Decimal("123456789012345678901234567.8901".to_string()),
+                justybase_db2::Db2Value::Decimal("Infinity".to_string()),
+            ],
+        ];
+        let mut stream = InMemoryRowStream {
+            columns: cols,
+            rows,
+            index: 0,
+            fail_at: None,
+        };
+        let schema = build_arrow_schema(stream.columns());
+        let mut builders = new_column_builders(stream.columns(), 2);
+        let mut emitted_any = false;
+
+        let part1 = next_shm_batch(&mut stream, &schema, &mut builders, 2, &mut emitted_any)
+            .await
+            .expect("batch 1")
+            .expect("some batch 1");
+        let (s1, b1) = decode_shm_part(&part1);
+        assert_eq!(s1.field(0).data_type(), &DataType::Decimal128(31, 4));
+        assert_eq!(s1.field(1).data_type(), &DataType::Utf8);
+        let dec1 = b1[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .expect("Decimal128Array");
+        assert_eq!(dec1.value(0), -123_400);
+        assert_eq!(dec1.value(1), 0);
+        let flt1 = b1[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+        assert_eq!(flt1.value(0), "1.23E+5");
+        assert_eq!(flt1.value(1), "-0.0");
+
+        let part2 = next_shm_batch(&mut stream, &schema, &mut builders, 2, &mut emitted_any)
+            .await
+            .expect("batch 2")
+            .expect("some batch 2");
+        let (s2, b2) = decode_shm_part(&part2);
+        assert_eq!(s2.field(0).data_type(), &DataType::Decimal128(31, 4));
+        assert_eq!(s2.field(1).data_type(), &DataType::Utf8);
+        let dec2 = b2[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .expect("Decimal128Array");
+        assert!(dec2.is_null(0));
+        assert_eq!(
+            dec2.value(1),
+            1_234_567_890_123_456_789_012_345_678_901_i128
+        );
+        let flt2 = b2[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+        assert!(flt2.is_null(0));
+        assert_eq!(flt2.value(1), "Infinity");
+    }
+
+    #[test]
+    fn test_decimal128_rejects_excess_precision_inexact_scale_and_malformed() {
+        let col = make_col(
+            "d",
+            Db2SqlType::Decimal {
+                precision: 5,
+                scale: 2,
+            },
+        );
+        let mut builders = new_column_builders(std::slice::from_ref(&col), 4);
+        for bad in [
+            "1000.00", "-1000.00", "1.234", "-1.234", "abc", "", "1.2.3", ".",
+        ] {
+            let err = append_upstream_value(
+                &mut builders[0],
+                &col,
+                &justybase_db2::Db2ValueRef::Decimal(bad),
+            )
+            .expect_err(&format!("expected failure for {bad:?}"));
+            assert_eq!(err.kind, Db2ErrorKind::Data);
+        }
+        append_upstream_value(
+            &mut builders[0],
+            &col,
+            &justybase_db2::Db2ValueRef::Decimal("+999.9900"),
+        )
+        .expect("trailing zero beyond scale must succeed");
+    }
+
+    #[test]
+    fn test_decimal128_two_record_batches_retain_precision_scale_and_decfloat() {
+        use arrow_array::{Array, Decimal128Array, StringArray};
+
+        let cols = vec![
+            make_col(
+                "amt",
+                Db2SqlType::Decimal {
+                    precision: 31,
+                    scale: 4,
+                },
+            ),
+            make_col("flt", Db2SqlType::DecFloat),
+        ];
+        let schema = build_arrow_schema(&cols);
+        let mut builders = new_column_builders(&cols, 2);
+
+        append_upstream_value(
+            &mut builders[0],
+            &cols[0],
+            &justybase_db2::Db2ValueRef::Decimal("-12.3400"),
+        )
+        .expect("neg fraction");
+        append_upstream_value(
+            &mut builders[1],
+            &cols[1],
+            &justybase_db2::Db2ValueRef::Decimal("1.23E+5"),
+        )
+        .expect("decfloat sci");
+        append_upstream_value(
+            &mut builders[0],
+            &cols[0],
+            &justybase_db2::Db2ValueRef::Decimal("0"),
+        )
+        .expect("zero");
+        append_upstream_value(
+            &mut builders[1],
+            &cols[1],
+            &justybase_db2::Db2ValueRef::Decimal("-0.0"),
+        )
+        .expect("neg zero");
+
+        let batch1 = finish_record_batch(&schema, &mut builders).expect("batch 1");
+        assert_eq!(
+            batch1.schema().field(0).data_type(),
+            &DataType::Decimal128(31, 4)
+        );
+        assert_eq!(batch1.schema().field(1).data_type(), &DataType::Utf8);
+        let dec1 = batch1
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .expect("Decimal128Array");
+        assert_eq!(dec1.value(0), -123_400);
+        assert_eq!(dec1.value(1), 0);
+
+        append_upstream_value(
+            &mut builders[0],
+            &cols[0],
+            &justybase_db2::Db2ValueRef::Null,
+        )
+        .expect("null dec");
+        append_upstream_value(
+            &mut builders[1],
+            &cols[1],
+            &justybase_db2::Db2ValueRef::Null,
+        )
+        .expect("null flt");
+        append_upstream_value(
+            &mut builders[0],
+            &cols[0],
+            &justybase_db2::Db2ValueRef::Decimal("123456789012345678901234567.8901"),
+        )
+        .expect("31-digit dec");
+        append_upstream_value(
+            &mut builders[1],
+            &cols[1],
+            &justybase_db2::Db2ValueRef::Decimal("Infinity"),
+        )
+        .expect("decfloat inf");
+
+        let batch2 = finish_record_batch(&schema, &mut builders).expect("batch 2");
+        assert_eq!(
+            batch2.schema().field(0).data_type(),
+            &DataType::Decimal128(31, 4)
+        );
+        let dec2 = batch2
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .expect("Decimal128Array");
+        assert!(dec2.is_null(0));
+        assert_eq!(
+            dec2.value(1),
+            1_234_567_890_123_456_789_012_345_678_901_i128
+        );
+        let flt2 = batch2
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+        assert!(flt2.is_null(0));
+        assert_eq!(flt2.value(1), "Infinity");
     }
 }

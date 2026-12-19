@@ -1110,7 +1110,7 @@ pub(crate) fn decode_table_row(
         if let Some(field_schema) = schema.get(idx) {
             decoded.push(decode_cell_value(v, field_schema)?);
         } else {
-            decoded.push(decode_untyped_cell(v));
+            decoded.push(decode_untyped_cell(v)?);
         }
     }
     Ok(decoded)
@@ -1259,27 +1259,58 @@ pub(crate) fn decode_cell_value(
                 })?;
             Ok(BigQueryCellValue::Bytes(bytes))
         }
-        "TIMESTAMP" => Ok(match v {
+        "TIMESTAMP" => match v {
             Value::Number(n) => {
                 if let Some(i) = n.as_i64() {
-                    BigQueryCellValue::Int64(i)
-                } else if let Some(f) = n.as_f64() {
-                    BigQueryCellValue::Int64((f * 1_000_000.0).round() as i64)
+                    Ok(BigQueryCellValue::Int64(i))
+                } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
+                    let micros = (f * 1_000_000.0).round();
+                    if !micros.is_finite() || micros < i64::MIN as f64 || micros > i64::MAX as f64 {
+                        return Err(BigQueryError::InvalidArgument(format!(
+                            "TIMESTAMP value out of range for field '{}': {n}",
+                            field.name
+                        )));
+                    }
+                    Ok(BigQueryCellValue::Int64(micros as i64))
                 } else {
-                    BigQueryCellValue::String(n.to_string())
+                    Err(BigQueryError::InvalidArgument(format!(
+                        "invalid numeric TIMESTAMP cell value for field '{}': {n}",
+                        field.name
+                    )))
                 }
             }
             Value::String(s) => {
                 if let Ok(i) = s.parse::<i64>() {
-                    BigQueryCellValue::Int64(i)
+                    Ok(BigQueryCellValue::Int64(i))
                 } else if let Ok(f) = s.parse::<f64>() {
-                    BigQueryCellValue::Int64((f * 1_000_000.0).round() as i64)
+                    if !f.is_finite() {
+                        return Err(BigQueryError::InvalidArgument(format!(
+                            "non-finite TIMESTAMP cell value for field '{}': {s}",
+                            field.name
+                        )));
+                    }
+                    let micros = (f * 1_000_000.0).round();
+                    if !micros.is_finite() || micros < i64::MIN as f64 || micros > i64::MAX as f64 {
+                        return Err(BigQueryError::InvalidArgument(format!(
+                            "TIMESTAMP value out of range for field '{}': {s}",
+                            field.name
+                        )));
+                    }
+                    Ok(BigQueryCellValue::Int64(micros as i64))
+                } else if chrono::DateTime::parse_from_rfc3339(s).is_ok() {
+                    Ok(BigQueryCellValue::String(s.clone()))
                 } else {
-                    BigQueryCellValue::String(s.clone())
+                    Err(BigQueryError::InvalidArgument(format!(
+                        "invalid TIMESTAMP cell value for field '{}': {s}",
+                        field.name
+                    )))
                 }
             }
-            other => BigQueryCellValue::String(other.to_string()),
-        }),
+            other => Err(BigQueryError::InvalidArgument(format!(
+                "invalid TIMESTAMP cell value for field '{}': {other}",
+                field.name
+            ))),
+        },
         "JSON" => Ok(match v {
             Value::String(s) => BigQueryCellValue::Json(s.clone()),
             other => BigQueryCellValue::Json(serde_json::to_string(other).unwrap_or_default()),
@@ -1288,26 +1319,32 @@ pub(crate) fn decode_cell_value(
     }
 }
 
-pub(crate) fn decode_untyped_cell(v: &Value) -> BigQueryCellValue {
+pub(crate) fn decode_untyped_cell(v: &Value) -> Result<BigQueryCellValue, BigQueryError> {
     match v {
-        Value::Null => BigQueryCellValue::Null,
-        Value::Bool(b) => BigQueryCellValue::Bool(*b),
+        Value::Null => Ok(BigQueryCellValue::Null),
+        Value::Bool(b) => Ok(BigQueryCellValue::Bool(*b)),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                BigQueryCellValue::Int64(i)
+                Ok(BigQueryCellValue::Int64(i))
+            } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
+                Ok(BigQueryCellValue::Float64(f))
             } else {
-                BigQueryCellValue::Float64(n.as_f64().unwrap_or(0.0))
+                Err(BigQueryError::InvalidArgument(format!(
+                    "unrepresentable untyped numeric cell value: {n}"
+                )))
             }
         }
-        Value::String(s) => BigQueryCellValue::String(s.clone()),
-        Value::Array(arr) => {
-            BigQueryCellValue::Array(arr.iter().map(decode_untyped_cell).collect())
-        }
-        Value::Object(map) => BigQueryCellValue::Struct(
+        Value::String(s) => Ok(BigQueryCellValue::String(s.clone())),
+        Value::Array(arr) => Ok(BigQueryCellValue::Array(
+            arr.iter()
+                .map(decode_untyped_cell)
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
+        Value::Object(map) => Ok(BigQueryCellValue::Struct(
             map.iter()
-                .map(|(k, val)| (k.clone(), decode_untyped_cell(val)))
-                .collect(),
-        ),
+                .map(|(k, val)| Ok((k.clone(), decode_untyped_cell(val)?)))
+                .collect::<Result<Vec<_>, BigQueryError>>()?,
+        )),
     }
 }
 

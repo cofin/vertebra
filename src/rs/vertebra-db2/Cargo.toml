@@ -18,7 +18,6 @@ extension-module = ["pyo3/extension-module"]
 
 [dependencies]
 arrow-array = { workspace = true }
-arrow-buffer = { workspace = true }
 arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }
 chrono = { workspace = true }

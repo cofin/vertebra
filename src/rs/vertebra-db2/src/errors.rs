@@ -117,12 +117,12 @@ impl Db2Error {
         )
     }
 
-    /// Construct a transient pool exhaustion error (`PoolExhaustedError`, SQLSTATE `57011`).
+    /// Construct a transient pool exhaustion error (`PoolExhaustedError`, SQLSTATE `53300`).
     pub fn pool_exhausted(message: impl Into<String>) -> Self {
         Self::new(
             Db2ErrorKind::PoolExhausted,
             message,
-            Some("57011"),
+            Some("53300"),
             None,
             true,
         )
@@ -147,6 +147,7 @@ pub fn classify_sqlstate(sqlstate: &str, sqlcode: Option<i64>) -> (Db2ErrorKind,
     let normalized = sqlstate.trim().to_ascii_uppercase();
     match normalized.as_str() {
         "40001" | "40003" => return (Db2ErrorKind::SerializationFailure, true),
+        "53300" => return (Db2ErrorKind::PoolExhausted, true),
         "57014" => return (Db2ErrorKind::QueryCancelled, false),
         "57011" | "57019" | "57033" => return (Db2ErrorKind::Operational, true),
         _ => {}
@@ -217,7 +218,7 @@ impl From<justybase_db2::Db2Error> for Db2Error {
             | justybase_db2::Db2ErrorKind::PoolExhausted => Self {
                 kind: Db2ErrorKind::PoolExhausted,
                 message,
-                sqlstate: err.sql_state.or_else(|| Some("57011".to_string())),
+                sqlstate: err.sql_state.or_else(|| Some("53300".to_string())),
                 vendor_code,
                 is_transient: true,
             },
@@ -337,6 +338,7 @@ mod tests {
             ("40001", Db2ErrorKind::SerializationFailure, true),
             ("40003", Db2ErrorKind::SerializationFailure, true),
             ("42601", Db2ErrorKind::Programming, false),
+            ("53300", Db2ErrorKind::PoolExhausted, true),
             ("57014", Db2ErrorKind::QueryCancelled, false),
             ("57011", Db2ErrorKind::Operational, true),
             ("57019", Db2ErrorKind::Operational, true),

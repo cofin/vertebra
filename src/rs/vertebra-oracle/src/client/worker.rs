@@ -1923,6 +1923,17 @@ impl OracleWorkerHandle {
         }
     }
 
+    /// Stage empty-string resets for all 4 session attributes (`client_identifier`, `module`, `action`, `ecid`)
+    /// so pooled sessions flush explicit clears on the next statement.
+    pub fn clear_session_attrs(&self) {
+        self.stage_session_attrs(
+            Some(String::new()),
+            Some(String::new()),
+            Some(String::new()),
+            Some(String::new()),
+        );
+    }
+
     /// Return a snapshot of any staged `OracleSessionAttrs` awaiting flush.
     #[must_use]
     pub fn pending_session_attrs(&self) -> Option<OracleSessionAttrs> {
@@ -2968,5 +2979,47 @@ mod tests {
         assert!(worker.is_closed());
         assert!(!worker.break_handle.in_flight.load(Ordering::Acquire));
         holder.join().expect("holder thread joined");
+    }
+
+    #[test]
+    fn stage_and_clear_session_attrs_stages_empty_string_resets() {
+        let worker = spawn_unconnected_worker();
+        worker.stage_session_attrs(
+            Some("tenant-42".to_owned()),
+            Some("apex-app".to_owned()),
+            Some("page-1".to_owned()),
+            Some("ecid-99".to_owned()),
+        );
+        let staged = worker.pending_session_attrs().expect("staged attrs");
+        assert_eq!(staged.client_identifier.as_deref(), Some("tenant-42"));
+        assert_eq!(staged.module.as_deref(), Some("apex-app"));
+        assert_eq!(staged.action.as_deref(), Some("page-1"));
+        assert_eq!(staged.ecid.as_deref(), Some("ecid-99"));
+
+        worker.stage_session_attrs(
+            Some(String::new()),
+            Some(String::new()),
+            Some(String::new()),
+            Some(String::new()),
+        );
+        let cleared = worker
+            .pending_session_attrs()
+            .expect("empty-string clears must remain staged for flush");
+        assert_eq!(cleared.client_identifier.as_deref(), Some(""));
+        assert_eq!(cleared.module.as_deref(), Some(""));
+        assert_eq!(cleared.action.as_deref(), Some(""));
+        assert_eq!(cleared.ecid.as_deref(), Some(""));
+
+        worker.stage_session_attrs(Some("tenant-77".to_owned()), None, None, None);
+        worker.clear_session_attrs();
+        let cleared_all = worker
+            .pending_session_attrs()
+            .expect("clear_session_attrs must stage empty resets");
+        assert_eq!(cleared_all.client_identifier.as_deref(), Some(""));
+        assert_eq!(cleared_all.module.as_deref(), Some(""));
+        assert_eq!(cleared_all.action.as_deref(), Some(""));
+        assert_eq!(cleared_all.ecid.as_deref(), Some(""));
+
+        worker.close_sync().expect("close worker");
     }
 }

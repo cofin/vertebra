@@ -415,7 +415,7 @@ pub fn write_inline_result_to_shm(
     schema: &[DatabricksColumnSchema],
     rows: &[Vec<DatabricksCellValue>],
 ) -> Result<(String, usize, usize, Arc<ShmRegion>), DatabricksError> {
-    let arrow_schema = Arc::new(arrow_schema_from_columns(schema));
+    let arrow_schema = Arc::new(arrow_schema_from_columns(schema)?);
     let shm_name = next_databricks_shm_name();
 
     if rows.is_empty() {

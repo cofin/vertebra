@@ -21,10 +21,9 @@ http           = { workspace = true }
 http-body-util = { workspace = true }
 
 # Async runtime
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["fs", "signal"] }
 
 # Routing
-matchit = { workspace = true }
 futures-util = "0.3"
 tokio-tungstenite = "0.30"
 
@@ -57,7 +56,6 @@ tokio-util = { version = "0.7", features = ["rt"] }
 # Utilities
 brotli     = "7.0"
 flate2     = { workspace = true }
-multer     = { workspace = true }
 thiserror  = { workspace = true }
 tracing    = "0.1"
 fnv        = "1.0"
