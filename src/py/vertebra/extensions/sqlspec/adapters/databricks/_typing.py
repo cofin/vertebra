@@ -5,14 +5,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 
-from anyio import CancelScope
-
 from vertebra.extensions.sqlspec.driver import (
     _AdapterAsyncConnectionContext,
     _AdapterAsyncSessionContext,
     _AdapterSyncConnectionContext,
     _AdapterSyncSessionContext,
 )
+from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.databricks import AsyncDatabricksDriver, SyncDatabricksDriver
@@ -162,10 +161,9 @@ class DatabricksAsyncConnectionContext(_AsyncConnectionBase):
             return
         rollback_fn = getattr(conn, "rollback", None)
         if callable(rollback_fn):
-            with CancelScope(shield=True):
-                res = rollback_fn()
-                if inspect.isawaitable(res):
-                    await res
+            res = rollback_fn()
+            if inspect.isawaitable(res):
+                await shield_cleanup(res)
 
 
 class DatabricksSyncSessionContext(_SyncSessionBase):

@@ -6,8 +6,6 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Self
 
-import anyio
-
 from vertebra.framework.store_utils import (
     calculate_expires_at,
     coerce_bytes,
@@ -17,6 +15,7 @@ from vertebra.framework.store_utils import (
     value_to_bytes,
 )
 from vertebra.framework.stores import register_store_factory
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.text import validate_identifier
 
@@ -181,7 +180,7 @@ class SQLSpecStore:
     async def create_table(self) -> None:
         """Execute dialect DDL statements to create the key-value table and expiration index."""
         if not self._is_async:
-            await anyio.to_thread.run_sync(self._create_table_sync)
+            await run_sync(self._create_table_sync)
             return
         async with self._config.provide_session(**self._ddl_session_kwargs()) as driver:
             for statement in self.ddl():
@@ -191,7 +190,7 @@ class SQLSpecStore:
     async def drop_table(self) -> None:
         """Execute dialect DDL statements to drop the expiration index and key-value table."""
         if not self._is_async:
-            await anyio.to_thread.run_sync(self._drop_table_sync)
+            await run_sync(self._drop_table_sync)
             return
         async with self._config.provide_session(**self._ddl_session_kwargs()) as driver:
             for statement in self.drop_ddl():
@@ -203,7 +202,7 @@ class SQLSpecStore:
         if renew_for is not None:
             validate_ttl_seconds(renew_for, param_name="renew_for")
         if not self._is_async:
-            return await anyio.to_thread.run_sync(self._get_sync, key, renew_for)
+            return await run_sync(self._get_sync, key, renew_for)
         now = datetime.now(UTC)
         select_sql, select_params = self._get_query(key, now)
         session_kwargs = self._write_session_kwargs() if renew_for is not None else self._read_session_kwargs()
@@ -226,7 +225,7 @@ class SQLSpecStore:
         payload = value_to_bytes(value)
         expires_at = self._encode_expires_at(calculate_expires_at(expires_in))
         if not self._is_async:
-            await anyio.to_thread.run_sync(self._set_sync, key, payload, expires_at)
+            await run_sync(self._set_sync, key, payload, expires_at)
             return
         sql, params = self._set_query(key, payload, expires_at)
         async with self._config.provide_session(**self._write_session_kwargs()) as driver:
@@ -253,7 +252,7 @@ class SQLSpecStore:
         now = datetime.now(UTC)
         expires_at = self._encode_expires_at(calculate_expires_at(expires_in, now))
         if not self._is_async:
-            return await anyio.to_thread.run_sync(self._set_if_absent_sync, key, payload, expires_at, now)
+            return await run_sync(self._set_if_absent_sync, key, payload, expires_at, now)
         statements = self._set_if_absent_queries(key, payload, expires_at, now)
         async with self._config.provide_session(**self._write_session_kwargs()) as driver:
             result: Any = None
@@ -265,7 +264,7 @@ class SQLSpecStore:
     async def delete(self, key: str) -> None:
         """Delete the entry associated with ``key`` if present."""
         if not self._is_async:
-            await anyio.to_thread.run_sync(self._delete_sync, key)
+            await run_sync(self._delete_sync, key)
             return
         sql, params = self._delete_query(key)
         async with self._config.provide_session(**self._write_session_kwargs()) as driver:
@@ -275,7 +274,7 @@ class SQLSpecStore:
     async def delete_all(self) -> None:
         """Delete all entries stored in this table."""
         if not self._is_async:
-            await anyio.to_thread.run_sync(self._delete_all_sync)
+            await run_sync(self._delete_all_sync)
             return
         sql, params = self._delete_all_query()
         async with self._config.provide_session(**self._write_session_kwargs()) as driver:
@@ -285,7 +284,7 @@ class SQLSpecStore:
     async def exists(self, key: str) -> bool:
         """Return True when ``key`` exists and has not expired."""
         if not self._is_async:
-            return await anyio.to_thread.run_sync(self._exists_sync, key)
+            return await run_sync(self._exists_sync, key)
         now = datetime.now(UTC)
         sql, params = self._exists_query(key, now)
         async with self._config.provide_session(**self._read_session_kwargs()) as driver:
@@ -298,7 +297,7 @@ class SQLSpecStore:
     async def expires_in(self, key: str) -> int | None:
         """Return remaining lifetime in whole seconds (>= 0), or None when absent, expired, or permanent."""
         if not self._is_async:
-            return await anyio.to_thread.run_sync(self._expires_in_sync, key)
+            return await run_sync(self._expires_in_sync, key)
         now = datetime.now(UTC)
         sql, params = self._expires_in_query(key, now)
         async with self._config.provide_session(**self._read_session_kwargs()) as driver:
@@ -316,7 +315,7 @@ class SQLSpecStore:
     async def delete_expired(self) -> int:
         """Delete all expired rows and return the number of rows removed."""
         if not self._is_async:
-            return await anyio.to_thread.run_sync(self._delete_expired_sync)
+            return await run_sync(self._delete_expired_sync)
         sql, params = self._delete_expired_query(datetime.now(UTC))
         async with self._config.provide_session(**self._write_session_kwargs()) as driver:
             result = await driver.execute(sql, *params)

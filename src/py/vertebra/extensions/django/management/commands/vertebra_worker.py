@@ -1,6 +1,5 @@
 """Management command to run the Vertebra task worker for Django 6.0+ tasks."""
 
-import asyncio
 import contextlib
 import logging
 import traceback
@@ -9,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from vertebra.framework.di import DIRegistry
 from vertebra.framework.queues.base import TaskDef, TaskLane
 from vertebra.server.lanes import LaneConfig, WorkerRunner
+from vertebra.utils.concurrency import run_async
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
@@ -79,7 +79,7 @@ class Command(_BaseCommand):
         di_registry: DIRegistry = getattr(backend, "di_registry", None) or DIRegistry()
         app_di_context: DIContext | None = getattr(backend, "app_di_context", None)
 
-        asyncio.run(
+        run_async(
             self._run_async(
                 backend=backend,
                 queues=queues,

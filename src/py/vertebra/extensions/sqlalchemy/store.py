@@ -1,9 +1,8 @@
 """Standalone SQLAlchemy Core key-value store supporting sync and async engines and sessionmakers."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, Self
-
-import anyio
 
 from vertebra.framework.store_utils import (
     calculate_expires_at,
@@ -13,6 +12,7 @@ from vertebra.framework.store_utils import (
     validate_ttl_seconds,
     value_to_bytes,
 )
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.text import validate_identifier
 
@@ -85,7 +85,7 @@ class SQLAlchemyStore:
         self._table: Table = table
         self._auto_create = create_table_if_not_exists
         self._table_ensured = False
-        self._ensure_lock: anyio.Lock | None = None
+        self._ensure_lock: asyncio.Lock | None = None
 
     @property
     def table(self) -> "Table":
@@ -136,9 +136,9 @@ class SQLAlchemyStore:
                 conn = await session.connection()
                 await conn.run_sync(self._create_table_on_conn)
         elif self._kind == "sync_engine":
-            await anyio.to_thread.run_sync(self._create_table_sync_engine)
+            await run_sync(self._create_table_sync_engine)
         else:
-            await anyio.to_thread.run_sync(self._create_table_sync_session)
+            await run_sync(self._create_table_sync_session)
         self._table_ensured = True
 
     async def drop_table(self) -> None:
@@ -151,9 +151,9 @@ class SQLAlchemyStore:
                 conn = await session.connection()
                 await conn.run_sync(self._drop_table_on_conn)
         elif self._kind == "sync_engine":
-            await anyio.to_thread.run_sync(self._drop_table_sync_engine)
+            await run_sync(self._drop_table_sync_engine)
         else:
-            await anyio.to_thread.run_sync(self._drop_table_sync_session)
+            await run_sync(self._drop_table_sync_session)
         self._table_ensured = False
 
     async def get(self, key: str, renew_for: int | float | timedelta | None = None) -> bytes | None:
@@ -171,7 +171,7 @@ class SQLAlchemyStore:
             async with self._target() as session, session.begin():
                 dialect = self._dialect_name or (await session.connection()).dialect.name
                 return await self._get_async_exec(session, key, renew_for, dialect)
-        return await anyio.to_thread.run_sync(self._get_sync, key, renew_for)
+        return await run_sync(self._get_sync, key, renew_for)
 
     async def set(self, key: str, value: str | bytes, expires_in: int | float | timedelta | None = None) -> None:
         """Insert or update a key-value entry with optional TTL expiration."""
@@ -187,7 +187,7 @@ class SQLAlchemyStore:
                 dialect = self._dialect_name or (await session.connection()).dialect.name
                 await self._upsert_async(session, key, payload, expires_at, dialect)
             return
-        await anyio.to_thread.run_sync(self._set_sync, key, payload, expires_at)
+        await run_sync(self._set_sync, key, payload, expires_at)
 
     async def delete(self, key: str) -> None:
         """Delete the entry associated with ``key`` if present."""
@@ -201,7 +201,7 @@ class SQLAlchemyStore:
             async with self._target() as session, session.begin():
                 await session.execute(stmt)
             return
-        await anyio.to_thread.run_sync(self._exec_write_sync, stmt)
+        await run_sync(self._exec_write_sync, stmt)
 
     async def delete_all(self) -> None:
         """Delete every entry stored in this table."""
@@ -215,7 +215,7 @@ class SQLAlchemyStore:
             async with self._target() as session, session.begin():
                 await session.execute(stmt)
             return
-        await anyio.to_thread.run_sync(self._exec_write_sync, stmt)
+        await run_sync(self._exec_write_sync, stmt)
 
     async def exists(self, key: str) -> bool:
         """Return True when ``key`` exists and has not expired."""
@@ -227,7 +227,7 @@ class SQLAlchemyStore:
             async with self._target() as session:
                 dialect = self._dialect_name or (await session.connection()).dialect.name
                 return await self._exists_async(session, key, dialect)
-        return await anyio.to_thread.run_sync(self._exists_sync, key)
+        return await run_sync(self._exists_sync, key)
 
     async def expires_in(self, key: str) -> int | None:
         """Return remaining lifetime in whole seconds (>= 0), or None when absent, expired, or permanent."""
@@ -239,7 +239,7 @@ class SQLAlchemyStore:
             async with self._target() as session:
                 dialect = self._dialect_name or (await session.connection()).dialect.name
                 return await self._expires_in_async(session, key, dialect)
-        return await anyio.to_thread.run_sync(self._expires_in_sync, key)
+        return await run_sync(self._expires_in_sync, key)
 
     async def delete_expired(self) -> int:
         """Delete all expired rows and return the number of rows removed."""
@@ -256,7 +256,7 @@ class SQLAlchemyStore:
                 stmt = self._delete_expired_stmt(now, dialect)
                 result = await session.execute(stmt)
                 return _normalize_rowcount(result.rowcount)
-        return await anyio.to_thread.run_sync(self._delete_expired_sync, now)
+        return await run_sync(self._delete_expired_sync, now)
 
     async def aclose(self) -> None:
         """No-op close hook because the caller owns the underlying engine or sessionmaker lifecycle."""
@@ -269,7 +269,7 @@ class SQLAlchemyStore:
         if not self._auto_create or self._table_ensured:
             return
         if self._ensure_lock is None:
-            self._ensure_lock = anyio.Lock()
+            self._ensure_lock = asyncio.Lock()
         async with self._ensure_lock:
             if not self._table_ensured:
                 await self.create_table()

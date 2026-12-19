@@ -2,11 +2,10 @@
 
 from typing import TYPE_CHECKING, Any, cast
 
-import anyio
-
 from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.framework.realtime.channels import create_channels_backend
 from vertebra.server.channels import ChannelBus
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -101,16 +100,14 @@ class _ChannelsBackendImpl(ChannelBus):
 
     async def unsubscribe(self, channels: "Iterable[str]") -> None:
         """Remove subscription topic slots with shielded cancellation cleanup."""
-        with anyio.CancelScope(shield=True):
-            await super().unsubscribe(channels)
+        await shield_cleanup(super().unsubscribe(channels))
 
     async def on_shutdown(self) -> None:
         """Flush and clear active subscriptions with shielded cancellation cleanup."""
-        with anyio.CancelScope(shield=True):
-            await super().on_shutdown()
+        await shield_cleanup(super().on_shutdown())
 
     async def stream_events(self) -> "AsyncGenerator[tuple[str, bytes], None]":
-        """Yield (channel, data) events with shielded cleanup on SSE disconnect."""
+        """Yield (channel, data) events with cleanup on SSE disconnect."""
         queue = self._register_stream_queue()
         try:
             while self._running:
@@ -121,8 +118,7 @@ class _ChannelsBackendImpl(ChannelBus):
                 if channel in self._subscribed_channels:
                     yield channel, payload
         finally:
-            with anyio.CancelScope(shield=True):
-                self._unregister_stream_queue(queue)
+            self._unregister_stream_queue(queue)
 
 
 if TYPE_CHECKING:

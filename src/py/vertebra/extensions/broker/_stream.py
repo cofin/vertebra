@@ -15,7 +15,7 @@ from vertebra.extensions.broker.dbrpc import (
     encode_dbrpc_request,
 )
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
-from vertebra.utils.sync_tools import SyncPool
+from vertebra.utils.concurrency import SyncPool
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Iterator

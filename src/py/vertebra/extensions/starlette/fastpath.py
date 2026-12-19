@@ -2,7 +2,6 @@
 
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
-import anyio.to_thread
 from msgspec.inspect import is_struct
 
 from vertebra.extensions.starlette.offload import has_non_offloadable_middleware
@@ -18,6 +17,7 @@ from vertebra.extensions.web.fastpath_base import (
     preseed_request_body,
     serialize_buffered_response,
 )
+from vertebra.extensions.web.threadpool import run_asgi_sync
 from vertebra.server.routing.compiled import (
     CompiledRouteBase,
     has_custom_exception_handlers,
@@ -208,7 +208,7 @@ async def dispatch_handler_direct(
     if compiled.is_async:
         response = await compiled.endpoint(request)
     elif compiled.sync_to_thread or sync_to_thread:
-        response = await anyio.to_thread.run_sync(compiled.endpoint, request)
+        response = await run_asgi_sync(compiled.endpoint, request)
     else:
         response = compiled.endpoint(request)
 

@@ -3,7 +3,6 @@
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
-import anyio.to_thread
 from sqlspec.core import StatementConfig
 
 from vertebra.db.adapters.datafusion.config import DataFusionConfig, TableRegistration
@@ -34,6 +33,7 @@ from vertebra.extensions.sqlspec.driver import (
 )
 from vertebra.storage import SyncObjectStore
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import run_sync
 
 __all__ = (
     "DataFusionAsyncConfig",
@@ -362,7 +362,7 @@ class DataFusionAsyncConfig(
 
     async def create_connection(self) -> DataFusionEngine:
         """Construct and return a fresh configured `DataFusionEngine`."""
-        return await anyio.to_thread.run_sync(self._build_datafusion_engine)
+        return await run_sync(self._build_datafusion_engine)
 
     def _acquire_pool_sync(self) -> DataFusionEngine:
         """Acquire and cache the configured `DataFusionEngine` synchronously."""
@@ -384,7 +384,7 @@ class DataFusionAsyncConfig(
         if stale_fin is not None:
             stale_fin.detach()
         self._pool_is_shared = False
-        return await anyio.to_thread.run_sync(self._build_datafusion_engine)
+        return await run_sync(self._build_datafusion_engine)
 
 
 def _normalize_mapping_option(name: str, value: Any) -> dict[str, Any]:

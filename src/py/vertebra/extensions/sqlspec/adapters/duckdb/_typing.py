@@ -5,8 +5,6 @@ import logging
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 
-from anyio import CancelScope
-
 from vertebra.db.adapters.duckdb.config import DuckDBSecretConfig
 from vertebra.extensions.sqlspec.driver import (
     _AdapterAsyncConnectionContext,
@@ -18,6 +16,7 @@ from vertebra.extensions.sqlspec.driver import (
     _rollback_connection_async,
     _rollback_connection_sync,
 )
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.text import quote_identifier, validate_identifier
 
 if TYPE_CHECKING:
@@ -404,10 +403,9 @@ class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
         """Drop temp objects, detach extra databases, and reset session settings asynchronously."""
         reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
         if callable(reset_fn):
-            with CancelScope(shield=True):
-                res = reset_fn()
-                if inspect.isawaitable(res):
-                    await res
+            res = reset_fn()
+            if inspect.isawaitable(res):
+                await shield_cleanup(res)
             return
         execute_fn = getattr(conn, "execute", None)
         if not callable(execute_fn) or _is_unopened_native_driver(conn, check_closed=True):
@@ -415,20 +413,19 @@ class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
         primary_exc: BaseException | None = None
         if callable(getattr(conn, "select", None)):
             try:
-                with CancelScope(shield=True):
-                    macro_rows = conn.select(
-                        "SELECT function_name, function_type FROM duckdb_functions() WHERE database_name = 'temp' AND NOT internal"
-                    )
-                    if inspect.isawaitable(macro_rows):
-                        macro_rows = await macro_rows
-                    for row in macro_rows:
-                        if isinstance(row, Mapping) and isinstance(row.get("function_name"), str):
-                            keyword = "MACRO TABLE" if row.get("function_type") == "table_macro" else "MACRO"
-                            drop_res = execute_fn(
-                                f"DROP {keyword} IF EXISTS temp.main.{quote_identifier(row['function_name'])}"
-                            )
-                            if inspect.isawaitable(drop_res):
-                                await drop_res
+                macro_rows = conn.select(
+                    "SELECT function_name, function_type FROM duckdb_functions() WHERE database_name = 'temp' AND NOT internal"
+                )
+                if inspect.isawaitable(macro_rows):
+                    macro_rows = await shield_cleanup(macro_rows)
+                for row in macro_rows:
+                    if isinstance(row, Mapping) and isinstance(row.get("function_name"), str):
+                        keyword = "MACRO TABLE" if row.get("function_type") == "table_macro" else "MACRO"
+                        drop_res = execute_fn(
+                            f"DROP {keyword} IF EXISTS temp.main.{quote_identifier(row['function_name'])}"
+                        )
+                        if inspect.isawaitable(drop_res):
+                            await shield_cleanup(drop_res)
             except BaseException as exc:
                 _logger.debug("DuckDB async temp macro cleanup failed", exc_info=True)
                 primary_exc = _record_exit_exception(primary_exc, exc, "DuckDB async temp macro cleanup failed")
@@ -438,17 +435,14 @@ class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
                 ("SELECT sequence_name FROM duckdb_sequences() WHERE temporary", "sequence_name", "SEQUENCE"),
             ):
                 try:
-                    with CancelScope(shield=True):
-                        rows = conn.select(query)
-                        if inspect.isawaitable(rows):
-                            rows = await rows
-                        for row in rows:
-                            if isinstance(row, Mapping) and isinstance(row.get(key), str) and row[key]:
-                                drop_res = execute_fn(
-                                    f"DROP {keyword} IF EXISTS temp.main.{quote_identifier(row[key])}"
-                                )
-                                if inspect.isawaitable(drop_res):
-                                    await drop_res
+                    rows = conn.select(query)
+                    if inspect.isawaitable(rows):
+                        rows = await shield_cleanup(rows)
+                    for row in rows:
+                        if isinstance(row, Mapping) and isinstance(row.get(key), str) and row[key]:
+                            drop_res = execute_fn(f"DROP {keyword} IF EXISTS temp.main.{quote_identifier(row[key])}")
+                            if inspect.isawaitable(drop_res):
+                                await shield_cleanup(drop_res)
                 except BaseException as exc:
                     _logger.debug("DuckDB async temp %s cleanup failed", keyword.lower(), exc_info=True)
                     primary_exc = _record_exit_exception(
@@ -460,35 +454,32 @@ class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
                 names, default_db = baseline
                 if default_db:
                     try:
-                        with CancelScope(shield=True):
-                            use_res = execute_fn(f"USE {quote_identifier(default_db)}")
-                            if inspect.isawaitable(use_res):
-                                await use_res
+                        use_res = execute_fn(f"USE {quote_identifier(default_db)}")
+                        if inspect.isawaitable(use_res):
+                            await shield_cleanup(use_res)
                     except BaseException as exc:
                         _logger.debug("DuckDB async default database restore failed", exc_info=True)
                         primary_exc = _record_exit_exception(
                             primary_exc, exc, "DuckDB async default database restore failed"
                         )
                 try:
-                    with CancelScope(shield=True):
-                        db_rows = conn.select("SELECT database_name FROM duckdb_databases() WHERE NOT internal")
-                        if inspect.isawaitable(db_rows):
-                            db_rows = await db_rows
-                        for row in db_rows:
-                            db_name = row.get("database_name") if isinstance(row, Mapping) else None
-                            if isinstance(db_name, str) and db_name not in names and db_name not in _SYSTEM_DATABASES:
-                                detach_res = execute_fn(f"DETACH DATABASE {quote_identifier(db_name)}")
-                                if inspect.isawaitable(detach_res):
-                                    await detach_res
+                    db_rows = conn.select("SELECT database_name FROM duckdb_databases() WHERE NOT internal")
+                    if inspect.isawaitable(db_rows):
+                        db_rows = await shield_cleanup(db_rows)
+                    for row in db_rows:
+                        db_name = row.get("database_name") if isinstance(row, Mapping) else None
+                        if isinstance(db_name, str) and db_name not in names and db_name not in _SYSTEM_DATABASES:
+                            detach_res = execute_fn(f"DETACH DATABASE {quote_identifier(db_name)}")
+                            if inspect.isawaitable(detach_res):
+                                await shield_cleanup(detach_res)
                 except BaseException as exc:
                     _logger.debug("DuckDB async database detach failed", exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, exc, "DuckDB async database detach failed")
         for stmt in _baseline_reset_statements(config):
             try:
-                with CancelScope(shield=True):
-                    res = execute_fn(stmt)
-                    if inspect.isawaitable(res):
-                        await res
+                res = execute_fn(stmt)
+                if inspect.isawaitable(res):
+                    await shield_cleanup(res)
             except BaseException as exc:
                 _logger.debug("DuckDB async reset statement failed (%s)", stmt, exc_info=True)
                 primary_exc = _record_exit_exception(primary_exc, exc, f"DuckDB async reset statement failed ({stmt})")

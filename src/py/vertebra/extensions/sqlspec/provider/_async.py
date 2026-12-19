@@ -23,8 +23,8 @@ from vertebra.extensions.sqlspec.provider.arrow import (
 )
 from vertebra.extensions.sqlspec.provider.rpc import BrokerRPCRequest, BrokerRPCResponse
 from vertebra.typing import VertebraError
+from vertebra.utils.concurrency import SyncPool
 from vertebra.utils.module_loader import import_optional
-from vertebra.utils.sync_tools import SyncPool
 
 __all__ = ("SQLSpecAsyncProvider",)
 

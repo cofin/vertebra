@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from vertebra.framework.queues import QueueConfig, QueueService, TaskDef
+from vertebra.utils.concurrency import run_async
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
@@ -266,7 +267,7 @@ class TaskBackend(_BaseTaskBackend):
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(
+            return run_async(
                 self.arun_next(
                     worker_id=worker_id,
                     di_registry=di_registry,
@@ -276,7 +277,7 @@ class TaskBackend(_BaseTaskBackend):
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             return pool.submit(
-                asyncio.run,
+                run_async,
                 self.arun_next(
                     worker_id=worker_id,
                     di_registry=di_registry,

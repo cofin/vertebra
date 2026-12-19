@@ -4,9 +4,9 @@ import smtplib
 from email.message import EmailMessage as StdlibEmailMessage
 from typing import TYPE_CHECKING, Any, cast
 
-import anyio
 import msgspec
 
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -82,7 +82,7 @@ class MailBackend:
         if self._config.suppress_send:
             self._outbox.append(message)
             return
-        await anyio.to_thread.run_sync(self.send, message)
+        await run_sync(self.send, message)
 
     def init_app(self, app: "Flask | Any") -> None:
         """Attach this ``MailBackend`` to a Flask application."""

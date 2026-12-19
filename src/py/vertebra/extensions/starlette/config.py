@@ -29,7 +29,7 @@ class VertebraConfig(msgspec.Struct, frozen=True):
     """Whether to pre-compile eligible routes for direct endpoint dispatch."""
 
     sync_to_thread: bool = False
-    """Whether synchronous Starlette endpoints execute in an AnyIO worker thread on the fastpath."""
+    """Whether synchronous Starlette endpoints execute in a worker thread on the fastpath."""
 
     enable_health_endpoint: bool = False
     """Whether to mount the built-in health probe route."""

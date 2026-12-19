@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 from urllib.parse import parse_qsl
 
-import anyio.to_thread
 import msgspec
 
 from vertebra.extensions.fastapi.dependencies import (
@@ -48,6 +47,7 @@ from vertebra.extensions.web.fastpath_base import (
 from vertebra.extensions.web.fastpath_base import (
     preseed_request_body as _preseed_request_body,
 )
+from vertebra.extensions.web.threadpool import run_asgi_sync
 from vertebra.server.routing.compiled import (
     UNSET_DEFAULT,
     CompiledRouteBase,
@@ -518,7 +518,7 @@ async def _invoke_endpoint(
         return await compiled.endpoint(**kwargs)
     should_thread = compiled.sync_to_thread if compiled.sync_to_thread is not None else sync_to_thread
     if should_thread:
-        return await anyio.to_thread.run_sync(lambda: compiled.endpoint(**kwargs))
+        return await run_asgi_sync(compiled.endpoint, **kwargs)
     return compiled.endpoint(**kwargs)
 
 

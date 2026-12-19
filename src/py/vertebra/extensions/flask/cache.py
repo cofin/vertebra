@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
+from vertebra.utils.concurrency import run_async
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json, decode_msgpack, encode_json_bytes, encode_msgpack_bytes
 
@@ -353,9 +354,9 @@ class CacheBackend:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(_await_res())
+            return run_async(_await_res())
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(asyncio.run, _await_res()).result()
+            return pool.submit(run_async, _await_res()).result()
 
     @staticmethod
     async def _call_remote_async(fn: "Callable[..., Any]", *args: Any, **kwargs: Any) -> Any:
