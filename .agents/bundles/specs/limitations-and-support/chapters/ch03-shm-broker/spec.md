@@ -125,6 +125,32 @@ uv run --no-sync pytest -q --tb=short src/py/tests/unit/extensions/broker
 uv run --no-sync ruff check src/py/vertebra/extensions/broker src/py/tests/unit/extensions/broker
 ```
 
+- [x] [d503bf43] [t01: Reject incompatible native headers](tasks/t01-header.md)
+- [x] [d503bf43] [t02: Validate native request arrays and encode complete responses](tasks/t02-native-codec.md)
+- [x] [e08ebde4] [t03: Validate positional Python frames and correlate replies](tasks/t03-python-codec.md)
+- [x] [f5f4aec0] [t04: PostgreSQL capsule transaction controls](tasks/t04-postgres.md)
+- [x] [f5f4aec0] [t05: MySQL capsule transaction controls](tasks/t05-mysql.md)
+- [x] [f5f4aec0] [t06: SQLite capsule transaction controls](tasks/t06-sqlite.md)
+- [x] [f5f4aec0] [t07: DuckDB capsule transaction controls](tasks/t07-duckdb.md)
+- [x] [f5f4aec0] [t08: SQL Server capsule transaction controls](tasks/t08-mssql.md)
+- [x] [f5f4aec0] [t09: Oracle capsule transaction controls](tasks/t09-oracle.md)
+- [x] [f5f4aec0] [t10: Db2 capsule transaction controls](tasks/t10-db2.md)
+- [x] [f5f4aec0] [t11: Sybase capsule transaction controls](tasks/t11-sybase.md)
+- [x] [f5f4aec0] [t12: Page native row results without replaying SQL](tasks/t12-row-pages.md)
+- [x] [f5f4aec0] [t13: Keep Arrow pages alive until the next fetch](tasks/t13-arrow-pages.md)
+- [x] [e08ebde4] [t14: Preserve named parameters and typed database failures](tasks/t14-dispatch.md)
+- [x] [e08ebde4] [t15: Consume every row and Arrow response in order](tasks/t15-streams.md)
+- [x] [e08ebde4] [t16: Align local and routed session lifecycles](tasks/t16-transactions.md)
+- [x] [e08ebde4] [t17: Honor explicit attachment settings and pool limits](tasks/t17-attachment.md)
+- [x] [e08ebde4] [t18: Renew only active lease generations](tasks/t18-renewal.md)
+- [x] [e08ebde4] [t19: Wake only eligible partition waiters](tasks/t19-waiters.md)
+- [x] [d503bf43] [t20: Evict a dialect or an exact native plan](tasks/t20-native-cache.md)
+- [x] [d503bf43] [t21: Expose selective eviction through the native binding](tasks/t21-cache-binding.md)
+- [x] [e08ebde4] [t22: Keep unrelated compiled statements warm](tasks/t22-statement-cache.md)
+- [x] [e08ebde4] [t23: Fail host startup before advertising readiness](tasks/t23-startup.md)
+- [x] [e08ebde4] [t24: Count only completed rollback and disposal actions](tasks/t24-recovery.md)
+- [x] [e08ebde4] [t25: Isolate partition snapshots and verify broker interoperability](tasks/t25-metrics.md)
+
 ## 6. Current State & Remaining Plan Snapshot
 
 All 25 tasks are completed and reviewed at `fe81a128`.

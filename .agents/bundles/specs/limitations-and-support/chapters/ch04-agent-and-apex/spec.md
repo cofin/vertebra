@@ -102,6 +102,29 @@ uv run --no-sync pytest -q --tb=short src/py/tests/unit/agent src/py/tests/unit/
 uv run --no-sync ruff check src/py/vertebra/agent src/py/vertebra/extensions/apex src/py/tests/unit/agent src/py/tests/unit/extensions/apex
 ```
 
+- [x] [20626e04] [t01: Limit native provider requests](tasks/t01-transport.md)
+- [x] [20626e04] [t02: Stop continuations and account for every hop](tasks/t02-continuations.md)
+- [x] [20626e04] [t03: Keep local chat endpoints keyless](tasks/t03-chat.md)
+- [x] [20626e04] [t04: Correlate named Ollama results](tasks/t04-ollama.md)
+- [x] [20626e04] [t05: Protect Anthropic request headers](tasks/t05-anthropic.md)
+- [x] [20626e04] [t06: Separate Responses instructions from input](tasks/t06-responses.md)
+- [x] [20626e04] [t07: Encode Bedrock errors and cache points](tasks/t07-bedrock.md)
+- [x] [20626e04] [t08: Bound Google continuations and isolate history](tasks/t08-google.md)
+- [x] [20626e04] [t09: Normalize typed A2UI payloads and exact names](tasks/t09-ui-inputs.md)
+- [x] [20626e04] [t10: Apply exact tool visibility through MCP](tasks/t10-ui-routing.md)
+- [x] [20626e04] [t11: Validate every A2UI resource target](tasks/t11-ui-links.md)
+- [x] [20626e04] [t12: Reset inherited surface settings](tasks/t12-templates.md)
+- [x] [20626e04] [t13: Validate static and bound workflow arguments](tasks/t13-step-schema.md)
+- [x] [20626e04] [t14: Apply step deadlines and sanitize workflow failures](tasks/t14-deadlines.md)
+- [x] [5fdab9df] [t15: Require executable APEX page bindings](tasks/t15-bindings.md)
+- [x] [5fdab9df] [t16: Enforce nonnegative limits and mutation approval](tasks/t16-policy.md)
+- [x] [5fdab9df] [t17: Reject stale offline updates before writes](tasks/t17-etags.md)
+- [x] [5fdab9df] [t18: Verify scoped APEX handoff claims](tasks/t18-claims.md)
+- [x] [5fdab9df] [t19: Remove session metadata before pool return](tasks/t19-pool-cleanup.md)
+- [x] [5fdab9df] [t20: Encode ORDS paths and propagate trace context](tasks/t20-ords-paths.md)
+- [x] [5fdab9df] [t21: Resolve local ORDS request schemas](tasks/t21-ords-schemas.md)
+- [x] [5fdab9df] [t22: Close only owned ORDS clients](tasks/t22-ords-ownership.md)
+
 ## 6. Current State & Remaining Plan Snapshot
 
 All tasks are completed and reviewed at `b3da0c30`.

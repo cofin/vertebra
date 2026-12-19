@@ -4,7 +4,7 @@ flow_id: limitations-and-support
 title: "Vertebra limitations and support"
 description: "Correct support claims and close gaps in database drivers, broker reliability, agent integrations, generated APIs, and client adapters."
 status: stable
-state: planned
+state: in_progress
 has_chapters: true
 chapters:
   - ch01-public-guides
@@ -16,7 +16,7 @@ chapters:
   - ch07-ts-sdk-core
   - ch08-ts-framework-adapters
   - ch09-limitation-records-and-release
-current_chapter: ch01-public-guides
+current_chapter: ch02-drivers-and-runtime
 current_task: t01
 planning_quality: standard
 planning_degraded_reason: null
@@ -24,7 +24,7 @@ kind: Spec
 parent_prd: null
 plan_revision: 2
 plan_commit: "c6dca30"
-state_revision: 1
+state_revision: 2
 last_reviewed_commit: null
 created_at: 2026-12-19T01:44:02Z
 tags: [compatibility, databases, agents, grpc, typescript]
@@ -171,6 +171,16 @@ uv run --no-sync pytest -q --tb=short src/py/tests/unit/extensions/{broker,apex,
 - For R6 and R7, run `make ts-test` including `src/ts/vertebra-client/tests/realtime.test.ts` and the React, Vue, Svelte, and Angular suites.
 - Before release, run `make dev`, `make lint-all`, `make test`, `make docs`, and strict OKF validation on the same revision. Keep unresolved failures in the support records.
 
+- [x] [53b0e2f2] [ch01-public-guides](chapters/ch01-public-guides/spec.md)
+- [ ] [ch02-drivers-and-runtime](chapters/ch02-drivers-and-runtime/spec.md)
+- [x] [fe81a128] [ch03-shm-broker](chapters/ch03-shm-broker/spec.md)
+- [x] [b3da0c30] [ch04-agent-and-apex](chapters/ch04-agent-and-apex/spec.md)
+- [x] [b3da0c30] [ch05-codegen](chapters/ch05-codegen/spec.md)
+- [ ] [ch06-grpc-transport](chapters/ch06-grpc-transport/spec.md)
+- [x] [e41538a8] [ch07-ts-sdk-core](chapters/ch07-ts-sdk-core/spec.md)
+- [x] [e41538a8] [ch08-ts-framework-adapters](chapters/ch08-ts-framework-adapters/spec.md)
+- [ ] [ch09-limitation-records-and-release](chapters/ch09-limitation-records-and-release/spec.md)
+
 ## 6. Current State & Remaining Plan Snapshot
 
-Approved at revision 2. Nine parallel-organized chapters await execution across Lanes 1–4, followed by unified closeout in `ch09`. Start with documentation evidence. Release depends on the final combined checks and review of the remaining support boundaries.
+Chapters `ch01`, `ch03`, `ch04`, `ch05`, `ch07`, and `ch08` are completed, reviewed, and merged. Lane 2 (`ch02` and `ch06`) is under final review before merge and `ch09` closeout.

@@ -69,7 +69,10 @@ Regenerate `docs/reference/cli.md`, update `README.md`, `docs/getting-started/`,
 
 ## 5. Implementation Plan
 
-Both chapters have `depends_on_chapters: []` and execute concurrently inside Lane 5 (`wt-cli-pkg-tests`), disjoint from Lanes 1–4.
+Both chapters have `depends_on_chapters: []` and executed concurrently inside Lane 5 (`wt-cli-pkg-tests`), disjoint from Lanes 1–4.
+
+- [x] [3c6ace58] [ch01-cli-and-packaging](chapters/ch01-cli-and-packaging/spec.md)
+- [x] [3c6ace58] [ch02-test-suite-debloat](chapters/ch02-test-suite-debloat/spec.md)
 
 ## 6. Current State & Remaining Plan Snapshot
 
