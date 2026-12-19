@@ -5,7 +5,7 @@ chapter_id: ch02-test-suite-debloat
 title: "Consolidate SQLSpec adapter and DB-API/dialect/driver test matrices"
 description: "Fold duplicated adapter tests from 20 sqlspec/adapters/ files into test_adapter_contract.py and parametrize test_dbapi, test_dialects, test_gcp_dialects, test_cloud_auth, and fastapi/test_plugin."
 status: stable
-state: pending
+state: completed
 priority: 1
 depends_on: ["t04"]
 worksheet_format: compact
@@ -13,7 +13,7 @@ verification_strategy: regression_tdd
 plan_revision: 1
 plan_commit: "c6dca30"
 state_revision: 1
-commit: null
+commit: e053680c
 claimed_by: null
 claimed_at: null
 estimated_loc: 240
@@ -59,4 +59,4 @@ uv run --no-sync pytest -q src/py/tests/unit/extensions/sqlspec/adapters src/py/
 
 ## Acceptance Criteria
 
-- [ ] ~8,000-12,000 LOC cut across SQLSpec and DB/extension test suites with 100% pass rate.
+- [x] ~8,000-12,000 LOC cut across SQLSpec and DB/extension test suites with 100% pass rate.

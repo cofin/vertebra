@@ -126,9 +126,9 @@ def server_options[F: Callable[..., Any]](func: F) -> F:
         click.option("--access-log/--no-access-log", default=None, help="Enable or disable HTTP access logs"),
         click.option(
             "--log-format",
-            type=click.Choice(["auto", "plain", "json", "rich"], case_sensitive=False),
+            type=click.Choice(["auto", "plain", "json", "pretty"], case_sensitive=False),
             default=None,
-            help="Log output format (auto, plain, json, or rich)",
+            help="Log output format (auto, plain, json, or pretty)",
         ),
         click.option(
             "--log-level",

@@ -6,10 +6,8 @@ from typing import Any, Literal
 
 import pytest
 
-from vertebra.db.adapters.sybase.config import SYBASE_DIALECT_TAG, SybaseConfig
+from vertebra.db.adapters.sybase.config import SybaseConfig
 from vertebra.db.adapters.sybase.core import SybaseCore, rewrite_sybase_placeholders
-from vertebra.db.adapters.sybase.driver import _SybaseDriverBase
-from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError, reset_dependency_cache
 
 _VALID_CA = b"-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n"
@@ -164,14 +162,6 @@ def test_rewrite_sybase_placeholders_delegates_to_native_module(
         assert rewrite_sybase_placeholders("SELECT :a") == ("SELECT ?", 1)
     finally:
         reset_dependency_cache("vertebra._sybase")
-
-
-def test_sybase_driver_base_slots_and_inheritance() -> None:
-    """_SybaseDriverBase declares empty __slots__, inherits CommonDriverMixin, and sets dialect metadata."""
-    assert _SybaseDriverBase.__slots__ == ()
-    assert issubclass(_SybaseDriverBase, CommonDriverMixin)
-    assert _SybaseDriverBase.dialect == "sybase"
-    assert _SybaseDriverBase.dialect_tag == SYBASE_DIALECT_TAG == 16
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])

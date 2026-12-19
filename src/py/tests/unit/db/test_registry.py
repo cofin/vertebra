@@ -10,7 +10,6 @@ from typing import Any, cast
 import pytest
 
 import vertebra
-import vertebra.db as vertebra_db
 from vertebra._vertebra import LeaseBroker
 from vertebra.db import (
     AlloyDBConfig,
@@ -407,38 +406,6 @@ def test_adapter_package_imports(engine: str) -> None:
     assert adapter_mod.__all__
 
 
-def test_vertebra_db_lazy_exports_and_curated_engine_agnostic_all() -> None:
-    """Verify vertebra.db exposes only engine-agnostic exports and loads zero adapters at import time."""
-    assert frozenset(vertebra_db.__all__) == _EXPECTED_DB_EXPORTS
-
-    saved = {
-        name: sys.modules.pop(name)
-        for name in list(sys.modules)
-        if name == "vertebra.db" or name.startswith("vertebra.db.")
-    }
-    try:
-        fresh_db = importlib.import_module("vertebra.db")
-        assert frozenset(fresh_db.__all__) == _EXPECTED_DB_EXPORTS
-        loaded_adapters = [
-            name for name in sys.modules if name == "vertebra.db.adapters" or name.startswith("vertebra.db.adapters.")
-        ]
-        assert loaded_adapters == []
-        assert fresh_db.BaseDatabaseConfig is not None
-        assert fresh_db.ArrowCursor is not None
-        assert fresh_db.dbapi is not None
-        loaded_after_agnostic = [
-            name for name in sys.modules if name == "vertebra.db.adapters" or name.startswith("vertebra.db.adapters.")
-        ]
-        assert loaded_after_agnostic == []
-    finally:
-        for name in list(sys.modules):
-            if name == "vertebra.db" or name.startswith("vertebra.db."):
-                sys.modules.pop(name, None)
-        sys.modules.update(saved)
-        if "vertebra.db" in saved:
-            vertebra.__dict__["db"] = saved["vertebra.db"]
-
-
 def test_database_registry_url_schemes() -> None:
     """Verify URL scheme parsing across PostgreSQL, MySQL, SQLite, Redis, Valkey, Cloud SQL, and AlloyDB."""
     registry = DatabaseRegistry()
@@ -812,3 +779,27 @@ async def test_database_registry_register_pool_routes_through_shared_broker_host
         await registry.aclose()
     finally:
         host.stop(timeout=2.0)
+
+
+def test_cdc_listen_notify_spill_and_logical_emit() -> None:
+    """Verify ChangeFeed >7500-byte spill hydration, replay_since, bounded eviction, and logical emit SQL."""
+    from vertebra.db import CDCConfig, ChangeFeed
+    from vertebra.db.adapters.postgres.notify import AsyncPostgresNotificationSource
+
+    sql, params = AsyncPostgresNotificationSource.build_emit_message_sql("orders", '{"id":1}')
+    assert "pg_logical_emit_message" in sql
+    assert params == (True, "orders", b'{"id":1}')
+
+    bridge = ChangeFeed(CDCConfig(max_history_size=2))
+    small_wire, small_evt = bridge.publish_event("INSERT", {"id": 1})
+    assert small_evt.spilled is False
+    assert bridge.hydrate_notification(small_wire).payload == {"id": 1}
+
+    large_payload = {"blob": "x" * 8000}
+    large_wire, large_evt = bridge.publish_event("UPDATE", large_payload)
+    assert large_evt.spilled is True
+    assert len(large_wire) < 200
+    hydrated = bridge.hydrate_notification(large_wire)
+    assert hydrated.spilled is True
+    assert hydrated.payload == large_payload
+    assert len(bridge.replay_since(1)) == 1

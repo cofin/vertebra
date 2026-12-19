@@ -5,8 +5,7 @@ import sys
 import pytest
 
 from vertebra.db.adapters.db2.config import DB2Config
-from vertebra.db.adapters.db2.core import DB2_DIALECT_TAG, DB2Core
-from vertebra.db.adapters.db2.driver import _DB2DriverBase
+from vertebra.db.adapters.db2.core import DB2Core
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError, reset_dependency_cache
 
 
@@ -138,11 +137,3 @@ def test_require_native_module_raises_missing_dependency_when_wheel_absent(
         assert exc_info.value.install_package == "vertebra-core[db2]"
     finally:
         reset_dependency_cache("vertebra._db2")
-
-
-def test_db2_driver_base_slots_and_dialect_metadata() -> None:
-    """``_DB2DriverBase`` declares empty ``__slots__`` and Db2 dialect metadata."""
-    assert _DB2DriverBase.__slots__ == ()
-    assert _DB2DriverBase.dialect == "db2"
-    assert _DB2DriverBase.dialect_tag == 15
-    assert DB2_DIALECT_TAG == 15

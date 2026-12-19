@@ -1132,7 +1132,7 @@ def _json_yaml_loader() -> type[Any]:
     """Use safe constructors with JSON-compatible scalar resolution and reject YAML aliases."""
     yaml_mod: Any = import_optional("yaml")
     if yaml_mod is None:
-        msg = "PyYAML is required to load skill frontmatter"
+        msg = "PyYAML is required to load skill frontmatter. Install it with: uv add pyyaml"
         raise RuntimeError(msg)
     base_loader: Any = yaml_mod.SafeLoader
     alias_event: Any = yaml_mod.AliasEvent

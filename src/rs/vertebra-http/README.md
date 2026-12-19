@@ -2,11 +2,11 @@
 
 Native Rust HTTP/1.1, HTTP/2, HTTP/3, and gRPC server runtime, web framework, and CLI for [Vertebra](https://cofin.github.io/vertebra/).
 
-This package provides the compiled `vertebra-server` binary, the `vtb` CLI, and the `vertebra.framework`, `vertebra.server`, `vertebra.cli`, `vertebra.supervisor`, `vertebra.agent`, `vertebra.build`, `vertebra.testing`, and `vertebra.extensions` Python packages. Install it directly or through the `vertebra-core[server]` / `vertebra-core[cli]` extras so both distributions stay on the same version:
+This package provides the compiled `vertebra-server` binary, the `vtb` CLI, and the `vertebra.framework`, `vertebra.server`, `vertebra.cli`, `vertebra.supervisor`, `vertebra.agent`, `vertebra.build`, `vertebra.testing`, and `vertebra.extensions` Python packages. It depends only on `vertebra-core` (`msgspec`) and `click`. Install it directly (with optional companion extras such as `vertebra-server[postgres]`):
 
 ```bash
-pip install "vertebra-core[server]"
-uv add "vertebra-core[server]"
+uv add vertebra-server
+pip install vertebra-server
 ```
 
 ## Features

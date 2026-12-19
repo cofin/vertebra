@@ -12,10 +12,10 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Final, Literal
 
 import msgspec
-import yaml
 
 from vertebra.typing import VertebraError
 from vertebra.utils.concurrency import run_sync
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, decode_json_lines
 
 __all__ = (
@@ -274,8 +274,9 @@ def _parse_fixture_text(raw_text: str, fmt: FixtureFormat, path: Path) -> Any:
             msg = f"Invalid JSONL in fixture {str(path)!r}: {exc}"
             raise FixtureError(msg) from exc
 
+    yaml_mod = ensure_module("yaml", package="pyyaml")
     try:
-        return yaml.safe_load(raw_text)
-    except yaml.YAMLError as exc:
+        return yaml_mod.safe_load(raw_text)
+    except yaml_mod.YAMLError as exc:
         msg = f"Invalid YAML in fixture {str(path)!r}: {exc}"
         raise FixtureError(msg) from exc

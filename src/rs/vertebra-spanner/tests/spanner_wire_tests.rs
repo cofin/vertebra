@@ -2056,13 +2056,9 @@ enum HttpsAdminBehavior {
     NeverDone,
 }
 
-async fn spawn_https_admin_server(
-    behavior: HttpsAdminBehavior,
-) -> (
-    std::net::SocketAddr,
-    Vec<u8>,
-    Arc<Mutex<Vec<RecordedAdminHttpRequest>>>,
-) {
+fn build_self_signed_tls_acceptor(
+    versions: Option<&[&'static rustls::SupportedProtocolVersion]>,
+) -> (tokio_rustls::TlsAcceptor, Vec<u8>) {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let certified =
         rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string(), "localhost".to_string()])
@@ -2072,14 +2068,29 @@ async fn spawn_https_admin_server(
     let key_der =
         rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("tls versions")
+    let builder = rustls::ServerConfig::builder_with_provider(provider);
+    let versioned = match versions {
+        Some(v) => builder.with_protocol_versions(v).expect("tls versions"),
+        None => builder
+            .with_safe_default_protocol_versions()
+            .expect("tls versions"),
+    };
+    let mut tls_cfg = versioned
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)
         .expect("server config");
     tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+    (tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg)), ca_pem)
+}
+
+async fn spawn_https_admin_server(
+    behavior: HttpsAdminBehavior,
+) -> (
+    std::net::SocketAddr,
+    Vec<u8>,
+    Arc<Mutex<Vec<RecordedAdminHttpRequest>>>,
+) {
+    let (acceptor, ca_pem) = build_self_signed_tls_acceptor(None);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -2393,23 +2404,7 @@ async fn spawn_https_admin_server_with_versions(
     oneshot::Receiver<Result<Option<rustls::ProtocolVersion>, String>>,
     tokio::task::JoinHandle<()>,
 ) {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let certified =
-        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string(), "localhost".to_string()])
-            .expect("self-signed cert");
-    let ca_pem = certified.cert.pem().into_bytes();
-    let cert_der = certified.cert.der().clone();
-    let key_der =
-        rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(versions)
-        .expect("tls versions")
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-        .expect("server config");
-    tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+    let (acceptor, ca_pem) = build_self_signed_tls_acceptor(Some(versions));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let (tx, rx) = oneshot::channel();

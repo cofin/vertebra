@@ -230,15 +230,6 @@ def test_pubsub_publish_embedded_mode_allows_large_payload_without_sink(
     assert pubsub_publish("alerts", payload, "embedded-key") is None
 
 
-def test_pubsub_publish_rejects_non_buffer_payload(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify non-buffer, non-string payloads raise ``TypeError``."""
-    monkeypatch.delenv("VERTEBRA_TRANSPORT_MODE", raising=False)
-    init_transport("inprocess")
-
-    with pytest.raises(TypeError):
-        pubsub_publish("alerts", cast("Any", 12345))
-
-
 def test_init_transport_shm_missing_env_raises_runtime_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify ``init_transport('shm')`` attempts SHM initialization and reports missing env vars."""
     monkeypatch.delenv("VERTEBRA_REQ_RING_FD", raising=False)

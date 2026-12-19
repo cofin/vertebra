@@ -1,4 +1,4 @@
-"""Benchmark CLI built with rich-click."""
+"""Benchmark CLI built with Click."""
 
 import json
 import subprocess
@@ -8,10 +8,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import click
 import msgspec
-import rich_click as click
-from rich.console import Console
-from rich.table import Table
 
 from tools.benchmarks.drivers import LoadConfig, create_driver
 from tools.benchmarks.reports import print_comparison_table, print_runs_table, print_summary_table
@@ -52,13 +50,13 @@ from tools.benchmarks.targets import (
     VERTEBRA_TARGETS,
     Topology,
 )
+from vertebra.cli.theme import format_table
 
 if TYPE_CHECKING:
     from tools.benchmarks.runner import ServerLifecycleHook
     from tools.benchmarks.scenarios import Scenario
     from tools.benchmarks.targets import Target
 
-console = Console()
 _RESULTS_DIR = Path(__file__).parent / "results"
 _PROTOCOL_CHOICES = click.Choice(["http1", "http2", "grpc"], case_sensitive=False)
 _TOPOLOGY_CHOICES = click.Choice(["embedded", "shm", "free-threaded", "baseline"], case_sensitive=False)
@@ -243,7 +241,7 @@ def run(
     for target_name in target_names:
         target = ALL_TARGETS[target_name]
         hooks = _build_target_hooks(target)
-        console.print(f"\n[bold cyan]>>> Target: {target.name}[/bold cyan] - {target.description}")
+        click.echo(f"\n>>> Target: {target.name} - {target.description}")
 
         try:
             with ServerRunner(
@@ -267,7 +265,7 @@ def run(
                             concurrency=conc,
                             rate=effective_rate,
                         )
-                        console.print(f"  [dim]{scenario_name}[/dim] c={conc} ({scenario.method} {scenario.path})")
+                        click.echo(f"  {scenario_name} c={conc} ({scenario.method} {scenario.path})")
 
                         if warmup > 0:
                             _, warmup_config = _build_load_config(
@@ -281,12 +279,12 @@ def run(
                             try:
                                 _run_load(driver_name, warmup_config)
                             except (OSError, subprocess.SubprocessError, ValueError, msgspec.DecodeError):
-                                console.print("    [yellow]Warmup failed, continuing...[/yellow]")
+                                click.echo("    Warmup failed, continuing...")
 
                         try:
                             raw_result = _run_load(driver_name, config)
                         except (OSError, subprocess.SubprocessError, ValueError, msgspec.DecodeError) as exc:
-                            console.print(f"    [red]Error: {exc}[/red]")
+                            click.echo(f"    Error: {exc}")
                             continue
 
                         timestamp = datetime.now(tz=UTC).isoformat()
@@ -313,7 +311,7 @@ def run(
                         with jsonl_path.open("a") as f:
                             f.write(json.dumps(result_row) + "\n")
 
-                        console.print(
+                        click.echo(
                             f"    RPS: {raw_result['rps']:,.0f}  "
                             f"Avg: {raw_result['latency_mean_s'] * 1000:.2f}ms  "
                             f"P99: {raw_result['latency_p99_s'] * 1000:.2f}ms  "
@@ -321,7 +319,7 @@ def run(
                         )
 
         except (TimeoutError, RuntimeError) as exc:
-            console.print(f"  [red]Server startup failed: {exc}[/red]")
+            click.echo(f"  Server startup failed: {exc}")
             continue
         finally:
             time.sleep(2.0)
@@ -330,7 +328,7 @@ def run(
         msg = "No benchmark results collected. Check the selected targets and server startup errors."
         raise click.ClickException(msg)
 
-    console.print()
+    click.echo()
     print_summary_table(results)
 
     try:
@@ -338,33 +336,28 @@ def run(
             run_id = store.create_run(note=note)
             for result in results:
                 store.insert_result(run_id, result)
-        console.print(f"\n[green]Results stored in DuckDB (run_id: {run_id})[/green]")
+        click.echo(f"\nResults stored in DuckDB (run_id: {run_id})")
     except ImportError:
-        console.print("\n[dim]DuckDB not available -- results saved to JSONL only[/dim]")
+        click.echo("\nDuckDB not available -- results saved to JSONL only")
 
 
 @cli.command("list-scenarios")
 def list_scenarios() -> None:
     """List available benchmark scenarios."""
-    table = Table(title="Available Scenarios", show_lines=True)
-    table.add_column("Name", style="cyan")
-    table.add_column("Path", style="green")
-    table.add_column("Method")
-    table.add_column("Body")
-    table.add_column("Description")
-
-    for name, scenario in SCENARIOS.items():
-        table.add_row(
+    rows = [
+        [
             name,
             scenario.path,
             scenario.method,
             f"{len(scenario.body)} bytes" if scenario.body else "-",
             scenario.description,
-        )
-
-    active_console = Console()
-    active_console.print(table)
-    active_console.print(
+        ]
+        for name, scenario in SCENARIOS.items()
+    ]
+    click.echo(
+        format_table(["Name", "Path", "Method", "Body", "Description"], rows, title="Available Scenarios", indent="")
+    )
+    click.echo(
         f"\nPresets: quick={QUICK_SCENARIOS}, default={DEFAULT_SCENARIOS}, "
         f"data={DATA_SCENARIOS}, fortunes={FORTUNE_SCENARIOS}, "
         f"http_arena_db={HTTP_ARENA_DB_SCENARIOS}, tfb_full={TFB_FULL_SCENARIOS}, "
@@ -384,16 +377,6 @@ def list_targets(
     broker_mode: str | None,
 ) -> None:
     """List available benchmark targets."""
-    table = Table(title="Available Targets", show_lines=True)
-    table.add_column("Name", style="cyan", no_wrap=True)
-    table.add_column("Topology", style="yellow")
-    table.add_column("Category", style="magenta")
-    table.add_column("Protocol", style="green")
-    table.add_column("Transport")
-    table.add_column("Broker")
-    table.add_column("Port", justify="right")
-    table.add_column("Description")
-
     target_names = filter_targets(
         list(ALL_TARGETS),
         protocol=protocol,
@@ -401,20 +384,28 @@ def list_targets(
         adapter=adapter,
         broker_mode=broker_mode,
     )
-    for name in target_names:
-        target = ALL_TARGETS[name]
-        table.add_row(
+    rows = [
+        [
             name,
-            str(target.topology),
-            target.category,
-            target.protocol,
-            target.transport,
-            target.broker_mode,
-            str(target.port),
-            target.description,
+            str(ALL_TARGETS[name].topology),
+            ALL_TARGETS[name].category,
+            ALL_TARGETS[name].protocol,
+            ALL_TARGETS[name].transport,
+            ALL_TARGETS[name].broker_mode,
+            str(ALL_TARGETS[name].port),
+            ALL_TARGETS[name].description,
+        ]
+        for name in target_names
+    ]
+    click.echo(
+        format_table(
+            ["Name", "Topology", "Category", "Protocol", "Transport", "Broker", "Port", "Description"],
+            rows,
+            title="Available Targets",
+            align=["left", "left", "left", "left", "left", "left", "right", "left"],
+            indent="",
         )
-
-    Console().print(table)
+    )
 
 
 @cli.command()
@@ -425,7 +416,7 @@ def ingest(jsonl_path: str, note: str) -> None:
     store = BenchmarkStore()
     run_id = store.ingest_jsonl(jsonl_path, note=note)
     store.close()
-    console.print(f"[green]Ingested into run_id: {run_id}[/green]")
+    click.echo(f"Ingested into run_id: {run_id}")
 
 
 @cli.command()
@@ -438,20 +429,20 @@ def compare(current_id: str | None, baseline_id: str | None) -> None:
     if current_id is None:
         current_id = store.get_latest_run_id()
         if current_id is None:
-            console.print("[red]No benchmark runs found.[/red]")
+            click.echo("No benchmark runs found.")
             return
 
     if baseline_id is None:
         baseline_id = store.get_previous_run_id(current_id)
         if baseline_id is None:
-            console.print("[red]No previous run found to compare against.[/red]")
+            click.echo("No previous run found to compare against.")
             return
 
     rows = store.compare(current_id, baseline_id)
     store.close()
 
     if not rows:
-        console.print("[yellow]No comparable results found between these runs.[/yellow]")
+        click.echo("No comparable results found between these runs.")
         return
 
     print_comparison_table(rows, current_id, baseline_id)
@@ -466,17 +457,17 @@ def report(run_id: str | None) -> None:
     if run_id is None:
         run_id = store.get_latest_run_id()
         if run_id is None:
-            console.print("[red]No benchmark runs found.[/red]")
+            click.echo("No benchmark runs found.")
             return
 
     results = store.get_run_results(run_id)
     store.close()
 
     if not results:
-        console.print(f"[yellow]No results found for run {run_id}.[/yellow]")
+        click.echo(f"No results found for run {run_id}.")
         return
 
-    console.print(f"[bold]Run: {run_id}[/bold]\n")
+    click.echo(f"Run: {run_id}\n")
     print_summary_table(results)
 
 
@@ -489,7 +480,7 @@ def runs(limit: int) -> None:
     store.close()
 
     if not run_list:
-        console.print("[yellow]No benchmark runs found.[/yellow]")
+        click.echo("No benchmark runs found.")
         return
 
     print_runs_table(run_list)

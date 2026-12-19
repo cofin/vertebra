@@ -1,16 +1,14 @@
-"""Centralized log configuration for Vertebra CLI.
+"""Centralized zero-dependency log configuration for Vertebra.
 
-Configures logging based on mode (dev/prod) and format (auto/plain/json).
+Configures logging based on mode (dev/prod) and format (auto/plain/json/pretty).
 """
 
 import logging
 import os
 import sys
+import traceback
 from datetime import UTC, datetime
 from typing import Any
-
-from rich.console import Console
-from rich.logging import RichHandler
 
 from vertebra.telemetry.logger import (
     _STANDARD_LOG_RECORD_ATTRS,
@@ -24,6 +22,7 @@ from vertebra.telemetry.logger import (
 from vertebra.utils.serializers import encode_json
 
 __all__ = (
+    "DevFormatter",
     "JsonFormatter",
     "StructuredFormatter",
     "configure_logging",
@@ -37,6 +36,87 @@ _JSON_RESERVED_FIELDS: frozenset[str] = frozenset({"ts", "level", "logger", "msg
 _TEXT_RESERVED_FIELDS: frozenset[str] = frozenset(
     {"timestamp", "level", "logger", "message", "exception", "stack_info"}
 )
+_ANSI_RESET = "\x1b[0m"
+_ANSI_DIM = "\x1b[2m"
+_LEVEL_COLORS: dict[str, str] = {
+    "TRACE": "\x1b[2m",
+    "DEBUG": "\x1b[2m",
+    "INFO": "\x1b[36m",
+    "WARNING": "\x1b[33m",
+    "ERROR": "\x1b[31;1m",
+    "CRITICAL": "\x1b[31;1m",
+}
+
+
+def _stderr_uses_color() -> bool:
+    """Return True when ANSI colors should be emitted to ``sys.stderr``."""
+    if os.environ.get("NO_COLOR") is not None:
+        return False
+    if os.environ.get("TERM", "").strip().lower() == "dumb":
+        return False
+    force_color = os.environ.get("FORCE_COLOR", "").strip()
+    if force_color and force_color != "0":
+        return True
+    isatty = getattr(sys.stderr, "isatty", None)
+    return bool(callable(isatty) and isatty())
+
+
+class DevFormatter(logging.Formatter):
+    """ANSI-styled formatter for local development logs with optional frame locals."""
+
+    _LEVEL_WIDTH = 8
+
+    def __init__(self, *, tracebacks_show_locals: bool = False, color: bool | None = None) -> None:
+        super().__init__()
+        self.tracebacks_show_locals = tracebacks_show_locals
+        self._color = color
+
+    def _use_color(self) -> bool:
+        return _stderr_uses_color() if self._color is None else self._color
+
+    def formatException(self, ei: Any) -> str:
+        """Format an exception traceback using ``TracebackException``, optionally including locals."""
+        exc_type, exc_value, exc_tb = ei
+        te = traceback.TracebackException(
+            exc_type,
+            exc_value,
+            exc_tb,
+            capture_locals=self.tracebacks_show_locals,
+        )
+        formatted = "".join(te.format()).rstrip("\n")
+        if not self._use_color():
+            return formatted
+        lines = formatted.splitlines()
+        if lines:
+            lines[-1] = f"\x1b[31;1m{lines[-1]}{_ANSI_RESET}"
+        return "\n".join(lines)
+
+    def format(self, record: logging.LogRecord) -> str:
+        """Format a log record into concise ANSI development output."""
+        use_color = self._use_color()
+        ts = datetime.fromtimestamp(record.created, tz=UTC).strftime("[%H:%M:%S]")
+        level_padded = record.levelname.ljust(self._LEVEL_WIDTH)
+        if use_color:
+            ts_part = f"{_ANSI_DIM}{ts}{_ANSI_RESET}"
+            level_color = _LEVEL_COLORS.get(record.levelname, "")
+            level_part = f"{level_color}{level_padded}{_ANSI_RESET}" if level_color else level_padded
+            logger_part = f"{_ANSI_DIM}{record.name}{_ANSI_RESET}"
+        else:
+            ts_part = ts
+            level_part = level_padded
+            logger_part = record.name
+
+        line = f"{ts_part} {level_part} {logger_part} {record.getMessage()}"
+        extra_suffix = _format_extra_suffix(record)
+        if extra_suffix:
+            suffix_part = f"{_ANSI_DIM}| {extra_suffix}{_ANSI_RESET}" if use_color else f"| {extra_suffix}"
+            line = f"{line} {suffix_part}"
+        if record.exc_info and record.exc_info[1] is not None:
+            record.exc_text = record.exc_text or self.formatException(record.exc_info)
+            line = f"{line}\n{record.exc_text}"
+        if record.stack_info:
+            line = f"{line}\n{self.formatStack(record.stack_info)}"
+        return line
 
 
 class StructuredFormatter(logging.Formatter):
@@ -122,19 +202,16 @@ def configure_logging(
     mode: str = "dev",
     log_format: str = "auto",
     tracebacks_show_locals: bool = False,
-    rich_tracebacks: bool = False,
     preserve_user_handlers: bool = False,
 ) -> None:
     """Configure the root logger for Vertebra.
 
     Args:
         level: Log level name (trace, debug, info, warn, warning, error, critical).
-        mode: ``"dev"`` for Rich output, ``"prod"`` for structured text.
+        mode: ``"dev"`` for ANSI pretty output, ``"prod"`` for structured text.
         log_format: ``"auto"`` (mode-based), ``"plain"`` (structured text),
-            ``"json"`` (JSON lines), or ``"rich"`` (Rich console output).
-        tracebacks_show_locals: Show frame locals in Rich tracebacks.
-        rich_tracebacks: Render boxed Rich tracebacks instead of plain
-            Python tracebacks in Rich output.
+            ``"json"`` (JSON lines), or ``"pretty"`` (ANSI development output).
+        tracebacks_show_locals: Include frame locals in formatted tracebacks.
         preserve_user_handlers: Leave the root logger untouched when it
             already carries a handler other than ``logging.NullHandler``.
 
@@ -158,23 +235,15 @@ def configure_logging(
     root.setLevel(log_level)
 
     if effective_format == "auto":
-        effective_format = "rich" if mode == "dev" else "plain"
+        effective_format = "pretty" if mode == "dev" else "plain"
 
-    handler: logging.Handler
-    if effective_format == "rich":
-        handler = RichHandler(
-            console=Console(stderr=True, highlight=False),
-            show_path=False,
-            show_time=True,
-            rich_tracebacks=rich_tracebacks,
-            tracebacks_show_locals=tracebacks_show_locals,
-            markup=True,
-            log_time_format="[%H:%M:%S]",
-        )
-        handler.setFormatter(_RichExtraFormatter())
+    handler = logging.StreamHandler(sys.stderr)
+    if effective_format == "pretty":
+        handler.setFormatter(DevFormatter(tracebacks_show_locals=tracebacks_show_locals))
+    elif effective_format == "json":
+        handler.setFormatter(JsonFormatter())
     else:
-        handler = logging.StreamHandler(sys.stderr)
-        handler.setFormatter(JsonFormatter() if effective_format == "json" else StructuredFormatter())
+        handler.setFormatter(StructuredFormatter())
     handler.setLevel(log_level)
     root.addHandler(handler)
 
@@ -184,18 +253,14 @@ def configure_logging_from_env(*, preserve_user_handlers: bool = True) -> None:
 
     Reads ``VERTEBRA_LOG_LEVEL`` (default ``"info"``), ``VERTEBRA_LOG_FORMAT``
     (default ``"auto"``), ``VERTEBRA_DEV`` (``"1"``, ``"true"``, ``"yes"``, or ``"on"`` selects
-    dev mode, anything else selects prod mode), ``VERTEBRA_RICH_TRACEBACKS`` (default ``False``),
-    and ``VERTEBRA_TRACEBACKS_SHOW_LOCALS`` (default ``False``).
+    dev mode, anything else selects prod mode), and ``VERTEBRA_TRACEBACKS_SHOW_LOCALS``
+    (default ``False``).
 
     Args:
         preserve_user_handlers: Leave the root logger untouched when it
             already carries a handler other than ``logging.NullHandler``.
     """
     dev = os.environ.get("VERTEBRA_DEV", "").strip().lower() in _DEV_ENV_VALUES
-    rich_tracebacks = _parse_strict_bool(
-        _env_or_default("VERTEBRA_RICH_TRACEBACKS", "false"),
-        field="VERTEBRA_RICH_TRACEBACKS",
-    )
     tracebacks_show_locals = _parse_strict_bool(
         _env_or_default("VERTEBRA_TRACEBACKS_SHOW_LOCALS", "false"),
         field="VERTEBRA_TRACEBACKS_SHOW_LOCALS",
@@ -205,7 +270,6 @@ def configure_logging_from_env(*, preserve_user_handlers: bool = True) -> None:
         mode="dev" if dev else "prod",
         log_format=_env_or_default("VERTEBRA_LOG_FORMAT", "auto"),
         tracebacks_show_locals=tracebacks_show_locals,
-        rich_tracebacks=rich_tracebacks,
         preserve_user_handlers=preserve_user_handlers,
     )
 
@@ -216,18 +280,6 @@ def _env_or_default(name: str, default: str) -> str:
         return default
     stripped = raw.strip()
     return stripped or default
-
-
-class _RichExtraFormatter(logging.Formatter):
-    """Lightweight formatter that appends user ``extra=`` pairs for ``RichHandler``."""
-
-    def formatMessage(self, record: logging.LogRecord) -> str:
-        """Format the record message with non-reserved ``extra=`` ``key=value`` pairs."""
-        message = super().formatMessage(record)
-        extra_suffix = _format_extra_suffix(record)
-        if not extra_suffix:
-            return message
-        return f"{message} | {extra_suffix}" if message else extra_suffix
 
 
 def _format_extra_suffix(record: logging.LogRecord) -> str:

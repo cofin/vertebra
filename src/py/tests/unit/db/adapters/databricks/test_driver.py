@@ -1,7 +1,6 @@
 """Mode-parametrized unit tests for _DatabricksDriverBase, SyncDatabricksDriver, and AsyncDatabricksDriver."""
 
 import asyncio
-import inspect
 import sys
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
@@ -22,7 +21,6 @@ from vertebra.db.adapters.databricks import (
 )
 from vertebra.db.adapters.databricks.config import DatabricksConfig
 from vertebra.db.adapters.databricks.core import DatabricksCore
-from vertebra.db.adapters.databricks.driver import _DatabricksDriverBase
 from vertebra.db.adapters.databricks.pipeline import (
     AsyncDatabricksPipeline as DirectAsyncDatabricksPipeline,
 )
@@ -30,8 +28,6 @@ from vertebra.db.adapters.databricks.pipeline import (
     SyncDatabricksPipeline as DirectSyncDatabricksPipeline,
 )
 from vertebra.db.arrow import ArrowCursor
-from vertebra.db.driver._async import AsyncDatabaseDriver
-from vertebra.db.driver._sync import SyncDatabaseDriver
 from vertebra.storage import SyncObjectStore
 from vertebra.typing import MissingDependencyError, reset_dependency_cache
 from vertebra.utils.serializers import decode_json
@@ -734,38 +730,6 @@ def _make_driver(
     return AsyncDatabricksDriver(cfg, broker=broker, client=client)
 
 
-@pytest.mark.parametrize(
-    ("mode", "driver_cls", "mode_base_cls"),
-    [
-        ("sync", SyncDatabricksDriver, SyncDatabaseDriver),
-        ("async", AsyncDatabricksDriver, AsyncDatabaseDriver),
-    ],
-)
-def test_driver_mro_and_shared_base_helpers(
-    mode: Literal["sync", "async"],
-    driver_cls: type[Any],
-    mode_base_cls: type[Any],
-) -> None:
-    """``_DatabricksDriverBase`` precedes the mode base class and builds 7-tuple column descriptions."""
-    _ = mode
-    mro = driver_cls.__mro__
-    assert mro.index(_DatabricksDriverBase) < mro.index(mode_base_cls)
-    assert driver_cls.dialect == "databricks"
-    assert driver_cls.dialect_tag == 13
-    descriptions = _DatabricksDriverBase._build_column_descriptions(
-        {
-            "schema": [
-                {"name": "id", "type_name": "BIGINT", "nullable": False},
-                {"name": "label", "type_name": "STRING", "nullable": True},
-            ]
-        }
-    )
-    assert descriptions == (
-        ("id", "BIGINT", None, None, None, None, False),
-        ("label", "STRING", None, None, None, None, True),
-    )
-
-
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_context_manager_double_close_and_query_after_close(
     mode: Literal["sync", "async"],
@@ -909,13 +873,6 @@ async def test_async_driver_propagates_task_cancellation_without_hanging() -> No
 
     await driver.close()
     assert fake.close_count == 1
-
-
-def test_async_driver_close_awaits_directly_without_isawaitable_probe() -> None:
-    """``AsyncDatabricksDriver.close`` awaits ``client.close()`` directly without ``inspect.isawaitable``."""
-    source = inspect.getsource(AsyncDatabricksDriver.close)
-    assert "await shield_cleanup(client.close())" in source
-    assert "isawaitable" not in source
 
 
 def _make_tx_config(

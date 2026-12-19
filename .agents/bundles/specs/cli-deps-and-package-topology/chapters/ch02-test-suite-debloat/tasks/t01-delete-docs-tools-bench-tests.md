@@ -5,7 +5,7 @@ chapter_id: ch02-test-suite-debloat
 title: "Delete doc, redundant tool/meta, and benchmark tooling tests"
 description: "Delete 4 doc/docstring test files, 5 redundant tool/meta test files, 23 benchmark tooling test files, 3 embedded microbench tests, and drop 3 benchmark-test lines from Makefile."
 status: stable
-state: pending
+state: completed
 priority: 1
 depends_on: []
 worksheet_format: compact
@@ -13,7 +13,7 @@ verification_strategy: regression_tdd
 plan_revision: 1
 plan_commit: "c6dca30"
 state_revision: 1
-commit: null
+commit: b47d4f0a
 claimed_by: null
 claimed_at: null
 estimated_loc: 150
@@ -52,4 +52,4 @@ uv run --no-sync pytest -q src/py/tests/unit/build/packaging src/py/tests/unit/e
 
 ## Acceptance Criteria
 
-- [ ] All 32 low-signal doc/tool/benchmark test files removed (~15,480 LOC cut) and remaining suites pass.
+- [x] All 32 low-signal doc/tool/benchmark test files removed (~15,480 LOC cut) and remaining suites pass.

@@ -5,7 +5,7 @@ chapter_id: ch01-cli-and-packaging
 title: "Move logging to telemetry.logging_setup and drop RichHandler"
 description: "Move CLI logging setup into vertebra.telemetry.logging_setup (rank 2), replace RichHandler with ANSI DevFormatter, and update vertebra-http/src/main.rs."
 status: stable
-state: pending
+state: completed
 priority: 1
 depends_on: []
 worksheet_format: compact
@@ -13,7 +13,7 @@ verification_strategy: regression_tdd
 plan_revision: 1
 plan_commit: "c6dca30"
 state_revision: 1
-commit: null
+commit: 495990ae
 claimed_by: null
 claimed_at: null
 estimated_loc: 220
@@ -60,4 +60,4 @@ cargo check --manifest-path src/rs/Cargo.toml -p vertebra-http && uv run --no-sy
 
 ## Acceptance Criteria
 
-- [ ] Logging lives in `telemetry.logging_setup` with zero `rich` imports and `vertebra-http` compiles cleanly.
+- [x] Logging lives in `telemetry.logging_setup` with zero `rich` imports and `vertebra-http` compiles cleanly.

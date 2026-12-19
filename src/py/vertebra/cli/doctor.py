@@ -6,7 +6,6 @@ from typing import Any, Literal
 
 import click
 import msgspec
-from rich.table import Table
 
 from vertebra.agent.mcp.validator import validate_mcp_readiness
 from vertebra.agent.services import AgentServices
@@ -469,19 +468,16 @@ def _extract_ssr_bundle_setting(raw_section: dict[str, object]) -> tuple[str | N
 
 
 def _render_doctor_report(report: DoctorReport) -> None:
-    """Render a concise Rich report of ``FrontendDoctor`` findings."""
+    """Render a concise aligned report of ``FrontendDoctor`` findings."""
     if not report.issues:
         console.success(f"All checks passed for {report.project_dir}")
         return
 
-    table = Table(title=f"Vertebra Doctor ({report.project_dir})", show_header=True)
-    table.add_column("Severity")
-    table.add_column("Check")
-    table.add_column("Message")
-    table.add_column("Fix Hint")
-    for issue in report.issues:
-        table.add_row(issue.severity, issue.check, issue.message, issue.fix_hint)
-    console.raw(table)
+    console.table(
+        ["Severity", "Check", "Message", "Fix Hint"],
+        [[issue.severity, issue.check, issue.message, issue.fix_hint] for issue in report.issues],
+        title=f"Vertebra Doctor ({report.project_dir})",
+    )
 
     if report.error_count > 0:
         console.error(f"Doctor found {report.error_count} error(s) and {report.warning_count} warning(s)")

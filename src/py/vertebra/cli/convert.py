@@ -3,7 +3,6 @@
 from pathlib import Path
 
 import click
-from rich.table import Table
 
 from vertebra.cli._convert import ConversionMode, ConversionReport, convert_path
 from vertebra.cli.errors import EXIT_USER_ERROR, CLIError
@@ -118,7 +117,7 @@ def convert(
 
 
 def _render_conversion_report(report: ConversionReport, *, show_diff: bool) -> None:
-    """Render unified diffs, Rich summary, and diagnostic table for a conversion report."""
+    """Render unified diffs, summary, and diagnostic table for a conversion report."""
     if show_diff:
         for file_res in report.files:
             if file_res.diff:
@@ -132,21 +131,20 @@ def _render_conversion_report(report: ConversionReport, *, show_diff: bool) -> N
 
     diagnostics = [diag for file_res in report.files for diag in file_res.diagnostics]
     if diagnostics:
-        table = Table(title="Conversion Diagnostics", show_header=True)
-        table.add_column("Severity")
-        table.add_column("Code")
-        table.add_column("Location")
-        table.add_column("Message")
-        table.add_column("Suggestion")
-        for diag in diagnostics:
-            table.add_row(
-                diag.severity,
-                diag.code,
-                f"{diag.path}:{diag.line}:{diag.column}",
-                diag.message,
-                diag.suggestion or "",
-            )
-        console.raw(table)
+        console.table(
+            ["Severity", "Code", "Location", "Message", "Suggestion"],
+            [
+                [
+                    diag.severity,
+                    diag.code,
+                    f"{diag.path}:{diag.line}:{diag.column}",
+                    diag.message,
+                    diag.suggestion or "",
+                ]
+                for diag in diagnostics
+            ],
+            title="Conversion Diagnostics",
+        )
 
     if report.unconvertible_count > 0:
         console.warning(

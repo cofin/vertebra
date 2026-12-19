@@ -5,7 +5,7 @@ chapter_id: ch02-test-suite-debloat
 title: "Delete AST, import-boundary, MRO/slots, and scattered export tests"
 description: "Delete 3 test_import_boundaries.py AST suites, the 600-LOC _GcFalseAstAuditor in test_typing.py, and scattered getsource/MRO/slots/__all__ structural tests."
 status: stable
-state: pending
+state: completed
 priority: 1
 depends_on: ["t01"]
 worksheet_format: compact
@@ -13,7 +13,7 @@ verification_strategy: regression_tdd
 plan_revision: 1
 plan_commit: "c6dca30"
 state_revision: 1
-commit: null
+commit: b47d4f0a
 claimed_by: null
 claimed_at: null
 estimated_loc: 180
@@ -52,4 +52,4 @@ uv run --no-sync pytest -q src/py/tests/unit/test_typing.py
 
 ## Acceptance Criteria
 
-- [ ] Pure AST/source-structure tests deleted (~3,200+ LOC cut) while behavioral typing and lazy-export tests pass.
+- [x] Pure AST/source-structure tests deleted (~3,200+ LOC cut) while behavioral typing and lazy-export tests pass.

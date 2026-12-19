@@ -2,7 +2,6 @@
 
 import asyncio
 import gc
-import importlib
 import sys
 import threading
 import weakref
@@ -15,8 +14,6 @@ from typing import Any
 import msgspec
 import pytest
 
-import vertebra
-import vertebra.telemetry as telemetry_pkg
 import vertebra.telemetry.otel as otel_module
 from vertebra.build.codegen._ir import ObjectType
 from vertebra.framework.telemetry import TelemetryConfig
@@ -523,53 +520,6 @@ def test_event_loop_recorder_configure_zuvloop(
     assert recorder.latest_by_shard()[2].lag_ms == pytest.approx(0.75)
 
 
-@pytest.mark.parametrize(
-    ("export_name", "expected_submodule"),
-    [
-        ("EventLoopMetricSample", "vertebra.telemetry.otel"),
-        ("EventLoopRecorder", "vertebra.telemetry.otel"),
-    ],
-)
-def test_telemetry_package_lazy_exports_resolve_without_eager_optional_imports(
-    export_name: str,
-    expected_submodule: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify vertebra.telemetry lazily exports EventLoopMetricSample and EventLoopRecorder without eager imports."""
-    assert export_name in telemetry_pkg.__all__
-    assert set(telemetry_pkg.__all__).issubset(set(dir(telemetry_pkg)))
-
-    for mod_name in (
-        "vertebra.telemetry",
-        "vertebra.telemetry.db_propagation",
-        "vertebra.telemetry.genai",
-        "vertebra.telemetry.logger",
-        "vertebra.telemetry.otel",
-    ):
-        monkeypatch.delitem(sys.modules, mod_name, raising=False)
-    monkeypatch.delattr(vertebra, "telemetry", raising=False)
-    monkeypatch.setitem(sys.modules, "opentelemetry", None)
-    monkeypatch.setitem(sys.modules, "opentelemetry.metrics", None)
-    reset_dependency_cache("opentelemetry")
-    reset_dependency_cache("opentelemetry.metrics")
-
-    try:
-        fresh_pkg = importlib.import_module("vertebra.telemetry")
-        assert expected_submodule not in sys.modules
-        assert "opentelemetry" in sys.modules
-        otel_entry: object = sys.modules["opentelemetry"]
-        assert otel_entry is None
-        assert export_name in fresh_pkg.__all__
-        assert export_name in dir(fresh_pkg)
-
-        resolved = getattr(fresh_pkg, export_name)
-        assert expected_submodule in sys.modules
-        assert resolved.__module__ == expected_submodule
-    finally:
-        reset_dependency_cache("opentelemetry")
-        reset_dependency_cache("opentelemetry.metrics")
-
-
 def test_trace_context_generate_splits_one_entropy_read_into_both_ids(monkeypatch: pytest.MonkeyPatch) -> None:
     """TraceContext.generate reads operating-system entropy once and splits it into the trace id and span id."""
     reads: list[int] = []
@@ -627,3 +577,26 @@ def test_cyclic_span_data_attributes_collect_under_gc() -> None:
     del sentinel
     gc.collect()
     assert ref() is None
+
+
+def test_genai_recorder_is_bounded_and_drains() -> None:
+    """Verify GenAiRecorder bounds retained samples via deque maxlen and drains atomically."""
+    from vertebra.telemetry import GenAiRecorder
+
+    recorder = GenAiRecorder(max_samples=8)
+    for idx in range(20):
+        recorder.record_generation(
+            model=f"gemini-model-{idx}",
+            input_tokens=10 + idx,
+            output_tokens=5 + idx,
+            duration_seconds=0.1,
+        )
+
+    assert len(recorder.samples) == 8
+    assert recorder.samples[0].model == "gemini-model-12"
+    assert recorder.samples[-1].model == "gemini-model-19"
+
+    drained = recorder.drain()
+    assert len(drained) == 8
+    assert drained[0].model == "gemini-model-12"
+    assert len(recorder.samples) == 0

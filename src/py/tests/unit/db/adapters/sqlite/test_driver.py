@@ -4,13 +4,21 @@ import asyncio
 import datetime as dt
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any, Literal, cast
+from pathlib import Path
+from typing import Any, Literal, cast
 
 import msgspec
 import pyarrow as pa
 import pytest
 
 from tests.unit.db._doubles import CountingClient, settle
+from tests.unit.db._pipeline_contract import (
+    PIPELINE_EXIT_SCENARIOS,
+    PipelineExitScenario,
+    PipelineSql,
+    run_async_pipeline_exit,
+    run_sync_pipeline_exit,
+)
 from vertebra._sqlite import AsyncSQLiteClient, SyncSQLiteClient
 from vertebra._vertebra import (
     DatabaseError,
@@ -28,9 +36,6 @@ from vertebra.db.adapters.sqlite import (
     SyncSQLiteDriver,
 )
 from vertebra.db.arrow import ArrowCursor
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -1173,3 +1178,35 @@ async def test_sqlite_mid_iteration_cancelled_fetch_leaves_driver_and_cursor_cle
         assert clean_arrow.to_arrow_table().num_rows == 3
     finally:
         await settle(mode, driver.close())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("scenario", PIPELINE_EXIT_SCENARIOS)
+async def test_sqlite_pipeline_exit_contract(
+    tmp_path: Path,
+    mode: Literal["sync", "async"],
+    scenario: PipelineExitScenario,
+) -> None:
+    """SQLite pipelines honor flush, commit, discard, and caller transaction ownership."""
+    sql = PipelineSql(
+        create="CREATE TABLE pipeline_exit (id INTEGER PRIMARY KEY, label TEXT)",
+        insert="INSERT INTO pipeline_exit VALUES (?, ?)",
+        select="SELECT id, label FROM pipeline_exit ORDER BY id",
+    )
+    config = SQLiteConfig(database=tmp_path / f"pipe_{mode}_{scenario}.db")
+    if mode == "sync":
+        driver = SyncSQLiteDriver(config)
+        observer = SyncSQLiteDriver(config)
+        try:
+            run_sync_pipeline_exit(driver, scenario, sql, observer=observer)
+        finally:
+            observer.close()
+            driver.close()
+        return
+    async_driver = AsyncSQLiteDriver(config)
+    async_observer = AsyncSQLiteDriver(config)
+    try:
+        await run_async_pipeline_exit(async_driver, scenario, sql, observer=async_observer)
+    finally:
+        await async_observer.close()
+        await async_driver.close()

@@ -1,7 +1,7 @@
 """Unit tests for Vertebra SQLSpec SAP ASE / Sybase adapter."""
 
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 from sqlspec.core import ParameterStyle
@@ -490,17 +490,27 @@ async def test_sybase_data_dictionaries() -> None:
     assert fks[0].referenced_table == "users"
 
 
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("with_reset_hook", [False, True])
-def test_sybase_sync_connection_context_rollback_reset_and_error_propagation(with_reset_hook: bool) -> None:
-    """Verify SybaseSyncConnectionContext rolls back open transactions, resets sessions, and preserves primary errors."""
-    conn = _SyncPingAndResetConn(with_reset_hook=with_reset_hook)
-    cfg = SybaseSyncConfig(
-        connection_instance=conn,
-        driver_features={"reset_session_on_release": True},
-    )
-    with SybaseSyncConnectionContext(cfg) as acquired:
-        assert cast("Any", acquired) is conn
-        conn.begin()
+async def test_sybase_connection_context_rollback_reset_and_error_propagation(
+    mode: Literal["sync", "async"],
+    with_reset_hook: bool,
+) -> None:
+    """Verify Sybase sync/async connection contexts roll back open txns, reset sessions, and preserve primary errors."""
+    conn_cls: type[Any] = _SyncPingAndResetConn if mode == "sync" else _AsyncPingAndResetConn
+    cfg_cls: type[Any] = SybaseSyncConfig if mode == "sync" else SybaseAsyncConfig
+    ctx_cls: type[Any] = SybaseSyncConnectionContext if mode == "sync" else SybaseAsyncConnectionContext
+
+    conn = conn_cls(with_reset_hook=with_reset_hook)
+    cfg = cfg_cls(connection_instance=conn, driver_features={"reset_session_on_release": True})
+    if mode == "sync":
+        with ctx_cls(cfg) as acquired:
+            assert cast("Any", acquired) is conn
+            conn.begin()
+    else:
+        async with ctx_cls(cfg) as acquired:
+            assert cast("Any", acquired) is conn
+            await conn.begin()
 
     assert "rollback" in conn.tx_events
     if with_reset_hook:
@@ -509,154 +519,95 @@ def test_sybase_sync_connection_context_rollback_reset_and_error_propagation(wit
     else:
         assert ("execute", "SET ROWCOUNT 0", None) in conn.calls
 
-    failing_conn = _SyncPingAndResetConn(with_reset_hook=with_reset_hook, fail_rollback=True, fail_reset=True)
-    failing_cfg = SybaseSyncConfig(
-        connection_instance=failing_conn,
-        driver_features={"reset_session_on_release": True},
-    )
-    with pytest.raises(ValueError, match="primary failure") as exc_info, SybaseSyncConnectionContext(failing_cfg):
-        failing_conn.begin()
-        msg = "primary failure"
-        raise ValueError(msg)
+    failing_conn = conn_cls(with_reset_hook=with_reset_hook, fail_rollback=True, fail_reset=True)
+    failing_cfg = cfg_cls(connection_instance=failing_conn, driver_features={"reset_session_on_release": True})
+    with pytest.raises(ValueError, match="primary failure") as exc_info:
+        if mode == "sync":
+            with ctx_cls(failing_cfg):
+                failing_conn.begin()
+                raise ValueError("primary failure")
+        else:
+            async with ctx_cls(failing_cfg):
+                await failing_conn.begin()
+                raise ValueError("primary failure")
     assert exc_info.value.__notes__
 
-    reset_only_conn = _SyncPingAndResetConn(with_reset_hook=with_reset_hook, fail_reset=True)
-    reset_only_cfg = SybaseSyncConfig(
-        connection_instance=reset_only_conn,
-        driver_features={"reset_session_on_release": True},
+    reset_only_conn = conn_cls(with_reset_hook=with_reset_hook, fail_reset=True)
+    reset_only_cfg = cfg_cls(connection_instance=reset_only_conn, driver_features={"reset_session_on_release": True})
+    with pytest.raises(RuntimeError, match="reset"):
+        if mode == "sync":
+            with ctx_cls(reset_only_cfg):
+                pass
+        else:
+            async with ctx_cls(reset_only_cfg):
+                pass
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sybase_driver_queries_transactions_savepoints_and_errors(mode: Literal["sync", "async"]) -> None:
+    """Verify Sybase sync/async drivers execute queries, transactions, ASE savepoints, and exception mapping."""
+    from tests.unit.db._doubles import settle
+
+    conn: Any = (
+        RecordingSyncConn(rows=[{"id": 1, "name": "alpha"}], columns=["id", "name"])
+        if mode == "sync"
+        else RecordingAsyncConn(rows=[{"id": 1, "name": "alpha"}], columns=["id", "name"])
     )
-    with pytest.raises(RuntimeError, match="reset"), SybaseSyncConnectionContext(reset_only_cfg):
-        pass
-
-
-@pytest.mark.parametrize("with_reset_hook", [False, True])
-async def test_sybase_async_connection_context_rollback_reset_and_error_propagation(with_reset_hook: bool) -> None:
-    """Verify SybaseAsyncConnectionContext rolls back open transactions, resets sessions, and preserves primary errors."""
-    conn = _AsyncPingAndResetConn(with_reset_hook=with_reset_hook)
-    cfg = SybaseAsyncConfig(
-        connection_instance=conn,
-        driver_features={"reset_session_on_release": True},
-    )
-    async with SybaseAsyncConnectionContext(cfg) as acquired:
-        assert cast("Any", acquired) is conn
-        await conn.begin()
-
-    assert "rollback" in conn.tx_events
-    if with_reset_hook:
-        assert conn.reset_calls == 1
-        assert ("execute", "SET ROWCOUNT 0", None) not in conn.calls
-    else:
-        assert ("execute", "SET ROWCOUNT 0", None) in conn.calls
-
-    failing_conn = _AsyncPingAndResetConn(with_reset_hook=with_reset_hook, fail_rollback=True, fail_reset=True)
-    failing_cfg = SybaseAsyncConfig(
-        connection_instance=failing_conn,
-        driver_features={"reset_session_on_release": True},
-    )
-    with pytest.raises(ValueError, match="async primary") as exc_info:
-        async with SybaseAsyncConnectionContext(failing_cfg):
-            await failing_conn.begin()
-            msg = "async primary"
-            raise ValueError(msg)
-    assert exc_info.value.__notes__
-
-
-def test_sybase_sync_driver_queries_transactions_savepoints_and_errors() -> None:
-    """Verify SybaseSyncDriver executes queries, transactions, ASE savepoints, and exception mapping."""
-    conn = RecordingSyncConn(rows=[{"id": 1, "name": "alpha"}], columns=["id", "name"])
-    driver = SybaseSyncDriver(conn)
+    driver: Any = SybaseSyncDriver(conn) if mode == "sync" else SybaseAsyncDriver(conn)
     assert driver.dialect == "sybase"
-    assert isinstance(driver.data_dictionary, SybaseSyncDataDictionary)
+    assert isinstance(driver.data_dictionary, SybaseSyncDataDictionary if mode == "sync" else SybaseAsyncDataDictionary)
 
-    row = driver.select_one("SELECT id, name FROM users WHERE id = ?", 1)
+    row = await settle(mode, driver.select_one("SELECT id, name FROM users WHERE id = ?", 1))
     assert row == {"id": 1, "name": "alpha"}
 
-    many_res = driver.execute_many("INSERT INTO users (id, name) VALUES (?, ?)", [(2, "beta"), (3, "gamma")])
+    many_res = await settle(
+        mode, driver.execute_many("INSERT INTO users (id, name) VALUES (?, ?)", [(2, "beta"), (3, "gamma")])
+    )
     assert many_res.rows_affected == 2
 
-    driver.begin()
-    driver.create_savepoint("sp_one")
-    driver.release_savepoint("sp_one")
-    driver.rollback_to_savepoint("sp_one")
-    driver.commit()
-    driver.begin()
-    driver.rollback()
+    await settle(mode, driver.begin())
+    await settle(mode, driver.create_savepoint("sp_one"))
+    await settle(mode, driver.release_savepoint("sp_one"))
+    await settle(mode, driver.rollback_to_savepoint("sp_one"))
+    await settle(mode, driver.commit())
+    await settle(mode, driver.begin())
+    await settle(mode, driver.rollback())
     assert conn.tx_events == ["begin", "commit", "begin", "rollback"]
     assert ("execute", "SAVE TRANSACTION sp_one", None) in conn.calls
     assert ("execute", "ROLLBACK TRANSACTION sp_one", None) in conn.calls
 
     with pytest.raises(SQLSpecError):
-        driver.create_savepoint("bad name; DROP TABLE users")
+        await settle(mode, driver.create_savepoint("bad name; DROP TABLE users"))
 
-    native_conn = _NativeSavepointSyncConn()
-    native_driver = SybaseSyncDriver(native_conn)
-    native_driver.create_savepoint("sp_native")
-    native_driver.release_savepoint("sp_native")
-    native_driver.rollback_to_savepoint("sp_native")
+    native_conn: Any = _NativeSavepointSyncConn() if mode == "sync" else _NativeSavepointAsyncConn()
+    native_driver: Any = SybaseSyncDriver(native_conn) if mode == "sync" else SybaseAsyncDriver(native_conn)
+    await settle(mode, native_driver.create_savepoint("sp_native"))
+    await settle(mode, native_driver.release_savepoint("sp_native"))
+    await settle(mode, native_driver.rollback_to_savepoint("sp_native"))
     assert native_conn.savepoint_events == [
         ("savepoint", "sp_native"),
         ("release_savepoint", "sp_native"),
         ("rollback_to_savepoint", "sp_native"),
     ]
 
-    class _FailingSyncConn(RecordingSyncConn):
-        def execute(self, sql: str, parameters: Any = None, **kwargs: Any) -> int:
-            _ = sql, parameters, kwargs
-            msg = "Msg 2601: Cannot insert duplicate key row"
-            raise RuntimeError(msg)
+    if mode == "sync":
 
-    failing_driver = SybaseSyncDriver(_FailingSyncConn())
-    with pytest.raises(UniqueViolationError):
-        failing_driver.execute("INSERT INTO users (id) VALUES (?)", 1)
+        class _FailingSyncConn(RecordingSyncConn):
+            def execute(self, sql: str, parameters: Any = None, **kwargs: Any) -> int:
+                _ = sql, parameters, kwargs
+                raise RuntimeError("Msg 2601: Cannot insert duplicate key row")
 
+        with pytest.raises(UniqueViolationError):
+            SybaseSyncDriver(_FailingSyncConn()).execute("INSERT INTO users (id) VALUES (?)", 1)
+    else:
 
-async def test_sybase_async_driver_queries_transactions_savepoints_and_errors() -> None:
-    """Verify SybaseAsyncDriver executes async queries, transactions, ASE savepoints, and exception mapping."""
-    conn = RecordingAsyncConn(rows=[{"id": 1, "name": "alpha"}], columns=["id", "name"])
-    driver = SybaseAsyncDriver(conn)
-    assert driver.dialect == "sybase"
-    assert isinstance(driver.data_dictionary, SybaseAsyncDataDictionary)
+        class _FailingAsyncConn(RecordingAsyncConn):
+            async def execute(self, sql: str, parameters: Any = None, **kwargs: Any) -> int:
+                _ = sql, parameters, kwargs
+                raise RuntimeError("Msg 1205: Deadlock detected")
 
-    row = await driver.select_one("SELECT id, name FROM users WHERE id = ?", 1)
-    assert row == {"id": 1, "name": "alpha"}
-
-    many_res = await driver.execute_many("INSERT INTO users (id, name) VALUES (?, ?)", [(2, "beta"), (3, "gamma")])
-    assert many_res.rows_affected == 2
-
-    await driver.begin()
-    await driver.create_savepoint("sp_async")
-    await driver.release_savepoint("sp_async")
-    await driver.rollback_to_savepoint("sp_async")
-    await driver.commit()
-    await driver.begin()
-    await driver.rollback()
-    assert conn.tx_events == ["begin", "commit", "begin", "rollback"]
-    assert ("execute", "SAVE TRANSACTION sp_async", None) in conn.calls
-    assert ("execute", "ROLLBACK TRANSACTION sp_async", None) in conn.calls
-
-    with pytest.raises(SQLSpecError):
-        await driver.create_savepoint("bad name; DROP TABLE users")
-
-    native_conn = _NativeSavepointAsyncConn()
-    native_driver = SybaseAsyncDriver(native_conn)
-    await native_driver.create_savepoint("sp_native")
-    await native_driver.release_savepoint("sp_native")
-    await native_driver.rollback_to_savepoint("sp_native")
-    assert native_conn.savepoint_events == [
-        ("savepoint", "sp_native"),
-        ("release_savepoint", "sp_native"),
-        ("rollback_to_savepoint", "sp_native"),
-    ]
-
-    class _FailingAsyncConn(RecordingAsyncConn):
-        async def execute(self, sql: str, parameters: Any = None, **kwargs: Any) -> int:
-            _ = sql, parameters, kwargs
-            msg = "Msg 1205: Deadlock detected"
-            raise RuntimeError(msg)
-
-    failing_driver = SybaseAsyncDriver(_FailingAsyncConn())
-    with pytest.raises(DeadlockError):
-        await failing_driver.execute("UPDATE users SET name = ? WHERE id = ?", ("x", 1))
+        with pytest.raises(DeadlockError):
+            await SybaseAsyncDriver(_FailingAsyncConn()).execute("UPDATE users SET name = ? WHERE id = ?", ("x", 1))
 
 
 @pytest.mark.parametrize("config_cls", [SybaseSyncConfig, SybaseAsyncConfig])

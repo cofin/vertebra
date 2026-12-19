@@ -62,5 +62,5 @@ docker build \
 ## Offline Verification
 
 ```bash
-uv run --no-sync pytest src/py/tests/unit/tools/test_external_benchmark_submissions.py -q --tb=short
+make bench-external-check
 ```

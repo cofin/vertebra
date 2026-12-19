@@ -9,7 +9,6 @@ from typing import Any
 
 import pytest
 
-import vertebra.framework as framework_mod
 from vertebra import NotFoundException, Vertebra, get, post
 from vertebra._vertebra import Request, Response, _set_stream_sink, init_transport
 from vertebra.build.assets import AssetManifest, EarlyHintsSpec, ManifestEntry
@@ -37,23 +36,6 @@ from vertebra.server.dispatch.batch import (
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
 from vertebra.server.worker import _resolve_app_middlewares
 from vertebra.testing import AsyncTestClient, SyncTestClient
-
-
-def test_lazy_exports_from_vertebra_framework() -> None:
-    """Verify static and SPA config/plugin classes and submodule are lazily exported."""
-    assert framework_mod.StaticFilesConfig is StaticFilesConfig
-    assert framework_mod.StaticFilesPlugin is StaticFilesPlugin
-    assert framework_mod.SPAConfig is SPAConfig
-    assert framework_mod.SPAPlugin is SPAPlugin
-    assert framework_mod.static.StaticFilesConfig is StaticFilesConfig
-    assert framework_mod.static.StaticFilesPlugin is StaticFilesPlugin
-    assert framework_mod.static.SPAConfig is SPAConfig
-    assert framework_mod.static.SPAPlugin is SPAPlugin
-    assert "StaticFilesConfig" in framework_mod.__all__
-    assert "StaticFilesPlugin" in framework_mod.__all__
-    assert "SPAConfig" in framework_mod.__all__
-    assert "SPAPlugin" in framework_mod.__all__
-    assert "static" in framework_mod.__all__
 
 
 @pytest.mark.parametrize(

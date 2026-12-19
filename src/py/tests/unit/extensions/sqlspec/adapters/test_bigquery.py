@@ -24,7 +24,6 @@ from sqlspec.exceptions import (
 
 from tests.unit.db._doubles import settle
 from tests.unit.db.adapters.bigquery._doubles import MockBigQueryRestServer
-from tests.unit.extensions.sqlspec._doubles import FakeCursorWithRowId
 from tests.unit.extensions.sqlspec.adapters._doubles import (
     InMemoryBigQueryEngine,
     SimulatedAsyncCoreDriver,
@@ -35,7 +34,6 @@ from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import (
     BigQueryError,
     NotSupportedError,
-    SyncGcpTokenCache,
 )
 from vertebra.db.adapters.bigquery import (
     AsyncBigQueryDriver as CoreAsyncBigQueryDriver,
@@ -44,7 +42,6 @@ from vertebra.db.adapters.bigquery import BigQueryConfig, BigQueryDryRunResult, 
 from vertebra.db.adapters.bigquery import SyncBigQueryDriver as CoreSyncBigQueryDriver
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.dbapi import connect
-from vertebra.db.rls import TenantPredicate
 from vertebra.extensions.sqlspec.adapters.bigquery import (
     BigQueryAsyncConfig,
     BigQueryAsyncDataDictionary,
@@ -59,19 +56,15 @@ from vertebra.extensions.sqlspec.adapters.bigquery import (
     BigQuerySyncDriver,
     default_statement_config,
 )
-from vertebra.extensions.sqlspec.adapters.bigquery import config as bq_config_mod
 from vertebra.extensions.sqlspec.adapters.bigquery.core import (
     bigquery_partition_clauses,
     compile_bigquery_statement,
     encode_typed_bigquery_parameters,
     is_compound_googlesql_script,
-    resolve_bigquery_config,
 )
 from vertebra.extensions.sqlspec.driver import (
-    AsyncAdapterConfig,
     BaseAsyncDriver,
     BaseSyncDriver,
-    SyncAdapterConfig,
     native_statement_config,
 )
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
@@ -443,35 +436,6 @@ async def test_bigquery_arrow_stack_preserves_native_storage_options(mode: Liter
         await settle(mode, core.close())
 
 
-@pytest.mark.parametrize("kind", ["sync-driver", "async-driver", "sync-config", "async-config"])
-def test_configured_tenant_predicate_rejected_before_constructor_effects(
-    kind: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Unsupported isolation fails before base, core, resolver, broker, or native access."""
-
-    def forbidden(*args: Any, **kwargs: Any) -> Any:
-        pytest.fail("Constructor performed a side effect before rejecting tenant isolation")
-
-    class ForbiddenCore:
-        def __getattribute__(self, name: str) -> Any:
-            forbidden(name)
-
-    for base in (BaseSyncDriver, BaseAsyncDriver, SyncAdapterConfig, AsyncAdapterConfig):
-        monkeypatch.setattr(base, "__init__", forbidden)
-    predicate = TenantPredicate(table_alias="t", tenant_value="tenant")
-    constructors: dict[str, Callable[[], Any]] = {
-        "sync-driver": lambda: BigQuerySyncDriver(ForbiddenCore(), tenant_predicate=predicate),
-        "async-driver": lambda: BigQueryAsyncDriver(ForbiddenCore(), tenant_predicate=predicate),
-        "sync-config": lambda: BigQuerySyncConfig(tenant_predicate=predicate),
-        "async-config": lambda: BigQueryAsyncConfig(tenant_predicate=predicate),
-    }
-    monkeypatch.setattr(bq_config_mod, "_merge_connection_config", forbidden)
-    for constructor_type in (BigQuerySyncDriver, BigQueryAsyncDriver, BigQuerySyncConfig, BigQueryAsyncConfig):
-        monkeypatch.setattr(constructor_type, "__setattr__", forbidden)
-    with pytest.raises(NotSupportedError):
-        constructors[kind]()
-
-
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     "method_name",
@@ -624,35 +588,6 @@ async def test_bigquery_execute_many_compiles_parameters_and_maps_arrow_dry_run_
         await failing_async.load_from_arrow("metrics", sample_tbl)
     with pytest.raises(PermissionDeniedError):
         await failing_async.dry_run("SELECT * FROM metrics")
-
-
-@pytest.mark.parametrize("source_kind", ["kwargs", "mapping", "dsn", "config", "sync_adapter", "async_adapter"])
-def test_resolve_bigquery_config_forwards_token_cache(source_kind: str) -> None:
-    """Verify resolve_bigquery_config and BigQuery SQLSpec configs preserve shared token_cache instances."""
-    cache = SyncGcpTokenCache(
-        {"access_token": "sqlspec-bq-tok"},
-        ["https://www.googleapis.com/auth/bigquery"],
-        allow_ambient_adc=False,
-    )
-    if source_kind == "kwargs":
-        resolved = resolve_bigquery_config(project_id="proj-a", dataset_id="ds_a", token_cache=cache)
-        assert resolved.token_cache is cache
-    elif source_kind == "mapping":
-        resolved = resolve_bigquery_config({"project_id": "proj-a", "token_cache": cache})
-        assert resolved.token_cache is cache
-    elif source_kind == "dsn":
-        resolved = resolve_bigquery_config("bigquery://proj-a/ds_a", token_cache=cache)
-        assert resolved.token_cache is cache
-    elif source_kind == "config":
-        base_cfg = BigQueryConfig(project_id="proj-a", dataset_id="ds_a")
-        resolved = resolve_bigquery_config(base_cfg, token_cache=cache)
-        assert resolved.token_cache is cache
-    elif source_kind == "sync_adapter":
-        adapter_sync = BigQuerySyncConfig(project_id="proj-a", dataset_id="ds_a", token_cache=cache)
-        assert adapter_sync.driver_config.token_cache is cache
-    else:
-        adapter_async = BigQueryAsyncConfig(project_id="proj-a", dataset_id="ds_a", token_cache=cache)
-        assert adapter_async.driver_config.token_cache is cache
 
 
 class _RecordingBigQuerySyncCursor:
@@ -1978,14 +1913,6 @@ def test_bigquery_cache_hit_not_registered_without_cursor(
 
     assert with_cursor_calls == 1
     assert cached.all() == [{"a": 1}]
-
-
-@pytest.mark.parametrize("mode", ["sync", "async"])
-def test_bigquery_resolve_last_inserted_id_returns_none(mode: str) -> None:
-    """BigQuery drivers override resolve_last_inserted_id to return None matching dispatch_execute."""
-    conn = _CountingBigQueryConnection(asynchronous=(mode == "async"))
-    adapter: Any = BigQuerySyncDriver(conn) if mode == "sync" else BigQueryAsyncDriver(conn)
-    assert adapter.resolve_last_inserted_id(FakeCursorWithRowId()) is None
 
 
 @pytest.mark.parametrize("config_cls", [BigQuerySyncConfig, BigQueryAsyncConfig])

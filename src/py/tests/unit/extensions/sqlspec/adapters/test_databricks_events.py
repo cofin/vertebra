@@ -7,8 +7,6 @@ from typing import Any
 import pytest
 from sqlspec.migrations.schema import DropStatement, SchemaTarget
 
-import vertebra.extensions.sqlspec.adapters.databricks as databricks_pkg
-from vertebra.db.adapters.databricks.auth import DatabricksTokenProvider
 from vertebra.extensions.sqlspec.adapters.databricks import (
     DatabricksAsyncConfig,
     DatabricksEventQueueStore,
@@ -387,24 +385,6 @@ def test_databricks_reconcile_exports() -> None:
     assert callable(databricks_reconcile.reconcile)
     assert callable(databricks_reconcile.downgrade)
     assert databricks_reconcile.down is databricks_reconcile.downgrade
-
-
-def test_databricks_package_lazy_exports_and_config_store_bindings() -> None:
-    """adapters.databricks exports all declared symbols lazily and rejects unknown attributes."""
-    exported = set(databricks_pkg.__all__)
-    assert set(dir(databricks_pkg)) >= exported
-    for name in databricks_pkg.__all__:
-        assert getattr(databricks_pkg, name) is not None
-
-    assert databricks_pkg.DatabricksTokenProvider is DatabricksTokenProvider
-    assert DatabricksSyncConfig.events_store_class is DatabricksEventQueueStore
-    assert DatabricksSyncConfig.litestar_store_class is DatabricksLitestarStore
-    assert DatabricksAsyncConfig.events_store_class is DatabricksEventQueueStore
-    assert DatabricksAsyncConfig.litestar_store_class is DatabricksLitestarStore
-
-    missing_name = "NonExistentDatabricksSymbol"
-    with pytest.raises(AttributeError):
-        _ = getattr(databricks_pkg, missing_name)
 
 
 def test_databricks_events_table_ddl_enables_column_defaults_feature() -> None:

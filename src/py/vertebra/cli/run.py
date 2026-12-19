@@ -30,10 +30,8 @@ from vertebra.cli.launch import (
     resolve_worker_lanes,
     server_options,
 )
-from vertebra.cli.logging_setup import configure_logging
 from vertebra.cli.plugin_registry import (
     app_options,
-    enter_app_server_lifespan,
     resolve_cli_app_dir,
     resolve_cli_app_path,
 )
@@ -48,6 +46,8 @@ from vertebra.server.mounts.spec import (
     resolve_mount_target,
 )
 from vertebra.supervisor import build_server_command, resolve_shutdown_timeout_ms, run_supervisor
+from vertebra.supervisor.integration import enter_app_server_lifespan
+from vertebra.telemetry.logging_setup import configure_logging
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.concurrency import run_async, run_sync, shield_cleanup
 from vertebra.utils.config_tools import get_env

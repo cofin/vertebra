@@ -280,19 +280,6 @@ def test_register_webtransport_handler_drops_gracefully_after_loop_closes() -> N
         register_webtransport_handler(None)
 
 
-def test_register_webtransport_handler_rejects_non_callable() -> None:
-    """Verify non-callable registration raises TypeError."""
-    _init_inprocess_transport()
-    native_register = cast(
-        "Callable[[Any], None]",
-        vars(_native)["register_webtransport_handler"],
-    )
-    with pytest.raises(TypeError):
-        native_register("not-callable")
-    with pytest.raises(TypeError):
-        register_webtransport_handler(cast("Any", "not-callable"))
-
-
 @pytest.mark.parametrize(
     ("stream_id", "payload", "stop_code", "reset_code"),
     [

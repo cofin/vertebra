@@ -23,7 +23,7 @@ def _resolve_vtb_prefix() -> list[str]:
     vtb_bin = shutil.which("vtb")
     if vtb_bin:
         return [vtb_bin]
-    return [sys.executable, "-c", "import sys; from vertebra import main_cli; sys.exit(main_cli())"]
+    return [sys.executable, "-c", "import sys; from vertebra.cli import cli; sys.exit(cli())"]
 
 
 def _first_non_empty_env(*names: str) -> str | None:

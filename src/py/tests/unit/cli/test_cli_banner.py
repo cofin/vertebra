@@ -276,9 +276,9 @@ def test_launch_env_logging_vars(fields: dict[str, Any], base: dict[str, str], e
             id="string-mixedcase-no-tokens",
         ),
         pytest.param(
-            '[tool.vertebra.logging]\nlevel = "trace"\nformat = "rich"\n',
-            {"level": "trace", "log_format": "rich"},
-            id="trace-and-rich-accepted",
+            '[tool.vertebra.logging]\nlevel = "trace"\nformat = "pretty"\n',
+            {"level": "trace", "log_format": "pretty"},
+            id="trace-and-pretty-accepted",
         ),
     ],
 )

@@ -5,7 +5,7 @@ chapter_id: ch02-test-suite-debloat
 title: "Consolidate Rust PostgreSQL, GCP auth, and Spanner wire test builders"
 description: "Extract reusable declarative mock wire/HTTP builders to cut boilerplate across postgres_replication_wire_tests.rs, postgres_arrow_tests.rs, postgres_pgoutput_tests.rs, gcp_auth.rs, and spanner_wire_tests.rs."
 status: stable
-state: pending
+state: completed
 priority: 1
 depends_on: []
 worksheet_format: compact
@@ -13,7 +13,7 @@ verification_strategy: regression_tdd
 plan_revision: 1
 plan_commit: "c6dca30"
 state_revision: 1
-commit: null
+commit: e053680c
 claimed_by: null
 claimed_at: null
 estimated_loc: 240
@@ -60,4 +60,4 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-postgres --test post
 
 ## Acceptance Criteria
 
-- [ ] ~5,000-6,000 LOC cut across Rust integration tests with all wire tests passing.
+- [x] ~5,000-6,000 LOC cut across Rust integration tests with all wire tests passing.

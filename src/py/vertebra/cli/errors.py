@@ -5,6 +5,7 @@ from typing import NoReturn
 import click
 
 from vertebra.cli.theme import Console, console
+from vertebra.supervisor.integration import EXIT_STARTUP_FAILURE
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError, VertebraError
 
 __all__ = (
@@ -26,12 +27,11 @@ __all__ = (
 EXIT_SUCCESS = 0
 EXIT_USER_ERROR = 1
 EXIT_CONFIG_ERROR = 2
-EXIT_STARTUP_FAILURE = 78
 EXIT_INTERNAL_ERROR = 99
 
 
 class CLIError(click.ClickException, VertebraError):
-    """Vertebra CLI exception with Rich formatting support."""
+    """Vertebra CLI exception with styled ANSI formatting support."""
 
     def __init__(self, message: str, *, hint: str | None = None, exit_code: int = EXIT_USER_ERROR) -> None:
         super().__init__(message)

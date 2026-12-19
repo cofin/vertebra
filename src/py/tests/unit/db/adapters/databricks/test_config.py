@@ -1,33 +1,13 @@
 """Unit tests for DATABRICKS_DIALECT_TAG and DatabricksConfig."""
 
-import ast
 import hashlib
-from pathlib import Path
 from typing import Any
 
 import pytest
 
-from vertebra._vertebra import LeaseBroker
-from vertebra.db.adapters.databricks import config as databricks_config_module
 from vertebra.db.adapters.databricks.auth import DEFAULT_OAUTH_SCOPE, DatabricksTokenProvider
-from vertebra.db.adapters.databricks.config import DATABRICKS_DIALECT_TAG, DatabricksConfig
-from vertebra.db.driver import _common as driver_common
+from vertebra.db.adapters.databricks.config import DatabricksConfig
 from vertebra.typing import ImproperConfigurationError
-
-
-def test_databricks_dialect_tag_exported_in_common() -> None:
-    """DATABRICKS_DIALECT_TAG equals 13 and is exported from vertebra.db.driver._common."""
-    assert driver_common.DATABRICKS_DIALECT_TAG == 13
-    assert DATABRICKS_DIALECT_TAG == 13
-    assert "DATABRICKS_DIALECT_TAG" in driver_common.__all__
-    assert DatabricksConfig.dialect == "databricks"
-    assert DatabricksConfig.dialect_tag == 13
-    assert DatabricksConfig.url_schemes == ("databricks",)
-    assert DatabricksConfig.driver_module == "vertebra.db.adapters.databricks.driver"
-    assert DatabricksConfig.sync_driver_name == "SyncDatabricksDriver"
-    assert DatabricksConfig.async_driver_name == "AsyncDatabricksDriver"
-    assert DatabricksConfig.requires_statement_autocommit is False
-    assert not hasattr(DatabricksConfig(), "tls_profile")
 
 
 @pytest.mark.parametrize(
@@ -218,25 +198,6 @@ def test_effective_host_and_path_rejects_missing_host_or_path() -> None:
         DatabricksConfig(http_path="/sql/1.0/warehouses/wh1").effective_host_and_path()
     with pytest.raises(ImproperConfigurationError):
         DatabricksConfig(host="adb-1.azuredatabricks.net").effective_host_and_path()
-
-
-def test_databricks_config_accepts_typed_broker_with_no_extensions_import() -> None:
-    """DatabricksConfig accepts a LeaseBroker and imports nothing upward from vertebra.extensions."""
-    broker = LeaseBroker(pool_size=2, max_overflow=0)
-    cfg = DatabricksConfig(
-        host="adb-1.azuredatabricks.net",
-        http_path="/sql/1.0/warehouses/wh1",
-        broker=broker,
-    )
-    assert cfg.broker is broker
-
-    assert databricks_config_module.__file__ is not None
-    source = Path(databricks_config_module.__file__).read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    imports: list[Any] = [
-        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module is not None
-    ] + [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names]
-    assert not any(str(mod).startswith("vertebra.extensions") for mod in imports)
 
 
 @pytest.mark.parametrize("bad_protocol", ["grpc", "http", "ws", "AUTO", ""])

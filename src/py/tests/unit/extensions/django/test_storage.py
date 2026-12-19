@@ -220,13 +220,6 @@ def test_django_storage_named_text_content_file() -> None:
         assert handle.read() == "héllo".encode()
 
 
-@pytest.mark.parametrize("module_name", ["vertebra.extensions.django", "vertebra.extensions.django.storage"])
-def test_django_extension_modules_export_storage_adapter(module_name: str) -> None:
-    """Django extension modules export the storage adapter and its registries."""
-    exported = set(import_module(module_name).__all__)
-    assert {"DjangoStorage", "SyncStorageRegistry", "AsyncStorageRegistry"} <= exported
-
-
 @pytest.mark.parametrize(
     ("content", "expected"),
     [

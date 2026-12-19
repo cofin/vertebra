@@ -431,6 +431,25 @@ _TELEMETRY_EXPORTS = frozenset({"RequestLoggingConfig"})
 _EMBEDDING_EXPORTS = frozenset({"Embedder", "VectorBatchView", "VectorView"})
 
 
+def _import_framework_export(module_name: str, symbol: str) -> Any:
+    """Import a server-only ``vertebra.framework`` export or raise an actionable install hint."""
+    from vertebra.utils.module_loader import import_module
+
+    try:
+        module = import_module(module_name)
+    except ModuleNotFoundError as exc:
+        if exc.name and (exc.name == "vertebra.framework" or exc.name.startswith("vertebra.framework.")):
+            msg = (
+                f"'{symbol}' requires 'vertebra-server' (not included in slim 'vertebra-core'). "
+                "Install it with: uv add vertebra-server"
+            )
+            raise ModuleNotFoundError(msg, name=exc.name) from exc
+        raise
+    value = getattr(module, symbol)
+    globals()[symbol] = value
+    return value
+
+
 def __getattr__(name: str) -> Any:
     """Lazy-load framework exports on first attribute access."""
     if name in ("RawJsonResponse", "RawMsgPackResponse"):
@@ -440,89 +459,33 @@ def __getattr__(name: str) -> Any:
         globals()[name] = value
         return value
     if name in _APP_EXPORTS:
-        from vertebra.framework import app
-
-        value = getattr(app, name)
-        globals()[name] = value
-        return value
+        return _import_framework_export("vertebra.framework.app", name)
     if name in _CACHE_EXPORTS:
-        from vertebra.framework.routing import response_cache
-
-        value = getattr(response_cache, name)
-        globals()[name] = value
-        return value
+        return _import_framework_export("vertebra.framework.routing.response_cache", name)
     if name in _CONFIG_EXPORTS:
-        from vertebra.framework import config
-
-        value = getattr(config, name)
-        globals()[name] = value
-        return value
+        return _import_framework_export("vertebra.framework.config", name)
     if name in _EXCEPTION_EXPORTS:
-        from vertebra.framework import exceptions
-
-        value = getattr(exceptions, name)
-        globals()[name] = value
-        return value
+        return _import_framework_export("vertebra.framework.exceptions", name)
     if name in _PROBLEM_DETAILS_EXPORTS:
-        from vertebra.framework import problem_details
-
-        value = getattr(problem_details, name)
-        globals()[name] = value
-        return value
+        return _import_framework_export("vertebra.framework.problem_details", name)
     if name in _PLUGIN_EXPORTS:
-        from vertebra.framework import plugins
-
-        value = getattr(plugins, name)
-        globals()[name] = value
-        return value
+        return _import_framework_export("vertebra.framework.plugins", name)
     if name in _ROUTER_EXPORTS:
-        from vertebra.framework.routing import router
-
-        value = getattr(router, name)
-        globals()[name] = value
-        return value
+        return _import_framework_export("vertebra.framework.routing.router", name)
     if name in _WEBSOCKET_EXPORTS:
-        from vertebra.framework.routing import websocket
-
-        value = getattr(websocket, name)
-        globals()[name] = value
-        return value
+        return _import_framework_export("vertebra.framework.routing.websocket", name)
     if name in _DI_EXPORTS:
-        from vertebra.framework import di
-
-        value = getattr(di, name)
-        globals()[name] = value
-        return value
+        return _import_framework_export("vertebra.framework.di", name)
     if name in _PARAM_EXPORTS:
-        from vertebra.framework import params
-
-        value = getattr(params, name)
-        globals()[name] = value
-        return value
+        return _import_framework_export("vertebra.framework.params", name)
     if name in _PROCEDURE_EXPORTS:
-        from vertebra.framework.routing import procedures
-
-        value = getattr(procedures, name)
-        globals()[name] = value
-        return value
+        return _import_framework_export("vertebra.framework.routing.procedures", name)
     if name in _MIDDLEWARE_EXPORTS:
-        from vertebra.framework import middleware
-
-        value = getattr(middleware, name)
-        globals()[name] = value
-        return value
+        return _import_framework_export("vertebra.framework.middleware", name)
     if name in _SESSION_EXPORTS:
-        from vertebra.framework import sessions
-
-        value = getattr(sessions, name)
-        globals()[name] = value
-        return value
+        return _import_framework_export("vertebra.framework.sessions", name)
     if name in _FRAMEWORK_TELEMETRY_EXPORTS:
-        from vertebra.framework import telemetry as framework_telemetry
-
-        value = getattr(framework_telemetry, name)
-        globals()[name] = value
-        return value
+        return _import_framework_export("vertebra.framework.telemetry", name)
     if name in _TELEMETRY_EXPORTS:
         from vertebra.telemetry import logger as telemetry_logger
 
@@ -545,8 +508,10 @@ def main_cli() -> None:
         from vertebra.cli import cli
     except ModuleNotFoundError as exc:
         missing_root = exc.name.split(".", 1)[0] if exc.name else None
-        if missing_root in {None, "vertebra", "click", "rich_click", "rich", "yaml"}:
-            sys.stderr.write("The 'vtb' CLI requires 'vertebra-server'. Install it with: pip install vertebra-server\n")
+        if missing_root in {None, "vertebra", "click"}:
+            sys.stderr.write(
+                "The 'vtb' CLI requires 'vertebra-server'. Install it with: uv add vertebra-server (or pip install vertebra-server)\n"
+            )
             raise SystemExit(1) from exc
         raise
     cli()

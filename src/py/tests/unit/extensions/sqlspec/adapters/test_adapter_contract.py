@@ -1327,3 +1327,125 @@ def test_driver_internal_cursor_and_row_source_names_have_zero_aliases(
     assert getattr(driver_pkg, canonical_name) is canonical_cls
     assert not hasattr(defining_mod, retired_name)
     assert not hasattr(driver_pkg, retired_name)
+
+
+@pytest.mark.parametrize("engine", ["bigquery", "spanner"])
+@pytest.mark.parametrize("kind", ["sync-driver", "async-driver", "sync-config", "async-config"])
+def test_gcp_configured_tenant_predicate_rejected_before_constructor_effects(
+    engine: str,
+    kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unsupported tenant isolation fails before base, core, resolver, or native constructor effects."""
+    from vertebra.db.rls import TenantPredicate
+    from vertebra.extensions.sqlspec.driver.base import BaseAsyncDriver, BaseSyncDriver
+    from vertebra.extensions.sqlspec.driver.config import AsyncAdapterConfig, SyncAdapterConfig
+
+    case = _get_case(engine)
+    pkg = import_module(case.module_path)
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("Constructor performed a side effect before rejecting tenant isolation")
+
+    class ForbiddenCore:
+        def __getattribute__(self, name: str) -> Any:
+            forbidden(name)
+
+    for base in (BaseSyncDriver, BaseAsyncDriver, SyncAdapterConfig, AsyncAdapterConfig):
+        monkeypatch.setattr(base, "__init__", forbidden)
+
+    sync_driver_cls = getattr(pkg, f"{case.prefix}SyncDriver")
+    async_driver_cls = getattr(pkg, f"{case.prefix}AsyncDriver")
+    sync_cfg_cls = getattr(pkg, f"{case.prefix}SyncConfig")
+    async_cfg_cls = getattr(pkg, f"{case.prefix}AsyncConfig")
+    if engine == "bigquery":
+        cfg_mod = import_module("vertebra.extensions.sqlspec.adapters.bigquery.config")
+        monkeypatch.setattr(cfg_mod, "_merge_connection_config", forbidden)
+    else:
+        monkeypatch.setattr(sync_cfg_cls, "resolve_spanner_config", forbidden)
+        monkeypatch.setattr(async_cfg_cls, "resolve_spanner_config", forbidden)
+    for ctor in (sync_driver_cls, async_driver_cls, sync_cfg_cls, async_cfg_cls):
+        monkeypatch.setattr(ctor, "__setattr__", forbidden)
+
+    predicate = TenantPredicate(table_alias="t", tenant_value="tenant")
+    constructors: dict[str, Callable[[], Any]] = {
+        "sync-driver": lambda: sync_driver_cls(ForbiddenCore(), tenant_predicate=predicate),
+        "async-driver": lambda: async_driver_cls(ForbiddenCore(), tenant_predicate=predicate),
+        "sync-config": lambda: sync_cfg_cls(tenant_predicate=predicate),
+        "async-config": lambda: async_cfg_cls(tenant_predicate=predicate),
+    }
+    with pytest.raises(NotSupportedError):
+        constructors[kind]()
+
+
+@pytest.mark.parametrize(
+    ("engine", "scope", "resolver_path", "cfg_path", "kwargs", "dsn"),
+    [
+        pytest.param(
+            "bigquery",
+            "https://www.googleapis.com/auth/bigquery",
+            "vertebra.extensions.sqlspec.adapters.bigquery.config:resolve_bigquery_config",
+            "vertebra.db.adapters.bigquery:BigQueryConfig",
+            {"project_id": "proj-a", "dataset_id": "ds_a"},
+            "bigquery://proj-a/ds_a",
+            id="bigquery",
+        ),
+        pytest.param(
+            "spanner",
+            "https://www.googleapis.com/auth/spanner.data",
+            "vertebra.extensions.sqlspec.adapters.spanner.config:resolve_spanner_config",
+            "vertebra.db.adapters.spanner:SpannerConfig",
+            {"project_id": "p", "instance_id": "i", "database_id": "d"},
+            "spanner://p/i/d",
+            id="spanner",
+        ),
+    ],
+)
+@pytest.mark.parametrize("source_kind", ["kwargs", "mapping", "dsn", "config", "sync_adapter", "async_adapter"])
+def test_gcp_resolve_config_forwards_token_cache(
+    engine: str,
+    scope: str,
+    resolver_path: str,
+    cfg_path: str,
+    kwargs: dict[str, str],
+    dsn: str,
+    source_kind: str,
+) -> None:
+    """Verify GCP config resolvers and SQLSpec adapter configs preserve shared GcpTokenCache instances."""
+    from vertebra._vertebra import SyncGcpTokenCache
+
+    res_mod, res_name = resolver_path.split(":")
+    cfg_mod, cfg_name = cfg_path.split(":")
+    resolver = getattr(import_module(res_mod), res_name)
+    cfg_cls = getattr(import_module(cfg_mod), cfg_name)
+    case = _get_case(engine)
+    pkg = import_module(case.module_path)
+
+    cache = SyncGcpTokenCache({"access_token": f"sqlspec-{engine}-tok"}, [scope], allow_ambient_adc=False)
+    if source_kind == "kwargs":
+        assert resolver(**kwargs, token_cache=cache).token_cache is cache
+    elif source_kind == "mapping":
+        assert resolver({**kwargs, "token_cache": cache}).token_cache is cache
+    elif source_kind == "dsn":
+        assert resolver(dsn, token_cache=cache).token_cache is cache
+    elif source_kind == "config":
+        assert resolver(cfg_cls(**kwargs), token_cache=cache).token_cache is cache
+    elif source_kind == "sync_adapter":
+        adapter_sync = getattr(pkg, f"{case.prefix}SyncConfig")(**kwargs, token_cache=cache)
+        assert adapter_sync.driver_config.token_cache is cache
+    else:
+        adapter_async = getattr(pkg, f"{case.prefix}AsyncConfig")(**kwargs, token_cache=cache)
+        assert adapter_async.driver_config.token_cache is cache
+
+
+@pytest.mark.parametrize("engine", ["bigquery", "spanner"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_gcp_resolve_last_inserted_id_returns_none(engine: str, mode: str) -> None:
+    """BigQuery and Spanner SQLSpec drivers override resolve_last_inserted_id to return None."""
+    from tests.unit.extensions.sqlspec._doubles import FakeCursorWithRowId
+
+    case = _get_case(engine)
+    pkg = import_module(case.module_path)
+    driver_cls = getattr(pkg, f"{case.prefix}{'Sync' if mode == 'sync' else 'Async'}Driver")
+    driver = driver_cls(object())
+    assert driver.resolve_last_inserted_id(FakeCursorWithRowId()) is None
