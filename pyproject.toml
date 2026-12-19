@@ -5,10 +5,22 @@ build-backend = "maturin"
 [project]
 name = "vertebra-core"
 version = "0.12.0"
-description = "One runtime for Python and TypeScript — backend, frontend, web, gRPC, workers, and standalone apps."
+description = "Slim Rust core runtime for Vertebra — shared IPC, cloud auth, HTTP client, and standalone database and storage base for Python."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
+keywords = [
+    "vertebra",
+    "rust",
+    "pyo3",
+    "database",
+    "dbapi",
+    "sqlalchemy",
+    "sqlspec",
+    "object-storage",
+    "arrow",
+    "free-threaded",
+]
 dependencies = [
     "msgspec>=0.23.0",
 ]

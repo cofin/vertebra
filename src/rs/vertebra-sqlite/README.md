@@ -1,33 +1,169 @@
 # vertebra-sqlite
 
-SQLite client extension for [Vertebra](https://cofin.github.io/vertebra/).
+Standalone native Rust SQLite driver for Python with bundled SQLite 3.45+, GIL-free sync and async execution, Arrow IPC streaming, PEP 249 DB-API 2.0, SQLAlchemy dialects, and SQLSpec adapters — with no system `libsqlite3` or web server required.
 
-This package contains the compiled `vertebra._sqlite` module that Vertebra's SQLite drivers run on. You don't import it directly. Install it through the `vertebra-core` extra so both packages stay on the same version:
+## Installation
 
 ```bash
-pip install "vertebra-core[sqlite]"
-uv add "vertebra-core[sqlite]"
+uv add vertebra-sqlite
 ```
 
-Without it, the SQLite drivers raise `MissingDependencyError`.
+Or with pip:
+
+```bash
+pip install vertebra-sqlite
+```
+
+`vertebra-sqlite` works completely standalone and pulls only its matching `vertebra-core` and `msgspec` packages (3 packages total — no web framework, no HTTP server, no `click`/`rich`/`anyio`/`pyyaml`, and no system SQLite shared library).
+
+If you also use the Vertebra HTTP server, install the paired extra:
+
+```bash
+uv add "vertebra-server[sqlite]"
+```
+
+Install optional third-party integrations directly as needed (`uv add sqlalchemy`, `uv add sqlspec`, `uv add pyarrow`, or `uv add advanced-alchemy`).
 
 ## Features
 
-- Rust driver with SQLite 3.45+ bundled. No system SQLite required.
-- WAL-mode connection pooling, `mmap_size`, and binary `JSONB`.
-- Online `backup_to` and `restore_from`, pipelines, and Arrow result streaming.
+- Bundled SQLite 3.45+ compiled directly into the wheel with WAL mode, FTS5 full-text search, JSON1, binary `JSONB`, and configurable `mmap_size`.
+- GIL-free synchronous (`SyncSQLiteDriver`) and asynchronous (`AsyncSQLiteDriver`) drivers with a dedicated writer and configurable concurrent WAL reader pool (`wal_mode=True`, `max_readers`).
+- Positional (`?`) and named (`:name`) parameter binding, batched `driver.pipeline()` execution, and online `backup_to` / `restore_from` without blocking readers.
+- Zero-copy Arrow IPC streaming (`select_to_arrow`, `load_from_arrow`) and DBRPC v2 shared-memory broker with cross-process Arrow page streaming.
+- Built-in PEP 249 DB-API 2.0 (`vertebra.db.dbapi`), SQLAlchemy 2.1 sync/async dialects (`sqlite+vertebra://`, `sqlite+vertebra_async://`, and `+vtb`/`+vtb_async` aliases), and SQLSpec configs (`SQLiteSyncConfig`, `SQLiteAsyncConfig`).
 
-## Usage
+## Quickstart
 
-| | |
-| --- | --- |
-| SQLSpec configs (`vertebra.extensions.sqlspec`) | `SQLiteSyncConfig`, `SQLiteAsyncConfig` |
-| Native config (`vertebra.db.adapters.sqlite`) | `SQLiteConfig` |
-| Drivers | `SyncSQLiteDriver`, `AsyncSQLiteDriver` |
+### Native Sync Driver
+
+```python
+from vertebra.db.adapters.sqlite import SQLiteConfig, SyncSQLiteDriver
+
+config = SQLiteConfig(path=":memory:")
+with SyncSQLiteDriver(config) as db:
+    db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+    db.execute("INSERT INTO items (id, name) VALUES (:id, :name)", {"id": 1, "name": "bolt"})
+    rows = db.select("SELECT id, name FROM items WHERE id = :id", {"id": 1})
+```
+
+### Native Async Driver
+
+```python
+import asyncio
+
+from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig
+
+
+async def main() -> None:
+    config = SQLiteConfig(path="app.db", wal_mode=True, max_readers=4)
+    async with AsyncSQLiteDriver(config) as db:
+        await db.execute("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT)")
+        await db.execute("INSERT OR REPLACE INTO items (id, name) VALUES (?, ?)", (1, "bolt"))
+        rows = await db.select("SELECT id, name FROM items WHERE id = ?", (1,))
+
+
+asyncio.run(main())
+```
+
+### PEP 249 DB-API 2.0
+
+Sync:
+
+```python
+from vertebra.db.dbapi import connect
+
+conn = connect("sqlite:///:memory:")
+with conn:
+    cursor = conn.cursor()
+    cursor.execute("SELECT :a + :b", {"a": 20, "b": 22})
+    row = cursor.fetchone()
+conn.close()
+```
+
+Async:
+
+```python
+import asyncio
+
+from vertebra.db.dbapi import AsyncDBAPIConnection
+
+
+async def main() -> None:
+    conn = AsyncDBAPIConnection("sqlite:///:memory:")
+    async with conn:
+        cursor = conn.cursor()
+        await cursor.execute("SELECT ? + ?", (20, 22))
+        row = await cursor.fetchone()
+    await conn.close()
+
+
+asyncio.run(main())
+```
+
+### SQLAlchemy
+
+Sync (`sqlite+vertebra://` or `sqlite+vtb://`):
+
+```python
+from sqlalchemy import create_engine, text
+
+engine = create_engine("sqlite+vertebra:///:memory:")
+with engine.connect() as conn:
+    value = conn.execute(text("SELECT 1")).scalar_one()
+engine.dispose()
+```
+
+Async (`sqlite+vertebra_async://` or `sqlite+vtb_async://`):
+
+```python
+import asyncio
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+
+
+async def main() -> None:
+    engine = create_async_engine("sqlite+vertebra_async:///:memory:")
+    async with engine.connect() as conn:
+        value = (await conn.execute(text("SELECT 1"))).scalar_one()
+    await engine.dispose()
+
+
+asyncio.run(main())
+```
+
+### SQLSpec
+
+Sync:
+
+```python
+from vertebra.extensions.sqlspec import SQLiteSyncConfig
+
+config = SQLiteSyncConfig(path=":memory:")
+with config.provide_session() as session:
+    rows = session.select("SELECT 1 AS ok")
+```
+
+Async:
+
+```python
+import asyncio
+
+from vertebra.extensions.sqlspec import SQLiteAsyncConfig
+
+
+async def main() -> None:
+    config = SQLiteAsyncConfig(path=":memory:")
+    async with config.provide_session() as session:
+        rows = await session.select("SELECT 1 AS ok")
+
+
+asyncio.run(main())
+```
 
 ## Compatibility
 
-- Python 3.12 to 3.15, including free-threaded builds.
+- Python 3.12 to 3.15, including free-threaded 3.14t and 3.15t builds.
 - Prebuilt wheels for Linux (x86_64, aarch64; glibc 2.28+), macOS (x86_64, arm64), and Windows (x64).
 
 ## Links
