@@ -61,7 +61,11 @@ from vertebra.server.dispatch.arguments import (
     _ParamExtractor,
     _ParamPlan,
 )
-from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, handle_exception_async
+from vertebra.server.dispatch.exceptions import (
+    ExceptionDispatchContext,
+    handle_exception_async,
+    prepare_response_coercer,
+)
 from vertebra.server.dispatch.guards import (
     _build_async_scoped_guarded,
     _build_sync_fast_guarded,
@@ -1239,6 +1243,7 @@ async def _resolve_async_storage_for_middleware(
     return raw
 
 
+@prepare_response_coercer
 def _coerce_middleware_response(
     raw: Any,
     request_id: int,

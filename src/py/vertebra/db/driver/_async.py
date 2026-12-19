@@ -48,6 +48,10 @@ class AsyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT
         """Close the driver and release pooled resources."""
         self._closed = True
 
+    async def aclose(self) -> None:
+        """Close the driver asynchronously (delegates to ``close()``)."""
+        await self.close()
+
     async def begin(self) -> None:
         """Begin an explicit transaction when supported by the engine."""
 

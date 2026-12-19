@@ -3,7 +3,7 @@
 import ast
 import hashlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -11,6 +11,7 @@ from vertebra._vertebra import LeaseBroker
 from vertebra.db.adapters.databricks import config as databricks_config_module
 from vertebra.db.adapters.databricks.auth import DEFAULT_OAUTH_SCOPE, DatabricksTokenProvider
 from vertebra.db.adapters.databricks.config import DATABRICKS_DIALECT_TAG, DatabricksConfig
+from vertebra.db.adapters.databricks.core import DatabricksCore
 from vertebra.db.driver import _common as driver_common
 from vertebra.typing import ImproperConfigurationError
 
@@ -27,7 +28,10 @@ def test_databricks_dialect_tag_exported_in_common() -> None:
     assert DatabricksConfig.sync_driver_name == "SyncDatabricksDriver"
     assert DatabricksConfig.async_driver_name == "AsyncDatabricksDriver"
     assert DatabricksConfig.requires_statement_autocommit is False
-    assert not hasattr(DatabricksConfig(), "tls_profile")
+    default_cfg = DatabricksConfig()
+    assert default_cfg.client_cert_pem is None
+    assert default_cfg.client_key_pem is None
+    assert default_cfg.tls_profile == "compatible"
 
 
 @pytest.mark.parametrize(
@@ -282,3 +286,295 @@ def test_resolved_protocol_matches_transport_rules(
     """``resolved_protocol`` resolves REST vs Thrift consistently with the Rust transport rules."""
     cfg = DatabricksConfig(host="adb-1.azuredatabricks.net", **kwargs)
     assert cfg.resolved_protocol() == expected
+
+
+def _expected_tls_fingerprint(cert: bytes, key: bytes) -> str:
+    """Compute the expected length-prefixed SHA-256 fingerprint for a client TLS PEM pair."""
+    hasher = hashlib.sha256()
+    hasher.update(len(cert).to_bytes(8, "big"))
+    hasher.update(cert)
+    hasher.update(len(key).to_bytes(8, "big"))
+    hasher.update(key)
+    return hasher.hexdigest()
+
+
+def test_pool_key_partitions_tls_identity_and_profile_and_redacts_repr() -> None:
+    """Equal text/bytes PEMs share a pool_key; distinct cert, key, or profile separates pools; repr omits identity."""
+    cert_text = "-----BEGIN CERTIFICATE-----\nCERT-A-MATERIAL\n-----END CERTIFICATE-----\n"
+    key_text = "-----BEGIN PRIVATE KEY-----\nKEY-A-SECRET\n-----END PRIVATE KEY-----\n"
+    cert_bytes = cert_text.encode("utf-8")
+    key_bytes = key_text.encode("utf-8")
+
+    cfg_default = DatabricksConfig(
+        host="adb-1.azuredatabricks.net",
+        http_path="/sql/1.0/warehouses/wh1",
+        token="dapi-tok",
+    )
+    cfg_strict_no_id = DatabricksConfig(
+        host="adb-1.azuredatabricks.net",
+        http_path="/sql/1.0/warehouses/wh1",
+        token="dapi-tok",
+        tls_profile="strict",
+    )
+    cfg_text = DatabricksConfig(
+        host="adb-1.azuredatabricks.net",
+        http_path="/sql/1.0/warehouses/wh1",
+        token="dapi-tok",
+        client_cert_pem=cert_text,
+        client_key_pem=key_text,
+    )
+    cfg_bytes = DatabricksConfig(
+        host="adb-1.azuredatabricks.net",
+        http_path="/sql/1.0/warehouses/wh1",
+        token="dapi-tok",
+        client_cert_pem=cert_bytes,
+        client_key_pem=key_bytes,
+    )
+    cfg_other_cert = DatabricksConfig(
+        host="adb-1.azuredatabricks.net",
+        http_path="/sql/1.0/warehouses/wh1",
+        token="dapi-tok",
+        client_cert_pem="-----BEGIN CERTIFICATE-----\nCERT-B-MATERIAL\n-----END CERTIFICATE-----\n",
+        client_key_pem=key_text,
+    )
+    cfg_other_key = DatabricksConfig(
+        host="adb-1.azuredatabricks.net",
+        http_path="/sql/1.0/warehouses/wh1",
+        token="dapi-tok",
+        client_cert_pem=cert_text,
+        client_key_pem="-----BEGIN PRIVATE KEY-----\nKEY-B-SECRET\n-----END PRIVATE KEY-----\n",
+    )
+    cfg_strict_id = DatabricksConfig(
+        host="adb-1.azuredatabricks.net",
+        http_path="/sql/1.0/warehouses/wh1",
+        token="dapi-tok",
+        client_cert_pem=cert_text,
+        client_key_pem=key_text,
+        tls_profile="strict",
+    )
+
+    key_default = cfg_default.pool_key()
+    key_strict_no_id = cfg_strict_no_id.pool_key()
+    key_text_id = cfg_text.pool_key()
+    key_bytes_id = cfg_bytes.pool_key()
+    key_other_cert = cfg_other_cert.pool_key()
+    key_other_key = cfg_other_key.pool_key()
+    key_strict_id = cfg_strict_id.pool_key()
+
+    assert key_default is not None
+    assert key_strict_no_id is not None
+    assert key_text_id is not None
+    assert key_bytes_id is not None
+    assert key_other_cert is not None
+    assert key_other_key is not None
+    assert key_strict_id is not None
+
+    assert key_default[-2:] == (None, "compatible")
+    assert key_strict_no_id[-2:] == (None, "strict")
+    expected_fp = _expected_tls_fingerprint(cert_bytes, key_bytes)
+    assert key_text_id[-2:] == (expected_fp, "compatible")
+    assert key_text_id == key_bytes_id
+    assert key_strict_id[-2:] == (expected_fp, "strict")
+    assert len({key_default, key_strict_no_id, key_text_id, key_other_cert, key_other_key, key_strict_id}) == 6
+
+    cfg_boundary_a = DatabricksConfig(
+        host="adb-1.azuredatabricks.net",
+        http_path="/sql/1.0/warehouses/wh1",
+        client_cert_pem="AB",
+        client_key_pem="C",
+    )
+    cfg_boundary_b = DatabricksConfig(
+        host="adb-1.azuredatabricks.net",
+        http_path="/sql/1.0/warehouses/wh1",
+        client_cert_pem="A",
+        client_key_pem="BC",
+    )
+    assert cfg_boundary_a.pool_key() != cfg_boundary_b.pool_key()
+
+    serialized_key = " ".join(str(part) for part in key_text_id)
+    assert "CERT-A-MATERIAL" not in serialized_key
+    assert "KEY-A-SECRET" not in serialized_key
+    rendered = repr(cfg_text)
+    assert "CERT-A-MATERIAL" not in rendered
+    assert "KEY-A-SECRET" not in rendered
+    assert "client_cert_pem" not in rendered
+    assert "client_key_pem" not in rendered
+
+    dsn_cfg = DatabricksConfig.from_url(
+        "databricks://dapi-tok@adb-1.azuredatabricks.net?http_path=/sql/1.0/warehouses/wh1&tls_profile=strict",
+        client_cert_pem=cert_bytes,
+        client_key_pem=key_bytes,
+    )
+    assert dsn_cfg.pool_key() == key_strict_id
+
+    provider_cfg = DatabricksConfig(
+        host="adb-1.azuredatabricks.net",
+        http_path="/sql/1.0/warehouses/wh1",
+        token_provider=lambda: "dynamic-token",
+        client_cert_pem=cert_text,
+        client_key_pem=key_text,
+        tls_profile="strict",
+    )
+    assert provider_cfg.pool_key() is None
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match_pattern"),
+    [
+        ({"client_cert_pem": "CERT"}, "must both be provided together"),
+        ({"client_key_pem": "KEY"}, "must both be provided together"),
+        ({"client_cert_pem": "", "client_key_pem": "KEY"}, "non-empty"),
+        ({"client_cert_pem": "   \n\t ", "client_key_pem": "KEY"}, "non-empty"),
+        ({"client_cert_pem": "CERT", "client_key_pem": b""}, "non-empty"),
+        ({"client_cert_pem": "CERT", "client_key_pem": b"  \r\n "}, "non-empty"),
+        ({"client_cert_pem": "CERT\x00BAD", "client_key_pem": "KEY"}, "NUL"),
+        ({"client_cert_pem": 123, "client_key_pem": "KEY"}, "bytes or str"),
+        ({"tls_profile": "modern"}, "expected `compatible` or `strict`"),
+        ({"tls_profile": ""}, "expected `compatible` or `strict`"),
+        ({"tls_profile": 123}, "expected `compatible` or `strict`"),
+        ({"host": "http://127.0.0.1:8080", "tls_profile": "strict"}, "https://"),
+        (
+            {"host": "http://127.0.0.1:8080", "client_cert_pem": "CERT", "client_key_pem": "KEY"},
+            "https://",
+        ),
+        (
+            {
+                "host": "",
+                "dsn": "databricks://tok@127.0.0.1:8080?scheme=http&http_path=/sql/1.0/warehouses/wh1",
+                "tls_profile": "strict",
+            },
+            "https://",
+        ),
+        (
+            {
+                "host": "",
+                "dsn": "databricks://tok@127.0.0.1:8080?scheme=http&http_path=/sql/1.0/warehouses/wh1",
+                "client_cert_pem": "CERT",
+                "client_key_pem": "KEY",
+            },
+            "https://",
+        ),
+    ],
+)
+def test_databricks_config_rejects_malformed_tls_identity_profiles_and_cleartext(
+    kwargs: dict[str, Any],
+    match_pattern: str,
+) -> None:
+    """Reject unpaired/blank/typed identity inputs, unknown profiles, and HTTP hosts with identity or strict TLS."""
+    base: dict[str, Any] = {
+        "host": "adb-1.azuredatabricks.net",
+        "http_path": "/sql/1.0/warehouses/wh1",
+    }
+    base.update(kwargs)
+    with pytest.raises(ImproperConfigurationError, match=match_pattern):
+        DatabricksConfig(**base)
+
+
+@pytest.mark.parametrize(
+    ("url", "overrides", "match_pattern"),
+    [
+        ("databricks://adb-1.azuredatabricks.net?tls_profile=modern", {}, "expected `compatible` or `strict`"),
+        ("databricks://adb-1.azuredatabricks.net?tls_profile=", {}, "expected `compatible` or `strict`"),
+        ("databricks://adb-1.azuredatabricks.net?scheme=http&tls_profile=strict", {}, "https://"),
+        (
+            "databricks://adb-1.azuredatabricks.net?scheme=http",
+            {"client_cert_pem": "CERT", "client_key_pem": "KEY"},
+            "https://",
+        ),
+        ("databricks://adb-1.azuredatabricks.net?client_cert_pem=CERT", {}, "client_cert_pem"),
+        ("databricks://adb-1.azuredatabricks.net?client_key_pem=KEY", {}, "client_key_pem"),
+        ("databricks://adb-1.azuredatabricks.net?client_cert_pem=", {}, "client_cert_pem"),
+        ("databricks://adb-1.azuredatabricks.net?CLIENT_KEY_PEM=KEY", {}, "client_key_pem"),
+    ],
+)
+def test_from_url_rejects_invalid_tls_profile_cleartext_and_identity_url_params(
+    url: str,
+    overrides: dict[str, Any],
+    match_pattern: str,
+) -> None:
+    """from_url rejects unknown tls_profile, cleartext strict/mTLS, and identity query parameters."""
+    with pytest.raises(ImproperConfigurationError, match=match_pattern):
+        DatabricksConfig.from_url(url, **overrides)
+
+
+def test_explicit_https_host_overrides_http_dsn_for_strict_tls() -> None:
+    """An explicit HTTPS host satisfies the effective-host check even when dsn uses http."""
+    cfg = DatabricksConfig(
+        host="https://adb-1.azuredatabricks.net",
+        http_path="/sql/1.0/warehouses/wh1",
+        dsn="databricks://tok@127.0.0.1:8080?scheme=http&http_path=/sql/1.0/warehouses/wh1",
+        client_cert_pem="CERT",
+        client_key_pem="KEY",
+        tls_profile=cast("Literal['compatible', 'strict']", " Strict "),
+    )
+    assert cfg.tls_profile == "strict"
+    assert cfg.effective_host_and_path() == (
+        "https://adb-1.azuredatabricks.net",
+        "/sql/1.0/warehouses/wh1",
+    )
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("auth_branch", ["static", "callback"])
+@pytest.mark.parametrize("tls_profile", ["compatible", "strict"])
+def test_databricks_core_forwards_tls_options_on_both_client_and_auth_branches(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["sync", "async"],
+    auth_branch: Literal["static", "callback"],
+    tls_profile: Literal["compatible", "strict"],
+) -> None:
+    """DatabricksCore forwards client_cert_pem, client_key_pem, and tls_profile to sync/async native clients only."""
+    recorded: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+    provider_kwargs: list[dict[str, Any]] = []
+
+    class _FakeNativeModule:
+        @staticmethod
+        def SyncDatabricksClient(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            recorded.append(("sync", args, kwargs))
+            return {"kind": "sync", "kwargs": kwargs}
+
+        @staticmethod
+        def AsyncDatabricksClient(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            recorded.append(("async", args, kwargs))
+            return {"kind": "async", "kwargs": kwargs}
+
+    orig_build_provider = DatabricksCore.build_token_provider
+
+    def _spy_build_provider(config: DatabricksConfig, **kwargs: Any) -> DatabricksTokenProvider:
+        provider_kwargs.append(kwargs)
+        return orig_build_provider(config, **kwargs)
+
+    monkeypatch.setattr(DatabricksCore, "load_native_module", staticmethod(_FakeNativeModule))
+    monkeypatch.setattr(DatabricksCore, "build_token_provider", staticmethod(_spy_build_provider))
+
+    cert = "-----BEGIN CERTIFICATE-----\nCERT-FORWARD\n-----END CERTIFICATE-----\n"
+    key = b"-----BEGIN PRIVATE KEY-----\nKEY-FORWARD\n-----END PRIVATE KEY-----\n"
+    cfg = DatabricksConfig(
+        host="adb-1.azuredatabricks.net",
+        http_path="/sql/1.0/warehouses/wh1",
+        token="dapi-static-tok" if auth_branch == "static" else None,
+        token_provider=(lambda: "dapi-cb-tok") if auth_branch == "callback" else None,
+        client_cert_pem=cert,
+        client_key_pem=key,
+        tls_profile=tls_profile,
+    )
+
+    if mode == "sync":
+        DatabricksCore.create_sync_rust_client(cfg)
+    else:
+        DatabricksCore.create_async_rust_client(cfg)
+
+    assert len(recorded) == 1
+    kind, args, kwargs = recorded[0]
+    assert kind == mode
+    assert args == ("https://adb-1.azuredatabricks.net", "/sql/1.0/warehouses/wh1")
+    assert kwargs["client_cert_pem"] == cert
+    assert kwargs["client_key_pem"] == key
+    assert kwargs["tls_profile"] == tls_profile
+    if auth_branch == "static":
+        assert kwargs["token"] == "dapi-static-tok"
+        assert "token_provider" not in kwargs
+    else:
+        assert callable(kwargs["token_provider"])
+        assert "token" not in kwargs
+    assert provider_kwargs == [{}]

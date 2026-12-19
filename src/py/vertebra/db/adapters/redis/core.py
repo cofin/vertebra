@@ -94,6 +94,8 @@ def build_redis_client_kwargs(
         "max_connections": config.max_connections,
         "tls_profile": config.tls_profile,
         "shared_pubsub_socket": config.shared_pubsub_socket,
+        "read_from_replicas": config.read_from_replicas,
+        "enable_capa_redirect": config.enable_capa_redirect,
     }
 
 

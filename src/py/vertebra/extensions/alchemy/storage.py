@@ -4,9 +4,12 @@ import builtins
 import datetime as dt
 import inspect
 import os
+import threading
+import types
+import weakref
 from collections.abc import AsyncIterable, AsyncIterator, Buffer, Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, cast
+from typing import TYPE_CHECKING, Any, Final, Self, cast
 
 from vertebra.extensions.storage_common import normalize_storage_uri, resolve_object_store_pair
 from vertebra.storage import (
@@ -40,6 +43,57 @@ __all__ = (
     "ObjectStoreBackend",
     "register_storage_backend",
 )
+
+_READER_BOUNDED_LOCK: Final[threading.Lock] = threading.Lock()
+_READER_BOUNDED_CACHE: dict[tuple[int, str], tuple[weakref.ref[Any], bool]] = {}
+
+
+def _reader_cache_target(reader: Callable[..., object]) -> tuple[Any, str]:
+    """Return a weakref-friendly cache target and binding tag for a stream ``read`` callable."""
+    if isinstance(reader, types.MethodType):
+        return reader.__func__, "bound"
+    if isinstance(reader, types.BuiltinMethodType):
+        owner = reader.__self__
+        if owner is not None and not isinstance(owner, types.ModuleType):
+            target = owner if isinstance(owner, type) else type(owner)
+            kind = "builtin_cls" if isinstance(owner, type) else "builtin"
+            return target, f"{kind}:{reader.__name__}"
+    return reader, "direct"
+
+
+def _reader_accepts_size(reader: Callable[..., object]) -> bool:
+    """Return whether ``reader`` accepts one positional ``chunk_size`` argument, caching by identity."""
+    target, tag = _reader_cache_target(reader)
+    key = (id(target), tag)
+    with _READER_BOUNDED_LOCK:
+        entry = _READER_BOUNDED_CACHE.get(key)
+        if entry is not None and entry[0]() is target:
+            return entry[1]
+
+    bounded = True
+    try:
+        inspect.signature(reader).bind(0)
+    except TypeError:
+        bounded = False
+    except ValueError:
+        pass
+
+    entry_box: list[tuple[weakref.ref[Any], bool]] = []
+
+    def _evict(_ref: weakref.ref[Any]) -> None:
+        with _READER_BOUNDED_LOCK:
+            if entry_box and _READER_BOUNDED_CACHE.get(key) is entry_box[0]:
+                del _READER_BOUNDED_CACHE[key]
+
+    try:
+        ref = weakref.ref(target, _evict)
+    except TypeError:
+        return bounded
+    entry = (ref, bounded)
+    entry_box.append(entry)
+    with _READER_BOUNDED_LOCK:
+        _READER_BOUNDED_CACHE[key] = entry
+    return bounded
 
 
 class ObjectStoreBackend(AAStorageBackend):
@@ -608,13 +662,7 @@ class ObjectStoreBackend(AAStorageBackend):
             for chunk in cls._iter_sync_data(data, chunk_size):
                 yield chunk
         elif (reader := cls._get_reader(data)) is not None:
-            bounded = True
-            try:
-                inspect.signature(reader).bind(chunk_size)
-            except TypeError:
-                bounded = False
-            except ValueError:
-                pass
+            bounded = _reader_accepts_size(reader)
             while True:
                 result = reader(chunk_size) if bounded else reader()
                 raw_chunk = await result if inspect.isawaitable(result) else result

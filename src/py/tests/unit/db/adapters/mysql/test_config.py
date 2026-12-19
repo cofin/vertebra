@@ -258,9 +258,11 @@ def test_mysql_config_token_provider_redaction_and_ssl_defaults() -> None:
         secret_access_key="test-secret-key-placeholder",
         clock=lambda: 1_794_873_600.0,
     )
-    assert cfg.ssl_ca == aws_rds_root_ca_pem()
+    assert cfg.ssl_ca is None
+    assert cfg.effective_ssl_ca == aws_rds_root_ca_pem()
     assert build_mysql_client_kwargs(cfg)["ssl_ca"] == aws_rds_root_ca_pem()
     assert explicit_disable.ssl_ca is None
+    assert explicit_disable.effective_ssl_ca is None
     assert cfg.pool_key() != MySQLConfig(dsn=cfg.dsn, token_provider=other_provider).pool_key()
 
 
@@ -353,13 +355,16 @@ def test_mysql_cloud_auth_rds_ca_attachment_and_remote_tls_enforcement(
         assert remote_cfg.canonical_ssl_mode == "verify-full"
         assert build_mysql_connect_kwargs(remote_cfg)["ssl_mode"] == "verify-full"
         if provider_kind == "aws_rds":
-            assert remote_cfg.ssl_ca == aws_rds_root_ca_pem()
+            assert remote_cfg.ssl_ca is None
+            assert remote_cfg.effective_ssl_ca == aws_rds_root_ca_pem()
             assert build_mysql_connect_kwargs(remote_cfg)["ssl_ca"] == aws_rds_root_ca_pem()
             custom_ca = "-----BEGIN CERTIFICATE-----\nMIIB+TCCAWACCQD=\n-----END CERTIFICATE-----\n"
             custom_cfg = MySQLConfig(dsn=default_dsn, ssl_ca=custom_ca, token_provider=provider)
             assert custom_cfg.ssl_ca == custom_ca
+            assert custom_cfg.effective_ssl_ca == custom_ca
         else:
             assert remote_cfg.ssl_ca is None
+            assert remote_cfg.effective_ssl_ca is None
     else:
         local_cfg = MySQLConfig(dsn=disabled_dsn, token_provider=provider)
         assert local_cfg.parse_dsn_params_sync()["ssl_mode"] == "disable"
@@ -446,8 +451,11 @@ def test_mysql_default_ssl_mode_by_provider_and_target(
     assert f"ssl_mode={expected_mode!r}" in repr(cfg)
     assert expected_mode in cfg.pool_key()
     expected_ca = aws_rds_root_ca_pem() if provider_kind == "aws_rds" and target_kind == "remote" else None
-    assert cfg.ssl_ca == expected_ca
+    assert cfg.ssl_ca is None
+    assert cfg.effective_ssl_ca == expected_ca
+    assert build_mysql_connect_kwargs(cfg)["ssl_ca"] == expected_ca
     assert build_mysql_client_kwargs(cfg)["ssl_ca"] == expected_ca
+    assert build_mysql_client_kwargs(cfg, "test-token-placeholder")["ssl_ca"] == expected_ca
 
 
 @pytest.mark.parametrize("provider_kind", ["aws_rds", "azure_entra"])
@@ -871,3 +879,97 @@ def test_mysql_tls_profile_strict_rejected_from_url() -> None:
         MySQLConfig.from_url(url)
     with pytest.raises(ValueError, match="not available for the MySQL and MariaDB driver"):
         SyncMySQLClient(dsn=url)
+
+
+def test_mysql_effective_ssl_ca_recomputes_across_target_replacements_and_preserves_precedence() -> None:
+    """Replacing remote targets with loopback, sockets, or Cloud SQL drops/restores derived CA while keeping explicit/DSN CA."""
+    aws_provider = _mysql_token_provider("aws_rds")
+    azure_provider = _mysql_token_provider("azure_entra")
+    bundle = aws_rds_root_ca_pem()
+
+    remote_cfg = MySQLConfig(
+        dsn="mysql://iam_user@db.example.us-east-1.rds.amazonaws.com:3306/appdb",
+        token_provider=aws_provider,
+    )
+    assert remote_cfg.ssl_ca is None
+    assert remote_cfg.effective_ssl_ca == bundle
+    assert build_mysql_connect_kwargs(remote_cfg)["ssl_ca"] == bundle
+    assert build_mysql_client_kwargs(remote_cfg)["ssl_ca"] == bundle
+    assert build_mysql_client_kwargs(remote_cfg, "pre-resolved-token")["ssl_ca"] == bundle
+
+    with pytest.raises(AttributeError):
+        remote_cfg.effective_ssl_ca = "/tmp/other.pem"  # type: ignore[misc]
+
+    loopback_cfg = msgspec.structs.replace(remote_cfg, dsn="mysql://iam_user@127.0.0.1:3306/appdb")
+    assert loopback_cfg.ssl_ca is None
+    assert loopback_cfg.effective_ssl_ca is None
+    assert build_mysql_connect_kwargs(loopback_cfg)["ssl_ca"] is None
+    assert build_mysql_client_kwargs(loopback_cfg)["ssl_ca"] is None
+    assert build_mysql_client_kwargs(loopback_cfg, "pre-resolved-token")["ssl_ca"] is None
+
+    restored_remote = msgspec.structs.replace(
+        loopback_cfg,
+        dsn="mysql://iam_user@db.example.us-east-1.rds.amazonaws.com:3306/appdb",
+    )
+    assert restored_remote.ssl_ca is None
+    assert restored_remote.effective_ssl_ca == bundle
+    assert build_mysql_connect_kwargs(restored_remote)["ssl_ca"] == bundle
+    assert build_mysql_client_kwargs(restored_remote)["ssl_ca"] == bundle
+    assert build_mysql_client_kwargs(restored_remote, "pre-resolved-token")["ssl_ca"] == bundle
+
+    host_remote = MySQLConfig(
+        host="db.example.us-east-1.rds.amazonaws.com", user="iam_user", token_provider=aws_provider
+    )
+    assert host_remote.ssl_ca is None
+    assert host_remote.effective_ssl_ca == bundle
+    host_local = msgspec.structs.replace(host_remote, host="127.0.0.1")
+    assert host_local.effective_ssl_ca is None
+    assert build_mysql_client_kwargs(host_local)["ssl_ca"] is None
+    assert msgspec.structs.replace(host_local, host="db.example.us-east-1.rds.amazonaws.com").effective_ssl_ca == bundle
+
+    socket_cfg = msgspec.structs.replace(remote_cfg, unix_socket="/var/run/mysqld/mysqld.sock")
+    assert socket_cfg.ssl_ca is None
+    assert socket_cfg.effective_ssl_ca is None
+    assert build_mysql_client_kwargs(socket_cfg)["ssl_ca"] is None
+
+    cloud_sql_cfg = msgspec.structs.replace(remote_cfg, cloud_sql_instance="proj:us-central1:inst")
+    assert cloud_sql_cfg.ssl_ca is None
+    assert cloud_sql_cfg.effective_ssl_ca is None
+    assert build_mysql_client_kwargs(cloud_sql_cfg)["ssl_ca"] is None
+
+    explicit_bundle_cfg = MySQLConfig(
+        dsn="mysql://iam_user@db.example.us-east-1.rds.amazonaws.com:3306/appdb",
+        ssl_ca=bundle,
+        token_provider=aws_provider,
+    )
+    explicit_bundle_local = msgspec.structs.replace(
+        explicit_bundle_cfg,
+        dsn="mysql://iam_user@127.0.0.1:3306/appdb",
+    )
+    assert explicit_bundle_local.ssl_ca == bundle
+    assert explicit_bundle_local.effective_ssl_ca == bundle
+    assert build_mysql_connect_kwargs(explicit_bundle_local)["ssl_ca"] == bundle
+    assert build_mysql_client_kwargs(explicit_bundle_local, "pre-resolved-token")["ssl_ca"] == bundle
+
+    for param_name in ("ssl_ca", "ssl-ca", "sslca"):
+        dsn_ca_cfg = MySQLConfig(
+            dsn=f"mysql://iam_user@db.example.us-east-1.rds.amazonaws.com:3306/appdb?{param_name}=/etc/custom-ca.pem",
+            token_provider=aws_provider,
+        )
+        assert dsn_ca_cfg.ssl_ca is None
+        assert dsn_ca_cfg.effective_ssl_ca == "/etc/custom-ca.pem"
+        assert build_mysql_connect_kwargs(dsn_ca_cfg)["ssl_ca"] == "/etc/custom-ca.pem"
+        assert build_mysql_client_kwargs(dsn_ca_cfg, "pre-resolved-token")["ssl_ca"] == "/etc/custom-ca.pem"
+
+        override_cfg = msgspec.structs.replace(dsn_ca_cfg, ssl_ca="/etc/explicit-ca.pem")
+        assert override_cfg.effective_ssl_ca == "/etc/explicit-ca.pem"
+        assert build_mysql_client_kwargs(override_cfg)["ssl_ca"] == "/etc/explicit-ca.pem"
+
+    azure_remote = MySQLConfig(
+        dsn="mysql://entra_user@contoso.mysql.database.azure.com:3306/appdb",
+        token_provider=azure_provider,
+    )
+    assert azure_remote.ssl_ca is None
+    assert azure_remote.effective_ssl_ca is None
+    assert build_mysql_connect_kwargs(azure_remote)["ssl_ca"] is None
+    assert build_mysql_client_kwargs(azure_remote, "pre-resolved-token")["ssl_ca"] is None

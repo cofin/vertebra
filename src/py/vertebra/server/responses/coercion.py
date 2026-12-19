@@ -22,6 +22,7 @@ from vertebra.server.dispatch.exceptions import (
     apply_before_send_sync,
     handle_exception_async,
     handle_exception_sync,
+    prepare_response_coercer,
 )
 from vertebra.server.responses.background import (
     _apply_background_overrides,
@@ -335,6 +336,7 @@ def _format_default_native_error(
     return _coerce_response(response, request_id, status_code=500)
 
 
+@prepare_response_coercer
 def _coerce_response(
     raw: Any,
     request_id: int,

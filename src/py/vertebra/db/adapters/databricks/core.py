@@ -92,6 +92,9 @@ class DatabricksCore:
                 disposition=config.disposition,
                 ca_pem=config.ca_pem,
                 user_agent=config.user_agent,
+                client_cert_pem=config.client_cert_pem,
+                client_key_pem=config.client_key_pem,
+                tls_profile=config.tls_profile,
             )
         return native_mod.SyncDatabricksClient(
             host,
@@ -106,6 +109,9 @@ class DatabricksCore:
             disposition=config.disposition,
             ca_pem=config.ca_pem,
             user_agent=config.user_agent,
+            client_cert_pem=config.client_cert_pem,
+            client_key_pem=config.client_key_pem,
+            tls_profile=config.tls_profile,
         )
 
     @classmethod
@@ -128,6 +134,9 @@ class DatabricksCore:
                 disposition=config.disposition,
                 ca_pem=config.ca_pem,
                 user_agent=config.user_agent,
+                client_cert_pem=config.client_cert_pem,
+                client_key_pem=config.client_key_pem,
+                tls_profile=config.tls_profile,
             )
         return native_mod.AsyncDatabricksClient(
             host,
@@ -142,6 +151,9 @@ class DatabricksCore:
             disposition=config.disposition,
             ca_pem=config.ca_pem,
             user_agent=config.user_agent,
+            client_cert_pem=config.client_cert_pem,
+            client_key_pem=config.client_key_pem,
+            tls_profile=config.tls_profile,
         )
 
     @classmethod

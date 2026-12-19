@@ -1,11 +1,13 @@
 """Configuration struct for the Databricks SQL driver."""
 
 import hashlib
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self
-from urllib.parse import parse_qs, unquote, urlparse, urlsplit
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, cast
+from urllib.parse import parse_qs, parse_qsl, unquote, urlparse, urlsplit
+
+import msgspec
 
 from vertebra.db.adapters.databricks.auth import DEFAULT_OAUTH_SCOPE
-from vertebra.db.driver._common import DATABRICKS_DIALECT_TAG, BaseDatabaseConfig
+from vertebra.db.driver._common import DATABRICKS_DIALECT_TAG, BaseDatabaseConfig, normalize_tls_profile
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
@@ -96,6 +98,15 @@ class DatabricksConfig(BaseDatabaseConfig, frozen=True):
     ca_pem: bytes | None = None
     """Optional PEM root CA bundle trusted by outbound HTTPS clients."""
 
+    client_cert_pem: bytes | str | None = None
+    """Optional client TLS certificate PEM presented to the Databricks workspace over mTLS."""
+
+    client_key_pem: bytes | str | None = None
+    """Optional client TLS private key PEM paired with ``client_cert_pem``."""
+
+    tls_profile: Literal["compatible", "strict"] = "compatible"
+    """Workspace TLS policy (``"compatible"`` or ``"strict"`` requiring TLS 1.3 over ``https://``)."""
+
     user_agent: str | None = None
     """Optional ``User-Agent`` product string attached to Databricks HTTP requests."""
 
@@ -109,18 +120,35 @@ class DatabricksConfig(BaseDatabaseConfig, frozen=True):
     """Optional ``databricks://`` connection URI."""
 
     def __post_init__(self) -> None:
-        """Validate wire protocol selection on construction."""
+        """Validate wire protocol, TLS profile, client identity pair, and HTTPS requirement."""
         if self.protocol not in _VALID_PROTOCOLS:
             msg = f"Unsupported Databricks protocol {self.protocol!r}; expected 'auto', 'rest', or 'thrift'"
             raise ImproperConfigurationError(msg)
+        normalized_profile = cast("Literal['compatible', 'strict']", normalize_tls_profile(self.tls_profile))
+        if normalized_profile != self.tls_profile:
+            msgspec.structs.force_setattr(self, "tls_profile", normalized_profile)
+        has_cert = self.client_cert_pem is not None
+        has_key = self.client_key_pem is not None
+        if has_cert != has_key:
+            msg = "Databricks client_cert_pem and client_key_pem must both be provided together"
+            raise ImproperConfigurationError(msg)
+        if has_cert:
+            _normalize_identity_pem_bytes(self.client_cert_pem, "client_cert_pem")
+            _normalize_identity_pem_bytes(self.client_key_pem, "client_key_pem")
+        if has_cert or normalized_profile == "strict":
+            effective_host = self._resolve_effective_host_for_tls_check()
+            if effective_host is not None and urlsplit(effective_host).scheme.lower() != "https":
+                msg = "Databricks client TLS identity and tls_profile='strict' require an https:// host"
+                raise ImproperConfigurationError(msg)
 
     def __repr__(self) -> str:
-        """Return a redacted representation omitting raw PATs, client secrets, and DSN tokens."""
+        """Return a redacted representation omitting raw PATs, client secrets, client TLS identity, and DSN tokens."""
         provider_name = type(self.token_provider).__name__ if self.token_provider is not None else None
         return (
             f"DatabricksConfig(host={self.host!r}, http_path={self.http_path!r}, "
             f"warehouse_id={self.warehouse_id!r}, catalog={self.catalog!r}, schema={self.schema!r}, "
             f"protocol={self.protocol!r}, disposition={self.disposition!r}, auth_type={self.auth_type!r}, "
+            f"tls_profile={self.tls_profile!r}, "
             f"token={'<redacted>' if self.token else None!r}, "
             f"client_secret={'<redacted>' if self.client_secret else None!r}, "
             f"token_provider={provider_name!r})"
@@ -158,7 +186,18 @@ class DatabricksConfig(BaseDatabaseConfig, frozen=True):
             msg = f"Invalid port in Databricks URL: {exc}"
             raise ImproperConfigurationError(msg) from exc
 
+        raw_query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        forbidden = {key.strip().lower() for key, _ in raw_query_pairs} & _FORBIDDEN_IDENTITY_URL_PARAMS
+        if forbidden:
+            names = ", ".join(sorted(forbidden))
+            msg = (
+                f"Databricks URL parameter(s) {names} are not allowed; "
+                "pass client_cert_pem and client_key_pem directly on DatabricksConfig"
+            )
+            raise ImproperConfigurationError(msg)
+
         query_params = parse_qs(parsed.query, keep_blank_values=False)
+        raw_query_params = parse_qs(parsed.query, keep_blank_values=True)
         host_scheme = _parse_url_scheme_param(query_params)
         host_literal = f"[{hostname}]" if ":" in hostname else hostname
         normalized_host = (
@@ -181,15 +220,15 @@ class DatabricksConfig(BaseDatabaseConfig, frozen=True):
         if len(path_parts) > 1:
             kwargs["schema"] = path_parts[1]
 
-        _apply_url_query_params(kwargs, query_params)
+        _apply_url_query_params(kwargs, query_params, raw_query_params)
         kwargs.update(overrides)
         return cls(**kwargs)
 
     def pool_key(self) -> tuple[Any, ...] | None:
         """Return a deterministic shared-pool fingerprint tuple, or ``None`` when ``token_provider`` is set.
 
-        Raw ``token``, ``client_secret``, and ``ca_pem`` values are hashed with SHA-256 so secrets
-        never appear in pool keys or diagnostics.
+        Raw ``token``, ``client_secret``, ``ca_pem``, and client TLS identity values are hashed
+        with SHA-256 so secrets never appear in pool keys or diagnostics.
         """
         if self.token_provider is not None:
             return None
@@ -197,6 +236,7 @@ class DatabricksConfig(BaseDatabaseConfig, frozen=True):
         token_digest = _sha256_str(resolved_token) if resolved_token else ""
         secret_digest = _sha256_str(self.client_secret) if self.client_secret else ""
         ca_digest = hashlib.sha256(self.ca_pem).hexdigest() if self.ca_pem else ""
+        tls_identity_fingerprint = self._tls_identity_fingerprint()
         return (
             "databricks",
             resolved_host,
@@ -218,6 +258,8 @@ class DatabricksConfig(BaseDatabaseConfig, frozen=True):
             self.cli_provider or "",
             ca_digest,
             self.user_agent or "",
+            tls_identity_fingerprint,
+            self.tls_profile,
         )
 
     def effective_host_and_path(self) -> tuple[str, str]:
@@ -248,6 +290,11 @@ class DatabricksConfig(BaseDatabaseConfig, frozen=True):
                 raw_warehouse_id = parsed_dsn.warehouse_id.strip()
 
         normalized_host = _normalize_host_url(raw_host)
+        if (self.client_cert_pem is not None or self.tls_profile == "strict") and urlsplit(
+            normalized_host
+        ).scheme.lower() != "https":
+            msg = "Databricks client TLS identity and tls_profile='strict' require an https:// host"
+            raise ImproperConfigurationError(msg)
         normalized_path = _normalize_http_path(raw_path, raw_warehouse_id)
         return normalized_host, normalized_path
 
@@ -304,6 +351,31 @@ class DatabricksConfig(BaseDatabaseConfig, frozen=True):
             path = ""
         return host, path, effective_token
 
+    def _resolve_effective_host_for_tls_check(self) -> str | None:
+        """Resolve normalized effective workspace host when ``host`` or ``dsn`` is configured."""
+        raw_host = self.host.strip()
+        if not raw_host and self.dsn:
+            raw_host = type(self).from_url(self.dsn).host.strip()
+        if not raw_host:
+            return None
+        return _normalize_host_url(raw_host)
+
+    def _tls_identity_fingerprint(self) -> str | None:
+        """Return a length-prefixed SHA-256 hex digest of ``(client_cert_pem, client_key_pem)``, or ``None``."""
+        if self.client_cert_pem is None or self.client_key_pem is None:
+            return None
+        cert_bytes = _normalize_identity_pem_bytes(self.client_cert_pem, "client_cert_pem")
+        key_bytes = _normalize_identity_pem_bytes(self.client_key_pem, "client_key_pem")
+        hasher = hashlib.sha256()
+        hasher.update(len(cert_bytes).to_bytes(8, "big"))
+        hasher.update(cert_bytes)
+        hasher.update(len(key_bytes).to_bytes(8, "big"))
+        hasher.update(key_bytes)
+        return hasher.hexdigest()
+
+
+_FORBIDDEN_IDENTITY_URL_PARAMS: Final[frozenset[str]] = frozenset({"client_cert_pem", "client_key_pem"})
+
 
 _ACCEPTED_DATABRICKS_SCHEMES: Final[frozenset[str]] = frozenset(
     {
@@ -327,6 +399,21 @@ def _sha256_str(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _normalize_identity_pem_bytes(value: Any, field_name: str) -> bytes:
+    """Validate a non-empty ``bytes | str`` PEM component and return raw UTF-8 bytes."""
+    if isinstance(value, str):
+        raw = value.encode("utf-8")
+    elif isinstance(value, bytes):
+        raw = value
+    else:
+        msg = f"Databricks {field_name} must be bytes or str, got {type(value).__name__}"
+        raise ImproperConfigurationError(msg)
+    if not raw.strip() or b"\x00" in raw:
+        msg = f"Databricks {field_name} must be non-empty and free of NUL bytes"
+        raise ImproperConfigurationError(msg)
+    return raw
+
+
 def _parse_url_scheme_param(query_params: dict[str, list[str]]) -> str:
     """Parse and validate the optional ``scheme`` query parameter (``http`` or ``https``)."""
     if "scheme" not in query_params:
@@ -348,7 +435,11 @@ def _parse_int_query_param(query_params: dict[str, list[str]], key: str) -> int:
         raise ImproperConfigurationError(msg) from exc
 
 
-def _apply_url_query_params(kwargs: dict[str, Any], query_params: dict[str, list[str]]) -> None:
+def _apply_url_query_params(
+    kwargs: dict[str, Any],
+    query_params: dict[str, list[str]],
+    raw_query_params: dict[str, list[str]],
+) -> None:
     """Populate ``DatabricksConfig`` kwargs from parsed URL query parameters."""
     if "http_path" in query_params:
         kwargs["http_path"] = _normalize_path_prefix(query_params["http_path"][-1])
@@ -388,6 +479,8 @@ def _apply_url_query_params(kwargs: dict[str, Any], query_params: dict[str, list
         kwargs["cli_provider"] = cli_provider
     if "config_profile" in query_params:
         kwargs["config_profile"] = query_params["config_profile"][-1].strip()
+    if "tls_profile" in raw_query_params:
+        kwargs["tls_profile"] = normalize_tls_profile(raw_query_params["tls_profile"][-1])
 
 
 def _validate_wait_timeout_secs(wait_timeout_secs: int) -> None:
