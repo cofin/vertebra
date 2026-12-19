@@ -132,16 +132,16 @@ All work is pending. Chapter 4 starts after these checks and review.
 - [x] [d503bf43] t01 Reject incompatible native headers
 - [x] [d503bf43] t02 Validate native request arrays and encode complete responses
 - [ ] t03 Validate positional Python frames and correlate replies
-- [ ] t04 PostgreSQL capsule transaction controls
-- [ ] t05 MySQL capsule transaction controls
-- [ ] t06 SQLite capsule transaction controls
-- [ ] t07 DuckDB capsule transaction controls
-- [ ] t08 SQL Server capsule transaction controls
-- [ ] t09 Oracle capsule transaction controls
-- [ ] t10 Db2 capsule transaction controls
-- [ ] t11 Sybase capsule transaction controls
-- [ ] t12 Page native row results without replaying SQL
-- [ ] t13 Keep Arrow pages alive until the next fetch
+- [x] [f5f4aec0] t04 PostgreSQL capsule transaction controls
+- [x] [f5f4aec0] t05 MySQL capsule transaction controls
+- [x] [f5f4aec0] t06 SQLite capsule transaction controls
+- [x] [f5f4aec0] t07 DuckDB capsule transaction controls
+- [x] [f5f4aec0] t08 SQL Server capsule transaction controls
+- [x] [f5f4aec0] t09 Oracle capsule transaction controls
+- [x] [f5f4aec0] t10 Db2 capsule transaction controls
+- [x] [f5f4aec0] t11 Sybase capsule transaction controls
+- [x] [f5f4aec0] t12 Page native row results without replaying SQL
+- [x] [f5f4aec0] t13 Keep Arrow pages alive until the next fetch
 - [ ] t14 Preserve named parameters and typed database failures
 - [ ] t15 Consume every row and Arrow response in order
 - [ ] t16 Align local and routed session lifecycles
