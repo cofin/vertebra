@@ -557,4 +557,54 @@ describe("cross-realm cancellation", () => {
     await expect(raceWithAbort(Promise.reject(new Error("late")), source.signal)).rejects.toBe(reason);
     await expect(abortableDelay(0)).resolves.toBeUndefined();
   });
+
+  it("preserves Request options across native and custom fetch, enforces currentOrigin, redirect error, and rejects consumed requests", async () => {
+    const customFetch = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({ ok: true }));
+    const foreignReq = {
+      url: "https://app.example/api/submit",
+      method: "POST",
+      headers: new Headers({ "x-custom": "1" }),
+      body: "hello",
+      bodyUsed: false,
+      credentials: "include",
+      mode: "cors",
+      cache: "no-store",
+      redirect: "follow",
+      referrer: "https://app.example/page",
+      referrerPolicy: "strict-origin",
+      integrity: "sha256-abc",
+      keepalive: true,
+    } as unknown as Request;
+
+    await csrfFetch(foreignReq, {
+      token: "tok-1",
+      currentOrigin: "https://app.example",
+      fetch: customFetch,
+    });
+    expect(customFetch).toHaveBeenCalledTimes(1);
+    const [target, init] = customFetch.mock.calls[0] ?? [];
+    expect(target).toBe("https://app.example/api/submit");
+    expect(init?.credentials).toBe("include");
+    expect(init?.mode).toBe("cors");
+    expect(init?.cache).toBe("no-store");
+    expect(init?.redirect).toBe("error");
+    expect(init?.referrer).toBe("https://app.example/page");
+    expect(init?.referrerPolicy).toBe("strict-origin");
+    expect(init?.integrity).toBe("sha256-abc");
+    expect(init?.keepalive).toBe(true);
+    expect(new Headers(init?.headers).get("x-csrf-token")).toBe("tok-1");
+
+    await csrfFetch(foreignReq, {
+      token: "tok-1",
+      currentOrigin: "https://app.example",
+      redirect: "manual",
+      fetch: customFetch,
+    });
+    expect(customFetch.mock.calls[1]?.[1]?.redirect).toBe("manual");
+
+    const usedReq = { ...foreignReq, bodyUsed: true } as unknown as Request;
+    await expect(
+      csrfFetch(usedReq, { token: "tok-1", currentOrigin: "https://app.example", fetch: customFetch }),
+    ).rejects.toThrow(TypeError);
+  });
 });

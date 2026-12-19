@@ -258,7 +258,7 @@ def test_sync_socketpair_hello3_client_tracking_and_iam_refresh() -> None:
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.bind(("127.0.0.1", 0))
     server.listen(5)
-    host, port = server.getsockname()
+    _host, port = server.getsockname()
 
     def server_accept_loop() -> None:
         while True:
@@ -359,7 +359,7 @@ def test_bounded_lru_client_cache_and_live_socket_push_invalidation() -> None:
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.bind(("127.0.0.1", 0))
     server.listen(5)
-    host, port = server.getsockname()
+    _host, port = server.getsockname()
 
     def server_accept_loop() -> None:
         while True:
@@ -579,7 +579,6 @@ async def test_async_cluster_moved_and_ask_redirection() -> None:
 
 async def test_sentinel_master_discovery_and_failover() -> None:
     """SyncRedisDriver and AsyncRedisDriver must discover master address via SENTINEL get-master-addr-by-name."""
-
     client_writers: list[asyncio.StreamWriter] = []
 
     async def handle_master(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

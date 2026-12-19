@@ -1,6 +1,6 @@
 # TypeScript SDK & Framework Adapters
 
-Vertebra packages `@vertebra/client` inside `vertebra-core`. The SDK works with Vite, Webpack, and Bun.
+Vertebra packages `@vertebra/client` inside `vertebra-server`. The SDK works with Vite, Webpack, and Bun.
 
 ## Built-In Browser Distribution
 

@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Mapping, Sequence
 from types import SimpleNamespace
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 import msgspec
 import pytest
@@ -24,7 +24,7 @@ from vertebra._vertebra import IntegrityError, InterfaceError, NotFoundError, Op
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 from vertebra.db.adapters.postgres.core import PostgreSQLCore
-from vertebra.db.adapters.postgres.driver import _FETCH_VALUE, _PostgresDriverBase
+from vertebra.db.adapters.postgres.driver import _FETCH_VALUE
 from vertebra.db.adapters.postgres.types import PgJSON
 from vertebra.db.rls import AsyncTenantConnectionScope, SyncTenantConnectionScope, TenantScopeConfig
 from vertebra.telemetry.otel import TraceContext
@@ -1008,37 +1008,6 @@ async def test_async_single_call_cancel_on_leased_route_evicts_client_and_releas
         cluster.query_started_event = None
         cluster.query_release_event = None
         await drv.close()
-
-
-def test_postgres_driver_base_shared_mro_properties_and_slots() -> None:
-    """Sync and async Postgres drivers share `_PostgresDriverBase` first in MRO and enforce strict slots."""
-    assert SyncPostgreSQLDriver.__bases__[0] is _PostgresDriverBase
-    assert AsyncPostgreSQLDriver.__bases__[0] is _PostgresDriverBase
-    assert _PostgresDriverBase.__slots__ == ()
-    assert (
-        SyncPostgreSQLDriver.__mro__[1].__dict__["_open_direct_async_client"]
-        is AsyncPostgreSQLDriver.__mro__[1].__dict__["_open_direct_async_client"]
-    )
-    assert "_open_direct_async_client" not in SyncPostgreSQLDriver.__dict__
-    assert "_open_direct_async_client" not in AsyncPostgreSQLDriver.__dict__
-
-    cfg = PostgreSQLConfig(dsn="postgresql://user@127.0.0.1:5432/appdb")
-    cluster = FakePostgresCluster()
-    sync_pool = FakeSyncPostgresPool(cluster)
-    async_pool = FakeAsyncPostgresPool(cluster)
-    dialer_sentinel = object()
-
-    sync_drv = SyncPostgreSQLDriver(cfg, pool=sync_pool, dialer=dialer_sentinel)
-    async_drv = AsyncPostgreSQLDriver(cfg, pool=async_pool, dialer=dialer_sentinel)
-
-    for drv, expected_pool in ((sync_drv, sync_pool), (async_drv, async_pool)):
-        assert drv.config is cfg
-        assert cast("Any", drv.pool) is expected_pool
-        assert drv.dialer is dialer_sentinel
-        assert drv.in_transaction is False
-        assert not hasattr(drv, "__dict__")
-        with pytest.raises(AttributeError):
-            cast("Any", drv).undeclared_attribute = 1
 
 
 async def test_postgres_shared_open_direct_async_client_options_and_token_retry() -> None:

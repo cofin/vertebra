@@ -224,7 +224,7 @@ def test_cdc_rejects_unbounded_memory_spills(limit: int) -> None:
 
 
 @pytest.mark.parametrize(
-    "prefix,expected",
+    ("prefix", "expected"),
     [("cdc/spill/", "cdc/spill/1.json"), ("cdc/spill///", "cdc/spill/1.json"), ("/", "1.json"), ("", "1.json")],
 )
 def test_cdc_spill_key_normalization(prefix: str, expected: str) -> None:
@@ -239,7 +239,7 @@ def test_cdc_spill_key_normalization(prefix: str, expected: str) -> None:
     assert feed.hydrate_notification(encode_json(envelope)).payload == payload
 
 
-@pytest.mark.parametrize("threshold,spilled", [(13, True), (14, False), (15, False)])
+@pytest.mark.parametrize(("threshold", "spilled"), [(13, True), (14, False), (15, False)])
 def test_cdc_spill_threshold_boundary(threshold: int, spilled: bool) -> None:
     """Only encoded payloads strictly larger than the byte threshold spill."""
     feed = ChangeFeed(CDCConfig(spill_threshold_bytes=threshold))

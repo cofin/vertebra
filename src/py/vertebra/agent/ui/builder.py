@@ -83,7 +83,7 @@ def path_ref(path: str) -> A2UIBinding:
 
 
 type BindableText = str | A2UIBinding
-type BindableValue = str | int | float | bool | None | A2UIBinding
+type BindableValue = str | int | float | bool | A2UIBinding | None
 
 
 class Text(msgspec.Struct, frozen=True, gc=False):
@@ -241,6 +241,8 @@ class Form(msgspec.Struct, frozen=True):
     """Optional explicit UAX #31 component identifier."""
     action: str | None = None
     """A2UI action identifier emitted on form submission."""
+    action_context: Mapping[str, Any] | None = None
+    """Optional static or bound key-value context sent with the form action."""
     submit_label: BindableText | None = None
     """Optional submit button label rendered when provided."""
     fields: Sequence[FormField] = ()
@@ -249,11 +251,13 @@ class Form(msgspec.Struct, frozen=True):
     """Optional component-level A2UI catalog override."""
 
     def __post_init__(self) -> None:
-        """Validate component identifier and freeze children and fields."""
+        """Validate component identifier and freeze children, fields, and action context."""
         if self.id is not None:
             validate_component_id(self.id)
         msgspec.structs.force_setattr(self, "children", tuple(self.children))
         msgspec.structs.force_setattr(self, "fields", tuple(self.fields))
+        if self.action_context is not None:
+            msgspec.structs.force_setattr(self, "action_context", dict(self.action_context))
 
 
 class TabItem(msgspec.Struct, frozen=True):
@@ -397,9 +401,9 @@ class Surface(msgspec.Struct, frozen=True):
         root: "UIComponent | Surface",
         *,
         surface_id: str | None = None,
-        catalog_id: str = A2UI_DEFAULT_CATALOG_ID,
+        catalog_id: str | None = None,
         data_model: Mapping[str, Any] | None = None,
-        send_data_model: bool = False,
+        send_data_model: bool | None = None,
         theme: Mapping[str, Any] | None = None,
         title: str | None = None,
         description: str = "",
@@ -415,19 +419,19 @@ class Surface(msgspec.Struct, frozen=True):
             surface = root
             if (
                 surface_id is not None
+                or catalog_id is not None
                 or data_model is not None
+                or send_data_model is not None
                 or theme is not None
                 or title is not None
                 or description
-                or send_data_model
-                or catalog_id != A2UI_DEFAULT_CATALOG_ID
             ):
                 surface = msgspec.structs.replace(
                     root,
                     id=surface_id if surface_id is not None else root.id,
-                    catalog_id=catalog_id if catalog_id != A2UI_DEFAULT_CATALOG_ID else root.catalog_id,
+                    catalog_id=catalog_id if catalog_id is not None else root.catalog_id,
                     data_model=dict(data_model) if data_model is not None else dict(root.data_model),
-                    send_data_model=send_data_model or root.send_data_model,
+                    send_data_model=send_data_model if send_data_model is not None else root.send_data_model,
                     theme=dict(theme) if theme is not None else root.theme,
                     title=title if title is not None else root.title,
                     description=description or root.description,
@@ -437,9 +441,9 @@ class Surface(msgspec.Struct, frozen=True):
             surface = cls(
                 id=resolved_id,
                 root=root,
-                catalog_id=catalog_id,
+                catalog_id=catalog_id if catalog_id is not None else A2UI_DEFAULT_CATALOG_ID,
                 data_model=dict(data_model) if data_model is not None else {},
-                send_data_model=send_data_model,
+                send_data_model=send_data_model if send_data_model is not None else False,
                 theme=dict(theme) if theme is not None else None,
                 title=title,
                 description=description,
@@ -678,7 +682,10 @@ def _flatten_tree(root: UIComponent) -> tuple[str, list[dict[str, Any]]]:
                 wire["children"] = child_ids
         elif isinstance(node, Form):
             if node.action is not None:
-                wire["action"] = {"name": node.action}
+                form_action: dict[str, Any] = {"name": node.action}
+                if node.action_context is not None:
+                    form_action["context"] = _to_wire_value(node.action_context)
+                wire["action"] = form_action
             if node.submit_label is not None:
                 wire["submitLabel"] = _to_wire_value(node.submit_label)
             if node.fields:

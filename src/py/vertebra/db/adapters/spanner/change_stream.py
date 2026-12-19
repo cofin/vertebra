@@ -84,13 +84,13 @@ class _BaseSpannerChangeStreamSource[DriverT]:
         "_completed_partitions",
         "_dialect",
         "_driver",
+        "_end_timestamp",
         "_heartbeat_milliseconds",
         "_partition_start_timestamps",
-        "_pending_children",
-        "_stream_name",
-        "_start_timestamp",
-        "_end_timestamp",
         "_partition_token",
+        "_pending_children",
+        "_start_timestamp",
+        "_stream_name",
         "_watermarks",
     )
 
@@ -569,7 +569,7 @@ class AsyncSpannerChangeStreamSource(_BaseSpannerChangeStreamSource["_AsyncSelec
                 await asyncio.sleep(interval)
 
 
-class _SyncSelectDriver(Protocol):
+class _SyncSelectDriver(Protocol):  # noqa: PYI046
     """Synchronous row selection supported by Spanner drivers and snapshots."""
 
     def select(

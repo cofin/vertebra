@@ -1370,7 +1370,7 @@ async def test_litestar_fastpath_v3_jsonbody_head_sync_to_thread_and_store_expor
     res_head = await fp.dispatch(AsgiScope.from_parts(method="HEAD", path="/head-check"), noop_receive, noop_send)
     assert res_head is not None
     assert res_head[2] == b""
-    assert dict((k.lower(), v) for k, v in res_head[1])[b"content-length"] == b"11"
+    assert {k.lower(): v for k, v in res_head[1]}[b"content-length"] == b"11"
 
     assert serialize_litestar_response(Redirect("/next"), default_status=302) is None
     etag_resp_cls = type("Response", (), {"__module__": "litestar.response.base"})

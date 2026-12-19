@@ -24,7 +24,7 @@ By default (`--topology auto`), Vertebra picks a worker mode from `--workers` an
 | `VERTEBRA_WORKERS` | `"0"` (`embedded`) / `"1"` (`shm`) | Worker count (`0` runs in-process). |
 | `VERTEBRA_THREADS` | CPU quota | HTTP worker threads (respects container CPU limits). |
 | `VERTEBRA_LOG_LEVEL` | `"info"` | Log level (`trace`, `debug`, `info`, `warning`, `error`, `critical`). |
-| `VERTEBRA_LOG_FORMAT` | `"auto"` | Log output format: `auto`, `plain`, `json`, or `rich`. |
+| `VERTEBRA_LOG_FORMAT` | `"auto"` | Log output format: `auto`, `plain`, `json`, or `pretty`. |
 | `VERTEBRA_ACCESS_LOG` | TTY only | Set to `"1"` or `"0"`, a format name (`tty`, `json`, `common`, `combined`), or a custom pattern. |
 | `VERTEBRA_ACCESS_LOG_FORMAT` | `"auto"` | Access log format: `auto`, `tty`, `json`, `common`, `combined`, or a custom pattern. |
 | `PYTHON_JIT` | - | Set to `"1"` or `"0"` when `--jit` or `--no-jit` is passed to `vtb run`. |
@@ -41,7 +41,7 @@ By default (`--topology auto`), Vertebra picks a worker mode from `--workers` an
 
 `VERTEBRA_LOG_LEVEL` and `VERTEBRA_LOG_FORMAT` set the level and format for the Python workers and for the Rust server's `tracing` output. Setting `RUST_LOG` replaces the Rust filter and leaves the Python level unchanged. The Rust server writes JSON lines when the format is `json` and compact text for every other format.
 
-For Rich Python logs (`--log-format rich` or `VERTEBRA_DEV=1`), tracebacks default to plain text. Set `VERTEBRA_RICH_TRACEBACKS=1` to enable boxed Rich tracebacks and `VERTEBRA_TRACEBACKS_SHOW_LOCALS=1` to include frame locals (`vtb dev --verbose` enables both).
+For pretty ANSI Python logs (`--log-format pretty` or `VERTEBRA_DEV=1`), tracebacks default to concise Python tracebacks without frame locals. Set `VERTEBRA_TRACEBACKS_SHOW_LOCALS=1` (or pass `vtb dev --verbose`) to include frame locals.
 
 Access logs go to `stderr`:
 
@@ -50,7 +50,7 @@ Access logs go to `stderr`:
 - **Opt in**: Pass `--access-log` or set `VERTEBRA_ACCESS_LOG=1` to log when `stderr` is a pipe or a file.
 - **Direct format value**: `VERTEBRA_ACCESS_LOG` also accepts a format name (`tty`, `json`, `common`, `combined`) or a custom format pattern directly, enabling access logs with that format.
 - **Format**: With `auto`, a JSON log format gets JSON lines, a terminal gets colorized lines, and anything else gets the `combined` format. Setting `NO_COLOR` removes the colors.
-- **`vtb dev` TUI defaults**: When `vtb dev` runs its interactive TUI (`stderr` is a TTY without `--no-tui`), access logging is enabled automatically unless `--no-access-log`, `[tool.vertebra.logging]`, or `VERTEBRA_ACCESS_LOG` overrides it, and `VERTEBRA_ACCESS_LOG_FORMAT` defaults to `tty` unless `VERTEBRA_LOG_FORMAT=json` or `VERTEBRA_ACCESS_LOG_FORMAT` is already set.
+- **`vtb dev` TTY defaults**: When `vtb dev` runs on an interactive TTY (`stderr` is a TTY), access logging is enabled automatically unless `--no-access-log`, `[tool.vertebra.logging]`, or `VERTEBRA_ACCESS_LOG` overrides it, and `VERTEBRA_ACCESS_LOG_FORMAT` defaults to `tty` unless `VERTEBRA_LOG_FORMAT=json` or `VERTEBRA_ACCESS_LOG_FORMAT` is already set.
 
 Set project defaults in `pyproject.toml`:
 

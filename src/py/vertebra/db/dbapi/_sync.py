@@ -10,7 +10,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
-from typing import Any, Final, Protocol, Self, cast
+from typing import Any, Final, Literal, Protocol, Self, cast
 from urllib.parse import urlparse
 
 import msgspec
@@ -124,7 +124,7 @@ class SyncSQLDriverProtocol(Protocol):
         ...
 
 
-class Warning(Exception):
+class Warning(Exception):  # noqa: A001
     """PEP 249 DBAPI warning exception."""
 
 
@@ -147,7 +147,7 @@ def Timestamp(
     second: int,
 ) -> datetime.datetime:
     """Construct a PEP 249 timestamp value."""
-    return datetime.datetime(year, month, day, hour, minute, second)
+    return datetime.datetime(year, month, day, hour, minute, second)  # noqa: DTZ001
 
 
 def DateFromTicks(ticks: float) -> datetime.date:
@@ -165,7 +165,7 @@ def TimeFromTicks(ticks: float) -> datetime.time:
 def TimestampFromTicks(ticks: float) -> datetime.datetime:
     """Construct a PEP 249 timestamp value from epoch seconds."""
     local = time.localtime(ticks)
-    return datetime.datetime(
+    return datetime.datetime(  # noqa: DTZ001
         local.tm_year,
         local.tm_mon,
         local.tm_mday,
@@ -733,6 +733,8 @@ _POSTGRES_CONNECT_ARGS: Final[frozenset[str]] = frozenset(
         "iam_auth_options",
         "token_provider",
         "ca_pem",
+        "ssl_ca",
+        "tls_profile",
         "enable_alloydb_columnar_engine",
         "application_name",
         "statement_timeout_ms",
@@ -766,6 +768,7 @@ _SPANNER_CONNECT_ARGS: Final[frozenset[str]] = frozenset(
         "use_shm_cache",
         "statement_cache_capacity",
         "ca_pem",
+        "ssl_ca",
         "tls_profile",
     }
 )
@@ -789,6 +792,8 @@ _SUPPORTED_CONNECT_ARGS_BY_DIALECT: Final[dict[str, frozenset[str]]] = {
             "write_timeout",
             "ssl_mode",
             "ssl_ca",
+            "ca_pem",
+            "tls_profile",
             "ssl_cert",
             "ssl_key",
             "init_command",
@@ -887,6 +892,7 @@ _SUPPORTED_CONNECT_ARGS_BY_DIALECT: Final[dict[str, frozenset[str]]] = {
             "tls_profile",
             "trust_server_certificate",
             "ca_pem",
+            "ssl_ca",
             "client_cert_pem",
             "client_key_pem",
             "server_name",
@@ -931,6 +937,7 @@ _SUPPORTED_CONNECT_ARGS_BY_DIALECT: Final[dict[str, frozenset[str]]] = {
             "arrow_compression",
             "max_read_streams",
             "ca_pem",
+            "ssl_ca",
             "tls_profile",
         }
     ),
@@ -959,6 +966,10 @@ _SUPPORTED_CONNECT_ARGS_BY_DIALECT: Final[dict[str, frozenset[str]]] = {
             "cli_timeout_s",
             "oauth_timeout_s",
             "ca_pem",
+            "ssl_ca",
+            "client_cert_pem",
+            "client_key_pem",
+            "tls_profile",
             "user_agent",
             "acquire_timeout",
             "dsn",
@@ -980,6 +991,7 @@ _SUPPORTED_CONNECT_ARGS_BY_DIALECT: Final[dict[str, frozenset[str]]] = {
             "tls_profile",
             "trust_server_certificate",
             "ca_pem",
+            "ssl_ca",
             "server_name",
             "krb_token",
             "krb_principal",
@@ -1010,6 +1022,7 @@ _SUPPORTED_CONNECT_ARGS_BY_DIALECT: Final[dict[str, frozenset[str]]] = {
             "tls_profile",
             "password_encryption",
             "ca_pem",
+            "ssl_ca",
             "client_cert_pem",
             "client_key_pem",
             "server_name",
@@ -1027,10 +1040,24 @@ _SCHEME_ALIASES: Final[dict[str, str]] = {
     "mysql+pymysql": "mysql",
     "sqlserver": "mssql",
     "bq": "bigquery",
+    "googlesql": "spanner",
     "spanner+googlesql": "spanner",
     "spanner+spangres": "spangres",
     "db2s": "db2",
     "sybases": "sybase",
+}
+
+_CA_FIELD_BY_DIALECT: Final[dict[str, tuple[str, Literal["str", "bytes"]]]] = {
+    "postgres": ("ca_pem", "str"),
+    "postgresql": ("ca_pem", "str"),
+    "mysql": ("ssl_ca", "str"),
+    "mssql": ("ca_pem", "bytes"),
+    "bigquery": ("ca_pem", "bytes"),
+    "spanner": ("ca_pem", "bytes"),
+    "spangres": ("ca_pem", "bytes"),
+    "databricks": ("ca_pem", "bytes"),
+    "db2": ("ca_pem", "bytes"),
+    "sybase": ("ca_pem", "bytes"),
 }
 
 _POOL_ROUTED_DIALECTS: Final[frozenset[str]] = frozenset({"postgres"})
@@ -1079,6 +1106,60 @@ def _validate_connect_kwargs(engine: str, connect_kwargs: dict[str, Any]) -> Non
         raise InterfaceError(msg)
 
 
+def _normalize_dbapi_tls_kwargs(engine: str, connect_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Unify ``ca_pem`` and ``ssl_ca`` (``str | bytes``) onto each engine's canonical config field and type."""
+    has_ca_pem = "ca_pem" in connect_kwargs
+    has_ssl_ca = "ssl_ca" in connect_kwargs
+    if not has_ca_pem and not has_ssl_ca:
+        return dict(connect_kwargs)
+    normalized_engine = _SCHEME_ALIASES.get(engine.lower(), engine.lower())
+    ca_spec = _CA_FIELD_BY_DIALECT.get(normalized_engine)
+    if ca_spec is None:
+        return dict(connect_kwargs)
+    target_field, target_kind = ca_spec
+    if has_ca_pem and has_ssl_ca:
+        if connect_kwargs["ca_pem"] is not None and connect_kwargs["ssl_ca"] is not None:
+            msg = "Specify only one of 'ca_pem' or 'ssl_ca', not both"
+            raise InterfaceError(msg)
+        source_key = "ca_pem" if connect_kwargs["ca_pem"] is not None else "ssl_ca"
+        raw_value = connect_kwargs[source_key]
+    elif has_ca_pem:
+        source_key = "ca_pem"
+        raw_value = connect_kwargs["ca_pem"]
+    else:
+        source_key = "ssl_ca"
+        raw_value = connect_kwargs["ssl_ca"]
+
+    normalized_value: str | bytes | None
+    if raw_value is None:
+        normalized_value = None
+    elif target_kind == "str":
+        if isinstance(raw_value, str):
+            normalized_value = raw_value
+        elif isinstance(raw_value, bytes):
+            try:
+                normalized_value = raw_value.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                msg = f"Invalid UTF-8 bytes for {source_key!r}"
+                raise InterfaceError(msg) from exc
+        else:
+            msg = f"{source_key!r} must be str or bytes, got {type(raw_value).__name__}"
+            raise InterfaceError(msg)
+    elif isinstance(raw_value, bytes):
+        normalized_value = raw_value
+    elif isinstance(raw_value, str):
+        normalized_value = raw_value.encode("utf-8")
+    else:
+        msg = f"{source_key!r} must be str or bytes, got {type(raw_value).__name__}"
+        raise InterfaceError(msg)
+
+    normalized = dict(connect_kwargs)
+    normalized.pop("ca_pem", None)
+    normalized.pop("ssl_ca", None)
+    normalized[target_field] = normalized_value
+    return normalized
+
+
 def _resolve_dbapi_config(
     url: str | BaseDatabaseConfig | None,
     *,
@@ -1098,9 +1179,11 @@ def _resolve_dbapi_config(
             path_val = getattr(url, "path", "")
             resolved_url = f"{dialect}:///{path_val}" if path_val else f"{dialect}://"
         if connect_kwargs:
-            _validate_connect_kwargs(_config_dialect(url), connect_kwargs)
+            dialect_name = _config_dialect(url)
+            _validate_connect_kwargs(dialect_name, connect_kwargs)
+            normalized_kwargs = _normalize_dbapi_tls_kwargs(dialect_name, connect_kwargs)
             try:
-                return str(resolved_url), msgspec.structs.replace(url, **connect_kwargs)
+                return str(resolved_url), msgspec.structs.replace(url, **normalized_kwargs)
             except Exception as exc:
                 mapped = _connect_error(exc)
                 if mapped is None:
@@ -1126,11 +1209,13 @@ def _resolve_dbapi_config(
         or SCHEME_REGISTRY.get(base_scheme)
         or SCHEME_REGISTRY.get(base_scheme.split("+", 1)[0])
     )
+    overrides: dict[str, Any]
     if known_scheme is not None and connect_kwargs:
         engine = _normalize_connect_args_engine(resolved_url)
         _validate_connect_kwargs(engine, connect_kwargs)
-
-    overrides = dict(connect_kwargs)
+        overrides = _normalize_dbapi_tls_kwargs(engine, connect_kwargs)
+    else:
+        overrides = dict(connect_kwargs)
     if driver_broker is not None:
         overrides["broker"] = driver_broker
     target_url = (

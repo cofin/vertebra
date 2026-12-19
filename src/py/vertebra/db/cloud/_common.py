@@ -5,7 +5,6 @@ import inspect
 import ipaddress
 import logging
 import math
-import os
 import secrets
 import socket
 import ssl
@@ -811,13 +810,14 @@ class _BaseGCPDialer:
         ctx.verify_mode = ssl.CERT_REQUIRED
         if client_cert_pem and client_key_pem:
             with tempfile.TemporaryDirectory(prefix=self._tls_temp_prefix) as tmpdir:
-                os.chmod(tmpdir, 0o700)
-                cert_file = Path(tmpdir) / "cert.pem"
-                key_file = Path(tmpdir) / "key.pem"
+                tmp_path = Path(tmpdir)
+                tmp_path.chmod(0o700)
+                cert_file = tmp_path / "cert.pem"
+                key_file = tmp_path / "key.pem"
                 cert_file.write_text(client_cert_pem, encoding="utf-8")
                 key_file.write_text(client_key_pem, encoding="utf-8")
-                os.chmod(cert_file, 0o600)
-                os.chmod(key_file, 0o600)
+                cert_file.chmod(0o600)
+                key_file.chmod(0o600)
                 ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
         return ctx
 

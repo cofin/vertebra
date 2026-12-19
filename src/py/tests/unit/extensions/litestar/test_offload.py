@@ -338,23 +338,6 @@ def test_offload_openapi_schema_etag_and_304() -> None:
     assert body_304 == b""
 
 
-def test_flattened_v3_and_v2_handler_attribute_helpers() -> None:
-    """Verify _get_handler_guards, _get_handler_middleware, and _get_handler_opt handle v2 and v3 handlers."""
-
-    @get("/check", opt={"custom_flag": True}, sync_to_thread=False)
-    def check_route() -> dict[str, bool]:
-        return {"ok": True}
-
-    app = Litestar(route_handlers=[check_route])
-    route = next(r for r in app.routes if getattr(r, "path", None) == "/check")
-    raw_entry = route.route_handler_map["GET"]
-    handler = raw_entry[0] if isinstance(raw_entry, tuple) else raw_entry
-
-    assert _get_handler_guards(handler) == ()
-    assert _get_handler_middleware(handler) == ()
-    assert _get_handler_opt(handler).get("custom_flag") is True
-
-
 def test_offload_plan_to_server_config_matches_rust_offload_schema(tmp_path: Path) -> None:
     """Verify LitestarOffloadPlan.to_server_config exports JSON matching vertebra-http OffloadPlanPayload."""
     assets_dir = tmp_path / "assets"

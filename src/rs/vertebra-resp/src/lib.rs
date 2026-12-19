@@ -10,6 +10,8 @@ pub mod pubsub;
 pub mod py_commands;
 pub mod sentinel;
 pub mod streams;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub mod tracking;
 pub mod transport;
 

@@ -301,7 +301,7 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
             return []
         root = Path(destination)
         local_paths = [root / name for _, name in targets]
-        root.mkdir(parents=True, exist_ok=True)
+        root.mkdir(parents=True, exist_ok=True)  # noqa: ASYNC240
         await self._require_native().get_files(
             [(key, str(local)) for (key, _), local in zip(targets, local_paths, strict=True)],
             concurrency=concurrency,

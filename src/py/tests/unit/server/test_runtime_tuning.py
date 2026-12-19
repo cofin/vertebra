@@ -167,10 +167,10 @@ def test_gil_audit_quarantines_unsafe_modules_to_single_shard(monkeypatch: pytes
         gil_enabled_after=True,
         gil_reenabled_on_import=True,
         suspect_extensions=("legacy_c_ext",),
-        quarantined_modules=("uvloop==0.21.0", "rloop==0.1.0"),
+        quarantined_modules=("uvloop==0.21.0", "rloop==0.1.0", "zuvloop==0.0.17", "winloop==0.1.0"),
     )
     assert reenabled_report.quarantine_unsafe_modules(8) == 1
-    assert os.environ.get("VERTEBRA_QUARANTINED_LOOPS") == "rloop,uvloop"
+    assert os.environ.get("VERTEBRA_QUARANTINED_LOOPS") == "rloop,uvloop,winloop,zuvloop"
 
     loop = create_event_loop(quarantined_modules=frozenset(reenabled_report.quarantined_modules))
     try:
@@ -276,7 +276,7 @@ def test_gil_audit_quarantine_forces_single_loop_shard(monkeypatch: pytest.Monke
         gil_enabled_before=False,
         gil_enabled_after=False,
         gil_reenabled_on_import=False,
-        quarantined_modules=("uvloop==0.21.0", "rloop==0.1.0"),
+        quarantined_modules=("uvloop==0.21.0", "rloop==0.1.0", "zuvloop==0.0.17", "winloop==0.1.0"),
     )
     assert quarantined_report.quarantine_unsafe_modules(4) == 1
     pool = EventLoopPool(size=1, inline_single_loop=True, gil_report=quarantined_report)

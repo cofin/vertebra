@@ -13,6 +13,9 @@ generated:
   by: flow/0.30.1
   at: "2026-11-06T18:28:00Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-19T17:35:00Z"
+    commit: "309c17a5"
   - by: agent:bb-executor
     at: "2026-12-18T17:50:00Z"
     commit: "86a84d91b"
@@ -59,9 +62,9 @@ sources:
   - id: src-package-json
     resource: repo:src/ts/vertebra-client/package.json
     title: "TypeScript package manifest (src/ts/vertebra-client/package.json)"
-  - id: test-import-boundaries
-    resource: repo:src/py/tests/unit/test_import_boundaries.py
-    title: "Import boundary and core-wheel extension isolation tests"
+  - id: test-optional-driver-wheels
+    resource: repo:src/py/tests/unit/db/test_optional_driver_wheels.py
+    title: "Core, server, and companion wheel isolation and dependency-group boundary tests"
 ---
 
 # Project Workflow
@@ -85,9 +88,9 @@ sources:
 make setup-env
 # destroy + clean + setup-env, pin Python 3.12, uv sync --all-extras --dev --group doc --group polars, ts-install/build, dev
 make install
-# cargo build non-extension crates + maturin develop across all 17 PyO3 extensions
+# cargo build non-extension crates + maturin develop across vertebra-core, vertebra-server, and all 16 companion PyO3 extensions
 make dev
-# Rebuild one native extension in debug mode (core|bundler|storage|mysql|bigquery|databricks|db2|mssql|spanner|duckdb|mongodb|oracle|postgres|sqlite|redis|valkey|sybase)
+# Rebuild one native extension in debug mode (core|server|bundler|storage|mysql|bigquery|databricks|db2|mssql|spanner|duckdb|mongodb|oracle|postgres|sqlite|redis|valkey|sybase)
 make dev-ext EXT=postgres
 # uv lock --upgrade + uv sync, cargo update, bun update
 make upgrade
@@ -151,9 +154,9 @@ make server-wheel-check
 make db-conformance
 # Opt-in live cloud and GCP integration tests (-m "live_cloud or live_gcp")
 make live-cloud-test
-# Criterion postgres_native test mode + comparator tests (make postgres-bench for live run)
+# Criterion postgres_native test mode (make postgres-bench for Criterion bench run)
 make postgres-bench-check
-# Per-entry mypy over tools/benchmarks/external/ and offline external driver and submission contract tests
+# Per-entry mypy over tools/benchmarks/external/
 make bench-external-check
 # Scan public docstrings (.pyi-only --check-overloads), check diagrams and CLI docs, build Zensical site, run postbuild, and verify artifacts
 make docs
@@ -163,7 +166,7 @@ make docs-check
 # 4. Full Release Gate (run once at /flow:finish or CI, never per-step) & Benchmarks
 # Composed read-only CI gate (lint-ts lint-py stubtest lint-rs), including workspace Clippy with --features tls,http3,compression,gcp,vertebra-mysql/test-server and Pyright
 make lint-all
-# Auto-fix Biome, Ruff, rustfmt + Clippy, then TS typecheck, Mypy, bare Pyright, check_extras, check_package_metadata, 17-ext stubtest, and review-check
+# Auto-fix Biome, Ruff, rustfmt + Clippy, then TS typecheck, Mypy, pyright --threads, check_extras, check_package_metadata, 17-ext stubtest, and review-check
 make lint
 # 17-extension fail-loud mypy.stubtest against already-built extensions (run make dev first after Rust or .pyi changes)
 make stubtest
@@ -177,7 +180,7 @@ make test
 make coverage
 # dev + lint + rs-test + ts-test + coverage (single stubtest and single pytest run)
 make check
-# ts-build, release cargo build, maturin develop -r across extensions, uv build (make build-pgo for PGO)
+# ts-build, release cargo build, maturin develop -r across vertebra-core, vertebra-server, and 16 companion extensions, uv build (make build-pgo for PGO)
 make build
 # Check and install missing benchmark load drivers (oha, h2load, ghz, k6)
 make bench-tools
@@ -197,7 +200,7 @@ Use native Python annotations. Quote individual forward references and types imp
 
 - **Ruff (`pyproject.toml`)**[^src-pyproject-toml]: Enforces `E`, `F`, `I`, `UP`, `B`, `SIM`, `TID251`, `D418`, `S307`, `PLC0415`, `TC006`, `RET501`, `RET504`, `RET505`, `PIE790`, `PIE810`, `FURB110`, `RUF022`, `TRY203`, `TRY300`, `TRY301`, `PERF401`, `BLE001`, `S110`, `S112`, and the complexity ratchet (`C901 <= 56`, `PLR0912 <= 55`, `PLR0915 <= 157`, `PLR0911 <= 28`; `src/py/tests/**` exempts `TID251`, `S307`, `PLC0415`, and complexity rules).
 - **Mypy (`pyproject.toml`)**[^src-pyproject-toml]: Enforces `strict = true`, `warn_unreachable = true`, and error codes `redundant-expr`, `truthy-bool`, and `redundant-self` across `src/py/vertebra`, `src/py/tests/{unit,integration}`, `tools/{scripts,pgo,docs,benchmarks}`, and `docs/examples`.
-- **Pyright (`pyproject.toml`)**[^src-pyproject-toml]: Invoked bare (`uv run --no-sync pyright`) over `src/py/vertebra` and `tools` with `reportUnnecessaryIsInstance`, `reportUnnecessaryComparison`, `reportUnnecessaryCast`, `reportUnnecessaryContains`, `reportUnusedClass`, and `reportUnusedFunction` set to `"error"`.
+- **Pyright (`pyproject.toml`)**[^src-pyproject-toml]: Invoked via `uv run --no-sync pyright --threads` over `src/py/vertebra` and `tools` with `reportUnnecessaryIsInstance`, `reportUnnecessaryComparison`, `reportUnnecessaryCast`, `reportUnnecessaryContains`, `reportUnusedClass`, and `reportUnusedFunction` set to `"error"`.
 - **Rust (`src/rs/Cargo.toml` `[workspace.lints]`)**[^src-cargo-toml]: Sets `unsafe_op_in_unsafe_fn = "deny"` under `[workspace.lints.rust]` and `too_many_arguments = "allow"`, `allow_attributes_without_reason = "warn"`, `redundant_clone = "warn"`, `dbg_macro = "warn"`, and `todo = "warn"` under `[workspace.lints.clippy]`, enforced as errors under `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings`.
 - **TypeScript (`package.json`, `tsconfig.json`, `tsconfig.test.json`, `biome.json`)**[^src-package-json]: `bun run typecheck` runs `tsc --noEmit` and `tsc -p tsconfig.test.json` with `strict`, `noUncheckedIndexedAccess`, `noUnusedLocals`, `noUnusedParameters`, `noImplicitOverride`, `noFallthroughCasesInSwitch`, and `noImplicitReturns`; Biome enforces `noExplicitAny`, `noExcessiveCognitiveComplexity <= 25`, `noEmptyBlockStatements`, and `noConsole` (allowing `warn` and `error`, disabled under `src/hmr/**` and `src/vite/**`).
 - **Stub Overload Docstrings**: `tools.docs.scan_public_docstrings --check-overloads` (run in `make docs`) stays scoped to `.pyi` stub files because Ruff `D418` enforces `@overload` docstring prohibition across `.py` modules and skips `.pyi` stubs.
@@ -206,10 +209,10 @@ Use native Python annotations. Quote individual forward references and types imp
 
 - **GNU Make 4.0 or Newer**: The `Makefile` runs each recipe in one shell (`.ONESHELL`). GNU Make 3.81, the macOS system `make`, ignores `.ONESHELL`, so multi-line recipes such as `rs-test`, `py-test`, `lint`, and `check` fail; the `Makefile` prints a warning on that version. On macOS, `brew install make` and run `gmake`.
 - **Rust to Python FFI Rebuild**: Use `uv run --no-sync` to preserve installed extras in an existing `.venv` or linked `git worktree`. After editing any `.rs` file in `vertebra-core`, `vertebra-db`, `vertebra-resp`, or any of the 17 extension crates, rebuild the touched extension (or run `make dev`) before running `pytest`, `pyright`, or `mypy.stubtest`.
-- **Wheel Isolation & Release Guards**: [`pyproject.toml`](../../../pyproject.toml)[^src-pyproject-toml] publishes `vertebra-core` (`module-name = "vertebra._vertebra"`), shipping `extensions/__init__.py`, `storage_common.py`, framework-free `sqlalchemy`/`sqlspec`/`alchemy`/`broker` modules, and `sqlalchemy.dialects` entry points while excluding server/host subpackages (`apex`, `django`, `fastapi`, `flask`, `grpc`, `litestar`, `starlette`, `web`) and the seven framework-coupled extension files (`alchemy/{native,providers,exceptions}.py`, `sqlspec/{native,store}.py`, `sqlalchemy/store.py`, `broker/plugin.py`), which stay in `vertebra-server` alongside server/CLI/agent entry points. Each of the 16 companion packages pins `vertebra-core==<version>`, includes only its own `.pyi` stub, and excludes `vertebra/*.py` files. Wheel/sdist layout, entry-point separation, and core+driver isolated venvs are enforced by `make core-wheel-check`, `make server-wheel-check`, and `make <name>-wheel-check` via `tools/scripts/verify_wheels.py` and `tools/scripts/check_package_metadata.py`, while [`src/py/tests/unit/test_import_boundaries.py`](../../../src/py/tests/unit/test_import_boundaries.py)[^test-import-boundaries] enforces static AST and subprocess core-wheel isolation (`test_core_shipped_extensions_do_not_import_server_layers`, `test_core_data_extensions_import_isolated_from_server_layers`). `.github/workflows/release.yaml` runs `validate_release_manifest` (failing if `[tool.uv.sources]` carries git pins or tags mismatch versions), checks artifacts with `twine check --strict`, builds sdists for core plus all 16 companions, and uploads to PyPI only on `release` events.
+- **Wheel Isolation & Release Guards**: [`pyproject.toml`](../../../pyproject.toml)[^src-pyproject-toml] publishes slim `vertebra-core` (`msgspec>=0.23.0` only, `module-name = "vertebra._vertebra"`), shipping `extensions/__init__.py`, `storage_common.py`, framework-free `sqlalchemy`/`sqlspec`/`alchemy`/`broker` modules, `sqlalchemy.dialects` entry points, and `[project.scripts] vtb = "vertebra:main_cli"` while excluding server/host subpackages (`apex`, `django`, `fastapi`, `flask`, `grpc`, `litestar`, `starlette`, `web`) and the seven framework-coupled extension files (`alchemy/{native,providers,exceptions}.py`, `sqlspec/{native,store}.py`, `sqlalchemy/store.py`, `broker/plugin.py`), which stay in `vertebra-server` (`vertebra-core==0.12.0`, `click>=8.1`, 16 mirrored companion extras) alongside server/CLI/agent entry points. Each of the 16 companion packages pins `vertebra-core==<version>`, includes only its own `.pyi` stub, and excludes `vertebra/*.py` files. Wheel/sdist layout, entry-point separation, and core+driver isolated venvs are enforced by `make core-wheel-check`, `make server-wheel-check`, and `make <name>-wheel-check` via `tools/scripts/verify_wheels.py` and `tools/scripts/check_package_metadata.py`, while [`src/py/tests/unit/db/test_optional_driver_wheels.py`](../../../src/py/tests/unit/db/test_optional_driver_wheels.py)[^test-optional-driver-wheels] covers slim-core, server, and companion wheel isolation and dependency-group boundaries offline. `.github/workflows/release.yaml` runs `validate_release_manifest` (failing if `[tool.uv.sources]` carries git pins or tags mismatch versions), checks artifacts with `twine check --strict`, builds sdists for core plus all 16 companions, and uploads to PyPI only on `release` events.
 - **TypeScript Bundle Sync**: `make ts-build` compiles all 19 `@vertebra/client` entrypoints ([`package.json`](../../../src/ts/vertebra-client/package.json)[^src-package-json]) and copies `dist/` into `src/py/vertebra/server/_js/bundle/`.
 - **Shared-Memory Cleanup**: `make rs-test` clears `/dev/shm/test-*` and `/dev/shm/*vertebra*`. Parallel agents must run targeted `cargo test -p <crate>` commands instead so concurrent SHM segments are not unlinked.
-- **Dependency Group Isolation**: Keep upstream `duckdb>=1.0; python_version < '3.14'` in `[dependency-groups].duckdb` and `bench`, HTTP benchmark tools in `bench`, PostgreSQL comparators in `postgres-bench`, and Zensical packages in `doc` ([`pyproject.toml`](../../../pyproject.toml)[^src-pyproject-toml]). `tools/scripts/check_extras.py` enforces optional-import parity with `[project.optional-dependencies]`.
+- **Dependency Group Isolation**: Keep upstream `duckdb>=1.0` in `[dependency-groups].duckdb` (composed into `bench`), HTTP benchmark servers (`granian`, `uvicorn[standard]`) in `bench-servers`, PostgreSQL comparators (`asyncpg`, `psycopg[binary,pool]`) in `postgres-bench`, remaining comparative drivers in `bench-db-comparators`/`bench-storage-comparators`/`bench-comparators`, fine-grained `test-*` subgroups composed into `test`, opt-in heavy packages in `test-integrations`, and Zensical packages in `doc` ([`pyproject.toml`](../../../pyproject.toml)[^src-pyproject-toml]). `tools/scripts/check_extras.py` enforces optional-import parity with `[project.optional-dependencies]` (companion wheels and `server`, treating third-party app libraries as user-supplied).
 - **Docs, Secrets & Git Config**: Keep `navigation.indexes` disabled in `zensical.toml`; use `"mock-oauth-token"` in GCS/IAM tests (`git-secrets` blocks real OAuth2 prefixes); keep `extensions.worktreeConfig` and `core.hooksPath` unset in `.git/config`.
 
 ## GitHub Actions CI Tiers & Caching
@@ -238,4 +241,4 @@ Provenance sources: [`Makefile`](../../../Makefile)[^src-makefile], [`src/rs/Car
 [^src-cargo-toml]: `src/rs/Cargo.toml` — Rust crate manifest (src/rs/Cargo.toml).
 [^src-package-json]: `src/ts/vertebra-client/package.json` — TypeScript package manifest (src/ts/vertebra-client/package.json).
 [^review-index]: `tools/scripts/review_setup/_loaders.py::_get_tracked_files` — Git inventory for review scope checks.
-[^test-import-boundaries]: `src/py/tests/unit/test_import_boundaries.py` — Import boundary and core-wheel extension isolation tests.
+[^test-optional-driver-wheels]: `src/py/tests/unit/db/test_optional_driver_wheels.py` — Core, server, and companion wheel isolation and dependency-group boundary tests.

@@ -146,13 +146,13 @@ def __getattr__(name: str) -> Any:
     elif name in {"ndarray", "NDArray"}:
         np_mod = _import_optional("numpy")
         if np_mod is None:
-            raise MissingDependencyError("numpy", extra="numpy")
+            raise MissingDependencyError("numpy")
         val = np_mod.typing.NDArray if name == "NDArray" else np_mod.ndarray
 
     elif name in {"Table", "RecordBatch"}:
         pa_mod = _import_optional("pyarrow")
         if pa_mod is None:
-            raise MissingDependencyError("pyarrow", extra="arrow")
+            raise MissingDependencyError("pyarrow")
         val = getattr(pa_mod, name)
 
     globals()[name] = val

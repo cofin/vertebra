@@ -1753,7 +1753,7 @@ def test_vtb_security_routes_cli_modes_and_transports_edge_cases(
     expected_transports: list[str],
     expected_table_fragment: str,
 ) -> None:
-    """vtb routes --security handles missing SecurityPlugin, absent app.state plugin, and custom/deduped transports."""
+    """Vtb routes --security handles missing SecurityPlugin, absent app.state plugin, and custom/deduped transports."""
     if scenario == "no_plugin":
 
         @get("/bare")

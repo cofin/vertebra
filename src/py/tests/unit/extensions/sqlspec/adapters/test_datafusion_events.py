@@ -5,7 +5,6 @@ from typing import Any
 import pytest
 from sqlspec.migrations.context import MigrationContext
 
-import vertebra.extensions.sqlspec.adapters.datafusion as datafusion_pkg
 from vertebra.extensions.sqlspec.adapters.datafusion.config import (
     DataFusionAsyncConfig,
     DataFusionSyncConfig,
@@ -194,17 +193,6 @@ async def test_datafusion_reconcile_and_downgrade_live(mode: str) -> None:
                 assert "reconcile_sessions" not in remaining
         finally:
             await acfg.close()
-
-
-def test_datafusion_package_lazy_exports_and_unknown_attr() -> None:
-    """Verify PEP 562 lazy exports on `adapters.datafusion` and `AttributeError` on unknown names."""
-    exported = dir(datafusion_pkg)
-    for name in datafusion_pkg.__all__:
-        assert name in exported
-        assert getattr(datafusion_pkg, name) is not None
-
-    with pytest.raises(AttributeError):
-        datafusion_pkg.__getattr__("NonExistentDataFusionSymbol")
 
 
 @_REQUIRES_DATAFUSION

@@ -5,7 +5,7 @@ import contextlib
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import msgspec
 import pytest
@@ -152,57 +152,48 @@ def test_sync_dialect_sqlite_transaction_ownership(autocommit: bool) -> None:
         conn.close()
 
 
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("autocommit", [False, True])
-def test_sync_dbapi_native_dml_transaction_ownership(autocommit: bool) -> None:
-    """DBAPI cursors pin MySQL connections and respect commit, rollback, and autocommit."""
-    port = NativeBindConnection()
-    port.raw.execute("CREATE TABLE transaction_items (id INTEGER)")
-    driver = SyncMySQLDriver(MySQLConfig(dsn="mysql://localhost/db"), client=cast("Any", port))
-    conn = SyncDBAPIConnection("mysql+vtb://localhost/db", driver=driver, share_pool=False)
+async def test_dbapi_native_dml_transaction_ownership(mode: Literal["sync", "async"], autocommit: bool) -> None:
+    """Sync and async DB-API cursors honor implicit transaction boundaries for single and batched DML."""
+    from tests.unit.db._doubles import settle
+
+    port: NativeBindConnection | None = None
+    driver: Any
+    conn: Any
+    if mode == "sync":
+        port = NativeBindConnection()
+        port.raw.execute("CREATE TABLE transaction_items (id INTEGER)")
+        driver = SyncMySQLDriver(MySQLConfig(dsn="mysql://localhost/db"), client=cast("Any", port))
+        conn = SyncDBAPIConnection("mysql+vtb://localhost/db", driver=driver, share_pool=False)
+    else:
+        driver = AsyncSQLiteDriver()
+        await driver.execute("CREATE TABLE transaction_items (id INTEGER)")
+        conn = AsyncDBAPIConnection(driver=driver, share_pool=False)
     conn.autocommit = autocommit
     try:
         cursor = conn.cursor()
-        cursor.execute("INSERT INTO transaction_items VALUES (?)", (1,))
-        conn.commit()
-        cursor.executemany("INSERT INTO transaction_items VALUES (?)", [(2,), (3,)])
-        conn.rollback()
-        assert port.raw.execute("SELECT id FROM transaction_items ORDER BY id").fetchall() == (
-            [(1,), (2,), (3,)] if autocommit else [(1,)]
+        await settle(mode, cursor.execute("INSERT INTO transaction_items VALUES (?)", (1,)))
+        await settle(mode, conn.commit())
+        await settle(mode, cursor.executemany("INSERT INTO transaction_items VALUES (?)", [(2,), (3,)]))
+        await settle(mode, conn.rollback())
+        rows = (
+            port.raw.execute("SELECT id FROM transaction_items ORDER BY id").fetchall()
+            if port is not None
+            else await driver.execute_tuples("SELECT id FROM transaction_items ORDER BY id")
         )
-        cursor.execute("INSERT INTO transaction_items VALUES (?) RETURNING id", (4,))
-        assert cursor.fetchall() == [(4,)]
-        conn.rollback()
-        assert port.raw.execute("SELECT COUNT(*) FROM transaction_items WHERE id = 4").fetchone() == (
-            (1,) if autocommit else (0,)
+        assert rows == ([(1,), (2,), (3,)] if autocommit else [(1,)])
+        await settle(mode, cursor.execute("INSERT INTO transaction_items VALUES (?) RETURNING id", (4,)))
+        assert await settle(mode, cursor.fetchall()) == [(4,)]
+        await settle(mode, conn.rollback())
+        count = (
+            port.raw.execute("SELECT COUNT(*) FROM transaction_items WHERE id = 4").fetchone()[0]
+            if port is not None
+            else await driver.select_value("SELECT COUNT(*) FROM transaction_items WHERE id = 4")
         )
+        assert count == (1 if autocommit else 0)
     finally:
-        conn.close()
-
-
-@pytest.mark.parametrize("autocommit", [False, True])
-async def test_async_dbapi_native_dml_transaction_ownership(autocommit: bool) -> None:
-    """Async cursors honor implicit transaction boundaries for single and batched DML."""
-    driver = AsyncSQLiteDriver()
-    await driver.execute("CREATE TABLE transaction_items (id INTEGER)")
-    conn = AsyncDBAPIConnection(driver=driver, share_pool=False)
-    conn.autocommit = autocommit
-    try:
-        cursor = conn.cursor()
-        await cursor.execute("INSERT INTO transaction_items VALUES (?)", (1,))
-        await conn.commit()
-        await cursor.executemany("INSERT INTO transaction_items VALUES (?)", [(2,), (3,)])
-        await conn.rollback()
-        assert await driver.execute_tuples("SELECT id FROM transaction_items ORDER BY id") == (
-            [(1,), (2,), (3,)] if autocommit else [(1,)]
-        )
-        await cursor.execute("INSERT INTO transaction_items VALUES (?) RETURNING id", (4,))
-        assert await cursor.fetchall() == [(4,)]
-        await conn.rollback()
-        assert await driver.select_value("SELECT COUNT(*) FROM transaction_items WHERE id = 4") == (
-            1 if autocommit else 0
-        )
-    finally:
-        await conn.close()
+        await settle(mode, conn.close())
 
 
 class BaseTestModel(DeclarativeBase):
@@ -1274,78 +1265,69 @@ async def test_sqlite_is_disconnect_closed_connection(dialect_cls: type[Any]) ->
 
 
 @pytest.mark.parametrize(
-    "url",
+    ("mode", "url"),
     [
-        pytest.param("sqlite+vtb:///:memory:", id="sqlite"),
-        pytest.param("duckdb+vtb:///:memory:", id="duckdb"),
+        pytest.param("sync", "sqlite+vtb:///:memory:", id="sync-sqlite"),
+        pytest.param("sync", "duckdb+vtb:///:memory:", id="sync-duckdb"),
+        pytest.param("async", "sqlite+vtb_async:///:memory:", id="async-sqlite"),
+        pytest.param("async", "duckdb+vtb_async:///:memory:", id="async-duckdb"),
     ],
 )
-def test_sqlalchemy_sync_engines_run_on_native_cursor(url: str) -> None:
-    """Verify sync sqlite+vtb and duckdb+vtb engines execute on native cursors with rollback support."""
-    engine = create_engine(url)
-    try:
-        raw_conn = engine.raw_connection()
+async def test_sqlalchemy_engines_run_on_native_cursor(mode: Literal["sync", "async"], url: str) -> None:
+    """Verify sync and async sqlite/duckdb SQLAlchemy engines execute on native cursors with rollback support."""
+    if mode == "sync":
+        engine = create_engine(url)
         try:
-            raw_cursor = raw_conn.cursor()
-            raw_cursor.close()
+            raw_conn = engine.raw_connection()
+            try:
+                raw_conn.cursor().close()
+            finally:
+                raw_conn.close()
+            with engine.begin() as conn:
+                conn.execute(text("CREATE TABLE native_items (id INTEGER, name VARCHAR(64))"))
+                conn.execute(text("INSERT INTO native_items (id, name) VALUES (1, 'alpha')"))
+                conn.execute(text("INSERT INTO native_items (id, name) VALUES (2, 'beta')"))
+            with engine.connect() as conn:
+                assert conn.execute(text("SELECT id, name FROM native_items ORDER BY id")).fetchall() == [
+                    (1, "alpha"),
+                    (2, "beta"),
+                ]
+                conn.execute(text("INSERT INTO native_items (id, name) VALUES (3, 'rolled_back')"))
+                conn.rollback()
+                assert conn.execute(text("SELECT id, name FROM native_items ORDER BY id")).fetchall() == [
+                    (1, "alpha"),
+                    (2, "beta"),
+                ]
         finally:
-            raw_conn.close()
+            engine.dispose()
+        return
 
-        with engine.begin() as conn:
-            conn.execute(text("CREATE TABLE native_items (id INTEGER, name VARCHAR(64))"))
-            conn.execute(text("INSERT INTO native_items (id, name) VALUES (1, 'alpha')"))
-            conn.execute(text("INSERT INTO native_items (id, name) VALUES (2, 'beta')"))
-
-        with engine.connect() as conn:
-            rows = conn.execute(text("SELECT id, name FROM native_items ORDER BY id")).fetchall()
-            assert rows == [(1, "alpha"), (2, "beta")]
-
-            conn.execute(text("INSERT INTO native_items (id, name) VALUES (3, 'rolled_back')"))
-            conn.rollback()
-
-            after_rollback = conn.execute(text("SELECT id, name FROM native_items ORDER BY id")).fetchall()
-            assert after_rollback == [(1, "alpha"), (2, "beta")]
-    finally:
-        engine.dispose()
-
-
-@pytest.mark.parametrize(
-    "url",
-    [
-        pytest.param("sqlite+vtb_async:///:memory:", id="sqlite"),
-        pytest.param("duckdb+vtb_async:///:memory:", id="duckdb"),
-    ],
-)
-async def test_sqlalchemy_async_engines_run_on_native_cursor(url: str) -> None:
-    """Verify asyncio sqlite+vtb_async and duckdb+vtb_async engines execute on native cursors with rollback support."""
-    engine = create_async_engine(url)
+    aengine = create_async_engine(url)
     try:
-        async with engine.connect() as conn:
-            raw_conn = await conn.get_raw_connection()
-            driver_conn: Any = raw_conn.driver_connection
+        async with aengine.connect() as aconn:
+            araw = await aconn.get_raw_connection()
+            driver_conn: Any = araw.driver_connection
             assert driver_conn is not None
             native_cursor = driver_conn.cursor()
             assert type(native_cursor).__name__ in {"AsyncSQLiteCursor", "AsyncDuckDBCursor"}
             await native_cursor.close()
-
-        async with engine.begin() as conn:
-            await conn.execute(text("CREATE TABLE native_async_items (id INTEGER, name VARCHAR(64))"))
-            await conn.execute(text("INSERT INTO native_async_items (id, name) VALUES (1, 'alpha')"))
-            await conn.execute(text("INSERT INTO native_async_items (id, name) VALUES (2, 'beta')"))
-
-        async with engine.connect() as conn:
-            rows = (await conn.execute(text("SELECT id, name FROM native_async_items ORDER BY id"))).fetchall()
-            assert rows == [(1, "alpha"), (2, "beta")]
-
-            await conn.execute(text("INSERT INTO native_async_items (id, name) VALUES (3, 'rolled_back')"))
-            await conn.rollback()
-
-            after_rollback = (
-                await conn.execute(text("SELECT id, name FROM native_async_items ORDER BY id"))
-            ).fetchall()
-            assert after_rollback == [(1, "alpha"), (2, "beta")]
+        async with aengine.begin() as aconn:
+            await aconn.execute(text("CREATE TABLE native_async_items (id INTEGER, name VARCHAR(64))"))
+            await aconn.execute(text("INSERT INTO native_async_items (id, name) VALUES (1, 'alpha')"))
+            await aconn.execute(text("INSERT INTO native_async_items (id, name) VALUES (2, 'beta')"))
+        async with aengine.connect() as aconn:
+            assert (await aconn.execute(text("SELECT id, name FROM native_async_items ORDER BY id"))).fetchall() == [
+                (1, "alpha"),
+                (2, "beta"),
+            ]
+            await aconn.execute(text("INSERT INTO native_async_items (id, name) VALUES (3, 'rolled_back')"))
+            await aconn.rollback()
+            assert (await aconn.execute(text("SELECT id, name FROM native_async_items ORDER BY id"))).fetchall() == [
+                (1, "alpha"),
+                (2, "beta"),
+            ]
     finally:
-        await engine.dispose()
+        await aengine.dispose()
 
 
 def test_sqlalchemy_native_cursor_integrity_error_and_lastrowid() -> None:

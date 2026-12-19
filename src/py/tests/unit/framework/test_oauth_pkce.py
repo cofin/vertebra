@@ -1256,15 +1256,14 @@ def test_apple_client_secret_generates_caches_rotates_and_validates() -> None:
     def _concurrent_call() -> str:
         return factory()
 
-    with threading.Lock():
-        results: list[str] = []
-        threads = [threading.Thread(target=lambda: results.append(_concurrent_call())) for _ in range(8)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-        assert len(results) == 8
-        assert len(set(results)) == 1
+    results: list[str] = []
+    threads = [threading.Thread(target=lambda: results.append(_concurrent_call())) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(results) == 8
+    assert len(set(results)) == 1
     with pytest.raises(ValueError):
         apple_client_secret("TEAM123456", "com.example.web", "KEY1234567", rsa_pem)
     with pytest.raises(ValueError):

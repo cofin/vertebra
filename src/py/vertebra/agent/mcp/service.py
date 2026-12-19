@@ -96,7 +96,6 @@ from vertebra.agent.mcp.skills_binding import SkillsBinding
 from vertebra.agent.mcp.tasks import CacheMCPTaskStore, MCPTaskStore, TaskRecord
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.cache import AsyncCacheStore
-from vertebra.utils.concurrency import CancelScope
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -105,6 +104,7 @@ if TYPE_CHECKING:
     from vertebra.agent.mcp.middleware import MCPMiddleware
     from vertebra.agent.mcp.mrtr import MRTRManager
     from vertebra.framework.di import DIContext, DIRegistry
+    from vertebra.utils.concurrency import CancelScope
 
 __all__ = [
     "CACHEABLE_METHODS",
@@ -243,7 +243,7 @@ class MCPCore(
         self._pending_server_requests: dict[tuple[str, str | int], PendingServerRequest] = {}
         self._inflight_requests_lock = threading.Lock()
         self._inflight_requests: dict[
-            tuple[str | None, str | None, type[str] | type[int], str | int],
+            tuple[str | None, str | None, type[str | int], str | int],
             list[tuple[CancelScope, AgentContext]],
         ] = {}
         self._middleware: tuple[MCPMiddleware, ...] = tuple(middleware)
@@ -719,7 +719,7 @@ class MCPCore(
                 body=b"Forbidden: Disallowed Origin",
             )
         verb = method.upper()
-        if verb == "GET" or verb == "DELETE":
+        if verb in {"GET", "DELETE"}:
             header_version = headers.get("mcp-protocol-version")
             if header_version is not None and header_version not in SUPPORTED_PROTOCOL_VERSIONS:
                 return self._unsupported_version_response(header_version)
@@ -899,7 +899,10 @@ class MCPCore(
         tool_name = str(params["name"])
         a2ui_accepted = self._client_supports_a2ui(caller)
 
-        if tool_name.startswith("a2ui_") and not a2ui_accepted:
+        is_reserved = tool_name.startswith("a2ui_") and bool(
+            ensure_module("vertebra.agent.ui.a2ui").is_reserved_a2ui_tool(tool_name)
+        )
+        if is_reserved and not a2ui_accepted:
             if caller is not None and "mcp_protocol_version" in caller.metadata:
                 proto_version = str(caller.metadata["mcp_protocol_version"])
             elif caller is not None and caller.metadata.get("mcp_stateless_mode") is False:

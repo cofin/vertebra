@@ -14,7 +14,6 @@ from vertebra.framework.di import (
     Provider,
     check_divergence,
 )
-from vertebra.framework.exceptions import ExceptionHandler
 from vertebra.framework.params import coerce_layer_parameters
 from vertebra.framework.plugins import (
     CLIPluginProtocol,
@@ -35,6 +34,7 @@ from vertebra.framework.stores import acquire_shared_stores
 
 if TYPE_CHECKING:
     from vertebra.framework.app.core import Vertebra
+    from vertebra.framework.exceptions import ExceptionHandler
 
 __all__ = (
     "build_app_registry",

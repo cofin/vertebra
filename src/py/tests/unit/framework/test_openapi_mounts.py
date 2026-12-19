@@ -146,17 +146,7 @@ def test_openapi_resolves_lazy_vertebra_mount(tmp_path: Path, monkeypatch: pytes
     """Lazy string ``Vertebra`` mounts appear in the root OpenAPI schema when ``include_in_schema`` is True."""
     mod_file = tmp_path / "lazy_openapi_sub.py"
     mod_file.write_text(
-        "\n".join(
-            [
-                "from vertebra import Vertebra, get",
-                "",
-                "@get('/info')",
-                "def info() -> dict[str, str]:",
-                "    return {'source': 'lazy'}",
-                "",
-                "app = Vertebra(route_handlers=[info])",
-            ]
-        ),
+        "from vertebra import Vertebra, get\n\n@get('/info')\ndef info() -> dict[str, str]:\n    return {'source': 'lazy'}\n\napp = Vertebra(route_handlers=[info])",
         encoding="utf-8",
     )
     monkeypatch.syspath_prepend(str(tmp_path))

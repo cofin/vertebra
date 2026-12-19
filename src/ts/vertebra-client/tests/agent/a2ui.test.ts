@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-import * as a2ui from "../../src/agent/a2ui";
 import {
   A2UI_BASIC_CATALOG_ID,
   A2UI_PROTOCOL_VERSION,
@@ -16,17 +15,8 @@ import {
   resolveA2UIPointer,
 } from "../../src/agent/a2ui";
 import { deleteAtPointer, upsertAtPointer } from "../../src/agent/a2ui/pointer";
-import * as agent from "../../src/agent/index";
-import * as root from "../../src/index";
 
 describe("A2UI structural sharing", () => {
-  it("exports the same runtime API through the agent and root barrels", () => {
-    for (const [name, value] of Object.entries(a2ui)) {
-      expect(Reflect.get(agent, name)).toBe(value);
-      expect(Reflect.get(root, name)).toBe(value);
-    }
-  });
-
   it("copies only the path and detaches incoming payloads in replace and merge modes", () => {
     const state = { a: { b: { c: 1, keep: {} }, sibling: {} }, unrelated: {} };
     const payload = { child: [4] };
@@ -630,36 +620,169 @@ describe("A2UI v1.0 processor and renderer", () => {
     }
   });
 
-  it("memoizes shared-child DAG projections linearly and guards Table columns with Object.hasOwn", () => {
-    const store = new A2UISurfaceStore();
-    const components: Array<{ id: string; component: string; children?: string[]; text?: string }> = [];
-    for (let level = 0; level < 30; level++) {
-      const next = `n${level + 1}`;
-      components.push({
-        id: `n${level}`,
-        component: "Card",
-        children: [next, next],
-      });
-    }
-    components.push({ id: "n30", component: "Text", text: "leaf" });
+  it("enforces version, capacity limits, missing delete, and atomic rejection without partial notification (t20)", () => {
+    expect(() => new A2UISurfaceStore({ maxSurfaces: 0 })).toThrow(RangeError);
+    expect(() => new A2UISurfaceStore({ maxSurfaces: 1.5 })).toThrow(RangeError);
+    expect(() => new A2UISurfaceStore({ maxComponentsPerSurface: -1 })).toThrow(RangeError);
 
-    store.processMessage({
-      version: "1.0",
-      createSurface: {
-        surfaceId: "dag_surface",
-        rootId: "n0",
-        components,
-      },
+    const events: A2UISurfaceStoreEvent[] = [];
+    const store = new A2UISurfaceStore({
+      maxSurfaces: 2,
+      maxComponentsPerSurface: 2,
+      allowedCatalogIds: ["https://custom.example/catalog.json"],
+    });
+    store.subscribe((_s, ev) => events.push(ev));
+
+    // Wrong version rejected
+    const badVer = store.processMessage({ version: "2.0", createSurface: { surfaceId: "s1" } });
+    expect(badVer).toMatchObject({ ok: false, error: { code: "INVALID_MESSAGE" } });
+    expect(store.getSurface("s1")).toBeUndefined();
+
+    // Missing surface delete returns UNKNOWN_SURFACE
+    expect(store.processMessage({ deleteSurface: { surfaceId: "nope" } })).toMatchObject({
+      ok: false,
+      error: { code: "UNKNOWN_SURFACE" },
     });
 
-    const dagSurface = store.getSurface("dag_surface");
-    expect(dagSurface).toBeDefined();
-    if (!dagSurface) throw new Error("expected dag_surface");
-    const projected = projectA2UISurface(dagSurface);
-    expect(projected?.id).toBe("n0");
-    expect(projected?.children).toHaveLength(2);
-    expect(projected?.children[0]).toBe(projected?.children[1]);
+    // Insert up to maxSurfaces=2, replace at cap succeeds, 3rd distinct surface fails
+    expect(
+      store.processMessage({
+        createSurface: {
+          surfaceId: "s1",
+          catalogId: "https://custom.example/catalog.json",
+          components: [
+            { id: "c1", component: "Text", text: "a" },
+            { id: "c2", component: "Text", text: "b" },
+          ],
+        },
+      }).ok,
+    ).toBe(true);
+    expect(store.processMessage({ createSurface: { surfaceId: "s2" } }).ok).toBe(true);
+    expect(store.processMessage({ createSurface: { surfaceId: "s3" } })).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_MESSAGE" },
+    });
+    // Replacing s2 at cap succeeds
+    expect(store.processMessage({ createSurface: { surfaceId: "s2", dataModel: { replaced: true } } }).ok).toBe(true);
 
+    // Component replacement at cap succeeds, new 3rd component fails atomically
+    const beforeS1 = store.getSurface("s1");
+    expect(
+      store.processMessage({
+        updateComponents: { surfaceId: "s1", components: [{ id: "c1", component: "Text", text: "updated" }] },
+      }).ok,
+    ).toBe(true);
+    const afterUpdate = store.getSurface("s1");
+    expect(afterUpdate).not.toBe(beforeS1);
+    const eventsBeforeFail = events.length;
+    expect(
+      store.processMessage({
+        updateComponents: {
+          surfaceId: "s1",
+          components: [
+            { id: "c1", component: "Text", text: "never-committed" },
+            { id: "c3", component: "Text", text: "over-cap" },
+          ],
+        },
+      }),
+    ).toMatchObject({ ok: false, error: { code: "INVALID_MESSAGE" } });
+    expect(store.getSurface("s1")).toBe(afterUpdate);
+    expect(events.length).toBe(eventsBeforeFail + 1);
+    expect(events.at(-1)?.type).toBe("error");
+
+    // Delete and reuse freed surface slot
+    expect(store.processMessage({ deleteSurface: { surfaceId: "s2" } }).ok).toBe(true);
+    expect(store.processMessage({ createSurface: { surfaceId: "s3" } }).ok).toBe(true);
+  });
+
+  it("rejects invalid delete and scalar intermediate paths with INVALID_PATH while preserving model identity (t21)", () => {
+    const store = new A2UISurfaceStore();
+    store.processMessage({
+      createSurface: {
+        surfaceId: "paths",
+        dataModel: { scalar: 42, items: [{ id: 1 }], obj: { keep: true } },
+      },
+    });
+    const beforeModel = store.getSurface("paths")?.dataModel;
+
+    for (const bad of [
+      { path: "/items/01", value: null },
+      { path: "/items/5", value: null },
+      { path: "/scalar/nested", value: 1 },
+      { path: "/scalar/nested", value: null },
+      { path: "/__proto__/x", value: null },
+    ]) {
+      const res = store.processMessage({ updateDataModel: { surfaceId: "paths", ...bad } });
+      expect(res).toMatchObject({ ok: false, error: { code: "INVALID_PATH" } });
+      expect(store.getSurface("paths")?.dataModel).toBe(beforeModel);
+    }
+
+    // Valid missing-property delete is a no-op that preserves model identity
+    const noop = store.processMessage({ updateDataModel: { surfaceId: "paths", path: "/obj/missing", value: null } });
+    expect(noop.ok).toBe(true);
+    expect(store.getSurface("paths")?.dataModel).toBe(beforeModel);
+  });
+
+  it("enforces 4096 visit and 64 depth budgets, excludes @metadata/@accessibility/@checks, and guards Table columns (t22)", () => {
+    const store = new A2UISurfaceStore();
+
+    // Small diamond within budget succeeds and excludes structural @-keys from props while keeping source metadata
+    store.processMessage({
+      createSurface: {
+        surfaceId: "diamond",
+        rootId: "root",
+        components: [
+          {
+            id: "root",
+            component: "Card",
+            title: "Diamond",
+            "@metadata": { secret: 1 },
+            "@accessibility": { role: "region" },
+            "@checks": [{ rule: "nonempty" }],
+            children: ["a", "b"],
+          },
+          { id: "a", component: "Column", child: "leaf" },
+          { id: "b", component: "Column", child: "leaf" },
+          { id: "leaf", component: "Text", text: "Shared" },
+        ],
+      },
+    });
+    const diamond = store.getSurface("diamond");
+    expect(diamond?.components.get("root")?.["@metadata"]).toEqual({ secret: 1 });
+    const projectedDiamond = diamond ? projectA2UISurface(diamond) : null;
+    expect(projectedDiamond?.children).toHaveLength(2);
+    expect(projectedDiamond?.props["@metadata"]).toBeUndefined();
+    expect(projectedDiamond?.props["@accessibility"]).toBeUndefined();
+    expect(projectedDiamond?.props["@checks"]).toBeUndefined();
+
+    // Branching DAG exceeding 4096 visits returns null and empty HTML
+    const dagComponents: Array<{ id: string; component: string; children?: string[]; text?: string }> = [];
+    for (let level = 0; level < 15; level++) {
+      const next = `n${level + 1}`;
+      dagComponents.push({ id: `n${level}`, component: "Card", children: [next, next] });
+    }
+    dagComponents.push({ id: "n15", component: "Text", text: "leaf" });
+    store.processMessage({ createSurface: { surfaceId: "over_budget", rootId: "n0", components: dagComponents } });
+    const overBudget = store.getSurface("over_budget");
+    expect(overBudget ? projectA2UISurface(overBudget) : undefined).toBeNull();
+    expect(overBudget ? renderA2UISurfaceToHtml(overBudget) : undefined).toBe("");
+
+    // Depth boundary: 64 levels succeeds, 65 levels returns null
+    const buildChain = (depth: number) =>
+      Array.from({ length: depth }, (_, i) => ({
+        id: `d${i}`,
+        component: "Column",
+        ...(i + 1 < depth ? { child: `d${i + 1}` } : { text: "bottom" }),
+      }));
+    store.processMessage({ createSurface: { surfaceId: "d64", rootId: "d0", components: buildChain(64) } });
+    store.processMessage({ createSurface: { surfaceId: "d65", rootId: "d0", components: buildChain(65) } });
+    const s64 = store.getSurface("d64");
+    const s65 = store.getSurface("d65");
+    expect(s64 ? projectA2UISurface(s64) : null).not.toBeNull();
+    expect(s65 ? projectA2UISurface(s65) : undefined).toBeNull();
+    expect(s65 ? renderA2UISurfaceToHtml(s65) : undefined).toBe("");
+
+    // Table guards columns with Object.hasOwn
     store.processMessage({
       version: "1.0",
       createSurface: {
@@ -675,9 +798,6 @@ describe("A2UI v1.0 processor and renderer", () => {
       },
     });
     const tableSurface = store.getSurface("table_proto");
-    expect(tableSurface).toBeDefined();
-    if (!tableSurface) throw new Error("expected table_proto");
-    const html = renderA2UISurfaceToHtml(tableSurface);
-    expect(html).toContain("<td>RowA</td><td></td><td></td>");
+    expect(tableSurface ? renderA2UISurfaceToHtml(tableSurface) : "").toContain("<td>RowA</td><td></td><td></td>");
   });
 });

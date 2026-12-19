@@ -68,7 +68,7 @@ async def test_stream_async_iterable_waits_for_shm_credit_before_pulling_next_it
     produced: list[int] = []
     submitted: list[bytes] = []
     pending_fut: asyncio.Future[None] | None = None
-    credits = 2
+    credit_budget = 2
 
     def fake_register(request_id: int, reg_loop: Any, task: Any) -> None:
         assert request_id == 42
@@ -78,7 +78,7 @@ async def test_stream_async_iterable_waits_for_shm_credit_before_pulling_next_it
     def fake_wait_credit(request_id: int, wait_loop: Any) -> asyncio.Future[None] | None:
         nonlocal pending_fut
         assert request_id == 42
-        if credits > 0:
+        if credit_budget > 0:
             return None
         pending_fut = wait_loop.create_future()
         return pending_fut
@@ -90,9 +90,9 @@ async def test_stream_async_iterable_waits_for_shm_credit_before_pulling_next_it
         headers: Any,
         body: bytes,
     ) -> None:
-        nonlocal credits
+        nonlocal credit_budget
         if body:
-            credits -= 1
+            credit_budget -= 1
             submitted.append(bytes(body))
 
     def fake_unregister(request_id: int) -> None:
@@ -120,7 +120,7 @@ async def test_stream_async_iterable_waits_for_shm_credit_before_pulling_next_it
     assert pending_fut is not None
 
     for expected_idx in range(2, 5):
-        credits = 1
+        credit_budget = 1
         assert pending_fut is not None
         fut = pending_fut
         pending_fut = None
@@ -130,7 +130,7 @@ async def test_stream_async_iterable_waits_for_shm_credit_before_pulling_next_it
         assert produced == list(range(expected_idx + 1))
 
     if pending_fut is not None and not pending_fut.done():
-        credits = 1
+        credit_budget = 1
         pending_fut.set_result(None)
 
     await asyncio.wait_for(task, timeout=1.0)

@@ -1,39 +1,124 @@
 # vertebra-valkey
 
-Valkey 8.0+/9.0 client, Cluster, Sentinel, Pub/Sub, Streams, and Memorystore IAM extension for [Vertebra](https://cofin.github.io/vertebra/).
+Standalone pure-Rust Valkey 8.0+ / 9.0+ client for Python with GIL-free sync and async RESP3 execution, Cluster and Sentinel routing, hash-field expiration, Memorystore IAM auth, Pub/Sub, Streams, and distributed caching without `valkey-py` or any web server runtime.
 
-This package contains the compiled `vertebra._valkey` module that Vertebra's Valkey drivers run on. You don't import it directly. Install it through the `vertebra-core` extra so both packages stay on the same version:
+## Installation
+
+Install `vertebra-valkey` directly for standalone services, workers, and caching layers:
 
 ```bash
-pip install "vertebra-core[valkey]"
-uv add "vertebra-core[valkey]"
+uv add vertebra-valkey
 ```
 
-Without it, the Valkey drivers raise `MissingDependencyError`.
+```bash
+pip install vertebra-valkey
+```
+
+Installing `vertebra-valkey` pulls in only three packages: `vertebra-valkey`, its pinned `vertebra-core` runtime, and `msgspec`. It installs no web framework, HTTP server, CLI dependencies (`click`, `rich`, `pyyaml`, `anyio`), C client libraries, or `valkey-py`.
+
+When pairing Valkey with the Vertebra HTTP/gRPC server runtime, task queues, or WebSocket channel backends, install:
+
+```bash
+uv add "vertebra-server[valkey]"
+```
 
 ## Features
 
-- RESP3 client with client-side caching.
-- Valkey 9.0 hash-field expiration (`hexpire`, `httl`) and `CLIENT CAPA redirect`.
-- Cluster, Sentinel, Pub/Sub, and Streams.
-- Google Cloud Memorystore IAM authentication.
+- **Valkey-native pure-Rust RESP3 client**: Defaults to `valkey://` / `valkeys://` URL schemes, `HELLO 3`, `CLIENT TRACKING` client-side caching (`enable_client_side_caching=True`, `enable_client_tracking=True`), and `CLIENT CAPA redirect` negotiation out of the box.
+- **Valkey 9.0 hash-field expiration**: First-class driver and pipeline methods for per-field hash TTLs (`hexpire`, `hpexpire`, `hexpireat`, `hpexpireat`, `httl`, `hpttl`, `hpersist`).
+- **Standalone, Sentinel, and Cluster topologies**: Supports `topology="standalone"`, `topology="sentinel"` (`discover_sentinel_master()`, Sentinel ACL auth), and `topology="cluster"` with CRC16-XMODEM `hash_slot()` routing and `MOVED` / `ASK` redirection handling.
+- **Pipelining, Pub/Sub, and Streams**: Supports typed batched and atomic (`MULTI` / `EXEC`) pipelines (`pipeline(atomic=...)` and `execute_pipeline()`), Lua scripting (`eval_script()`), Pub/Sub (`publish()`, `spublish()`, `subscribe()`, `psubscribe()`, `ssubscribe()`, `notification_source()`), and Valkey Streams (`XADD`, `XREADGROUP`, `XACK`, `XAUTOCLAIM`).
+- **TLS and Google Cloud Memorystore IAM**: Uses `rustls` over `valkeys://` with `tls_profile="strict"` (TLS 1.3), Google Cloud Memorystore for Valkey IAM authentication (`enable_gcp_memorystore_iam=True`, `memorystore_instance_id`), and automatic token rotation.
+- **Distributed cache and queue/channel backends**: Backs standalone `SyncCacheStore("valkey://...")` and `AsyncCacheStore("valkey://...")` (including L1 memory/SHM tiering via `l1_url`), standalone `SyncValkeyQueueStore` / `AsyncValkeyQueueStore`, and Vertebra server queue and channel backends.
 
-## Usage
+## Quickstart
 
-| | |
-| --- | --- |
-| Native config (`vertebra.db.adapters.valkey`) | `ValkeyConfig` |
-| Drivers | `SyncValkeyDriver`, `AsyncValkeyDriver` |
+### Synchronous Native Driver
+
+```python
+from vertebra.db.adapters.valkey import SyncValkeyDriver, ValkeyConfig
+
+config = ValkeyConfig.from_url("valkey://localhost:6379/0")
+driver = SyncValkeyDriver(config)
+try:
+    driver.set("session:42", b'{"role":"admin"}', ex=300)
+    value = driver.get("session:42")
+
+    pipe = driver.pipeline(atomic=True)
+    pipe.hset("session:meta:42", {"token": "abc", "ip": "127.0.0.1"})
+    pipe.hexpire("session:meta:42", 3600, "token")
+    pipe.httl("session:meta:42", "token")
+    results = pipe.execute()
+finally:
+    driver.close()
+```
+
+### Asynchronous Native Driver
+
+```python
+import asyncio
+from vertebra.db.adapters.valkey import AsyncValkeyDriver, ValkeyConfig
+
+
+async def main() -> None:
+    config = ValkeyConfig.from_url("valkey://localhost:6379/0")
+    driver = AsyncValkeyDriver(config)
+    try:
+        await driver.set("user:42", b'{"name":"Ada"}', ex=300)
+        payload = await driver.get("user:42")
+        await driver.execute_command("HSET", "session:42", "token", "xyz", "ip", "127.0.0.1")
+        ttl_status = await driver.hexpire("session:42", 3600, "token")
+        remaining = await driver.httl("session:42", "token")
+        notifications = driver.notification_source()
+        await notifications.publish("events:users", b'{"id":42}')
+    finally:
+        await driver.close()
+
+
+asyncio.run(main())
+```
+
+### Standalone Distributed Cache (`SyncCacheStore` and `AsyncCacheStore`)
+
+```python
+import asyncio
+from vertebra.cache import AsyncCacheStore, SyncCacheStore
+
+sync_cache = SyncCacheStore("valkey://localhost:6379/0", key_prefix="app:", default_ttl=60.0)
+try:
+    sync_cache.set("greeting", b"hello")
+    cached = sync_cache.get("greeting")
+finally:
+    sync_cache.close()
+
+
+async def run_async_cache() -> None:
+    cache = AsyncCacheStore(
+        "valkey://localhost:6379/0",
+        l1_url="memory://",
+        key_prefix="app:",
+        default_ttl=60.0,
+    )
+    try:
+        await cache.set("greeting", b"hello")
+        cached_async = await cache.get("greeting")
+    finally:
+        await cache.aclose()
+
+
+asyncio.run(run_async_cache())
+```
 
 ## Compatibility
 
-- Python 3.12 to 3.15, including free-threaded builds.
-- Prebuilt wheels for Linux (x86_64, aarch64; glibc 2.28+), macOS (x86_64, arm64), and Windows (x64).
+- Python 3.12 to 3.15, including free-threaded 3.14t and 3.15t builds.
+- Prebuilt wheels for Linux (`x86_64`, `aarch64`; glibc 2.28+), macOS (`x86_64`, `arm64`), and Windows (`x64`).
 
 ## Links
 
 - [Documentation](https://cofin.github.io/vertebra/)
-- [Databases guide](https://cofin.github.io/vertebra/usage/databases/)
+- [Redis and Valkey guide](https://cofin.github.io/vertebra/usage/databases/#redis-and-valkey)
+- [Queues, channels, and key-value stores](https://cofin.github.io/vertebra/usage/queues-and-realtime/)
 - [Source](https://github.com/cofin/vertebra/tree/main/src/rs/vertebra-valkey)
 - [Issues](https://github.com/cofin/vertebra/issues)
 - [Changelog](https://cofin.github.io/vertebra/changelog/)

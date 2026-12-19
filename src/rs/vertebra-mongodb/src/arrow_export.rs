@@ -30,6 +30,17 @@ const MONGODB_SHM_PREFIX: &str = "/vtb-mg";
 const MONGODB_SHM_SEP: char = '-';
 const DEFAULT_SHM_INITIAL_CAPACITY: usize = 64 * 1024;
 
+const MAX_EXACT_F64_INT: i64 = 1_i64 << 53;
+
+fn i64_to_exact_f64(n: i64, col_name: &str) -> Result<f64, MongoError> {
+    if !(-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(&n) {
+        return Err(MongoError::data(format!(
+            "Int64 value {n} cannot be represented exactly as Float64 for Arrow column {col_name:?}"
+        )));
+    }
+    Ok(n as f64)
+}
+
 /// Allocate the next process-unique POSIX shared-memory name (`/vtb-mg-<pid>-<seq>`).
 #[inline]
 pub fn next_mongodb_shm_name() -> String {
@@ -154,7 +165,7 @@ impl ColumnBuilder {
             Self::Float64(builder) => match val {
                 RawBsonRef::Double(f) => builder.append_value(f),
                 RawBsonRef::Int32(n) => builder.append_value(f64::from(n)),
-                RawBsonRef::Int64(n) => builder.append_value(n as f64),
+                RawBsonRef::Int64(n) => builder.append_value(i64_to_exact_f64(n, col_name)?),
                 other => {
                     return Err(MongoError::data(format!(
                         "cannot coerce BSON {:?} to Float64 for Arrow column {col_name:?}",
@@ -279,7 +290,7 @@ impl ColumnBuilder {
             Self::Float64(builder) => match val {
                 Bson::Double(f) => builder.append_value(*f),
                 Bson::Int32(n) => builder.append_value(f64::from(*n)),
-                Bson::Int64(n) => builder.append_value(*n as f64),
+                Bson::Int64(n) => builder.append_value(i64_to_exact_f64(*n, col_name)?),
                 other => {
                     return Err(MongoError::data(format!(
                         "cannot coerce BSON {:?} to Float64 for Arrow column {col_name:?}",
@@ -882,5 +893,30 @@ mod tests {
             name1.len() <= 31,
             "macOS PSHMNAMLEN limit exceeded: {name1}"
         );
+    }
+
+    #[test]
+    fn test_float64_rejects_lossy_int64_beyond_2_pow_53() {
+        let specs = parse_schema_specs(&[("metric".to_string(), "float64".to_string())]).unwrap();
+
+        let exact_docs = vec![
+            doc! { "metric": (1_i64 << 53) },
+            doc! { "metric": -(1_i64 << 53) },
+        ];
+        let batch = documents_to_record_batch(&exact_docs, &specs).expect("exact ±2^53 succeeds");
+        assert_eq!(batch.num_rows(), 2);
+
+        for lossy in [i64::MAX, i64::MIN, (1_i64 << 53) + 1, -(1_i64 << 53) - 1] {
+            let docs = vec![doc! { "metric": lossy }];
+            let err = documents_to_record_batch(&docs, &specs)
+                .expect_err("lossy Int64->Float64 must fail for Bson");
+            assert!(matches!(err, MongoError::Data { .. }));
+
+            let mut raw_builder = ColumnBuilder::new(&ArrowColumnType::Float64, 4);
+            let raw_err = raw_builder
+                .append_raw_value("metric", Some(RawBsonRef::Int64(lossy)))
+                .expect_err("lossy Int64->Float64 must fail for RawBson");
+            assert!(matches!(raw_err, MongoError::Data { .. }));
+        }
     }
 }

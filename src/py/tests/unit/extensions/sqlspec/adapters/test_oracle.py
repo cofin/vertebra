@@ -853,7 +853,6 @@ async def test_oracle_sqlspec_single_call_rows_dml_many_returning_and_errors(
     is_async_mode: bool,
 ) -> None:
     """Cache hits avoid cursors on SELECT and retain cursor semantics for batched writes and OUT binds."""
-
     if not is_async_mode:
         stub_client = _OracleMatrixStubClient()
         native_driver = SyncOracleDriver(OracleConfig(), client=stub_client)

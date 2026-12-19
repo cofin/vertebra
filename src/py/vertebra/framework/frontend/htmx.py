@@ -206,12 +206,12 @@ class HTMXResponse(msgspec.Struct, frozen=True, kw_only=True):
 
     @staticmethod
     def _ascii_json(text: str) -> str:
-        """Rewrite non-ASCII characters in JSON text as `\\uXXXX` escapes."""
+        r"""Rewrite non-ASCII characters in JSON text as `\\uXXXX` escapes."""
         return _NON_ASCII.sub(HTMXResponse._json_escape, text)
 
     @staticmethod
     def _json_escape(match: re.Match[str]) -> str:
-        """Return the JSON `\\uXXXX` escape for one character, using a surrogate pair above the BMP."""
+        r"""Return the JSON `\\uXXXX` escape for one character, using a surrogate pair above the BMP."""
         code = ord(match.group())
         if code < 0x10000:
             return f"\\u{code:04x}"

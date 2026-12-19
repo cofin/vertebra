@@ -895,7 +895,7 @@ def test_vtb_run_with_workers_preflight_rejects_app_without_queue_before_supervi
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """vtb run --with-workers fails with EXIT_CONFIG_ERROR before run_supervisor when no QueueService is configured."""
+    """Vtb run --with-workers fails with EXIT_CONFIG_ERROR before run_supervisor when no QueueService is configured."""
     mod_name = "_vtb_test_run_no_queue"
     mod = types.ModuleType(mod_name)
     mod.__dict__["app"] = Vertebra()
@@ -921,7 +921,7 @@ def test_vtb_run_with_workers_preflight_accepts_di_registered_queue_service(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """vtb run --with-workers passes preflight and invokes run_supervisor for DI-registered QueueService."""
+    """Vtb run --with-workers passes preflight and invokes run_supervisor for DI-registered QueueService."""
     qs = QueueService(QueueConfig(backend_url="memory://"))
     mod_name = "_vtb_test_run_di_queue"
     mod = types.ModuleType(mod_name)
@@ -949,7 +949,7 @@ def test_vtb_run_with_workers_preflight_checks_mounted_apps(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """vtb run --with-workers --mount passes when a mount provides QueueService and fails when none do."""
+    """Vtb run --with-workers --mount passes when a mount provides QueueService and fails when none do."""
     base_mod_name = "_vtb_test_run_mount_base"
     base_mod = types.ModuleType(base_mod_name)
     base_mod.__dict__["app"] = Vertebra()
@@ -1007,7 +1007,7 @@ def test_vtb_run_with_workers_preflight_fails_closed_on_malformed_or_broken_moun
     mount_target: str,
     expected_fragment: str,
 ) -> None:
-    """vtb run --with-workers fails closed with EXIT_CONFIG_ERROR on malformed or failing mount targets."""
+    """Vtb run --with-workers fails closed with EXIT_CONFIG_ERROR on malformed or failing mount targets."""
     broken_mod_name = "_vtb_test_run_broken_mount"
     broken_mod = types.ModuleType(broken_mod_name)
 
@@ -1055,7 +1055,7 @@ def test_vtb_run_payload_validation_errors(
     args: list[str],
     expected_fragment: str,
 ) -> None:
-    """vtb run rejects --payload without --oneshot-job and rejects invalid JSON payloads."""
+    """Vtb run rejects --payload without --oneshot-job and rejects invalid JSON payloads."""
     res = runner.invoke(cli, args)
     assert res.exit_code == 2
     assert expected_fragment in res.output

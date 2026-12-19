@@ -11,11 +11,11 @@ from cryptography.hazmat.decrepit.ciphers.algorithms import TripleDES
 from cryptography.hazmat.primitives.ciphers import Cipher, modes
 from cryptography.hazmat.primitives.padding import PKCS7
 
-import vertebra._oracle as _oracle
 from tests.unit.db.adapters.oracle._doubles import (
     _MOCK_OAUTH_TOKEN,
     _build_wallet_zip_bytes,
 )
+from vertebra import _oracle
 from vertebra.db.adapters.oracle.config import (
     DEFAULT_ORACLE_DSN,
     OracleConfig,

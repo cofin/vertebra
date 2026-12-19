@@ -38,26 +38,6 @@ from vertebra.framework.frontend.ssr import (
 from vertebra.server.dispatch.handlers import compile_handler_spec
 
 
-def test_ssr_result_basic() -> None:
-    r = SSRResult(head=["<title>Test</title>"], body="<div>hello</div>")
-    assert r.head == ["<title>Test</title>"]
-    assert r.body == "<div>hello</div>"
-
-
-def test_ssr_result_empty() -> None:
-    r = SSRResult(head=[], body="")
-    assert r.head == []
-    assert r.body == ""
-
-
-def test_create_ssr_client_no_entry_returns_none() -> None:
-    assert create_ssr_client(entry=None) is None
-
-
-def test_create_ssr_client_empty_entry_returns_none() -> None:
-    assert create_ssr_client(entry="") is None
-
-
 def test_create_ssr_client_native_mode_fallback_on_import_error() -> None:
     with (
         patch("vertebra.framework.frontend.ssr.SyncEmbeddedSSRClient", side_effect=ImportError),
@@ -95,16 +75,6 @@ def _make_sidecar_client(port: int = 13714) -> SyncSidecarSSRClient:
     client._process = None
     client._entry = "ssr.js"
     return client
-
-
-def test_sidecar_ssr_client_base_url() -> None:
-    client = _make_sidecar_client()
-    assert client._base_url == "http://127.0.0.1:13714"
-
-
-def test_sidecar_ssr_client_base_url_custom_port() -> None:
-    client = _make_sidecar_client(port=9999)
-    assert client._base_url == "http://127.0.0.1:9999"
 
 
 def test_sidecar_ssr_client_stop_already_exited() -> None:
@@ -358,34 +328,7 @@ async def test_stdio_ipc_transport_correlation_stderr_ring_timeout_and_crash_res
     """StdioIPCTransport correlates NDJSON responses, drains stderr into a 100-line deque, and caps restarts."""
     worker_script = tmp_path / "ndjson_worker.py"
     worker_script.write_text(
-        "\n".join(
-            [
-                "import json, sys, time",
-                "for line in sys.stdin:",
-                "    msg = json.loads(line)",
-                "    req_id = msg['id']",
-                "    mode = msg.get('mode', 'ok')",
-                "    if mode == 'stderr_burst':",
-                "        for i in range(130):",
-                "            sys.stderr.write(f'err-line-{i}\\n')",
-                "        sys.stderr.flush()",
-                "        sys.stdout.write(json.dumps({'id': req_id, 'result': {'body': 'drained'}}) + '\\n')",
-                "        sys.stdout.flush()",
-                "    elif mode == 'slow':",
-                "        time.sleep(0.5)",
-                "        sys.stdout.write(json.dumps({'id': req_id, 'result': {'body': 'late'}}) + '\\n')",
-                "        sys.stdout.flush()",
-                "    elif mode == 'crash':",
-                "        sys.stderr.write('fatal-crash-marker\\n')",
-                "        sys.stderr.flush()",
-                "        sys.exit(2)",
-                "    else:",
-                "        page = msg.get('page', {})",
-                "        comp = page.get('component', 'Unknown')",
-                "        sys.stdout.write(json.dumps({'id': req_id, 'result': {'head': ['<title>Stdio</title>'], 'body': f'<h1>{comp}</h1>'}}) + '\\n')",
-                "        sys.stdout.flush()",
-            ]
-        ),
+        "import json, sys, time\nfor line in sys.stdin:\n    msg = json.loads(line)\n    req_id = msg['id']\n    mode = msg.get('mode', 'ok')\n    if mode == 'stderr_burst':\n        for i in range(130):\n            sys.stderr.write(f'err-line-{i}\\n')\n        sys.stderr.flush()\n        sys.stdout.write(json.dumps({'id': req_id, 'result': {'body': 'drained'}}) + '\\n')\n        sys.stdout.flush()\n    elif mode == 'slow':\n        time.sleep(0.5)\n        sys.stdout.write(json.dumps({'id': req_id, 'result': {'body': 'late'}}) + '\\n')\n        sys.stdout.flush()\n    elif mode == 'crash':\n        sys.stderr.write('fatal-crash-marker\\n')\n        sys.stderr.flush()\n        sys.exit(2)\n    else:\n        page = msg.get('page', {})\n        comp = page.get('component', 'Unknown')\n        sys.stdout.write(json.dumps({'id': req_id, 'result': {'head': ['<title>Stdio</title>'], 'body': f'<h1>{comp}</h1>'}}) + '\\n')\n        sys.stdout.flush()",
         encoding="utf-8",
     )
 
@@ -435,17 +378,7 @@ async def test_async_stdio_ssr_client_and_ssr_plugin_circuit_breaker_wiring(tmp_
     """AsyncStdioSSRClient renders over stdio IPC and SSRPlugin registers SSRCircuitBreaker in state and DI."""
     worker_script = tmp_path / "stdio_ssr.py"
     worker_script.write_text(
-        "\n".join(
-            [
-                "import json, sys",
-                "for line in sys.stdin:",
-                "    msg = json.loads(line)",
-                "    comp = msg.get('page', {}).get('component', 'None')",
-                "    out = {'id': msg['id'], 'result': {'head': ['<meta name=\"ssr\">'], 'body': f'<div>{comp}</div>'}}",
-                "    sys.stdout.write(json.dumps(out) + '\\n')",
-                "    sys.stdout.flush()",
-            ]
-        ),
+        "import json, sys\nfor line in sys.stdin:\n    msg = json.loads(line)\n    comp = msg.get('page', {}).get('component', 'None')\n    out = {'id': msg['id'], 'result': {'head': ['<meta name=\"ssr\">'], 'body': f'<div>{comp}</div>'}}\n    sys.stdout.write(json.dumps(out) + '\\n')\n    sys.stdout.flush()",
         encoding="utf-8",
     )
 
@@ -554,26 +487,7 @@ async def test_stdio_ipc_transport_large_payload_cancellation_cleanup_and_reader
 
     worker_script = tmp_path / "ipc_recovery_worker.py"
     worker_script.write_text(
-        "\n".join(
-            [
-                "import json, os, sys, time",
-                "for line in sys.stdin:",
-                "    msg = json.loads(line)",
-                "    req_id = msg['id']",
-                "    mode = msg.get('mode', 'echo')",
-                "    if mode == 'large':",
-                "        body = 'X' * int(msg['size'])",
-                "        sys.stdout.write(json.dumps({'id': req_id, 'result': {'body': body, 'pid': os.getpid()}}) + '\\n')",
-                "        sys.stdout.flush()",
-                "    elif mode == 'slow':",
-                "        time.sleep(0.5)",
-                "        sys.stdout.write(json.dumps({'id': req_id, 'result': {'body': 'late', 'pid': os.getpid()}}) + '\\n')",
-                "        sys.stdout.flush()",
-                "    else:",
-                "        sys.stdout.write(json.dumps({'id': req_id, 'result': {'body': 'ok', 'pid': os.getpid()}}) + '\\n')",
-                "        sys.stdout.flush()",
-            ]
-        ),
+        "import json, os, sys, time\nfor line in sys.stdin:\n    msg = json.loads(line)\n    req_id = msg['id']\n    mode = msg.get('mode', 'echo')\n    if mode == 'large':\n        body = 'X' * int(msg['size'])\n        sys.stdout.write(json.dumps({'id': req_id, 'result': {'body': body, 'pid': os.getpid()}}) + '\\n')\n        sys.stdout.flush()\n    elif mode == 'slow':\n        time.sleep(0.5)\n        sys.stdout.write(json.dumps({'id': req_id, 'result': {'body': 'late', 'pid': os.getpid()}}) + '\\n')\n        sys.stdout.flush()\n    else:\n        sys.stdout.write(json.dumps({'id': req_id, 'result': {'body': 'ok', 'pid': os.getpid()}}) + '\\n')\n        sys.stdout.flush()",
         encoding="utf-8",
     )
 

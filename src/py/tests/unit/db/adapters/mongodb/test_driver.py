@@ -8,6 +8,12 @@ from typing import TYPE_CHECKING, Any, Literal, assert_type, cast
 
 import pytest
 
+from vertebra._mongodb import (
+    AsyncMongoDBCursor,
+    AsyncMongoDBRawCursor,
+    SyncMongoDBCursor,
+    SyncMongoDBRawCursor,
+)
 from vertebra._vertebra import DataError, InterfaceError
 from vertebra.db.adapters.mongodb import (
     AsyncMongoDBDriver,
@@ -24,13 +30,6 @@ from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
-
-    from vertebra._mongodb import (
-        AsyncMongoDBCursor,
-        AsyncMongoDBRawCursor,
-        SyncMongoDBCursor,
-        SyncMongoDBRawCursor,
-    )
 
 
 def _make_driver(mode: Literal["sync", "async"], config: MongoDBConfig | None = None) -> Any:

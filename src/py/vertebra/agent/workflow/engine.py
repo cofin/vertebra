@@ -66,7 +66,6 @@ class WorkflowEngine(plan_module.WorkflowEngine):
         plan_live_room: Callable[[str, str], LiveStateRoom | None] | None = None,
         max_concurrent_steps: int = 16,
         run_timeout_seconds: float | None = None,
-        watchdog_interval: float | None = None,
         store_ttl_seconds: int | None = None,
         store: WorkflowCheckpointStore | None = None,
         workflows: Sequence[GraphWorkflow] = (),
@@ -78,7 +77,6 @@ class WorkflowEngine(plan_module.WorkflowEngine):
             plan_live_room=plan_live_room,
             max_concurrent_steps=max_concurrent_steps,
             run_timeout_seconds=run_timeout_seconds,
-            watchdog_interval=watchdog_interval,
             store_ttl_seconds=store_ttl_seconds,
         )
         self._injected_store: WorkflowCheckpointStore | None = store
@@ -507,6 +505,8 @@ class WorkflowEngine(plan_module.WorkflowEngine):
         live_state.revision = revision
         live_state.active_nodes = _active_root_nodes(ctx)
         live_state.completed_nodes = sorted(ctx.completed_nodes)
+        live_state.failed_nodes = sorted(ctx.failed_nodes)
+        live_state.skipped_nodes = sorted(ctx.skipped_nodes)
         live_state.node_outputs = to_json_builtins(ctx.node_outputs)
         live_state.active_routes = {k: list(v) for k, v in ctx.active_routes.items()}
         live_state.pending_interrupts = [to_json_builtins(intr) for intr in ctx.pending_interrupts.values()]

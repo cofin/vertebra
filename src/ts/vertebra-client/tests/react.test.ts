@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { routeUrl } from "../src/router";
-import { createDeferred, jsonResponse, routes } from "./helpers";
+import { createDeferred, createRealtimeMocks, createSyntheticAbortController, jsonResponse, routes } from "./helpers";
 
 interface MockContext<T> {
   _currentValue: T;
@@ -282,24 +282,24 @@ describe("React adapter", () => {
         const secondRender = second.renderWithSuspense(() => reactAdapter.useQuery("GET", "/users/2"));
         const secondVersion = cache.versionOf(two);
         await first.renderWithSuspense(() => reactAdapter.useQuery("GET", "/users/1"));
-        expect(first.syncNotifications).toBe(1);
+        expect(first.syncNotifications).toBe(0);
         const initial = cache.versionOf(one);
         cache.set(one, { id: 1 });
         expect(cache.versionOf(one)).toBeGreaterThan(initial);
-        expect(first.syncNotifications).toBe(2);
+        expect(first.syncNotifications).toBe(1);
         cache.invalidate("GET:/users/1");
         cache.invalidate("GET:/users/1");
-        expect(first.syncNotifications).toBe(4);
+        expect(first.syncNotifications).toBe(3);
         expect(second.syncNotifications).toBe(0);
         expect(cache.versionOf(two)).toBe(secondVersion);
         pending.resolve(jsonResponse({ id: 2 }));
         await secondRender;
-        expect(second.syncNotifications).toBe(1);
+        expect(second.syncNotifications).toBe(0);
         const oldVersion = cache.versionOf(one);
         cache.invalidate();
         expect(cache.versionOf(one)).toBeGreaterThan(oldVersion);
-        expect(first.syncNotifications).toBe(5);
-        expect(second.syncNotifications).toBe(2);
+        expect(first.syncNotifications).toBe(4);
+        expect(second.syncNotifications).toBe(1);
       });
     });
   });
@@ -341,8 +341,8 @@ describe("React adapter", () => {
     const version = cache.versionOf(key);
     clock.mockReturnValue(110);
     await cache.getOrCreate(key, 5, async () => 2);
-    expect(cache.versionOf(key)).toBeGreaterThan(version);
-    expect(updates).toHaveBeenCalledTimes(2);
+    expect(cache.versionOf(key)).toBe(version);
+    expect(updates).toHaveBeenCalledTimes(0);
     clock.mockReturnValue(120);
     const delayed = createDeferred<number>();
     const pending = cache.getOrCreate(key, 5, () => delayed.promise);
@@ -354,7 +354,7 @@ describe("React adapter", () => {
     expect(cache.versionOf(key)).toBe(invalidated);
     unsubscribe();
     cache.set(key, 4);
-    expect(updates).toHaveBeenCalledTimes(3);
+    expect(updates).toHaveBeenCalledTimes(1);
     expect(global).toHaveBeenCalledTimes(4);
     const fetcher = vi.fn(async () => 5);
     expect(cache.getOrCreate(key, 0, fetcher)).toBe(cache.getOrCreate(key, 0, fetcher));
@@ -452,7 +452,7 @@ describe("React adapter", () => {
         expect(reRendered.result.data).toEqual({ id: 1, name: "Ada" });
         expect(reRendered.renderCount).toBe(1);
         expect(mockFetch).toHaveBeenCalledTimes(1);
-        expect(syncNotifications).toBe(1);
+        expect(syncNotifications).toBe(0);
       });
     });
 
@@ -616,7 +616,9 @@ describe("React adapter", () => {
         await thrownPromise?.catch(() => undefined);
 
         const retryRender = reactRuntime.createInstance();
-        expect(() => retryRender.run(() => reactAdapter.useQuery("GET", "/unstable"))).toThrow("server error");
+        await expect(retryRender.renderWithSuspense(() => reactAdapter.useQuery("GET", "/unstable"))).rejects.toThrow(
+          "server error",
+        );
         expect(mockFetch).toHaveBeenCalledTimes(1);
 
         cache.invalidate("GET:/unstable");
@@ -911,5 +913,210 @@ describe("React adapter", () => {
     expect(internal.entries.size).toBeLessThanOrEqual(3);
     expect(internal.epochs.size).toBeLessThanOrEqual(3);
     expect(internal.keyVersions.size).toBeLessThanOrEqual(3);
+  });
+
+  it("isolates concurrent owners, supports pre-built HttpClient, shared refresh, hydration, and borrowed cache survival (t06)", async () => {
+    expect(() => reactAdapter.useQueryCache()).toThrow("ClientProvider required");
+
+    const { HttpClient } = await import("../src/client/client");
+    const prebuiltClient = new HttpClient({ baseURL: "http://api.test", retry: { maxAttempts: 0 } });
+    const prebuiltCloseSpy = vi.spyOn(prebuiltClient, "close");
+    const borrowedCache = reactAdapter.createQueryCache();
+    borrowedCache.set(reactAdapter.QueryCache.stableKey("GET", "/kept", undefined), { kept: true });
+
+    const provider = reactRuntime.createInstance();
+    const tree = provider.run(() =>
+      reactAdapter.ClientProvider({ config: prebuiltClient, cache: borrowedCache, children: null }),
+    ) as unknown as { props: { value: unknown } };
+    expect(tree.props.value).toBe(prebuiltClient);
+    provider.reset();
+    expect(prebuiltCloseSpy).not.toHaveBeenCalled();
+    expect(borrowedCache.get(reactAdapter.QueryCache.stableKey("GET", "/kept", undefined), 0)?.data).toEqual({
+      kept: true,
+    });
+
+    // Two concurrent owners with equal keys stay isolated
+    const cacheA = reactAdapter.createQueryCache();
+    const cacheB = reactAdapter.createQueryCache();
+    const clientA = new HttpClient({ baseURL: "http://owner-a.test", retry: { maxAttempts: 0 } });
+    const clientB = new HttpClient({ baseURL: "http://owner-b.test", retry: { maxAttempts: 0 } });
+    const mockFetch = vi.mocked(fetch);
+    mockFetch.mockImplementation(async (url) => {
+      const target = String(url);
+      if (target.startsWith("http://owner-a.test")) return jsonResponse({ owner: "A", n: mockFetch.mock.calls.length });
+      return jsonResponse({ owner: "B", n: mockFetch.mock.calls.length });
+    });
+
+    const ctx = reactAdapter.ClientContext as unknown as MockContext<typeof clientA | null>;
+    const cacheCtx = reactAdapter.QueryCacheContext as unknown as MockContext<reactAdapter.QueryCache | null>;
+
+    const readerA1 = reactRuntime.createInstance();
+    const readerA2 = reactRuntime.createInstance();
+    const readerB = reactRuntime.createInstance();
+
+    let resA1Data: unknown;
+    let refreshA1!: () => Promise<void>;
+    await withReactContext(ctx, clientA, async () => {
+      await withReactContext(cacheCtx, cacheA, async () => {
+        const r1 = await readerA1.renderWithSuspense(() => reactAdapter.useQuery("GET", "/items"));
+        const r2 = await readerA2.renderWithSuspense(() => reactAdapter.useQuery("GET", "/items"));
+        resA1Data = r1.result.data;
+        refreshA1 = r1.result.refresh;
+        expect(r2.result.data).toEqual(r1.result.data);
+      });
+    });
+
+    await withReactContext(ctx, clientB, async () => {
+      await withReactContext(cacheCtx, cacheB, async () => {
+        const rB = await readerB.renderWithSuspense(() => reactAdapter.useQuery("GET", "/items"));
+        expect(rB.result.data).toEqual({ owner: "B", n: 2 });
+      });
+    });
+    expect(resA1Data).toEqual({ owner: "A", n: 1 });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    // Refresh triggers one single fetch for owner A without affecting owner B
+    await withReactContext(ctx, clientA, async () => {
+      await withReactContext(cacheCtx, cacheA, async () => {
+        await refreshA1();
+      });
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(cacheB.get(reactAdapter.QueryCache.stableKey("GET", "/items", undefined), 0)?.data).toEqual({
+      owner: "B",
+      n: 2,
+    });
+
+    // Hydrated fresh owner avoids first fetch; version 2 rejected
+    const payload = reactAdapter.dehydrate(cacheA, ["/items"]);
+    const hydratedCache = reactAdapter.createQueryCache();
+    expect(() => reactAdapter.hydrate(hydratedCache, '{"version":2,"entries":[]}', ["/items"])).toThrow(TypeError);
+    reactAdapter.hydrate(hydratedCache, payload, ["/items"]);
+
+    const fetchCountBeforeHydrated = mockFetch.mock.calls.length;
+    const hydratedReader = reactRuntime.createInstance();
+    await withReactContext(ctx, clientA, async () => {
+      await withReactContext(cacheCtx, hydratedCache, async () => {
+        const res = await hydratedReader.renderWithSuspense(() => reactAdapter.useQuery("GET", "/items"));
+        expect(res.result.data).toEqual({ owner: "A", n: 3 });
+      });
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(fetchCountBeforeHydrated);
+  });
+
+  it("binds React realtime helpers with ref-backed handlers, SSR no-op, abort, and idempotent teardown (t10)", () => {
+    const mocks = createRealtimeMocks();
+    const wsClient = mocks.wsClient as unknown as Parameters<typeof reactAdapter.useSubscription>[0];
+    const sseClient = mocks.sseClient as unknown as Parameters<typeof reactAdapter.useSse>[0];
+    const liveClient = mocks.liveClient as unknown as Parameters<
+      typeof reactAdapter.useLiveState<{ count: number }>
+    >[0];
+    const acpClient = mocks.acpClient as unknown as Parameters<typeof reactAdapter.useACP>[0];
+
+    // Server rendering (window/document undefined) skips attaching
+    const ssrInstance = reactRuntime.createInstance();
+    const ssrEvents: unknown[] = [];
+    const ssrDispose = ssrInstance.run(() => reactAdapter.useSubscription(wsClient, "chat", (d) => ssrEvents.push(d)));
+    expect(mocks.wsClient.listenerCount()).toBe(0);
+    ssrDispose();
+    ssrInstance.reset();
+
+    // Browser environment
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("document", {});
+
+    // Pre-aborted signal skips attaching
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preInstance = reactRuntime.createInstance();
+    preInstance.run(() => reactAdapter.useSse(sseClient, "tick", vi.fn(), preAborted.signal));
+    expect(mocks.sseClient.listenerCount()).toBe(0);
+    preInstance.reset();
+
+    // Active bindings across all 4 helpers
+    const wsReceived: Array<[unknown, unknown]> = [];
+    const sseReceived: Array<[unknown, unknown]> = [];
+    const liveReceived: Array<Readonly<{ count: number }>> = [];
+    const acpReceived: Array<[unknown, string]> = [];
+
+    const synthAbort = createSyntheticAbortController();
+    const comp = reactRuntime.createInstance();
+    let handlerVersion = 1;
+    const renderAll = () => {
+      const currentVersion = handlerVersion;
+      const stopWs = reactAdapter.useSubscription(wsClient, "room:1", (data, frame) => {
+        wsReceived.push([`${currentVersion}:${String(data)}`, frame]);
+      });
+      const stopSse = reactAdapter.useSse(
+        sseClient,
+        "message",
+        (data, meta) => {
+          sseReceived.push([data, meta]);
+        },
+        synthAbort.signal,
+      );
+      const stopLive = reactAdapter.useLiveState(liveClient, (state) => {
+        liveReceived.push(state);
+      });
+      const stopAcp = reactAdapter.useACP(acpClient, (update, sessionId) => {
+        acpReceived.push([update, sessionId]);
+      });
+      return { stopWs, stopSse, stopLive, stopAcp };
+    };
+
+    const stops = comp.run(renderAll);
+    expect(mocks.wsClient.subscribeOptions[0]).toEqual({ autoConnect: false, autoClose: false });
+    expect(liveReceived).toEqual([{ count: 1 }]);
+
+    // Re-render with a new handler closure does NOT re-subscribe
+    handlerVersion = 2;
+    comp.run(renderAll);
+    expect(mocks.wsClient.listenerCount("room:1")).toBe(1);
+    expect(liveReceived).toEqual([{ count: 1 }]);
+
+    // Deliver events
+    const frame = { type: "event", topic: "room:1", data: "hi" };
+    mocks.wsClient.emit("room:1", "hi", frame);
+    mocks.sseClient.emit("message", "m1", "evt-1");
+    mocks.sseClient.emit("message", "m2", "evt-1");
+    mocks.liveClient.emit({ count: 2 });
+    mocks.acpClient.emit({ sessionUpdate: "agent_message_chunk" }, "sess-9");
+
+    expect(wsReceived).toEqual([["2:hi", frame]]);
+    expect(sseReceived).toEqual([
+      ["m1", { id: "evt-1", event: "message" }],
+      ["m2", { id: "evt-1", event: "message" }],
+    ]);
+    expect(liveReceived).toEqual([{ count: 1 }, { count: 2 }]);
+    expect(acpReceived).toEqual([[{ sessionUpdate: "agent_message_chunk" }, "sess-9"]]);
+
+    // Dispose one consumer, abort another, teardown twice
+    stops.stopWs();
+    stops.stopWs();
+    mocks.wsClient.emit("room:1", "late", frame);
+    expect(wsReceived).toHaveLength(1);
+    expect(mocks.wsClient.listenerCount()).toBe(0);
+
+    synthAbort.abort();
+    expect(synthAbort.activeListeners()).toBe(0);
+    mocks.sseClient.emit("message", "late", "evt-2");
+    expect(sseReceived).toHaveLength(2);
+
+    comp.reset();
+    comp.reset();
+    mocks.liveClient.emit({ count: 3 });
+    mocks.acpClient.emit({ sessionUpdate: "late" }, "sess-9");
+    expect(liveReceived).toHaveLength(2);
+    expect(acpReceived).toHaveLength(1);
+    expect(mocks.wsClient.listenerCount()).toBe(0);
+    expect(mocks.sseClient.listenerCount()).toBe(0);
+    expect(mocks.liveClient.listenerCount()).toBe(0);
+    expect(mocks.acpClient.listenerCount()).toBe(0);
+    expect(mocks.wsClient.closeCount).toBe(0);
+    expect(mocks.wsClient.connectCount).toBe(0);
+    expect(mocks.sseClient.closeCount).toBe(0);
+    expect(mocks.sseClient.connectCount).toBe(0);
+    expect(mocks.liveClient.closeCount).toBe(0);
+    expect(mocks.acpClient.closeCount).toBe(0);
   });
 });

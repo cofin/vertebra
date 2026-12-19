@@ -150,8 +150,17 @@ def _curl_http2_verbose(port: int, target: str) -> str:
         curl's verbose ``stderr``, which lists response headers and trailers as ``< name: value`` lines.
     """
     completed = subprocess.run(
-        ["curl", "-sS", "-v", "-o", "/dev/null", "--http2-prior-knowledge", "--max-time", "5"]
-        + [f"http://127.0.0.1:{port}{target}"],
+        [
+            "curl",
+            "-sS",
+            "-v",
+            "-o",
+            "/dev/null",
+            "--http2-prior-knowledge",
+            "--max-time",
+            "5",
+            f"http://127.0.0.1:{port}{target}",
+        ],
         capture_output=True,
         check=True,
         text=True,

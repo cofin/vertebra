@@ -1341,7 +1341,7 @@ async def test_token_pair_service_refresh_pair_clears_cookies_on_terminal_failur
 
 
 async def test_token_pair_service_logout_scoping_jti_revocation_and_readonly_store_rejection() -> None:
-    """logout scopes single-device vs all-device revocation, requires subject for JTI revocation, and rejects read-only stores."""
+    """Logout scopes single-device vs all-device revocation, requires subject for JTI revocation, and rejects read-only stores."""
     clock = _MutableClock(BASE_NOW)
     store = MemoryRefreshTokenStore(clock=clock)
     refresh_svc = RefreshTokenService(store, clock=clock)

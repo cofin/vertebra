@@ -578,7 +578,7 @@ def test_vertebra_mapping_keyed_anonymous_providers_resolve_end_to_end() -> None
     app = Vertebra(
         route_handlers=[list_items, read_store],
         dependencies={
-            "store": Provider(lambda: _get_store(), scope="app"),
+            "store": Provider(_get_store, scope="app"),
             "tenant": tenant_provider,
             "decorated": provide(scope="app")(lambda: "dec-app"),
             _AppResource: Provider(lambda: shared_resource, scope="app"),

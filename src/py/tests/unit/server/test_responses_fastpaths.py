@@ -81,8 +81,9 @@ async def test_async_custom_content_type_preserves_route_encoder() -> None:
 
 def test_return_kind_memo_bounds_dynamic_types_and_preserves_subclasses() -> None:
     class CustomMeta(type):
-        def __hash__(self) -> int:
-            pytest.fail("response classification invoked a user-defined metaclass hash")
+        def __hash__(cls) -> int:
+            msg = "response classification invoked a user-defined metaclass hash"
+            raise AssertionError(msg)
 
     class Custom(dict[str, int], metaclass=CustomMeta):
         pass

@@ -77,7 +77,7 @@ def test_run_worker_only_cli_wires_health_probe_options(
     extra_args: list[str],
     expected_probe: tuple[str, int],
 ) -> None:
-    """vtb run --worker-only forwards --health-host and --health-port to execute_worker_cli."""
+    """Vtb run --worker-only forwards --health-host and --health-port to execute_worker_cli."""
     captured: dict[str, Any] = {}
 
     def fake_execute(app_path: str, **kwargs: Any) -> int:

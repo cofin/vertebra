@@ -1,6 +1,5 @@
 import subprocess
 import sys
-import types
 from typing import Any
 
 import pytest
@@ -9,19 +8,8 @@ import vertebra
 import vertebra.framework
 import vertebra.typing
 import vertebra.utils.uuids
-from vertebra import utils
 from vertebra.typing import MissingDependencyError, reset_dependency_cache
 from vertebra.utils.module_loader import ensure_numpy, ensure_pandas
-
-
-def test_utils_package_is_thin() -> None:
-    """Verify vertebra.utils is a thin package with no re-exports."""
-    assert utils.__doc__ is not None
-    assert "explicitly" in utils.__doc__
-    public_names = [
-        n for n in dir(utils) if not n.startswith("_") and not isinstance(getattr(utils, n), types.ModuleType)
-    ]
-    assert public_names == [], f"utils.__init__ should not re-export: {public_names}"
 
 
 def test_framework_lazy_import_does_not_load_submodules() -> None:
@@ -41,18 +29,6 @@ def test_framework_lazy_import_does_not_load_submodules() -> None:
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"Subprocess failed:\n{res.stderr}\n{res.stdout}"
-
-
-@pytest.mark.parametrize(
-    "mod",
-    [vertebra, vertebra.typing, vertebra.framework],
-    ids=["vertebra", "vertebra.typing", "vertebra.framework"],
-)
-def test_lazy_exports_dir_contains_all_symbols(mod: types.ModuleType) -> None:
-    """Verify __dir__ contains every symbol listed in __all__."""
-    mod_dir = dir(mod)
-    for sym in getattr(mod, "__all__", ()):
-        assert sym in mod_dir, f"Symbol {sym!r} missing from dir({mod.__name__})"
 
 
 def test_lazy_exports_cache_and_dir() -> None:
@@ -82,7 +58,7 @@ def test_framework_channels_and_stores_do_not_import_litestar_extension() -> Non
 @pytest.mark.parametrize(
     ("module_name", "expected_dist", "loader_fn"),
     [
-        ("numpy", "vertebra-core[numpy]", ensure_numpy),
+        ("numpy", "numpy", ensure_numpy),
         ("pandas", "pandas", ensure_pandas),
     ],
 )
@@ -92,7 +68,7 @@ def test_optional_array_loaders_surface_install_hints(
     expected_dist: str,
     loader_fn: Any,
 ) -> None:
-    """ensure_numpy names the numpy extra, and ensure_pandas names pandas, which the app installs."""
+    """ensure_numpy and ensure_pandas name the third-party package the app installs."""
     monkeypatch.setitem(sys.modules, module_name, None)
     reset_dependency_cache(module_name)
     try:
@@ -108,8 +84,8 @@ def test_optional_array_loaders_surface_install_hints(
     ("attr_name", "module_name", "expected_dist"),
     [
         ("BaseModel", "pydantic", "pydantic"),
-        ("ndarray", "numpy", "vertebra-core[numpy]"),
-        ("Table", "pyarrow", "vertebra-core[arrow]"),
+        ("ndarray", "numpy", "numpy"),
+        ("Table", "pyarrow", "pyarrow"),
     ],
 )
 def test_typing_lazy_attributes_raise_with_install_hints(

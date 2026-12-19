@@ -1035,7 +1035,8 @@ def test_async_cursor_ready_awaitable_no_loop_reuse_and_create_task_rejected() -
 
             bad_coro: Any = cursor.fetchall()
             with pytest.raises(TypeError):
-                asyncio.create_task(bad_coro)
+                task = asyncio.create_task(bad_coro)
+                assert task is not None
 
         asyncio.run(_verify())
     finally:

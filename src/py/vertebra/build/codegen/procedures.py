@@ -1,10 +1,12 @@
 """Litestar v2/v3 parameter markers, @procedure RPC registry, and TypeScript client generator."""
 
+import enum
 import functools
 import hashlib
 import inspect
 import threading
-from collections.abc import Callable, Coroutine
+import typing
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Coroutine, Mapping
 from typing import Any, ClassVar, Self, cast, overload
 
 import msgspec
@@ -12,8 +14,19 @@ import msgspec
 from vertebra.build.codegen._emitter import SchemaEmitter
 from vertebra.build.codegen._extractor import TypeExtractor
 from vertebra.build.codegen._ir import (
+    AnnotatedType,
+    ArrayType,
+    GenericType,
+    LiteralType,
+    NamedTypeRef,
     ObjectType,
+    PrimitiveType,
+    RawType,
+    StreamType,
+    TupleType,
     TypeNode,
+    UnionType,
+    UnknownType,
 )
 from vertebra.build.codegen._json_schema import (
     ParameterResolution,
@@ -47,6 +60,7 @@ from vertebra.build.codegen.markers import (
     URLEncodedBody,
 )
 from vertebra.build.codegen.typescript import TypeScriptGenerator
+from vertebra.utils.serializers import encode_json, encode_json_sorted
 
 __all__ = (
     "Body",
@@ -92,6 +106,8 @@ class ProcedureParam(msgspec.Struct, frozen=True):
     type_node: TypeNode
     resolution: ParameterResolution
     optional: bool = False
+    has_default: bool = False
+    default: Any = None
 
 
 class ProcedureInfo(msgspec.Struct, frozen=True):
@@ -106,6 +122,7 @@ class ProcedureInfo(msgspec.Struct, frozen=True):
     mcp_description: str | None = None
     mcp_hints: dict[str, bool] | None = None
     grpc_enabled: bool = False
+    is_stream: bool = False
 
 
 class ProcedureRegistry:
@@ -163,14 +180,10 @@ class ProcedureRegistry:
             return dict(self._procedures)
 
     def get_version(self) -> str:
-        """Compute a deterministic 16-char SHA-256 fingerprint of registered procedure signatures."""
+        """Compute a deterministic 16-char SHA-256 fingerprint over sorted canonical JSON of registered contracts."""
         with self._lock:
-            parts: list[str] = []
-            for name in sorted(self._procedures):
-                proc = self._procedures[name]
-                param_sig = ",".join(f"{p.name}:{p.type_node.to_typescript()}" for p in proc.params.values())
-                parts.append(f"{name}({param_sig})->{proc.return_type.to_typescript()}")
-            return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+            payload = [_canonical_procedure_dict(self._procedures[name]) for name in sorted(self._procedures)]
+            return hashlib.sha256(encode_json_sorted(payload)).hexdigest()[:16]
 
     def clear(self) -> None:
         """Clear all registered procedures."""
@@ -241,14 +254,21 @@ def procedure[**P, R](
                 continue
             sig_param = sig.parameters.get(param_name)
             has_default = sig_param is not None and sig_param.default is not inspect.Parameter.empty
+            default_value = sig_param.default if (has_default and sig_param is not None) else None
             visible_params[param_name] = ProcedureParam(
                 name=param_name,
                 type_node=resolution.base_type,
                 resolution=resolution,
                 optional=has_default or not resolution.required,
+                has_default=has_default,
+                default=default_value,
             )
 
-        is_async = inspect.iscoroutinefunction(fn)
+        sync_fn: Callable[P, R] = fn
+        is_async_gen = inspect.isasyncgenfunction(fn)
+        is_async = inspect.iscoroutinefunction(fn) or is_async_gen
+        return_node = _resolve_procedure_return_node(fn, return_node, extractor)
+        is_stream = is_async_gen or isinstance(_unwrap_annotated_node(return_node), StreamType)
         info = ProcedureInfo(
             name=proc_name,
             func=fn,
@@ -259,8 +279,20 @@ def procedure[**P, R](
             mcp_description=mcp_description or inspect.getdoc(fn),
             mcp_hints=mcp_hints,
             grpc_enabled=grpc,
+            is_stream=is_stream,
         )
         get_procedure_registry().register(info)
+
+        if is_async_gen:
+            async_gen_fn = cast("Callable[P, AsyncIterator[Any]]", fn)
+
+            @functools.wraps(fn)
+            async def async_gen_wrapper(*args: P.args, **kwargs: P.kwargs) -> AsyncIterator[Any]:
+                async for item in async_gen_fn(*args, **kwargs):
+                    yield item
+
+            setattr(async_gen_wrapper, info_attr, info)
+            return cast("Callable[P, R]", async_gen_wrapper)
 
         if is_async:
             async_fn = cast("Callable[P, Coroutine[Any, Any, Any]]", fn)
@@ -274,7 +306,7 @@ def procedure[**P, R](
 
         @functools.wraps(fn)
         def sync_wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-            return fn(*args, **kwargs)
+            return sync_fn(*args, **kwargs)
 
         setattr(sync_wrapper, info_attr, info)
         return sync_wrapper
@@ -299,32 +331,224 @@ class ProcedureClientGenerator(SchemaEmitter):
         self._ts_gen = TypeScriptGenerator(declared=self._declared)
 
     def generate_typescript_client(self) -> str:
-        """Render TypeScript interfaces and the ProcedureRpcClient map for all registered procedures."""
+        """Render TypeScript interfaces, ``ProcedureRpcClient``, and ``createProcedureClient``."""
         procedures = self.registry.get_all()
         for proc in procedures.values():
             self._collect_named_types(p.type_node for p in proc.params.values())
             self._collect_named_types((proc.return_type,))
 
-        lines: list[str] = ["// DO NOT EDIT: generated by Vertebra procedure codegen."]
-        lines.extend(
+        blocks: list[str] = ["// DO NOT EDIT: generated by Vertebra procedure codegen."]
+        blocks.extend(
             self._render_interface(type_name, self._declared[type_name]) for type_name in sorted(self._declared)
         )
 
-        lines.append("export interface ProcedureRpcClient {")
-        for proc_name in sorted(procedures):
+        sorted_names = sorted(procedures)
+        iface_lines: list[str] = ["export interface ProcedureRpcClient {"]
+        factory_lines: list[str] = [
+            "export function createProcedureClient(",
+            "  call: (name: string, args: Record<string, unknown>) => Promise<unknown> | AsyncIterable<unknown>,",
+            "): ProcedureRpcClient {",
+            "  return {",
+        ]
+        for proc_name in sorted_names:
             proc = procedures[proc_name]
             param_entries: list[str] = []
             for param in proc.params.values():
+                wire_name = param.resolution.external_name or param.name
+                key_repr = wire_name if wire_name.isidentifier() else encode_json(wire_name)
                 opt = "?" if param.optional else ""
-                param_entries.append(f"{param.name}{opt}: {self._type_ref(param.type_node)}")
+                param_entries.append(f"{key_repr}{opt}: {self._type_ref(param.type_node)}")
             params_sig = f"{{ {'; '.join(param_entries)} }}" if param_entries else "Record<string, never>"
-            ret_sig = self._type_ref(proc.return_type)
-            lines.append(f'  "{proc_name}": (params: {params_sig}) => Promise<{ret_sig}>;')
-        lines.append("}")
-        return "\n\n".join(lines).strip() + "\n"
+            all_optional = not param_entries or all(param.optional for param in proc.params.values())
+            param_arg = f"params?: {params_sig}" if all_optional else f"params: {params_sig}"
+            ret_sig = self._return_ts_type(proc)
+            quoted_name = encode_json(proc_name)
+            iface_lines.append(f"  {quoted_name}: ({param_arg}) => {ret_sig};")
+            factory_lines.append(f"    {quoted_name}: ({param_arg}): {ret_sig} => {{")
+            factory_lines.append("      const payload: Record<string, unknown> = {};")
+            factory_lines.append("      if (params !== undefined) {")
+            factory_lines.append("        for (const [key, value] of Object.entries(params)) {")
+            factory_lines.append("          if (value !== undefined) {")
+            factory_lines.append("            payload[key] = value;")
+            factory_lines.append("          }")
+            factory_lines.append("        }")
+            factory_lines.append("      }")
+            factory_lines.append(f"      return call({quoted_name}, payload) as {ret_sig};")
+            factory_lines.append("    },")
+
+        iface_lines.append("}")
+        factory_lines.extend(["  };", "}"])
+        blocks.append("\n".join(iface_lines))
+        blocks.append("\n".join(factory_lines))
+        return "\n\n".join(blocks).strip() + "\n"
+
+    def _return_ts_type(self, proc: ProcedureInfo) -> str:
+        unwrapped = _unwrap_annotated_node(proc.return_type)
+        if isinstance(unwrapped, StreamType):
+            return f"AsyncIterable<{self._type_ref(unwrapped.item)}>"
+        if proc.is_stream:
+            return f"AsyncIterable<{self._type_ref(unwrapped)}>"
+        return f"Promise<{self._type_ref(proc.return_type)}>"
 
     def _render_interface(self, name: str, obj: ObjectType) -> str:
         return self._ts_gen._render_interface(name, obj)
 
     def _type_ref(self, node: TypeNode) -> str:
         return self._ts_gen._type_ref(node)
+
+
+def _unwrap_annotated_node(node: TypeNode) -> TypeNode:
+    cursor = node
+    while isinstance(cursor, AnnotatedType):
+        cursor = cursor.base
+    return cursor
+
+
+_STREAM_RETURN_ORIGINS: frozenset[Any] = frozenset(
+    {
+        AsyncIterator,
+        AsyncIterable,
+        AsyncGenerator,
+        typing.AsyncIterator,
+        typing.AsyncIterable,
+        typing.AsyncGenerator,
+    }
+)
+
+
+def _resolve_procedure_return_node(
+    fn: Callable[..., Any],
+    extracted: TypeNode,
+    extractor: TypeExtractor,
+) -> TypeNode:
+    """Resolve ``AsyncIterator``/``AsyncIterable``/``AsyncGenerator`` return hints into ``StreamType``."""
+    if isinstance(_unwrap_annotated_node(extracted), StreamType):
+        return extracted
+    try:
+        hints = typing.get_type_hints(fn, include_extras=True)
+    except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
+        hints = getattr(fn, "__annotations__", {}) or {}
+    raw_return = hints.get("return")
+    if raw_return is None:
+        return extracted
+    cursor = raw_return
+    while typing.get_origin(cursor) is typing.Annotated:
+        args = typing.get_args(cursor)
+        cursor = args[0] if args else None
+    if typing.get_origin(cursor) in _STREAM_RETURN_ORIGINS:
+        args = typing.get_args(cursor)
+        item_ann = args[0] if args else Any
+        return StreamType(item=extractor.from_hint(item_ann))
+    return extracted
+
+
+def _canonical_value(value: Any) -> Any:
+    """Convert arbitrary Python metadata/default values into deterministic JSON-serializable form."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, enum.Enum):
+        return {
+            "__enum__": f"{type(value).__module__}.{type(value).__qualname__}",
+            "value": _canonical_value(value.value),
+        }
+    if isinstance(value, msgspec.Struct):
+        return {
+            "__struct__": f"{type(value).__module__}.{type(value).__qualname__}",
+            "fields": {f: _canonical_value(getattr(value, f)) for f in sorted(value.__struct_fields__)},
+        }
+    if isinstance(value, Mapping):
+        return {str(k): _canonical_value(value[k]) for k in sorted(value, key=str)}
+    if isinstance(value, (set, frozenset)):
+        items = [_canonical_value(v) for v in value]
+        return sorted(items, key=encode_json_sorted)
+    if isinstance(value, (list, tuple)):
+        return [_canonical_value(v) for v in value]
+    return repr(value)
+
+
+def _canonical_type_node(node: TypeNode, seen: frozenset[str] = frozenset()) -> dict[str, Any]:
+    """Serialize a ``TypeNode`` IR graph into a deterministic canonical dict preserving recursive structure."""
+    if isinstance(node, AnnotatedType):
+        return {
+            "kind": "annotated",
+            "base": _canonical_type_node(node.base, seen),
+            "meta": _canonical_value(node.metadata),
+        }
+    if isinstance(node, PrimitiveType):
+        return {"kind": "primitive", "name": node.kind, "format": node.format}
+    if isinstance(node, LiteralType):
+        return {"kind": "literal", "value": _canonical_value(node.value)}
+    if isinstance(node, ArrayType):
+        return {"kind": "array", "item": _canonical_type_node(node.item, seen)}
+    if isinstance(node, TupleType):
+        return {"kind": "tuple", "items": [_canonical_type_node(item, seen) for item in node.items]}
+    if isinstance(node, StreamType):
+        return {"kind": "stream", "item": _canonical_type_node(node.item, seen)}
+    if isinstance(node, GenericType):
+        return {
+            "kind": "generic",
+            "name": node.name,
+            "params": [_canonical_type_node(p, seen) for p in node.params],
+        }
+    if isinstance(node, UnionType):
+        variants = [_canonical_type_node(v, seen) for v in node.variants]
+        variants.sort(key=encode_json_sorted)
+        return {"kind": "union", "variants": variants}
+    if isinstance(node, NamedTypeRef):
+        return {"kind": "ref", "name": node.name, "origin": node.origin}
+    if isinstance(node, ObjectType):
+        identity = node.origin or node.name
+        if identity and identity in seen:
+            return {"kind": "ref", "name": node.name, "origin": node.origin}
+        next_seen = seen | {identity} if identity else seen
+        return {
+            "kind": "object",
+            "name": node.name,
+            "origin": node.origin,
+            "closed": node.closed,
+            "fields": {k: _canonical_type_node(node.fields[k], next_seen) for k in sorted(node.fields)},
+            "optional": sorted(node.optional_fields),
+            "defaults": {k: _canonical_value(node.defaults[k]) for k in sorted(node.defaults)},
+        }
+    if isinstance(node, RawType):
+        return {"kind": "raw", "ts": node.typescript}
+    if isinstance(node, UnknownType):
+        return {"kind": "unknown"}
+    return {"kind": type(node).__name__}
+
+
+def _canonical_procedure_dict(proc: ProcedureInfo) -> dict[str, Any]:
+    """Serialize a ``ProcedureInfo`` contract into a deterministic canonical dictionary."""
+    params_list: list[dict[str, Any]] = [
+        {
+            "name": p.name,
+            "external_name": p.resolution.external_name,
+            "location": p.resolution.location,
+            "media_type": p.resolution.media_type,
+            "constraints": _canonical_value(p.resolution.constraints),
+            "has_default": p.has_default,
+            "default": _canonical_value(p.default) if p.has_default else None,
+            "optional": p.optional,
+            "required": p.resolution.required,
+            "type": _canonical_type_node(p.type_node),
+        }
+        for p in proc.params.values()
+    ]
+    stream_kind = (
+        "server_stream"
+        if (proc.is_stream or isinstance(_unwrap_annotated_node(proc.return_type), StreamType))
+        else "unary"
+    )
+    return {
+        "name": proc.name,
+        "params": params_list,
+        "return_type": _canonical_type_node(proc.return_type),
+        "is_async": proc.is_async,
+        "stream_kind": stream_kind,
+        "mcp_enabled": proc.mcp_enabled,
+        "mcp_description": proc.mcp_description,
+        "mcp_hints": {k: bool(proc.mcp_hints[k]) for k in sorted(proc.mcp_hints)}
+        if proc.mcp_hints is not None
+        else None,
+        "grpc_enabled": proc.grpc_enabled,
+    }

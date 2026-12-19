@@ -286,8 +286,8 @@ async def _exercise_active_listener(
             await ticker_task
 
 
-@pytest.mark.parametrize("client_kind", ("sync", "async"))
-@pytest.mark.parametrize("pooler_mode", ("transaction", "statement", "auto"))
+@pytest.mark.parametrize("client_kind", ["sync", "async"])
+@pytest.mark.parametrize("pooler_mode", ["transaction", "statement", "auto"])
 def test_native_listener_pooler_mode_rejected_before_dial(
     client_kind: str,
     pooler_mode: str,
@@ -328,10 +328,10 @@ def test_native_listener_pooler_mode_rejected_before_dial(
             asyncio.run(_attempt_async())
 
 
-@pytest.mark.parametrize("client_kind", ("sync", "async"))
+@pytest.mark.parametrize("client_kind", ["sync", "async"])
 @pytest.mark.parametrize(
     ("channels", "queue_capacity", "reconnect", "expected_exc"),
-    (
+    [
         (["orders"], True, False, TypeError),
         (["orders"], False, False, TypeError),
         (["orders"], "16", False, TypeError),
@@ -347,7 +347,7 @@ def test_native_listener_pooler_mode_rejected_before_dial(
         (["a" * 64], 16, False, DataError),
         (["\u00e9" * 32], 16, False, DataError),
         (["orders", "bad;drop"], 16, False, DataError),
-    ),
+    ],
 )
 def test_native_listener_rejects_invalid_arguments_before_dial(
     client_kind: str,
@@ -372,7 +372,7 @@ def test_native_listener_rejects_invalid_arguments_before_dial(
         assert srv.accept_count == 0
 
 
-@pytest.mark.parametrize("client_kind", ("sync", "async"))
+@pytest.mark.parametrize("client_kind", ["sync", "async"])
 def test_native_listener_requires_running_loop_closed_client_check_and_standalone_lifetime(
     client_kind: str,
 ) -> None:
@@ -442,8 +442,8 @@ def test_native_listener_requires_running_loop_closed_client_check_and_standalon
             assert srv.wait_for_live_connections(0, timeout=2.0)
 
 
-@pytest.mark.parametrize("client_kind", ("sync", "async"))
-@pytest.mark.parametrize("pooler_mode", ("direct", "session"))
+@pytest.mark.parametrize("client_kind", ["sync", "async"])
+@pytest.mark.parametrize("pooler_mode", ["direct", "session"])
 def test_native_listener_delivery_subscribe_unsubscribe_duplicate_next_and_context(
     client_kind: str,
     pooler_mode: str,
@@ -520,7 +520,7 @@ def test_native_listener_delivery_subscribe_unsubscribe_duplicate_next_and_conte
 
 @pytest.mark.parametrize(
     "cancel_mode",
-    ("drainer_drop_first", "task_cancel_while_paused", "resume_after_next_created"),
+    ["drainer_drop_first", "task_cancel_while_paused", "resume_after_next_created"],
 )
 def test_native_listener_cancelled_next_retains_frame_order_and_gap(cancel_mode: str) -> None:
     """Verify Tokio-wait and paused-drainer cancelled next() preserve exact f1, f2 order and reconnected_gap."""
@@ -1285,7 +1285,7 @@ def test_notification_source_change_feed_spill_hydration_and_missing_spill_error
 
 @pytest.mark.parametrize(
     ("pooler_mode", "pgbouncer", "use_direct_dsn", "expect_ok"),
-    (
+    [
         ("direct", False, False, True),
         ("session", False, False, True),
         ("transaction", False, False, False),
@@ -1294,7 +1294,7 @@ def test_notification_source_change_feed_spill_hydration_and_missing_spill_error
         ("direct", True, False, False),
         ("transaction", False, True, True),
         ("statement", True, True, True),
-    ),
+    ],
 )
 def test_notification_source_pooler_mode_and_direct_dsn_validation(
     pooler_mode: PoolerMode,
@@ -1350,14 +1350,14 @@ def test_notification_source_pooler_mode_and_direct_dsn_validation(
 
 @pytest.mark.parametrize(
     "bad_channel",
-    (
+    [
         "",
         "bad;drop",
         "bad.dot",
         "has space",
         "a" * 64,
         "\u00e9" * 32,
-    ),
+    ],
 )
 def test_notification_source_channel_bounds_are_atomic_without_io(bad_channel: str) -> None:
     """Reject malformed and >63-UTF-8-byte channels across config, publish, subscribe, and unsubscribe with zero I/O."""
@@ -1426,7 +1426,7 @@ def test_notification_source_channel_bounds_are_atomic_without_io(bad_channel: s
 
 @pytest.mark.parametrize(
     ("queue_capacity", "reconnect", "expected_exc"),
-    (
+    [
         (True, False, TypeError),
         (False, False, TypeError),
         ("16", False, TypeError),
@@ -1434,7 +1434,7 @@ def test_notification_source_channel_bounds_are_atomic_without_io(bad_channel: s
         (-5, False, ValueError),
         (16, 1, TypeError),
         (16, "yes", TypeError),
-    ),
+    ],
 )
 def test_notification_source_rejects_invalid_constructor_options(
     queue_capacity: Any,
@@ -1766,7 +1766,7 @@ def test_postgres_notify_config_rejects_invalid_identifiers(field: str, invalid:
 
 
 @pytest.mark.parametrize("driver_type", [SyncPostgreSQLDriver, AsyncPostgreSQLDriver])
-@pytest.mark.parametrize("payload,expected", [("hello", "hello"), (b"\x00\xff", "b64:AP8=")])
+@pytest.mark.parametrize(("payload", "expected"), [("hello", "hello"), (b"\x00\xff", "b64:AP8=")])
 @pytest.mark.parametrize("with_feed", [False, True])
 async def test_postgres_notify_publish(
     driver_type: type[SyncPostgreSQLDriver] | type[AsyncPostgreSQLDriver],
@@ -2067,7 +2067,7 @@ def test_sync_notification_source_subscribe_establishes_eager_listen_and_reuses_
         assert srv.wait_for_live_connections(0, timeout=2.0)
 
 
-@pytest.mark.parametrize("phase", ("initial_startup", "redial", "startup_failure"))
+@pytest.mark.parametrize("phase", ["initial_startup", "redial", "startup_failure"])
 def test_async_notification_source_subscribe_waits_for_listen_readiness(phase: str) -> None:
     """Async subscribe waits for LISTEN completion across startup and redial, and propagates startup failures."""
     gate_lock = threading.Lock()
@@ -2193,7 +2193,7 @@ def test_async_notification_source_subscribe_waits_for_listen_readiness(phase: s
         assert srv.wait_for_live_connections(0, timeout=2.0)
 
 
-@pytest.mark.parametrize("phase", ("initial_startup", "redial", "startup_failure"))
+@pytest.mark.parametrize("phase", ["initial_startup", "redial", "startup_failure"])
 def test_sync_notification_source_subscribe_waits_for_listen_readiness(phase: str) -> None:
     """Sync subscribe waits for LISTEN completion across startup and redial, and propagates startup failures."""
     gate_lock = threading.Lock()

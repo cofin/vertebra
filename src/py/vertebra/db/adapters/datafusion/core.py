@@ -64,7 +64,7 @@ class DataFusionCore:
     @staticmethod
     def coerce_arrow_table(table: Any) -> Any:
         """Normalize an ArrowCursor, PyArrow Table/RecordBatch, or `.to_pylist()` table into a `pyarrow.Table`."""
-        pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
+        pa = ensure_module("pyarrow", package="pyarrow")
         if isinstance(table, pa.Table):
             return table
         if isinstance(table, pa.RecordBatch):
@@ -295,7 +295,7 @@ class DataFusionCore:
         url_scheme = urlparse(store.url).scheme.lower()
         if store_scheme in {"file", "local"} or url_scheme in {"file", "local"}:
             root_real = os.path.realpath(DataFusionCore.resolve_local_path(store.url))
-            target_real = os.path.realpath(os.path.join(root_real, decoded_key))
+            target_real = os.path.realpath(str(Path(root_real) / decoded_key))
             try:
                 in_root = os.path.commonpath([root_real, target_real]) == root_real
             except ValueError:
@@ -309,18 +309,18 @@ class DataFusionCore:
                 return reg, arrow_table
             return reg, None
 
-        pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
+        pa = ensure_module("pyarrow", package="pyarrow")
         if file_format == "parquet":
             if callable(getattr(store, "open_reader", None)):
                 arrow_table = read_table_sync(store, cleaned_key, file_format="parquet")
             else:
-                pq = ensure_module("pyarrow.parquet", package="pyarrow", extra="arrow")
+                pq = ensure_module("pyarrow.parquet", package="pyarrow")
                 arrow_table = pq.read_table(pa.BufferReader(store.get(cleaned_key)))
         elif file_format == "csv":
-            pa_csv = ensure_module("pyarrow.csv", package="pyarrow", extra="arrow")
+            pa_csv = ensure_module("pyarrow.csv", package="pyarrow")
             arrow_table = pa_csv.read_csv(pa.BufferReader(store.get(cleaned_key)))
         else:
-            pa_json = ensure_module("pyarrow.json", package="pyarrow", extra="arrow")
+            pa_json = ensure_module("pyarrow.json", package="pyarrow")
             arrow_table = pa_json.read_json(pa.BufferReader(store.get(cleaned_key)))
         if ctx is not None:
             DataFusionCore.register_arrow_source(ctx, name, arrow_table)
@@ -421,7 +421,7 @@ class DataFusionCore:
             if callable(register_parquet):
                 register_parquet(registration.name, target)
                 return None
-            pq = ensure_module("pyarrow.parquet", package="pyarrow", extra="arrow")
+            pq = ensure_module("pyarrow.parquet", package="pyarrow")
             arrow_table = pq.read_table(target)
             DataFusionCore.register_arrow_source(ctx, registration.name, arrow_table)
             return arrow_table
@@ -431,7 +431,7 @@ class DataFusionCore:
             if callable(register_csv):
                 register_csv(registration.name, target)
                 return None
-            pa_csv = ensure_module("pyarrow.csv", package="pyarrow", extra="arrow")
+            pa_csv = ensure_module("pyarrow.csv", package="pyarrow")
             arrow_table = pa_csv.read_csv(target)
             DataFusionCore.register_arrow_source(ctx, registration.name, arrow_table)
             return arrow_table
@@ -447,7 +447,7 @@ class DataFusionCore:
             else:
                 register_json(registration.name, target)
             return None
-        pa_json = ensure_module("pyarrow.json", package="pyarrow", extra="arrow")
+        pa_json = ensure_module("pyarrow.json", package="pyarrow")
         arrow_table = pa_json.read_json(target)
         DataFusionCore.register_arrow_source(ctx, registration.name, arrow_table)
         return arrow_table

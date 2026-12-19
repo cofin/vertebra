@@ -41,7 +41,7 @@ type TemporalSpecial = Literal[
     "end_of_day",
     "wire_text",
 ]
-type PostgresJsonValue = None | bool | int | float | str | list[PostgresJsonValue] | dict[str, PostgresJsonValue]
+type PostgresJsonValue = bool | int | float | str | list[PostgresJsonValue] | dict[str, PostgresJsonValue] | None
 
 
 class PostgresColumn(msgspec.Struct, frozen=True, gc=False):
@@ -477,7 +477,7 @@ class PostgresPipelineOperation(msgspec.Struct, frozen=True):
                 raise ValueError(msg)
             for oid, param in zip(self.parameter_oids, self.parameters, strict=True):
                 _validate_int(oid, "parameter_oid", 0, _U32_MAX)
-                if isinstance(param, PgParameter) and oid != 0 and oid != param.type_oid:
+                if isinstance(param, PgParameter) and oid not in (0, param.type_oid):
                     msg = f"Conflicting parameter_oids entry {oid} and PgParameter.type_oid {param.type_oid}"
                     raise ValueError(msg)
 
@@ -602,8 +602,7 @@ class PostgresReplicationRecord(msgspec.Struct, frozen=True):
 
 
 type PostgresValue = (
-    None
-    | bool
+    bool
     | int
     | float
     | str
@@ -625,6 +624,7 @@ type PostgresValue = (
     | list[PostgresValue]
     | tuple[PostgresValue, ...]
     | dict[str, PostgresJsonValue]
+    | None
 )
 
 

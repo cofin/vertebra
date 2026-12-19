@@ -279,7 +279,7 @@ class ArrowCursor:
     def to_arrow_table(self) -> Any:
         """Deserialize the Arrow IPC buffer into a `pyarrow.Table` with zero copy."""
         self._check_not_released()
-        pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
+        pa = ensure_module("pyarrow", package="pyarrow")
         ipc_table = self._ipc_table()
         if ipc_table is not None:
             return ipc_table
@@ -440,7 +440,7 @@ class ArrowCursor:
 
         pa = import_optional("pyarrow")
         if pa is None:
-            raise MissingDependencyError("pyarrow", install_package="pyarrow", extra="arrow")
+            raise MissingDependencyError("pyarrow", install_package="pyarrow")
         pydict: dict[str, list[Any]] = {
             col: [r[idx] if idx < len(r) else None for r in tuple_rows] for idx, col in enumerate(cols)
         }
@@ -623,7 +623,7 @@ class ArrowCursor:
 
 def write_arrow_shm(table: Any) -> memoryview:
     """Serialize a PyArrow Table, RecordBatch, ArrowCursor, or row sequence into a shared-memory Arrow IPC buffer."""
-    pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
+    pa = ensure_module("pyarrow", package="pyarrow")
 
     if isinstance(table, (bytes, bytearray, memoryview)):
         payload = bytes(table)

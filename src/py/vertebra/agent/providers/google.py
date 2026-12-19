@@ -6,6 +6,7 @@ import os
 import secrets
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing
+from functools import partial
 from typing import Any, Literal, cast
 
 import msgspec
@@ -26,7 +27,16 @@ from vertebra.agent.core.validation import (
     require_positive_finite,
     validate_resource_segment,
 )
-from vertebra.agent.providers._http import ProviderHttpError, ProviderTransport, stream_batches
+from vertebra.agent.providers._history import WireHistoryMemo
+from vertebra.agent.providers._http import (
+    DEFAULT_MAX_BUFFERED_BYTES,
+    DEFAULT_MAX_FRAME_BYTES,
+    DEFAULT_MAX_HOPS,
+    ProviderHttpError,
+    ProviderTransport,
+    require_tool_call_id,
+    stream_batches,
+)
 from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.providers.types import BinaryPart, ModelCapabilities, ServiceTier, TextPart
 from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions, ModelDelta
@@ -59,15 +69,21 @@ class GoogleGenAIProvider(BatchStreamMixin):
         top_p: float | None = None,
         top_k: int | None = None,
         stop_sequences: Sequence[str] | None = None,
+        safety_settings: Sequence[Mapping[str, str]] | None = None,
         deferred_poll_initial_s: float = 5.0,
         deferred_poll_max_s: float = 30.0,
         deferred_poll_timeout_s: float = 3600.0,
+        max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+        max_buffered_bytes: int = DEFAULT_MAX_BUFFERED_BYTES,
+        timeout_s: float | None = None,
+        max_hops: int = DEFAULT_MAX_HOPS,
     ) -> None:
         if api_mode not in ("generate_content", "interactions"):
             raise ValueError("Unknown Gemini API mode")
+        validated_safety = _validate_safety_settings(safety_settings, api_mode=api_mode)
         initial_s = require_positive_finite(deferred_poll_initial_s, "deferred_poll_initial_s")
         max_s = require_positive_finite(deferred_poll_max_s, "deferred_poll_max_s")
-        timeout_s = require_positive_finite(deferred_poll_timeout_s, "deferred_poll_timeout_s")
+        deferred_timeout_s = require_positive_finite(deferred_poll_timeout_s, "deferred_poll_timeout_s")
         if max_s < initial_s:
             raise ValueError("deferred_poll_max_s must be greater than or equal to deferred_poll_initial_s")
         self.model = model if model is not None else ("gemini-4-neon" if thinking else DEFAULT_AGENT_MODEL)
@@ -104,10 +120,18 @@ class GoogleGenAIProvider(BatchStreamMixin):
         )
         self._token_cache = token_cache
         self._uses_ambient_adc = token_cache is None
-        self._transport = ProviderTransport(client)
+        self._transport = ProviderTransport(
+            client,
+            max_frame_bytes=max_frame_bytes,
+            max_buffered_bytes=max_buffered_bytes,
+            timeout_s=timeout_s,
+            max_hops=max_hops,
+        )
+        self._history_memo = WireHistoryMemo()
+        self._safety_settings = validated_safety
         self._deferred_poll_initial_s = initial_s
         self._deferred_poll_max_s = max_s
-        self._deferred_poll_timeout_s = timeout_s
+        self._deferred_poll_timeout_s = deferred_timeout_s
         self._generation_defaults = GenerationOptions(
             temperature=temperature,
             max_tokens=max_tokens,
@@ -203,6 +227,7 @@ class GoogleGenAIProvider(BatchStreamMixin):
                 ModelDelta,
                 next_hop=next_hop,
                 merge_replay=merge_replay,
+                max_hops=self._transport.max_hops,
             )
             try:
                 async with aclosing(batches):
@@ -304,6 +329,7 @@ class GoogleGenAIProvider(BatchStreamMixin):
         service_tier: ServiceTier | None,
     ) -> list[ModelDelta]:
         async with fail_after(self._deferred_poll_timeout_s):
+            hops = 1
             interaction = await self._request_json_with_auth_retry(
                 "POST", url, payload=payload, service_tier=service_tier
             )
@@ -316,8 +342,13 @@ class GoogleGenAIProvider(BatchStreamMixin):
                 poll_url = f"{url.rstrip('/')}/{validated_id}"
                 delay = self._deferred_poll_initial_s
                 while status not in _DEFERRED_TERMINAL_STATUSES:
+                    if hops >= self._transport.max_hops:
+                        raise ValueError(
+                            f"Gemini Interactions deferred polling exceeded max_hops={self._transport.max_hops}"
+                        )
                     await asyncio.sleep(delay)
                     delay = min(self._deferred_poll_max_s, delay * 2.0)
+                    hops += 1
                     interaction = await self._request_json_with_auth_retry("GET", poll_url, service_tier=service_tier)
                     status = interaction.get("status")
         if status in _DEFERRED_ERROR_STATUSES:
@@ -524,6 +555,8 @@ class GoogleGenAIProvider(BatchStreamMixin):
             payload["cachedContent"] = options.prompt_cache_key
         if service_tier is not None:
             payload["serviceTier"] = _GENERATE_CONTENT_TIERS[service_tier]
+        if self._safety_settings:
+            payload["safetySettings"] = [dict(item) for item in self._safety_settings]
         payload["generationConfig"] = self._build_generation_config(options, interactions=False)
         return payload
 
@@ -582,62 +615,88 @@ class GoogleGenAIProvider(BatchStreamMixin):
         contents: list[dict[str, Any]] = []
         call_ids: dict[str, str | None] = {}
         previous_role = None
+        fragment = self._history_memo.fragment
+        base_variant = (self.api_mode, self.model, self.replay_key)
         for message in messages:
             if message.role == "system":
                 continue
             replay = self._replay(message)
             if replay is not None and message.role == "assistant":
-                contents.append({"role": "model", "parts": replay["parts"]})
+                parts = fragment(message, base_variant, self._gc_replay_parts)
+                contents.append({"role": "model", "parts": list(parts)})
                 call_ids.update(replay["call_ids"])
             elif message.role == "tool":
-                name, call_id, value, is_error = self._tool_result(message)
-                response = {"name": name, "response": {"error" if is_error else "output": value}}
+                _, call_id, _, _ = self._tool_result(message)
                 native_id = call_ids.get(call_id, call_id)
-                if native_id:
-                    response["id"] = native_id
-                part = {"functionResponse": response}
+                tool_variant = (self.api_mode, self.model, self.replay_key, native_id)
+                part = fragment(message, tool_variant, partial(self._gc_tool_part, native_id=native_id))
                 if previous_role == "tool":
                     contents[-1]["parts"].append(part)
                 else:
                     contents.append({"role": "user", "parts": [part]})
             else:
-                parts = _encode_generate_content_parts(message)
-                parts.extend(
-                    {"functionCall": {"id": call.id, "name": call.name, "args": call.arguments}}
-                    for call in message.tool_calls
-                )
+                parts = fragment(message, base_variant, self._gc_message_parts)
                 if parts:
-                    contents.append({"role": "model" if message.role == "assistant" else "user", "parts": parts})
+                    contents.append({"role": "model" if message.role == "assistant" else "user", "parts": list(parts)})
             previous_role = message.role
         return contents
 
     def _interaction_history(self, messages: Sequence[AgentMessage]) -> list[dict[str, Any]]:
         steps: list[dict[str, Any]] = []
+        fragment = self._history_memo.fragment
+        base_variant = (self.api_mode, self.model, self.replay_key)
         for message in messages:
-            replay = self._replay(message)
-            if replay is not None and message.role == "assistant":
-                steps.extend(replay["steps"])
-            elif message.role == "tool":
-                name, call_id, value, is_error = self._tool_result(message)
-                steps.append(
-                    {
-                        "type": "function_result",
-                        "call_id": call_id,
-                        "name": name,
-                        "is_error": is_error,
-                        "result": msgspec.to_builtins(value) if isinstance(value, (str, dict)) else encode_json(value),
-                    }
-                )
-            elif message.role in ("user", "assistant"):
-                content_blocks = _encode_interaction_blocks(message)
-                if content_blocks:
-                    kind = "user_input" if message.role == "user" else "model_output"
-                    steps.append({"type": kind, "content": content_blocks})
-                steps.extend(
-                    {"type": "function_call", "name": call.name, "id": call.id, "arguments": call.arguments}
-                    for call in message.tool_calls
-                )
+            steps.extend(fragment(message, base_variant, self._interaction_message_steps))
         return steps
+
+    def _gc_replay_parts(self, message: AgentMessage) -> list[dict[str, Any]]:
+        replay = self._replay(message)
+        if replay is None:
+            return []
+        return list(replay["parts"])
+
+    def _gc_tool_part(self, message: AgentMessage, *, native_id: str | None) -> dict[str, Any]:
+        name, _, value, is_error = self._tool_result(message)
+        response: dict[str, Any] = {"name": name, "response": {"error" if is_error else "output": value}}
+        if native_id:
+            response["id"] = native_id
+        return {"functionResponse": response}
+
+    @staticmethod
+    def _gc_message_parts(message: AgentMessage) -> list[dict[str, Any]]:
+        parts = _encode_generate_content_parts(message)
+        parts.extend(
+            {"functionCall": {"id": call.id, "name": call.name, "args": call.arguments}} for call in message.tool_calls
+        )
+        return parts
+
+    def _interaction_message_steps(self, message: AgentMessage) -> list[dict[str, Any]]:
+        replay = self._replay(message)
+        if replay is not None and message.role == "assistant":
+            return list(replay["steps"])
+        if message.role == "tool":
+            name, call_id, value, is_error = self._tool_result(message)
+            return [
+                {
+                    "type": "function_result",
+                    "call_id": call_id,
+                    "name": name,
+                    "is_error": is_error,
+                    "result": msgspec.to_builtins(value) if isinstance(value, (str, dict)) else encode_json(value),
+                }
+            ]
+        if message.role in ("user", "assistant"):
+            built: list[dict[str, Any]] = []
+            content_blocks = _encode_interaction_blocks(message)
+            if content_blocks:
+                kind = "user_input" if message.role == "user" else "model_output"
+                built.append({"type": kind, "content": content_blocks})
+            built.extend(
+                {"type": "function_call", "name": call.name, "id": call.id, "arguments": call.arguments}
+                for call in message.tool_calls
+            )
+            return built
+        return []
 
     def _replay(self, message: AgentMessage) -> dict[str, Any] | None:
         replay = message.provider_replay
@@ -649,8 +708,10 @@ class GoogleGenAIProvider(BatchStreamMixin):
     def _tool_result(message: AgentMessage) -> tuple[str, str, Any, bool]:
         result = message.tool_result
         if result is not None:
-            return result.name, result.call_id, result.error if result.is_error else result.output, result.is_error
-        return message.name or "", message.tool_call_id or "", message.text_content, False
+            call_id = require_tool_call_id(result.call_id)
+            return result.name, call_id, result.error if result.is_error else result.output, result.is_error
+        call_id = require_tool_call_id(message.tool_call_id)
+        return message.name or "", call_id, message.text_content, False
 
 
 _GOOGLE_GENERATION_FIELDS: tuple[tuple[str, str, str], ...] = (
@@ -668,6 +729,38 @@ _GENERATE_CONTENT_TIERS: dict[str, str] = {
 _DEFERRED_SUCCESS_STATUSES: frozenset[str] = frozenset({"completed", "requires_action"})
 _DEFERRED_ERROR_STATUSES: frozenset[str] = frozenset({"failed", "cancelled", "incomplete"})
 _DEFERRED_TERMINAL_STATUSES: frozenset[str] = _DEFERRED_SUCCESS_STATUSES | _DEFERRED_ERROR_STATUSES
+
+
+def _validate_safety_settings(
+    safety_settings: object,
+    *,
+    api_mode: Literal["generate_content", "interactions"],
+) -> tuple[dict[str, str], ...] | None:
+    if safety_settings is None:
+        return None
+    if api_mode == "interactions":
+        raise ValueError("safety_settings is not supported in interactions api_mode")
+    if isinstance(safety_settings, (str, bytes, Mapping)) or not isinstance(safety_settings, Sequence):
+        raise ValueError("safety_settings must be a sequence of category/threshold mappings")
+    validated: list[dict[str, str]] = []
+    seen_categories: set[str] = set()
+    for entry in safety_settings:
+        if not isinstance(entry, Mapping):
+            raise ValueError("Each safety_settings entry must be a mapping")
+        category = entry.get("category")
+        threshold = entry.get("threshold")
+        if (
+            not isinstance(category, str)
+            or not category.strip()
+            or not isinstance(threshold, str)
+            or not threshold.strip()
+        ):
+            raise ValueError("safety_settings entries require non-empty category and threshold strings")
+        if category in seen_categories:
+            raise ValueError("Duplicate safety_settings category")
+        seen_categories.add(category)
+        validated.append({"category": category, "threshold": threshold})
+    return tuple(validated)
 
 
 def _function_calling_config(tool_choice: str) -> dict[str, Any]:

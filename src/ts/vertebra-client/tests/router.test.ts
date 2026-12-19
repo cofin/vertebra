@@ -138,6 +138,27 @@ describe("routeUrl and wsUrl backward compatibility", () => {
     expect(() => routeUrl(httpRoutes, "toString" as keyof typeof httpRoutes)).toThrow("Unknown route: toString");
     expect(() => wsUrl(wsRoutes, "toString" as keyof typeof wsRoutes)).toThrow("Unknown WebSocket route: toString");
   });
+
+  it("requires an explicit valid WebSocket baseUrl outside browsers and supports array query parameters", () => {
+    expect(() => wsUrl(wsRoutes, "chat", { room_id: "lobby" })).toThrow(TypeError);
+    expect(() => wsUrl(wsRoutes, "chat", { room_id: "lobby" }, { baseUrl: "/relative" })).toThrow(TypeError);
+    expect(() => wsUrl(wsRoutes, "chat", { room_id: "lobby" }, { baseUrl: "https://user:pass@api.test" })).toThrow(
+      TypeError,
+    );
+    expect(() => wsUrl(wsRoutes, "chat", { room_id: "lobby" }, { baseUrl: "ftp://api.test" })).toThrow(TypeError);
+
+    expect(
+      wsUrl(wsRoutes, "chat", { room_id: "lobby" }, { baseUrl: "wss://ws.test:9443/v1/", query: { tag: ["a", "b"] } }),
+    ).toBe("wss://ws.test:9443/v1/ws/rooms/lobby?tag=a&tag=b");
+
+    expect(routeUrl(httpRoutes, "users.list", undefined, { query: { tag: ["x", "y"], page: 2 } })).toBe(
+      "/users?tag=x&tag=y&page=2",
+    );
+
+    const bound = createRoutes(httpRoutes, { websocketRoutes: wsRoutes });
+    expect(() => bound.wsUrl("chat", { room_id: "lobby" })).toThrow(TypeError);
+    expect(bound.route("users.list")).toBe("/users");
+  });
 });
 
 describe("createRoutes", () => {

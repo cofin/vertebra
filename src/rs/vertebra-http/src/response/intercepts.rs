@@ -626,7 +626,7 @@ pub(super) fn is_grpc_request(parts: &http::request::Parts) -> bool {
             .headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|ct| ct.starts_with("application/grpc"))
+            .is_some_and(crate::grpc::is_native_grpc_content_type)
 }
 
 pub(super) fn validate_grpc_timeout(parts: &http::request::Parts) -> Option<HttpResponse> {
@@ -1009,5 +1009,63 @@ mod tests {
                 .unwrap();
         assert_eq!(json_timeout["status"], "ok");
         assert!(json_timeout.get("workers").is_none());
+    }
+
+    #[test]
+    fn test_is_grpc_request_excludes_web_and_preserves_native_timeout_status() {
+        for ct in [
+            "application/grpc",
+            "application/grpc+proto",
+            "application/grpc+json",
+            "application/grpc+msgpack",
+            "Application/gRPC+Proto; charset=utf-8",
+        ] {
+            let (parts, _) = Request::builder()
+                .method(Method::POST)
+                .uri("/pkg.Service/Method")
+                .header(header::CONTENT_TYPE, ct)
+                .header("grpc-timeout", "bad-unit")
+                .body(())
+                .unwrap()
+                .into_parts();
+            assert!(is_grpc_request(&parts), "expected native gRPC for {ct}");
+            let resp = validate_grpc_timeout(&parts).expect("malformed timeout must be rejected");
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers().get("grpc-status").unwrap(), "3");
+        }
+
+        for ct in [
+            "application/grpc-web",
+            "application/grpc-web+proto",
+            "application/grpc-web+json; charset=utf-8",
+            "application/grpc-web-text",
+            "application/grpc-web-text+proto; charset=utf-8",
+            "APPLICATION/GRPC-WEB-TEXT+JSON",
+            "application/grpc+",
+            "application/grpcfoo",
+            "application/grpc-other",
+        ] {
+            let (parts, _) = Request::builder()
+                .method(Method::POST)
+                .uri("/pkg.Service/Method")
+                .header(header::CONTENT_TYPE, ct)
+                .header("grpc-timeout", "bad-unit")
+                .body(())
+                .unwrap()
+                .into_parts();
+            assert!(
+                !is_grpc_request(&parts),
+                "expected non-native gRPC classification for {ct}"
+            );
+        }
+
+        let (get_parts, _) = Request::builder()
+            .method(Method::GET)
+            .uri("/pkg.Service/Method")
+            .header(header::CONTENT_TYPE, "application/grpc+proto")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(!is_grpc_request(&get_parts));
     }
 }

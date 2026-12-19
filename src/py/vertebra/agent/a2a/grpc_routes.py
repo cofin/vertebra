@@ -152,8 +152,10 @@ def mount_a2a_grpc(
 
 
 _ERROR_DOMAIN = "a2a-protocol.org"
-_status_pb2 = ensure_module("google.rpc.status_pb2", package="a2a-sdk", extra="a2a")
-_error_details_pb2 = ensure_module("google.rpc.error_details_pb2", package="a2a-sdk", extra="a2a")
+_status_pb2 = ensure_module("google.rpc.status_pb2", package="a2a-sdk", install_package="a2a-sdk[signing]")
+_error_details_pb2 = ensure_module(
+    "google.rpc.error_details_pb2", package="a2a-sdk", install_package="a2a-sdk[signing]"
+)
 _STREAM_CLOSE_POLL_SECONDS = 0.5
 _STATUS_CODES: dict[type[A2AError], GrpcStatus] = {
     errors.InvalidRequestError: GrpcStatus.INVALID_ARGUMENT,

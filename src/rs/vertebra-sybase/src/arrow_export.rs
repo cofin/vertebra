@@ -113,6 +113,12 @@ fn rescale_decimal(dec: &SybaseDecimal, target_scale: i8) -> Result<i128, Sybase
         let factor = 10_i128
             .checked_pow(diff)
             .ok_or_else(|| SybaseError::data("decimal rescale divisor overflow"))?;
+        if dec.mantissa % factor != 0 {
+            return Err(SybaseError::data(format!(
+                "lossy decimal rescale from scale {} to {}: nonzero remainder",
+                dec.scale, target_scale
+            )));
+        }
         Ok(dec.mantissa / factor)
     }
 }
@@ -497,6 +503,7 @@ impl SybaseArrowStreamExporter {
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::Array;
     use chrono::{NaiveDate, NaiveTime};
     use vertebra_db::arrow_ffi::decode_arrow_ipc_or_vtbarrow;
 
@@ -641,5 +648,91 @@ mod tests {
     fn shm_name_uses_sybase_prefix() {
         let name = next_shm_name(SYBASE_SHM_PREFIX, '-');
         assert!(name.starts_with("/vtb-sy-"));
+    }
+
+    #[test]
+    fn rescale_decimal_accepts_exact_and_rejects_lossy_and_overflow() {
+        let mut dec_col = col("price", SybaseTypeId::DecimalN, true);
+        dec_col.precision = 10;
+        dec_col.scale = 2;
+        let cols = vec![dec_col];
+        let schema = build_arrow_schema(&cols);
+
+        let batch = rows_to_record_batch(
+            Arc::clone(&schema),
+            &cols,
+            &[
+                vec![SybaseCellValue::Decimal(
+                    SybaseDecimal::new(1230, 10, 3).unwrap(),
+                )],
+                vec![SybaseCellValue::Decimal(
+                    SybaseDecimal::new(-1230, 10, 3).unwrap(),
+                )],
+                vec![SybaseCellValue::Decimal(
+                    SybaseDecimal::new(0, 10, 4).unwrap(),
+                )],
+                vec![SybaseCellValue::Decimal(
+                    SybaseDecimal::new(456, 10, 2).unwrap(),
+                )],
+                vec![SybaseCellValue::Null],
+            ],
+        )
+        .expect("exact downscale, zero, unchanged scale, and null must succeed");
+
+        let arr = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .expect("Decimal128Array");
+        assert_eq!(arr.len(), 5);
+        assert_eq!(arr.value(0), 123);
+        assert_eq!(arr.value(1), -123);
+        assert_eq!(arr.value(2), 0);
+        assert_eq!(arr.value(3), 456);
+        assert!(arr.is_null(4));
+
+        for lossy in [1231_i128, -1231_i128] {
+            let err = rows_to_record_batch(
+                Arc::clone(&schema),
+                &cols,
+                &[
+                    vec![SybaseCellValue::Decimal(
+                        SybaseDecimal::new(1230, 10, 3).unwrap(),
+                    )],
+                    vec![SybaseCellValue::Decimal(
+                        SybaseDecimal::new(lossy, 10, 3).unwrap(),
+                    )],
+                ],
+            )
+            .expect_err("lossy decimal downscale must fail without partial output");
+            assert_eq!(err.kind, SybaseErrorKind::Data);
+        }
+
+        let min_lossy = SybaseDecimal {
+            mantissa: i128::MIN,
+            precision: 38,
+            scale: 3,
+        };
+        let min_err = rescale_decimal(&min_lossy, 2)
+            .expect_err("i128::MIN with nonzero remainder must fail without panic");
+        assert_eq!(min_err.kind, SybaseErrorKind::Data);
+
+        let factor_overflow = SybaseDecimal {
+            mantissa: 1,
+            precision: 38,
+            scale: 0,
+        };
+        let factor_err = rescale_decimal(&factor_overflow, 40)
+            .expect_err("target scale factor overflow must fail");
+        assert_eq!(factor_err.kind, SybaseErrorKind::Data);
+
+        let mul_overflow = SybaseDecimal {
+            mantissa: i128::MAX / 2,
+            precision: 38,
+            scale: 0,
+        };
+        let mul_err = rescale_decimal(&mul_overflow, 1)
+            .expect_err("mantissa multiplication overflow must fail");
+        assert_eq!(mul_err.kind, SybaseErrorKind::Data);
     }
 }

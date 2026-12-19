@@ -264,7 +264,7 @@ class LiveState:
         for base in reversed(cls.__mro__):
             if base is LiveState or not issubclass(base, LiveState):
                 continue
-            for name in base.__dict__.get("__annotations__", ()):
+            for name in inspect.get_annotations(base):
                 if not name.startswith("_"):
                     fid = cls.compute_field_id(name)
                     field_ids[name] = fid
@@ -601,7 +601,7 @@ class LiveStateRoom:
         ):
             return
         prefix = f"{self.channel}#"
-        key = viewer_channel[len(prefix) :] if viewer_channel.startswith(prefix) else viewer_channel
+        key = viewer_channel.removeprefix(prefix)
         with self._viewer_lock:
             bucket = self._viewers.get(key)
             if bucket is None:

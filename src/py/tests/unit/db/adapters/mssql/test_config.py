@@ -411,7 +411,7 @@ def test_mssql_config_named_instance_constructor(
     expected_port: int | None,
     expected_instance: str | None,
 ) -> None:
-    """Verify `MSSQLConfig` defaults port to 1433 only when no instance is set and splits `host\\instance`."""
+    r"""Verify `MSSQLConfig` defaults port to 1433 only when no instance is set and splits `host\\instance`."""
     cfg = MSSQLConfig(**kwargs)
     assert cfg.host == expected_host
     assert cfg.port == expected_port
@@ -459,7 +459,7 @@ def test_mssql_config_named_instance_from_url(
     ],
 )
 def test_mssql_config_named_instance_rejects_invalid_inputs(kwargs: dict[str, Any]) -> None:
-    """Verify `MSSQLConfig` rejects malformed `host\\instance`, invalid instance names, and bool/out-of-range ports."""
+    r"""Verify `MSSQLConfig` rejects malformed `host\\instance`, invalid instance names, and bool/out-of-range ports."""
     with pytest.raises(ImproperConfigurationError):
         MSSQLConfig(**kwargs)
 

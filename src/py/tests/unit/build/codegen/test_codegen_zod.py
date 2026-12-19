@@ -1,19 +1,29 @@
 """Tests for Zod generation from route metadata."""
 
 import datetime
+import decimal
 import enum
+import shutil
+import subprocess
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Annotated
 
 import msgspec
 import pytest
 
-from vertebra.build.codegen._ir import UnionType
+from vertebra.build.codegen._ir import ObjectType, PrimitiveType, UnionType
 from vertebra.build.codegen.metadata import RouteCollector
 from vertebra.build.codegen.typescript import TypeScriptGenerator
 from vertebra.build.codegen.zod import ZodGenerator
 from vertebra.framework.app import Vertebra
+from vertebra.utils.serializers import encode_json
+
+_REPO_ROOT = Path(__file__).resolve().parents[6]
+_CLIENT_NODE_MODULES = _REPO_ROOT / "src" / "ts" / "vertebra-client" / "node_modules"
+_LOCAL_TSC = _CLIENT_NODE_MODULES / ".bin" / "tsc"
+_LOCAL_ZOD = _CLIENT_NODE_MODULES / "zod"
 
 
 class User(msgspec.Struct):
@@ -64,7 +74,7 @@ def test_generated_validation_uses_encoded_fields_and_initializes_children_first
     assert output.index("const ZCredentialDataSchema") < output.index("const CredentialEnvelopeSchema")
     assert "authResponse: ZCredentialDataSchema" in output
     assert "clientDataJSON: z.string()" in output
-    assert "userHandle: z.union([z.string(), z.null()]).optional()" in output
+    assert "userHandle: z.union([z.string(), z.null()]).default(null)" in output
     declarations = TypeScriptGenerator().generate(routes)
     assert "clientDataJSON: string" in declarations and "authResponse: ZCredentialData" in declarations
 
@@ -115,7 +125,7 @@ def test_generate_zod_4_formats_enums_records_and_optional_params() -> None:
     assert "due: z.iso.date()" in output
     assert 'status: z.enum(["open","closed"])' in output
     assert "counts: z.record(z.string(), z.int())" in output
-    assert "z.object({ticket_id: z.int(), verbose: z.boolean().optional()})" in output
+    assert "z.object({ticket_id: z.int(), verbose: z.boolean().default(false)})" in output
 
 
 @pytest.mark.parametrize(
@@ -146,3 +156,224 @@ def test_generate_zod_empty_union_never_emits_empty_enum() -> None:
 
     assert "z.enum([])" not in output
     assert "z.union([])" in output
+
+
+def test_zod_rejects_invalid_default_before_emission() -> None:
+    """Invalid default literals raise ValueError before emitting Zod code."""
+    bad = ObjectType(
+        fields={"count": PrimitiveType("number", format="integer")},
+        name="BadDefaults",
+        optional_fields={"count"},
+        defaults={"count": "not-an-int"},
+    )
+    with pytest.raises(ValueError, match="Invalid default"):
+        ZodGenerator().emit_schema("BadDefaults", bad)
+
+
+@pytest.mark.skipif(
+    shutil.which("bun") is None or not _LOCAL_TSC.is_file() or not _LOCAL_ZOD.is_dir(),
+    reason="Requires bun, local tsc, and installed zod package in src/ts/vertebra-client/node_modules",
+)
+def test_zod_4_recursive_strict_defaults_decimal_and_unique_items_compile_and_run(tmp_path: Path) -> None:
+    """Compile and execute Zod 4 recursive schema with defaults, strictObject, decimals, and uniqueItems."""
+    schema: dict[str, object] = {
+        "title": "TreeNode",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["amount", "tags"],
+        "properties": {
+            "amount": {"type": "string", "format": "decimal"},
+            "active": {"type": "boolean", "default": False},
+            "retries": {"type": "integer", "default": 0},
+            "tags": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 3,
+                "uniqueItems": True,
+                "items": {
+                    "type": "object",
+                    "required": ["a", "b"],
+                    "properties": {"a": {"type": "integer"}, "b": {"type": "string"}},
+                },
+            },
+            "child": {"$ref": "#"},
+        },
+    }
+    generated = ZodGenerator().emit_schema("TreeNode", schema)
+    assert "z.ZodType<TreeNode, TreeNodeInput>" in generated
+    assert "z.lazy(() => TreeNodeSchema)" in generated
+    assert "z.strictObject(" in generated
+    assert ".default(false)" in generated
+    assert ".default(0)" in generated
+
+    (tmp_path / "schemas.zod.ts").write_text(generated, encoding="utf-8")
+    (tmp_path / "node_modules").symlink_to(_CLIENT_NODE_MODULES, target_is_directory=True)
+
+    consumer_ts = """\
+import { TreeNodeSchema, type TreeNode, type TreeNodeInput } from "./schemas.zod.ts";
+
+const input: TreeNodeInput = {
+  amount: "-12.50e+2",
+  tags: [{ a: 1, b: "x" }, { b: "y", a: 2 }],
+  child: {
+    amount: ".5",
+    tags: [{ a: 3, b: "z" }],
+  },
+};
+const parsed: TreeNode = TreeNodeSchema.parse(input);
+if (parsed.active !== false || parsed.retries !== 0) {
+  throw new Error("Expected false and 0 defaults on undefined");
+}
+if (!parsed.child || parsed.child.active !== false || parsed.child.retries !== 0) {
+  throw new Error("Expected recursive defaults on child");
+}
+
+const invalidCases: Array<[string, unknown]> = [
+  ["reordered duplicate objects", { amount: "1.0", tags: [{ a: 1, b: "x" }, { b: "x", a: 1 }] }],
+  ["extra key on closed object", { amount: "1.0", tags: [{ a: 1, b: "x" }], extra: 123 }],
+  ["invalid decimal", { amount: "12.3.4", tags: [{ a: 1, b: "x" }] }],
+  ["empty tags minItems", { amount: "1.0", tags: [] }],
+  ["too many tags maxItems", { amount: "1.0", tags: [{ a: 1, b: "a" }, { a: 2, b: "b" }, { a: 3, b: "c" }, { a: 4, b: "d" }] }],
+  ["null does not trigger default", { amount: "1.0", active: null, tags: [{ a: 1, b: "x" }] }],
+];
+
+for (const [label, sample] of invalidCases) {
+  const res = TreeNodeSchema.safeParse(sample);
+  if (res.success) {
+    throw new Error(`Expected failure for ${label}`);
+  }
+}
+"""
+    (tmp_path / "verify.ts").write_text(consumer_ts, encoding="utf-8")
+    tsconfig = {
+        "compilerOptions": {
+            "target": "ES2022",
+            "module": "ESNext",
+            "moduleResolution": "Bundler",
+            "strict": True,
+            "noEmit": True,
+            "allowImportingTsExtensions": True,
+            "skipLibCheck": True,
+        },
+        "include": ["schemas.zod.ts", "verify.ts"],
+    }
+    (tmp_path / "tsconfig.json").write_text(encode_json(tsconfig), encoding="utf-8")
+
+    tsc_res = subprocess.run(
+        [str(_LOCAL_TSC), "--project", str(tmp_path / "tsconfig.json")],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tsc_res.returncode == 0, f"tsc failed:\n{tsc_res.stdout}\n{tsc_res.stderr}"
+
+    bun_res = subprocess.run(
+        ["bun", "run", str(tmp_path / "verify.ts")],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bun_res.returncode == 0, f"bun failed:\n{bun_res.stdout}\n{bun_res.stderr}"
+
+    decimal_app = Vertebra()
+
+    @decimal_app.get("/price")
+    def get_price() -> decimal.Decimal:
+        return decimal.Decimal("1.25")
+
+    dec_output = ZodGenerator().generate(RouteCollector().collect(decimal_app))
+    assert r"z.string().regex(/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/)" in dec_output
+
+
+@pytest.mark.skipif(
+    shutil.which("bun") is None or not _LOCAL_TSC.is_file() or not _LOCAL_ZOD.is_dir(),
+    reason="Requires bun, local tsc, and installed zod package in src/ts/vertebra-client/node_modules",
+)
+def test_zod_4_recursive_parent_referencing_non_recursive_child_with_defaults_compiles(tmp_path: Path) -> None:
+    """Recursive Zod 4 schema referencing a non-recursive child with defaults passes tsc --strict and parses."""
+    schema: dict[str, object] = {
+        "title": "RecursiveParent",
+        "type": "object",
+        "required": ["name", "leaf"],
+        "$defs": {
+            "ChildConfig": {
+                "type": "object",
+                "required": ["label"],
+                "properties": {
+                    "label": {"type": "string"},
+                    "active": {"type": "boolean", "default": False},
+                    "retries": {"type": "integer", "default": 2},
+                },
+            },
+        },
+        "properties": {
+            "name": {"type": "string"},
+            "leaf": {"$ref": "#/$defs/ChildConfig"},
+            "next": {"$ref": "#"},
+        },
+    }
+    generated = ZodGenerator().emit_schema("RecursiveParent", schema)
+    assert "z.ZodType<RecursiveParent, RecursiveParentInput>" in generated
+    assert "leaf: z.input<typeof ChildConfigSchema>;" in generated
+    assert "leaf: ChildConfig;" in generated
+
+    (tmp_path / "schemas.zod.ts").write_text(generated, encoding="utf-8")
+    (tmp_path / "node_modules").symlink_to(_CLIENT_NODE_MODULES, target_is_directory=True)
+
+    consumer_ts = """\
+import {
+  RecursiveParentSchema,
+  type RecursiveParent,
+  type RecursiveParentInput,
+} from "./schemas.zod.ts";
+
+const input: RecursiveParentInput = {
+  name: "root",
+  leaf: { label: "primary" },
+  next: {
+    name: "child",
+    leaf: { label: "secondary", retries: 5 },
+  },
+};
+const parsed: RecursiveParent = RecursiveParentSchema.parse(input);
+if (parsed.leaf.active !== false || parsed.leaf.retries !== 2) {
+  throw new Error("Expected child defaults on root");
+}
+if (!parsed.next || parsed.next.leaf.active !== false || parsed.next.leaf.retries !== 5) {
+  throw new Error("Expected child defaults on recursive descendant");
+}
+"""
+    (tmp_path / "verify.ts").write_text(consumer_ts, encoding="utf-8")
+    tsconfig = {
+        "compilerOptions": {
+            "target": "ES2022",
+            "module": "ESNext",
+            "moduleResolution": "Bundler",
+            "strict": True,
+            "noEmit": True,
+            "allowImportingTsExtensions": True,
+            "skipLibCheck": True,
+        },
+        "include": ["schemas.zod.ts", "verify.ts"],
+    }
+    (tmp_path / "tsconfig.json").write_text(encode_json(tsconfig), encoding="utf-8")
+
+    tsc_res = subprocess.run(
+        [str(_LOCAL_TSC), "--project", str(tmp_path / "tsconfig.json")],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tsc_res.returncode == 0, f"tsc failed:\n{tsc_res.stdout}\n{tsc_res.stderr}"
+
+    bun_res = subprocess.run(
+        ["bun", "run", str(tmp_path / "verify.ts")],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bun_res.returncode == 0, f"bun failed:\n{bun_res.stdout}\n{bun_res.stderr}"

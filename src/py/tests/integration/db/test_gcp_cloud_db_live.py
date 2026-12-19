@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 import pytest
 
+from vertebra.db import DatabaseError, NotSupportedError, ProgrammingError
 from vertebra.db.adapters.bigquery import AsyncBigQueryDriver, BigQueryConfig, SyncBigQueryDriver
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver
 from vertebra.db.adapters.mysql import AsyncMySQLDriver, MySQLConfig, SyncMySQLDriver
@@ -144,6 +145,79 @@ def resolve_spanner_live_dsn(environ: Mapping[str, str] | None = None) -> str | 
     instance = env.get("SPANNER_INSTANCE_ID", "").strip() or "test-instance"
     database = env.get("SPANNER_DATABASE_ID", "").strip() or "test-database"
     return f"spanner://{project}/{instance}/{database}?endpoint={endpoint}"
+
+
+def resolve_spanner_emulator_live_dsn(environ: Mapping[str, str] | None = None) -> str | None:
+    """Resolve an explicit Spanner emulator DSN when ``VERTEBRA_LIVE_SPANNER=1`` and ``SPANNER_EMULATOR_HOST`` are set."""
+    env = os.environ if environ is None else environ
+    if env.get("VERTEBRA_LIVE_SPANNER", "").strip() != "1":
+        return None
+    emulator_host = env.get("SPANNER_EMULATOR_HOST", "").strip()
+    if not emulator_host:
+        return None
+    endpoint = emulator_host if emulator_host.startswith(("http://", "https://")) else f"http://{emulator_host}"
+    project = env.get("GOOGLE_CLOUD_PROJECT", "").strip() or "test-project"
+    instance = env.get("SPANNER_INSTANCE_ID", "").strip() or "test-instance"
+    database = env.get("SPANNER_DATABASE_ID", "").strip() or "test-database"
+    return f"spanner://{project}/{instance}/{database}?endpoint={endpoint}"
+
+
+def resolve_spangres_live_dsn(environ: Mapping[str, str] | None = None) -> str | None:
+    """Resolve an explicit live Spangres DSN when ``VERTEBRA_LIVE_SPANNER=1`` is set."""
+    env = os.environ if environ is None else environ
+    if env.get("VERTEBRA_LIVE_SPANNER", "").strip() != "1":
+        return None
+    explicit = env.get("VERTEBRA_CONFORMANCE_SPANGRES_DSN", "").strip()
+    if explicit:
+        return explicit
+    candidate = env.get("VERTEBRA_CONFORMANCE_SPANNER_DSN", "").strip()
+    if candidate and any(
+        token in candidate.lower() for token in ("dialect=spangres", "dialect=postgresql", "dialect=pg")
+    ):
+        return candidate
+    return None
+
+
+def _is_unsupported_spangres_syntax_error(exc: DatabaseError) -> bool:
+    """Return whether ``exc`` reports unsupported Spangres syntax or feature support rather than infra failure."""
+    if isinstance(exc, NotSupportedError):
+        return True
+    if not isinstance(exc, ProgrammingError):
+        return False
+    lowered = str(exc).lower()
+    return any(
+        marker in lowered
+        for marker in (
+            "syntax error",
+            "not supported",
+            "unsupported",
+            "unimplemented",
+            "invalid_argument",
+            "feature_not_supported",
+        )
+    )
+
+
+_SPANGRES_RECURSIVE_CASES: tuple[tuple[str, str], ...] = (
+    (
+        "recursive_base",
+        "WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 2) SELECT v FROM n ORDER BY v",
+    ),
+    (
+        "recursive_search",
+        (
+            "WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 2) "
+            "SEARCH DEPTH FIRST BY v SET ord SELECT v FROM n ORDER BY v"
+        ),
+    ),
+    (
+        "recursive_cycle",
+        (
+            "WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 2) "
+            "CYCLE v SET is_cycle USING path SELECT v FROM n ORDER BY v"
+        ),
+    ),
+)
 
 
 @pytest.mark.parametrize("engine", ["postgres", "mysql", "mssql"])
@@ -439,3 +513,100 @@ async def test_live_bigquery_and_spanner_driver_select_one(
     else:
         async with AsyncSpannerDriver(spanner_config) as spanner_async:
             assert await spanner_async.select_value("SELECT 1") == 1
+
+
+@pytest.mark.live_cloud
+@pytest.mark.live_gcp
+@pytest.mark.parametrize("finish_action", ["commit", "rollback"])
+def test_live_spanner_lazy_begin_sync_emulator(finish_action: Literal["commit", "rollback"]) -> None:
+    """Verify synchronous Spanner ``lazy_begin=True`` inline transaction lifecycle on the emulator."""
+    dsn = resolve_spanner_emulator_live_dsn()
+    if dsn is None:
+        pytest.skip("Spanner emulator lazy_begin test requires VERTEBRA_LIVE_SPANNER=1 and SPANNER_EMULATOR_HOST")
+    pytest.importorskip("vertebra._spanner")
+    config = SpannerConfig.from_dsn(dsn)
+    with SyncSpannerDriver(config) as driver:
+        driver.begin(lazy_begin=True)
+        active_tx = driver._active_transaction
+        assert active_tx is not None
+        assert active_tx.lazy_begin is True
+        assert active_tx.transaction_id == b""
+        assert driver.select_value("SELECT 1") == 1
+        assert len(active_tx.transaction_id) > 0
+        if finish_action == "commit":
+            driver.commit()
+        else:
+            driver.rollback()
+
+        driver.begin(lazy_begin=True)
+        pending_tx = driver._active_transaction
+        assert pending_tx is not None
+        assert pending_tx.transaction_id == b""
+        driver.rollback()
+
+
+@pytest.mark.live_cloud
+@pytest.mark.live_gcp
+@pytest.mark.parametrize("finish_action", ["commit", "rollback"])
+async def test_live_spanner_lazy_begin_async_emulator(
+    finish_action: Literal["commit", "rollback"],
+) -> None:
+    """Verify asynchronous Spanner ``lazy_begin=True`` inline transaction lifecycle on the emulator."""
+    dsn = resolve_spanner_emulator_live_dsn()
+    if dsn is None:
+        pytest.skip("Spanner emulator lazy_begin test requires VERTEBRA_LIVE_SPANNER=1 and SPANNER_EMULATOR_HOST")
+    pytest.importorskip("vertebra._spanner")
+    config = SpannerConfig.from_dsn(dsn)
+    async with AsyncSpannerDriver(config) as driver:
+        await driver.begin(lazy_begin=True)
+        active_tx = driver._active_transaction
+        assert active_tx is not None
+        assert active_tx.lazy_begin is True
+        assert active_tx.transaction_id == b""
+        assert await driver.select_value("SELECT 1") == 1
+        assert len(active_tx.transaction_id) > 0
+        if finish_action == "commit":
+            await driver.commit()
+        else:
+            await driver.rollback()
+
+        await driver.begin(lazy_begin=True)
+        pending_tx = driver._active_transaction
+        assert pending_tx is not None
+        assert pending_tx.transaction_id == b""
+        await driver.rollback()
+
+
+@pytest.mark.live_cloud
+@pytest.mark.live_gcp
+@pytest.mark.parametrize(("variant", "sql"), _SPANGRES_RECURSIVE_CASES, ids=[c[0] for c in _SPANGRES_RECURSIVE_CASES])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_live_spangres_recursive_cte_syntax(
+    variant: str,
+    sql: str,
+    mode: Literal["sync", "async"],
+) -> None:
+    """Measure hosted Spangres recursive CTE, SEARCH, and CYCLE syntax support separately from routing."""
+    dsn = resolve_spangres_live_dsn()
+    if dsn is None:
+        pytest.skip(
+            "Spangres live syntax test requires VERTEBRA_LIVE_SPANNER=1 and an explicit "
+            "VERTEBRA_CONFORMANCE_SPANGRES_DSN (or Spangres dialect in VERTEBRA_CONFORMANCE_SPANNER_DSN)"
+        )
+    pytest.importorskip("vertebra._spanner")
+    config = SpannerConfig.from_dsn(dsn)
+    try:
+        if mode == "sync":
+            with SyncSpannerDriver(config) as spanner_sync:
+                rows = spanner_sync.select(sql)
+        else:
+            async with AsyncSpannerDriver(config) as spanner_async:
+                rows = await spanner_async.select(sql)
+    except DatabaseError as exc:
+        if _is_unsupported_spangres_syntax_error(exc):
+            status = exc.sqlstate or type(exc).__name__
+            pytest.xfail(f"Spangres backend reported unsupported syntax for {variant} (status={status})")
+        raise
+
+    values = [next(iter(row.values())) for row in rows]
+    assert values == [1, 2]

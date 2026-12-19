@@ -12,10 +12,10 @@ from click.testing import CliRunner
 
 from vertebra.cli import cli
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE
-from vertebra.cli.logging_setup import configure_logging as real_configure_logging
 from vertebra.framework import Vertebra
 from vertebra.framework.di import Provider
 from vertebra.framework.queues import QueueConfig, QueueService
+from vertebra.telemetry.logging_setup import configure_logging as real_configure_logging
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -36,8 +36,8 @@ def test_dev_command_exists(runner: CliRunner) -> None:
 
 @pytest.mark.parametrize(
     "option",
-    ["--host", "--port", "--log-level", "--asgi", "--no-reload", "--no-banner", "--no-tui", "--verbose"],
-    ids=["host", "port", "log-level", "asgi", "no-reload", "no-banner", "no-tui", "verbose"],
+    ["--host", "--port", "--log-level", "--asgi", "--no-reload", "--no-banner", "--verbose"],
+    ids=["host", "port", "log-level", "asgi", "no-reload", "no-banner", "verbose"],
 )
 def test_dev_command_has_expected_options(runner: CliRunner, option: str) -> None:
     """Verify the dev command exposes expected options."""
@@ -71,7 +71,6 @@ def dev_launch(monkeypatch: pytest.MonkeyPatch, tmp_path: "Path") -> dict[str, A
 
     def fake_run_supervisor(**kwargs: Any) -> int:
         captured["env"] = kwargs["env"]
-        captured["tui"] = kwargs.get("tui", False)
         return 0
 
     def fake_configure_logging(**kwargs: Any) -> None:
@@ -91,40 +90,37 @@ def dev_launch(monkeypatch: pytest.MonkeyPatch, tmp_path: "Path") -> dict[str, A
 
 
 @pytest.mark.parametrize(
-    ("stderr_is_tty", "inherited", "args", "tui", "access_log", "access_log_format"),
+    ("stderr_is_tty", "inherited", "args", "access_log", "access_log_format"),
     [
-        (True, {}, [], True, "1", "tty"),
-        (True, {}, ["--no-access-log"], True, "0", None),
-        (True, {}, ["--log-format", "json"], True, "1", None),
-        (True, {}, ["--access-log-format", "json"], True, "1", "json"),
-        (True, {"VERTEBRA_ACCESS_LOG": "0"}, [], True, "0", None),
-        (True, {"VERTEBRA_ACCESS_LOG_FORMAT": "combined"}, [], True, "1", "combined"),
-        (True, {}, ["--no-tui"], False, None, None),
-        (False, {}, [], False, None, None),
+        (True, {}, [], "1", "tty"),
+        (True, {}, ["--no-access-log"], "0", None),
+        (True, {}, ["--log-format", "json"], "1", None),
+        (True, {}, ["--access-log-format", "json"], "1", "json"),
+        (True, {"VERTEBRA_ACCESS_LOG": "0"}, [], "0", None),
+        (True, {"VERTEBRA_ACCESS_LOG_FORMAT": "combined"}, [], "1", "combined"),
+        (False, {}, [], None, None),
     ],
     ids=[
-        "tui-default",
-        "tui-no-access-log",
-        "tui-json-log-format",
-        "tui-explicit-access-log-format",
-        "tui-inherited-access-log-off",
-        "tui-inherited-access-log-format",
-        "no-tui-flag",
+        "tty-default",
+        "tty-no-access-log",
+        "tty-json-log-format",
+        "tty-explicit-access-log-format",
+        "tty-inherited-access-log-off",
+        "tty-inherited-access-log-format",
         "stderr-not-a-tty",
     ],
 )
-def test_dev_tui_access_log_defaults(
+def test_dev_tty_access_log_defaults(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
     dev_launch: dict[str, Any],
     stderr_is_tty: bool,
     inherited: dict[str, str],
     args: list[str],
-    tui: bool,
     access_log: str | None,
     access_log_format: str | None,
 ) -> None:
-    """Verify the interactive TUI enables ``tty`` access logs unless a flag or inherited env decides otherwise."""
+    """Verify interactive TTY mode enables ``tty`` access logs unless a flag or inherited env decides otherwise."""
     dev_module = importlib.import_module("vertebra.cli.dev")
     monkeypatch.setattr(
         dev_module,
@@ -138,7 +134,6 @@ def test_dev_tui_access_log_defaults(
 
     assert result.exit_code == 0, result.output
     env = dev_launch["env"]
-    assert dev_launch["tui"] is tui
     assert env.get("VERTEBRA_ACCESS_LOG") == access_log
     assert env.get("VERTEBRA_ACCESS_LOG_FORMAT") == access_log_format
 
@@ -152,7 +147,6 @@ def test_dev_tui_access_log_defaults(
                 "level": "info",
                 "mode": "dev",
                 "log_format": "auto",
-                "rich_tracebacks": True,
                 "tracebacks_show_locals": True,
             },
         ),
@@ -162,7 +156,6 @@ def test_dev_tui_access_log_defaults(
                 "level": "debug",
                 "mode": "dev",
                 "log_format": "json",
-                "rich_tracebacks": False,
                 "tracebacks_show_locals": False,
             },
         ),
@@ -184,7 +177,7 @@ def test_dev_with_workers_preflight_rejects_app_without_queue_before_supervisor(
     monkeypatch: pytest.MonkeyPatch,
     dev_launch: dict[str, Any],
 ) -> None:
-    """vtb dev --with-workers fails with EXIT_CONFIG_ERROR before run_supervisor when no QueueService is configured."""
+    """Vtb dev --with-workers fails with EXIT_CONFIG_ERROR before run_supervisor when no QueueService is configured."""
     mod_name = "_vtb_test_dev_no_queue"
     mod = types.ModuleType(mod_name)
     mod.__dict__["app"] = Vertebra()
@@ -202,7 +195,7 @@ def test_dev_with_workers_preflight_accepts_di_registered_queue_service(
     monkeypatch: pytest.MonkeyPatch,
     dev_launch: dict[str, Any],
 ) -> None:
-    """vtb dev --with-workers proceeds to run_supervisor when QueueService is registered via DI."""
+    """Vtb dev --with-workers proceeds to run_supervisor when QueueService is registered via DI."""
     qs = QueueService(QueueConfig(backend_url="memory://"))
     mod_name = "_vtb_test_dev_di_queue"
     mod = types.ModuleType(mod_name)
@@ -239,11 +232,11 @@ def test_dev_notifies_listener_on_backend_only_apps(
 
 
 @pytest.mark.parametrize(
-    ("args", "expect_box"),
+    ("args", "expect_locals"),
     [
         pytest.param(["--log-format", "plain"], False, id="plain"),
-        pytest.param(["--log-format", "rich"], False, id="rich"),
-        pytest.param(["--log-format", "rich", "--verbose"], True, id="rich-verbose"),
+        pytest.param(["--log-format", "pretty"], False, id="pretty"),
+        pytest.param(["--log-format", "pretty", "--verbose"], True, id="pretty-verbose"),
     ],
 )
 def test_dev_broken_app_import_exits_78(
@@ -251,12 +244,12 @@ def test_dev_broken_app_import_exits_78(
     monkeypatch: pytest.MonkeyPatch,
     dev_launch: dict[str, Any],
     args: list[str],
-    expect_box: bool,
+    expect_locals: bool,
 ) -> None:
-    """Verify ``vtb dev`` exits ``78`` and logs root-cause diagnostics across plain and Rich formats."""
+    """Verify ``vtb dev`` exits ``78`` and logs root-cause diagnostics across plain and pretty formats."""
     dev_module = importlib.import_module("vertebra.cli.dev")
     monkeypatch.setattr(dev_module, "configure_logging", real_configure_logging)
-    monkeypatch.setenv("COLUMNS", "240")
+    monkeypatch.setenv("NO_COLOR", "1")
     root = logging.getLogger()
     old_handlers = root.handlers[:]
     old_level = root.level
@@ -269,10 +262,11 @@ def test_dev_broken_app_import_exits_78(
     assert result.exit_code == EXIT_STARTUP_FAILURE, result.output
     assert "env" not in dev_launch
     normalized = " ".join(result.output.split())
-    assert "Application startup failed: No module named 'broken_dev_mod'" in normalized
+    assert "Application startup failed" in normalized
     assert "Traceback (most recent call last)" in normalized
     assert "ModuleNotFoundError: No module named 'broken_dev_mod'" in normalized
-    assert ("╭" in result.output and "╰" in result.output) is expect_box
+    if expect_locals:
+        assert "broken_dev_mod" in result.output
 
 
 @pytest.mark.parametrize(
@@ -322,3 +316,31 @@ def test_dev_sets_vertebra_bot_loops_env(
 
     assert result.exit_code == 0, result.output
     assert dev_launch["env"]["VERTEBRA_BOT_LOOPS"] == expected_bot_loops
+
+
+def test_worker_boot_never_imports_click_or_cli() -> None:
+    """Importing worker and supervisor modules in a fresh interpreter imports neither click nor vertebra.cli."""
+    import os
+    import subprocess
+    from pathlib import Path
+
+    src_py = str(Path(__file__).resolve().parents[3])
+    env = {**os.environ, "PYTHONPATH": src_py}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, vertebra.supervisor._worker, vertebra.supervisor._supervisor, "
+                "vertebra.telemetry.logging_setup; "
+                "assert 'click' not in sys.modules, 'click imported'; "
+                "assert 'vertebra.cli' not in sys.modules, 'vertebra.cli imported'; "
+                "assert 'rich' not in sys.modules, 'rich imported'"
+            ),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

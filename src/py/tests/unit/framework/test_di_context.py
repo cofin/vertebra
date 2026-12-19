@@ -732,7 +732,6 @@ async def test_double_yield_generator_raises_di_exception(mode: str) -> None:
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_empty_generator_without_yield_raises_di_exception(is_async: bool) -> None:
     """Verify a generator provider returning without yielding raises DIException."""
-
     empty_values: tuple[int, ...] = ()
 
     def empty_sync() -> Generator[int, None, None]:

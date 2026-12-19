@@ -1,6 +1,6 @@
 ---
 name: review-docs-okf
-description: Use when reviewing OKF v0.3 knowledge chapters, bounded truth blocks, relative link integrity, privacy sanitization, or workflow sync.
+description: Use when reviewing OKF v0.3 knowledge chapters, bounded truth blocks, relative link integrity, privacy sanitization, or workflow sync. Don't use for Rust, Python, or TypeScript source code reviews.
 ---
 
 <!-- truth: start -->

@@ -207,41 +207,17 @@ vtb --app app:app sqlspec upgrade
 
 `vertebra.extensions.alchemy` and `vertebra.extensions.sqlalchemy` support SQLAlchemy 2.1+, Alembic 1.18+, and Advanced Alchemy 1.13.0b5+ on top of Vertebra's native drivers and caching backends.
 
-For DuckDB or GCP SQLAlchemy dialects, add the upstream dialect packages:
+For SQLAlchemy, Alembic, or Advanced Alchemy integration, install the framework packages alongside the corresponding Vertebra native database driver packages—no third-party SQLAlchemy dialect packages are required.
 
-=== "uv"
-
-    ```bash
-    uv add duckdb-engine sqlalchemy-bigquery sqlalchemy-spanner
-    ```
-
-=== "pip"
-
-    ```bash
-    pip install duckdb-engine sqlalchemy-bigquery sqlalchemy-spanner
-    ```
-
-=== "pdm"
-
-    ```bash
-    pdm add duckdb-engine sqlalchemy-bigquery sqlalchemy-spanner
-    ```
-
-=== "poetry"
-
-    ```bash
-    poetry add duckdb-engine sqlalchemy-bigquery sqlalchemy-spanner
-    ```
-
-- **URL schemes and pooling**: Registers sync and async `+vertebra` and `+vtb` dialect schemes across PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner, and Spangres over [`vertebra.db.dbapi`](../reference/db/core.md).
+- **URL schemes and pooling**: Registers sync (`+vertebra`, `+vtb`) and async (`+vertebra_async`, `+vtb_async`) dialect schemes across PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner, Spangres, Db2, Sybase, and Databricks over [`vertebra.db.dbapi`](../reference/db/core.md).
   - Relational file and TCP URLs default to queue pooling; in-memory SQLite uses static pooling; BigQuery, Spanner, and Spangres default to null pooling.
   - Append `?broker=true` to use the default registered shared-memory broker (raises `ImproperConfigurationError` if unregistered), or `?shm_broker=true` for null pooling.
 - **Caching**: `create_cache_config` wires Advanced Alchemy and SQLAlchemy compiled/result caches over shared memory, Valkey, Redis, cloud or local object storage, or in-memory backends with no extra dependencies. Pass `use_dogpile=True` (with the `dogpile` extra) if you need dogpile cache plugins.
 - **Column types**: `Vector` columns (with engine-specific variants for PostgreSQL, Oracle, and Spanner) support cosine, L2, L1, and inner-product distance queries. `StructuredJSON` maps to JSONB on PostgreSQL, CockroachDB, Spangres, and SQLite, NVARCHAR(MAX) on SQL Server, and JSON on Oracle.
 - **File attachments**: `ObjectStoreBackend` integrates with Advanced Alchemy file attachment model fields.
-- **Alembic migrations**: Registers DuckDB, BigQuery, Spanner, and Spangres migration implementations, batches online Spanner and Spangres DDL via update-DDL calls (emitting per-statement SQL in offline mode), supports autogenerate for vector and JSON columns, and adds vector index and view operations.
+- **Alembic migrations**: Registers DuckDB, BigQuery, Spanner, Spangres, Db2, Sybase, and Databricks migration implementations, batches online Spanner and Spangres DDL via update-DDL calls (emitting per-statement SQL in offline mode), supports autogenerate for vector and JSON columns, and adds vector index and view operations.
 
-BigQuery, Spanner, and Spangres use statement autocommit: commit and rollback calls do not group or undo completed statements, and disabling autocommit raises `NotSupportedError`. Spangres also disables two-phase commit.
+BigQuery supports multi-statement session transactions, and Spanner and Spangres support read-write transactions when `autocommit` is disabled (ordinary `commit()` and `rollback()` work as expected). Spangres rejects two-phase (XA) commit operations with `NotSupportedError`. Databricks transactions require the Thrift protocol (`protocol='thrift'` or a Thrift cluster `http_path`) and raise `NotSupportedError` in stateless REST mode.
 
 ```python
 from vertebra.extensions.alchemy import (
@@ -353,7 +329,7 @@ app = Vertebra(plugins=[StoresPlugin({"default": kv_store})])
 
 With Django 6.0+ installed in your project, Vertebra integrates across databases, caching, background tasks, and channels:
 
-- **Databases**: Native backends for PostgreSQL, MySQL, Oracle, SQLite, and Spanner (requires `django-google-spanner`). BigQuery, DuckDB, and SQL Server are not supported as Django database backends and raise `ImproperConfigurationError` at startup; use SQLAlchemy or SQLSpec for those engines.
+- **Databases**: Self-contained native backends under `vertebra.extensions.django.db.backends.*` for `postgresql`, `mysql`, `sqlite3`, `oracle`, `duckdb`, `bigquery`, `spanner`, and `mssql` (no third-party Django database packages required; Spangres uses the `spanner` backend).
 - **Caching**: `CacheBackend` supports shared memory, Valkey, Redis, object storage, and in-memory stores.
 - **Background tasks**: `TaskBackend` backs Django tasks over Vertebra queue stores and runs workers via `python manage.py vertebra_worker` with scoped dependency injection.
 - **Channels**: `ChannelLayer` backs Django Channels over Memory, Valkey, Redis, PostgreSQL, or Oracle.

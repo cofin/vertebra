@@ -40,6 +40,10 @@ allow_attributes_without_reason = "warn"
 redundant_clone = "warn"
 dbg_macro = "warn"
 todo = "warn"
+inefficient_to_string = "warn"
+implicit_clone = "warn"
+cloned_instead_of_copied = "warn"
+flat_map_option = "warn"
 
 [workspace.dependencies]
 arrow-array = { version = "=60.2.0", default-features = false }
@@ -72,8 +76,8 @@ hex = "0.4"
 hmac = "0.12"
 http = "1.2"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["full"] }
-hyper-util = { version = "0.1", features = ["full"] }
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["http1", "http2", "server-auto", "server-graceful", "tokio"] }
 libc = "0.2"
 notify = { package = "rolldown-notify", version = "11.0" }
 notify-debouncer-mini = { package = "rolldown-notify-debouncer-mini", version = "0.9" }
@@ -82,7 +86,7 @@ prost = "0.14"
 prost-types = "0.14"
 rcgen = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "http2"] }
-rustls = { version = "0.23", features = ["aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pemfile = "2"
 semver = "1.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -91,7 +95,7 @@ sha2 = "0.10"
 tar = "0.4"
 thiserror = "2.0"
 tiberius = { version = "=0.13.0", default-features = false, features = ["tds73", "rustls", "chrono"] }
-tokio = { version = "1.54", features = ["full"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
 tokio-rustls = "0.26"
 tokio-util = { version = "0.7", features = ["compat"] }
 tonic = { version = "0.14", default-features = false, features = ["tls-aws-lc", "tls-webpki-roots"] }

@@ -530,9 +530,7 @@ async def test_multi_framework_stacked_app_mount_auto_attaches_fastpath() -> Non
     starlette_provider = resolve_fastpath_provider(starlette_app)
     assert starlette_provider is not None and starlette_provider.name == "starlette"
 
-    mount_runners = dict(
-        (prefix, (runner, proto)) for prefix, runner, proto in _instantiate_mount_runners(root_app.mounts)
-    )
+    mount_runners = {prefix: (runner, proto) for prefix, runner, proto in _instantiate_mount_runners(root_app.mounts)}
     assert all(
         getattr(mount_runners[p][0], "__vertebra_fastpath_attached__", False) is True
         for p in ("/litestar", "/fastapi", "/starlette", "/flask", "/django")

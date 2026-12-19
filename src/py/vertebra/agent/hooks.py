@@ -133,61 +133,61 @@ class RuntimeHook(Protocol):
 
     def before_run(
         self, request: "TurnRequest", ctx: HookContext
-    ) -> "TurnRequest | None | Awaitable[TurnRequest | None]":
+    ) -> "TurnRequest | Awaitable[TurnRequest | None] | None":
         """Inspect or transform a ``TurnRequest`` before the turn loop starts."""
         ...
 
     def after_run(
         self, response: "TurnResponse", ctx: HookContext
-    ) -> "TurnResponse | None | Awaitable[TurnResponse | None]":
+    ) -> "TurnResponse | Awaitable[TurnResponse | None] | None":
         """Inspect or transform a ``TurnResponse`` before persistence and terminal streaming."""
         ...
 
     def on_run_error(
         self, error: Exception, ctx: HookContext
-    ) -> "TurnResponse | None | Awaitable[TurnResponse | None]":
+    ) -> "TurnResponse | Awaitable[TurnResponse | None] | None":
         """Recover from an unhandled turn exception by returning a replacement ``TurnResponse``."""
         ...
 
     def before_model(
         self, request: ModelCallRequest, ctx: HookContext
-    ) -> ModelCallRequest | None | Awaitable[ModelCallRequest | None]:
+    ) -> ModelCallRequest | Awaitable[ModelCallRequest | None] | None:
         """Inspect or transform a ``ModelCallRequest`` before invoking the model provider."""
         ...
 
     def after_model(
         self, response: ModelCallResponse, ctx: HookContext
-    ) -> ModelCallResponse | None | Awaitable[ModelCallResponse | None]:
+    ) -> ModelCallResponse | Awaitable[ModelCallResponse | None] | None:
         """Inspect or transform a ``ModelCallResponse`` before dispatching tool calls."""
         ...
 
     def on_model_error(
         self, error: Exception, request: ModelCallRequest, ctx: HookContext
-    ) -> ModelCallResponse | ModelCallRequest | None | Awaitable[ModelCallResponse | ModelCallRequest | None]:
+    ) -> ModelCallResponse | ModelCallRequest | Awaitable[ModelCallResponse | ModelCallRequest | None] | None:
         """Recover from a model or validation error via corrective ``ModelCallRequest`` or fallback response."""
         ...
 
     def before_tool(
         self, call: ToolCall, tool: Tool | None, ctx: HookContext
-    ) -> ToolHookVerdict | ToolCall | None | Awaitable[ToolHookVerdict | ToolCall | None]:
+    ) -> ToolHookVerdict | ToolCall | Awaitable[ToolHookVerdict | ToolCall | None] | None:
         """Authorize, modify, block, or replace a tool invocation prior to confirmation and execution."""
         ...
 
     def after_tool(
         self, call: ToolCall, result: ToolResult, ctx: HookContext
-    ) -> ToolResult | None | Awaitable[ToolResult | None]:
+    ) -> ToolResult | Awaitable[ToolResult | None] | None:
         """Inspect or transform a ``ToolResult`` after tool execution."""
         ...
 
     def on_tool_error(
         self, call: ToolCall, error: Exception, ctx: HookContext
-    ) -> ToolResult | None | Awaitable[ToolResult | None]:
+    ) -> ToolResult | Awaitable[ToolResult | None] | None:
         """Recover from an unexpected exception raised during tool execution."""
         ...
 
     def on_event(
         self, frame: "AgentStreamFrame", ctx: HookContext
-    ) -> "AgentStreamFrame | Sequence[AgentStreamFrame] | None | Awaitable[AgentStreamFrame | Sequence[AgentStreamFrame] | None]":
+    ) -> "AgentStreamFrame | Sequence[AgentStreamFrame] | Awaitable[AgentStreamFrame | Sequence[AgentStreamFrame] | None] | None":
         """Pass through, withhold, replace, or expand an emitted ``AgentStreamFrame``."""
         ...
 
@@ -197,61 +197,61 @@ class BaseRuntimeHook:
 
     def before_run(
         self, request: "TurnRequest", ctx: HookContext
-    ) -> "TurnRequest | None | Awaitable[TurnRequest | None]":
+    ) -> "TurnRequest | Awaitable[TurnRequest | None] | None":
         """Return ``None`` without modifying the incoming ``TurnRequest``."""
         return None
 
     def after_run(
         self, response: "TurnResponse", ctx: HookContext
-    ) -> "TurnResponse | None | Awaitable[TurnResponse | None]":
+    ) -> "TurnResponse | Awaitable[TurnResponse | None] | None":
         """Return ``None`` without modifying the completed ``TurnResponse``."""
         return None
 
     def on_run_error(
         self, error: Exception, ctx: HookContext
-    ) -> "TurnResponse | None | Awaitable[TurnResponse | None]":
+    ) -> "TurnResponse | Awaitable[TurnResponse | None] | None":
         """Return ``None`` to propagate the unhandled turn exception."""
         return None
 
     def before_model(
         self, request: ModelCallRequest, ctx: HookContext
-    ) -> ModelCallRequest | None | Awaitable[ModelCallRequest | None]:
+    ) -> ModelCallRequest | Awaitable[ModelCallRequest | None] | None:
         """Return ``None`` without modifying the ``ModelCallRequest``."""
         return None
 
     def after_model(
         self, response: ModelCallResponse, ctx: HookContext
-    ) -> ModelCallResponse | None | Awaitable[ModelCallResponse | None]:
+    ) -> ModelCallResponse | Awaitable[ModelCallResponse | None] | None:
         """Return ``None`` without modifying the ``ModelCallResponse``."""
         return None
 
     def on_model_error(
         self, error: Exception, request: ModelCallRequest, ctx: HookContext
-    ) -> ModelCallResponse | ModelCallRequest | None | Awaitable[ModelCallResponse | ModelCallRequest | None]:
+    ) -> ModelCallResponse | ModelCallRequest | Awaitable[ModelCallResponse | ModelCallRequest | None] | None:
         """Return ``None`` to propagate the model error."""
         return None
 
     def before_tool(
         self, call: ToolCall, tool: Tool | None, ctx: HookContext
-    ) -> ToolHookVerdict | ToolCall | None | Awaitable[ToolHookVerdict | ToolCall | None]:
+    ) -> ToolHookVerdict | ToolCall | Awaitable[ToolHookVerdict | ToolCall | None] | None:
         """Return ``None`` to allow tool execution without modification."""
         return None
 
     def after_tool(
         self, call: ToolCall, result: ToolResult, ctx: HookContext
-    ) -> ToolResult | None | Awaitable[ToolResult | None]:
+    ) -> ToolResult | Awaitable[ToolResult | None] | None:
         """Return ``None`` without modifying the ``ToolResult``."""
         return None
 
     def on_tool_error(
         self, call: ToolCall, error: Exception, ctx: HookContext
-    ) -> ToolResult | None | Awaitable[ToolResult | None]:
+    ) -> ToolResult | Awaitable[ToolResult | None] | None:
         """Return ``None`` to propagate the tool exception."""
         return None
 
     def on_event(
         self, frame: "AgentStreamFrame", ctx: HookContext
-    ) -> "AgentStreamFrame | Sequence[AgentStreamFrame] | None | Awaitable[AgentStreamFrame | Sequence[AgentStreamFrame] | None]":
+    ) -> "AgentStreamFrame | Sequence[AgentStreamFrame] | Awaitable[AgentStreamFrame | Sequence[AgentStreamFrame] | None] | None":
         """Return ``None`` to pass the stream frame through unchanged."""
         return None
 

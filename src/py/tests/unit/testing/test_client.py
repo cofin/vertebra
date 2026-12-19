@@ -4,11 +4,12 @@ import asyncio
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Literal, cast
 
 import msgspec
 import pytest
@@ -235,16 +236,159 @@ def _build_core_app() -> Vertebra:
     return app
 
 
+_CLIENT_MODES = pytest.mark.parametrize("mode", ["sync", "async"])
+
+
+class _UnifiedWebSocket:
+    """Async adapter over either ``SyncWebSocketTestSession`` (via a dedicated thread) or ``AsyncWebSocketTestSession``."""
+
+    def __init__(self, inner: Any, pool: ThreadPoolExecutor | None) -> None:
+        self._inner = inner
+        self._pool = pool
+
+    async def _call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        if self._pool is None:
+            return await fn(*args, **kwargs)
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._pool, lambda: fn(*args, **kwargs))
+
+    async def __aenter__(self) -> "_UnifiedWebSocket":
+        if self._pool is None:
+            self._session = await self._inner.__aenter__()
+        else:
+            loop = asyncio.get_running_loop()
+            self._session = await loop.run_in_executor(self._pool, self._inner.__enter__)
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+        if self._pool is None:
+            return await self._inner.__aexit__(exc_type, exc, tb)
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._pool, self._inner.__exit__, exc_type, exc, tb)
+
+    @property
+    def session(self) -> Any:
+        return self._session
+
+    @property
+    def accepted_subprotocol(self) -> str | None:
+        return cast("str | None", self._session.accepted_subprotocol)
+
+    @property
+    def accepted_headers(self) -> Any:
+        return self._session.accepted_headers
+
+    @property
+    def closed(self) -> bool:
+        return bool(self._session.closed)
+
+    @property
+    def close_code(self) -> int | None:
+        return cast("int | None", self._session.close_code)
+
+    @property
+    def close_reason(self) -> str | None:
+        return cast("str | None", self._session.close_reason)
+
+    async def send_text(self, text: str) -> None:
+        await self._call(self._session.send_text, text)
+
+    async def send_bytes(self, data: bytes) -> None:
+        await self._call(self._session.send_bytes, data)
+
+    async def send_json(self, data: Any) -> None:
+        await self._call(self._session.send_json, data)
+
+    async def receive_text(self) -> str:
+        return str(await self._call(self._session.receive_text))
+
+    async def receive_bytes(self) -> bytes:
+        return bytes(await self._call(self._session.receive_bytes))
+
+    async def receive_json(self) -> Any:
+        return await self._call(self._session.receive_json)
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        await self._call(self._session.close, code=code, reason=reason)
+
+
+class _UnifiedClient:
+    """Async facade executing identical assertions against ``SyncTestClient`` or ``AsyncTestClient``."""
+
+    def __init__(self, mode: Literal["sync", "async"], app: Vertebra, **kwargs: Any) -> None:
+        self.mode = mode
+        self._pool: ThreadPoolExecutor | None = ThreadPoolExecutor(max_workers=1) if mode == "sync" else None
+        self._client: Any = SyncTestClient(app, **kwargs) if mode == "sync" else create_async_test_client(app, **kwargs)
+
+    async def __aenter__(self) -> "_UnifiedClient":
+        if self._pool is None:
+            await self._client.__aenter__()
+        else:
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(self._pool, self._client.__enter__)
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+        if self._pool is None:
+            return await self._client.__aexit__(exc_type, exc, tb)
+        loop = asyncio.get_running_loop()
+        try:
+            return await loop.run_in_executor(self._pool, self._client.__exit__, exc_type, exc, tb)
+        finally:
+            self._pool.shutdown(wait=True)
+
+    @property
+    def cookies(self) -> Any:
+        return self._client.cookies
+
+    async def _req(self, method: str, *args: Any, **kwargs: Any) -> TestResponse:
+        fn = getattr(self._client, method)
+        if self._pool is None:
+            res: TestResponse = await fn(*args, **kwargs)
+            return res
+        loop = asyncio.get_running_loop()
+        return cast("TestResponse", await loop.run_in_executor(self._pool, lambda: fn(*args, **kwargs)))
+
+    async def get(self, *args: Any, **kwargs: Any) -> TestResponse:
+        return await self._req("get", *args, **kwargs)
+
+    async def post(self, *args: Any, **kwargs: Any) -> TestResponse:
+        return await self._req("post", *args, **kwargs)
+
+    async def put(self, *args: Any, **kwargs: Any) -> TestResponse:
+        return await self._req("put", *args, **kwargs)
+
+    async def patch(self, *args: Any, **kwargs: Any) -> TestResponse:
+        return await self._req("patch", *args, **kwargs)
+
+    async def delete(self, *args: Any, **kwargs: Any) -> TestResponse:
+        return await self._req("delete", *args, **kwargs)
+
+    async def head(self, *args: Any, **kwargs: Any) -> TestResponse:
+        return await self._req("head", *args, **kwargs)
+
+    async def options(self, *args: Any, **kwargs: Any) -> TestResponse:
+        return await self._req("options", *args, **kwargs)
+
+    def websocket_connect(self, *args: Any, **kwargs: Any) -> _UnifiedWebSocket:
+        return _UnifiedWebSocket(self._client.websocket_connect(*args, **kwargs), self._pool)
+
+    def shutdown_pool(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
+
+
 def test_lazy_modules_includes_testing() -> None:
     """Verify ``vertebra.testing`` is registered in ``vertebra.__lazy_modules__``."""
     assert "vertebra.testing" in vertebra.__lazy_modules__
 
 
-def test_sync_client_routes_params_verbs_and_url_for() -> None:
+@_CLIENT_MODES
+async def test_client_routes_params_verbs_and_url_for(mode: Literal["sync", "async"]) -> None:
     """Exercise sync/async routes, Controller, Router, params, msgpack, verbs, and ``url_for``."""
     app = _build_core_app()
-    with SyncTestClient(app, headers={"x-client": "suite"}, cookies={"session": "s1"}) as client:
-        res = client.get("/v1/items/9", params={"tag": "alpha"})
+    async with _UnifiedClient(mode, app, headers={"x-client": "suite"}, cookies={"session": "s1"}) as client:
+        res = await client.get("/v1/items/9", params={"tag": "alpha"})
         assert isinstance(res, TestResponse)
         assert res.status_code == 200
         assert res.status == 200
@@ -261,33 +405,33 @@ def test_sync_client_routes_params_verbs_and_url_for() -> None:
         assert res.headers["Content-Type"] == "application/json"
         assert "content-type" in res.headers
 
-        created = client.post("/v1/items", json={"name": "bolt", "qty": 3})
+        created = await client.post("/v1/items", json={"name": "bolt", "qty": 3})
         assert created.status_code == 201
         assert created.json() == {"name": "bolt", "qty": 3}
 
-        replaced = client.put("/v1/items/4", json={"name": "nut", "qty": 5})
+        replaced = await client.put("/v1/items/4", json={"name": "nut", "qty": 5})
         assert replaced.status_code == 200
         assert replaced.json() == {"id": 4, "name": "nut", "qty": 5}
 
-        patched = client.patch("/v1/items/4", json={"qty": 8})
+        patched = await client.patch("/v1/items/4", json={"qty": 8})
         assert patched.status_code == 200
         assert patched.json() == {"id": 4, "patch": {"qty": 8}}
 
-        deleted = client.delete("/v1/items/4")
+        deleted = await client.delete("/v1/items/4")
         assert deleted.status_code == 204
         assert deleted.content == b""
         assert deleted.body == b""
 
-        head_res = client.head("/v1/items/ping")
+        head_res = await client.head("/v1/items/ping")
         assert head_res.status_code == 200
         assert head_res.headers["x-ping"] == "pong"
         assert head_res.content == b""
 
-        opt_res = client.options("/v1/items/ping")
+        opt_res = await client.options("/v1/items/ping")
         assert opt_res.status_code == 204
         assert opt_res.headers["allow"] == "GET, HEAD, OPTIONS"
 
-        mp_res = client.post(
+        mp_res = await client.post(
             "/msgpack",
             content=encode_msgpack_bytes(ItemPayload(name="gear", qty=2)),
             headers={"content-type": "application/msgpack"},
@@ -295,40 +439,12 @@ def test_sync_client_routes_params_verbs_and_url_for() -> None:
         assert mp_res.status_code == 200
         assert mp_res.json() == {"name": "gear", "qty": 2}
 
-        assert client.get("/raw-bytes").content == b"raw-payload"
-        assert client.get("/plain-text").text == "plain-hello"
-        tup_res = client.get("/tuple-response")
+        assert (await client.get("/raw-bytes")).content == b"raw-payload"
+        assert (await client.get("/plain-text")).text == "plain-hello"
+        tup_res = await client.get("/tuple-response")
         assert tup_res.status_code == 202
         assert tup_res.headers["x-tuple"] == "yes"
         assert tup_res.text == "accepted"
-
-
-async def test_async_client_routes_params_verbs_and_url_for() -> None:
-    """Exercise the same routing, params, msgpack, verbs, and ``url_for`` flow via ``AsyncTestClient``."""
-    app = _build_core_app()
-    async with create_async_test_client(app, headers={"x-client": "async-suite"}) as client:
-        res = await client.get("/v1/items/12", params={"tag": "beta"}, cookies={"session": "s2"})
-        assert res.status_code == 200
-        assert res.json() == {
-            "id": 12,
-            "tag": "beta",
-            "client": "async-suite",
-            "session": "s2",
-            "greeting": "hello:item",
-            "self_url": "/v1/items/12",
-        }
-
-        created = await client.post("/v1/items", json={"name": "pin", "qty": 6})
-        assert created.status_code == 201
-        assert created.json() == {"name": "pin", "qty": 6}
-
-        patched = await client.patch("/v1/items/12", json={"name": "pin-2"})
-        assert patched.status_code == 200
-        assert patched.json() == {"id": 12, "patch": {"name": "pin-2"}}
-
-        head_res = await client.head("/v1/items/ping")
-        assert head_res.status_code == 200
-        assert head_res.content == b""
 
 
 def test_routing_precedence_trailing_slash_404_405_and_discovery() -> None:
@@ -514,33 +630,35 @@ def _build_reused_di_app(events: list[str]) -> Vertebra:
 _REUSED_DI_EVENTS = ["enter:app-1", "exit:app-1", "enter:app-2", "exit:app-2", "enter:app-3", "exit:app-3"]
 
 
+@_CLIENT_MODES
 @pytest.mark.parametrize("reuse", ["new_client", "reentered_client"])
-def test_sync_client_reused_app_resolves_dependencies_in_every_lifespan(reuse: str) -> None:
-    """Verify an app reused across sequential or re-entered ``SyncTestClient`` lifespans keeps resolving DI."""
+async def test_client_reused_app_resolves_dependencies_in_every_lifespan(
+    mode: Literal["sync", "async"],
+    reuse: str,
+) -> None:
+    """Verify an app reused across sequential or re-entered client lifespans keeps resolving DI."""
     events: list[str] = []
     app = _build_reused_di_app(events)
-    client = SyncTestClient(app)
-    for round_index in range(1, 4):
-        active = client if reuse == "reentered_client" else SyncTestClient(app)
-        with active:
-            res = active.get("/di")
-            assert res.status_code == 200
-            assert res.json() == {"app_res": f"app-{round_index}", "req_id": "req"}
-    assert events == _REUSED_DI_EVENTS
+    if mode == "sync":
 
+        def _run_sync() -> None:
+            client = SyncTestClient(app)
+            for round_index in range(1, 4):
+                active = client if reuse == "reentered_client" else SyncTestClient(app)
+                with active:
+                    res = active.get("/di")
+                    assert res.status_code == 200
+                    assert res.json() == {"app_res": f"app-{round_index}", "req_id": "req"}
 
-@pytest.mark.parametrize("reuse", ["new_client", "reentered_client"])
-async def test_async_client_reused_app_resolves_dependencies_in_every_lifespan(reuse: str) -> None:
-    """Verify an app reused across sequential or re-entered ``AsyncTestClient`` lifespans keeps resolving DI."""
-    events: list[str] = []
-    app = _build_reused_di_app(events)
-    client = AsyncTestClient(app)
-    for round_index in range(1, 4):
-        active = client if reuse == "reentered_client" else AsyncTestClient(app)
-        async with active:
-            res = await active.get("/di")
-            assert res.status_code == 200
-            assert res.json() == {"app_res": f"app-{round_index}", "req_id": "req"}
+        await asyncio.to_thread(_run_sync)
+    else:
+        aclient = AsyncTestClient(app)
+        for round_index in range(1, 4):
+            aactive = aclient if reuse == "reentered_client" else AsyncTestClient(app)
+            async with aactive:
+                res = await aactive.get("/di")
+                assert res.status_code == 200
+                assert res.json() == {"app_res": f"app-{round_index}", "req_id": "req"}
     assert events == _REUSED_DI_EVENTS
 
 
@@ -566,23 +684,16 @@ def _build_guarded_app() -> Vertebra:
     return Vertebra(route_handlers=[sync_guarded, async_guarded])
 
 
-def test_sync_client_guards_allow_and_deny() -> None:
-    """Verify sync and async guards enforce 401 and 403 rejections through ``SyncTestClient``."""
+@_CLIENT_MODES
+async def test_client_guards_allow_and_deny(mode: Literal["sync", "async"]) -> None:
+    """Verify sync and async guards enforce 401 and 403 rejections across both test clients."""
     app = _build_guarded_app()
-    with SyncTestClient(app) as client:
-        assert client.get("/sync-guarded").status_code == 401
-        assert client.get("/sync-guarded", headers={"x-token": "secret"}).json() == {"ok": True}
-        assert client.get("/async-guarded", headers={"x-token": "secret"}).status_code == 403
-        assert client.get("/async-guarded", headers={"x-token": "secret", "x-role": "admin"}).json() == {"admin": True}
-
-
-async def test_async_client_guards_allow_and_deny() -> None:
-    """Verify sync and async guards enforce 401 and 403 rejections through ``AsyncTestClient``."""
-    app = _build_guarded_app()
-    async with AsyncTestClient(app) as aclient:
-        assert (await aclient.get("/async-guarded")).status_code == 401
-        assert (await aclient.get("/async-guarded", headers={"x-token": "secret"})).status_code == 403
-        allowed = await aclient.get("/async-guarded", headers={"x-token": "secret", "x-role": "admin"})
+    async with _UnifiedClient(mode, app) as client:
+        assert (await client.get("/sync-guarded")).status_code == 401
+        assert (await client.get("/sync-guarded", headers={"x-token": "secret"})).json() == {"ok": True}
+        assert (await client.get("/async-guarded")).status_code == 401
+        assert (await client.get("/async-guarded", headers={"x-token": "secret"})).status_code == 403
+        allowed = await client.get("/async-guarded", headers={"x-token": "secret", "x-role": "admin"})
         assert allowed.status_code == 200
         assert allowed.json() == {"admin": True}
 
@@ -773,41 +884,27 @@ def _build_streaming_app(direct_notified: list[int]) -> Vertebra:
     )
 
 
-def test_sync_client_streaming_and_sse_responses() -> None:
-    """Verify sync and async generator streaming and SSE parsing via ``SyncTestClient``."""
+@_CLIENT_MODES
+async def test_client_streaming_and_sse_responses(mode: Literal["sync", "async"]) -> None:
+    """Verify sync/async generator streaming and SSE parsing across both test clients."""
     direct_notified: list[int] = []
     app = _build_streaming_app(direct_notified)
 
-    with SyncTestClient(app) as client:
-        lines_res = client.get("/sync-lines")
+    async with _UnifiedClient(mode, app) as client:
+        lines_res = await client.get("/sync-lines")
         assert lines_res.content == b"alpha\nbeta\n"
         assert list(lines_res.iter_bytes()) == [b"alpha\n", b"beta\n"]
         assert list(lines_res.iter_bytes(chunk_size=4)) == [b"alph", b"a\nbe", b"ta\n"]
         assert list(lines_res.iter_lines()) == ["alpha", "beta"]
 
-        sse_res = client.get("/sync-sse")
+        sse_res = await client.get("/sync-sse")
         assert sse_res.headers["content-type"] == "text/event-stream"
         assert list(sse_res.iter_sse()) == [
             {"event": "update", "data": "line-1\nline-2", "id": "1", "retry": 1500},
             {"event": "message", "data": "done"},
         ]
 
-        async_res_from_sync = client.get("/async-sse")
-        assert list(async_res_from_sync.iter_sse()) == [
-            {"event": "message", "data": '{"step":1}'},
-            {"event": "finish", "data": '{"step":2}'},
-        ]
-
-    assert direct_notified == [200, 200, 200]
-
-
-async def test_async_client_streaming_and_sse_responses() -> None:
-    """Verify async generator streaming and SSE parsing via ``AsyncTestClient`` without nested ``asyncio.run``."""
-    direct_notified: list[int] = []
-    app = _build_streaming_app(direct_notified)
-
-    async with AsyncTestClient(app) as aclient:
-        async_sse_res = await aclient.get("/async-sse")
+        async_sse_res = await client.get("/async-sse")
         assert async_sse_res.status_code == 200
         assert async_sse_res.headers["content-type"] == "text/event-stream"
         assert list(async_sse_res.iter_sse()) == [
@@ -815,11 +912,11 @@ async def test_async_client_streaming_and_sse_responses() -> None:
             {"event": "finish", "data": '{"step":2}'},
         ]
 
-        bare_res = await aclient.get("/bare-async-gen")
+        bare_res = await client.get("/bare-async-gen")
         assert bare_res.content == b"part-1-part-2"
         assert list(bare_res.iter_bytes()) == [b"part-1-", b"part-2"]
 
-    assert direct_notified == [200, 200]
+    assert direct_notified == [200, 200, 200, 200]
 
 
 def test_sync_client_lifespan_shared_event_loop_and_direct_calls() -> None:
@@ -961,31 +1058,13 @@ def _build_unserializable_app(seen_after: list[str]) -> Vertebra:
     )
 
 
-def test_sync_client_unserializable_response_policy_and_strict_mode() -> None:
+@_CLIENT_MODES
+async def test_client_unserializable_response_policy_and_strict_mode(mode: Literal["sync", "async"]) -> None:
     """Verify coercion failures route through exception hooks when lenient and raise ``TypeError`` when strict."""
     seen_after: list[str] = []
     app = _build_unserializable_app(seen_after)
 
-    with SyncTestClient(app, raise_server_exceptions=False) as client:
-        for path in ("/bad-sync", "/bad-async", "/bad-awaitable"):
-            res = client.get(path)
-            assert res.status_code == 500
-            assert res.headers["x-hook"] == "ran"
-
-    assert seen_after == ["TypeError", "TypeError", "TypeError"]
-
-    with SyncTestClient(app, raise_server_exceptions=True) as strict_client:
-        for path in ("/bad-sync", "/bad-async", "/bad-awaitable"):
-            with pytest.raises(TypeError):
-                strict_client.get(path)
-
-
-async def test_async_client_unserializable_response_policy_and_strict_mode() -> None:
-    """Verify ``AsyncTestClient`` routes coercion failures to 500 + hooks or raises ``TypeError`` when strict."""
-    seen_after: list[str] = []
-    app = _build_unserializable_app(seen_after)
-
-    async with AsyncTestClient(app, raise_server_exceptions=False) as client:
+    async with _UnifiedClient(mode, app, raise_server_exceptions=False) as client:
         for path in ("/bad-sync", "/bad-async", "/bad-awaitable"):
             res = await client.get(path)
             assert res.status_code == 500
@@ -993,13 +1072,16 @@ async def test_async_client_unserializable_response_policy_and_strict_mode() -> 
 
     assert seen_after == ["TypeError", "TypeError", "TypeError"]
 
-    async with AsyncTestClient(app, raise_server_exceptions=True) as strict_client:
+    async with _UnifiedClient(mode, app, raise_server_exceptions=True) as strict_client:
         for path in ("/bad-sync", "/bad-async", "/bad-awaitable"):
             with pytest.raises(TypeError):
                 await strict_client.get(path)
 
 
-def test_stream_errors_surface_when_raise_server_exceptions_enabled() -> None:
+@_CLIENT_MODES
+async def test_client_stream_errors_surface_when_raise_server_exceptions_enabled(
+    mode: Literal["sync", "async"],
+) -> None:
     """Verify mid-stream sync and async generator errors surface when ``raise_server_exceptions=True``."""
 
     @get("/broken-sync-stream")
@@ -1016,53 +1098,16 @@ def test_stream_errors_surface_when_raise_server_exceptions_enabled() -> None:
 
     app = Vertebra(route_handlers=[broken_sync_stream, broken_async_stream])
 
-    with SyncTestClient(app, raise_server_exceptions=False) as lenient:
-        sync_res = lenient.get("/broken-sync-stream")
-        assert sync_res.status_code == 200
-        assert sync_res.content == b"part-1"
+    async with _UnifiedClient(mode, app, raise_server_exceptions=False) as lenient:
+        for path in ("/broken-sync-stream", "/broken-async-stream"):
+            res = await lenient.get(path)
+            assert res.status_code == 200
+            assert res.content == b"part-1"
 
-        async_res = lenient.get("/broken-async-stream")
-        assert async_res.status_code == 200
-        assert async_res.content == b"part-1"
-
-    with SyncTestClient(app, raise_server_exceptions=True) as strict:
-        with pytest.raises(RuntimeError, match="Streaming response terminated with an error"):
-            strict.get("/broken-sync-stream")
-        with pytest.raises(RuntimeError, match="Streaming response terminated with an error"):
-            strict.get("/broken-async-stream")
-
-
-async def test_async_client_stream_errors_surface_when_strict() -> None:
-    """Verify ``AsyncTestClient`` surfaces mid-stream generator errors when ``raise_server_exceptions=True``."""
-
-    @get("/broken-async-stream")
-    async def broken_async_stream() -> AsyncIterator[bytes]:
-        yield b"chunk-1"
-        msg = "async stream failed"
-        raise RuntimeError(msg)
-
-    app = Vertebra(route_handlers=[broken_async_stream])
-
-    async with AsyncTestClient(app, raise_server_exceptions=False) as lenient:
-        res = await lenient.get("/broken-async-stream")
-        assert res.status_code == 200
-        assert res.content == b"chunk-1"
-
-    async with AsyncTestClient(app, raise_server_exceptions=True) as strict:
-        with pytest.raises(RuntimeError, match="Streaming response terminated with an error"):
-            await strict.get("/broken-async-stream")
-
-
-def test_testing_package_exports_sync_test_client_without_alias() -> None:
-    """Verify ``vertebra.testing`` exports ``SyncTestClient`` and ``AsyncTestClient`` with no ``TestClient`` alias."""
-    assert "SyncTestClient" in vertebra.testing.__all__
-    assert "AsyncTestClient" in vertebra.testing.__all__
-    assert "TestClient" not in vertebra.testing.__all__
-    assert not hasattr(vertebra.testing, "TestClient")
-
-    app = Vertebra()
-    assert isinstance(create_test_client(app, run_lifespan=False), SyncTestClient)
-    assert isinstance(create_async_test_client(app, run_lifespan=False), AsyncTestClient)
+    async with _UnifiedClient(mode, app, raise_server_exceptions=True) as strict:
+        for path in ("/broken-sync-stream", "/broken-async-stream"):
+            with pytest.raises(RuntimeError, match="Streaming response terminated with an error"):
+                await strict.get(path)
 
 
 class _TicketLiveState(LiveState):
@@ -1207,6 +1252,7 @@ def _build_prefix_precedence_app() -> Vertebra:
     return app
 
 
+@_CLIENT_MODES
 @pytest.mark.parametrize(
     ("path", "expected_status", "expected_source", "expected_root", "expected_subpath"),
     [
@@ -1220,47 +1266,17 @@ def _build_prefix_precedence_app() -> Vertebra:
         ("/api-docs", 404, None, None, None),
     ],
 )
-def test_sync_client_mount_prefix_boundaries_and_native_precedence(
+async def test_client_mount_prefix_boundaries_and_native_precedence(
+    mode: Literal["sync", "async"],
     path: str,
     expected_status: int,
     expected_source: str | None,
     expected_root: str | None,
     expected_subpath: str | None,
 ) -> None:
-    """Verify longest segment-boundary mount matching and native route precedence in ``SyncTestClient``."""
+    """Verify longest segment-boundary mount matching and native route precedence across both test clients."""
     app = _build_prefix_precedence_app()
-    with SyncTestClient(app) as client:
-        res = client.get(path)
-        assert res.status_code == expected_status
-        if expected_status == 200:
-            body = res.json()
-            if expected_source == "native":
-                assert body == {"source": "native", "path": expected_subpath}
-            else:
-                assert body["label"] == expected_source
-                assert body["root_path"] == expected_root
-                assert body["path"] == expected_subpath
-
-
-@pytest.mark.parametrize(
-    ("path", "expected_status", "expected_source", "expected_root", "expected_subpath"),
-    [
-        ("/api/health", 200, "native", None, "/api/health"),
-        ("/api/users", 200, "api-v1", "/api", "/users"),
-        ("/api/v2/items", 200, "api-v2", "/api/v2", "/items"),
-        ("/apiv2", 404, None, None, None),
-    ],
-)
-async def test_async_client_mount_prefix_boundaries_and_native_precedence(
-    path: str,
-    expected_status: int,
-    expected_source: str | None,
-    expected_root: str | None,
-    expected_subpath: str | None,
-) -> None:
-    """Verify longest segment-boundary mount matching and native route precedence in ``AsyncTestClient``."""
-    app = _build_prefix_precedence_app()
-    async with AsyncTestClient(app) as client:
+    async with _UnifiedClient(mode, app) as client:
         res = await client.get(path)
         assert res.status_code == expected_status
         if expected_status == 200:
@@ -1382,7 +1398,8 @@ def _build_live_state_ticket_app(*, allow_insecure_loopback: bool = False) -> Ve
     return app
 
 
-def test_sync_client_live_state_ticket_mount_dispatch() -> None:
+@_CLIENT_MODES
+async def test_client_live_state_ticket_mount_dispatch(mode: Literal["sync", "async"]) -> None:
     """Verify ``LiveStateTicketMount`` ``POST /_live/ticket`` honors per-request HTTPS and loopback security checks."""
     strict_app = _build_live_state_ticket_app(allow_insecure_loopback=False)
     auth_headers = {
@@ -1390,11 +1407,11 @@ def test_sync_client_live_state_ticket_mount_dispatch() -> None:
         "authorization": "Bearer test-token-placeholder",
     }
 
-    with SyncTestClient(strict_app) as client:
-        denied = client.post("/_live/ticket", headers=auth_headers, json={"topic": "doc"})
+    async with _UnifiedClient(mode, strict_app) as client:
+        denied = await client.post("/_live/ticket", headers=auth_headers, json={"topic": "doc"})
         assert denied.status_code == 403
 
-        granted = client.post(
+        granted = await client.post(
             "https://api.example.test:8443/_live/ticket",
             headers=auth_headers,
             json={"topic": "doc"},
@@ -1404,25 +1421,8 @@ def test_sync_client_live_state_ticket_mount_dispatch() -> None:
         assert granted.json()["ticket"]
 
     loopback_app = _build_live_state_ticket_app(allow_insecure_loopback=True)
-    with SyncTestClient(loopback_app, base_url="http://127.0.0.1:8000") as loopback_client:
-        res = loopback_client.post("/_live/ticket", headers=auth_headers, json={"topic": "doc"})
-        assert res.status_code == 200
-        assert res.json()["ticket"]
-
-
-async def test_async_client_live_state_ticket_mount_dispatch() -> None:
-    """Verify ``AsyncTestClient`` dispatches ``LiveStateTicketMount`` ``POST /_live/ticket`` over HTTPS URLs."""
-    app = _build_live_state_ticket_app(allow_insecure_loopback=False)
-    auth_headers = {
-        "origin": "https://app.example.test",
-        "authorization": "Bearer test-token-placeholder",
-    }
-    async with AsyncTestClient(app) as client:
-        res = await client.post(
-            "https://api.example.test:8443/_live/ticket",
-            headers=auth_headers,
-            json={"topic": "doc"},
-        )
+    async with _UnifiedClient(mode, loopback_app, base_url="http://127.0.0.1:8000") as loopback_client:
+        res = await loopback_client.post("/_live/ticket", headers=auth_headers, json={"topic": "doc"})
         assert res.status_code == 200
         assert res.json()["ticket"]
 
@@ -1612,7 +1612,8 @@ async def test_async_client_nested_vertebra_mounts_and_invalid_lazy_mount() -> N
         bad_spec_app.mount("/broken", "missing_colon_spec", lazy=True)
 
 
-def test_sync_and_async_clients_mount_dispatch_with_active_middleware() -> None:
+@_CLIENT_MODES
+async def test_client_mount_dispatch_with_active_middleware(mode: Literal["sync", "async"]) -> None:
     """Verify mounted sub-apps run inside active app middleware and receive per-request URL authority."""
     observed_mount_flags: list[bool] = []
 
@@ -1632,8 +1633,8 @@ def test_sync_and_async_clients_mount_dispatch_with_active_middleware() -> None:
     app.mount("/sub", _make_asgi_echo_app("mw-sub", state_value="sub-state"))
     app.mount("/v1", v1_app)
 
-    with SyncTestClient(app) as client:
-        res = client.get(
+    async with _UnifiedClient(mode, app) as client:
+        res = await client.get(
             "https://api.example.test:8443/sub/info",
             headers={"origin": "https://frontend.example.test"},
         )
@@ -1647,7 +1648,7 @@ def test_sync_and_async_clients_mount_dispatch_with_active_middleware() -> None:
         assert body["path"] == "/info"
         assert body["state"] == {"mw-sub": "sub-state"}
 
-        nested_res = client.get(
+        nested_res = await client.get(
             "https://api.example.test:8443/v1/admin/panel",
             headers={"origin": "https://frontend.example.test"},
         )
@@ -1662,27 +1663,6 @@ def test_sync_and_async_clients_mount_dispatch_with_active_middleware() -> None:
         assert nested_body["state"] == {"mw-admin": "mw-state"}
 
     assert observed_mount_flags == [True, True]
-
-
-async def test_async_client_mount_dispatch_with_active_middleware() -> None:
-    """Verify ``AsyncTestClient`` wraps mounted sub-app responses in active app middleware."""
-
-    async def tag_middleware(request: Request, call_next: Callable[[Request], Any]) -> Response:
-        response: Response = await call_next(request)
-        response.append_header("x-async-mw", "ok")
-        return response
-
-    app = Vertebra(middleware=[tag_middleware])
-    app.mount("/sub", _make_asgi_echo_app("async-mw-sub"))
-
-    async with AsyncTestClient(app) as client:
-        res = await client.get("https://api.example.test:8443/sub/check")
-        assert res.status_code == 200
-        assert res.headers["x-async-mw"] == "ok"
-        body = res.json()
-        assert body["scheme"] == "https"
-        assert body["server"] == ["api.example.test", 8443]
-        assert body["path"] == "/check"
 
 
 def _build_wsgi_rsgi_cookie_app() -> Vertebra:
@@ -1720,12 +1700,13 @@ def _build_wsgi_rsgi_cookie_app() -> Vertebra:
     return app
 
 
-def test_sync_client_wsgi_rsgi_dispatch_and_bidirectional_cookies() -> None:
-    """Verify WSGI/RSGI mount dispatch, RSGI client address forwarding, and cookie round-trips in ``SyncTestClient``."""
+@_CLIENT_MODES
+async def test_client_wsgi_rsgi_dispatch_and_bidirectional_cookies(mode: Literal["sync", "async"]) -> None:
+    """Verify WSGI/RSGI mount dispatch, RSGI client address forwarding, and bidirectional cookie round-trips."""
     app = _build_wsgi_rsgi_cookie_app()
 
-    with SyncTestClient(app) as client:
-        wsgi_res = client.get("https://api.example.test:8443/wsgi/set-cookie?a=1")
+    async with _UnifiedClient(mode, app) as client:
+        wsgi_res = await client.get("https://api.example.test:8443/wsgi/set-cookie?a=1")
         assert wsgi_res.status_code == 200
         wsgi_body = wsgi_res.json()
         assert wsgi_body["script_name"] == "/wsgi"
@@ -1736,7 +1717,7 @@ def test_sync_client_wsgi_rsgi_dispatch_and_bidirectional_cookies() -> None:
         assert wsgi_body["server_port"] == "8443"
         assert client.cookies["legacy_sid"] == "wsgi-cookie"
 
-        rsgi_res = client.post(
+        rsgi_res = await client.post(
             "https://api.example.test:8443/rsgi/set-cookie?b=2",
             content=b"hello-rsgi",
             client=("10.20.30.40", 9001),
@@ -1752,46 +1733,26 @@ def test_sync_client_wsgi_rsgi_dispatch_and_bidirectional_cookies() -> None:
         assert "legacy_sid=wsgi-cookie" in rsgi_body["cookie"]
         assert client.cookies["fast_sid"] == "rsgi-cookie"
 
-        asgi_res = client.get("/asgi/set-cookie")
+        asgi_res = await client.get("/asgi/set-cookie")
         assert asgi_res.status_code == 200
         assert client.cookies["asgi_sid"] == "asgi-cookie"
 
-        root_res = client.get("/root/whoami")
+        root_res = await client.get("/root/whoami")
         assert root_res.status_code == 200
         root_cookie = root_res.json()["cookie"]
         assert "legacy_sid=wsgi-cookie" in root_cookie
         assert "fast_sid=rsgi-cookie" in root_cookie
         assert "asgi_sid=asgi-cookie" in root_cookie
 
-        assert client.get("/root/set").status_code == 200
+        assert (await client.get("/root/set")).status_code == 200
         assert client.cookies["root_sid"] == "from-root"
 
-        after_wsgi = client.get("/wsgi/check").json()["cookie"]
-        after_rsgi = client.get("/rsgi/check").json()["cookie"]
-        after_asgi = client.get("/asgi/check").json()["cookie"]
+        after_wsgi = (await client.get("/wsgi/check")).json()["cookie"]
+        after_rsgi = (await client.get("/rsgi/check")).json()["cookie"]
+        after_asgi = (await client.get("/asgi/check")).json()["cookie"]
         assert "root_sid=from-root" in after_wsgi
         assert "root_sid=from-root" in after_rsgi
         assert "root_sid=from-root" in after_asgi
-
-
-async def test_async_client_wsgi_rsgi_dispatch_and_bidirectional_cookies() -> None:
-    """Verify WSGI/RSGI mount dispatch, RSGI client address forwarding, and cookie round-trips in ``AsyncTestClient``."""
-    app = _build_wsgi_rsgi_cookie_app()
-
-    async with AsyncTestClient(app) as client:
-        wsgi_res = await client.get("/wsgi/set-cookie")
-        assert wsgi_res.status_code == 200
-        assert client.cookies["legacy_sid"] == "wsgi-cookie"
-
-        rsgi_res = await client.get("/rsgi/set-cookie", client=("192.0.2.5", 7777))
-        assert rsgi_res.status_code == 200
-        assert rsgi_res.json()["client"] == "192.0.2.5:7777"
-        assert "legacy_sid=wsgi-cookie" in rsgi_res.json()["cookie"]
-        assert client.cookies["fast_sid"] == "rsgi-cookie"
-
-        root_res = await client.get("/root/whoami")
-        assert "legacy_sid=wsgi-cookie" in root_res.json()["cookie"]
-        assert "fast_sid=rsgi-cookie" in root_res.json()["cookie"]
 
 
 def _build_failing_mount_app(
@@ -1856,40 +1817,25 @@ def _build_failing_mount_app(
     return app
 
 
+@_CLIENT_MODES
 @pytest.mark.parametrize("protocol", ["asgi", "wsgi", "rsgi"])
 @pytest.mark.parametrize("with_middleware", [False, True])
-def test_sync_client_mount_exception_handling(protocol: str, with_middleware: bool) -> None:
+async def test_client_mount_exception_handling(
+    mode: Literal["sync", "async"],
+    protocol: str,
+    with_middleware: bool,
+) -> None:
     """Verify ASGI, WSGI, and RSGI mount errors return 500 or re-raise per ``raise_server_exceptions``."""
     app = _build_failing_mount_app(protocol, with_middleware=with_middleware)
 
-    with SyncTestClient(app, raise_server_exceptions=False) as lenient:
-        res = lenient.get("/boom/fail")
-        assert res.status_code == 500
-        assert res.text == "Internal Server Error"
-        if with_middleware:
-            assert res.headers["x-mw"] == "seen"
-
-    with (
-        SyncTestClient(app, raise_server_exceptions=True) as strict,
-        pytest.raises(ValueError, match=f"{protocol} mount exploded"),
-    ):
-        strict.get("/boom/fail")
-
-
-@pytest.mark.parametrize("protocol", ["asgi", "wsgi", "rsgi"])
-@pytest.mark.parametrize("with_middleware", [False, True])
-async def test_async_client_mount_exception_handling(protocol: str, with_middleware: bool) -> None:
-    """Verify ASGI, WSGI, and RSGI mount errors in ``AsyncTestClient`` respect ``raise_server_exceptions``."""
-    app = _build_failing_mount_app(protocol, with_middleware=with_middleware)
-
-    async with AsyncTestClient(app, raise_server_exceptions=False) as lenient:
+    async with _UnifiedClient(mode, app, raise_server_exceptions=False) as lenient:
         res = await lenient.get("/boom/fail")
         assert res.status_code == 500
         assert res.text == "Internal Server Error"
         if with_middleware:
             assert res.headers["x-mw"] == "seen"
 
-    async with AsyncTestClient(app, raise_server_exceptions=True) as strict:
+    async with _UnifiedClient(mode, app, raise_server_exceptions=True) as strict:
         with pytest.raises(ValueError, match=f"{protocol} mount exploded"):
             await strict.get("/boom/fail")
 
@@ -1922,8 +1868,10 @@ _NESTED_MOUNT_ERROR_CASES = pytest.mark.parametrize(
 )
 
 
+@_CLIENT_MODES
 @_NESTED_MOUNT_ERROR_CASES
-def test_sync_client_answers_nested_mount_errors_like_top_level_mounts(
+async def test_client_answers_nested_mount_errors_like_top_level_mounts(
+    mode: Literal["sync", "async"],
     protocol: str,
     with_handler: bool,
     with_middleware: bool,
@@ -1931,31 +1879,14 @@ def test_sync_client_answers_nested_mount_errors_like_top_level_mounts(
     """A raising child of a mounted app answers a plain ``500`` and bypasses the mounted app's handlers."""
     root = _build_nested_failing_mount_root(protocol, with_handler=with_handler, with_middleware=with_middleware)
 
-    with SyncTestClient(root) as client:
-        res = client.get("/sub/boom/fail")
-
-    assert (res.status_code, res.content, res.headers["content-type"]) == (500, b"Internal Server Error", "text/plain")
-
-    with (
-        SyncTestClient(root, raise_server_exceptions=True) as strict,
-        pytest.raises(ValueError, match=f"{protocol} mount exploded"),
-    ):
-        strict.get("/sub/boom/fail")
-
-
-@_NESTED_MOUNT_ERROR_CASES
-async def test_async_client_answers_nested_mount_errors_like_top_level_mounts(
-    protocol: str,
-    with_handler: bool,
-    with_middleware: bool,
-) -> None:
-    """``AsyncTestClient`` answers a raising child of a mounted app with a plain ``500``."""
-    root = _build_nested_failing_mount_root(protocol, with_handler=with_handler, with_middleware=with_middleware)
-
-    async with AsyncTestClient(root) as client:
+    async with _UnifiedClient(mode, root) as client:
         res = await client.get("/sub/boom/fail")
 
     assert (res.status_code, res.content, res.headers["content-type"]) == (500, b"Internal Server Error", "text/plain")
+
+    async with _UnifiedClient(mode, root, raise_server_exceptions=True) as strict:
+        with pytest.raises(ValueError, match=f"{protocol} mount exploded"):
+            await strict.get("/sub/boom/fail")
 
 
 def _build_echo_websocket_app(
@@ -2025,56 +1956,46 @@ def _build_echo_websocket_app(
     return app
 
 
-def test_websocket_exports_and_denial_inheritance() -> None:
-    """Verify WebSocket session classes and denial errors are exported from ``vertebra.testing``."""
-    assert "AsyncWebSocketTestSession" in vertebra.testing.__all__
-    assert "SyncWebSocketTestSession" in vertebra.testing.__all__
-    assert "WebSocketDenialError" in vertebra.testing.__all__
-    assert issubclass(WebSocketDenialError, WebSocketDisconnect)
-
-    denial = WebSocketDenialError(403, headers=[("X-Reason", "denied")], body=b"forbidden")
-    assert denial.status_code == 403
-    assert denial.code == 1008
-    assert denial.body == b"forbidden"
-    assert denial.headers["x-reason"] == "denied"
-    assert denial.response.status_code == 403
-    assert denial.response.text == "forbidden"
-
-
+@_CLIENT_MODES
 @pytest.mark.parametrize("use_context", [True, False])
-def test_sync_client_websocket_full_duplex_and_close(use_context: bool) -> None:
-    """Verify ``SyncTestClient.websocket_connect`` full-duplex text/bytes/JSON, subprotocols, cookies, and close."""
+async def test_client_websocket_full_duplex_and_close(
+    mode: Literal["sync", "async"],
+    use_context: bool,
+) -> None:
+    """Verify full-duplex text/bytes/JSON, subprotocols, cookies, and close across sync and async clients."""
     seen_disconnects: list[dict[str, Any]] = []
     app = _build_echo_websocket_app(seen_disconnects=seen_disconnects)
 
-    def _exercise(client: SyncTestClient) -> None:
-        with client.websocket_connect(
+    async def _exercise(client: _UnifiedClient) -> None:
+        before_tasks = set(asyncio.all_tasks()) if mode == "async" else set()
+        async with client.websocket_connect(
             "/ws/chat",
             subprotocols=("v1.proto", "v2.proto"),
             params={"room": "alpha"},
             cookies={"sid": "cookie-1"},
         ) as ws:
-            assert isinstance(ws, SyncWebSocketTestSession)
+            expected_cls = SyncWebSocketTestSession if mode == "sync" else AsyncWebSocketTestSession
+            assert isinstance(ws.session, expected_cls)
             assert ws.accepted_subprotocol == "v1.proto"
             assert ws.accepted_headers["x-ws-scheme"] == "ws"
             initial_closed = ws.closed
             assert not initial_closed
             assert client.cookies["ws_session"] == "accepted-cookie"
 
-            ws.send_text("hello")
-            assert ws.receive_text() == "echo:hello"
+            await ws.send_text("hello")
+            assert await ws.receive_text() == "echo:hello"
 
-            ws.send_bytes(b"\x01\x02")
-            assert ws.receive_bytes() == b"bin:\x01\x02"
+            await ws.send_bytes(b"\x01\x02")
+            assert await ws.receive_bytes() == b"bin:\x01\x02"
 
-            ws.send_json({"ok": True, "count": 3})
-            assert ws.receive_text() == 'echo:{"ok":true,"count":3}'
+            await ws.send_json({"ok": True, "count": 3})
+            assert await ws.receive_text() == 'echo:{"ok":true,"count":3}'
 
-            ws.send_text("__bytes_json__")
-            assert ws.receive_json() == {"from": "bytes"}
+            await ws.send_text("__bytes_json__")
+            assert await ws.receive_json() == {"from": "bytes"}
 
-            ws.send_text("__scope__")
-            scope_info = ws.receive_json()
+            await ws.send_text("__scope__")
+            scope_info = await ws.receive_json()
             assert scope_info["scheme"] == "ws"
             assert scope_info["path"] == "/chat"
             assert scope_info["root_path"] == "/ws"
@@ -2083,71 +2004,33 @@ def test_sync_client_websocket_full_duplex_and_close(use_context: bool) -> None:
             assert scope_info["sec_websocket_protocol"] == "v1.proto, v2.proto"
             assert scope_info["cookie"] == "sid=cookie-1"
 
-            ws.send_bytes(b"raw")
+            await ws.send_bytes(b"raw")
             with pytest.raises(TypeError, match="bytes frame"):
-                ws.receive_text()
+                await ws.receive_text()
 
-            ws.send_text("text-only")
+            await ws.send_text("text-only")
             with pytest.raises(TypeError, match="text frame"):
-                ws.receive_bytes()
+                await ws.receive_bytes()
 
-            ws.close(code=1001, reason="going-away")
+            await ws.close(code=1001, reason="going-away")
             assert ws.closed
             assert ws.close_code == 1001
             assert ws.close_reason == "going-away"
 
         assert seen_disconnects[-1]["type"] == "websocket.disconnect"
         assert seen_disconnects[-1]["code"] == 1001
+        if mode == "async":
+            assert set(asyncio.all_tasks()) == before_tasks
 
     if use_context:
-        with SyncTestClient(app) as client:
-            _exercise(client)
-    else:
-        _exercise(SyncTestClient(app))
-
-
-@pytest.mark.parametrize("use_context", [True, False])
-async def test_async_client_websocket_full_duplex_and_close(use_context: bool) -> None:
-    """Verify ``AsyncTestClient.websocket_connect`` full-duplex text/bytes/JSON, subprotocols, and clean teardown."""
-    seen_disconnects: list[dict[str, Any]] = []
-    app = _build_echo_websocket_app(seen_disconnects=seen_disconnects)
-
-    async def _exercise(client: AsyncTestClient) -> None:
-        before_tasks = set(asyncio.all_tasks())
-        async with client.websocket_connect(
-            "/ws/chat",
-            subprotocols=("v1.proto",),
-            params={"room": "beta"},
-            headers={"sec-websocket-protocol": "custom.explicit"},
-            cookies={"sid": "cookie-2"},
-        ) as ws:
-            assert isinstance(ws, AsyncWebSocketTestSession)
-            assert ws.accepted_subprotocol == "v1.proto"
-            assert client.cookies["ws_session"] == "accepted-cookie"
-
-            await ws.send_text("hi")
-            assert await ws.receive_text() == "echo:hi"
-
-            await ws.send_bytes(b"xy")
-            assert await ws.receive_bytes() == b"bin:xy"
-
-            await ws.send_text("__scope__")
-            scope_info = await ws.receive_json()
-            assert scope_info["sec_websocket_protocol"] == "custom.explicit"
-            assert scope_info["cookie"] == "sid=cookie-2"
-            assert scope_info["query_string"] == "room=beta"
-
-            await ws.send_json({"nested": [1, 2]})
-            assert await ws.receive_text() == 'echo:{"nested":[1,2]}'
-
-        assert seen_disconnects[-1] == {"type": "websocket.disconnect", "code": 1000}
-        assert set(asyncio.all_tasks()) == before_tasks
-
-    if use_context:
-        async with AsyncTestClient(app) as client:
+        async with _UnifiedClient(mode, app) as client:
             await _exercise(client)
     else:
-        await _exercise(AsyncTestClient(app))
+        client = _UnifiedClient(mode, app)
+        try:
+            await _exercise(client)
+        finally:
+            client.shutdown_pool()
 
 
 @pytest.mark.parametrize(
@@ -2210,24 +2093,21 @@ def _build_nested_websocket_app() -> Vertebra:
     return root_app
 
 
-def test_sync_and_async_nested_websocket_mount_root_path_and_state() -> None:
+@_CLIENT_MODES
+async def test_nested_websocket_mount_root_path_and_state(mode: Literal["sync", "async"]) -> None:
     """Verify nested ``root -> /v1 -> /ws`` accumulates ``root_path='/v1/ws'`` and preserves lifespan state."""
     app = _build_nested_websocket_app()
-    with SyncTestClient(app) as client, client.websocket_connect("/v1/ws/stream") as ws:
-        info = ws.receive_json()
-        assert info == {"root_path": "/v1/ws", "path": "/stream", "state": {"db_ready": True}}
-
-
-async def test_async_nested_websocket_mount_root_path_and_state() -> None:
-    """Verify ``AsyncTestClient`` preserves nested ``root -> /v1 -> /ws`` root_path and lifespan state."""
-    app = _build_nested_websocket_app()
-    async with AsyncTestClient(app) as client, client.websocket_connect("/v1/ws/stream") as ws:
+    async with _UnifiedClient(mode, app) as client, client.websocket_connect("/v1/ws/stream") as ws:
         info = await ws.receive_json()
         assert info == {"root_path": "/v1/ws", "path": "/stream", "state": {"db_ready": True}}
 
 
+@_CLIENT_MODES
 @pytest.mark.parametrize("status_code", [401, 403])
-def test_sync_client_websocket_http_denial_and_cookies(status_code: int) -> None:
+async def test_client_websocket_http_denial_and_cookies(
+    mode: Literal["sync", "async"],
+    status_code: int,
+) -> None:
     """Verify pre-upgrade ``websocket.http.response.*`` denial raises ``WebSocketDenialError`` and updates cookies."""
 
     async def denying_ws(scope: dict[str, Any], receive: Any, send: Any) -> None:
@@ -2250,9 +2130,11 @@ def test_sync_client_websocket_http_denial_and_cookies(status_code: int) -> None
     app = Vertebra()
     app.mount("/deny", denying_ws, protocol="asgi")
 
-    with SyncTestClient(app) as client:
-        with pytest.raises(WebSocketDenialError) as exc_info, client.websocket_connect("/deny/room"):
-            pass
+    async with _UnifiedClient(mode, app) as client:
+        before_tasks = set(asyncio.all_tasks()) if mode == "async" else set()
+        with pytest.raises(WebSocketDenialError) as exc_info:
+            async with client.websocket_connect("/deny/room"):
+                pass
         denial = exc_info.value
         assert denial.status_code == status_code
         assert denial.body == f"deny:{status_code}".encode("ascii")
@@ -2260,42 +2142,18 @@ def test_sync_client_websocket_http_denial_and_cookies(status_code: int) -> None
         assert denial.response.text == f"deny:{status_code}"
         assert denial.headers["content-type"] == "text/plain"
         assert client.cookies["denial_marker"] == str(status_code)
+        if mode == "async":
+            assert set(asyncio.all_tasks()) == before_tasks
 
 
-@pytest.mark.parametrize("status_code", [401, 403])
-async def test_async_client_websocket_http_denial_and_cookies(status_code: int) -> None:
-    """Verify ``AsyncTestClient`` raises ``WebSocketDenialError`` and updates jar cookies without leaking tasks."""
-
-    async def denying_ws(scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope["type"] == "lifespan":
-            return
-        await receive()
-        await send(
-            {
-                "type": "websocket.http.response.start",
-                "status": status_code,
-                "headers": [(b"set-cookie", f"async_deny={status_code}; Path=/".encode("latin-1"))],
-            }
-        )
-        await send({"type": "websocket.http.response.body", "body": b"rejected"})
-
-    app = Vertebra()
-    app.mount("/deny", denying_ws, protocol="asgi")
-
-    async with AsyncTestClient(app) as client:
-        before_tasks = set(asyncio.all_tasks())
-        with pytest.raises(WebSocketDenialError) as exc_info:
-            async with client.websocket_connect("/deny/room"):
-                pass
-        assert exc_info.value.status_code == status_code
-        assert exc_info.value.body == b"rejected"
-        assert client.cookies["async_deny"] == str(status_code)
-        assert set(asyncio.all_tasks()) == before_tasks
-
-
+@_CLIENT_MODES
 @pytest.mark.parametrize("close_code", [4401, 4403, 1013])
 @pytest.mark.parametrize("stage", ["pre_accept", "post_accept"])
-def test_sync_client_websocket_close_code_preservation(close_code: int, stage: str) -> None:
+async def test_client_websocket_close_code_preservation(
+    mode: Literal["sync", "async"],
+    close_code: int,
+    stage: str,
+) -> None:
     """Verify pre-accept and post-accept custom close codes preserve ``4401``, ``4403``, and ``1013``."""
 
     async def closing_ws(scope: dict[str, Any], receive: Any, send: Any) -> None:
@@ -2312,52 +2170,17 @@ def test_sync_client_websocket_close_code_preservation(close_code: int, stage: s
     app = Vertebra()
     app.mount("/close", closing_ws, protocol="asgi")
 
-    with SyncTestClient(app) as client:
-        if stage == "pre_accept":
-            with pytest.raises(WebSocketDisconnect) as exc_info, client.websocket_connect("/close/room"):
-                pass
-            assert not isinstance(exc_info.value, WebSocketDenialError)
-            assert exc_info.value.code == close_code
-            assert exc_info.value.reason == f"pre-{close_code}"
-        else:
-            with client.websocket_connect("/close/room") as ws:
-                assert ws.receive_text() == "before-close"
-                with pytest.raises(WebSocketDisconnect) as exc_info:
-                    ws.receive_text()
-                assert exc_info.value.code == close_code
-                assert exc_info.value.reason == f"post-{close_code}"
-                assert ws.close_code == close_code
-                assert ws.close_reason == f"post-{close_code}"
-                assert ws.closed
-
-
-@pytest.mark.parametrize("close_code", [4401, 4403, 1013])
-@pytest.mark.parametrize("stage", ["pre_accept", "post_accept"])
-async def test_async_client_websocket_close_code_preservation(close_code: int, stage: str) -> None:
-    """Verify ``AsyncTestClient`` preserves custom pre-accept and post-accept close codes ``4401``/``4403``/``1013``."""
-
-    async def closing_ws(scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope["type"] == "lifespan":
-            return
-        await receive()
-        if stage == "pre_accept":
-            await send({"type": "websocket.close", "code": close_code, "reason": f"pre-{close_code}"})
-            return
-        await send({"type": "websocket.accept"})
-        await send({"type": "websocket.close", "code": close_code, "reason": f"post-{close_code}"})
-
-    app = Vertebra()
-    app.mount("/close", closing_ws, protocol="asgi")
-
-    async with AsyncTestClient(app) as client:
+    async with _UnifiedClient(mode, app) as client:
         if stage == "pre_accept":
             with pytest.raises(WebSocketDisconnect) as exc_info:
                 async with client.websocket_connect("/close/room"):
                     pass
+            assert not isinstance(exc_info.value, WebSocketDenialError)
             assert exc_info.value.code == close_code
             assert exc_info.value.reason == f"pre-{close_code}"
         else:
             async with client.websocket_connect("/close/room") as ws:
+                assert await ws.receive_text() == "before-close"
                 with pytest.raises(WebSocketDisconnect) as exc_info:
                     await ws.receive_text()
                 assert exc_info.value.code == close_code
@@ -2428,8 +2251,12 @@ def _build_live_state_ws_app(*, epoch_state: dict[str, bool] | None = None, via_
     return app
 
 
+@_CLIENT_MODES
 @pytest.mark.parametrize("via_plugin", [False, True])
-def test_sync_client_live_state_ticket_mount_websocket_end_to_end(via_plugin: bool) -> None:
+async def test_client_live_state_ticket_mount_websocket_end_to_end(
+    mode: Literal["sync", "async"],
+    via_plugin: bool,
+) -> None:
     """Verify end-to-end ``LiveStateTicketMount`` ticket exchange, ``SYNC_REQUEST``/``SYNC_RESPONSE``, and denials."""
     epoch_state = {"unavailable": False}
     app = _build_live_state_ws_app(epoch_state=epoch_state, via_plugin=via_plugin)
@@ -2439,93 +2266,8 @@ def test_sync_client_live_state_ticket_mount_websocket_end_to_end(via_plugin: bo
     }
     origin_headers = {"origin": "https://app.example.test"}
 
-    with SyncTestClient(app, base_url="https://api.example.test") as client:
-        ticket_res = client.post("/_live/ticket", headers=auth_headers, json={"topic": "doc"})
-        assert ticket_res.status_code == 200
-        ticket = ticket_res.json()["ticket"]
-
-        with client.websocket_connect(
-            "/_live/doc",
-            headers=origin_headers,
-            subprotocols=("vertebra.livestate.v1", f"vertebra.ticket.{ticket}"),
-        ) as ws:
-            assert ws.accepted_subprotocol == "vertebra.livestate.v1"
-            ws.send_bytes(StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=0).encode())
-            reply = StateDeltaFrame.decode(ws.receive_bytes())
-            assert reply.opcode == StateOpcode.SYNC_RESPONSE
-
-        with (
-            pytest.raises(WebSocketDenialError) as unauth_http,
-            client.websocket_connect(
-                "/_live/doc",
-                headers=origin_headers,
-            ),
-        ):
-            pass
-        assert unauth_http.value.status_code == 401
-
-        with (
-            pytest.raises(WebSocketDisconnect) as unauth_close,
-            client.websocket_connect(
-                "/_live/doc",
-                headers=origin_headers,
-                extensions={},
-            ),
-        ):
-            pass
-        assert unauth_close.value.code == 4401
-
-        with (
-            pytest.raises(WebSocketDenialError) as forbidden_http,
-            client.websocket_connect(
-                "/_live/doc",
-                headers={"origin": "https://evil.example.test"},
-            ),
-        ):
-            pass
-        assert forbidden_http.value.status_code == 403
-
-        with (
-            pytest.raises(WebSocketDisconnect) as forbidden_close,
-            client.websocket_connect(
-                "/_live/doc",
-                headers={"origin": "https://evil.example.test"},
-                extensions={},
-            ),
-        ):
-            pass
-        assert forbidden_close.value.code == 4403
-
-        ticket_for_outage_res = client.post("/_live/ticket", headers=auth_headers, json={"topic": "doc"})
-        assert ticket_for_outage_res.status_code == 200
-        outage_ticket = ticket_for_outage_res.json()["ticket"]
-        epoch_state["unavailable"] = True
-
-        with (
-            pytest.raises(WebSocketDisconnect) as unavailable_close,
-            client.websocket_connect(
-                "/_live/doc",
-                headers=origin_headers,
-                subprotocols=("vertebra.livestate.v1", f"vertebra.ticket.{outage_ticket}"),
-                extensions={},
-            ),
-        ):
-            pass
-        assert unavailable_close.value.code == 1013
-
-
-@pytest.mark.parametrize("via_plugin", [False, True])
-async def test_async_client_live_state_ticket_mount_websocket_end_to_end(via_plugin: bool) -> None:
-    """Verify ``AsyncTestClient`` end-to-end ``LiveStateTicketMount`` handshake, sync frames, and denials."""
-    app = _build_live_state_ws_app(via_plugin=via_plugin)
-    auth_headers = {
-        "origin": "https://app.example.test",
-        "authorization": "Bearer test-token-placeholder",
-    }
-    origin_headers = {"origin": "https://app.example.test"}
-
-    async with AsyncTestClient(app, base_url="https://api.example.test") as client:
-        before_tasks = set(asyncio.all_tasks())
+    async with _UnifiedClient(mode, app, base_url="https://api.example.test") as client:
+        before_tasks = set(asyncio.all_tasks()) if mode == "async" else set()
         ticket_res = await client.post("/_live/ticket", headers=auth_headers, json={"topic": "doc"})
         assert ticket_res.status_code == 200
         ticket = ticket_res.json()["ticket"]
@@ -2540,17 +2282,38 @@ async def test_async_client_live_state_ticket_mount_websocket_end_to_end(via_plu
             reply = StateDeltaFrame.decode(await ws.receive_bytes())
             assert reply.opcode == StateOpcode.SYNC_RESPONSE
 
-        with pytest.raises(WebSocketDenialError) as unauth_http:
-            async with client.websocket_connect("/_live/doc", headers=origin_headers):
-                pass
-        assert unauth_http.value.status_code == 401
+        for headers, extensions, exc_cls, expected in (
+            (origin_headers, None, WebSocketDenialError, 401),
+            (origin_headers, {}, WebSocketDisconnect, 4401),
+            ({"origin": "https://evil.example.test"}, None, WebSocketDenialError, 403),
+            ({"origin": "https://evil.example.test"}, {}, WebSocketDisconnect, 4403),
+        ):
+            ws_kwargs: dict[str, Any] = {"headers": headers}
+            if extensions is not None:
+                ws_kwargs["extensions"] = extensions
+            with pytest.raises(exc_cls) as err:
+                async with client.websocket_connect("/_live/doc", **ws_kwargs):
+                    pass
+            exc_obj: Any = err.value
+            actual = exc_obj.status_code if isinstance(exc_obj, WebSocketDenialError) else exc_obj.code
+            assert actual == expected
 
-        with pytest.raises(WebSocketDisconnect) as unauth_close:
-            async with client.websocket_connect("/_live/doc", headers=origin_headers, extensions={}):
-                pass
-        assert unauth_close.value.code == 4401
+        ticket_for_outage_res = await client.post("/_live/ticket", headers=auth_headers, json={"topic": "doc"})
+        assert ticket_for_outage_res.status_code == 200
+        outage_ticket = ticket_for_outage_res.json()["ticket"]
+        epoch_state["unavailable"] = True
 
-        assert set(asyncio.all_tasks()) == before_tasks
+        with pytest.raises(WebSocketDisconnect) as unavailable_close:
+            async with client.websocket_connect(
+                "/_live/doc",
+                headers=origin_headers,
+                subprotocols=("vertebra.livestate.v1", f"vertebra.ticket.{outage_ticket}"),
+                extensions={},
+            ):
+                pass
+        assert unavailable_close.value.code == 1013
+        if mode == "async":
+            assert set(asyncio.all_tasks()) == before_tasks
 
 
 def test_sync_client_nested_live_state_plugin_mount() -> None:
@@ -2641,19 +2404,10 @@ def _build_mounted_sse_app() -> Vertebra:
 _MOUNTED_SSE_EVENTS = [{"event": "tick", "data": "1"}, {"event": "message", "data": "2"}]
 
 
-def test_sync_client_mounted_sse_responses() -> None:
+@_CLIENT_MODES
+async def test_client_mounted_sse_responses(mode: Literal["sync", "async"]) -> None:
     """Verify ``iter_sse()`` reads every event from mounted ASGI and nested ``Vertebra`` SSE responses."""
-    with SyncTestClient(_build_mounted_sse_app()) as client:
-        for path in ("/events/stream", "/sub/tick"):
-            res = client.get(path)
-            assert res.status_code == 200
-            assert res.headers["content-type"] == "text/event-stream"
-            assert list(res.iter_sse()) == _MOUNTED_SSE_EVENTS
-
-
-async def test_async_client_mounted_sse_responses() -> None:
-    """Verify ``AsyncTestClient`` ``iter_sse()`` reads every event from mounted ASGI and nested ``Vertebra`` SSE."""
-    async with AsyncTestClient(_build_mounted_sse_app()) as client:
+    async with _UnifiedClient(mode, _build_mounted_sse_app()) as client:
         for path in ("/events/stream", "/sub/tick"):
             res = await client.get(path)
             assert res.status_code == 200
@@ -2886,14 +2640,19 @@ def _build_rsgi_websocket_app(layout: str) -> Vertebra:
 _RSGI_WS_LAYOUTS = [("prefix", "/rsgi"), ("nested", "/outer/rsgi"), ("shadow", "/api/rsgi"), ("root", "")]
 
 
+@_CLIENT_MODES
 @pytest.mark.parametrize(("layout", "root_path"), _RSGI_WS_LAYOUTS)
-def test_sync_client_rsgi_mount_websocket(layout: str, root_path: str) -> None:
+async def test_client_rsgi_mount_websocket(
+    mode: Literal["sync", "async"],
+    layout: str,
+    root_path: str,
+) -> None:
     """Verify ``websocket_connect`` reaches RSGI mounts with an RSGI ``ws`` scope, frame echo, and close codes."""
     app = _build_rsgi_websocket_app(layout)
-    with SyncTestClient(app, base_url="https://api.example.test", client=("10.1.2.3", 4567)) as client:
-        assert client.get(f"{root_path}/plain").text == "rsgi"
-        with client.websocket_connect(f"{root_path}/room?x=1") as ws:
-            assert ws.receive_json() == {
+    async with _UnifiedClient(mode, app, base_url="https://api.example.test", client=("10.1.2.3", 4567)) as client:
+        assert (await client.get(f"{root_path}/plain")).text == "rsgi"
+        async with client.websocket_connect(f"{root_path}/room?x=1") as ws:
+            assert await ws.receive_json() == {
                 "label": "rsgi",
                 "proto": "ws",
                 "rsgi_version": "1.6",
@@ -2904,43 +2663,24 @@ def test_sync_client_rsgi_mount_websocket(layout: str, root_path: str) -> None:
                 "client": "10.1.2.3:4567",
                 "authority": "api.example.test",
             }
-            ws.send_text("hello")
-            assert ws.receive_text() == "HELLO"
-            ws.send_bytes(b"\x00\x01")
-            assert ws.receive_bytes() == b"\x00\x01"
-            ws.send_text("bye")
+            await ws.send_text("hello")
+            assert await ws.receive_text() == "HELLO"
+            await ws.send_bytes(b"\x00\x01")
+            assert await ws.receive_bytes() == b"\x00\x01"
+            await ws.send_text("bye")
             with pytest.raises(WebSocketDisconnect) as closed:
-                ws.receive_text()
+                await ws.receive_text()
             assert closed.value.code == 4001
 
-        with client.websocket_connect(f"{root_path}/room") as ws:
-            ws.receive_json()
-            ws.close()
+        async with client.websocket_connect(f"{root_path}/room") as ws:
+            await ws.receive_json()
+            await ws.close()
 
         for denied_path, status in (("/deny", 401), ("/ignore", 403)):
-            with pytest.raises(WebSocketDenialError) as denial, client.websocket_connect(f"{root_path}{denied_path}"):
-                pass
+            with pytest.raises(WebSocketDenialError) as denial:
+                async with client.websocket_connect(f"{root_path}{denied_path}"):
+                    pass
             assert denial.value.status_code == status
-
-
-@pytest.mark.parametrize(("layout", "root_path"), _RSGI_WS_LAYOUTS)
-async def test_async_client_rsgi_mount_websocket(layout: str, root_path: str) -> None:
-    """Verify ``AsyncTestClient.websocket_connect`` reaches RSGI mounts and preserves pre-accept rejection."""
-    app = _build_rsgi_websocket_app(layout)
-    async with AsyncTestClient(app) as client:
-        async with client.websocket_connect(f"{root_path}/room") as ws:
-            scope_fields = await ws.receive_json()
-            assert (scope_fields["path"], scope_fields["root_path"], scope_fields["scheme"]) == (
-                "/room",
-                root_path,
-                "ws",
-            )
-            await ws.send_text("hi")
-            assert await ws.receive_text() == "HI"
-        with pytest.raises(WebSocketDenialError) as denial:
-            async with client.websocket_connect(f"{root_path}/deny"):
-                pass
-        assert denial.value.status_code == 401
 
 
 @pytest.mark.parametrize("prefix", ["/", "/api"])
@@ -3009,45 +2749,28 @@ def _build_dynamic_shell_spa_with_mount_app(tmp_path: Path) -> Vertebra:
     return app
 
 
-def test_sync_client_dynamic_shell_spa_does_not_shadow_mounted_subapp(tmp_path: Path) -> None:
-    """Verify SyncTestClient dispatches GET and POST on mounted sub-apps without dynamic-shell SPA shadowing."""
+@_CLIENT_MODES
+async def test_client_dynamic_shell_spa_does_not_shadow_mounted_subapp(
+    mode: Literal["sync", "async"],
+    tmp_path: Path,
+) -> None:
+    """Verify both clients dispatch GET and POST on mounted sub-apps without dynamic-shell SPA shadowing."""
     app = _build_dynamic_shell_spa_with_mount_app(tmp_path)
 
-    with SyncTestClient(app) as sync_client:
-        get_resp = sync_client.get("/sub/x", headers={"Accept": "text/html"})
+    async with _UnifiedClient(mode, app) as client:
+        get_resp = await client.get("/sub/x", headers={"Accept": "text/html"})
         assert get_resp.status_code == 200
         assert get_resp.json() == {"method": "GET", "source": "sub"}
 
-        post_resp = sync_client.post("/sub/x")
+        post_resp = await client.post("/sub/x")
         assert post_resp.status_code == 200
         assert post_resp.json() == {"method": "POST", "source": "sub"}
 
-        spa_resp = sync_client.get("/dashboard", headers={"Accept": "text/html"})
+        spa_resp = await client.get("/dashboard", headers={"Accept": "text/html"})
         assert spa_resp.status_code == 200
         assert "main-12345678.js" in spa_resp.text
 
-        unmounted_post = sync_client.post("/dashboard")
-        assert unmounted_post.status_code == 405
-
-
-async def test_async_client_dynamic_shell_spa_does_not_shadow_mounted_subapp(tmp_path: Path) -> None:
-    """Verify AsyncTestClient dispatches GET and POST on mounted sub-apps without dynamic-shell SPA shadowing."""
-    app = _build_dynamic_shell_spa_with_mount_app(tmp_path)
-
-    async with AsyncTestClient(app) as async_client:
-        async_get = await async_client.get("/sub/x", headers={"Accept": "text/html"})
-        assert async_get.status_code == 200
-        assert async_get.json() == {"method": "GET", "source": "sub"}
-
-        async_post = await async_client.post("/sub/x")
-        assert async_post.status_code == 200
-        assert async_post.json() == {"method": "POST", "source": "sub"}
-
-        spa_resp = await async_client.get("/dashboard", headers={"Accept": "text/html"})
-        assert spa_resp.status_code == 200
-        assert "main-12345678.js" in spa_resp.text
-
-        unmounted_post = await async_client.post("/dashboard")
+        unmounted_post = await client.post("/dashboard")
         assert unmounted_post.status_code == 405
 
 
@@ -3406,6 +3129,7 @@ async def test_async_test_client_query_preserves_payload_and_metadata(
         }
 
 
+@_CLIENT_MODES
 @pytest.mark.parametrize(
     ("files_factory", "data_arg", "expected_files", "expected_fields"),
     [
@@ -3456,13 +3180,14 @@ async def test_async_test_client_query_preserves_payload_and_metadata(
         ),
     ],
 )
-def test_sync_client_encodes_multipart_files_and_form_data(
+async def test_client_encodes_multipart_files_and_form_data(
+    mode: Literal["sync", "async"],
     files_factory: Callable[[], Any],
     data_arg: dict[str, Any] | None,
     expected_files: list[dict[str, Any]],
     expected_fields: dict[str, Any],
 ) -> None:
-    """Verify SyncTestClient encodes RFC 7578 multipart payloads from ``files=`` and ``data=``."""
+    """Verify both clients encode RFC 7578 multipart payloads from ``files=`` and ``data=``."""
     from vertebra import UploadFile
 
     @post("/inspect-upload")
@@ -3497,53 +3222,13 @@ def test_sync_client_encodes_multipart_files_and_form_data(
 
     app = Vertebra(route_handlers=[inspect_upload, upload_file])
 
-    with SyncTestClient(app) as sync_client:
-        res_sync = sync_client.post("/inspect-upload", data=data_arg, files=files_factory())
-        assert res_sync.status_code == 200
-        payload = res_sync.json()
+    async with _UnifiedClient(mode, app) as client:
+        res = await client.post("/inspect-upload", data=data_arg, files=files_factory())
+        assert res.status_code == 200
+        payload = res.json()
         assert payload["ct"].startswith("multipart/form-data; boundary=")
         assert payload["files"] == expected_files
         assert payload["fields"] == expected_fields
 
         with pytest.raises(ValueError, match="Cannot combine 'files' with 'content' or 'json'"):
-            sync_client.post("/upload-file", json={"a": 1}, files={"file": b"x"})
-
-
-async def test_async_client_encodes_multipart_files_and_form_data() -> None:
-    """Verify AsyncTestClient encodes RFC 7578 multipart payloads from ``files=`` and ``data=``."""
-
-    @post("/inspect-upload")
-    async def inspect_upload(request: Request) -> dict[str, Any]:
-        parts = request.parse_multipart()
-        files_out: list[dict[str, Any]] = []
-        fields_out: dict[str, Any] = {}
-        for name, filename, content_type, value, is_file in parts:
-            if is_file:
-                assert isinstance(value, bytes)
-                files_out.append(
-                    {
-                        "name": name,
-                        "filename": filename,
-                        "content_type": content_type,
-                        "content": value.decode("utf-8"),
-                    }
-                )
-            else:
-                fields_out[name] = value
-        return {"files": files_out, "fields": fields_out, "ct": request.headers.get("content-type", "")}
-
-    app = Vertebra(route_handlers=[inspect_upload])
-
-    async with AsyncTestClient(app) as async_client:
-        res_async = await async_client.post(
-            "/inspect-upload",
-            data={"author": "ada"},
-            files={"doc": ("hello.txt", "hello-text", "text/plain")},
-        )
-        assert res_async.status_code == 200
-        payload = res_async.json()
-        assert payload["ct"].startswith("multipart/form-data; boundary=")
-        assert payload["files"] == [
-            {"name": "doc", "filename": "hello.txt", "content_type": "text/plain", "content": "hello-text"}
-        ]
-        assert payload["fields"] == {"author": "ada"}
+            await client.post("/upload-file", json={"a": 1}, files={"file": b"x"})

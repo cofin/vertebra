@@ -492,7 +492,7 @@ class A2AService(StreamHostMixin):
         """List visible A2A 1.0 tasks by status timestamp, optionally filtering their state and context."""
         self._validate_history_length(history_length)
         if not 1 <= page_size <= 100:
-            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Page size must be in 1–100"))
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Page size must be in 1-100"))
         cutoff = _a2a_task_cache.parse_timestamp(status_timestamp_after)
         if status_timestamp_after is not None and cutoff is None:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Invalid status timestamp"))

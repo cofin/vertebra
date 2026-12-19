@@ -939,6 +939,7 @@ impl ShmDispatcher {
     /// Sweep for expired entries across all shards, sending `504` outside shard locks.
     pub fn sweep_expired(&self, timeout: Duration) -> usize {
         self.streams.sweep_closed();
+        self.sweep_closed_pending();
         self.retry_closed_streams();
         self.retry_stream_credits();
         let mut total = 0;
@@ -962,6 +963,34 @@ impl ShmDispatcher {
             }
         }
         total
+    }
+
+    fn sweep_closed_pending(&self) {
+        for (shard_idx, shard) in self.correlation_shards.iter().enumerate() {
+            let closed = {
+                let mut slab = shard.lock().unwrap_or_else(PoisonError::into_inner);
+                slab.take_closed_with_worker(shard_idx as u8)
+            };
+            if closed.is_empty() {
+                continue;
+            }
+            self.decrement_active(closed.len());
+            let mut backlog = self
+                .closed_backlog
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (cid, worker_id) in closed {
+                self.decrement_worker_active(worker_id as usize, 1);
+                if let Some(state) = self.workers.get(worker_id as usize)
+                    && !state.ring_pair.push_closed_stream(cid.raw())
+                {
+                    if backlog.len() >= CLOSED_STREAM_PENDING_LIMIT {
+                        backlog.pop_front();
+                    }
+                    backlog.push_back((worker_id, cid.raw()));
+                }
+            }
+        }
     }
 
     /// Retry closed-stream notices that found their worker's ring full.
@@ -1460,5 +1489,56 @@ mod tests {
             assert_eq!(rx_big.try_recv().unwrap().status, 200);
             assert_eq!(shm.in_flight(), 0);
         }
+    }
+
+    #[test]
+    fn sweep_closed_pending_notifies_worker_ring_and_decrements_inflight_counts() {
+        let rp = Arc::new(RingPair::create(RingPairConfig::default()).expect("ring pair"));
+        let shm = ShmDispatcher::new(vec![Arc::clone(&rp)], 64, DEFAULT_STREAM_QUEUE_DEPTH);
+        let mut scratch = ShmDispatchScratch::default();
+
+        let (r_open, mut rx_open) = make_pending("/open");
+        let (r_closed, rx_closed) = make_pending("/closed-before-first");
+        let mut batch = vec![r_open, r_closed];
+        assert_eq!(
+            shm.dispatch_shm_vec_from_shard_with_scratch(Some(0), &mut batch, &mut scratch),
+            2
+        );
+        assert_eq!(shm.in_flight(), 2);
+        assert_eq!(shm.worker_in_flight(0), 2);
+
+        let view = rp.request_ring.try_recv_view().expect("batch view");
+        let snap = BatchSnapshot::from_mpmc_slot(view).expect("batch snap");
+        let cid_open = snap.node(0).correlation_id;
+        let cid_closed = snap.node(1).correlation_id;
+
+        drop(rx_closed);
+        shm.sweep_closed_pending();
+
+        assert_eq!(shm.in_flight(), 1);
+        assert_eq!(shm.worker_in_flight(0), 1);
+        let mut closed_ids = Vec::new();
+        rp.drain_closed_streams(&mut closed_ids);
+        assert_eq!(closed_ids, vec![cid_closed]);
+
+        shm.sweep_closed_pending();
+        closed_ids.clear();
+        rp.drain_closed_streams(&mut closed_ids);
+        assert!(closed_ids.is_empty());
+        assert_eq!(shm.in_flight(), 1);
+        assert_eq!(shm.worker_in_flight(0), 1);
+
+        assert!(shm.complete_one(
+            cid_open,
+            PendingResponse {
+                status: 200,
+                headers_mp: Bytes::new(),
+                body: Bytes::from_static(b"alive"),
+                stream_rx: None,
+            },
+        ));
+        assert_eq!(rx_open.try_recv().unwrap().body.as_ref(), b"alive");
+        assert_eq!(shm.in_flight(), 0);
+        assert_eq!(shm.worker_in_flight(0), 0);
     }
 }

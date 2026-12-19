@@ -18,7 +18,7 @@ _NUMPY_CACHE_LOCK: Final[threading.Lock] = threading.Lock()
 class _NumpyTypeCache:
     """Module-scoped cache for optional NumPy array and scalar base classes."""
 
-    types: ClassVar[tuple[type[Any], type[Any]] | None | object] = _UNLOADED_NUMPY_TYPES
+    types: ClassVar[tuple[type[Any], type[Any]] | object | None] = _UNLOADED_NUMPY_TYPES
 
 
 def reset_numpy_type_cache() -> None:

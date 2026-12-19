@@ -219,7 +219,7 @@ def escape_sql_literal(value: str) -> str:
 
 def datafusion_ensure_utc(value: datetime | str) -> datetime:
     """Coerce a naive/aware datetime or ISO-8601 string to a UTC-aware `datetime`."""
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
+    parsed = datetime.fromisoformat(value) if isinstance(value, str) else value
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)

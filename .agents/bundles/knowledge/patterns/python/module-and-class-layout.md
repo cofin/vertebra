@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-19T17:35:00Z"
+    commit: "309c17a5"
   - by: agent:flow-docs
     at: '2026-12-13T15:48:03Z'
     commit: 30416beb
@@ -62,9 +65,12 @@ sources:
   - id: src-typing-py-2
     resource: repo:src/py/vertebra/_typing.py
     title: "Python implementation module (src/py/vertebra/_typing.py)"
-  - id: src-import-boundaries-test
-    resource: repo:src/py/tests/unit/test_import_boundaries.py
-    title: "Permanent AST and subprocess import-boundary tests"
+  - id: src-wheel-verify-py
+    resource: repo:tools/scripts/_wheel_verify.py
+    title: "Core and server wheel boundary verification rules"
+  - id: src-optional-driver-wheels-test
+    resource: repo:src/py/tests/unit/db/test_optional_driver_wheels.py
+    title: "Core, server, and companion wheel isolation and dependency boundary tests"
   - id: src-pyproject-toml
     resource: repo:pyproject.toml
     title: "Python package metadata, dependencies, and tool configuration"
@@ -75,9 +81,9 @@ sources:
 <!-- truth: start -->
 - Every Python module orders top-level sections as module docstring, grouped imports (`stdlib`, third-party, local), `if TYPE_CHECKING:`, `__all__`, public classes and functions, and private `_...` helpers, with zero inline `#` comments.
 - `vertebra/__init__.py` and `vertebra/framework/__init__.py` declare PEP 810 `__lazy_modules__` paired with PEP 562 `__getattr__` lazy loading (`lazy_exports`) so root imports incur zero framework or extension import overhead.
-- Single-underscore modules and subpackages are private to their containing directory (imports are allowed only from that directory or inside that underscore package itself). The four reserved names (`_sync.py`, `_async.py`, `_common.py`, `_typing.py`) may also be imported anywhere within the same top-level package or the same extension under `vertebra.extensions.<ext>`, while `vertebra._typing` stays restricted to `src/py/vertebra/typing.py` [^src-import-boundaries-test].
+- Single-underscore modules and subpackages are private to their containing directory (imports are allowed only from that directory or inside that underscore package itself). The four reserved names (`_sync.py`, `_async.py`, `_common.py`, `_typing.py`) may also be imported anywhere within the same top-level package or the same extension under `vertebra.extensions.<ext>`, while `vertebra._typing` stays restricted to `src/py/vertebra/typing.py` via Ruff `TID251` [^src-pyproject-toml].
 - New subpackage `__init__.py` files contain a module docstring only.
-- Top-level package imports follow the layer ranking (`cli`/`supervisor` 8, `extensions` 7, `agent`/`build`/`testing` 6, `framework`/`server` 5, `cache`/`embeddings` 4, `db` 3, `storage`/`telemetry`/`wasm` 2, `utils` 1, `typing`/`_typing`/native stubs 0) and the neutral `server` boundary at rank 5, enforced by `src/py/tests/unit/test_import_boundaries.py` [^src-import-boundaries-test].
+- Top-level package imports follow the layer ranking (`cli`/`supervisor` 8, `extensions` 7, `agent`/`build`/`testing` 6, `framework`/`server` 5, `cache`/`embeddings` 4, `db` 3, `storage`/`telemetry`/`wasm` 2, `utils` 1, `typing`/`_typing`/native stubs 0) and the neutral `server` boundary at rank 5; wheel-level core vs. server isolation is enforced by `tools/scripts/_wheel_verify.py` and `src/py/tests/unit/db/test_optional_driver_wheels.py` [^src-wheel-verify-py][^src-optional-driver-wheels-test].
 - Public aliases, protocols and struct bases live in `vertebra.typing`. Use PEP 585 collections, PEP 604 unions and PEP 695 generics. For PEP 747 decoder targets, import `TypeForm` from `typing_extensions` under `TYPE_CHECKING` and quote `"TypeForm[T]"`. The import adds no runtime dependency [^json-codec].
 - `BaseStruct` and `FrozenBaseStruct` inherit `gc=True`. Set `gc=False` only after checking that all fields hold primitives or acyclic values. A frozen struct can still contain a mutable container that points back to it [^gc-bases].
 <!-- truth: end -->
@@ -91,30 +97,28 @@ Every module follows a fixed top-to-bottom layout: module docstring $\to$ groupe
 ```python
 def __getattr__(name: str) -> Any:
     """Lazy-load framework exports on first attribute access."""
+    if name in ("RawJsonResponse", "RawMsgPackResponse"):
+        from vertebra import _vertebra
+
+        value = getattr(_vertebra, name)
+        globals()[name] = value
+        return value
     if name in _APP_EXPORTS:
-        from vertebra.framework import app
-
-        value = getattr(app, name)
-        globals()[name] = value
-        return value
+        return _import_framework_export("vertebra.framework.app", name)
     if name in _ROUTER_EXPORTS:
-        from vertebra.framework.routing import router
-
-        value = getattr(router, name)
-        globals()[name] = value
-        return value
+        return _import_framework_export("vertebra.framework.routing.router", name)
     msg = f"module {__name__!r} has no attribute {name!r}"
     raise AttributeError(msg)
 ```
 
 ### Directory-Private Underscore Modules, Subpackage `__init__.py` & Layer Boundaries
 
-[`src/py/tests/unit/test_import_boundaries.py`](../../../../../src/py/tests/unit/test_import_boundaries.py)[^src-import-boundaries-test] enforces module privacy and top-level package layering across `src/py/vertebra/`:
+Module privacy, Ruff `TID251` banned-API rules ([`pyproject.toml`](../../../../../pyproject.toml)[^src-pyproject-toml]), and wheel-boundary checks ([`tools/scripts/_wheel_verify.py`](../../../../../tools/scripts/_wheel_verify.py)[^src-wheel-verify-py], [`src/py/tests/unit/db/test_optional_driver_wheels.py`](../../../../../src/py/tests/unit/db/test_optional_driver_wheels.py)[^src-optional-driver-wheels-test]) keep package layering clean across `src/py/vertebra/`:
 
 - **Directory-private underscore modules and subpackages**: Every module or subpackage whose name begins with a single leading underscore (excluding dunders `__*__` and root native extension stubs) is private to its containing directory. Imports are permitted only from files in that same directory or from inside that underscore package itself (for example, `src/py/vertebra/agent/mcp/_core/` is imported only by `agent/mcp/*.py` and its own members).
-- **Four reserved internal module names**: `_sync.py`, `_async.py`, `_common.py`, and `_typing.py` may also be imported anywhere inside the same top-level package (`vertebra.<pkg>`) or inside the same extension under `vertebra.extensions.<ext>`. Root `vertebra._typing` remains restricted exclusively to [`src/py/vertebra/typing.py`](../../../../../src/py/vertebra/typing.py)[^src-typing-py].
+- **Four reserved internal module names**: `_sync.py`, `_async.py`, `_common.py`, and `_typing.py` may also be imported anywhere inside the same top-level package (`vertebra.<pkg>`) or inside the same extension under `vertebra.extensions.<ext>`. Root `vertebra._typing` remains restricted exclusively to [`src/py/vertebra/typing.py`](../../../../../src/py/vertebra/typing.py)[^src-typing-py] (enforced by Ruff `TID251`).
 - **Docstring-only subpackage `__init__.py` files**: New subpackage `__init__.py` files contain a module docstring only and omit re-exports or side effects.
-- **Top-level package layer order**: Root `__init__.py` and `__main__.py` are skipped. All other modules under `src/py/vertebra/` obey a strict non-upward import order (`rank[target_pkg] <= rank[importer_pkg]` unless allowlisted), and any unmapped top-level package fails the test explicitly:
+- **Top-level package layer order**: Root `__init__.py` and `__main__.py` are skipped. All other modules under `src/py/vertebra/` follow a strict non-upward import order (`rank[target_pkg] <= rank[importer_pkg]`), keeping `vertebra-core` modules independent of `vertebra-server` packages (`framework`, `server`, `cli`, `supervisor`, `agent`, `build`, `testing`) and keeping worker/supervisor boot independent of `vertebra.cli` and `click`:
 
 | Rank | Top-Level Packages / Root Modules |
 | --- | --- |
@@ -128,7 +132,7 @@ def __getattr__(name: str) -> Any:
 | `1` | `utils` |
 | `0` | `typing`, `_typing`, root native extension stubs (`_vertebra`, `_storage`, `_bundler`, and companion driver stubs) |
 
-- **Neutral `server` boundary (rank `5`)**: Neutral `server` modules (`protocols`, `routing`, `offload`, `discovery`, `channels`, `loops`, `gil_audit`) never import `vertebra.framework`, and `vertebra.framework` imports only neutral `server` modules from `vertebra.server`, except for explicitly allowlisted `(importer_module, target_top_level_pkg)` pairs in `test_import_boundaries.py`.
+- **Neutral `server` boundary (rank `5`)**: Neutral `server` modules (`protocols`, `routing`, `offload`, `discovery`, `channels`, `loops`, `gil_audit`) never import `vertebra.framework`, and `vertebra.framework` imports only neutral `server` modules from `vertebra.server`.
 
 ## 2. Class Member Ordering & Zero Inline `#` Comments
 
@@ -149,8 +153,8 @@ Classes order members strictly as: class attributes / `__slots__` $\to$ `__init_
   - **Inheritance Rules**: At runtime, `msgspec`'s `__struct_config__` automatically propagates `frozen`, `gc`, `rename`, `omit_defaults`, `repr_omit_defaults`, `forbid_unknown_fields`, `cache_hash`, `array_like`, and `tag_field` to subclasses, but **`kw_only=True` applies only to fields declared in that specific class body**. Under `mypy --strict` (PEP 681 `dataclass_transform`), subclasses of a frozen base must still repeat `frozen=True` in their class header (`class AgentSkill(FrozenCamelizedStruct, frozen=True, kw_only=True):`), and frozen structs cannot inherit from a non-frozen base.
 - **Option Selection Matrix**:
   - `frozen=True`: Default for all configs, specs, DTOs, and wire frames. If `__post_init__` computes a derived attribute (e.g., [`Provider`](../../../../../src/py/vertebra/framework/di/__init__.py)), use `msgspec.structs.force_setattr(self, name, value)`.
-  - `cache_hash=True`: Enable on `frozen=True` value objects whose fields are strictly hashable (no `dict`, `list`, or `set` fields) and that are used as cache keys, route/parameter specs, or URI descriptors ([`BuildTarget`](../../../../../src/py/vertebra/build/packaging/targets.py), [`StatementPlan`](../../../../../src/py/vertebra/extensions/broker/_config.py), [`ParamSpec`](../../../../../src/py/vertebra/framework/routing/router.py)[^src-framework-router-py], [`HandlerInfo`](../../../../../src/py/vertebra/framework/app/core.py)[^src-framework-app-py], [`TraceContext`](../../../../../src/py/vertebra/telemetry/otel.py), [`GenAiUsage`](../../../../../src/py/vertebra/telemetry/otel.py)).
-  - `array_like=True`: Serializes the struct in JSON and MessagePack as a **positional array (`[f1, f2, ...]`)** rather than a keyed object (`{"f1": ...}`). It does not alter Python's in-memory C-struct layout. Use `array_like=True` **strictly** on internal binary/MessagePack/IPC ring-buffer frames where both producer and consumer share the exact `Struct` definition ([`ChannelMessage`](../../../../../src/py/vertebra/extensions/broker/_config.py), [`StateDeltaFrame`](../../../../../src/py/vertebra/framework/realtime/live.py), [`TaskEnvelope`](../../../../../src/py/vertebra/framework/queues/base.py), [`DeadLetterEntry`](../../../../../src/py/vertebra/framework/queues/base.py)). Never set `array_like=True` on structs serialized to HTTP/REST/SSE/OpenAPI JSON ([`GenAiUsage`](../../../../../src/py/vertebra/telemetry/otel.py), [`AgentStreamFrame`](../../../../../src/py/vertebra/agent/runtime/_relay.py), [`EmailReceipt`](../../../../../src/py/vertebra/framework/email/base.py)).
+  - `cache_hash=True`: Enable on `frozen=True` value objects whose fields are strictly hashable (no `dict`, `list`, or `set` fields) and that are used as cache keys, route/parameter specs, or URI descriptors ([`BuildTarget`](../../../../../src/py/vertebra/build/packaging/targets.py), [`StatementPlan`](../../../../../src/py/vertebra/extensions/broker/_config.py), [`ParamSpec`](../../../../../src/py/vertebra/framework/routing/router.py)[^src-framework-router-py], [`HandlerInfo`](../../../../../src/py/vertebra/framework/app/core.py)[^src-framework-app-py], [`TraceContext`](../../../../../src/py/vertebra/telemetry/otel.py), [`GenAiUsage`](../../../../../src/py/vertebra/telemetry/genai.py)).
+  - `array_like=True`: Serializes the struct in JSON and MessagePack as a **positional array (`[f1, f2, ...]`)** rather than a keyed object (`{"f1": ...}`). It does not alter Python's in-memory C-struct layout. Use `array_like=True` **strictly** on internal binary/MessagePack/IPC ring-buffer frames where both producer and consumer share the exact `Struct` definition ([`ChannelMessage`](../../../../../src/py/vertebra/extensions/broker/_config.py), [`StateDeltaFrame`](../../../../../src/py/vertebra/framework/realtime/live.py), [`TaskEnvelope`](../../../../../src/py/vertebra/framework/queues/base.py), [`DeadLetterEntry`](../../../../../src/py/vertebra/framework/queues/base.py)). Never set `array_like=True` on structs serialized to HTTP/REST/SSE/OpenAPI JSON ([`GenAiUsage`](../../../../../src/py/vertebra/telemetry/genai.py), [`AgentStreamFrame`](../../../../../src/py/vertebra/agent/runtime/_relay.py), [`EmailReceipt`](../../../../../src/py/vertebra/framework/email/base.py)).
   - `forbid_unknown_fields=True`: Enable on strict inbound request/command envelopes ([`ChatRequest`](../../../../../src/py/vertebra/agent/controller.py), [`ConfirmationDecisionRequest`](../../../../../src/py/vertebra/agent/controller.py), [`JSONRPCRequest`](../../../../../src/py/vertebra/agent/core/jsonrpc.py)).
 - **`__slots__` on Stateful Classes**: Stateful service and runtime classes (`App`, `Router`, `SyncInertiaMiddleware`, `AsyncInertiaMiddleware`, `JSONSerializer`) declare explicit `__slots__` to eliminate per-instance `__dict__` allocation.
 - **PEP 257 Inline Field Docstrings on Public `msgspec.Struct` & `.pyi` Stub Classes**: Document every field of public `msgspec.Struct` classes and `.pyi` stub classes rendered in `docs/reference/` with a single-line PEP 257 string literal immediately below the field declaration (enforced by [`tools/docs/scan_public_docstrings.py`](../../../../../tools/docs/scan_public_docstrings.py) and [`tools/docs/verify_docs_artifacts.py`](../../../../../tools/docs/verify_docs_artifacts.py)). Custom Griffe templates in [`tools/docs/templates/python/material/`](../../../../../tools/docs/templates/python/material/docstring/attributes.html.jinja) filter out un-annotated `__init__` attributes lacking both `annotation` and `description` and render `Default: <code>...</code>` when `description` is omitted.
@@ -164,7 +168,8 @@ Provenance sources: [^src-typing-py-2].
 [^src-utils-module-loader-py]: `src/py/vertebra/utils/module_loader.py` — Python implementation module (src/py/vertebra/utils/module_loader.py).
 [^src-typing-py]: `src/py/vertebra/typing.py` — Python implementation module (src/py/vertebra/typing.py).
 [^src-typing-py-2]: `src/py/vertebra/_typing.py` — Python implementation module (src/py/vertebra/_typing.py).
-[^src-import-boundaries-test]: `src/py/tests/unit/test_import_boundaries.py` — Permanent AST and subprocess import-boundary tests.
+[^src-wheel-verify-py]: `tools/scripts/_wheel_verify.py` — Core and server wheel boundary verification rules.
+[^src-optional-driver-wheels-test]: `src/py/tests/unit/db/test_optional_driver_wheels.py` — Core, server, and companion wheel isolation and dependency boundary tests.
 [^src-pyproject-toml]: `pyproject.toml` — Python package metadata, dependencies, and tool configuration.
 [^gc-bases]: `src/py/vertebra/_typing.py::BaseStruct` — Struct bases and garbage collection.
 [^json-codec]: `src/py/vertebra/utils/serializers/_json.py` — JSON encoding and typed decoding.

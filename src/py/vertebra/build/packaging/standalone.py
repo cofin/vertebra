@@ -762,7 +762,7 @@ def _stage_python(archive: Path, digest: str, scratch: Path, runtime: Path) -> N
         file.seek(0)
         mode: Literal["r|", "r:*"]
         if archive.name.endswith((".tar.zst", ".tzst")):
-            zstd = ensure_module("zstandard", package="zstandard", extra="zstandard")
+            zstd = ensure_module("zstandard", package="zstandard")
             payload = stack.enter_context(zstd.ZstdDecompressor().stream_reader(file))
             mode = "r|"
         else:

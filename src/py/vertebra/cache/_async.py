@@ -302,11 +302,8 @@ class AsyncCacheStore(_BaseCacheStore):
         effective_ttl = self._effective_ttl(ttl)
         added = await self._backend.add(key, value, effective_ttl)
         if added and self._l1 is not None:
-            if (
-                effective_ttl is not None
-                and effective_ttl <= 0
-                or self._l1._scheme == "shm"
-                and len(value) > self._l1._shm_max_value_bytes
+            if (effective_ttl is not None and effective_ttl <= 0) or (
+                self._l1._scheme == "shm" and len(value) > self._l1._shm_max_value_bytes
             ):
                 await self._l1.delete(key)
             else:
@@ -343,11 +340,8 @@ class AsyncCacheStore(_BaseCacheStore):
         new_val, remaining_ttl = await self._backend.incr(key, delta)
         if self._l1 is not None:
             encoded = str(new_val).encode("utf-8")
-            if (
-                remaining_ttl is not None
-                and remaining_ttl <= 0
-                or self._l1._scheme == "shm"
-                and len(encoded) > self._l1._shm_max_value_bytes
+            if (remaining_ttl is not None and remaining_ttl <= 0) or (
+                self._l1._scheme == "shm" and len(encoded) > self._l1._shm_max_value_bytes
             ):
                 await self._l1.delete(key)
             else:

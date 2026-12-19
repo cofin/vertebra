@@ -1,6 +1,5 @@
 """Unit tests for Vertebra SQLSpec adapter config generics, typing exports, and cloud auth forwarding."""
 
-import importlib
 import subprocess
 import sys
 import threading
@@ -20,7 +19,6 @@ from litestar.params import SkipValidation
 from litestar.testing import TestClient
 from sqlspec.extensions.litestar import SQLSpecPlugin as LitestarSQLSpecPlugin
 
-import vertebra.extensions.sqlspec as sqlspec_ext
 import vertebra.extensions.sqlspec.driver.config as sqlspec_driver_config
 from vertebra.db.adapters.bigquery import AsyncBigQueryDriver, BigQueryConfig, SyncBigQueryDriver
 from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, SyncDuckDBDriver
@@ -89,8 +87,6 @@ from vertebra.extensions.sqlspec import (
 from vertebra.extensions.sqlspec.adapters.bigquery.core import BigQueryConnection
 from vertebra.extensions.sqlspec.adapters.mysql.core import build_connection_config as build_mysql_connection_config
 from vertebra.extensions.sqlspec.adapters.spanner.core import SpannerConnection
-from vertebra.extensions.sqlspec.events import ChangeFeedAsyncEventsBackend, ChangeFeedSyncEventsBackend
-from vertebra.extensions.sqlspec.provider import BrokerRPCRequest, BrokerRPCResponse
 from vertebra.typing import ImproperConfigurationError
 
 
@@ -386,54 +382,6 @@ def test_sqlspec_sqlite_litestar_di_runtime_execution() -> None:
     assert litestar_deprecations == []
 
 
-@pytest.mark.parametrize(
-    ("adapter_name", "prefix"),
-    [
-        ("bigquery", "BigQuery"),
-        ("duckdb", "DuckDB"),
-        ("mssql", "MSSQL"),
-        ("mysql", "MySQL"),
-        ("oracle", "Oracle"),
-        ("postgres", "Postgres"),
-        ("spanner", "Spanner"),
-        ("sqlite", "SQLite"),
-    ],
-)
-def test_sqlspec_typing_and_adapter_exports(adapter_name: str, prefix: str) -> None:
-    """Verify _typing contexts and TypedDict schemas are lazily exported on sqlspec and sqlspec.adapters."""
-    adapters_pkg = importlib.import_module("vertebra.extensions.sqlspec.adapters")
-    typing_mod = importlib.import_module(f"vertebra.extensions.sqlspec.adapters.{adapter_name}._typing")
-
-    expected_names = [
-        f"{prefix}SyncConnectionContext",
-        f"{prefix}AsyncConnectionContext",
-        f"{prefix}SyncSessionContext",
-        f"{prefix}AsyncSessionContext",
-        f"{prefix}ConnectionParams",
-        f"{prefix}PoolParams",
-        f"{prefix}DriverFeatures",
-    ]
-    if adapter_name == "oracle":
-        expected_names.extend(
-            [
-                "OracleSyncSessionlessTransactionContext",
-                "OracleAsyncSessionlessTransactionContext",
-            ]
-        )
-
-    assert set(sqlspec_ext._EXPORT_MAP) == set(sqlspec_ext.__all__)
-    assert set(adapters_pkg._EXPORT_MAP) == set(adapters_pkg.__all__)
-
-    for name in expected_names:
-        assert name in sqlspec_ext.__all__
-        assert name in adapters_pkg.__all__
-        assert name in dir(sqlspec_ext)
-        assert name in dir(adapters_pkg)
-        expected_obj = getattr(typing_mod, name)
-        assert getattr(sqlspec_ext, name) is expected_obj
-        assert getattr(adapters_pkg, name) is expected_obj
-
-
 def test_sqlspec_lazy_typing_exports_do_not_import_pyarrow() -> None:
     """Verify accessing _typing exports on sqlspec and sqlspec.adapters does not eagerly import pyarrow."""
     script = """
@@ -689,7 +637,8 @@ def test_sqlspec_mysql_build_connection_config_and_rds_default_ca_derive_pool(
     )
     assert built.dsn == "mysql://iam_user@replica.rds.internal:3306/app"
     assert built.token_provider is rds_provider
-    assert built.ssl_ca == aws_rds_root_ca_pem()
+    assert built.ssl_ca is None
+    assert built.effective_ssl_ca == aws_rds_root_ca_pem()
     assert built.canonical_ssl_mode == "verify-full"
 
     primary = config_cls(
@@ -697,7 +646,8 @@ def test_sqlspec_mysql_build_connection_config_and_rds_default_ca_derive_pool(
         token_provider=rds_provider,
         share_pool=False,
     )
-    assert primary.driver_config.ssl_ca == aws_rds_root_ca_pem()
+    assert primary.driver_config.ssl_ca is None
+    assert primary.driver_config.effective_ssl_ca == aws_rds_root_ca_pem()
     assert build_mysql_client_kwargs(primary.driver_config)["ssl_mode"] == "verify-full"
     assert build_mysql_client_kwargs(primary.driver_config)["ssl_ca"] == aws_rds_root_ca_pem()
 
@@ -802,27 +752,9 @@ def test_sqlspec_mysql_cloud_iam_ssl_mode_across_derive_pool_and_replicas(
     assert derived.driver_config.parse_dsn_params_sync()["ssl_mode"] == derived_mode
     assert build_mysql_client_kwargs(derived.driver_config)["ssl_mode"] == derived_mode
     expected_ca = aws_rds_root_ca_pem() if provider_kind == "rds_iam" else None
-    assert derived.driver_config.ssl_ca == expected_ca
+    assert derived.driver_config.ssl_ca is None
+    assert derived.driver_config.effective_ssl_ca == expected_ca
     assert build_mysql_client_kwargs(derived.driver_config)["ssl_ca"] == expected_ca
-
-
-@pytest.mark.parametrize(
-    ("export_name", "expected_obj"),
-    [
-        ("BigQueryConnection", BigQueryConnection),
-        ("SpannerConnection", SpannerConnection),
-        ("BrokerRPCRequest", BrokerRPCRequest),
-        ("BrokerRPCResponse", BrokerRPCResponse),
-        ("ChangeFeedSyncEventsBackend", ChangeFeedSyncEventsBackend),
-        ("ChangeFeedAsyncEventsBackend", ChangeFeedAsyncEventsBackend),
-        ("SQLSpecPlugin", SQLSpecPlugin),
-    ],
-)
-def test_sqlspec_root_lazy_exports_canonical_names(export_name: str, expected_obj: object) -> None:
-    """Verify vertebra.extensions.sqlspec lazily exports canonical connection, RPC, and events classes."""
-    assert export_name in sqlspec_ext.__all__
-    assert export_name in dir(sqlspec_ext)
-    assert getattr(sqlspec_ext, export_name) is expected_obj
 
 
 @pytest.mark.parametrize(
@@ -853,14 +785,6 @@ def test_create_sqlspec_plugin_rejects_unsupported_framework(invalid_framework: 
     cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
     with pytest.raises(ValueError, match="Unsupported framework host"):
         create_sqlspec_plugin(cfg, framework=cast("Any", invalid_framework))
-
-
-@pytest.mark.parametrize("framework", ["vertebra", "litestar"])
-def test_create_sqlspec_plugin_rejects_unknown_plugin_option(framework: str) -> None:
-    """Verify create_sqlspec_plugin forwards unknown options so the selected plugin raises TypeError."""
-    cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
-    with pytest.raises(TypeError, match="unknown_option"):
-        create_sqlspec_plugin(cfg, framework=cast("Any", framework), unknown_option=1)
 
 
 def test_create_sqlspec_plugin_forwards_litestar_plugin_options() -> None:

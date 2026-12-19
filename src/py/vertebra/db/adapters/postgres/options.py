@@ -658,11 +658,12 @@ def _resolve_target_options(
     has_remote_target = False
     resolved_targets: list[PostgresTarget] = []
     for target in targets:
+        resolved_target = target
         if not target.is_unix and not is_loopback_host(target.host):
             has_remote_target = True
             if upgrades_remote_default:
-                target = msgspec.structs.replace(target, sslmode="verify-full")
-        resolved_targets.append(target)
+                resolved_target = msgspec.structs.replace(target, sslmode="verify-full")
+        resolved_targets.append(resolved_target)
     final_targets = tuple(resolved_targets)
     primary = final_targets[0]
 

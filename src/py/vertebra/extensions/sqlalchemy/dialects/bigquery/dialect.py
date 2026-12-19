@@ -1,10 +1,9 @@
 """Google BigQuery execution context and synchronous/asynchronous SQLAlchemy 2.1 dialects."""
 
 from collections.abc import Callable, Mapping, MutableMapping
-from typing import Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from sqlalchemy.engine.default import DefaultDialect, DefaultExecutionContext
-from sqlalchemy.engine.interfaces import ExecutionContext
 from sqlalchemy.schema import Column, SchemaItem, Table
 from sqlalchemy.sql import compiler
 from sqlalchemy.sql.base import DialectKWArgs
@@ -20,6 +19,9 @@ from vertebra.extensions.sqlalchemy.dialects.bigquery.compiler import (
 )
 from vertebra.extensions.sqlalchemy.dialects.bigquery.reflection import BigQueryReflectionMixin
 from vertebra.extensions.sqlalchemy.dialects.bigquery.types import BIGQUERY_COLSPECS, BIGQUERY_ISCHEMA_NAMES
+
+if TYPE_CHECKING:
+    from sqlalchemy.engine.interfaces import ExecutionContext
 
 __all__ = (
     "AsyncBigQueryDialect",

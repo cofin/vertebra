@@ -184,13 +184,13 @@ class AsgiWebSocketRegistry:
     __slots__ = (
         "_max_message_bytes",
         "_mounted_targets",
-        "_websocket_router",
         "_root_target",
         "_sessions",
         "_submit_raw",
         "_submit_rejection",
         "_submit_stream",
         "_tasks",
+        "_websocket_router",
         "_ws_route_name",
         "_ws_security_config",
     )

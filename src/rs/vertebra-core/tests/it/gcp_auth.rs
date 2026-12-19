@@ -72,7 +72,7 @@ struct DecodedJwtClaims {
     exp: u64,
 }
 
-async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+async fn read_http_request_async<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> String {
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 4096];
     let mut expected_total: Option<usize> = None;
@@ -107,6 +107,45 @@ async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
         }
     }
     String::from_utf8_lossy(&buf).into_owned()
+}
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+    read_http_request_async(stream).await
+}
+
+fn http_json_response(status: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+async fn spawn_mock_json_server<F>(handler: F) -> String
+where
+    F: Fn(String) -> String + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let handler = Arc::new(handler);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let req = read_http_request(&mut stream).await;
+                let body = handler(req);
+                let resp = http_json_response("200 OK", &body);
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://127.0.0.1:{}", addr.port())
+}
+
+fn opts_map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect()
 }
 
 #[tokio::test]
@@ -289,52 +328,35 @@ fn service_account_sign_jwt_for_audience_zero_network() {
 
 #[tokio::test]
 async fn metadata_server_and_impersonation_custom_scopes() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("local_addr");
-    let base_url = format!("http://127.0.0.1:{}", addr.port());
-
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let req = read_http_request(&mut stream).await;
-                let body = if req.contains("/computeMetadata/v1/instance/service-accounts/") {
-                    assert!(req.contains(
-                        "GET /computeMetadata/v1/instance/service-accounts/default/token?scopes=https://www.googleapis.com/auth/bigquery,https://www.googleapis.com/auth/spanner.data HTTP/1.1"
-                    ));
-                    r#"{"access_token":"meta-base-token","expires_in":3600,"token_type":"Bearer"}"#
-                        .to_string()
-                } else {
-                    assert!(req.contains(":generateAccessToken"));
-                    assert!(req.contains("https://www.googleapis.com/auth/bigquery"));
-                    assert!(req.contains("https://www.googleapis.com/auth/spanner.data"));
-                    r#"{"accessToken":"impersonated-custom-scope-token","expireTime":"2099-01-01T00:00:00Z"}"#
-                        .to_string()
-                };
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            });
+    let base_url = spawn_mock_json_server(|req| {
+        if req.contains("/computeMetadata/v1/instance/service-accounts/") {
+            assert!(req.contains(
+                "GET /computeMetadata/v1/instance/service-accounts/default/token?scopes=https://www.googleapis.com/auth/bigquery,https://www.googleapis.com/auth/spanner.data HTTP/1.1"
+            ));
+            r#"{"access_token":"meta-base-token","expires_in":3600,"token_type":"Bearer"}"#.to_string()
+        } else {
+            assert!(req.contains(":generateAccessToken"));
+            assert!(req.contains("https://www.googleapis.com/auth/bigquery"));
+            assert!(req.contains("https://www.googleapis.com/auth/spanner.data"));
+            r#"{"accessToken":"impersonated-custom-scope-token","expireTime":"2099-01-01T00:00:00Z"}"#.to_string()
         }
-    });
+    })
+    .await;
 
-    let mut opts = HashMap::new();
-    opts.insert("use_metadata_server".to_string(), "true".to_string());
-    opts.insert("metadata_host".to_string(), base_url.clone());
-    opts.insert(
-        "target_service_account".to_string(),
-        "target@proj.iam.gserviceaccount.com".to_string(),
-    );
-    opts.insert("iam_endpoint".to_string(), base_url);
-    opts.insert("proxy_policy".to_string(), "direct".to_string());
-    opts.insert(
-        "scopes".to_string(),
-        "https://www.googleapis.com/auth/bigquery https://www.googleapis.com/auth/spanner.data"
-            .to_string(),
-    );
-
+    let opts = opts_map(&[
+        ("use_metadata_server", "true"),
+        ("metadata_host", &base_url),
+        (
+            "target_service_account",
+            "target@proj.iam.gserviceaccount.com",
+        ),
+        ("iam_endpoint", &base_url),
+        ("proxy_policy", "direct"),
+        (
+            "scopes",
+            "https://www.googleapis.com/auth/bigquery https://www.googleapis.com/auth/spanner.data",
+        ),
+    ]);
     let cache =
         GcpTokenCache::from_options(&opts, DEFAULT_GCP_SCOPES).expect("build impersonated cache");
     let snap = cache.get_or_refresh().await.expect("impersonated token");
@@ -343,47 +365,31 @@ async fn metadata_server_and_impersonation_custom_scopes() {
 
 #[tokio::test]
 async fn impersonation_defaults_to_caller_scopes() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("local_addr");
-    let base_url = format!("http://127.0.0.1:{}", addr.port());
-
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let req = read_http_request(&mut stream).await;
-                let body = if req.contains("/computeMetadata/v1/instance/service-accounts/") {
-                    assert!(req.contains(
-                        "GET /computeMetadata/v1/instance/service-accounts/default/token HTTP/1.1"
-                    ));
-                    r#"{"access_token":"meta-base-token","expires_in":3600,"token_type":"Bearer"}"#
-                        .to_string()
-                } else {
-                    assert!(req.contains(":generateAccessToken"));
-                    assert!(req.contains("https://www.googleapis.com/auth/spanner.data"));
-                    assert!(!req.contains("devstorage"));
-                    r#"{"accessToken":"impersonated-spanner-scope-token","expireTime":"2099-01-01T00:00:00Z"}"#
-                        .to_string()
-                };
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            });
+    let base_url = spawn_mock_json_server(|req| {
+        if req.contains("/computeMetadata/v1/instance/service-accounts/") {
+            assert!(req.contains(
+                "GET /computeMetadata/v1/instance/service-accounts/default/token HTTP/1.1"
+            ));
+            r#"{"access_token":"meta-base-token","expires_in":3600,"token_type":"Bearer"}"#.to_string()
+        } else {
+            assert!(req.contains(":generateAccessToken"));
+            assert!(req.contains("https://www.googleapis.com/auth/spanner.data"));
+            assert!(!req.contains("devstorage"));
+            r#"{"accessToken":"impersonated-spanner-scope-token","expireTime":"2099-01-01T00:00:00Z"}"#.to_string()
         }
-    });
+    })
+    .await;
 
-    let mut opts = HashMap::new();
-    opts.insert("use_metadata_server".to_string(), "true".to_string());
-    opts.insert("metadata_host".to_string(), base_url.clone());
-    opts.insert(
-        "target_service_account".to_string(),
-        "target@proj.iam.gserviceaccount.com".to_string(),
-    );
-    opts.insert("iam_endpoint".to_string(), base_url);
-    opts.insert("proxy_policy".to_string(), "direct".to_string());
-
+    let opts = opts_map(&[
+        ("use_metadata_server", "true"),
+        ("metadata_host", &base_url),
+        (
+            "target_service_account",
+            "target@proj.iam.gserviceaccount.com",
+        ),
+        ("iam_endpoint", &base_url),
+        ("proxy_policy", "direct"),
+    ]);
     let cache =
         GcpTokenCache::from_options(&opts, &["https://www.googleapis.com/auth/spanner.data"])
             .expect("build impersonated cache");
@@ -535,39 +541,26 @@ async fn explicit_proxy_routes_token_requests_and_metadata_bypasses_it() {
 
 #[tokio::test]
 async fn from_scoped_options_enforces_scopes_for_authorized_user_and_rejects_static_tokens() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("local_addr");
-    let token_uri = format!("http://127.0.0.1:{}/token", addr.port());
-
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let req = read_http_request(&mut stream).await;
-                let (_, body) = req.split_once("\r\n\r\n").expect("http body");
-                let form: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes())
-                    .into_owned()
-                    .collect();
-                assert_eq!(
-                    form.get("scope").map(String::as_str),
-                    Some("https://www.googleapis.com/auth/sqlservice.login")
-                );
-                let resp_body = r#"{"access_token":"scoped-user-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/sqlservice.login"}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    resp_body.len(),
-                    resp_body
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-
-    let mut opts = HashMap::new();
-    opts.insert("client_id".to_string(), "cid".to_string());
-    opts.insert("client_secret".to_string(), "csec".to_string());
-    opts.insert("refresh_token".to_string(), "rtok".to_string());
-    opts.insert("token_uri".to_string(), token_uri);
-    opts.insert("proxy_policy".to_string(), "direct".to_string());
+    let base_url = spawn_mock_json_server(|req| {
+        let (_, body) = req.split_once("\r\n\r\n").expect("http body");
+        let form: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        assert_eq!(
+            form.get("scope").map(String::as_str),
+            Some("https://www.googleapis.com/auth/sqlservice.login")
+        );
+        r#"{"access_token":"scoped-user-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/sqlservice.login"}"#.to_string()
+    })
+    .await;
+    let token_uri = format!("{base_url}/token");
+    let opts = opts_map(&[
+        ("client_id", "cid"),
+        ("client_secret", "csec"),
+        ("refresh_token", "rtok"),
+        ("token_uri", &token_uri),
+        ("proxy_policy", "direct"),
+    ]);
 
     let default_scopes = vec!["https://www.googleapis.com/auth/sqlservice.login".to_string()];
     let cache = GcpTokenCache::from_scoped_options(Some(&opts), &default_scopes)
@@ -575,8 +568,7 @@ async fn from_scoped_options_enforces_scopes_for_authorized_user_and_rejects_sta
     let snap = cache.get_or_refresh().await.expect("scoped refresh");
     assert_eq!(snap.access_token, "scoped-user-tok");
 
-    let mut static_opts = HashMap::new();
-    static_opts.insert("access_token".to_string(), "static-tok".to_string());
+    let static_opts = opts_map(&[("access_token", "static-tok")]);
     let static_err = GcpTokenCache::from_scoped_options(Some(&static_opts), &default_scopes)
         .expect_err("static token must reject explicit scopes");
     assert!(
@@ -586,31 +578,18 @@ async fn from_scoped_options_enforces_scopes_for_authorized_user_and_rejects_sta
 
 #[tokio::test]
 async fn explicit_login_scopes_rejected_when_authorized_user_omits_scope() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("local_addr");
-    let token_uri = format!("http://127.0.0.1:{}/token", addr.port());
-
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let _req = read_http_request(&mut stream).await;
-                let resp_body = r#"{"access_token":"unscoped-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/cloud-platform"}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    resp_body.len(),
-                    resp_body
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-
-    let mut opts = HashMap::new();
-    opts.insert("client_id".to_string(), "cid".to_string());
-    opts.insert("client_secret".to_string(), "csec".to_string());
-    opts.insert("refresh_token".to_string(), "rtok".to_string());
-    opts.insert("token_uri".to_string(), token_uri);
-    opts.insert("proxy_policy".to_string(), "direct".to_string());
+    let base_url = spawn_mock_json_server(|_req| {
+        r#"{"access_token":"unscoped-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/cloud-platform"}"#.to_string()
+    })
+    .await;
+    let token_uri = format!("{base_url}/token");
+    let opts = opts_map(&[
+        ("client_id", "cid"),
+        ("client_secret", "csec"),
+        ("refresh_token", "rtok"),
+        ("token_uri", &token_uri),
+        ("proxy_policy", "direct"),
+    ]);
 
     let default_scopes = vec!["https://www.googleapis.com/auth/sqlservice.login".to_string()];
     let cache = GcpTokenCache::from_scoped_options(Some(&opts), &default_scopes).unwrap();
@@ -2229,43 +2208,6 @@ async fn gcp_token_cache_monotonic_deadline_rejects_backward_wall_clock_skew() {
         fetched_at + Duration::from_secs(10),
     );
     assert!(forward_jumped.is_none());
-}
-
-async fn read_http_request_async<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> String {
-    let mut buf = Vec::with_capacity(8192);
-    let mut chunk = [0u8; 4096];
-    let mut expected_total: Option<usize> = None;
-    loop {
-        let n = stream.read(&mut chunk).await.unwrap_or(0);
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if expected_total.is_none()
-            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-        {
-            let header_end = pos + 4;
-            let headers_str = String::from_utf8_lossy(&buf[..header_end]);
-            let content_len = headers_str
-                .lines()
-                .find_map(|line| {
-                    let (k, v) = line.split_once(':')?;
-                    if k.eq_ignore_ascii_case("content-length") {
-                        v.trim().parse::<usize>().ok()
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(0);
-            expected_total = Some(header_end + content_len);
-        }
-        if let Some(total) = expected_total
-            && buf.len() >= total
-        {
-            break;
-        }
-    }
-    String::from_utf8_lossy(&buf).into_owned()
 }
 
 fn pem_cert_body_b64(pem: &str) -> String {

@@ -5,10 +5,22 @@ build-backend = "maturin"
 [project]
 name = "vertebra-core"
 version = "0.12.0"
-description = "One runtime for Python and TypeScript — backend, frontend, web, gRPC, workers, and standalone apps."
+description = "Slim Rust core runtime for Vertebra — shared IPC, cloud auth, HTTP client, and standalone database and storage base for Python."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
+keywords = [
+    "vertebra",
+    "rust",
+    "pyo3",
+    "database",
+    "dbapi",
+    "sqlalchemy",
+    "sqlspec",
+    "object-storage",
+    "arrow",
+    "free-threaded",
+]
 dependencies = [
     "msgspec>=0.23.0",
 ]
@@ -91,64 +103,7 @@ vtb = "vertebra:main_cli"
 "databricks.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.databricks:AsyncDatabricksDialect"
 
 [project.optional-dependencies]
-arrow = [
-    "pyarrow>=18.0.0",
-]
-aws = [
-    "botocore>=1.35",
-]
-a2a = [
-    "a2a-sdk[signing]>=1.3.1",
-    "grpcio>=1.60",
-]
-acp = [
-    "websockets>=15.0",
-]
-embeddings = [
-    "fastembed>=0.6.0",
-]
-iap = [
-    "pyjwt[crypto]>=2.9.0",
-]
-passkeys = [
-    "webauthn>=3.0.1",
-]
-cryptography = [
-    "cryptography>=42.0",
-]
-datafusion = [
-    "datafusion>=40.0",
-]
-numpy = [
-    "numpy>=1.26",
-]
-oauth = [
-    "pyjwt[crypto]>=2.10.1",
-]
-opentelemetry = [
-    "opentelemetry-api>=1.28.0",
-]
-uuid-utils = [
-    "uuid-utils>=0.9",
-]
-wasmtime = [
-    "wasmtime>=25.0",
-]
-brotli = [
-    "brotli>=1.1",
-]
-zstandard = [
-    "zstandard>=0.23",
-]
-cli = [
-    "vertebra-server==0.12.0",
-    "pyyaml>=6.0",
-    "rich>=13.0",
-    "rich-click>=1.7",
-]
-server = [
-    "vertebra-server==0.12.0",
-]
+# Companion native packages & server distribution
 bigquery = [
     "vertebra-bigquery==0.12.0",
 ]
@@ -182,6 +137,9 @@ postgres = [
 redis = [
     "vertebra-redis==0.12.0",
 ]
+server = [
+    "vertebra-server==0.12.0",
+]
 spanner = [
     "vertebra-spanner==0.12.0",
 ]
@@ -197,123 +155,156 @@ sybase = [
 valkey = [
     "vertebra-valkey==0.12.0",
 ]
-uvloop = [
-    "uvloop>=0.23.0; sys_platform != 'win32'",
-]
-winloop = [
-    "winloop>=0.8.1; sys_platform == 'win32'",
-]
-rloop = [
-    "rloop>=0.5.0; sys_platform != 'win32'",
-]
-zuvloop = [
-    "zuvloop>=0.0.17; python_version >= '3.14'",
-]
 
 [dependency-groups]
-dev = [
-    { include-group = "test" },
-    { include-group = "lint" },
-    { include-group = "build" },
-    "pyyaml>=6.0",
-    "rich>=13.0",
-    "rich-click>=1.7",
+# Fine-grained test subgroups composed into `test`
+test-core = [
+    "click",
+    "pytest",
+    "pytest-cov",
+    "pytest-databases",
+    "pytest-xdist",
+    "pyyaml",
 ]
-doc = [
-    "mkdocstrings-python>=2.0.3",
-    "msgspec>=0.23.0",
-    "pymdown-extensions>=10.16",
-    "rich>=13.0",
-    "rich-click>=1.7",
-    "ruff>=0.4",
-    "zensical>=0.0.71",
+test-frameworks = [
+    "django",
+    "fastapi",
+    "flask",
+    "flask-caching",
+    "litestar",
+    "python-multipart",
+    "starlette",
+    "uvicorn",
+]
+test-litestar-plugins = [
+    "httpx2",
+    "litestar-asyncapi",
+    "litestar-autowire",
+    "litestar-email",
+    "litestar-htmx",
+    "litestar-mcp",
+    "litestar-queues",
+    "litestar-security",
+    "litestar-vite",
+]
+test-db = [
+    "advanced-alchemy>=1.13.0b5",
+    "aiosqlite",
+    "alembic",
+    "sqlalchemy",
+    "sqlspec",
+]
+test-data = [
+    "attrs",
+    "pandas",
+    "pyarrow",
+    "pydantic",
+]
+test-protocols = [
+    "a2a-sdk[signing]",
+    "cryptography",
+    "grpcio",
+    "grpcio-health-checking",
+    "grpcio-reflection",
+    "opentelemetry-sdk",
+    "protobuf",
+    "pyjwt[crypto]",
+    "webauthn",
+    "websockets",
+]
+test-loops = [
+    "uvloop; sys_platform != 'win32'",
+    "winloop; sys_platform == 'win32'",
 ]
 test = [
-    "pytest",
-    "pytest-cov>=5.0",
-    "pytest-databases>=0.22.0",
-    "pytest-xdist>=3.6.1",
-    "sqlspec>=0.76.2",
-    "aiosqlite>=0.20",
-    "opentelemetry-sdk>=1.28.0",
-    "python-multipart>=0.0.20",
-    "advanced-alchemy>=1.13.0b5",
-    "sqlalchemy>=2.1.0",
-    "alembic>=1.18.0",
-    "protobuf>=5.0",
-    "pyarrow>=18.0.0",
-    "pandas>=2.2",
-    "pydantic>=2.9.0",
-    "attrs>=24.0.0",
-    "litestar>=2.23.0",
-    "starlette>=0.40.0",
-    "fastapi>=0.115.0",
-    "flask>=3.0.0",
-    "flask-caching>=2.3.0",
-    "django>=6.0",
-    "litestar-queues>=0.16.0",
-    "litestar-security>=0.10.0",
-    "litestar-autowire>=0.2.0",
-    "litestar-email>=0.4.0",
-    "httpx2>=2.16",
-    "litestar-mcp>=0.22.0",
-    "a2a-sdk[signing]>=1.3.1",
-    "grpcio>=1.60",
-    "webauthn>=3.0.1",
-    "cryptography>=42.0",
-    "websockets>=15.0",
-    "uvicorn>=0.30",
-    "litestar-vite>=0.35.0",
-    "litestar-asyncapi>=0.2.0",
-    "litestar-htmx>=0.5.0",
-    "uvloop>=0.23.0; sys_platform != 'win32'",
-    "winloop>=0.8.1; sys_platform == 'win32'",
+    { include-group = "test-core" },
+    { include-group = "test-frameworks" },
+    { include-group = "test-litestar-plugins" },
+    { include-group = "test-db" },
+    { include-group = "test-data" },
+    { include-group = "test-protocols" },
+    { include-group = "test-loops" },
+]
+
+# Opt-in heavy / non-free-threaded packages (excluded from 3.14t/3.15t `test`)
+test-integrations = [
+    "botocore",
+    "brotli",
+    "datafusion",
+    "fastembed",
+    "numpy",
+    "rloop; sys_platform != 'win32'",
+    "uuid-utils",
+    "wasmtime",
+    "zstandard",
+    "zuvloop; python_version >= '3.14'",
 ]
 polars = [
-    "polars>=1.0.0",
-]
-lint = [
-    "ruff",
-    "mypy",
-    "pyright==1.1.414",
-    "django-stubs>=6.1.2",
-]
-build = [
-    "bump-my-version>=0.31.1",
-    "maturin>=1.5,<2",
-]
-bench = [
-    "duckdb>=1.0; python_version < '3.14'",
-    "uvicorn[standard]>=0.30",
-    "httptools>=0.6",
-    "uvloop>=0.23.0; sys_platform != 'win32'",
-    "granian>=1.6",
-    "spikard>=0.12",
+    "polars",
 ]
 duckdb = [
-    "duckdb>=1.0; python_version < '3.14'",
+    "duckdb",
+]
+
+# Tooling groups
+lint = [
+    "django-stubs",
+    "mypy",
+    "pyright",
+    "ruff",
+]
+build = [
+    "bump-my-version",
+    "maturin",
+]
+doc = [
+    "click",
+    "mkdocstrings-python",
+    "msgspec>=0.23.0",
+    "pymdown-extensions",
+    "ruff",
+    "zensical",
+]
+dev = [
+    { include-group = "test" },
+    { include-group = "test-integrations" },
+    { include-group = "lint" },
+    { include-group = "build" },
+]
+
+# Benchmark groups (composed via include-group)
+bench-servers = [
+    "granian",
+    "uvicorn[standard]",
+]
+bench = [
+    { include-group = "duckdb" },
+    { include-group = "bench-servers" },
+    { include-group = "test-loops" },
 ]
 postgres-bench = [
-    "asyncpg>=0.30; python_version < '3.14'",
-    "psycopg[binary,pool]>=3.2,<3.4; python_version < '3.14'",
+    "asyncpg",
+    "psycopg[binary,pool]",
+]
+bench-db-comparators = [
+    { include-group = "postgres-bench" },
+    "aiomysql",
+    "aiosqlite",
+    "oracledb",
+    "pymssql",
+    "pymysql",
+    "redis[hiredis]",
+]
+bench-storage-comparators = [
+    "aiobotocore",
+    "azure-storage-blob",
+    "boto3",
+    "obstore",
 ]
 bench-comparators = [
-    "pymysql>=1.1",
-    "aiomysql>=0.2; python_version < '3.14'",
-    "aiosqlite>=0.20",
-    "oracledb>=2.5; python_version < '3.14'",
-    "pymssql>=2.3; python_version < '3.14'",
-    "redis[hiredis]>=5.2; python_version < '3.14'",
-    "boto3>=1.35",
-    "aiobotocore>=2.15; python_version < '3.14'",
-    "obstore>=0.5; python_version < '3.14'",
-    "azure-storage-blob>=12.23",
-    "django-bolt>=0.1; python_version < '3.14'",
-    "litestar>=2.14",
-    "fastapi>=0.115",
-    "django>=5.1",
-    "flask>=3.1",
-    "blacksheep>=2.0; python_version < '3.14'",
+    { include-group = "bench-db-comparators" },
+    { include-group = "bench-storage-comparators" },
+    { include-group = "test-frameworks" },
 ]
 
 [tool.uv.sources]
@@ -407,36 +398,94 @@ exclude = ["*.md"]
 [tool.ruff.lint]
 select = [
     "E",
+    "W",
     "F",
     "I",
     "UP",
     "B",
     "SIM",
+    "C4",
+    "ASYNC",
+    "DTZ",
+    "FA",
+    "FLY",
+    "G",
+    "ISC",
+    "LOG",
+    "PERF",
+    "PGH",
+    "PIE",
+    "PT",
+    "Q",
+    "RET",
+    "RSE",
+    "RUF",
+    "SLOT",
+    "T10",
+    "T20",
+    "TC",
+    "TRY",
+    "FURB",
+    "S",
+    "PTH",
+    "PLC",
+    "PLE",
+    "PLW",
+    "PLR",
+    "PYI",
+    "N",
+    "A",
+    "D",
     "TID251",
-    "D418",
-    "S307",
-    "PLC0415",
-    "TC006",
-    "RET501",
-    "RET504",
-    "RET505",
-    "PIE790",
-    "PIE810",
-    "FURB110",
-    "RUF022",
-    "TRY203",
-    "TRY300",
-    "TRY301",
-    "PERF401",
     "BLE001",
-    "S110",
-    "S112",
-    "C901",
-    "PLR0911",
-    "PLR0912",
-    "PLR0915",
 ]
-ignore = ["E501"]
+ignore = [
+    "E501",
+    "D100",
+    "D102",
+    "D103",
+    "D104",
+    "D105",
+    "D107",
+    "D203",
+    "D213",
+    "D401",
+    "D413",
+    "ISC001",
+    "PLR0913",
+    "PLR0917",
+    "PLR2004",
+    "TRY003",
+    "TRY004",
+    "S101",
+    "S603",
+    "S608",
+    "PYI021",
+    "PYI036",
+    "PYI029",
+    "PYI041",
+    "RUF012",
+    "N802",
+    "A002",
+    "ASYNC109",
+    "PLW0603",
+    "N815",
+    "N818",
+    "S104",
+    "S105",
+    "S106",
+    "S107",
+    "S108",
+    "S310",
+    "S311",
+    "S607",
+    "PYI034",
+    "PYI051",
+    "PLC0414",
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
 
 [tool.ruff.lint.mccabe]
 max-complexity = 56
@@ -463,8 +512,41 @@ max-returns = 28
 "src/py/vertebra/server/dispatch/batch.py" = ["BLE001"]
 "src/py/vertebra/server/responses/*.py" = ["BLE001"]
 "src/py/vertebra/server/mounts/nested.py" = ["BLE001"]
-"src/py/tests/**" = ["TID251", "S307", "PLC0415", "C901", "PLR0911", "PLR0912", "PLR0915"]
-"tools/**" = ["TID251"]
+"src/py/tests/**" = [
+    "TID251",
+    "S",
+    "PTH",
+    "T201",
+    "DTZ001",
+    "PT011",
+    "PT012",
+    "PT014",
+    "PT017",
+    "PT018",
+    "PT019",
+    "RUF001",
+    "RUF002",
+    "RUF043",
+    "D101",
+    "PLW1641",
+    "TC001",
+    "TC002",
+    "TC003",
+    "N803",
+    "A006",
+    "ASYNC110",
+    "ASYNC221",
+    "ASYNC240",
+    "ASYNC251",
+    "PLC0415",
+    "C901",
+    "PLR0911",
+    "PLR0912",
+    "PLR0915",
+]
+"tools/**" = ["TID251", "T201"]
+"tools/benchmarks/external/**" = ["TID251", "T201", "ASYNC240"]
+"docs/examples/**" = ["T201", "D"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["vertebra"]
@@ -484,7 +566,6 @@ markers = [
 ]
 filterwarnings = [
     "ignore:Legacy A2A tracing is deprecated:DeprecationWarning:a2a\\.utils\\.telemetry",
-    "ignore:'MultiCommand' is deprecated:DeprecationWarning:rich_click",
     "ignore:`use_(rich_)?mark(down|up)=` will be deprecated:PendingDeprecationWarning",
     "ignore:invalid character '\\+' in URL-safe Base64 data:FutureWarning:google\\.protobuf\\.json_format",
 ]
@@ -518,6 +599,8 @@ reportUnnecessaryCast = "error"
 reportUnnecessaryContains = "error"
 reportUnusedClass = "error"
 reportUnusedFunction = "error"
+reportUnnecessaryTypeIgnoreComment = "error"
+reportDeprecated = "warning"
 
 [tool.mypy]
 python_version = "3.12"
@@ -554,10 +637,6 @@ module = [
     "google.rpc.*",
     "grpc",
     "grpc.*",
-    "django_spanner",
-    "django_spanner.*",
-    "spikard",
-    "spikard.*",
 ]
 ignore_missing_imports = true
 
@@ -689,6 +768,86 @@ replace = 'version = "{new_version}"'
 filename = "src/rs/vertebra-http/pyproject.toml"
 search = 'vertebra-core=={current_version}'
 replace = 'vertebra-core=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-bigquery=={current_version}'
+replace = 'vertebra-bigquery=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-bundler=={current_version}'
+replace = 'vertebra-bundler=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-databricks=={current_version}'
+replace = 'vertebra-databricks=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-db2=={current_version}'
+replace = 'vertebra-db2=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-duckdb=={current_version}'
+replace = 'vertebra-duckdb=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-mongodb=={current_version}'
+replace = 'vertebra-mongodb=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-mssql=={current_version}'
+replace = 'vertebra-mssql=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-mysql=={current_version}'
+replace = 'vertebra-mysql=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-oracle=={current_version}'
+replace = 'vertebra-oracle=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-postgres=={current_version}'
+replace = 'vertebra-postgres=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-redis=={current_version}'
+replace = 'vertebra-redis=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-spanner=={current_version}'
+replace = 'vertebra-spanner=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-sqlite=={current_version}'
+replace = 'vertebra-sqlite=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-storage=={current_version}'
+replace = 'vertebra-storage=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-sybase=={current_version}'
+replace = 'vertebra-sybase=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-valkey=={current_version}'
+replace = 'vertebra-valkey=={new_version}'
 
 [[tool.bumpversion.files]]
 filename = "src/py/vertebra/__init__.py"

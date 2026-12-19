@@ -420,7 +420,7 @@ async def test_multi_lane_worker_runner_lame_duck_drain_and_otel_spans() -> None
         span_exporter=exporter,
     )
 
-    runner_task = runner.submit("cpu", lambda: runner.process_once())
+    runner_task = runner.submit("cpu", runner.process_once)
     await asyncio.wait_for(started.wait(), timeout=2.0)
 
     lame_duck.enter_lame_duck()
@@ -1259,7 +1259,7 @@ async def test_worker_runner_cancels_running_task_on_store_request_cancel(tmp_pa
     )
     try:
         env = await queue_service.enqueue("long_running_job")
-        runner_task = runner.submit("io", lambda: runner.process_once())
+        runner_task = runner.submit("io", runner.process_once)
         await asyncio.wait_for(started.wait(), timeout=2.0)
 
         store = await backend._ensure_ready()
@@ -1354,7 +1354,7 @@ async def test_worker_runner_prefers_store_renew_claims_over_heartbeat() -> None
     )
     try:
         env = await queue_service.enqueue("wait_for_cancel")
-        runner_task = runner.submit("io", lambda: runner.process_once())
+        runner_task = runner.submit("io", runner.process_once)
         await asyncio.wait_for(started.wait(), timeout=2.0)
         await asyncio.wait_for(cancelled.wait(), timeout=2.0)
         await runner.stop()

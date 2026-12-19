@@ -116,7 +116,7 @@ def test_onefile_builder_compression_defaults_zstd_and_backtick_escaping(
     monkeypatch.setattr("vertebra.build.packaging.onefile.ensure_module", _raise_missing_zstd)
     with pytest.raises(MissingDependencyError, match="zstandard") as exc_info:
         OnefileBuilder(dist_dir, target, compression="zstd").build(tmp_path / "missing-zstd-bin")
-    assert exc_info.value.install_package == "vertebra-core[zstandard]"
+    assert exc_info.value.install_package == "zstandard"
 
     sample_code = 'import sys\nsys.stdout.write("`backticks`")\n'
     quoted = OnefileBuilder._quote_python_code(sample_code)
@@ -149,7 +149,7 @@ def test_onefile_payload_is_deterministic(tmp_path: Path) -> None:
 
 
 def test_zstd_payload_is_identical_across_worker_counts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """zstd payload bytes do not depend on the worker count and extract through the onefile extractor."""
+    """Zstd payload bytes do not depend on the worker count and extract through the onefile extractor."""
     pytest.importorskip("zstandard")
     dist = _payload_tree(
         tmp_path / "dist",

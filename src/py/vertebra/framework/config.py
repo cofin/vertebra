@@ -125,4 +125,4 @@ def _isolation_path(path: object) -> str:
 
 def _path_in_scope(path: str, prefix: str) -> bool:
     """Return True when ``path`` equals ``prefix`` or sits below it."""
-    return prefix == "/" or path == prefix or path.startswith(f"{prefix}/")
+    return prefix in ("/", path) or path.startswith(f"{prefix}/")

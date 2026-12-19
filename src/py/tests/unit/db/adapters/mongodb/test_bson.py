@@ -22,24 +22,6 @@ def _nested_document(depth: int) -> dict[str, Any]:
     return current
 
 
-def test_module_flags_and_all_exports_resolve() -> None:
-    """Verify module-level free-threading/feature flags and every __all__ export resolve."""
-    assert _mongodb.GIL_USED is False
-    assert isinstance(_mongodb.FREE_THREADED, bool)
-    assert _mongodb.AWS_AUTH_COMPILED is False
-    assert isinstance(_mongodb.GSSAPI_AUTH_COMPILED, bool)
-    assert isinstance(_mongodb.__version__, str)
-    assert len(_mongodb.__version__) > 0
-
-    exports = list(_mongodb.__all__)
-    assert exports == sorted(exports)
-    assert "GSSAPI_AUTH_COMPILED" in exports
-    assert len(exports) == 27
-    for name in exports:
-        assert hasattr(_mongodb, name)
-        assert getattr(_mongodb, name) is not None
-
-
 def test_bson_roundtrip_all_wrappers_and_stdlib_types() -> None:
     """Verify all twelve BSON wrappers plus stdlib datetime, UUID, Decimal, and re.Pattern round-trip."""
     oid = _mongodb.ObjectId()

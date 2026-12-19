@@ -13,6 +13,9 @@ generated:
   at: "2026-11-16T00:30:00Z"
 verified:
   - by: agent:executor
+    at: "2026-12-19T18:45:00Z"
+    commit: "48cc1425"
+  - by: agent:executor
     at: "2026-12-17T01:45:00Z"
     commit: "5adf4c459"
   - by: agent:flow-executor
@@ -70,6 +73,9 @@ sources:
   - id: queue-service
     resource: repo:src/py/vertebra/framework/queues/service/core.py
     title: QueueService reservation rollback, cross-process dedup lookup, and DI arg binding
+  - id: sqlite-broker
+    resource: repo:src/rs/vertebra-sqlite/src/broker.rs::SqliteBrokerBackend
+    title: SQLite DBRPC v2 Arrow SHM paging, savepoints, and SQLite-only named_params backend
 ---
 
 # SQLite Native Driver Limitations
@@ -80,6 +86,7 @@ sources:
 - **In-Memory Worker Affinity**: Plain `:memory:` and non-shared `file:...?mode=memory` URIs pin all queries to the single writer connection; multi-reader in-memory concurrency requires a shared-cache URI (`file:...?mode=memory&cache=shared`, `file::memory:?cache=shared`, or `?mode=memory&cache=shared`), and WAL `PRAGMA journal_mode` is omitted for all in-memory targets [^sqlite-worker] [^sqlite-config].
 - **Dynamic Arrow Schema Inference & Hints**: `select_to_arrow` and `stream_arrow_batches` accept explicit `schema` / `schema_hints` overrides first, then declared table column affinity, falling back to first-non-null-row inference for untyped expressions (defaulting all-NULL columns to `DataType::Utf8`) [^sqlite-arrow] [^sqlite-sync].
 - **Extension Loading Disabled**: Runtime `load_extension` is disabled by default for FFI and worker thread isolation [^sqlite-worker].
+- **DBRPC v2 Arrow Paging & Named Binds**: `SqliteBrokerBackend` is the sole broker capsule enabling `supports_named_params() == true` (accepting `named_params` mutually exclusive with positional `params`) and supports DBRPC v2 `FETCH_CHUNK` Arrow SHM batch paging (`has_more`) and savepoint ops (`SAVEPOINT`, `RELEASE_SAVEPOINT`, `ROLLBACK_TO_SAVEPOINT`); plain `:memory:` still cannot open a second pinned connection across broker slots [^sqlite-broker].
 <!-- truth: end -->
 
 ## Operational Boundaries
@@ -107,6 +114,8 @@ SQLite can store a number in a declared JSON column as `INTEGER` or `REAL`. A ra
 - **SQLAlchemy `AUTOCOMMIT` Isolation**: [`sqlite.py`](../../../../../src/py/vertebra/extensions/sqlalchemy/dialects/sqlite.py)[^sqlite-sa] (`_SQLiteDialectMixin`) supports `"SERIALIZABLE"`, `"READ UNCOMMITTED"`, and `"AUTOCOMMIT"` via `get_isolation_level_values`, `detect_autocommit_setting`, `get_isolation_level`, and `set_isolation_level` (toggling `dbapi_connection.autocommit`), raising `ArgumentError` for other isolation levels.
 - **Queue identities**. The SQLite store qualifies the schema on the index name and retries contended reservations [^sqlite-queue]. The service releases the reservation when enqueue fails. Terminal cleanup can recover the key from the envelope and preserves forever reservations [^queue-service][^terminal].
 
+- **DBRPC v2 Broker Arrow Paging & Named Parameters**: [`SqliteBrokerBackend`](../../../../../src/rs/vertebra-sqlite/src/broker.rs)[^sqlite-broker] accepts `named_params` over DBRPC v2 (`supports_named_params() == true`, mutually exclusive with positional `params`), pages Arrow SHM batches through `handle_fetch_chunk` (`has_more`), and executes `SAVEPOINT`, `RELEASE_SAVEPOINT`, and `ROLLBACK_TO_SAVEPOINT` on pinned lease transactions; plain `:memory:` databases still pin to a single connection and require file-backed or shared-cache URIs for concurrent pinned broker transactions.
+
 [^sqlite-worker]: `src/rs/vertebra-sqlite/src/worker.rs::SqlitePool` — WAL multi-reader single-writer connection pool.
 [^sqlite-config]: `src/rs/vertebra-sqlite/src/config.rs::SqliteClientConfig` — Shared and isolated in-memory URI parsing and `journal_mode` pragma gating.
 [^sqlite-sa]: `src/py/vertebra/extensions/sqlalchemy/dialects/sqlite.py::_SQLiteDialectMixin` — SQLAlchemy SQLite dialect isolation levels including `AUTOCOMMIT`.
@@ -118,3 +127,4 @@ SQLite can store a number in a declared JSON column as `INTEGER` or `REAL`. A ra
 [^sqlite-queue]: `src/py/vertebra/db/adapters/sqlite/queue.py` — `SQLiteQueueStore` schema-qualified index DDL and `5`-attempt `reserve_identity` retry loop.
 [^queue-service]: `src/py/vertebra/framework/queues/service/core.py` — `QueueService` reservation rollback, cross-process dedup lookup, and DI arg binding.
 [^terminal]: `src/py/vertebra/framework/queues/service/identity.py::release_terminal_identity` — Terminal identity release policy.
+[^sqlite-broker]: `src/rs/vertebra-sqlite/src/broker.rs::SqliteBrokerBackend` — SQLite DBRPC v2 Arrow SHM paging, savepoints, and SQLite-only `named_params` backend.

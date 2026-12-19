@@ -137,7 +137,7 @@ class FakeSyncSpannerCursor:
         self._arraysize = value
 
     def _encode_params(self, params: Any) -> str | None:
-        if params is None or params == () or params == [] or params == {}:
+        if params is None or params in ((), [], {}):
             return None
         if isinstance(params, str):
             return params

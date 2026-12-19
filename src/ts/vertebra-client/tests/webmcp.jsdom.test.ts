@@ -302,4 +302,93 @@ describe("WebMCP confirmation round trips under jsdom", () => {
       handle.dispose();
     }
   });
+
+  it("validates manifests, gates tokenProvider by origin trust, forwards mode/credentials/CSRF, and catches async unregister errors (t23)", async () => {
+    // Rejects duplicate tool names, invalid schema, blank protocolVersion/mcpEndpoint
+    for (const bad of [
+      { protocolVersion: " ", mcpEndpoint: "/mcp", tools: [] },
+      { protocolVersion: MCP_PROTOCOL_VERSION, mcpEndpoint: "", tools: [] },
+      {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        mcpEndpoint: "/mcp",
+        tools: [
+          { name: "dup", description: "a", inputSchema: { type: "object" } },
+          { name: "dup", description: "b", inputSchema: { type: "object" } },
+        ],
+      },
+      {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        mcpEndpoint: "/mcp",
+        tools: [{ name: "bad_schema", description: "a", inputSchema: [] as unknown as Record<string, unknown> }],
+      },
+    ]) {
+      await expect(registerWebMCPTools(bad as WebMCPManifest, { modelContext: null })).rejects.toThrow(TypeError);
+    }
+
+    // tokenProvider gated by origin trust + mode + credentials + CSRF on trusted tool call
+    const captured: Array<{ url: string; auth: string | null; csrf: string | null; credentials?: RequestCredentials }> =
+      [];
+    const tokenProvider = vi.fn(async () => "tok-secret");
+    const handle = await registerWebMCPTools(
+      {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        mcpEndpoint: "/mcp",
+        tools: [
+          { name: "trusted_tool", description: "Same origin", inputSchema: { type: "object" } },
+          {
+            name: "foreign_tool",
+            description: "Foreign origin",
+            inputSchema: { type: "object" },
+            endpoint: "https://other.example/mcp",
+          },
+        ],
+      },
+      {
+        modelContext: null,
+        mode: "stateless",
+        credentials: "include",
+        tokenProvider,
+        fetchImpl: async (input, init) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          const headers = new Headers(init?.headers);
+          captured.push({
+            url,
+            auth: headers.get("authorization"),
+            csrf: headers.get("x-csrf-token"),
+            credentials: init?.credentials,
+          });
+          const { id } = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+          return Response.json({ jsonrpc: "2.0", id, result: { ok: true } });
+        },
+      },
+    );
+
+    await handle.tools[0]?.execute({});
+    await handle.tools[1]?.execute({});
+    expect(captured).toEqual([
+      { url: "http://localhost:3000/mcp", auth: "Bearer tok-secret", csrf: CSRF_TOKEN, credentials: "include" },
+      { url: "https://other.example/mcp", auth: null, csrf: null, credentials: "include" },
+    ]);
+    expect(tokenProvider).toHaveBeenCalledTimes(1);
+    handle.dispose();
+    handle.dispose();
+
+    // Async unregister failure captured in handle.errors; replacement ownership preserved
+    const unregistered: string[] = [];
+    const ctx = {
+      registerTool: vi.fn(),
+      unregisterTool: async (name: string) => {
+        unregistered.push(name);
+        throw new Error(`unregister failed: ${name}`);
+      },
+    };
+    const h1 = await registerWebMCPTools(MANIFEST, { modelContext: ctx });
+    const h2 = await registerWebMCPTools(MANIFEST, { modelContext: ctx });
+    h1.dispose();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(h1.errors).toEqual([]);
+    h2.dispose();
+    await vi.waitFor(() => expect(h2.errors).toHaveLength(1));
+    expect(h2.errors[0]?.name).toBe("delete_item");
+  });
 });

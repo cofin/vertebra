@@ -1540,20 +1540,41 @@ fn map_writer_builder_error(err: WriterBuilderError) -> BigQueryError {
     BigQueryError::AppendVerification(err.to_string())
 }
 
+fn map_append_row_errors(row_errors: Vec<bq_model::RowError>) -> BigQueryError {
+    BigQueryError::RowErrors(
+        row_errors
+            .into_iter()
+            .map(|e| BigQueryRowError {
+                index: e.index,
+                code: e.code.value().unwrap_or(0),
+                message: e.message,
+            })
+            .collect(),
+    )
+}
+
 fn map_append_error(err: AppendError) -> BigQueryError {
     match err {
-        AppendError::RowErrors { row_errors, .. } => BigQueryError::RowErrors(
-            row_errors
-                .into_iter()
-                .map(|e| BigQueryRowError {
-                    index: e.index,
-                    code: e.code.value().unwrap_or(0),
-                    message: e.message,
-                })
-                .collect(),
-        ),
+        AppendError::RowErrors { row_errors, .. } => map_append_row_errors(row_errors),
         AppendError::Rpc { source, .. } => BigQueryError::Client(source),
         other => BigQueryError::AppendVerification(other.to_string()),
+    }
+}
+
+fn map_commit_stream_errors(stream_errors: &[bq_model::StorageError]) -> BigQueryError {
+    if stream_errors.is_empty() {
+        BigQueryError::AppendVerification(
+            "BatchCommitWriteStreams rejected transaction".to_string(),
+        )
+    } else {
+        let details = stream_errors
+            .iter()
+            .map(|e| format!("{}: {}", e.entity, e.error_message))
+            .collect::<Vec<_>>()
+            .join("\n");
+        BigQueryError::AppendVerification(format!(
+            "BatchCommitWriteStreams rejected stream {details}"
+        ))
     }
 }
 
@@ -1561,16 +1582,7 @@ fn map_commit_error(err: CommitError) -> BigQueryError {
     match err {
         CommitError::Rpc { source, .. } => BigQueryError::Client(source),
         CommitError::FailedTransaction { stream_errors, .. } => {
-            if let Some(first) = stream_errors.first() {
-                BigQueryError::AppendVerification(format!(
-                    "BatchCommitWriteStreams rejected stream {}: {}",
-                    first.entity, first.error_message
-                ))
-            } else {
-                BigQueryError::AppendVerification(
-                    "BatchCommitWriteStreams rejected transaction".to_string(),
-                )
-            }
+            map_commit_stream_errors(&stream_errors)
         }
         other => BigQueryError::AppendVerification(other.to_string()),
     }
@@ -1788,5 +1800,68 @@ mod tests {
         assert!(poll_count.load(Ordering::SeqCst) < 5);
 
         server.abort();
+    }
+
+    #[test]
+    fn map_commit_stream_errors_preserves_all_entries_in_order() {
+        let empty = map_commit_stream_errors(&[]);
+        assert!(matches!(
+            empty,
+            BigQueryError::AppendVerification(ref msg)
+                if msg == "BatchCommitWriteStreams rejected transaction"
+        ));
+
+        let single = map_commit_stream_errors(&[bq_model::StorageError::new()
+            .set_entity("streams/s1")
+            .set_error_message("schema mismatch")]);
+        assert!(matches!(
+            single,
+            BigQueryError::AppendVerification(ref msg)
+                if msg == "BatchCommitWriteStreams rejected stream streams/s1: schema mismatch"
+        ));
+
+        let multi = map_commit_stream_errors(&[
+            bq_model::StorageError::new()
+                .set_entity("streams/s1")
+                .set_error_message("schema mismatch"),
+            bq_model::StorageError::new()
+                .set_entity("streams/s2")
+                .set_error_message("stream finalized"),
+            bq_model::StorageError::new()
+                .set_entity("streams/s1")
+                .set_error_message("schema mismatch"),
+        ]);
+        assert!(matches!(
+            multi,
+            BigQueryError::AppendVerification(ref msg)
+                if msg
+                    == "BatchCommitWriteStreams rejected stream streams/s1: schema mismatch\nstreams/s2: stream finalized\nstreams/s1: schema mismatch"
+        ));
+    }
+
+    #[test]
+    fn map_append_row_errors_preserves_multiple_entries() {
+        let err = map_append_row_errors(vec![
+            bq_model::RowError::new()
+                .set_index(0)
+                .set_code(bq_model::row_error::RowErrorCode::from(1))
+                .set_message("unknown field a"),
+            bq_model::RowError::new()
+                .set_index(4)
+                .set_code(bq_model::row_error::RowErrorCode::from(2))
+                .set_message("missing field b"),
+        ]);
+        match err {
+            BigQueryError::RowErrors(rows) => {
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0].index, 0);
+                assert_eq!(rows[0].code, 1);
+                assert_eq!(rows[0].message, "unknown field a");
+                assert_eq!(rows[1].index, 4);
+                assert_eq!(rows[1].code, 2);
+                assert_eq!(rows[1].message, "missing field b");
+            }
+            other => panic!("expected RowErrors, got {other:?}"),
+        }
     }
 }

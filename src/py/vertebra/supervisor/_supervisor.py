@@ -18,8 +18,6 @@ from typing import Any
 
 import msgspec
 
-from vertebra.cli.banner import render_shutdown
-from vertebra.cli.tui import LogBuffer, run_dev_tui, stderr_reader
 from vertebra.server.platform import SHMAllocationPolicy
 
 __all__ = (
@@ -140,7 +138,8 @@ class EmbeddedPythonRuntime(msgspec.Struct, frozen=True, gc=False):
         elif is_explicit_shared:
             is_shared = True
         else:
-            assert library_dir is not None and library_name is not None
+            assert library_dir is not None
+            assert library_name is not None
             is_shared = (Path(library_dir) / library_name).exists()
         return cls(
             python_home=python_home,
@@ -192,14 +191,8 @@ def run_supervisor(
     env: dict[str, str],
     drain_timeout_ms: int = 5000,
     shutdown_timeout_ms: int | None = None,
-    tui: bool = False,
 ) -> int:
-    """Spawn the Rust server binary and wait for it to exit.
-
-    When ``tui=True``, stderr is piped and fed into a Rich Live display
-    for the dev TUI experience. When ``tui=False`` (default), stderr is
-    inherited from the parent process.
-    """
+    """Spawn the Rust server binary and wait for it to exit."""
     if not server_cmd:
         msg = "server_cmd must not be empty"
         raise ValueError(msg)
@@ -215,9 +208,6 @@ def run_supervisor(
     runtime.apply(full_env)
     full_env["VERTEBRA_DRAIN_TIMEOUT_MS"] = str(drain_timeout_ms)
     full_env["VERTEBRA_SHUTDOWN_TIMEOUT_MS"] = str(resolved_shutdown_ms)
-
-    if tui:
-        return _run_with_tui(server_cmd, full_env, resolved_shutdown_ms)
 
     proc = subprocess.Popen(server_cmd, env=full_env)
     prev_sigterm = None
@@ -236,8 +226,10 @@ def run_supervisor(
     try:
         return proc.wait()
     except KeyboardInterrupt:
-        with contextlib.suppress(Exception):
-            render_shutdown()
+        banner_mod = sys.modules.get("vertebra.cli.banner")
+        if banner_mod is not None:
+            with contextlib.suppress(Exception):
+                banner_mod.render_shutdown()
 
         return _wait_or_force_stop(proc, resolved_shutdown_ms / 1000)
     finally:
@@ -343,50 +335,3 @@ def build_server_command(binary: str | None = None) -> list[str]:
     server_bin = binary or find_server_binary()
     EmbeddedPythonRuntime.detect().require_shared_library(server_bin)
     return [server_bin]
-
-
-def _run_with_tui(
-    server_cmd: list[str],
-    env: dict[str, str],
-    shutdown_timeout_ms: int,
-) -> int:
-    """Run the server with TUI mode using piped stderr and a Rich Live display."""
-    log_buffer = LogBuffer()
-    stop_event = threading.Event()
-
-    proc = subprocess.Popen(
-        server_cmd,
-        env=env,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-    reader_thread = threading.Thread(
-        target=stderr_reader,
-        args=(proc.stderr, log_buffer, stop_event),
-        daemon=True,
-        name="vertebra-stderr-reader",
-    )
-    reader_thread.start()
-
-    host = env.get("VERTEBRA_HOST", "127.0.0.1")
-    port = int(env.get("VERTEBRA_PORT", "8000"))
-
-    try:
-        live = run_dev_tui(log_buffer=log_buffer, host=host, port=port)
-        with live:
-            proc.wait()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        stop_event.set()
-        if proc.stderr:
-            proc.stderr.close()
-        reader_thread.join(timeout=2)
-
-        with contextlib.suppress(Exception):
-            render_shutdown()
-
-        exit_code = _wait_or_force_stop(proc, shutdown_timeout_ms / 1000)
-
-    return exit_code

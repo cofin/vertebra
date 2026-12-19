@@ -848,8 +848,7 @@ class KVRefreshTokenStore:
         max_expires_at = min_expires_at
         if indexed:
             indexed_max = datetime.fromtimestamp(max(indexed.values()), tz=UTC)
-            if indexed_max > max_expires_at:
-                max_expires_at = indexed_max
+            max_expires_at = max(max_expires_at, indexed_max)
         await self._store.set(
             self._family_revoked_key(family_id),
             b"1",

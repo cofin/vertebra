@@ -209,8 +209,8 @@ def test_validate_connector_retry_config_rejects_invalid_values(
         pytest.param(lambda: ImproperConfigurationError("bad cfg"), False, id="improper-config"),
         pytest.param(lambda: MissingDependencyError("pkg"), False, id="missing-dep"),
         pytest.param(lambda: GoogleCloudAuthError("invalid token"), False, id="native-gcp-auth"),
-        pytest.param(lambda: asyncio.CancelledError(), False, id="cancelled-error"),
-        pytest.param(lambda: KeyboardInterrupt(), False, id="keyboard-interrupt"),
+        pytest.param(asyncio.CancelledError, False, id="cancelled-error"),
+        pytest.param(KeyboardInterrupt, False, id="keyboard-interrupt"),
         pytest.param(lambda: RuntimeError("unknown"), False, id="plain-runtime-error"),
     ],
 )

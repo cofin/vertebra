@@ -1071,7 +1071,7 @@ class MemoryMFALoginChallengeStore:
 class MFALoginService:
     """Coordinate two-step MFA login challenges completed with TOTP or single-use recovery codes."""
 
-    __slots__ = ("_clock", "_entropy", "_events", "_event_ids", "_methods", "_mfa", "_pepper", "_store", "_ttl")
+    __slots__ = ("_clock", "_entropy", "_event_ids", "_events", "_methods", "_mfa", "_pepper", "_store", "_ttl")
 
     def __init__(
         self,

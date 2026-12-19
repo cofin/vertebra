@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { A2AClient } from "../../src/agent/index";
+import { A2AClient, A2AClientError } from "../../src/agent/index";
+import { A2AClientError as RootA2AClientError } from "../../src/index";
 import { eventStreamResponse, utf8 } from "./helpers";
 
 describe("A2AClient", () => {
@@ -142,9 +143,15 @@ describe("A2AClient", () => {
     const events: unknown[] = [];
     await client.streamMessage({ role: "user", content: "Work" }, (event) => events.push(event));
     expect(events).toEqual([{ task }, { statusUpdate }]);
-    await expect(client.resubscribeTask("task-123", undefined, (event) => events.push(event))).rejects.toThrow(
-      "Task no longer available",
-    );
+    const resubErr = await client
+      .resubscribeTask("task-123", undefined, (event) => events.push(event))
+      .catch((caught: unknown) => caught);
+    expect(resubErr).toBeInstanceOf(A2AClientError);
+    expect(resubErr).toBeInstanceOf(RootA2AClientError);
+    expect((resubErr as A2AClientError).code).toBe(-32004);
+    expect((resubErr as A2AClientError).status).toBe(200);
+    expect((resubErr as A2AClientError).message).toBe("A2A JSON-RPC error");
+    expect((resubErr as A2AClientError).message).not.toContain("Task no longer available");
     expect(events).toEqual([{ task }, { statusUpdate }]);
   });
 
@@ -176,5 +183,166 @@ describe("A2AClient", () => {
       "A2A stream reported an error",
     );
     expect(onEvent.mock.calls).toEqual([[{ result: { n: 1 } }]]);
+  });
+
+  it("preserves typed A2AClientError on HTTP, wrong ID, 0.3/1.0 RPC errors, and hides raw payloads", async () => {
+    const mismatchClient = new A2AClient({
+      endpoint: "https://agent.example.com/a2a",
+      transport: async () => Response.json({ jsonrpc: "2.0", id: "wrong-id", result: { task: { id: "t1" } } }),
+    });
+    const mismatchErr = await mismatchClient.getTask("t1").catch((e: unknown) => e);
+    expect(mismatchErr).toBeInstanceOf(A2AClientError);
+    expect((mismatchErr as A2AClientError).status).toBe(200);
+    expect((mismatchErr as A2AClientError).message).toBe("A2A JSON-RPC response ID mismatch");
+
+    const httpClient = new A2AClient({
+      endpoint: "https://agent.example.com/a2a",
+      transport: async () => new Response("secret internal stack trace", { status: 502 }),
+    });
+    const httpErr = await httpClient.getTask("t1").catch((e: unknown) => e);
+    expect(httpErr).toBeInstanceOf(A2AClientError);
+    expect((httpErr as A2AClientError).status).toBe(502);
+    expect((httpErr as A2AClientError).message).toBe("A2A HTTP error 502");
+    expect((httpErr as A2AClientError).message).not.toContain("secret internal");
+
+    const v03ErrClient = new A2AClient({
+      endpoint: "https://agent.example.com/v03",
+      dialect: "0.3",
+      transport: async () =>
+        Response.json(
+          { jsonrpc: "2.0", id: "1", error: { code: -32001, message: "sensitive detail", data: { reason: "quota" } } },
+          { status: 429 },
+        ),
+    });
+    const v03Err = await v03ErrClient.getTask("t1").catch((e: unknown) => e);
+    expect(v03Err).toBeInstanceOf(A2AClientError);
+    expect((v03Err as A2AClientError).status).toBe(429);
+    expect((v03Err as A2AClientError).code).toBe(-32001);
+    expect((v03Err as A2AClientError).data).toEqual({ reason: "quota" });
+    expect((v03Err as A2AClientError).message).not.toContain("sensitive detail");
+
+    const malformedStreamClient = new A2AClient({
+      endpoint: "https://agent.example.com/a2a",
+      transport: async () => eventStreamResponse([utf8("data: {secret-internal-token-leak\n\n")]).response,
+    });
+    const malformedErr = await malformedStreamClient
+      .streamMessage({ role: "user", content: "go" }, vi.fn())
+      .catch((e: unknown) => e);
+    expect(malformedErr).toBeInstanceOf(A2AClientError);
+    expect((malformedErr as A2AClientError).status).toBe(200);
+    expect((malformedErr as A2AClientError).message).toBe("Invalid A2A stream payload");
+    expect((malformedErr as A2AClientError).message).not.toContain("secret-internal-token-leak");
+
+    const emptyStreamClient = new A2AClient({
+      endpoint: "https://agent.example.com/a2a",
+      transport: async () => eventStreamResponse([utf8(": keepalive\n\n")]).response,
+    });
+    const emptyErr = await emptyStreamClient
+      .streamMessage({ role: "user", content: "go" }, vi.fn())
+      .catch((e: unknown) => e);
+    expect(emptyErr).toBeInstanceOf(A2AClientError);
+    expect((emptyErr as A2AClientError).status).toBe(200);
+    expect((emptyErr as A2AClientError).message).toBe("A2A stream ended without response events");
+  });
+
+  it("anchors AgentCard discovery to origin, forwards headers/token/manual redirects, and respects abort", async () => {
+    const requestedUrls: string[] = [];
+    const seenRedirects: RequestRedirect[] = [];
+    const seenAuth: Array<string | null> = [];
+    const seenCustom: Array<string | null> = [];
+
+    const foreignClient = new A2AClient({
+      baseUrl: "https://agent.example.com",
+      headers: { "x-app": "vtb" },
+      tokenProvider: async () => "secret-tok",
+      transport: async (req) => {
+        requestedUrls.push(req.url);
+        seenRedirects.push(req.redirect);
+        seenAuth.push(req.headers.get("authorization"));
+        seenCustom.push(req.headers.get("x-app"));
+        return Response.json({
+          supportedInterfaces: [
+            { url: "https://evil.example.org/rpc", protocolBinding: "JSONRPC", protocolVersion: "1.0" },
+          ],
+        });
+      },
+    });
+    await expect(foreignClient.getAgentCard()).rejects.toBeInstanceOf(A2AClientError);
+    expect(requestedUrls).toEqual(["https://agent.example.com/.well-known/agent-card.json"]);
+    expect(seenRedirects).toEqual(["manual"]);
+    expect(seenAuth).toEqual(["Bearer secret-tok"]);
+    expect(seenCustom).toEqual(["vtb"]);
+
+    const abortCtrl = new AbortController();
+    abortCtrl.abort(new Error("card aborted"));
+    let cardCalls = 0;
+    const abortedClient = new A2AClient({
+      baseUrl: "https://agent.example.com",
+      signal: abortCtrl.signal,
+      transport: async () => {
+        cardCalls += 1;
+        return Response.json({});
+      },
+    });
+    await expect(abortedClient.getAgentCard()).rejects.toThrow("card aborted");
+    expect(cardCalls).toBe(0);
+
+    const streamCtrl = new AbortController();
+    const received: unknown[] = [];
+    const streamClient = new A2AClient({
+      endpoint: "https://agent.example.com/a2a",
+      signal: streamCtrl.signal,
+      transport: async (req) => {
+        const { id } = await req.json();
+        return eventStreamResponse([
+          utf8(`data: ${JSON.stringify({ jsonrpc: "2.0", id, result: { task: { id: "1" } } })}\n\n`),
+          utf8(`data: ${JSON.stringify({ jsonrpc: "2.0", id, result: { task: { id: "2" } } })}\n\n`),
+        ]).response;
+      },
+    });
+    await expect(
+      streamClient.streamMessage({ role: "user", content: "go" }, (ev) => {
+        received.push(ev);
+        streamCtrl.abort(new Error("stop stream"));
+      }),
+    ).rejects.toThrow("stop stream");
+    expect(received).toEqual([{ task: { id: "1" } }]);
+  });
+
+  it("selects HTTP+JSON REST binding when JSONRPC is absent", async () => {
+    const calls: Array<{ method: string; url: string }> = [];
+    const task = { id: "task-rest", status: { state: "TASK_STATE_COMPLETED" } };
+    const client = new A2AClient({
+      baseUrl: "https://agent.example.com",
+      transport: async (req) => {
+        calls.push({ method: req.method, url: req.url });
+        if (req.url.endsWith("/.well-known/agent-card.json")) {
+          return Response.json({
+            supportedInterfaces: [
+              { url: "https://agent.example.com/api", protocolBinding: "HTTP+JSON", protocolVersion: "1.0" },
+            ],
+          });
+        }
+        if (req.url.endsWith("/message:send")) return Response.json({ task });
+        if (req.url.endsWith("/message:stream")) {
+          return eventStreamResponse([utf8(`data: ${JSON.stringify({ task })}\n\n`)]).response;
+        }
+        return Response.json(task);
+      },
+    });
+    await client.getAgentCard();
+    expect(await client.sendMessage({ role: "user", content: "hello" })).toEqual(task);
+    expect(await client.getTask("task-rest")).toEqual(task);
+    expect(await client.cancelTask("task-rest")).toEqual(task);
+    const streamed: unknown[] = [];
+    await client.streamMessage({ role: "user", content: "stream" }, (ev) => streamed.push(ev));
+    expect(streamed).toEqual([{ task }]);
+    expect(calls).toEqual([
+      { method: "GET", url: "https://agent.example.com/.well-known/agent-card.json" },
+      { method: "POST", url: "https://agent.example.com/api/message:send" },
+      { method: "GET", url: "https://agent.example.com/api/tasks/task-rest" },
+      { method: "POST", url: "https://agent.example.com/api/tasks/task-rest:cancel" },
+      { method: "POST", url: "https://agent.example.com/api/message:stream" },
+    ]);
   });
 });

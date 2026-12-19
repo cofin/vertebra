@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { type ApexGlobalNamespace, ApexOfflineOutbox, ApexRegion } from "../src/apex/index";
+import { ApexConflictError, type ApexGlobalNamespace, ApexOfflineOutbox, ApexRegion } from "../src/apex/index";
+import { ApexConflictError as RootApexConflictError } from "../src/index";
 
 describe("ApexRegion, reactive islands, and offline sync outbox", () => {
   it("reads and writes APEX page items and triggers Dynamic Actions", () => {
@@ -137,5 +138,55 @@ describe("ApexRegion, reactive islands, and offline sync outbox", () => {
     expect(drained[0x10000]?.hlcTimestamp).toBe((BigInt(nowMs + 1) << 16n) | 0n);
     expect(drained[0x10001]?.hlcTimestamp).toBe((BigInt(nowMs + 1) << 16n) | 1n);
     expect(new Set(drained.map((entry) => entry.mutationId)).size).toBe(total);
+  });
+
+  it("exposes ApexRegion.enqueueRowMutation and serialized flush with ApexConflictError and concurrent edit safety (t24)", async () => {
+    const region = new ApexRegion({ regionId: "orders_ig", appId: 105, pageId: 12, sessionId: 1 });
+    const m1 = region.enqueueRowMutation("row_upsert", { id: 1 }, { etag: "e1", nowMs: 100 });
+    const m2 = region.enqueueRowMutation("row_delete", { id: 2 }, { etag: "e2", nowMs: 101 });
+    const m3 = region.enqueueRowMutation("duality_patch", { id: 3 }, { etag: "e3", nowMs: 102 });
+    expect([m1.regionId, m2.regionId, m3.regionId]).toEqual(["orders_ig", "orders_ig", "orders_ig"]);
+
+    // Flush #1: m1 succeeds (200), m2 conflicts (409) -> throws ApexConflictError, m2+m3 & ETags preserved
+    const sentIds: string[] = [];
+    let editDuringSend = false;
+    const conflictErr = await region
+      .flush(async (entry) => {
+        sentIds.push(entry.mutationId);
+        if (entry === m1 && !editDuringSend) {
+          editDuringSend = true;
+          region.writePageItem("P12_NOTE", "concurrent", false, { recordOffline: true });
+        }
+        return entry === m1 ? 200 : 409;
+      })
+      .catch((e: unknown) => e);
+
+    expect(conflictErr).toBeInstanceOf(ApexConflictError);
+    expect(conflictErr).toBeInstanceOf(RootApexConflictError);
+    expect((conflictErr as ApexConflictError).mutationId).toBe(m2.mutationId);
+    expect((conflictErr as ApexConflictError).status).toBe(409);
+    expect(sentIds).toEqual([m1.mutationId, m2.mutationId]);
+    expect(region.outbox.size).toBe(3); // m2, m3, plus concurrent item edit
+
+    // Network failure removes nothing
+    await expect(
+      region.flush(async () => {
+        throw new Error("offline");
+      }),
+    ).rejects.toThrow("offline");
+    expect(region.outbox.size).toBe(3);
+
+    // Retry succeeds and reports accepted count, preserving ETags
+    const retried: Array<{ id: string; etag?: string }> = [];
+    const accepted = await region.flush(async (entry) => {
+      retried.push({ id: entry.mutationId, etag: entry.etag });
+      return 204;
+    });
+    expect(accepted).toBe(3);
+    expect(retried.slice(0, 2)).toEqual([
+      { id: m2.mutationId, etag: "e2" },
+      { id: m3.mutationId, etag: "e3" },
+    ]);
+    expect(region.outbox.size).toBe(0);
   });
 });

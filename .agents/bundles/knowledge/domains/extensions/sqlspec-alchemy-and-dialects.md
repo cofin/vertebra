@@ -14,8 +14,11 @@ tags:
 generated:
   by: flow/0.26.0
   at: '2026-11-04T04:33:00Z'
-x-last_reviewed_commit: cd553e2a
+x-last_reviewed_commit: "309c17a5"
 verified:
+- by: agent:flow-learn
+  at: "2026-12-19T17:35:00Z"
+  commit: "309c17a5"
 - by: agent:bb-executor
   at: "2026-12-17T23:15:00Z"
   commit: cd553e2a
@@ -101,9 +104,12 @@ sources:
 - id: src-extensions-sqlspec-native-py
   resource: repo:src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin
   title: Native Vertebra SQLSpecPlugin without a Litestar dependency
-- id: src-native-sqlspec-import-closure-test
-  resource: repo:src/py/tests/unit/extensions/test_import_boundaries.py::test_native_sqlspec_import_closure_has_no_litestar_modules
-  title: Static import-closure gate proving the native SQLSpec plugin and CLI load no Litestar module
+- id: src-native-sqlspec-litestar-isolation-test
+  resource: repo:src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py::test_plugin_boots_and_serves_with_litestar_blocked
+  title: In-process runtime isolation proof that native SQLSpecPlugin and CLI boot, serve, and shut down with Litestar blocked
+- id: src-sqlspec-adapter-contract-tests
+  resource: repo:src/py/tests/unit/extensions/sqlspec/adapters/test_adapter_contract.py
+  title: Engine-parametrized contract tests across all SQLSpec adapters
 - id: src-extensions-sqlspec-plugin-py
   resource: repo:src/py/vertebra/extensions/sqlspec/plugin.py
   title: Python implementation module (src/py/vertebra/extensions/sqlspec/plugin.py)
@@ -218,7 +224,7 @@ sources:
 
 <!-- truth: start -->
 - Across all 12 SQLSpec adapters and 12 SQLAlchemy dialect engines, SQLSpec and SQLAlchemy share the engine's native cursor as their execution seam; cached SQLSpec statements execute in one native call via `set_cached_statement_executor` with no Python row-coercion, SQL-scanning, or error-translation layer.
-- `vertebra.extensions.sqlspec.SQLSpecPlugin` is the native Vertebra plugin (no module-level Litestar import within the `vertebra` package, and construction, a request, CLI registration, and shutdown succeed with Litestar blocked); it injects every driver and connection type held by one config by type and registers per-config replica session, replica connection, and opt-in routing session keys. `create_sqlspec_plugin(...)` returns it by default (`framework="vertebra"`), `framework="litestar"` returns the upstream Litestar plugin, and extra keyword options go to the selected constructor. The factory runs before any app exists, so it cannot detect the host; and Litestar's CLI finds the upstream plugin by exact type (`app.plugins.get(SQLSpecPlugin)`), so one object cannot serve both hosts [^src-extensions-sqlspec-native-py] [^src-native-sqlspec-import-closure-test].
+- `vertebra.extensions.sqlspec.SQLSpecPlugin` is the native Vertebra plugin (no module-level Litestar import within the `vertebra` package, and construction, a request, CLI registration, and shutdown succeed with Litestar blocked); it injects every driver and connection type held by one config by type and registers per-config replica session, replica connection, and opt-in routing session keys. `create_sqlspec_plugin(...)` returns it by default (`framework="vertebra"`), `framework="litestar"` returns the upstream Litestar plugin, and extra keyword options go to the selected constructor. The factory runs before any app exists, so it cannot detect the host; and Litestar's CLI finds the upstream plugin by exact type (`app.plugins.get(SQLSpecPlugin)`), so one object cannot serve both hosts [^src-extensions-sqlspec-native-py] [^src-native-sqlspec-litestar-isolation-test].
 - `create_sqlspec_plugin` and `create_alchemy_plugin` (plus FastAPI, Starlette, and Flask factories) return upstream plugin instances wired to `LeaseBroker` (`SyncBrokerPool` / `AsyncBrokerPool` for brokered configs, `NullPool` on direct `+vtb` URLs), `ObjectStoreBackend`, and `CacheConfig`.
 - Twelve self-contained per-engine `sqlspec>=0.76.2` adapters (`vertebra.extensions.sqlspec.adapters.*`), `ProxySyncConfig` / `ProxyAsyncConfig` wrappers, and 48 self-contained SQLAlchemy 2.1 `+vertebra`/`+vtb` dialect entry points across 12 engines share pools through `DatabaseRegistry.default()` with zero monkeypatching and zero `vertebra-core`/`vertebra-server` wheel overlap.
 - Each SQLSpec adapter isolates `core.py` helpers, pairs Sync/Async twins (configs, providers, drivers) over no-I/O shared bases, builds fresh drivers per `_typing.py` context with strict rollback/reset/release cleanup across all 12 engines (`driver/`), declares stores via `LazyStoreAttr`, and wires `lazy_exports` across all 14 SQLSpec `__init__.py` packages [^src-extensions-sqlspec-init-py] [^src-extensions-sqlspec-driver-py] [^src-extensions-sqlspec-adapters-py].
@@ -233,7 +239,7 @@ sources:
 - Vertebra codecs serialize adapter values. Alchemy preserves typed cache values with `msgspec.msgpack.Ext`. The Arrow provider exposes a `memoryview` of the IPC buffer without copying it to Python bytes [^alchemy-cache][^sql-arrow].
 <!-- truth: end -->
 
-These packages integrate SQLSpec, Advanced Alchemy, SQLAlchemy 2.1, and Alembic without hard-importing optional dependencies at module load (using [`vertebra.utils.module_loader`](../../../../../src/py/vertebra/utils/module_loader.py)). Unit suites live under `src/py/tests/unit/extensions/` (`sqlspec/`, `sqlspec/adapters/`, `alchemy/`, and `sqlalchemy/`).
+These packages integrate SQLSpec, Advanced Alchemy, SQLAlchemy 2.1, and Alembic without hard-importing optional dependencies at module load (using [`vertebra.utils.module_loader`](../../../../../src/py/vertebra/utils/module_loader.py)). Unit suites live under `src/py/tests/unit/extensions/` (`sqlspec/`, `sqlspec/adapters/` including the consolidated engine-parametrized [`test_adapter_contract.py`](../../../../../src/py/tests/unit/extensions/sqlspec/adapters/test_adapter_contract.py)[^src-sqlspec-adapter-contract-tests], `alchemy/`, and `sqlalchemy/`).
 
 ## 1. Plugins, Tier-1 Adapters & Tier-2 Broker Proxy
 
@@ -267,7 +273,7 @@ Use the native plugin for Vertebra applications. The Litestar integration uses t
 - App startup registers the SQLSpec container and managed pools. Shutdown closes managed pools. Unique driver types resolve by type. Shared types select the default binding and other bindings resolve by name.
 - Session teardowns run in reverse checkout order. Replica sessions exit their context. A guard or handler failure rolls back a transactional session even if an exception handler returns success [^sql-native].
 - The transaction policy uses the handler status before response middleware, serialization or streaming. Signed redirects and ranges with known metadata contribute their effective status. Later errors cannot reverse a commit.
-- **Litestar isolation**: `test_native_sqlspec_import_closure_has_no_litestar_modules` walks module-level imports, module-level dynamic loader calls (`import_optional`, `ensure_module`, `import_string`, `import_module`, `__import__`), and the dict passed to each package's `lazy_exports(...)` from `native.py` and `cli.py` through the `vertebra` package, including the bodies of module-level `if`, `try`, `with`, `for`, `while`, and `match` statements. It approximates the `vertebra` modules a real import loads and does not inspect third-party modules such as `sqlspec`. An in-process test blocks every `litestar` and `sqlspec.extensions.litestar` `sys.modules` key, including cached submodules, then boots, serves, registers the CLI, and shuts down [^src-native-sqlspec-import-closure-test].
+- **Litestar isolation**: `test_plugin_boots_and_serves_with_litestar_blocked` and `test_native_routing_imports_and_serves_with_litestar_blocked` in [`test_native_sqlspec_plugin.py`](../../../../../src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py)[^src-native-sqlspec-litestar-isolation-test] block every `litestar` and `sqlspec.extensions.litestar` `sys.modules` key (including cached submodules), then construct `SQLSpecPlugin` / `create_sqlspec_plugin`, boot `Vertebra`, serve requests (including routing sessions), register the `sqlspec` CLI group, and shut down while confirming all blocked Litestar entries remain untouched.
 
 ## 2. Connection Broker (`extensions/broker/`, `alchemy/broker.py`, `sqlalchemy/pool.py`)
 
@@ -301,7 +307,8 @@ Provenance sources: [^src-extensions-sqlspec-init-py], [^src-extensions-sqlspec-
 
 [^src-extensions-sqlspec-init-py]: `src/py/vertebra/extensions/sqlspec/__init__.py` — Python implementation module (src/py/vertebra/extensions/sqlspec/__init__.py).
 [^src-extensions-sqlspec-native-py]: `src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin` — Native Vertebra `SQLSpecPlugin` (`InitPlugin`, `CLIPlugin`) without a Litestar dependency.
-[^src-native-sqlspec-import-closure-test]: `src/py/tests/unit/extensions/test_import_boundaries.py::test_native_sqlspec_import_closure_has_no_litestar_modules` — Static import-closure gate proving the native SQLSpec plugin and CLI load no Litestar module.
+[^src-native-sqlspec-litestar-isolation-test]: `src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py::test_plugin_boots_and_serves_with_litestar_blocked` — In-process runtime isolation proof that native `SQLSpecPlugin` and CLI boot, serve, and shut down with Litestar blocked.
+[^src-sqlspec-adapter-contract-tests]: `src/py/tests/unit/extensions/sqlspec/adapters/test_adapter_contract.py` — Engine-parametrized contract tests across all SQLSpec adapters.
 [^src-extensions-sqlspec-plugin-py]: `src/py/vertebra/extensions/sqlspec/plugin.py` — Python implementation module (src/py/vertebra/extensions/sqlspec/plugin.py).
 [^src-extensions-sqlspec-driver-py]: `src/py/vertebra/extensions/sqlspec/driver/__init__.py` — Shared SQLSpec `driver` package (`SyncAdapterConfig`, `AsyncAdapterConfig`, `BaseSyncDriver`, `BaseAsyncDriver`, and strict connection/session contexts).
 [^src-extensions-sqlspec-leases-py]: `src/py/vertebra/extensions/sqlspec/leases.py` — Shared SQLSpec broker lease helpers typed to `SyncBrokerLeaseSource` and `AsyncBrokerLeaseSource`.

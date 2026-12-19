@@ -151,7 +151,7 @@ class SHMAllocationPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         """Validate whether the current host or container environment satisfies SHM policy requirements."""
         if self.prefer_memfd and hasattr(os, "memfd_create"):
             return True
-        if os.path.isdir(self.shm_dir):
+        if Path(self.shm_dir).is_dir():
             try:
                 st = os.statvfs(self.shm_dir)
                 free_bytes = st.f_bavail * st.f_frsize

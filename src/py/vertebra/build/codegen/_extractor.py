@@ -5,10 +5,23 @@ import datetime
 import decimal
 import enum
 import inspect
+import math
 import types
 import typing
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterable, Generator, Iterable, Iterator
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    MutableMapping,
+    MutableSequence,
+    MutableSet,
+    Sequence,
+)
+from collections.abc import Set as AbstractSet
 from typing import Any, get_args, get_origin
 
 import msgspec
@@ -29,7 +42,8 @@ from vertebra.build.codegen._ir import (
     UnionType,
     UnknownType,
 )
-from vertebra.build.codegen.markers import ParameterKwarg
+from vertebra.build.codegen.markers import BodyKwarg, Dependency, ParameterKwarg
+from vertebra.typing import UNSET, Empty
 
 __all__ = ("TypeExtractor",)
 
@@ -47,6 +61,121 @@ _STRING_FORMATS: tuple[tuple[type[Any], str], ...] = (
     (decimal.Decimal, "decimal"),
 )
 """Python types msgspec encodes as strings, with their JSON Schema format, most specific first."""
+
+
+_SENTINEL_NO_DEFAULT: object = object()
+
+_SEQUENCE_ORIGINS: frozenset[Any] = frozenset(
+    {
+        list,
+        Sequence,
+        MutableSequence,
+        typing.Sequence,
+        typing.MutableSequence,
+    }
+)
+_SET_ORIGINS: frozenset[Any] = frozenset(
+    {
+        set,
+        frozenset,
+        AbstractSet,
+        MutableSet,
+        typing.AbstractSet,
+        typing.MutableSet,
+    }
+)
+_MAPPING_ORIGINS: frozenset[Any] = frozenset(
+    {
+        dict,
+        Mapping,
+        MutableMapping,
+        typing.Mapping,
+        typing.MutableMapping,
+    }
+)
+_WRAPPER_ORIGINS: frozenset[Any] = frozenset(
+    item
+    for item in (
+        getattr(typing, "Required", None),
+        getattr(typing, "NotRequired", None),
+        getattr(typing, "ReadOnly", None),
+    )
+    if item is not None
+)
+
+
+def _type_origin(model: type[Any]) -> str:
+    """Return a canonical ``module.qualname`` origin string for *model*."""
+    return f"{model.__module__}.{model.__qualname__}"
+
+
+def _is_classvar(annotation: Any) -> bool:
+    """Return True when *annotation* is ``ClassVar`` or ``ClassVar[T]``."""
+    return annotation is typing.ClassVar or get_origin(annotation) is typing.ClassVar
+
+
+def _normalize_literal_default(value: object) -> object:
+    """Return a JSON-safe literal default or ``_SENTINEL_NO_DEFAULT`` when unsupported."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else _SENTINEL_NO_DEFAULT
+    if isinstance(value, decimal.Decimal):
+        return str(value) if value.is_finite() else _SENTINEL_NO_DEFAULT
+    if isinstance(value, enum.Enum):
+        return _normalize_literal_default(value.value)
+    if isinstance(value, (list, tuple)):
+        items: list[object] = []
+        for item in value:
+            normalized = _normalize_literal_default(item)
+            if normalized is _SENTINEL_NO_DEFAULT:
+                return _SENTINEL_NO_DEFAULT
+            items.append(normalized)
+        return items
+    if isinstance(value, dict):
+        result: dict[str, object] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                return _SENTINEL_NO_DEFAULT
+            normalized = _normalize_literal_default(v)
+            if normalized is _SENTINEL_NO_DEFAULT:
+                return _SENTINEL_NO_DEFAULT
+            result[k] = normalized
+        return result
+    return _SENTINEL_NO_DEFAULT
+
+
+def _is_marker_default(value: object) -> bool:
+    """Return True when a parameter default is a Vertebra/Litestar/FastAPI parameter or DI marker."""
+    if isinstance(value, (ParameterKwarg, BodyKwarg, Dependency)):
+        return True
+    cls_name = type(value).__name__
+    return cls_name in {
+        "ParameterKwarg",
+        "PathParameter",
+        "QueryParameter",
+        "HeaderParameter",
+        "CookieParameter",
+        "BodyKwarg",
+        "Dependency",
+        "DependencyKwarg",
+        "Depends",
+        "Param",
+        "Path",
+        "Query",
+        "Header",
+        "Cookie",
+        "Body",
+    }
+
+
+def _append_metadata(node: TypeNode, extra: tuple[object, ...]) -> TypeNode:
+    """Attach *extra* metadata items to *node*, flattening nested AnnotatedType wrappers."""
+    if not extra:
+        return node
+    if isinstance(node, AnnotatedType):
+        return AnnotatedType(base=node.base, metadata=(*node.metadata, *extra))
+    return AnnotatedType(base=node, metadata=extra)
 
 
 class TypeExtractor:
@@ -70,9 +199,13 @@ class TypeExtractor:
             return PrimitiveType("boolean")
         if annotation in {bytes, bytearray, memoryview}:
             return PrimitiveType("Uint8Array")
-        if annotation in {Any, object, inspect._empty}:
+        if annotation in {Any, object, inspect._empty} or _is_classvar(annotation):
             return UnknownType()
         if isinstance(annotation, typing.TypeVar):
+            if annotation.__constraints__:
+                return self._from_union(annotation.__constraints__)
+            if annotation.__bound__ is not None:
+                return self.from_hint(annotation.__bound__)
             return RawType(annotation.__name__)
 
         origin = get_origin(annotation)
@@ -81,10 +214,16 @@ class TypeExtractor:
         if origin is typing.Annotated:
             if not args:
                 return UnknownType()
-            return AnnotatedType(base=self.from_hint(args[0]), metadata=tuple(args[1:]))
+            return _append_metadata(self.from_hint(args[0]), tuple(args[1:]))
+
+        if origin in _WRAPPER_ORIGINS:
+            return self.from_hint(args[0] if args else Any)
 
         if origin is typing.Union or origin is types.UnionType or isinstance(annotation, types.UnionType):
             return self._from_union(args)
+
+        if origin in _SEQUENCE_ORIGINS or origin in _SET_ORIGINS or origin in _MAPPING_ORIGINS or origin is tuple:
+            return self._from_collection(origin, args)
 
         if origin in {
             AsyncGenerator,
@@ -100,9 +239,6 @@ class TypeExtractor:
         }:
             return StreamType(self.from_hint(args[0] if args else Any))
 
-        if origin in {list, set, dict, tuple}:
-            return self._from_collection(origin, args)
-
         if origin is typing.Literal:
             return self._from_literal(args)
 
@@ -112,6 +248,8 @@ class TypeExtractor:
             for python_type, string_format in _STRING_FORMATS:
                 if issubclass(annotation, python_type):
                     return PrimitiveType("string", format=string_format)
+            if typing.is_typeddict(annotation):
+                return self._from_typeddict(annotation)
             if self._is_msgspec_struct(annotation):
                 return self._from_msgspec_struct(annotation)
             if dataclasses.is_dataclass(annotation):
@@ -122,11 +260,15 @@ class TypeExtractor:
     def extract(self, handler: Any) -> tuple[dict[str, TypeNode], TypeNode]:
         """Extract parameter types and return type from a route handler."""
         signature = inspect.signature(handler)
-        closure = inspect.getclosurevars(handler)
-        localns = dict(handler.__globals__)
-        localns.update(closure.nonlocals)
+        globalns = getattr(handler, "__globals__", {})
+        localns = dict(globalns)
         try:
-            hints = typing.get_type_hints(handler, globalns=handler.__globals__, localns=localns, include_extras=True)
+            closure = inspect.getclosurevars(handler)
+            localns.update(closure.nonlocals)
+        except TypeError:
+            pass
+        try:
+            hints = typing.get_type_hints(handler, globalns=globalns, localns=localns, include_extras=True)
         except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
             hints = getattr(handler, "__annotations__", {})
 
@@ -137,7 +279,17 @@ class TypeExtractor:
             annotation = hints.get(name, parameter.annotation)
             node = self.from_hint(annotation)
             if parameter.default is not inspect.Parameter.empty:
-                node = AnnotatedType(base=node, metadata=(_OPTIONAL_PARAMETER,))
+                default = parameter.default
+                if _is_marker_default(default):
+                    node = _append_metadata(node, (default,))
+                elif default is UNSET or default is Empty:
+                    node = _append_metadata(node, (_OPTIONAL_PARAMETER,))
+                else:
+                    normalized = _normalize_literal_default(default)
+                    if normalized is not _SENTINEL_NO_DEFAULT:
+                        node = _append_metadata(node, (_OPTIONAL_PARAMETER, ("default", normalized)))
+                    else:
+                        node = _append_metadata(node, (_OPTIONAL_PARAMETER,))
             params[name] = node
 
         return_annotation = hints.get("return", signature.return_annotation)
@@ -145,11 +297,11 @@ class TypeExtractor:
         return params, return_type
 
     def _from_collection(self, origin: Any, args: tuple[Any, ...]) -> TypeNode:
-        if origin is list:
+        if origin in _SEQUENCE_ORIGINS:
             return ArrayType(self.from_hint(args[0] if args else Any))
-        if origin is set:
+        if origin in _SET_ORIGINS:
             return GenericType("Set", (self.from_hint(args[0] if args else Any),))
-        if origin is dict:
+        if origin in _MAPPING_ORIGINS:
             key = self.from_hint(args[0] if args else str)
             value = self.from_hint(args[1] if len(args) > 1 else Any)
             return GenericType("Record", (key, value))
@@ -175,18 +327,42 @@ class TypeExtractor:
         cached = self._model_cache.get(model)
         if cached is not None:
             return cached
+        origin = _type_origin(model)
         if model in self._building:
-            return NamedTypeRef(model.__name__)
+            return NamedTypeRef(model.__name__, origin=origin)
 
         self._building.add(model)
         try:
+            try:
+                hints = typing.get_type_hints(model, include_extras=True)
+            except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
+                hints = {}
             fields: dict[str, TypeNode] = {}
             optional_fields: set[str] = set()
+            defaults: dict[str, object] = {}
             for field in msgspec.structs.fields(model):
-                fields[field.encode_name] = self.from_hint(field.type)
-                if field.default is not _NODEFAULT or field.default_factory is not _NODEFAULT:
-                    optional_fields.add(field.encode_name)
-            result = ObjectType(fields=fields, name=model.__name__, optional_fields=optional_fields)
+                field_hint = hints.get(field.name, field.type)
+                if _is_classvar(field_hint):
+                    continue
+                wire_name = field.encode_name
+                fields[wire_name] = self.from_hint(field_hint)
+                if field.default is not _NODEFAULT:
+                    optional_fields.add(wire_name)
+                    normalized = _normalize_literal_default(field.default)
+                    if normalized is not _SENTINEL_NO_DEFAULT:
+                        defaults[wire_name] = normalized
+                elif field.default_factory is not _NODEFAULT:
+                    optional_fields.add(wire_name)
+            struct_cfg = getattr(model, "__struct_config__", None)
+            closed = bool(getattr(struct_cfg, "forbid_unknown_fields", False))
+            result = ObjectType(
+                fields=fields,
+                name=model.__name__,
+                optional_fields=optional_fields,
+                origin=origin,
+                defaults=defaults,
+                closed=closed,
+            )
             self._model_cache[model] = result
             return result
         finally:
@@ -196,19 +372,74 @@ class TypeExtractor:
         cached = self._model_cache.get(model)
         if cached is not None:
             return cached
+        origin = _type_origin(model)
         if model in self._building:
-            return NamedTypeRef(model.__name__)
+            return NamedTypeRef(model.__name__, origin=origin)
 
         self._building.add(model)
         try:
-            hints = typing.get_type_hints(model, include_extras=True)
+            try:
+                hints = typing.get_type_hints(model, include_extras=True)
+            except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
+                hints = {}
             fields: dict[str, TypeNode] = {}
             optional_fields: set[str] = set()
+            defaults: dict[str, object] = {}
             for field in dataclasses.fields(model):
-                fields[field.name] = self.from_hint(hints.get(field.name, field.type))
-                if field.default is not dataclasses.MISSING or field.default_factory is not dataclasses.MISSING:
+                field_hint = hints.get(field.name, field.type)
+                if _is_classvar(field_hint):
+                    continue
+                fields[field.name] = self.from_hint(field_hint)
+                if field.default is not dataclasses.MISSING:
                     optional_fields.add(field.name)
-            result = ObjectType(fields=fields, name=model.__name__, optional_fields=optional_fields)
+                    normalized = _normalize_literal_default(field.default)
+                    if normalized is not _SENTINEL_NO_DEFAULT:
+                        defaults[field.name] = normalized
+                elif field.default_factory is not dataclasses.MISSING:
+                    optional_fields.add(field.name)
+            result = ObjectType(
+                fields=fields,
+                name=model.__name__,
+                optional_fields=optional_fields,
+                origin=origin,
+                defaults=defaults,
+            )
+            self._model_cache[model] = result
+            return result
+        finally:
+            self._building.remove(model)
+
+    def _from_typeddict(self, model: type[Any]) -> TypeNode:
+        cached = self._model_cache.get(model)
+        if cached is not None:
+            return cached
+        origin = _type_origin(model)
+        if model in self._building:
+            return NamedTypeRef(model.__name__, origin=origin)
+
+        self._building.add(model)
+        try:
+            try:
+                hints = typing.get_type_hints(model, include_extras=True)
+            except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
+                hints = getattr(model, "__annotations__", {})
+            required_keys: frozenset[str] = frozenset(getattr(model, "__required_keys__", ()))
+            fields: dict[str, TypeNode] = {}
+            optional_fields: set[str] = set()
+            for field_name, field_hint in hints.items():
+                if _is_classvar(field_hint):
+                    continue
+                fields[field_name] = self.from_hint(field_hint)
+                if field_name not in required_keys:
+                    optional_fields.add(field_name)
+            closed = bool(getattr(model, "__closed__", False))
+            result = ObjectType(
+                fields=fields,
+                name=model.__name__,
+                optional_fields=optional_fields,
+                origin=origin,
+                closed=closed,
+            )
             self._model_cache[model] = result
             return result
         finally:

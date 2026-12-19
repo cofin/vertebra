@@ -10,30 +10,30 @@
 | **SQL Trace Propagation** | Attach W3C `traceparent` comments or session variables to outbound SQL queries. |
 | **Structured Logging** | Emit JSON or console logs enriched with `trace_id` and `span_id`. |
 
-Install the optional `opentelemetry` extra to emit GenAI metrics from `AgentTelemetryRecorder` and event-loop metrics from `EventLoopRecorder`.
+Install `opentelemetry-api` to emit GenAI metrics from `AgentTelemetryRecorder` and event-loop metrics from `EventLoopRecorder`.
 
 === "uv"
 
     ```bash
-    uv add "vertebra-core[opentelemetry]"
+    uv add opentelemetry-api
     ```
 
 === "pip"
 
     ```bash
-    pip install "vertebra-core[opentelemetry]"
+    pip install opentelemetry-api
     ```
 
 === "pdm"
 
     ```bash
-    pdm add "vertebra-core[opentelemetry]"
+    pdm add opentelemetry-api
     ```
 
 === "poetry"
 
     ```bash
-    poetry add "vertebra-core[opentelemetry]"
+    poetry add opentelemetry-api
     ```
 
 ## Tracing & Span Export

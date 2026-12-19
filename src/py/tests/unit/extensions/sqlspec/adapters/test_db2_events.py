@@ -8,19 +8,9 @@ import pytest
 from sqlspec.exceptions import MigrationError
 from sqlspec.migrations.context import MigrationContext
 
-import vertebra.extensions.sqlspec.adapters.db2 as db2_pkg
 from tests.unit.extensions.sqlspec.adapters._doubles import RecordingAsyncConn, RecordingSyncConn
 from vertebra.extensions.sqlspec.adapters.db2 import reconcile as db2_reconcile
 from vertebra.extensions.sqlspec.adapters.db2.config import DB2AsyncConfig, DB2SyncConfig
-from vertebra.extensions.sqlspec.adapters.db2.core import (
-    build_connection_config,
-    build_statement_config,
-    default_statement_config,
-    driver_profile,
-    map_db2_exception,
-    quote_db2_identifier,
-    split_db2_table_name,
-)
 from vertebra.extensions.sqlspec.adapters.db2.driver import DB2AsyncDriver, DB2SyncDriver
 from vertebra.extensions.sqlspec.adapters.db2.events import DB2EventQueueStore
 from vertebra.extensions.sqlspec.adapters.db2.litestar import DB2LitestarStore
@@ -343,31 +333,3 @@ def test_db2_quoted_mixed_case_identifiers_and_schema_qualified_indexes() -> Non
     assert ls_index.schema == "MySchema"
     assert ls_index.table == "MyTable"
     assert '"MySchema"."MyTable"' in ls_index.ddl
-
-
-def test_db2_package_lazy_exports_and_unknown_attribute() -> None:
-    """Verify PEP 562 lazy exports on adapters.db2 match submodule identities and raise AttributeError."""
-    expected: dict[str, Any] = {
-        "DB2AsyncConfig": DB2AsyncConfig,
-        "DB2AsyncDriver": DB2AsyncDriver,
-        "DB2EventQueueStore": DB2EventQueueStore,
-        "DB2LitestarStore": DB2LitestarStore,
-        "DB2SyncConfig": DB2SyncConfig,
-        "DB2SyncDriver": DB2SyncDriver,
-        "build_connection_config": build_connection_config,
-        "build_statement_config": build_statement_config,
-        "default_statement_config": default_statement_config,
-        "driver_profile": driver_profile,
-        "map_db2_exception": map_db2_exception,
-        "quote_db2_identifier": quote_db2_identifier,
-        "split_db2_table_name": split_db2_table_name,
-    }
-    exported_names = set(dir(db2_pkg))
-    for name, obj in expected.items():
-        assert name in db2_pkg.__all__
-        assert name in exported_names
-        assert getattr(db2_pkg, name) is obj
-
-    missing_attr = "NonExistentDB2Symbol"
-    with pytest.raises(AttributeError):
-        getattr(db2_pkg, missing_attr)

@@ -12,11 +12,12 @@
     "chapter_gate": "targeted",
     "stop_check": "enforce",
     "spec_branch": "flow-specs",
-    "feedback_store_dir": "bb-feedback",
+    "feedback_store_dir": "spec-feedback",
     "slow_check_targets": [
       "check",
       "lint-all",
-      "ci"
+      "*-wheel-check",
+      "db-conformance"
     ]
   },
   "schema_version": "0.3"

@@ -25,7 +25,6 @@ from vertebra.framework.security.refresh_tokens import (
     _clears_token_cookies,
     _TokenErrorCode,
 )
-from vertebra.framework.security.revocation import AccessTokenRevocationStore
 from vertebra.framework.security.surface import _find_cookie
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -33,6 +32,7 @@ from vertebra.utils.serializers import decode_json, encode_json_bytes
 if TYPE_CHECKING:
     from vertebra.framework.config import AppConfig
     from vertebra.framework.security.plugin.core import SecurityPlugin
+    from vertebra.framework.security.revocation import AccessTokenRevocationStore
 
 __all__ = (
     "TOKEN_ENDPOINT_ROUTE_NAMES",

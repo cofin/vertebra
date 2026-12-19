@@ -90,15 +90,19 @@ class DB2LitestarStore(AdapterLitestarStore):
     def _create_table_statements(self) -> list[str]:
         ddl = self._table_ddl()
         return [
-            "BEGIN DECLARE CONTINUE HANDLER FOR SQLSTATE '42710' BEGIN END; "
-            f"EXECUTE IMMEDIATE '{escape_sql_literal(ddl)}'; END"
+            (
+                "BEGIN DECLARE CONTINUE HANDLER FOR SQLSTATE '42710' BEGIN END; "
+                f"EXECUTE IMMEDIATE '{escape_sql_literal(ddl)}'; END"
+            )
         ]
 
     def _drop_table_sql(self) -> list[str]:
         table_ref = db2_table_ref(self._table_name)
         return [
-            "BEGIN DECLARE CONTINUE HANDLER FOR SQLSTATE '42704' BEGIN END; "
-            f"EXECUTE IMMEDIATE 'DROP TABLE {escape_sql_literal(table_ref)}'; END"
+            (
+                "BEGIN DECLARE CONTINUE HANDLER FOR SQLSTATE '42704' BEGIN END; "
+                f"EXECUTE IMMEDIATE 'DROP TABLE {escape_sql_literal(table_ref)}'; END"
+            )
         ]
 
     def _schema_target(self) -> SchemaTarget:

@@ -15,6 +15,13 @@
           }
         }
       },
+      "correctness": {
+        "noUnusedImports": "error",
+        "noUnusedVariables": "error"
+      },
+      "style": {
+        "useConst": "error"
+      },
       "suspicious": {
         "noConsole": {
           "level": "error",

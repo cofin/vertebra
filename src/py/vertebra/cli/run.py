@@ -30,10 +30,8 @@ from vertebra.cli.launch import (
     resolve_worker_lanes,
     server_options,
 )
-from vertebra.cli.logging_setup import configure_logging
 from vertebra.cli.plugin_registry import (
     app_options,
-    enter_app_server_lifespan,
     resolve_cli_app_dir,
     resolve_cli_app_path,
 )
@@ -48,6 +46,8 @@ from vertebra.server.mounts.spec import (
     resolve_mount_target,
 )
 from vertebra.supervisor import build_server_command, resolve_shutdown_timeout_ms, run_supervisor
+from vertebra.supervisor.integration import enter_app_server_lifespan
+from vertebra.telemetry.logging_setup import configure_logging
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.concurrency import run_async, run_sync, shield_cleanup
 from vertebra.utils.config_tools import get_env
@@ -516,7 +516,8 @@ def run(
     except Exception as exc:
         if lifespan_entered:
             raise
-        logger.error("Application startup failed: %s", exc, exc_info=True)
+        detail = str(exc)
+        logger.exception("Application startup failed: %s", detail)
         sys.exit(EXIT_STARTUP_FAILURE)
     sys.exit(exit_code)
 
@@ -844,7 +845,8 @@ def _execute_bots_only_mode(
     except Exception as exc:
         if lifespan_entered:
             raise
-        logger.error("Application startup failed: %s", exc, exc_info=True)
+        detail = str(exc)
+        logger.exception("Application startup failed: %s", detail)
         raise CLIError(
             f"Failed to load application {app_path!r}: {exc}",
             exit_code=EXIT_STARTUP_FAILURE,
@@ -914,7 +916,8 @@ def _execute_stdio_mode(app_path: str, *, app_dir: Path | None = None, native: b
         except Exception as exc:
             if lifespan_entered:
                 raise
-            logger.error("Application startup failed: %s", exc, exc_info=True)
+            detail = str(exc)
+            logger.exception("Application startup failed: %s", detail)
             raise CLIError(
                 f"Failed to load application {app_path!r}: {exc}",
                 exit_code=EXIT_STARTUP_FAILURE,

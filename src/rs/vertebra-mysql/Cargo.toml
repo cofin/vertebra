@@ -23,7 +23,6 @@ required-features = ["test-server"]
 
 [dependencies]
 arrow-array = { version = "=60.2.0", default-features = false }
-arrow-buffer = { version = "=60.2.0", default-features = false }
 arrow-ipc = { version = "=60.2.0", default-features = false }
 arrow-schema = { version = "=60.2.0", default-features = false }
 bytes = { workspace = true }
@@ -32,17 +31,14 @@ pyo3 = { workspace = true }
 rsa = { version = "0.9", features = ["pem", "sha2"] }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 sha1 = "0.10"
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-tokio-rustls = { workspace = true }
 url = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth"] }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "dialer", "pyo3", "rustls-provider"] }
-webpki-root-certs = { workspace = true }
 
 [build-dependencies]
 pyo3-build-config = { workspace = true }

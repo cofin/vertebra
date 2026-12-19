@@ -13,7 +13,14 @@ from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
-from vertebra.agent.providers._http import ProviderTransport, stream_batches
+from vertebra.agent.providers._http import (
+    DEFAULT_MAX_BUFFERED_BYTES,
+    DEFAULT_MAX_FRAME_BYTES,
+    DEFAULT_MAX_HOPS,
+    ProviderTransport,
+    require_tool_call_id,
+    stream_batches,
+)
 from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.providers.chat import merge_generation_options, scoped_replay, tool_result_content, tool_schema
 from vertebra.agent.providers.types import BinaryPart, ModelCapabilities, ServiceTier, TextPart
@@ -38,6 +45,10 @@ class OllamaProvider(BatchStreamMixin):
         think: bool | Literal["low", "medium", "high"] | None = None,
         options: Mapping[str, Any] | None = None,
         replay_scope: str | None = None,
+        max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+        max_buffered_bytes: int = DEFAULT_MAX_BUFFERED_BYTES,
+        timeout_s: float | None = None,
+        max_hops: int = DEFAULT_MAX_HOPS,
     ) -> None:
         self.model = model
         endpoint = base_url.rstrip("/")
@@ -47,7 +58,13 @@ class OllamaProvider(BatchStreamMixin):
         self.replay_key = f"ollama:chat:{self.url}:{scope}"
         self._think = think
         self._options = deepcopy(dict(options or {}))
-        self._transport = ProviderTransport(client)
+        self._transport = ProviderTransport(
+            client,
+            max_frame_bytes=max_frame_bytes,
+            max_buffered_bytes=max_buffered_bytes,
+            timeout_s=timeout_s,
+            max_hops=max_hops,
+        )
         self._history_memo = WireHistoryMemo()
 
     @property
@@ -110,9 +127,17 @@ class OllamaProvider(BatchStreamMixin):
             payload["think"] = self._think
         if tools:
             payload["tools"] = [tool_schema(tool) for tool in tools]
-        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        cleaned_key = self.api_key.strip() if isinstance(self.api_key, str) else ""
+        headers = {"Authorization": f"Bearer {cleaned_key}"} if cleaned_key else {}
         stream = self._transport.open(self.url, headers=headers, payload=payload, dialect="ollama_ndjson")
-        async with aclosing(stream_batches(stream, "Ollama did not complete successfully", ModelDelta)) as batches:
+        async with aclosing(
+            stream_batches(
+                stream,
+                "Ollama did not complete successfully",
+                ModelDelta,
+                max_hops=self._transport.max_hops,
+            )
+        ) as batches:
             async for batch in batches:
                 yield batch
 
@@ -131,8 +156,9 @@ class OllamaProvider(BatchStreamMixin):
             history.append({"role": "system", "content": system_instruction})
         for message in messages:
             if message.role == "tool":
-                name = message.tool_result.name if message.tool_result is not None else message.name
-                name = name or tool_names.get(message.tool_call_id or "")
+                call_id = require_tool_call_id(message.tool_call_id)
+                name = message.tool_result.name if message.tool_result is not None else None
+                name = name or message.name or tool_names.get(call_id)
                 if not name:
                     raise ValueError("Ollama tool result requires a tool name")
                 history.append(fragment(message, (model, name), partial(build, tool_name=name)))

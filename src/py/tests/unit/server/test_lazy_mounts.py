@@ -14,10 +14,8 @@ from click.testing import CliRunner
 
 from vertebra import get
 from vertebra._vertebra import Request
-from vertebra.cli import plugin_registry
 from vertebra.cli import run as cli_run_mod
 from vertebra.cli.launch import ServerLaunchEnv
-from vertebra.cli.plugin_registry import ensure_vertebra_integration, enter_app_server_lifespan
 from vertebra.framework.app import Vertebra
 from vertebra.framework.middleware import CORSConfig
 from vertebra.server import worker as worker_module
@@ -37,6 +35,8 @@ from vertebra.server.mounts.spec import (
     serialize_mount_specs,
 )
 from vertebra.server.worker import Worker, WorkerStartupError
+from vertebra.supervisor import integration as supervisor_integration
+from vertebra.supervisor.integration import ensure_vertebra_integration, enter_app_server_lifespan
 from vertebra.utils.module_loader import import_app
 
 
@@ -461,13 +461,13 @@ def lazy_tree_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterato
 def integration_calls(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     """Record every app passed to the Vertebra integration hook while still running it."""
     calls: list[Any] = []
-    original = plugin_registry.ensure_vertebra_integration
+    original = supervisor_integration.ensure_vertebra_integration
 
     def record(app: Any, *, native: bool = True) -> Any:
         calls.append(app)
         return original(app, native=native)
 
-    monkeypatch.setattr(plugin_registry, "ensure_vertebra_integration", record)
+    monkeypatch.setattr(supervisor_integration, "ensure_vertebra_integration", record)
     return calls
 
 

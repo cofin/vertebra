@@ -18,65 +18,113 @@ _IMPORT_HELPER_CALLEES: frozenset[str] = frozenset(
     }
 )
 
-_MODULE_TO_EXTRA: tuple[tuple[str, str], ...] = (
-    ("fastembed", "embeddings"),
-    ("opentelemetry", "opentelemetry"),
-    ("pyarrow", "arrow"),
-    ("jwt", "iap"),
-)
+_MODULE_TO_EXTRA: tuple[tuple[str, str], ...] = ()
 
-_MODULE_TO_DIST = {"yaml": "pyyaml"}
+_MODULE_TO_DIST = {
+    "grpc_health": "grpcio-health-checking",
+    "grpc_reflection": "grpcio-reflection",
+    "yaml": "pyyaml",
+}
 
-_COMPANION_SPLIT_EXTRAS: frozenset[str] = frozenset({"cli", "server"})
+_COMPANION_SPLIT_EXTRAS: frozenset[str] = frozenset({"server"})
 
 _APP_PROVIDED_MODULES: tuple[str, ...] = (
+    "a2a",
     "advanced_alchemy",
     "alembic",
     "attrs",
+    "botocore",
+    "brotli",
     "brotlicffi",
+    "cbor2",
     "channels",
+    "cryptography",
+    "datafusion",
     "django",
     "django_spanner",
     "fastapi",
+    "fastembed",
     "flask",
     "flask_caching",
+    "google",
+    "grpc",
+    "grpc_health",
+    "grpc_reflection",
+    "jwt",
     "litestar",
     "ninja",
+    "numpy",
+    "opentelemetry",
     "pandas",
     "polars",
+    "pyarrow",
     "pydantic",
     "rest_framework",
+    "rloop",
     "sqlalchemy",
     "sqlspec",
     "starlette",
+    "uuid_utils",
+    "uvloop",
+    "wasmtime",
+    "webauthn",
+    "websockets",
     "werkzeug",
+    "winloop",
+    "yaml",
+    "zstandard",
+    "zuvloop",
 )
-"""Frameworks, ORMs, and model or dataframe libraries the user's app brings; Vertebra declares no extra for them."""
+"""Third-party libraries, frameworks, ORMs, and event loops the user's app brings; Vertebra declares no extra for them."""
 
 _APP_PROVIDED_MODULE_PREFIX = "litestar_"
 """Top-level prefix of Litestar plugin packages, which the user's Litestar app installs."""
 
 _APP_PROVIDED_DISTS: frozenset[str] = frozenset(
     {
+        "a2a-sdk",
         "advanced-alchemy",
         "alembic",
         "attrs",
+        "botocore",
+        "brotli",
+        "cbor2",
         "channels",
+        "cryptography",
+        "datafusion",
         "django",
         "django-google-spanner",
         "django-ninja",
         "djangorestframework",
         "fastapi",
+        "fastembed",
         "flask",
         "flask-caching",
+        "grpcio",
+        "grpcio-health-checking",
+        "grpcio-reflection",
         "litestar",
+        "numpy",
+        "opentelemetry-api",
         "pandas",
         "polars",
+        "pyarrow",
         "pydantic",
+        "pyjwt",
+        "pyyaml",
+        "rloop",
         "sqlalchemy",
         "sqlspec",
         "starlette",
+        "uuid-utils",
+        "uvloop",
+        "wasmtime",
+        "webauthn",
+        "websockets",
         "werkzeug",
+        "winloop",
+        "zstandard",
+        "zuvloop",
     }
 )
 

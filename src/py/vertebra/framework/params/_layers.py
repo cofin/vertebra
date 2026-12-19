@@ -35,6 +35,7 @@ class LayerParameters:
     """Immutable sequence-only container of layered ``ParameterKwarg`` definitions with ``.over()`` merging."""
 
     __slots__ = ("_by_key", "_items")
+    __hash__: Any = None
 
     def __init__(self, parameters: Sequence[ParameterKwarg] = ()) -> None:
         """Validate sequence-only parameter items, require explicit names, and reject duplicates."""

@@ -125,7 +125,7 @@ class MySQLCore:
             "database": parsed["database"],
             "unix_socket": parsed["unix_socket"],
             "ssl_mode": parsed["ssl_mode"],
-            "ssl_ca": config.ssl_ca,
+            "ssl_ca": config.effective_ssl_ca,
             "ssl_cert": config.ssl_cert,
             "ssl_key": config.ssl_key,
             "tls_profile": config.tls_profile,

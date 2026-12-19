@@ -276,7 +276,7 @@ async def test_engine_hitl_pause_schema_registration_and_resume(
 @pytest.mark.parametrize(
     ("bad_schema", "expected_fragment"),
     [
-        ({"type": "string", "minLength": 3}, "Unsupported interrupt response_schema constraint"),
+        ({"type": "string", "not": {"const": "forbidden"}}, "Unsupported interrupt response_schema constraint"),
         ({"$ref": "#/$defs/MissingType"}, "Unresolved interrupt response_schema $ref"),
         ({"$ref": "https://example.com/schema.json"}, "Unsupported or external"),
     ],
@@ -737,7 +737,7 @@ async def test_engine_owner_isolation_ttl_expiry_and_simultaneous_replies(tmp_pa
 @pytest.mark.parametrize(
     ("bad_value_factory", "expected_exc"),
     [
-        (lambda: object(), TypeError),
+        (object, TypeError),
         (lambda: float("nan"), ValueError),
         (lambda: lambda: 1, TypeError),
         (lambda: CallerIdentity(user_id="secret"), TypeError),

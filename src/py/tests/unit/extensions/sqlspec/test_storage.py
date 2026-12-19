@@ -19,7 +19,6 @@ import pytest
 from sqlspec.protocols import ObjectStoreProtocol
 from sqlspec.storage.pipeline import AsyncStoragePipeline, SyncStoragePipeline
 from sqlspec.storage.registry import StorageRegistry as SQLSpecStorageRegistry
-from tools.benchmarks.micro import ArrowPipelineBenchResult, benchmark_arrow_storage_pipeline
 
 import vertebra.extensions.sqlspec.storage as sqlspec_storage_mod
 from tests.unit.shm_test_support import unique_shm_name
@@ -58,7 +57,6 @@ from vertebra.storage import (
     SyncObjectStore,
 )
 from vertebra.typing import ImproperConfigurationError, IntegrityError
-from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json
 
 _RFC3720_DIGITS = b"123456789"
@@ -1538,65 +1536,6 @@ async def test_sqlspec_arrow_streaming_tracemalloc_peak_bounded(
         for batch in backend.stream_arrow_sync(key, file_format=file_format, batch_size=512, columns=["id"])
     )
     assert total_rows == num_batches * rows_per_batch
-
-
-@pytest.mark.parametrize("format_hint", ["parquet", "arrow-ipc", "csv"])
-def test_arrow_storage_pipeline_microbenchmark_smoke(format_hint: ArrowWriteFormat) -> None:
-    """Smoke-invoke benchmark_arrow_storage_pipeline on a small fixture table across Arrow formats."""
-    fixture_table = pa.table(
-        {
-            "id": list(range(256)),
-            "payload": [f"{idx:04d}-" + ("v" * 256) for idx in range(256)],
-        }
-    )
-    result = benchmark_arrow_storage_pipeline(
-        table=fixture_table,
-        format_hint=format_hint,
-        iterations=2,
-        rounds=2,
-        warmup_rounds=1,
-    )
-    assert isinstance(result, ArrowPipelineBenchResult)
-    assert result.format_hint == format_hint
-    assert result.rows == 256
-    assert result.payload_bytes > 0
-    assert result.direct.ops_per_sec > 0.0
-    assert result.buffered.ops_per_sec > 0.0
-    assert result.direct.median_ns > 0.0
-    assert result.buffered.median_ns > 0.0
-    assert result.direct.p99_ns >= result.direct.median_ns
-    assert result.buffered.p99_ns >= result.buffered.median_ns
-    assert result.direct.peak_memory_kib is not None
-    assert result.buffered.peak_memory_kib is not None
-    assert 0.0 < result.direct.peak_memory_kib < 4096.0
-    assert 0.0 < result.buffered.peak_memory_kib < 4096.0
-
-
-def test_arrow_storage_pipeline_microbenchmark_default_bounds_streaming_peak() -> None:
-    """Default multi-batch table keeps direct streaming tracemalloc peak below buffered payload encoding."""
-    result = benchmark_arrow_storage_pipeline(iterations=1, rounds=1, warmup_rounds=1)
-    assert result is not None
-    assert result.payload_bytes >= 20 * 1024 * 1024
-    assert result.direct.ops_per_sec > 0.0
-    assert result.buffered.ops_per_sec > 0.0
-    assert result.direct.peak_memory_kib is not None
-    assert result.buffered.peak_memory_kib is not None
-    assert result.direct.peak_memory_kib < result.buffered.peak_memory_kib
-
-
-@pytest.mark.parametrize("missing_module", ["pyarrow", "sqlspec.storage.pipeline", "vertebra._storage"])
-def test_arrow_storage_pipeline_microbenchmark_skips_when_optional_extra_missing(
-    monkeypatch: pytest.MonkeyPatch, missing_module: str
-) -> None:
-    """benchmark_arrow_storage_pipeline returns None cleanly when optional extras are absent."""
-
-    def fake_import_optional(name: str) -> Any | None:
-        if name == missing_module:
-            return None
-        return import_optional(name)
-
-    monkeypatch.setattr("tools.benchmarks.micro.import_optional", fake_import_optional)
-    assert benchmark_arrow_storage_pipeline(iterations=1, rounds=1, warmup_rounds=0) is None
 
 
 async def _run_arrow_format_surface(

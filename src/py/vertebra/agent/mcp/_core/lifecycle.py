@@ -60,7 +60,7 @@ __all__ = ("LifecycleHandlers",)
 
 logger = logging.getLogger("vertebra.agent.mcp")
 
-type _InflightRequestKey = tuple[str | None, str | None, type[str] | type[int], str | int]
+type _InflightRequestKey = tuple[str | None, str | None, type[str | int], str | int]
 
 
 class LifecycleHandlers(CoreBase):
@@ -497,7 +497,7 @@ class LifecycleHandlers(CoreBase):
         if self._has_protected_skills:
             return None
         fields: Mapping[str, Any] = params if isinstance(params, Mapping) else {}
-        if any(name != "cursor" and name != "_meta" for name in fields):
+        if any(name not in {"cursor", "_meta"} for name in fields):
             return None
         cursor = fields.get("cursor")
         if cursor is not None and not isinstance(cursor, str):

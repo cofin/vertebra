@@ -235,7 +235,7 @@ class DiscordBotAdapter:
         """Verify Discord ``X-Signature-Ed25519`` and ``X-Signature-Timestamp`` headers."""
         ed25519_mod = import_optional("cryptography.hazmat.primitives.asymmetric.ed25519")
         if ed25519_mod is None:
-            raise MissingDependencyError("cryptography", extra="cryptography", install_package="cryptography")
+            raise MissingDependencyError("cryptography", install_package="cryptography")
         exceptions_mod = import_optional("cryptography.exceptions")
         invalid_sig_exc = getattr(exceptions_mod, "InvalidSignature", Exception) if exceptions_mod else Exception
 
@@ -848,7 +848,7 @@ def _extract_modal_schema_fields(
 
     raw_required = resolved.get("required")
     required_set = (
-        set(str(item) for item in raw_required)
+        {str(item) for item in raw_required}
         if isinstance(raw_required, Sequence) and not isinstance(raw_required, (str, bytes))
         else set()
     )

@@ -467,6 +467,7 @@ class BaseSyncDriver(SyncProjection):
         with handler:
             return fetch(*args, **kwargs)
         self._check_pending_exception(handler)
+        return None
 
     def execute_many(
         self,
@@ -994,7 +995,7 @@ class BaseSyncDriver(SyncProjection):
         """Return a non-negative integer row count, rejecting `bool` and non-integer sentinels."""
         if isinstance(value, bool) or not isinstance(value, int):
             return 0
-        return value if value > 0 else 0
+        return max(0, value)
 
     @staticmethod
     def _normalize_last_inserted_id(value: Any) -> int | str | None:
@@ -1354,6 +1355,7 @@ class BaseAsyncDriver(AsyncProjection):
         async with handler:
             return await fetch(*args, **kwargs)
         self._check_pending_exception(handler)
+        return None
 
     async def execute_many(
         self,

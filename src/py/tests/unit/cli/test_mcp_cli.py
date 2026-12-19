@@ -1100,7 +1100,7 @@ def test_bridge_reports_a_post_stream_transport_failure_and_keeps_running(failur
 
 
 def test_vtb_mcp_list_and_export_commands_for_native_app(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
-    """vtb ai inspect --only mcp and vtb schema --type mcp inspect and export native MCPCore apps."""
+    """Vtb ai inspect --only mcp and vtb schema --type mcp inspect and export native MCPCore apps."""
     skill = Skill.build("ops", "Ops guide", body="# Ops", files={"SKILL.md": "# Ops"})
     plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(skills_enabled=True)))
     assert plugin.mcp_service is not None
@@ -1159,7 +1159,7 @@ def test_vtb_mcp_list_and_export_commands_for_native_app(monkeypatch: pytest.Mon
 
 
 def test_vtb_mcp_serve_litestar_install_hint_version(monkeypatch: pytest.MonkeyPatch) -> None:
-    """vtb run --stdio requests litestar-mcp>=0.22.0 when delegating to LitestarMCP."""
+    """Vtb run --stdio requests litestar-mcp>=0.22.0 when delegating to LitestarMCP."""
     captured_kwargs: dict[str, Any] = {}
     litestar_plugin = type("LitestarMCP", (), {})()
     type(litestar_plugin).__module__ = "litestar_mcp.plugin"
@@ -1394,7 +1394,7 @@ def test_validate_mcp_readiness_detects_oauth_ui_a2ui_identity_and_annotation_is
 
 
 def test_vtb_doctor_mcp_validate_pass_strict_and_fail(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """vtb doctor --app passes healthy apps, fails --strict on warnings, and fails on errors."""
+    """Vtb doctor --app passes healthy apps, fails --strict on warnings, and fails on errors."""
     healthy_app, _server = _make_healthy_mcp_app()
 
     warn_plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="warn-app", server_version="1.0.0")))
@@ -1457,7 +1457,7 @@ def test_vtb_doctor_mcp_validate_pass_strict_and_fail(monkeypatch: pytest.Monkey
 
 
 def test_vtb_ai_inspect_and_call_mcp_local_in_memory(monkeypatch: pytest.MonkeyPatch) -> None:
-    """vtb ai inspect --only mcp and vtb ai call execute locally via InMemoryMCPTransport with zero sockets."""
+    """Vtb ai inspect --only mcp and vtb ai call execute locally via InMemoryMCPTransport with zero sockets."""
     app, _server = _make_healthy_mcp_app()
     mod_name = "vertebra_test_mcp_inspect_call_mod"
     fake_mod = ModuleType(mod_name)
@@ -1542,7 +1542,7 @@ def test_vtb_ai_install_dry_run_and_write_for_all_hosts(
     section_key: str,
     url_key: str,
 ) -> None:
-    """vtb ai install supports --dry-run (no disk writes) and clean JSON merge for all four hosts."""
+    """Vtb ai install supports --dry-run (no disk writes) and clean JSON merge for all four hosts."""
     runner = CliRunner()
     dry_target = tmp_path / f"{host}_dry.json"
     dry_res = runner.invoke(
@@ -1598,7 +1598,7 @@ def test_vtb_ai_install_dry_run_and_write_for_all_hosts(
 
 
 def test_vtb_ai_install_command_and_mutual_exclusion(tmp_path: Path) -> None:
-    """vtb ai install supports --command and rejects mutually exclusive target flags."""
+    """Vtb ai install supports --command and rejects mutually exclusive target flags."""
     runner = CliRunner()
     cfg = tmp_path / "claude.json"
     cmd_res = runner.invoke(
@@ -1638,7 +1638,7 @@ def test_vtb_ai_install_command_and_mutual_exclusion(tmp_path: Path) -> None:
 
 
 def test_vtb_ai_inspect_and_call_mcp_remote_url(monkeypatch: pytest.MonkeyPatch) -> None:
-    """vtb ai inspect --only mcp --url and vtb ai call --url dispatch through MCPClient(url)."""
+    """Vtb ai inspect --only mcp --url and vtb ai call --url dispatch through MCPClient(url)."""
     _app, server = _make_healthy_mcp_app()
     seen_targets: list[Any] = []
     inspect_mod = importlib.import_module("vertebra.cli.ai.inspect")

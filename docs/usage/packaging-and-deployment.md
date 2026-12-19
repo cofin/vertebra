@@ -66,7 +66,7 @@ Set `codegen_targets = []` to emit only `types.d.ts`, `routes.ts`, and `manifest
 
 ## Release Wheels & Shared Python
 
-Release wheels for `vertebra-core` on Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`) include the pre-compiled `vertebra-server` binary. Running it requires a Python installation built with a shared `libpython` (such as `uv python install`), unless you override the binary path with `VERTEBRA_SERVER_BINARY`.
+Release wheels for `vertebra-server` on Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`) include the pre-compiled `vertebra-server` binary. Running it requires a Python installation built with a shared `libpython` (such as `uv python install`), unless you override the binary path with `VERTEBRA_SERVER_BINARY`.
 
 ## Container Deployment & Process Supervision
 

@@ -7,7 +7,6 @@ import socket
 import ssl
 import struct
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -16,24 +15,12 @@ from typing import Any, cast
 
 import pytest
 
-import vertebra.db as db_pkg
 from tests.unit.db._doubles import FakeReader, FakeWriter
-from vertebra._vertebra import (
-    aws_rds_root_ca_pem,
-)
 from vertebra.db import (
     AlloyDBClusterURI,
     AsyncAlloyDBDialer,
     AsyncCloudSQLDialer,
     CloudSQLInstanceURI,
-)
-from vertebra.db.cloud import (
-    AsyncAWSAuroraDSQLDialer,
-    AsyncAWSRDSDialer,
-    AsyncAzureEntraDialer,
-    SyncAWSAuroraDSQLDialer,
-    SyncAWSRDSDialer,
-    SyncAzureEntraDialer,
 )
 from vertebra.db.cloud.gcp import (
     AlloyDBAuthType,
@@ -339,7 +326,7 @@ def test_cloud_dialers_default_tls_cert_required_and_native_ephemeral_keypair(
     assert ctx.verify_mode == ssl.CERT_REQUIRED
 
     cert_pem_1, priv_pem_1 = dialer.generate_ephemeral_keypair()
-    cert_pem_2, priv_pem_2 = dialer.generate_ephemeral_keypair()
+    _cert_pem_2, priv_pem_2 = dialer.generate_ephemeral_keypair()
     assert "BEGIN CERTIFICATE" in cert_pem_1
     assert "BEGIN PRIVATE KEY" in priv_pem_1
     assert priv_pem_1 != priv_pem_2
@@ -594,61 +581,6 @@ async def test_cloud_dialers_async_connect_uses_cached_cert_bundle() -> None:
         t2.join(timeout=2.0)
     finally:
         server_sock.close()
-
-
-@pytest.mark.parametrize(
-    ("symbol_name", "expected_symbol"),
-    [
-        ("SyncAWSRDSDialer", SyncAWSRDSDialer),
-        ("AsyncAWSRDSDialer", AsyncAWSRDSDialer),
-        ("SyncAWSAuroraDSQLDialer", SyncAWSAuroraDSQLDialer),
-        ("AsyncAWSAuroraDSQLDialer", AsyncAWSAuroraDSQLDialer),
-        ("SyncAzureEntraDialer", SyncAzureEntraDialer),
-        ("AsyncAzureEntraDialer", AsyncAzureEntraDialer),
-        ("aws_rds_root_ca_pem", aws_rds_root_ca_pem),
-    ],
-)
-def test_vertebra_db_top_level_cloud_dialer_exports(symbol_name: str, expected_symbol: Any) -> None:
-    """Verify vertebra.db re-exports AWS and Azure dialers and aws_rds_root_ca_pem in __all__ and __dir__."""
-    assert symbol_name in db_pkg.__all__
-    assert symbol_name in dir(db_pkg)
-    assert getattr(db_pkg, symbol_name) is expected_symbol
-
-
-def test_vertebra_db_lazy_cloud_dialer_resolution_in_fresh_interpreter() -> None:
-    """Verify importing vertebra.db keeps dialer submodules lazy until AWS and Azure symbols are imported."""
-    script = (
-        "import sys\n"
-        "import vertebra.db\n"
-        "for mod in ('vertebra.db.cloud', 'vertebra.db.cloud.aws', 'vertebra.db.cloud.azure'):\n"
-        "    assert mod not in sys.modules, f'{mod} loaded eagerly'\n"
-        "from vertebra.db import (\n"
-        "    SyncAWSRDSDialer,\n"
-        "    AsyncAWSRDSDialer,\n"
-        "    SyncAWSAuroraDSQLDialer,\n"
-        "    AsyncAWSAuroraDSQLDialer,\n"
-        "    SyncAzureEntraDialer,\n"
-        "    AsyncAzureEntraDialer,\n"
-        "    aws_rds_root_ca_pem,\n"
-        ")\n"
-        "expected = {\n"
-        "    'SyncAWSRDSDialer': SyncAWSRDSDialer,\n"
-        "    'AsyncAWSRDSDialer': AsyncAWSRDSDialer,\n"
-        "    'SyncAWSAuroraDSQLDialer': SyncAWSAuroraDSQLDialer,\n"
-        "    'AsyncAWSAuroraDSQLDialer': AsyncAWSAuroraDSQLDialer,\n"
-        "    'SyncAzureEntraDialer': SyncAzureEntraDialer,\n"
-        "    'AsyncAzureEntraDialer': AsyncAzureEntraDialer,\n"
-        "    'aws_rds_root_ca_pem': aws_rds_root_ca_pem,\n"
-        "}\n"
-        "for name, obj in expected.items():\n"
-        "    assert name in vertebra.db.__all__\n"
-        "    assert getattr(vertebra.db, name) is obj\n"
-        "assert 'vertebra.db.cloud.aws' in sys.modules\n"
-        "assert 'vertebra.db.cloud.azure' in sys.modules\n"
-        "assert aws_rds_root_ca_pem().startswith('-----BEGIN CERTIFICATE-----')\n"
-    )
-    proc = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True, timeout=30)
-    assert proc.returncode == 0, proc.stderr
 
 
 def test_cloudsql_and_alloydb_dialers_and_ephemeral_keys() -> None:

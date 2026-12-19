@@ -11,13 +11,13 @@ from vertebra.framework import Vertebra, WelcomePageRenderer
 from vertebra.framework.frontend.dev import _CLIENT_SRC, HMR_BOOT_PATH, DevMiddleware, TypeBridge
 
 
-@pytest.fixture()
+@pytest.fixture
 def type_bridge(tmp_path: Path) -> TypeBridge:
     (tmp_path / "types.d.ts").write_text("export type Foo = string;")
     return TypeBridge(tmp_path)
 
 
-@pytest.fixture()
+@pytest.fixture
 def middleware(type_bridge: TypeBridge) -> DevMiddleware:
     app = AsyncMock()
     return DevMiddleware(app, type_bridge)

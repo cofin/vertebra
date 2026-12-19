@@ -69,7 +69,7 @@ class MCPSurfaceMiddleware:
             return False
         normalized = _normalize_request_path(path).rstrip("/") or "/"
         for prefix in self._allowed_prefixes:
-            if prefix == "/" or normalized == prefix or normalized.startswith(f"{prefix}/"):
+            if prefix in ("/", normalized) or normalized.startswith(f"{prefix}/"):
                 return True
         return False
 

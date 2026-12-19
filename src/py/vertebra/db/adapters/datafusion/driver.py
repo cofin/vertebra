@@ -172,8 +172,8 @@ class DataFusionEngine:
 
     def stream_arrow_ipc(self, sql: str) -> bytes:
         """Execute ``sql`` and serialize the resulting PyArrow table as Arrow IPC stream bytes."""
-        pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
-        ipc = ensure_module("pyarrow.ipc", package="pyarrow", extra="arrow")
+        pa = ensure_module("pyarrow", package="pyarrow")
+        ipc = ensure_module("pyarrow.ipc", package="pyarrow")
         arrow_table = DataFusionCore.coerce_arrow_table(self.execute_arrow(sql))
         sink = pa.BufferOutputStream()
         with ipc.new_stream(sink, arrow_table.schema) as writer:
@@ -187,7 +187,7 @@ class DataFusionEngine:
     def _ensure_context(self) -> Any:
         """Resolve or lazily initialize the underlying DataFusion SessionContext."""
         if self._ctx is None:
-            datafusion_mod = ensure_module("datafusion", package="datafusion", extra="datafusion")
+            datafusion_mod = ensure_module("datafusion", package="datafusion")
             ctx = DataFusionCore.build_session_context(self._config, datafusion_mod=datafusion_mod)
             for tbl_name, tbl_obj in self._arrow_tables.items():
                 DataFusionCore.register_arrow_source(ctx, tbl_name, tbl_obj)

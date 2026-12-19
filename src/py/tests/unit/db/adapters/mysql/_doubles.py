@@ -95,7 +95,7 @@ def _mysql_handshake_v10(conn_id: int, nonce: bytes, extra_caps: int = 0) -> byt
     )
     return (
         b"\x0a"
-        + b"8.4.0-Vertebra\x00"
+        b"8.4.0-Vertebra\x00"
         + struct.pack("<I", conn_id)
         + nonce[:8]
         + b"\x00"

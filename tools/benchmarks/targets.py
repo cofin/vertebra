@@ -1,13 +1,13 @@
 """Server targets and runtime topologies for Vertebra HTTP benchmarks."""
 
 import asyncio
-import glob
 import os
 import shutil
 import subprocess
 import sys
 from collections.abc import Callable
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Protocol
 
 from tools.benchmarks.apps.asgi import STATIC_ROUTES
@@ -134,9 +134,10 @@ def _vertebra_run(
     workers: int | None = None,
 ) -> list[str]:
     """Build a ``vtb run`` command using the console script in the current venv."""
-    venv_bin = os.path.dirname(sys.executable)
-    vtb = os.path.join(venv_bin, "vtb")
-    if not os.path.isfile(vtb):
+    vtb_path = Path(sys.executable).parent / "vtb"
+    if vtb_path.is_file():
+        vtb = str(vtb_path)
+    else:
         found = shutil.which("vtb")
         if found:
             vtb = found
@@ -154,8 +155,8 @@ def _vertebra_run(
 
 def _ft_server_binary() -> str:
     """Return path to the free-threaded-linked vertebra-server binary."""
-    repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    return os.path.join(repo, "src", "rs", "target-ft", "release", "vertebra-server")
+    repo = Path(__file__).resolve().parents[2]
+    return str(repo / "src" / "rs" / "target-ft" / "release" / "vertebra-server")
 
 
 def _ft_env() -> dict[str, str]:
@@ -175,20 +176,20 @@ def _ft_env() -> dict[str, str]:
             continue
     if not py_path:
         return {}
-    lib_dir = os.path.join(os.path.dirname(py_path), "..", "lib")
-    repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    src_py = os.path.join(repo, "src", "py")
-    venv_ft = os.path.join(repo, ".venv-ft")
+    lib_dir = (Path(py_path).parent / ".." / "lib").resolve()
+    repo = Path(__file__).resolve().parents[2]
+    src_py = repo / "src" / "py"
+    venv_ft = repo / ".venv-ft"
 
     site_packages = ""
-    if os.path.isdir(venv_ft):
-        matches = glob.glob(os.path.join(venv_ft, "lib", "python*", "site-packages"))
+    if venv_ft.is_dir():
+        matches = sorted(venv_ft.glob("lib/python*/site-packages"))
         if matches:
-            site_packages = matches[0]
+            site_packages = str(matches[0])
 
-    paths = [p for p in [site_packages, src_py, repo] if p]
+    paths = [p for p in [site_packages, str(src_py), str(repo)] if p]
     return {
-        "LD_LIBRARY_PATH": os.path.abspath(lib_dir),
+        "LD_LIBRARY_PATH": str(lib_dir),
         "PYTHONPATH": os.pathsep.join(paths),
     }
 
@@ -196,7 +197,7 @@ def _ft_env() -> dict[str, str]:
 def _ft_run(*args: str) -> list[str]:
     """Build a command to run the free-threaded-linked vertebra-server binary."""
     binary = _ft_server_binary()
-    if not os.path.isfile(binary):
+    if not Path(binary).is_file():
         msg = f"Free-threaded server binary not found at {binary}; run 'make bench-ft' first"
         raise FileNotFoundError(msg)
     return [binary, *args]
@@ -669,18 +670,6 @@ ALL_TARGETS: dict[str, Target] = dict(
                 category="baseline",
             ),
         ),
-        (
-            "spikard",
-            Target(
-                name="spikard",
-                topology=Topology.BASELINE,
-                cmd=_py("-m", "tools.benchmarks.apps.spikard_app"),
-                port=8005,
-                env={"SPIKARD_HOST": "127.0.0.1", "SPIKARD_PORT": "8005"},
-                description="Spikard",
-                category="baseline",
-            ),
-        ),
         _vtb(
             "vtb-embedded-rsgi",
             "tools.benchmarks.targets:rsgi_app",
@@ -855,42 +844,6 @@ ALL_TARGETS: dict[str, Target] = dict(
             factory=False,
             category="data-baseline",
         ),
-        (
-            "django-bolt-data",
-            Target(
-                name="django-bolt-data",
-                topology=Topology.BASELINE,
-                cmd=_py("-m", "django", "runbolt", "--host", "127.0.0.1", "--port", "8140", "--processes", "4"),
-                port=8140,
-                env=dict(_DATA_PER_WORKER_ENV),
-                description="Django-Bolt data framework baseline",
-                category="framework-baseline",
-                transport="rust-actix",
-                broker_mode="per_worker",
-                pool_size=10,
-                workers=4,
-            ),
-        ),
-        (
-            "spikard-data",
-            Target(
-                name="spikard-data",
-                topology=Topology.BASELINE,
-                cmd=_py(
-                    "-c",
-                    "from tools.benchmarks.apps.data_frameworks import create_spikard_data_app; "
-                    "create_spikard_data_app().run(host='127.0.0.1', port=8141)",
-                ),
-                port=8141,
-                env={"SPIKARD_HOST": "127.0.0.1", "SPIKARD_PORT": "8141", **_DATA_PER_WORKER_ENV},
-                description="Spikard data framework baseline",
-                category="framework-baseline",
-                transport="rust-spikard",
-                broker_mode="per_worker",
-                pool_size=10,
-                workers=4,
-            ),
-        ),
         _vtb_data(
             "litestar-vtb-data",
             f"{_FW}:litestar_app",
@@ -967,27 +920,6 @@ ALL_TARGETS: dict[str, Target] = dict(
             8152,
             "wsgi",
             "Regular Django WSGI on Granian data framework baseline",
-        ),
-        _vtb_data(
-            "blacksheep-vtb-data",
-            f"{_FW}:blacksheep_app",
-            8153,
-            "BlackSheep on Vertebra ASGI data framework baseline",
-            transport="asgi",
-            category="framework-baseline",
-        ),
-        _granian_data(
-            "blacksheep-granian-data",
-            f"{_FW}:create_blacksheep_app",
-            8154,
-            "asgi",
-            "BlackSheep on Granian ASGI data framework baseline",
-        ),
-        _uvicorn_data(
-            "blacksheep-uvicorn-data",
-            f"{_FW}:create_blacksheep_app",
-            8155,
-            "BlackSheep on Uvicorn ASGI data framework baseline",
         ),
         _uvicorn_data(
             "litestar-uvicorn-data",

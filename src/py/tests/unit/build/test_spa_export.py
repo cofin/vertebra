@@ -126,9 +126,11 @@ def test_api_base_priority_escaping_and_assets_are_independent(tmp_path: Path, m
         [
             "bun",
             "--eval",
-            'globalThis.__VERTEBRA_CONFIG__ = {apiBaseURL:"http://127.0.0.1:4312"};'
-            'await import("./vertebra-config.js");'
-            "console.log(globalThis.__VERTEBRA_CONFIG__.apiBaseURL);",
+            (
+                'globalThis.__VERTEBRA_CONFIG__ = {apiBaseURL:"http://127.0.0.1:4312"};'
+                'await import("./vertebra-config.js");'
+                "console.log(globalThis.__VERTEBRA_CONFIG__.apiBaseURL);"
+            ),
         ],
         cwd=tmp_path / "dist",
         check=True,

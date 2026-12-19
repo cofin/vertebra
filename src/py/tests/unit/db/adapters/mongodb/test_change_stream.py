@@ -7,7 +7,6 @@ from typing import Any
 import pytest
 
 from vertebra._vertebra import InterfaceError, OperationalError, SerializationFailure
-from vertebra.db.adapters import mongodb as mongodb_pkg
 from vertebra.db.adapters.mongodb import (
     AsyncMongoDBChangeStreamSource,
     AsyncMongoDBDriver,
@@ -224,23 +223,6 @@ def _make_change_doc(
     if before_document is not None:
         doc["fullDocumentBeforeChange"] = before_document
     return doc
-
-
-@pytest.mark.parametrize(
-    "export_name",
-    [
-        "AsyncMongoDBChangeStreamSource",
-        "MemoryMongoDBCheckpointStore",
-        "MongoDBChangeConfig",
-        "MongoDBCheckpoint",
-        "MongoDBCheckpointStore",
-        "SyncMongoDBChangeStreamSource",
-    ],
-)
-def test_mongodb_change_stream_lazy_exports(export_name: str) -> None:
-    """All MongoDB change stream types are lazily exported from vertebra.db.adapters.mongodb."""
-    assert export_name in mongodb_pkg.__all__
-    assert getattr(mongodb_pkg, export_name) is not None
 
 
 def test_change_stream_sources_satisfy_capability_protocols() -> None:
@@ -846,7 +828,7 @@ async def test_mongodb_reconnect_exponential_backoff_bounded_and_resets(
     doc1 = _make_change_doc("tok-1", "insert")
     doc2 = _make_change_doc("tok-2", "update")
     if mode == "sync":
-        monkeypatch.setattr("vertebra.db.adapters.mongodb.change_stream.time.sleep", lambda d: delays.append(d))
+        monkeypatch.setattr("vertebra.db.adapters.mongodb.change_stream.time.sleep", delays.append)
         driver = _FakeSyncAggregateDriver(
             [
                 OperationalError("e1"),

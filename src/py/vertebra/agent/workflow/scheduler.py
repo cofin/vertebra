@@ -536,21 +536,24 @@ async def _drive_graph(
                                         )
                                     )
                                     continue
+                                work_item = item
                                 if actual_visit != item.visit:
                                     if frame.get("status") in ("ready", "collecting"):
                                         ctx.frames.pop(f_key, None)
-                                    item = ReadyWork(
+                                    work_item = ReadyWork(
                                         node_name=item.node_name,
                                         node_input=item.node_input,
                                         visit=actual_visit,
                                         resumed=False,
                                     )
-                                    f_key = frame_key(path, item.node_name, item.visit, None)
-                                    frame = ctx.frames.setdefault(f_key, empty_frame(item.node_input))
+                                    f_key = frame_key(path, work_item.node_name, work_item.visit, None)
+                                    frame = ctx.frames.setdefault(f_key, empty_frame(work_item.node_input))
+                            else:
+                                work_item = item
                             frame["status"] = "running"
-                            frame["input"] = item.node_input
-                            in_flight.add(item.node_name)
-                            tg.start_soon(node_worker, session, workflow, ctx, node_obj, item, path, send_stream)
+                            frame["input"] = work_item.node_input
+                            in_flight.add(work_item.node_name)
+                            tg.start_soon(node_worker, session, workflow, ctx, node_obj, work_item, path, send_stream)
 
                         if dispatched_failures:
                             driver.apply_completions(dispatched_failures)

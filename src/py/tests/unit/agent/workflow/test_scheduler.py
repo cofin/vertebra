@@ -434,7 +434,7 @@ async def test_scheduler_dynamic_run_node_replay_and_pause_resume(
         first = await ctx.run_node(child1, "seed", use_sub_branch=use_sub_branch)
         second = await ctx.run_node(child2, first, use_as_output=use_as_output)
         ctx.set("after_child2", second)
-        return None if use_as_output else None
+        return None
 
     wf = Workflow("replay_wf", nodes=(parent,))
     snapshots: list[WorkflowCheckpoint] = []

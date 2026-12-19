@@ -756,7 +756,8 @@ def _probe_python_shared_info(python_executable: str | Path) -> tuple[bool, str 
     elif is_explicit_shared:
         is_shared = True
     else:
-        assert isinstance(libdir, str) and isinstance(ldlibrary, str)
+        assert isinstance(libdir, str)
+        assert isinstance(ldlibrary, str)
         is_shared = (Path(libdir) / ldlibrary).exists()
     return is_shared, libdir if isinstance(libdir, str) else None, ldlibrary if isinstance(ldlibrary, str) else None
 
@@ -823,7 +824,7 @@ def _rewrite_wheel_archive(
                 out_info.flag_bits = info.flag_bits
                 out_payload = final_updates.get(info.filename, payload)
                 out_archive.writestr(out_info, out_payload)
-        os.replace(tmp_path, dest_path)
+        tmp_path.replace(dest_path)
     finally:
         if tmp_path.exists():
             tmp_path.unlink()

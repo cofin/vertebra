@@ -82,7 +82,7 @@ def render_startup_summary(summary: StartupSummary, *, vc: Console | None = None
 
     if not target.is_tty:
         fields = [f"vertebra {summary.mode}", summary.app_path, summary.url, runtime, *details]
-        target.raw(" | ".join(fields), markup=False, soft_wrap=True)
+        target.raw(" | ".join(fields))
         return
 
     target.info(f"{summary.mode} → {summary.url}")
@@ -121,16 +121,19 @@ def render_banner(
     target.blank()
 
     if logo == LOGO_COMPACT:
-        target.raw(
-            f"  [{ACCENT} bold]{logo}[/{ACCENT} bold] [bold]vertebra[/bold] [{SECONDARY}]v{version}[/{SECONDARY}]"
-        )
+        styled_logo = target.style(logo, f"{ACCENT} bold")
+        styled_name = target.style("vertebra", "bold")
+        styled_ver = target.style(f"v{version}", SECONDARY)
+        target.raw(f"  {styled_logo} {styled_name} {styled_ver}")
     else:
         lines = logo.splitlines()
         for i, line in enumerate(lines):
+            styled_line = target.style(line, f"{ACCENT} bold")
             if i == len(lines) - 1:
-                target.raw(f"  [{ACCENT} bold]{line}[/{ACCENT} bold]  [{SECONDARY}]v{version}[/{SECONDARY}]")
+                styled_ver = target.style(f"v{version}", SECONDARY)
+                target.raw(f"  {styled_line}  {styled_ver}")
             else:
-                target.raw(f"  [{ACCENT} bold]{line}[/{ACCENT} bold]")
+                target.raw(f"  {styled_line}")
 
     target.blank()
 
@@ -140,11 +143,11 @@ def render_banner(
         worker_label = pluralize("worker", workers, include_count=True)
         target.info(f"{mode} → {host}:{port} ({worker_label})")
 
-    rust_status = f"[{SUCCESS}]{SYM_SUCCESS}[/{SUCCESS}]" if has_rust else f"[{SECONDARY}]—[/{SECONDARY}]"
-    frontend_status = f"[{SUCCESS}]{SYM_SUCCESS}[/{SUCCESS}]" if has_frontend else f"[{SECONDARY}]—[/{SECONDARY}]"
-    target.raw(
-        f"  [{SECONDARY}]  · Python {py_version} · Rust server {rust_status} · Frontend {frontend_status}[/{SECONDARY}]"
-    )
+    rust_status = target.style(SYM_SUCCESS, SUCCESS) if has_rust else target.style("—", SECONDARY)
+    frontend_status = target.style(SYM_SUCCESS, SUCCESS) if has_frontend else target.style("—", SECONDARY)
+    py_prefix = target.style(f"  · Python {py_version} · Rust server ", SECONDARY)
+    fe_prefix = target.style(" · Frontend ", SECONDARY)
+    target.raw(f"  {py_prefix}{rust_status}{fe_prefix}{frontend_status}")
 
     target.blank()
 
@@ -158,7 +161,7 @@ def render_shutdown(*, vc: Console | None = None) -> None:
         return
 
     target.blank()
-    target.raw(f"  [{SECONDARY}]{SYM_ELLIPSIS} shutting down…[/{SECONDARY}]")
+    target.raw(f"  {target.style(f'{SYM_ELLIPSIS} shutting down…', SECONDARY)}")
 
     render_shutdown_blocks(target)
 

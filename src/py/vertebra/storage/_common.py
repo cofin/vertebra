@@ -619,8 +619,9 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
     def _resolve_local(self, key: str) -> str:
         """Resolve the current symlink target of a normalized key under the configured root."""
         root, prefix = self._local_root_resolved, self._local_root_prefix
-        assert root is not None and prefix is not None
-        resolved = os.path.realpath(os.path.join(root, key))
+        assert root is not None
+        assert prefix is not None
+        resolved = os.path.realpath(str(Path(root) / key))
         if resolved != root and not resolved.startswith(prefix):
             msg = f"Path traversal outside storage root rejected: {key}"
             raise ValueError(msg)
@@ -684,7 +685,6 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
 
         A single column name passed as `str` selects that one column rather than its characters.
         """
-
         encodings = {"use_dictionary": use_dictionary, "use_byte_stream_split": use_byte_stream_split}
         return {
             "compression": compression,

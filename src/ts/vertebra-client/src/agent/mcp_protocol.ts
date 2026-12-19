@@ -192,6 +192,12 @@ export async function parseMcpJsonRpcResponse(
 ): Promise<JsonObject> {
   try {
     if (response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
+      if (!response.ok) {
+        if (response.body && !response.body.locked) {
+          void response.body.cancel().catch(() => undefined);
+        }
+        throw new MCPClientError(`MCP HTTP error ${response.status}`, { status: response.status });
+      }
       let result: JsonObject | undefined;
       await consumeRpcSse(
         response,
@@ -231,6 +237,7 @@ export interface MCPClientOptions {
   mode?: MCPMode;
   protocolVersion?: string;
   sessionId?: string;
+  credentials?: RequestCredentials;
   traceContext?: TraceContext;
   headers?: HeadersInit;
   clientInfo?: JsonObject | null;

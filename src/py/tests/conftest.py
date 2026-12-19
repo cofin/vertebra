@@ -125,7 +125,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         _sweep_shm(_SHM_ROOT, _BROAD_SHM_PATTERNS)
 
 
-@pytest.fixture()
+@pytest.fixture
 def shm_name(_issued_shm_names: list[str]) -> str:
     """Unique shared memory name to avoid test collisions."""
     name = f"test-{uuid.uuid4().hex[:8]}"
@@ -201,7 +201,7 @@ def _sweep_shm(root: Path, patterns: Iterable[str]) -> int:
     return removed
 
 
-@pytest.fixture()
+@pytest.fixture
 def _issued_shm_names() -> list[str]:
     """Track shared-memory names issued by shm_name during a single test."""
     return []

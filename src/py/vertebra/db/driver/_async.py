@@ -48,6 +48,10 @@ class AsyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT
         """Close the driver and release pooled resources."""
         self._closed = True
 
+    async def aclose(self) -> None:
+        """Close the driver asynchronously (delegates to ``close()``)."""
+        await self.close()
+
     async def begin(self) -> None:
         """Begin an explicit transaction when supported by the engine."""
 
@@ -108,7 +112,7 @@ class AsyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT
         try:
             await cur.execute(sql, parameters or ())
             rowcount = cur.rowcount
-            return (rowcount if rowcount > 0 else 0), cur.lastrowid
+            return (max(0, rowcount)), cur.lastrowid
         finally:
             await cur.close()
 

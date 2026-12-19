@@ -126,8 +126,8 @@ class IngressIdentityAuthenticator:
         hops: list[dict[str, str]] = []
         for hop_text in _split_quoted(header, ","):
             hop_fields: dict[str, str] = {}
-            for part in _split_quoted(hop_text, ";"):
-                part = part.strip()
+            for raw_part in _split_quoted(hop_text, ";"):
+                part = raw_part.strip()
                 if "=" in part:
                     k, v = part.split("=", 1)
                     key = k.strip().lower()

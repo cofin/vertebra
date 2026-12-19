@@ -620,17 +620,15 @@ def apple_client_secret(
         msg = "Apple client_secret refresh_margin_seconds must be non-negative and less than ttl_seconds"
         raise ValueError(msg)
 
-    jwt_mod = ensure_module("jwt", package="pyjwt", extra="oauth", install_package="pyjwt[crypto]")
+    jwt_mod = ensure_module("jwt", package="pyjwt", install_package="pyjwt[crypto]")
     serialization = ensure_module(
         "cryptography.hazmat.primitives.serialization",
         package="cryptography",
-        extra="cryptography",
         install_package="cryptography",
     )
     ec = ensure_module(
         "cryptography.hazmat.primitives.asymmetric.ec",
         package="cryptography",
-        extra="cryptography",
         install_package="cryptography",
     )
     try:
@@ -1987,7 +1985,7 @@ def _decode_jwt_with_jwks_keys(
         raise ValueError(msg)
     if not jwks_doc["keys"]:
         raise OAuthError
-    jwt_mod = ensure_module("jwt", package="pyjwt", extra="oauth", install_package="pyjwt[crypto]")
+    jwt_mod = ensure_module("jwt", package="pyjwt", install_package="pyjwt[crypto]")
     try:
         jwk_set = jwt_mod.PyJWKSet.from_dict(jwks_doc)
         header = jwt_mod.get_unverified_header(token)

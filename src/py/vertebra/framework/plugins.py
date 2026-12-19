@@ -318,7 +318,7 @@ class PluginRegistry:
                     return entry
             for entry in self._plugins:
                 entry_cls = type(entry)
-                if entry_cls.__qualname__ == plugin or entry_cls.__name__ == plugin:
+                if plugin in (entry_cls.__qualname__, entry_cls.__name__):
                     return entry
             return Empty
         for entry in self._plugins:

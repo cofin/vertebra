@@ -112,7 +112,7 @@ def create_app() -> Vertebra:
 
     @application.get("/serialization")
     def serialization(request: Request) -> Response:
-        """Validate ``seed`` from the raw query string and emit 100 ``{\"seed\": seed}`` items."""
+        r"""Validate ``seed`` from the raw query string and emit 100 ``{\"seed\": seed}`` items."""
         raw_query_bytes = request.raw_query
         if not raw_query_bytes:
             return Response(400, b"")

@@ -522,7 +522,7 @@ class _BaseSQLSpecProvider[UpstreamT]:
     @staticmethod
     def _prepare_sql_args(sql: str, params: Any) -> tuple[Any, ...]:
         """Resolve positional arguments for SQLSpec driver execution methods."""
-        if params is None or params == () or params == []:
+        if params is None or params in ((), []):
             return (sql,)
         if isinstance(params, Mapping):
             return (sql, params)

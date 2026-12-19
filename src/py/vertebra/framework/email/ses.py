@@ -7,7 +7,6 @@ import hmac
 import time
 import urllib.parse
 import uuid
-from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from vertebra.framework.email.base import EmailReceipt
@@ -20,6 +19,8 @@ from vertebra.utils.module_loader import import_optional_attr
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from vertebra.framework.email.base import EmailConfig, EmailMessage
 
 __all__ = ("SESEmailTransport",)

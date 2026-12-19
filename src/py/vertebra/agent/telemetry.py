@@ -416,8 +416,8 @@ class _OpenTelemetry:
     """Translate native trace contexts and inference samples to the optional OTel API."""
 
     def __init__(self, tracer_provider: "TracerProvider | None", meter_provider: "MeterProvider | None") -> None:
-        self._trace = ensure_module("opentelemetry.trace", package="opentelemetry-api", extra="opentelemetry")
-        metrics = ensure_module("opentelemetry.metrics", package="opentelemetry-api", extra="opentelemetry")
+        self._trace = ensure_module("opentelemetry.trace", package="opentelemetry-api")
+        metrics = ensure_module("opentelemetry.metrics", package="opentelemetry-api")
         self._tracer: Tracer = self._trace.get_tracer("vertebra.agent", tracer_provider=tracer_provider)
         self._get_current_span: Callable[[], Span] = self._trace.get_current_span
         self._placeholder_providers = (self._trace.ProxyTracerProvider, self._trace.NoOpTracerProvider)

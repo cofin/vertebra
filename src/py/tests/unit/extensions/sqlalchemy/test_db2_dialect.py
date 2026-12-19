@@ -474,7 +474,7 @@ def test_db2_execution_context_fire_sequence_and_lastrowid() -> None:
     metadata = MetaData()
     items = Table("items", metadata, Column("id", Integer, primary_key=True), Column("name", String(50)))
 
-    fallback_cursor = _StubCursor(rows=[(Decimal("99"),)], lastrowid=None)
+    fallback_cursor = _StubCursor(rows=[(Decimal(99),)], lastrowid=None)
     fallback_engine = Engine(
         StaticPool(cast("Any", lambda: _StubConnection(fallback_cursor))),
         dialect,
@@ -1319,7 +1319,7 @@ def test_db2_quoted_name_preserved_for_case_sensitive_identifiers(register_db2_d
         (lambda: _DB2ProtocolError("deadlock rollback", vendor_code=-911, sqlstate="40001"), False, False),
         (lambda: _DB2ProtocolError("lock timeout", vendor_code=-913), False, False),
         (lambda: _DB2ProtocolError("connection dropped"), True, True),
-        (lambda: _BrokenStrDB2Error(), False, False),
+        (_BrokenStrDB2Error, False, False),
     ],
 )
 @pytest.mark.parametrize("dialect_cls", [SyncDB2Dialect, AsyncDB2Dialect])

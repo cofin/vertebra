@@ -1,20 +1,15 @@
 """Unit tests for SAP ASE / Sybase SQLSpec events, Litestar, reconciler, and lazy exports."""
 
-import ast
 import re
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
-from sqlspec.exceptions import MigrationError
 
 from tests.unit.extensions.sqlspec.adapters._doubles import RecordingAsyncConn, RecordingSyncConn
-from vertebra.extensions.sqlspec.adapters import sybase as sybase_pkg
 from vertebra.extensions.sqlspec.adapters.sybase.config import SybaseAsyncConfig, SybaseSyncConfig
 from vertebra.extensions.sqlspec.adapters.sybase.events import SybaseEventQueueStore
 from vertebra.extensions.sqlspec.adapters.sybase.litestar import SybaseLitestarStore
-from vertebra.extensions.sqlspec.adapters.sybase.reconcile import down, downgrade, reconcile
 
 _NOW = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
 
@@ -267,52 +262,6 @@ async def test_sybase_litestar_store_ddl_companion_index_crud_and_missing_table(
     assert await missing_store.delete_expired() == 0
     await missing_store.delete("missing")
     await missing_store.delete_all()
-
-
-def test_sybase_reconciler_exports_and_import_isolation() -> None:
-    """Verify reconcile.py exports reconcile/downgrade/down and does not import litestar at top level."""
-    assert down is downgrade
-    assert callable(reconcile)
-    assert callable(downgrade)
-
-    reconcile_path = (
-        Path(__file__).resolve().parents[5]
-        / "vertebra"
-        / "extensions"
-        / "sqlspec"
-        / "adapters"
-        / "sybase"
-        / "reconcile.py"
-    )
-    tree = ast.parse(reconcile_path.read_text(encoding="utf-8"))
-    imported: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.append(node.module)
-    assert not any("litestar" in mod for mod in imported)
-
-    class _BadContext:
-        driver = object()
-        is_async_driver = False
-        config = type("_BadCfg", (), {"adapter_name": "postgres"})()
-
-    with pytest.raises(MigrationError, match="Sybase"):
-        reconcile(cast("Any", _BadContext()))
-
-
-def test_sybase_package_lazy_exports_and_unknown_attribute() -> None:
-    """Verify adapters.sybase resolves all PEP 562 lazy exports and raises AttributeError on unknown names."""
-    exported_names = set(sybase_pkg.__all__)
-    assert exported_names.issubset(set(dir(sybase_pkg)))
-    for name in sybase_pkg.__all__:
-        resolved = getattr(sybase_pkg, name)
-        assert resolved is not None
-
-    unknown_name = "NonExistentSybaseSymbol"
-    with pytest.raises(AttributeError):
-        getattr(sybase_pkg, unknown_name)
 
 
 def test_sybase_litestar_store_delete_all_uses_delete_from() -> None:

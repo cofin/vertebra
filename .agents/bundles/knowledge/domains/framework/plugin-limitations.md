@@ -13,6 +13,9 @@ generated:
   by: agent:coordinator
   at: "2026-12-01T22:25:00Z"
 verified:
+  - by: agent:executor
+    at: "2026-12-19T18:35:00Z"
+    commit: 48cc1425
   - by: agent:bb-executor
     at: "2026-12-17T01:50:00Z"
     commit: 5adf4c459
@@ -85,7 +88,7 @@ sources:
     title: PasskeyConfig policy defaults and supported WebAuthn attestation statement formats
   - id: src-pyproject-toml
     resource: repo:pyproject.toml
-    title: Optional cryptography dependency extra declaration
+    title: Companion-only extras declaration (cryptography and brotli are optional third-party dependencies, not extras)
   - id: src-framework-static-py
     resource: repo:src/py/vertebra/framework/frontend/static.py
     title: StaticFilesPlugin and SPAPlugin Python fallback middleware
@@ -122,7 +125,7 @@ sources:
 - `StoresPlugin.on_app_init` preserves existing `app_config.stores` entries without mutating plugin state, and `Vertebra` reference-counts shared stores (`acquire_shared_stores` / `release_shared_stores`) so a store shared across apps closes only when the last app shuts down [^src-framework-stores-py].
 - `SecurityPlugin` keeps compiled routes per app in `_routes_by_app`, isolates per-app session cookie names for CSRF binding, and refcounts owned `JWKSVerifier`, `IapIdentitySource`, and `RateLimitStore` shutdown across shared apps; explicit `csrf_required=True` takes precedence over prefix exclusions on unsafe methods [^src-framework-security-plugin-py].
 - Custom `AuthorizationSnapshot` DI overrides are narrowed through `resolve_authorization(snap, sec_ctx.restrictions)` so route/credential restrictions are never bypassed; `StepUpGrantState.evidence_traits()` retains `purpose:<x>` traits, while bare `req.purpose` values do not match `evidence.methods` or `amr` directly [^src-server-guards-py] [^src-security-principal-py] [^src-security-step-up-py].
-- `cryptography>=42.0` is an optional extra (`vertebra-core[cryptography]`) rather than a core dependency; `KVSessionStore` and `SQLSpecSessionStore` serialize per-account index and `rebind` mutations with per-account `asyncio.Lock` and distributed `set_if_absent` leases on `AtomicKeyValueStoreProtocol` stores (per-process only on non-atomic stores), `AsgiWebSocketRegistry` spawns a periodic active-session recheck watcher only when `refresh_interval` and `verify_active_session` are configured, and OAuth handoff `ProviderTokenSet` encryption depends on a caller-configured secret protector [^src-pyproject-toml] [^src-security-sessions-py] [^src-asgi-ws-bridge-py] [^src-security-websocket-py] [^src-auth-oauth-accounts-py].
+- `cryptography>=42.0` is an optional third-party dependency (installed in the `test-protocols` dev group rather than as a core dependency or package extra); `KVSessionStore` and `SQLSpecSessionStore` serialize per-account index and `rebind` mutations with per-account `asyncio.Lock` and distributed `set_if_absent` leases on `AtomicKeyValueStoreProtocol` stores (per-process only on non-atomic stores), `AsgiWebSocketRegistry` spawns a periodic active-session recheck watcher only when `refresh_interval` and `verify_active_session` are configured, and OAuth handoff `ProviderTokenSet` encryption depends on a caller-configured secret protector [^src-pyproject-toml] [^src-security-sessions-py] [^src-asgi-ws-bridge-py] [^src-security-websocket-py] [^src-auth-oauth-accounts-py].
 - The `StaticFilesPlugin` and `SPAPlugin` Python fallback streams single-range `bytes=` `Range` requests (`206`/`416`) through worker middleware (ignoring multi-range or non-`bytes` headers per RFC 9110 §14.1.2 and buffering only outside a worker middleware slot); under a plugin mounted at `/`, protected names shadow native routes in both runtimes [^src-framework-static-py].
 - `CompressionMiddleware` delegates `Accept-Encoding` negotiation to `vertebra.framework.routing.negotiation.accepts_encoding`, while runtime Brotli compression requires optional `brotli` or `brotlicffi` (absent in the default test `.venv`, causing `test_compression_middleware_cache.py` Brotli cases to skip) [^src-framework-negotiation-py] [^src-middleware-builtin-py].
 - `PasskeyConfig` defaults to `resident_key="required"`, `user_verification="required"`, `attestation="none"`, and `allow_self_attestation=True`. Non-`"none"` attestation (`"indirect"`, `"direct"`, `"enterprise"`) verifies `packed`, `fido-u2f`, and `apple` statements (rejecting `none`, `tpm`, `android-key`, `android-safetynet`, and ECDAA) and checks `x5c` chains against `trusted_attestation_roots_pem` only when caller-supplied roots are configured without bundling FIDO MDS roots [^src-auth-passkeys-py].
@@ -157,7 +160,7 @@ Current plugin capabilities live in [Framework Subdomains](subdomains.md).
 [^src-server-guards-py]: `src/py/vertebra/server/dispatch/guards.py` — Guard `AuthorizationSnapshot` DI override restriction intersection.
 [^src-asgi-ws-bridge-py]: `src/py/vertebra/server/protocols/asgi/ws_bridge.py` — `AsgiWebSocketRegistry` session tracking without periodic background recheck.
 [^src-auth-oauth-accounts-py]: `src/py/vertebra/framework/auth/oauth_accounts/services.py` — `OAuthAccountService` account ID generation and `ProviderTokenSet` storage.
-[^src-pyproject-toml]: `pyproject.toml` — Optional `cryptography` dependency extra declaration.
+[^src-pyproject-toml]: `pyproject.toml` — Companion-only extras declaration (`cryptography` and `brotli` are optional third-party dependencies, not package extras).
 [^src-framework-static-py]: `src/py/vertebra/framework/frontend/static.py` — `StaticFilesPlugin` and `SPAPlugin` Python fallback middleware.
 [^src-framework-negotiation-py]: `src/py/vertebra/framework/routing/negotiation.py` — Pure-stdlib RFC 9110 `Accept` and `Accept-Encoding` negotiation helpers.
 [^src-middleware-builtin-py]: `src/py/vertebra/framework/middleware/builtin.py` — Python fallback `CompressionMiddleware` optional Brotli and Zstd codecs.

@@ -53,7 +53,7 @@ class ComponentResponse(msgspec.Struct, frozen=True, kw_only=True):
         merged: dict[str, tuple[str, str]] = {"content-type": ("Content-Type", "text/html; charset=utf-8")}
         for name, value in self.headers.items():
             merged[name.lower()] = (name, value)
-        return {name: value for name, value in merged.values()}
+        return dict(merged.values())
 
     def to_fastpath_tuple(self) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview]:
         """Serialize into the ``(status, headers, body)`` tuple submitted on Vertebra's fast path."""

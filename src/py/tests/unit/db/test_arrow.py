@@ -306,7 +306,7 @@ async def test_enterprise_and_olap_load_from_arrow_rejects_unsafe_identifiers(
 
 @pytest.mark.parametrize("threshold_rows", [1, 256])
 @pytest.mark.parametrize(
-    "rows,columns,expected",
+    ("rows", "columns", "expected"),
     [
         ([(1, "a")], ["id", "name"], [{"id": 1, "name": "a"}]),
         ([(1, "a")], None, [{"col_0": 1, "col_1": "a"}]),

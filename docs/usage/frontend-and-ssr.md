@@ -566,14 +566,7 @@ asset version redirects automatically.
 ```python
 from vertebra import Vertebra, get
 from vertebra.framework.frontend.inertia import (
-    DeferredProp,
-    InertiaConfig,
-    InertiaPlugin,
-    InertiaResponse,
-    MergeProp,
-    OnceProp,
-    ScrollProp,
-    inertia,
+    DeferredProp, InertiaConfig, InertiaPlugin, InertiaResponse, MergeProp, OnceProp, ScrollProp, inertia,
 )
 
 
@@ -614,14 +607,7 @@ handoffs when server sessions are disabled:
 ```python
 from vertebra import post
 from vertebra._vertebra import Request
-from vertebra.framework.frontend.inertia import (
-    InertiaBack,
-    InertiaRedirect,
-    clear_history,
-    error,
-    flash,
-    share,
-)
+from vertebra.framework.frontend.inertia import InertiaBack, InertiaRedirect, clear_history, error, flash, share
 
 
 @post("/settings")
@@ -689,11 +675,7 @@ workers over newline-delimited JSON (NDJSON) stdio via `StdioIPCTransport`, and 
 HTML islands with `FragmentEngine`, `ComponentResponse`, and `vite_fragment`:
 
 ```python
-from vertebra.framework.frontend.fragments import (
-    ComponentResponse,
-    FragmentEngine,
-    vite_fragment,
-)
+from vertebra.framework.frontend.fragments import ComponentResponse, FragmentEngine, vite_fragment
 from vertebra.framework.frontend.ssr import SSRCircuitBreaker, StdioIPCTransport
 
 breaker = SSRCircuitBreaker(failure_threshold=3, reset_timeout=30.0)
@@ -701,6 +683,33 @@ transport = StdioIPCTransport(["node", "static/ssr/worker.mjs"])
 engine = FragmentEngine(circuit_breaker=breaker, fallback_to_csr=True)
 snippet = vite_fragment("PricingCard", {"plan": "pro"}, mode="static")
 ```
+
+### Scoped query cache, SSR transfer & realtime cleanup
+
+All four UI adapters (`react`, `vue`, `svelte`, `angular`) create a per-provider `QueryCache` via `createQueryCache()` (no global singleton; also use `createSessionStore()` per SSR request). Opt in to public `GET` transfer explicitly on both sides:
+
+```tsx
+import { ClientProvider, createQueryCache, dehydrate, hydrate } from "@vertebra/client/react";
+
+const ALLOW = ["/api/catalog"] as const;
+export const serializeCache = (c: ReturnType<typeof createQueryCache>) => dehydrate(c, ALLOW);
+export const mountApp = (raw: string) => {
+  const cache = createQueryCache();
+  hydrate(cache, raw, ALLOW);
+  return <ClientProvider config={{ baseURL: "/" }} cache={cache}>{/* app */}</ClientProvider>;
+};
+```
+
+`dehydrate` exports only fulfilled anonymous `GET` entries matching `publicPaths` (no inputs, custom headers, `requireBearer`, pending, or errors); `hydrate` atomically rejects unknown versions, disallowed/duplicate paths, prototype keys, and credential fields without overwriting active entries. `ClientProvider` resets its cache on client identity change, providers clear owned caches and close owned clients on teardown, and `QueryCache.invalidate(filter?)` accepts a key prefix, `/path` prefix, `*` glob, or predicate. React `useMutation` supports `invalidatePattern`, while Vue/Svelte/Angular invalidate in `onSuccess`; Svelte function `input`/`enabled` callbacks without a `Readable` store do not auto-track (pass a store or call `refresh()`); React `useQuery` omits `select`, `placeholderData`/`initialData`, polling, focus refetch, and SWR. Realtime helpers return a `RealtimeDisposer`, accept `AbortSignal`, are SSR no-ops, and leave socket lifecycle to the caller:
+
+| Adapter | Provider / Cache | Realtime (`use*`/`create*`/`inject*`) | Cleanup |
+| --- | --- | --- | --- |
+| `react` | `ClientProvider`, `useQueryCache`, `useInvalidateQueries` | `useSubscription`, `useSse`, `useLiveState`, `useACP` | `useEffect` |
+| `vue` | `provideClient`, `useQueryCache` | `useSubscription`, `useSse`, `useLiveState`, `useACP` | `onScopeDispose` |
+| `svelte` | `setClient`, `getQueryCache` | `createSubscription`, `createSse`, `createLiveState`, `createACP` | `onDestroy` |
+| `angular` | `provideVertebra`, `provideQueryCache`, `injectQueryCache` | `injectSubscription`, `injectSse`, `injectLiveState`, `injectACP` | `DestroyRef` |
+
+See [`@vertebra/client` API Reference](../reference/typescript-client.md#frontend-framework-adapters).
 
 ## HTMX & Vite Helpers
 

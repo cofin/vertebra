@@ -497,10 +497,10 @@ _SUPPORTED_FRAMEWORKS: tuple[FrameworkHost, ...] = ("vertebra", "litestar", "fas
 def _import_framework_extension(framework: FrameworkHost) -> "_FrameworkExtensionModule":
     """Import the Advanced Alchemy extension module for an optional web framework host."""
     if import_optional(framework) is None:
-        raise MissingDependencyError(framework, install_package=framework, extra=framework)
+        raise MissingDependencyError(framework, install_package=framework)
     mod = import_optional(f"advanced_alchemy.extensions.{framework}")
     if mod is None:
-        raise MissingDependencyError(framework, install_package=framework, extra=framework)
+        raise MissingDependencyError(framework, install_package=framework)
     return cast("_FrameworkExtensionModule", mod)
 
 
@@ -514,12 +514,12 @@ def _resolve_framework_types(
         msg = f"Unsupported framework host: {framework!r}. Expected one of {_SUPPORTED_FRAMEWORKS}"
         raise ValueError(msg)
     if framework == "vertebra":
-        native_cfg: type[AnyAsyncAlchemyConfig] | type[AnySyncAlchemyConfig] = (
+        native_cfg: type[AnyAsyncAlchemyConfig | AnySyncAlchemyConfig] = (
             AsyncAlchemyConfig if is_async else SyncAlchemyConfig
         )
         return native_cfg, BaseEngineConfig
     mod = _import_framework_extension(framework)
-    resolved_cfg: type[AnyAsyncAlchemyConfig] | type[AnySyncAlchemyConfig] = (
+    resolved_cfg: type[AnyAsyncAlchemyConfig | AnySyncAlchemyConfig] = (
         mod.SQLAlchemyAsyncConfig if is_async else mod.SQLAlchemySyncConfig
     )
     return resolved_cfg, mod.EngineConfig

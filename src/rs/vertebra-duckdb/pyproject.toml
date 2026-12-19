@@ -5,10 +5,24 @@ build-backend = "maturin"
 [project]
 name = "vertebra-duckdb"
 version = "0.12.0"
-description = "Native Rust DuckDB client extension for Vertebra."
+description = "Standalone native Rust DuckDB driver for Python — embedded DuckDB 2.0 with sync/async, DB-API 2.0, built-in SQLAlchemy dialect, SQLSpec, and zero-copy Arrow IPC."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
+keywords = [
+    "duckdb",
+    "olap",
+    "driver",
+    "rust",
+    "async",
+    "dbapi",
+    "sqlalchemy",
+    "sqlspec",
+    "arrow",
+    "parquet",
+    "free-threaded",
+    "vertebra",
+]
 dependencies = ["vertebra-core==0.12.0"]
 classifiers = [
     "Intended Audience :: Developers",

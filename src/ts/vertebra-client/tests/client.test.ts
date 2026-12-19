@@ -7,9 +7,7 @@ import { HttpClient } from "../src/client/client";
 import { TimeoutError, ValidationError } from "../src/client/errors";
 import { computeBackoffDelay } from "../src/client/retry";
 import { HotReloadClient } from "../src/hmr/index";
-import { initHtmx } from "../src/htmx/index";
 import * as rootExports from "../src/index";
-import { QueryCache } from "../src/react/cache";
 import { WebSocketClient, type WebSocketConnection, type WebSocketConnector } from "../src/websocket";
 
 const packageDir = fileURLToPath(new URL("../", import.meta.url));
@@ -860,7 +858,6 @@ describe("HttpClient", () => {
     { header: "1.5", expectedDelay: 1_500 },
   ])("clamps numeric Retry-After '$header' to $expectedDelay ms", async ({ header, expectedDelay }) => {
     vi.useFakeTimers();
-    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
     try {
       const mockFetch = vi.mocked(fetch);
       mockFetch
@@ -873,11 +870,16 @@ describe("HttpClient", () => {
         retry: { maxAttempts: 1, initialDelay: 500 },
       });
       const pending = retryClient.call("GET", "/rate-limited");
-      await vi.advanceTimersByTimeAsync(expectedDelay);
+      if (expectedDelay > 0) {
+        await vi.advanceTimersByTimeAsync(expectedDelay - 1);
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+      } else {
+        await vi.advanceTimersByTimeAsync(0);
+      }
       await expect(pending).resolves.toBe("ok");
-      expect(setTimeoutSpy.mock.calls.some(([, ms]) => ms === expectedDelay)).toBe(true);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
     } finally {
-      setTimeoutSpy.mockRestore();
       vi.useRealTimers();
     }
   });
@@ -917,7 +919,7 @@ describe("HttpClient", () => {
         wsOptions: { connectSocket: connectLate },
       });
       lateClient.subscribe("stale", () => undefined);
-      lateClient.dispose();
+      lateClient.close();
       await import("../src/websocket");
       await Promise.resolve();
       expect(connectLate).not.toHaveBeenCalled();
@@ -925,7 +927,7 @@ describe("HttpClient", () => {
       lateClient.subscribe("fresh", () => undefined);
       await vi.waitFor(() => expect(connectLate).toHaveBeenCalledTimes(1));
       expect(connectLate.mock.calls[0]?.[0]).toBe("wss://app.test/__vertebra/ws");
-      lateClient.dispose();
+      lateClient.close();
     } finally {
       vi.stubGlobal("location", originalLocation);
     }
@@ -1147,119 +1149,188 @@ describe("computeBackoffDelay", () => {
   });
 });
 
-describe("QueryCache", () => {
-  it("returns undefined from get() when entry is stale", () => {
-    const cache = new QueryCache();
-    const key = QueryCache.stableKey("GET", "/items", undefined);
-    cache.set(key, ["a"]);
-
-    expect(cache.get(key, 5000)?.data).toEqual(["a"]);
-
-    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10_000);
-    expect(cache.get(key, 5000)).toBeUndefined();
-    vi.restoreAllMocks();
-  });
-
-  it("clears pending promise on rejection so subsequent getOrCreate retries", async () => {
-    const cache = new QueryCache();
-    const key = QueryCache.stableKey("GET", "/items", undefined);
-    let calls = 0;
-
-    await expect(
-      cache.getOrCreate(key, 5000, async () => {
-        calls++;
-        throw new Error("boom");
-      }),
-    ).rejects.toThrow("boom");
-
-    const data = await cache.getOrCreate(key, 5000, async () => {
-      calls++;
-      return { ok: true };
-    });
-
-    expect(data).toEqual({ ok: true });
-    expect(calls).toBe(2);
-  });
-
-  it("canonicalizes object key order in stableKey", () => {
-    const k1 = QueryCache.stableKey("GET", "/items", { a: 1, b: 2 });
-    const k2 = QueryCache.stableKey("GET", "/items", { b: 2, a: 1 });
-    expect(k1).toBe(k2);
-
-    const kNested1 = QueryCache.stableKey("POST", "/items", { z: { b: 1, a: 2 }, y: [1, 2] });
-    const kNested2 = QueryCache.stableKey("POST", "/items", { y: [1, 2], z: { a: 2, b: 1 } });
-    expect(kNested1).toBe(kNested2);
-  });
-
-  it("does not refetch on re-entry at staleTime=0 until invalidate bumps epoch", async () => {
-    const cache = new QueryCache();
-    const key = QueryCache.stableKey("GET", "/items", undefined);
-    let calls = 0;
-    const fetcher = async () => {
-      calls += 1;
-      return { count: calls };
-    };
-
-    const first = await cache.getOrCreate(key, 0, fetcher);
-    expect(first).toEqual({ count: 1 });
-    expect(calls).toBe(1);
-
-    const cached = await cache.getOrCreate(key, 0, fetcher);
-    expect(cached).toEqual({ count: 1 });
-    expect(calls).toBe(1);
-
-    cache.invalidate();
-    const refetched = await cache.getOrCreate(key, 0, fetcher);
-    expect(refetched).toEqual({ count: 2 });
-    expect(calls).toBe(2);
-  });
-});
-
-describe("initHtmx", () => {
+describe("HttpClient replay safety and CSRF policy", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
-  it("injects configured headers and JSON Content-Type for non-GET htmx:configRequest events", () => {
-    const doc = new EventTarget();
-    vi.stubGlobal("document", doc);
-
-    initHtmx({
-      baseURL: "http://api.test",
-      headers: { "X-Vertebra-Token": "test-token-placeholder" },
+  it("does not replay POST or PUT by default without bearer, and allows replay with Idempotency-Key or explicit retry", async () => {
+    const mockFetch = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", mockFetch);
+    const client = new HttpClient({
+      baseURL: "https://api.test",
+      retry: { maxAttempts: 2, initialDelay: 0 },
     });
 
-    const postHeaders: Record<string, string> = {};
-    doc.dispatchEvent(
-      new CustomEvent("htmx:configRequest", {
-        detail: { verb: "POST", path: "http://api.test/items", headers: postHeaders },
-      }),
-    );
-    expect(postHeaders["X-Vertebra-Token"]).toBe("test-token-placeholder");
-    expect(postHeaders["Content-Type"]).toBe("application/json");
+    mockFetch.mockResolvedValueOnce(new Response("unavailable", { status: 503 }));
+    await expect(client.call("POST", "/orders", { item: 1 })).rejects.toThrow();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
 
-    const getHeaders: Record<string, string> = {};
-    doc.dispatchEvent(
-      new CustomEvent("htmx:configRequest", {
-        detail: { verb: "GET", path: "http://api.test/items", headers: getHeaders },
-      }),
-    );
-    expect(getHeaders["X-Vertebra-Token"]).toBe("test-token-placeholder");
-    expect(getHeaders["Content-Type"]).toBeUndefined();
+    mockFetch.mockResolvedValueOnce(new Response("unavailable", { status: 503 }));
+    await expect(client.call("PUT", "/orders/1", { item: 2 })).rejects.toThrow();
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    mockFetch
+      .mockResolvedValueOnce(new Response("unavailable", { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ ok: true }));
+    await expect(
+      client.call("POST", "/orders", { item: 3 }, { headers: { "iDeMpOtEnCy-KeY": "req-123" } }),
+    ).resolves.toEqual({ ok: true });
+    expect(mockFetch).toHaveBeenCalledTimes(4);
+
+    mockFetch.mockResolvedValueOnce(new Response("unavailable", { status: 503 }));
+    await expect(
+      client.call("POST", "/orders", { item: 4 }, { headers: { "Idempotency-Key": "   " } }),
+    ).rejects.toThrow();
+    expect(mockFetch).toHaveBeenCalledTimes(5);
+
+    mockFetch
+      .mockResolvedValueOnce(new Response("unavailable", { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(client.call("HEAD", "/health")).resolves.toBeUndefined();
+    expect(mockFetch).toHaveBeenCalledTimes(7);
+
+    mockFetch.mockResolvedValueOnce(new Response("unavailable", { status: 503 }));
+    await expect(client.call("GET", "/items", undefined, { retry: false })).rejects.toThrow();
+    expect(mockFetch).toHaveBeenCalledTimes(8);
   });
 
-  it("logs htmx:responseError details to console.error", () => {
-    const doc = new EventTarget();
-    vi.stubGlobal("document", doc);
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  it("snapshots mutable byte views and URLSearchParams on replayable calls and sends ReadableStream or FormData once", async () => {
+    const sentBytes: number[][] = [];
+    const mockFetch = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      if (init?.body instanceof Uint8Array) {
+        sentBytes.push(Array.from(init.body));
+      }
+      if (sentBytes.length === 1) {
+        return new Response("retry", { status: 503 });
+      }
+      return Response.json({ ok: true });
+    });
+    vi.stubGlobal("fetch", mockFetch);
+    const client = new HttpClient({
+      baseURL: "https://api.test",
+      retry: { maxAttempts: 2, initialDelay: 0 },
+    });
 
-    initHtmx({ baseURL: "http://api.test" });
+    const bytes = new Uint8Array([1, 2, 3]);
+    const promise = client.call("POST", "/bin", bytes, { retry: true });
+    bytes[0] = 99;
+    await expect(promise).resolves.toEqual({ ok: true });
+    expect(sentBytes).toEqual([
+      [1, 2, 3],
+      [1, 2, 3],
+    ]);
 
-    const errorDetail = { xhr: { status: 500 }, pathInfo: { requestPath: "/items" } };
-    doc.dispatchEvent(new CustomEvent("htmx:responseError", { detail: errorDetail }));
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1]));
+        controller.close();
+      },
+    });
+    mockFetch.mockResolvedValueOnce(new Response("fail", { status: 503 }));
+    await expect(client.call("POST", "/stream", stream, { retry: true })).rejects.toThrow();
+    expect(mockFetch).toHaveBeenCalledTimes(3);
 
-    expect(errorSpy).toHaveBeenCalledTimes(1);
-    expect(errorSpy).toHaveBeenCalledWith("[vertebra:htmx] request failed:", errorDetail);
+    const lockedStream = new ReadableStream({ start: () => undefined });
+    lockedStream.getReader();
+    await expect(client.call("POST", "/stream", lockedStream)).rejects.toThrow(TypeError);
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+
+    const form = new FormData();
+    form.append("k", "v");
+    mockFetch.mockResolvedValueOnce(new Response("fail", { status: 503 }));
+    await expect(client.call("POST", "/form", form, { retry: true })).rejects.toThrow();
+    expect(mockFetch).toHaveBeenCalledTimes(4);
+  });
+
+  it("applies retry: false and retryUnauthorized: false vetoes to 401 refresh", async () => {
+    const onUnauthorized = vi.fn().mockResolvedValue(true);
+    const mockFetch = vi.fn<typeof fetch>().mockImplementation(async () => new Response("unauth", { status: 401 }));
+    vi.stubGlobal("fetch", mockFetch);
+    const client = new HttpClient({
+      baseURL: "https://api.test",
+      getAccessToken: () => "tok",
+      onUnauthorized,
+      retry: { maxAttempts: 1, initialDelay: 0 },
+    });
+
+    await expect(client.call("GET", "/secret", undefined, { retry: false })).rejects.toMatchObject({ status: 401 });
+    expect(onUnauthorized).not.toHaveBeenCalled();
+
+    await expect(client.call("GET", "/secret", undefined, { retryUnauthorized: false })).rejects.toMatchObject({
+      status: 401,
+    });
+    expect(onUnauthorized).not.toHaveBeenCalled();
+
+    await expect(
+      client.call("GET", "/secret", undefined, { retry: false, retryUnauthorized: true }),
+    ).rejects.toMatchObject({ status: 401 });
+    await expect(
+      client.call("POST", "/secret", { a: 1 }, { retry: false, retryUnauthorized: true }),
+    ).rejects.toMatchObject({ status: 401 });
+    expect(onUnauthorized).not.toHaveBeenCalled();
+    expect(mockFetch).toHaveBeenCalledTimes(4);
+  });
+
+  it("routes non-bearer attempts through csrfFetch when csrf is enabled and rotates tokens on keyed replays", async () => {
+    let cookieToken = "tok-1";
+    vi.stubGlobal("document", {
+      get cookie() {
+        return `vtb_csrf=${cookieToken}`;
+      },
+    });
+    vi.stubGlobal("location", { origin: "https://api.test", href: "https://api.test/" });
+
+    const seenCsrf: Array<string | null> = [];
+    const seenRedirects: Array<RequestRedirect | undefined> = [];
+    let callCount = 0;
+    const mockFetch = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      callCount += 1;
+      const headers = new Headers(init?.headers);
+      seenCsrf.push(headers.get("x-csrf-token"));
+      seenRedirects.push(init?.redirect);
+      if (callCount === 1) {
+        cookieToken = "tok-2";
+        return new Response("retry", { status: 503 });
+      }
+      return Response.json({ ok: true });
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    const client = new HttpClient({
+      baseURL: "https://api.test",
+      csrf: true,
+      retry: { maxAttempts: 1, initialDelay: 0 },
+    });
+
+    await expect(client.call("POST", "/items", { a: 1 }, { headers: { "Idempotency-Key": "k-1" } })).resolves.toEqual({
+      ok: true,
+    });
+    expect(seenCsrf).toEqual(["tok-1", "tok-2"]);
+    expect(seenRedirects).toEqual(["error", "error"]);
+
+    seenCsrf.length = 0;
+    await client.call("GET", "/items");
+    expect(seenCsrf).toEqual([null]);
+
+    const untrustedClient = new HttpClient({
+      baseURL: "https://other.test",
+      csrf: true,
+      retry: { maxAttempts: 0 },
+    });
+    seenCsrf.length = 0;
+    await untrustedClient.call("POST", "/items", { a: 1 });
+    expect(seenCsrf).toEqual([null]);
+
+    const bearerClient = new HttpClient({
+      baseURL: "https://api.test",
+      csrf: true,
+      getAccessToken: () => "bearer-tok",
+      retry: { maxAttempts: 0 },
+    });
+    seenCsrf.length = 0;
+    await bearerClient.call("POST", "/items", { a: 1 }, { requireBearer: true });
+    expect(seenCsrf).toEqual([null]);
   });
 });

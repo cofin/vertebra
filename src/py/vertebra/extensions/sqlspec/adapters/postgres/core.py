@@ -92,7 +92,7 @@ def validate_pg_table_name(table_name: str, label: str = "table name") -> tuple[
 
 
 def pg_table_ref(table_name: str, label: str = "table name") -> str:
-    """Format a validated PostgreSQL table identifier as `\"schema\".\"table\"` or `\"table\"`."""
+    r"""Format a validated PostgreSQL table identifier as `\"schema\".\"table\"` or `\"table\"`."""
     parts = validate_pg_table_name(table_name, label)
     return ".".join(pg_identifier(part, label) for part in parts)
 
@@ -280,7 +280,7 @@ def pg_ensure_utc(value: Any) -> datetime:
             return value.replace(tzinfo=UTC)
         return value.astimezone(UTC)
     if isinstance(value, str):
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value)
         if parsed.tzinfo is None:
             return parsed.replace(tzinfo=UTC)
         return parsed.astimezone(UTC)

@@ -42,7 +42,7 @@ from vertebra.utils.serializers import encode_json_bytes
 
 
 @pytest.mark.parametrize(
-    "cidrs,message", [((), "at least one trusted proxy CIDR"), (("not-a-cidr",), "Invalid trusted proxy CIDR")]
+    ("cidrs", "message"), [((), "at least one trusted proxy CIDR"), (("not-a-cidr",), "Invalid trusted proxy CIDR")]
 )
 def test_identity_source_config_errors(cidrs: tuple[str, ...], message: str) -> None:
     """Invalid proxy policies fail during construction."""

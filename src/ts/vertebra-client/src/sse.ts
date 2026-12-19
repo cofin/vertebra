@@ -10,6 +10,10 @@ export interface SseClientOptions {
   maxDelayMs?: number;
   /** Time a stream must stay open before reconnect attempts reset. Defaults to 5 seconds; 0 resets on open. */
   stableConnectionMs?: number;
+  /** Optional AbortSignal that permanently closes the stream and prevents reopening. */
+  signal?: AbortSignal;
+  /** Parse string event data as JSON when valid, falling back to raw text. Defaults to true. */
+  parseJson?: boolean;
   onError?: (error: unknown) => void;
   onConnectionChange?: (connected: boolean) => void;
   onReconnectExhausted?: () => void;
@@ -32,6 +36,9 @@ export class SseClient {
   private readonly baseUrl: string;
   private readonly withCredentials: boolean;
   private readonly lastEventIdParam: string;
+  private readonly parseJson: boolean;
+  private readonly signal?: AbortSignal;
+  private readonly onSignalAbort?: () => void;
   private readonly reconnect: ReconnectScheduler;
   private readonly onError?: (error: unknown) => void;
   private readonly onConnectionChange?: (connected: boolean) => void;
@@ -40,7 +47,9 @@ export class SseClient {
   private es: EventSource | null = null;
   private connected = false;
   private lastEventId: string | null;
+  private seenNonEmptyIdOnConnection = false;
   private manuallyClosed = false;
+  private aborted = false;
   private handlers = new Map<string, Set<SseEventHandler<unknown>>>();
   private boundDomListeners = new Map<string, (ev: Event) => void>();
   private seenIdempotencyKeys = new BoundedKeySet(MAX_IDEMPOTENCY_KEYS);
@@ -50,6 +59,8 @@ export class SseClient {
     this.withCredentials = options.withCredentials ?? false;
     this.lastEventId = options.initialLastEventId ?? null;
     this.lastEventIdParam = options.lastEventIdQueryParam ?? "lastEventId";
+    this.parseJson = options.parseJson ?? true;
+    this.signal = options.signal;
     this.onError = options.onError;
     this.onConnectionChange = options.onConnectionChange;
     this.onReconnectExhausted = options.onReconnectExhausted;
@@ -59,6 +70,18 @@ export class SseClient {
       options.maxDelayMs ?? DEFAULT_MAX_DELAY_MS,
       options.stableConnectionMs,
     );
+    if (this.signal) {
+      if (this.signal.aborted) {
+        this.aborted = true;
+        this.manuallyClosed = true;
+      } else {
+        this.onSignalAbort = () => {
+          this.aborted = true;
+          this.close();
+        };
+        this.signal.addEventListener("abort", this.onSignalAbort, { once: true });
+      }
+    }
   }
 
   /** Return the most recently observed SSE `Last-Event-ID`. */
@@ -103,6 +126,10 @@ export class SseClient {
 
   /** Open the `EventSource` stream, appending `lastEventId` when resuming. */
   connect(): void {
+    if (this.aborted || this.signal?.aborted) {
+      this.aborted = true;
+      return;
+    }
     if (typeof EventSource === "undefined") return;
     if (this.es && this.es.readyState !== 2) return;
     if (this.es) {
@@ -110,6 +137,7 @@ export class SseClient {
     }
 
     this.manuallyClosed = false;
+    this.seenNonEmptyIdOnConnection = false;
     const targetUrl = this.buildConnectionUrl();
     const es = new EventSource(targetUrl, {
       withCredentials: this.withCredentials,
@@ -126,10 +154,10 @@ export class SseClient {
     };
 
     es.onerror = (event) => {
-      if (this.manuallyClosed) return;
+      if (this.es !== es || this.manuallyClosed || this.aborted) return;
       this.cleanupEventSource();
       this.onError?.(event);
-      if (this.manuallyClosed) return;
+      if (this.manuallyClosed || this.aborted) return;
       if (!this.reconnect.schedule(() => this.connect())) {
         this.onReconnectExhausted?.();
       }
@@ -140,9 +168,24 @@ export class SseClient {
     }
   }
 
+  /** Detach the active source and suspend retries while retaining handlers, cursor, and attempt count. */
+  pause(): void {
+    this.manuallyClosed = true;
+    this.reconnect.pause();
+    this.cleanupEventSource();
+  }
+
+  /** Clear reconnect backoff state and attempt count without opening a new connection. */
+  resetReconnect(): void {
+    this.reconnect.cancel();
+  }
+
   /** Permanently close the SSE stream and cancel pending reconnect timers. */
   close(): void {
     this.manuallyClosed = true;
+    if (this.signal && this.onSignalAbort) {
+      this.signal.removeEventListener("abort", this.onSignalAbort);
+    }
     this.reconnect.cancel();
     this.cleanupEventSource();
   }
@@ -171,43 +214,59 @@ export class SseClient {
   private attachEventListener(es: EventSource, eventName: string): void {
     if (this.boundDomListeners.has(eventName)) return;
     const listener = (rawEvent: Event) => {
-      const msgEvent = rawEvent as MessageEvent;
-      if (msgEvent.lastEventId) {
-        this.lastEventId = msgEvent.lastEventId;
-      }
-      let parsed: unknown = msgEvent.data;
-      if (typeof msgEvent.data === "string") {
-        try {
-          parsed = JSON.parse(msgEvent.data) as unknown;
-        } catch {
-          parsed = msgEvent.data;
-        }
-      }
-      const idempotencyKey =
-        parsed !== null && typeof parsed === "object" && "idempotencyKey" in parsed
-          ? (parsed as Record<string, unknown>).idempotencyKey
-          : undefined;
-      if (typeof idempotencyKey === "string" && !this.seenIdempotencyKeys.add(idempotencyKey)) {
-        return;
-      }
-      const meta: SseMessageMeta = {
-        event: eventName,
-        lastEventId: this.lastEventId,
-        raw: msgEvent,
-      };
-      const set = this.handlers.get(eventName);
-      if (set) {
-        for (const handler of set) {
-          try {
-            handler(parsed, meta);
-          } catch (error) {
-            this.onError?.(error);
-          }
-        }
-      }
+      if (this.es !== es || this.aborted) return;
+      this.dispatchMessageEvent(eventName, rawEvent as MessageEvent);
     };
     this.boundDomListeners.set(eventName, listener);
     es.addEventListener(eventName, listener as EventListener);
+  }
+
+  private dispatchMessageEvent(eventName: string, msgEvent: MessageEvent): void {
+    if (typeof msgEvent.lastEventId === "string") {
+      if (msgEvent.lastEventId !== "") {
+        this.seenNonEmptyIdOnConnection = true;
+        this.lastEventId = msgEvent.lastEventId;
+      } else if (this.seenNonEmptyIdOnConnection) {
+        this.lastEventId = null;
+      }
+    }
+    const parsed = this.decodeMessageData(msgEvent.data);
+    if (this.isDuplicatePayload(parsed)) {
+      return;
+    }
+    const meta: SseMessageMeta = {
+      event: eventName,
+      lastEventId: this.lastEventId,
+      raw: msgEvent,
+    };
+    const set = this.handlers.get(eventName);
+    if (!set) return;
+    for (const handler of set) {
+      try {
+        handler(parsed, meta);
+      } catch (error) {
+        this.onError?.(error);
+      }
+    }
+  }
+
+  private decodeMessageData(raw: unknown): unknown {
+    if (!this.parseJson || typeof raw !== "string") {
+      return raw;
+    }
+    try {
+      return JSON.parse(raw) as unknown;
+    } catch {
+      return raw;
+    }
+  }
+
+  private isDuplicatePayload(parsed: unknown): boolean {
+    if (parsed === null || typeof parsed !== "object" || !("idempotencyKey" in parsed)) {
+      return false;
+    }
+    const key = (parsed as Record<string, unknown>).idempotencyKey;
+    return typeof key === "string" && key.trim().length > 0 && !this.seenIdempotencyKeys.add(key);
   }
 
   private cleanupEventSource(): void {

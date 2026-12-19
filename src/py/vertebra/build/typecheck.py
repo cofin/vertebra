@@ -293,7 +293,7 @@ def resolve_tsgo_binary(
 
         if not platform_tag.startswith("win32"):
             candidate_bin.chmod(0o755)
-        os.replace(candidate_bin, target_path)
+        candidate_bin.replace(target_path)
     finally:
         if download_tmp.exists():
             download_tmp.unlink()

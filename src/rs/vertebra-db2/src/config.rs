@@ -244,7 +244,7 @@ fn parse_tls_profile(raw: &str) -> Result<Db2TlsProfile, Db2Error> {
         "" | "compatible" => Ok(Db2TlsProfile::Compatible),
         "strict" => Ok(Db2TlsProfile::Strict),
         other => Err(Db2Error::config(format!(
-            "unsupported Db2 tls_profile `{other}`; expected compatible"
+            "unsupported Db2 tls_profile `{other}`; expected compatible or strict"
         ))),
     }
 }

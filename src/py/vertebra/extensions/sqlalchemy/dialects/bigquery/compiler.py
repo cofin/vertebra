@@ -6,7 +6,6 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from sqlalchemy import exc
-from sqlalchemy.engine.interfaces import Dialect
 from sqlalchemy.schema import Column, PrimaryKeyConstraint, Table
 from sqlalchemy.sql import compiler, elements, sqltypes
 from sqlalchemy.sql.elements import BindParameter, Label
@@ -14,6 +13,7 @@ from sqlalchemy.sql.elements import BindParameter, Label
 from vertebra.extensions.sqlalchemy.dialects.bigquery.types import quote_bq_string_literal
 
 if TYPE_CHECKING:
+    from sqlalchemy.engine.interfaces import Dialect
     from sqlalchemy.sql.schema import CheckConstraint, ForeignKeyConstraint, UniqueConstraint
 
 __all__ = (

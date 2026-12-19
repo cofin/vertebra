@@ -15,7 +15,7 @@ __all__ = (
 
 _MISSING: object = object()
 _BRIDGE_UNRESOLVED: object = object()
-_cached_bridge: tuple[Any, Any, Any] | None | object = _BRIDGE_UNRESOLVED
+_cached_bridge: tuple[Any, Any, Any] | object | None = _BRIDGE_UNRESOLVED
 
 
 async def run_asgi_sync[**P, R](

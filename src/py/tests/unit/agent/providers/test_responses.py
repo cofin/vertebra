@@ -1098,3 +1098,120 @@ async def test_anthropic_and_responses_reject_unsupported_tiers_and_mimes(
         )
         with pytest.raises(ValueError):
             _ = [event async for event in provider.stream_chat(messages, (), "", service_tier=bad_tier)]
+
+
+async def test_t06_responses_instructions_previous_response_id_limits_and_tool_ids() -> None:
+    """Separate Responses instructions from input, scope previous_response_id to one turn, and validate tool IDs."""
+
+    class _FakeSummary:
+        usage = (1, 1, 0, 0, None)
+        cost_usd = None
+        complete = True
+        finish_reason = "completed"
+        response_model = "gpt-5"
+        tool_calls: list[Any] = []
+        replay = None
+        continuation_token = None
+
+    class _FakeBatch:
+        deltas = [("delta", "ok")]
+        first = True
+        summary = _FakeSummary()
+
+    class _FakeStream:
+        async def next_batch(self) -> _FakeBatch:
+            return _FakeBatch()
+
+        def close(self) -> None:
+            pass
+
+    class _CapturingClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def provider_stream(self, url: str, **kwargs: Any) -> _FakeStream:
+            self.calls.append({"url": url, **kwargs})
+            return _FakeStream()
+
+        def close(self) -> None:
+            pass
+
+    client = _CapturingClient()
+    provider = OpenAIProvider(
+        "gpt-5",
+        api_key="test-key",
+        client=client,  # type: ignore[arg-type]
+        max_frame_bytes=4096,
+        max_buffered_bytes=8192,
+        timeout_s=3.0,
+        max_hops=4,
+    )
+    messages = (
+        AgentMessage(role="system", content="Inline one"),
+        AgentMessage(role="user", content="Hello"),
+        AgentMessage(role="system", content="Inline two"),
+    )
+    ctx = AgentContext(metadata={"previous_response_id": "resp-from-ctx"})
+    _ = [
+        b
+        async for b in provider.stream_chat_batches(
+            messages, (), "Top instruction", context=ctx, previous_response_id="resp-explicit"
+        )
+    ]
+    body1 = decode_json(client.calls[0]["body"])
+    assert body1["instructions"] == "Top instruction\n\nInline one\n\nInline two"
+    assert body1["input"] == [{"role": "user", "content": "Hello"}]
+    assert body1["previous_response_id"] == "resp-explicit"
+    assert body1["store"] is False
+    assert client.calls[0]["max_frame_bytes"] == 4096
+
+    _ = [
+        event async for event in provider.stream_chat((AgentMessage(role="user", content="Next"),), (), "", context=ctx)
+    ]
+    body2 = decode_json(client.calls[1]["body"])
+    assert body2["previous_response_id"] == "resp-from-ctx"
+    assert "instructions" not in body2
+
+    _ = [b async for b in provider.stream_chat_batches((AgentMessage(role="user", content="Fresh"),), (), "")]
+    body3 = decode_json(client.calls[2]["body"])
+    assert "previous_response_id" not in body3
+
+    with pytest.raises(ValueError, match="previous_response_id"):
+        _ = [
+            b
+            async for b in provider.stream_chat_batches(
+                (AgentMessage(role="user", content="Hi"),), (), "", previous_response_id="   "
+            )
+        ]
+
+    with pytest.raises(ValueError, match="text content"):
+        _ = [
+            b
+            async for b in provider.stream_chat_batches(
+                (AgentMessage(role="system", content=(BinaryPart(data=b"x", mime_type="image/png"),)),), (), ""
+            )
+        ]
+
+    with pytest.raises(ValueError, match="tool_call_id"):
+        _ = [
+            b
+            async for b in provider.stream_chat_batches(
+                (AgentMessage(role="tool", tool_call_id="", content="x"),), (), ""
+            )
+        ]
+    assert len(client.calls) == 3
+
+    azure_client = _CapturingClient()
+    azure = AzureOpenAIProvider(
+        "deploy-1",
+        endpoint="https://example.openai.azure.com",
+        api_key="az-key",
+        client=azure_client,  # type: ignore[arg-type]
+        max_frame_bytes=2048,
+        max_hops=2,
+    )
+    _ = [b async for b in azure.stream_chat_batches(messages, (), "Azure top")]
+    az_body = decode_json(azure_client.calls[0]["body"])
+    assert az_body["instructions"] == "Azure top\n\nInline one\n\nInline two"
+    assert az_body["input"] == [{"role": "user", "content": "Hello"}]
+    assert azure_client.calls[0]["max_frame_bytes"] == 2048

@@ -25,6 +25,7 @@ def activate_discovery(app: "Vertebra", mount_path: str, *, ancestors: "tuple[Ve
     A document the ingress rejects at the joined path is logged and skipped.
 
     Args:
+        app: Target ``Vertebra`` application whose discovery documents are activated.
         mount_path: Joined prefix the app is served at, ``""`` for the root.
         ancestors: Enclosing ``Vertebra`` apps, outermost first, whose documents take precedence.
     """

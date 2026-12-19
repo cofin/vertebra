@@ -302,8 +302,19 @@ pub fn from_driver_error(err: mongodb::error::Error) -> MongoError {
             classify_command_code(wce.code, wce.message.clone(), has_transient_label)
         }
         ErrorKind::InsertMany(im) => {
-            if let Some(we) = im.write_errors.as_ref().and_then(|errs| errs.first()) {
-                classify_command_code(we.code, we.message.clone(), has_transient_label)
+            if let Some(errs) = im.write_errors.as_ref().filter(|e| !e.is_empty()) {
+                let primary = &errs[0];
+                let write_tuples: Vec<(usize, i32, &str)> = errs
+                    .iter()
+                    .map(|e| (e.index, e.code, e.message.as_str()))
+                    .collect();
+                let concern_tuples: Vec<(i32, &str)> = im
+                    .write_concern_error
+                    .as_ref()
+                    .map(|wce| vec![(wce.code, wce.message.as_str())])
+                    .unwrap_or_default();
+                let msg = format_multi_write_errors(&write_tuples, &concern_tuples);
+                classify_command_code(primary.code, msg, has_transient_label)
             } else if let Some(wce) = &im.write_concern_error {
                 classify_command_code(wce.code, wce.message.clone(), has_transient_label)
             } else if has_transient_label {
@@ -320,10 +331,29 @@ pub fn from_driver_error(err: mongodb::error::Error) -> MongoError {
             }
         }
         ErrorKind::BulkWrite(bw) => {
-            if let Some(we) = bw.write_errors.values().next() {
-                classify_command_code(we.code, we.message.clone(), has_transient_label)
-            } else if let Some(wce) = bw.write_concern_errors.first() {
-                classify_command_code(wce.code, wce.message.clone(), has_transient_label)
+            if !bw.write_errors.is_empty() {
+                let mut entries: Vec<_> = bw.write_errors.iter().collect();
+                entries.sort_by_key(|(idx, _)| **idx);
+                let primary = entries[0].1;
+                let write_tuples: Vec<(usize, i32, &str)> = entries
+                    .iter()
+                    .map(|(idx, we)| (**idx, we.code, we.message.as_str()))
+                    .collect();
+                let concern_tuples: Vec<(i32, &str)> = bw
+                    .write_concern_errors
+                    .iter()
+                    .map(|wce| (wce.code, wce.message.as_str()))
+                    .collect();
+                let msg = format_multi_write_errors(&write_tuples, &concern_tuples);
+                classify_command_code(primary.code, msg, has_transient_label)
+            } else if let Some(primary) = bw.write_concern_errors.first() {
+                let concern_tuples: Vec<(i32, &str)> = bw
+                    .write_concern_errors
+                    .iter()
+                    .map(|wce| (wce.code, wce.message.as_str()))
+                    .collect();
+                let msg = format_multi_write_errors(&[], &concern_tuples);
+                classify_command_code(primary.code, msg, has_transient_label)
             } else if has_transient_label {
                 MongoError::WriteConflict {
                     message: redact_uri_credentials(&err.to_string()),
@@ -385,6 +415,26 @@ pub fn from_driver_error(err: mongodb::error::Error) -> MongoError {
             is_transient: false,
         },
     }
+}
+
+fn format_multi_write_errors(
+    write_errors: &[(usize, i32, &str)],
+    concern_errors: &[(i32, &str)],
+) -> String {
+    if write_errors.len() == 1 && concern_errors.is_empty() {
+        return write_errors[0].2.to_string();
+    }
+    if write_errors.is_empty() && concern_errors.len() == 1 {
+        return concern_errors[0].1.to_string();
+    }
+    let mut lines = Vec::with_capacity(write_errors.len() + concern_errors.len());
+    for (index, code, message) in write_errors {
+        lines.push(format!("[index={index}, code={code}] {message}"));
+    }
+    for (code, message) in concern_errors {
+        lines.push(format!("[write_concern, code={code}] {message}"));
+    }
+    lines.join("\n")
 }
 
 impl From<mongodb::error::Error> for MongoError {
@@ -605,6 +655,22 @@ mod tests {
         assert!(
             !mapped_uri.to_string().contains("super-secret"),
             "password leaked in error message: {mapped_uri}"
+        );
+    }
+
+    #[test]
+    fn test_format_multi_write_errors_preserves_all_entries() {
+        assert_eq!(
+            format_multi_write_errors(&[(0, 11000, "dup key")], &[]),
+            "dup key"
+        );
+        let combined = format_multi_write_errors(
+            &[(0, 11000, "dup key a"), (3, 121, "validation failed")],
+            &[(64, "wtimeout")],
+        );
+        assert_eq!(
+            combined,
+            "[index=0, code=11000] dup key a\n[index=3, code=121] validation failed\n[write_concern, code=64] wtimeout"
         );
     }
 }

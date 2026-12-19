@@ -184,7 +184,7 @@ fn drain_shm_detached(py: Python<'_>) -> PyResult<Vec<String>> {
     let frames = py.detach(|| table.drain_channel(channel.as_bytes()));
     Ok(frames
         .into_iter()
-        .filter_map(|frame| String::from_utf8(frame.payload.to_vec()).ok())
+        .filter_map(|frame| String::from_utf8(frame.payload).ok())
         .collect())
 }
 

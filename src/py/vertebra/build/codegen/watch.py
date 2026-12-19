@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import threading
 import time
@@ -111,7 +112,7 @@ class CodegenWatcher:
         if bundler_mod is None:
             return None
         debounce_ms = max(int(self.poll_interval * 1000), 20)
-        watcher = bundler_mod.SourceWatcher([str(self.project_dir)], ["py", "pyi"], debounce_ms)
+        watcher = bundler_mod.SourceWatcher([str(self.project_dir)], ["py", "pyi", "toml"], debounce_ms)
         try:
             watcher.start()
         except (OSError, RuntimeError):
@@ -135,7 +136,7 @@ class CodegenWatcher:
                     continue
                 if not changed:
                     continue
-                relevant = [p for p in changed if _should_watch(Path(p))]
+                relevant = [p for p in changed if _is_watched_codegen_file(Path(p))]
                 if not relevant:
                     continue
                 try:
@@ -163,7 +164,7 @@ class CodegenWatcher:
         for root, directories, files in self.project_dir.walk():
             directories[:] = [name for name in directories if name not in _IGNORED_PATH_PARTS]
             for name in files:
-                if name.endswith((".py", ".pyi")):
+                if name.endswith((".py", ".pyi")) or name == "pyproject.toml":
                     path = root / name
                     with contextlib.suppress(OSError):
                         snapshot[str(path)] = path.stat().st_mtime_ns
@@ -201,32 +202,35 @@ class HmrEventRouter:
             self._hmr_clients.discard(ws)
 
     def route_event(self, changed_files: list[str]) -> None:
-        """Route file changes to appropriate handlers."""
-        frontend_files: list[str] = []
-        python_files: list[str] = []
-        config_change = False
+        """Route file changes to config, python, and frontend handlers once each in order."""
+        grouped: dict[str, list[str]] = {
+            "config": [],
+            "python": [],
+            "frontend": [],
+        }
+        seen_by_category: dict[str, set[str]] = {
+            "config": set(),
+            "python": set(),
+            "frontend": set(),
+        }
 
-        for f in changed_files:
-            category = classify_file(f)
-            if category == "python":
-                python_files.append(f)
-            elif category == "frontend":
-                frontend_files.append(f)
-            elif category == "config":
-                config_change = True
+        for filepath in changed_files:
+            category = classify_file(filepath)
+            if category in grouped and filepath not in seen_by_category[category]:
+                seen_by_category[category].add(filepath)
+                grouped[category].append(filepath)
 
-        if config_change:
+        if grouped["config"]:
             self._broadcast({"type": "full-reload", "reason": "config change"})
-            return
 
-        if python_files and self._bridge is not None:
-            self._bridge.invalidate(changed_files=[Path(p) for p in python_files])
+        if grouped["python"] and self._bridge is not None:
+            self._bridge.invalidate(changed_files=[Path(p) for p in grouped["python"]])
 
-        if frontend_files:
-            updates = [{"path": f, "timestamp": time.time()} for f in frontend_files]
+        if grouped["frontend"]:
+            updates = [{"path": f, "timestamp": time.time()} for f in grouped["frontend"]]
             self._broadcast({"type": "update", "updates": updates})
             if self._on_hmr_update:
-                self._on_hmr_update(frontend_files)
+                self._on_hmr_update(grouped["frontend"])
 
     def set_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Bind an asyncio event loop for broadcasting to WebSocket clients."""
@@ -236,9 +240,12 @@ class HmrEventRouter:
         payload = encode_json(message)
         loop = self._loop
         if loop is None:
+            logger.warning("Skipping HMR broadcast %r because no event loop is bound", message.get("type"))
             return
-        with contextlib.suppress(RuntimeError):
+        try:
             loop.call_soon_threadsafe(lambda: loop.create_task(self._send_to_clients(payload)))
+        except RuntimeError:
+            logger.warning("Skipping HMR broadcast %r because the event loop is closed", message.get("type"))
 
     async def _send_to_clients(self, payload: str) -> None:
         with self._lock:
@@ -252,9 +259,24 @@ class HmrEventRouter:
                 stale.append(client)
         if stale:
             with self._lock:
-                for c in stale:
-                    self._hmr_clients.discard(c)
+                for client in stale:
+                    self._hmr_clients.discard(client)
+            for client in stale:
+                close_fn = getattr(client, "close", None)
+                if callable(close_fn):
+                    try:
+                        maybe_awaitable = close_fn()
+                        if inspect.isawaitable(maybe_awaitable):
+                            await maybe_awaitable
+                    except Exception:
+                        logger.debug("Failed to close stale HMR client", exc_info=True)
 
 
 def _should_watch(path: Path) -> bool:
     return not any(part in _IGNORED_PATH_PARTS for part in path.parts)
+
+
+def _is_watched_codegen_file(path: Path) -> bool:
+    if not _should_watch(path):
+        return False
+    return path.suffix.lower() in _PYTHON_EXTS or path.name == "pyproject.toml"

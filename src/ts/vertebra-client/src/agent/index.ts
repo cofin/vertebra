@@ -1,4 +1,4 @@
-export { A2AClient, type A2AClientOptions, type A2AMessageInput } from "./a2a";
+export { A2AClient, A2AClientError, type A2AClientOptions, type A2AMessageInput } from "./a2a";
 export {
   A2UI_A2A_EXTENSION,
   A2UI_BASIC_CATALOG_ID,
@@ -76,6 +76,7 @@ export {
   isGeminiLiveGoAwayEvent,
   isGeminiLiveSessionResumptionUpdateEvent,
   type ServiceTier,
+  type SseEventMeta,
   type WorkflowResumeResult,
 } from "./stream";
 export { type PendingInterruptPayload, type WorkflowLiveStatePayload, WorkflowLiveSubscriber } from "./workflow";

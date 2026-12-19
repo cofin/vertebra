@@ -177,7 +177,10 @@ describe("Vite plugin adapter", () => {
       },
     );
     await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
-    expect(mockFetch).toHaveBeenCalledWith("http://localhost:8000/__vertebra/types/version");
+    expect(mockFetch).toHaveBeenCalledWith(
+      "http://localhost:8000/__vertebra/types/version",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
     expect(wsSend).not.toHaveBeenCalled();
 
     await vi.advanceTimersByTimeAsync(1000);
@@ -346,5 +349,70 @@ describe("Vite plugin adapter", () => {
     expect(originalClose).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(500);
     expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels stale polls on replacement, closeBundle, and preserves server.close rejections without allowing obsolete servers to stop active polling (t28)", async () => {
+    vi.useFakeTimers();
+    let resolveSlowFetch!: (res: Response) => void;
+    const signals: Array<AbortSignal | undefined> = [];
+    const mockFetch = vi.mocked(fetch).mockImplementation((_url, init) => {
+      signals.push(init?.signal ?? undefined);
+      if (signals.length === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveSlowFetch = resolve;
+        });
+      }
+      return Promise.resolve(new Response(`v${signals.length}`, { status: 200 }));
+    });
+
+    const ws1Send = vi.fn();
+    const ws2Send = vi.fn();
+    const inv1 = vi.fn();
+    const inv2 = vi.fn();
+    const close1Err = new Error("close failed");
+    const server1 = {
+      moduleGraph: { getModuleById: vi.fn().mockReturnValue({ id: "m" }), invalidateModule: inv1 },
+      ws: { send: ws1Send },
+      httpServer: null,
+      close: vi.fn().mockRejectedValue(close1Err),
+    } as unknown as ViteDevServer;
+    const server2 = {
+      moduleGraph: { getModuleById: vi.fn().mockReturnValue({ id: "m" }), invalidateModule: inv2 },
+      ws: { send: ws2Send },
+      httpServer: null,
+      close: vi.fn().mockResolvedValue(undefined),
+    } as unknown as ViteDevServer;
+
+    const plugin = vitePlugin({ serverUrl: "http://localhost:8000", hmr: true, pollIntervalMs: 100 });
+    callPluginHook(plugin.configureServer as Plugin["configureServer"], {}, server1);
+
+    // Start first slow poll; second tick does not overlap (single poll in flight per generation)
+    await vi.advanceTimersByTimeAsync(100);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    // Replace with server2 -> aborts server1's controller; late resolution is ignored
+    callPluginHook(plugin.configureServer as Plugin["configureServer"], {}, server2);
+    expect(signals[0]?.aborted).toBe(true);
+    resolveSlowFetch(new Response("v-stale", { status: 200 }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(inv1).not.toHaveBeenCalled();
+    expect(ws1Send).not.toHaveBeenCalled();
+
+    // Obsolete server1.close() preserves its rejection and does NOT stop server2's active polling
+    await expect(server1.close()).rejects.toBe(close1Err);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(ws2Send).toHaveBeenCalledTimes(1);
+
+    // closeBundle stops active polling cleanly (double shutdown safe)
+    callPluginHook(plugin.closeBundle as Plugin["closeBundle"], {});
+    callPluginHook(plugin.closeBundle as Plugin["closeBundle"], {});
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(mockFetch).toHaveBeenCalledTimes(3);
   });
 });

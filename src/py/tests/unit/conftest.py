@@ -510,6 +510,8 @@ def resp3_server() -> Iterator[Resp3FakeServer]:
 class _ErrorReply(str):
     """RESP3 simple error payload."""
 
+    __slots__ = ()
+
 
 class _Handler(socketserver.BaseRequestHandler):
     """Socket handler reading RESP3 command frames and writing replies under the server lock."""

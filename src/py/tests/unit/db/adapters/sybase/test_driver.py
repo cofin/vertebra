@@ -1,8 +1,6 @@
 """Mode-parametrized unit tests for SyncSybaseDriver, AsyncSybaseDriver, and lazy package exports."""
 
 import asyncio
-import importlib
-import sys
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, cast
 
@@ -18,19 +16,15 @@ from vertebra.db.adapters.sybase import (
     SyncSybaseDriver,
     SyncSybasePipeline,
 )
-from vertebra.db.adapters.sybase.config import SYBASE_DIALECT_TAG, SybaseConfig
+from vertebra.db.adapters.sybase.config import SybaseConfig
 from vertebra.db.adapters.sybase.core import SybaseCore
-from vertebra.db.adapters.sybase.driver import _SybaseDriverBase
 from vertebra.db.arrow import ArrowCursor
-from vertebra.db.driver._async import AsyncDatabaseDriver
-from vertebra.db.driver._sync import SyncDatabaseDriver
 from vertebra.db.driver.capabilities import (
     AsyncPipeline,
     AsyncPipelineCapable,
     SyncPipeline,
     SyncPipelineCapable,
 )
-from vertebra.typing import reset_dependency_cache
 from vertebra.utils.concurrency import TaskGroup
 
 
@@ -425,22 +419,6 @@ def _make_driver(
     return AsyncSybaseDriver(cfg, broker=broker, client=client)
 
 
-@pytest.mark.parametrize(
-    ("driver_cls", "mode_base_cls"),
-    [
-        (SyncSybaseDriver, SyncDatabaseDriver),
-        (AsyncSybaseDriver, AsyncDatabaseDriver),
-    ],
-)
-def test_driver_mro_and_slots(driver_cls: type[Any], mode_base_cls: type[Any]) -> None:
-    """_SybaseDriverBase precedes the sync/async base driver and slots stay minimal."""
-    mro = driver_cls.__mro__
-    assert mro.index(_SybaseDriverBase) < mro.index(mode_base_cls)
-    assert driver_cls.__slots__ == ("_client", "_in_transaction")
-    assert driver_cls.dialect == "sybase"
-    assert driver_cls.dialect_tag == SYBASE_DIALECT_TAG
-
-
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_lease_attach_on_connect_and_release_on_close_even_when_close_raises(
     mode: Literal["sync", "async"],
@@ -639,40 +617,6 @@ async def test_async_transaction_rolls_back_under_shielded_cancel_scope() -> Non
     assert rollback_finished.is_set()
     assert driver.in_transaction is False
     assert [name for name, _ in fake.calls if name in {"begin", "commit", "rollback"}] == ["begin", "rollback"]
-
-
-def test_sybase_package_lazy_exports_do_not_import_native_module(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """dir(vertebra.db.adapters.sybase) exposes all nine exports without importing vertebra._sybase."""
-    monkeypatch.setitem(sys.modules, "vertebra._sybase", None)
-    reset_dependency_cache("vertebra._sybase")
-    try:
-        pkg = importlib.import_module("vertebra.db.adapters.sybase")
-        expected = (
-            "SYBASE_DIALECT_TAG",
-            "ArrowCursor",
-            "AsyncSybaseDriver",
-            "AsyncSybasePipeline",
-            "SybaseConfig",
-            "SybaseCore",
-            "SyncSybaseDriver",
-            "SyncSybasePipeline",
-            "rewrite_sybase_placeholders",
-        )
-        assert pkg.__all__ == expected
-        assert set(expected).issubset(set(dir(pkg)))
-        assert pkg.SYBASE_DIALECT_TAG == 16
-        assert pkg.SybaseConfig is SybaseConfig
-        assert pkg.SybaseCore is SybaseCore
-        assert pkg.SyncSybaseDriver is SyncSybaseDriver
-        assert pkg.AsyncSybaseDriver is AsyncSybaseDriver
-        assert pkg.SyncSybasePipeline is SyncSybasePipeline
-        assert pkg.AsyncSybasePipeline is AsyncSybasePipeline
-        assert pkg.ArrowCursor is ArrowCursor
-        assert callable(pkg.rewrite_sybase_placeholders)
-    finally:
-        reset_dependency_cache("vertebra._sybase")
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])

@@ -76,7 +76,7 @@ _CORE_REQUIRED_EXTENSION_FILES: tuple[str, ...] = (
     "vertebra/extensions/alchemy/__init__.py",
     "vertebra/extensions/broker/__init__.py",
 )
-_CORE_ALLOWED_ENTRY_POINT_GROUPS: frozenset[str] = frozenset({"sqlalchemy.dialects", "console_scripts"})
+_CORE_ALLOWED_ENTRY_POINT_GROUPS: frozenset[str] = frozenset({"console_scripts", "sqlalchemy.dialects"})
 _CORE_FORBIDDEN_ENTRY_POINT_GROUPS: frozenset[str] = frozenset(
     {"vertebra.agent.host_adapters", "vertebra.server.lifespan_hooks"}
 )
@@ -235,9 +235,13 @@ def verify_server_wheel(server_wheel: Path, core_wheel: Path) -> None:
         msg = f"Server wheel {server_wheel.name} must require {expected_pin!r} (found {sorted(raw_non_extra)})"
         raise RuntimeError(msg)
 
-    missing_deps = sorted({"pyyaml", "rich", "rich-click"} - non_extra)
+    missing_deps = sorted({"click"} - non_extra)
     if missing_deps:
         msg = f"Server wheel {server_wheel.name} is missing required CLI dependencies: {missing_deps}"
+        raise RuntimeError(msg)
+    unexpected_deps = sorted(non_extra - {"vertebra-core", "click"})
+    if unexpected_deps:
+        msg = f"Server wheel {server_wheel.name} carries unexpected runtime dependencies: {unexpected_deps}"
         raise RuntimeError(msg)
 
     entry_point_groups = _read_entry_point_groups(server_wheel)
@@ -533,8 +537,14 @@ def _install_wheel_no_deps(venv_python: Path, venv_purelib: Path, wheel_path: Pa
         )
         if proc.returncode == 0:
             return
+    dest_root = venv_purelib.resolve()
     with zipfile.ZipFile(wheel_path) as zf:
-        zf.extractall(venv_purelib)
+        for member in zf.infolist():
+            member_dest = (dest_root / member.filename).resolve()
+            if dest_root != member_dest and dest_root not in member_dest.parents:
+                msg = f"Wheel {wheel_path.name} contains unsafe member path: {member.filename!r}"
+                raise RuntimeError(msg)
+        zf.extractall(dest_root)  # noqa: S202
 
 
 def _run_isolated_python(venv_python: Path, cwd: Path, code: str) -> None:
@@ -574,8 +584,7 @@ def verify_standalone_extension_wheel(
     unexpected = [
         name
         for name in names
-        if name.startswith("vertebra/")
-        and not name.startswith(extension_prefix)
+        if (name.startswith("vertebra/") and not name.startswith(extension_prefix))
         or (forbid_python_files and name.endswith(".py"))
     ]
     if unexpected:

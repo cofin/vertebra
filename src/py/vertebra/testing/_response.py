@@ -187,8 +187,7 @@ class TestResponse:
                 continue
             field, sep, value = line.partition(":")
             if sep:
-                if value.startswith(" "):
-                    value = value[1:]
+                value = value.removeprefix(" ")
             else:
                 field = line
                 value = ""

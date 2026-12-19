@@ -40,7 +40,7 @@ if TYPE_CHECKING:
         TimeFromTicks,
         Timestamp,
         TimestampFromTicks,
-        Warning,
+        Warning,  # noqa: A004
         apilevel,
         apply_dialect_metadata,
         connect,

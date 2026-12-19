@@ -139,8 +139,8 @@ class BenchmarkStore:
         run_id = self.create_run(note=note or f"Ingested from {jsonl_path.name}")
 
         with jsonl_path.open() as f:
-            for line in f:
-                line = line.strip()
+            for raw_line in f:
+                line = raw_line.strip()
                 if not line:
                     continue
                 result = json.loads(line)

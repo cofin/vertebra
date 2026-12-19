@@ -47,7 +47,7 @@ SESSION_NAME_FIELDS = {
 }
 MCP_HTTP_ACCEPT = "application/json, text/event-stream"
 
-type MCPParameterHeaders = tuple[tuple[str, tuple[str, ...], type[str] | type[int] | type[bool]], ...]
+type MCPParameterHeaders = tuple[tuple[str, tuple[str, ...], type[str | int | bool]], ...]
 
 
 def stateless_request_meta(
@@ -123,7 +123,7 @@ def compile_mcp_parameter_headers(schema: Mapping[str, Any]) -> MCPParameterHead
     list-valued ``type`` declarations (such as ``["string", "null"]``), memoizes header-free
     definition subtrees, and enforces depth (``64``) and node-visit (``10_000``) bounds.
     """
-    fields: list[tuple[str, tuple[str, ...], type[str] | type[int] | type[bool]]] = []
+    fields: list[tuple[str, tuple[str, ...], type[str | int | bool]]] = []
     seen: set[str] = set()
     header_free: set[int] = set()
     reached_defs: set[int] = set()

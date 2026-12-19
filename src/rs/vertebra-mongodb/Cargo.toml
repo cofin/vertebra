@@ -26,12 +26,10 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 futures-util = { workspace = true }
 mongodb = { version = "=3.10.2", default-features = false, features = ["rustls-tls-aws-lc", "dns-resolver", "compat-3-3-0", "bson-3"] }
-parking_lot = "0.12"
 pyo3 = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-url = { workspace = true }
 uuid = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["pyo3", "rustls-provider", "arrow-shm"] }

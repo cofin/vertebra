@@ -102,6 +102,9 @@ export interface RegisterWebMCPOptions {
   confirmationMode?: WebMCPConfirmationMode;
   csrf?: CsrfFetchOptions | false;
   approveConfirmation?: WebMCPConfirmationApprover;
+  mode?: MCPClientOptions["mode"];
+  tokenProvider?: MCPClientOptions["tokenProvider"];
+  credentials?: MCPClientOptions["credentials"];
   clientCapabilities?: MCPClientOptions["clientCapabilities"];
   inputHandlers?: MCPClientOptions["inputHandlers"];
 }
@@ -353,13 +356,82 @@ interface ExecuteToolContext {
 
 type SharedToolContext = Omit<ExecuteToolContext, "descriptor" | "endpoint" | "toolSignal">;
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validateToolDescriptor(raw: unknown, seenNames: Set<string>): WebMCPToolDescriptor {
+  if (!isPlainObject(raw)) {
+    throw new TypeError("WebMCP tool descriptor must be an object");
+  }
+  if (typeof raw.name !== "string" || raw.name.trim() === "") {
+    throw new TypeError("WebMCP tool descriptor requires a non-blank name");
+  }
+  if (seenNames.has(raw.name)) {
+    throw new TypeError(`Duplicate WebMCP tool name: '${raw.name}'`);
+  }
+  seenNames.add(raw.name);
+  if (typeof raw.description !== "string") {
+    throw new TypeError(`WebMCP tool '${raw.name}' requires a string description`);
+  }
+  if (!isPlainObject(raw.inputSchema)) {
+    throw new TypeError(`WebMCP tool '${raw.name}' requires an object inputSchema`);
+  }
+  if (raw.title !== undefined && typeof raw.title !== "string") {
+    throw new TypeError(`WebMCP tool '${raw.name}' title must be a string`);
+  }
+  if (raw.outputSchema !== undefined && !isPlainObject(raw.outputSchema)) {
+    throw new TypeError(`WebMCP tool '${raw.name}' outputSchema must be an object`);
+  }
+  if (raw.endpoint !== undefined && (typeof raw.endpoint !== "string" || raw.endpoint.trim() === "")) {
+    throw new TypeError(`WebMCP tool '${raw.name}' endpoint must be a non-blank string`);
+  }
+  if (raw.requiresConfirmation !== undefined && typeof raw.requiresConfirmation !== "boolean") {
+    throw new TypeError(`WebMCP tool '${raw.name}' requiresConfirmation must be a boolean`);
+  }
+  if (raw.annotations !== undefined && !isPlainObject(raw.annotations)) {
+    throw new TypeError(`WebMCP tool '${raw.name}' annotations must be an object`);
+  }
+  return raw as unknown as WebMCPToolDescriptor;
+}
+
+function validateWebMCPManifest(raw: unknown): WebMCPManifest {
+  if (!isPlainObject(raw)) {
+    throw new TypeError("WebMCP manifest must be an object");
+  }
+  if (typeof raw.protocolVersion !== "string" || raw.protocolVersion.trim() === "") {
+    throw new TypeError("WebMCP manifest requires a non-blank protocolVersion");
+  }
+  if (typeof raw.mcpEndpoint !== "string" || raw.mcpEndpoint.trim() === "") {
+    throw new TypeError("WebMCP manifest requires a non-blank mcpEndpoint");
+  }
+  if (
+    raw.confirmationEndpoint !== undefined &&
+    raw.confirmationEndpoint !== null &&
+    typeof raw.confirmationEndpoint !== "string"
+  ) {
+    throw new TypeError("WebMCP manifest confirmationEndpoint must be a string or null");
+  }
+  if (!Array.isArray(raw.tools)) {
+    throw new TypeError("WebMCP manifest requires a tools array");
+  }
+  const seenNames = new Set<string>();
+  const tools = raw.tools.map((entry) => validateToolDescriptor(entry, seenNames));
+  return {
+    protocolVersion: raw.protocolVersion,
+    mcpEndpoint: raw.mcpEndpoint,
+    ...(raw.confirmationEndpoint !== undefined ? { confirmationEndpoint: raw.confirmationEndpoint } : {}),
+    tools,
+  };
+}
+
 async function loadWebMCPManifest(
   manifestOrOptions: WebMCPManifest | RegisterWebMCPOptions | undefined,
   resolvedOptions: RegisterWebMCPOptions,
   fetchFn: typeof fetch,
 ): Promise<{ readonly manifest: WebMCPManifest; readonly manifestBase: URL | null }> {
   if (isWebMCPManifest(manifestOrOptions)) {
-    return { manifest: manifestOrOptions, manifestBase: null };
+    return { manifest: validateWebMCPManifest(manifestOrOptions), manifestBase: null };
   }
   const url = resolvedOptions.manifestUrl ?? "/.well-known/webmcp.json";
   const resp = await fetchWithCrossRealmSignal(
@@ -374,8 +446,11 @@ async function loadWebMCPManifest(
   if (!resp.ok) {
     throw new Error(`Failed to fetch WebMCP manifest from ${url}: HTTP ${resp.status}`);
   }
-  const manifest = (await resp.json()) as WebMCPManifest;
-  return { manifest, manifestBase: resolveHttpEndpoint(url, getGlobalLocationOrigin()) };
+  const rawManifest: unknown = await resp.json();
+  return {
+    manifest: validateWebMCPManifest(rawManifest),
+    manifestBase: resolveHttpEndpoint(url, getGlobalLocationOrigin()),
+  };
 }
 
 function createHeaderTrust(
@@ -407,28 +482,58 @@ function createMcpClientResolver(
     const resolved = resolvedUrl.href;
     let client = clients.get(resolved);
     if (!client) {
+      const trusted = sendsHeaders(resolvedUrl);
       client = new MCPClient({
         endpoint: resolved,
-        headers: sendsHeaders(resolvedUrl) ? resolvedOptions.headers : undefined,
+        mode: resolvedOptions.mode,
+        credentials: resolvedOptions.credentials,
+        headers: trusted ? resolvedOptions.headers : undefined,
+        tokenProvider: trusted ? resolvedOptions.tokenProvider : undefined,
         clientCapabilities: resolvedOptions.clientCapabilities,
         inputHandlers: resolvedOptions.inputHandlers,
-        transport: async (request, signal) =>
-          fetchWithCrossRealmSignal(
-            fetchFn,
-            request.url,
-            {
-              method: request.method,
-              headers: request.headers,
-              body: request.body ? await request.text() : undefined,
-            },
-            signal ?? request.signal,
-          ),
+        transport: async (request, signal) => {
+          const body = request.body ? await request.text() : undefined;
+          const activeSignal = signal ?? request.signal;
+          if (resolvedOptions.csrf === false) {
+            return fetchWithCrossRealmSignal(
+              fetchFn,
+              request.url,
+              {
+                method: request.method,
+                headers: request.headers,
+                credentials: request.credentials,
+                redirect: request.redirect,
+                body,
+              },
+              activeSignal,
+            );
+          }
+          const csrfOpts = resolvedOptions.csrf ?? {};
+          return csrfFetch(request.url, {
+            ...csrfOpts,
+            fetch: csrfOpts.fetch ?? fetchFn,
+            method: request.method,
+            headers: request.headers,
+            credentials: request.credentials,
+            redirect: request.redirect,
+            body,
+            signal: activeSignal,
+          });
+        },
       });
       clients.set(resolved, client);
     }
     return client;
   };
-  return { clientFor, clear: () => clients.clear() };
+  return {
+    clientFor,
+    clear: () => {
+      for (const client of clients.values()) {
+        void client.close().catch(() => undefined);
+      }
+      clients.clear();
+    },
+  };
 }
 
 async function submitConfirmationDecision(
@@ -698,6 +803,7 @@ function unregisterOwnedTools(
   ctx: BrowserModelContext,
   registeredTools: BrowserModelContextTool[],
   ownedControllers: Map<string, AbortController>,
+  errors: WebMCPRegistrationError[],
 ): void {
   const ctxMap = activeContextRegistrations.get(ctx);
   for (const tool of registeredTools) {
@@ -708,9 +814,14 @@ function unregisterOwnedTools(
     ctxMap.delete(tool.name);
     if (typeof ctx.unregisterTool === "function") {
       try {
-        void ctx.unregisterTool(tool.name);
-      } catch {
-        // Ignore unregister errors on disposal
+        const result = ctx.unregisterTool(tool.name);
+        if (result && typeof (result as PromiseLike<void>).then === "function") {
+          void Promise.resolve(result).catch((error: unknown) => {
+            errors.push({ name: tool.name, error });
+          });
+        }
+      } catch (error: unknown) {
+        errors.push({ name: tool.name, error });
       }
     }
   }
@@ -778,7 +889,7 @@ export async function registerWebMCPTools(
     handleController.abort();
     clearClients();
     if (ctx) {
-      unregisterOwnedTools(ctx, registeredTools, ownedControllers);
+      unregisterOwnedTools(ctx, registeredTools, ownedControllers, errors);
     }
   };
 

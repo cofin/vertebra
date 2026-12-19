@@ -31,7 +31,7 @@ __all__ = (
 TRACE_LEVEL: Final[int] = 5
 logging.addLevelName(TRACE_LEVEL, "TRACE")
 
-VALID_LOG_FORMATS: Final[frozenset[str]] = frozenset({"auto", "plain", "json", "rich"})
+VALID_LOG_FORMATS: Final[frozenset[str]] = frozenset({"auto", "plain", "json", "pretty"})
 VALID_LOG_LEVELS: Final[frozenset[str]] = frozenset({"trace", "debug", "info", "warn", "warning", "error", "critical"})
 
 type LogOverflowPolicy = Literal["drop_oldest", "drop_newest", "block"]
@@ -155,7 +155,7 @@ class LoggingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         normalized = self.log_format.strip().lower()
         if normalized == "json":
             return "json"
-        if normalized in {"plain", "text", "rich"}:
+        if normalized in {"plain", "text", "pretty"}:
             return "plain"
         if normalized == "auto":
             return "json" if self.json_format else "plain"
@@ -514,7 +514,7 @@ def _parse_strict_bool(value: object, *, field: str) -> bool:
 def _normalize_log_handler_format(log_format: str) -> Literal["json", "plain"]:
     """Normalize a LogHandler format string into ``json`` or ``plain``."""
     normalized = log_format.strip().lower()
-    if normalized in {"plain", "text", "rich"}:
+    if normalized in {"plain", "text", "pretty"}:
         return "plain"
     return "json"
 

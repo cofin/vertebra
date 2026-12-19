@@ -653,7 +653,7 @@ def test_distributed_mode_rejects_backends_without_atomic_comparison() -> None:
 
 @pytest.mark.parametrize("backend_kind", ["memory", "kv", "sqlspec", "alchemy", "object"])
 async def test_session_rewind_and_bounds_validation(backend_kind: str, tmp_path: Path) -> None:
-    """rewind truncates history, preserves state, increments revision, and validates bounds."""
+    """Rewind truncates history, preserves state, increments revision, and validates bounds."""
     async with _open_backend(backend_kind, tmp_path) as (store, _):
         with pytest.raises(KeyError):
             await store.rewind("missing", 0, owner_id="alice")

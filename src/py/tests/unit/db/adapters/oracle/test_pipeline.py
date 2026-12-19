@@ -5,7 +5,6 @@ from typing import Literal
 
 import pytest
 
-import vertebra._oracle as _oracle
 from tests.unit.db._pipeline_contract import (
     PIPELINE_EXIT_SCENARIOS,
     PipelineExitScenario,
@@ -17,6 +16,7 @@ from tests.unit.db.adapters.oracle._doubles import (
     _StubAsyncOracleClient,
     _StubSyncOracleClient,
 )
+from vertebra import _oracle
 from vertebra.db.adapters.oracle import (
     AsyncOracleDriver,
     AsyncOraclePipeline,

@@ -491,17 +491,16 @@ async def test_dbapi_cloud_context_manager_commit_and_rollback(
                 with conn:
                     cur = conn.cursor()
                     cur.execute("INSERT INTO events VALUES (1)")
-        else:
-            if raise_error:
-                with pytest.raises(RuntimeError, match="boom"):
-                    async with conn:
-                        cur = conn.cursor()
-                        await cur.execute("INSERT INTO events VALUES (1)")
-                        raise RuntimeError("boom")
-            else:
+        elif raise_error:
+            with pytest.raises(RuntimeError, match="boom"):
                 async with conn:
                     cur = conn.cursor()
                     await cur.execute("INSERT INTO events VALUES (1)")
+                    raise RuntimeError("boom")
+        else:
+            async with conn:
+                cur = conn.cursor()
+                await cur.execute("INSERT INTO events VALUES (1)")
 
         expected_exit = "rollback" if raise_error else "commit"
         assert driver.calls[-1] == (expected_exit, None)
@@ -1240,65 +1239,86 @@ def test_dbapi_oracle_module_exposes_native_out_bind_var() -> None:
 
 
 @pytest.mark.parametrize(
-    ("url", "expected_cls"),
+    ("mode", "url", "expected_cls"),
     [
-        ("sqlite+vtb:///:memory:", SyncSQLiteCursor),
-        ("duckdb+vtb:///:memory:", SyncDuckDBCursor),
+        pytest.param("sync", "sqlite+vtb:///:memory:", SyncSQLiteCursor, id="sync-sqlite"),
+        pytest.param("sync", "duckdb+vtb:///:memory:", SyncDuckDBCursor, id="sync-duckdb"),
+        pytest.param("async", "sqlite+vtb_async:///:memory:", AsyncSQLiteCursor, id="async-sqlite"),
+        pytest.param("async", "duckdb+vtb_async:///:memory:", AsyncDuckDBCursor, id="async-duckdb"),
     ],
-    ids=["sqlite", "duckdb"],
 )
-def test_sync_dbapi_native_engine_cursor_is_native_cursor(url: str, expected_cls: type[Any]) -> None:
-    """Verify sync DB-API connections for sqlite and duckdb return distinct native cursors."""
-    conn = connect(url, share_pool=False)
+async def test_dbapi_native_engine_cursor_is_native_cursor(
+    mode: Literal["sync", "async"],
+    url: str,
+    expected_cls: type[Any],
+) -> None:
+    """Verify sync and async DB-API connections for sqlite and duckdb return distinct native cursors."""
+    conn: Any = connect(url, share_pool=False) if mode == "sync" else AsyncDBAPIConnection(url, share_pool=False)
     try:
         cur = conn.cursor()
         assert type(cur) is expected_cls
-        assert conn.driver is not None
-        driver_any: Any = conn.driver
-        assert driver_any.in_transaction is False
-        c1 = driver_any.cursor()
-        c2 = driver_any.cursor()
-        assert c1 is not c2
-        cur.execute("select 1")
-        rows = cur.fetchall()
+        if mode == "sync":
+            assert conn.driver is not None
+            driver_any: Any = conn.driver
+            assert driver_any.in_transaction is False
+            assert driver_any.cursor() is not driver_any.cursor()
+        await settle(mode, cur.execute("select 1"))
+        rows = await settle(mode, cur.fetchall())
         assert rows == [(1,)]
         assert all(isinstance(row, tuple) for row in rows)
+        assert not inspect.isawaitable(cur.description)
+        assert not inspect.isawaitable(cur.rowcount)
         assert cur.description is not None
         assert isinstance(cur.description[0][0], str)
         assert cur.description[0][0]
+        assert isinstance(cur.rowcount, int)
     finally:
-        conn.close()
+        await settle(mode, conn.close())
 
 
 @pytest.mark.parametrize(
-    "url",
-    ["sqlite+vtb:///:memory:", "duckdb+vtb:///:memory:"],
-    ids=["sqlite", "duckdb"],
+    ("mode", "url"),
+    [
+        pytest.param("sync", "sqlite+vtb:///:memory:", id="sync-sqlite"),
+        pytest.param("sync", "duckdb+vtb:///:memory:", id="sync-duckdb"),
+        pytest.param("async", "sqlite+vtb_async:///:memory:", id="async-sqlite"),
+        pytest.param("async", "duckdb+vtb_async:///:memory:", id="async-duckdb"),
+    ],
 )
-def test_sync_dbapi_native_cursor_rollback_and_commit_follow_connection_state(url: str) -> None:
-    """Verify native cursor writes roll back and commit through SyncDBAPIConnection."""
-    conn = connect(url, share_pool=False)
+async def test_dbapi_native_cursor_rollback_commit_and_reuse(mode: Literal["sync", "async"], url: str) -> None:
+    """Verify native cursors follow rollback, commit, explicit begin, and post-commit transaction reuse."""
+    conn: Any = connect(url, share_pool=False) if mode == "sync" else AsyncDBAPIConnection(url, share_pool=False)
     try:
         setup_cur = conn.cursor()
-        setup_cur.execute("CREATE TABLE items (id INTEGER, name VARCHAR)")
-        conn.commit()
+        await settle(mode, setup_cur.execute("CREATE TABLE items (id INTEGER, name VARCHAR)"))
+        await settle(mode, conn.commit())
 
+        if mode == "async":
+            await conn.begin()
         write_cur = conn.cursor()
-        write_cur.execute("INSERT INTO items (id, name) VALUES (1, 'rolled_back')")
-        conn.rollback()
+        await settle(mode, write_cur.execute("INSERT INTO items (id, name) VALUES (1, 'rolled_back')"))
+        await settle(mode, conn.rollback())
 
         check_cur = conn.cursor()
-        check_cur.execute("SELECT COUNT(*) FROM items")
-        assert check_cur.fetchall() == [(0,)]
+        await settle(mode, check_cur.execute("SELECT COUNT(*) FROM items"))
+        assert await settle(mode, check_cur.fetchall()) == [(0,)]
 
-        write_cur.execute("INSERT INTO items (id, name) VALUES (2, 'committed')")
-        conn.commit()
+        await settle(mode, write_cur.execute("INSERT INTO items (id, name) VALUES (2, 'committed')"))
+        await settle(mode, conn.commit())
+
+        await settle(mode, write_cur.execute("INSERT INTO items (id, name) VALUES (3, 'undone_reuse')"))
+        if mode == "sync":
+            driver_any: Any = conn.driver
+            assert driver_any.in_transaction is True
+        await settle(mode, conn.rollback())
+        if mode == "sync":
+            assert cast("Any", conn.driver).in_transaction is False
 
         final_cur = conn.cursor()
-        final_cur.execute("SELECT COUNT(*) FROM items")
-        assert final_cur.fetchall() == [(1,)]
+        await settle(mode, final_cur.execute("SELECT COUNT(*) FROM items"))
+        assert await settle(mode, final_cur.fetchall()) == [(1,)]
     finally:
-        conn.close()
+        await settle(mode, conn.close())
 
 
 def test_sync_dbapi_native_cursor_autocommit_persists_without_commit(tmp_path: Path) -> None:
@@ -1348,57 +1368,31 @@ async def test_dbapi_native_cursor_dml_rowcount_lastrowid_and_description(mode: 
         await settle(mode, conn.close())
 
 
-@pytest.mark.parametrize(
-    "url",
-    ["sqlite+vtb:///:memory:", "duckdb+vtb:///:memory:"],
-    ids=["sqlite", "duckdb"],
-)
-def test_sync_dbapi_native_cursor_reused_after_commit_starts_new_transaction(url: str) -> None:
-    """Verify reusing a native cursor after commit opens a new transaction that rollback undoes."""
-    conn = connect(url, share_pool=False)
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_dbapi_native_cursor_raises_dbapi_exception_classes(mode: Literal["sync", "async"]) -> None:
+    """Verify native sync/async SQLite cursors raise native PEP 249 exception classes directly."""
+    conn: Any = (
+        connect("sqlite+vtb:///:memory:", share_pool=False)
+        if mode == "sync"
+        else AsyncDBAPIConnection("sqlite+vtb_async:///:memory:", share_pool=False)
+    )
     try:
         cur = conn.cursor()
-        cur.execute("CREATE TABLE items (id INTEGER, name VARCHAR)")
-        conn.commit()
-
-        cur.execute("INSERT INTO items (id, name) VALUES (1, 'kept')")
-        conn.commit()
-
-        cur.execute("INSERT INTO items (id, name) VALUES (2, 'undone')")
-        driver_any: Any = conn.driver
-        in_tx_before = driver_any.in_transaction
-        assert in_tx_before is True
-
-        conn.rollback()
-        assert driver_any.in_transaction is False
-
-        check_cur = conn.cursor()
-        check_cur.execute("SELECT COUNT(*) FROM items")
-        assert check_cur.fetchall() == [(1,)]
-    finally:
-        conn.close()
-
-
-def test_sync_dbapi_native_cursor_raises_dbapi_exception_classes() -> None:
-    """Verify native SQLite cursor raises native PEP 249 exception classes directly."""
-    conn = connect("sqlite+vtb:///:memory:", share_pool=False)
-    try:
-        cur = conn.cursor()
-        assert cur.fetchall() == []
+        assert await settle(mode, cur.fetchall()) == []
         with pytest.raises(dbapi_pkg.ProgrammingError):
-            cur.fetchmany(-1)
+            await settle(mode, cur.fetchmany(-1))
 
-        cur.execute("CREATE TABLE uniq_items (id INTEGER PRIMARY KEY)")
-        cur.execute("INSERT INTO uniq_items (id) VALUES (1)")
+        await settle(mode, cur.execute("CREATE TABLE uniq_items (id INTEGER PRIMARY KEY)"))
+        await settle(mode, cur.execute("INSERT INTO uniq_items (id) VALUES (1)"))
         with pytest.raises(dbapi_pkg.IntegrityError) as exc_info:
-            cur.execute("INSERT INTO uniq_items (id) VALUES (1)")
+            await settle(mode, cur.execute("INSERT INTO uniq_items (id) VALUES (1)"))
         assert type(exc_info.value) is native_module.IntegrityError
 
         with pytest.raises(dbapi_pkg.DatabaseError) as missing_exc:
-            cur.execute("SELECT * FROM table_that_does_not_exist")
+            await settle(mode, cur.execute("SELECT * FROM table_that_does_not_exist"))
         assert isinstance(missing_exc.value, dbapi_pkg.DatabaseError)
     finally:
-        conn.close()
+        await settle(mode, conn.close())
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -1421,118 +1415,6 @@ def test_dbapi_native_engine_rejects_driver_without_cursor(mode: Literal["sync",
     driver_cls: Any = {"sync": _NoCursorSyncDriver, "async": _NoCursorAsyncDriver}[mode]
     with pytest.raises(InterfaceError, match="cursor"):
         conn_cls(driver=driver_cls(), share_pool=False)
-
-
-@pytest.mark.parametrize(
-    ("url", "expected_cls"),
-    [
-        ("sqlite+vtb_async:///:memory:", AsyncSQLiteCursor),
-        ("duckdb+vtb_async:///:memory:", AsyncDuckDBCursor),
-    ],
-    ids=["sqlite", "duckdb"],
-)
-async def test_async_dbapi_native_engine_cursor_is_native_cursor(url: str, expected_cls: type[Any]) -> None:
-    """Verify async DB-API connections for sqlite and duckdb return native async cursors."""
-    conn = AsyncDBAPIConnection(url, share_pool=False)
-    try:
-        cur = conn.cursor()
-        assert type(cur) is expected_cls
-        await cur.execute("select 1")
-        rows = await cur.fetchall()
-        assert rows == [(1,)]
-        assert all(isinstance(row, tuple) for row in rows)
-        assert not inspect.isawaitable(cur.description)
-        assert not inspect.isawaitable(cur.rowcount)
-        assert cur.description is not None
-        assert isinstance(cur.rowcount, int)
-    finally:
-        await conn.close()
-
-
-@pytest.mark.parametrize(
-    "url",
-    ["sqlite+vtb_async:///:memory:", "duckdb+vtb_async:///:memory:"],
-    ids=["sqlite", "duckdb"],
-)
-async def test_async_dbapi_native_cursor_explicit_begin_rollback_and_commit(url: str) -> None:
-    """Verify explicit begin, rollback, and commit control native async cursor writes."""
-    conn = AsyncDBAPIConnection(url, share_pool=False)
-    try:
-        setup_cur = conn.cursor()
-        await setup_cur.execute("CREATE TABLE items (id INTEGER, name VARCHAR)")
-        await conn.commit()
-
-        await conn.begin()
-        write_cur = conn.cursor()
-        await write_cur.execute("INSERT INTO items (id, name) VALUES (1, 'rolled_back')")
-        await conn.rollback()
-
-        check_cur = conn.cursor()
-        await check_cur.execute("SELECT COUNT(*) FROM items")
-        assert await check_cur.fetchall() == [(0,)]
-        await conn.rollback()
-
-        await conn.begin()
-        await write_cur.execute("INSERT INTO items (id, name) VALUES (2, 'committed')")
-        await conn.commit()
-
-        final_cur = conn.cursor()
-        await final_cur.execute("SELECT COUNT(*) FROM items")
-        assert await final_cur.fetchall() == [(1,)]
-    finally:
-        await conn.close()
-
-
-@pytest.mark.parametrize(
-    "url",
-    ["sqlite+vtb_async:///:memory:", "duckdb+vtb_async:///:memory:"],
-    ids=["sqlite", "duckdb"],
-)
-async def test_async_dbapi_native_cursor_execute_without_begin_is_rolled_back(url: str) -> None:
-    """Verify executing without begin() opens a lazy transaction that rollback undoes, including after commit."""
-    conn = AsyncDBAPIConnection(url, share_pool=False)
-    try:
-        setup_cur = conn.cursor()
-        await setup_cur.execute("CREATE TABLE items (id INTEGER, name VARCHAR)")
-        await conn.commit()
-
-        cur = conn.cursor()
-        await cur.execute("INSERT INTO items (id, name) VALUES (1, 'undone_first')")
-        await conn.rollback()
-
-        check_cur = conn.cursor()
-        await check_cur.execute("SELECT COUNT(*) FROM items")
-        assert await check_cur.fetchall() == [(0,)]
-
-        await cur.execute("INSERT INTO items (id, name) VALUES (2, 'kept')")
-        await conn.commit()
-
-        await cur.execute("INSERT INTO items (id, name) VALUES (3, 'undone_second')")
-        await conn.rollback()
-
-        final_cur = conn.cursor()
-        await final_cur.execute("SELECT COUNT(*) FROM items")
-        assert await final_cur.fetchall() == [(1,)]
-    finally:
-        await conn.close()
-
-
-async def test_async_dbapi_native_cursor_raises_dbapi_exception_classes() -> None:
-    """Verify native async SQLite cursor raises native PEP 249 exception classes directly."""
-    conn = AsyncDBAPIConnection("sqlite+vtb_async:///:memory:", share_pool=False)
-    try:
-        cur = conn.cursor()
-        assert await cur.fetchall() == []
-        with pytest.raises(dbapi_pkg.ProgrammingError):
-            await cur.fetchmany(-1)
-
-        await cur.execute("CREATE TABLE uniq_items (id INTEGER PRIMARY KEY)")
-        await cur.execute("INSERT INTO uniq_items (id) VALUES (1)")
-        with pytest.raises(dbapi_pkg.IntegrityError) as exc_info:
-            await cur.execute("INSERT INTO uniq_items (id) VALUES (1)")
-        assert type(exc_info.value) is native_module.IntegrityError
-    finally:
-        await conn.close()
 
 
 @pytest.mark.parametrize(
@@ -2011,14 +1893,14 @@ class _PinnablePostgresAsyncDriver:
             rowcount = 1
             closed = False
 
-            async def execute(_self, sql: str, params: Any = None) -> None:
+            async def execute(self_cursor: Any, sql: str, params: Any = None) -> None:  # noqa: N805
                 self.executed.append((sql, params))
 
-            async def fetchall(_self) -> list[tuple[int]]:
+            async def fetchall(self_cursor: Any) -> list[tuple[int]]:  # noqa: N805
                 return [(1,)]
 
-            async def close(_self) -> None:
-                _self.closed = True
+            async def close(self_cursor: Any) -> None:  # noqa: N805
+                self_cursor.closed = True
 
         return _Cursor()
 
@@ -2609,3 +2491,135 @@ async def test_deferred_begin_async_cursor_shields_rollback_on_cancellation() ->
         assert drv.in_transaction is False
     finally:
         await conn.close()
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_attr", "expected_is_bytes"),
+    [
+        ("postgresql://u:p@db.example:5432/app", "ca_pem", False),
+        ("mysql://u:p@db.example:3306/app", "ssl_ca", False),
+        ("mariadb://u:p@db.example:3306/app", "ssl_ca", False),
+        ("mssql://u:p@db.example:1433/app", "ca_pem", True),
+        ("bigquery://proj-1/ds_1", "ca_pem", True),
+        ("spanner://proj-1/inst-1/db-1", "ca_pem", True),
+        ("spangres://proj-1/inst-1/db-1", "ca_pem", True),
+        ("databricks://tok@adb-1.azuredatabricks.net?http_path=/sql/1.0/warehouses/wh1", "ca_pem", True),
+        ("db2://u:p@db.example:50000/app", "ca_pem", True),
+        ("sybase://u:p@db.example:5000/app", "ca_pem", True),
+    ],
+)
+@pytest.mark.parametrize("param_name", ["ca_pem", "ssl_ca"])
+@pytest.mark.parametrize("as_bytes", [False, True], ids=["str", "bytes"])
+def test_dbapi_unifies_ca_pem_and_ssl_ca_str_or_bytes_across_engines(
+    url: str,
+    expected_attr: str,
+    expected_is_bytes: bool,
+    param_name: str,
+    as_bytes: bool,
+) -> None:
+    """PEP 249 DB-API normalizes both ca_pem and ssl_ca (str or bytes) onto every TLS-capable engine config."""
+    pem_text = "-----BEGIN CERTIFICATE-----\nMIIB+TCCAWACCQD=\n-----END CERTIFICATE-----\n"
+    raw_value: str | bytes = pem_text.encode("utf-8") if as_bytes else pem_text
+    expected_value: str | bytes = pem_text.encode("utf-8") if expected_is_bytes else pem_text
+
+    _, cfg = dbapi_sync._resolve_dbapi_config(
+        url,
+        driver=None,
+        driver_broker=None,
+        connect_kwargs={param_name: raw_value},
+    )
+    assert cfg is not None
+    assert getattr(cfg, expected_attr) == expected_value
+
+    _, base_cfg = dbapi_sync._resolve_dbapi_config(
+        url,
+        driver=None,
+        driver_broker=None,
+        connect_kwargs={},
+    )
+    assert base_cfg is not None
+    _, replaced_cfg = dbapi_sync._resolve_dbapi_config(
+        cast("Any", base_cfg),
+        driver=None,
+        driver_broker=None,
+        connect_kwargs={param_name: raw_value},
+    )
+    assert replaced_cfg is not None
+    assert getattr(replaced_cfg, expected_attr) == expected_value
+
+
+def test_dbapi_ca_pem_ssl_ca_rejects_conflicts_and_invalid_values() -> None:
+    """Conflicting ca_pem+ssl_ca, invalid types, and bad UTF-8 bytes raise PEP 249 InterfaceError."""
+    pem_text = "-----BEGIN CERTIFICATE-----\nMIIB+TCCAWACCQD=\n-----END CERTIFICATE-----\n"
+    with pytest.raises(InterfaceError, match="Specify only one"):
+        dbapi_sync._resolve_dbapi_config(
+            "postgresql://u:p@db.example:5432/app",
+            driver=None,
+            driver_broker=None,
+            connect_kwargs={"ca_pem": pem_text, "ssl_ca": pem_text},
+        )
+    with pytest.raises(InterfaceError, match="Invalid UTF-8"):
+        dbapi_sync._resolve_dbapi_config(
+            "mysql://u:p@db.example:3306/app",
+            driver=None,
+            driver_broker=None,
+            connect_kwargs={"ca_pem": b"\xff\xfe"},
+        )
+    with pytest.raises(InterfaceError, match="must be str or bytes"):
+        dbapi_sync._resolve_dbapi_config(
+            "databricks://tok@adb-1.azuredatabricks.net?http_path=/sql/1.0/warehouses/wh1",
+            driver=None,
+            driver_broker=None,
+            connect_kwargs={"ssl_ca": 12345},
+        )
+
+
+async def test_async_db_drivers_and_dbapi_connection_expose_aclose_parity() -> None:
+    """Every async database driver and AsyncDBAPIConnection exposes an async aclose() delegating to close()."""
+    import inspect
+
+    from vertebra.db.adapters.bigquery.driver import AsyncBigQueryDriver
+    from vertebra.db.adapters.databricks.driver import AsyncDatabricksDriver
+    from vertebra.db.adapters.db2.driver import AsyncDB2Driver
+    from vertebra.db.adapters.duckdb.driver import AsyncDuckDBDriver
+    from vertebra.db.adapters.mongodb.driver import AsyncMongoDBDriver
+    from vertebra.db.adapters.mssql.driver import AsyncMSSQLDriver
+    from vertebra.db.adapters.mysql.driver import AsyncMySQLDriver
+    from vertebra.db.adapters.oracle.driver import AsyncOracleDriver
+    from vertebra.db.adapters.postgres.driver import AsyncPostgreSQLDriver
+    from vertebra.db.adapters.redis.driver import AsyncRedisDriver
+    from vertebra.db.adapters.spanner.driver import AsyncSpannerDriver
+    from vertebra.db.adapters.sqlite.driver import AsyncSQLiteDriver
+    from vertebra.db.adapters.sybase.driver import AsyncSybaseDriver
+    from vertebra.db.adapters.valkey.driver import AsyncValkeyDriver
+
+    async_driver_classes = (
+        AsyncBigQueryDriver,
+        AsyncDatabricksDriver,
+        AsyncDB2Driver,
+        AsyncDuckDBDriver,
+        AsyncMongoDBDriver,
+        AsyncMSSQLDriver,
+        AsyncMySQLDriver,
+        AsyncOracleDriver,
+        AsyncPostgreSQLDriver,
+        AsyncRedisDriver,
+        AsyncSpannerDriver,
+        AsyncSQLiteDriver,
+        AsyncSybaseDriver,
+        AsyncValkeyDriver,
+    )
+    for driver_cls in async_driver_classes:
+        aclose_fn = getattr(driver_cls, "aclose", None)
+        assert callable(aclose_fn), f"{driver_cls.__name__} missing aclose()"
+        assert inspect.iscoroutinefunction(aclose_fn), f"{driver_cls.__name__}.aclose must be async"
+
+    sqlite_driver = AsyncSQLiteDriver(SQLiteConfig(path=":memory:"))
+    await sqlite_driver.connect()
+    await sqlite_driver.aclose()
+    assert sqlite_driver.closed is True
+
+    conn = AsyncDBAPIConnection("sqlite+vtb_async:///:memory:", share_pool=False)
+    assert conn.closed is False
+    await conn.aclose()
+    assert conn.closed is True

@@ -306,15 +306,16 @@ def mcp_to_tools(
                 include_output_schema=include_output_schema,
                 max_chars=max_output_schema_chars,
             )
+            resolved_tool = tool_obj
             if sanitized_schema != tool_obj.spec.output_schema:
-                tool_obj = Tool(
+                resolved_tool = Tool(
                     tool_obj.fn,
                     spec=msgspec.structs.replace(tool_obj.spec, output_schema=sanitized_schema),
                     confirmation_predicate=tool_obj.confirmation_predicate,
                     sync_to_thread=tool_obj._sync_to_thread,
                     instance=tool_obj._instance,
                 )
-            core_tools.append(tool_obj)
+            core_tools.append(resolved_tool)
         return core_tools
     if not tools:
         return []
@@ -473,8 +474,8 @@ def _http_transport(url: str | None, get_client: Callable[[], AsyncHttpRequester
 
 
 def _official_codec() -> tuple[Any, Any]:
-    sdk = ensure_module("vertebra.agent.a2a.sdk", package="a2a-sdk", extra="a2a")
-    json_format = ensure_module("google.protobuf.json_format", package="a2a-sdk", extra="a2a")
+    sdk = ensure_module("vertebra.agent.a2a.sdk", package="a2a-sdk", install_package="a2a-sdk[signing]")
+    json_format = ensure_module("google.protobuf.json_format", package="a2a-sdk", install_package="a2a-sdk[signing]")
     return sdk, json_format
 
 

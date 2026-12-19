@@ -1,7 +1,6 @@
 """SAP ASE / Sybase synchronous and asynchronous data dictionaries."""
 
 import re
-from collections.abc import Sequence
 from typing import TYPE_CHECKING, ClassVar, Final, cast
 
 from sqlspec.core import SQL
@@ -34,6 +33,8 @@ from sqlspec.data_dictionary.dialects.sybase.dictionary import (
 from sqlspec.driver import AsyncDataDictionaryBase
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from sqlspec.driver import AsyncDriverAdapterBase
 
 __all__ = (

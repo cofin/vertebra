@@ -147,8 +147,7 @@ class _EngineRpcServer:
                 return
             active = self._transport.metrics().active_leases
             with self._peak_lock:
-                if active > self._peak_active_leases:
-                    self._peak_active_leases = active
+                self._peak_active_leases = max(self._peak_active_leases, active)
             resp_bytes = BrokerEngineRegistry.execute(self._dialect_tag, self._engine_pool_id, frame)
             _send_frame(conn, resp_bytes)
 

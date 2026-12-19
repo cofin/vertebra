@@ -1,6 +1,6 @@
 ---
 name: http-ingress
-description: Use when implementing or debugging HTTP/1.1, HTTP/2, HTTP/3, or gRPC ingress pipelines, dispatchers, radix routing, security middleware, or WebSocket/SSE/PubSub streams in vertebra-http.
+description: Use when implementing or debugging HTTP/1.1, HTTP/2, HTTP/3, or gRPC ingress pipelines, dispatchers, radix routing, security middleware, or WebSocket/SSE/PubSub streams in vertebra-http. Don't use for Python framework code or reviews (use review-http-ingress).
 ---
 
 <!-- truth: start -->

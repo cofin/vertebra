@@ -488,7 +488,7 @@ async def test_plan_run_loads_once_and_writes_twice_per_step(owner: AgentContext
 async def test_plan_document_is_written_only_when_the_plan_changes(owner: AgentContext) -> None:
     base_plan, base_actions = linear_plan("documented", 5)
     gated_step = WorkflowPlanStep(id="s04", action="confirm_echo", depends_on=("s03",), arguments={"value": 4})
-    plan = WorkflowPlan(name="documented", steps=base_plan.steps[:-1] + (gated_step,))
+    plan = WorkflowPlan(name="documented", steps=(*base_plan.steps[:-1], gated_step))
     actions = {**base_actions, "confirm_echo": WorkflowAction(tool=Tool(lambda value: value), version="1")}
     gate = AsyncConfirmationGate()
     store = CountingStore()
@@ -922,7 +922,7 @@ async def test_failed_sibling_does_not_stop_parallel_steps(owner: AgentContext) 
     assert result.failed_nodes == ("p01",)
     assert result.node_outputs == {"p00": 0, "p02": 2}
     assert result.skipped_nodes == ("after",)
-    assert result.errors == {"p01": "RuntimeError"}
+    assert result.errors == {"p01": "dispatch:tool_failed:failed"}
 
 
 async def test_approval_step_does_not_block_ready_siblings(owner: AgentContext) -> None:

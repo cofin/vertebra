@@ -541,12 +541,12 @@ def _evict_alias_bucket_locked(alias: str) -> None:
 def _select_eviction_candidate(protected_alias: str) -> str | None:
     """Select the next alias key to evict from ``_SHARED_RESULTS`` under ``_RESULTS_LOCK``."""
     for alias in _SHARED_RESULTS:
-        if alias != protected_alias and alias != "default" and _ALIAS_REFCOUNTS.get(alias, 0) <= 0:
+        if alias not in (protected_alias, "default") and _ALIAS_REFCOUNTS.get(alias, 0) <= 0:
             return alias
     if protected_alias != "default" and "default" in _SHARED_RESULTS and _ALIAS_REFCOUNTS.get("default", 0) <= 0:
         return "default"
     for alias in _SHARED_RESULTS:
-        if alias != protected_alias and alias != "default":
+        if alias not in (protected_alias, "default"):
             return alias
     for alias in _SHARED_RESULTS:
         if alias != protected_alias:

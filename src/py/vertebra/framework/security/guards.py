@@ -77,8 +77,6 @@ class _GuardPlan(msgspec.Struct, frozen=True):
     is_async: bool = False
     args: tuple[_GuardArg, ...] = ()
     keyword_names: tuple[str, ...] = ()
-    security_ctx_di_key: Any = None
-    principal_di_key: Any = None
     security_ctx_scope_index: int = -1
     principal_scope_index: int = -1
 
@@ -157,8 +155,6 @@ def _compile_security_guard_plan(
 ) -> _GuardPlan:
     """Pre-resolve which SecurityContext, Principal, or AuthorizationSnapshot provider a guard evaluates against."""
     security_keys = collect_guard_security_keys(route_registry.providers) if route_registry is not None else []
-    security_ctx_key: DependencyKey | None = None
-    principal_key: DependencyKey | None = None
     security_ctx_scope_index = -1
     principal_scope_index = -1
     is_async = False
@@ -169,10 +165,8 @@ def _compile_security_guard_plan(
             if key not in di_keys:
                 di_keys.append(key)
             if key is SecurityContext or key == "security_context":
-                security_ctx_key = key
                 security_ctx_scope_index = plan.scope_index
             else:
-                principal_key = key
                 principal_scope_index = plan.scope_index
         snap_provider = route_registry.providers.get(AuthorizationSnapshot)
         if snap_provider is not None and not snap_provider.is_seed:
@@ -184,8 +178,6 @@ def _compile_security_guard_plan(
         guard=guard,
         is_security_guard=True,
         is_async=is_async,
-        security_ctx_di_key=security_ctx_key,
-        principal_di_key=principal_key,
         security_ctx_scope_index=security_ctx_scope_index,
         principal_scope_index=principal_scope_index,
     )

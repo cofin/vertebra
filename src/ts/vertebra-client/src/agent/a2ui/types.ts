@@ -23,6 +23,9 @@ export const STRUCTURAL_COMPONENT_KEYS: ReadonlySet<string> = new Set([
   "child",
   "children",
   "@catalogId",
+  "@accessibility",
+  "@metadata",
+  "@checks",
 ]);
 
 export type A2UIErrorCode =
@@ -122,6 +125,10 @@ export interface A2UISurfaceStoreOptions {
   readonly allowedCatalogIds?: Iterable<string>;
   /** Include built-in A2UI v1.0 standard catalog IDs. Defaults to `true`. */
   readonly includeStandardCatalogs?: boolean;
+  /** Maximum unique surfaces retained by the store. Positive integer, defaults to `64`. */
+  readonly maxSurfaces?: number;
+  /** Maximum unique components retained per surface. Positive integer, defaults to `1024`. */
+  readonly maxComponentsPerSurface?: number;
   /** Optional callback invoked whenever processing produces a structured `A2UIError`. */
   readonly onError?: (error: A2UIError) => void;
 }

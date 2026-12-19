@@ -27,6 +27,7 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.agent.telemetry import AgentTelemetryRecorder
+from vertebra.agent.workflow._schema import compile_response_schema, validate_json_schema
 from vertebra.agent.workflow.graph import (
     WorkflowCheckpoint,
     WorkflowLiveState,
@@ -118,6 +119,48 @@ class WorkflowPlanStep(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown
     depends_on: tuple[str, ...] = ()
     arguments: dict[str, Any] = msgspec.field(default_factory=dict)
     bindings: dict[str, WorkflowOutputBinding] = msgspec.field(default_factory=dict)
+    timeout_seconds: float | None = None
+
+    def __post_init__(self) -> None:
+        """Validate optional per-step timeout."""
+        if self.timeout_seconds is not None:
+            require_positive_finite(self.timeout_seconds, "WorkflowPlanStep.timeout_seconds")
+
+
+def _compile_step_schema(step_id: str, raw_schema: Mapping[str, Any]) -> dict[str, Any]:
+    try:
+        compiled = compile_response_schema(dict(raw_schema))
+    except ValueError as exc:
+        raise ValueError(f"Workflow step '{step_id}' has an unsupported action schema") from exc
+    if compiled is None:
+        return {}
+    return compiled
+
+
+def _validate_literal_step_arguments(
+    step_id: str,
+    arguments: Mapping[str, Any],
+    compiled_schema: Mapping[str, Any],
+) -> None:
+    defs_carrier: dict[str, Any] = {}
+    for defs_key in ("$defs", "definitions"):
+        if defs_key in compiled_schema:
+            defs_carrier[defs_key] = compiled_schema[defs_key]
+    props = compiled_schema.get("properties")
+    addl = compiled_schema.get("additionalProperties")
+    for arg_name, arg_value in arguments.items():
+        prop_schema: Mapping[str, Any] | None = None
+        if isinstance(props, Mapping) and arg_name in props and isinstance(props[arg_name], Mapping):
+            prop_schema = props[arg_name]
+        elif isinstance(addl, Mapping):
+            prop_schema = addl
+        if prop_schema is None:
+            continue
+        sub_schema = {**defs_carrier, **prop_schema} if defs_carrier else prop_schema
+        try:
+            validate_json_schema(arg_value, sub_schema)
+        except ValueError as exc:
+            raise ValueError(f"Workflow step '{step_id}' has invalid action arguments") from exc
 
 
 class WorkflowPlan(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
@@ -144,12 +187,19 @@ class WorkflowPlan(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fie
                 raise ValueError(f"Workflow step '{step.id}' must bind outputs from a direct dependency")
             if step.arguments.keys() & step.bindings.keys():
                 raise ValueError(f"Workflow step '{step.id}' cannot bind an argument twice")
-            schema = action.tool.input_schema
+            schema = _compile_step_schema(step.id, action.tool.input_schema)
             provided = step.arguments.keys() | step.bindings.keys()
             if set(schema.get("required", ())) - provided:
                 raise ValueError(f"Workflow step '{step.id}' is missing a required action argument")
             if schema.get("additionalProperties") is False and provided - schema.get("properties", {}).keys():
                 raise ValueError(f"Workflow step '{step.id}' contains an unknown action argument")
+            if not step.bindings:
+                try:
+                    validate_json_schema(step.arguments, schema)
+                except ValueError as exc:
+                    raise ValueError(f"Workflow step '{step.id}' has invalid action arguments") from exc
+            elif step.arguments:
+                _validate_literal_step_arguments(step.id, step.arguments, schema)
         try:
             TopologicalSorter({name: node.depends_on for name, node in steps.items()}).prepare()
         except CycleError as exc:
@@ -239,7 +289,6 @@ class WorkflowEngine:
         plan_live_room: Callable[[str, str], LiveStateRoom | None] | None = None,
         max_concurrent_steps: int = 16,
         run_timeout_seconds: float | None = None,
-        watchdog_interval: float | None = None,
         store_ttl_seconds: int | None = None,
     ) -> None:
         """Configure telemetry, live publication, timeouts, retention, and plan step concurrency.
@@ -250,9 +299,8 @@ class WorkflowEngine:
             plan_live_room: Resolver from ``(owner_id, run_id)`` to the room for a plan run.
             max_concurrent_steps: Most plan steps one round reserves and dispatches together.
             run_timeout_seconds: Optional overall workflow run timeout used to compute default store TTL.
-            watchdog_interval: Optional watchdog interval in seconds used to compute default store TTL.
             store_ttl_seconds: Explicit checkpoint store retention in seconds, or ``None`` to derive from
-                ``run_timeout_seconds`` and ``watchdog_interval`` with a 24-hour minimum.
+                ``run_timeout_seconds`` with a 24-hour minimum.
 
         Raises:
             ValueError: If any numeric limit or timing option is a ``bool``, non-finite, or not positive.
@@ -263,23 +311,16 @@ class WorkflowEngine:
             if run_timeout_seconds is not None
             else None
         )
-        validated_watchdog = (
-            require_positive_finite(watchdog_interval, "watchdog_interval") if watchdog_interval is not None else None
-        )
         resolved_store_ttl = (
             require_positive_int(store_ttl_seconds, "store_ttl_seconds")
             if store_ttl_seconds is not None
-            else max(
-                86_400,
-                math.ceil(validated_run_timeout or 0) + max(3600, math.ceil((validated_watchdog or 0) * 4)),
-            )
+            else max(86_400, math.ceil(validated_run_timeout or 0) + 3600)
         )
         self.telemetry = telemetry
         self.live_room = live_room
         self.plan_live_room = plan_live_room
         self.max_concurrent_steps = validated_concurrency
         self.run_timeout_seconds = validated_run_timeout
-        self.watchdog_interval = validated_watchdog
         self.store_ttl_seconds = resolved_store_ttl
         self._plan_notification_locks = SyncLoopShardedResource(asyncio.Lock)
 
@@ -561,8 +602,8 @@ class _PlanRun:
                 for step in ready:
                     prepared = await self._prepare(current, step)
                     batch.append(prepared)
-            except Exception as exc:
-                _LOGGER.debug("Workflow step preparation raised exception", exc_info=True)
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("Workflow step preparation raised %s", type(exc).__name__)
                 error = exc
             except BaseException:
                 await shield_cleanup(self._reject_proposals(batch))
@@ -734,6 +775,11 @@ class _PlanRun:
             raise ValueError(f"Workflow action '{step.action}' changed version")
         arguments = dict(step.arguments)
         arguments.update((key, binding.resolve(current.node_outputs)) for key, binding in step.bindings.items())
+        compiled_schema = _compile_step_schema(step.id, action.tool.input_schema)
+        try:
+            validate_json_schema(arguments, compiled_schema)
+        except ValueError as exc:
+            raise ValueError(f"Workflow step '{step.id}' has invalid action arguments") from exc
         key = hashlib.sha256(
             encode_json_bytes(
                 [self.owner_id, current.run_id, step.id, step.action, action.version, _ordered(arguments)]
@@ -749,10 +795,12 @@ class _PlanRun:
             metadata={**self.context.metadata, "idempotency_key": key},
         )
         await action.tool.authorize(call_context)
-        timeout = require_positive_finite(
-            action.tool.timeout_seconds if action.tool.timeout_seconds is not None else _DEFAULT_ACTION_TIMEOUT,
-            "Workflow action timeout",
+        raw_timeout = (
+            step.timeout_seconds
+            if step.timeout_seconds is not None
+            else (action.tool.timeout_seconds if action.tool.timeout_seconds is not None else _DEFAULT_ACTION_TIMEOUT)
         )
+        timeout = require_positive_finite(raw_timeout, "Workflow action timeout")
 
         running_reservation = WorkflowReservation(
             idempotency_key=key,
@@ -939,10 +987,14 @@ class _PlanRun:
                 )
             )
             raise
-        except Exception as exc:
-            _LOGGER.debug("Workflow step execution failed", exc_info=True)
+        except TimeoutError:
             outcome = "uncertain" if ambiguous_on_failure else "failed"
-            error = type(exc).__name__
+            error = f"dispatch:timeout:{outcome}"
+            _LOGGER.debug("Workflow step %s failed with %s", step.id, error)
+        except Exception:  # noqa: BLE001
+            outcome = "uncertain" if ambiguous_on_failure else "failed"
+            error = f"dispatch:tool_failed:{outcome}"
+            _LOGGER.debug("Workflow step %s failed with %s", step.id, error)
         await shield_cleanup(self._commit_outcome(run_id, step.id, reservation, outcome, output, error))
 
     @staticmethod
@@ -959,8 +1011,8 @@ class _PlanRun:
             group.start_soon(cancel_dispatch)
             try:
                 output = await tool.call(arguments, context=context)
-            except Exception as exc:
-                _LOGGER.debug("Workflow tool invocation raised exception", exc_info=True)
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("Workflow tool invocation failed with %s", type(exc).__name__)
                 failure = exc
             finally:
                 group.cancel()
@@ -1005,6 +1057,8 @@ class _PlanRun:
                     step_id for step_id, record in checkpoint.reservations.items() if record.status == "running"
                 )
                 room.state.completed_nodes = list(checkpoint.completed_nodes)
+                room.state.failed_nodes = list(checkpoint.failed_nodes)
+                room.state.skipped_nodes = list(checkpoint.skipped_nodes)
                 room.state.node_outputs = dict(checkpoint.node_outputs)
                 room.state.node_errors = dict(checkpoint.errors)
                 await room.broadcast_pending()
@@ -1013,8 +1067,8 @@ class _PlanRun:
             await shield_cleanup(_broadcast(), timeout=_LIVE_NOTIFICATION_TIMEOUT)
         except TimeoutError:
             _LOGGER.warning("Workflow progress notification exceeded its timeout")
-        except Exception as exc:
-            _LOGGER.warning("Workflow progress notification failed (%s)", type(exc).__name__, exc_info=True)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Workflow progress notification failed (%s)", type(exc).__name__)
 
 
 def _ordered(value: Any) -> Any:

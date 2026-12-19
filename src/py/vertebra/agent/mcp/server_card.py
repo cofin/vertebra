@@ -46,13 +46,13 @@ class MCPServerCard(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         if len(self.name) > 200 or _SERVER_NAME.fullmatch(self.name) is None:
             raise ValueError("MCP Server Card name must use reverse DNS and a server name")
         if not self.version.strip() or len(self.version) > 255:
-            raise ValueError("MCP Server Card version must contain 1–255 characters")
+            raise ValueError("MCP Server Card version must contain 1-255 characters")
         if _VERSION_RANGE.search(self.version):
             raise ValueError("MCP Server Card version must be a single version")
         if not self.description.strip() or len(self.description) > 100:
-            raise ValueError("MCP Server Card description must contain 1–100 characters")
+            raise ValueError("MCP Server Card description must contain 1-100 characters")
         if self.title is not None and not 1 <= len(self.title) <= 100:
-            raise ValueError("MCP Server Card title must contain 1–100 characters")
+            raise ValueError("MCP Server Card title must contain 1-100 characters")
         _validate_public_url(self.public_url)
         if self.website_url is not None:
             _validate_public_url(self.website_url)

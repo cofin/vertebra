@@ -149,12 +149,9 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
 
         if (
             scheme in {"spangres", "spanner+spangres"}
-            or spanner_config is not None
-            and spanner_config.dialect == "spangres"
-            or store is not None
-            and getattr(store, "dialect", None) == "spangres"
-            or driver is not None
-            and getattr(driver, "dialect", None) == "spangres"
+            or (spanner_config is not None and spanner_config.dialect == "spangres")
+            or (store is not None and getattr(store, "dialect", None) == "spangres")
+            or (driver is not None and getattr(driver, "dialect", None) == "spangres")
         ):
             dialect = "spangres"
 

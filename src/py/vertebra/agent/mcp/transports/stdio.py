@@ -45,7 +45,7 @@ __all__ = (
 
 logger = logging.getLogger(__name__)
 
-type _RequestKey = tuple[type[str] | type[int], str | int]
+type _RequestKey = tuple[type[str | int], str | int]
 
 
 class StdioServerConfig(msgspec.Struct, frozen=True, kw_only=True):

@@ -126,9 +126,9 @@ def server_options[F: Callable[..., Any]](func: F) -> F:
         click.option("--access-log/--no-access-log", default=None, help="Enable or disable HTTP access logs"),
         click.option(
             "--log-format",
-            type=click.Choice(["auto", "plain", "json", "rich"], case_sensitive=False),
+            type=click.Choice(["auto", "plain", "json", "pretty"], case_sensitive=False),
             default=None,
-            help="Log output format (auto, plain, json, or rich)",
+            help="Log output format (auto, plain, json, or pretty)",
         ),
         click.option(
             "--log-level",
@@ -321,7 +321,7 @@ class ServerLaunchEnv(msgspec.Struct, frozen=True):
         env["VERTEBRA_PYTHON_APP"] = self.app_path
         env["VERTEBRA_PYTHON_BIN"] = sys.executable
 
-        cwd = os.getcwd()
+        cwd = str(Path.cwd())
         path_entries: list[str] = []
         if self.app_dir is not None:
             path_entries.append(str(self.app_dir.resolve()))

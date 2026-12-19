@@ -7,8 +7,8 @@ for in-memory backends.
 
 Load test seed data from `.json`, `.jsonl`, `.yaml`, or `.yml` files with
 `open_fixture_sync`, `open_fixture_async`, `load_fixture`, and
-`load_fixture_async`. JSON files decode via `msgspec.json`; YAML requires
-`PyYAML`. Pass `type=` to decode directly into typed `msgspec.Struct` models:
+`load_fixture_async`. JSON files decode via `msgspec.json`; YAML files require
+optional `pyyaml` (`uv add pyyaml`). Pass `type=` to decode directly into typed `msgspec.Struct` models:
 
 ```python
 from pathlib import Path

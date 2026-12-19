@@ -4,7 +4,7 @@ import asyncio
 import inspect
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import quote
 
 from vertebra.agent.agents import AgentMessage
@@ -21,11 +21,14 @@ from vertebra.agent.sessions._codec import (
 )
 from vertebra.agent.sessions.protocol import ANONYMOUS_OWNER, SessionRevisionConflictError
 from vertebra.typing import PreconditionError, UnsupportedBackendError
+from vertebra.utils._weak_cache import WeakIdentityCache, callable_cache_target
 
 if TYPE_CHECKING:
     from vertebra.storage import AsyncObjectStore
 
 __all__ = ("ObjectStoreSessionStore",)
+
+_CAS_SIG_CACHE: Final[WeakIdentityCache[str, bool]] = WeakIdentityCache()
 
 
 class ObjectStoreSessionStore:
@@ -293,14 +296,29 @@ class ObjectStoreSessionStore:
         return f"{self.prefix}_scopes/user/{quote(owner, safe='')}.json"
 
 
+def _inspect_put_fn_supports_cas(put_fn: Any) -> bool:
+    """Inspect whether ``put_fn`` exposes ``if_not_exists`` and ``if_match`` parameters."""
+    try:
+        params = inspect.signature(put_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "if_not_exists" in params and "if_match" in params
+
+
+def _put_fn_supports_cas(put_fn: Any) -> bool:
+    """Return whether ``put_fn`` exposes ``if_not_exists`` and ``if_match`` parameters, cached by identity."""
+    target, tag = callable_cache_target(put_fn)
+    return _CAS_SIG_CACHE.get_or_compute(
+        target,
+        tag,
+        lambda: _inspect_put_fn_supports_cas(put_fn),
+    )
+
+
 def _object_store_supports_cas(bucket_store: Any) -> bool:
     """Return True when an object store exposes ``head()`` and conditional ``put()`` parameters."""
     head_fn = getattr(bucket_store, "head", None)
     put_fn = getattr(bucket_store, "put", None)
     if not callable(head_fn) or not callable(put_fn):
         return False
-    try:
-        params = inspect.signature(put_fn).parameters
-    except (TypeError, ValueError):
-        return False
-    return "if_not_exists" in params and "if_match" in params
+    return _put_fn_supports_cas(put_fn)

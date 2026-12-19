@@ -1,6 +1,5 @@
 """IBM Db2 LUW execution context and synchronous/asynchronous SQLAlchemy 2.1 dialects."""
 
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from sqlalchemy import exc
@@ -18,6 +17,8 @@ from vertebra.extensions.sqlalchemy.dialects.db2.reflection import DB2Reflection
 from vertebra.extensions.sqlalchemy.dialects.db2.types import DB2_ISCHEMA_NAMES
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from sqlalchemy.engine.interfaces import ExecutionContext, IsolationLevel
     from sqlalchemy.sql.schema import Sequence
     from sqlalchemy.sql.sqltypes import Integer

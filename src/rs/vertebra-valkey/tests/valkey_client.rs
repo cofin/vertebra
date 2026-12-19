@@ -21,7 +21,7 @@ use _valkey::error::{RespError, RespErrorKind, classify_server_error};
 use _valkey::pubsub::RespListenerCore;
 use _valkey::streams::{build_xack, build_xadd, build_xautoclaim, build_xgroup_create, build_zadd};
 use _valkey::{TlsProfile, ensure_rustls_provider, parse_cluster_redirect, valkey_hash_slot};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -34,6 +34,11 @@ use tokio_rustls::TlsAcceptor;
 use vertebra_core::gcp_auth::{
     DEFAULT_REFRESH_SKEW_MS, GcpAuthSource as CoreGcpAuthSource, GcpTokenCache,
     SharedGcpTokenCacheHandle,
+};
+use vertebra_resp::test_support::{
+    assert_active_pool_limit_and_checkout_timeout, assert_client_tracking_resp2_redirect,
+    assert_shared_pubsub_socket_interleaved, assert_shared_pubsub_socket_rejects_resp2_hello,
+    encode_array, encode_bulk, encode_push, read_next_cmd,
 };
 
 const TEST_CA_PEM: &str = "\
@@ -88,56 +93,6 @@ MHcCAQEEID8GDPODELUEH3eKIepeFdWmnHV4OqDuzPw+b2laafB2oAoGCCqGSM49
 AwEHoUQDQgAEEWAyo9G7sDShUCQCJNfPTbuL/OR5GK6nzKuUSnjxHo0UiixK62vy
 ZS/UUuHUIma9r1Enp0/0Qou55w/ywyzyjA==
 -----END EC PRIVATE KEY-----";
-
-fn encode_bulk(s: &[u8]) -> Vec<u8> {
-    let mut out = format!("${}\r\n", s.len()).into_bytes();
-    out.extend_from_slice(s);
-    out.extend_from_slice(b"\r\n");
-    out
-}
-
-fn encode_array(items: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = format!("*{}\r\n", items.len()).into_bytes();
-    for item in items {
-        out.extend_from_slice(item);
-    }
-    out
-}
-
-fn encode_push(items: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = format!(">{}\r\n", items.len()).into_bytes();
-    for item in items {
-        out.extend_from_slice(item);
-    }
-    out
-}
-
-fn cmd_parts(frame: RespValue) -> Vec<String> {
-    frame
-        .into_unattributed()
-        .as_slice()
-        .unwrap_or(&[])
-        .iter()
-        .map(|v| v.as_str().map_or_else(String::new, |s| s.into_owned()))
-        .collect()
-}
-
-async fn read_next_cmd<S: tokio::io::AsyncRead + Unpin>(
-    stream: &mut S,
-    buf: &mut BytesMut,
-) -> Option<Vec<String>> {
-    let mut tmp = [0u8; 4096];
-    loop {
-        if let Ok(Some(frame)) = try_decode_frame(buf) {
-            return Some(cmd_parts(frame));
-        }
-        let n = stream.read(&mut tmp).await.ok()?;
-        if n == 0 {
-            return None;
-        }
-        buf.put_slice(&tmp[..n]);
-    }
-}
 
 fn make_base_config(host: &str, port: u16) -> RespConfig {
     RespConfig::from_url_str(&format!("valkey://{host}:{port}/0")).expect("valid base config")
@@ -1478,94 +1433,23 @@ fn resp_to_py_set_unhashable_fallback_preserves_all_elements() {
 
 #[tokio::test]
 async fn active_pool_limit_and_checkout_timeout() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let active_sockets = Arc::new(AtomicUsize::new(0));
-    let max_simultaneous = Arc::new(AtomicUsize::new(0));
-    let total_accepted = Arc::new(AtomicUsize::new(0));
-
-    let active_srv = Arc::clone(&active_sockets);
-    let max_srv = Arc::clone(&max_simultaneous);
-    let total_srv = Arc::clone(&total_accepted);
-
-    let srv = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            let _ = sock.set_nodelay(true);
-            total_srv.fetch_add(1, Ordering::SeqCst);
-            let cur = active_srv.fetch_add(1, Ordering::SeqCst) + 1;
-            max_srv.fetch_max(cur, Ordering::SeqCst);
-            let active_conn = Arc::clone(&active_srv);
-            tokio::spawn(async move {
-                let mut buf = BytesMut::new();
-                while let Some(parts) = read_next_cmd(&mut sock, &mut buf).await {
-                    let op = parts[0].to_ascii_uppercase();
-                    if op == "HELLO" {
-                        sock.write_all(b"%1\r\n$5\r\nproto\r\n:3\r\n")
-                            .await
-                            .unwrap();
-                    } else if op == "GET" {
-                        let key = parts.get(1).map(String::as_str).unwrap_or("");
-                        if key.starts_with("slow:") {
-                            tokio::time::sleep(Duration::from_millis(180)).await;
-                            sock.write_all(&encode_bulk(b"slow")).await.unwrap();
-                        } else {
-                            tokio::time::sleep(Duration::from_millis(30)).await;
-                            sock.write_all(&encode_bulk(b"ok")).await.unwrap();
-                        }
-                    } else {
-                        sock.write_all(b"+OK\r\n").await.unwrap();
-                    }
-                }
-                active_conn.fetch_sub(1, Ordering::SeqCst);
-            });
-        }
-    });
-
-    let mut cfg = make_base_config("127.0.0.1", addr.port());
-    cfg.pool_max_size = 2;
-    cfg.connect_timeout = Duration::from_millis(2000);
-    cfg.command_timeout = Duration::from_millis(2000);
-    let engine = RespEngine::new(Arc::new(cfg));
-
-    let mut handles = Vec::new();
-    for i in 0..8 {
-        let eng = Arc::clone(&engine);
-        handles.push(tokio::spawn(async move {
-            eng.get_bytes(format!("k:{i}").into_bytes()).await
-        }));
-    }
-    for h in handles {
-        let val = h.await.unwrap().unwrap();
-        assert_eq!(val.as_deref(), Some(b"ok".as_slice()));
-    }
-    assert!(max_simultaneous.load(Ordering::SeqCst) <= 2);
-    assert!(total_accepted.load(Ordering::SeqCst) <= 2);
-    engine.close().await;
-
-    let mut timeout_cfg = make_base_config("127.0.0.1", addr.port());
-    timeout_cfg.pool_max_size = 1;
-    timeout_cfg.connect_timeout = Duration::from_millis(50);
-    timeout_cfg.command_timeout = Duration::from_millis(2000);
-    let single_engine = RespEngine::new(Arc::new(timeout_cfg));
-
-    let holder_eng = Arc::clone(&single_engine);
-    let holder = tokio::spawn(async move { holder_eng.get_bytes(b"slow:1".to_vec()).await });
-    tokio::time::sleep(Duration::from_millis(20)).await;
-
-    let err = single_engine
-        .get_bytes(b"fast:2".to_vec())
-        .await
-        .unwrap_err();
-    assert_eq!(err.kind, RespErrorKind::Operational { is_transient: true });
-
-    let held = holder.await.unwrap().unwrap();
-    assert_eq!(held.as_deref(), Some(b"slow".as_slice()));
-
-    let after = single_engine.get_bytes(b"fast:3".to_vec()).await.unwrap();
-    assert_eq!(after.as_deref(), Some(b"ok".as_slice()));
-
-    single_engine.close().await;
-    srv.abort();
+    assert_active_pool_limit_and_checkout_timeout(
+        |port| {
+            let mut cfg = make_base_config("127.0.0.1", port);
+            cfg.pool_max_size = 2;
+            cfg.connect_timeout = Duration::from_millis(2000);
+            cfg.command_timeout = Duration::from_millis(2000);
+            cfg
+        },
+        |port| {
+            let mut cfg = make_base_config("127.0.0.1", port);
+            cfg.pool_max_size = 1;
+            cfg.connect_timeout = Duration::from_millis(50);
+            cfg.command_timeout = Duration::from_millis(2000);
+            cfg
+        },
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1658,230 +1542,18 @@ async fn tls_insecure_loopback_handshake_accepts_untrusted_cert_and_verifies_sig
 
 #[tokio::test]
 async fn client_tracking_resp2_redirect_evicts_l1_cache_and_close_sync_aborts_task() {
-    use std::sync::atomic::AtomicU64;
-    use tokio::sync::mpsc;
-
-    type RedirectTxSlot = Arc<Mutex<Option<(u64, mpsc::UnboundedSender<Vec<u8>>)>>>;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let commands_seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
-    let gets = Arc::new(AtomicUsize::new(0));
-    let next_conn_id = Arc::new(AtomicU64::new(200));
-    let active_subscribers = Arc::new(AtomicUsize::new(0));
-    let redirect_tx: RedirectTxSlot = Arc::new(Mutex::new(None));
-
-    let commands_srv = Arc::clone(&commands_seen);
-    let gets_srv = Arc::clone(&gets);
-    let next_id_srv = Arc::clone(&next_conn_id);
-    let active_subs_srv = Arc::clone(&active_subscribers);
-    let redirect_tx_srv = Arc::clone(&redirect_tx);
-
-    let srv = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            let _ = sock.set_nodelay(true);
-            let conn_id = next_id_srv.fetch_add(1, Ordering::SeqCst) + 1;
-            let commands = Arc::clone(&commands_srv);
-            let gets_conn = Arc::clone(&gets_srv);
-            let active_subs = Arc::clone(&active_subs_srv);
-            let redirect_slot = Arc::clone(&redirect_tx_srv);
-
-            tokio::spawn(async move {
-                let mut buf = BytesMut::new();
-                let mut tmp = [0u8; 4096];
-                let mut sub_rx: Option<mpsc::UnboundedReceiver<Vec<u8>>> = None;
-                let mut is_subscriber = false;
-
-                loop {
-                    tokio::select! {
-                        read_res = sock.read(&mut tmp) => {
-                            let Ok(n) = read_res else {
-                                break;
-                            };
-                            if n == 0 {
-                                break;
-                            }
-                            buf.put_slice(&tmp[..n]);
-                            while let Ok(Some(frame)) = try_decode_frame(&mut buf) {
-                                let parts = cmd_parts(frame);
-                                commands.lock().push(parts.clone());
-                                let op = parts[0].to_ascii_uppercase();
-                                match op.as_str() {
-                                    "HELLO" => {
-                                        let _ = sock.write_all(b"-ERR unknown subcommand '3'\r\n").await;
-                                    }
-                                    "CLIENT" => {
-                                        let sub = parts
-                                            .get(1)
-                                            .map(|s| s.to_ascii_uppercase())
-                                            .unwrap_or_default();
-                                        if sub == "ID" {
-                                            let reply = format!(":{conn_id}\r\n");
-                                            let _ = sock.write_all(reply.as_bytes()).await;
-                                        } else if sub == "CAPA" {
-                                            let _ = sock.write_all(b"-ERR unknown subcommand 'CAPA'\r\n").await;
-                                        } else {
-                                            let _ = sock.write_all(b"+OK\r\n").await;
-                                        }
-                                    }
-                                    "SUBSCRIBE" => {
-                                        let ch = parts.get(1).map(String::as_bytes).unwrap_or(b"");
-                                        let ack = encode_array(&[
-                                            encode_bulk(b"subscribe"),
-                                            encode_bulk(ch),
-                                            b":1\r\n".to_vec(),
-                                        ]);
-                                        let _ = sock.write_all(&ack).await;
-                                        let _ = sock.flush().await;
-                                        let (tx, rx) = mpsc::unbounded_channel();
-                                        *redirect_slot.lock() = Some((conn_id, tx));
-                                        sub_rx = Some(rx);
-                                        if !is_subscriber {
-                                            is_subscriber = true;
-                                            active_subs.fetch_add(1, Ordering::SeqCst);
-                                        }
-                                    }
-                                    "GET" => {
-                                        let n = gets_conn.fetch_add(1, Ordering::SeqCst);
-                                        let body = if n == 0 {
-                                            encode_bulk(b"old")
-                                        } else {
-                                            encode_bulk(b"new")
-                                        };
-                                        let _ = sock.write_all(&body).await;
-                                    }
-                                    "PING" => {
-                                        let _ = sock.write_all(b"+PONG\r\n").await;
-                                    }
-                                    _ => {
-                                        let _ = sock.write_all(b"+OK\r\n").await;
-                                    }
-                                }
-                            }
-                        }
-                        maybe_msg = async {
-                            match sub_rx.as_mut() {
-                                Some(rx) => rx.recv().await,
-                                None => std::future::pending().await,
-                            }
-                        } => {
-                            if let Some(frame) = maybe_msg {
-                                if sock.write_all(&frame).await.is_err() || sock.flush().await.is_err() {
-                                    break;
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if is_subscriber {
-                    active_subs.fetch_sub(1, Ordering::SeqCst);
-                }
-            });
-        }
-    });
-
-    let mut cfg = make_base_config("127.0.0.1", addr.port());
-    cfg.client_tracking_enabled = true;
-    cfg.client_tracking_prefixes = vec!["app:".to_string()];
-    cfg.pool_max_size = 4;
-
-    let engine = RespEngine::new(Arc::new(cfg));
-    assert_eq!(
-        engine
-            .get_bytes(b"app:x".to_vec())
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(b"old".as_slice())
-    );
-    assert!(engine.is_caching_active());
-    assert_eq!(gets.load(Ordering::SeqCst), 1);
-    assert_eq!(active_subscribers.load(Ordering::SeqCst), 1);
-
-    assert_eq!(
-        engine
-            .get_bytes(b"app:x".to_vec())
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(b"old".as_slice())
-    );
-    assert_eq!(gets.load(Ordering::SeqCst), 1);
-
-    let (redirect_id, sub_tx) = {
-        let guard = redirect_tx.lock();
-        let (id, tx) = guard.as_ref().expect("redirect subscriber connected");
-        (*id, tx.clone())
-    };
-    let redirect_id_str = redirect_id.to_string();
-
-    {
-        let recorded = commands_seen.lock();
-        assert!(
-            recorded
-                .iter()
-                .any(|c| c.first().map(String::as_str) == Some("HELLO")
-                    && c.get(1).map(String::as_str) == Some("3"))
-        );
-        assert!(recorded.iter().any(|c| c == &["CLIENT", "ID"]));
-        assert!(
-            recorded
-                .iter()
-                .any(|c| c == &["SUBSCRIBE", "__redis__:invalidate"])
-        );
-        assert!(recorded.iter().any(|c| {
-            c == &[
-                "CLIENT",
-                "TRACKING",
-                "ON",
-                "REDIRECT",
-                redirect_id_str.as_str(),
-                "PREFIX",
-                "app:",
-                "BCAST",
-            ]
-        }));
-    }
-
-    let inv_msg = encode_array(&[
-        encode_bulk(b"message"),
-        encode_bulk(b"__redis__:invalidate"),
-        encode_array(&[encode_bulk(b"app:x")]),
-    ]);
-    sub_tx.send(inv_msg).unwrap();
-
-    for _ in 0..100 {
-        if engine.tracking_stats().2 >= 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(
-        engine.tracking_stats().2 >= 1,
-        "expected RESP2 redirect invalidation to evict L1 cache"
-    );
-
-    assert_eq!(
-        engine
-            .get_bytes(b"app:x".to_vec())
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(b"new".as_slice())
-    );
-    assert_eq!(gets.load(Ordering::SeqCst), 2);
-
-    engine.close_sync();
-    for _ in 0..100 {
-        if active_subscribers.load(Ordering::SeqCst) == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert_eq!(active_subscribers.load(Ordering::SeqCst), 0);
-    srv.abort();
+    assert_client_tracking_resp2_redirect(
+        |port| {
+            let mut cfg = make_base_config("127.0.0.1", port);
+            cfg.client_tracking_enabled = true;
+            cfg.client_tracking_prefixes = vec!["app:".to_string()];
+            cfg.pool_max_size = 4;
+            cfg
+        },
+        false,
+        true,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1891,222 +1563,23 @@ async fn shared_pubsub_socket_requires_resp3_and_rejects_hello_fallback() {
     let err = resp2_cfg.with_shared_pubsub_socket(true).unwrap_err();
     assert_eq!(err.kind, RespErrorKind::ImproperConfiguration);
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let srv = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = BytesMut::new();
-                while let Some(parts) = read_next_cmd(&mut sock, &mut buf).await {
-                    if parts[0].eq_ignore_ascii_case("HELLO") {
-                        let _ = sock.write_all(b"-ERR unknown subcommand '3'\r\n").await;
-                    } else {
-                        let _ = sock.write_all(b"+OK\r\n").await;
-                    }
-                }
-            });
-        }
-    });
-
-    let cfg = make_base_config("127.0.0.1", addr.port())
-        .with_shared_pubsub_socket(true)
-        .unwrap();
-    let engine = RespEngine::new(Arc::new(cfg));
-    let cmd_err = engine.connect().await.unwrap_err();
-    assert_eq!(
-        cmd_err.kind,
-        RespErrorKind::Operational {
-            is_transient: false
-        }
-    );
-
-    let sub = RespListenerCore::from_engine(Arc::clone(&engine));
-    let sub_err = sub.subscribe(&["chan".to_string()]).await.unwrap_err();
-    assert_eq!(
-        sub_err.kind,
-        RespErrorKind::Operational {
-            is_transient: false
-        }
-    );
-
-    engine.close().await;
-    srv.abort();
+    assert_shared_pubsub_socket_rejects_resp2_hello(|port| {
+        make_base_config("127.0.0.1", port)
+            .with_shared_pubsub_socket(true)
+            .unwrap()
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn shared_pubsub_socket_interleaved_commands_and_multiple_listeners() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let accept_count = Arc::new(AtomicUsize::new(0));
-    let accept_srv = Arc::clone(&accept_count);
-
-    let srv = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            let _ = sock.set_nodelay(true);
-            accept_srv.fetch_add(1, Ordering::SeqCst);
-            tokio::spawn(async move {
-                let mut buf = BytesMut::new();
-                let mut store: HashMap<String, String> = HashMap::new();
-                while let Some(parts) = read_next_cmd(&mut sock, &mut buf).await {
-                    let op = parts[0].to_ascii_uppercase();
-                    match op.as_str() {
-                        "HELLO" => {
-                            let _ = sock.write_all(b"%1\r\n$5\r\nproto\r\n:3\r\n").await;
-                        }
-                        "CLIENT" => {
-                            let _ = sock.write_all(b"+OK\r\n").await;
-                        }
-                        "PING" => {
-                            let _ = sock.write_all(b"+PONG\r\n").await;
-                        }
-                        "SET" => {
-                            if parts.len() >= 3 {
-                                store.insert(parts[1].clone(), parts[2].clone());
-                            }
-                            let _ = sock.write_all(b"+OK\r\n").await;
-                        }
-                        "GET" => {
-                            if let Some(val) = parts.get(1).and_then(|k| store.get(k)) {
-                                let _ = sock.write_all(&encode_bulk(val.as_bytes())).await;
-                            } else {
-                                let _ = sock.write_all(b"_\r\n").await;
-                            }
-                        }
-                        "PUBLISH" => {
-                            let ch = parts.get(1).map(String::as_str).unwrap_or("");
-                            let payload = parts.get(2).map(String::as_bytes).unwrap_or(b"");
-                            let frame = if ch.starts_with("jobs.") {
-                                encode_push(&[
-                                    encode_bulk(b"pmessage"),
-                                    encode_bulk(b"jobs.*"),
-                                    encode_bulk(ch.as_bytes()),
-                                    encode_bulk(payload),
-                                ])
-                            } else {
-                                encode_push(&[
-                                    encode_bulk(b"message"),
-                                    encode_bulk(ch.as_bytes()),
-                                    encode_bulk(payload),
-                                ])
-                            };
-                            let _ = sock.write_all(&frame).await;
-                            let _ = sock.write_all(b":1\r\n").await;
-                        }
-                        "SSUBSCRIBE" | "SUBSCRIBE" | "PSUBSCRIBE" | "UNSUBSCRIBE"
-                        | "PUNSUBSCRIBE" | "SUNSUBSCRIBE" => {
-                            let kind = op.to_ascii_lowercase();
-                            for item in parts.iter().skip(1) {
-                                let ack = encode_push(&[
-                                    encode_bulk(kind.as_bytes()),
-                                    encode_bulk(item.as_bytes()),
-                                    b":1\r\n".to_vec(),
-                                ]);
-                                let _ = sock.write_all(&ack).await;
-                            }
-                        }
-                        "SPUBLISH" => {
-                            let ch = parts.get(1).map(String::as_bytes).unwrap_or(b"");
-                            let payload = parts.get(2).map(String::as_bytes).unwrap_or(b"");
-                            let frame = encode_push(&[
-                                encode_bulk(b"smessage"),
-                                encode_bulk(ch),
-                                encode_bulk(payload),
-                            ]);
-                            let _ = sock.write_all(&frame).await;
-                            let _ = sock.write_all(b":1\r\n").await;
-                        }
-                        _ => {
-                            let _ = sock.write_all(b"+OK\r\n").await;
-                        }
-                    }
-                    let _ = sock.flush().await;
-                }
-            });
-        }
-    });
-
-    let cfg = make_base_config("127.0.0.1", addr.port())
-        .with_shared_pubsub_socket(true)
-        .unwrap();
-    let engine = RespEngine::new(Arc::new(cfg));
-    let l1 = RespListenerCore::from_engine(Arc::clone(&engine));
-    let l2 = RespListenerCore::from_engine(Arc::clone(&engine));
-
-    l1.subscribe(&["events".to_string()]).await.unwrap();
-    l2.psubscribe(&["jobs.*".to_string()]).await.unwrap();
-    l2.ssubscribe(&["shard:{1}".to_string()]).await.unwrap();
-
-    let pipe_cmds = vec![
-        QueuedCommand {
-            args: vec![b"SET".to_vec(), b"vk:1".to_vec(), b"val".to_vec()],
-            keys: vec![b"vk:1".to_vec()],
-            read_only: false,
-            decoder: PipelineDecoder::BoolOk,
+    assert_shared_pubsub_socket_interleaved(
+        |port| {
+            make_base_config("127.0.0.1", port)
+                .with_shared_pubsub_socket(true)
+                .unwrap()
         },
-        QueuedCommand {
-            args: vec![b"GET".to_vec(), b"vk:1".to_vec()],
-            keys: vec![b"vk:1".to_vec()],
-            read_only: true,
-            decoder: PipelineDecoder::BytesOrNone,
-        },
-    ];
-    let pipe_res = engine
-        .execute_pipeline_commands(pipe_cmds, false)
-        .await
-        .unwrap();
-    assert_eq!(pipe_res[0].1.as_bool_ok(), Some(true));
-    assert_eq!(pipe_res[1].1.as_bytes(), Some(b"val".as_slice()));
-
-    assert_eq!(engine.publish("events", b"ev-1".to_vec()).await.unwrap(), 1);
-    assert_eq!(
-        engine.publish("jobs.a", b"job-a".to_vec()).await.unwrap(),
-        1
-    );
-    assert_eq!(
-        engine
-            .spublish("shard:{1}", b"sh-1".to_vec())
-            .await
-            .unwrap(),
-        1
-    );
-
-    let m1 = l1.next_message(Some(1000)).await.unwrap().unwrap();
-    assert_eq!(m1.msg_type, "message");
-    assert_eq!(m1.channel, "events");
-    assert_eq!(m1.data.as_ref(), b"ev-1");
-
-    let m2 = l2.next_message(Some(1000)).await.unwrap().unwrap();
-    assert_eq!(m2.msg_type, "pmessage");
-    assert_eq!(m2.pattern.as_deref(), Some("jobs.*"));
-    assert_eq!(m2.channel, "jobs.a");
-    assert_eq!(m2.data.as_ref(), b"job-a");
-
-    let m3 = l2.next_message(Some(1000)).await.unwrap().unwrap();
-    assert_eq!(m3.msg_type, "smessage");
-    assert_eq!(m3.channel, "shard:{1}");
-    assert_eq!(m3.data.as_ref(), b"sh-1");
-
-    assert_eq!(accept_count.load(Ordering::SeqCst), 1);
-
-    l1.close().await;
-    l2.close().await;
-    assert!(engine.ping().await.unwrap());
-    assert_eq!(accept_count.load(Ordering::SeqCst), 1);
-    engine.close().await;
-
-    // Dedicated listeners via from_engine when shared_pubsub_socket == false keep dedicated sockets.
-    let ded_cfg = make_base_config("127.0.0.1", addr.port());
-    assert!(!ded_cfg.shared_pubsub_socket);
-    let ded_engine = RespEngine::new(Arc::new(ded_cfg));
-    assert!(ded_engine.ping().await.unwrap());
-    let ded_listener = RespListenerCore::from_engine(Arc::clone(&ded_engine));
-    ded_listener
-        .subscribe(&["events".to_string()])
-        .await
-        .unwrap();
-    assert!(accept_count.load(Ordering::SeqCst) >= 3);
-    ded_listener.close().await;
-    ded_engine.close().await;
-
-    srv.abort();
+        |port| make_base_config("127.0.0.1", port),
+    )
+    .await;
 }

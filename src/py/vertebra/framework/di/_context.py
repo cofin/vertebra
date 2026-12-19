@@ -435,9 +435,7 @@ class DIContext:
             result = dep()
         else:
             cache = local_cache if local_cache is not None else ({} if plan.dep_params else None)
-            kwargs: dict[str, Any] = {}
-            for param_name, default_val in plan.default_params:
-                kwargs[param_name] = default_val
+            kwargs: dict[str, Any] = dict(plan.default_params)
             for param_name, seed_key, mode, fallback in plan.seed_specs:
                 include_seed, resolved_seed = _resolve_seed_fast(
                     registry,
@@ -862,9 +860,7 @@ class DIContext:
 
     def _build_non_dep_kwargs(self, plan: ProviderPlan, registry: DIRegistry) -> dict[str, Any]:
         """Collect default, seed, and request-param kwargs shared across sync and async instantiation."""
-        kwargs: dict[str, Any] = {}
-        for param_name, default_val in plan.default_params:
-            kwargs[param_name] = default_val
+        kwargs: dict[str, Any] = dict(plan.default_params)
         if plan.context_param is not None:
             kwargs[plan.context_param] = self
         for param_name, seed_key, mode, fallback in plan.seed_specs:

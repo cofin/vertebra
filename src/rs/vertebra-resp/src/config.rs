@@ -401,6 +401,8 @@ pub struct RedisBuildOptions {
     pub sentinel_password: Option<String>,
     pub verify_sentinel_role: bool,
     pub shared_pubsub_socket: bool,
+    pub read_from_replicas: bool,
+    pub enable_capa_redirect: bool,
 }
 
 /// Core configuration struct backing both Valkey and Redis RESP clients.
@@ -1179,7 +1181,7 @@ impl RespConfig {
             max_redirections,
             cluster_enabled,
             cluster_nodes: cluster_node_specs,
-            read_from_replicas: false,
+            read_from_replicas: options.read_from_replicas,
             sentinel_service_name: effective_sentinel_name,
             sentinel_nodes: sentinel_node_specs,
             sentinel_username: options.sentinel_username,
@@ -1196,7 +1198,7 @@ impl RespConfig {
             enable_gcp_memorystore_iam: enable_gcp_iam_auth,
             gcp_auth: effective_gcp,
             protocol_resp3: protocol == 3,
-            enable_capa_redirect: false,
+            enable_capa_redirect: options.enable_capa_redirect,
             verify_sentinel_role: options.verify_sentinel_role,
             shared_pubsub_socket: options.shared_pubsub_socket,
         })
@@ -1974,6 +1976,8 @@ mod tests {
                 sentinel_password: Some("spass".to_string()),
                 verify_sentinel_role: true,
                 shared_pubsub_socket: true,
+                read_from_replicas: true,
+                enable_capa_redirect: true,
             },
         )
         .unwrap();
@@ -1990,6 +1994,8 @@ mod tests {
         assert_eq!(cfg.sentinel_password.as_deref(), Some("spass"));
         assert!(cfg.verify_sentinel_role);
         assert!(cfg.shared_pubsub_socket);
+        assert!(cfg.read_from_replicas);
+        assert!(cfg.enable_capa_redirect);
 
         let resp2_shared_err = RespConfig::build_redis_with_options(
             "redis://127.0.0.1:6379/0",
@@ -2208,5 +2214,71 @@ mod tests {
             assert_eq!(cfg.sentinel_username.as_deref(), user);
             assert_eq!(cfg.sentinel_password.as_deref(), pass);
         }
+    }
+
+    #[test]
+    fn build_redis_with_options_forwards_replica_and_capa_redirect_independently() {
+        let default_cfg = RespConfig::build_redis(
+            "redis://127.0.0.1:6379/0",
+            None,
+            None,
+            "vertebra-test".to_string(),
+            3,
+            RedisTopologyMode::Cluster,
+            None,
+            Vec::new(),
+            vec![("127.0.0.1".to_string(), 6379)],
+            7,
+            false,
+            Vec::new(),
+            1024,
+            None,
+            false,
+            None,
+            4,
+            TlsProfile::Compatible,
+        )
+        .unwrap();
+        assert!(!default_cfg.read_from_replicas);
+        assert!(!default_cfg.enable_capa_redirect);
+        assert_eq!(default_cfg.max_redirections, 7);
+
+        for (read_from_replicas, enable_capa_redirect) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let cfg = RespConfig::build_redis_with_options(
+                "redis://127.0.0.1:6379/0",
+                None,
+                None,
+                "vertebra-test".to_string(),
+                3,
+                RedisTopologyMode::Cluster,
+                None,
+                Vec::new(),
+                vec![("127.0.0.1".to_string(), 6379)],
+                9,
+                false,
+                Vec::new(),
+                1024,
+                None,
+                false,
+                None,
+                4,
+                TlsProfile::Compatible,
+                RedisBuildOptions {
+                    read_from_replicas,
+                    enable_capa_redirect,
+                    ..RedisBuildOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(cfg.read_from_replicas, read_from_replicas);
+            assert_eq!(cfg.enable_capa_redirect, enable_capa_redirect);
+            assert_eq!(cfg.max_redirections, 9);
+        }
+
+        let valkey_cfg = RespConfig::from_url_str("valkey://127.0.0.1:6379/0").unwrap();
+        assert!(!valkey_cfg.read_from_replicas);
+        assert!(valkey_cfg.enable_capa_redirect);
     }
 }

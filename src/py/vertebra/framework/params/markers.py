@@ -135,10 +135,9 @@ class KwargDefinition(msgspec.Struct, frozen=True, kw_only=True):
         ],
     ) -> msgspec.Meta | None:
         """Build and cache a ``msgspec.Meta`` instance for a normalized constraint tuple."""
-        meta_kwargs: dict[str, Any] = {}
-        for field, val in zip(_CONSTRAINT_FIELDS, values, strict=True):
-            if val is not None:
-                meta_kwargs[field] = val
+        meta_kwargs: dict[str, Any] = {
+            field: val for field, val in zip(_CONSTRAINT_FIELDS, values, strict=True) if val is not None
+        }
         if not meta_kwargs:
             return None
         return msgspec.Meta(**meta_kwargs)
@@ -356,7 +355,7 @@ def _parse_msgspec_error(raw_message: str) -> tuple[str, str | None]:
     at_match = _AT_SUFFIX_RE.search(raw_message)
     if at_match is not None:
         raw_path = at_match.group(1)
-        at_path = raw_path[1:] if raw_path.startswith(".") else raw_path
+        at_path = raw_path.removeprefix(".")
         clean_message = raw_message[: at_match.start()].rstrip()
     else:
         at_path = ""

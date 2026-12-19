@@ -1231,8 +1231,7 @@ def _build_request_url(request: Any) -> str:
         query_str = str(query_val)
     else:
         query_str = ""
-    if query_str.startswith("?"):
-        query_str = query_str[1:]
+    query_str = query_str.removeprefix("?")
     return f"{path}?{query_str}" if query_str else path
 
 

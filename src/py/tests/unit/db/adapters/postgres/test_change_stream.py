@@ -352,7 +352,7 @@ async def test_change_source_shielded_save_before_wire_ack_preserves_stream() ->
     assert saved.next_event_id == 2
     assert stream.acks == [100]
     assert driver.open_count == 1
-    assert [entry for entry in log if entry.startswith("store.save:")][0] == "store.save:100:v1"
+    assert next(entry for entry in log if entry.startswith("store.save:")) == "store.save:100:v1"
 
     second_ev = await source.__anext__()
     assert second_ev.event_id == 2

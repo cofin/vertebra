@@ -48,18 +48,69 @@ export interface ReverseRpcHost {
   readonly onProtocolError?: ACPProtocolErrorHandler;
 }
 
+const MAX_PENDING_NOTIFICATIONS = 256;
+const NOTIFICATION_WAIT_TIMEOUT_MS = 5_000;
+
 export class ACPReverseRpcDispatcher {
   private frameDecodeQueue: Promise<void> = Promise.resolve();
   private pendingFrameDecodes = 0;
-  private notificationQueue: Promise<void> = Promise.resolve();
-  private pendingNotifications = 0;
+  private notificationChain: Promise<void> = Promise.resolve();
+  private pendingSlots = 0;
+  private unfinishedNotifications = 0;
+  private generation = 0;
+  private readonly activeTimers = new Set<ReturnType<typeof setTimeout>>();
+  private readonly releaseWaiters = new Set<() => void>();
 
   constructor(private readonly host: ReverseRpcHost) {}
 
-  async waitForNotificationQueue(): Promise<void> {
-    while (this.pendingNotifications > 0) {
-      await this.notificationQueue;
+  reset(): void {
+    this.generation += 1;
+    for (const timer of this.activeTimers) {
+      clearTimeout(timer);
     }
+    this.activeTimers.clear();
+    const waiters = Array.from(this.releaseWaiters);
+    this.releaseWaiters.clear();
+    for (const release of waiters) {
+      release();
+    }
+    this.notificationChain = Promise.resolve();
+    this.pendingSlots = 0;
+    this.unfinishedNotifications = 0;
+  }
+
+  private waitBounded(barrier: Promise<void>, onTimeout?: () => void): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let done = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          this.activeTimers.delete(timer);
+          timer = undefined;
+        }
+        this.releaseWaiters.delete(finish);
+        resolve();
+      };
+      this.releaseWaiters.add(finish);
+      timer = setTimeout(() => {
+        if (done) return;
+        onTimeout?.();
+        finish();
+      }, NOTIFICATION_WAIT_TIMEOUT_MS);
+      this.activeTimers.add(timer);
+      void barrier.then(finish, finish);
+    });
+  }
+
+  async waitForNotificationQueue(): Promise<void> {
+    if (this.pendingSlots === 0) {
+      return;
+    }
+    const barrier = this.notificationChain;
+    await this.waitBounded(barrier);
   }
 
   reportProtocolError(code: number, message: string, replyId: RequestId | null = null): void {
@@ -152,12 +203,16 @@ export class ACPReverseRpcDispatcher {
       return;
     }
 
-    const pending = this.host.takePending(requestKey(rawId));
-    if (!pending) {
-      return;
-    }
-
+    const key = requestKey(rawId);
+    const gen = this.generation;
     const settle = () => {
+      if (gen !== this.generation || this.host.isClosed()) {
+        return;
+      }
+      const pending = this.host.takePending(key);
+      if (!pending) {
+        return;
+      }
       if ("error" in frame && frame.error !== null && frame.error !== undefined) {
         pending.reject(extractRpcError(frame.error));
       } else {
@@ -165,10 +220,11 @@ export class ACPReverseRpcDispatcher {
       }
     };
 
-    if (this.pendingNotifications === 0) {
+    if (this.pendingSlots === 0) {
       settle();
     } else {
-      void this.notificationQueue.then(settle);
+      const barrier = this.notificationChain;
+      void this.waitBounded(barrier).then(settle);
     }
   }
 
@@ -218,18 +274,110 @@ export class ACPReverseRpcDispatcher {
       return;
     }
 
-    if (this.pendingNotifications > 0) {
-      this.queueNotification(this.notificationQueue.then(() => this.dispatchSessionUpdate(sessionId, update)));
-    } else {
-      const pending = this.dispatchSessionUpdate(sessionId, update);
-      if (pending) this.queueNotification(pending);
+    if (this.unfinishedNotifications >= MAX_PENDING_NOTIFICATIONS) {
+      this.host.onProtocolError?.(
+        new ACPClientError("ACP session/update notification queue limit exceeded", { code: JSONRPC_INTERNAL_ERROR }),
+      );
+      return;
     }
+
+    if (this.pendingSlots === 0) {
+      const pending = this.dispatchSessionUpdate(sessionId, update);
+      if (!pending) {
+        return;
+      }
+      this.unfinishedNotifications += 1;
+      this.trackActiveNotification(pending);
+      return;
+    }
+
+    this.unfinishedNotifications += 1;
+    this.queueOrderedNotification(sessionId, update);
   }
 
-  private queueNotification(pending: Promise<void>): void {
-    this.pendingNotifications += 1;
-    this.notificationQueue = pending.finally(() => {
-      this.pendingNotifications -= 1;
+  private trackActiveNotification(pending: Promise<void>): void {
+    const gen = this.generation;
+    this.pendingSlots += 1;
+    const slot = this.waitBounded(pending, () => {
+      if (gen === this.generation && !this.host.isClosed()) {
+        this.host.onProtocolError?.(
+          new ACPClientError("ACP session/update handler timed out", { code: JSONRPC_INTERNAL_ERROR }),
+        );
+      }
+    }).finally(() => {
+      if (gen === this.generation) {
+        this.pendingSlots = Math.max(0, this.pendingSlots - 1);
+      }
+    });
+    this.notificationChain = slot;
+    void pending.then(
+      () => {
+        if (gen === this.generation) {
+          this.unfinishedNotifications = Math.max(0, this.unfinishedNotifications - 1);
+        }
+      },
+      () => {
+        if (gen === this.generation) {
+          this.unfinishedNotifications = Math.max(0, this.unfinishedNotifications - 1);
+        }
+      },
+    );
+  }
+
+  private queueOrderedNotification(sessionId: string, update: ACPSessionUpdate): void {
+    const gen = this.generation;
+    const prev = this.notificationChain;
+    this.pendingSlots += 1;
+    let releaseSlot!: () => void;
+    const slot = new Promise<void>((resolve) => {
+      releaseSlot = resolve;
+    });
+    this.notificationChain = slot;
+
+    let slotReleased = false;
+    const finishSlot = (): void => {
+      if (slotReleased) return;
+      slotReleased = true;
+      this.releaseWaiters.delete(finishSlot);
+      if (gen === this.generation) {
+        this.pendingSlots = Math.max(0, this.pendingSlots - 1);
+      }
+      releaseSlot();
+    };
+    this.releaseWaiters.add(finishSlot);
+
+    void prev.then(() => {
+      if (gen !== this.generation || this.host.isClosed()) {
+        finishSlot();
+        return;
+      }
+      const pending = this.dispatchSessionUpdate(sessionId, update);
+      if (!pending) {
+        if (gen === this.generation) {
+          this.unfinishedNotifications = Math.max(0, this.unfinishedNotifications - 1);
+        }
+        finishSlot();
+        return;
+      }
+      void this.waitBounded(pending, () => {
+        if (gen === this.generation && !this.host.isClosed()) {
+          this.host.onProtocolError?.(
+            new ACPClientError("ACP session/update handler timed out", { code: JSONRPC_INTERNAL_ERROR }),
+          );
+        }
+      }).then(finishSlot);
+      void pending.then(
+        () => {
+          if (gen === this.generation) {
+            this.unfinishedNotifications = Math.max(0, this.unfinishedNotifications - 1);
+          }
+        },
+        () => {
+          if (gen === this.generation) {
+            this.unfinishedNotifications = Math.max(0, this.unfinishedNotifications - 1);
+          }
+        },
+      );
     });
   }
 

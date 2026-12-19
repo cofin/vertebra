@@ -1041,7 +1041,6 @@ def test_worker_main_shm_transport_initialized_once(monkeypatch: pytest.MonkeyPa
     def fake_get_batch(timeout_ms: int = 100) -> None:
         del timeout_ms
         stop_event.set()
-        return
 
     fake_app = SimpleNamespace(_handlers={}, mounts=[])
     orig_worker_cls = server_worker_module.Worker
@@ -1120,7 +1119,7 @@ def test_worker_main_clears_executor_on_shutdown(monkeypatch: pytest.MonkeyPatch
 
 
 def test_worker_module_executes_main_when_run_as_script(monkeypatch: pytest.MonkeyPatch) -> None:
-    """python -m vertebra.supervisor._worker must invoke main()."""
+    """Python -m vertebra.supervisor._worker must invoke main()."""
     fake_app = SimpleNamespace(_handlers={}, mounts=[])
     fake_app_module: Any = ModuleType("fake_worker_app")
     fake_app_module.app = fake_app

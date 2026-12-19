@@ -304,7 +304,7 @@ class TurnResponse(msgspec.Struct, frozen=True, kw_only=True):
 
 
 @runtime_checkable
-class _AsyncClosable(Protocol):
+class _AsyncClosable(Protocol):  # noqa: PYI046
     """Protocol for providers or hooks exposing an asynchronous ``aclose`` lifecycle method."""
 
     def aclose(self) -> Awaitable[None]:
@@ -313,7 +313,7 @@ class _AsyncClosable(Protocol):
 
 
 @runtime_checkable
-class _SyncClosable(Protocol):
+class _SyncClosable(Protocol):  # noqa: PYI046
     """Protocol for providers or hooks exposing a synchronous ``close`` lifecycle method."""
 
     def close(self) -> None:
@@ -522,7 +522,7 @@ class TurnState:
                     state=delta.provider_metadata,
                 )
         event_type = delta.event_type
-        if (event_type == "delta" or event_type == "thought") and delta.text:
+        if (event_type == "delta" or event_type == "thought") and delta.text:  # noqa: PLR1714
             if event_type == "delta":
                 self.step_text.append(delta.text)
             relay = self.relay

@@ -663,11 +663,11 @@ def test_grpc_response_stream_reports_closed_peer(stream_capture: StreamCapture)
 
 
 def test_grpc_response_stream_closed_after_sink_reports_close(stream_capture: StreamCapture) -> None:
-    """``closed`` probes the ingress only after headers went out, then caches the result."""
+    """``closed`` probes the ingress in open and streaming states and caches a closed result."""
     stream = GrpcResponseStream(14)
     closed_initial = stream.closed
     assert not closed_initial
-    assert stream_capture.frames == []
+    assert stream_capture.frames == [(14, 200, STREAM_FLAG_STREAMING, {}, b"")]
     stream.send(b"x")
     closed_after_send = stream.closed
     assert not closed_after_send
@@ -679,6 +679,43 @@ def test_grpc_response_stream_closed_after_sink_reports_close(stream_capture: St
     assert len(stream_capture.frames) == probes
     with pytest.raises(ConnectionResetError):
         stream.send(b"y")
+
+    stream_capture.accept = False
+    open_closed_stream = GrpcResponseStream(15)
+    assert open_closed_stream.closed
+    with pytest.raises(ConnectionResetError):
+        open_closed_stream.send(b"z")
+
+    stream_capture.accept = True
+    unbounded = GrpcResponseStream(16, max_message_bytes=None)
+    unbounded.reply(b"a" * 32)
+    assert unbounded.finished
+    with pytest.raises(ValueError, match="max_message_bytes"):
+        GrpcResponseStream(17, max_message_bytes=0)
+    with pytest.raises(ValueError, match="max_message_bytes"):
+        GrpcResponseStream(18, max_message_bytes=True)
+    with pytest.raises(ValueError, match="max_message_bytes"):
+        GrpcResponseStream(19, max_message_bytes=False)
+
+
+def test_grpc_response_stream_closed_returns_false_when_finished_during_probe(
+    stream_capture: StreamCapture,
+) -> None:
+    """Concurrent ``finish`` during a ``closed`` probe reports ``False`` rather than peer-closed."""
+    stream = GrpcResponseStream(20)
+    recorded = stream_capture.frames
+
+    def finish_on_probe(req_id: int, status: int, flags: int, headers: list[tuple[bytes, bytes]], body: bytes) -> bool:
+        recorded.append((req_id, status, flags, dict(headers), body))
+        if flags == STREAM_FLAG_STREAMING and not headers and not body:
+            stream.finish(0)
+            return False
+        return True
+
+    _set_stream_sink(finish_on_probe)
+    assert not stream.closed
+    assert stream.finished
+    assert not stream.closed
 
 
 @pytest.mark.parametrize(

@@ -225,7 +225,8 @@ class SubprocessACPTransport:
         if self._is_closed():
             return
         await self.start()
-        assert self._proc is not None and self._proc.stdout is not None
+        assert self._proc is not None
+        assert self._proc.stdout is not None
         while not self._is_closed():
             line = await self._proc.stdout.readline()
             if not line:
@@ -319,7 +320,7 @@ class WebSocketACPTransport:
             raise ACPTransportClosedError(msg)
         if self._ws is not None:
             return
-        ws_mod = ensure_module("websockets", package="websockets", extra="acp")
+        ws_mod = ensure_module("websockets", package="websockets")
         self._ws = await ws_mod.connect(
             self._url,
             additional_headers=self._headers or None,

@@ -136,7 +136,6 @@ def test_gcp_sqlalchemy_dialect_schemes_registered(scheme: str) -> None:
 
 def test_sqlalchemy_vtb_dialects_types_and_alembic_batching() -> None:
     """Verify SQLAlchemy 2.1 +vtb dialects, Vector/StructuredJSON types, CreateVectorIndexOp, and SpannerAlembicImpl."""
-
     assert SyncBigQueryDialect.paramstyle == "named"
     assert AsyncBigQueryDialect.is_async is True
 

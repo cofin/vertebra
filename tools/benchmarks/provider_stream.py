@@ -13,8 +13,7 @@ import subprocess
 import sys
 import time
 import zlib
-from collections.abc import Callable
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
 
@@ -28,6 +27,9 @@ from vertebra.agent.providers.google import GoogleGenAIProvider
 from vertebra.agent.providers.ollama import OllamaProvider
 from vertebra.agent.providers.responses import OpenAIProvider
 from vertebra.utils.serializers import encode_json, encode_json_bytes
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 __all__ = ("ProviderStreamResult", "benchmark_provider_stream", "main")
 

@@ -339,4 +339,3 @@ class SpannerReflectionMixin:
     def _get_server_version_info(self, connection: Connection) -> None:
         """Return None because Cloud Spanner GoogleSQL does not expose a numeric server version."""
         _ = connection
-        return

@@ -248,8 +248,8 @@ class CompressionMiddleware:
 
     __slots__ = (
         "_compress",
-        "_encoding",
         "_config",
+        "_encoding",
         "_exclude_content_types",
         "_exclude_paths",
     )

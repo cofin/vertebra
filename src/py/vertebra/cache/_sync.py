@@ -474,11 +474,8 @@ class SyncCacheStore(_BaseCacheStore):
         effective_ttl = self._effective_ttl(ttl)
         added = self._backend.add(key, value, effective_ttl)
         if added and self._l1 is not None:
-            if (
-                effective_ttl is not None
-                and effective_ttl <= 0
-                or self._l1._scheme == "shm"
-                and len(value) > self._l1._shm_max_value_bytes
+            if (effective_ttl is not None and effective_ttl <= 0) or (
+                self._l1._scheme == "shm" and len(value) > self._l1._shm_max_value_bytes
             ):
                 self._l1.delete(key)
             else:
@@ -511,11 +508,8 @@ class SyncCacheStore(_BaseCacheStore):
         new_val, remaining_ttl = self._backend.incr(key, delta)
         if self._l1 is not None:
             encoded = str(new_val).encode("utf-8")
-            if (
-                remaining_ttl is not None
-                and remaining_ttl <= 0
-                or self._l1._scheme == "shm"
-                and len(encoded) > self._l1._shm_max_value_bytes
+            if (remaining_ttl is not None and remaining_ttl <= 0) or (
+                self._l1._scheme == "shm" and len(encoded) > self._l1._shm_max_value_bytes
             ):
                 self._l1.delete(key)
             else:
@@ -574,7 +568,7 @@ class SyncCacheStore(_BaseCacheStore):
     def append_capped(
         self, key: str, value: bytes, *, maxlen: int, ttl: float | None = None, channel: str | None = None
     ) -> int:
-        """Append ``value`` to the bounded log at ``key`` in one atomic step.
+        r"""Append ``value`` to the bounded log at ``key`` in one atomic step.
 
         The log keeps its newest ``maxlen`` entries and its TTL is refreshed. Redis
         and Valkey run one Lua script that also publishes ``"{seq}\\n" + value`` to

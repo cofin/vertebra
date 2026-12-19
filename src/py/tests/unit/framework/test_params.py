@@ -1684,7 +1684,7 @@ def test_custom_pydantic_param_validation_failure_emits_structured_error() -> No
     assert scalar_pos is not None
 
     for runner in (
-        lambda req: scalar_compiled.extract_and_validate(req),
+        scalar_compiled.extract_and_validate,
         lambda req: scalar_pos(req, {}),
     ):
         with pytest.raises(ParamValidationError) as scalar_exc:

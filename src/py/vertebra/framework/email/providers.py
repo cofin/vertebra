@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 import msgspec
 
@@ -22,9 +22,6 @@ from vertebra.framework.email.base import (
     WebhookEvent,
 )
 from vertebra.utils.serializers import decode_json, encode_json_bytes
-
-if TYPE_CHECKING:
-    pass
 
 __all__ = (
     "BrevoEmailTransport",
@@ -162,7 +159,7 @@ class WebhookVerifier:
         raw_bytes, _ = WebhookVerifier._normalize_payload(payload)
         signed_content = f"{svix_id}.{svix_timestamp}.".encode() + raw_bytes
 
-        clean_secret = secret[6:] if secret.startswith("whsec_") else secret
+        clean_secret = secret.removeprefix("whsec_")
         try:
             key_bytes = base64.b64decode(clean_secret)
         except (binascii.Error, ValueError):

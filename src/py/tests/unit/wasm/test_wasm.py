@@ -242,8 +242,8 @@ def test_wasm_linear_memory_json_and_msgpack_bridge() -> None:
     host.register_module(
         cfg,
         exports={
-            "echo_json": lambda mv: bytes(mv),
-            "echo_mp": lambda mv: bytes(mv),
+            "echo_json": bytes,
+            "echo_mp": bytes,
             "handle_http": lambda mv: encode_msgpack_bytes(
                 WASMHttpResponse(status=201, headers=[("x-wasm", "1")], body=bytes(mv))
             ),
@@ -261,14 +261,14 @@ def test_wasm_linear_memory_json_and_msgpack_bridge() -> None:
     assert ("x-wasm", "1") in http_resp.headers
 
 
-def test_wasm_missing_dependency_error_declares_wasmtime_extra(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify register_module raises MissingDependencyError with extra='wasmtime' when _wasmtime is None."""
+def test_wasm_missing_dependency_error_declares_wasmtime_package(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify register_module raises MissingDependencyError naming wasmtime when _wasmtime is None."""
     monkeypatch.setattr(wasm_mod, "_wasmtime", None)
     host = WASMPluginHost()
     cfg = WASMModuleConfig(name="guest", wasm_source=WASM_MAGIC_HEADER)
     with pytest.raises(MissingDependencyError, match="wasmtime") as exc_info:
         host.register_module(cfg)
-    assert exc_info.value.install_package == "vertebra-core[wasmtime]"
+    assert exc_info.value.install_package == "wasmtime"
 
 
 def _make_minimal_wasmtime(
@@ -627,7 +627,7 @@ def test_wasm_wasmtime_epoch_timeout_interrupts_spinning_guest() -> None:
 
 
 def _read_guest_environ(host: WASMPluginHost, module_name: str) -> tuple[int, bytes]:
-    """Read the WASI environment a guest sees through its ``env_count``, ``env_size``, and ``env_byte`` exports.
+    r"""Read the WASI environment a guest sees through its ``env_count``, ``env_size``, and ``env_byte`` exports.
 
     Args:
         host: Host with the ``_ENV_READER_WAT`` guest registered.

@@ -156,7 +156,7 @@ def _write_vtbarrow_cursor(
         native = NativeArrowCursor.write_ipc_to_shm(ArrowCursor._next_shm_segment_name(), view, row_count)
         return ArrowCursor(native, columns=data.columns, used_shm=True, row_count=row_count)
 
-    pa = ensure_module("pyarrow", extra="arrow")
+    pa = ensure_module("pyarrow", package="pyarrow")
     table = _coerce_pyarrow_table(pa, data, columns=columns)
     sink = pa.BufferOutputStream()
     with pa.ipc.new_stream(sink, table.schema) as writer:

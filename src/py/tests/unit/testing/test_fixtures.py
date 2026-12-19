@@ -291,3 +291,24 @@ def test_jsonl_malformed_reports_exact_line_number(
     (tmp_path / "broken.jsonl").write_text(raw_jsonl, encoding="utf-8")
     with pytest.raises(FixtureError, match=f"Invalid JSONL at line {expected_line}"):
         open_fixture_sync(tmp_path, "broken")
+
+
+def test_open_fixture_yaml_raises_missing_dependency_when_pyyaml_absent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Loading a YAML fixture without PyYAML raises MissingDependencyError pointing to pyyaml."""
+    import sys
+
+    from vertebra.typing import MissingDependencyError
+    from vertebra.utils.module_loader import reset_dependency_cache
+
+    (tmp_path / "cfg.yaml").write_text("key: value\n", encoding="utf-8")
+    monkeypatch.setitem(sys.modules, "yaml", None)
+    reset_dependency_cache("yaml")
+    try:
+        with pytest.raises(MissingDependencyError, match="pyyaml") as exc_info:
+            open_fixture_sync(tmp_path, "cfg")
+        assert "uv add pyyaml" in (exc_info.value.hint or "")
+    finally:
+        reset_dependency_cache("yaml")

@@ -16,9 +16,6 @@ __all__ = ("DEFAULT_OUTPUT_PATH", "ensure_native_stub_module", "main", "render_c
 
 DEFAULT_OUTPUT_PATH = Path("docs/reference/cli.md")
 
-_RICH_TAG_PATTERN = re.compile(
-    r"\[/?(?:dim|bold|italic|underline|cyan|green|yellow|red|blue|magenta|white)(?:\s+[a-z]+)?\]"
-)
 _ENV_HINT_PATTERN = re.compile(r"\(env:\s*([A-Z0-9_]+)\)")
 _LIFECYCLE_COMMANDS: tuple[str, ...] = (
     "run",
@@ -314,9 +311,8 @@ def _format_default(default: object, *, is_flag: bool, has_secondary: bool = Fal
 
 
 def _clean_text(text: str) -> str:
-    """Strip Rich console tags and normalize whitespace while preserving paragraphs."""
-    stripped = _RICH_TAG_PATTERN.sub("", text).strip()
-    stripped = _ENV_HINT_PATTERN.sub(r"(env: `\1`)", stripped)
+    """Normalize whitespace and format env var hints while preserving paragraphs."""
+    stripped = _ENV_HINT_PATTERN.sub(r"(env: `\1`)", text.strip())
     paragraphs = [
         " ".join(line.strip() for line in block.splitlines() if line.strip()) for block in stripped.split("\n\n")
     ]
@@ -324,7 +320,7 @@ def _clean_text(text: str) -> str:
 
 
 def _clean_single_line(text: str) -> str:
-    """Strip Rich console tags and collapse newlines/pipes for Markdown table cells."""
+    """Collapse newlines and escape pipes for Markdown table cells."""
     cleaned = _clean_text(text)
     single_line = " ".join(cleaned.split())
     return single_line.replace("|", "\\|")

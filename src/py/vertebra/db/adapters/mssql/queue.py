@@ -339,8 +339,10 @@ class _BaseMSSQLQueueStore(_BaseSqlQueueStore):
 
     def _pop_dead_letter_sql(self, job_id: str) -> tuple[str, dict[str, str]]:
         return (
-            f"DELETE FROM {self._table_name} OUTPUT {_DELETED_ENTRY_COLUMNS} "
-            "WHERE job_id = @job_id AND status = 'dead_letter'",
+            (
+                f"DELETE FROM {self._table_name} OUTPUT {_DELETED_ENTRY_COLUMNS} "
+                "WHERE job_id = @job_id AND status = 'dead_letter'"
+            ),
             {"job_id": job_id},
         )
 

@@ -212,7 +212,7 @@ def origin_allowed(origin: str | None, host: str | None, allowed_origins: Sequen
         return False
     if "*" in allowed_origins or origin in allowed_origins:
         return True
-    return bool(host and (origin == f"http://{host}" or origin == f"https://{host}"))
+    return bool(host and (origin in (f"http://{host}", f"https://{host}")))
 
 
 def cors_allow_origin(origin: str | None, host: str | None, config: "MCPConfig") -> str:

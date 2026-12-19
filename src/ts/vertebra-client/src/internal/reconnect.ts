@@ -49,6 +49,12 @@ export class ReconnectScheduler {
     this.clearStableTimer();
   }
 
+  /** Clear both timers while retaining the current attempt count. */
+  pause(): void {
+    this.clearRetryTimer();
+    this.clearStableTimer();
+  }
+
   /** Clear both timers and forget every attempt. */
   cancel(): void {
     this.clearRetryTimer();

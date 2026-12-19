@@ -341,7 +341,7 @@ def oracle_ensure_utc(value: Any) -> datetime:
             return value.replace(tzinfo=UTC)
         return value.astimezone(UTC)
     if isinstance(value, str):
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value)
         if parsed.tzinfo is None:
             return parsed.replace(tzinfo=UTC)
         return parsed.astimezone(UTC)

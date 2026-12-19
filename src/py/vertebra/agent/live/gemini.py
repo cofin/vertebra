@@ -494,10 +494,8 @@ class GeminiLiveBridge:
                                     self._capture_session_resumption(decoded, session)
 
                                     go_away_time_left = self._extract_go_away_time_left(decoded)
-                                    if (
-                                        go_away_time_left is not None
-                                        or "goAway" in decoded
-                                        and isinstance(decoded.get("goAway"), Mapping)
+                                    if go_away_time_left is not None or (
+                                        "goAway" in decoded and isinstance(decoded.get("goAway"), Mapping)
                                     ):
                                         session.go_away_time_left = go_away_time_left
                                         notification = encode_json(
@@ -785,7 +783,7 @@ class GeminiLiveBridge:
             url, headers = await self._resolve_upstream_target(allow_missing_credentials=True)
             return await maybe_await(self.upstream_factory(url, headers, context))
         url, headers = await self._resolve_upstream_target(allow_missing_credentials=False)
-        ws_mod = ensure_module("websockets", package="websockets", extra="acp")
+        ws_mod = ensure_module("websockets", package="websockets")
         upstream: GeminiLiveUpstream = await ws_mod.connect(
             url,
             additional_headers=headers or None,

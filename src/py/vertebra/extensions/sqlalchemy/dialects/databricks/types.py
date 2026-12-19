@@ -39,7 +39,7 @@ class TINYINT(sqltypes.Integer):
     cache_ok: bool | None = True
 
 
-class TIMESTAMP_NTZ(sqltypes.DateTime):
+class TIMESTAMP_NTZ(sqltypes.DateTime):  # noqa: N801
     """Databricks SQL timestamp without time zone column type."""
 
     __visit_name__ = "TIMESTAMP_NTZ"

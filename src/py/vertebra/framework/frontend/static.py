@@ -507,7 +507,7 @@ def _build_file_response(
     try:
         stat_result = served_path.stat()
     except OSError as exc:
-        raise NotFoundException() from exc
+        raise NotFoundException from exc
 
     mtime_secs = max(0, int(stat_result.st_mtime))
     if content_encoding is not None:
@@ -577,7 +577,7 @@ def _build_file_response(
     try:
         stream = _stream_file_range(served_path, range_start, stream_length)
     except OSError as exc:
-        raise NotFoundException() from exc
+        raise NotFoundException from exc
     try:
         return register_middleware_stream_response(
             status_code,
@@ -621,7 +621,7 @@ class _StaticFilesMiddleware:
         try:
             normalized_rel = _validate_and_decode_rel_path(raw_rel)
         except _BlockedStaticPath as exc:
-            raise NotFoundException() from exc
+            raise NotFoundException from exc
 
         canonical_path = _canonical_static_path(self._config.path, normalized_rel)
         if _is_excluded(canonical_path, self._config.exclude_prefixes):
@@ -641,7 +641,7 @@ class _StaticFilesMiddleware:
                     follow_symlinks=self._config.follow_symlinks,
                 )
         except _BlockedStaticPath as exc:
-            raise NotFoundException() from exc
+            raise NotFoundException from exc
 
         if resolved is None:
             return await call_next(request)
@@ -825,7 +825,7 @@ class _SPAMiddleware:
         try:
             cleaned = _validate_and_decode_rel_path(raw_rel)
         except _BlockedStaticPath as exc:
-            raise NotFoundException() from exc
+            raise NotFoundException from exc
 
         canonical_path = _canonical_static_path(self._config.path, cleaned)
         if _is_excluded(canonical_path, self._config.exclude_prefixes):
@@ -841,7 +841,7 @@ class _SPAMiddleware:
             else:
                 resolved = None
         except _BlockedStaticPath as exc:
-            raise NotFoundException() from exc
+            raise NotFoundException from exc
 
         if resolved is not None:
             logical_path, real_path, resolved_rel, canonical_root = resolved
@@ -873,7 +873,7 @@ class _SPAMiddleware:
                 follow_symlinks=self._config.follow_symlinks,
             )
         except _BlockedStaticPath as exc:
-            raise NotFoundException() from exc
+            raise NotFoundException from exc
 
         if index_resolved is None:
             return response
@@ -1036,22 +1036,22 @@ class SPAPlugin(InitPlugin):
         """Render a manifest shell or serve a custom disk index file for eligible SPA fallback requests."""
         req_path = request.path.split("?", 1)[0]
         if _is_excluded(req_path, self._config.exclude_prefixes):
-            raise NotFoundException()
+            raise NotFoundException
         rel_path = _match_prefix(req_path, self._config.path)
         if rel_path is None:
-            raise NotFoundException()
+            raise NotFoundException
         try:
             cleaned = _validate_and_decode_rel_path(rel_path)
         except _BlockedStaticPath as exc:
-            raise NotFoundException() from exc
+            raise NotFoundException from exc
 
         canonical_path = _canonical_static_path(self._config.path, cleaned)
         if _is_excluded(canonical_path, self._config.exclude_prefixes):
-            raise NotFoundException()
+            raise NotFoundException
 
         is_manifest_index = self._manifest is not None and cleaned == self._config.index_file
         if cleaned != "" and not is_manifest_index and not _accepts_spa_fallback(cleaned, request.headers):
-            raise NotFoundException()
+            raise NotFoundException
 
         if self._manifest is not None:
             raw_nonce = self._config.csp_nonce
@@ -1080,9 +1080,9 @@ class SPAPlugin(InitPlugin):
                 follow_symlinks=self._config.follow_symlinks,
             )
         except _BlockedStaticPath as exc:
-            raise NotFoundException() from exc
+            raise NotFoundException from exc
         if index_resolved is None:
-            raise NotFoundException()
+            raise NotFoundException
         logical_path, real_path, resolved_rel, canonical_root = index_resolved
         return _build_file_response(
             request,

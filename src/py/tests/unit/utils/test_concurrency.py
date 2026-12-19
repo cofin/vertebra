@@ -49,7 +49,7 @@ from vertebra.utils.concurrency import _loops as _loops_mod
 from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import Iterator
 
 
 @pytest.fixture
@@ -920,15 +920,15 @@ def test_loop_discovery_quarantine_min_python_and_unknown_fallback(monkeypatch: 
 
 
 @pytest.fixture(scope="module")
-async def _shared_module_async_resource() -> "AsyncIterator[asyncio.AbstractEventLoop]":
-    yield asyncio.get_running_loop()
+async def _shared_module_async_resource() -> asyncio.AbstractEventLoop:
+    return asyncio.get_running_loop()
 
 
 @pytest.fixture(scope="module", params=["p1", "p2"])
 async def _parametrized_module_async_resource(
     request: pytest.FixtureRequest,
-) -> "AsyncIterator[tuple[str, asyncio.AbstractEventLoop]]":
-    yield str(request.param), asyncio.get_running_loop()
+) -> tuple[str, asyncio.AbstractEventLoop]:
+    return str(request.param), asyncio.get_running_loop()
 
 
 async def test_conftest_shared_runner_survives_parametrized_module_fixture_teardown(

@@ -300,7 +300,7 @@ async def test_transport_refreshes_once_on_unauthorized() -> None:
 
 
 async def test_transport_aclose_respects_client_ownership() -> None:
-    """aclose closes internally created clients and leaves caller-supplied clients open."""
+    """Aclose closes internally created clients and leaves caller-supplied clients open."""
     caller_client = AsyncHttpClient(follow_redirects=False)
     borrowed = ClassifierHttpTransport(caller_client)
     await borrowed.aclose()

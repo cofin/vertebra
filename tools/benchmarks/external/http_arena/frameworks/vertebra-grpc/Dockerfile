@@ -12,7 +12,7 @@ RUN --mount=type=bind,from=repo,target=/tmp/vertebra-src \
     set -eu; \
     case "${INSTALL_SOURCE}" in \
         pypi) \
-            pip install --no-cache-dir "vertebra-core[cli]" ;; \
+            pip install --no-cache-dir "vertebra-server" ;; \
         source) \
             apt-get update && apt-get install -y --no-install-recommends build-essential cmake curl git libssl-dev perl pkg-config ca-certificates; \
             curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal; \

@@ -1,7 +1,6 @@
 """DuckDB synchronous and asynchronous SQLAlchemy 2.1 dialects."""
 
-from collections.abc import Callable
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from sqlalchemy import exc
 from sqlalchemy.dialects.postgresql.base import PGDialect, PGExecutionContext
@@ -14,6 +13,9 @@ from vertebra.extensions.sqlalchemy.dialects import _AsyncDialectMixin, _SyncDia
 from vertebra.extensions.sqlalchemy.dialects.duckdb.compiler import DuckDBDDLCompiler, DuckDBIdentifierPreparer
 from vertebra.extensions.sqlalchemy.dialects.duckdb.reflection import DuckDBInspector, DuckDBReflectionMixin
 from vertebra.extensions.sqlalchemy.dialects.duckdb.types import DUCKDB_ISCHEMA_NAMES
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 __all__ = (
     "AsyncDuckDBDialect",

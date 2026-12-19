@@ -21,23 +21,8 @@ async def test_autowire_plugin_discovers_controllers_and_services(
     pkg_dir.mkdir()
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
     (pkg_dir / "items.py").write_text(
-        "\n".join(
-            [
-                "from vertebra.framework.routing.router import Controller, get",
-                "",
-                "class SampleService:",
-                "    def label(self) -> str:",
-                "        return 'sample-ok'",
-                "",
-                "class SampleController(Controller):",
-                "    path = '/sample'",
-                "",
-                "    @get('/items')",
-                "    def list_items(self) -> list[str]:",
-                "        return ['a', 'b']",
-            ]
-        )
-        + "\n",
+        "from vertebra.framework.routing.router import Controller, get\n\nclass SampleService:\n    def label(self) -> str:\n        return 'sample-ok'\n\nclass SampleController(Controller):\n    path = '/sample'\n\n    @get('/items')\n    def list_items(self) -> list[str]:\n        return ['a', 'b']"
+        "\n",
         encoding="utf-8",
     )
 

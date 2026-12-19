@@ -549,7 +549,7 @@ class K6Driver:
 
 def create_driver(name: str) -> LoadDriver:
     """Instantiate a load driver by logical name (`oha`, `h2load`, `ghz`, or `k6`)."""
-    drivers: dict[str, type[OhaDriver] | type[H2LoadDriver] | type[GhzDriver] | type[K6Driver]] = {
+    drivers: dict[str, type[OhaDriver | H2LoadDriver | GhzDriver | K6Driver]] = {
         "oha": OhaDriver,
         "h2load": H2LoadDriver,
         "ghz": GhzDriver,

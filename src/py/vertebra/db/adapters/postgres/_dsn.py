@@ -307,15 +307,14 @@ def _split_authority_hosts(host_section: str) -> list[tuple[str, int | None]]:
                 parsed.append((_unquote_strict(host_part, field_name="host"), port_val))
             else:
                 raise ImproperConfigurationError(f"Invalid authority suffix after IPv6 host: {raw_entry!r}")
+        elif ":" in raw_entry:
+            host_part, port_text = raw_entry.rsplit(":", 1)
+            if ":" in host_part:
+                raise ImproperConfigurationError(f"IPv6 host must be enclosed in brackets: {raw_entry!r}")
+            port_val = _parse_int(port_text, field_name="port", minimum=1, maximum=65535)
+            parsed.append((_unquote_strict(host_part, field_name="host"), port_val))
         else:
-            if ":" in raw_entry:
-                host_part, port_text = raw_entry.rsplit(":", 1)
-                if ":" in host_part:
-                    raise ImproperConfigurationError(f"IPv6 host must be enclosed in brackets: {raw_entry!r}")
-                port_val = _parse_int(port_text, field_name="port", minimum=1, maximum=65535)
-                parsed.append((_unquote_strict(host_part, field_name="host"), port_val))
-            else:
-                parsed.append((_unquote_strict(raw_entry, field_name="host"), None))
+            parsed.append((_unquote_strict(raw_entry, field_name="host"), None))
     return parsed
 
 

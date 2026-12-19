@@ -644,10 +644,10 @@ def _instantiate_mount_runners(
     configured_iface = _resolve_configured_interface()
     asgi_batch_timeout = _resolve_asgi_batch_timeout()
     result: list[tuple[str, Any, str]] = []
-    for prefix, app, protocol in mounts:
-        app = resolve_mount_target(app, prefix=prefix)
-        resolved: str = detect_interface(app, configured=configured_iface) if protocol == "auto" else protocol
-        app = attach_framework_fastpath(app, mount_prefix=prefix, protocol=resolved)
+    for prefix, raw_app, protocol in mounts:
+        resolved_app = resolve_mount_target(raw_app, prefix=prefix)
+        resolved: str = detect_interface(resolved_app, configured=configured_iface) if protocol == "auto" else protocol
+        app = attach_framework_fastpath(resolved_app, mount_prefix=prefix, protocol=resolved)
         state = lifespan_states.get(prefix) if lifespan_states is not None else None
         if resolved == "asgi":
             if scheduler is not None and scheduler.size > 1:

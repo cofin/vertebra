@@ -687,3 +687,108 @@ async def test_bedrock_http_529_raises_provider_http_error() -> None:
         with pytest.raises(ProviderHttpError) as error:
             _ = [event async for event in provider.stream_chat((AgentMessage(role="user", content="Hi"),), (), "")]
     assert error.value.status_code == 529
+
+
+async def test_t07_bedrock_errors_cache_points_limits_and_tool_ids() -> None:
+    """Encode Bedrock tool errors/text/json, system cache points, transport limits, and validate tool IDs."""
+    from vertebra.utils.serializers import decode_json
+
+    class _FakeSummary:
+        usage = (1, 1, 0, 0, None)
+        cost_usd = None
+        complete = True
+        finish_reason = "end_turn"
+        response_model = "anthropic.claude"
+        tool_calls: list[Any] = []
+        replay = None
+        continuation_token = None
+
+    class _FakeBatch:
+        deltas = [("delta", "ok")]
+        first = True
+        summary = _FakeSummary()
+
+    class _FakeStream:
+        async def next_batch(self) -> _FakeBatch:
+            return _FakeBatch()
+
+        def close(self) -> None:
+            pass
+
+    class _CapturingClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def provider_stream(self, url: str, **kwargs: Any) -> _FakeStream:
+            self.calls.append({"url": url, **kwargs})
+            return _FakeStream()
+
+        def close(self) -> None:
+            pass
+
+    client = _CapturingClient()
+    provider = BedrockProvider(
+        "anthropic.claude-3-5-sonnet",
+        region="us-east-1",
+        api_key="bedrock-key",
+        client=client,  # type: ignore[arg-type]
+        cache_system=True,
+        max_frame_bytes=4096,
+        max_buffered_bytes=8192,
+        timeout_s=6.0,
+        max_hops=4,
+    )
+    with pytest.raises(ValueError, match="tool_call_id"):
+        _ = [
+            b
+            async for b in provider.stream_chat_batches(
+                (AgentMessage(role="tool", tool_call_id="   ", content="x"),), (), ""
+            )
+        ]
+    assert client.calls == []
+
+    messages = (
+        AgentMessage(
+            role="user",
+            content=(TextPart(text="cached", cache_control="ephemeral"), TextPart(text="", cache_control="ephemeral")),
+        ),
+        AgentMessage(
+            role="tool",
+            tool_call_id="c1",
+            tool_result=ToolResult(call_id="c1", name="t1", output="plain text"),
+        ),
+        AgentMessage(
+            role="tool",
+            tool_call_id="c2",
+            tool_result=ToolResult(call_id="c2", name="t2", output={"k": 1}),
+        ),
+        AgentMessage(
+            role="tool",
+            tool_call_id="c3",
+            tool_result=ToolResult(call_id="c3", name="t3", is_error=True, error="explicit err"),
+        ),
+        AgentMessage(
+            role="tool",
+            tool_call_id="c4",
+            tool_result=ToolResult(call_id="c4", name="t4", is_error=True, error=None),
+        ),
+    )
+    _ = [b async for b in provider.stream_chat_batches(messages, (), "System prompt")]
+    body = decode_json(client.calls[0]["body"])
+    assert body["system"] == [{"text": "System prompt"}, {"cachePoint": {"type": "default"}}]
+    user_blocks = body["messages"][0]["content"]
+    assert user_blocks[0] == {"text": "cached"}
+    assert user_blocks[1] == {"cachePoint": {"type": "default"}}
+    assert user_blocks[2] == {"toolResult": {"toolUseId": "c1", "content": [{"text": "plain text"}]}}
+    assert user_blocks[3] == {"toolResult": {"toolUseId": "c2", "content": [{"json": {"k": 1}}]}}
+    assert user_blocks[4] == {
+        "toolResult": {"toolUseId": "c3", "status": "error", "content": [{"text": "explicit err"}]}
+    }
+    assert user_blocks[5] == {
+        "toolResult": {"toolUseId": "c4", "status": "error", "content": [{"text": "Tool failed"}]}
+    }
+    assert client.calls[0]["max_frame_bytes"] == 4096
+
+    _ = [b async for b in provider.stream_chat_batches((AgentMessage(role="user", content="hi"),), (), "")]
+    empty_sys_body = decode_json(client.calls[1]["body"])
+    assert "system" not in empty_sys_body

@@ -400,7 +400,7 @@ def test_sybase_execution_context_identity_postfetch() -> None:
     metadata = MetaData()
     items = Table("items", metadata, Column("id", Integer, primary_key=True), Column("name", String(50)))
 
-    fallback_cursor = _StubCursor(rows=[(Decimal("42"),)], lastrowid=None)
+    fallback_cursor = _StubCursor(rows=[(Decimal(42),)], lastrowid=None)
     fallback_engine = Engine(
         StaticPool(cast("Any", lambda: _StubConnection(fallback_cursor))),
         _make_dialect(),
@@ -478,7 +478,7 @@ def test_sybase_execution_context_identity_postfetch() -> None:
         Column("id", Integer, primary_key=True, autoincrement=True),
         Column("name", String(50)),
     )
-    comp_cursor = _StubCursor(rows=[(Decimal("88"),)], lastrowid=None)
+    comp_cursor = _StubCursor(rows=[(Decimal(88),)], lastrowid=None)
     comp_engine = Engine(
         StaticPool(cast("Any", lambda: _StubConnection(comp_cursor))),
         _make_dialect(),
@@ -492,7 +492,7 @@ def test_sybase_execution_context_identity_postfetch() -> None:
         ("SELECT @@identity", ()),
     ]
 
-    comp_explicit_cursor = _StubCursor(rows=[(Decimal("99"),)], lastrowid=None)
+    comp_explicit_cursor = _StubCursor(rows=[(Decimal(99),)], lastrowid=None)
     comp_explicit_engine = Engine(
         StaticPool(cast("Any", lambda: _StubConnection(comp_explicit_cursor))),
         _make_dialect(),
@@ -1305,7 +1305,7 @@ def test_sybase_pool_selection_and_connect_args(
         (lambda: _SybaseProtocolError("login failed", vendor_code=4002, sqlstate="28000"), False, False),
         (lambda: _SybaseProtocolError("duplicate key", vendor_code=2601, sqlstate="23505"), False, False),
         (lambda: _SybaseProtocolError("connection dropped"), True, True),
-        (lambda: _BrokenStrSybaseError(), False, False),
+        (_BrokenStrSybaseError, False, False),
     ],
 )
 @pytest.mark.parametrize("dialect_cls", [SyncSybaseDialect, AsyncSybaseDialect])

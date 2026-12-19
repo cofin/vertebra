@@ -361,7 +361,7 @@ async def test_connect_token_expiry_handshake_vs_credential_and_ttl_pruning() ->
         origin="https://app.test",
         ttl=timedelta(seconds=60),
     )
-    _, token_id, secret = raw_token.token.split(".")
+    _, token_id, _secret = raw_token.token.split(".")
     stale_auth = WebSocketConnectAuthorization(
         token_id=token_id,
         subject_id="user-2",

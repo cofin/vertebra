@@ -277,7 +277,7 @@ async def test_provider_execution_uses_isolated_approved_arguments() -> None:
     assert ticket.arguments["params"] == {"ids": [1]}
 
 
-@pytest.mark.parametrize("approved,replacement", [(1, True), (True, 1), (1, 1.0), (1.0, 1)])
+@pytest.mark.parametrize(("approved", "replacement"), [(1, True), (True, 1), (1, 1.0), (1.0, 1)])
 async def test_provider_confirmation_distinguishes_nested_scalar_types(approved: Any, replacement: Any) -> None:
     """Equal Python scalars with different native bind types require separate approval."""
     provider = _ConfirmedToolProvider()
@@ -334,7 +334,7 @@ class _RecordConfirmedProvider(_ConfirmedToolProvider):
 
 
 @pytest.mark.parametrize("record_type", ["struct", "dataclass"])
-@pytest.mark.parametrize("approved,replacement", [(1, True), (1, 1.0)])
+@pytest.mark.parametrize(("approved", "replacement"), [(1, True), (1, 1.0)])
 async def test_provider_confirmation_compares_converted_record_fields(
     record_type: str, approved: Any, replacement: Any
 ) -> None:

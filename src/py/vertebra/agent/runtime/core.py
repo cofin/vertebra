@@ -485,7 +485,8 @@ class AgentRuntime:
                                 session_id=state.session_id,
                                 turn_id=state.turn_id,
                             ):
-                                assert delta.call_id is not None and delta.tool_name is not None
+                                assert delta.call_id is not None
+                                assert delta.tool_name is not None
                                 step_calls.append(
                                     ToolCall(
                                         id=delta.call_id,
@@ -1051,7 +1052,8 @@ class AgentRuntime:
         messages: Sequence[AgentMessage], provider_key: str | None, model: str
     ) -> list[AgentMessage]:
         filtered: list[AgentMessage] = []
-        for message in messages:
+        for raw_message in messages:
+            message = raw_message
             replay = message.provider_replay
             if replay is not None and (replay.provider_key != provider_key or replay.model != model):
                 replay = None

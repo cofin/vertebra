@@ -2,6 +2,8 @@
 //! decoding (`_postgres::replication::pgoutput`), metadata custom-type preloading, and pure-Python
 //! replication value/envelope contracts (`vertebra.db.adapters.postgres.types`).
 
+mod common;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,9 +32,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
 
-const BOOL_OID_I32: i32 = 16;
-const NAME_OID_I32: i32 = 19;
-const INT2_OID_I32: i32 = 21;
+use common::{
+    BOOL_OID as BOOL_OID_I32, INT2_OID as INT2_OID_I32, INT4_OID as INT4_OID_I32,
+    NAME_ARRAY_OID as NAME_ARRAY_OID_I32, NAME_OID as NAME_OID_I32, OID_OID as OID_OID_I32,
+    TEXT_OID as TEXT_OID_I32, auth_ok_frame, backend_key_frame, build_backend_frame,
+    command_complete_frame, data_row_formatted, data_row_frame, parameter_status_frame,
+    push_cstring, read_startup_params, ready_for_query_frame, row_description_frame,
+    row_description_with_fmts,
+};
 
 fn import_postgres_types<'py>(py: Python<'py>) -> Option<Bound<'py, PyModule>> {
     if let Ok(sys) = py.import("sys")
@@ -55,10 +62,6 @@ fn import_postgres_types<'py>(py: Python<'py>) -> Option<Bound<'py, PyModule>> {
     }
     py.import("vertebra.db.adapters.postgres.types").ok()
 }
-const INT4_OID_I32: i32 = 23;
-const TEXT_OID_I32: i32 = 25;
-const OID_OID_I32: i32 = 26;
-const NAME_ARRAY_OID_I32: i32 = 1003;
 
 enum RawTupleCell<'a> {
     Null,
@@ -67,11 +70,6 @@ enum RawTupleCell<'a> {
     Binary(&'a [u8]),
     RawTag(u8),
     RawLen(u8, i32, &'a [u8]),
-}
-
-fn push_cstring(out: &mut Vec<u8>, s: &str) {
-    out.extend_from_slice(s.as_bytes());
-    out.push(0);
 }
 
 fn encode_relation_frame(
@@ -1389,50 +1387,10 @@ fn pgoutput_clean_copydone_truncation_vs_disconnect_reset() {
 
 #[tokio::test]
 async fn pgoutput_connect_logical_preloads_custom_types_recursively_before_start_replication() {
-    fn build_frame(tag: u8, payload: &[u8]) -> Vec<u8> {
-        let len = (4 + payload.len()) as u32;
-        let mut out = Vec::with_capacity(5 + payload.len());
-        out.push(tag);
-        out.extend_from_slice(&len.to_be_bytes());
-        out.extend_from_slice(payload);
-        out
-    }
-
-    fn row_desc(cols: &[(&str, i32)]) -> Vec<u8> {
-        let mut rd = Vec::new();
-        rd.extend_from_slice(&(cols.len() as i16).to_be_bytes());
-        for &(name, oid) in cols {
-            push_cstring(&mut rd, name);
-            rd.extend_from_slice(&0_i32.to_be_bytes());
-            rd.extend_from_slice(&0_i16.to_be_bytes());
-            rd.extend_from_slice(&oid.to_be_bytes());
-            rd.extend_from_slice(&(-1_i16).to_be_bytes());
-            rd.extend_from_slice(&(-1_i32).to_be_bytes());
-            rd.extend_from_slice(&0_i16.to_be_bytes());
-        }
-        build_frame(b'T', &rd)
-    }
-
-    fn data_row(cells: &[Option<&str>]) -> Vec<u8> {
-        let mut dr = Vec::new();
-        dr.extend_from_slice(&(cells.len() as i16).to_be_bytes());
-        for c in cells {
-            match c {
-                Some(s) => {
-                    dr.extend_from_slice(&(s.len() as i32).to_be_bytes());
-                    dr.extend_from_slice(s.as_bytes());
-                }
-                None => dr.extend_from_slice(&(-1_i32).to_be_bytes()),
-            }
-        }
-        build_frame(b'D', &dr)
-    }
-
-    fn cmd_complete(tag: &str) -> Vec<u8> {
-        let mut b = Vec::new();
-        push_cstring(&mut b, tag);
-        build_frame(b'C', &b)
-    }
+    use build_backend_frame as build_frame;
+    use command_complete_frame as cmd_complete;
+    use data_row_frame as data_row;
+    use row_description_frame as row_desc;
 
     struct ExtBatch {
         sql: String,
@@ -1443,62 +1401,6 @@ async fn pgoutput_connect_logical_preloads_custom_types_recursively_before_start
         saw_desc_stmt: bool,
         saw_desc_portal: bool,
         saw_close: bool,
-    }
-
-    fn row_desc_with_fmts(cols: &[(&str, i32)], res_fmts: &[i16]) -> Vec<u8> {
-        let mut rd = Vec::new();
-        rd.extend_from_slice(&(cols.len() as i16).to_be_bytes());
-        for (idx, &(name, oid)) in cols.iter().enumerate() {
-            let fmt = if res_fmts.len() == 1 {
-                res_fmts[0]
-            } else {
-                res_fmts.get(idx).copied().unwrap_or(0)
-            };
-            push_cstring(&mut rd, name);
-            rd.extend_from_slice(&0_i32.to_be_bytes());
-            rd.extend_from_slice(&0_i16.to_be_bytes());
-            rd.extend_from_slice(&oid.to_be_bytes());
-            rd.extend_from_slice(&(-1_i16).to_be_bytes());
-            rd.extend_from_slice(&(-1_i32).to_be_bytes());
-            rd.extend_from_slice(&fmt.to_be_bytes());
-        }
-        build_frame(b'T', &rd)
-    }
-
-    fn data_row_formatted(
-        cols: &[(&str, i32)],
-        res_fmts: &[i16],
-        cells: &[Option<&str>],
-    ) -> Vec<u8> {
-        let mut dr = Vec::new();
-        dr.extend_from_slice(&(cells.len() as i16).to_be_bytes());
-        for (idx, c) in cells.iter().enumerate() {
-            let fmt = if res_fmts.len() == 1 {
-                res_fmts[0]
-            } else {
-                res_fmts.get(idx).copied().unwrap_or(0)
-            };
-            let oid = cols[idx].1;
-            match c {
-                Some(s) => {
-                    let encoded: Vec<u8> = if fmt == 1 {
-                        match oid {
-                            OID_OID_I32 => s.parse::<u32>().expect("u32").to_be_bytes().to_vec(),
-                            INT4_OID_I32 => s.parse::<i32>().expect("i32").to_be_bytes().to_vec(),
-                            INT2_OID_I32 => s.parse::<i16>().expect("i16").to_be_bytes().to_vec(),
-                            BOOL_OID_I32 => vec![u8::from(*s == "t")],
-                            _ => s.as_bytes().to_vec(),
-                        }
-                    } else {
-                        s.as_bytes().to_vec()
-                    };
-                    dr.extend_from_slice(&(encoded.len() as i32).to_be_bytes());
-                    dr.extend_from_slice(&encoded);
-                }
-                None => dr.extend_from_slice(&(-1_i32).to_be_bytes()),
-            }
-        }
-        build_frame(b'D', &dr)
     }
 
     fn ext_response(batch: &ExtBatch, cols: &[(&str, i32)], rows: &[Vec<Option<&str>>]) -> Vec<u8> {
@@ -1517,7 +1419,7 @@ async fn pgoutput_connect_logical_preloads_custom_types_recursively_before_start
         }
         out.extend_from_slice(&build_frame(b'2', &[]));
         if batch.saw_desc_portal {
-            out.extend_from_slice(&row_desc_with_fmts(cols, &batch.res_fmts));
+            out.extend_from_slice(&row_description_with_fmts(cols, &batch.res_fmts));
         }
         for r in rows {
             out.extend_from_slice(&data_row_formatted(cols, &batch.res_fmts, r));
@@ -1526,39 +1428,13 @@ async fn pgoutput_connect_logical_preloads_custom_types_recursively_before_start
         if batch.saw_close {
             out.extend_from_slice(&build_frame(b'3', &[]));
         }
-        out.extend_from_slice(&build_frame(b'Z', b"I"));
+        out.extend_from_slice(&ready_for_query_frame(b'I'));
         out
     }
 
     async fn complete_startup(sock: &mut TcpStream) -> BTreeMap<String, String> {
-        let mut first8 = [0_u8; 8];
-        sock.read_exact(&mut first8).await.expect("startup hdr");
-        let mut len = u32::from_be_bytes([first8[0], first8[1], first8[2], first8[3]]) as usize;
-        let mut code = u32::from_be_bytes([first8[4], first8[5], first8[6], first8[7]]);
-        if len == 8 && code == 80_877_103 {
-            sock.write_all(b"N").await.expect("N");
-            sock.flush().await.expect("flush");
-            sock.read_exact(&mut first8).await.expect("startup2");
-            len = u32::from_be_bytes([first8[0], first8[1], first8[2], first8[3]]) as usize;
-            code = u32::from_be_bytes([first8[4], first8[5], first8[6], first8[7]]);
-        }
-        assert_eq!(code, 0x0003_0000);
-        let mut body = vec![0_u8; len - 8];
-        sock.read_exact(&mut body).await.expect("startup body");
-        let mut parts = body[..body.len() - 1].split(|&b| b == 0);
-        let mut map = BTreeMap::new();
-        while let Some(k) = parts.next() {
-            if k.is_empty() {
-                break;
-            }
-            let v = parts.next().expect("val");
-            map.insert(
-                String::from_utf8(k.to_vec()).expect("k"),
-                String::from_utf8(v.to_vec()).expect("v"),
-            );
-        }
-        let mut banner = Vec::new();
-        banner.extend_from_slice(&build_frame(b'R', &0_i32.to_be_bytes()));
+        let map = read_startup_params(sock).await;
+        let mut banner = auth_ok_frame();
         for (k, v) in [
             ("server_version", "16.4"),
             ("client_encoding", "UTF8"),
@@ -1566,13 +1442,10 @@ async fn pgoutput_connect_logical_preloads_custom_types_recursively_before_start
             ("IntervalStyle", "postgres"),
             ("TimeZone", "UTC"),
         ] {
-            let mut ps = Vec::new();
-            push_cstring(&mut ps, k);
-            push_cstring(&mut ps, v);
-            banner.extend_from_slice(&build_frame(b'S', &ps));
+            banner.extend_from_slice(&parameter_status_frame(k, v));
         }
-        banner.extend_from_slice(&build_frame(b'K', &[0, 0, 1, 1, 0, 0, 2, 2]));
-        banner.extend_from_slice(&build_frame(b'Z', b"I"));
+        banner.extend_from_slice(&backend_key_frame(0x0101, 0x0202));
+        banner.extend_from_slice(&ready_for_query_frame(b'I'));
         sock.write_all(&banner).await.expect("banner");
         sock.flush().await.expect("flush");
         map

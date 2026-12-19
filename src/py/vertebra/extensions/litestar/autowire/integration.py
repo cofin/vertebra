@@ -38,7 +38,7 @@ class AutowireBridgeIntegration:
     def on_autowire(self, context: "AutowireContext") -> None:
         """Apply Vertebra bridge behaviors to the Autowire discovery context."""
         state = getattr(context.app_config, "state", None)
-        if isinstance(state, dict) or state is not None and hasattr(state, "__setitem__"):
+        if isinstance(state, dict) or (state is not None and hasattr(state, "__setitem__")):
             state["vertebra_autowired"] = True
 
 

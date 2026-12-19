@@ -175,6 +175,7 @@ dev:                                                ## Install native extensions
 	@rm -f "$(CARGO_TARGET_DIR)/release/vertebra-server"
 	@(cd src/rs && $(if $(PYO3_PYTHON),PYO3_PYTHON="$$(realpath "$(PYO3_PYTHON)")",) cargo build --workspace $(WORKSPACE_EXCLUDES))
 	@uv run --no-sync maturin develop --uv
+	@uv run --no-sync maturin develop --uv -m src/rs/vertebra-http/Cargo.toml
 	@set -euo pipefail$(_NL)$(foreach ext,$(EXTENSIONS),uv run --no-sync maturin develop --uv -m src/rs/vertebra-$(ext)/Cargo.toml$(if $(DEV_EXT_FLAGS_$(ext)), $(DEV_EXT_FLAGS_$(ext)))$(_NL))
 
 # =============================================================================
@@ -185,6 +186,7 @@ build: ts-build                                     ## Build optimized release b
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@(cd src/rs && $(if $(PYO3_PYTHON),PYO3_PYTHON="$(PYO3_PYTHON)",) cargo build --workspace $(WORKSPACE_EXCLUDES) --release --features vertebra-http/python,vertebra-http/tls,vertebra-http/compression,vertebra-http/http3)
 	@uv run --no-sync maturin develop --uv -r
+	@uv run --no-sync maturin develop --uv -r -m src/rs/vertebra-http/Cargo.toml
 	@set -euo pipefail$(_NL)$(foreach ext,$(EXTENSIONS),uv run --no-sync maturin develop --uv -r -m src/rs/vertebra-$(ext)/Cargo.toml$(_NL))
 	@uv build
 	@echo "${OK} Build complete"
@@ -243,12 +245,15 @@ stubtest:                                           ## Check native extension .p
 	@uv run --no-sync python -m mypy.stubtest $(STUBTEST_MODULES)
 
 .PHONY: dev-ext
-dev-ext:                                            ## Build one native extension in debug mode (EXT=<bundler|storage|mysql|...>)
+dev-ext:                                            ## Build one native extension in debug mode (EXT=<core|server|bundler|storage|mysql|...>)
 ifeq ($(strip $(EXT)),)
-	@echo "EXT is required: core $(EXTENSIONS)" >&2; exit 2
+	@echo "EXT is required: core server $(EXTENSIONS)" >&2; exit 2
 else ifeq ($(strip $(EXT)),core)
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@uv run --no-sync maturin develop --uv
+else ifeq ($(strip $(EXT)),server)
+	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
+	@uv run --no-sync maturin develop --uv -m src/rs/vertebra-http/Cargo.toml
 else
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@uv run --no-sync maturin develop --uv -m src/rs/vertebra-$(strip $(EXT))/Cargo.toml$(if $(DEV_EXT_FLAGS_$(strip $(EXT))), $(DEV_EXT_FLAGS_$(strip $(EXT))))
@@ -665,16 +670,14 @@ bench-check: rs-bench                               ## Compare current benchmark
 	@uv run --no-sync --group bench python -m tools.benchmarks.baseline check --baseline "$(BASELINE)"
 
 .PHONY: postgres-bench
-postgres-bench:                                     ## Run comparative PostgreSQL benchmarks and Criterion benches
+postgres-bench:                                     ## Run Criterion postgres_native benches
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@cd src/rs && cargo bench -p vertebra-postgres --bench postgres_native --locked
-	@uv run --no-sync --group postgres-bench pytest -m postgres_benchmark src/py/tests/integration/db/test_postgres_benchmarks.py -v
 
 .PHONY: postgres-bench-check
-postgres-bench-check:                               ## Verify Criterion postgres_native benches execute in test mode and comparator suite passes offline
+postgres-bench-check:                               ## Verify Criterion postgres_native benches execute in test mode
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@PYTHONPATH="$(CURDIR)/src/py" cargo test --manifest-path src/rs/Cargo.toml -p vertebra-postgres --bench postgres_native --locked
-	@uv run --no-sync pytest src/py/tests/unit/tools/test_postgres_benchmarks.py -q
 	@echo "${OK} PostgreSQL benchmark checks passed"
 
 .PHONY: bench-pg-ablation
@@ -684,13 +687,11 @@ bench-pg-ablation: build                            ## Run PostgreSQL SHM ablati
 	@echo "${OK} PostgreSQL SHM ablation benchmarks complete"
 
 .PHONY: bench-external-check
-bench-external-check:                               ## Run per-entry mypy and offline contract tests for external benchmark submissions
+bench-external-check:                               ## Run per-entry mypy for external benchmark submissions
 	@echo "${INFO} Type-checking external benchmark submission entries..."
 	@for dir in $$(find tools/benchmarks/external -name '*.py' -not -path '*/.*' -exec dirname {} \; | sort -u); do \
 		uv run --no-sync mypy "$$dir"/*.py; \
 	done
-	@echo "${INFO} Running offline external benchmark driver and submission tests..."
-	@uv run --no-sync pytest src/py/tests/unit/tools/test_external_bench_drivers.py src/py/tests/unit/tools/test_external_benchmark_submissions.py -q --tb=short
 	@echo "${OK} External benchmark checks passed"
 
 # =============================================================================

@@ -94,25 +94,27 @@ impl SpannerTypeCode {
     }
 
     /// Parse a type name string (such as `"INT64"`, `"JSON"`, `"ARRAY"`, `"PG_JSONB"`).
-    pub fn from_type_str(s: &str) -> Self {
+    pub fn from_type_str(s: &str) -> Result<Self, SpannerError> {
         match s.trim().to_ascii_uppercase().as_str() {
-            "BOOL" | "BOOLEAN" => Self::Bool,
-            "INT64" | "INTEGER" | "BIGINT" => Self::Int64,
-            "FLOAT64" | "DOUBLE" | "DOUBLE PRECISION" => Self::Float64,
-            "FLOAT32" | "REAL" => Self::Float32,
-            "TIMESTAMP" | "TIMESTAMPTZ" => Self::Timestamp,
-            "DATE" => Self::Date,
-            "STRING" | "VARCHAR" | "TEXT" => Self::String,
-            "BYTES" | "BYTEA" => Self::Bytes,
-            "ARRAY" => Self::Array,
-            "STRUCT" => Self::Struct,
-            "NUMERIC" | "DECIMAL" | "PG_NUMERIC" => Self::Numeric,
-            "JSON" | "JSONB" | "PG_JSONB" => Self::Json,
-            "PROTO" => Self::Proto,
-            "ENUM" => Self::Enum,
-            "INTERVAL" => Self::Interval,
-            "UUID" => Self::Uuid,
-            _ => Self::String,
+            "BOOL" | "BOOLEAN" => Ok(Self::Bool),
+            "INT64" | "INTEGER" | "BIGINT" => Ok(Self::Int64),
+            "FLOAT64" | "DOUBLE" | "DOUBLE PRECISION" => Ok(Self::Float64),
+            "FLOAT32" | "REAL" => Ok(Self::Float32),
+            "TIMESTAMP" | "TIMESTAMPTZ" => Ok(Self::Timestamp),
+            "DATE" => Ok(Self::Date),
+            "STRING" | "VARCHAR" | "TEXT" => Ok(Self::String),
+            "BYTES" | "BYTEA" => Ok(Self::Bytes),
+            "ARRAY" => Ok(Self::Array),
+            "STRUCT" => Ok(Self::Struct),
+            "NUMERIC" | "DECIMAL" | "PG_NUMERIC" => Ok(Self::Numeric),
+            "JSON" | "JSONB" | "PG_JSONB" => Ok(Self::Json),
+            "PROTO" => Ok(Self::Proto),
+            "ENUM" => Ok(Self::Enum),
+            "INTERVAL" => Ok(Self::Interval),
+            "UUID" => Ok(Self::Uuid),
+            _ => Err(SpannerError::InvalidArgument(
+                "unknown or unsupported Spanner parameter type".to_string(),
+            )),
         }
     }
 
@@ -897,15 +899,27 @@ fn is_known_spanner_type_str(s: &str) -> bool {
     )
 }
 
-fn scalar_spanner_type_from_str(type_str: &str) -> SpannerType {
-    let code = SpannerTypeCode::from_type_str(type_str);
+fn scalar_spanner_type_from_str(type_str: &str) -> Result<SpannerType, SpannerError> {
+    let code = SpannerTypeCode::from_type_str(type_str)?;
+    let trimmed = type_str.trim();
     let mut ty = SpannerType::scalar(code);
-    if type_str.eq_ignore_ascii_case("PG_JSONB") {
+    if trimmed.eq_ignore_ascii_case("PG_JSONB") {
         ty.type_annotation = SpannerTypeAnnotation::PgJsonb;
-    } else if type_str.eq_ignore_ascii_case("PG_NUMERIC") {
+    } else if trimmed.eq_ignore_ascii_case("PG_NUMERIC") {
         ty.type_annotation = SpannerTypeAnnotation::PgNumeric;
     }
-    ty
+    Ok(ty)
+}
+
+fn is_explicit_descriptor_shape(val: &serde_json::Value) -> bool {
+    let Some(map) = val.as_object() else {
+        return false;
+    };
+    map.contains_key("type")
+        && (map.contains_key("value") || map.contains_key("array_type"))
+        && map
+            .keys()
+            .all(|k| matches!(k.as_str(), "name" | "type" | "value" | "array_type"))
 }
 
 fn is_typed_spanner_descriptor(val: &serde_json::Value) -> bool {
@@ -921,93 +935,118 @@ fn is_typed_spanner_descriptor(val: &serde_json::Value) -> bool {
             .all(|k| matches!(k.as_str(), "name" | "type" | "value" | "array_type"))
 }
 
-fn parse_typed_spanner_value_and_type(item: &serde_json::Value) -> (ProtobufValue, SpannerType) {
+fn parse_typed_spanner_value_and_type(
+    item: &serde_json::Value,
+) -> Result<(ProtobufValue, SpannerType), SpannerError> {
     let type_str = item
         .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("STRING");
-    let code = SpannerTypeCode::from_type_str(type_str);
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            SpannerError::InvalidArgument(
+                "Spanner parameter descriptor requires a non-empty string 'type'".to_string(),
+            )
+        })?;
+    let code = SpannerTypeCode::from_type_str(type_str)?;
     let raw_value = item.get("value").unwrap_or(&serde_json::Value::Null);
     if code == SpannerTypeCode::Array {
-        if let Some(elem_type_str) = item.get("array_type").and_then(|v| v.as_str()) {
-            let param_type = SpannerType::array(scalar_spanner_type_from_str(elem_type_str));
+        if let Some(elem_type_val) = item.get("array_type") {
+            let elem_type_str = elem_type_val
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    SpannerError::InvalidArgument(
+                        "Spanner ARRAY parameter 'array_type' must be a non-empty string"
+                            .to_string(),
+                    )
+                })?;
+            let elem_type = scalar_spanner_type_from_str(elem_type_str)?;
+            let param_type = SpannerType::array(elem_type);
             let value = json_to_protobuf_value(raw_value, &param_type);
-            (value, param_type)
+            Ok((value, param_type))
         } else if let serde_json::Value::Array(items) = raw_value {
             parse_inferred_array_value_and_type(items)
         } else {
-            let param_type = SpannerType::array(SpannerType::scalar(SpannerTypeCode::String));
-            let value = json_to_protobuf_value(raw_value, &param_type);
-            (value, param_type)
+            Err(SpannerError::InvalidArgument(
+                "Spanner ARRAY parameter requires 'array_type' when value is not an array"
+                    .to_string(),
+            ))
         }
     } else {
-        let param_type = scalar_spanner_type_from_str(type_str);
+        let param_type = scalar_spanner_type_from_str(type_str)?;
         let value = json_to_protobuf_value(raw_value, &param_type);
-        (value, param_type)
+        Ok((value, param_type))
     }
 }
 
-fn parse_typed_spanner_param(name: String, item: &serde_json::Value) -> SpannerQueryParameter {
-    let (value, param_type) = parse_typed_spanner_value_and_type(item);
-    SpannerQueryParameter {
+fn parse_typed_spanner_param(
+    name: String,
+    item: &serde_json::Value,
+) -> Result<SpannerQueryParameter, SpannerError> {
+    let (value, param_type) = parse_typed_spanner_value_and_type(item)?;
+    Ok(SpannerQueryParameter {
         name,
         value,
         param_type,
-    }
+    })
 }
 
 fn parse_inferred_array_value_and_type(
     items: &[serde_json::Value],
-) -> (ProtobufValue, SpannerType) {
+) -> Result<(ProtobufValue, SpannerType), SpannerError> {
     let mut pb_items = Vec::with_capacity(items.len());
     let mut elem_type = SpannerType::scalar(SpannerTypeCode::String);
     let mut found_typed_elem = false;
     for item in items {
-        let (pb, ty) = parse_inferred_spanner_value_and_type(item);
+        let (pb, ty) = parse_inferred_spanner_value_and_type(item)?;
         if !found_typed_elem && !item.is_null() {
             elem_type = ty;
             found_typed_elem = true;
         }
         pb_items.push(pb);
     }
-    (ProtobufValue::List(pb_items), SpannerType::array(elem_type))
+    Ok((ProtobufValue::List(pb_items), SpannerType::array(elem_type)))
 }
 
-fn parse_inferred_spanner_value_and_type(val: &serde_json::Value) -> (ProtobufValue, SpannerType) {
+fn parse_inferred_spanner_value_and_type(
+    val: &serde_json::Value,
+) -> Result<(ProtobufValue, SpannerType), SpannerError> {
     if is_typed_spanner_descriptor(val) {
         return parse_typed_spanner_value_and_type(val);
     }
     match val {
-        serde_json::Value::Null => (
+        serde_json::Value::Null => Ok((
             ProtobufValue::Null,
             SpannerType::scalar(SpannerTypeCode::String),
-        ),
-        serde_json::Value::Bool(b) => (
+        )),
+        serde_json::Value::Bool(b) => Ok((
             ProtobufValue::Bool(*b),
             SpannerType::scalar(SpannerTypeCode::Bool),
-        ),
+        )),
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                (
+                Ok((
                     ProtobufValue::String(i.to_string()),
                     SpannerType::scalar(SpannerTypeCode::Int64),
-                )
+                ))
             } else {
-                (
+                Ok((
                     ProtobufValue::Number(n.as_f64().unwrap_or(0.0)),
                     SpannerType::scalar(SpannerTypeCode::Float64),
-                )
+                ))
             }
         }
-        serde_json::Value::String(s) => (
+        serde_json::Value::String(s) => Ok((
             ProtobufValue::String(s.clone()),
             SpannerType::scalar(SpannerTypeCode::String),
-        ),
+        )),
         serde_json::Value::Array(items) => parse_inferred_array_value_and_type(items),
-        serde_json::Value::Object(_) => (
+        serde_json::Value::Object(_) => Ok((
             ProtobufValue::String(val.to_string()),
             SpannerType::scalar(SpannerTypeCode::Json),
-        ),
+        )),
     }
 }
 
@@ -1025,7 +1064,7 @@ pub fn parse_spanner_parameters_value(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                out.push(parse_typed_spanner_param(name, item));
+                out.push(parse_typed_spanner_param(name, item)?);
             }
             Ok(out)
         }
@@ -1033,7 +1072,11 @@ pub fn parse_spanner_parameters_value(
             let mut out = Vec::with_capacity(map.len());
             for (key, entry) in map {
                 let name = key.trim_start_matches(['@', '$']).to_string();
-                let (value, param_type) = parse_inferred_spanner_value_and_type(entry);
+                let (value, param_type) = if is_explicit_descriptor_shape(entry) {
+                    parse_typed_spanner_value_and_type(entry)?
+                } else {
+                    parse_inferred_spanner_value_and_type(entry)?
+                };
                 out.push(SpannerQueryParameter {
                     name,
                     value,
@@ -1105,7 +1148,10 @@ fn json_to_protobuf_value(val: &serde_json::Value, param_type: &SpannerType) -> 
                                     .get("type")
                                     .and_then(serde_json::Value::as_str)
                                     .is_some_and(|t| {
-                                        SpannerTypeCode::from_type_str(t) == SpannerTypeCode::Json
+                                        matches!(
+                                            SpannerTypeCode::from_type_str(t),
+                                            Ok(SpannerTypeCode::Json)
+                                        )
                                     }));
                         if unwrap_descriptor {
                             let elem_val = elem.get("value").unwrap_or(&serde_json::Value::Null);
@@ -1151,23 +1197,21 @@ pub fn parse_mutation_value(item: &serde_json::Value) -> Result<SpannerMutation,
             .or_else(|| item.get("all_rows"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let keys = item
-            .get("keys")
-            .and_then(|v| v.as_array())
-            .map(|rows| {
-                rows.iter()
-                    .map(|r| {
-                        if let Some(arr) = r.as_array() {
-                            arr.iter()
-                                .map(|cell| parse_inferred_spanner_value_and_type(cell).0)
-                                .collect()
-                        } else {
-                            vec![parse_inferred_spanner_value_and_type(r).0]
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let keys = match item.get("keys").and_then(|v| v.as_array()) {
+            Some(rows) => rows
+                .iter()
+                .map(|r| {
+                    if let Some(arr) = r.as_array() {
+                        arr.iter()
+                            .map(|cell| parse_inferred_spanner_value_and_type(cell).map(|(v, _)| v))
+                            .collect::<Result<Vec<_>, _>>()
+                    } else {
+                        Ok(vec![parse_inferred_spanner_value_and_type(r)?.0])
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            None => Vec::new(),
+        };
         return Ok(SpannerMutation::delete(table, keys, all));
     }
 
@@ -1180,24 +1224,19 @@ pub fn parse_mutation_value(item: &serde_json::Value) -> Result<SpannerMutation,
                 .collect()
         })
         .unwrap_or_default();
-    let values: Vec<Vec<ProtobufValue>> = item
-        .get("values")
-        .and_then(|v| v.as_array())
-        .map(|rows| {
-            rows.iter()
-                .map(|r| {
-                    r.as_array()
-                        .map(|cells| {
-                            cells
-                                .iter()
-                                .map(|cell| parse_inferred_spanner_value_and_type(cell).0)
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let values: Vec<Vec<ProtobufValue>> = match item.get("values").and_then(|v| v.as_array()) {
+        Some(rows) => rows
+            .iter()
+            .map(|r| match r.as_array() {
+                Some(cells) => cells
+                    .iter()
+                    .map(|cell| parse_inferred_spanner_value_and_type(cell).map(|(v, _)| v))
+                    .collect::<Result<Vec<_>, _>>(),
+                None => Ok(Vec::new()),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        None => Vec::new(),
+    };
 
     match op.as_str() {
         "insert" => Ok(SpannerMutation::insert(table, columns, values)),
@@ -1947,5 +1986,81 @@ mod tests {
         .expect("valid batch dml");
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].params.len(), 2);
+    }
+
+    #[test]
+    fn parse_spanner_parameters_rejects_unknown_and_invalid_type_tags() {
+        let invalid_cases = [
+            r#"[{"name": "p1", "type": "UNKNOWN_TYPE", "value": "secret-payload"}]"#,
+            r#"[{"name": "p1", "type": "", "value": null}]"#,
+            r#"[{"name": "p1", "type": 123, "value": null}]"#,
+            r#"[{"name": "p1", "value": "missing-type"}]"#,
+            r#"[{"name": "p1", "type": "ARRAY", "array_type": "BOGUS", "value": [1]}]"#,
+            r#"[{"name": "p1", "type": "ARRAY", "array_type": "", "value": null}]"#,
+            r#"[{"name": "p1", "type": "ARRAY", "value": null}]"#,
+            r#"{"p1": {"type": "UNKNOWN_TYPE", "value": "secret-payload"}}"#,
+            r#"{"p1": {"type": "", "value": null}}"#,
+            r#"{"p1": {"type": 42, "value": null}}"#,
+            r#"{"p1": {"type": "ARRAY", "array_type": "BOGUS", "value": [1]}}"#,
+            r#"{"p1": {"type": "ARRAY", "value": null}}"#,
+        ];
+
+        for raw in invalid_cases {
+            let err = parse_spanner_parameters_json(Some(raw))
+                .expect_err(&format!("expected InvalidArgument for {raw}"));
+            assert!(
+                matches!(err, SpannerError::InvalidArgument(_)),
+                "expected InvalidArgument for {raw}, got {err:?}"
+            );
+            assert!(
+                !err.to_string().contains("secret-payload"),
+                "error message must never echo payloads"
+            );
+        }
+
+        let valid_raw = r#"{
+            "json_with_type": {"type": "JSON", "value": {"type": "click_event", "value": 42}},
+            "nullable_known": {"type": "INT64", "value": null},
+            "alias_pg_jsonb": {"type": "PG_JSONB", "value": {"ok": true}},
+            "inferred_str": "hello"
+        }"#;
+        let params = parse_spanner_parameters_json(Some(valid_raw)).expect("valid params");
+        let by_name: HashMap<String, SpannerQueryParameter> =
+            params.into_iter().map(|p| (p.name.clone(), p)).collect();
+        assert_eq!(
+            by_name["json_with_type"].param_type.code,
+            SpannerTypeCode::Json
+        );
+        assert_eq!(
+            by_name["json_with_type"].value,
+            ProtobufValue::String(r#"{"type":"click_event","value":42}"#.to_string())
+        );
+        assert_eq!(
+            by_name["nullable_known"].param_type.code,
+            SpannerTypeCode::Int64
+        );
+        assert_eq!(by_name["nullable_known"].value, ProtobufValue::Null);
+        assert_eq!(
+            by_name["alias_pg_jsonb"].param_type.code,
+            SpannerTypeCode::Json
+        );
+        assert_eq!(
+            by_name["alias_pg_jsonb"].param_type.type_annotation,
+            SpannerTypeAnnotation::PgJsonb
+        );
+        assert_eq!(
+            by_name["inferred_str"].param_type.code,
+            SpannerTypeCode::String
+        );
+        assert_eq!(
+            by_name["inferred_str"].value,
+            ProtobufValue::String("hello".to_string())
+        );
+
+        let mut_err = parse_mutations_json(
+            r#"[{"op": "insert", "table": "t", "columns": ["a"], "values": [[{"type": "ARRAY", "array_type": "NOPE", "value": [1]}]]}]"#,
+        )
+        .expect_err("invalid array_type in mutation must fail");
+        assert!(matches!(mut_err, SpannerError::InvalidArgument(_)));
     }
 }

@@ -1,7 +1,7 @@
 """Capture native responses and streaming frames for in-process tests."""
 
 from collections.abc import Coroutine
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 
 import msgspec
 
@@ -10,9 +10,6 @@ from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
 from vertebra.server.dispatch.handlers import HandlerSpec
 from vertebra.server.responses import _apply_content_type, _to_str_header_pairs
 from vertebra.testing._ingress import SOCKET_QUEUE_DEPTH, IngressRealtimeApp
-
-if TYPE_CHECKING:
-    pass
 
 __all__ = (
     "_CapturedDirectResult",

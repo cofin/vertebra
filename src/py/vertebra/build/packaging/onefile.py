@@ -224,7 +224,7 @@ class OnefileBuilder:
         """
         writer = _DigestWriter(sink)
         if self.compression == "zstd":
-            zstd = ensure_module("zstandard", package="zstandard", extra="zstandard")
+            zstd = ensure_module("zstandard", package="zstandard")
             counter = _ByteCounter()
             self._write_tar(counter, dereference=dereference)
             writer.write(b"ZSTD")

@@ -678,7 +678,7 @@ def test_sync_arrow_stream_mid_execute_close_cancels_retains_cursor_and_recovers
             pool.close()
 
 
-@pytest.mark.parametrize("failure_mode", ("columns_mismatch", "oversized_row"))
+@pytest.mark.parametrize("failure_mode", ["columns_mismatch", "oversized_row"])
 def test_sync_arrow_stream_columns_mismatch_and_oversized_row_rollback_and_recover(
     failure_mode: str,
 ) -> None:
@@ -1287,7 +1287,7 @@ def test_async_arrow_stream_aclose_lifecycle_mid_execute_8mib_and_ambient_savepo
     assert astate.events.count("Q:COMMIT") == 1
 
 
-@pytest.mark.parametrize("failure_mode", ("columns_mismatch", "oversized_row"))
+@pytest.mark.parametrize("failure_mode", ["columns_mismatch", "oversized_row"])
 def test_async_arrow_stream_columns_mismatch_and_oversized_row_recover_pool(
     failure_mode: str,
 ) -> None:
@@ -1337,7 +1337,7 @@ def test_async_arrow_stream_columns_mismatch_and_oversized_row_recover_pool(
 
 @pytest.mark.parametrize(
     "cancel_stage",
-    ("open_bind", "execute_in_flight", "queued_task_cancel", "queued_future_drop"),
+    ["open_bind", "execute_in_flight", "queued_task_cancel", "queued_future_drop"],
 )
 def test_async_arrow_stream_cancellation_open_execute_and_queued_drainer_zero_shm_leak(
     cancel_stage: str,
@@ -2515,8 +2515,8 @@ def test_native_arrow_cursor_c_stream_errors() -> None:
         corrupt_cursor.release()
 
 
-@pytest.mark.parametrize("tz_name", ("UTC", "America/New_York", "+05:30"))
-@pytest.mark.parametrize("batch_mode", ("all_null", "empty_and_data"))
+@pytest.mark.parametrize("tz_name", ["UTC", "America/New_York", "+05:30"])
+@pytest.mark.parametrize("batch_mode", ["all_null", "empty_and_data"])
 def test_arrow_cursor_timezone_decimal_u32_and_large_view_schema_roundtrip(
     tz_name: str,
     batch_mode: str,

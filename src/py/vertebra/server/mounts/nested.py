@@ -29,6 +29,7 @@ from vertebra.server.dispatch.exceptions import (
     apply_before_send_async,
     apply_direct_before_send_async,
     handle_exception_async,
+    prepare_response_coercer,
 )
 from vertebra.server.dispatch.handlers import _coerce_middleware_response, compile_handler_table
 from vertebra.server.mounts.middleware import (
@@ -134,7 +135,9 @@ class MountedAppRunner:
         self._pipeline: NextHandler = (
             compile_middleware_chain(middlewares, self._dispatch_endpoint) if middlewares else self._dispatch_endpoint
         )
-        self._coercer = functools.partial(_coerce_middleware_response, type_encoders=context.type_encoders)
+        self._coercer = prepare_response_coercer(
+            functools.partial(_coerce_middleware_response, type_encoders=context.type_encoders)
+        )
         self._outer: NextHandler = (
             compile_middleware_chain(parent_middlewares, self.handle) if parent_middlewares else self.handle
         )

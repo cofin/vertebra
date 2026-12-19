@@ -349,7 +349,7 @@ def test_configured_upstream_and_native_mcp_paths_preserve_catalog_and_dispatch(
 
     def guard(connection: Any, route_handler: Any) -> None:
         if connection.headers.get("x-tool-access") != "granted":
-            raise NotAuthorizedException()
+            raise NotAuthorizedException
 
     @get(
         "/orders",
@@ -527,7 +527,7 @@ def test_explicit_litestar_a2a_mount_accepts_sdk_handler_and_keeps_guards(monkey
 
     def guard(connection: Any, route_handler: Any) -> None:
         if connection.headers.get("x-a2a-access") != "granted":
-            raise NotAuthorizedException()
+            raise NotAuthorizedException
 
     service = A2AService(A2AConfig(enable_push_notifications=False))
     mount = LitestarA2AMount(

@@ -1015,7 +1015,7 @@ def _parse_sts_credentials_xml(raw_xml: bytes, *, action_label: str) -> _Resolve
         msg = "AWS STS XML response must not contain DTD or ENTITY declarations"
         raise ImproperConfigurationError(msg)
     try:
-        root = ET.fromstring(raw_xml)
+        root = ET.fromstring(raw_xml)  # noqa: S314
     except ET.ParseError as exc:
         msg = f"Malformed AWS STS {action_label} XML response"
         raise ImproperConfigurationError(msg) from exc
@@ -1289,7 +1289,7 @@ def _fetch_aws_sso_credentials(
         )
         raise ImproperConfigurationError(msg)
 
-    cache_digest = hashlib.sha1(cache_key_input.encode("utf-8")).hexdigest()
+    cache_digest = hashlib.sha1(cache_key_input.encode("utf-8"), usedforsecurity=False).hexdigest()
     cache_path = Path("~/.aws/sso/cache").expanduser() / f"{cache_digest}.json"
     try:
         cache_bytes = cache_path.read_bytes()

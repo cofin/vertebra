@@ -783,7 +783,7 @@ def _decode_cached_value(raw: bytes, serializer: CacheSerializer = "msgpack") ->
         if serializer != "pickle":
             msg = "Refusing to deserialize pickle payload when cache serializer is not set to 'pickle'."
             raise ValueError(msg)
-        return pickle.loads(raw[len(_PICKLE_PREFIX) :])
+        return pickle.loads(raw[len(_PICKLE_PREFIX) :])  # noqa: S301
     return int(raw.decode("ascii"))
 
 
@@ -801,7 +801,7 @@ def _decode_simple_value(raw: Any, serializer: CacheSerializer) -> Any:
         return decode_json(payload)
     if serializer == "msgpack":
         return decode_msgpack(payload)
-    return pickle.loads(payload)
+    return pickle.loads(payload)  # noqa: S301
 
 
 def _flatten_keys(keys: "tuple[Iterable[str] | str, ...]") -> list[str]:

@@ -263,7 +263,7 @@ async def test_chat_stream_failure_never_dispatches_a_buffered_tool(failure: str
 
 
 @pytest.mark.parametrize(
-    "profile,endpoint",
+    ("profile", "endpoint"),
     [
         ("groq", "https://api.groq.com/openai/v1/chat/completions"),
         ("deepseek", "https://api.deepseek.com/chat/completions"),
@@ -302,7 +302,7 @@ async def test_compatible_profiles_use_provider_endpoint(profile: ChatProfile, e
 
 
 @pytest.mark.parametrize(
-    "profile,reasoning_deltas,history_field,replayed",
+    ("profile", "reasoning_deltas", "history_field", "replayed"),
     [
         ("deepseek", [{"reasoning_content": "th"}, {"reasoning_content": "ink"}], "reasoning_content", "think"),
         (
@@ -1140,3 +1140,97 @@ async def test_ollama_rejects_non_image_binary_and_file_uri_parts(
             _ = [
                 event async for event in provider.stream_chat((AgentMessage(role="user", content=(bad_part,)),), (), "")
             ]
+
+
+async def test_t03_chat_keyless_local_hosted_keys_limits_and_tool_call_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep local chat endpoints keyless, require keys for hosted origins, forward limits, and validate tool IDs."""
+
+    class _FakeSummary:
+        usage = (1, 1, 0, 0, None)
+        cost_usd = None
+        complete = True
+        finish_reason = "stop"
+        response_model = "m"
+        tool_calls: list[Any] = []
+        replay = None
+        continuation_token = None
+
+    class _FakeBatch:
+        deltas = [("delta", "ok")]
+        first = True
+        summary = _FakeSummary()
+
+    class _FakeStream:
+        async def next_batch(self) -> _FakeBatch:
+            return _FakeBatch()
+
+        def close(self) -> None:
+            pass
+
+    class _CapturingClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def provider_stream(self, url: str, **kwargs: Any) -> _FakeStream:
+            self.calls.append({"url": url, **kwargs})
+            return _FakeStream()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setenv("OPENAI_API_KEY", "env-hosted-key")
+    local_client = _CapturingClient()
+    async with OpenAICompatibleProvider(
+        "local-model",
+        profile="openai",
+        base_url="http://127.0.0.1:8000/v1",
+        client=local_client,  # type: ignore[arg-type]
+        max_frame_bytes=4096,
+        max_buffered_bytes=8192,
+        timeout_s=4.0,
+        max_hops=5,
+    ) as local_provider:
+        assert local_provider.api_key is None
+        _ = [b async for b in local_provider.stream_chat_batches((AgentMessage(role="user", content="hi"),), (), "")]
+        assert "Authorization" not in local_client.calls[0]["headers"]
+        assert local_client.calls[0]["max_frame_bytes"] == 4096
+        assert local_client.calls[0]["max_buffered_bytes"] == 8192
+        assert local_client.calls[0]["timeout_s"] == 4.0
+
+        with pytest.raises(ValueError, match="tool_call_id"):
+            _ = [
+                b
+                async for b in local_provider.stream_chat_batches(
+                    (AgentMessage(role="tool", tool_call_id="   ", content="x"),), (), ""
+                )
+            ]
+        assert len(local_client.calls) == 1
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    hosted_client = _CapturingClient()
+    hosted = OpenAICompatibleProvider(
+        "gpt-4o",
+        profile="openai",
+        base_url="https://api.openai.com:443/v1",
+        client=hosted_client,  # type: ignore[arg-type]
+    )
+    with pytest.raises(ValueError, match="API key"):
+        _ = [b async for b in hosted.stream_chat_batches((AgentMessage(role="user", content="hi"),), (), "")]
+    assert hosted_client.calls == []
+
+    or_client = _CapturingClient()
+    openrouter = OpenRouterProvider(
+        "openai/gpt-4o",
+        api_key="or-key",
+        client=or_client,  # type: ignore[arg-type]
+        max_frame_bytes=2048,
+        max_buffered_bytes=4096,
+        timeout_s=2.0,
+        max_hops=3,
+    )
+    assert openrouter._transport.max_hops == 3
+    _ = [b async for b in openrouter.stream_chat_batches((AgentMessage(role="user", content="hi"),), (), "")]
+    assert or_client.calls[0]["headers"]["Authorization"] == "Bearer or-key"
+    assert or_client.calls[0]["max_frame_bytes"] == 2048

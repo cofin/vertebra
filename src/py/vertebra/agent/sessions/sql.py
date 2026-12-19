@@ -1,7 +1,9 @@
 """SQLSpec and SQLAlchemy async agent session store implementations."""
 
+import functools
 import inspect
 import logging
+import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
@@ -37,6 +39,28 @@ _SQL_APP_OWNER = ""
 _SQL_APP_SESSION_ID = "__scope__:app"
 _SQL_USER_SESSION_ID = "__scope__:user"
 _logger = logging.getLogger(__name__)
+
+
+@functools.lru_cache(maxsize=1)
+def _sql_integrity_error_types() -> tuple[type[Exception], ...]:
+    types: list[type[Exception]] = [sqlite3.IntegrityError]
+    vertebra_mod = import_optional("vertebra._vertebra")
+    if vertebra_mod is not None:
+        cls = getattr(vertebra_mod, "IntegrityError", None)
+        if isinstance(cls, type) and issubclass(cls, Exception):
+            types.append(cls)
+    sqlspec_exc = import_optional("sqlspec.exceptions")
+    if sqlspec_exc is not None:
+        for attr in ("IntegrityError", "UniqueViolationError"):
+            cls = getattr(sqlspec_exc, attr, None)
+            if isinstance(cls, type) and issubclass(cls, Exception):
+                types.append(cls)
+    sqlalchemy_exc = import_optional("sqlalchemy.exc")
+    if sqlalchemy_exc is not None:
+        cls = getattr(sqlalchemy_exc, "IntegrityError", None)
+        if isinstance(cls, type) and issubclass(cls, Exception):
+            types.append(cls)
+    return tuple(dict.fromkeys(types))
 
 
 class SQLSpecSessionStore:
@@ -220,14 +244,16 @@ class SQLSpecSessionStore:
                 try:
                     await self.driver.execute(insert_query, insert_params)
                 except Exception as exc:
-                    _logger.debug("SQLSpec session insert failed; checking concurrent row", exc_info=True)
+                    if not isinstance(exc, _sql_integrity_error_types()):
+                        raise
+                    _logger.debug("SQLSpec session insert hit integrity conflict; checking concurrent row")
                     after_row = await self.driver.select_one_or_none(
                         select_query,
                         {"owner": owner, "session_id": session_id},
                     )
                     after_raw = after_row.get("messages") if after_row is not None else None
                     if after_raw is None:
-                        raise exc
+                        raise
                     if expected_revision is not None:
                         actual_rev = decode_envelope(after_raw)[1]
                         raise SessionRevisionConflictError(owner, session_id, expected_revision, actual_rev) from exc
@@ -496,7 +522,7 @@ class AlchemySessionStore:
                         after_row = after_res.fetchone()
                         after_raw = after_row[0] if after_row is not None else None
                         if after_raw is None:
-                            raise exc
+                            raise
                         if expected_revision is not None:
                             actual_rev = decode_envelope(after_raw)[1]
                             raise SessionRevisionConflictError(

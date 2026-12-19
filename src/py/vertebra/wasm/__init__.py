@@ -236,7 +236,7 @@ class WASMPluginHost:
             return
 
         if _wasmtime is None:
-            raise MissingDependencyError("wasmtime", extra="wasmtime")
+            raise MissingDependencyError("wasmtime")
 
         is_component = WASMModuleConfig.is_component(raw)
         _validate_policy_support(policy, exports_mode=False, is_component=is_component)
@@ -666,7 +666,7 @@ class WASMPluginHost:
     def _build_wasi_config(self, module_name: str, policy: WASMSandboxPolicy) -> Any:
         """Build an isolated ``WasiConfig`` populated solely from ``policy``."""
         if _wasmtime is None:
-            raise MissingDependencyError("wasmtime", extra="wasmtime")
+            raise MissingDependencyError("wasmtime")
         wasi_cfg = _wasmtime.WasiConfig()
         if policy.allow_network and _has_runtime_attr(wasi_cfg, "inherit_network"):
             wasi_cfg.inherit_network(True)

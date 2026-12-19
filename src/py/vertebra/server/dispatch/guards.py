@@ -188,6 +188,7 @@ def _resolve_guard_principal(arg: _GuardArg, guard: Callable[..., Any], sec_ctx:
     if arg.has_default:
         return arg.default
     _raise_guard_rejected(guard)
+    return None
 
 
 def _resolve_guard_di_default_or_sentinel(
@@ -278,7 +279,7 @@ def _enforce_guards_sync(
                         if resolved is _UNRESOLVED_GUARD_ARG and seed_ctx is not None
                         else resolved
                     )
-                elif kind == "security_context" or kind == "principal":
+                elif kind in {"security_context", "principal"}:
                     if sec_ctx is None:
                         sec_ctx = _resolve_security_context_sync(seed_ctx)
                     call_args.append(
@@ -342,7 +343,7 @@ async def _enforce_guards_async(
                         if resolved is _UNRESOLVED_GUARD_ARG and seed_ctx is not None
                         else resolved
                     )
-                elif kind == "security_context" or kind == "principal":
+                elif kind in {"security_context", "principal"}:
                     if sec_ctx is None:
                         sec_ctx = await _resolve_security_context_async(seed_ctx)
                     call_args.append(

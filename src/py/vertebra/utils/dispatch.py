@@ -32,10 +32,7 @@ class TypeDispatcher[T]:
         """Register multiple ``(target_type, handler)`` pairs and invalidate cached MRO lookups."""
         pairs = list(mappings)
         with self._lock:
-            updated_exact = dict(self._exact_map)
-            for target_type, handler in pairs:
-                updated_exact[target_type] = handler
-            self._exact_map = updated_exact
+            self._exact_map = {**self._exact_map, **dict(pairs)}
             self._cache = {}
 
     def get(self, obj_or_type: Any) -> T | None:

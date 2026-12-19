@@ -4,7 +4,6 @@
 //! reclamation, and optimistic seqlock-guarded statement plan caching.
 
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::layout::CacheLine;
 use crate::platform::WaitWord;
@@ -110,6 +109,8 @@ pub const DIALECT_TAG_DUCKDB: u16 = 6;
 pub const DIALECT_TAG_BIGQUERY: u16 = 7;
 pub const DIALECT_TAG_SPANNER: u16 = 8;
 pub const DIALECT_TAG_SPANGRES: u16 = 9;
+pub const DIALECT_TAG_DB2: u16 = 15;
+pub const DIALECT_TAG_SYBASE: u16 = 16;
 
 /// Compute a deterministic unseeded XXH3-64 digest across processes.
 #[inline]
@@ -270,10 +271,35 @@ fn next_lease_region_id() -> u64 {
 
 #[inline]
 pub fn monotonic_now_ns() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid mutable `libc::timespec` passed to `clock_gettime`.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+            return (ts.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec as u64);
+        }
+        0
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: `GetTickCount64` takes no arguments and returns monotonic ms since boot.
+        unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+            .saturating_mul(1_000_000)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use std::sync::OnceLock;
+        use std::time::Instant;
+        static ORIGIN: OnceLock<Instant> = OnceLock::new();
+        let origin = ORIGIN.get_or_init(Instant::now);
+        origin.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+    }
 }
 
 #[repr(C)]
@@ -410,4 +436,23 @@ pub struct LeaseTableStats {
     pub quarantined: u32,
     pub total_quarantined: u64,
     pub total_disposed: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dialect_tags_db2_and_sybase_centralized() {
+        assert_eq!(DIALECT_TAG_DB2, 15);
+        assert_eq!(DIALECT_TAG_SYBASE, 16);
+    }
+
+    #[test]
+    fn monotonic_now_ns_is_non_decreasing() {
+        let t1 = monotonic_now_ns();
+        let t2 = monotonic_now_ns();
+        assert!(t1 > 0);
+        assert!(t2 >= t1);
+    }
 }

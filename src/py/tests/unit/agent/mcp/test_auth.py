@@ -70,7 +70,7 @@ class _Transport:
         timeout_s: float | None = None,
     ) -> HttpResponse:
         pairs = headers.items() if isinstance(headers, Mapping) else (headers or ())
-        captured = _CaseInsensitive({name: value for name, value in pairs})
+        captured = _CaseInsensitive(dict(pairs))
         return self._handler(_Request(method, url, captured, bytes(body) if body is not None else b""))
 
     async def __aenter__(self) -> Self:

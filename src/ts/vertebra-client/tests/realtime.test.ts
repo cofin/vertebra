@@ -852,10 +852,10 @@ describe("SseClient & WebSocketClient", () => {
       client.close();
     });
 
-    it("replaces a binary socket that stays silent for ten minutes", async () => {
+    it("replaces a binary socket that stays silent past heartbeat timeout", async () => {
       const { client, onConnectionChange } = openBinaryClient();
 
-      await vi.advanceTimersByTimeAsync(600_000);
+      await vi.advanceTimersByTimeAsync(47_000);
 
       expect(client.isConnected()).toBe(false);
       expect(MockWebSocket.instances).toHaveLength(2);

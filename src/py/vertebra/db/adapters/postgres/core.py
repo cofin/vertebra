@@ -63,7 +63,7 @@ class PostgreSQLCore:
 
     @staticmethod
     def strip_jsonb_header(payload: Buffer) -> memoryview:
-        """Strip the 1-byte PostgreSQL binary JSONB version prefix (`\\x01`) with zero copy."""
+        r"""Strip the 1-byte PostgreSQL binary JSONB version prefix (`\\x01`) with zero copy."""
         view = memoryview(payload).cast("B")
         if len(view) == 0:
             msg = "Empty PostgreSQL binary JSONB payload"
@@ -75,7 +75,7 @@ class PostgreSQLCore:
 
     @staticmethod
     def encode_jsonb(value: Any) -> bytes:
-        """Encode a Python value or UTF-8 JSON buffer with the 1-byte PostgreSQL `\\x01` JSONB header."""
+        r"""Encode a Python value or UTF-8 JSON buffer with the 1-byte PostgreSQL `\\x01` JSONB header."""
         raw_arg = (
             bytes(value)
             if isinstance(value, (bytes, bytearray, memoryview))

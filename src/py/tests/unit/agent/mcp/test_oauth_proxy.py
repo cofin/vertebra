@@ -614,15 +614,18 @@ async def test_confidential_dcr_client_secret_verification_and_jwt_signing(monke
     def _missing_jwt(module_name: str, **kwargs: Any) -> Any:
         assert module_name == "jwt"
         assert kwargs.get("package") == "pyjwt"
-        assert kwargs.get("extra") == "oauth"
-        raise MissingDependencyError(kwargs.get("package") or module_name, extra=kwargs.get("extra"))
+        assert kwargs.get("install_package") == "pyjwt[crypto]"
+        raise MissingDependencyError(
+            kwargs.get("package") or module_name,
+            install_package=kwargs.get("install_package"),
+        )
 
     monkeypatch.setattr(oauth_proxy_mod, "ensure_module", _missing_jwt)
     with pytest.raises(MissingDependencyError) as missing_exc:
         proxy.verify_token(jwt_token)
     assert missing_exc.value.package == "pyjwt"
-    assert missing_exc.value.install_package == "vertebra-core[oauth]"
-    assert "vertebra-core[oauth]" in missing_exc.value.hint
+    assert missing_exc.value.install_package == "pyjwt[crypto]"
+    assert "pyjwt[crypto]" in missing_exc.value.hint
 
 
 async def test_cimd_client_metadata_fetch_validation_and_caching() -> None:

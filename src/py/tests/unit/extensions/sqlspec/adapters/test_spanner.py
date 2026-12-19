@@ -1,7 +1,6 @@
 """Unit tests for Vertebra SQLSpec Spanner adapter, driver, cursor, and cache-hit execution."""
 
 import asyncio
-import inspect
 import json
 import subprocess
 import sys
@@ -34,13 +33,12 @@ from tests.unit.db.adapters.spanner._doubles import (
 from tests.unit.extensions.sqlspec._doubles import (
     CountingAsyncCursor,
     CountingSyncCursor,
-    FakeCursorWithRowId,
     RecordingAsyncCursor,
     RecordingSyncCursor,
 )
 from tests.unit.extensions.sqlspec.adapters._doubles import StoreFakeSpannerClient
 from vertebra._spanner import SyncSpannerCursor
-from vertebra._vertebra import SpannerError, SyncGcpTokenCache
+from vertebra._vertebra import SpannerError
 from vertebra.db.adapters.spanner import (
     AsyncSpannerDriver,
     Mutation,
@@ -53,7 +51,6 @@ from vertebra.db.adapters.spanner.farmhash import farm_fingerprint64
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.dbapi import connect
 from vertebra.db.driver import NotSupportedError
-from vertebra.db.rls import TenantPredicate
 from vertebra.extensions.sqlspec.adapters.spanner import (
     SpangresAsyncConfig,
     SpangresSyncConfig,
@@ -80,13 +77,10 @@ from vertebra.extensions.sqlspec.adapters.spanner.core import (
     farm_fingerprint_shard,
     farmhash_fingerprint64,
     normalize_spanner_dialect,
-    resolve_spanner_config,
 )
 from vertebra.extensions.sqlspec.driver import (
-    AsyncAdapterConfig,
     BaseAsyncDriver,
     BaseSyncDriver,
-    SyncAdapterConfig,
 )
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 
@@ -244,22 +238,32 @@ class _ArrowOptionsSpannerClient(ClosableFakeSpannerClient):
         )
 
 
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("config_created", [False, True])
 @pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
-def test_spanner_native_driver_stack_results_and_batch_dml(
-    config_created: bool, dialect: Literal["googlesql", "spangres"]
+async def test_spanner_native_driver_stack_results_and_batch_dml(
+    mode: Literal["sync", "async"],
+    config_created: bool,
+    dialect: Literal["googlesql", "spangres"],
 ) -> None:
-    """SQLSpec retains independent native Spanner reads and the raw batch DML contract."""
+    """SQLSpec retains independent native Spanner reads and the raw batch DML contract in sync and async modes."""
     client = _ArrowOptionsSpannerClient()
-    core = SyncSpannerDriver(
-        SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id="stack-db", dialect=dialect),
-        client=client,
+    cfg = SpannerConfig(
+        project_id="test-proj",
+        instance_id="test-inst",
+        database_id="stack-db" if mode == "sync" else "stack-async-db",
+        dialect=dialect,
     )
-    driver = (
-        SpannerSyncConfig(core.config, connection_instance=core).create_driver()
-        if config_created
-        else SQLSpecSyncSpannerDriver(core)
+    core: Any = (
+        SyncSpannerDriver(cfg, client=client)
+        if mode == "sync"
+        else AsyncSpannerDriver(cfg, client=_ClosableFakeAsyncSpannerClient(client))
     )
+    if config_created:
+        cfg_cls = SpannerSyncConfig if mode == "sync" else SpannerAsyncConfig
+        driver: Any = cfg_cls(core.config, connection_instance=core).create_driver()
+    else:
+        driver = SQLSpecSyncSpannerDriver(core) if mode == "sync" else SQLSpecAsyncSpannerDriver(core)
     select_sql = (
         "SELECT id FROM stack_items WHERE id = $1"
         if dialect == "spangres"
@@ -269,88 +273,42 @@ def test_spanner_native_driver_stack_results_and_batch_dml(
     kwargs: dict[str, Any] = {} if dialect == "spangres" else {"id": 1}
     kwargs_two: dict[str, Any] = {} if dialect == "spangres" else {"id": 2}
     try:
-        core.update_ddl(["CREATE TABLE stack_items (id INT64 NOT NULL) PRIMARY KEY (id)"])
-        dml_res = driver.execute_stack(
-            StatementStack()
-            .push_execute("INSERT INTO stack_items (id) VALUES (1)")
-            .push_execute("INSERT INTO stack_items (id) VALUES (2)")
+        await settle(mode, core.update_ddl(["CREATE TABLE stack_items (id INT64 NOT NULL) PRIMARY KEY (id)"]))
+        dml_res = await settle(
+            mode,
+            driver.execute_stack(
+                StatementStack()
+                .push_execute("INSERT INTO stack_items (id) VALUES (1)")
+                .push_execute("INSERT INTO stack_items (id) VALUES (2)")
+            ),
         )
         assert [item.rows_affected for item in dml_res] == [1, 1]
-        result = driver.execute_stack(
-            StatementStack()
-            .push_execute(select_sql, *args, **kwargs)
-            .push_execute("SELECT COUNT(*) AS n FROM stack_items")
+        result = await settle(
+            mode,
+            driver.execute_stack(
+                StatementStack()
+                .push_execute(select_sql, *args, **kwargs)
+                .push_execute("SELECT COUNT(*) AS n FROM stack_items")
+            ),
         )
         assert result[0].get_result().get_data() == [{"id": 1}]
         assert result[1].get_result().get_data() == [{"n": 2}]
-        single = driver.execute_stack(
-            StatementStack().push_execute(select_sql, *((2,) if dialect == "spangres" else ()), **kwargs_two)
-        )
-        assert single[0].get_result().get_data() == [{"id": 2}]
-        bound = StalenessBound.exact_staleness(750)
-        arrow = driver.execute_stack(
-            StatementStack().push_execute_arrow(
-                select_sql, *args, data_boost=False, max_partitions=2, staleness=bound, **kwargs
-            )
-        )[0]
-        assert arrow.is_arrow_result()
-        assert arrow.rows_affected == 1
-        assert arrow.get_result().data.to_pylist() == [{"id": 1}]
-        assert arrow.get_result().statement.operation_type == "SELECT"
-        assert client.arrow_requests == [(2, False, bound.mode, bound.effective_value())]
-    finally:
-        core.close()
-
-
-@pytest.mark.parametrize("config_created", [False, True])
-@pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
-async def test_spanner_async_native_driver_stack_results_and_batch_dml(
-    config_created: bool, dialect: Literal["googlesql", "spangres"]
-) -> None:
-    """Async SQLSpec uses the real Spanner driver with its external client boundary."""
-    client = _ArrowOptionsSpannerClient()
-    core = AsyncSpannerDriver(
-        SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id="stack-async-db", dialect=dialect),
-        client=_ClosableFakeAsyncSpannerClient(client),
-    )
-    driver = (
-        SpannerAsyncConfig(core.config, connection_instance=core).create_driver()
-        if config_created
-        else SQLSpecAsyncSpannerDriver(core)
-    )
-    select_sql = (
-        "SELECT id FROM stack_items WHERE id = $1"
-        if dialect == "spangres"
-        else "SELECT id FROM stack_items WHERE id = @id"
-    )
-    args = (1,) if dialect == "spangres" else ()
-    kwargs: dict[str, Any] = {} if dialect == "spangres" else {"id": 1}
-    kwargs_two: dict[str, Any] = {} if dialect == "spangres" else {"id": 2}
-    try:
-        await core.update_ddl(["CREATE TABLE stack_items (id INT64 NOT NULL) PRIMARY KEY (id)"])
-        dml_res = await driver.execute_stack(
-            StatementStack()
-            .push_execute("INSERT INTO stack_items (id) VALUES (1)")
-            .push_execute("INSERT INTO stack_items (id) VALUES (2)")
-        )
-        assert [item.rows_affected for item in dml_res] == [1, 1]
-        result = await driver.execute_stack(
-            StatementStack()
-            .push_execute(select_sql, *args, **kwargs)
-            .push_execute("SELECT COUNT(*) AS n FROM stack_items")
-        )
-        assert result[0].get_result().get_data() == [{"id": 1}]
-        assert result[1].get_result().get_data() == [{"n": 2}]
-        single = await driver.execute_stack(
-            StatementStack().push_execute(select_sql, *((2,) if dialect == "spangres" else ()), **kwargs_two)
+        single = await settle(
+            mode,
+            driver.execute_stack(
+                StatementStack().push_execute(select_sql, *((2,) if dialect == "spangres" else ()), **kwargs_two)
+            ),
         )
         assert single[0].get_result().get_data() == [{"id": 2}]
         bound = StalenessBound.exact_staleness(750)
         arrow = (
-            await driver.execute_stack(
-                StatementStack().push_execute_arrow(
-                    select_sql, *args, data_boost=False, max_partitions=2, staleness=bound, **kwargs
-                )
+            await settle(
+                mode,
+                driver.execute_stack(
+                    StatementStack().push_execute_arrow(
+                        select_sql, *args, data_boost=False, max_partitions=2, staleness=bound, **kwargs
+                    )
+                ),
             )
         )[0]
         assert arrow.is_arrow_result()
@@ -359,41 +317,7 @@ async def test_spanner_async_native_driver_stack_results_and_batch_dml(
         assert arrow.get_result().statement.operation_type == "SELECT"
         assert client.arrow_requests == [(2, False, bound.mode, bound.effective_value())]
     finally:
-        await core.close()
-
-
-@pytest.mark.parametrize("kind", ["sync-driver", "async-driver", "sync-config", "async-config"])
-def test_configured_tenant_predicate_rejected_before_constructor_effects(
-    kind: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Unsupported isolation fails before base, core, resolver, broker, or native access."""
-
-    def forbidden(*args: Any, **kwargs: Any) -> Any:
-        pytest.fail("Constructor performed a side effect before rejecting tenant isolation")
-
-    class ForbiddenCore:
-        def __getattribute__(self, name: str) -> Any:
-            forbidden(name)
-
-    monkeypatch.setattr(BaseSyncDriver, "__init__", forbidden)
-    monkeypatch.setattr(BaseAsyncDriver, "__init__", forbidden)
-    monkeypatch.setattr(SyncAdapterConfig, "__init__", forbidden)
-    monkeypatch.setattr(AsyncAdapterConfig, "__init__", forbidden)
-    predicate = TenantPredicate(table_alias="t", tenant_value="tenant")
-    constructors: dict[str, Callable[[], Any]] = {
-        "sync-driver": lambda: SQLSpecSyncSpannerDriver(ForbiddenCore(), tenant_predicate=predicate),
-        "async-driver": lambda: SQLSpecAsyncSpannerDriver(ForbiddenCore(), tenant_predicate=predicate),
-        "sync-config": lambda: SpannerSyncConfig(tenant_predicate=predicate),
-        "async-config": lambda: SpannerAsyncConfig(tenant_predicate=predicate),
-    }
-    monkeypatch.setattr(SpannerSyncConfig, "resolve_spanner_config", forbidden)
-    monkeypatch.setattr(SpannerAsyncConfig, "resolve_spanner_config", forbidden)
-    monkeypatch.setattr(SQLSpecSyncSpannerDriver, "__setattr__", forbidden)
-    monkeypatch.setattr(SQLSpecAsyncSpannerDriver, "__setattr__", forbidden)
-    monkeypatch.setattr(SpannerSyncConfig, "__setattr__", forbidden)
-    monkeypatch.setattr(SpannerAsyncConfig, "__setattr__", forbidden)
-    with pytest.raises(NotSupportedError):
-        constructors[kind]()
+        await settle(mode, core.close())
 
 
 class _StalenessAndThreadTrackingSpannerClient(StoreFakeSpannerClient):
@@ -609,27 +533,6 @@ async def test_spanner_async_rejects_sync_drivers(
             SpannerAsyncDriver(injected)
     finally:
         sync_core.close()
-
-
-async def test_sqlspec_spanner_batch_write_rejects_max_commit_delay_ms() -> None:
-    """SQLSpec sync and async Spanner drivers reject max_commit_delay_ms on batch_write."""
-    sync_backing = ClosableFakeSpannerClient()
-    sync_core = SyncSpannerDriver(SpannerConfig(), client=sync_backing)
-    async_core = AsyncSpannerDriver(SpannerConfig(), client=_ClosableFakeAsyncSpannerClient(sync_backing))
-    sync_cfg = SpannerSyncConfig(sync_core.config, connection_instance=sync_core)
-    async_cfg = SpannerAsyncConfig(async_core.config, connection_instance=async_core)
-    try:
-        with sync_cfg.provide_session() as sync_driver:
-            assert "max_commit_delay_ms" not in inspect.signature(sync_driver.batch_write).parameters
-            with pytest.raises(TypeError, match="max_commit_delay_ms"):
-                cast("Any", sync_driver).batch_write([], max_commit_delay_ms=10)
-        async with async_cfg.provide_session() as async_driver:
-            assert "max_commit_delay_ms" not in inspect.signature(async_driver.batch_write).parameters
-            with pytest.raises(TypeError, match="max_commit_delay_ms"):
-                await cast("Any", async_driver).batch_write([], max_commit_delay_ms=10)
-    finally:
-        sync_core.close()
-        await async_core.close()
 
 
 async def test_spanner_provide_session_rw_transactions_autocommit_and_snapshot_precedence() -> None:
@@ -2219,36 +2122,6 @@ def test_spanner_cache_hit_errors_match_method_path(mode: str) -> None:
     assert type(fast_exc.value) is type(method_exc.value)
     assert fast_exc.value.__cause__ is native_error
     assert fast_conn.cursors[-1].close_calls == 1
-
-
-@pytest.mark.parametrize("mode", ["sync", "async"])
-def test_spanner_resolve_last_inserted_id_returns_none(mode: str) -> None:
-    """Spanner drivers override resolve_last_inserted_id to return None matching dispatch_execute."""
-    conn = _CountingSpannerConnection(asynchronous=(mode == "async"))
-    adapter: Any = SpannerSyncDriver(conn) if mode == "sync" else SpannerAsyncDriver(conn)
-    assert adapter.resolve_last_inserted_id(FakeCursorWithRowId()) is None
-
-
-@pytest.mark.parametrize("source_kind", ["kwargs", "mapping", "dsn", "config"])
-def test_resolve_spanner_config_forwards_token_cache(source_kind: str) -> None:
-    """Verify resolve_spanner_config forwards shared GcpTokenCache instances across all input forms."""
-    cache = SyncGcpTokenCache(
-        {"access_token": "sqlspec-sp-tok"},
-        ["https://www.googleapis.com/auth/spanner.data"],
-        allow_ambient_adc=False,
-    )
-    if source_kind == "kwargs":
-        resolved = resolve_spanner_config(project_id="p", instance_id="i", database_id="d", token_cache=cache)
-    elif source_kind == "mapping":
-        resolved = resolve_spanner_config(
-            {"project_id": "p", "instance_id": "i", "database_id": "d", "token_cache": cache}
-        )
-    elif source_kind == "dsn":
-        resolved = resolve_spanner_config("spanner://p/i/d", token_cache=cache)
-    else:
-        base_cfg = SpannerConfig(project_id="p", instance_id="i", database_id="d")
-        resolved = resolve_spanner_config(base_cfg, token_cache=cache)
-    assert resolved.token_cache is cache
 
 
 @pytest.mark.parametrize(

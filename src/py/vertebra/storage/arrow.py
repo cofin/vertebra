@@ -14,7 +14,6 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from concurrent.futures import Future
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -22,6 +21,8 @@ from vertebra.utils.concurrency import SyncPool
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
+    from concurrent.futures import Future
+
     from vertebra.storage import (
         AsyncObjectStore,
         AsyncReadableFile,
@@ -149,7 +150,7 @@ def read_table_sync(
     ``options`` may override it.
     """
     _validate_format(file_format)
-    ensure_module("pyarrow", package="pyarrow", extra="arrow")
+    ensure_module("pyarrow", package="pyarrow")
     with store.open_reader(key) as source:
         return _read_table(source, file_format, options)
 
@@ -167,7 +168,7 @@ async def read_table_async(
     ``options`` may override it.
     """
     _validate_format(file_format)
-    ensure_module("pyarrow", package="pyarrow", extra="arrow")
+    ensure_module("pyarrow", package="pyarrow")
     backing = store.open_reader(key, size=(await store.head(key)).size)
     bridge = _CodecBridge()
     source = _RangeFile(backing, bridge)
@@ -492,14 +493,14 @@ class _BatchReader:
     ) -> None:
         kwargs = dict(options or {})
         if file_format == "parquet":
-            pq = ensure_module("pyarrow.parquet", package="pyarrow", extra="arrow")
+            pq = ensure_module("pyarrow.parquet", package="pyarrow")
             batch_options = {key: kwargs.pop(key) for key in ("row_groups", "use_threads") if key in kwargs}
             columns = kwargs.pop("columns", columns)
             kwargs.setdefault("pre_buffer", False)
             self.reader = pq.ParquetFile(source, **kwargs)
             self._batches = self.reader.iter_batches(batch_size=batch_size, columns=columns, **batch_options)
         elif file_format == "csv":
-            pacsv = ensure_module("pyarrow.csv", package="pyarrow", extra="arrow")
+            pacsv = ensure_module("pyarrow.csv", package="pyarrow")
             self.reader = pacsv.open_csv(source, **_csv_read_options(kwargs, columns=columns))
             self._batches = (
                 batch.slice(offset, batch_size)
@@ -507,7 +508,7 @@ class _BatchReader:
                 for offset in range(0, batch.num_rows, batch_size)
             )
         else:
-            ipc = ensure_module("pyarrow.ipc", package="pyarrow", extra="arrow")
+            ipc = ensure_module("pyarrow.ipc", package="pyarrow")
             columns = kwargs.pop("columns", columns)
             kwargs.pop("arrow_schema", None)
             if isinstance(source, _StreamFile):
@@ -578,7 +579,7 @@ class _BatchWriter:
         Serialized IPC streams given as ``pyarrow.Buffer`` or any buffer-protocol
         object decode through ``pyarrow.py_buffer`` without copying the payload.
         """
-        pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
+        pa = ensure_module("pyarrow", package="pyarrow")
         self._batch_size = batch_size
         self._parquet = file_format == "parquet"
         if isinstance(data, pa.Table):
@@ -609,10 +610,10 @@ class _BatchWriter:
         self._batches = self._split_batches(first)
         kwargs = dict(options or {})
         if self._parquet:
-            pq = ensure_module("pyarrow.parquet", package="pyarrow", extra="arrow")
+            pq = ensure_module("pyarrow.parquet", package="pyarrow")
             self._writer = pq.ParquetWriter(self.sink, schema, **kwargs)
         elif file_format == "csv":
-            pacsv = ensure_module("pyarrow.csv", package="pyarrow", extra="arrow")
+            pacsv = ensure_module("pyarrow.csv", package="pyarrow")
             memory_pool = kwargs.pop("memory_pool", None)
             self._writer = pacsv.CSVWriter(
                 self.sink,
@@ -666,7 +667,7 @@ def _validate_format(file_format: str) -> None:
 
 
 def _validate_batch_size(batch_size: int) -> None:
-    ensure_module("pyarrow", package="pyarrow", extra="arrow")
+    ensure_module("pyarrow", package="pyarrow")
     if batch_size < 1:
         msg = "batch_size must be >= 1"
         raise ValueError(msg)
@@ -724,7 +725,7 @@ _CSV_CONVERT_OPTION_KEYS: frozenset[str] = frozenset(
 
 def _csv_write_options(kwargs: dict[str, Any]) -> Any:
     """Fold loose CSV writer option keys or a prebuilt ``WriteOptions`` instance."""
-    pacsv = ensure_module("pyarrow.csv", package="pyarrow", extra="arrow")
+    pacsv = ensure_module("pyarrow.csv", package="pyarrow")
     prebuilt = kwargs.pop("write_options", None)
     if isinstance(prebuilt, Mapping):
         for key, value in prebuilt.items():
@@ -742,7 +743,7 @@ def _csv_write_options(kwargs: dict[str, Any]) -> Any:
 
 def _csv_read_options(kwargs: dict[str, Any], *, columns: Sequence[str] | None = None) -> dict[str, Any]:
     """Fold loose CSV reader option keys into ``ReadOptions``, ``ParseOptions``, and ``ConvertOptions``."""
-    pacsv = ensure_module("pyarrow.csv", package="pyarrow", extra="arrow")
+    pacsv = ensure_module("pyarrow.csv", package="pyarrow")
     columns = kwargs.pop("columns", columns)
     arrow_schema = kwargs.pop("arrow_schema", None)
     passthrough: dict[str, Any] = {
@@ -794,13 +795,13 @@ def _ipc_options(kwargs: dict[str, Any], options_type: Any) -> dict[str, Any]:
 def _read_table(source: "SyncReadableFile | _RangeFile", file_format: str, options: Mapping[str, Any] | None) -> Any:
     kwargs = dict(options or {})
     if file_format == "parquet":
-        pq = ensure_module("pyarrow.parquet", package="pyarrow", extra="arrow")
+        pq = ensure_module("pyarrow.parquet", package="pyarrow")
         kwargs.setdefault("pre_buffer", True)
         return pq.read_table(source, **kwargs)
     if file_format == "csv":
-        pacsv = ensure_module("pyarrow.csv", package="pyarrow", extra="arrow")
+        pacsv = ensure_module("pyarrow.csv", package="pyarrow")
         return pacsv.read_csv(source, **_csv_read_options(kwargs))
-    pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
+    pa = ensure_module("pyarrow", package="pyarrow")
     columns = kwargs.pop("columns", None)
     kwargs.pop("arrow_schema", None)
     ipc_kwargs = _ipc_options(kwargs, pa.ipc.IpcReadOptions)

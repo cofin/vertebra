@@ -1,15 +1,15 @@
 import { rpcObject } from "../json";
 import {
+  applyPointerUpdate,
   cloneObjectSafe,
   decodePointerSegments,
   deepMergeObjects,
-  deleteAtPointer,
   isA2UIPathBinding,
   resolveA2UIBinding,
-  upsertAtPointer,
 } from "./pointer";
 import {
   A2UI_BASIC_CATALOG_ID,
+  A2UI_PROTOCOL_VERSION,
   A2UI_STANDARD_CATALOG_IDS,
   type A2UIComponent,
   type A2UIError,
@@ -56,15 +56,30 @@ function resolveDefaultRootId(
   return typeof firstKey === "string" ? firstKey : fallbackRootId;
 }
 
+const DEFAULT_MAX_SURFACES = 64;
+const DEFAULT_MAX_COMPONENTS_PER_SURFACE = 1024;
+
 /** Zero-dependency reactive A2UI v1.0 surface processor and state store. */
 export class A2UISurfaceStore {
   private readonly allowedCatalogIds: Set<string>;
+  private readonly maxSurfaces: number;
+  private readonly maxComponentsPerSurface: number;
   private readonly onErrorCallback?: (error: A2UIError) => void;
   private readonly surfaces = new Map<string, A2UISurfaceState>();
   private readonly listeners = new Set<A2UISurfaceStoreListener>();
   private lastError?: A2UIError;
 
   constructor(options: A2UISurfaceStoreOptions = {}) {
+    const maxSurfaces = options.maxSurfaces ?? DEFAULT_MAX_SURFACES;
+    const maxComponentsPerSurface = options.maxComponentsPerSurface ?? DEFAULT_MAX_COMPONENTS_PER_SURFACE;
+    if (!Number.isInteger(maxSurfaces) || maxSurfaces < 1) {
+      throw new RangeError("maxSurfaces must be a positive integer");
+    }
+    if (!Number.isInteger(maxComponentsPerSurface) || maxComponentsPerSurface < 1) {
+      throw new RangeError("maxComponentsPerSurface must be a positive integer");
+    }
+    this.maxSurfaces = maxSurfaces;
+    this.maxComponentsPerSurface = maxComponentsPerSurface;
     this.allowedCatalogIds = new Set<string>(
       options.includeStandardCatalogs === false ? [] : A2UI_STANDARD_CATALOG_IDS,
     );
@@ -143,6 +158,22 @@ export class A2UISurfaceStore {
         message: "A2UI message must be a JSON object",
       });
     }
+    if ("version" in message && message.version !== undefined && message.version !== A2UI_PROTOCOL_VERSION) {
+      return this.recordError({
+        code: "INVALID_MESSAGE",
+        message: `Unsupported A2UI protocol version: ${String(message.version)}`,
+      });
+    }
+
+    const operations = ["createSurface", "updateComponents", "updateDataModel", "deleteSurface"].filter(
+      (op) => op in message && message[op] !== undefined,
+    );
+    if (operations.length !== 1) {
+      return this.recordError({
+        code: "INVALID_MESSAGE",
+        message: "A2UI message must specify exactly one operation",
+      });
+    }
 
     if ("createSurface" in message && message.createSurface !== undefined) {
       return this.handleCreateSurface(message.createSurface);
@@ -172,6 +203,13 @@ export class A2UISurfaceStore {
     }
 
     const surfaceId = raw.surfaceId;
+    if (!this.surfaces.has(surfaceId) && this.surfaces.size >= this.maxSurfaces) {
+      return this.recordError({
+        code: "INVALID_MESSAGE",
+        message: "A2UI maxSurfaces limit exceeded",
+        surfaceId,
+      });
+    }
     const catalogId =
       typeof raw.catalogId === "string" && raw.catalogId.length > 0 ? raw.catalogId : A2UI_BASIC_CATALOG_ID;
     if (raw.catalogId !== undefined && typeof raw.catalogId !== "string") {
@@ -300,18 +338,9 @@ export class A2UISurfaceStore {
     }
 
     const mode: "replace" | "merge" = raw.op === "merge" ? "merge" : "replace";
-    const outcome = this.applyDataModelUpdate(existing.dataModel, segments, raw.value, mode, surfaceId);
+    const outcome = this.applyDataModelUpdate(existing.dataModel, segments, raw.value, mode, surfaceId, rawPath);
     if (!outcome.ok) {
       return this.recordError(outcome.error);
-    }
-
-    if (segments.length > 0 && raw.value != null && outcome.dataModel === existing.dataModel) {
-      return this.recordError({
-        code: "INVALID_PATH",
-        message: `Invalid array index in JSON Pointer: ${rawPath}`,
-        surfaceId,
-        path: rawPath,
-      });
     }
 
     const nextState: A2UISurfaceState = {
@@ -330,6 +359,7 @@ export class A2UISurfaceStore {
     value: unknown,
     mode: "replace" | "merge",
     surfaceId: string,
+    rawPath: string,
   ): { ok: true; dataModel: Record<string, unknown> } | { ok: false; error: A2UIError } {
     if (segments.length === 0) {
       if (value === null || value === undefined) {
@@ -351,10 +381,20 @@ export class A2UISurfaceStore {
       };
     }
 
-    if (value === null || value === undefined) {
-      return { ok: true, dataModel: deleteAtPointer(current, segments) };
+    const updateMode = value === null || value === undefined ? "delete" : mode;
+    const outcome = applyPointerUpdate(current, segments, value, updateMode);
+    if (!outcome.ok) {
+      return {
+        ok: false,
+        error: {
+          code: "INVALID_PATH",
+          message: `Invalid JSON Pointer path: ${rawPath}`,
+          surfaceId,
+          path: rawPath,
+        },
+      };
     }
-    return { ok: true, dataModel: upsertAtPointer(current, segments, value, mode) };
+    return { ok: true, dataModel: outcome.dataModel };
   }
 
   private handleDeleteSurface(raw: unknown): A2UIProcessResult {
@@ -365,6 +405,13 @@ export class A2UISurfaceStore {
       });
     }
     const surfaceId = raw.surfaceId;
+    if (!this.surfaces.has(surfaceId)) {
+      return this.recordError({
+        code: "UNKNOWN_SURFACE",
+        message: `Unknown A2UI surfaceId: ${surfaceId}`,
+        surfaceId,
+      });
+    }
     this.surfaces.delete(surfaceId);
     this.notify({ type: "deleteSurface", surfaceId });
     return { ok: true, surfaceId };
@@ -383,6 +430,7 @@ export class A2UISurfaceStore {
       };
     }
     const parsed: A2UIComponent[] = [];
+    const uniqueIds = new Set<string>(target.keys());
     for (const item of rawComponents) {
       const comp = parseComponent(item);
       if (!comp) {
@@ -403,6 +451,15 @@ export class A2UISurfaceStore {
             componentId: comp.id,
           };
         }
+      }
+      uniqueIds.add(comp.id);
+      if (uniqueIds.size > this.maxComponentsPerSurface) {
+        return {
+          code: "INVALID_MESSAGE",
+          message: "A2UI maxComponentsPerSurface limit exceeded",
+          surfaceId,
+          componentId: comp.id,
+        };
       }
       parsed.push(comp);
     }

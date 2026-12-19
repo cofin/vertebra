@@ -5,15 +5,27 @@ build-backend = "maturin"
 [project]
 name = "vertebra-server"
 version = "0.12.0"
-description = "Native Rust HTTP/1.1, HTTP/2, HTTP/3, and gRPC server runtime, web framework, and CLI for Vertebra."
+description = "Native Rust HTTP/1.1, HTTP/2, HTTP/3, and gRPC/gRPC-Web server (ASGI/WSGI/RSGI), web framework, agent runtime, and CLI for Python."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
+keywords = [
+    "vertebra",
+    "http-server",
+    "asgi",
+    "wsgi",
+    "rsgi",
+    "http2",
+    "http3",
+    "grpc",
+    "grpc-web",
+    "web-framework",
+    "rust",
+    "free-threaded",
+]
 dependencies = [
     "vertebra-core==0.12.0",
-    "pyyaml>=6.0",
-    "rich>=13.0",
-    "rich-click>=1.7",
+    "click>=8.1",
 ]
 classifiers = [
     "Framework :: AsyncIO",
@@ -39,6 +51,24 @@ Documentation = "https://cofin.github.io/vertebra/"
 Source = "https://github.com/cofin/vertebra/tree/main/src/rs/vertebra-http"
 Issues = "https://github.com/cofin/vertebra/issues"
 Changelog = "https://cofin.github.io/vertebra/changelog/"
+
+[project.optional-dependencies]
+bigquery = ["vertebra-bigquery==0.12.0"]
+bundler = ["vertebra-bundler==0.12.0"]
+databricks = ["vertebra-databricks==0.12.0"]
+db2 = ["vertebra-db2==0.12.0"]
+duckdb = ["vertebra-duckdb==0.12.0"]
+mongodb = ["vertebra-mongodb==0.12.0"]
+mssql = ["vertebra-mssql==0.12.0"]
+mysql = ["vertebra-mysql==0.12.0"]
+oracle = ["vertebra-oracle==0.12.0"]
+postgres = ["vertebra-postgres==0.12.0"]
+redis = ["vertebra-redis==0.12.0"]
+spanner = ["vertebra-spanner==0.12.0"]
+sqlite = ["vertebra-sqlite==0.12.0"]
+storage = ["vertebra-storage==0.12.0"]
+sybase = ["vertebra-sybase==0.12.0"]
+valkey = ["vertebra-valkey==0.12.0"]
 
 [project.entry-points."vertebra.agent.host_adapters"]
 litestar = "vertebra.extensions.litestar.agent:on_litestar_app_init"

@@ -75,12 +75,17 @@ pub fn decompress_lz4_frame(
     Ok(out)
 }
 
-fn parse_decimal_precision_scale(col: &DatabricksColumnSchema) -> (u8, i8) {
-    if let (Some(p), Some(s)) = (col.type_precision, col.type_scale)
-        && (1..=38).contains(&p)
-        && (-38..=38).contains(&s)
-    {
-        return (p as u8, s as i8);
+fn parse_decimal_precision_scale(
+    col: &DatabricksColumnSchema,
+) -> Result<(u8, i8), DatabricksError> {
+    if let (Some(p), Some(s)) = (col.type_precision, col.type_scale) {
+        if (1..=38).contains(&p) && (-38..=38).contains(&s) && s <= p {
+            return Ok((p as u8, s as i8));
+        }
+        return Err(DatabricksError::Codec(format!(
+            "invalid DECIMAL precision/scale ({p}, {s}) for column `{}`",
+            col.name
+        )));
     }
     for candidate in [&col.type_text, &col.type_name] {
         if let Some(open) = candidate.find('(')
@@ -88,21 +93,43 @@ fn parse_decimal_precision_scale(col: &DatabricksColumnSchema) -> (u8, i8) {
         {
             let inner = &candidate[open + 1..open + 1 + close];
             let mut parts = inner.split(',');
-            if let Some(p_str) = parts.next()
-                && let Ok(p) = p_str.trim().parse::<i64>()
-                && (1..=38).contains(&p)
-            {
-                let s = parts
-                    .next()
-                    .and_then(|s_str| s_str.trim().parse::<i64>().ok())
-                    .unwrap_or(0);
-                if (-38..=38).contains(&s) {
-                    return (p as u8, s as i8);
-                }
+            let p = parts
+                .next()
+                .and_then(|p_str| p_str.trim().parse::<i64>().ok())
+                .ok_or_else(|| {
+                    DatabricksError::Codec(format!(
+                        "invalid DECIMAL precision in `{candidate}` for column `{}`",
+                        col.name
+                    ))
+                })?;
+            let s = match parts.next() {
+                Some(s_str) => s_str.trim().parse::<i64>().map_err(|_| {
+                    DatabricksError::Codec(format!(
+                        "invalid DECIMAL scale in `{candidate}` for column `{}`",
+                        col.name
+                    ))
+                })?,
+                None => 0,
+            };
+            if parts.next().is_some() {
+                return Err(DatabricksError::Codec(format!(
+                    "malformed DECIMAL descriptor `{candidate}` for column `{}`",
+                    col.name
+                )));
             }
+            if (1..=38).contains(&p) && (-38..=38).contains(&s) && s <= p {
+                return Ok((p as u8, s as i8));
+            }
+            return Err(DatabricksError::Codec(format!(
+                "out-of-range DECIMAL precision/scale ({p}, {s}) for column `{}`",
+                col.name
+            )));
         }
     }
-    (38, 10)
+    Err(DatabricksError::Codec(format!(
+        "missing DECIMAL precision/scale for column `{}`",
+        col.name
+    )))
 }
 
 fn base_sql_type(raw: &str) -> &str {
@@ -114,34 +141,34 @@ fn base_sql_type(raw: &str) -> &str {
 }
 
 /// Map Databricks column metadata descriptors to an Arrow [`Schema`].
-pub fn arrow_schema_from_columns(columns: &[DatabricksColumnSchema]) -> Schema {
-    let fields: Vec<Field> = columns
-        .iter()
-        .map(|col| {
-            let upper = base_sql_type(&col.type_name).to_ascii_uppercase();
-            let data_type = match upper.as_str() {
-                "BOOLEAN" | "BOOL" => DataType::Boolean,
-                "BYTE" | "TINYINT" => DataType::Int8,
-                "SHORT" | "SMALLINT" => DataType::Int16,
-                "INT" | "INTEGER" => DataType::Int32,
-                "LONG" | "BIGINT" => DataType::Int64,
-                "FLOAT" => DataType::Float32,
-                "DOUBLE" => DataType::Float64,
-                "DECIMAL" => {
-                    let (precision, scale) = parse_decimal_precision_scale(col);
-                    DataType::Decimal128(precision, scale)
-                }
-                "BINARY" => DataType::Binary,
-                "DATE" => DataType::Date32,
-                "NULL" | "VOID" => DataType::Null,
-                "TIMESTAMP" => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-                "TIMESTAMP_NTZ" => DataType::Timestamp(TimeUnit::Microsecond, None),
-                _ => DataType::Utf8,
-            };
-            Field::new(&col.name, data_type, col.nullable)
-        })
-        .collect();
-    Schema::new(fields)
+pub fn arrow_schema_from_columns(
+    columns: &[DatabricksColumnSchema],
+) -> Result<Schema, DatabricksError> {
+    let mut fields = Vec::with_capacity(columns.len());
+    for col in columns {
+        let upper = base_sql_type(&col.type_name).to_ascii_uppercase();
+        let data_type = match upper.as_str() {
+            "BOOLEAN" | "BOOL" => DataType::Boolean,
+            "BYTE" | "TINYINT" => DataType::Int8,
+            "SHORT" | "SMALLINT" => DataType::Int16,
+            "INT" | "INTEGER" => DataType::Int32,
+            "LONG" | "BIGINT" => DataType::Int64,
+            "FLOAT" => DataType::Float32,
+            "DOUBLE" => DataType::Float64,
+            "DECIMAL" => {
+                let (precision, scale) = parse_decimal_precision_scale(col)?;
+                DataType::Decimal128(precision, scale)
+            }
+            "BINARY" => DataType::Binary,
+            "DATE" => DataType::Date32,
+            "NULL" | "VOID" => DataType::Null,
+            "TIMESTAMP" => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            "TIMESTAMP_NTZ" => DataType::Timestamp(TimeUnit::Microsecond, None),
+            _ => DataType::Utf8,
+        };
+        fields.push(Field::new(&col.name, data_type, col.nullable));
+    }
+    Ok(Schema::new(fields))
 }
 
 /// Encode an Arrow [`Schema`] with zero record batches and an EOS marker.
@@ -422,7 +449,7 @@ impl DatabricksArrowShmStream {
             return Ok((shm_name, byte_len, total_rows, region));
         }
 
-        let schema = arrow_schema_from_columns(&self.fallback_columns);
+        let schema = arrow_schema_from_columns(&self.fallback_columns)?;
         let empty_ipc = encode_empty_schema_ipc(&schema)?;
         let writer =
             ShmArrowStreamWriter::create(&self.shm_name, DEFAULT_SHM_INITIAL_CAPACITY, &empty_ipc)
@@ -629,5 +656,53 @@ mod tests {
             builder.append_ipc_stream(&ipc2, None),
             Err(DatabricksError::Codec(_))
         ));
+    }
+
+    #[test]
+    fn invalid_or_missing_decimal_metadata_is_rejected() {
+        let invalid_cols = [
+            DatabricksColumnSchema {
+                name: "missing".into(),
+                type_name: "DECIMAL".into(),
+                type_text: "DECIMAL".into(),
+                position: 0,
+                type_precision: None,
+                type_scale: None,
+                nullable: true,
+            },
+            DatabricksColumnSchema {
+                name: "too_wide".into(),
+                type_name: "DECIMAL".into(),
+                type_text: "DECIMAL(39,2)".into(),
+                position: 0,
+                type_precision: Some(39),
+                type_scale: Some(2),
+                nullable: true,
+            },
+            DatabricksColumnSchema {
+                name: "scale_gt_prec".into(),
+                type_name: "DECIMAL".into(),
+                type_text: "DECIMAL(5,6)".into(),
+                position: 0,
+                type_precision: Some(5),
+                type_scale: Some(6),
+                nullable: true,
+            },
+            DatabricksColumnSchema {
+                name: "bad_text".into(),
+                type_name: "DECIMAL".into(),
+                type_text: "DECIMAL(10,abc)".into(),
+                position: 0,
+                type_precision: None,
+                type_scale: None,
+                nullable: true,
+            },
+        ];
+
+        for col in invalid_cols {
+            let err = arrow_schema_from_columns(std::slice::from_ref(&col))
+                .expect_err(&format!("expected failure for {}", col.name));
+            assert!(matches!(err, DatabricksError::Codec(_)));
+        }
     }
 }

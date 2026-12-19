@@ -237,7 +237,7 @@ def _escape_redis_glob(text: str) -> str:
 
 
 def _escape_sql_like(text: str) -> str:
-    """Escape ``\\``, ``%``, and ``_`` metacharacters for SQL ``LIKE ... ESCAPE '\\'``."""
+    r"""Escape ``\\``, ``%``, and ``_`` metacharacters for SQL ``LIKE ... ESCAPE '\\'``."""
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 

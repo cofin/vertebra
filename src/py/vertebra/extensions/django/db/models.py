@@ -65,4 +65,6 @@ class ArrowModel:
     objects = ArrowManager()
 
     class Meta:
+        """Abstract Django model options."""
+
         abstract = True

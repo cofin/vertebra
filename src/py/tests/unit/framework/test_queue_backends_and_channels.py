@@ -9,6 +9,7 @@ import time
 import types
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -156,146 +157,254 @@ def test_shm_delete_compares_the_original_record_once(*, deleted: bool) -> None:
     ring.cas_record.assert_called_once_with("k", b"owner", None)
 
 
-async def test_oracle_queue_backend_requires_native_oracle_and_store(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """OracleQueueBackend raises MissingDependencyError when vertebra._oracle is absent and validates DSN without a store."""
-    monkeypatch.setitem(sys.modules, "vertebra._oracle", None)
-    reset_dependency_cache("vertebra._oracle")
-    try:
-        with pytest.raises(MissingDependencyError) as exc_info:
-            OracleQueueBackend(QueueConfig(backend_url="oracle://localhost:1521/FREEPDB1"))
-        assert exc_info.value.package == "vertebra-core[oracle]"
-        assert exc_info.value.install_package == "vertebra-core[oracle]"
+@dataclass(frozen=True, slots=True)
+class _StoreBackendSpec:
+    """Declarative specification for SQL/document store-backed queue backends."""
 
-        with pytest.raises(MissingDependencyError) as svc_exc:
-            QueueService(QueueConfig(backend_url="oracle://localhost:1521/FREEPDB1"))
-        assert svc_exc.value.package == "vertebra-core[oracle]"
-
-        cfg = QueueConfig(backend_url="oracle://localhost:1521/FREEPDB1")
-        backend = OracleQueueBackend(cfg, store=cast("Any", StatefulAsyncQueueStore()))
-        service = QueueService(cfg, backend=backend)
-
-        def oracle_ping(val: int) -> int:
-            return val + 1
-
-        service.register(task(name="oracle_ping", lane="io")(oracle_ping))
-        await service.enqueue("oracle_ping", 41)
-        assert await service.drain_once(("io",)) == [42]
-        await service.close()
-
-        monkeypatch.setitem(sys.modules, "vertebra._oracle", types.ModuleType("vertebra._oracle"))
-        reset_dependency_cache("vertebra._oracle")
-        with pytest.raises(ImproperConfigurationError, match="is unsupported"):
-            OracleQueueBackend(QueueConfig())
-        with pytest.raises(ImproperConfigurationError, match="configured Oracle DSN, driver, or store") as cfg_exc:
-            OracleQueueBackend(QueueConfig(backend_url="oracle://"))
-        assert "executor" not in str(cfg_exc.value).lower()
-    finally:
-        reset_dependency_cache("vertebra._oracle")
+    name: str
+    backend_cls: type[Any]
+    async_store_cls: type[Any]
+    sync_store_cls: type[Any]
+    native_module: str
+    extra_package: str
+    config_cls: type[Any]
+    config_kwarg: str
+    async_driver_factory: Callable[[Any], Any]
+    sync_driver_factory: Callable[[Any], Any]
+    valid_urls: tuple[str, ...]
+    bare_urls: tuple[str, ...]
+    bare_error_match: str | None = None
+    stub_native_for_build: bool = False
+    url_attr: str = "dsn"
+    expected_database: str | None = None
+    close_after_build: bool = False
 
 
-async def test_postgres_queue_backend_requires_native_postgres_and_store(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """PostgreSQLQueueBackend raises MissingDependencyError when vertebra._postgres is absent and validates DSN without a store."""
-    monkeypatch.setitem(sys.modules, "vertebra._postgres", None)
-    reset_dependency_cache("vertebra._postgres")
-    try:
-        with pytest.raises(MissingDependencyError) as exc_info:
-            PostgreSQLQueueBackend(QueueConfig(backend_url="postgresql://localhost:5432/vtb"))
-        assert exc_info.value.package == "vertebra-core[postgres]"
-        assert "vertebra-core[postgres]" in exc_info.value.hint
+_STORE_BACKEND_SPECS: tuple[_StoreBackendSpec, ...] = (
+    _StoreBackendSpec(
+        name="mysql",
+        backend_cls=MySQLQueueBackend,
+        async_store_cls=AsyncMySQLQueueStore,
+        sync_store_cls=SyncMySQLQueueStore,
+        native_module="vertebra._mysql",
+        extra_package="vertebra-core[mysql]",
+        config_cls=MySQLConfig,
+        config_kwarg="mysql_config",
+        async_driver_factory=AsyncMySQLDriver,
+        sync_driver_factory=SyncMySQLDriver,
+        valid_urls=("mysql://user:pw@localhost/db", "mariadb://user:pw@localhost/db"),
+        bare_urls=(
+            "",
+            "mysql://",
+            "mariadb://",
+            "mysql+vtb://",
+            "cloudsql://",
+            "memory://",
+            "redis://localhost:6379/0",
+            "postgres://user:pw@localhost/db",
+            "mssql://user:pw@localhost/db",
+            "sqlite:///tmp/queue.db",
+        ),
+        bare_error_match="MySQL or MariaDB DSN",
+        stub_native_for_build=True,
+    ),
+    _StoreBackendSpec(
+        name="mssql",
+        backend_cls=MSSQLQueueBackend,
+        async_store_cls=AsyncMSSQLQueueStore,
+        sync_store_cls=SyncMSSQLQueueStore,
+        native_module="vertebra._mssql",
+        extra_package="vertebra-core[mssql]",
+        config_cls=MSSQLConfig,
+        config_kwarg="mssql_config",
+        async_driver_factory=lambda cfg: AsyncMSSQLDriver(cfg, client=cast("Any", object())),
+        sync_driver_factory=lambda cfg: SyncMSSQLDriver(cfg, client=cast("Any", object())),
+        valid_urls=("mssql://sa:pw@localhost/db", "sqlserver://sa:pw@localhost/db"),
+        bare_urls=("", "mssql://", "sqlserver://", "memory://"),
+    ),
+    _StoreBackendSpec(
+        name="mongodb",
+        backend_cls=MongoDBQueueBackend,
+        async_store_cls=AsyncMongoDBQueueStore,
+        sync_store_cls=SyncMongoDBQueueStore,
+        native_module="vertebra._mongodb",
+        extra_package="vertebra-core[mongodb]",
+        config_cls=MongoDBConfig,
+        config_kwarg="mongodb_config",
+        async_driver_factory=AsyncMongoDBDriver,
+        sync_driver_factory=SyncMongoDBDriver,
+        valid_urls=("mongodb://localhost:27017/app", "mongodb+srv://cluster.example/app"),
+        bare_urls=("", "mongodb://", "mongodb+srv://", "memory://"),
+        url_attr="url",
+        expected_database="app",
+        close_after_build=True,
+    ),
+)
 
-        with pytest.raises(MissingDependencyError) as svc_exc:
-            QueueService(QueueConfig(backend_url="postgres://localhost:5432/vtb"))
-        assert svc_exc.value.package == "vertebra-core[postgres]"
+_STORE_BACKEND_URL_CASES = [
+    pytest.param(spec, url, id=f"{spec.name}-{url.split('://', 1)[0]}")
+    for spec in _STORE_BACKEND_SPECS
+    for url in spec.valid_urls
+]
 
-        pg_config = PostgreSQLConfig(
-            dsn="postgresql://pooler:6432/db",
-            direct_dsn="postgresql://primary:5432/db",
-        )
-        qcfg = QueueConfig(backend_url="postgresql://pooler:6432/db")
-        backend = PostgreSQLQueueBackend(qcfg, postgres_config=pg_config, store=cast("Any", StatefulAsyncQueueStore()))
-        assert backend.direct_dsn == "postgresql://primary:5432/db"
-        service = QueueService(qcfg, backend=backend)
-
-        def pg_ping(val: int) -> int:
-            return val * 2
-
-        service.register(task(name="pg_ping", lane="io")(pg_ping))
-        await service.enqueue("pg_ping", 21)
-        assert await service.drain_once(("io",)) == [42]
-        await service.close()
-
-        monkeypatch.setitem(sys.modules, "vertebra._postgres", types.ModuleType("vertebra._postgres"))
-        reset_dependency_cache("vertebra._postgres")
-        with pytest.raises(ImproperConfigurationError, match="do not support memory:// DSNs"):
-            PostgreSQLQueueBackend(QueueConfig())
-        with pytest.raises(ImproperConfigurationError, match="configured PostgreSQL DSN, driver, or store") as cfg_exc:
-            PostgreSQLQueueBackend(QueueConfig(backend_url="postgresql://"))
-        assert "executor" not in str(cfg_exc.value).lower()
-    finally:
-        reset_dependency_cache("vertebra._postgres")
-
-
-@pytest.mark.parametrize("url", ["mysql://user:pw@localhost/db", "mariadb://user:pw@localhost/db"])
-def test_mysql_queue_backend_requires_native_module_and_builds_from_url(
-    monkeypatch: pytest.MonkeyPatch,
-    url: str,
-) -> None:
-    """MySQLQueueBackend validates vertebra._mysql presence and resolves mysql:// and mariadb:// URLs via build_backend."""
-    monkeypatch.setitem(sys.modules, "vertebra._mysql", None)
-    reset_dependency_cache("vertebra._mysql")
-    try:
-        with pytest.raises(MissingDependencyError) as exc_info:
-            MySQLQueueBackend(QueueConfig(backend_url=url))
-        assert exc_info.value.package == "vertebra-core[mysql]"
-        assert exc_info.value.install_package == "vertebra-core[mysql]"
-
-        with pytest.raises(MissingDependencyError) as build_exc:
-            build_backend(QueueConfig(backend_url=url))
-        assert build_exc.value.package == "vertebra-core[mysql]"
-
-        monkeypatch.setitem(sys.modules, "vertebra._mysql", types.ModuleType("vertebra._mysql"))
-        reset_dependency_cache("vertebra._mysql")
-        backend = build_backend(QueueConfig(backend_url=url))
-        assert isinstance(backend, MySQLQueueBackend)
-        assert isinstance(backend.store, AsyncMySQLQueueStore)
-        assert isinstance(backend.sync_store, SyncMySQLQueueStore)
-        assert backend.store._driver.config.dsn == url
-        assert backend.sync_store._driver.config.dsn == url
-    finally:
-        reset_dependency_cache("vertebra._mysql")
+_STORE_BACKEND_BARE_URL_CASES = [
+    pytest.param(spec, bare_url, id=f"{spec.name}-{bare_url or 'empty'}")
+    for spec in _STORE_BACKEND_SPECS
+    for bare_url in spec.bare_urls
+]
 
 
 @pytest.mark.parametrize(
-    "bare_url",
+    (
+        "backend_cls",
+        "native_module",
+        "extra_package",
+        "primary_url",
+        "service_url",
+        "memory_err",
+        "bare_url",
+        "bare_err",
+        "extra_kwargs",
+    ),
     [
-        "",
-        "mysql://",
-        "mariadb://",
-        "mysql+vtb://",
-        "cloudsql://",
-        "memory://",
-        "redis://localhost:6379/0",
-        "postgres://user:pw@localhost/db",
-        "mssql://user:pw@localhost/db",
-        "sqlite:///tmp/queue.db",
+        pytest.param(
+            OracleQueueBackend,
+            "vertebra._oracle",
+            "vertebra-core[oracle]",
+            "oracle://localhost:1521/FREEPDB1",
+            "oracle://localhost:1521/FREEPDB1",
+            "is unsupported",
+            "oracle://",
+            "configured Oracle DSN, driver, or store",
+            {},
+            id="oracle",
+        ),
+        pytest.param(
+            PostgreSQLQueueBackend,
+            "vertebra._postgres",
+            "vertebra-core[postgres]",
+            "postgresql://localhost:5432/vtb",
+            "postgres://localhost:5432/vtb",
+            "do not support memory:// DSNs",
+            "postgresql://",
+            "configured PostgreSQL DSN, driver, or store",
+            {
+                "postgres_config": PostgreSQLConfig(
+                    dsn="postgresql://pooler:6432/db",
+                    direct_dsn="postgresql://primary:5432/db",
+                )
+            },
+            id="postgres",
+        ),
     ],
 )
-def test_mysql_queue_backend_rejects_bare_or_memory_urls(
+async def test_oracle_and_postgres_queue_backends_require_native_module_and_store(
     monkeypatch: pytest.MonkeyPatch,
+    backend_cls: type[Any],
+    native_module: str,
+    extra_package: str,
+    primary_url: str,
+    service_url: str,
+    memory_err: str,
+    bare_url: str,
+    bare_err: str,
+    extra_kwargs: dict[str, Any],
+) -> None:
+    """Oracle and PostgreSQL queue backends require their native module and validate DSNs without an injected store."""
+    monkeypatch.setitem(sys.modules, native_module, None)
+    reset_dependency_cache(native_module)
+    try:
+        with pytest.raises(MissingDependencyError) as exc_info:
+            backend_cls(QueueConfig(backend_url=primary_url))
+        assert exc_info.value.package == extra_package
+        assert exc_info.value.install_package == extra_package
+        assert extra_package in exc_info.value.hint
+
+        with pytest.raises(MissingDependencyError) as svc_exc:
+            QueueService(QueueConfig(backend_url=service_url))
+        assert svc_exc.value.package == extra_package
+
+        cfg = QueueConfig(backend_url=primary_url)
+        backend = backend_cls(cfg, store=cast("Any", StatefulAsyncQueueStore()), **extra_kwargs)
+        if "postgres_config" in extra_kwargs:
+            assert backend.direct_dsn == "postgresql://primary:5432/db"
+        service = QueueService(cfg, backend=backend)
+
+        def ping(val: int) -> int:
+            return val + 1
+
+        service.register(task(name="ping", lane="io")(ping))
+        await service.enqueue("ping", 41)
+        assert await service.drain_once(("io",)) == [42]
+        await service.close()
+
+        monkeypatch.setitem(sys.modules, native_module, types.ModuleType(native_module))
+        reset_dependency_cache(native_module)
+        with pytest.raises(ImproperConfigurationError, match=memory_err):
+            backend_cls(QueueConfig())
+        with pytest.raises(ImproperConfigurationError, match=bare_err) as cfg_exc:
+            backend_cls(QueueConfig(backend_url=bare_url))
+        assert "executor" not in str(cfg_exc.value).lower()
+    finally:
+        reset_dependency_cache(native_module)
+
+
+@pytest.mark.parametrize(("spec", "url"), _STORE_BACKEND_URL_CASES)
+async def test_store_queue_backend_requires_native_module_and_builds_from_url(
+    monkeypatch: pytest.MonkeyPatch,
+    spec: _StoreBackendSpec,
+    url: str,
+) -> None:
+    """Store-backed queue backends validate their native module and build sync/async stores from DSNs."""
+    with monkeypatch.context() as missing_ctx:
+        missing_ctx.setitem(sys.modules, spec.native_module, None)
+        reset_dependency_cache(spec.native_module)
+        try:
+            with pytest.raises(MissingDependencyError) as exc_info:
+                spec.backend_cls(QueueConfig(backend_url=url))
+            assert exc_info.value.package == spec.extra_package
+            assert exc_info.value.install_package == spec.extra_package
+
+            with pytest.raises(MissingDependencyError) as build_exc:
+                build_backend(QueueConfig(backend_url=url))
+            assert build_exc.value.package == spec.extra_package
+        finally:
+            reset_dependency_cache(spec.native_module)
+
+    if spec.stub_native_for_build:
+        monkeypatch.setitem(sys.modules, spec.native_module, types.ModuleType(spec.native_module))
+    reset_dependency_cache(spec.native_module)
+    backend: Any = None
+    try:
+        backend = build_backend(QueueConfig(backend_url=url))
+        assert isinstance(backend, spec.backend_cls)
+        assert isinstance(backend.store, spec.async_store_cls)
+        assert isinstance(backend.sync_store, spec.sync_store_cls)
+        assert getattr(backend.store._driver.config, spec.url_attr) == url
+        assert getattr(backend.sync_store._driver.config, spec.url_attr) == url
+        if spec.expected_database is not None:
+            assert backend.store._driver.config.database == spec.expected_database
+    finally:
+        if backend is not None and spec.close_after_build:
+            await backend.close()
+        reset_dependency_cache(spec.native_module)
+
+
+@pytest.mark.parametrize(("spec", "bare_url"), _STORE_BACKEND_BARE_URL_CASES)
+def test_store_queue_backend_rejects_bare_or_memory_urls(
+    monkeypatch: pytest.MonkeyPatch,
+    spec: _StoreBackendSpec,
     bare_url: str,
 ) -> None:
-    """MySQLQueueBackend rejects empty, bare scheme, non-MySQL, and memory:// DSNs when constructed without drivers or stores."""
-    monkeypatch.setitem(sys.modules, "vertebra._mysql", types.ModuleType("vertebra._mysql"))
-    reset_dependency_cache("vertebra._mysql")
+    """Store-backed queue backends reject empty, bare scheme, and memory:// DSNs without injected drivers or stores."""
+    if spec.stub_native_for_build:
+        monkeypatch.setitem(sys.modules, spec.native_module, types.ModuleType(spec.native_module))
+    reset_dependency_cache(spec.native_module)
     try:
-        with pytest.raises(ImproperConfigurationError, match="MySQL or MariaDB DSN"):
-            MySQLQueueBackend(QueueConfig(backend_url=bare_url))
+        with pytest.raises(ImproperConfigurationError, match=spec.bare_error_match):
+            spec.backend_cls(QueueConfig(backend_url=bare_url))
     finally:
-        reset_dependency_cache("vertebra._mysql")
+        reset_dependency_cache(spec.native_module)
 
 
 @pytest.mark.parametrize(
@@ -320,33 +429,34 @@ def test_mysql_queue_backend_accepts_mysql_dialect_scheme_urls(
         reset_dependency_cache("vertebra._mysql")
 
 
-@pytest.mark.parametrize("url", ["mysql://user:pw@localhost/db", "mariadb://user:pw@localhost/db"])
-def test_mysql_queue_backend_accepts_injected_drivers_and_stores(
+@pytest.mark.parametrize(("spec", "url"), _STORE_BACKEND_URL_CASES)
+def test_store_queue_backend_accepts_injected_drivers_and_stores(
     monkeypatch: pytest.MonkeyPatch,
+    spec: _StoreBackendSpec,
     url: str,
 ) -> None:
-    """MySQLQueueBackend binds injected drivers, stores, and MySQLConfig without requiring vertebra._mysql."""
-    monkeypatch.setitem(sys.modules, "vertebra._mysql", None)
-    reset_dependency_cache("vertebra._mysql")
+    """Store-backed queue backends bind injected drivers, stores, and configs without requiring native modules."""
+    monkeypatch.setitem(sys.modules, spec.native_module, None)
+    reset_dependency_cache(spec.native_module)
     try:
-        cfg = MySQLConfig.from_url(url)
-        async_driver = AsyncMySQLDriver(cfg)
-        sync_driver = SyncMySQLDriver(cfg)
-        via_drivers = MySQLQueueBackend(
+        cfg = spec.config_cls.from_url(url)
+        async_driver = spec.async_driver_factory(cfg)
+        sync_driver = spec.sync_driver_factory(cfg)
+        via_drivers = spec.backend_cls(
             QueueConfig(backend_url=url),
-            mysql_config=cfg,
             driver=async_driver,
             sync_driver=sync_driver,
+            **{spec.config_kwarg: cfg},
         )
-        assert via_drivers.mysql_config is cfg
-        assert isinstance(via_drivers.store, AsyncMySQLQueueStore)
-        assert isinstance(via_drivers.sync_store, SyncMySQLQueueStore)
+        assert getattr(via_drivers, spec.config_kwarg) is cfg
+        assert isinstance(via_drivers.store, spec.async_store_cls)
+        assert isinstance(via_drivers.sync_store, spec.sync_store_cls)
         assert via_drivers.store._driver is async_driver
         assert via_drivers.sync_store._driver is sync_driver
 
         store = StatefulAsyncQueueStore()
         sync_marker: Any = object()
-        via_stores = MySQLQueueBackend(
+        via_stores = spec.backend_cls(
             QueueConfig(backend_url=url),
             store=cast("Any", store),
             sync_store=sync_marker,
@@ -354,45 +464,37 @@ def test_mysql_queue_backend_accepts_injected_drivers_and_stores(
         assert via_stores.store is cast("Any", store)
         assert via_stores.sync_store is sync_marker
 
-        kind = "mariadb" if url.startswith("mariadb://") else "mysql"
+        scheme = url.split("://", 1)[0]
+        kind = scheme if scheme in {"mariadb", "sqlserver"} else spec.name
         via_settings = build_backend(QueueBackendSettings(kind=cast("Any", kind), store=store, sync_store=sync_marker))
-        assert isinstance(via_settings, MySQLQueueBackend)
+        assert isinstance(via_settings, spec.backend_cls)
         assert via_settings.store is cast("Any", store)
         assert via_settings.sync_store is sync_marker
     finally:
-        reset_dependency_cache("vertebra._mysql")
+        reset_dependency_cache(spec.native_module)
 
 
-@pytest.mark.parametrize("url", ["mysql://user:pw@localhost/db", "mariadb://user:pw@localhost/db"])
-async def test_mysql_queue_backend_lifecycle_operations(url: str) -> None:
-    """MySQLQueueBackend supports enqueue, dequeue, ack, nack, and cancel_task over its queue store."""
+@pytest.mark.parametrize(("spec", "url"), _STORE_BACKEND_URL_CASES)
+async def test_store_queue_backend_lifecycle_operations(spec: _StoreBackendSpec, url: str) -> None:
+    """Store-backed queue backends support enqueue, dequeue, ack, nack, DLQ, cancel_task, and QueueService drain."""
     store = StatefulAsyncQueueStore()
-    cfg = QueueConfig(backend_url=url, consumer_name="mysql-worker-1")
-    backend = MySQLQueueBackend(cfg, store=cast("Any", store))
+    cfg = QueueConfig(backend_url=url, consumer_name=f"{spec.name}-worker-1")
+    backend = spec.backend_cls(cfg, store=cast("Any", store))
 
-    ack_env = TaskEnvelope(
-        task_id="mysql-ack-1",
-        task_name="billing.charge",
-        lane="io",
-        args=(100,),
-        max_retries=2,
+    ack_id = f"{spec.name}-ack-1"
+    await backend.enqueue(
+        TaskEnvelope(task_id=ack_id, task_name="billing.charge", lane="io", args=(100,), max_retries=2)
     )
-    await backend.enqueue(ack_env)
     claimed = await backend.dequeue(["io"], batch_size=1)
     assert len(claimed) == 1
-    assert claimed[0].task_id == "mysql-ack-1"
+    assert claimed[0].task_id == ack_id
     assert await backend.ack(claimed[0]) is True
-    completed_rec = await backend.get_task("mysql-ack-1")
+    completed_rec = await backend.get_task(ack_id)
     assert isinstance(completed_rec, TaskRecord)
     assert completed_rec.status == "completed"
 
-    retry_env = TaskEnvelope(
-        task_id="mysql-nack-1",
-        task_name="billing.notify",
-        lane="io",
-        max_retries=2,
-    )
-    await backend.enqueue(retry_env)
+    nack_id = f"{spec.name}-nack-1"
+    await backend.enqueue(TaskEnvelope(task_id=nack_id, task_name="billing.notify", lane="io", max_retries=2))
     first_claim = await backend.dequeue(["io"], batch_size=1)
     assert len(first_claim) == 1
     assert await backend.nack(first_claim[0], error="transient", delay_seconds=0.001) is None
@@ -402,178 +504,21 @@ async def test_mysql_queue_backend_lifecycle_operations(url: str) -> None:
     assert second_claim[0].attempt == 2
     dlq_entry = await backend.nack(second_claim[0], error="permanent", send_to_dlq=True)
     assert isinstance(dlq_entry, DeadLetterEntry)
-    assert dlq_entry.dlq_id == "mysql-nack-1"
+    assert dlq_entry.dlq_id == nack_id
 
-    cancel_env = TaskEnvelope(
-        task_id="mysql-cancel-1",
-        task_name="billing.cleanup",
-        lane="io",
-        max_retries=2,
-    )
-    await backend.enqueue(cancel_env)
-    assert await backend.cancel_task("mysql-cancel-1") is True
-    assert await store.get_entry_status("mysql-cancel-1") == "cancelled"
+    cancel_id = f"{spec.name}-cancel-1"
+    await backend.enqueue(TaskEnvelope(task_id=cancel_id, task_name="billing.cleanup", lane="io", max_retries=2))
+    assert await backend.cancel_task(cancel_id) is True
+    assert await store.get_entry_status(cancel_id) == "cancelled"
     assert await backend.dequeue(["io"], batch_size=1) == []
 
     service = QueueService(cfg, backend=backend)
 
-    def mysql_ping(val: int) -> int:
+    def ping(val: int) -> int:
         return val + 5
 
-    service.register(task(name="mysql_ping", lane="io")(mysql_ping))
-    await service.enqueue("mysql_ping", 37)
-    assert await service.drain_once(("io",)) == [42]
-    await service.close()
-
-
-@pytest.mark.parametrize("url", ["mssql://sa:pw@localhost/db", "sqlserver://sa:pw@localhost/db"])
-def test_mssql_queue_backend_requires_native_module_and_builds_from_url(
-    monkeypatch: pytest.MonkeyPatch,
-    url: str,
-) -> None:
-    """MSSQLQueueBackend validates vertebra._mssql presence and resolves mssql:// and sqlserver:// URLs via build_backend."""
-    with monkeypatch.context() as missing_ctx:
-        missing_ctx.setitem(sys.modules, "vertebra._mssql", None)
-        reset_dependency_cache("vertebra._mssql")
-        try:
-            with pytest.raises(MissingDependencyError) as exc_info:
-                MSSQLQueueBackend(QueueConfig(backend_url=url))
-            assert exc_info.value.package == "vertebra-core[mssql]"
-            assert exc_info.value.install_package == "vertebra-core[mssql]"
-
-            with pytest.raises(MissingDependencyError) as build_exc:
-                build_backend(QueueConfig(backend_url=url))
-            assert build_exc.value.package == "vertebra-core[mssql]"
-        finally:
-            reset_dependency_cache("vertebra._mssql")
-
-    reset_dependency_cache("vertebra._mssql")
-    try:
-        backend = build_backend(QueueConfig(backend_url=url))
-        assert isinstance(backend, MSSQLQueueBackend)
-        assert isinstance(backend.store, AsyncMSSQLQueueStore)
-        assert isinstance(backend.sync_store, SyncMSSQLQueueStore)
-        assert backend.store._driver.config.dsn == url
-        assert backend.sync_store._driver.config.dsn == url
-    finally:
-        reset_dependency_cache("vertebra._mssql")
-
-
-@pytest.mark.parametrize("bare_url", ["", "mssql://", "sqlserver://", "memory://"])
-def test_mssql_queue_backend_rejects_bare_or_memory_urls(
-    bare_url: str,
-) -> None:
-    """MSSQLQueueBackend rejects empty, bare scheme, and memory:// DSNs when constructed without drivers or stores."""
-    reset_dependency_cache("vertebra._mssql")
-    try:
-        with pytest.raises(ImproperConfigurationError):
-            MSSQLQueueBackend(QueueConfig(backend_url=bare_url))
-    finally:
-        reset_dependency_cache("vertebra._mssql")
-
-
-@pytest.mark.parametrize("url", ["mssql://sa:pw@localhost/db", "sqlserver://sa:pw@localhost/db"])
-def test_mssql_queue_backend_accepts_injected_drivers_and_stores(
-    monkeypatch: pytest.MonkeyPatch,
-    url: str,
-) -> None:
-    """MSSQLQueueBackend binds injected drivers, stores, and MSSQLConfig without requiring vertebra._mssql."""
-    monkeypatch.setitem(sys.modules, "vertebra._mssql", None)
-    reset_dependency_cache("vertebra._mssql")
-    try:
-        cfg = MSSQLConfig.from_url(url)
-        async_driver = AsyncMSSQLDriver(cfg, client=cast("Any", object()))
-        sync_driver = SyncMSSQLDriver(cfg, client=cast("Any", object()))
-        via_drivers = MSSQLQueueBackend(
-            QueueConfig(backend_url=url),
-            mssql_config=cfg,
-            driver=async_driver,
-            sync_driver=sync_driver,
-        )
-        assert via_drivers.mssql_config is cfg
-        assert isinstance(via_drivers.store, AsyncMSSQLQueueStore)
-        assert isinstance(via_drivers.sync_store, SyncMSSQLQueueStore)
-        assert via_drivers.store._driver is async_driver
-        assert via_drivers.sync_store._driver is sync_driver
-
-        store = StatefulAsyncQueueStore()
-        sync_marker: Any = object()
-        via_stores = MSSQLQueueBackend(
-            QueueConfig(backend_url=url),
-            store=cast("Any", store),
-            sync_store=sync_marker,
-        )
-        assert via_stores.store is cast("Any", store)
-        assert via_stores.sync_store is sync_marker
-
-        kind = "sqlserver" if url.startswith("sqlserver://") else "mssql"
-        via_settings = build_backend(QueueBackendSettings(kind=cast("Any", kind), store=store, sync_store=sync_marker))
-        assert isinstance(via_settings, MSSQLQueueBackend)
-        assert via_settings.store is cast("Any", store)
-        assert via_settings.sync_store is sync_marker
-    finally:
-        reset_dependency_cache("vertebra._mssql")
-
-
-@pytest.mark.parametrize("url", ["mssql://sa:pw@localhost/db", "sqlserver://sa:pw@localhost/db"])
-async def test_mssql_queue_backend_lifecycle_operations(url: str) -> None:
-    """MSSQLQueueBackend supports enqueue, dequeue, ack, nack, and cancel_task over its queue store."""
-    store = StatefulAsyncQueueStore()
-    cfg = QueueConfig(backend_url=url, consumer_name="mssql-worker-1")
-    backend = MSSQLQueueBackend(cfg, store=cast("Any", store))
-
-    ack_env = TaskEnvelope(
-        task_id="mssql-ack-1",
-        task_name="billing.charge",
-        lane="io",
-        args=(100,),
-        max_retries=2,
-    )
-    await backend.enqueue(ack_env)
-    claimed = await backend.dequeue(["io"], batch_size=1)
-    assert len(claimed) == 1
-    assert claimed[0].task_id == "mssql-ack-1"
-    assert await backend.ack(claimed[0]) is True
-    completed_rec = await backend.get_task("mssql-ack-1")
-    assert isinstance(completed_rec, TaskRecord)
-    assert completed_rec.status == "completed"
-
-    retry_env = TaskEnvelope(
-        task_id="mssql-nack-1",
-        task_name="billing.notify",
-        lane="io",
-        max_retries=2,
-    )
-    await backend.enqueue(retry_env)
-    first_claim = await backend.dequeue(["io"], batch_size=1)
-    assert len(first_claim) == 1
-    assert await backend.nack(first_claim[0], error="transient", delay_seconds=0.001) is None
-    await asyncio.sleep(0.005)
-    second_claim = await backend.dequeue(["io"], batch_size=1)
-    assert len(second_claim) == 1
-    assert second_claim[0].attempt == 2
-    dlq_entry = await backend.nack(second_claim[0], error="permanent", send_to_dlq=True)
-    assert isinstance(dlq_entry, DeadLetterEntry)
-    assert dlq_entry.dlq_id == "mssql-nack-1"
-
-    cancel_env = TaskEnvelope(
-        task_id="mssql-cancel-1",
-        task_name="billing.cleanup",
-        lane="io",
-        max_retries=2,
-    )
-    await backend.enqueue(cancel_env)
-    assert await backend.cancel_task("mssql-cancel-1") is True
-    assert await store.get_entry_status("mssql-cancel-1") == "cancelled"
-    assert await backend.dequeue(["io"], batch_size=1) == []
-
-    service = QueueService(cfg, backend=backend)
-
-    def mssql_ping(val: int) -> int:
-        return val + 5
-
-    service.register(task(name="mssql_ping", lane="io")(mssql_ping))
-    await service.enqueue("mssql_ping", 37)
+    service.register(task(name=f"{spec.name}_ping", lane="io")(ping))
+    await service.enqueue(f"{spec.name}_ping", 37)
     assert await service.drain_once(("io",)) == [42]
     await service.close()
 
@@ -620,45 +565,58 @@ def test_redis_queue_backend_requires_redis_and_host(
 
 
 @pytest.mark.parametrize(
-    ("url", "valid", "expected_err"),
+    ("backend_cls", "url", "valid", "expected_err"),
     [
-        ("redis://127.0.0.1:6379/0", True, None),
-        ("rediss://127.0.0.1:6380/0", True, None),
-        ("unix:///tmp/redis.sock", True, None),
-        ("memory://", False, "does not support memory://"),
-        ("valkey://localhost:6379/0", False, "valkey:// URLs are not supported by RedisQueueBackend"),
-        ("valkeys://localhost:6380/0", False, "valkey:// URLs are not supported by RedisQueueBackend"),
+        pytest.param(RedisQueueBackend, "redis://127.0.0.1:6379/0", True, None, id="redis-tcp"),
+        pytest.param(RedisQueueBackend, "rediss://127.0.0.1:6380/0", True, None, id="redis-tls"),
+        pytest.param(RedisQueueBackend, "unix:///tmp/redis.sock", True, None, id="redis-unix"),
+        pytest.param(RedisQueueBackend, "memory://", False, "does not support memory://", id="redis-memory"),
+        pytest.param(
+            RedisQueueBackend,
+            "valkey://localhost:6379/0",
+            False,
+            "valkey:// URLs are not supported by RedisQueueBackend",
+            id="redis-rejects-valkey",
+        ),
+        pytest.param(
+            RedisQueueBackend,
+            "valkeys://localhost:6380/0",
+            False,
+            "valkey:// URLs are not supported by RedisQueueBackend",
+            id="redis-rejects-valkeys",
+        ),
+        pytest.param(ValkeyQueueBackend, "valkey://127.0.0.1:6379/0", True, None, id="valkey-tcp"),
+        pytest.param(ValkeyQueueBackend, "valkeys://127.0.0.1:6380/0", True, None, id="valkey-tls"),
+        pytest.param(ValkeyQueueBackend, "unix:///tmp/valkey.sock", True, None, id="valkey-unix"),
+        pytest.param(ValkeyQueueBackend, "memory://", False, "does not support memory://", id="valkey-memory"),
+        pytest.param(
+            ValkeyQueueBackend,
+            "redis://localhost:6379/0",
+            False,
+            "redis:// URLs are not supported by ValkeyQueueBackend",
+            id="valkey-rejects-redis",
+        ),
+        pytest.param(
+            ValkeyQueueBackend,
+            "rediss://localhost:6380/0",
+            False,
+            "redis:// URLs are not supported by ValkeyQueueBackend",
+            id="valkey-rejects-rediss",
+        ),
     ],
 )
-def test_redis_queue_backend_url_schemes(url: str, valid: bool, expected_err: str | None) -> None:
-    """RedisQueueBackend accepts redis://, rediss://, and unix:// while rejecting memory:// and valkey://."""
+def test_redis_and_valkey_queue_backend_url_schemes(
+    backend_cls: type[Any],
+    url: str,
+    valid: bool,
+    expected_err: str | None,
+) -> None:
+    """Redis and Valkey queue backends accept their native + unix schemes and reject memory:// and cross-scheme URLs."""
     if valid:
-        backend = RedisQueueBackend(QueueConfig(backend_url=url), client=FakeRedisStreamClient())
-        assert backend is not None
+        assert backend_cls(QueueConfig(backend_url=url), client=FakeRedisStreamClient()) is not None
     else:
         with pytest.raises(ImproperConfigurationError, match=expected_err or ""):
-            RedisQueueBackend(QueueConfig(backend_url=url))
-
-
-@pytest.mark.parametrize(
-    ("url", "valid", "expected_err"),
-    [
-        ("valkey://127.0.0.1:6379/0", True, None),
-        ("valkeys://127.0.0.1:6380/0", True, None),
-        ("unix:///tmp/valkey.sock", True, None),
-        ("memory://", False, "does not support memory://"),
-        ("redis://localhost:6379/0", False, "redis:// URLs are not supported by ValkeyQueueBackend"),
-        ("rediss://localhost:6380/0", False, "redis:// URLs are not supported by ValkeyQueueBackend"),
-    ],
-)
-def test_valkey_queue_backend_url_schemes(url: str, valid: bool, expected_err: str | None) -> None:
-    """ValkeyQueueBackend accepts valkey://, valkeys://, and unix:// while rejecting memory:// and redis://."""
-    if valid:
-        backend = ValkeyQueueBackend(QueueConfig(backend_url=url), client=FakeRedisStreamClient())
-        assert backend is not None
-    else:
-        with pytest.raises(ImproperConfigurationError, match=expected_err or ""):
-            ValkeyQueueBackend(QueueConfig(backend_url=url))
+            backend_cls(QueueConfig(backend_url=url))
 
 
 def test_valkey_queue_backend_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1354,28 +1312,30 @@ class _DeadLetterReportingQueueStore(StatefulAsyncQueueStore):
         return True, None
 
 
-def _postgres_store_consumer_pair() -> tuple[Any, Any]:
-    store = cast("Any", StatefulAsyncQueueStore())
+def _make_sql_store_pair(
+    backend_cls: type[Any],
+    url: str,
+    *,
+    named_consumers: bool = False,
+    dlq_reporting: bool = False,
+) -> tuple[Any, Any]:
+    store = cast("Any", _DeadLetterReportingQueueStore() if dlq_reporting else StatefulAsyncQueueStore())
+    if named_consumers:
+        return (
+            backend_cls(QueueConfig(backend_url=url, consumer_name="w-1"), store=store),
+            backend_cls(QueueConfig(backend_url=url, consumer_name="w-2"), store=store),
+        )
     return (
-        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake", consumer_name="w-1"), store=store),
-        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake", consumer_name="w-2"), store=store),
+        backend_cls(QueueConfig(backend_url=url), store=store),
+        backend_cls(QueueConfig(backend_url=url), store=store),
     )
 
 
-def _oracle_store_consumer_pair() -> tuple[Any, Any]:
-    store = cast("Any", StatefulAsyncQueueStore())
-    return (
-        OracleQueueBackend(QueueConfig(backend_url="oracle://fake", consumer_name="w-1"), store=store),
-        OracleQueueBackend(QueueConfig(backend_url="oracle://fake", consumer_name="w-2"), store=store),
-    )
-
-
-def _spanner_store_consumer_pair() -> tuple[Any, Any]:
-    store = cast("Any", _DeadLetterReportingQueueStore())
-    return (
-        SpannerQueueBackend(QueueConfig(backend_url="spanner://fake", consumer_name="w-1"), store=store),
-        SpannerQueueBackend(QueueConfig(backend_url="spanner://fake", consumer_name="w-2"), store=store),
-    )
+_SQL_PAIR_SPECS = [
+    pytest.param((PostgreSQLQueueBackend, "postgres://fake", False), id="postgres-store"),
+    pytest.param((OracleQueueBackend, "oracle://fake", False), id="oracle-store"),
+    pytest.param((SpannerQueueBackend, "spanner://fake", True), id="spanner-store"),
+]
 
 
 def test_sync_resp_queue_store_fences_ack_nack_and_release_on_worker_id() -> None:
@@ -1472,19 +1432,13 @@ async def test_redis_queue_backend_repeated_ack_and_stale_nack_skip_dlq() -> Non
     await backend.on_drain()
 
 
-@pytest.mark.parametrize(
-    "consumer_pair_factory",
-    [
-        pytest.param(_postgres_store_consumer_pair, id="postgres-store"),
-        pytest.param(_oracle_store_consumer_pair, id="oracle-store"),
-        pytest.param(_spanner_store_consumer_pair, id="spanner-store"),
-    ],
-)
+@pytest.mark.parametrize("pair_spec", _SQL_PAIR_SPECS)
 async def test_sql_queue_backends_fence_other_consumers_and_release_keeps_attempt(
-    consumer_pair_factory: Callable[[], tuple[Any, Any]],
+    pair_spec: tuple[type[Any], str, bool],
 ) -> None:
     """Verify a second consumer cannot settle a claim it does not own and a released task is redelivered intact."""
-    owner, other = consumer_pair_factory()
+    backend_cls, url, dlq_reporting = pair_spec
+    owner, other = _make_sql_store_pair(backend_cls, url, named_consumers=True, dlq_reporting=dlq_reporting)
     await owner.enqueue(TaskEnvelope(task_id="sql-1", task_name="work", lane="io", max_retries=1))
     claimed = await owner.dequeue(["io"], batch_size=1)
     assert len(claimed) == 1
@@ -1499,43 +1453,13 @@ async def test_sql_queue_backends_fence_other_consumers_and_release_keeps_attemp
     assert await other.ack(reclaimed[0]) is True
 
 
-def _default_postgres_store_pair() -> tuple[Any, Any]:
-    store = cast("Any", StatefulAsyncQueueStore())
-    return (
-        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), store=store),
-        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), store=store),
-    )
-
-
-def _default_oracle_store_pair() -> tuple[Any, Any]:
-    store = cast("Any", StatefulAsyncQueueStore())
-    return (
-        OracleQueueBackend(QueueConfig(backend_url="oracle://fake"), store=store),
-        OracleQueueBackend(QueueConfig(backend_url="oracle://fake"), store=store),
-    )
-
-
-def _default_spanner_store_pair() -> tuple[Any, Any]:
-    store = cast("Any", _DeadLetterReportingQueueStore())
-    return (
-        SpannerQueueBackend(QueueConfig(backend_url="spanner://fake"), store=store),
-        SpannerQueueBackend(QueueConfig(backend_url="spanner://fake"), store=store),
-    )
-
-
-@pytest.mark.parametrize(
-    "pair_factory",
-    [
-        pytest.param(_default_postgres_store_pair, id="postgres-store"),
-        pytest.param(_default_oracle_store_pair, id="oracle-store"),
-        pytest.param(_default_spanner_store_pair, id="spanner-store"),
-    ],
-)
+@pytest.mark.parametrize("pair_spec", _SQL_PAIR_SPECS)
 async def test_default_config_backends_get_distinct_claim_ids_and_fence_after_release(
-    pair_factory: Callable[[], tuple[Any, Any]],
+    pair_spec: tuple[type[Any], str, bool],
 ) -> None:
     """Verify two default-config worker backends still fence each other after release preserves attempt."""
-    worker_a, worker_b = pair_factory()
+    backend_cls, url, dlq_reporting = pair_spec
+    worker_a, worker_b = _make_sql_store_pair(backend_cls, url, dlq_reporting=dlq_reporting)
     assert worker_a.claim_id != worker_b.claim_id
 
     await worker_a.enqueue(TaskEnvelope(task_id="def-1", task_name="work", lane="io", max_retries=1))
@@ -2671,160 +2595,6 @@ async def test_duckdb_queue_backend_settings_injection_and_native_guard(
         await async_driver.close()
         sync_driver._closed = True
         sync_driver._bind_client(None)
-
-
-@pytest.mark.parametrize("url", ["mongodb://localhost:27017/app", "mongodb+srv://cluster.example/app"])
-async def test_mongodb_queue_backend_requires_native_module_and_builds_from_url(
-    monkeypatch: pytest.MonkeyPatch,
-    url: str,
-) -> None:
-    """MongoDBQueueBackend validates vertebra._mongodb presence and resolves mongodb:// and mongodb+srv:// URLs."""
-    with monkeypatch.context() as missing_ctx:
-        missing_ctx.setitem(sys.modules, "vertebra._mongodb", None)
-        reset_dependency_cache("vertebra._mongodb")
-        try:
-            with pytest.raises(MissingDependencyError) as exc_info:
-                MongoDBQueueBackend(QueueConfig(backend_url=url))
-            assert exc_info.value.package == "vertebra-core[mongodb]"
-            assert exc_info.value.install_package == "vertebra-core[mongodb]"
-
-            with pytest.raises(MissingDependencyError) as build_exc:
-                build_backend(QueueConfig(backend_url=url))
-            assert build_exc.value.package == "vertebra-core[mongodb]"
-        finally:
-            reset_dependency_cache("vertebra._mongodb")
-
-    reset_dependency_cache("vertebra._mongodb")
-    backend = build_backend(QueueConfig(backend_url=url))
-    try:
-        assert isinstance(backend, MongoDBQueueBackend)
-        assert isinstance(backend.store, AsyncMongoDBQueueStore)
-        assert isinstance(backend.sync_store, SyncMongoDBQueueStore)
-        assert backend.store._driver.config.url == url
-        assert backend.sync_store._driver.config.url == url
-        assert backend.store._driver.config.database == "app"
-    finally:
-        await backend.close()
-        reset_dependency_cache("vertebra._mongodb")
-
-
-@pytest.mark.parametrize("bare_url", ["", "mongodb://", "mongodb+srv://", "memory://"])
-def test_mongodb_queue_backend_rejects_bare_or_memory_urls(bare_url: str) -> None:
-    """MongoDBQueueBackend rejects empty, bare scheme, and memory:// DSNs when constructed without drivers or stores."""
-    reset_dependency_cache("vertebra._mongodb")
-    try:
-        with pytest.raises(ImproperConfigurationError):
-            MongoDBQueueBackend(QueueConfig(backend_url=bare_url))
-    finally:
-        reset_dependency_cache("vertebra._mongodb")
-
-
-@pytest.mark.parametrize("url", ["mongodb://localhost:27017/app", "mongodb+srv://cluster.example/app"])
-def test_mongodb_queue_backend_accepts_injected_drivers_and_stores(
-    monkeypatch: pytest.MonkeyPatch,
-    url: str,
-) -> None:
-    """MongoDBQueueBackend binds injected drivers, stores, and MongoDBConfig without requiring vertebra._mongodb."""
-    with monkeypatch.context() as missing_ctx:
-        missing_ctx.setitem(sys.modules, "vertebra._mongodb", None)
-        reset_dependency_cache("vertebra._mongodb")
-        try:
-            cfg = MongoDBConfig.from_url(url)
-            async_driver = AsyncMongoDBDriver(cfg)
-            sync_driver = SyncMongoDBDriver(cfg)
-            via_drivers = MongoDBQueueBackend(
-                QueueConfig(backend_url=url),
-                mongodb_config=cfg,
-                driver=async_driver,
-                sync_driver=sync_driver,
-            )
-            assert via_drivers.mongodb_config is cfg
-            assert isinstance(via_drivers.store, AsyncMongoDBQueueStore)
-            assert isinstance(via_drivers.sync_store, SyncMongoDBQueueStore)
-            assert via_drivers.store._driver is async_driver
-            assert via_drivers.sync_store._driver is sync_driver
-
-            store = StatefulAsyncQueueStore()
-            sync_marker: Any = object()
-            via_stores = MongoDBQueueBackend(
-                QueueConfig(backend_url=url),
-                store=cast("Any", store),
-                sync_store=sync_marker,
-            )
-            assert via_stores.store is cast("Any", store)
-            assert via_stores.sync_store is sync_marker
-
-            via_settings = build_backend(
-                QueueBackendSettings(kind=cast("Any", "mongodb"), store=store, sync_store=sync_marker)
-            )
-            assert isinstance(via_settings, MongoDBQueueBackend)
-            assert via_settings.store is cast("Any", store)
-            assert via_settings.sync_store is sync_marker
-        finally:
-            reset_dependency_cache("vertebra._mongodb")
-
-
-@pytest.mark.parametrize("url", ["mongodb://localhost:27017/app", "mongodb+srv://cluster.example/app"])
-async def test_mongodb_queue_backend_lifecycle_operations(url: str) -> None:
-    """MongoDBQueueBackend supports enqueue, dequeue, ack, nack, and cancel_task over its queue store."""
-    store = StatefulAsyncQueueStore()
-    cfg = QueueConfig(backend_url=url, consumer_name="mongodb-worker-1")
-    backend = MongoDBQueueBackend(cfg, store=cast("Any", store))
-
-    ack_env = TaskEnvelope(
-        task_id="mongodb-ack-1",
-        task_name="billing.charge",
-        lane="io",
-        args=(100,),
-        max_retries=2,
-    )
-    await backend.enqueue(ack_env)
-    claimed = await backend.dequeue(["io"], batch_size=1)
-    assert len(claimed) == 1
-    assert claimed[0].task_id == "mongodb-ack-1"
-    assert await backend.ack(claimed[0]) is True
-    completed_rec = await backend.get_task("mongodb-ack-1")
-    assert isinstance(completed_rec, TaskRecord)
-    assert completed_rec.status == "completed"
-
-    retry_env = TaskEnvelope(
-        task_id="mongodb-nack-1",
-        task_name="billing.notify",
-        lane="io",
-        max_retries=2,
-    )
-    await backend.enqueue(retry_env)
-    first_claim = await backend.dequeue(["io"], batch_size=1)
-    assert len(first_claim) == 1
-    assert await backend.nack(first_claim[0], error="transient", delay_seconds=0.001) is None
-    await asyncio.sleep(0.005)
-    second_claim = await backend.dequeue(["io"], batch_size=1)
-    assert len(second_claim) == 1
-    assert second_claim[0].attempt == 2
-    dlq_entry = await backend.nack(second_claim[0], error="permanent", send_to_dlq=True)
-    assert isinstance(dlq_entry, DeadLetterEntry)
-    assert dlq_entry.dlq_id == "mongodb-nack-1"
-
-    cancel_env = TaskEnvelope(
-        task_id="mongodb-cancel-1",
-        task_name="billing.cleanup",
-        lane="io",
-        max_retries=2,
-    )
-    await backend.enqueue(cancel_env)
-    assert await backend.cancel_task("mongodb-cancel-1") is True
-    assert await store.get_entry_status("mongodb-cancel-1") == "cancelled"
-    assert await backend.dequeue(["io"], batch_size=1) == []
-
-    service = QueueService(cfg, backend=backend)
-
-    def mongodb_ping(val: int) -> int:
-        return val + 5
-
-    service.register(task(name="mongodb_ping", lane="io")(mongodb_ping))
-    await service.enqueue("mongodb_ping", 37)
-    assert await service.drain_once(("io",)) == [42]
-    await service.close()
 
 
 async def test_shared_queue_backend_enqueue_sync_roundtrip() -> None:

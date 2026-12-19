@@ -3,7 +3,7 @@
 import base64
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from types import TracebackType
-from typing import Any, Self, cast
+from typing import TYPE_CHECKING, Any, Self, cast
 
 import msgspec
 
@@ -30,8 +30,10 @@ from vertebra.agent.classifiers.types import (
 )
 from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.runtime import BatchedModelProvider, ModelDelta, ModelProvider
-from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import decode_json, encode_json
+
+if TYPE_CHECKING:
+    from vertebra.telemetry.genai import GenAiUsage
 
 __all__ = ("LLMClassifier",)
 
@@ -247,8 +249,7 @@ def _strip_markdown_fence(text: str) -> str:
         return stripped
     newline_index = stripped.find("\n")
     body = stripped[newline_index + 1 :] if newline_index != -1 else stripped[3:]
-    if body.endswith("```"):
-        body = body[:-3]
+    body = body.removesuffix("```")
     return body.strip()
 
 

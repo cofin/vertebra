@@ -5,11 +5,27 @@ build-backend = "maturin"
 [project]
 name = "vertebra-mssql"
 version = "0.12.0"
-description = "Native pure-Rust Microsoft SQL Server (TDS 7.4) client extension for Vertebra."
+description = "Standalone pure-Rust Microsoft SQL Server (TDS 7.4) driver, DB-API 2.0, SQLAlchemy, and SQLSpec client — zero ODBC or FreeTDS."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
 dependencies = ["vertebra-core==0.12.0"]
+keywords = [
+    "mssql",
+    "sql-server",
+    "azure-sql",
+    "tds",
+    "database",
+    "driver",
+    "async",
+    "dbapi",
+    "sqlalchemy",
+    "sqlspec",
+    "arrow",
+    "rust",
+    "free-threaded",
+    "vertebra",
+]
 classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",

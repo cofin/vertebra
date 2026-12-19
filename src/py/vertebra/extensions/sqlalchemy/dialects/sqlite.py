@@ -1,10 +1,9 @@
 """SQLAlchemy 2.1 synchronous and asynchronous dialects for SQLite (+vtb / +vertebra)."""
 
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import exc
 from sqlalchemy.dialects.sqlite.base import SQLiteDialect as BaseSQLiteDialect
-from sqlalchemy.engine.interfaces import IsolationLevel
 from sqlalchemy.engine.url import URL
 from sqlalchemy.pool import AsyncAdaptedQueuePool, Pool, QueuePool, StaticPool
 
@@ -14,6 +13,9 @@ from vertebra.extensions.sqlalchemy.dialects._base import (
     _resolve_broker_pool_class,
     _SyncDialectMixin,
 )
+
+if TYPE_CHECKING:
+    from sqlalchemy.engine.interfaces import IsolationLevel
 
 __all__ = (
     "AsyncSQLiteDialect",

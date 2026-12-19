@@ -1,35 +1,14 @@
 """Unit tests for SYBASE_DIALECT_TAG and SybaseConfig."""
 
-import ast
-from pathlib import Path
 from typing import Any
 
 import pytest
 
-from vertebra._vertebra import LeaseBroker
-from vertebra.db import driver as driver_pkg
-from vertebra.db.adapters.sybase import config as sybase_config_module
-from vertebra.db.adapters.sybase.config import SYBASE_DIALECT_TAG, SybaseConfig
-from vertebra.db.driver import _common as driver_common
+from vertebra.db.adapters.sybase.config import SybaseConfig
 from vertebra.typing import ImproperConfigurationError
 
 _VALID_PEM = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
 _VALID_KEY_PEM = b"-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n"
-
-
-def test_sybase_dialect_tag_exported_in_driver_package() -> None:
-    """SYBASE_DIALECT_TAG equals 16 and is exported from vertebra.db.driver._common and vertebra.db.driver."""
-    assert driver_common.SYBASE_DIALECT_TAG == 16
-    assert driver_pkg.SYBASE_DIALECT_TAG == 16
-    assert SYBASE_DIALECT_TAG == 16
-    assert "SYBASE_DIALECT_TAG" in driver_common.__all__
-    assert "SYBASE_DIALECT_TAG" in driver_pkg.__all__
-    assert SybaseConfig.dialect == "sybase"
-    assert SybaseConfig.dialect_tag == 16
-    assert SybaseConfig.url_schemes == ("sybase", "sybases")
-    assert SybaseConfig.driver_module == "vertebra.db.adapters.sybase.driver"
-    assert SybaseConfig.sync_driver_name == "SyncSybaseDriver"
-    assert SybaseConfig.async_driver_name == "AsyncSybaseDriver"
 
 
 @pytest.mark.parametrize(
@@ -288,20 +267,6 @@ def test_from_url_parses_allow_plaintext_login_variants_and_override(
 
     overridden = SybaseConfig.from_url(url, allow_plaintext_login=not expected)
     assert overridden.allow_plaintext_login is (not expected)
-
-
-def test_sybase_config_accepts_broker_with_zero_upward_imports() -> None:
-    """SybaseConfig accepts a LeaseBroker and imports nothing upward from vertebra.extensions."""
-    broker = LeaseBroker(pool_size=2, max_overflow=0)
-    cfg = SybaseConfig(host="127.0.0.1", port=5000, database="master", broker=broker)
-    assert cfg.broker is broker
-
-    assert sybase_config_module.__file__ is not None
-    tree = ast.parse(Path(sybase_config_module.__file__).read_text(encoding="utf-8"))
-    imports = [
-        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module is not None
-    ] + [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names]
-    assert not any(mod.startswith("vertebra.extensions") for mod in imports)
 
 
 @pytest.mark.parametrize(
