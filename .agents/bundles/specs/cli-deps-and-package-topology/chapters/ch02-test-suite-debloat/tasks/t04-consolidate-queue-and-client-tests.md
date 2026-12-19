@@ -5,7 +5,7 @@ chapter_id: ch02-test-suite-debloat
 title: "Consolidate queue backend and test client monoliths"
 description: "Parametrize test_queue_backends_and_channels.py across backends and unify duplicate sync/async pairs in unit/testing/test_client.py."
 status: stable
-state: pending
+state: completed
 priority: 1
 depends_on: ["t03"]
 worksheet_format: compact
@@ -13,7 +13,7 @@ verification_strategy: regression_tdd
 plan_revision: 1
 plan_commit: "c6dca30"
 state_revision: 1
-commit: null
+commit: e053680c
 claimed_by: null
 claimed_at: null
 estimated_loc: 240

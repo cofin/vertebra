@@ -5,7 +5,7 @@ chapter_id: ch02-test-suite-debloat
 title: "Prune low-signal doc/tool/AST/negative tests and consolidate monoliths"
 description: "Delete doc/tool/benchmark/AST-structure/trivial-negative tests and consolidate copy-pasted Python and Rust test monoliths while preserving CI gates."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
@@ -57,9 +57,9 @@ OKF citations to deleted test files are synced in `limitations-and-support:ch09`
 - [x] [b47d4f0a] [t01 Delete doc, redundant tool/meta, and benchmark tooling tests](tasks/t01-delete-docs-tools-bench-tests.md)
 - [x] [b47d4f0a] [t02 Delete AST, import-boundary, MRO/slots, and scattered export tests](tasks/t02-delete-ast-structure-tests.md)
 - [x] [b47d4f0a] [t03 Prune typed-param TypeError, private-helper, and trivial-default tests](tasks/t03-prune-negative-and-tiny-tests.md)
-- [ ] [t04 Consolidate queue backend and test client monoliths](tasks/t04-consolidate-queue-and-client-tests.md)
-- [ ] [t05 Consolidate SQLSpec adapter and DB-API/dialect/driver test matrices](tasks/t05-consolidate-sqlspec-and-db-tests.md)
-- [ ] [t06 Consolidate Rust PostgreSQL, GCP auth, and Spanner wire test builders](tasks/t06-consolidate-rust-wire-tests.md)
+- [x] [e053680c] [t04 Consolidate queue backend and test client monoliths](tasks/t04-consolidate-queue-and-client-tests.md)
+- [x] [e053680c] [t05 Consolidate SQLSpec adapter and DB-API/dialect/driver test matrices](tasks/t05-consolidate-sqlspec-and-db-tests.md)
+- [x] [e053680c] [t06 Consolidate Rust PostgreSQL, GCP auth, and Spanner wire test builders](tasks/t06-consolidate-rust-wire-tests.md)
 
 ## 6. Current State & Remaining Plan Snapshot
 
