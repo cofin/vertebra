@@ -6,7 +6,7 @@ title: "Compile channel references and safe paths"
 description: "Compile channel references and safe paths."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t14"]
@@ -20,7 +20,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 2a2990d2
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/build/codegen/asyncapi.py::render_channels_ts"

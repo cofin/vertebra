@@ -5,7 +5,7 @@ chapter_id: ch05-codegen
 title: "Align generated schemas, Django collection, and procedure contracts"
 description: "Keep client contracts faithful to application types across reload, OpenAPI, Zod 4, Valibot 1, AsyncAPI, Inertia, Protobuf, and procedure binding."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
@@ -79,15 +79,15 @@ Supply compilation and test evidence to `ch09-limitation-records-and-release`.
 - [x] [24f72351] t11 — Share validator inputs and recursion detection (tasks/t11-validators.md)
 - [x] [24f72351] t12 — Validate generated Zod contracts (tasks/t12-zod.md)
 - [x] [24f72351] t13 — Validate generated Valibot contracts (tasks/t13-valibot.md)
-- [ ] t14 — Keep distinct channel operations and schemas (tasks/t14-channels.md)
-- [ ] t15 — Compile channel references and safe paths (tasks/t15-channel-client.md)
-- [ ] t16 — Retain shared page routes (tasks/t16-pages.md)
-- [ ] t17 — Version callable contracts and emit usable clients (tasks/t17-procedures.md)
-- [ ] t18 — Retain Protobuf declarations (tasks/t18-proto-parse.md)
-- [ ] t19 — Resolve imported and recursive message fields (tasks/t19-proto-runtime.md)
-- [ ] t20 — Round-trip field tags and streaming signatures (tasks/t20-proto-render.md)
-- [ ] t21 — Emit complete service schemas (tasks/t21-service-schema.md)
-- [ ] t22 — Register procedures only on the chosen application (tasks/t22-bind.md)
+- [x] [2a2990d2] t14 — Keep distinct channel operations and schemas (tasks/t14-channels.md)
+- [x] [2a2990d2] t15 — Compile channel references and safe paths (tasks/t15-channel-client.md)
+- [x] [2a2990d2] t16 — Retain shared page routes (tasks/t16-pages.md)
+- [x] [2a2990d2] t17 — Version callable contracts and emit usable clients (tasks/t17-procedures.md)
+- [x] [2a2990d2] t18 — Retain Protobuf declarations (tasks/t18-proto-parse.md)
+- [x] [2a2990d2] t19 — Resolve imported and recursive message fields (tasks/t19-proto-runtime.md)
+- [x] [2a2990d2] t20 — Round-trip field tags and streaming signatures (tasks/t20-proto-render.md)
+- [x] [2a2990d2] t21 — Emit complete service schemas (tasks/t21-service-schema.md)
+- [x] [2a2990d2] t22 — Register procedures only on the chosen application (tasks/t22-bind.md)
 
 ```sh
 uv run --no-sync pytest -q --tb=short src/py/tests/unit/build/codegen src/py/tests/unit/build/test_orchestrator.py src/py/tests/unit/extensions/grpc/test_grpc_proto.py
