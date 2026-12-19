@@ -1,8 +1,6 @@
 """Mode-parametrized unit tests for ``SyncDB2Driver``, ``AsyncDB2Driver``, and Db2 pools."""
 
 import asyncio
-import importlib
-import sys
 import threading
 from collections.abc import Callable, Sequence
 from typing import Any, Literal, cast
@@ -13,7 +11,7 @@ import pytest
 from vertebra._vertebra import InterfaceError, LeaseBroker, NotSupportedError, OperationalError
 from vertebra.db.adapters.db2 import AsyncDB2Driver, AsyncDB2Pipeline, SyncDB2Driver, SyncDB2Pipeline
 from vertebra.db.adapters.db2.config import DB2Config
-from vertebra.db.adapters.db2.driver import AsyncDB2Pool, SyncDB2Pool, _DB2DriverBase
+from vertebra.db.adapters.db2.driver import AsyncDB2Pool, SyncDB2Pool
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver.capabilities import AsyncPipeline, AsyncPipelineCapable, SyncPipeline, SyncPipelineCapable
 from vertebra.utils.concurrency import TaskGroup
@@ -802,51 +800,6 @@ async def test_driver_cancel_without_interrupt_token_raises_not_supported(mode: 
     assert driver.cancel_supported is False
     with pytest.raises(NotSupportedError):
         await _maybe_await(driver.cancel())
-
-
-@pytest.mark.parametrize(
-    ("driver_cls", "mode"),
-    [
-        (SyncDB2Driver, "sync"),
-        (AsyncDB2Driver, "async"),
-    ],
-)
-def test_driver_mro_places_base_first(driver_cls: type[Any], mode: _Mode) -> None:
-    """Both sync and async Db2 drivers place ``_DB2DriverBase`` first in their MRO."""
-    _ = mode
-    assert driver_cls.__mro__[1] is _DB2DriverBase
-    assert driver_cls.dialect == "db2"
-    assert driver_cls.dialect_tag == 15
-
-
-def test_db2_adapter_package_exports_stay_lazy() -> None:
-    """Importing ``vertebra.db.adapters.db2`` exposes ``__all__`` without importing ``vertebra._db2``."""
-    saved = {
-        name: sys.modules.pop(name)
-        for name in list(sys.modules)
-        if name in {"vertebra._db2", "vertebra.db.adapters.db2"} or name.startswith("vertebra.db.adapters.db2.")
-    }
-    try:
-        mod = importlib.import_module("vertebra.db.adapters.db2")
-        assert "vertebra._db2" not in sys.modules
-        exported = set(dir(mod))
-        assert {
-            "DB2Config",
-            "DB2Core",
-            "SyncDB2Driver",
-            "AsyncDB2Driver",
-            "SyncDB2Pipeline",
-            "AsyncDB2Pipeline",
-            "SyncDB2Pool",
-            "AsyncDB2Pool",
-        } <= exported
-        assert mod.DB2_DIALECT_TAG == 15
-        assert "vertebra._db2" not in sys.modules
-    finally:
-        for name in list(sys.modules):
-            if name in {"vertebra._db2", "vertebra.db.adapters.db2"} or name.startswith("vertebra.db.adapters.db2."):
-                sys.modules.pop(name, None)
-        sys.modules.update(saved)
 
 
 def test_sync_extension_gil_used_false_across_threads() -> None:

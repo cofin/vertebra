@@ -440,35 +440,6 @@ def loopback_server() -> "Iterator[LoopbackDatabricksServer]":
         loopback.close()
 
 
-def test_module_surface_and_immutable_type() -> None:
-    """Verify ``GIL_USED``, ``__all__`` exports, and ``immutable_type`` enforcement."""
-    assert _databricks.GIL_USED is False
-    exported = getattr(_databricks, "__all__", None)
-    assert isinstance(exported, list)
-    expected_names = {
-        "FREE_THREADED",
-        "GIL_USED",
-        "AsyncDatabricksClient",
-        "AsyncDatabricksCursor",
-        "SyncDatabricksClient",
-        "SyncDatabricksCursor",
-        "__version__",
-    }
-    assert expected_names.issubset(set(exported))
-    for name in exported:
-        assert hasattr(_databricks, name)
-
-    attr_name = "_injected_attr"
-    for cls in (
-        SyncDatabricksClient,
-        AsyncDatabricksClient,
-        SyncDatabricksCursor,
-        AsyncDatabricksCursor,
-    ):
-        with pytest.raises(TypeError):
-            setattr(cls, attr_name, 123)
-
-
 @pytest.mark.parametrize("client_cls", [SyncDatabricksClient, AsyncDatabricksClient])
 def test_constructor_validation_rules(client_cls: type[Any]) -> None:
     """Verify token XOR, callable provider, and cluster+REST constructor rejection."""

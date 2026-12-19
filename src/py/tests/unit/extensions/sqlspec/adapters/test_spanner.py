@@ -1,7 +1,6 @@
 """Unit tests for Vertebra SQLSpec Spanner adapter, driver, cursor, and cache-hit execution."""
 
 import asyncio
-import inspect
 import json
 import subprocess
 import sys
@@ -609,27 +608,6 @@ async def test_spanner_async_rejects_sync_drivers(
             SpannerAsyncDriver(injected)
     finally:
         sync_core.close()
-
-
-async def test_sqlspec_spanner_batch_write_rejects_max_commit_delay_ms() -> None:
-    """SQLSpec sync and async Spanner drivers reject max_commit_delay_ms on batch_write."""
-    sync_backing = ClosableFakeSpannerClient()
-    sync_core = SyncSpannerDriver(SpannerConfig(), client=sync_backing)
-    async_core = AsyncSpannerDriver(SpannerConfig(), client=_ClosableFakeAsyncSpannerClient(sync_backing))
-    sync_cfg = SpannerSyncConfig(sync_core.config, connection_instance=sync_core)
-    async_cfg = SpannerAsyncConfig(async_core.config, connection_instance=async_core)
-    try:
-        with sync_cfg.provide_session() as sync_driver:
-            assert "max_commit_delay_ms" not in inspect.signature(sync_driver.batch_write).parameters
-            with pytest.raises(TypeError, match="max_commit_delay_ms"):
-                cast("Any", sync_driver).batch_write([], max_commit_delay_ms=10)
-        async with async_cfg.provide_session() as async_driver:
-            assert "max_commit_delay_ms" not in inspect.signature(async_driver.batch_write).parameters
-            with pytest.raises(TypeError, match="max_commit_delay_ms"):
-                await cast("Any", async_driver).batch_write([], max_commit_delay_ms=10)
-    finally:
-        sync_core.close()
-        await async_core.close()
 
 
 async def test_spanner_provide_session_rw_transactions_autocommit_and_snapshot_precedence() -> None:

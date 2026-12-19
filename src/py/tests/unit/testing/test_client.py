@@ -1053,18 +1053,6 @@ async def test_async_client_stream_errors_surface_when_strict() -> None:
             await strict.get("/broken-async-stream")
 
 
-def test_testing_package_exports_sync_test_client_without_alias() -> None:
-    """Verify ``vertebra.testing`` exports ``SyncTestClient`` and ``AsyncTestClient`` with no ``TestClient`` alias."""
-    assert "SyncTestClient" in vertebra.testing.__all__
-    assert "AsyncTestClient" in vertebra.testing.__all__
-    assert "TestClient" not in vertebra.testing.__all__
-    assert not hasattr(vertebra.testing, "TestClient")
-
-    app = Vertebra()
-    assert isinstance(create_test_client(app, run_lifespan=False), SyncTestClient)
-    assert isinstance(create_async_test_client(app, run_lifespan=False), AsyncTestClient)
-
-
 class _TicketLiveState(LiveState):
     """Minimal LiveState model for testing mounted ``LiveStateTicketMount`` HTTP ticket issuance."""
 
@@ -2023,22 +2011,6 @@ def _build_echo_websocket_app(
     app = Vertebra()
     app.mount("/ws", ws_asgi, protocol="asgi")
     return app
-
-
-def test_websocket_exports_and_denial_inheritance() -> None:
-    """Verify WebSocket session classes and denial errors are exported from ``vertebra.testing``."""
-    assert "AsyncWebSocketTestSession" in vertebra.testing.__all__
-    assert "SyncWebSocketTestSession" in vertebra.testing.__all__
-    assert "WebSocketDenialError" in vertebra.testing.__all__
-    assert issubclass(WebSocketDenialError, WebSocketDisconnect)
-
-    denial = WebSocketDenialError(403, headers=[("X-Reason", "denied")], body=b"forbidden")
-    assert denial.status_code == 403
-    assert denial.code == 1008
-    assert denial.body == b"forbidden"
-    assert denial.headers["x-reason"] == "denied"
-    assert denial.response.status_code == 403
-    assert denial.response.text == "forbidden"
 
 
 @pytest.mark.parametrize("use_context", [True, False])

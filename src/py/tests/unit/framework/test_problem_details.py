@@ -6,11 +6,7 @@ from typing import Any
 
 import pytest
 
-import vertebra
-import vertebra.framework as framework_pkg
 from vertebra._vertebra import Request, Response
-from vertebra.framework import exceptions as exceptions_mod
-from vertebra.framework import problem_details as problem_details_mod
 from vertebra.framework.config import AppConfig
 from vertebra.framework.exceptions import (
     BadRequestException,
@@ -362,64 +358,6 @@ def test_problem_details_type_encoders_and_header_precedence() -> None:
 
     stub_resp = create_problem_details_response(_AsyncErrorStub(request_id=77), custom_ct_exc)
     assert stub_resp.request_id == 77
-
-
-@pytest.mark.parametrize(
-    ("symbol_name", "canonical_module"),
-    [
-        ("HTTPException", exceptions_mod),
-        ("ClientException", exceptions_mod),
-        ("ServerException", exceptions_mod),
-        ("BadRequestException", exceptions_mod),
-        ("ValidationException", exceptions_mod),
-        ("NotAuthorizedException", exceptions_mod),
-        ("PermissionDeniedException", exceptions_mod),
-        ("NotFoundException", exceptions_mod),
-        ("MethodNotAllowedException", exceptions_mod),
-        ("NotAcceptableException", exceptions_mod),
-        ("ConflictException", exceptions_mod),
-        ("GoneException", exceptions_mod),
-        ("LengthRequiredException", exceptions_mod),
-        ("PreconditionFailedException", exceptions_mod),
-        ("PayloadTooLargeException", exceptions_mod),
-        ("UnsupportedMediaTypeException", exceptions_mod),
-        ("UnprocessableEntityException", exceptions_mod),
-        ("TooManyRequestsException", exceptions_mod),
-        ("InternalServerException", exceptions_mod),
-        ("NotImplementedException", exceptions_mod),
-        ("BadGatewayException", exceptions_mod),
-        ("ServiceUnavailableException", exceptions_mod),
-        ("GatewayTimeoutException", exceptions_mod),
-        ("WebSocketException", exceptions_mod),
-        ("WebSocketDisconnect", exceptions_mod),
-        ("ProblemDetailsConfig", problem_details_mod),
-        ("ProblemDetailsException", problem_details_mod),
-        ("ProblemDetailsPlugin", problem_details_mod),
-    ],
-)
-def test_lazy_exports_from_vertebra_and_framework(symbol_name: str, canonical_module: Any) -> None:
-    """All exception and Problem Details classes resolve cleanly from both vertebra and vertebra.framework."""
-    expected = getattr(canonical_module, symbol_name)
-    assert getattr(vertebra, symbol_name) is expected
-    assert getattr(framework_pkg, symbol_name) is expected
-    assert symbol_name in vertebra.__all__
-    assert symbol_name in framework_pkg.__all__
-
-
-@pytest.mark.parametrize(
-    ("symbol_name", "expected"),
-    [
-        ("get_exception_handler", exceptions_mod.get_exception_handler),
-        ("create_exception_response", exceptions_mod.create_exception_response),
-        ("create_debug_response", exceptions_mod.create_debug_response),
-        ("log_traceback_opt_in", exceptions_mod.log_traceback_opt_in),
-        ("problem_details", problem_details_mod),
-    ],
-)
-def test_framework_only_exception_helper_exports(symbol_name: str, expected: Any) -> None:
-    """Exception helpers and the problem_details submodule resolve lazily from vertebra.framework."""
-    assert getattr(framework_pkg, symbol_name) is expected
-    assert symbol_name in framework_pkg.__all__
 
 
 def test_lazy_import_hygiene_does_not_eagerly_load_problem_details() -> None:

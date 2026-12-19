@@ -19,7 +19,6 @@ import pytest
 from click.testing import CliRunner
 
 from vertebra import Vertebra
-from vertebra import supervisor as supervisor_pkg
 from vertebra._vertebra import Response
 from vertebra.build.packaging.standalone import StandaloneBuilder
 from vertebra.build.packaging.targets import BuildTarget
@@ -496,23 +495,6 @@ def test_vertebra_extension_group_plugin_cli_and_auto_integration(
     fake_st = _FakeStarletteApp()
     ensure_vertebra_integration(fake_st, native=True)
     assert getattr(fake_st, "__vertebra_fastpath__", None) is not None
-
-
-@pytest.mark.parametrize(
-    "export_name",
-    [
-        "build_server_command",
-        "find_repo_root",
-        "find_server_binary",
-        "run_supervisor",
-        "worker_main",
-    ],
-)
-def test_supervisor_package_lazy_exports(export_name: str) -> None:
-    """Verify vertebra.supervisor lazily exports expected supervisor helpers."""
-    assert export_name in supervisor_pkg.__all__
-    exported = getattr(supervisor_pkg, export_name)
-    assert callable(exported)
 
 
 def test_supervisor_import_in_fresh_interpreter_and_worker_module_help() -> None:

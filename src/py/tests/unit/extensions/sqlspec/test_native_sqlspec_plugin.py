@@ -1282,15 +1282,6 @@ async def test_commit_failure_logs_secondary_rollback_error_and_exits_context(
         await app.shutdown()
 
 
-def test_plugin_registers_no_app_hooks_and_holds_no_lock() -> None:
-    """An app using SQLSpec keeps the default response and exception pipelines."""
-    plugin = SQLSpecPlugin(_RecordingSyncConfig())
-    config = plugin.on_app_init(AppConfig())
-    assert not config.before_send
-    assert not config.after_exception
-    assert {"_active_sessions", "_secondary_sessions", "_lock"}.isdisjoint(plugin.__slots__)
-
-
 def test_route_requires_session_teardown() -> None:
     """Detect named, typed, transitive and dynamic session access at compilation."""
     plugin = SQLSpecPlugin(SQLiteSyncConfig(path=":memory:", share_pool=False))

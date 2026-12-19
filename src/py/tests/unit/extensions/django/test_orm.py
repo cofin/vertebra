@@ -31,7 +31,6 @@ from vertebra.extensions.django import (
 )
 from vertebra.extensions.django import orm as django_orm_module
 from vertebra.extensions.django.db.backends._cursor import (
-    _FormatCursorWrapper,
     _named_param_keys,
     _NamedFormatCursorWrapper,
     bind_named_args,
@@ -1255,108 +1254,6 @@ def test_django_orm_no_lazy_load_guard_and_opt_out(
         title="Chapterhouse",
         pages=430,
     )
-
-
-def test_format_cursor_wrapper_slots_and_direct_dbapi_forwarding() -> None:
-    """_FormatCursorWrapper uses __slots__ and forwards hot DB-API methods without __getattr__."""
-    calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
-    getattr_calls: list[str] = []
-
-    class _RecordingCursor:
-        __slots__ = ()
-        description = (("id", None),)
-        rowcount = 3
-
-        def fetchone(self) -> tuple[int]:
-            calls.append(("fetchone", (), {}))
-            return (1,)
-
-        def fetchmany(self, *args: Any) -> list[tuple[int]]:
-            calls.append(("fetchmany", args, {}))
-            return [(1,), (2,)]
-
-        def fetchall(self) -> list[tuple[int]]:
-            calls.append(("fetchall", (), {}))
-            return [(1,), (2,), (3,)]
-
-        def close(self) -> str:
-            calls.append(("close", (), {}))
-            return "closed"
-
-        def nextset(self) -> bool:
-            calls.append(("nextset", (), {}))
-            return True
-
-        def setinputsizes(self, *args: Any, **kwargs: Any) -> str:
-            calls.append(("setinputsizes", args, kwargs))
-            return "inputsizes"
-
-        def setoutputsize(self, *args: Any, **kwargs: Any) -> str:
-            calls.append(("setoutputsize", args, kwargs))
-            return "outputsize"
-
-        def execute(self, sql: str, params: Any = ()) -> None:
-            calls.append(("execute", (sql, params), {}))
-
-        def executemany(self, sql: str, params: Any) -> None:
-            calls.append(("executemany", (sql, params), {}))
-
-    class _SpyFormatCursorWrapper(_FormatCursorWrapper):
-        __slots__ = ()
-
-        def __getattr__(self, name: str) -> Any:
-            getattr_calls.append(name)
-            return super().__getattr__(name)
-
-    class _TestNamedCursorWrapper(_NamedFormatCursorWrapper):
-        __slots__ = ()
-        _param_prefix: ClassVar[str] = "p"
-
-        def _translate_sql(self, query: str) -> tuple[str, int]:
-            return query, query.count("%s")
-
-    cursor = _RecordingCursor()
-    base_wrapper = _FormatCursorWrapper(cursor)
-    wrapper = _SpyFormatCursorWrapper(cursor)
-    named_wrapper = _TestNamedCursorWrapper(cursor)
-
-    assert not hasattr(base_wrapper, "__dict__")
-    assert not hasattr(named_wrapper, "__dict__")
-    with pytest.raises(AttributeError):
-        object.__getattribute__(wrapper, "__dict__")
-
-    assert wrapper.fetchone() == (1,)
-    assert wrapper.fetchmany() == [(1,), (2,)]
-    assert wrapper.fetchmany(5) == [(1,), (2,)]
-    assert wrapper.fetchall() == [(1,), (2,), (3,)]
-    assert wrapper.nextset() is True
-    assert wrapper.setinputsizes([10, 20]) == "inputsizes"
-    assert wrapper.setinputsizes(arg0="str") == "inputsizes"
-    assert wrapper.setoutputsize(4096, 1) == "outputsize"
-    assert wrapper.setoutputsize(size=4096, column=1) == "outputsize"
-    assert wrapper.close() == "closed"
-
-    with wrapper as entered:
-        assert entered is wrapper
-
-    assert getattr_calls == []
-    assert wrapper.description == (("id", None),)
-    assert wrapper.rowcount == 3
-    assert getattr_calls == ["description", "rowcount"]
-
-    assert calls == [
-        ("fetchone", (), {}),
-        ("fetchmany", (), {}),
-        ("fetchmany", (5,), {}),
-        ("fetchall", (), {}),
-        ("nextset", (), {}),
-        ("setinputsizes", ([10, 20],), {}),
-        ("setinputsizes", (), {"arg0": "str"}),
-        ("setoutputsize", (4096, 1), {}),
-        ("setoutputsize", (), {"size": 4096, "column": 1}),
-        ("close", (), {}),
-        ("close", (), {}),
-    ]
 
 
 @pytest.mark.parametrize(

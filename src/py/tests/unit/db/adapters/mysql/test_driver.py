@@ -18,6 +18,13 @@ from sqlalchemy import Column, MetaData, Table, create_engine, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
+from tests.unit.db._pipeline_contract import (
+    PIPELINE_EXIT_SCENARIOS,
+    PipelineExitScenario,
+    PipelineSql,
+    run_async_pipeline_exit,
+    run_sync_pipeline_exit,
+)
 from tests.unit.db.adapters.mysql._doubles import (
     _extract_handshake_auth_data,
     _mysql_err_packet,
@@ -1559,3 +1566,31 @@ async def test_mysql_driver_cleanup_surfaces_normal_close_errors_and_preserves_p
     with pytest.raises(PoolExhaustedError, match="async lease exhausted"):
         await async_lease_drv.connect()
     assert async_lease_fake.events == ["close"]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("scenario", PIPELINE_EXIT_SCENARIOS)
+async def test_mysql_pipeline_exit_contract(
+    mysql_server: MySQLWireTestServer,
+    mode: Literal["sync", "async"],
+    scenario: PipelineExitScenario,
+) -> None:
+    """MySQL pipelines honor flush, commit, discard, and caller transaction ownership."""
+    sql = PipelineSql(
+        create="CREATE TABLE pipeline_exit (id INT PRIMARY KEY, label VARCHAR(64) NOT NULL)",
+        insert="INSERT INTO pipeline_exit (id, label) VALUES (%s, %s)",
+        select="SELECT id, label FROM pipeline_exit ORDER BY id",
+    )
+    config = MySQLConfig.from_url(mysql_server.dsn)
+    if mode == "sync":
+        driver = SyncMySQLDriver(config)
+        try:
+            run_sync_pipeline_exit(driver, scenario, sql)
+        finally:
+            driver.close()
+        return
+    async_driver = AsyncMySQLDriver(config)
+    try:
+        await run_async_pipeline_exit(async_driver, scenario, sql)
+    finally:
+        await async_driver.close()

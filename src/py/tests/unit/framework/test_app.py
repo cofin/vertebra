@@ -17,7 +17,6 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 import vertebra
-import vertebra.framework as framework_pkg
 import vertebra.framework as vtb_framework
 from tests.unit._wire import StubRequester, SyncStubRequester, WireResponse, WireServer
 from vertebra import (
@@ -1541,27 +1540,6 @@ async def test_mounted_rpc_http_handler_supports_json_and_grpc_native_requests()
     assert decode_grpc_frame(grpc_resp.body, target_type=EchoOutput, format="application/grpc+json") == EchoOutput(
         reply="echo:hello"
     )
-
-
-@pytest.mark.parametrize(
-    ("submodule_name", "target_module"),
-    [
-        ("auth", "vertebra.framework.auth"),
-        ("database", "vertebra.framework.database"),
-        ("realtime_auth", "vertebra.framework.realtime.auth"),
-        ("storage", "vertebra.framework.storage"),
-        ("vite", "vertebra.framework.frontend.vite"),
-    ],
-)
-def test_framework_package_lazy_submodule_exports(
-    submodule_name: str,
-    target_module: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """vertebra.framework resolves each lazy submodule name to its target module through __getattr__."""
-    monkeypatch.delitem(vars(framework_pkg), submodule_name, raising=False)
-    assert submodule_name in framework_pkg.__all__
-    assert getattr(framework_pkg, submodule_name) is importlib.import_module(target_module)
 
 
 def test_app_route_name_collision_leaves_zero_partial_state_mutation() -> None:

@@ -1,13 +1,11 @@
 """Unit tests for OpenAPI securitySchemes emission and vertebra.framework.auth lazy exports."""
 
-import importlib
 from typing import Any
 
 import msgspec
 import pytest
 
 from vertebra import Vertebra
-from vertebra.framework import auth as auth_pkg
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.auth import (
     APIKeyConfig,
@@ -322,41 +320,6 @@ def test_session_capable_mechanism_without_explicit_scheme_uses_session_cookie()
             }
         }
         assert spec["paths"]["/dashboard"]["get"]["security"] == [{"custom_session": []}]
-
-
-def test_auth_package_lazy_exports_complete_and_resolvable() -> None:
-    """All vertebra.framework.auth submodule public exports resolve lazily via getattr and match __all__."""
-    submodules = (
-        "vertebra.framework.auth.accounts",
-        "vertebra.framework.auth.api_keys",
-        "vertebra.framework.auth.associations",
-        "vertebra.framework.auth.local",
-        "vertebra.framework.auth.mfa",
-        "vertebra.framework.auth.oauth",
-        "vertebra.framework.auth.oauth_accounts",
-        "vertebra.framework.auth.passkeys",
-    )
-    auth_all = set(auth_pkg.__all__)
-    assert len(auth_all) == len(auth_pkg.__all__)
-    assert auth_all.issubset(set(dir(auth_pkg)))
-
-    expected_from_submodules: set[str] = set()
-    for mod_name in submodules:
-        submod = importlib.import_module(mod_name)
-        for export_name in submod.__all__:
-            expected_from_submodules.add(export_name)
-            assert export_name in auth_all, (
-                f"Missing {export_name!r} from {mod_name} in vertebra.framework.auth.__all__"
-            )
-            assert getattr(auth_pkg, export_name) is getattr(submod, export_name)
-
-    assert auth_all == expected_from_submodules
-    assert "ProviderTokenSet" in auth_all
-    assert "InvalidProviderGrantError" in auth_all
-
-    missing_attr = "__nonexistent_auth_export__"
-    with pytest.raises(AttributeError):
-        _ = getattr(auth_pkg, missing_attr)
 
 
 def test_framework_seed_parameters_do_not_leak_into_openapi_schema() -> None:

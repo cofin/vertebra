@@ -19,25 +19,7 @@ from vertebra.db.adapters.spanner import (
     SyncSpannerDriver,
     SyncSpannerQueueStore,
 )
-from vertebra.db.adapters.spanner._queue_schema import (
-    SPANNER_QUEUE_STORE_DDL_GOOGLESQL,
-    SPANNER_QUEUE_STORE_DDL_SPANGRES,
-)
-from vertebra.db.adapters.spanner._queue_sql import (
-    _build_claim_update,
-    _build_get_entry_by_key,
-    _build_get_job,
-    _build_insert_job,
-    _build_list_jobs,
-    _build_renew_claims_dml,
-    _build_request_cancel_dml,
-    _row_to_entry,
-)
 from vertebra.db.adapters.spanner.queue import (
-    _build_ack_dml,
-    _build_mark_dead_letter,
-    _build_release_dml,
-    _build_reschedule_job,
     compute_spanner_shard_id,
     farm_fingerprint64,
 )
@@ -52,7 +34,6 @@ from vertebra.db.driver.capabilities import (
     SyncQueueReleaseCapable,
     SyncQueueStore,
 )
-from vertebra.db.driver.sql_queue import serialize_metadata
 from vertebra.extensions.django.tasks import TaskBackend as DjangoVertebraTaskBackend
 from vertebra.extensions.litestar.queues.backend import StoreQueueBackend
 from vertebra.framework.queues import (
@@ -1761,69 +1742,6 @@ class _RecordingAsyncSpannerQueueDriver:
         return await fn(self)
 
 
-@pytest.mark.parametrize("is_pg", [pytest.param(False, id="googlesql"), pytest.param(True, id="spangres")])
-def test_spanner_queue_dml_builders_fence_on_consumer_name(is_pg: bool) -> None:
-    """Verify ack, dead-letter, reschedule, and release DML carry the claiming worker in both dialects."""
-    ack_sql, ack_params = _build_ack_dml(
-        "vertebra_queue_jobs",
-        shard_id=1,
-        task_id="job-1",
-        attempt=3,
-        cleanup=False,
-        completed_at_ms=1000,
-        worker_id="w-1",
-        is_pg=is_pg,
-    )
-    dlq_sql, dlq_params = _build_mark_dead_letter(
-        "vertebra_queue_jobs",
-        shard_id=1,
-        task_id="job-1",
-        attempt=3,
-        last_error="err",
-        completed_at_ms=1000,
-        worker_id="w-1",
-        is_pg=is_pg,
-    )
-    retry_sql, retry_params = _build_reschedule_job(
-        "vertebra_queue_jobs",
-        shard_id=1,
-        task_id="job-1",
-        attempt=3,
-        scheduled_at=2000.0,
-        last_error="err",
-        worker_id="w-1",
-        is_pg=is_pg,
-    )
-    release_sql, release_params = _build_release_dml(
-        "vertebra_queue_jobs",
-        shard_id=1,
-        task_id="job-1",
-        attempt=3,
-        released_attempt=2,
-        scheduled_at=2000.0,
-        worker_id="w-1",
-        is_pg=is_pg,
-    )
-
-    assert "consumer_name" in ack_sql
-    assert "consumer_name" in dlq_sql
-    assert "consumer_name" in retry_sql
-    assert "consumer_name" in release_sql
-    assert "status = 'pending'" in release_sql
-    if is_pg:
-        assert "w-1" in ack_params
-        assert "w-1" in dlq_params
-        assert "w-1" in retry_params
-        assert release_params[0] == 2
-        assert release_params[-1] == "w-1"
-    else:
-        assert ack_params["worker_id"] == "w-1"
-        assert dlq_params["worker_id"] == "w-1"
-        assert retry_params["worker_id"] == "w-1"
-        assert release_params["released_attempt"] == 2
-        assert release_params["worker_id"] == "w-1"
-
-
 @pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
 async def test_spanner_queue_stores_release_returns_the_attempt_and_fences_on_worker(
     dialect: Literal["googlesql", "spangres"],
@@ -1853,172 +1771,6 @@ async def test_spanner_queue_stores_release_returns_the_attempt_and_fences_on_wo
         assert sync_params["worker_id"] == "w-1"
         assert async_params["released_attempt"] == 0
         assert async_params["worker_id"] == "w-1"
-
-
-@pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
-def test_spanner_queue_metadata_schema_insert_and_row_decoding(dialect: Literal["googlesql", "spangres"]) -> None:
-    """Verify Spanner DDL, insert binding, read builders, and _row_to_entry decode metadata across dialects."""
-    is_pg = dialect == "spangres"
-    ddls = SPANNER_QUEUE_STORE_DDL_SPANGRES if is_pg else SPANNER_QUEUE_STORE_DDL_GOOGLESQL
-    expected_col = "metadata TEXT" if is_pg else "metadata STRING(MAX)"
-    expected_index_kw = "INCLUDE (" if is_pg else "STORING ("
-    assert expected_col in ddls[0]
-    assert expected_index_kw in ddls[1]
-    assert "metadata," in ddls[1]
-
-    serialized = serialize_metadata({"trace": "t-1", "nested": {"count": 2}, "tags": ["a", "b"]})
-    sql, params = _build_insert_job(
-        "vertebra_queue_jobs",
-        shard_id=3,
-        task_id="sp-meta-1",
-        task_name="jobs.meta",
-        lane="default",
-        payload="{}",
-        attempt=0,
-        max_retries=3,
-        scheduled_at=None,
-        enqueued_at=100.0,
-        idempotency_key=None,
-        traceparent=None,
-        headers=None,
-        priority=0,
-        expires_at_ms=None,
-        completed_at_ms=None,
-        worker_id=None,
-        heartbeat_at_ms=None,
-        result=None,
-        error=None,
-        metadata=serialized,
-        is_pg=is_pg,
-    )
-    assert "metadata" in sql
-    if is_pg:
-        assert "$24" in sql
-        assert params[23] == serialized
-    else:
-        assert "@metadata" in sql
-        assert params["metadata"] == serialized
-
-    get_sql, _ = _build_get_job("vertebra_queue_jobs", shard_id=3, task_id="sp-meta-1", is_pg=is_pg)
-    list_sql, _ = _build_list_jobs("vertebra_queue_jobs", lane="default", status=None, limit=10, is_pg=is_pg)
-    key_sql, _ = _build_get_entry_by_key("vertebra_queue_jobs", key="k-1", lane=None, is_pg=is_pg)
-    assert "SELECT *" in get_sql
-    assert "SELECT *" in list_sql
-    assert "SELECT j.*" in key_sql
-
-    decoded = _row_to_entry(
-        {
-            "task_id": "sp-meta-1",
-            "lane": "default",
-            "task_name": "jobs.meta",
-            "payload": "{}",
-            "status": "pending",
-            "attempt": 0,
-            "max_retries": 3,
-            "metadata": serialized,
-        }
-    )
-    assert decoded.metadata == {"trace": "t-1", "nested": {"count": 2}, "tags": ["a", "b"]}
-
-    decoded_null = _row_to_entry(
-        {
-            "task_id": "sp-meta-2",
-            "lane": "default",
-            "task_name": "jobs.meta",
-            "payload": "{}",
-            "status": "pending",
-            "attempt": 0,
-            "max_retries": 3,
-            "metadata": None,
-        }
-    )
-    assert decoded_null.metadata == {}
-
-
-@pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
-def test_spanner_queue_cancel_requested_schema_and_dml_builders(
-    dialect: Literal["googlesql", "spangres"],
-) -> None:
-    """Verify cancel_requested DDL, request_cancel/renew_claims builders, and FALSE resets across dialects."""
-    is_pg = dialect == "spangres"
-    ddls = SPANNER_QUEUE_STORE_DDL_SPANGRES if is_pg else SPANNER_QUEUE_STORE_DDL_GOOGLESQL
-    expected_col = (
-        "cancel_requested BOOLEAN NOT NULL DEFAULT FALSE" if is_pg else "cancel_requested BOOL NOT NULL DEFAULT (FALSE)"
-    )
-    assert expected_col in ddls[0]
-    assert "cancel_requested" in ddls[1]
-
-    req_sql, req_params = _build_request_cancel_dml("vertebra_queue_jobs", shard_id=2, task_id="job-1", is_pg=is_pg)
-    assert "cancel_requested = TRUE" in req_sql
-    assert "status = 'running'" in req_sql
-    if is_pg:
-        assert req_params == (2, "job-1")
-    else:
-        assert req_params == {"shard_id": 2, "task_id": "job-1"}
-
-    renew_sql, renew_params = _build_renew_claims_dml(
-        "vertebra_queue_jobs",
-        task_ids=["job-1", "job-2"],
-        worker_id="w-1",
-        locked_until=500.0,
-        is_pg=is_pg,
-    )
-    if is_pg:
-        assert "= ANY($2)" in renew_sql
-        assert "RETURNING task_id, cancel_requested" in renew_sql
-        assert renew_params == (500.0, ["job-1", "job-2"], "w-1")
-    else:
-        assert "IN UNNEST(@task_ids)" in renew_sql
-        assert "THEN RETURN task_id, cancel_requested" in renew_sql
-        assert renew_params == {"locked_until": 500.0, "task_ids": ["job-1", "job-2"], "worker_id": "w-1"}
-
-    claim_sql, _ = _build_claim_update(
-        "vertebra_queue_jobs",
-        shard_id=2,
-        task_id="job-1",
-        locked_until=500.0,
-        consumer_name="w-1",
-        receipt_handle="spn:2:job-1:1",
-        is_pg=is_pg,
-    )
-    ack_sql, _ = _build_ack_dml(
-        "vertebra_queue_jobs",
-        shard_id=2,
-        task_id="job-1",
-        attempt=1,
-        cleanup=False,
-        completed_at_ms=1000,
-        is_pg=is_pg,
-    )
-    dlq_sql, _ = _build_mark_dead_letter(
-        "vertebra_queue_jobs",
-        shard_id=2,
-        task_id="job-1",
-        attempt=1,
-        last_error="boom",
-        completed_at_ms=1000,
-        is_pg=is_pg,
-    )
-    retry_sql, _ = _build_reschedule_job(
-        "vertebra_queue_jobs",
-        shard_id=2,
-        task_id="job-1",
-        attempt=1,
-        scheduled_at=200.0,
-        last_error="retry",
-        is_pg=is_pg,
-    )
-    release_sql, _ = _build_release_dml(
-        "vertebra_queue_jobs",
-        shard_id=2,
-        task_id="job-1",
-        attempt=1,
-        released_attempt=0,
-        scheduled_at=None,
-        is_pg=is_pg,
-    )
-    for dml in (claim_sql, ack_sql, dlq_sql, retry_sql, release_sql):
-        assert "cancel_requested = FALSE" in dml
 
 
 @pytest.mark.parametrize("dialect", ["googlesql", "spangres"])

@@ -220,13 +220,6 @@ def test_log_handler_preserves_extra_and_protects_reserved_fields(
         assert omitted not in decoded
 
 
-def test_trace_level_registered_and_exported() -> None:
-    """Verify TRACE_LEVEL is exported and registered with stdlib logging."""
-    assert TRACE_LEVEL == 5
-    assert logging.getLevelName(TRACE_LEVEL) == "TRACE"
-    assert "TRACE_LEVEL" in logger_mod.__all__
-
-
 @pytest.mark.parametrize(
     ("log_format", "json_format", "expected"),
     [

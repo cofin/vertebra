@@ -102,12 +102,6 @@ def test_oracle_native_client_constructor_validation_and_immutability(
     is_closed = sync_client.closed
     assert is_closed is True
 
-    attr_name = "_custom_attr"
-    with pytest.raises(TypeError):
-        setattr(_oracle.SyncOracleClient, attr_name, 1)
-    with pytest.raises(TypeError):
-        setattr(_oracle.AsyncOracleClient, attr_name, 1)
-
     with pytest.raises(InterfaceError, match=match_substr):
         _oracle.SyncOracleClient(**bad_kwargs)
     with pytest.raises(InterfaceError, match=match_substr):

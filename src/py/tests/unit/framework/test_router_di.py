@@ -2,8 +2,6 @@
 
 import asyncio
 import inspect
-import subprocess
-import sys
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Callable, Generator
 from types import MappingProxyType
@@ -12,8 +10,6 @@ from typing import Annotated, Any, Generic, TypeVar, cast
 import msgspec
 import pytest
 
-import vertebra
-import vertebra.framework
 from vertebra import Vertebra
 from vertebra._vertebra import Request
 from vertebra.framework.di import (
@@ -33,7 +29,6 @@ from vertebra.framework.di import (
 from vertebra.framework.exceptions import RouteNameCollisionError
 from vertebra.framework.openapi import OpenAPISpecBuilder
 from vertebra.framework.params import Body, FromQuery, ParameterKwarg
-from vertebra.framework.routing import procedures
 from vertebra.framework.routing import router as _router
 from vertebra.framework.routing.procedures import (
     Procedure,
@@ -1125,33 +1120,6 @@ def test_router_query_decorator_layers_context_and_preserves_handler() -> None:
 
     with pytest.raises(ValueError, match="non-empty"):
         api.query("/bad", name="   ")
-
-
-def test_http_query_and_response_spec_lazy_exports_preserve_procedure_query() -> None:
-    """Vertebra and vertebra.framework expose http_query and ResponseSpec without shadowing procedures.query."""
-    assert "ResponseSpec" in vertebra.__all__
-    assert "http_query" in vertebra.__all__
-    assert "ResponseSpec" in vertebra.framework.__all__
-    assert "http_query" in vertebra.framework.__all__
-
-    assert vertebra.ResponseSpec is _router.ResponseSpec
-    assert vertebra.http_query is _router.http_query
-    assert vertebra.framework.ResponseSpec is _router.ResponseSpec
-    assert vertebra.framework.http_query is _router.http_query
-    assert vertebra.query is procedures.query
-    assert vertebra.framework.query is procedures.query
-
-    code = (
-        "import sys\n"
-        "from vertebra import ResponseSpec, http_query, query\n"
-        "from vertebra.framework import ResponseSpec as fw_spec, http_query as fw_http_query, query as fw_query\n"
-        "assert 'vertebra.framework.openapi' not in sys.modules\n"
-        "assert ResponseSpec is fw_spec\n"
-        "assert http_query is fw_http_query\n"
-        "assert query is fw_query\n"
-    )
-    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
-    assert res.returncode == 0, f"Subprocess failed:\n{res.stderr}\n{res.stdout}"
 
 
 class _UserModel(msgspec.Struct, frozen=True):

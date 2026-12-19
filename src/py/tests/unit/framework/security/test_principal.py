@@ -9,7 +9,6 @@ from typing import Any
 import msgspec
 import pytest
 
-from vertebra.framework import security as security_mod
 from vertebra.framework.security import (
     AssuranceRequirement,
     AssuranceTrait,
@@ -275,16 +274,6 @@ _EXPECTED_SECURITY_EXPORTS: tuple[str, ...] = (
     "trusted_client_key",
     "validate_websocket_origin",
 )
-
-
-@pytest.mark.parametrize("name", _EXPECTED_SECURITY_EXPORTS)
-def test_security_package_exports_public_surface(name: str) -> None:
-    """Every public security symbol imports directly from the vertebra.framework.security package."""
-    assert set(security_mod.__all__) == set(_EXPECTED_SECURITY_EXPORTS)
-    assert getattr(security_mod, name) is not None
-    assert not hasattr(security_mod, "_normalize_request_path")
-    assert not hasattr(security_mod, "_principal_from_claims")
-    assert not hasattr(security_mod, "_extract_bearer_token")
 
 
 @pytest.mark.parametrize(

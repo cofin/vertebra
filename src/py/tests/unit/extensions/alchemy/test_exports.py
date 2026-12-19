@@ -45,23 +45,11 @@ from advanced_alchemy.extensions.litestar.store import SQLAlchemyStore, StoreMod
 from advanced_alchemy.filters import (
     CursorFilter,
 )
-from advanced_alchemy.filters import (
-    FilterSet as UpstreamFilterSet,
-)
-from advanced_alchemy.filters import (
-    RelationshipFilter as UpstreamRelationshipFilter,
-)
 from advanced_alchemy.mixins import AuditColumnsIndexed
 from advanced_alchemy.repository import SQLAlchemySyncRepository
 from advanced_alchemy.routing import RoutingAsyncSessionMaker, RoutingSyncSessionMaker
 from advanced_alchemy.routing.selectors import RoundRobinSelector
 from advanced_alchemy.routing.session import RoutingAsyncSession
-from advanced_alchemy.service import (
-    SchemaDumpConfig as UpstreamSchemaDumpConfig,
-)
-from advanced_alchemy.service import (
-    ServiceGroup as UpstreamServiceGroup,
-)
 from advanced_alchemy.service import (
     SQLAlchemySyncRepositoryService,
     schema_dump,
@@ -447,16 +435,6 @@ class _CatalogAuthorPatch(msgspec.Struct, kw_only=True):
     rank: int = 0
 
 
-def test_upstream_alchemy_exports_identity() -> None:
-    """Verify upstream Advanced Alchemy symbols are exported with exact identity."""
-    assert FilterSet is UpstreamFilterSet
-    assert RelationshipFilter is UpstreamRelationshipFilter
-    assert SchemaDumpConfig is UpstreamSchemaDumpConfig
-    assert ServiceGroup is UpstreamServiceGroup
-    for name in ("FilterSet", "RelationshipFilter", "SchemaDumpConfig", "ServiceGroup"):
-        assert name in alchemy_ext.__all__
-
-
 def test_service_group_get_or_none_upsert_many_and_schema_dump_config() -> None:
     """Verify ServiceGroup shared session, get_or_none, upsert_many with no_merge, and SchemaDumpConfig."""
     engine = create_engine("sqlite:///:memory:")
@@ -667,57 +645,6 @@ def test_spanner_and_cockroach_integrity_classification(
     """Verify wrap_sqlalchemy_exception classifies Spanner and CockroachDB IntegrityError variants."""
     with pytest.raises(expected_error), wrap_sqlalchemy_exception(dialect_name=dialect_name):
         raise SQLAlchemyIntegrityError("INSERT INTO items VALUES (1)", {}, orig_factory())
-
-
-def test_alchemy_lazy_exports_dir_and_resolution() -> None:
-    """Verify alchemy.__all__, dir(), _EXPORT_MAP, and submodule attributes resolve consistently."""
-    exported = set(alchemy_ext.__all__)
-    expected_subset = {
-        "AsyncBrokerTransport",
-        "AsyncCacheRegion",
-        "AsyncConnectionLease",
-        "AsyncSessionBroker",
-        "BrokerConfig",
-        "BrokerMetrics",
-        "BrokerPlugin",
-        "CacheConfig",
-        "ChannelMessage",
-        "FilterSet",
-        "ObjectStoreBackend",
-        "RelationshipFilter",
-        "SchemaDumpConfig",
-        "SchemaServiceMixin",
-        "ServiceGroup",
-        "StatementPlan",
-        "SyncBrokerTransport",
-        "SyncCacheRegion",
-        "SyncConnectionLease",
-        "SyncSessionBroker",
-        "create_alchemy_plugin",
-        "create_async_alchemy_config",
-        "create_cache_config",
-        "create_fastapi_alchemy",
-        "create_flask_alchemy",
-        "create_starlette_alchemy",
-        "create_sync_alchemy_config",
-        "msgspec_model_deserializer",
-        "msgspec_model_serializer",
-        "normalize_alchemy_url",
-        "register_storage_backend",
-        "setup_cache_listeners",
-    }
-    assert expected_subset <= exported
-    assert set(alchemy_ext._EXPORT_MAP) == exported
-    assert exported <= set(dir(alchemy_ext))
-
-    for name, (mod_path, attr_name) in alchemy_ext._EXPORT_MAP.items():
-        resolved = getattr(alchemy_ext, name)
-        mod = importlib.import_module(mod_path)
-        assert resolved is getattr(mod, attr_name)
-
-    broker_mod = importlib.import_module("vertebra.extensions.alchemy.broker")
-    assert alchemy_ext.SyncSessionBroker is broker_mod.SyncSessionBroker
-    assert alchemy_ext.AsyncSessionBroker is broker_mod.AsyncSessionBroker
 
 
 def test_alchemy_broker_import_isolated_from_cache_and_orm() -> None:

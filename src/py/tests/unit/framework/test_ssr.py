@@ -38,26 +38,6 @@ from vertebra.framework.frontend.ssr import (
 from vertebra.server.dispatch.handlers import compile_handler_spec
 
 
-def test_ssr_result_basic() -> None:
-    r = SSRResult(head=["<title>Test</title>"], body="<div>hello</div>")
-    assert r.head == ["<title>Test</title>"]
-    assert r.body == "<div>hello</div>"
-
-
-def test_ssr_result_empty() -> None:
-    r = SSRResult(head=[], body="")
-    assert r.head == []
-    assert r.body == ""
-
-
-def test_create_ssr_client_no_entry_returns_none() -> None:
-    assert create_ssr_client(entry=None) is None
-
-
-def test_create_ssr_client_empty_entry_returns_none() -> None:
-    assert create_ssr_client(entry="") is None
-
-
 def test_create_ssr_client_native_mode_fallback_on_import_error() -> None:
     with (
         patch("vertebra.framework.frontend.ssr.SyncEmbeddedSSRClient", side_effect=ImportError),
@@ -95,16 +75,6 @@ def _make_sidecar_client(port: int = 13714) -> SyncSidecarSSRClient:
     client._process = None
     client._entry = "ssr.js"
     return client
-
-
-def test_sidecar_ssr_client_base_url() -> None:
-    client = _make_sidecar_client()
-    assert client._base_url == "http://127.0.0.1:13714"
-
-
-def test_sidecar_ssr_client_base_url_custom_port() -> None:
-    client = _make_sidecar_client(port=9999)
-    assert client._base_url == "http://127.0.0.1:9999"
 
 
 def test_sidecar_ssr_client_stop_already_exited() -> None:

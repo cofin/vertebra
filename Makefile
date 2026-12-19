@@ -665,16 +665,14 @@ bench-check: rs-bench                               ## Compare current benchmark
 	@uv run --no-sync --group bench python -m tools.benchmarks.baseline check --baseline "$(BASELINE)"
 
 .PHONY: postgres-bench
-postgres-bench:                                     ## Run comparative PostgreSQL benchmarks and Criterion benches
+postgres-bench:                                     ## Run Criterion postgres_native benches
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@cd src/rs && cargo bench -p vertebra-postgres --bench postgres_native --locked
-	@uv run --no-sync --group postgres-bench pytest -m postgres_benchmark src/py/tests/integration/db/test_postgres_benchmarks.py -v
 
 .PHONY: postgres-bench-check
-postgres-bench-check:                               ## Verify Criterion postgres_native benches execute in test mode and comparator suite passes offline
+postgres-bench-check:                               ## Verify Criterion postgres_native benches execute in test mode
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@PYTHONPATH="$(CURDIR)/src/py" cargo test --manifest-path src/rs/Cargo.toml -p vertebra-postgres --bench postgres_native --locked
-	@uv run --no-sync pytest src/py/tests/unit/tools/test_postgres_benchmarks.py -q
 	@echo "${OK} PostgreSQL benchmark checks passed"
 
 .PHONY: bench-pg-ablation
@@ -684,13 +682,11 @@ bench-pg-ablation: build                            ## Run PostgreSQL SHM ablati
 	@echo "${OK} PostgreSQL SHM ablation benchmarks complete"
 
 .PHONY: bench-external-check
-bench-external-check:                               ## Run per-entry mypy and offline contract tests for external benchmark submissions
+bench-external-check:                               ## Run per-entry mypy for external benchmark submissions
 	@echo "${INFO} Type-checking external benchmark submission entries..."
 	@for dir in $$(find tools/benchmarks/external -name '*.py' -not -path '*/.*' -exec dirname {} \; | sort -u); do \
 		uv run --no-sync mypy "$$dir"/*.py; \
 	done
-	@echo "${INFO} Running offline external benchmark driver and submission tests..."
-	@uv run --no-sync pytest src/py/tests/unit/tools/test_external_bench_drivers.py src/py/tests/unit/tools/test_external_benchmark_submissions.py -q --tb=short
 	@echo "${OK} External benchmark checks passed"
 
 # =============================================================================

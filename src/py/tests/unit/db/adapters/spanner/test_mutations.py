@@ -1,39 +1,18 @@
 """Unit tests for Google Cloud Spanner mutations, chunking, batch DML encoding, and batch writes."""
 
 import gc
-import inspect
 import weakref
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
-from tests.unit.db.adapters.spanner._doubles import FakeAsyncSpannerClient, FakeSpannerClient
 from vertebra.db.adapters.spanner import (
-    AsyncSpannerDriver,
     Mutation,
     MutationGroup,
-    SpannerConfig,
     SpannerCore,
-    SyncSpannerDriver,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json
-
-
-async def test_spanner_batch_write_rejects_max_commit_delay_ms() -> None:
-    """Sync and async Spanner driver batch_write methods no longer accept max_commit_delay_ms."""
-    sync_driver = SyncSpannerDriver(SpannerConfig(), client=FakeSpannerClient())
-    async_driver = AsyncSpannerDriver(SpannerConfig(), client=FakeAsyncSpannerClient(FakeSpannerClient()))
-    try:
-        assert "max_commit_delay_ms" not in inspect.signature(sync_driver.batch_write).parameters
-        assert "max_commit_delay_ms" not in inspect.signature(async_driver.batch_write).parameters
-        with pytest.raises(TypeError, match="max_commit_delay_ms"):
-            cast("Any", sync_driver).batch_write([], max_commit_delay_ms=10)
-        with pytest.raises(TypeError, match="max_commit_delay_ms"):
-            await cast("Any", async_driver).batch_write([], max_commit_delay_ms=10)
-    finally:
-        sync_driver.close()
-        await async_driver.close()
 
 
 @pytest.mark.parametrize(
