@@ -318,43 +318,15 @@ Import A2UI v1.0 surface helpers from `@vertebra/client` or `@vertebra/client/ag
 
 ### Streaming, cancellation & WebMCP confirmation
 
-`AgentStreamClient.streamChat` reads the response as a WHATWG event stream: lines end with LF, CR, or CRLF, and consecutive `data:` lines join with a newline. Each event's data is parsed as JSON and passed to `onFrame`; data that is not JSON arrives as the raw string, and an event with an empty `data:` field arrives as `""`. A final event that the stream ends without terminating is still delivered. Aborting `signal` rejects the promise with `signal.reason`. The stream reader is released on every exit, including when `onFrame` throws.
+`AgentStreamClient.streamChat` parses WHATWG SSE (`LF`/`CR`/`CRLF`, joining consecutive `data:` lines with `\n`), passing JSON or raw strings (empty `data:` as `""`) and any unterminated trailing event to `onFrame`; aborting `signal` rejects with `signal.reason`, and the reader always releases.
 
-`registerWebMCPTools` keeps one `MCPClient` per resolved tool endpoint for the life of the registration. A relative `mcpEndpoint` or tool `endpoint` in a manifest fetched from `manifestUrl` resolves against the manifest URL, so a manifest served by `https://api.example.com` with `mcpEndpoint: "/mcp"` sends tool calls to `https://api.example.com/mcp`. Relative endpoints in a manifest passed inline resolve against the page. An absolute MCP endpoint on another origin is used as given.
+`registerWebMCPTools` keeps one `MCPClient` per resolved endpoint, resolving relative `mcpEndpoint`/tool paths against `manifestUrl` (or the page for inline manifests). Request `headers` are sent only to the manifest origin or origins listed in `trustedOrigins`.
 
-The `headers` option goes with the manifest request and with tool calls to the manifest's own origin. When a fetched or inline manifest names an MCP or tool endpoint on a different origin, tool calls to it carry no `headers` unless that origin appears in `trustedOrigins` (for example `trustedOrigins: ["https://mcp.example.com"]`). The signal that `fetchImpl` receives follows the caller's signal and is a different object, so compare its `aborted` state and not its identity.
-
-When `confirmationMode` is `"auto"` (default) or `"server"` and `MCPClient.callTool` raises an `MCPClientError` with JSON-RPC code `-32003` carrying `data.confirmationToken`, `registerWebMCPTools` handles the server confirmation challenge in a single retry:
-
-1. If not already confirmed client-side in `"auto"` mode, it invokes `onConfirm` (or `globalThis.confirm`) with `{ tool, args, signal, confirmationToken, reason, requestUserInteraction }`. `signal` aborts when the call is cancelled, so a custom dialog can close itself. `requestUserInteraction` is the function the browser passed to `execute`; wrap your prompt in it when the browser requires user activation.
-2. It submits `{ decision: "approve" | "reject" }` through `approveConfirmation` or a `POST` request to the confirmation endpoint, wrapped with `csrfFetch` using `csrf` options unless `csrf: false` is set.
-3. On approval, it retries `MCPClient.callTool` once with `meta: { "vertebra/confirmationToken": token }` forwarded as JSON-RPC `params._meta`. If the user declines, it submits a best-effort `"reject"` decision and throws `WebMCPConfirmationDeclinedError`.
-
-A declined client-side prompt for a `requiresConfirmation` tool also throws `WebMCPConfirmationDeclinedError`, without a `confirmationToken` and without calling the server. With no `onConfirm` and no `globalThis.confirm`, every confirmation fails closed with the same error.
-
-The confirmation endpoint is chosen in this order:
-
-1. The `confirmationEndpoint` option. This is the only source that may point at another origin.
-2. The manifest's `confirmationEndpoint`, when it is a non-empty string. A relative value resolves against the manifest URL, or against the MCP endpoint for a manifest passed inline. The result must have the same origin as that URL; otherwise the call fails with an `MCPClientError` and no decision is posted. When neither URL is an `http:` or `https:` URL, as on a `file:` page, only a path that starts with a single `/` is accepted.
-3. The default `"/agent/confirmations/{token}"`, relative to the page. When the MCP endpoint is on another origin, the default is refused with an `MCPClientError`, so set the option or advertise the route in the manifest.
-
-`csrfFetch` sends `x-csrf-token` only to the page origin or to an origin listed in `csrf.trustedOrigins`. A confirmation endpoint on another origin therefore needs `csrf: { trustedOrigins: ["https://api.example.com"] }`.
+In `"auto"` or `"server"` `confirmationMode`, a JSON-RPC `-32003` challenge carrying `data.confirmationToken` triggers one confirmation flow (`onConfirm` or `globalThis.confirm` failing closed with `WebMCPConfirmationDeclinedError`), posts `{ decision: "approve" | "reject" }` via `approveConfirmation` or `csrfFetch` (unless `csrf: false`) to the first available source — `confirmationEndpoint` option (only source allowed cross-origin), same-origin manifest `confirmationEndpoint`, or same-origin default `"/agent/confirmations/{token}"` — and retries `MCPClient.callTool` once with `meta: { "vertebra/confirmationToken": token }`. Cross-origin confirmation endpoints need `csrf: { trustedOrigins: [...] }`.
 
 ## Oracle APEX Island Bridge
 
-```typescript
-import {
-  ApexConflictError,
-  ApexRegion,
-  type ApexRegionBridgeOptions,
-  ApexOfflineOutbox,
-  type ApexOfflineMutationEntry,
-  type ApexOfflineOperation,
-  type ApexGlobalNamespace,
-  type ApexItemHandle,
-  type IslandDescriptor,
-} from "@vertebra/client";
-```
+Import APEX bridge helpers from `@vertebra/client` or `@vertebra/client/apex`:
 
 | Export | Kind | Description |
 | --- | --- | --- |

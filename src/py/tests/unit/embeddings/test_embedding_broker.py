@@ -347,7 +347,7 @@ async def test_subprocess_quarantine_shm_slab_exchange_and_fastembed_optional_gu
     monkeypatch.setitem(sys.modules, "fastembed", None)
     with pytest.raises(MissingDependencyError, match="fastembed") as exc_info:
         FastEmbedder("BAAI/bge-small-en-v1.5", dimensions=4)
-    assert "embeddings" in exc_info.value.install_package
+    assert exc_info.value.install_package == "fastembed"
 
     monkeypatch.setattr("vertebra.embeddings._broker.is_free_threaded", lambda: True)
 

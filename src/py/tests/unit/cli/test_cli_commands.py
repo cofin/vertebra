@@ -143,7 +143,9 @@ def test_server_launch_env_windows_auto_topology(
     expected_topology: str,
 ) -> None:
     """Verify ServerLaunchEnv resolves auto topology to shm for multi-worker Windows runs."""
+    real_cwd = Path.cwd()
     monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr("vertebra.cli.launch.Path.cwd", lambda: real_cwd)
     monkeypatch.setattr("vertebra.cli.launch.is_free_threaded_runtime", lambda: False)
     monkeypatch.delenv("VERTEBRA_TOPOLOGY", raising=False)
     env = ServerLaunchEnv(app_path="demo:app", host="127.0.0.1", port=8000, workers=workers).to_environ()

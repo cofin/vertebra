@@ -169,7 +169,7 @@ async def test_pool_key_memory_isolation_and_provide_driver_resolution(
     assert SQLiteConfig(path=str(file_db)).pool_key() is not None
 
     assert DuckDBConfig(database=":memory:").pool_key() is None
-    assert DuckDBConfig(path="/tmp/x.duckdb").pool_key() == ("duckdb", "/tmp/x.duckdb", False)
+    assert DuckDBConfig(path="/tmp/x.duckdb").pool_key() == ("duckdb", str(Path("/tmp/x.duckdb").resolve()), False)
 
     assert RedisConfig(url="redis://localhost:6379/0").pool_key() == ("redis", "redis://localhost:6379/0")
     assert ValkeyConfig(url="valkey://localhost:6379/0").pool_key() == ("valkey", "valkey://localhost:6379/0")

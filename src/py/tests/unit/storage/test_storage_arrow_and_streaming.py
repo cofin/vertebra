@@ -1496,9 +1496,11 @@ async def test_async_writer_collected_open_emits_resource_warning() -> None:
     store = AsyncObjectStore(MemoryConfig(namespace="writer-unclosed"))
     wf = store.open_writer("leaked.bin", part_size=4)
     await wf.write(b"0123456789")
+    holder = [wf]
     del wf
     with pytest.warns(ResourceWarning, match="leaked.bin"):
-        gc.collect()
+        holder.clear()
+    gc.collect()
     assert not await store.exists("leaked.bin")
 
 

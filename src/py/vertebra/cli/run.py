@@ -513,10 +513,11 @@ def run(
                 ) from e
     except CLIError:
         raise
-    except Exception:
+    except Exception as exc:
         if lifespan_entered:
             raise
-        logger.exception("Application startup failed")
+        detail = str(exc)
+        logger.exception("Application startup failed: %s", detail)
         sys.exit(EXIT_STARTUP_FAILURE)
     sys.exit(exit_code)
 
@@ -844,7 +845,8 @@ def _execute_bots_only_mode(
     except Exception as exc:
         if lifespan_entered:
             raise
-        logger.exception("Application startup failed")
+        detail = str(exc)
+        logger.exception("Application startup failed: %s", detail)
         raise CLIError(
             f"Failed to load application {app_path!r}: {exc}",
             exit_code=EXIT_STARTUP_FAILURE,
@@ -914,7 +916,8 @@ def _execute_stdio_mode(app_path: str, *, app_dir: Path | None = None, native: b
         except Exception as exc:
             if lifespan_entered:
                 raise
-            logger.exception("Application startup failed")
+            detail = str(exc)
+            logger.exception("Application startup failed: %s", detail)
             raise CLIError(
                 f"Failed to load application {app_path!r}: {exc}",
                 exit_code=EXIT_STARTUP_FAILURE,

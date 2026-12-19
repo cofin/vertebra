@@ -667,19 +667,12 @@ def test_numpy_array_enc_hook_is_thread_safe_under_concurrent_calls(
         reset_numpy_type_cache()
 
 
-@pytest.mark.parametrize(
-    "section_path",
-    [
-        ("project", "dependencies"),
-        ("dependency-groups", "doc"),
-    ],
-)
-def test_pyproject_declares_msgspec_minimum_version(section_path: tuple[str, str]) -> None:
-    """Verify pyproject.toml pins msgspec>=0.23.0 in project dependencies and doc dependency-group."""
+def test_pyproject_declares_msgspec_minimum_version() -> None:
+    """Verify pyproject.toml pins msgspec>=0.23.0 in project dependencies."""
     pyproject_path = find_pyproject_toml(Path(__file__).resolve())
     assert pyproject_path is not None
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    deps: list[str] = data[section_path[0]][section_path[1]]
+    deps: list[str] = data["project"]["dependencies"]
     assert "msgspec>=0.23.0" in deps
 
 

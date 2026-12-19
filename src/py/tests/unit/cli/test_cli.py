@@ -10,7 +10,7 @@ import pytest
 from click.testing import CliRunner
 
 from vertebra import Vertebra
-from vertebra.cli import cli
+from vertebra.cli import _build_cli, cli
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -36,7 +36,8 @@ def test_cli_tree_enforces_no_single_command_groups_or_deep_nesting() -> None:
     """Enforce PY-15 anti-sprawl invariants across the built-in ``vtb`` Click command tree."""
     allowed_nested_groups: frozenset[tuple[str, ...]] = frozenset({("ai", "models")})
     removed_top_level = {"flask", "security"}
-    assert removed_top_level.isdisjoint(cli.commands.keys())
+    fresh_cli = _build_cli()
+    assert removed_top_level.isdisjoint(fresh_cli.commands.keys())
 
     def _audit(group: click.Group, path: tuple[str, ...]) -> None:
         if path:
@@ -50,7 +51,7 @@ def test_cli_tree_enforces_no_single_command_groups_or_deep_nesting() -> None:
                     )
                 _audit(cmd, child_path)
 
-    _audit(cli, ())
+    _audit(fresh_cli, ())
 
 
 def test_cli_version(runner: CliRunner) -> None:

@@ -48,8 +48,9 @@ def execute_worker_cli(
     try:
         try:
             app = import_app(app_path)
-        except Exception:
-            logger.exception("Worker startup failed during import of %r", app_path)
+        except Exception as exc:
+            detail = str(exc)
+            logger.exception("Worker startup failed during import of %r: %s", app_path, detail)
             return EXIT_STARTUP_FAILURE
         if oneshot_job:
             return _run_with_worker_lifespan(
@@ -60,8 +61,9 @@ def execute_worker_cli(
 
         try:
             lanes = WorkerRunner.parse_lanes(queues, concurrency, drain_timeout_s=drain_timeout_s)
-        except (ImproperConfigurationError, ValueError):
-            logger.exception("Worker startup failed due to invalid lane configuration")
+        except (ImproperConfigurationError, ValueError) as exc:
+            detail = str(exc)
+            logger.exception("Worker startup failed due to invalid lane configuration: %s", detail)
             return EXIT_STARTUP_FAILURE
         initial_state = getattr(app, "state", None)
         existing_ld = initial_state.get("lame_duck") if isinstance(initial_state, MutableMapping) else None
@@ -251,8 +253,9 @@ def _run_with_worker_lifespan(app: Any, app_path: str, action: Callable[[], int]
                     exc_info=(type(cause), cause, cause.__traceback__),
                 )
                 return EXIT_STARTUP_FAILURE
-    except Exception:
+    except Exception as exc:
         if lifespan_entered:
             raise
-        logger.exception("Worker startup failed during lifespan startup for %r", app_path)
+        detail = str(exc)
+        logger.exception("Worker startup failed during lifespan startup for %r: %s", app_path, detail)
         return EXIT_STARTUP_FAILURE

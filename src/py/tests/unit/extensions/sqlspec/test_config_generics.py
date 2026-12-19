@@ -637,7 +637,8 @@ def test_sqlspec_mysql_build_connection_config_and_rds_default_ca_derive_pool(
     )
     assert built.dsn == "mysql://iam_user@replica.rds.internal:3306/app"
     assert built.token_provider is rds_provider
-    assert built.ssl_ca == aws_rds_root_ca_pem()
+    assert built.ssl_ca is None
+    assert built.effective_ssl_ca == aws_rds_root_ca_pem()
     assert built.canonical_ssl_mode == "verify-full"
 
     primary = config_cls(
@@ -645,7 +646,8 @@ def test_sqlspec_mysql_build_connection_config_and_rds_default_ca_derive_pool(
         token_provider=rds_provider,
         share_pool=False,
     )
-    assert primary.driver_config.ssl_ca == aws_rds_root_ca_pem()
+    assert primary.driver_config.ssl_ca is None
+    assert primary.driver_config.effective_ssl_ca == aws_rds_root_ca_pem()
     assert build_mysql_client_kwargs(primary.driver_config)["ssl_mode"] == "verify-full"
     assert build_mysql_client_kwargs(primary.driver_config)["ssl_ca"] == aws_rds_root_ca_pem()
 
@@ -750,7 +752,8 @@ def test_sqlspec_mysql_cloud_iam_ssl_mode_across_derive_pool_and_replicas(
     assert derived.driver_config.parse_dsn_params_sync()["ssl_mode"] == derived_mode
     assert build_mysql_client_kwargs(derived.driver_config)["ssl_mode"] == derived_mode
     expected_ca = aws_rds_root_ca_pem() if provider_kind == "rds_iam" else None
-    assert derived.driver_config.ssl_ca == expected_ca
+    assert derived.driver_config.ssl_ca is None
+    assert derived.driver_config.effective_ssl_ca == expected_ca
     assert build_mysql_client_kwargs(derived.driver_config)["ssl_ca"] == expected_ca
 
 

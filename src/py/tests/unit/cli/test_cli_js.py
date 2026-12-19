@@ -167,7 +167,7 @@ def test_js_generate_types_respects_pyproject_targets_and_cli_override(
     assert (default_out / "schemas.valibot.ts").is_file()
     assert not (default_out / "schemas.zod.ts").exists()
     valibot_src = (default_out / "schemas.valibot.ts").read_text(encoding="utf-8")
-    assert "include_meta: v.optional(v.boolean())" in valibot_src
+    assert "include_meta: v.optional(v.boolean(), false)" in valibot_src
 
     override_out = tmp_path / "out-override"
     res_override = runner.invoke(

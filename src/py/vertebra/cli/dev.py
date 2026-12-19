@@ -206,10 +206,11 @@ def dev(
                 ) from e
     except CLIError:
         raise
-    except Exception:
+    except Exception as exc:
         if lifespan_entered:
             raise
-        logger.exception("Application startup failed")
+        detail = str(exc)
+        logger.exception("Application startup failed: %s", detail)
         sys.exit(EXIT_STARTUP_FAILURE)
     finally:
         if frontend_orch is not None:
