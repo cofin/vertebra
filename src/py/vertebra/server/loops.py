@@ -18,19 +18,17 @@ import msgspec
 from vertebra.server.gil_audit import GilAuditReport
 from vertebra.server.platform import CgroupQuota
 from vertebra.telemetry.otel import EventLoopMetricSample, EventLoopRecorder
-from vertebra.utils.loops import (
-    _LOOP_BACKEND_SPECS as _LOOP_BACKEND_SPECS,
-)
-from vertebra.utils.loops import (
-    _LOOP_SPEC_BY_BACKEND as _LOOP_SPEC_BY_BACKEND,
-)
-from vertebra.utils.loops import (
+from vertebra.utils.concurrency import (
     LOOP_BACKEND_CHOICES,
     LoopBackend,
     LoopBackendSpec,
-    _should_start_eagerly,
     create_event_loop,
+    create_runner,
+    register_loop_backend,
     resolve_loop_backend,
+    run_async,
+    should_start_eagerly,
+    unregister_loop_backend,
 )
 
 __all__ = (
@@ -42,11 +40,15 @@ __all__ = (
     "capture_loop_task_snapshots",
     "configure_worker_affinity",
     "create_event_loop",
+    "create_runner",
     "format_task_call_graphs",
     "get_loop_task_set",
+    "register_loop_backend",
     "resolve_loop_backend",
     "resolve_loop_shards",
+    "run_async",
     "spawn_loop_task",
+    "unregister_loop_backend",
 )
 
 logger = logging.getLogger(__name__)
@@ -628,7 +630,7 @@ class EventLoopPool:
                 loop=target_loop,
                 name=resolved,
                 context=context,
-                eager_start=_should_start_eagerly(coro, eager_start),
+                eager_start=should_start_eagerly(coro, eager_start),
             )
 
         with suppress(AttributeError, NotImplementedError, TypeError):
