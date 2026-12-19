@@ -457,12 +457,13 @@ pub fn decode_single_int_rows(frame: &[u8]) -> Vec<i64> {
     out
 }
 
-/// Configuration for the shared [`assert_broker_v2_wire_contract`] test harness.
+/// Configuration for the shared broker contract test harnesses.
 #[cfg(feature = "broker")]
 #[derive(Debug, Clone, Copy)]
 pub struct BrokerContractOptions {
     pub supports_named_params: bool,
     pub supports_savepoints: bool,
+    pub supports_release_savepoint: bool,
     pub probe_sql: &'static str,
 }
 
@@ -472,12 +473,31 @@ impl Default for BrokerContractOptions {
         Self {
             supports_named_params: false,
             supports_savepoints: true,
+            supports_release_savepoint: true,
             probe_sql: "SELECT 1",
         }
     }
 }
 
-/// Shared DBRPC v2 contract assertions runnable against any [`crate::BrokerPoolBackend`].
+/// Canonical PEP 249 and Vertebra native error classes permitted in DBRPC v2 error responses.
+#[cfg(feature = "broker")]
+pub const CANONICAL_ERROR_CLASSES: &[&str] = &[
+    "DatabaseError",
+    "DataError",
+    "IntegrityError",
+    "OperationalError",
+    "ProgrammingError",
+    "InterfaceError",
+    "NotSupportedError",
+    "QueryCancelledError",
+    "SerializationFailure",
+    "ConnectionFailure",
+    "PoolExhaustedError",
+    "InternalError",
+    "NotFoundError",
+];
+
+/// Shared DBRPC v2 wire contract assertions runnable against any [`crate::BrokerPoolBackend`].
 #[cfg(feature = "broker")]
 pub fn assert_broker_v2_wire_contract<B: crate::BrokerPoolBackend>(
     backend: &B,
@@ -589,6 +609,243 @@ pub fn assert_broker_v2_wire_contract<B: crate::BrokerPoolBackend>(
     assert_eq!(close_resp.status, 0);
     assert_eq!(close_resp.version, DBRPC_VERSION);
     assert_eq!(close_resp.request_id, 9300);
+
+    // 8. Pool remains usable after CLOSE.
+    let after_close = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Execute, 9301, 0, 0, Some(opts.probe_sql), None),
+        )
+        .expect("execute after cursor close");
+    let after_resp = decode_response(&after_close);
+    assert_eq!(after_resp.status, 0);
+    assert_eq!(after_resp.version, DBRPC_VERSION);
+    assert_eq!(after_resp.request_id, 9301);
+}
+
+/// Shared DBRPC v2 transaction lifecycle and generation fencing assertions runnable against any
+/// [`crate::BrokerPoolBackend`].
+#[cfg(feature = "broker")]
+pub fn assert_broker_tx_pinning_contract<B: crate::BrokerPoolBackend>(
+    backend: &B,
+    pool_id: u64,
+    opts: &BrokerContractOptions,
+) {
+    // 1. Begin with gen=0 must be rejected.
+    assert!(
+        backend
+            .execute(
+                pool_id,
+                &encode_request_frame(DbRpcOp::Begin, 8001, 0, 0, None, None),
+            )
+            .is_err(),
+        "BEGIN with lease_generation=0 must be rejected"
+    );
+
+    // 2. Idle Rollback(None) succeeds cleanly.
+    let idle_rb = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame(DbRpcOp::Rollback, 8002, 0, 1, None, None),
+            )
+            .expect("idle rollback"),
+    );
+    assert_eq!(idle_rb.status, 0);
+
+    // 3. Idle Commit, Savepoint, RollbackToSavepoint fail with canonical PEP 249 error classes.
+    for (req_id, op, sp) in [
+        (8003, DbRpcOp::Commit, None),
+        (8004, DbRpcOp::Savepoint, Some("sp_idle")),
+        (8005, DbRpcOp::RollbackToSavepoint, Some("sp_idle")),
+    ] {
+        let resp = decode_response(
+            &backend
+                .execute(pool_id, &encode_request_frame(op, req_id, 0, 1, None, sp))
+                .expect("idle op error frame"),
+        );
+        assert_eq!(resp.status, 1, "idle {op:?} must fail");
+        assert_eq!(resp.request_id, req_id);
+        let cls = resp.err_class.as_deref().unwrap_or("");
+        assert!(
+            CANONICAL_ERROR_CLASSES.contains(&cls),
+            "expected canonical PEP 249 error class for idle {op:?}, got {cls:?}"
+        );
+    }
+
+    // 4. Full pinned lifecycle: BEGIN -> EXECUTE -> SAVEPOINT -> ROLLBACK_TO_SAVEPOINT -> RELEASE_SAVEPOINT -> COMMIT.
+    let b1 = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame(DbRpcOp::Begin, 8010, 0, 2, None, None),
+            )
+            .expect("begin"),
+    );
+    assert_eq!(b1.status, 0);
+
+    let e1 = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame(DbRpcOp::Execute, 8011, 0, 2, Some(opts.probe_sql), None),
+            )
+            .expect("execute in tx"),
+    );
+    assert_eq!(e1.status, 0);
+
+    if opts.supports_savepoints {
+        let sp = decode_response(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Savepoint, 8012, 0, 2, None, Some("sp1")),
+                )
+                .expect("savepoint"),
+        );
+        assert_eq!(sp.status, 0, "SAVEPOINT failed: {:?}", sp.err_msg);
+
+        let rb_sp = decode_response(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(
+                        DbRpcOp::RollbackToSavepoint,
+                        8013,
+                        0,
+                        2,
+                        None,
+                        Some("sp1"),
+                    ),
+                )
+                .expect("rollback to savepoint"),
+        );
+        assert_eq!(
+            rb_sp.status, 0,
+            "ROLLBACK_TO_SAVEPOINT failed: {:?}",
+            rb_sp.err_msg
+        );
+
+        let rel_sp = decode_response(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::ReleaseSavepoint, 8014, 0, 2, None, Some("sp1")),
+                )
+                .expect("release savepoint"),
+        );
+        if opts.supports_release_savepoint {
+            assert_eq!(
+                rel_sp.status, 0,
+                "RELEASE_SAVEPOINT failed: {:?}",
+                rel_sp.err_msg
+            );
+        } else {
+            assert_eq!(rel_sp.status, 1);
+            assert_eq!(rel_sp.err_class.as_deref(), Some("NotSupportedError"));
+        }
+    }
+
+    let c1 = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame(DbRpcOp::Commit, 8015, 0, 2, None, None),
+            )
+            .expect("commit"),
+    );
+    assert_eq!(c1.status, 0, "COMMIT failed: {:?}", c1.err_msg);
+
+    // 5. Generation fencing on (slot=0, gen=5): stale gen=2 ops rejected, unleased Rollback(0) leaves gen=5 intact.
+    let b5 = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame(DbRpcOp::Begin, 8020, 0, 5, None, None),
+            )
+            .expect("begin gen=5"),
+    );
+    assert_eq!(b5.status, 0);
+
+    for (req_id, op, sql, sp) in [
+        (8021, DbRpcOp::Begin, None, None),
+        (8022, DbRpcOp::Execute, Some(opts.probe_sql), None),
+        (8023, DbRpcOp::Savepoint, None, Some("sp_stale")),
+        (8024, DbRpcOp::ReleaseSavepoint, None, Some("sp_stale")),
+        (8025, DbRpcOp::RollbackToSavepoint, None, Some("sp_stale")),
+        (8026, DbRpcOp::Commit, None, None),
+        (8027, DbRpcOp::Rollback, None, None),
+    ] {
+        let stale = decode_response(
+            &backend
+                .execute(pool_id, &encode_request_frame(op, req_id, 0, 2, sql, sp))
+                .expect("stale op error frame"),
+        );
+        assert_eq!(stale.status, 1, "stale {op:?} must fail");
+        assert_eq!(stale.request_id, req_id);
+        let cls = stale.err_class.as_deref().unwrap_or("");
+        assert!(
+            CANONICAL_ERROR_CLASSES.contains(&cls),
+            "stale {op:?} must emit canonical PEP 249 class, got {cls:?}"
+        );
+        assert!(
+            stale
+                .err_msg
+                .as_deref()
+                .unwrap_or("")
+                .contains("stale lease generation"),
+            "stale {op:?} message must mention stale lease generation, got {:?}",
+            stale.err_msg
+        );
+    }
+
+    let unleased_rb = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame(DbRpcOp::Rollback, 8028, 0, 0, None, None),
+            )
+            .expect("unleased rollback"),
+    );
+    assert_eq!(unleased_rb.status, 0);
+
+    let c5 = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame(DbRpcOp::Commit, 8029, 0, 5, None, None),
+            )
+            .expect("commit gen=5"),
+    );
+    assert_eq!(c5.status, 0);
+
+    // 6. Rollback on missing slot records high-water generation fencing delayed Begin.
+    let rb_missing = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame(DbRpcOp::Rollback, 8030, 6, 2, None, None),
+            )
+            .expect("rollback missing slot"),
+    );
+    assert_eq!(rb_missing.status, 0);
+
+    let delayed_begin = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame(DbRpcOp::Begin, 8031, 6, 1, None, None),
+            )
+            .expect("delayed begin"),
+    );
+    assert_eq!(delayed_begin.status, 1);
+    assert!(
+        delayed_begin
+            .err_msg
+            .as_deref()
+            .unwrap_or("")
+            .contains("stale lease generation")
+    );
 }
 
 #[cfg(test)]

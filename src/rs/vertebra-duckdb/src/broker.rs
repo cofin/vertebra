@@ -13,21 +13,21 @@ use duckdb::types::Value as DuckValue;
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use vertebra_core::broker::DIALECT_TAG_DUCKDB;
-use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_shm::{
     ACTIVE_ARROW_SHM_REGIONS, ShmArrowStreamWriter, release_shm_arrow_frame,
 };
 use vertebra_db::py_broker::{BrokerPoolRegistry, next_shm_name};
 use vertebra_db::{
-    BrokerEngineBackend, BrokerPoolBackend, DbRpcEncodedResponse, DbRpcScalar, PlaceholderStyle,
-    decode_dbrpc_request_frame, encode_dbrpc_response_frame, new_broker_engine_pycapsule,
+    BrokerDbrpcHandler, BrokerEngineBackend, BrokerPoolBackend, DbRpcDecodedRequest,
+    DbRpcEncodedResponse, DbRpcScalar, PlaceholderStyle, dispatch_dbrpc_request,
+    encode_dbrpc_response_frame, encode_stale_generation_err, new_broker_engine_pycapsule,
     normalize_placeholders,
 };
 
 use crate::errors::DuckDBClientError;
 use crate::inner::{ArrowResultPayload, BoundParams, DuckDBInner, PinnedDuckTx};
-use crate::sql::{sql_returns_rows, validate_sql_identifier};
+use crate::sql::sql_returns_rows;
 
 const DUCKDB_BROKER_ARROW_SPILL_ROWS: usize = 256;
 const DUCKDB_MAX_ACTIVE_SHM: usize = 64;
@@ -77,6 +77,7 @@ enum PinnedTxOp {
     Commit,
     Rollback,
     Savepoint(String),
+    ReleaseSavepoint(String),
     RollbackToSavepoint(String),
 }
 
@@ -233,8 +234,19 @@ impl DuckDBBrokerBackend {
         )
     }
 
-    fn encode_stale_generation_err(req_id: u64) -> Vec<u8> {
-        encode_duckdb_err(req_id, &Self::stale_generation_err())
+    fn encode_stale_generation(&self, pool_id: u64, req: &DbRpcDecodedRequest) -> Vec<u8> {
+        let expected = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(pool_id, req.lease_slot))
+            .map_or(req.lease_generation, |s| s.high_water_gen);
+        encode_stale_generation_err(
+            req.request_id,
+            req.lease_slot,
+            expected,
+            req.lease_generation,
+        )
     }
 
     fn has_pool(&self, pool_id: u64) -> bool {
@@ -606,6 +618,9 @@ impl DuckDBBrokerBackend {
                         if let Some((_, tx)) = guard.as_mut() {
                             match tx_op {
                                 PinnedTxOp::Savepoint(name) => tx.savepoint(&name)?,
+                                PinnedTxOp::ReleaseSavepoint(name) => {
+                                    tx.release_savepoint(&name)?;
+                                }
                                 PinnedTxOp::RollbackToSavepoint(name) => {
                                     tx.rollback_to_savepoint(&name, cancel_flag)?;
                                 }
@@ -622,7 +637,9 @@ impl DuckDBBrokerBackend {
                             match tx_op {
                                 PinnedTxOp::Commit => tx.commit(cancel_flag),
                                 PinnedTxOp::Rollback => tx.rollback(),
-                                PinnedTxOp::Savepoint(_) | PinnedTxOp::RollbackToSavepoint(_) => {
+                                PinnedTxOp::Savepoint(_)
+                                | PinnedTxOp::ReleaseSavepoint(_)
+                                | PinnedTxOp::RollbackToSavepoint(_) => {
                                     unreachable!("Take only handles Commit/Rollback")
                                 }
                             }
@@ -779,12 +796,26 @@ fn duck_value_to_scalar(val: &DuckValue) -> DbRpcScalar {
     }
 }
 
+fn duckdb_error_class(err: &DuckDBClientError) -> &'static str {
+    match err {
+        DuckDBClientError::InvalidInput(_) => "InterfaceError",
+        DuckDBClientError::Operational(_) | DuckDBClientError::ShmArrow(_) => "OperationalError",
+        DuckDBClientError::Programming(_) => "ProgrammingError",
+        DuckDBClientError::Integrity(_) => "IntegrityError",
+        DuckDBClientError::Data(_) => "DataError",
+        DuckDBClientError::NotFound(_) => "NotFoundError",
+        DuckDBClientError::Transaction(_) => "SerializationFailure",
+        DuckDBClientError::QueryTimeout(_) => "QueryCancelledError",
+        DuckDBClientError::PoolExhausted(_) => "PoolExhaustedError",
+        DuckDBClientError::NotSupported(_) => "NotSupportedError",
+    }
+}
+
 fn encode_duckdb_err(request_id: u64, err: &DuckDBClientError) -> Vec<u8> {
-    encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
-        request_id,
-        "DuckDBError",
-        err.to_string(),
-    ))
+    encode_dbrpc_response_frame(
+        &DbRpcEncodedResponse::error(request_id, duckdb_error_class(err), err.to_string())
+            .with_sqlstate(err.sqlstate().map(ToOwned::to_owned)),
+    )
 }
 
 struct PinnedCancelGuard<'a> {
@@ -1025,6 +1056,328 @@ impl BrokerEngineBackend for DuckDBBrokerBackend {
     }
 }
 
+struct DuckDBDbrpcDispatch<'a> {
+    backend: &'a DuckDBBrokerBackend,
+    pool_id: u64,
+}
+
+impl DuckDBDbrpcDispatch<'_> {
+    fn require_pool(&self) -> Result<Arc<DuckDBPoolEntry>, String> {
+        self.backend
+            .pools
+            .get(self.pool_id)
+            .ok_or_else(|| format!("unknown pool id {}", self.pool_id))
+    }
+
+    fn run_savepoint_op(
+        &self,
+        req: &DbRpcDecodedRequest,
+        op_name: &'static str,
+        tx_op: PinnedTxOp,
+    ) -> Result<Vec<u8>, String> {
+        let _entry = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        let pinned_cancel =
+            self.backend
+                .arm_pinned_cancel(self.pool_id, req.lease_slot, req.lease_generation);
+        match self.backend.run_pinned_action(
+            target,
+            PinnedActionSpec {
+                op_name,
+                allow_missing_or_unleased: false,
+                control: PinnedOpControl::Keep,
+                tx_op,
+            },
+            &pinned_cancel.flag,
+        ) {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_duckdb_err(req.request_id, &err)),
+        }
+    }
+}
+
+impl BrokerDbrpcHandler for DuckDBDbrpcDispatch<'_> {
+    fn handle_execute(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let entry = self.require_pool()?;
+        let req_id = req.request_id;
+        let raw_sql = req
+            .sql
+            .as_deref()
+            .ok_or_else(|| "DBRPC Execute frame missing SQL".to_string())?;
+        let (norm_sql, _) = self.backend.normalize_statement(raw_sql);
+        let bound = if req.params.is_empty() {
+            BoundParams::Empty
+        } else {
+            BoundParams::Positional(req.params.iter().map(scalar_to_duck_value).collect())
+        };
+        if req.lease_generation > 0 {
+            let pinned = match self.backend.inspect_pinned_for_execute(
+                self.pool_id,
+                req.lease_slot,
+                req.lease_generation,
+            ) {
+                Ok(found) => found,
+                Err(()) => {
+                    return Ok(self.backend.encode_stale_generation(self.pool_id, req));
+                }
+            };
+            if let Some((_, pinned_entry)) = pinned {
+                let mut stale_to_evict: Option<PinnedDuckTx> = None;
+                {
+                    let mut guard = pinned_entry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some((pinned_gen, tx)) = guard.as_mut() {
+                        if *pinned_gen == req.lease_generation {
+                            let pinned_cancel = self.backend.arm_pinned_cancel(
+                                self.pool_id,
+                                req.lease_slot,
+                                req.lease_generation,
+                            );
+                            return Ok(DuckDBBrokerBackend::execute_on_target(
+                                DuckExecTarget::Pinned(tx),
+                                &entry,
+                                req_id,
+                                norm_sql,
+                                bound,
+                                req.chunk_rows,
+                                &pinned_cancel.flag,
+                            ));
+                        }
+                        if req.lease_generation > *pinned_gen && *pinned_gen > 0 {
+                            if let Some((_, tx)) = guard.take() {
+                                stale_to_evict = Some(tx);
+                            }
+                        } else {
+                            return Ok(self.backend.encode_stale_generation(self.pool_id, req));
+                        }
+                    } else {
+                        drop(guard);
+                        let err = self.backend.error_on_drained_execute(
+                            self.pool_id,
+                            req.lease_slot,
+                            req.lease_generation,
+                        );
+                        return Ok(encode_duckdb_err(req_id, &err));
+                    }
+                }
+                if let Some(stale) = stale_to_evict {
+                    self.backend.clear_stale_pinned_after_eviction(
+                        self.pool_id,
+                        req.lease_slot,
+                        req.lease_generation,
+                        &pinned_entry,
+                    );
+                    let _ = stale.rollback();
+                }
+            }
+        }
+        let unpinned_cancel_flag = entry.inner.register_cancel_flag();
+        Ok(DuckDBBrokerBackend::execute_on_target(
+            DuckExecTarget::Inner(&entry.inner),
+            &entry,
+            req_id,
+            norm_sql,
+            bound,
+            req.chunk_rows,
+            &unpinned_cancel_flag,
+        ))
+    }
+
+    fn handle_execute_many(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _entry = self.require_pool()?;
+        Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+            req.request_id,
+            "NotSupportedError",
+            "EXECUTE_MANY is not supported in DuckDB broker pool",
+        )))
+    }
+
+    fn handle_begin(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let entry = self.require_pool()?;
+        let req_id = req.request_id;
+        if req.lease_generation == 0 {
+            return Err("DBRPC Begin frame requires non-zero lease_generation".to_string());
+        }
+        let (begin_seq, previous) =
+            match self
+                .backend
+                .begin_pinned_slot(self.pool_id, req.lease_slot, req.lease_generation)
+            {
+                Ok(res) => res,
+                Err(()) => return Ok(self.backend.encode_stale_generation(self.pool_id, req)),
+            };
+        let _ = DuckDBBrokerBackend::release_pinned_entry(previous);
+        let pinned_cancel =
+            self.backend
+                .arm_pinned_cancel(self.pool_id, req.lease_slot, req.lease_generation);
+        match entry.inner.begin_pinned_tx(&pinned_cancel.flag) {
+            Ok(tx) => {
+                let interrupt_handle = tx.interrupt_handle();
+                let pinned_entry = Arc::new(Mutex::new(Some((req.lease_generation, tx))));
+                let pool_alive = self.backend.has_pool(self.pool_id);
+                let stale = if pool_alive {
+                    self.backend
+                        .install_pinned_entry(
+                            self.pool_id,
+                            req.lease_slot,
+                            req.lease_generation,
+                            begin_seq,
+                            Arc::clone(&pinned_entry),
+                            interrupt_handle,
+                        )
+                        .ok()
+                } else {
+                    None
+                };
+                let installed = stale.is_some();
+                let stale_entry = stale.flatten();
+                let pool_still_alive = installed && self.backend.has_pool(self.pool_id);
+                let raced = if installed && !pool_still_alive {
+                    self.backend
+                        .take_pinned_if_same(self.pool_id, req.lease_slot, &pinned_entry)
+                } else {
+                    None
+                };
+                let reject_entry = if !installed { Some(pinned_entry) } else { None };
+                let _ = DuckDBBrokerBackend::release_pinned_entry(reject_entry);
+                let _ = DuckDBBrokerBackend::release_pinned_entry(raced);
+                let _ = DuckDBBrokerBackend::release_pinned_entry(stale_entry);
+                if !pool_alive || (installed && !pool_still_alive) {
+                    return Err(format!("unknown pool id {}", self.pool_id));
+                }
+                if !installed {
+                    return Ok(self.backend.encode_stale_generation(self.pool_id, req));
+                }
+                Ok(encode_dbrpc_response_frame(
+                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                ))
+            }
+            Err(err) => Ok(encode_duckdb_err(req_id, &err)),
+        }
+    }
+
+    fn handle_commit(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _entry = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        let pinned_cancel =
+            self.backend
+                .arm_pinned_cancel(self.pool_id, req.lease_slot, req.lease_generation);
+        match self.backend.run_pinned_action(
+            target,
+            PinnedActionSpec {
+                op_name: "COMMIT",
+                allow_missing_or_unleased: false,
+                control: PinnedOpControl::Take,
+                tx_op: PinnedTxOp::Commit,
+            },
+            &pinned_cancel.flag,
+        ) {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_duckdb_err(req.request_id, &err)),
+        }
+    }
+
+    fn handle_rollback(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _entry = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        let pinned_cancel =
+            self.backend
+                .arm_pinned_cancel(self.pool_id, req.lease_slot, req.lease_generation);
+        match self.backend.run_pinned_action(
+            target,
+            PinnedActionSpec {
+                op_name: "ROLLBACK",
+                allow_missing_or_unleased: true,
+                control: PinnedOpControl::Take,
+                tx_op: PinnedTxOp::Rollback,
+            },
+            &pinned_cancel.flag,
+        ) {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_duckdb_err(req.request_id, &err)),
+        }
+    }
+
+    fn handle_savepoint(&self, req: &DbRpcDecodedRequest, name: &str) -> Result<Vec<u8>, String> {
+        self.run_savepoint_op(req, "SAVEPOINT", PinnedTxOp::Savepoint(name.to_owned()))
+    }
+
+    fn handle_release_savepoint(
+        &self,
+        req: &DbRpcDecodedRequest,
+        name: &str,
+    ) -> Result<Vec<u8>, String> {
+        self.run_savepoint_op(
+            req,
+            "RELEASE SAVEPOINT",
+            PinnedTxOp::ReleaseSavepoint(name.to_owned()),
+        )
+    }
+
+    fn handle_rollback_to_savepoint(
+        &self,
+        req: &DbRpcDecodedRequest,
+        name: &str,
+    ) -> Result<Vec<u8>, String> {
+        self.run_savepoint_op(
+            req,
+            "ROLLBACK TO SAVEPOINT",
+            PinnedTxOp::RollbackToSavepoint(name.to_owned()),
+        )
+    }
+
+    fn handle_fetch_chunk(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _entry = self.require_pool()?;
+        Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+            req.request_id,
+            "DataError",
+            "unknown or exhausted cursor for FETCH_CHUNK",
+        )))
+    }
+
+    fn handle_cancel(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let entry = self.require_pool()?;
+        if req.lease_generation == 0 {
+            entry.inner.interrupt_all();
+        } else if self
+            .backend
+            .cancel_pinned_slot(self.pool_id, req.lease_slot, req.lease_generation)
+            .is_err()
+        {
+            return Ok(self.backend.encode_stale_generation(self.pool_id, req));
+        }
+        Ok(encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+        ))
+    }
+
+    fn handle_close(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _entry = self.require_pool()?;
+        Ok(encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+        ))
+    }
+}
+
 impl BrokerPoolBackend for DuckDBBrokerBackend {
     fn open_pool(&self, dsn: &str, max_size: u32) -> Result<u64, String> {
         if max_size == 0 {
@@ -1054,265 +1407,11 @@ impl BrokerPoolBackend for DuckDBBrokerBackend {
     }
 
     fn execute(&self, pool_id: u64, frame: &[u8]) -> Result<Vec<u8>, String> {
-        let entry = self
-            .pools
-            .get(pool_id)
-            .ok_or_else(|| format!("unknown pool id {pool_id}"))?;
-
-        let req = decode_dbrpc_request_frame(frame)?;
-        let req_id = req.request_id;
-        match req.op {
-            DbRpcOp::Execute => {
-                let raw_sql = req
-                    .sql
-                    .as_deref()
-                    .ok_or_else(|| "DBRPC Execute frame missing SQL".to_string())?;
-                let (norm_sql, _) = self.normalize_statement(raw_sql);
-                let bound = if req.params.is_empty() {
-                    BoundParams::Empty
-                } else {
-                    BoundParams::Positional(req.params.iter().map(scalar_to_duck_value).collect())
-                };
-                if req.lease_generation > 0 {
-                    let pinned = match self.inspect_pinned_for_execute(
-                        pool_id,
-                        req.lease_slot,
-                        req.lease_generation,
-                    ) {
-                        Ok(found) => found,
-                        Err(()) => return Ok(Self::encode_stale_generation_err(req_id)),
-                    };
-                    if let Some((_, pinned_entry)) = pinned {
-                        let mut stale_to_evict: Option<PinnedDuckTx> = None;
-                        {
-                            let mut guard = pinned_entry
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if let Some((pinned_gen, tx)) = guard.as_mut() {
-                                if *pinned_gen == req.lease_generation {
-                                    let pinned_cancel = self.arm_pinned_cancel(
-                                        pool_id,
-                                        req.lease_slot,
-                                        req.lease_generation,
-                                    );
-                                    return Ok(Self::execute_on_target(
-                                        DuckExecTarget::Pinned(tx),
-                                        &entry,
-                                        req_id,
-                                        norm_sql,
-                                        bound,
-                                        req.chunk_rows,
-                                        &pinned_cancel.flag,
-                                    ));
-                                }
-                                if req.lease_generation > *pinned_gen && *pinned_gen > 0 {
-                                    if let Some((_, tx)) = guard.take() {
-                                        stale_to_evict = Some(tx);
-                                    }
-                                } else {
-                                    return Ok(Self::encode_stale_generation_err(req_id));
-                                }
-                            } else {
-                                drop(guard);
-                                let err = self.error_on_drained_execute(
-                                    pool_id,
-                                    req.lease_slot,
-                                    req.lease_generation,
-                                );
-                                return Ok(encode_duckdb_err(req_id, &err));
-                            }
-                        }
-                        if let Some(stale) = stale_to_evict {
-                            self.clear_stale_pinned_after_eviction(
-                                pool_id,
-                                req.lease_slot,
-                                req.lease_generation,
-                                &pinned_entry,
-                            );
-                            let _ = stale.rollback();
-                        }
-                    }
-                }
-                let unpinned_cancel_flag = entry.inner.register_cancel_flag();
-                Ok(Self::execute_on_target(
-                    DuckExecTarget::Inner(&entry.inner),
-                    &entry,
-                    req_id,
-                    norm_sql,
-                    bound,
-                    req.chunk_rows,
-                    &unpinned_cancel_flag,
-                ))
-            }
-            DbRpcOp::Begin => {
-                if req.lease_generation == 0 {
-                    return Err("DBRPC Begin frame requires non-zero lease_generation".to_string());
-                }
-                let (begin_seq, previous) =
-                    match self.begin_pinned_slot(pool_id, req.lease_slot, req.lease_generation) {
-                        Ok(res) => res,
-                        Err(()) => return Ok(Self::encode_stale_generation_err(req_id)),
-                    };
-                let _ = Self::release_pinned_entry(previous);
-                let pinned_cancel =
-                    self.arm_pinned_cancel(pool_id, req.lease_slot, req.lease_generation);
-                match entry.inner.begin_pinned_tx(&pinned_cancel.flag) {
-                    Ok(tx) => {
-                        let interrupt_handle = tx.interrupt_handle();
-                        let pinned_entry = Arc::new(Mutex::new(Some((req.lease_generation, tx))));
-                        let pool_alive = self.has_pool(pool_id);
-                        let stale = if pool_alive {
-                            self.install_pinned_entry(
-                                pool_id,
-                                req.lease_slot,
-                                req.lease_generation,
-                                begin_seq,
-                                Arc::clone(&pinned_entry),
-                                interrupt_handle,
-                            )
-                            .ok()
-                        } else {
-                            None
-                        };
-                        let installed = stale.is_some();
-                        let stale_entry = stale.flatten();
-                        let pool_still_alive = installed && self.has_pool(pool_id);
-                        let raced = if installed && !pool_still_alive {
-                            self.take_pinned_if_same(pool_id, req.lease_slot, &pinned_entry)
-                        } else {
-                            None
-                        };
-                        let reject_entry = if !installed { Some(pinned_entry) } else { None };
-                        let _ = Self::release_pinned_entry(reject_entry);
-                        let _ = Self::release_pinned_entry(raced);
-                        let _ = Self::release_pinned_entry(stale_entry);
-                        if !pool_alive || (installed && !pool_still_alive) {
-                            return Err(format!("unknown pool id {pool_id}"));
-                        }
-                        if !installed {
-                            return Ok(Self::encode_stale_generation_err(req_id));
-                        }
-                        Ok(encode_dbrpc_response_frame(
-                            &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                        ))
-                    }
-                    Err(err) => Ok(encode_duckdb_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Commit => {
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let pinned_cancel =
-                    self.arm_pinned_cancel(pool_id, req.lease_slot, req.lease_generation);
-                match self.run_pinned_action(
-                    target,
-                    PinnedActionSpec {
-                        op_name: "COMMIT",
-                        allow_missing_or_unleased: false,
-                        control: PinnedOpControl::Take,
-                        tx_op: PinnedTxOp::Commit,
-                    },
-                    &pinned_cancel.flag,
-                ) {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    )),
-                    Err(err) => Ok(encode_duckdb_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Rollback => {
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let pinned_cancel =
-                    self.arm_pinned_cancel(pool_id, req.lease_slot, req.lease_generation);
-                let outcome = if let Some(sp) = req.savepoint {
-                    validate_sql_identifier(&sp, "savepoint").map_err(|e| e.to_string())?;
-                    self.run_pinned_action(
-                        target,
-                        PinnedActionSpec {
-                            op_name: "ROLLBACK TO SAVEPOINT",
-                            allow_missing_or_unleased: false,
-                            control: PinnedOpControl::Keep,
-                            tx_op: PinnedTxOp::RollbackToSavepoint(sp),
-                        },
-                        &pinned_cancel.flag,
-                    )
-                } else {
-                    self.run_pinned_action(
-                        target,
-                        PinnedActionSpec {
-                            op_name: "ROLLBACK",
-                            allow_missing_or_unleased: true,
-                            control: PinnedOpControl::Take,
-                            tx_op: PinnedTxOp::Rollback,
-                        },
-                        &pinned_cancel.flag,
-                    )
-                };
-                match outcome {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    )),
-                    Err(err) => Ok(encode_duckdb_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Savepoint => {
-                let sp = req
-                    .savepoint
-                    .ok_or_else(|| "DBRPC Savepoint frame missing savepoint name".to_string())?;
-                validate_sql_identifier(&sp, "savepoint").map_err(|e| e.to_string())?;
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let pinned_cancel =
-                    self.arm_pinned_cancel(pool_id, req.lease_slot, req.lease_generation);
-                match self.run_pinned_action(
-                    target,
-                    PinnedActionSpec {
-                        op_name: "SAVEPOINT",
-                        allow_missing_or_unleased: false,
-                        control: PinnedOpControl::Keep,
-                        tx_op: PinnedTxOp::Savepoint(sp),
-                    },
-                    &pinned_cancel.flag,
-                ) {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    )),
-                    Err(err) => Ok(encode_duckdb_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Cancel => {
-                if req.lease_generation == 0 {
-                    entry.inner.interrupt_all();
-                } else if self
-                    .cancel_pinned_slot(pool_id, req.lease_slot, req.lease_generation)
-                    .is_err()
-                {
-                    return Ok(Self::encode_stale_generation_err(req_id));
-                }
-                Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                ))
-            }
-            DbRpcOp::Close => {
-                self.close_pool(pool_id);
-                Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                ))
-            }
-            other => Err(format!(
-                "unsupported DBRPC op {other:?} in DuckDB broker pool"
-            )),
-        }
+        let dispatch = DuckDBDbrpcDispatch {
+            backend: self,
+            pool_id,
+        };
+        dispatch_dbrpc_request(&dispatch, frame)
     }
 
     fn close_pool(&self, pool_id: u64) {

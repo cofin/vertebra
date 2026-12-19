@@ -1,47 +1,27 @@
 use std::io::Cursor;
-use std::sync::Barrier;
 
 use _sqlite::SqliteBrokerBackend;
-use arrow_array::{Int64Array, StringArray};
+use arrow_array::{Array, Int64Array, StringArray};
 use arrow_ipc::reader::StreamReader;
 use tempfile::NamedTempFile;
-use vertebra_core::dbrpc::DbRpcOp;
+use vertebra_core::dbrpc::{DBRPC_VERSION, DbRpcOp};
 use vertebra_db::BrokerPoolBackend;
 use vertebra_db::arrow_shm::read_shm_arrow_frame;
 use vertebra_db::dbrpc_test_codec::{
+    BrokerContractOptions, assert_broker_tx_pinning_contract, assert_broker_v2_wire_contract,
     decode_response, decode_response_status, encode_request_frame,
+    encode_request_frame_with_chunk_rows, encode_request_frame_with_named_params,
 };
 
-fn query_id_name_rows(
-    backend: &SqliteBrokerBackend,
-    pool_id: u64,
-    req_id: u64,
-    lease_slot: u32,
-    lease_generation: u64,
-    sql: &str,
-) -> Vec<(i64, String)> {
-    let frame = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(
-                DbRpcOp::Execute,
-                req_id,
-                lease_slot,
-                lease_generation,
-                Some(sql),
-                None,
-            ),
-        )
-        .expect("execute query");
-    let resp = decode_response(&frame);
-    assert_eq!(
-        (resp.status, resp.err_msg.as_deref()),
-        (0, None),
-        "query `{sql}` failed"
-    );
-    let shm_name = resp.arrow_shm.expect("arrow_shm present");
-    let ipc_bytes = read_shm_arrow_frame(&shm_name).expect("read SHM arrow frame");
+fn read_arrow_id_opt_name(shm_name: &str) -> (Vec<String>, Vec<(i64, Option<String>)>) {
+    let ipc_bytes = read_shm_arrow_frame(shm_name).expect("read SHM arrow frame");
     let reader = StreamReader::try_new(Cursor::new(ipc_bytes), None).expect("arrow stream reader");
+    let schema_cols: Vec<String> = reader
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect();
     let mut rows = Vec::new();
     for batch in reader {
         let batch = batch.expect("record batch");
@@ -56,39 +36,68 @@ fn query_id_name_rows(
             .downcast_ref::<StringArray>()
             .expect("name column");
         for i in 0..batch.num_rows() {
-            rows.push((ids.value(i), names.value(i).to_string()));
+            let name = if names.is_null(i) {
+                None
+            } else {
+                Some(names.value(i).to_string())
+            };
+            rows.push((ids.value(i), name));
         }
     }
-    let rel = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(
-                DbRpcOp::FetchChunk,
-                req_id + 10_000,
-                lease_slot,
-                lease_generation,
-                None,
-                Some(&shm_name),
-            ),
-        )
-        .expect("release shm");
-    assert_eq!(decode_response_status(&rel), (0, None));
+    (schema_cols, rows)
+}
+
+fn read_arrow_two_ints(shm_name: &str) -> Vec<(i64, i64)> {
+    let ipc_bytes = read_shm_arrow_frame(shm_name).expect("read SHM arrow frame");
+    let reader = StreamReader::try_new(Cursor::new(ipc_bytes), None).expect("arrow stream reader");
+    let mut rows = Vec::new();
+    for batch in reader {
+        let batch = batch.expect("record batch");
+        let c0 = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("col 0");
+        let c1 = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("col 1");
+        for i in 0..batch.num_rows() {
+            rows.push((c0.value(i), c1.value(i)));
+        }
+    }
     rows
 }
 
+fn sqlite_opts() -> BrokerContractOptions {
+    BrokerContractOptions {
+        supports_named_params: true,
+        supports_savepoints: true,
+        supports_release_savepoint: true,
+        probe_sql: "SELECT 1",
+    }
+}
+
 #[test]
-fn sqlite_wal_broker_pinning_isolates_slots_savepoints_generations_and_close() {
+fn sqlite_wal_and_memory_v2_wire_and_tx_pinning_contract() {
+    let opts = sqlite_opts();
+
+    // 1. WAL file pool: shared contract + savepoint rollback-to/release data isolation.
     let tmp = NamedTempFile::new().expect("temp sqlite file");
     let dsn = tmp.path().to_str().expect("utf8 path").to_string();
     let backend = SqliteBrokerBackend::new();
     let pool_id = backend.open_pool(&dsn, 4).expect("open WAL pool");
+
+    assert_broker_v2_wire_contract(&backend, pool_id, &opts);
+    assert_broker_tx_pinning_contract(&backend, pool_id, &opts);
 
     let create = backend
         .execute(
             pool_id,
             &encode_request_frame(
                 DbRpcOp::Execute,
-                1,
+                100,
                 0,
                 0,
                 Some("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)"),
@@ -98,1053 +107,131 @@ fn sqlite_wal_broker_pinning_isolates_slots_savepoints_generations_and_close() {
         .expect("create table");
     assert_eq!(decode_response_status(&create), (0, None));
 
-    // Idle Rollback(None) succeeds without error.
-    let idle_rb = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Rollback, 2, 0, 1, None, None),
-        )
-        .expect("idle rollback");
-    assert_eq!(decode_response_status(&idle_rb), (0, None));
-
-    // Begin(None) on WAL defaults to BEGIN DEFERRED, so slot=0 writer + slot=1 reader + unleased (0,0) never hit SQLITE_BUSY.
-    let b0 = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Begin, 3, 0, 1, None, None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&b0), (0, None));
-
-    let ins0 = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(
-                DbRpcOp::Execute,
-                4,
-                0,
-                1,
-                Some("INSERT INTO items VALUES (1, 'slot0_uncommitted')"),
-                None,
-            ),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&ins0), (0, None));
-
-    // Savepoint + discard + Rollback(sp1) + keep inside slot=0's uncommitted tx.
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Savepoint, 5, 0, 1, None, Some("sp1")),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        6,
-                        0,
-                        1,
-                        Some("INSERT INTO items VALUES (99, 'discarded')"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Rollback, 7, 0, 1, None, Some("sp1")),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-
-    // Slot 0 sees its own uncommitted row; slot 1 (with open BEGIN DEFERRED) and unleased (0, 0) see empty table.
-    let b1 = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Begin, 8, 1, 1, None, None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&b1), (0, None));
-
-    assert_eq!(
-        query_id_name_rows(
-            &backend,
-            pool_id,
-            9,
-            0,
-            1,
-            "SELECT id, name FROM items ORDER BY id"
-        ),
-        vec![(1, "slot0_uncommitted".to_string())]
-    );
-    assert_eq!(
-        query_id_name_rows(
-            &backend,
-            pool_id,
-            10,
-            1,
-            1,
-            "SELECT id, name FROM items ORDER BY id"
-        ),
-        Vec::<(i64, String)>::new()
-    );
-    assert_eq!(
-        query_id_name_rows(
-            &backend,
-            pool_id,
-            11,
-            0,
-            0,
-            "SELECT id, name FROM items ORDER BY id"
-        ),
-        Vec::<(i64, String)>::new()
-    );
-
-    // Unleased Rollback(None) on slot 0 must NOT roll back slot 0's active gen=1 transaction.
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Rollback, 12, 0, 0, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-
-    // Commit slot 0 and slot 1; now unleased (0, 0) sees committed row (1).
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Commit, 13, 0, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Commit, 14, 1, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        query_id_name_rows(
-            &backend,
-            pool_id,
-            15,
-            0,
-            0,
-            "SELECT id, name FROM items ORDER BY id"
-        ),
-        vec![(1, "slot0_uncommitted".to_string())]
-    );
-
-    // Generation fencing on slot=0, gen=2:
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 20, 0, 2, Some("BEGIN IMMEDIATE"), None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        21,
-                        0,
-                        2,
-                        Some("INSERT INTO items VALUES (2, 'gen2_rolled_back')"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-
-    // Stale gen=1 ops must be rejected without mutating gen=2.
     for (req_id, op, sql, sp) in [
-        (22, DbRpcOp::Begin, None, None),
-        (
-            23,
-            DbRpcOp::Execute,
-            Some("INSERT INTO items VALUES (3, 'stale')"),
-            None,
-        ),
-        (24, DbRpcOp::Savepoint, None, Some("sp_stale")),
-        (25, DbRpcOp::Commit, None, None),
-        (26, DbRpcOp::Rollback, None, None),
-    ] {
-        let resp = backend
-            .execute(pool_id, &encode_request_frame(op, req_id, 0, 1, sql, sp))
-            .unwrap();
-        let (st, msg) = decode_response_status(&resp);
-        assert_ne!(st, 0);
-        assert!(msg.unwrap_or_default().contains("stale lease generation"));
-    }
-
-    // Bumped generation Rollback(None) (gen=3) evicts and rolls back gen=2.
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Rollback, 27, 0, 3, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        query_id_name_rows(
-            &backend,
-            pool_id,
-            28,
-            0,
-            0,
-            "SELECT id, name FROM items ORDER BY id"
-        ),
-        vec![(1, "slot0_uncommitted".to_string())]
-    );
-
-    // Higher-gen Execute evicts stale leftover pinned tx before running autocommit.
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 29, 0, 4, Some("BEGIN EXCLUSIVE"), None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        30,
-                        0,
-                        4,
-                        Some("INSERT INTO items VALUES (4, 'gen4_evicted')"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        31,
-                        0,
-                        5,
-                        Some("INSERT INTO items VALUES (5, 'gen5_autocommit')"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        query_id_name_rows(
-            &backend,
-            pool_id,
-            32,
-            0,
-            0,
-            "SELECT id, name FROM items ORDER BY id"
-        ),
-        vec![
-            (1, "slot0_uncommitted".to_string()),
-            (5, "gen5_autocommit".to_string()),
-        ]
-    );
-
-    // Double Begin on same slot/gen rolls back prior uncommitted tx cleanly.
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 33, 2, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        34,
-                        2,
-                        1,
-                        Some("INSERT INTO items VALUES (6, 'double_begin_lost')"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 35, 2, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Commit, 36, 2, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        query_id_name_rows(
-            &backend,
-            pool_id,
-            37,
-            0,
-            0,
-            "SELECT id, name FROM items ORDER BY id"
-        ),
-        vec![
-            (1, "slot0_uncommitted".to_string()),
-            (5, "gen5_autocommit".to_string()),
-        ]
-    );
-
-    // Open a pinned tx and verify close_pool drains and rolls back cleanly without leaks.
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 38, 3, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        39,
-                        3,
-                        1,
-                        Some("INSERT INTO items VALUES (7, 'drained_on_close')"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    backend.close_pool(pool_id);
-    assert_eq!(backend.active_shm_count(), 0);
-
-    // Reopen the same file and verify uncommitted row 7 was rolled back on close_pool.
-    let reopened = backend.open_pool(&dsn, 2).expect("reopen WAL pool");
-    assert_eq!(
-        query_id_name_rows(
-            &backend,
-            reopened,
-            40,
-            0,
-            0,
-            "SELECT id, name FROM items ORDER BY id",
-        ),
-        vec![
-            (1, "slot0_uncommitted".to_string()),
-            (5, "gen5_autocommit".to_string()),
-        ]
-    );
-    backend.close_pool(reopened);
-}
-
-#[test]
-fn sqlite_wal_broker_begin_fencing_idle_errors_and_concurrent_slots() {
-    let tmp = NamedTempFile::new().expect("temp sqlite file");
-    let dsn = tmp.path().to_str().expect("utf8 path").to_string();
-    let backend = SqliteBrokerBackend::new();
-    let pool_id = backend.open_pool(&dsn, 4).expect("open pool");
-
-    // Begin with gen=0 must fail cleanly.
-    assert!(
-        backend
-            .execute(
-                pool_id,
-                &encode_request_frame(DbRpcOp::Begin, 100, 0, 0, None, None),
-            )
-            .is_err()
-    );
-
-    // Idle Commit, Savepoint, and Rollback-to-savepoint fail with clear error messages.
-    for (req_id, op, sp, expected) in [
-        (101, DbRpcOp::Commit, None, "cannot COMMIT: no transaction"),
+        (101, DbRpcOp::Begin, None, None),
         (
             102,
-            DbRpcOp::Savepoint,
-            Some("sp_idle"),
-            "cannot SAVEPOINT: no transaction",
+            DbRpcOp::Execute,
+            Some("INSERT INTO items VALUES (1, 'kept')"),
+            None,
         ),
+        (103, DbRpcOp::Savepoint, None, Some("sp1")),
         (
-            103,
-            DbRpcOp::Rollback,
-            Some("sp_idle"),
-            "cannot ROLLBACK TO SAVEPOINT: no transaction",
+            104,
+            DbRpcOp::Execute,
+            Some("INSERT INTO items VALUES (2, 'rolled_back')"),
+            None,
         ),
+        (105, DbRpcOp::RollbackToSavepoint, None, Some("sp1")),
+        (106, DbRpcOp::ReleaseSavepoint, None, Some("sp1")),
+        (107, DbRpcOp::Commit, None, None),
     ] {
         let resp = backend
-            .execute(pool_id, &encode_request_frame(op, req_id, 0, 1, None, sp))
-            .unwrap();
-        let (st, msg) = decode_response_status(&resp);
-        assert_ne!(st, 0);
-        assert!(msg.unwrap_or_default().contains(expected));
+            .execute(pool_id, &encode_request_frame(op, req_id, 1, 1, sql, sp))
+            .expect("pinned op");
+        assert_eq!(decode_response_status(&resp), (0, None));
     }
 
-    // Higher-gen Commit, Savepoint, and Rollback-to-savepoint evict stale active tx and report missing tx for newer gen.
-    for (base_req, stale_gen, newer_gen, op, sp, expected) in [
-        (
-            110,
-            6u64,
-            7u64,
-            DbRpcOp::Commit,
-            None,
-            "cannot COMMIT: no transaction is in progress for lease generation",
-        ),
-        (
-            120,
-            8u64,
-            9u64,
-            DbRpcOp::Savepoint,
-            Some("sp_newer"),
-            "cannot SAVEPOINT: no transaction is in progress for lease generation",
-        ),
-        (
-            130,
-            10u64,
-            11u64,
-            DbRpcOp::Rollback,
-            Some("sp_newer"),
-            "cannot ROLLBACK TO SAVEPOINT: no transaction is in progress for lease generation",
-        ),
-    ] {
-        assert_eq!(
-            decode_response_status(
-                &backend
-                    .execute(
-                        pool_id,
-                        &encode_request_frame(DbRpcOp::Begin, base_req, 0, stale_gen, None, None),
-                    )
-                    .unwrap()
-            ),
-            (0, None)
-        );
-        let newer = backend
+    let sel = decode_response(
+        &backend
             .execute(
                 pool_id,
-                &encode_request_frame(op, base_req + 1, 0, newer_gen, None, sp),
+                &encode_request_frame(
+                    DbRpcOp::Execute,
+                    108,
+                    1,
+                    1,
+                    Some("SELECT id, name FROM items ORDER BY id"),
+                    None,
+                ),
             )
-            .unwrap();
-        let (st, msg) = decode_response_status(&newer);
-        assert_ne!(st, 0);
-        assert!(msg.unwrap_or_default().contains(expected));
-
-        let stale_commit = backend
-            .execute(
-                pool_id,
-                &encode_request_frame(DbRpcOp::Commit, base_req + 2, 0, stale_gen, None, None),
-            )
-            .unwrap();
-        let (sc_st, sc_msg) = decode_response_status(&stale_commit);
-        assert_ne!(sc_st, 0);
-        assert!(
-            sc_msg
-                .unwrap_or_default()
-                .contains("stale lease generation")
-        );
-    }
-
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        150,
-                        0,
-                        0,
-                        Some("CREATE TABLE concurrent_t (id INTEGER PRIMARY KEY, name TEXT)"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
+            .expect("select"),
     );
+    assert_eq!(sel.status, 0);
+    let shm = sel.arrow_shm.expect("shm");
+    let (_, rows) = read_arrow_id_opt_name(&shm);
+    assert_eq!(rows, vec![(1, Some("kept".to_string()))]);
+    let close = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Close, 108, 1, 1, None, None),
+        )
+        .expect("close cursor");
+    assert_eq!(decode_response_status(&close), (0, None));
+    backend.close_pool(pool_id);
 
-    // Concurrent barrier-synchronized Begin+Select/Begin+Insert across slots without SQLITE_BUSY.
-    let barrier = Barrier::new(2);
-    std::thread::scope(|scope| {
-        let b1 = &barrier;
-        let be1 = &backend;
-        scope.spawn(move || {
-            b1.wait();
-            assert_eq!(
-                decode_response_status(
-                    &be1.execute(
-                        pool_id,
-                        &encode_request_frame(DbRpcOp::Begin, 200, 1, 1, None, None),
-                    )
-                    .unwrap()
-                ),
-                (0, None)
-            );
-            assert_eq!(
-                decode_response_status(
-                    &be1.execute(
-                        pool_id,
-                        &encode_request_frame(
-                            DbRpcOp::Execute,
-                            201,
-                            1,
-                            1,
-                            Some("INSERT INTO concurrent_t VALUES (1, 'writer')"),
-                            None,
-                        ),
-                    )
-                    .unwrap()
-                ),
-                (0, None)
-            );
-            b1.wait();
-            assert_eq!(
-                decode_response_status(
-                    &be1.execute(
-                        pool_id,
-                        &encode_request_frame(DbRpcOp::Commit, 202, 1, 1, None, None),
-                    )
-                    .unwrap()
-                ),
-                (0, None)
-            );
-        });
+    // 2. Plain :memory: pool: shared contract passes on both connection paths.
+    let mem_pool = backend.open_pool(":memory:", 2).expect("open memory pool");
+    assert_broker_v2_wire_contract(&backend, mem_pool, &opts);
+    assert_broker_tx_pinning_contract(&backend, mem_pool, &opts);
+    backend.close_pool(mem_pool);
+}
 
-        let b2 = &barrier;
-        let be2 = &backend;
-        scope.spawn(move || {
-            b2.wait();
-            assert_eq!(
-                decode_response_status(
-                    &be2.execute(
-                        pool_id,
-                        &encode_request_frame(DbRpcOp::Begin, 210, 2, 1, None, None),
-                    )
-                    .unwrap()
-                ),
-                (0, None)
-            );
-            b2.wait();
-            let rows = query_id_name_rows(
-                be2,
-                pool_id,
-                211,
-                2,
+#[test]
+fn sqlite_broker_named_params_and_execute_many_rejection() {
+    let backend = SqliteBrokerBackend::new();
+    let pool_id = backend.open_pool(":memory:", 2).expect("open pool");
+
+    // Bind :b then :a while passing keys inserted in order a, b; verify values match by name.
+    let raw = backend
+        .execute(
+            pool_id,
+            &encode_request_frame_with_named_params(
+                DbRpcOp::Execute,
+                201,
+                0,
                 1,
-                "SELECT id, name FROM concurrent_t ORDER BY id",
-            );
-            assert!(rows.len() <= 1);
-            assert_eq!(
-                decode_response_status(
-                    &be2.execute(
-                        pool_id,
-                        &encode_request_frame(DbRpcOp::Rollback, 212, 2, 1, None, None),
-                    )
-                    .unwrap()
-                ),
-                (0, None)
-            );
-        });
-    });
-
-    // Barrier-synchronized same-slot Begin race between gen=10 and gen=11 always settles high-water gen=11.
-    let race_barrier = Barrier::new(2);
-    std::thread::scope(|scope| {
-        let b1 = &race_barrier;
-        let be1 = &backend;
-        scope.spawn(move || {
-            b1.wait();
-            let _ = be1
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 300, 3, 10, None, None),
-                )
-                .unwrap();
-        });
-        let b2 = &race_barrier;
-        let be2 = &backend;
-        scope.spawn(move || {
-            b2.wait();
-            let resp = be2
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 301, 3, 11, None, None),
-                )
-                .unwrap();
-            assert_eq!(decode_response_status(&resp), (0, None));
-        });
-    });
-    assert_ne!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Commit, 302, 3, 10, None, None),
-                )
-                .unwrap()
-        )
-        .0,
-        0
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Commit, 303, 3, 11, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-
-    backend.close_pool(pool_id);
-}
-
-#[test]
-fn sqlite_plain_memory_broker_fences_writer_slot_and_generations() {
-    let backend = SqliteBrokerBackend::new();
-    let pool_id = backend.open_pool(":memory:", 4).expect("open memory pool");
-
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        1,
-                        0,
-                        0,
-                        Some("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-
-    // Slot 0 begins gen=1 transaction and inserts with savepoint.
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 2, 0, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        3,
-                        0,
-                        1,
-                        Some("INSERT INTO items VALUES (1, 'owner_kept')"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-
-    // Concurrent Begin from slot=1 must be rejected cleanly on plain :memory:.
-    let other_begin = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Begin, 4, 1, 1, None, None),
-        )
-        .unwrap();
-    assert_ne!(decode_response_status(&other_begin).0, 0);
-
-    // Mutating unleased (0, 0) Execute must be rejected while slot=0 owns writer tx.
-    let mutating_unleased = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(
-                DbRpcOp::Execute,
-                5,
-                0,
-                0,
-                Some("INSERT INTO items VALUES (2, 'unleased_bad')"),
+                Some("SELECT :b AS first_val, :a AS second_val"),
+                &[("a", 10), ("b", 20)],
                 None,
+                0,
             ),
         )
-        .unwrap();
-    assert_ne!(decode_response_status(&mutating_unleased).0, 0);
-
-    // Non-mutating unleased SELECT succeeds; Commit/Rollback from slot=1 cannot disrupt slot=0.
-    let unleased_read = backend
+        .expect("named execute");
+    let resp = decode_response(&raw);
+    assert_eq!(resp.status, 0, "named execute failed: {:?}", resp.err_msg);
+    let shm = resp.arrow_shm.expect("arrow_shm");
+    assert_eq!(read_arrow_two_ints(&shm), vec![(20, 10)]);
+    let _ = backend
         .execute(
             pool_id,
-            &encode_request_frame(
-                DbRpcOp::Execute,
-                6,
+            &encode_request_frame(DbRpcOp::Close, 201, 0, 1, None, None),
+        )
+        .expect("close");
+
+    // EXECUTE_MANY with named_params must be rejected with NotSupportedError before SQL.
+    let many_raw = backend
+        .execute(
+            pool_id,
+            &encode_request_frame_with_named_params(
+                DbRpcOp::ExecuteMany,
+                202,
                 0,
-                0,
-                Some("SELECT 42 AS v, 'ok'"),
+                1,
+                Some("INSERT INTO nonexistent VALUES (:a)"),
+                &[("a", 1)],
                 None,
+                0,
             ),
         )
-        .unwrap();
-    assert_eq!(decode_response_status(&unleased_read).0, 0);
-    assert_ne!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Commit, 7, 1, 1, None, None),
-                )
-                .unwrap()
-        )
-        .0,
-        0
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Rollback, 8, 1, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-
-    // Slot 0 Savepoint -> Rollback(sp) -> Commit preserves only 'owner_kept'.
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Savepoint, 9, 0, 1, None, Some("sp1")),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        10,
-                        0,
-                        1,
-                        Some("INSERT INTO items VALUES (3, 'discarded')"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Rollback, 11, 0, 1, None, Some("sp1")),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Commit, 12, 0, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        query_id_name_rows(
-            &backend,
-            pool_id,
-            13,
-            0,
-            0,
-            "SELECT id, name FROM items ORDER BY id"
-        ),
-        vec![(1, "owner_kept".to_string())]
-    );
-
-    // Now slot=1 can Begin on :memory: and be fenced by bumped-gen Rollback(gen=2).
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 14, 1, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        15,
-                        1,
-                        1,
-                        Some("INSERT INTO items VALUES (4, 'rolled_back')"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Rollback, 16, 1, 2, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    let stale_commit = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Commit, 17, 1, 1, None, None),
-        )
-        .unwrap();
-    let (st, msg) = decode_response_status(&stale_commit);
-    assert_ne!(st, 0);
-    assert!(msg.unwrap_or_default().contains("stale lease generation"));
-    assert_eq!(
-        query_id_name_rows(
-            &backend,
-            pool_id,
-            18,
-            0,
-            0,
-            "SELECT id, name FROM items ORDER BY id"
-        ),
-        vec![(1, "owner_kept".to_string())]
-    );
+        .expect("named execute_many error frame");
+    let many_resp = decode_response(&many_raw);
+    assert_eq!(many_resp.status, 1);
+    assert_eq!(many_resp.err_class.as_deref(), Some("NotSupportedError"));
 
     backend.close_pool(pool_id);
 }
 
 #[test]
-fn sqlite_shared_cache_uri_broker_pins_dedicated_connections() {
+fn sqlite_broker_arrow_paging_and_shm_lifecycle() {
     let backend = SqliteBrokerBackend::new();
-    let pool_id = backend
-        .open_pool("file:vtb_pin_shared?mode=memory&cache=shared", 4)
-        .expect("open shared-cache memory pool");
-
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        1,
-                        0,
-                        0,
-                        Some("CREATE TABLE sc_items (id INTEGER PRIMARY KEY, name TEXT)"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 2, 0, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 3, 1, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        4,
-                        0,
-                        1,
-                        Some("INSERT INTO sc_items VALUES (1, 'shared_kept')"),
-                        None,
-                    ),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Commit, 5, 0, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Rollback, 6, 1, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
-    );
-    assert_eq!(
-        query_id_name_rows(
-            &backend,
-            pool_id,
-            7,
-            0,
-            0,
-            "SELECT id, name FROM sc_items ORDER BY id",
-        ),
-        vec![(1, "shared_kept".to_string())]
-    );
-
-    backend.close_pool(pool_id);
-}
-
-#[test]
-fn sqlite_plain_memory_failed_deferred_fk_commit_rolls_back_cleanly() {
-    let backend = SqliteBrokerBackend::new();
-    let pool_id = backend.open_pool(":memory:", 2).expect("open memory pool");
+    let pool_id = backend.open_pool(":memory:", 2).expect("open pool");
 
     for (req_id, sql) in [
-        (1, "PRAGMA foreign_keys = ON"),
-        (2, "CREATE TABLE parents (id INTEGER PRIMARY KEY)"),
+        (1, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)"),
         (
-            3,
-            "CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED)",
+            2,
+            "INSERT INTO t VALUES (1, 'a'), (2, NULL), (3, 'c'), (4, 'd'), (5, NULL)",
         ),
     ] {
         let resp = backend
@@ -1152,358 +239,295 @@ fn sqlite_plain_memory_failed_deferred_fk_commit_rolls_back_cleanly() {
                 pool_id,
                 &encode_request_frame(DbRpcOp::Execute, req_id, 0, 0, Some(sql), None),
             )
-            .unwrap();
+            .expect("setup");
         assert_eq!(decode_response_status(&resp), (0, None));
     }
 
-    let b1 = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Begin, 4, 0, 1, None, None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&b1), (0, None));
+    // 1. Five rows with NULLs paged 2, 2, 1.
+    let p1 = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame_with_chunk_rows(
+                    DbRpcOp::Execute,
+                    301,
+                    0,
+                    1,
+                    Some("SELECT id, name FROM t ORDER BY id"),
+                    None,
+                    None,
+                    2,
+                ),
+            )
+            .expect("page 1"),
+    );
+    assert_eq!(p1.status, 0);
+    assert_eq!(p1.version, DBRPC_VERSION);
+    assert_eq!(p1.rowcount, 2);
+    assert!(p1.has_more);
+    let shm1 = p1.arrow_shm.expect("shm1");
+    let (cols1, rows1) = read_arrow_id_opt_name(&shm1);
+    assert_eq!(cols1, vec!["id", "name"]);
+    assert_eq!(rows1, vec![(1, Some("a".to_string())), (2, None)]);
+    assert_eq!(backend.active_shm_count(), 1);
 
-    let bad_ins = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(
-                DbRpcOp::Execute,
-                5,
-                0,
-                1,
-                Some("INSERT INTO children VALUES (1, 999)"),
-                None,
-            ),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&bad_ins), (0, None));
-
-    let failed_commit = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Commit, 6, 0, 1, None, None),
-        )
-        .unwrap();
-    let (st, msg) = decode_response_status(&failed_commit);
-    assert_ne!(st, 0, "deferred FK violation must fail on COMMIT");
+    let p2 = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame_with_chunk_rows(
+                    DbRpcOp::FetchChunk,
+                    301,
+                    0,
+                    1,
+                    None,
+                    None,
+                    None,
+                    2,
+                ),
+            )
+            .expect("page 2"),
+    );
+    assert_eq!(p2.status, 0);
+    assert_eq!(p2.rowcount, 2);
+    assert!(p2.has_more);
+    let shm2 = p2.arrow_shm.expect("shm2");
     assert!(
-        msg.unwrap_or_default()
-            .to_ascii_lowercase()
-            .contains("foreign key")
+        read_shm_arrow_frame(&shm1).is_err(),
+        "previous SHM page must be retired on FETCH_CHUNK"
     );
+    let (cols2, rows2) = read_arrow_id_opt_name(&shm2);
+    assert_eq!(cols2, vec!["id", "name"]);
+    assert_eq!(
+        rows2,
+        vec![(3, Some("c".to_string())), (4, Some("d".to_string()))]
+    );
+    assert_eq!(backend.active_shm_count(), 1);
 
-    // Pool must NOT remain poisoned in an open transaction; next Begin must succeed cleanly.
-    let b2 = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Begin, 7, 1, 1, None, None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&b2), (0, None));
-
-    for (req_id, sql) in [
-        (8, "INSERT INTO parents VALUES (10)"),
-        (9, "INSERT INTO children VALUES (2, 10)"),
-    ] {
-        let resp = backend
+    let p3 = decode_response(
+        &backend
             .execute(
                 pool_id,
-                &encode_request_frame(DbRpcOp::Execute, req_id, 1, 1, Some(sql), None),
+                &encode_request_frame_with_chunk_rows(
+                    DbRpcOp::FetchChunk,
+                    301,
+                    0,
+                    1,
+                    None,
+                    None,
+                    None,
+                    2,
+                ),
             )
-            .unwrap();
-        assert_eq!(decode_response_status(&resp), (0, None));
-    }
+            .expect("page 3"),
+    );
+    assert_eq!(p3.status, 0);
+    assert_eq!(p3.rowcount, 1);
+    assert!(!p3.has_more);
+    let shm3 = p3.arrow_shm.expect("shm3");
+    let (cols3, rows3) = read_arrow_id_opt_name(&shm3);
+    assert_eq!(cols3, vec!["id", "name"]);
+    assert_eq!(rows3, vec![(5, None)]);
 
-    let ok_commit = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Commit, 10, 1, 1, None, None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&ok_commit), (0, None));
-
-    backend.close_pool(pool_id);
-}
-
-#[test]
-fn sqlite_begin_transaction_sql_variants_succeed() {
-    let tmp = NamedTempFile::new().expect("temp sqlite file");
-    let dsn = tmp.path().to_str().expect("utf8 path").to_string();
-    let backend = SqliteBrokerBackend::new();
-    let pool_id = backend.open_pool(&dsn, 2).expect("open WAL pool");
-
-    for (idx, sql) in [
-        "BEGIN TRANSACTION",
-        "begin transaction;",
-        "BEGIN DEFERRED TRANSACTION",
-        "BEGIN IMMEDIATE TRANSACTION;",
-        "BEGIN EXCLUSIVE TRANSACTION",
-        "BEGIN;",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let lease_gen = (idx as u64) + 1;
-        let base_req = lease_gen * 10;
-        let b = backend
+    // Exhausted FETCH_CHUNK returns DataError while keeping last SHM alive until CLOSE.
+    let exhausted = decode_response(
+        &backend
             .execute(
                 pool_id,
-                &encode_request_frame(DbRpcOp::Begin, base_req, 0, lease_gen, Some(sql), None),
+                &encode_request_frame_with_chunk_rows(
+                    DbRpcOp::FetchChunk,
+                    301,
+                    0,
+                    1,
+                    None,
+                    None,
+                    None,
+                    2,
+                ),
             )
-            .unwrap();
-        assert_eq!(
-            decode_response_status(&b),
-            (0, None),
-            "Begin with `{sql}` must succeed"
-        );
-        let c = backend
+            .expect("exhausted fetch"),
+    );
+    assert_eq!(exhausted.status, 1);
+    assert_eq!(exhausted.err_class.as_deref(), Some("DataError"));
+    assert!(read_shm_arrow_frame(&shm3).is_ok());
+
+    let close301 = decode_response(
+        &backend
             .execute(
                 pool_id,
-                &encode_request_frame(DbRpcOp::Commit, base_req + 1, 0, lease_gen, None, None),
+                &encode_request_frame(DbRpcOp::Close, 301, 0, 1, None, None),
             )
-            .unwrap();
-        assert_eq!(decode_response_status(&c), (0, None));
-    }
-
-    backend.close_pool(pool_id);
-}
-
-#[test]
-fn sqlite_same_gen_begin_vs_rollback_race_never_leaves_zombie_pin() {
-    let tmp = NamedTempFile::new().expect("temp sqlite file");
-    let dsn = tmp.path().to_str().expect("utf8 path").to_string();
-    let backend = SqliteBrokerBackend::new();
-    let pool_id = backend.open_pool(&dsn, 4).expect("open WAL pool");
-
-    for iter in 0u64..8 {
-        let lease_gen = iter + 1;
-        let barrier = Barrier::new(2);
-        let begin_status = std::thread::scope(|scope| {
-            let b1 = &barrier;
-            let be1 = &backend;
-            let h = scope.spawn(move || {
-                b1.wait();
-                let resp = be1
-                    .execute(
-                        pool_id,
-                        &encode_request_frame(
-                            DbRpcOp::Begin,
-                            lease_gen * 10,
-                            0,
-                            lease_gen,
-                            None,
-                            None,
-                        ),
-                    )
-                    .unwrap();
-                decode_response_status(&resp).0
-            });
-            let b2 = &barrier;
-            let be2 = &backend;
-            scope.spawn(move || {
-                b2.wait();
-                let resp = be2
-                    .execute(
-                        pool_id,
-                        &encode_request_frame(
-                            DbRpcOp::Rollback,
-                            lease_gen * 10 + 1,
-                            0,
-                            lease_gen,
-                            None,
-                            None,
-                        ),
-                    )
-                    .unwrap();
-                assert_eq!(decode_response_status(&resp), (0, None));
-            });
-            h.join().unwrap()
-        });
-
-        if begin_status != 0 {
-            let commit_resp = backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Commit,
-                        lease_gen * 10 + 2,
-                        0,
-                        lease_gen,
-                        None,
-                        None,
-                    ),
-                )
-                .unwrap();
-            assert_ne!(
-                decode_response_status(&commit_resp).0,
-                0,
-                "rejected Begin must not leave a zombie pinned transaction"
-            );
-        } else {
-            let rb = backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Rollback,
-                        lease_gen * 10 + 3,
-                        0,
-                        lease_gen,
-                        None,
-                        None,
-                    ),
-                )
-                .unwrap();
-            assert_eq!(decode_response_status(&rb), (0, None));
-        }
-    }
-
-    backend.close_pool(pool_id);
-}
-
-#[test]
-fn sqlite_per_lease_cancel_isolates_pinned_slot_and_fences_stale_generation() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-
-    let tmp = NamedTempFile::new().expect("temp sqlite file");
-    let dsn = tmp.path().to_str().expect("utf8 path").to_string();
-    let backend = SqliteBrokerBackend::new();
-    let pool_id = backend.open_pool(&dsn, 4).expect("open WAL pool");
-
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 1, 0, 2, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
+            .expect("close 301"),
     );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 2, 1, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
+    assert_eq!(close301.status, 0);
+    assert_eq!(backend.active_shm_count(), 0);
+
+    // 2. Four rows paged 2, 2 with exact boundary has_more=false.
+    let f1 = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame_with_chunk_rows(
+                    DbRpcOp::Execute,
+                    302,
+                    0,
+                    1,
+                    Some("SELECT id, name FROM t WHERE id <= 4 ORDER BY id"),
+                    None,
+                    None,
+                    2,
+                ),
+            )
+            .expect("four p1"),
     );
+    assert!(f1.has_more);
+    assert_eq!(f1.rowcount, 2);
 
-    // Stale generation Cancel on slot=0 (gen=1 < high_water_gen=2) must be rejected.
-    let stale_cancel = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Cancel, 3, 0, 1, None, None),
-        )
-        .unwrap();
-    let (st, msg) = decode_response_status(&stale_cancel);
-    assert_ne!(st, 0);
-    assert!(msg.unwrap_or_default().contains("stale lease generation"));
-
-    // Run a long-running query on slot=0 (gen=2) and interrupt ONLY slot=0 via per-lease Cancel.
-    let done = AtomicBool::new(false);
-    let query_result = std::thread::scope(|scope| {
-        let be_q = &backend;
-        let done_q = &done;
-        let handle = scope.spawn(move || {
-            let resp = be_q
-                .execute(
-                    pool_id,
-                    &encode_request_frame(
-                        DbRpcOp::Execute,
-                        4,
-                        0,
-                        2,
-                        Some(
-                            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 100000000) SELECT SUM(x), 'done' FROM cnt",
-                        ),
-                        None,
-                    ),
-                )
-                .unwrap();
-            done_q.store(true, Ordering::Release);
-            decode_response_status(&resp)
-        });
-
-        for attempt in 0u64..100 {
-            if done.load(Ordering::Acquire) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-            let c_resp = backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Cancel, 100 + attempt, 0, 2, None, None),
-                )
-                .unwrap();
-            assert_eq!(decode_response_status(&c_resp), (0, None));
-        }
-
-        handle.join().unwrap()
-    });
-    assert_ne!(
-        query_result.0, 0,
-        "per-lease Cancel must interrupt dedicated pinned connection"
+    let f2 = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame_with_chunk_rows(
+                    DbRpcOp::FetchChunk,
+                    302,
+                    0,
+                    1,
+                    None,
+                    None,
+                    None,
+                    2,
+                ),
+            )
+            .expect("four p2"),
     );
-
-    // Sibling slot=1 (gen=1) must remain unaffected and able to query and commit.
-    assert_eq!(
-        query_id_name_rows(&backend, pool_id, 5, 1, 1, "SELECT 42, 'sibling_ok'"),
-        vec![(42, "sibling_ok".to_string())]
+    assert!(!f2.has_more);
+    assert_eq!(f2.rowcount, 2);
+    let _ = backend.execute(
+        pool_id,
+        &encode_request_frame(DbRpcOp::Close, 302, 0, 1, None, None),
     );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Commit, 6, 1, 1, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
+    assert_eq!(backend.active_shm_count(), 0);
+
+    // 3. Zero-row result with chunk_rows > 0 emits schema and 0 rows, released on CLOSE.
+    let z = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame_with_chunk_rows(
+                    DbRpcOp::Execute,
+                    303,
+                    0,
+                    1,
+                    Some("SELECT id, name FROM t WHERE id < 0"),
+                    None,
+                    None,
+                    2,
+                ),
+            )
+            .expect("zero rows"),
     );
-    assert_eq!(
-        decode_response_status(
-            &backend
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Rollback, 7, 0, 2, None, None),
-                )
-                .unwrap()
-        ),
-        (0, None)
+    assert_eq!(z.status, 0);
+    assert_eq!(z.rowcount, 0);
+    assert!(!z.has_more);
+    let z_shm = z.arrow_shm.expect("zero shm");
+    let (z_cols, z_rows) = read_arrow_id_opt_name(&z_shm);
+    assert_eq!(z_cols, vec!["id", "name"]);
+    assert!(z_rows.is_empty());
+    let _ = backend.execute(
+        pool_id,
+        &encode_request_frame(DbRpcOp::Close, 303, 0, 1, None, None),
     );
+    assert_eq!(backend.active_shm_count(), 0);
 
-    backend.close_pool(pool_id);
-}
+    // 4. Independent cursors: early close on cursor A does not disturb cursor B.
+    let ca = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame_with_chunk_rows(
+                    DbRpcOp::Execute,
+                    401,
+                    0,
+                    1,
+                    Some("SELECT id, name FROM t ORDER BY id"),
+                    None,
+                    None,
+                    2,
+                ),
+            )
+            .expect("cursor A"),
+    );
+    assert!(ca.has_more);
+    let cb = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame_with_chunk_rows(
+                    DbRpcOp::Execute,
+                    402,
+                    0,
+                    1,
+                    Some("SELECT id, name FROM t ORDER BY id"),
+                    None,
+                    None,
+                    2,
+                ),
+            )
+            .expect("cursor B"),
+    );
+    assert!(cb.has_more);
+    assert_eq!(backend.active_shm_count(), 2);
 
-#[test]
-fn sqlite_rollback_on_missing_slot_records_high_water_gen_fencing_delayed_begin() {
-    let backend = SqliteBrokerBackend::new();
-    let pool_id = backend.open_pool(":memory:", 2).expect("open pool");
+    let _ = backend.execute(
+        pool_id,
+        &encode_request_frame(DbRpcOp::Close, 401, 0, 1, None, None),
+    );
+    assert_eq!(backend.active_shm_count(), 1);
+    let fetch_a = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame_with_chunk_rows(
+                    DbRpcOp::FetchChunk,
+                    401,
+                    0,
+                    1,
+                    None,
+                    None,
+                    None,
+                    2,
+                ),
+            )
+            .expect("fetch closed A"),
+    );
+    assert_eq!(fetch_a.status, 1);
+    assert_eq!(fetch_a.err_class.as_deref(), Some("DataError"));
 
-    let rb = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Rollback, 1, 7, 2, None, None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&rb), (0, None));
+    let fetch_b = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame_with_chunk_rows(
+                    DbRpcOp::FetchChunk,
+                    402,
+                    0,
+                    1,
+                    None,
+                    None,
+                    None,
+                    2,
+                ),
+            )
+            .expect("fetch B"),
+    );
+    assert_eq!(fetch_b.status, 0);
+    assert_eq!(fetch_b.rowcount, 2);
 
-    let stale_begin = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Begin, 2, 7, 1, None, None),
-        )
-        .unwrap();
-    let (st, msg) = decode_response_status(&stale_begin);
-    assert_ne!(st, 0);
-    assert!(msg.unwrap_or_default().contains("stale lease generation"));
+    let _ = backend.execute(
+        pool_id,
+        &encode_request_frame(DbRpcOp::Cancel, 402, 0, 1, None, None),
+    );
+    assert_eq!(backend.active_shm_count(), 0);
 
     backend.close_pool(pool_id);
 }

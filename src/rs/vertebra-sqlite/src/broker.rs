@@ -1,24 +1,29 @@
 //! Shared-memory broker backend and PyCapsule entrypoint for SQLite.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::io::Cursor;
 use std::sync::Arc;
 
+use arrow_array::RecordBatch;
+use arrow_ipc::reader::StreamReader;
+use arrow_ipc::writer::StreamWriter;
+use arrow_schema::SchemaRef;
 use parking_lot::Mutex;
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use rusqlite::{Connection, InterruptHandle};
 use vertebra_core::broker::DIALECT_TAG_SQLITE;
-use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_shm::{
-    ACTIVE_ARROW_SHM_REGIONS, normalize_shm_name, release_shm_arrow_frame,
+    ACTIVE_ARROW_SHM_REGIONS, normalize_shm_name, read_shm_arrow_frame, release_shm_arrow_frame,
     write_shm_arrow_region_unregistered,
 };
-use vertebra_db::broker_capsule::{BrokerEngineBackend, BrokerPoolBackend};
+use vertebra_db::broker_capsule::{BrokerDbrpcHandler, BrokerEngineBackend, BrokerPoolBackend};
 use vertebra_db::py_broker::{BrokerPoolRegistry, next_shm_name};
 use vertebra_db::{
-    DbRpcEncodedResponse, DbRpcScalar, PlaceholderStyle, decode_dbrpc_request_frame,
-    encode_dbrpc_response_frame, new_broker_engine_pycapsule, normalize_placeholders,
+    DbRpcDecodedRequest, DbRpcEncodedResponse, DbRpcScalar, PlaceholderStyle,
+    dispatch_dbrpc_request, encode_dbrpc_response_frame, encode_stale_generation_err,
+    new_broker_engine_pycapsule, normalize_placeholders,
 };
 
 use crate::arrow_bridge::ArrowResultPayload;
@@ -53,18 +58,46 @@ fn sqlite_err_class(err: &SqliteClientError) -> &'static str {
     }
 }
 
-fn validate_savepoint_name(raw: &str) -> Result<String, SqliteClientError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return Err(SqliteClientError::programming(format!(
-            "invalid SQLite savepoint identifier `{raw}`"
-        )));
+fn serialize_arrow_page(
+    schema: &SchemaRef,
+    batch: Option<&RecordBatch>,
+) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let mut writer = StreamWriter::try_new(&mut buf, schema.as_ref())
+        .map_err(|e| format!("failed to initialize Arrow IPC page writer: {e}"))?;
+    if let Some(b) = batch {
+        writer
+            .write(b)
+            .map_err(|e| format!("failed to write Arrow IPC page batch: {e}"))?;
     }
-    Ok(trimmed.to_string())
+    writer
+        .finish()
+        .map_err(|e| format!("failed to finish Arrow IPC page writer: {e}"))?;
+    Ok(buf)
+}
+
+fn split_ipc_into_pages(
+    ipc_bytes: &[u8],
+    chunk_rows: usize,
+) -> Result<(SchemaRef, VecDeque<RecordBatch>), String> {
+    let reader = StreamReader::try_new(Cursor::new(ipc_bytes), None)
+        .map_err(|e| format!("failed to read Arrow IPC stream for paging: {e}"))?;
+    let schema = reader.schema();
+    let mut pages = VecDeque::new();
+    for batch_res in reader {
+        let batch = batch_res.map_err(|e| format!("failed to decode Arrow IPC batch: {e}"))?;
+        let total = batch.num_rows();
+        if total == 0 {
+            continue;
+        }
+        let mut offset = 0usize;
+        while offset < total {
+            let take = (total - offset).min(chunk_rows);
+            pages.push_back(batch.slice(offset, take));
+            offset += take;
+        }
+    }
+    Ok((schema, pages))
 }
 
 type PinnedSqliteConn = Arc<Mutex<Option<(u64, Connection)>>>;
@@ -99,6 +132,7 @@ enum PinnedActionSql {
     Commit,
     Rollback,
     Savepoint(String),
+    ReleaseSavepoint(String),
     RollbackToSavepoint(String),
 }
 
@@ -121,10 +155,21 @@ enum PinnedActionLookup {
     Stale,
 }
 
+type SqliteCursorKey = (u64, u32, u64, u64);
+
+struct ArrowPageCursor {
+    current_shm: String,
+    schema: Option<SchemaRef>,
+    columns: Vec<String>,
+    remaining: VecDeque<RecordBatch>,
+    chunk_rows: usize,
+}
+
 /// Shared-memory broker backend for SQLite (`DIALECT_TAG_SQLITE = 3`).
 pub struct SqliteBrokerBackend {
     pools: BrokerPoolRegistry<SqlitePool>,
     active_shm: Mutex<HashMap<String, (u64, Arc<ShmRegion>)>>,
+    arrow_cursors: Mutex<HashMap<SqliteCursorKey, ArrowPageCursor>>,
     pinned: Mutex<HashMap<(u64, u32), PinnedSlotState>>,
     memory_gates: Mutex<HashMap<u64, Arc<Mutex<()>>>>,
 }
@@ -142,27 +187,134 @@ impl SqliteBrokerBackend {
         Self {
             pools: BrokerPoolRegistry::new(),
             active_shm: Mutex::new(HashMap::new()),
+            arrow_cursors: Mutex::new(HashMap::new()),
             pinned: Mutex::new(HashMap::new()),
             memory_gates: Mutex::new(HashMap::new()),
         }
     }
 
     fn stale_generation_err() -> SqliteClientError {
-        SqliteClientError::InvalidInput(
-            "stale lease generation for active pinned transaction".to_string(),
-        )
+        SqliteClientError::operational("stale lease generation for active pinned transaction")
     }
 
     fn encode_sqlite_err(request_id: u64, err: &SqliteClientError) -> Vec<u8> {
-        encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
-            request_id,
-            sqlite_err_class(err),
-            err.to_string(),
-        ))
+        encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::error(request_id, sqlite_err_class(err), err.to_string())
+                .with_sqlstate(err.sqlstate().map(ToOwned::to_owned)),
+        )
     }
 
-    fn encode_stale_generation_err(request_id: u64) -> Vec<u8> {
-        Self::encode_sqlite_err(request_id, &Self::stale_generation_err())
+    fn encode_stale_generation(req: &DbRpcDecodedRequest, expected: u64) -> Vec<u8> {
+        encode_stale_generation_err(
+            req.request_id,
+            req.lease_slot,
+            expected,
+            req.lease_generation,
+        )
+    }
+
+    fn check_not_stale_generation(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+    ) -> Result<(), u64> {
+        if lease_generation == 0 {
+            return Ok(());
+        }
+        let guard = self.pinned.lock();
+        if let Some(state) = guard.get(&(pool_id, lease_slot))
+            && lease_generation < state.high_water_gen
+        {
+            return Err(state.high_water_gen);
+        }
+        Ok(())
+    }
+
+    fn retire_cursors_below(&self, pool_id: u64, lease_slot: u32, min_generation: u64) {
+        if min_generation == 0 {
+            return;
+        }
+        let shms_to_release: Vec<String> = {
+            let mut cursors = self.arrow_cursors.lock();
+            let keys: Vec<SqliteCursorKey> = cursors
+                .keys()
+                .copied()
+                .filter(|&(pid, slot, generation, _)| {
+                    pid == pool_id
+                        && slot == lease_slot
+                        && generation > 0
+                        && generation < min_generation
+                })
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| cursors.remove(&k).map(|c| c.current_shm))
+                .collect()
+        };
+        for name in shms_to_release {
+            self.release_shm(&name);
+        }
+    }
+
+    fn cancel_cursors(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+        request_id: u64,
+    ) {
+        let shms_to_release: Vec<String> = {
+            let mut cursors = self.arrow_cursors.lock();
+            if let Some(cursor) =
+                cursors.remove(&(pool_id, lease_slot, lease_generation, request_id))
+            {
+                vec![cursor.current_shm]
+            } else {
+                let keys: Vec<SqliteCursorKey> = cursors
+                    .keys()
+                    .copied()
+                    .filter(|&(pid, slot, generation, _)| {
+                        pid == pool_id
+                            && slot == lease_slot
+                            && if lease_generation > 0 {
+                                generation > 0 && generation <= lease_generation
+                            } else {
+                                generation == 0
+                            }
+                    })
+                    .collect();
+                keys.into_iter()
+                    .filter_map(|k| cursors.remove(&k).map(|c| c.current_shm))
+                    .collect()
+            }
+        };
+        for name in shms_to_release {
+            self.release_shm(&name);
+        }
+    }
+
+    fn close_cursor(&self, key: SqliteCursorKey) {
+        let removed = self.arrow_cursors.lock().remove(&key);
+        if let Some(cursor) = removed {
+            self.release_shm(&cursor.current_shm);
+        }
+    }
+
+    fn drain_pool_cursors(&self, pool_id: u64) {
+        let shms: Vec<String> = {
+            let mut cursors = self.arrow_cursors.lock();
+            let keys: Vec<SqliteCursorKey> = cursors
+                .keys()
+                .copied()
+                .filter(|&(pid, _, _, _)| pid == pool_id)
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| cursors.remove(&k).map(|c| c.current_shm))
+                .collect()
+        };
+        for name in shms {
+            self.release_shm(&name);
+        }
     }
 
     fn has_pool(&self, pool_id: u64) -> bool {
@@ -243,7 +395,10 @@ impl SqliteBrokerBackend {
         state.high_water_gen = lease_generation;
         state.begin_seq = state.begin_seq.wrapping_add(1);
         state.interrupt_handle = None;
-        Ok((state.begin_seq, state.entry.take()))
+        let out = (state.begin_seq, state.entry.take());
+        drop(guard);
+        self.retire_cursors_below(pool_id, lease_slot, lease_generation);
+        Ok(out)
     }
 
     fn install_dedicated_entry(
@@ -304,6 +459,8 @@ impl SqliteBrokerBackend {
         if lease_generation > state.high_water_gen {
             state.high_water_gen = lease_generation;
             state.begin_seq = state.begin_seq.wrapping_add(1);
+            drop(guard);
+            self.retire_cursors_below(pool_id, lease_slot, lease_generation);
         }
         Ok(None)
     }
@@ -327,6 +484,8 @@ impl SqliteBrokerBackend {
                 state.interrupt_handle = None;
             }
         }
+        drop(guard);
+        self.retire_cursors_below(pool_id, lease_slot, new_gen);
     }
 
     fn error_on_drained_execute(
@@ -392,6 +551,8 @@ impl SqliteBrokerBackend {
             state.begin_seq = state.begin_seq.wrapping_add(1);
             state.interrupt_handle = None;
             let evicted = state.entry.take();
+            drop(guard);
+            self.retire_cursors_below(target.pool_id, target.slot, target.generation);
             return PinnedActionLookup::Active {
                 entry: None,
                 evicted,
@@ -433,6 +594,12 @@ impl SqliteBrokerBackend {
                 execute_on_conn(conn, &format!("SAVEPOINT \"{ident}\""), &BoundParams::Empty)
                     .map(|_| ())
             }
+            PinnedActionSql::ReleaseSavepoint(ident) => execute_on_conn(
+                conn,
+                &format!("RELEASE SAVEPOINT \"{ident}\""),
+                &BoundParams::Empty,
+            )
+            .map(|_| ()),
             PinnedActionSql::RollbackToSavepoint(ident) => execute_on_conn(
                 conn,
                 &format!("ROLLBACK TO SAVEPOINT \"{ident}\""),
@@ -457,6 +624,9 @@ impl SqliteBrokerBackend {
             PinnedActionSql::Rollback => pool.rollback(),
             PinnedActionSql::Savepoint(ident) => pool
                 .execute(format!("SAVEPOINT \"{ident}\""), BoundParams::Empty)
+                .map(|_| ()),
+            PinnedActionSql::ReleaseSavepoint(ident) => pool
+                .execute(format!("RELEASE SAVEPOINT \"{ident}\""), BoundParams::Empty)
                 .map(|_| ()),
             PinnedActionSql::RollbackToSavepoint(ident) => pool
                 .execute(
@@ -624,49 +794,155 @@ impl SqliteBrokerBackend {
     fn encode_arrow_payload(
         &self,
         pool_id: u64,
-        request_id: u64,
+        req: &DbRpcDecodedRequest,
         payload: Result<ArrowResultPayload, SqliteClientError>,
     ) -> Vec<u8> {
-        match payload {
-            Ok(ArrowResultPayload::Shm {
-                shm_name,
-                row_count,
-                region,
-                ..
-            }) => {
-                let retained_name = self.retain_shm(pool_id, &shm_name, region);
-                encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_arrow_shm(
-                    request_id,
-                    row_count as i64,
+        let key = (
+            pool_id,
+            req.lease_slot,
+            req.lease_generation,
+            req.request_id,
+        );
+        let payload = match payload {
+            Ok(p) => p,
+            Err(e) => return Self::encode_sqlite_err(req.request_id, &e),
+        };
+
+        if req.chunk_rows == 0 {
+            let (retained_name, row_count, cols) = match payload {
+                ArrowResultPayload::Shm {
+                    shm_name,
+                    row_count,
+                    region,
+                    ..
+                } => (
+                    self.retain_shm(pool_id, &shm_name, region),
+                    row_count,
                     Vec::new(),
-                    retained_name,
-                ))
-            }
-            Ok(ArrowResultPayload::Inline {
-                ipc_bytes,
-                row_count,
-                ..
-            }) => {
-                let candidate = next_shm_name("/vtb_sqlite_bkr", '_');
-                match write_shm_arrow_region_unregistered(&candidate, &ipc_bytes) {
-                    Ok((name, _, region)) => {
-                        let retained_name = self.retain_shm(pool_id, &name, region);
-                        encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_arrow_shm(
-                            request_id,
-                            row_count as i64,
-                            Vec::new(),
-                            retained_name,
-                        ))
+                ),
+                ArrowResultPayload::Inline {
+                    ipc_bytes,
+                    row_count,
+                    columns,
+                } => {
+                    let candidate = next_shm_name("/vtb_sqlite_bkr", '_');
+                    match write_shm_arrow_region_unregistered(&candidate, &ipc_bytes) {
+                        Ok((name, _, region)) => {
+                            (self.retain_shm(pool_id, &name, region), row_count, columns)
+                        }
+                        Err(err) => {
+                            return encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                                req.request_id,
+                                "OperationalError",
+                                err,
+                            ));
+                        }
                     }
-                    Err(err) => encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
-                        request_id,
-                        "OperationalError",
-                        err,
-                    )),
+                }
+            };
+            let prev = self.arrow_cursors.lock().insert(
+                key,
+                ArrowPageCursor {
+                    current_shm: retained_name.clone(),
+                    schema: None,
+                    columns: cols.clone(),
+                    remaining: VecDeque::new(),
+                    chunk_rows: 0,
+                },
+            );
+            if let Some(old) = prev {
+                self.release_shm(&old.current_shm);
+            }
+            return encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_arrow_shm(
+                    req.request_id,
+                    i64::try_from(row_count).unwrap_or(i64::MAX),
+                    cols,
+                    retained_name,
+                )
+                .with_has_more(false),
+            );
+        }
+
+        let chunk_size = usize::try_from(req.chunk_rows).unwrap_or(usize::MAX).max(1);
+        let ipc_bytes = match payload {
+            ArrowResultPayload::Inline { ipc_bytes, .. } => ipc_bytes,
+            ArrowResultPayload::Shm {
+                shm_name, region, ..
+            } => {
+                let norm = self.retain_shm(pool_id, &shm_name, region);
+                let read_res = read_shm_arrow_frame(&norm);
+                self.release_shm(&norm);
+                match read_res {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        return encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                            req.request_id,
+                            "OperationalError",
+                            err,
+                        ));
+                    }
                 }
             }
-            Err(e) => Self::encode_sqlite_err(request_id, &e),
+        };
+
+        let (schema, mut pages) = match split_ipc_into_pages(&ipc_bytes, chunk_size) {
+            Ok(split) => split,
+            Err(err) => {
+                return encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                    req.request_id,
+                    "DataError",
+                    err,
+                ));
+            }
+        };
+        let cols: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+        let first_batch = pages.pop_front();
+        let page_rows = first_batch.as_ref().map_or(0, RecordBatch::num_rows);
+        let page_ipc = match serialize_arrow_page(&schema, first_batch.as_ref()) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                    req.request_id,
+                    "OperationalError",
+                    err,
+                ));
+            }
+        };
+        let candidate = next_shm_name("/vtb_sqlite_bkr", '_');
+        let retained_name = match write_shm_arrow_region_unregistered(&candidate, &page_ipc) {
+            Ok((name, _, region)) => self.retain_shm(pool_id, &name, region),
+            Err(err) => {
+                return encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                    req.request_id,
+                    "OperationalError",
+                    err,
+                ));
+            }
+        };
+        let has_more = !pages.is_empty();
+        let prev = self.arrow_cursors.lock().insert(
+            key,
+            ArrowPageCursor {
+                current_shm: retained_name.clone(),
+                schema: Some(schema),
+                columns: cols.clone(),
+                remaining: pages,
+                chunk_rows: chunk_size,
+            },
+        );
+        if let Some(old) = prev {
+            self.release_shm(&old.current_shm);
         }
+        encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::ok_arrow_shm(
+                req.request_id,
+                i64::try_from(page_rows).unwrap_or(i64::MAX),
+                cols,
+                retained_name,
+            )
+            .with_has_more(has_more),
+        )
     }
 
     fn encode_count_result(request_id: u64, result: Result<usize, SqliteClientError>) -> Vec<u8> {
@@ -726,6 +1002,7 @@ impl SqliteBrokerBackend {
 
     /// Close all pools and release all retained shared-memory segments.
     pub fn close(&self) {
+        self.arrow_cursors.lock().clear();
         let drained: Vec<PinnedEntry> = self
             .pinned
             .lock()
@@ -774,6 +1051,642 @@ impl BrokerEngineBackend for SqliteBrokerBackend {
     }
 }
 
+struct SqliteDbrpcDispatch<'a> {
+    backend: &'a SqliteBrokerBackend,
+    pool_id: u64,
+}
+
+impl SqliteDbrpcDispatch<'_> {
+    fn require_pool(&self) -> Result<Arc<SqlitePool>, String> {
+        self.backend
+            .pools
+            .get(self.pool_id)
+            .ok_or_else(|| format!("unknown SQLite broker pool_id {}", self.pool_id))
+    }
+
+    fn execute_sql_request(
+        &self,
+        req: &DbRpcDecodedRequest,
+        allow_query: bool,
+    ) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        let raw_sql = req
+            .sql
+            .as_deref()
+            .ok_or_else(|| "DBRPC request frame missing SQL".to_string())?;
+        let (exec_sql, params) = if let Some(named_map) = req.named_params.as_ref() {
+            let pairs: HashMap<String, SqliteValue> = named_map
+                .iter()
+                .map(|(k, v)| (k.clone(), scalar_to_sqlite_value(v)))
+                .collect();
+            (raw_sql.to_owned(), BoundParams::Named(pairs))
+        } else {
+            let (norm_sql, _) = self.backend.normalize_statement(raw_sql);
+            let bound = if req.params.is_empty() {
+                BoundParams::Empty
+            } else {
+                BoundParams::Positional(req.params.iter().map(scalar_to_sqlite_value).collect())
+            };
+            (norm_sql, bound)
+        };
+
+        let trimmed = exec_sql.trim_start();
+        let upper = trimmed.to_ascii_uppercase();
+        let is_query = allow_query
+            && (upper.starts_with("SELECT")
+                || upper.starts_with("EXPLAIN")
+                || upper.starts_with("WITH"));
+        let batch_size = if req.chunk_rows > 0 {
+            usize::try_from(req.chunk_rows)
+                .unwrap_or(8192)
+                .clamp(1, 8192)
+        } else {
+            8192
+        };
+
+        if pool.is_plain_in_memory() {
+            let gate = self.backend.memory_gate(self.pool_id);
+            let _gate_guard = gate.lock();
+            let is_mutating = !is_query || !pool.statement_facts(&exec_sql).read_only;
+            let mut need_rollback = false;
+            let mut retire_gen = 0u64;
+            {
+                let mut guard = self.backend.pinned.lock();
+                if req.lease_generation > 0
+                    && let Some(state) = guard.get(&(self.pool_id, req.lease_slot))
+                    && req.lease_generation < state.high_water_gen
+                {
+                    return Ok(SqliteBrokerBackend::encode_stale_generation(
+                        req,
+                        state.high_water_gen,
+                    ));
+                }
+                let mut is_owner = false;
+                if req.lease_generation > 0
+                    && let Some(state) = guard.get_mut(&(self.pool_id, req.lease_slot))
+                {
+                    if let Some(PinnedEntry::Memory(pinned_gen)) = state.entry {
+                        if req.lease_generation == pinned_gen {
+                            is_owner = true;
+                        } else if req.lease_generation > pinned_gen {
+                            state.entry = None;
+                            state.high_water_gen = req.lease_generation;
+                            state.begin_seq = state.begin_seq.wrapping_add(1);
+                            need_rollback = true;
+                            retire_gen = req.lease_generation;
+                        }
+                    } else if req.lease_generation > state.high_water_gen {
+                        state.high_water_gen = req.lease_generation;
+                        state.begin_seq = state.begin_seq.wrapping_add(1);
+                        retire_gen = req.lease_generation;
+                    }
+                }
+                if !is_owner && is_mutating {
+                    let other_active = guard
+                        .iter()
+                        .any(|((pid, _), state)| *pid == self.pool_id && state.entry.is_some());
+                    if other_active {
+                        return Ok(SqliteBrokerBackend::encode_sqlite_err(
+                            req.request_id,
+                            &SqliteClientError::operational(
+                                "cannot execute mutating statement on plain :memory: pool while another lease holds an active transaction",
+                            ),
+                        ));
+                    }
+                }
+            }
+            if retire_gen > 0 {
+                self.backend
+                    .retire_cursors_below(self.pool_id, req.lease_slot, retire_gen);
+            }
+            if need_rollback {
+                let _ = pool.rollback();
+            }
+            return if is_query {
+                let payload = pool.select_to_arrow(exec_sql, params, batch_size);
+                Ok(self
+                    .backend
+                    .encode_arrow_payload(self.pool_id, req, payload))
+            } else {
+                Ok(SqliteBrokerBackend::encode_count_result(
+                    req.request_id,
+                    pool.execute(exec_sql, params),
+                ))
+            };
+        }
+
+        let pinned = if req.lease_generation > 0 {
+            match self.backend.inspect_dedicated_for_execute(
+                self.pool_id,
+                req.lease_slot,
+                req.lease_generation,
+            ) {
+                Ok(found) => found,
+                Err(()) => {
+                    let expected = self
+                        .backend
+                        .check_not_stale_generation(
+                            self.pool_id,
+                            req.lease_slot,
+                            req.lease_generation,
+                        )
+                        .err()
+                        .unwrap_or(req.lease_generation);
+                    return Ok(SqliteBrokerBackend::encode_stale_generation(req, expected));
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(pinned_conn) = pinned {
+            let mut stale_to_evict: Option<Connection> = None;
+            {
+                let mut guard = pinned_conn.lock();
+                if let Some((pinned_gen, conn)) = guard.as_mut() {
+                    if *pinned_gen == req.lease_generation {
+                        return if is_query {
+                            let payload =
+                                select_to_arrow_on_conn(conn, &exec_sql, &params, batch_size);
+                            Ok(self
+                                .backend
+                                .encode_arrow_payload(self.pool_id, req, payload))
+                        } else {
+                            Ok(SqliteBrokerBackend::encode_count_result(
+                                req.request_id,
+                                execute_on_conn(conn, &exec_sql, &params),
+                            ))
+                        };
+                    }
+                    if req.lease_generation > *pinned_gen && *pinned_gen > 0 {
+                        if let Some((_, c)) = guard.take() {
+                            stale_to_evict = Some(c);
+                        }
+                    } else {
+                        return Ok(SqliteBrokerBackend::encode_stale_generation(
+                            req,
+                            *pinned_gen,
+                        ));
+                    }
+                } else {
+                    drop(guard);
+                    let err = self.backend.error_on_drained_execute(
+                        self.pool_id,
+                        req.lease_slot,
+                        req.lease_generation,
+                    );
+                    return Ok(SqliteBrokerBackend::encode_sqlite_err(req.request_id, &err));
+                }
+            }
+            if let Some(stale) = stale_to_evict {
+                self.backend.clear_stale_dedicated_after_eviction(
+                    self.pool_id,
+                    req.lease_slot,
+                    req.lease_generation,
+                    &pinned_conn,
+                );
+                let _ = stale.execute_batch("ROLLBACK");
+            }
+        }
+
+        if is_query {
+            let payload = pool.select_to_arrow(exec_sql, params, batch_size);
+            Ok(self
+                .backend
+                .encode_arrow_payload(self.pool_id, req, payload))
+        } else {
+            Ok(SqliteBrokerBackend::encode_count_result(
+                req.request_id,
+                pool.execute(exec_sql, params),
+            ))
+        }
+    }
+}
+
+impl BrokerDbrpcHandler for SqliteDbrpcDispatch<'_> {
+    fn supports_named_params(&self) -> bool {
+        true
+    }
+
+    fn handle_execute(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        self.execute_sql_request(req, true)
+    }
+
+    fn handle_execute_many(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        if req.named_params.is_some() {
+            return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                req.request_id,
+                "NotSupportedError",
+                "EXECUTE_MANY does not support named parameters",
+            )));
+        }
+        self.execute_sql_request(req, false)
+    }
+
+    fn handle_begin(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        if req.lease_generation == 0 {
+            return Err("DBRPC Begin frame requires non-zero lease_generation".to_string());
+        }
+        let mode =
+            SqliteBrokerBackend::parse_begin_mode(req.sql.as_deref(), pool.is_plain_in_memory());
+        let begin_sql = match normalize_begin_sql(&mode) {
+            Ok(sql) => sql,
+            Err(e) => return Ok(SqliteBrokerBackend::encode_sqlite_err(req.request_id, &e)),
+        };
+        if pool.is_plain_in_memory() {
+            let gate = self.backend.memory_gate(self.pool_id);
+            let _gate_guard = gate.lock();
+            let previous = {
+                let mut guard = self.backend.pinned.lock();
+                if let Some(state) = guard.get(&(self.pool_id, req.lease_slot))
+                    && req.lease_generation < state.high_water_gen
+                {
+                    return Ok(SqliteBrokerBackend::encode_stale_generation(
+                        req,
+                        state.high_water_gen,
+                    ));
+                }
+                let other_active = guard.iter().any(|((pid, slot), state)| {
+                    *pid == self.pool_id && *slot != req.lease_slot && state.entry.is_some()
+                });
+                if other_active {
+                    return Ok(SqliteBrokerBackend::encode_sqlite_err(
+                        req.request_id,
+                        &SqliteClientError::operational(
+                            "cannot BEGIN on plain :memory: pool: another lease holds the active writer transaction",
+                        ),
+                    ));
+                }
+                let state = guard.entry((self.pool_id, req.lease_slot)).or_default();
+                state.high_water_gen = req.lease_generation;
+                state.begin_seq = state.begin_seq.wrapping_add(1);
+                state.entry.take()
+            };
+            self.backend
+                .retire_cursors_below(self.pool_id, req.lease_slot, req.lease_generation);
+            if previous.is_some() {
+                let _ = pool.rollback();
+            }
+            return match pool.begin(mode) {
+                Ok(()) => {
+                    if !self.backend.has_pool(self.pool_id) {
+                        let _ = pool.rollback();
+                        return Err(format!("unknown SQLite broker pool_id {}", self.pool_id));
+                    }
+                    let mut guard = self.backend.pinned.lock();
+                    if let Some(state) = guard.get_mut(&(self.pool_id, req.lease_slot)) {
+                        state.entry = Some(PinnedEntry::Memory(req.lease_generation));
+                    }
+                    Ok(encode_dbrpc_response_frame(
+                        &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+                    ))
+                }
+                Err(e) => Ok(SqliteBrokerBackend::encode_sqlite_err(req.request_id, &e)),
+            };
+        }
+
+        let (begin_seq, previous) = match self.backend.begin_dedicated_slot(
+            self.pool_id,
+            req.lease_slot,
+            req.lease_generation,
+        ) {
+            Ok(res) => res,
+            Err(()) => {
+                let expected = self
+                    .backend
+                    .check_not_stale_generation(self.pool_id, req.lease_slot, req.lease_generation)
+                    .err()
+                    .unwrap_or(req.lease_generation);
+                return Ok(SqliteBrokerBackend::encode_stale_generation(req, expected));
+            }
+        };
+        SqliteBrokerBackend::release_pinned_entry(&pool, previous);
+        let conn = match pool.open_pinned_connection() {
+            Ok(conn) => conn,
+            Err(e) => return Ok(SqliteBrokerBackend::encode_sqlite_err(req.request_id, &e)),
+        };
+        if let Err(err) = conn
+            .execute_batch(begin_sql)
+            .map_err(SqliteClientError::from_rusqlite)
+        {
+            return Ok(SqliteBrokerBackend::encode_sqlite_err(req.request_id, &err));
+        }
+        let interrupt_handle = Arc::new(conn.get_interrupt_handle());
+        let entry = Arc::new(Mutex::new(Some((req.lease_generation, conn))));
+        let pool_alive = self.backend.has_pool(self.pool_id);
+        let stale = if pool_alive {
+            self.backend
+                .install_dedicated_entry(
+                    self.pool_id,
+                    req.lease_slot,
+                    req.lease_generation,
+                    begin_seq,
+                    Arc::clone(&entry),
+                    interrupt_handle,
+                )
+                .ok()
+        } else {
+            None
+        };
+        let installed = stale.is_some();
+        let stale_entry = stale.flatten();
+        let pool_still_alive = installed && self.backend.has_pool(self.pool_id);
+        let raced = if installed && !pool_still_alive {
+            self.backend
+                .take_pinned_if_same(self.pool_id, req.lease_slot, &entry)
+        } else {
+            None
+        };
+        let reject_entry = if !installed {
+            Some(PinnedEntry::Dedicated(entry))
+        } else {
+            None
+        };
+        SqliteBrokerBackend::release_pinned_entry(&pool, reject_entry);
+        SqliteBrokerBackend::release_pinned_entry(&pool, raced);
+        SqliteBrokerBackend::release_pinned_entry(&pool, stale_entry);
+        if !pool_alive || (installed && !pool_still_alive) {
+            return Err(format!("unknown SQLite broker pool_id {}", self.pool_id));
+        }
+        if !installed {
+            let expected = self
+                .backend
+                .check_not_stale_generation(self.pool_id, req.lease_slot, req.lease_generation)
+                .err()
+                .unwrap_or(req.lease_generation);
+            return Ok(SqliteBrokerBackend::encode_stale_generation(req, expected));
+        }
+        Ok(encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+        ))
+    }
+
+    fn handle_commit(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        match self.backend.run_pinned_action(
+            &pool,
+            target,
+            PinnedActionSpec {
+                op_name: "COMMIT",
+                allow_missing_or_unleased: false,
+                control: PinnedActionControl::Take,
+                sql_op: PinnedActionSql::Commit,
+            },
+        ) {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(e) => Ok(SqliteBrokerBackend::encode_sqlite_err(req.request_id, &e)),
+        }
+    }
+
+    fn handle_rollback(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        match self.backend.run_pinned_action(
+            &pool,
+            target,
+            PinnedActionSpec {
+                op_name: "ROLLBACK",
+                allow_missing_or_unleased: true,
+                control: PinnedActionControl::Take,
+                sql_op: PinnedActionSql::Rollback,
+            },
+        ) {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(e) => Ok(SqliteBrokerBackend::encode_sqlite_err(req.request_id, &e)),
+        }
+    }
+
+    fn handle_savepoint(&self, req: &DbRpcDecodedRequest, name: &str) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        match self.backend.run_pinned_action(
+            &pool,
+            target,
+            PinnedActionSpec {
+                op_name: "SAVEPOINT",
+                allow_missing_or_unleased: false,
+                control: PinnedActionControl::Keep,
+                sql_op: PinnedActionSql::Savepoint(name.to_owned()),
+            },
+        ) {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(e) => Ok(SqliteBrokerBackend::encode_sqlite_err(req.request_id, &e)),
+        }
+    }
+
+    fn handle_release_savepoint(
+        &self,
+        req: &DbRpcDecodedRequest,
+        name: &str,
+    ) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        match self.backend.run_pinned_action(
+            &pool,
+            target,
+            PinnedActionSpec {
+                op_name: "RELEASE SAVEPOINT",
+                allow_missing_or_unleased: false,
+                control: PinnedActionControl::Keep,
+                sql_op: PinnedActionSql::ReleaseSavepoint(name.to_owned()),
+            },
+        ) {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(e) => Ok(SqliteBrokerBackend::encode_sqlite_err(req.request_id, &e)),
+        }
+    }
+
+    fn handle_rollback_to_savepoint(
+        &self,
+        req: &DbRpcDecodedRequest,
+        name: &str,
+    ) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        match self.backend.run_pinned_action(
+            &pool,
+            target,
+            PinnedActionSpec {
+                op_name: "ROLLBACK TO SAVEPOINT",
+                allow_missing_or_unleased: false,
+                control: PinnedActionControl::Keep,
+                sql_op: PinnedActionSql::RollbackToSavepoint(name.to_owned()),
+            },
+        ) {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(e) => Ok(SqliteBrokerBackend::encode_sqlite_err(req.request_id, &e)),
+        }
+    }
+
+    fn handle_fetch_chunk(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        if let Err(expected) = self.backend.check_not_stale_generation(
+            self.pool_id,
+            req.lease_slot,
+            req.lease_generation,
+        ) {
+            return Ok(SqliteBrokerBackend::encode_stale_generation(req, expected));
+        }
+        let key = (
+            self.pool_id,
+            req.lease_slot,
+            req.lease_generation,
+            req.request_id,
+        );
+        let (schema, next_batch, cols, old_shm, has_more) = {
+            let mut cursors = self.backend.arrow_cursors.lock();
+            let Some(cursor) = cursors.get_mut(&key) else {
+                return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                    req.request_id,
+                    "DataError",
+                    "unknown or exhausted Arrow cursor for FETCH_CHUNK",
+                )));
+            };
+            let Some(mut batch) = cursor.remaining.pop_front() else {
+                return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                    req.request_id,
+                    "DataError",
+                    "exhausted Arrow cursor for FETCH_CHUNK",
+                )));
+            };
+            let req_limit = if req.chunk_rows > 0 {
+                usize::try_from(req.chunk_rows).unwrap_or(usize::MAX).max(1)
+            } else {
+                cursor.chunk_rows.max(1)
+            };
+            if batch.num_rows() > req_limit {
+                let tail = batch.slice(req_limit, batch.num_rows() - req_limit);
+                batch = batch.slice(0, req_limit);
+                cursor.remaining.push_front(tail);
+            }
+            let Some(schema) = cursor.schema.clone() else {
+                return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                    req.request_id,
+                    "DataError",
+                    "Arrow cursor has no remaining paged schema",
+                )));
+            };
+            let has_more = !cursor.remaining.is_empty();
+            let cols = cursor.columns.clone();
+            let old_shm = cursor.current_shm.clone();
+            (schema, batch, cols, old_shm, has_more)
+        };
+
+        let page_rows = next_batch.num_rows();
+        let page_ipc = match serialize_arrow_page(&schema, Some(&next_batch)) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                    req.request_id,
+                    "OperationalError",
+                    err,
+                )));
+            }
+        };
+        let candidate = next_shm_name("/vtb_sqlite_bkr", '_');
+        let retained_name = match write_shm_arrow_region_unregistered(&candidate, &page_ipc) {
+            Ok((name, _, region)) => self.backend.retain_shm(self.pool_id, &name, region),
+            Err(err) => {
+                return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                    req.request_id,
+                    "OperationalError",
+                    err,
+                )));
+            }
+        };
+
+        {
+            let mut cursors = self.backend.arrow_cursors.lock();
+            if let Some(cursor) = cursors.get_mut(&key) {
+                cursor.current_shm = retained_name.clone();
+            }
+        }
+        self.backend.release_shm(&old_shm);
+
+        Ok(encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::ok_arrow_shm(
+                req.request_id,
+                i64::try_from(page_rows).unwrap_or(i64::MAX),
+                cols,
+                retained_name,
+            )
+            .with_has_more(has_more),
+        ))
+    }
+
+    fn handle_cancel(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        if req.lease_generation == 0 {
+            pool.cancel();
+        } else if self
+            .backend
+            .cancel_pinned_slot(&pool, self.pool_id, req.lease_slot, req.lease_generation)
+            .is_err()
+        {
+            let expected = self
+                .backend
+                .check_not_stale_generation(self.pool_id, req.lease_slot, req.lease_generation)
+                .err()
+                .unwrap_or(req.lease_generation);
+            return Ok(SqliteBrokerBackend::encode_stale_generation(req, expected));
+        }
+        self.backend.cancel_cursors(
+            self.pool_id,
+            req.lease_slot,
+            req.lease_generation,
+            req.request_id,
+        );
+        Ok(encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+        ))
+    }
+
+    fn handle_close(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        self.backend.close_cursor((
+            self.pool_id,
+            req.lease_slot,
+            req.lease_generation,
+            req.request_id,
+        ));
+        Ok(encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+        ))
+    }
+}
+
 impl BrokerPoolBackend for SqliteBrokerBackend {
     fn open_pool(&self, dsn: &str, max_size: u32) -> Result<u64, String> {
         let trimmed = dsn.trim();
@@ -803,400 +1716,16 @@ impl BrokerPoolBackend for SqliteBrokerBackend {
     }
 
     fn execute(&self, pool_id: u64, frame: &[u8]) -> Result<Vec<u8>, String> {
-        let pool = self
-            .pools
-            .get(pool_id)
-            .ok_or_else(|| format!("unknown SQLite broker pool_id {pool_id}"))?;
-
-        let req = decode_dbrpc_request_frame(frame)
-            .map_err(|e| format!("DBRPC request decode error: {e:?}"))?;
-
-        match req.op {
-            DbRpcOp::Begin => {
-                if req.lease_generation == 0 {
-                    return Err("DBRPC Begin frame requires non-zero lease_generation".to_string());
-                }
-                let mode = Self::parse_begin_mode(req.sql.as_deref(), pool.is_plain_in_memory());
-                let begin_sql = match normalize_begin_sql(&mode) {
-                    Ok(sql) => sql,
-                    Err(e) => return Ok(Self::encode_sqlite_err(req.request_id, &e)),
-                };
-                if pool.is_plain_in_memory() {
-                    let gate = self.memory_gate(pool_id);
-                    let _gate_guard = gate.lock();
-                    let previous = {
-                        let mut guard = self.pinned.lock();
-                        if guard
-                            .get(&(pool_id, req.lease_slot))
-                            .is_some_and(|state| req.lease_generation < state.high_water_gen)
-                        {
-                            return Ok(Self::encode_stale_generation_err(req.request_id));
-                        }
-                        let other_active = guard.iter().any(|((pid, slot), state)| {
-                            *pid == pool_id && *slot != req.lease_slot && state.entry.is_some()
-                        });
-                        if other_active {
-                            return Ok(Self::encode_sqlite_err(
-                                req.request_id,
-                                &SqliteClientError::operational(
-                                    "cannot BEGIN on plain :memory: pool: another lease holds the active writer transaction",
-                                ),
-                            ));
-                        }
-                        let state = guard.entry((pool_id, req.lease_slot)).or_default();
-                        state.high_water_gen = req.lease_generation;
-                        state.begin_seq = state.begin_seq.wrapping_add(1);
-                        state.entry.take()
-                    };
-                    if previous.is_some() {
-                        let _ = pool.rollback();
-                    }
-                    return match pool.begin(mode) {
-                        Ok(()) => {
-                            if !self.has_pool(pool_id) {
-                                let _ = pool.rollback();
-                                return Err(format!("unknown SQLite broker pool_id {pool_id}"));
-                            }
-                            let mut guard = self.pinned.lock();
-                            if let Some(state) = guard.get_mut(&(pool_id, req.lease_slot)) {
-                                state.entry = Some(PinnedEntry::Memory(req.lease_generation));
-                            }
-                            Ok(encode_dbrpc_response_frame(
-                                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
-                            ))
-                        }
-                        Err(e) => Ok(Self::encode_sqlite_err(req.request_id, &e)),
-                    };
-                }
-
-                let (begin_seq, previous) = match self.begin_dedicated_slot(
-                    pool_id,
-                    req.lease_slot,
-                    req.lease_generation,
-                ) {
-                    Ok(res) => res,
-                    Err(()) => return Ok(Self::encode_stale_generation_err(req.request_id)),
-                };
-                Self::release_pinned_entry(&pool, previous);
-                let conn = match pool.open_pinned_connection() {
-                    Ok(conn) => conn,
-                    Err(e) => return Ok(Self::encode_sqlite_err(req.request_id, &e)),
-                };
-                if let Err(err) = conn
-                    .execute_batch(begin_sql)
-                    .map_err(SqliteClientError::from_rusqlite)
-                {
-                    return Ok(Self::encode_sqlite_err(req.request_id, &err));
-                }
-                let interrupt_handle = Arc::new(conn.get_interrupt_handle());
-                let entry = Arc::new(Mutex::new(Some((req.lease_generation, conn))));
-                let pool_alive = self.has_pool(pool_id);
-                let stale = if pool_alive {
-                    self.install_dedicated_entry(
-                        pool_id,
-                        req.lease_slot,
-                        req.lease_generation,
-                        begin_seq,
-                        Arc::clone(&entry),
-                        interrupt_handle,
-                    )
-                    .ok()
-                } else {
-                    None
-                };
-                let installed = stale.is_some();
-                let stale_entry = stale.flatten();
-                let pool_still_alive = installed && self.has_pool(pool_id);
-                let raced = if installed && !pool_still_alive {
-                    self.take_pinned_if_same(pool_id, req.lease_slot, &entry)
-                } else {
-                    None
-                };
-                let reject_entry = if !installed {
-                    Some(PinnedEntry::Dedicated(entry))
-                } else {
-                    None
-                };
-                Self::release_pinned_entry(&pool, reject_entry);
-                Self::release_pinned_entry(&pool, raced);
-                Self::release_pinned_entry(&pool, stale_entry);
-                if !pool_alive || (installed && !pool_still_alive) {
-                    return Err(format!("unknown SQLite broker pool_id {pool_id}"));
-                }
-                if !installed {
-                    return Ok(Self::encode_stale_generation_err(req.request_id));
-                }
-                return Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
-                ));
-            }
-            DbRpcOp::Commit => {
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                return match self.run_pinned_action(
-                    &pool,
-                    target,
-                    PinnedActionSpec {
-                        op_name: "COMMIT",
-                        allow_missing_or_unleased: false,
-                        control: PinnedActionControl::Take,
-                        sql_op: PinnedActionSql::Commit,
-                    },
-                ) {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
-                    )),
-                    Err(e) => Ok(Self::encode_sqlite_err(req.request_id, &e)),
-                };
-            }
-            DbRpcOp::Rollback => {
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let res = if let Some(sp) = req.savepoint.as_deref().filter(|s| !s.is_empty()) {
-                    validate_savepoint_name(sp).and_then(|ident| {
-                        self.run_pinned_action(
-                            &pool,
-                            target,
-                            PinnedActionSpec {
-                                op_name: "ROLLBACK TO SAVEPOINT",
-                                allow_missing_or_unleased: false,
-                                control: PinnedActionControl::Keep,
-                                sql_op: PinnedActionSql::RollbackToSavepoint(ident),
-                            },
-                        )
-                    })
-                } else {
-                    self.run_pinned_action(
-                        &pool,
-                        target,
-                        PinnedActionSpec {
-                            op_name: "ROLLBACK",
-                            allow_missing_or_unleased: true,
-                            control: PinnedActionControl::Take,
-                            sql_op: PinnedActionSql::Rollback,
-                        },
-                    )
-                };
-                return match res {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
-                    )),
-                    Err(e) => Ok(Self::encode_sqlite_err(req.request_id, &e)),
-                };
-            }
-            DbRpcOp::Savepoint => {
-                let raw_sp = req
-                    .savepoint
-                    .as_deref()
-                    .or(req.sql.as_deref())
-                    .ok_or_else(|| "DBRPC Savepoint frame missing savepoint name".to_string())?;
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let res = validate_savepoint_name(raw_sp).and_then(|ident| {
-                    self.run_pinned_action(
-                        &pool,
-                        target,
-                        PinnedActionSpec {
-                            op_name: "SAVEPOINT",
-                            allow_missing_or_unleased: false,
-                            control: PinnedActionControl::Keep,
-                            sql_op: PinnedActionSql::Savepoint(ident),
-                        },
-                    )
-                });
-                return match res {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
-                    )),
-                    Err(e) => Ok(Self::encode_sqlite_err(req.request_id, &e)),
-                };
-            }
-            DbRpcOp::FetchChunk => {
-                if let Some(shm_name) = req.savepoint.as_deref().or(req.sql.as_deref())
-                    && !shm_name.trim().is_empty()
-                {
-                    self.release_shm(shm_name);
-                }
-                return Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
-                ));
-            }
-            DbRpcOp::Cancel => {
-                if req.lease_generation == 0 {
-                    pool.cancel();
-                } else if self
-                    .cancel_pinned_slot(&pool, pool_id, req.lease_slot, req.lease_generation)
-                    .is_err()
-                {
-                    return Ok(Self::encode_stale_generation_err(req.request_id));
-                }
-                return Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
-                ));
-            }
-            DbRpcOp::Close => {
-                self.close_pool(pool_id);
-                return Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
-                ));
-            }
-            DbRpcOp::Execute | DbRpcOp::ExecuteMany => {}
-        }
-
-        let raw_sql = req
-            .sql
-            .as_deref()
-            .ok_or_else(|| "DBRPC request frame missing SQL".to_string())?;
-        let (norm_sql, _) = self.normalize_statement(raw_sql);
-        let params = if req.params.is_empty() {
-            BoundParams::Empty
-        } else {
-            BoundParams::Positional(req.params.iter().map(scalar_to_sqlite_value).collect())
+        let dispatch = SqliteDbrpcDispatch {
+            backend: self,
+            pool_id,
         };
-
-        let trimmed = norm_sql.trim_start();
-        let upper = trimmed.to_ascii_uppercase();
-        let is_query = req.op == DbRpcOp::Execute
-            && (upper.starts_with("SELECT")
-                || upper.starts_with("EXPLAIN")
-                || upper.starts_with("WITH"));
-
-        if pool.is_plain_in_memory() {
-            let gate = self.memory_gate(pool_id);
-            let _gate_guard = gate.lock();
-            let is_mutating = !is_query || !pool.statement_facts(&norm_sql).read_only;
-            let mut need_rollback = false;
-            {
-                let mut guard = self.pinned.lock();
-                if req.lease_generation > 0
-                    && guard
-                        .get(&(pool_id, req.lease_slot))
-                        .is_some_and(|state| req.lease_generation < state.high_water_gen)
-                {
-                    return Ok(Self::encode_stale_generation_err(req.request_id));
-                }
-                let mut is_owner = false;
-                if req.lease_generation > 0
-                    && let Some(state) = guard.get_mut(&(pool_id, req.lease_slot))
-                {
-                    if let Some(PinnedEntry::Memory(pinned_gen)) = state.entry {
-                        if req.lease_generation == pinned_gen {
-                            is_owner = true;
-                        } else if req.lease_generation > pinned_gen {
-                            state.entry = None;
-                            state.high_water_gen = req.lease_generation;
-                            state.begin_seq = state.begin_seq.wrapping_add(1);
-                            need_rollback = true;
-                        }
-                    } else if req.lease_generation > state.high_water_gen {
-                        state.high_water_gen = req.lease_generation;
-                        state.begin_seq = state.begin_seq.wrapping_add(1);
-                    }
-                }
-                if !is_owner && is_mutating {
-                    let other_active = guard
-                        .iter()
-                        .any(|((pid, _), state)| *pid == pool_id && state.entry.is_some());
-                    if other_active {
-                        return Ok(Self::encode_sqlite_err(
-                            req.request_id,
-                            &SqliteClientError::operational(
-                                "cannot execute mutating statement on plain :memory: pool while another lease holds an active transaction",
-                            ),
-                        ));
-                    }
-                }
-            }
-            if need_rollback {
-                let _ = pool.rollback();
-            }
-            return if is_query {
-                let payload = pool.select_to_arrow(norm_sql, params, 8192);
-                Ok(self.encode_arrow_payload(pool_id, req.request_id, payload))
-            } else {
-                Ok(Self::encode_count_result(
-                    req.request_id,
-                    pool.execute(norm_sql, params),
-                ))
-            };
-        }
-
-        let pinned = if req.lease_generation > 0 {
-            match self.inspect_dedicated_for_execute(pool_id, req.lease_slot, req.lease_generation)
-            {
-                Ok(found) => found,
-                Err(()) => return Ok(Self::encode_stale_generation_err(req.request_id)),
-            }
-        } else {
-            None
-        };
-
-        if let Some(pinned_conn) = pinned {
-            let mut stale_to_evict: Option<Connection> = None;
-            {
-                let mut guard = pinned_conn.lock();
-                if let Some((pinned_gen, conn)) = guard.as_mut() {
-                    if *pinned_gen == req.lease_generation {
-                        return if is_query {
-                            let payload = select_to_arrow_on_conn(conn, &norm_sql, &params, 8192);
-                            Ok(self.encode_arrow_payload(pool_id, req.request_id, payload))
-                        } else {
-                            Ok(Self::encode_count_result(
-                                req.request_id,
-                                execute_on_conn(conn, &norm_sql, &params),
-                            ))
-                        };
-                    }
-                    if req.lease_generation > *pinned_gen && *pinned_gen > 0 {
-                        if let Some((_, c)) = guard.take() {
-                            stale_to_evict = Some(c);
-                        }
-                    } else {
-                        return Ok(Self::encode_stale_generation_err(req.request_id));
-                    }
-                } else {
-                    drop(guard);
-                    let err = self.error_on_drained_execute(
-                        pool_id,
-                        req.lease_slot,
-                        req.lease_generation,
-                    );
-                    return Ok(Self::encode_sqlite_err(req.request_id, &err));
-                }
-            }
-            if let Some(stale) = stale_to_evict {
-                self.clear_stale_dedicated_after_eviction(
-                    pool_id,
-                    req.lease_slot,
-                    req.lease_generation,
-                    &pinned_conn,
-                );
-                let _ = stale.execute_batch("ROLLBACK");
-            }
-        }
-
-        if is_query {
-            let payload = pool.select_to_arrow(norm_sql, params, 8192);
-            Ok(self.encode_arrow_payload(pool_id, req.request_id, payload))
-        } else {
-            Ok(Self::encode_count_result(
-                req.request_id,
-                pool.execute(norm_sql, params),
-            ))
-        }
+        dispatch_dbrpc_request(&dispatch, frame)
     }
 
     fn close_pool(&self, pool_id: u64) {
         let removed = self.pools.remove(pool_id);
+        self.drain_pool_cursors(pool_id);
         self.memory_gates.lock().remove(&pool_id);
         let drained = self.drain_pool_pinned(pool_id);
         for entry in drained {
@@ -1225,150 +1754,145 @@ pub fn broker_engine_capsule(py: Python<'_>) -> PyResult<Bound<'_, PyCapsule>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vertebra_core::dbrpc::{DBRPC_VERSION, DbRpcHeader};
+    use vertebra_core::dbrpc::DbRpcOp;
     use vertebra_db::arrow_shm::read_shm_arrow_frame;
-
-    fn make_dbrpc_frame(
-        op: DbRpcOp,
-        request_id: u64,
-        sql: Option<&str>,
-        savepoint: Option<&str>,
-    ) -> Vec<u8> {
-        let hdr = DbRpcHeader::new(op, request_id, 0, 1);
-        let mut frame = Vec::new();
-        frame.extend_from_slice(&hdr.encode());
-        frame.push(0x99); // 9-element array
-        frame.push(DBRPC_VERSION as u8);
-        frame.push(op as u8);
-        frame.push(request_id as u8);
-        frame.push(0);
-        frame.push(1);
-        match sql {
-            Some(s) => {
-                let b = s.as_bytes();
-                frame.push(0xd9);
-                frame.push(b.len() as u8);
-                frame.extend_from_slice(b);
-            }
-            None => frame.push(0xc0),
-        }
-        frame.push(0x90); // empty params
-        match savepoint {
-            Some(sp) => {
-                let b = sp.as_bytes();
-                frame.push(0xd9);
-                frame.push(b.len() as u8);
-                frame.extend_from_slice(b);
-            }
-            None => frame.push(0xc0),
-        }
-        frame.push(0); // chunk_rows
-        frame
-    }
+    use vertebra_db::dbrpc_test_codec::{decode_response, encode_request_frame};
 
     #[test]
     fn test_sqlite_broker_retains_shm_and_dispatches_control_ops_without_sql() {
         let backend = SqliteBrokerBackend::new();
         let pool_id = backend.open_pool(":memory:", 2).unwrap();
 
-        // Control ops without `req.sql` must succeed instead of failing with missing SQL.
-        let begin_resp = backend
-            .execute(pool_id, &make_dbrpc_frame(DbRpcOp::Begin, 1, None, None))
-            .unwrap();
-        assert!(!begin_resp.is_empty());
+        let begin_resp = decode_response(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Begin, 1, 0, 1, None, None),
+                )
+                .unwrap(),
+        );
+        assert_eq!(begin_resp.status, 0);
 
-        let create_resp = backend
-            .execute(
-                pool_id,
-                &make_dbrpc_frame(
-                    DbRpcOp::Execute,
-                    2,
-                    Some("CREATE TABLE items (id INT PRIMARY KEY, name TEXT)"),
-                    None,
-                ),
-            )
-            .unwrap();
-        assert!(!create_resp.is_empty());
+        let create_resp = decode_response(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(
+                        DbRpcOp::Execute,
+                        2,
+                        0,
+                        1,
+                        Some("CREATE TABLE items (id INT PRIMARY KEY, name TEXT)"),
+                        None,
+                    ),
+                )
+                .unwrap(),
+        );
+        assert_eq!(create_resp.status, 0);
 
-        let sp_resp = backend
-            .execute(
-                pool_id,
-                &make_dbrpc_frame(DbRpcOp::Savepoint, 3, None, Some("sp1")),
-            )
-            .unwrap();
-        assert!(!sp_resp.is_empty());
+        let sp_resp = decode_response(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Savepoint, 3, 0, 1, None, Some("sp1")),
+                )
+                .unwrap(),
+        );
+        assert_eq!(sp_resp.status, 0);
 
         backend
             .execute(
                 pool_id,
-                &make_dbrpc_frame(
+                &encode_request_frame(
                     DbRpcOp::Execute,
                     4,
+                    0,
+                    1,
                     Some("INSERT INTO items VALUES (1, 'discarded')"),
                     None,
                 ),
             )
             .unwrap();
 
-        backend
-            .execute(
-                pool_id,
-                &make_dbrpc_frame(DbRpcOp::Rollback, 5, None, Some("sp1")),
-            )
-            .unwrap();
+        let rb_sp = decode_response(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::RollbackToSavepoint, 5, 0, 1, None, Some("sp1")),
+                )
+                .unwrap(),
+        );
+        assert_eq!(rb_sp.status, 0);
+
+        let rel_sp = decode_response(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::ReleaseSavepoint, 6, 0, 1, None, Some("sp1")),
+                )
+                .unwrap(),
+        );
+        assert_eq!(rel_sp.status, 0);
 
         backend
             .execute(
                 pool_id,
-                &make_dbrpc_frame(
+                &encode_request_frame(
                     DbRpcOp::Execute,
-                    6,
+                    7,
+                    0,
+                    1,
                     Some("INSERT INTO items VALUES (2, 'kept')"),
                     None,
                 ),
             )
             .unwrap();
 
-        backend
-            .execute(pool_id, &make_dbrpc_frame(DbRpcOp::Commit, 7, None, None))
-            .unwrap();
+        let commit_resp = decode_response(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Commit, 8, 0, 1, None, None),
+                )
+                .unwrap(),
+        );
+        assert_eq!(commit_resp.status, 0);
 
-        // SELECT over DBRPC must retain the Arrow SHM region until explicit release or close.
-        let sel_resp = backend
-            .execute(
-                pool_id,
-                &make_dbrpc_frame(
-                    DbRpcOp::Execute,
-                    8,
-                    Some("SELECT id, name FROM items"),
-                    None,
-                ),
-            )
-            .unwrap();
+        let sel_resp = decode_response(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(
+                        DbRpcOp::Execute,
+                        9,
+                        0,
+                        1,
+                        Some("SELECT id, name FROM items"),
+                        None,
+                    ),
+                )
+                .unwrap(),
+        );
+        assert_eq!(sel_resp.status, 0);
+        assert!(!sel_resp.has_more);
         assert_eq!(backend.active_shm_count(), 1);
-        let shm_name = {
-            let guard = backend.active_shm.lock();
-            guard.keys().next().unwrap().clone()
-        };
-        assert!(!sel_resp.is_empty());
+        let shm_name = sel_resp.arrow_shm.expect("arrow_shm");
         let ipc = read_shm_arrow_frame(&shm_name).expect("SHM segment must remain attached");
         assert!(!ipc.is_empty());
 
-        // Release via FetchChunk control frame with shm_name in savepoint.
-        backend
-            .execute(
-                pool_id,
-                &make_dbrpc_frame(DbRpcOp::FetchChunk, 9, None, Some(&shm_name)),
-            )
-            .unwrap();
+        let close_resp = decode_response(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Close, 9, 0, 1, None, None),
+                )
+                .unwrap(),
+        );
+        assert_eq!(close_resp.status, 0);
         assert_eq!(backend.active_shm_count(), 0);
+        assert!(!backend.pools.is_empty());
 
-        backend
-            .execute(pool_id, &make_dbrpc_frame(DbRpcOp::Cancel, 10, None, None))
-            .unwrap();
-        backend
-            .execute(pool_id, &make_dbrpc_frame(DbRpcOp::Close, 11, None, None))
-            .unwrap();
+        backend.close_pool(pool_id);
         assert!(backend.pools.is_empty());
     }
 
@@ -1387,7 +1911,10 @@ mod tests {
         assert!(previous.is_none());
 
         let rb_resp = backend
-            .execute(pool_id, &make_dbrpc_frame(DbRpcOp::Rollback, 2, None, None))
+            .execute(
+                pool_id,
+                &encode_request_frame(DbRpcOp::Rollback, 2, 0, 1, None, None),
+            )
             .expect("same-gen rollback during suspended begin");
         assert!(!rb_resp.is_empty());
 

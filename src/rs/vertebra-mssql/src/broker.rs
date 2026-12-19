@@ -13,22 +13,22 @@ pub use vertebra_core::broker::DIALECT_TAG_MSSQL;
 use vertebra_core::broker::{
     LeaseGrant, LeaseTableStats, ShmLeaseTable, ShmStatementCache, StatementCacheStats,
 };
-use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_core::shm::ShmRegion;
 use vertebra_core::text::classify_mssql_statement;
 use vertebra_db::Connection;
 use vertebra_db::py_async::block_on_db;
 use vertebra_db::py_broker::BrokerPoolRegistry;
 use vertebra_db::{
-    BrokerEngineBackend, BrokerPoolBackend, DbRpcEncodedResponse, DbRpcScalar,
-    decode_dbrpc_request_frame, encode_dbrpc_response_frame, rewrite_mssql_placeholders,
+    BrokerDbrpcHandler, BrokerEngineBackend, BrokerPoolBackend, DbRpcDecodedRequest,
+    DbRpcEncodedResponse, DbRpcScalar, dispatch_dbrpc_request, encode_dbrpc_response_frame,
+    encode_stale_generation_err, rewrite_mssql_placeholders,
 };
 
 use crate::codecs::{MssqlCellValue, MssqlQueryResult, format_numeric};
 use crate::config::MssqlClientConfig;
 use crate::errors::{MssqlError, MssqlErrorKind};
 use crate::params::MssqlParam;
-use crate::transport::{MssqlCancelHandle, MssqlSession, validate_savepoint_identifier};
+use crate::transport::{MssqlCancelHandle, MssqlSession};
 
 struct MssqlBrokerPool {
     config: MssqlClientConfig,
@@ -393,11 +393,65 @@ impl MssqlBrokerBackend {
     }
 
     fn stale_generation_err() -> MssqlError {
-        MssqlError::config("stale lease generation for active pinned transaction")
+        MssqlError::new(
+            MssqlErrorKind::Operational,
+            "stale lease generation for active pinned transaction",
+            None,
+            None,
+            false,
+        )
     }
 
-    fn encode_stale_generation_err(req_id: u64) -> Vec<u8> {
-        encode_mssql_err(req_id, &Self::stale_generation_err())
+    fn encode_stale_generation(&self, pool_id: u64, req: &DbRpcDecodedRequest) -> Vec<u8> {
+        let expected = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(pool_id, req.lease_slot))
+            .map_or(req.lease_generation, |s| s.high_water_gen);
+        encode_stale_generation_err(
+            req.request_id,
+            req.lease_slot,
+            expected,
+            req.lease_generation,
+        )
+    }
+
+    fn check_active_pinned_generation(
+        &self,
+        pool_id: u64,
+        req: &DbRpcDecodedRequest,
+        op_name: &'static str,
+    ) -> Result<(), Vec<u8>> {
+        let guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = guard.get(&(pool_id, req.lease_slot)) else {
+            return Err(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                req.request_id,
+                "InterfaceError",
+                format!("cannot {op_name}: no transaction is in progress"),
+            )));
+        };
+        if req.lease_generation < state.high_water_gen {
+            let expected = state.high_water_gen;
+            drop(guard);
+            return Err(encode_stale_generation_err(
+                req.request_id,
+                req.lease_slot,
+                expected,
+                req.lease_generation,
+            ));
+        }
+        if state.entry.is_none() || req.lease_generation != state.high_water_gen {
+            return Err(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                req.request_id,
+                "InterfaceError",
+                format!("cannot {op_name}: no transaction is in progress"),
+            )));
+        }
+        Ok(())
     }
 
     fn has_pool(&self, pool_id: u64) -> bool {
@@ -962,12 +1016,29 @@ fn mssql_sql_returns_rows(sql: &str) -> bool {
     classify_mssql_statement(sql).0
 }
 
+fn mssql_error_class(kind: MssqlErrorKind) -> &'static str {
+    match kind {
+        MssqlErrorKind::Database => "DatabaseError",
+        MssqlErrorKind::Interface => "InterfaceError",
+        MssqlErrorKind::Data => "DataError",
+        MssqlErrorKind::NotFound => "NotFoundError",
+        MssqlErrorKind::Operational => "OperationalError",
+        MssqlErrorKind::ConnectionFailure => "ConnectionFailure",
+        MssqlErrorKind::PoolExhausted => "PoolExhaustedError",
+        MssqlErrorKind::QueryCancelled => "QueryCancelledError",
+        MssqlErrorKind::SerializationFailure => "SerializationFailure",
+        MssqlErrorKind::Integrity => "IntegrityError",
+        MssqlErrorKind::Internal => "InternalError",
+        MssqlErrorKind::Programming => "ProgrammingError",
+        MssqlErrorKind::NotSupported => "NotSupportedError",
+    }
+}
+
 fn encode_mssql_err(request_id: u64, err: &MssqlError) -> Vec<u8> {
-    encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
-        request_id,
-        "MssqlError",
-        err.to_string(),
-    ))
+    encode_dbrpc_response_frame(
+        &DbRpcEncodedResponse::error(request_id, mssql_error_class(err.kind), err.to_string())
+            .with_sqlstate(err.sqlstate.clone()),
+    )
 }
 
 impl BrokerEngineBackend for MssqlBrokerBackend {
@@ -984,6 +1055,403 @@ impl BrokerEngineBackend for MssqlBrokerBackend {
     }
 }
 
+struct MssqlDbrpcDispatch<'a> {
+    backend: &'a MssqlBrokerBackend,
+    pool_id: u64,
+}
+
+impl MssqlDbrpcDispatch<'_> {
+    fn require_pool(&self) -> Result<Arc<MssqlBrokerPool>, String> {
+        self.backend
+            .pools
+            .get(self.pool_id)
+            .ok_or_else(|| format!("unknown pool id {}", self.pool_id))
+    }
+}
+
+impl BrokerDbrpcHandler for MssqlDbrpcDispatch<'_> {
+    fn handle_execute(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        let req_id = req.request_id;
+        let raw_sql = req
+            .sql
+            .as_deref()
+            .ok_or_else(|| "DBRPC Execute frame missing SQL".to_string())?;
+        let (compiled_sql, _) = self.backend.resolve_or_rewrite_sql(raw_sql);
+        let returns_rows = mssql_sql_returns_rows(&compiled_sql);
+        let params: Vec<MssqlParam> = req.params.iter().map(scalar_to_mssql_param).collect();
+        let exec_target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        let pinned = if req.lease_generation > 0 {
+            match self.backend.inspect_pinned_for_execute(
+                self.pool_id,
+                req.lease_slot,
+                req.lease_generation,
+            ) {
+                Ok(found) => found,
+                Err(()) => {
+                    return Ok(self.backend.encode_stale_generation(self.pool_id, req));
+                }
+            }
+        } else {
+            None
+        };
+        let pool_id = self.pool_id;
+        let outcome: Result<MssqlExecOutcome, MssqlError> = block_on_db(async move {
+            if let Some((_, pinned_sess)) = pinned {
+                let mut stale_to_evict: Option<PooledMssqlGuard> = None;
+                {
+                    let mut guard = pinned_sess.lock().await;
+                    if let Some((pinned_gen, pooled)) = guard.as_mut() {
+                        if *pinned_gen == req.lease_generation {
+                            let res = run_mssql_exec(
+                                self.backend,
+                                &pool,
+                                exec_target,
+                                pooled.session_mut(),
+                                &compiled_sql,
+                                &params,
+                                returns_rows,
+                            )
+                            .await;
+                            if pooled.is_broken()
+                                && let Some((_, broken_pooled)) = guard.take()
+                            {
+                                drop(guard);
+                                self.backend.clear_broken_pinned(
+                                    pool_id,
+                                    req.lease_slot,
+                                    &pinned_sess,
+                                );
+                                broken_pooled.release().await;
+                            }
+                            return res;
+                        }
+                        if req.lease_generation > *pinned_gen && *pinned_gen > 0 {
+                            if let Some((_, p)) = guard.take() {
+                                stale_to_evict = Some(p);
+                            }
+                        } else {
+                            return Err(MssqlBrokerBackend::stale_generation_err());
+                        }
+                    } else {
+                        drop(guard);
+                        return Err(self.backend.error_on_drained_execute(
+                            pool_id,
+                            req.lease_slot,
+                            req.lease_generation,
+                        ));
+                    }
+                }
+                if let Some(stale) = stale_to_evict {
+                    self.backend.clear_stale_pinned_after_eviction(
+                        pool_id,
+                        req.lease_slot,
+                        req.lease_generation,
+                        &pinned_sess,
+                    );
+                    let _ = MssqlBrokerBackend::rollback_and_release(stale).await;
+                }
+            }
+            let mut pooled = pool.acquire_session().await?;
+            let res = run_mssql_exec(
+                self.backend,
+                &pool,
+                exec_target,
+                pooled.session_mut(),
+                &compiled_sql,
+                &params,
+                returns_rows,
+            )
+            .await;
+            pooled.release().await;
+            res
+        });
+        match outcome {
+            Ok(MssqlExecOutcome::Rows(res)) => {
+                let cols = res.columns.into_iter().map(|c| c.name).collect();
+                let rows = res
+                    .rows
+                    .iter()
+                    .map(|r| r.iter().map(mssql_cell_to_scalar).collect())
+                    .collect();
+                Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_rows(
+                    req_id,
+                    i64::try_from(res.rows_affected).unwrap_or(i64::MAX),
+                    cols,
+                    rows,
+                )))
+            }
+            Ok(MssqlExecOutcome::Count(affected)) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(
+                    req_id,
+                    i64::try_from(affected).unwrap_or(i64::MAX),
+                    None,
+                ),
+            )),
+            Err(err) => Ok(encode_mssql_err(req_id, &err)),
+        }
+    }
+
+    fn handle_execute_many(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+            req.request_id,
+            "NotSupportedError",
+            "EXECUTE_MANY is not supported in MSSQL broker pool",
+        )))
+    }
+
+    fn handle_begin(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        let req_id = req.request_id;
+        if req.lease_generation == 0 {
+            return Err("DBRPC Begin frame requires non-zero lease_generation".to_string());
+        }
+        let (begin_seq, previous) =
+            match self
+                .backend
+                .begin_pinned_slot(self.pool_id, req.lease_slot, req.lease_generation)
+            {
+                Ok(res) => res,
+                Err(()) => return Ok(self.backend.encode_stale_generation(self.pool_id, req)),
+            };
+        let outcome: Result<PooledMssqlGuard, MssqlError> = block_on_db(async move {
+            let _ = MssqlBrokerBackend::release_pinned_entry(previous).await;
+            let mut pooled = pool.acquire_session().await?;
+            if let Err(err) = pooled.session_mut().begin_transaction(None).await {
+                pooled.release().await;
+                return Err(err);
+            }
+            Ok(pooled)
+        });
+        match outcome {
+            Ok(pooled) => {
+                let entry = Arc::new(AsyncMutex::new(Some((req.lease_generation, pooled))));
+                let pool_alive = self.backend.has_pool(self.pool_id);
+                let stale = if pool_alive {
+                    self.backend
+                        .install_pinned_entry(
+                            self.pool_id,
+                            req.lease_slot,
+                            req.lease_generation,
+                            begin_seq,
+                            Arc::clone(&entry),
+                        )
+                        .ok()
+                } else {
+                    None
+                };
+                let installed = stale.is_some();
+                let stale_entry = stale.flatten();
+                let pool_still_alive = installed && self.backend.has_pool(self.pool_id);
+                let raced = if installed && !pool_still_alive {
+                    self.backend
+                        .take_pinned_if_same(self.pool_id, req.lease_slot, &entry)
+                } else {
+                    None
+                };
+                let reject_entry = if !installed { Some(entry) } else { None };
+                if reject_entry.is_some() || raced.is_some() || stale_entry.is_some() {
+                    block_on_db(async move {
+                        let _ = MssqlBrokerBackend::release_pinned_entry(reject_entry).await;
+                        let _ = MssqlBrokerBackend::release_pinned_entry(raced).await;
+                        let _ = MssqlBrokerBackend::release_pinned_entry(stale_entry).await;
+                    });
+                }
+                if !pool_alive || (installed && !pool_still_alive) {
+                    return Err(format!("unknown pool id {}", self.pool_id));
+                }
+                if !installed {
+                    return Ok(self.backend.encode_stale_generation(self.pool_id, req));
+                }
+                Ok(encode_dbrpc_response_frame(
+                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                ))
+            }
+            Err(err) => Ok(encode_mssql_err(req_id, &err)),
+        }
+    }
+
+    fn handle_commit(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        let outcome = block_on_db(async move {
+            self.backend
+                .run_pinned_action(
+                    &pool,
+                    target,
+                    PinnedActionSpec {
+                        op_name: "COMMIT",
+                        allow_missing_or_unleased: false,
+                        control: PinnedOpControl::Take,
+                        op: PinnedMssqlOp::Commit,
+                    },
+                )
+                .await
+        });
+        match outcome {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_mssql_err(req.request_id, &err)),
+        }
+    }
+
+    fn handle_rollback(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        let outcome = block_on_db(async move {
+            self.backend
+                .run_pinned_action(
+                    &pool,
+                    target,
+                    PinnedActionSpec {
+                        op_name: "ROLLBACK",
+                        allow_missing_or_unleased: true,
+                        control: PinnedOpControl::Take,
+                        op: PinnedMssqlOp::Rollback,
+                    },
+                )
+                .await
+        });
+        match outcome {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_mssql_err(req.request_id, &err)),
+        }
+    }
+
+    fn handle_savepoint(&self, req: &DbRpcDecodedRequest, name: &str) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        let sp = name.to_owned();
+        let outcome = block_on_db(async move {
+            self.backend
+                .run_pinned_action(
+                    &pool,
+                    target,
+                    PinnedActionSpec {
+                        op_name: "SAVEPOINT",
+                        allow_missing_or_unleased: false,
+                        control: PinnedOpControl::Keep,
+                        op: PinnedMssqlOp::Savepoint(sp),
+                    },
+                )
+                .await
+        });
+        match outcome {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_mssql_err(req.request_id, &err)),
+        }
+    }
+
+    fn handle_release_savepoint(
+        &self,
+        req: &DbRpcDecodedRequest,
+        _name: &str,
+    ) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        if let Err(err_frame) =
+            self.backend
+                .check_active_pinned_generation(self.pool_id, req, "RELEASE SAVEPOINT")
+        {
+            return Ok(err_frame);
+        }
+        Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+            req.request_id,
+            "NotSupportedError",
+            "SQL Server does not support RELEASE SAVEPOINT",
+        )))
+    }
+
+    fn handle_rollback_to_savepoint(
+        &self,
+        req: &DbRpcDecodedRequest,
+        name: &str,
+    ) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        let sp = name.to_owned();
+        let outcome = block_on_db(async move {
+            self.backend
+                .run_pinned_action(
+                    &pool,
+                    target,
+                    PinnedActionSpec {
+                        op_name: "ROLLBACK TO SAVEPOINT",
+                        allow_missing_or_unleased: false,
+                        control: PinnedOpControl::Keep,
+                        op: PinnedMssqlOp::RollbackToSavepoint(sp),
+                    },
+                )
+                .await
+        });
+        match outcome {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_mssql_err(req.request_id, &err)),
+        }
+    }
+
+    fn handle_fetch_chunk(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+            req.request_id,
+            "DataError",
+            "unknown or exhausted cursor for FETCH_CHUNK",
+        )))
+    }
+
+    fn handle_cancel(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        if req.lease_generation > 0 {
+            if self
+                .backend
+                .cancel_slot(self.pool_id, req.lease_slot, req.lease_generation)
+                .is_err()
+            {
+                return Ok(self.backend.encode_stale_generation(self.pool_id, req));
+            }
+        } else {
+            pool.cancel_unpinned();
+        }
+        Ok(encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+        ))
+    }
+
+    fn handle_close(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        Ok(encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+        ))
+    }
+}
+
 impl BrokerPoolBackend for MssqlBrokerBackend {
     fn open_pool(&self, dsn: &str, max_size: u32) -> Result<u64, String> {
         if max_size == 0 {
@@ -997,328 +1465,11 @@ impl BrokerPoolBackend for MssqlBrokerBackend {
     }
 
     fn execute(&self, pool_id: u64, frame: &[u8]) -> Result<Vec<u8>, String> {
-        let pool = self
-            .pools
-            .get(pool_id)
-            .ok_or_else(|| format!("unknown pool id {pool_id}"))?;
-
-        let req = decode_dbrpc_request_frame(frame)?;
-        let req_id = req.request_id;
-        match req.op {
-            DbRpcOp::Close => {
-                self.close_pool(pool_id);
-                Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                ))
-            }
-            DbRpcOp::Cancel => {
-                if req.lease_generation > 0 {
-                    if self
-                        .cancel_slot(pool_id, req.lease_slot, req.lease_generation)
-                        .is_err()
-                    {
-                        return Ok(Self::encode_stale_generation_err(req_id));
-                    }
-                } else {
-                    pool.cancel_unpinned();
-                }
-                Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                ))
-            }
-            DbRpcOp::Execute => {
-                let raw_sql = req
-                    .sql
-                    .as_deref()
-                    .ok_or_else(|| "DBRPC Execute frame missing SQL".to_string())?;
-                let (compiled_sql, _) = self.resolve_or_rewrite_sql(raw_sql);
-                let returns_rows = mssql_sql_returns_rows(&compiled_sql);
-                let params: Vec<MssqlParam> =
-                    req.params.iter().map(scalar_to_mssql_param).collect();
-                let exec_target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let pinned = if req.lease_generation > 0 {
-                    match self.inspect_pinned_for_execute(
-                        pool_id,
-                        req.lease_slot,
-                        req.lease_generation,
-                    ) {
-                        Ok(found) => found,
-                        Err(()) => {
-                            return Ok(Self::encode_stale_generation_err(req_id));
-                        }
-                    }
-                } else {
-                    None
-                };
-                let outcome: Result<MssqlExecOutcome, MssqlError> = block_on_db(async move {
-                    if let Some((_, pinned_sess)) = pinned {
-                        let mut stale_to_evict: Option<PooledMssqlGuard> = None;
-                        {
-                            let mut guard = pinned_sess.lock().await;
-                            if let Some((pinned_gen, pooled)) = guard.as_mut() {
-                                if *pinned_gen == req.lease_generation {
-                                    let res = run_mssql_exec(
-                                        self,
-                                        &pool,
-                                        exec_target,
-                                        pooled.session_mut(),
-                                        &compiled_sql,
-                                        &params,
-                                        returns_rows,
-                                    )
-                                    .await;
-                                    if pooled.is_broken()
-                                        && let Some((_, broken_pooled)) = guard.take()
-                                    {
-                                        drop(guard);
-                                        self.clear_broken_pinned(
-                                            pool_id,
-                                            req.lease_slot,
-                                            &pinned_sess,
-                                        );
-                                        broken_pooled.release().await;
-                                    }
-                                    return res;
-                                }
-                                if req.lease_generation > *pinned_gen && *pinned_gen > 0 {
-                                    if let Some((_, p)) = guard.take() {
-                                        stale_to_evict = Some(p);
-                                    }
-                                } else {
-                                    return Err(Self::stale_generation_err());
-                                }
-                            } else {
-                                drop(guard);
-                                return Err(self.error_on_drained_execute(
-                                    pool_id,
-                                    req.lease_slot,
-                                    req.lease_generation,
-                                ));
-                            }
-                        }
-                        if let Some(stale) = stale_to_evict {
-                            self.clear_stale_pinned_after_eviction(
-                                pool_id,
-                                req.lease_slot,
-                                req.lease_generation,
-                                &pinned_sess,
-                            );
-                            let _ = Self::rollback_and_release(stale).await;
-                        }
-                    }
-                    let mut pooled = pool.acquire_session().await?;
-                    let res = run_mssql_exec(
-                        self,
-                        &pool,
-                        exec_target,
-                        pooled.session_mut(),
-                        &compiled_sql,
-                        &params,
-                        returns_rows,
-                    )
-                    .await;
-                    pooled.release().await;
-                    res
-                });
-                match outcome {
-                    Ok(MssqlExecOutcome::Rows(res)) => {
-                        let cols = res.columns.into_iter().map(|c| c.name).collect();
-                        let rows = res
-                            .rows
-                            .iter()
-                            .map(|r| r.iter().map(mssql_cell_to_scalar).collect())
-                            .collect();
-                        Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_rows(
-                            req_id,
-                            i64::try_from(res.rows_affected).unwrap_or(i64::MAX),
-                            cols,
-                            rows,
-                        )))
-                    }
-                    Ok(MssqlExecOutcome::Count(affected)) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(
-                            req_id,
-                            i64::try_from(affected).unwrap_or(i64::MAX),
-                            None,
-                        ),
-                    )),
-                    Err(err) => Ok(encode_mssql_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Begin => {
-                if req.lease_generation == 0 {
-                    return Err("DBRPC Begin frame requires non-zero lease_generation".to_string());
-                }
-                let (begin_seq, previous) =
-                    match self.begin_pinned_slot(pool_id, req.lease_slot, req.lease_generation) {
-                        Ok(res) => res,
-                        Err(()) => return Ok(Self::encode_stale_generation_err(req_id)),
-                    };
-                let outcome: Result<PooledMssqlGuard, MssqlError> = block_on_db(async move {
-                    let _ = Self::release_pinned_entry(previous).await;
-                    let mut pooled = pool.acquire_session().await?;
-                    if let Err(err) = pooled.session_mut().begin_transaction(None).await {
-                        pooled.release().await;
-                        return Err(err);
-                    }
-                    Ok(pooled)
-                });
-                match outcome {
-                    Ok(pooled) => {
-                        let entry = Arc::new(AsyncMutex::new(Some((req.lease_generation, pooled))));
-                        let pool_alive = self.has_pool(pool_id);
-                        let stale = if pool_alive {
-                            self.install_pinned_entry(
-                                pool_id,
-                                req.lease_slot,
-                                req.lease_generation,
-                                begin_seq,
-                                Arc::clone(&entry),
-                            )
-                            .ok()
-                        } else {
-                            None
-                        };
-                        let installed = stale.is_some();
-                        let stale_entry = stale.flatten();
-                        let pool_still_alive = installed && self.has_pool(pool_id);
-                        let raced = if installed && !pool_still_alive {
-                            self.take_pinned_if_same(pool_id, req.lease_slot, &entry)
-                        } else {
-                            None
-                        };
-                        let reject_entry = if !installed { Some(entry) } else { None };
-                        if reject_entry.is_some() || raced.is_some() || stale_entry.is_some() {
-                            block_on_db(async move {
-                                let _ = Self::release_pinned_entry(reject_entry).await;
-                                let _ = Self::release_pinned_entry(raced).await;
-                                let _ = Self::release_pinned_entry(stale_entry).await;
-                            });
-                        }
-                        if !pool_alive || (installed && !pool_still_alive) {
-                            return Err(format!("unknown pool id {pool_id}"));
-                        }
-                        if !installed {
-                            return Ok(Self::encode_stale_generation_err(req_id));
-                        }
-                        Ok(encode_dbrpc_response_frame(
-                            &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                        ))
-                    }
-                    Err(err) => Ok(encode_mssql_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Commit => {
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let outcome = block_on_db(async move {
-                    self.run_pinned_action(
-                        &pool,
-                        target,
-                        PinnedActionSpec {
-                            op_name: "COMMIT",
-                            allow_missing_or_unleased: false,
-                            control: PinnedOpControl::Take,
-                            op: PinnedMssqlOp::Commit,
-                        },
-                    )
-                    .await
-                });
-                match outcome {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    )),
-                    Err(err) => Ok(encode_mssql_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Rollback => {
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let outcome = if let Some(sp) = req.savepoint {
-                    if let Err(err) = validate_savepoint_identifier(&sp) {
-                        return Ok(encode_mssql_err(req_id, &err));
-                    }
-                    block_on_db(async move {
-                        self.run_pinned_action(
-                            &pool,
-                            target,
-                            PinnedActionSpec {
-                                op_name: "ROLLBACK TO SAVEPOINT",
-                                allow_missing_or_unleased: false,
-                                control: PinnedOpControl::Keep,
-                                op: PinnedMssqlOp::RollbackToSavepoint(sp),
-                            },
-                        )
-                        .await
-                    })
-                } else {
-                    block_on_db(async move {
-                        self.run_pinned_action(
-                            &pool,
-                            target,
-                            PinnedActionSpec {
-                                op_name: "ROLLBACK",
-                                allow_missing_or_unleased: true,
-                                control: PinnedOpControl::Take,
-                                op: PinnedMssqlOp::Rollback,
-                            },
-                        )
-                        .await
-                    })
-                };
-                match outcome {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    )),
-                    Err(err) => Ok(encode_mssql_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Savepoint => {
-                let sp = req
-                    .savepoint
-                    .ok_or_else(|| "DBRPC Savepoint frame missing savepoint name".to_string())?;
-                if let Err(err) = validate_savepoint_identifier(&sp) {
-                    return Ok(encode_mssql_err(req_id, &err));
-                }
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let outcome = block_on_db(async move {
-                    self.run_pinned_action(
-                        &pool,
-                        target,
-                        PinnedActionSpec {
-                            op_name: "SAVEPOINT",
-                            allow_missing_or_unleased: false,
-                            control: PinnedOpControl::Keep,
-                            op: PinnedMssqlOp::Savepoint(sp),
-                        },
-                    )
-                    .await
-                });
-                match outcome {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    )),
-                    Err(err) => Ok(encode_mssql_err(req_id, &err)),
-                }
-            }
-            other => Err(format!(
-                "unsupported DBRPC op {other:?} in MSSQL broker pool"
-            )),
-        }
+        let dispatch = MssqlDbrpcDispatch {
+            backend: self,
+            pool_id,
+        };
+        dispatch_dbrpc_request(&dispatch, frame)
     }
 
     fn close_pool(&self, pool_id: u64) {

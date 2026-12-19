@@ -1,6 +1,6 @@
 //! Native Rust PostgreSQL Protocol 3.0 client and pool extension (`vertebra._postgres`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,12 +9,12 @@ use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use url::Url;
 use vertebra_core::broker::DIALECT_TAG_POSTGRES;
-use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_db::py_async::block_on_db;
 use vertebra_db::py_broker::BrokerPoolRegistry;
 use vertebra_db::{
-    BrokerEngineBackend, BrokerPoolBackend, DbRpcEncodedResponse, DbRpcScalar, PlaceholderStyle,
-    decode_dbrpc_request_frame, encode_dbrpc_response_frame, new_broker_engine_pycapsule,
+    BrokerDbrpcHandler, BrokerEngineBackend, BrokerPoolBackend, DbRpcDecodedRequest,
+    DbRpcEncodedResponse, DbRpcScalar, PlaceholderStyle, dispatch_dbrpc_request,
+    encode_dbrpc_response_frame, encode_stale_generation_err, new_broker_engine_pycapsule,
     normalize_placeholders,
 };
 
@@ -243,22 +243,40 @@ fn pg_value_to_scalar(val: &PgValue) -> DbRpcScalar {
     }
 }
 
-fn is_valid_savepoint_ident(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 63
-        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
-        && bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+fn postgres_error_class(err: &PostgresError) -> &'static str {
+    match err {
+        PostgresError::Interface(_) => "InterfaceError",
+        PostgresError::Data(_) => "DataError",
+        PostgresError::Operational(_) | PostgresError::StreamProducer(_) => "OperationalError",
+        PostgresError::PoolExhausted(_) => "PoolExhaustedError",
+        PostgresError::UnsupportedAuth(_) | PostgresError::UnsupportedFeature(_) => {
+            "NotSupportedError"
+        }
+        PostgresError::Transport(_) | PostgresError::Protocol(_) => "ConnectionFailure",
+        PostgresError::Server(srv) => match srv.sqlstate.as_str() {
+            "40001" | "40P01" => "SerializationFailure",
+            "57014" => "QueryCancelledError",
+            "08P01" | "26000" => "ProgrammingError",
+            c if c.starts_with("0A") => "NotSupportedError",
+            c if c.starts_with("08") => "ConnectionFailure",
+            c if c.starts_with("22") => "DataError",
+            c if c.starts_with("23") => "IntegrityError",
+            c if c.starts_with("42") => "ProgrammingError",
+            c if c.starts_with("53") || c.starts_with("57P") => "OperationalError",
+            _ => "DatabaseError",
+        },
+        PostgresError::AfterCompletion { source, .. }
+        | PostgresError::PipelineValidation { source, .. } => postgres_error_class(source),
+        PostgresError::PipelineAborted(fail) => postgres_error_class(&fail.first_error),
+        PostgresError::Config(_) | PostgresError::Auth(_) => "DatabaseError",
+    }
 }
 
 fn encode_postgres_err(request_id: u64, err: &PostgresError) -> Vec<u8> {
-    encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
-        request_id,
-        "PostgresError",
-        err.to_string(),
-    ))
+    encode_dbrpc_response_frame(
+        &DbRpcEncodedResponse::error(request_id, postgres_error_class(err), err.to_string())
+            .with_sqlstate(err.sqlstate().map(ToOwned::to_owned)),
+    )
 }
 
 type PinnedPgConn = Arc<tokio::sync::Mutex<Option<(u64, PooledConnection)>>>;
@@ -322,6 +340,13 @@ enum PinnedActionLookup {
 }
 
 type UnpinnedPgCancels = HashMap<u64, HashMap<u64, (u32, u64, PostgresCancelHandle)>>;
+type PgCursorKey = (u64, u32, u64, u64);
+
+struct PagedRowCursor {
+    columns: Vec<String>,
+    remaining: VecDeque<Vec<DbRpcScalar>>,
+    chunk_rows: usize,
+}
 
 /// Shared-memory broker backend managing broker-hosted `PostgresPool` instances (`DIALECT_TAG_POSTGRES = 1`).
 pub struct PostgresBrokerBackend {
@@ -329,6 +354,7 @@ pub struct PostgresBrokerBackend {
     pinned: Mutex<HashMap<(u64, u32), PinnedSlotState>>,
     next_cancel_id: AtomicU64,
     unpinned_cancels: Mutex<UnpinnedPgCancels>,
+    row_cursors: Mutex<HashMap<PgCursorKey, PagedRowCursor>>,
 }
 
 impl Default for PostgresBrokerBackend {
@@ -346,7 +372,79 @@ impl PostgresBrokerBackend {
             pinned: Mutex::new(HashMap::new()),
             next_cancel_id: AtomicU64::new(1),
             unpinned_cancels: Mutex::new(HashMap::new()),
+            row_cursors: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn retire_cursors_below(&self, pool_id: u64, lease_slot: u32, min_generation: u64) {
+        if min_generation == 0 {
+            return;
+        }
+        let mut cursors = self
+            .row_cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cursors.retain(|&(pid, slot, generation, _), _| {
+            !(pid == pool_id && slot == lease_slot && generation > 0 && generation < min_generation)
+        });
+    }
+
+    fn cancel_cursors(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+        request_id: u64,
+    ) {
+        let mut cursors = self
+            .row_cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cursors
+            .remove(&(pool_id, lease_slot, lease_generation, request_id))
+            .is_some()
+        {
+            return;
+        }
+        cursors.retain(|&(pid, slot, generation, _), _| {
+            if pid != pool_id || slot != lease_slot {
+                return true;
+            }
+            if lease_generation > 0 {
+                !(generation > 0 && generation <= lease_generation)
+            } else {
+                generation != 0
+            }
+        });
+    }
+
+    fn drain_pool_cursors(&self, pool_id: u64) {
+        let mut cursors = self
+            .row_cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cursors.retain(|&(pid, _, _, _), _| pid != pool_id);
+    }
+
+    fn check_not_stale_generation(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+    ) -> Result<(), u64> {
+        if lease_generation == 0 {
+            return Ok(());
+        }
+        let guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.get(&(pool_id, lease_slot))
+            && lease_generation < state.high_water_gen
+        {
+            return Err(state.high_water_gen);
+        }
+        Ok(())
     }
 
     fn register_unpinned_cancel(
@@ -437,11 +535,18 @@ impl PostgresBrokerBackend {
     }
 
     fn stale_generation_err() -> PostgresError {
-        PostgresError::Interface("stale lease generation for active pinned transaction".to_string())
+        PostgresError::Operational(
+            "stale lease generation for active pinned transaction".to_string(),
+        )
     }
 
-    fn encode_stale_generation_err(req_id: u64) -> Vec<u8> {
-        encode_postgres_err(req_id, &Self::stale_generation_err())
+    fn encode_stale_generation(req: &DbRpcDecodedRequest, expected_gen: u64) -> Vec<u8> {
+        encode_stale_generation_err(
+            req.request_id,
+            req.lease_slot,
+            expected_gen,
+            req.lease_generation,
+        )
     }
 
     fn has_pool(&self, pool_id: u64) -> bool {
@@ -465,7 +570,10 @@ impl PostgresBrokerBackend {
         state.high_water_gen = lease_generation;
         state.begin_seq = state.begin_seq.wrapping_add(1);
         state.active_cancel = None;
-        Ok((state.begin_seq, state.entry.take()))
+        let out = (state.begin_seq, state.entry.take());
+        drop(guard);
+        self.retire_cursors_below(pool_id, lease_slot, lease_generation);
+        Ok(out)
     }
 
     fn inspect_pinned_for_execute(
@@ -490,6 +598,8 @@ impl PostgresBrokerBackend {
         if lease_generation > state.high_water_gen {
             state.high_water_gen = lease_generation;
             state.begin_seq = state.begin_seq.wrapping_add(1);
+            drop(guard);
+            self.retire_cursors_below(pool_id, lease_slot, lease_generation);
         }
         Ok(None)
     }
@@ -517,6 +627,8 @@ impl PostgresBrokerBackend {
                 state.active_cancel = None;
             }
         }
+        drop(guard);
+        self.retire_cursors_below(pool_id, lease_slot, new_gen);
     }
 
     fn error_on_drained_execute(
@@ -666,6 +778,8 @@ impl PostgresBrokerBackend {
             state.begin_seq = state.begin_seq.wrapping_add(1);
             state.active_cancel = None;
             let evicted = state.entry.take();
+            drop(guard);
+            self.retire_cursors_below(target.pool_id, target.slot, target.generation);
             return PinnedActionLookup::Active {
                 pinned_conn: None,
                 evicted,
@@ -794,6 +908,505 @@ impl BrokerEngineBackend for PostgresBrokerBackend {
     }
 }
 
+struct PostgresDbrpcDispatch<'a> {
+    backend: &'a PostgresBrokerBackend,
+    pool_id: u64,
+}
+
+impl PostgresDbrpcDispatch<'_> {
+    fn require_pool(&self) -> Result<Arc<PostgresPool>, String> {
+        self.backend
+            .pools
+            .get(self.pool_id)
+            .ok_or_else(|| format!("unknown pool id {}", self.pool_id))
+    }
+
+    fn run_savepoint_stmt(
+        &self,
+        req: &DbRpcDecodedRequest,
+        op_name: &'static str,
+        stmt: String,
+    ) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        let outcome = block_on_db(async move {
+            self.backend
+                .run_pinned_action(
+                    target,
+                    PinnedActionSpec {
+                        op_name,
+                        allow_missing_or_unleased: false,
+                        control: PinnedOpControl::Keep,
+                        sql_op: PinnedSqlOp::SimpleQuery(stmt),
+                    },
+                )
+                .await
+        });
+        match outcome {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_postgres_err(req.request_id, &err)),
+        }
+    }
+}
+
+impl BrokerDbrpcHandler for PostgresDbrpcDispatch<'_> {
+    fn handle_execute(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        let req_id = req.request_id;
+        let raw_sql = req
+            .sql
+            .as_deref()
+            .ok_or_else(|| "DBRPC Execute frame missing SQL".to_string())?;
+        let (norm_sql, _) = self.backend.normalize_statement(raw_sql);
+        let params: Vec<Parameter> = req.params.iter().map(scalar_to_pg_param).collect();
+        let pinned = if req.lease_generation > 0 {
+            match self.backend.inspect_pinned_for_execute(
+                self.pool_id,
+                req.lease_slot,
+                req.lease_generation,
+            ) {
+                Ok(found) => found,
+                Err(()) => {
+                    let expected = self
+                        .backend
+                        .check_not_stale_generation(
+                            self.pool_id,
+                            req.lease_slot,
+                            req.lease_generation,
+                        )
+                        .err()
+                        .unwrap_or(req.lease_generation);
+                    return Ok(PostgresBrokerBackend::encode_stale_generation(
+                        req, expected,
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        let pool_id = self.pool_id;
+        let outcome: Result<QueryResult, PostgresError> = block_on_db(async move {
+            if let Some((_, pinned_conn)) = pinned {
+                let mut stale_to_evict: Option<PooledConnection> = None;
+                {
+                    let mut guard = pinned_conn.lock().await;
+                    if let Some((pinned_gen, conn)) = guard.as_mut() {
+                        if *pinned_gen == req.lease_generation {
+                            conn.reset_standalone_cancel_for_reuse();
+                            return conn.query(&norm_sql, &params, None).await;
+                        }
+                        if req.lease_generation > *pinned_gen && *pinned_gen > 0 {
+                            if let Some((_, c)) = guard.take() {
+                                stale_to_evict = Some(c);
+                            }
+                        } else {
+                            return Err(PostgresBrokerBackend::stale_generation_err());
+                        }
+                    } else {
+                        drop(guard);
+                        return Err(self.backend.error_on_drained_execute(
+                            pool_id,
+                            req.lease_slot,
+                            req.lease_generation,
+                        ));
+                    }
+                }
+                if let Some(stale) = stale_to_evict {
+                    self.backend.clear_stale_pinned_after_eviction(
+                        pool_id,
+                        req.lease_slot,
+                        req.lease_generation,
+                        &pinned_conn,
+                    );
+                    let _ = PostgresBrokerBackend::rollback_and_release(stale).await;
+                }
+            }
+            let mut conn = pool.acquire().await?;
+            conn.reset_standalone_cancel_for_reuse();
+            let _cancel_guard = self.backend.register_unpinned_cancel(
+                pool_id,
+                req.lease_slot,
+                req.lease_generation,
+                conn.postgres_cancel_handle(),
+            );
+            let res = conn.query(&norm_sql, &params, None).await;
+            drop(_cancel_guard);
+            let _ = conn.release().await;
+            res
+        });
+        match outcome {
+            Ok(qr) => {
+                let key = (self.pool_id, req.lease_slot, req.lease_generation, req_id);
+                let resp = if qr.columns.is_empty() {
+                    self.backend
+                        .row_cursors
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&key);
+                    DbRpcEncodedResponse::ok_count(
+                        req_id,
+                        i64::try_from(qr.affected_rows).unwrap_or(i64::MAX),
+                        None,
+                    )
+                } else {
+                    let cols: Vec<String> = qr.columns.into_iter().map(|c| c.name).collect();
+                    let all_rows: Vec<Vec<DbRpcScalar>> = qr
+                        .rows
+                        .iter()
+                        .map(|row| row.iter().map(pg_value_to_scalar).collect())
+                        .collect();
+                    if req.chunk_rows == 0 {
+                        self.backend
+                            .row_cursors
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&key);
+                        let rowcount = if all_rows.is_empty() {
+                            i64::try_from(qr.affected_rows).unwrap_or(i64::MAX)
+                        } else {
+                            i64::try_from(all_rows.len()).unwrap_or(i64::MAX)
+                        };
+                        DbRpcEncodedResponse::ok_rows(req_id, rowcount, cols, all_rows)
+                    } else {
+                        let chunk_size =
+                            usize::try_from(req.chunk_rows).unwrap_or(usize::MAX).max(1);
+                        if all_rows.len() <= chunk_size {
+                            self.backend
+                                .row_cursors
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(&key);
+                            let page_len = i64::try_from(all_rows.len()).unwrap_or(i64::MAX);
+                            DbRpcEncodedResponse::ok_rows(req_id, page_len, cols, all_rows)
+                                .with_has_more(false)
+                        } else {
+                            let mut deque = VecDeque::from(all_rows);
+                            let page: Vec<Vec<DbRpcScalar>> = deque.drain(..chunk_size).collect();
+                            let page_len = i64::try_from(page.len()).unwrap_or(i64::MAX);
+                            self.backend
+                                .row_cursors
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(
+                                    key,
+                                    PagedRowCursor {
+                                        columns: cols.clone(),
+                                        remaining: deque,
+                                        chunk_rows: chunk_size,
+                                    },
+                                );
+                            DbRpcEncodedResponse::ok_rows(req_id, page_len, cols, page)
+                                .with_has_more(true)
+                        }
+                    }
+                };
+                Ok(encode_dbrpc_response_frame(&resp))
+            }
+            Err(err) => Ok(encode_postgres_err(req_id, &err)),
+        }
+    }
+
+    fn handle_execute_many(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+            req.request_id,
+            "NotSupportedError",
+            "EXECUTE_MANY is not supported in PostgreSQL broker pool",
+        )))
+    }
+
+    fn handle_begin(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        let req_id = req.request_id;
+        if req.lease_generation == 0 {
+            return Err("DBRPC Begin frame requires non-zero lease_generation".to_string());
+        }
+        let (begin_seq, previous) =
+            match self
+                .backend
+                .begin_pinned_slot(self.pool_id, req.lease_slot, req.lease_generation)
+            {
+                Ok(res) => res,
+                Err(()) => {
+                    let expected = self
+                        .backend
+                        .check_not_stale_generation(
+                            self.pool_id,
+                            req.lease_slot,
+                            req.lease_generation,
+                        )
+                        .err()
+                        .unwrap_or(req.lease_generation);
+                    return Ok(PostgresBrokerBackend::encode_stale_generation(
+                        req, expected,
+                    ));
+                }
+            };
+        let outcome: Result<PooledConnection, PostgresError> = block_on_db(async move {
+            let _ = PostgresBrokerBackend::release_pinned_entry(previous).await;
+            let mut conn = pool.acquire().await?;
+            if let Err(err) = conn.begin().await {
+                let _ = conn.release().await;
+                return Err(err);
+            }
+            Ok(conn)
+        });
+        match outcome {
+            Ok(conn) => {
+                let cancel_handle = conn.postgres_cancel_handle();
+                let entry = Arc::new(tokio::sync::Mutex::new(Some((req.lease_generation, conn))));
+                let pool_alive = self.backend.has_pool(self.pool_id);
+                let stale = if pool_alive {
+                    self.backend
+                        .install_pinned_entry(
+                            self.pool_id,
+                            req.lease_slot,
+                            req.lease_generation,
+                            begin_seq,
+                            Arc::clone(&entry),
+                            Some(cancel_handle),
+                        )
+                        .ok()
+                } else {
+                    None
+                };
+                let installed = stale.is_some();
+                let stale_entry = stale.flatten();
+                let pool_still_alive = installed && self.backend.has_pool(self.pool_id);
+                let raced = if installed && !pool_still_alive {
+                    self.backend
+                        .take_pinned_if_same(self.pool_id, req.lease_slot, &entry)
+                } else {
+                    None
+                };
+                let reject_entry = if !installed { Some(entry) } else { None };
+                if reject_entry.is_some() || raced.is_some() || stale_entry.is_some() {
+                    block_on_db(async move {
+                        let _ = PostgresBrokerBackend::release_pinned_entry(reject_entry).await;
+                        let _ = PostgresBrokerBackend::release_pinned_entry(raced).await;
+                        let _ = PostgresBrokerBackend::release_pinned_entry(stale_entry).await;
+                    });
+                }
+                if !pool_alive || (installed && !pool_still_alive) {
+                    return Err(format!("unknown pool id {}", self.pool_id));
+                }
+                if !installed {
+                    let expected = self
+                        .backend
+                        .check_not_stale_generation(
+                            self.pool_id,
+                            req.lease_slot,
+                            req.lease_generation,
+                        )
+                        .err()
+                        .unwrap_or(req.lease_generation);
+                    return Ok(PostgresBrokerBackend::encode_stale_generation(
+                        req, expected,
+                    ));
+                }
+                Ok(encode_dbrpc_response_frame(
+                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                ))
+            }
+            Err(err) => Ok(encode_postgres_err(req_id, &err)),
+        }
+    }
+
+    fn handle_commit(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        let outcome = block_on_db(async move {
+            self.backend
+                .run_pinned_action(
+                    target,
+                    PinnedActionSpec {
+                        op_name: "COMMIT",
+                        allow_missing_or_unleased: false,
+                        control: PinnedOpControl::Take,
+                        sql_op: PinnedSqlOp::Commit,
+                    },
+                )
+                .await
+        });
+        match outcome {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_postgres_err(req.request_id, &err)),
+        }
+    }
+
+    fn handle_rollback(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        let outcome = block_on_db(async move {
+            self.backend
+                .run_pinned_action(
+                    target,
+                    PinnedActionSpec {
+                        op_name: "ROLLBACK",
+                        allow_missing_or_unleased: true,
+                        control: PinnedOpControl::Take,
+                        sql_op: PinnedSqlOp::Rollback,
+                    },
+                )
+                .await
+        });
+        match outcome {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_postgres_err(req.request_id, &err)),
+        }
+    }
+
+    fn handle_savepoint(&self, req: &DbRpcDecodedRequest, name: &str) -> Result<Vec<u8>, String> {
+        self.run_savepoint_stmt(req, "SAVEPOINT", format!("SAVEPOINT {name}"))
+    }
+
+    fn handle_release_savepoint(
+        &self,
+        req: &DbRpcDecodedRequest,
+        name: &str,
+    ) -> Result<Vec<u8>, String> {
+        self.run_savepoint_stmt(
+            req,
+            "RELEASE SAVEPOINT",
+            format!("RELEASE SAVEPOINT {name}"),
+        )
+    }
+
+    fn handle_rollback_to_savepoint(
+        &self,
+        req: &DbRpcDecodedRequest,
+        name: &str,
+    ) -> Result<Vec<u8>, String> {
+        self.run_savepoint_stmt(
+            req,
+            "ROLLBACK TO SAVEPOINT",
+            format!("ROLLBACK TO SAVEPOINT {name}"),
+        )
+    }
+
+    fn handle_fetch_chunk(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        if let Err(expected) = self.backend.check_not_stale_generation(
+            self.pool_id,
+            req.lease_slot,
+            req.lease_generation,
+        ) {
+            return Ok(PostgresBrokerBackend::encode_stale_generation(
+                req, expected,
+            ));
+        }
+        let key = (
+            self.pool_id,
+            req.lease_slot,
+            req.lease_generation,
+            req.request_id,
+        );
+        let mut cursors = self
+            .backend
+            .row_cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(cursor) = cursors.get_mut(&key) else {
+            return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                req.request_id,
+                "DataError",
+                "unknown or exhausted cursor for FETCH_CHUNK",
+            )));
+        };
+        let take_n = if req.chunk_rows > 0 {
+            usize::try_from(req.chunk_rows).unwrap_or(usize::MAX).max(1)
+        } else {
+            cursor.chunk_rows
+        }
+        .min(cursor.remaining.len());
+        let page: Vec<Vec<DbRpcScalar>> = cursor.remaining.drain(..take_n).collect();
+        let has_more = !cursor.remaining.is_empty();
+        let cols = if has_more {
+            cursor.columns.clone()
+        } else {
+            cursors.remove(&key).map(|c| c.columns).unwrap_or_default()
+        };
+        let page_len = i64::try_from(page.len()).unwrap_or(i64::MAX);
+        Ok(encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::ok_rows(req.request_id, page_len, cols, page)
+                .with_has_more(has_more),
+        ))
+    }
+
+    fn handle_cancel(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        let handles = match self.backend.cancel_handles_for_request(
+            self.pool_id,
+            req.lease_slot,
+            req.lease_generation,
+        ) {
+            Ok(handles) => handles,
+            Err(()) => {
+                let expected = self
+                    .backend
+                    .check_not_stale_generation(self.pool_id, req.lease_slot, req.lease_generation)
+                    .err()
+                    .unwrap_or(req.lease_generation);
+                return Ok(PostgresBrokerBackend::encode_stale_generation(
+                    req, expected,
+                ));
+            }
+        };
+        self.backend.cancel_cursors(
+            self.pool_id,
+            req.lease_slot,
+            req.lease_generation,
+            req.request_id,
+        );
+        if !handles.is_empty() {
+            block_on_db(async move {
+                for handle in handles {
+                    let _ = handle.cancel_with_disposition().await;
+                }
+            });
+        }
+        Ok(encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+        ))
+    }
+
+    fn handle_close(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        let key = (
+            self.pool_id,
+            req.lease_slot,
+            req.lease_generation,
+            req.request_id,
+        );
+        self.backend
+            .row_cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
+        Ok(encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+        ))
+    }
+}
+
 impl BrokerPoolBackend for PostgresBrokerBackend {
     fn open_pool(&self, dsn: &str, max_size: u32) -> Result<u64, String> {
         if max_size == 0 {
@@ -811,312 +1424,16 @@ impl BrokerPoolBackend for PostgresBrokerBackend {
     }
 
     fn execute(&self, pool_id: u64, frame: &[u8]) -> Result<Vec<u8>, String> {
-        let pool = self
-            .pools
-            .get(pool_id)
-            .ok_or_else(|| format!("unknown pool id {pool_id}"))?;
-
-        let req = decode_dbrpc_request_frame(frame)?;
-        let req_id = req.request_id;
-        match req.op {
-            DbRpcOp::Close => {
-                self.close_pool(pool_id);
-                Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                ))
-            }
-            DbRpcOp::Execute => {
-                let raw_sql = req
-                    .sql
-                    .as_deref()
-                    .ok_or_else(|| "DBRPC Execute frame missing SQL".to_string())?;
-                let (norm_sql, _) = self.normalize_statement(raw_sql);
-                let params: Vec<Parameter> = req.params.iter().map(scalar_to_pg_param).collect();
-                let pinned = if req.lease_generation > 0 {
-                    match self.inspect_pinned_for_execute(
-                        pool_id,
-                        req.lease_slot,
-                        req.lease_generation,
-                    ) {
-                        Ok(found) => found,
-                        Err(()) => {
-                            return Ok(Self::encode_stale_generation_err(req_id));
-                        }
-                    }
-                } else {
-                    None
-                };
-                let outcome: Result<QueryResult, PostgresError> = block_on_db(async move {
-                    if let Some((_, pinned_conn)) = pinned {
-                        let mut stale_to_evict: Option<PooledConnection> = None;
-                        {
-                            let mut guard = pinned_conn.lock().await;
-                            if let Some((pinned_gen, conn)) = guard.as_mut() {
-                                if *pinned_gen == req.lease_generation {
-                                    conn.reset_standalone_cancel_for_reuse();
-                                    return conn.query(&norm_sql, &params, None).await;
-                                }
-                                if req.lease_generation > *pinned_gen && *pinned_gen > 0 {
-                                    if let Some((_, c)) = guard.take() {
-                                        stale_to_evict = Some(c);
-                                    }
-                                } else {
-                                    return Err(Self::stale_generation_err());
-                                }
-                            } else {
-                                drop(guard);
-                                return Err(self.error_on_drained_execute(
-                                    pool_id,
-                                    req.lease_slot,
-                                    req.lease_generation,
-                                ));
-                            }
-                        }
-                        if let Some(stale) = stale_to_evict {
-                            self.clear_stale_pinned_after_eviction(
-                                pool_id,
-                                req.lease_slot,
-                                req.lease_generation,
-                                &pinned_conn,
-                            );
-                            let _ = Self::rollback_and_release(stale).await;
-                        }
-                    }
-                    let mut conn = pool.acquire().await?;
-                    conn.reset_standalone_cancel_for_reuse();
-                    let _cancel_guard = self.register_unpinned_cancel(
-                        pool_id,
-                        req.lease_slot,
-                        req.lease_generation,
-                        conn.postgres_cancel_handle(),
-                    );
-                    let res = conn.query(&norm_sql, &params, None).await;
-                    drop(_cancel_guard);
-                    let _ = conn.release().await;
-                    res
-                });
-                match outcome {
-                    Ok(qr) => {
-                        let resp = if qr.columns.is_empty() {
-                            DbRpcEncodedResponse::ok_count(
-                                req_id,
-                                i64::try_from(qr.affected_rows).unwrap_or(i64::MAX),
-                                None,
-                            )
-                        } else {
-                            let cols = qr.columns.into_iter().map(|c| c.name).collect();
-                            let rows = qr
-                                .rows
-                                .iter()
-                                .map(|row| row.iter().map(pg_value_to_scalar).collect())
-                                .collect();
-                            DbRpcEncodedResponse::ok_rows(
-                                req_id,
-                                i64::try_from(qr.affected_rows).unwrap_or(i64::MAX),
-                                cols,
-                                rows,
-                            )
-                        };
-                        Ok(encode_dbrpc_response_frame(&resp))
-                    }
-                    Err(err) => Ok(encode_postgres_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Begin => {
-                if req.lease_generation == 0 {
-                    return Err("DBRPC Begin frame requires non-zero lease_generation".to_string());
-                }
-                let (begin_seq, previous) =
-                    match self.begin_pinned_slot(pool_id, req.lease_slot, req.lease_generation) {
-                        Ok(res) => res,
-                        Err(()) => return Ok(Self::encode_stale_generation_err(req_id)),
-                    };
-                let outcome: Result<PooledConnection, PostgresError> = block_on_db(async move {
-                    let _ = Self::release_pinned_entry(previous).await;
-                    let mut conn = pool.acquire().await?;
-                    if let Err(err) = conn.begin().await {
-                        let _ = conn.release().await;
-                        return Err(err);
-                    }
-                    Ok(conn)
-                });
-                match outcome {
-                    Ok(conn) => {
-                        let cancel_handle = conn.postgres_cancel_handle();
-                        let entry =
-                            Arc::new(tokio::sync::Mutex::new(Some((req.lease_generation, conn))));
-                        let pool_alive = self.has_pool(pool_id);
-                        let stale = if pool_alive {
-                            self.install_pinned_entry(
-                                pool_id,
-                                req.lease_slot,
-                                req.lease_generation,
-                                begin_seq,
-                                Arc::clone(&entry),
-                                Some(cancel_handle),
-                            )
-                            .ok()
-                        } else {
-                            None
-                        };
-                        let installed = stale.is_some();
-                        let stale_entry = stale.flatten();
-                        let pool_still_alive = installed && self.has_pool(pool_id);
-                        let raced = if installed && !pool_still_alive {
-                            self.take_pinned_if_same(pool_id, req.lease_slot, &entry)
-                        } else {
-                            None
-                        };
-                        let reject_entry = if !installed { Some(entry) } else { None };
-                        if reject_entry.is_some() || raced.is_some() || stale_entry.is_some() {
-                            block_on_db(async move {
-                                let _ = Self::release_pinned_entry(reject_entry).await;
-                                let _ = Self::release_pinned_entry(raced).await;
-                                let _ = Self::release_pinned_entry(stale_entry).await;
-                            });
-                        }
-                        if !pool_alive || (installed && !pool_still_alive) {
-                            return Err(format!("unknown pool id {pool_id}"));
-                        }
-                        if !installed {
-                            return Ok(Self::encode_stale_generation_err(req_id));
-                        }
-                        Ok(encode_dbrpc_response_frame(
-                            &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                        ))
-                    }
-                    Err(err) => Ok(encode_postgres_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Commit => {
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let outcome = block_on_db(async move {
-                    self.run_pinned_action(
-                        target,
-                        PinnedActionSpec {
-                            op_name: "COMMIT",
-                            allow_missing_or_unleased: false,
-                            control: PinnedOpControl::Take,
-                            sql_op: PinnedSqlOp::Commit,
-                        },
-                    )
-                    .await
-                });
-                match outcome {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    )),
-                    Err(err) => Ok(encode_postgres_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Rollback => {
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let outcome = if let Some(sp) = req.savepoint {
-                    if !is_valid_savepoint_ident(&sp) {
-                        return Err(format!("invalid savepoint identifier `{sp}`"));
-                    }
-                    let stmt = format!("ROLLBACK TO SAVEPOINT {sp}");
-                    block_on_db(async move {
-                        self.run_pinned_action(
-                            target,
-                            PinnedActionSpec {
-                                op_name: "ROLLBACK TO SAVEPOINT",
-                                allow_missing_or_unleased: false,
-                                control: PinnedOpControl::Keep,
-                                sql_op: PinnedSqlOp::SimpleQuery(stmt),
-                            },
-                        )
-                        .await
-                    })
-                } else {
-                    block_on_db(async move {
-                        self.run_pinned_action(
-                            target,
-                            PinnedActionSpec {
-                                op_name: "ROLLBACK",
-                                allow_missing_or_unleased: true,
-                                control: PinnedOpControl::Take,
-                                sql_op: PinnedSqlOp::Rollback,
-                            },
-                        )
-                        .await
-                    })
-                };
-                match outcome {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    )),
-                    Err(err) => Ok(encode_postgres_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Savepoint => {
-                let sp = req
-                    .savepoint
-                    .ok_or_else(|| "DBRPC Savepoint frame missing savepoint name".to_string())?;
-                if !is_valid_savepoint_ident(&sp) {
-                    return Err(format!("invalid savepoint identifier `{sp}`"));
-                }
-                let stmt = format!("SAVEPOINT {sp}");
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let outcome = block_on_db(async move {
-                    self.run_pinned_action(
-                        target,
-                        PinnedActionSpec {
-                            op_name: "SAVEPOINT",
-                            allow_missing_or_unleased: false,
-                            control: PinnedOpControl::Keep,
-                            sql_op: PinnedSqlOp::SimpleQuery(stmt),
-                        },
-                    )
-                    .await
-                });
-                match outcome {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    )),
-                    Err(err) => Ok(encode_postgres_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Cancel => {
-                let handles = match self.cancel_handles_for_request(
-                    pool_id,
-                    req.lease_slot,
-                    req.lease_generation,
-                ) {
-                    Ok(handles) => handles,
-                    Err(()) => return Ok(Self::encode_stale_generation_err(req_id)),
-                };
-                if !handles.is_empty() {
-                    block_on_db(async move {
-                        for handle in handles {
-                            let _ = handle.cancel_with_disposition().await;
-                        }
-                    });
-                }
-                Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                ))
-            }
-            other => Err(format!(
-                "unsupported DBRPC op {other:?} in PostgreSQL broker pool"
-            )),
-        }
+        let dispatch = PostgresDbrpcDispatch {
+            backend: self,
+            pool_id,
+        };
+        dispatch_dbrpc_request(&dispatch, frame)
     }
 
     fn close_pool(&self, pool_id: u64) {
         let removed = self.pools.remove(pool_id);
+        self.drain_pool_cursors(pool_id);
         let unpinned_handles: Vec<PostgresCancelHandle> = self
             .unpinned_cancels
             .lock()

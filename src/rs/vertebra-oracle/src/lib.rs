@@ -19,23 +19,23 @@ use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use url::Url;
 use vertebra_core::broker::DIALECT_TAG_ORACLE;
-use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_core::text::first_sql_keyword;
 use vertebra_db::py_broker::BrokerPoolRegistry;
 use vertebra_db::{
-    BrokerEngineBackend, BrokerPoolBackend, DbRpcEncodedResponse, DbRpcScalar, PlaceholderStyle,
-    decode_dbrpc_request_frame, encode_dbrpc_response_frame, new_broker_engine_pycapsule,
+    BrokerDbrpcHandler, BrokerEngineBackend, BrokerPoolBackend, DbRpcDecodedRequest,
+    DbRpcEncodedResponse, DbRpcScalar, PlaceholderStyle, dispatch_dbrpc_request,
+    encode_dbrpc_response_frame, encode_stale_generation_err, new_broker_engine_pycapsule,
     normalize_placeholders,
 };
 
 use crate::client::{
     AsyncOracleClient, BindArgs, ORACLESQL_NATIVE_TTC_PIPELINE_SUPPORTED, OracleBreakHandle,
     OraclePipelineOutcome, OracleWorkerHandle, OutBindSpec, SyncOracleClient, WorkerCommand,
-    WorkerReply, validate_savepoint_identifier,
+    WorkerReply,
 };
 use crate::config::{OracleClientConfig, RawOracleOptions};
 use crate::cursor::OracleOutBindVar;
-use crate::errors::OracleError;
+use crate::errors::{OracleError, OracleErrorKind, classify_oracle_error};
 use crate::notify::{AsyncOracleListener, OracleNotification, SyncOracleListener};
 use crate::pool::{
     AsyncOraclePool, OracleCheckoutRequest, OraclePoolCore, OraclePoolOptions, SyncOraclePool,
@@ -199,12 +199,47 @@ fn oracle_sql_returns_rows(sql: &str) -> bool {
     )
 }
 
+fn oracle_error_class_and_sqlstate(err: &OracleError) -> (&'static str, Option<String>) {
+    match err {
+        OracleError::Config(_) | OracleError::Interface(_) => ("InterfaceError", None),
+        OracleError::Cancelled(_) => ("QueryCancelledError", Some("57014".to_string())),
+        OracleError::PoolExhausted(_) => ("PoolExhaustedError", Some("53300".to_string())),
+        OracleError::InvalidIdentifier(_) => ("ProgrammingError", Some("42602".to_string())),
+        OracleError::Auth(_) => ("DatabaseError", Some("28P01".to_string())),
+        OracleError::Transport { code, message } => {
+            let c = classify_oracle_error(*code, message);
+            let cls = match c.kind {
+                OracleErrorKind::ConnectionFailure => "ConnectionFailure",
+                OracleErrorKind::Operational => "OperationalError",
+                OracleErrorKind::QueryCancelled => "QueryCancelledError",
+                _ => "ConnectionFailure",
+            };
+            (cls, Some(c.sqlstate.to_string()))
+        }
+        OracleError::Server { code, message } => {
+            let c = classify_oracle_error(Some(*code), message);
+            let cls = match c.kind {
+                OracleErrorKind::Integrity => "IntegrityError",
+                OracleErrorKind::SerializationFailure => "SerializationFailure",
+                OracleErrorKind::Operational => "OperationalError",
+                OracleErrorKind::ConnectionFailure => "ConnectionFailure",
+                OracleErrorKind::QueryCancelled => "QueryCancelledError",
+                OracleErrorKind::PoolExhausted => "PoolExhaustedError",
+                OracleErrorKind::NotFound => "NotFoundError",
+                OracleErrorKind::Data => "DataError",
+                OracleErrorKind::Programming => "ProgrammingError",
+                OracleErrorKind::Interface => "InterfaceError",
+            };
+            (cls, Some(c.sqlstate.to_string()))
+        }
+    }
+}
+
 fn encode_oracle_err(request_id: u64, err: &OracleError) -> Vec<u8> {
-    encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
-        request_id,
-        "OracleError",
-        err.to_string(),
-    ))
+    let (cls, sqlstate) = oracle_error_class_and_sqlstate(err);
+    encode_dbrpc_response_frame(
+        &DbRpcEncodedResponse::error(request_id, cls, err.to_string()).with_sqlstate(sqlstate),
+    )
 }
 
 fn encode_worker_reply(request_id: u64, result: Result<WorkerReply, OracleError>) -> Vec<u8> {
@@ -389,8 +424,56 @@ impl OracleBrokerBackend {
         OracleError::Interface("stale lease generation for active pinned transaction".to_string())
     }
 
-    fn encode_stale_generation_err(req_id: u64) -> Vec<u8> {
-        encode_oracle_err(req_id, &Self::stale_generation_err())
+    fn encode_stale_generation(&self, pool_id: u64, req: &DbRpcDecodedRequest) -> Vec<u8> {
+        let expected = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(pool_id, req.lease_slot))
+            .map_or(req.lease_generation, |s| s.high_water_gen);
+        encode_stale_generation_err(
+            req.request_id,
+            req.lease_slot,
+            expected,
+            req.lease_generation,
+        )
+    }
+
+    fn check_active_pinned_generation(
+        &self,
+        pool_id: u64,
+        req: &DbRpcDecodedRequest,
+        op_name: &'static str,
+    ) -> Result<(), Vec<u8>> {
+        let guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = guard.get(&(pool_id, req.lease_slot)) else {
+            return Err(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                req.request_id,
+                "InterfaceError",
+                format!("cannot {op_name}: no transaction is in progress"),
+            )));
+        };
+        if req.lease_generation < state.high_water_gen {
+            let expected = state.high_water_gen;
+            drop(guard);
+            return Err(encode_stale_generation_err(
+                req.request_id,
+                req.lease_slot,
+                expected,
+                req.lease_generation,
+            ));
+        }
+        if state.entry.is_none() || req.lease_generation != state.high_water_gen {
+            return Err(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                req.request_id,
+                "InterfaceError",
+                format!("cannot {op_name}: no transaction is in progress"),
+            )));
+        }
+        Ok(())
     }
 
     fn has_pool(&self, pool_id: u64) -> bool {
@@ -850,6 +933,281 @@ impl BrokerEngineBackend for OracleBrokerBackend {
     }
 }
 
+struct OracleDbrpcDispatch<'a> {
+    backend: &'a OracleBrokerBackend,
+    pool_id: u64,
+}
+
+impl OracleDbrpcDispatch<'_> {
+    fn require_pool(&self) -> Result<Arc<OraclePoolCore>, String> {
+        self.backend
+            .pools
+            .get(self.pool_id)
+            .ok_or_else(|| format!("unknown pool id {}", self.pool_id))
+    }
+}
+
+impl BrokerDbrpcHandler for OracleDbrpcDispatch<'_> {
+    fn handle_execute(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        let req_id = req.request_id;
+        let raw_sql = req
+            .sql
+            .as_deref()
+            .ok_or_else(|| "DBRPC Execute frame missing SQL".to_string())?;
+        let (norm_sql, _) = self.backend.normalize_statement(raw_sql);
+        let bind_args =
+            BindArgs::Positional(req.params.iter().map(scalar_to_oracle_cell).collect());
+        let cmd = build_oracle_execute_command(norm_sql, bind_args);
+        let pinned = if req.lease_generation > 0 {
+            match self.backend.inspect_pinned_for_execute(
+                self.pool_id,
+                req.lease_slot,
+                req.lease_generation,
+            ) {
+                Ok(found) => found,
+                Err(()) => return Ok(self.backend.encode_stale_generation(self.pool_id, req)),
+            }
+        } else {
+            None
+        };
+        let result = self.backend.execute_maybe_pinned(
+            &pool,
+            self.pool_id,
+            req.lease_slot,
+            req.lease_generation,
+            pinned,
+            cmd,
+        );
+        Ok(encode_worker_reply(req_id, result))
+    }
+
+    fn handle_execute_many(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+            req.request_id,
+            "NotSupportedError",
+            "EXECUTE_MANY is not supported in Oracle broker pool",
+        )))
+    }
+
+    fn handle_begin(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        let req_id = req.request_id;
+        if req.lease_generation == 0 {
+            return Err("DBRPC Begin frame requires non-zero lease_generation".to_string());
+        }
+        let (begin_seq, previous) =
+            match self
+                .backend
+                .begin_pinned_slot(self.pool_id, req.lease_slot, req.lease_generation)
+            {
+                Ok(res) => res,
+                Err(()) => return Ok(self.backend.encode_stale_generation(self.pool_id, req)),
+            };
+        OracleBrokerBackend::release_pinned_entry(previous, false);
+
+        let worker = match pool.acquire_sync(OracleCheckoutRequest::default()) {
+            Ok(w) => w,
+            Err(err) => return Ok(encode_oracle_err(req_id, &err)),
+        };
+        if let Err(err) = worker.dispatch_sync(WorkerCommand::Begin) {
+            let _ = pool.release_sync(&worker, None, true);
+            return Ok(encode_oracle_err(req_id, &err));
+        }
+
+        let break_handle = Arc::clone(worker.break_handle());
+        let entry: PinnedOracleConn = Arc::new(StdMutex::new(Some((
+            req.lease_generation,
+            Arc::clone(&pool),
+            worker,
+        ))));
+        let pool_alive = self.backend.has_pool(self.pool_id);
+        let stale = if pool_alive {
+            self.backend
+                .install_pinned_entry(
+                    self.pool_id,
+                    req.lease_slot,
+                    req.lease_generation,
+                    begin_seq,
+                    Arc::clone(&entry),
+                    break_handle,
+                )
+                .ok()
+        } else {
+            None
+        };
+        let installed = stale.is_some();
+        let stale_entry = stale.flatten();
+        let pool_still_alive = installed && self.backend.has_pool(self.pool_id);
+        let raced = if installed && !pool_still_alive {
+            self.backend
+                .take_pinned_if_same(self.pool_id, req.lease_slot, &entry)
+        } else {
+            None
+        };
+        let reject_entry = if !installed { Some(entry) } else { None };
+        OracleBrokerBackend::release_pinned_entry(reject_entry, !pool_alive);
+        OracleBrokerBackend::release_pinned_entry(raced, true);
+        OracleBrokerBackend::release_pinned_entry(stale_entry, false);
+
+        if !pool_alive || (installed && !pool_still_alive) {
+            return Err(format!("unknown pool id {}", self.pool_id));
+        }
+        if !installed {
+            return Ok(self.backend.encode_stale_generation(self.pool_id, req));
+        }
+        Ok(encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+        ))
+    }
+
+    fn handle_commit(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        match self.backend.run_pinned_action(
+            target,
+            PinnedActionSpec {
+                op_name: "COMMIT",
+                allow_missing_or_unleased: false,
+                control: PinnedOpControl::Take,
+                cmd: WorkerCommand::Commit,
+            },
+        ) {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_oracle_err(req.request_id, &err)),
+        }
+    }
+
+    fn handle_rollback(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        match self.backend.run_pinned_action(
+            target,
+            PinnedActionSpec {
+                op_name: "ROLLBACK",
+                allow_missing_or_unleased: true,
+                control: PinnedOpControl::Take,
+                cmd: WorkerCommand::Rollback,
+            },
+        ) {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_oracle_err(req.request_id, &err)),
+        }
+    }
+
+    fn handle_savepoint(&self, req: &DbRpcDecodedRequest, name: &str) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        match self.backend.run_pinned_action(
+            target,
+            PinnedActionSpec {
+                op_name: "SAVEPOINT",
+                allow_missing_or_unleased: false,
+                control: PinnedOpControl::Keep,
+                cmd: WorkerCommand::Savepoint(name.to_owned()),
+            },
+        ) {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_oracle_err(req.request_id, &err)),
+        }
+    }
+
+    fn handle_release_savepoint(
+        &self,
+        req: &DbRpcDecodedRequest,
+        _name: &str,
+    ) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        if let Err(err_frame) =
+            self.backend
+                .check_active_pinned_generation(self.pool_id, req, "RELEASE SAVEPOINT")
+        {
+            return Ok(err_frame);
+        }
+        Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+            req.request_id,
+            "NotSupportedError",
+            "Oracle does not support RELEASE SAVEPOINT",
+        )))
+    }
+
+    fn handle_rollback_to_savepoint(
+        &self,
+        req: &DbRpcDecodedRequest,
+        name: &str,
+    ) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        match self.backend.run_pinned_action(
+            target,
+            PinnedActionSpec {
+                op_name: "ROLLBACK TO SAVEPOINT",
+                allow_missing_or_unleased: false,
+                control: PinnedOpControl::Keep,
+                cmd: WorkerCommand::RollbackToSavepoint(name.to_owned()),
+            },
+        ) {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_oracle_err(req.request_id, &err)),
+        }
+    }
+
+    fn handle_fetch_chunk(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+            req.request_id,
+            "DataError",
+            "unknown or exhausted cursor for FETCH_CHUNK",
+        )))
+    }
+
+    fn handle_cancel(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        if self
+            .backend
+            .cancel_pinned_slot(self.pool_id, req.lease_slot, req.lease_generation)
+            .is_err()
+        {
+            return Ok(self.backend.encode_stale_generation(self.pool_id, req));
+        }
+        Ok(encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+        ))
+    }
+
+    fn handle_close(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        Ok(encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+        ))
+    }
+}
+
 impl BrokerPoolBackend for OracleBrokerBackend {
     fn open_pool(&self, dsn: &str, max_size: u32) -> Result<u64, String> {
         if max_size == 0 {
@@ -873,216 +1231,11 @@ impl BrokerPoolBackend for OracleBrokerBackend {
     }
 
     fn execute(&self, pool_id: u64, frame: &[u8]) -> Result<Vec<u8>, String> {
-        let pool = self
-            .pools
-            .get(pool_id)
-            .ok_or_else(|| format!("unknown pool id {pool_id}"))?;
-
-        let req = decode_dbrpc_request_frame(frame)?;
-        let req_id = req.request_id;
-        match req.op {
-            DbRpcOp::Close => {
-                self.close_pool(pool_id);
-                Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                ))
-            }
-            DbRpcOp::Execute => {
-                let raw_sql = req
-                    .sql
-                    .as_deref()
-                    .ok_or_else(|| "DBRPC Execute frame missing SQL".to_string())?;
-                let (norm_sql, _) = self.normalize_statement(raw_sql);
-                let bind_args =
-                    BindArgs::Positional(req.params.iter().map(scalar_to_oracle_cell).collect());
-                let cmd = build_oracle_execute_command(norm_sql, bind_args);
-                let pinned = if req.lease_generation > 0 {
-                    match self.inspect_pinned_for_execute(
-                        pool_id,
-                        req.lease_slot,
-                        req.lease_generation,
-                    ) {
-                        Ok(found) => found,
-                        Err(()) => return Ok(Self::encode_stale_generation_err(req_id)),
-                    }
-                } else {
-                    None
-                };
-                let result = self.execute_maybe_pinned(
-                    &pool,
-                    pool_id,
-                    req.lease_slot,
-                    req.lease_generation,
-                    pinned,
-                    cmd,
-                );
-                Ok(encode_worker_reply(req_id, result))
-            }
-            DbRpcOp::Begin => {
-                if req.lease_generation == 0 {
-                    return Err("DBRPC Begin frame requires non-zero lease_generation".to_string());
-                }
-                let (begin_seq, previous) =
-                    match self.begin_pinned_slot(pool_id, req.lease_slot, req.lease_generation) {
-                        Ok(res) => res,
-                        Err(()) => return Ok(Self::encode_stale_generation_err(req_id)),
-                    };
-                Self::release_pinned_entry(previous, false);
-
-                let worker = match pool.acquire_sync(OracleCheckoutRequest::default()) {
-                    Ok(w) => w,
-                    Err(err) => return Ok(encode_oracle_err(req_id, &err)),
-                };
-                if let Err(err) = worker.dispatch_sync(WorkerCommand::Begin) {
-                    let _ = pool.release_sync(&worker, None, true);
-                    return Ok(encode_oracle_err(req_id, &err));
-                }
-
-                let break_handle = Arc::clone(worker.break_handle());
-                let entry: PinnedOracleConn = Arc::new(StdMutex::new(Some((
-                    req.lease_generation,
-                    Arc::clone(&pool),
-                    worker,
-                ))));
-                let pool_alive = self.has_pool(pool_id);
-                let stale = if pool_alive {
-                    self.install_pinned_entry(
-                        pool_id,
-                        req.lease_slot,
-                        req.lease_generation,
-                        begin_seq,
-                        Arc::clone(&entry),
-                        break_handle,
-                    )
-                    .ok()
-                } else {
-                    None
-                };
-                let installed = stale.is_some();
-                let stale_entry = stale.flatten();
-                let pool_still_alive = installed && self.has_pool(pool_id);
-                let raced = if installed && !pool_still_alive {
-                    self.take_pinned_if_same(pool_id, req.lease_slot, &entry)
-                } else {
-                    None
-                };
-                let reject_entry = if !installed { Some(entry) } else { None };
-                Self::release_pinned_entry(reject_entry, !pool_alive);
-                Self::release_pinned_entry(raced, true);
-                Self::release_pinned_entry(stale_entry, false);
-
-                if !pool_alive || (installed && !pool_still_alive) {
-                    return Err(format!("unknown pool id {pool_id}"));
-                }
-                if !installed {
-                    return Ok(Self::encode_stale_generation_err(req_id));
-                }
-                Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                ))
-            }
-            DbRpcOp::Commit => {
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let outcome = self.run_pinned_action(
-                    target,
-                    PinnedActionSpec {
-                        op_name: "COMMIT",
-                        allow_missing_or_unleased: false,
-                        control: PinnedOpControl::Take,
-                        cmd: WorkerCommand::Commit,
-                    },
-                );
-                match outcome {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    )),
-                    Err(err) => Ok(encode_oracle_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Rollback => {
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let outcome = if let Some(sp) = req.savepoint {
-                    if let Err(err) = validate_savepoint_identifier(&sp) {
-                        return Ok(encode_oracle_err(req_id, &err));
-                    }
-                    self.run_pinned_action(
-                        target,
-                        PinnedActionSpec {
-                            op_name: "ROLLBACK TO SAVEPOINT",
-                            allow_missing_or_unleased: false,
-                            control: PinnedOpControl::Keep,
-                            cmd: WorkerCommand::RollbackToSavepoint(sp),
-                        },
-                    )
-                } else {
-                    self.run_pinned_action(
-                        target,
-                        PinnedActionSpec {
-                            op_name: "ROLLBACK",
-                            allow_missing_or_unleased: true,
-                            control: PinnedOpControl::Take,
-                            cmd: WorkerCommand::Rollback,
-                        },
-                    )
-                };
-                match outcome {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    )),
-                    Err(err) => Ok(encode_oracle_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Savepoint => {
-                let sp = req
-                    .savepoint
-                    .ok_or_else(|| "DBRPC Savepoint frame missing savepoint name".to_string())?;
-                if let Err(err) = validate_savepoint_identifier(&sp) {
-                    return Ok(encode_oracle_err(req_id, &err));
-                }
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let outcome = self.run_pinned_action(
-                    target,
-                    PinnedActionSpec {
-                        op_name: "SAVEPOINT",
-                        allow_missing_or_unleased: false,
-                        control: PinnedOpControl::Keep,
-                        cmd: WorkerCommand::Savepoint(sp),
-                    },
-                );
-                match outcome {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    )),
-                    Err(err) => Ok(encode_oracle_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Cancel => {
-                if self
-                    .cancel_pinned_slot(pool_id, req.lease_slot, req.lease_generation)
-                    .is_err()
-                {
-                    return Ok(Self::encode_stale_generation_err(req_id));
-                }
-                Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                ))
-            }
-            other => Err(format!(
-                "unsupported DBRPC op {other:?} in Oracle broker pool"
-            )),
-        }
+        let dispatch = OracleDbrpcDispatch {
+            backend: self,
+            pool_id,
+        };
+        dispatch_dbrpc_request(&dispatch, frame)
     }
 
     fn close_pool(&self, pool_id: u64) {
