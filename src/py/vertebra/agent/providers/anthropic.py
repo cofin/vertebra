@@ -2,17 +2,26 @@
 
 import base64
 import os
+import re
 import secrets
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import aclosing
 from typing import Any, Literal, Required, TypedDict
+from urllib.parse import urlsplit
 
 from vertebra._vertebra import AsyncHttpClient
 from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
-from vertebra.agent.providers._http import ProviderTransport, stream_batches
+from vertebra.agent.providers._http import (
+    DEFAULT_MAX_BUFFERED_BYTES,
+    DEFAULT_MAX_FRAME_BYTES,
+    DEFAULT_MAX_HOPS,
+    ProviderTransport,
+    require_tool_call_id,
+    stream_batches,
+)
 from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.providers.chat import resolve_generation_options
 from vertebra.agent.providers.types import (
@@ -28,10 +37,80 @@ from vertebra.utils.serializers import encode_json
 __all__ = ("AnthropicOutputConfig", "AnthropicProvider", "AnthropicThinking")
 
 _ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_RESERVED_ANTHROPIC_HEADERS: frozenset[str] = frozenset(
+    {
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "content-type",
+        "authorization",
+        "x-api-key",
+        "anthropic-version",
+        "anthropic-beta",
+    }
+)
 _ANTHROPIC_SERVICE_TIERS: dict[str, str] = {
     "standard": "standard_only",
     "priority": "auto",
 }
+
+
+def _normalized_anthropic_origin(url: str) -> tuple[str, str, int | None] | None:
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not scheme or not host:
+        return None
+    port = parsed.port
+    if port is None:
+        if scheme == "https":
+            port = 443
+        elif scheme == "http":
+            port = 80
+    return (scheme, host, port)
+
+
+def _validate_anthropic_beta(tokens: object) -> tuple[str, ...]:
+    if isinstance(tokens, (str, bytes)) or not isinstance(tokens, Sequence):
+        raise ValueError("anthropic_beta must be a sequence of beta tokens")
+    validated: list[str] = []
+    for token in tokens:
+        if (
+            not isinstance(token, str)
+            or not token
+            or not token.strip()
+            or "," in token
+            or any(ch in token for ch in ("\r", "\n", "\x00"))
+            or any(ch.isspace() for ch in token)
+        ):
+            raise ValueError("Invalid anthropic_beta token")
+        validated.append(token)
+    return tuple(dict.fromkeys(validated))
+
+
+def _validate_extra_headers(extra_headers: object) -> tuple[tuple[str, str], ...]:
+    if extra_headers is None:
+        return ()
+    if not isinstance(extra_headers, Mapping):
+        raise ValueError("extra_headers must be a mapping")
+    validated: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for name, value in extra_headers.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            raise ValueError("extra_headers names and values must be strings")
+        if not _HEADER_NAME_RE.match(name):
+            raise ValueError("Invalid HTTP header name in extra_headers")
+        if "\r" in value or "\n" in value or "\x00" in value:
+            raise ValueError("Invalid HTTP header value in extra_headers")
+        lower = name.lower()
+        if lower in _RESERVED_ANTHROPIC_HEADERS:
+            raise ValueError("Reserved Anthropic header cannot be overridden")
+        if lower in seen:
+            raise ValueError("Duplicate header name in extra_headers")
+        seen.add(lower)
+        validated.append((name, value))
+    return tuple(validated)
 
 
 class AnthropicThinking(TypedDict, total=False):
@@ -73,11 +152,19 @@ class AnthropicProvider(BatchStreamMixin):
         top_p: float | None = None,
         top_k: int | None = None,
         stop_sequences: Sequence[str] | None = None,
+        anthropic_beta: Sequence[str] = (),
+        extra_headers: Mapping[str, str] | None = None,
         client: AsyncHttpClient | None = None,
         replay_scope: str | None = None,
+        max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+        max_buffered_bytes: int = DEFAULT_MAX_BUFFERED_BYTES,
+        timeout_s: float | None = None,
+        max_hops: int = DEFAULT_MAX_HOPS,
     ) -> None:
         if isinstance(max_tokens, bool) or max_tokens <= 0:
             raise ValueError("Anthropic max_tokens must be positive")
+        validated_beta = _validate_anthropic_beta(anthropic_beta)
+        validated_extra_headers = _validate_extra_headers(extra_headers)
         stops = tuple(stop_sequences) if stop_sequences is not None else None
         self._generation_defaults = GenerationOptions(
             temperature=temperature,
@@ -88,13 +175,16 @@ class AnthropicProvider(BatchStreamMixin):
         )
         self.model = model
         base_url = base_url.rstrip("/")
+        self._is_default_endpoint = _normalized_anthropic_origin(base_url) == _normalized_anthropic_origin(
+            _ANTHROPIC_BASE_URL
+        )
         self.api_key = (
-            api_key
-            if api_key is not None
-            else (os.getenv("ANTHROPIC_API_KEY") if base_url == _ANTHROPIC_BASE_URL else None)
+            api_key if api_key is not None else (os.getenv("ANTHROPIC_API_KEY") if self._is_default_endpoint else None)
         )
         self.max_tokens = max_tokens
         self.anthropic_version = anthropic_version
+        self.anthropic_beta = validated_beta
+        self._extra_headers = validated_extra_headers
         self.thinking = dict(thinking) if thinking is not None else None
         self.output_config = dict(output_config) if output_config is not None else None
         self.temperature = temperature
@@ -104,7 +194,13 @@ class AnthropicProvider(BatchStreamMixin):
         self.url = f"{base_url}/messages"
         scope = replay_scope if replay_scope is not None else (secrets.token_hex(8) if client is not None else "")
         self.replay_key = f"{self.provider_name}:{self.url}:{scope}"
-        self._transport = ProviderTransport(client)
+        self._transport = ProviderTransport(
+            client,
+            max_frame_bytes=max_frame_bytes,
+            max_buffered_bytes=max_buffered_bytes,
+            timeout_s=timeout_s,
+            max_hops=max_hops,
+        )
         self._client_supplies_auth = client is not None
         self._history_memo = WireHistoryMemo()
 
@@ -132,7 +228,8 @@ class AnthropicProvider(BatchStreamMixin):
         service_tier: ServiceTier | None = None,
     ) -> AsyncGenerator[Sequence[ModelDelta]]:
         """Stream every ready delta per wake for one Messages request and release calls only after message_stop."""
-        if not self.api_key and not self._client_supplies_auth:
+        cleaned_key = self.api_key.strip() if isinstance(self.api_key, str) else ""
+        if self._is_default_endpoint and not cleaned_key and not self._client_supplies_auth:
             raise ValueError("Anthropic requires an API key")
         options = self._generation_options(context, generation_options)
         effective_tier = service_tier if service_tier is not None else options.service_tier
@@ -186,11 +283,21 @@ class AnthropicProvider(BatchStreamMixin):
         if effective_tier is not None:
             payload["service_tier"] = _ANTHROPIC_SERVICE_TIERS[effective_tier]
 
-        headers = {"anthropic-version": self.anthropic_version}
-        if self.api_key:
-            headers["x-api-key"] = self.api_key
+        headers: dict[str, str] = dict(self._extra_headers)
+        headers["anthropic-version"] = self.anthropic_version
+        if self.anthropic_beta:
+            headers["anthropic-beta"] = ",".join(self.anthropic_beta)
+        if cleaned_key:
+            headers["x-api-key"] = cleaned_key
         stream = self._transport.open(self.url, headers=headers, payload=payload, dialect="anthropic")
-        async with aclosing(stream_batches(stream, "Anthropic did not complete successfully", ModelDelta)) as batches:
+        async with aclosing(
+            stream_batches(
+                stream,
+                "Anthropic did not complete successfully",
+                ModelDelta,
+                max_hops=self._transport.max_hops,
+            )
+        ) as batches:
             async for batch in batches:
                 yield batch
 
@@ -253,10 +360,9 @@ class AnthropicProvider(BatchStreamMixin):
 
     @staticmethod
     def _tool_output(message: AgentMessage) -> dict[str, Any]:
-        if message.tool_call_id is None:
-            raise ValueError("Anthropic tool output requires a call ID")
+        call_id = require_tool_call_id(message.tool_call_id)
         result = message.tool_result
-        block = {"type": "tool_result", "tool_use_id": message.tool_call_id, "content": message.text_content}
+        block = {"type": "tool_result", "tool_use_id": call_id, "content": message.text_content}
         if result is not None:
             if result.is_error:
                 return {**block, "content": result.error or "Tool failed", "is_error": True}

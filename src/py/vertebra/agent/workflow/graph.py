@@ -384,6 +384,8 @@ class WorkflowLiveState(LiveState):
     status: str = "pending"
     active_nodes: list[str] = []
     completed_nodes: list[str] = []
+    failed_nodes: list[str] = []
+    skipped_nodes: list[str] = []
     node_outputs: dict[str, Any] = {}
     active_routes: dict[str, list[str]] = {}
     pending_interrupts: list[dict[str, Any]] = []
@@ -398,6 +400,8 @@ class WorkflowLiveState(LiveState):
         status: str = "pending",
         active_nodes: list[str] | None = None,
         completed_nodes: list[str] | None = None,
+        failed_nodes: list[str] | None = None,
+        skipped_nodes: list[str] | None = None,
         node_outputs: dict[str, Any] | None = None,
         active_routes: dict[str, list[str]] | None = None,
         pending_interrupts: list[dict[str, Any]] | None = None,
@@ -410,6 +414,8 @@ class WorkflowLiveState(LiveState):
             status=status,
             active_nodes=list(active_nodes or []),
             completed_nodes=list(completed_nodes or []),
+            failed_nodes=list(failed_nodes or []),
+            skipped_nodes=list(skipped_nodes or []),
             node_outputs=dict(node_outputs or {}),
             active_routes={key: list(targets) for key, targets in (active_routes or {}).items()},
             pending_interrupts=list(pending_interrupts or []),

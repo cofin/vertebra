@@ -604,3 +604,186 @@ def test_a2ui_artifact_forwards_metadata_and_pins_mime_type() -> None:
             "traceId": "trace-42",
             "surfaceVersion": 2,
         }
+
+
+def test_t09_typed_payloads_exact_reserved_names_and_resource_uris() -> None:
+    """Typed msgspec payloads match mappings, custom prefixed tools are not reserved, and URIs are validated."""
+    import msgspec
+
+    from vertebra.agent.core.schema import extract_a2ui_resource_uris as shared_extract
+    from vertebra.agent.ui.a2ui import (
+        extract_a2a_a2ui_metadata,
+        extract_a2ui_resource_uris,
+        extract_renderer_data_model,
+        is_reserved_a2ui_tool,
+    )
+
+    class _A2UIMetaStruct(msgspec.Struct, rename="camel"):
+        resource_uri: str | None = None
+        resource_uris: list[str] | None = None
+
+    class _ToolMetaStruct(msgspec.Struct):
+        a2ui: _A2UIMetaStruct | None = msgspec.field(name=A2UI_MCP_EXTENSION, default=None)
+
+    class _RendererParamsStruct(msgspec.Struct, rename="camel"):
+        meta: dict[str, Any] = msgspec.field(name="_meta")
+
+    class _A2AMetaStruct(msgspec.Struct, rename="camel"):
+        a2ui_renderer_capabilities: dict[str, Any] | None = None
+        a2ui_renderer_data_model: dict[str, Any] | None = None
+
+    assert extract_a2ui_resource_uris is shared_extract
+    assert is_reserved_a2ui_tool("a2ui_action") is True
+    assert is_reserved_a2ui_tool("a2ui_error") is True
+    assert is_reserved_a2ui_tool("a2ui_call_function") is True
+    assert is_reserved_a2ui_tool("a2ui_function_response") is True
+    assert is_reserved_a2ui_tool("a2ui_report") is False
+
+    typed_meta = _ToolMetaStruct(
+        a2ui=_A2UIMetaStruct(
+            resource_uri="a2ui://dash/main",
+            resource_uris=["a2ui://dash/main", "a2ui://dash/detail"],
+        )
+    )
+    assert extract_a2ui_resource_uris(typed_meta) == ("a2ui://dash/main", "a2ui://dash/detail")
+    assert extract_a2ui_resource_uris({A2UI_MCP_EXTENSION: "a2ui://scalar/view"}) == ("a2ui://scalar/view",)
+    assert extract_a2ui_resource_uris(
+        {"org.a2ui/resourceUri": "a2ui://flat/one", "a2ui/resourceUri": "a2ui://flat/two"}
+    ) == (
+        "a2ui://flat/one",
+        "a2ui://flat/two",
+    )
+    assert extract_a2ui_resource_uris(None) == ()
+
+    with pytest.raises(ValueError):
+        extract_a2ui_resource_uris({A2UI_MCP_EXTENSION: {"resourceUris": "a2ui://not-a-list"}})
+    with pytest.raises(ValueError):
+        extract_a2ui_resource_uris({A2UI_MCP_EXTENSION: {"resourceUris": ["a2ui://ok", "https://bad.example"]}})
+    with pytest.raises(ValueError):
+        extract_a2ui_resource_uris({A2UI_MCP_EXTENSION: {"resourceUri": "a2ui://has space"}})
+
+    model, from_args = extract_renderer_data_model(
+        _RendererParamsStruct(meta={A2UI_MCP_EXTENSION: {"rendererDataModel": {"k": 1}}})
+    )
+    assert model == {"k": 1}
+    assert from_args is False
+
+    caps, a2a_model = extract_a2a_a2ui_metadata(
+        _A2AMetaStruct(a2ui_renderer_capabilities={"version": "1.0"}, a2ui_renderer_data_model={"x": 2})
+    )
+    assert caps == {"version": "1.0"}
+    assert a2a_model == {"x": 2}
+
+    assert validate_a2ui_peer_settings({"supportedCatalogIds": ["urn:example:catalog:v1"]}) is True
+    assert validate_a2ui_peer_settings({"supportedCatalogIds": ["https://[bad-authority/cat"]}) is False
+    assert validate_a2ui_peer_settings({"supportedCatalogIds": ["https://example.com:notaport/cat"]}) is False
+
+
+async def test_t10_t11_exact_tool_visibility_and_full_a2ui_link_validation() -> None:
+    """Custom a2ui_report works unnegotiated; reserved tools require negotiation; all A2UI URIs are validated."""
+    from vertebra.agent.core.schema import Tool
+    from vertebra.agent.mcp.registry import ToolRegistry
+    from vertebra.agent.mcp.registry.catalog import has_a2ui_surface_for, mcp_tool_visible_for, validate_ui_links_for
+    from vertebra.agent.mcp.validator import validate_mcp_readiness
+    from vertebra.typing import ImproperConfigurationError
+
+    registry = ToolRegistry()
+
+    async def a2ui_report(topic: str) -> str:
+        return f"report:{topic}"
+
+    async def a2ui_action(name: str) -> str:
+        return f"action:{name}"
+
+    registry.register_tool(Tool(a2ui_report, name="a2ui_report"))
+    assert has_a2ui_surface_for(registry) is False
+    report_spec = registry.get_spec("a2ui_report")
+    assert report_spec is not None
+    assert mcp_tool_visible_for(report_spec, apps_enabled=False, audience="model", a2ui_enabled=False) is True
+
+    core = MCPCore(registry=registry)
+    _, listed = await _stateless_rpc(core, "tools/list", {})
+    assert [t["name"] for t in listed["result"]["tools"]] == ["a2ui_report"]
+
+    _, called = await _stateless_rpc(core, "tools/call", {"name": "a2ui_report", "arguments": {"topic": "q1"}})
+    assert "error" not in called
+
+    registry.register_tool(Tool(a2ui_action, name="a2ui_action"))
+    assert has_a2ui_surface_for(registry) is True
+    action_spec = registry.get_spec("a2ui_action")
+    assert action_spec is not None
+    assert mcp_tool_visible_for(action_spec, apps_enabled=False, audience="model", a2ui_enabled=True) is False
+    assert mcp_tool_visible_for(action_spec, apps_enabled=False, audience="app", a2ui_enabled=False) is False
+    assert mcp_tool_visible_for(action_spec, apps_enabled=False, audience="app", a2ui_enabled=True) is True
+
+    _, unnegotiated = await _stateless_rpc(core, "tools/call", {"name": "a2ui_action", "arguments": {"name": "go"}})
+    assert "error" in unnegotiated
+
+    scalar_registry = ToolRegistry()
+
+    async def scalar_tool() -> str:
+        return "ok"
+
+    scalar_registry.register_tool(
+        Tool(scalar_tool, name="scalar_tool", meta={A2UI_MCP_EXTENSION: "a2ui://views/scalar"})
+    )
+    assert has_a2ui_surface_for(scalar_registry) is True
+
+    from vertebra.agent.mcp.models import ResourceTemplateEntry
+
+    link_registry = ToolRegistry()
+    link_registry.register_resource(
+        ResourceEntry(uri="a2ui://views/static", name="static", mimeType=A2UI_MIME_TYPE, reader=lambda: "{}")
+    )
+    link_registry.register_resource_template(
+        ResourceTemplateEntry(
+            uriTemplate="a2ui://views/items/{item_id}",
+            name="items",
+            mimeType=A2UI_MIME_TYPE,
+            reader=lambda item_id: "{}",
+        )
+    )
+    link_registry.register_tool(
+        Tool(
+            scalar_tool,
+            name="mixed_ok",
+            meta={
+                A2UI_MCP_EXTENSION: {
+                    "resourceUri": "a2ui://views/static",
+                    "resourceUris": ["a2ui://views/static", "a2ui://views/items/42"],
+                }
+            },
+        )
+    )
+    validate_ui_links_for(link_registry)
+    ok_report = validate_mcp_readiness(MCPCore(registry=link_registry))
+    assert not [f for f in ok_report.findings if f.code.startswith("a2ui.")]
+
+    missing_second = ToolRegistry()
+    missing_second.register_resource(
+        ResourceEntry(uri="a2ui://views/static", name="static", mimeType=A2UI_MIME_TYPE, reader=lambda: "{}")
+    )
+    missing_second.register_tool(
+        Tool(
+            scalar_tool,
+            name="missing_second",
+            meta={A2UI_MCP_EXTENSION: {"resourceUris": ["a2ui://views/static", "a2ui://views/missing"]}},
+        )
+    )
+    with pytest.raises(ImproperConfigurationError, match="missing"):
+        validate_ui_links_for(missing_second)
+    missing_report = validate_mcp_readiness(MCPCore(registry=missing_second))
+    assert any(f.code == "a2ui.missing_resource" for f in missing_report.findings)
+
+    malformed_reg = ToolRegistry()
+    malformed_reg.register_tool(
+        Tool(
+            scalar_tool,
+            name="malformed_links",
+            meta={A2UI_MCP_EXTENSION: {"resourceUris": ["a2ui://views/static", "http://bad.example"]}},
+        )
+    )
+    with pytest.raises(ImproperConfigurationError):
+        validate_ui_links_for(malformed_reg)
+    malformed_report = validate_mcp_readiness(MCPCore(registry=malformed_reg))
+    assert any(f.code == "a2ui.invalid_resource_uri" for f in malformed_report.findings)

@@ -922,7 +922,7 @@ async def test_failed_sibling_does_not_stop_parallel_steps(owner: AgentContext) 
     assert result.failed_nodes == ("p01",)
     assert result.node_outputs == {"p00": 0, "p02": 2}
     assert result.skipped_nodes == ("after",)
-    assert result.errors == {"p01": "RuntimeError"}
+    assert result.errors == {"p01": "dispatch:tool_failed:failed"}
 
 
 async def test_approval_step_does_not_block_ready_siblings(owner: AgentContext) -> None:

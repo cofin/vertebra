@@ -10,7 +10,10 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+import msgspec
+
 from vertebra.agent.a2a.models import AgentCapabilities, Artifact, DataPart
+from vertebra.agent.core.schema import extract_a2ui_resource_uris
 from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.models import (
     A2UI_A2A_EXTENSION,
@@ -111,22 +114,20 @@ def normalize_a2ui_mime_type(mime_type: str) -> str:
     return ";".join(parameter.strip().lower() for parameter in mime_type.split(";"))
 
 
+def _coerce_mapping(value: object) -> Mapping[str, Any] | None:
+    if value is None:
+        return None
+    if isinstance(value, msgspec.Struct):
+        raw = msgspec.to_builtins(value)
+        return raw if isinstance(raw, Mapping) else None
+    if isinstance(value, Mapping):
+        return value
+    return None
+
+
 def is_reserved_a2ui_tool(name: str) -> bool:
-    """Return True when ``name`` is a reserved app-only ``a2ui_*`` tool."""
-    return name.startswith(A2UI_RESERVED_TOOL_PREFIX)
-
-
-def extract_a2ui_resource_uris(meta: Mapping[str, Any] | None) -> tuple[Any, ...]:
-    """Extract declared A2UI resource URIs from ``meta['org.a2ui/ui']['resourceUri']``."""
-    if not isinstance(meta, Mapping):
-        return ()
-    a2ui_meta = meta.get(A2UI_MCP_EXTENSION)
-    if not isinstance(a2ui_meta, Mapping):
-        return ()
-    resource_uri = a2ui_meta.get("resourceUri")
-    if resource_uri is None:
-        return ()
-    return (resource_uri,)
+    """Return True when ``name`` is a reserved app-only A2UI tool."""
+    return name in A2UI_RESERVED_TOOLS
 
 
 def extract_a2ui_capabilities(
@@ -221,7 +222,9 @@ def build_a2ui_extension_binding(
     )
 
 
-def extract_renderer_data_model(params: Mapping[str, Any] | None) -> tuple[dict[str, Any] | None, bool]:
+def extract_renderer_data_model(
+    params: Mapping[str, Any] | msgspec.Struct | None,
+) -> tuple[dict[str, Any] | None, bool]:
     """Extract ``rendererDataModel`` from MCP ``tools/call`` metadata or arguments.
 
     Checks ``params['_meta']['org.a2ui/ui']['rendererDataModel']``,
@@ -232,24 +235,25 @@ def extract_renderer_data_model(params: Mapping[str, Any] | None) -> tuple[dict[
         A ``(data_model, from_arguments)`` tuple where ``from_arguments`` is True when
         the caller passed ``rendererDataModel`` inside ``params['arguments']``.
     """
-    if not isinstance(params, Mapping):
+    coerced_params = _coerce_mapping(params)
+    if coerced_params is None:
         return None, False
 
-    raw_meta = params.get("_meta")
-    if isinstance(raw_meta, Mapping):
-        a2ui_meta = raw_meta.get(A2UI_MCP_EXTENSION)
-        if isinstance(a2ui_meta, Mapping):
-            nested_model = a2ui_meta.get("rendererDataModel")
-            if isinstance(nested_model, Mapping):
+    raw_meta = _coerce_mapping(coerced_params.get("_meta"))
+    if raw_meta is not None:
+        a2ui_meta = _coerce_mapping(raw_meta.get(A2UI_MCP_EXTENSION))
+        if a2ui_meta is not None:
+            nested_model = _coerce_mapping(a2ui_meta.get("rendererDataModel"))
+            if nested_model is not None:
                 return dict(nested_model), False
-        direct_model = raw_meta.get("rendererDataModel")
-        if isinstance(direct_model, Mapping):
+        direct_model = _coerce_mapping(raw_meta.get("rendererDataModel"))
+        if direct_model is not None:
             return dict(direct_model), False
 
-    raw_args = params.get("arguments")
-    if isinstance(raw_args, Mapping):
-        arg_model = raw_args.get("rendererDataModel")
-        if isinstance(arg_model, Mapping):
+    raw_args = _coerce_mapping(coerced_params.get("arguments"))
+    if raw_args is not None:
+        arg_model = _coerce_mapping(raw_args.get("rendererDataModel"))
+        if arg_model is not None:
             return dict(arg_model), True
 
     return None, False
@@ -390,15 +394,16 @@ def a2ui_artifact(
 
 
 def extract_a2a_a2ui_metadata(
-    metadata: Mapping[str, Any] | None,
+    metadata: Mapping[str, Any] | msgspec.Struct | None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Extract ``(a2uiRendererCapabilities, a2uiRendererDataModel)`` from A2A metadata."""
-    if not isinstance(metadata, Mapping):
+    coerced = _coerce_mapping(metadata)
+    if coerced is None:
         return None, None
-    raw_caps = metadata.get("a2uiRendererCapabilities")
-    raw_model = metadata.get("a2uiRendererDataModel")
-    caps = dict(raw_caps) if isinstance(raw_caps, Mapping) else None
-    model = dict(raw_model) if isinstance(raw_model, Mapping) else None
+    raw_caps = _coerce_mapping(coerced.get("a2uiRendererCapabilities"))
+    raw_model = _coerce_mapping(coerced.get("a2uiRendererDataModel"))
+    caps = dict(raw_caps) if raw_caps is not None else None
+    model = dict(raw_model) if raw_model is not None else None
     return caps, model
 
 
@@ -407,10 +412,14 @@ def _is_valid_catalog_id(catalog_id: str) -> bool:
         return False
     if catalog_id in A2UI_STANDARD_CATALOG_IDS:
         return True
-    parsed = urlsplit(catalog_id)
+    try:
+        parsed = urlsplit(catalog_id)
+        _ = parsed.port
+    except ValueError:
+        return False
     scheme = parsed.scheme.lower()
     if not scheme or scheme in {"javascript", "data", "vbscript"}:
         return False
     if scheme in {"http", "https"}:
-        return bool(parsed.netloc)
+        return bool(parsed.hostname)
     return bool(parsed.netloc or parsed.path)

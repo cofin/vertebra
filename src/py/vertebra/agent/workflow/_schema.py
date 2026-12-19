@@ -1,8 +1,12 @@
 """JSON Schema subset compilation and cycle-safe validation for workflow payloads."""
 
+import datetime
 import math
+import re
+import uuid
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
 import msgspec
 
@@ -16,6 +20,7 @@ _SUPPORTED_SCHEMA_KEYS: frozenset[str] = frozenset(
     {
         "$defs",
         "$ref",
+        "$schema",
         "additionalProperties",
         "anyOf",
         "const",
@@ -23,15 +28,27 @@ _SUPPORTED_SCHEMA_KEYS: frozenset[str] = frozenset(
         "definitions",
         "description",
         "enum",
+        "exclusiveMaximum",
+        "exclusiveMinimum",
+        "format",
         "items",
+        "maxItems",
+        "maxLength",
+        "maximum",
+        "minItems",
+        "minLength",
+        "minimum",
         "oneOf",
+        "pattern",
         "properties",
         "required",
         "title",
         "type",
+        "uniqueItems",
     }
 )
 _SUPPORTED_JSON_TYPES: frozenset[str] = frozenset({"array", "boolean", "integer", "null", "number", "object", "string"})
+_EMAIL_FORMAT_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 def validate_json_schema(value: Any, schema: Mapping[str, Any]) -> None:
@@ -114,6 +131,37 @@ def _validate_schema_node(
         else:
             msg = f"Invalid interrupt response_schema type: {raw_type!r}"
             raise ValueError(msg)
+    if "$schema" in schema and not isinstance(schema["$schema"], str):
+        msg = "Interrupt response_schema $schema must be a string"
+        raise ValueError(msg)
+    if "format" in schema and not isinstance(schema["format"], str):
+        msg = "Interrupt response_schema format must be a string"
+        raise ValueError(msg)
+    for num_key in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"):
+        if num_key in schema:
+            bound = schema[num_key]
+            if isinstance(bound, bool) or not isinstance(bound, (int, float)) or not math.isfinite(bound):
+                msg = f"Interrupt response_schema {num_key} must be a finite number"
+                raise ValueError(msg)
+    for int_key in ("minLength", "maxLength", "minItems", "maxItems"):
+        if int_key in schema:
+            bound = schema[int_key]
+            if isinstance(bound, bool) or not isinstance(bound, int) or bound < 0:
+                msg = f"Interrupt response_schema {int_key} must be a non-negative integer"
+                raise ValueError(msg)
+    if "pattern" in schema:
+        pattern = schema["pattern"]
+        if not isinstance(pattern, str):
+            msg = "Interrupt response_schema pattern must be a string"
+            raise ValueError(msg)
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            msg = f"Interrupt response_schema pattern is not a valid regular expression: {pattern!r}"
+            raise ValueError(msg) from exc
+    if "uniqueItems" in schema and not isinstance(schema["uniqueItems"], bool):
+        msg = "Interrupt response_schema uniqueItems must be a boolean"
+        raise ValueError(msg)
     if "required" in schema:
         required = schema["required"]
         if not isinstance(required, (list, tuple)) or not all(isinstance(item, str) for item in required):
@@ -266,6 +314,34 @@ def _validate_value_node(
             msg = f"Value at {path} expected JSON type {raw_type!r}, got {type(value).__name__}"
             raise ValueError(msg)
 
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            msg = f"Value at {path} is less than minimum {schema['minimum']}"
+            raise ValueError(msg)
+        if "maximum" in schema and value > schema["maximum"]:
+            msg = f"Value at {path} is greater than maximum {schema['maximum']}"
+            raise ValueError(msg)
+        if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
+            msg = f"Value at {path} must be greater than exclusiveMinimum {schema['exclusiveMinimum']}"
+            raise ValueError(msg)
+        if "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"]:
+            msg = f"Value at {path} must be less than exclusiveMaximum {schema['exclusiveMaximum']}"
+            raise ValueError(msg)
+
+    if isinstance(value, str):
+        if "minLength" in schema and len(value) < schema["minLength"]:
+            msg = f"String at {path} is shorter than minLength {schema['minLength']}"
+            raise ValueError(msg)
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            msg = f"String at {path} exceeds maxLength {schema['maxLength']}"
+            raise ValueError(msg)
+        if "pattern" in schema and re.search(schema["pattern"], value) is None:
+            msg = f"String at {path} does not match pattern"
+            raise ValueError(msg)
+        if "format" in schema and not _matches_string_format(value, schema["format"]):
+            msg = f"String at {path} does not match format {schema['format']!r}"
+            raise ValueError(msg)
+
     if isinstance(value, Mapping):
         for req_key in schema.get("required", ()):
             if req_key not in value:
@@ -301,26 +377,80 @@ def _validate_value_node(
                             active_refs=active_refs,
                         )
 
-    if "items" in schema and isinstance(value, (list, tuple)):
-        items_schema = schema["items"]
-        if isinstance(items_schema, list):
+    if isinstance(value, (list, tuple)):
+        if "minItems" in schema and len(value) < schema["minItems"]:
+            msg = f"Array at {path} has fewer than minItems {schema['minItems']}"
+            raise ValueError(msg)
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            msg = f"Array at {path} has more than maxItems {schema['maxItems']}"
+            raise ValueError(msg)
+        if schema.get("uniqueItems") is True:
             for idx, item_val in enumerate(value):
-                if idx < len(items_schema):
+                for other_val in value[idx + 1 :]:
+                    if _json_equal(item_val, other_val):
+                        msg = f"Array at {path} contains duplicate items"
+                        raise ValueError(msg)
+        if "items" in schema:
+            items_schema = schema["items"]
+            if isinstance(items_schema, list):
+                for idx, item_val in enumerate(value):
+                    if idx < len(items_schema):
+                        _validate_value_node(
+                            item_val,
+                            items_schema[idx],
+                            defs,
+                            path=f"{path}[{idx}]",
+                            depth=depth + 1,
+                            active_refs=active_refs,
+                        )
+            else:
+                for idx, item_val in enumerate(value):
                     _validate_value_node(
                         item_val,
-                        items_schema[idx],
+                        items_schema,
                         defs,
                         path=f"{path}[{idx}]",
                         depth=depth + 1,
                         active_refs=active_refs,
                     )
-        else:
-            for idx, item_val in enumerate(value):
-                _validate_value_node(
-                    item_val,
-                    items_schema,
-                    defs,
-                    path=f"{path}[{idx}]",
-                    depth=depth + 1,
-                    active_refs=active_refs,
-                )
+
+
+def _matches_string_format(value: str, fmt: str) -> bool:
+    if fmt == "uuid":
+        try:
+            uuid.UUID(value)
+        except ValueError:
+            return False
+        return True
+    if fmt == "date":
+        try:
+            datetime.date.fromisoformat(value)
+        except ValueError:
+            return False
+        return len(value) == 10
+    if fmt == "date-time":
+        if "T" not in value and "t" not in value:
+            return False
+        try:
+            datetime.datetime.fromisoformat(value)
+        except ValueError:
+            return False
+        return True
+    if fmt == "time":
+        try:
+            datetime.time.fromisoformat(value)
+        except ValueError:
+            return False
+        return True
+    if fmt == "email":
+        return _EMAIL_FORMAT_RE.match(value) is not None
+    if fmt == "uri":
+        if not value or any(ch.isspace() for ch in value):
+            return False
+        try:
+            parsed = urlsplit(value)
+            _ = parsed.port
+        except ValueError:
+            return False
+        return bool(parsed.scheme and (parsed.netloc or parsed.path))
+    return True

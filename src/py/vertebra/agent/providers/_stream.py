@@ -1,10 +1,11 @@
 """Shared batch-flattening stream mixin for model providers."""
 
 from contextlib import aclosing
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Self, cast
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+    from types import TracebackType
 
     from vertebra.agent.agents import AgentMessage
     from vertebra.agent.core.context import AgentContext
@@ -73,3 +74,19 @@ class BatchStreamMixin:
             async for batch in batches:
                 for delta in batch:
                     yield delta
+
+    async def aclose(self) -> None:
+        """Release any underlying provider resources."""
+
+    async def __aenter__(self) -> Self:
+        """Enter the async context manager and return this provider."""
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: "type[BaseException] | None",
+        exc: "BaseException | None",
+        tb: "TracebackType | None",
+    ) -> None:
+        """Close the provider when exiting the async context manager."""
+        await self.aclose()

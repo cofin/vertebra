@@ -8,6 +8,7 @@ from contextlib import aclosing
 from copy import deepcopy
 from hashlib import sha256
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import msgspec
 
@@ -16,7 +17,14 @@ from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
-from vertebra.agent.providers._http import ProviderTransport, stream_batches
+from vertebra.agent.providers._http import (
+    DEFAULT_MAX_BUFFERED_BYTES,
+    DEFAULT_MAX_FRAME_BYTES,
+    DEFAULT_MAX_HOPS,
+    ProviderTransport,
+    require_tool_call_id,
+    stream_batches,
+)
 from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.providers.types import (
     BinaryPart,
@@ -55,21 +63,35 @@ class OpenAICompatibleProvider(BatchStreamMixin):
         request_options: Mapping[str, Any] | None = None,
         provider_policy: Mapping[str, Any] | None = None,
         replay_scope: str | None = None,
+        max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+        max_buffered_bytes: int = DEFAULT_MAX_BUFFERED_BYTES,
+        timeout_s: float | None = None,
+        max_hops: int = DEFAULT_MAX_HOPS,
     ) -> None:
         if profile not in _PROFILES:
             raise ValueError("Unknown Chat Completions provider profile")
         config = _PROFILES[profile]
         endpoint = (base_url or config.base_url).rstrip("/")
+        default_origin = _normalized_origin(config.base_url)
+        endpoint_origin = _normalized_origin(endpoint)
         self.model = model
         self.provider_name = profile
         self.url = endpoint if endpoint.endswith("/chat/completions") else f"{endpoint}/chat/completions"
-        self.api_key = api_key
-        if api_key is None and endpoint == config.base_url:
+        if api_key is None and endpoint_origin is not None and endpoint_origin == default_origin:
             self.api_key = os.getenv(config.key_env)
+        else:
+            self.api_key = api_key
+        self._requires_api_key = endpoint_origin in _HOSTED_ORIGINS
         scope = replay_scope if replay_scope is not None else (secrets.token_hex(8) if client is not None else "")
         self.replay_key = f"{profile}:chat.completions:{self.url}:{scope}"
         self._profile = config
-        self._transport = ProviderTransport(client)
+        self._transport = ProviderTransport(
+            client,
+            max_frame_bytes=max_frame_bytes,
+            max_buffered_bytes=max_buffered_bytes,
+            timeout_s=timeout_s,
+            max_hops=max_hops,
+        )
         self._history_memo = WireHistoryMemo()
         self._options = deepcopy(dict(request_options or {}))
         if _REQUEST_FIELDS.intersection(self._options):
@@ -134,12 +156,20 @@ class OpenAICompatibleProvider(BatchStreamMixin):
             payload["service_tier"] = _OPENAI_CHAT_SERVICE_TIERS[effective_tier]
         if tools:
             payload["tools"] = [tool_schema(tool) for tool in tools]
-        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        cleaned_key = self.api_key.strip() if isinstance(self.api_key, str) else ""
+        if self._requires_api_key and not cleaned_key:
+            raise ValueError(f"{self.provider_name} requires an API key")
+        headers = {"Authorization": f"Bearer {cleaned_key}"} if cleaned_key else {}
         stream = self._transport.open(
             self.url, headers=headers, payload=payload, dialect="openai_chat", variant=self.provider_name
         )
         async with aclosing(
-            stream_batches(stream, "Chat Completions did not complete successfully", ModelDelta)
+            stream_batches(
+                stream,
+                "Chat Completions did not complete successfully",
+                ModelDelta,
+                max_hops=self._transport.max_hops,
+            )
         ) as batches:
             async for batch in batches:
                 yield batch
@@ -168,11 +198,11 @@ class OpenAICompatibleProvider(BatchStreamMixin):
 
     def _wire_message(self, message: AgentMessage, aliases: Mapping[str, str]) -> dict[str, Any]:
         if message.role == "tool":
-            call_id = message.tool_call_id
+            call_id = require_tool_call_id(message.tool_call_id)
             return {
                 "role": message.role,
                 "content": tool_result_content(message),
-                "tool_call_id": aliases.get(call_id, call_id) if call_id is not None else None,
+                "tool_call_id": aliases.get(call_id, call_id),
             }
         supports_cache = self.provider_name in ("openai", "openrouter")
         content: str | list[dict[str, Any]]
@@ -245,6 +275,10 @@ class OpenRouterProvider(OpenAICompatibleProvider):
         request_options: Mapping[str, Any] | None = None,
         provider_policy: Mapping[str, Any] | None = None,
         replay_scope: str | None = None,
+        max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+        max_buffered_bytes: int = DEFAULT_MAX_BUFFERED_BYTES,
+        timeout_s: float | None = None,
+        max_hops: int = DEFAULT_MAX_HOPS,
     ) -> None:
         super().__init__(
             model,
@@ -255,6 +289,10 @@ class OpenRouterProvider(OpenAICompatibleProvider):
             request_options=request_options,
             provider_policy=provider_policy,
             replay_scope=replay_scope,
+            max_frame_bytes=max_frame_bytes,
+            max_buffered_bytes=max_buffered_bytes,
+            timeout_s=timeout_s,
+            max_hops=max_hops,
         )
 
 
@@ -361,11 +399,34 @@ _REQUEST_FIELDS = {"model", "messages", "stream", "n", "tools", "functions", "fu
 _OPENROUTER_ROUTING_FIELDS = ("models", "plugins", "preset", "provider", "route", "service_tier", "session_id")
 
 
+def _normalized_origin(url: str) -> tuple[str, str, int | None] | None:
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not scheme or not host:
+        return None
+    port = parsed.port
+    if port is None:
+        if scheme == "https":
+            port = 443
+        elif scheme == "http":
+            port = 80
+    return (scheme, host, port)
+
+
+_HOSTED_ORIGINS: frozenset[tuple[str, str, int | None]] = frozenset(
+    origin
+    for name, profile in _PROFILES.items()
+    if name != "vllm" and (origin := _normalized_origin(profile.base_url)) is not None
+)
+
+
 def _alias_key(message: AgentMessage, aliases: Mapping[str, str]) -> tuple[str, ...]:
     """Return the wire IDs a message's fragment depends on."""
     if message.role == "assistant":
         return tuple(aliases.get(call.id, call.id) for call in message.tool_calls)
-    if message.role == "tool" and (call_id := message.tool_call_id) is not None:
+    if message.role == "tool":
+        call_id = require_tool_call_id(message.tool_call_id)
         return (aliases.get(call_id, call_id),)
     return ()
 

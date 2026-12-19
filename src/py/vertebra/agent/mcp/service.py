@@ -899,7 +899,10 @@ class MCPCore(
         tool_name = str(params["name"])
         a2ui_accepted = self._client_supports_a2ui(caller)
 
-        if tool_name.startswith("a2ui_") and not a2ui_accepted:
+        is_reserved = tool_name.startswith("a2ui_") and bool(
+            ensure_module("vertebra.agent.ui.a2ui").is_reserved_a2ui_tool(tool_name)
+        )
+        if is_reserved and not a2ui_accepted:
             if caller is not None and "mcp_protocol_version" in caller.metadata:
                 proto_version = str(caller.metadata["mcp_protocol_version"])
             elif caller is not None and caller.metadata.get("mcp_stateless_mode") is False:

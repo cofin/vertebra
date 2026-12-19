@@ -120,13 +120,15 @@ async def test_workflow_live_state_delta_broadcasting() -> None:
 
 
 def test_workflow_engine_store_ttl_default_and_explicit() -> None:
-    """WorkflowEngine computes default store_ttl_seconds from run_timeout_seconds and watchdog_interval."""
+    """WorkflowEngine computes default store_ttl_seconds from run_timeout_seconds with 24h minimum."""
     default_engine = WorkflowEngine()
     assert default_engine.store_ttl_seconds == 86_400
-    long_engine = WorkflowEngine(run_timeout_seconds=90_000.5, watchdog_interval=1000.2)
-    assert long_engine.store_ttl_seconds == 90_001 + 4_001
+    long_engine = WorkflowEngine(run_timeout_seconds=90_000.5)
+    assert long_engine.store_ttl_seconds == 90_001 + 3_600
     explicit_engine = WorkflowEngine(store_ttl_seconds=120)
     assert explicit_engine.store_ttl_seconds == 120
+    with pytest.raises(TypeError):
+        WorkflowEngine(watchdog_interval=10.0)  # type: ignore[call-arg]
 
 
 @pytest.mark.parametrize("terminal_status", ["completed", "failed", "cancelled"])
@@ -843,6 +845,237 @@ async def test_live_notification_publishes_node_errors() -> None:
 
     failed = await engine.run_plan(plan, actions=actions, store=store, context=context, run_id="run-err")
     assert failed.status == "failed"
-    assert failed.errors == {"bad": "ValueError"}
+    assert failed.errors == {"bad": "dispatch:tool_failed:failed"}
     assert isinstance(room.state, WorkflowLiveState)
-    assert room.state.node_errors == {"bad": "ValueError"}
+    assert room.state.node_errors == {"bad": "dispatch:tool_failed:failed"}
+    assert room.state.failed_nodes == ["bad"]
+    assert room.state.skipped_nodes == []
+
+
+async def test_workflow_plan_validates_static_mixed_and_bound_arguments_before_dispatch() -> None:
+    """Validate static literals at plan time and resolved bound values before invoking consumer tools."""
+    from vertebra.agent.workflow._schema import compile_response_schema, validate_json_schema
+
+    rich_schema: dict[str, Any] = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$defs": {
+            "Mode": {"type": "string", "enum": ["fast", "safe"]},
+        },
+        "type": "object",
+        "required": ["count", "mode", "tags", "email"],
+        "additionalProperties": False,
+        "properties": {
+            "count": {"type": "integer", "minimum": 1, "maximum": 10},
+            "mode": {"$ref": "#/$defs/Mode"},
+            "tags": {"type": "array", "items": {"type": "string", "minLength": 2}, "minItems": 1, "uniqueItems": True},
+            "email": {"type": "string", "format": "email", "pattern": r"^[^@]+@example\.test$"},
+        },
+    }
+    compiled = compile_response_schema(rich_schema)
+    assert compiled is not None
+    validate_json_schema(
+        {"count": 3, "mode": "fast", "tags": ["ab", "cd"], "email": "a@example.test"},
+        compiled,
+    )
+    with pytest.raises(ValueError):
+        validate_json_schema(
+            {"count": True, "mode": "fast", "tags": ["ab"], "email": "a@example.test"},
+            compiled,
+        )
+    with pytest.raises(ValueError):
+        validate_json_schema(
+            {"count": 3, "mode": "fast", "tags": ["ab", "ab"], "email": "a@example.test"},
+            compiled,
+        )
+
+    called: list[dict[str, Any]] = []
+
+    async def produce(bad: bool = False) -> dict[str, Any]:
+        return {"count": True if bad else 4}
+
+    async def consume(count: int, mode: str, tags: list[str], email: str) -> str:
+        called.append({"count": count, "mode": mode, "tags": tags, "email": email})
+        return f"{mode}:{count}"
+
+    produce_tool = Tool(produce, name="produce")
+    consume_tool = Tool(consume, name="consume")
+    consume_tool.input_schema = rich_schema
+    actions = {
+        "produce": WorkflowAction(tool=produce_tool, version="1", side_effecting=False),
+        "consume": WorkflowAction(tool=consume_tool, version="1", side_effecting=False),
+    }
+    ctx = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+
+    bad_literal_plan = WorkflowPlan(
+        name="bad_literal",
+        steps=(
+            WorkflowPlanStep(id="p", action="produce"),
+            WorkflowPlanStep(
+                id="c",
+                action="consume",
+                depends_on=("p",),
+                arguments={"mode": "invalid", "tags": ["ab"], "email": "a@example.test"},
+                bindings={"count": WorkflowOutputBinding(step_id="p", path=("count",))},
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="Workflow step 'c' has invalid action arguments") as literal_err:
+        bad_literal_plan.validate(actions, ctx)
+    assert "invalid" not in str(literal_err.value).lower().replace("invalid action arguments", "")
+
+    bad_bound_plan = WorkflowPlan(
+        name="bad_bound",
+        steps=(
+            WorkflowPlanStep(id="p", action="produce", arguments={"bad": True}),
+            WorkflowPlanStep(
+                id="c",
+                action="consume",
+                depends_on=("p",),
+                arguments={"mode": "fast", "tags": ["ab"], "email": "a@example.test"},
+                bindings={"count": WorkflowOutputBinding(step_id="p", path=("count",))},
+            ),
+        ),
+    )
+    engine = WorkflowEngine()
+    with pytest.raises(ValueError, match="Workflow step 'c' has invalid action arguments"):
+        await engine.run_plan(bad_bound_plan, actions=actions, store=MemoryWorkflowCheckpointStore(), context=ctx)
+    assert called == []
+
+    good_plan = WorkflowPlan(
+        name="good_mixed",
+        steps=(
+            WorkflowPlanStep(id="p", action="produce", arguments={"bad": False}),
+            WorkflowPlanStep(
+                id="c",
+                action="consume",
+                depends_on=("p",),
+                arguments={"mode": "safe", "tags": ["ok"], "email": "user@example.test"},
+                bindings={"count": WorkflowOutputBinding(step_id="p", path=("count",))},
+            ),
+        ),
+    )
+    done = await engine.run_plan(good_plan, actions=actions, store=MemoryWorkflowCheckpointStore(), context=ctx)
+    assert done.status == "completed"
+    assert done.node_outputs["c"] == "safe:4"
+    assert len(called) == 1
+
+
+async def test_workflow_step_deadlines_and_sanitized_failure_codes(caplog: pytest.LogCaptureFixture) -> None:
+    """Step timeout_seconds validates, round-trips, enforces deadline, and keeps private markers out of logs/state."""
+    for bad_timeout in (True, False, 0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            WorkflowPlanStep(id="s", action="a", timeout_seconds=bad_timeout)
+
+    legacy_encoded = msgspec.json.encode({"id": "s1", "action": "a"})
+    decoded_legacy = msgspec.json.decode(legacy_encoded, type=WorkflowPlanStep)
+    assert decoded_legacy.timeout_seconds is None
+
+    timed_step = WorkflowPlanStep(id="s2", action="a", timeout_seconds=1.5)
+    assert msgspec.json.decode(msgspec.json.encode(timed_step), type=WorkflowPlanStep) == timed_step
+
+    async def slow_tool() -> str:
+        await asyncio.sleep(5.0)
+        return "never"
+
+    async def secret_fail_tool() -> str:
+        raise RuntimeError("PRIVATE_SECRET_MARKER_999")
+
+    room = LiveStateRoom(channel="acme:alice/run-sanitized", state=WorkflowLiveState())
+    ctx = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+    actions = {
+        "slow": WorkflowAction(
+            tool=Tool(slow_tool, name="slow", timeout_seconds=10.0), version="1", side_effecting=False
+        ),
+        "boom": WorkflowAction(tool=Tool(secret_fail_tool, name="boom"), version="1", side_effecting=False),
+    }
+    engine = WorkflowEngine(plan_live_room=lambda _owner_id, _run_id: room)
+
+    with caplog.at_level("DEBUG"):
+        timeout_plan = WorkflowPlan(
+            name="timeout_wf",
+            steps=(WorkflowPlanStep(id="t1", action="slow", timeout_seconds=0.05),),
+        )
+        timed_out = await engine.run_plan(
+            timeout_plan,
+            actions=actions,
+            store=MemoryWorkflowCheckpointStore(),
+            context=ctx,
+            run_id="run-timeout",
+        )
+        assert timed_out.status == "failed"
+        assert timed_out.errors == {"t1": "dispatch:timeout:failed"}
+
+        fail_plan = WorkflowPlan(
+            name="secret_fail_wf",
+            steps=(WorkflowPlanStep(id="f1", action="boom"),),
+        )
+        failed = await engine.run_plan(
+            fail_plan,
+            actions=actions,
+            store=MemoryWorkflowCheckpointStore(),
+            context=ctx,
+            run_id="run-sanitized",
+        )
+        assert failed.status == "failed"
+        assert failed.errors == {"f1": "dispatch:tool_failed:failed"}
+        assert isinstance(room.state, WorkflowLiveState)
+        assert room.state.node_errors == {"f1": "dispatch:tool_failed:failed"}
+
+    assert "PRIVATE_SECRET_MARKER_999" not in caplog.text
+    assert "PRIVATE_SECRET_MARKER_999" not in str(failed.errors)
+    assert "PRIVATE_SECRET_MARKER_999" not in str(room.state.node_errors)
+
+
+async def test_graph_workflow_live_state_broadcasts_failed_and_skipped_nodes() -> None:
+    """WorkflowEngine._publish_live_state broadcasts failed_nodes and skipped_nodes."""
+    from vertebra.agent.workflow import RouteResult
+
+    room = LiveStateRoom(channel="live-fail-skip", state=WorkflowLiveState())
+
+    async def start_node(ctx: WorkflowContext) -> RouteResult:
+        return RouteResult(route="fail", output="go")
+
+    async def skipped_branch(ctx: WorkflowContext) -> str:
+        return "never"
+
+    async def fail_branch(ctx: WorkflowContext) -> None:
+        raise RuntimeError("boom")
+
+    n0 = FunctionNode(start_node, name="start")
+    n1 = FunctionNode(skipped_branch, name="skip_branch")
+    n2 = FunctionNode(fail_branch, name="fail_branch")
+    wf = Workflow(
+        "fail_skip_wf",
+        nodes=(n0, n1, n2),
+        edges=[
+            Edge(source="start", target="skip_branch", route="skip"),
+            Edge(source="start", target="fail_branch", route="fail"),
+        ],
+    )
+    engine = WorkflowEngine(live_room=room)
+    result = await engine.run(wf, run_id="run-fs")
+    assert result.status == "failed"
+    assert isinstance(room.state, WorkflowLiveState)
+    assert room.state.failed_nodes == ["fail_branch"]
+    assert room.state.skipped_nodes == ["skip_branch"]
+
+
+async def test_sqlspec_session_store_propagates_non_integrity_errors() -> None:
+    """SQLSpecSessionStore._write_sql_session only swallows integrity/constraint errors on insert."""
+    from vertebra.agent.agents import AgentMessage
+    from vertebra.agent.sessions.sql import SQLSpecSessionStore
+
+    select_calls = 0
+
+    class _FailingDriver:
+        async def select_one_or_none(self, sql: str, params: dict[str, Any]) -> None:
+            nonlocal select_calls
+            select_calls += 1
+
+        async def execute(self, sql: str, params: dict[str, Any]) -> Any:
+            raise RuntimeError("transient connection failure")
+
+    store = SQLSpecSessionStore(_FailingDriver())  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="transient connection failure"):
+        await store.save("alice", "s1", [AgentMessage(role="user", content="hi")])
+    assert select_calls == 1
