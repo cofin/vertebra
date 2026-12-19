@@ -1,7 +1,7 @@
 //! Shared PyO3 Tokio completion bridge and cross-extension [`ShmCapsule`] `ArrowCursor` handoff.
 //!
 //! Re-exports the canonical [`vertebra_core::py_async`] completion bridge primitives so each
-//! database extension wheel (`vertebra._vertebra`, `vertebra._bigquery`, `vertebra._spanner`, and
+//! database extension wheel (`vertebra._vertebra`, `vertebra.db.adapters.bigquery._native`, `vertebra.db.adapters.spanner._native`, and
 //! peer drivers) attaches its own extension-specific `attr_name` drainer to the Python `asyncio`
 //! event loop without `PyTypeObject` cast collisions. Extension crates import the completed
 //! awaitable from here.

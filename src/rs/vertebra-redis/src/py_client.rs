@@ -150,7 +150,7 @@ where
     not(Py_GIL_DISABLED),
     pyclass(
         name = "SyncRedisPipeline",
-        module = "vertebra._redis",
+        module = "vertebra.db.adapters.redis._native",
         frozen,
         immutable_type,
         weakref,
@@ -161,7 +161,7 @@ where
     Py_GIL_DISABLED,
     pyclass(
         name = "SyncRedisPipeline",
-        module = "vertebra._redis",
+        module = "vertebra.db.adapters.redis._native",
         frozen,
         immutable_type,
         weakref
@@ -194,7 +194,7 @@ impl SyncRedisPipeline {
     not(Py_GIL_DISABLED),
     pyclass(
         name = "AsyncRedisPipeline",
-        module = "vertebra._redis",
+        module = "vertebra.db.adapters.redis._native",
         frozen,
         immutable_type,
         weakref,
@@ -205,7 +205,7 @@ impl SyncRedisPipeline {
     Py_GIL_DISABLED,
     pyclass(
         name = "AsyncRedisPipeline",
-        module = "vertebra._redis",
+        module = "vertebra.db.adapters.redis._native",
         frozen,
         immutable_type,
         weakref
@@ -244,7 +244,7 @@ impl AsyncRedisPipeline {
     not(Py_GIL_DISABLED),
     pyclass(
         name = "SyncRedisClient",
-        module = "vertebra._redis",
+        module = "vertebra.db.adapters.redis._native",
         frozen,
         immutable_type,
         weakref,
@@ -255,7 +255,7 @@ impl AsyncRedisPipeline {
     Py_GIL_DISABLED,
     pyclass(
         name = "SyncRedisClient",
-        module = "vertebra._redis",
+        module = "vertebra.db.adapters.redis._native",
         frozen,
         immutable_type,
         weakref
@@ -763,7 +763,7 @@ impl SyncRedisClient {
     not(Py_GIL_DISABLED),
     pyclass(
         name = "AsyncRedisClient",
-        module = "vertebra._redis",
+        module = "vertebra.db.adapters.redis._native",
         frozen,
         immutable_type,
         weakref,
@@ -774,7 +774,7 @@ impl SyncRedisClient {
     Py_GIL_DISABLED,
     pyclass(
         name = "AsyncRedisClient",
-        module = "vertebra._redis",
+        module = "vertebra.db.adapters.redis._native",
         frozen,
         immutable_type,
         weakref

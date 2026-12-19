@@ -147,14 +147,14 @@ def test_normalize_arrow_schema_rejects_invalid_entries(bad_schema: Any) -> None
 
 def test_load_native_mongodb_raises_missing_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
     """load_native_mongodb raises MissingDependencyError naming vertebra-core[mongodb] when wheel is absent."""
-    monkeypatch.setitem(sys.modules, "vertebra._mongodb", None)
-    reset_dependency_cache("vertebra._mongodb")
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.mongodb._native", None)
+    reset_dependency_cache("vertebra.db.adapters.mongodb._native")
     try:
         with pytest.raises(MissingDependencyError, match=r"vertebra-core\[mongodb\]") as exc_info:
             load_native_mongodb()
         assert exc_info.value.package == "vertebra-core[mongodb]"
     finally:
-        reset_dependency_cache("vertebra._mongodb")
+        reset_dependency_cache("vertebra.db.adapters.mongodb._native")
 
 
 @pytest.mark.parametrize(

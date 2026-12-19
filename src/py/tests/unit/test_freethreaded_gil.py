@@ -15,22 +15,22 @@ from vertebra.db.driver import InterfaceError
 
 _GIL_EXEMPT_MODULES: tuple[str, ...] = (
     "vertebra._vertebra",
-    "vertebra._bundler",
-    "vertebra._storage",
-    "vertebra._mysql",
-    "vertebra._bigquery",
-    "vertebra._databricks",
-    "vertebra._db2",
-    "vertebra._mongodb",
-    "vertebra._mssql",
-    "vertebra._oracle",
-    "vertebra._postgres",
-    "vertebra._spanner",
-    "vertebra._duckdb",
-    "vertebra._sqlite",
-    "vertebra._sybase",
-    "vertebra._redis",
-    "vertebra._valkey",
+    "vertebra.build._native",
+    "vertebra.storage._native",
+    "vertebra.db.adapters.mysql._native",
+    "vertebra.db.adapters.bigquery._native",
+    "vertebra.db.adapters.databricks._native",
+    "vertebra.db.adapters.db2._native",
+    "vertebra.db.adapters.mongodb._native",
+    "vertebra.db.adapters.mssql._native",
+    "vertebra.db.adapters.oracle._native",
+    "vertebra.db.adapters.postgres._native",
+    "vertebra.db.adapters.spanner._native",
+    "vertebra.db.adapters.duckdb._native",
+    "vertebra.db.adapters.sqlite._native",
+    "vertebra.db.adapters.sybase._native",
+    "vertebra.db.adapters.redis._native",
+    "vertebra.db.adapters.valkey._native",
 )
 _VALKEY_CLASSES: tuple[str, ...] = (
     "SyncValkeyClient",
@@ -129,15 +129,21 @@ _IMMUTABLE_PYCLASSES: tuple[tuple[str, str], ...] = (
             "ArrowCursor",
         )
     ),
-    *(("vertebra._bundler", cls_name) for cls_name in ("Bundler", "BundleConfig", "SSRPool")),
+    *(("vertebra.build._native", cls_name) for cls_name in ("Bundler", "BundleConfig", "SSRPool")),
     *(
-        ("vertebra._storage", cls_name)
+        ("vertebra.storage._native", cls_name)
         for cls_name in ("SyncObjectStore", "AsyncObjectStore", "StorageBuffer", "ObjectMeta")
     ),
-    *(("vertebra._mysql", cls_name) for cls_name in ("SyncMySQLClient", "AsyncMySQLClient", "MySQLWireTestServer")),
-    *(("vertebra._bigquery", cls_name) for cls_name in ("SyncBigQueryClient", "AsyncBigQueryClient")),
     *(
-        ("vertebra._databricks", cls_name)
+        ("vertebra.db.adapters.mysql._native", cls_name)
+        for cls_name in ("SyncMySQLClient", "AsyncMySQLClient", "MySQLWireTestServer")
+    ),
+    *(
+        ("vertebra.db.adapters.bigquery._native", cls_name)
+        for cls_name in ("SyncBigQueryClient", "AsyncBigQueryClient")
+    ),
+    *(
+        ("vertebra.db.adapters.databricks._native", cls_name)
         for cls_name in (
             "SyncDatabricksClient",
             "AsyncDatabricksClient",
@@ -145,16 +151,16 @@ _IMMUTABLE_PYCLASSES: tuple[tuple[str, str], ...] = (
             "AsyncDatabricksCursor",
         )
     ),
-    *(("vertebra._db2", cls_name) for cls_name in _DB2_CLASSES),
-    *(("vertebra._mssql", cls_name) for cls_name in ("SyncMSSQLClient", "AsyncMSSQLClient")),
-    *(("vertebra._mongodb", cls_name) for cls_name in _MONGODB_CLASSES),
-    *(("vertebra._oracle", cls_name) for cls_name in _ORACLE_CLASSES),
-    *(("vertebra._postgres", cls_name) for cls_name in _POSTGRES_CLASSES),
-    *(("vertebra._spanner", cls_name) for cls_name in ("SyncSpannerClient", "AsyncSpannerClient")),
-    *(("vertebra._duckdb", cls_name) for cls_name in ("SyncDuckDBClient", "AsyncDuckDBClient")),
-    *(("vertebra._sqlite", cls_name) for cls_name in ("SyncSQLiteClient", "AsyncSQLiteClient")),
+    *(("vertebra.db.adapters.db2._native", cls_name) for cls_name in _DB2_CLASSES),
+    *(("vertebra.db.adapters.mssql._native", cls_name) for cls_name in ("SyncMSSQLClient", "AsyncMSSQLClient")),
+    *(("vertebra.db.adapters.mongodb._native", cls_name) for cls_name in _MONGODB_CLASSES),
+    *(("vertebra.db.adapters.oracle._native", cls_name) for cls_name in _ORACLE_CLASSES),
+    *(("vertebra.db.adapters.postgres._native", cls_name) for cls_name in _POSTGRES_CLASSES),
+    *(("vertebra.db.adapters.spanner._native", cls_name) for cls_name in ("SyncSpannerClient", "AsyncSpannerClient")),
+    *(("vertebra.db.adapters.duckdb._native", cls_name) for cls_name in ("SyncDuckDBClient", "AsyncDuckDBClient")),
+    *(("vertebra.db.adapters.sqlite._native", cls_name) for cls_name in ("SyncSQLiteClient", "AsyncSQLiteClient")),
     *(
-        ("vertebra._sybase", cls_name)
+        ("vertebra.db.adapters.sybase._native", cls_name)
         for cls_name in (
             "SyncSybaseClient",
             "AsyncSybaseClient",
@@ -162,8 +168,8 @@ _IMMUTABLE_PYCLASSES: tuple[tuple[str, str], ...] = (
             "AsyncSybaseCursor",
         )
     ),
-    *(("vertebra._redis", cls_name) for cls_name in _REDIS_CLASSES),
-    *(("vertebra._valkey", cls_name) for cls_name in _VALKEY_CLASSES),
+    *(("vertebra.db.adapters.redis._native", cls_name) for cls_name in _REDIS_CLASSES),
+    *(("vertebra.db.adapters.valkey._native", cls_name) for cls_name in _VALKEY_CLASSES),
 )
 
 
@@ -183,8 +189,8 @@ def test_native_modules_declare_gil_used_false(mod_name: str) -> None:
 
 
 def test_oracle_native_clients_concurrent_construction() -> None:
-    """Verify vertebra._oracle constructs clients concurrently across threads without re-enabling the GIL."""
-    oracle_mod = pytest.importorskip("vertebra._oracle")
+    """Verify vertebra.db.adapters.oracle._native constructs clients concurrently across threads without re-enabling the GIL."""
+    oracle_mod = pytest.importorskip("vertebra.db.adapters.oracle._native")
     checker = getattr(sys, "_is_gil_enabled", None)
     was_disabled = bool(checker is not None and not checker())
     barrier = threading.Barrier(8)
@@ -238,8 +244,8 @@ def test_oracle_native_clients_concurrent_construction() -> None:
 
 
 def test_postgres_native_clients_and_pools_concurrent_construction() -> None:
-    """Verify vertebra._postgres constructs clients and pools across 8 threads without enabling GIL."""
-    postgres_mod = pytest.importorskip("vertebra._postgres")
+    """Verify vertebra.db.adapters.postgres._native constructs clients and pools across 8 threads without enabling GIL."""
+    postgres_mod = pytest.importorskip("vertebra.db.adapters.postgres._native")
     checker = getattr(sys, "_is_gil_enabled", None)
     was_disabled = bool(checker is not None and not checker())
     barrier = threading.Barrier(8)
@@ -376,7 +382,7 @@ def test_headers_interned_keys_and_concurrent_thread_access() -> None:
 def test_native_pyclasses_enforce_immutable_type(mod_name: str, cls_name: str) -> None:
     """Verify each non-subclassed native PyO3 type enforces Py_TPFLAGS_IMMUTABLETYPE."""
     ext_mod = pytest.importorskip(mod_name)
-    if mod_name == "vertebra._bundler" and cls_name == "SSRPool" and not hasattr(ext_mod, cls_name):
+    if mod_name == "vertebra.build._native" and cls_name == "SSRPool" and not hasattr(ext_mod, cls_name):
         pytest.skip("Optional bundler SSRPool built without SSR feature")
     cls = getattr(ext_mod, cls_name)
     assert isinstance(cls, type)
@@ -408,7 +414,7 @@ def test_arrow_cursor_from_shm_capsule_concurrent_single_winner() -> None:
 
 
 def test_postgres_import_preserves_disabled_gil_in_child() -> None:
-    """Verify importing vertebra._postgres in an isolated free-threaded child preserves disabled GIL."""
+    """Verify importing vertebra.db.adapters.postgres._native in an isolated free-threaded child preserves disabled GIL."""
     if not bool(sysconfig.get_config_var("Py_GIL_DISABLED")):
         pytest.skip("Free-threaded CPython build required (Py_GIL_DISABLED != 1)")
 
@@ -418,7 +424,7 @@ def test_postgres_import_preserves_disabled_gil_in_child() -> None:
         "import sys\n"
         "assert hasattr(sys, '_is_gil_enabled')\n"
         "assert sys._is_gil_enabled() is False\n"
-        "import vertebra._postgres as pg\n"
+        "import vertebra.db.adapters.postgres._native as pg\n"
         "assert sys._is_gil_enabled() is False\n"
         "assert pg.FREE_THREADED is True\n"
         "assert pg.GIL_USED is False\n"

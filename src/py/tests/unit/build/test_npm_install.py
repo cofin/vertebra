@@ -75,7 +75,7 @@ def test_install_js_dependencies_zero_dep_fast_path(tmp_path: Path) -> None:
 
 def test_install_js_dependencies_native_offline_frozen_install_and_import_map_sync(tmp_path: Path) -> None:
     """Native npm install unpacks SRI-verified cached tarballs offline, updates import_map, and enforces frozen lockfiles."""
-    pytest.importorskip("vertebra._bundler")
+    pytest.importorskip("vertebra.build._native")
 
     pkg_tarball, pkg_sri = _make_npm_tarball(
         {
@@ -201,7 +201,7 @@ def test_install_js_dependencies_frontend_root_zero_dep_and_offline_frozen(tmp_p
     assert (zero_project / ".vertebra" / "import_map.json").is_file()
     assert not (zero_project / "frontend" / ".vertebra").exists()
 
-    pytest.importorskip("vertebra._bundler")
+    pytest.importorskip("vertebra.build._native")
 
     pkg_tarball, pkg_sri = _make_npm_tarball(
         {

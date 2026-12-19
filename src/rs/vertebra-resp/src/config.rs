@@ -260,7 +260,7 @@ pub async fn await_pending_python_token(mut rx: PendingPythonTokenRx) -> Result<
 #[cfg(feature = "pyo3")]
 #[pyclass(
     name = "_TokenDoneCallback",
-    module = "vertebra._valkey",
+    module = "vertebra.db.adapters.valkey._native",
     frozen,
     immutable_type
 )]
@@ -503,13 +503,13 @@ pub fn normalize_redis_url(raw: &str) -> Result<String, RespError> {
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("valkey://") || lower.starts_with("valkeys://") {
         return Err(RespError::config(
-            "Valkey URLs ('valkey://', 'valkeys://') are not supported by vertebra._redis; install and use vertebra._valkey via vertebra-core[valkey].",
+            "Valkey URLs ('valkey://', 'valkeys://') are not supported by vertebra.db.adapters.redis._native; install and use vertebra.db.adapters.valkey._native via vertebra-core[valkey].",
         ));
     }
 
     if lower.starts_with("memory://") {
         return Err(RespError::config(
-            "In-memory scheme 'memory://' is not supported by vertebra._redis.",
+            "In-memory scheme 'memory://' is not supported by vertebra.db.adapters.redis._native.",
         ));
     }
 

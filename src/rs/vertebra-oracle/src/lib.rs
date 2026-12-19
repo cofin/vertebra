@@ -1,4 +1,4 @@
-//! `vertebra-oracle` crate and `vertebra._oracle` PyO3 extension module.
+//! `vertebra-oracle` crate and `vertebra.db.adapters.oracle._native` PyO3 extension module.
 
 pub mod arrow;
 pub mod client;
@@ -1266,7 +1266,7 @@ pub fn broker_engine_capsule(py: Python<'_>) -> PyResult<Bound<'_, PyCapsule>> {
     new_broker_engine_pycapsule(py, Arc::new(OracleBrokerBackend::new()))
 }
 
-#[pymodule(gil_used = false)]
+#[pymodule(name = "_native", gil_used = false)]
 pub fn _oracle(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;

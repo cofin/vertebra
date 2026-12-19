@@ -481,10 +481,10 @@ struct PendingReplicationError {
 }
 
 /// Dedicated non-pooled asynchronous PostgreSQL logical replication stream
-/// (`vertebra._postgres.AsyncPostgresReplication`).
+/// (`vertebra.db.adapters.postgres._native.AsyncPostgresReplication`).
 #[pyclass(
     name = "AsyncPostgresReplication",
-    module = "vertebra._postgres",
+    module = "vertebra.db.adapters.postgres._native",
     frozen,
     immutable_type
 )]

@@ -397,11 +397,11 @@ async def test_live_aws_rds_iam_select_one() -> None:
         pytest.skip("Set VERTEBRA_LIVE_AWS_RDS_HOST, VERTEBRA_LIVE_AWS_RDS_USER, and AWS_REGION for live AWS RDS test")
 
     if isinstance(config, PostgreSQLConfig):
-        ensure_module("vertebra._postgres", package="vertebra-core[postgres]", extra="postgres")
+        ensure_module("vertebra.db.adapters.postgres._native", package="vertebra-core[postgres]", extra="postgres")
         async with AsyncPostgreSQLDriver(config) as driver:
             assert await driver.select_value("SELECT 1") == 1
     else:
-        ensure_module("vertebra._mysql", package="vertebra-core[mysql]", extra="mysql")
+        ensure_module("vertebra.db.adapters.mysql._native", package="vertebra-core[mysql]", extra="mysql")
         async with AsyncMySQLDriver(config) as driver:
             assert await driver.select_value("SELECT 1") == 1
 
@@ -413,7 +413,7 @@ async def test_live_aws_dsql_iam_select_one() -> None:
     if config is None:
         pytest.skip("Set VERTEBRA_LIVE_AWS_DSQL_HOST and AWS_REGION for live AWS Aurora DSQL test")
 
-    ensure_module("vertebra._postgres", package="vertebra-core[postgres]", extra="postgres")
+    ensure_module("vertebra.db.adapters.postgres._native", package="vertebra-core[postgres]", extra="postgres")
     async with AsyncPostgreSQLDriver(config) as driver:
         assert await driver.select_value("SELECT 1") == 1
 
@@ -428,15 +428,15 @@ async def test_live_azure_entra_and_mssql_fedauth_select_one(engine: str) -> Non
 
     cfg = configs[engine]
     if isinstance(cfg, PostgreSQLConfig):
-        ensure_module("vertebra._postgres", package="vertebra-core[postgres]", extra="postgres")
+        ensure_module("vertebra.db.adapters.postgres._native", package="vertebra-core[postgres]", extra="postgres")
         async with AsyncPostgreSQLDriver(cfg) as driver:
             assert await driver.select_value("SELECT 1") == 1
     elif isinstance(cfg, MySQLConfig):
-        ensure_module("vertebra._mysql", package="vertebra-core[mysql]", extra="mysql")
+        ensure_module("vertebra.db.adapters.mysql._native", package="vertebra-core[mysql]", extra="mysql")
         async with AsyncMySQLDriver(cfg) as driver:
             assert await driver.select_value("SELECT 1") == 1
     else:
-        ensure_module("vertebra._mssql", package="vertebra-core[mssql]", extra="mssql")
+        ensure_module("vertebra.db.adapters.mssql._native", package="vertebra-core[mssql]", extra="mssql")
         async with AsyncMSSQLDriver(cfg) as driver:
             assert await driver.select_value("SELECT 1") == 1
 
@@ -451,6 +451,6 @@ async def test_live_mssql_named_instance_browser_resolution_select_one() -> None
             "VERTEBRA_LIVE_MSSQL_INSTANCE) for live MSSQL named-instance test"
         )
 
-    ensure_module("vertebra._mssql", package="vertebra-core[mssql]", extra="mssql")
+    ensure_module("vertebra.db.adapters.mssql._native", package="vertebra-core[mssql]", extra="mssql")
     async with AsyncMSSQLDriver(config) as driver:
         assert await driver.select_value("SELECT 1") == 1

@@ -56,7 +56,7 @@ class _SqlAdapterSpec(msgspec.Struct, frozen=True, gc=False):
 
 _SQLITE_SPEC = _SqlAdapterSpec(
     dialect="sqlite",
-    native_module="vertebra._sqlite",
+    native_module="vertebra.db.adapters.sqlite._native",
     package="vertebra-core[sqlite]",
     extra="sqlite",
     adapter_module="vertebra.db.adapters.sqlite",
@@ -66,7 +66,7 @@ _SQLITE_SPEC = _SqlAdapterSpec(
 )
 _POSTGRES_SPEC = _SqlAdapterSpec(
     dialect="postgres",
-    native_module="vertebra._postgres",
+    native_module="vertebra.db.adapters.postgres._native",
     package="vertebra-core[postgres]",
     extra="postgres",
     adapter_module="vertebra.db.adapters.postgres",
@@ -76,7 +76,7 @@ _POSTGRES_SPEC = _SqlAdapterSpec(
 )
 _MYSQL_SPEC = _SqlAdapterSpec(
     dialect="mysql",
-    native_module="vertebra._mysql",
+    native_module="vertebra.db.adapters.mysql._native",
     package="vertebra-core[mysql]",
     extra="mysql",
     adapter_module="vertebra.db.adapters.mysql",
@@ -86,7 +86,7 @@ _MYSQL_SPEC = _SqlAdapterSpec(
 )
 _MSSQL_SPEC = _SqlAdapterSpec(
     dialect="mssql",
-    native_module="vertebra._mssql",
+    native_module="vertebra.db.adapters.mssql._native",
     package="vertebra-core[mssql]",
     extra="mssql",
     adapter_module="vertebra.db.adapters.mssql",
@@ -96,7 +96,7 @@ _MSSQL_SPEC = _SqlAdapterSpec(
 )
 _ORACLE_SPEC = _SqlAdapterSpec(
     dialect="oracle",
-    native_module="vertebra._oracle",
+    native_module="vertebra.db.adapters.oracle._native",
     package="vertebra-core[oracle]",
     extra="oracle",
     adapter_module="vertebra.db.adapters.oracle",
@@ -106,7 +106,7 @@ _ORACLE_SPEC = _SqlAdapterSpec(
 )
 _DUCKDB_SPEC = _SqlAdapterSpec(
     dialect="duckdb",
-    native_module="vertebra._duckdb",
+    native_module="vertebra.db.adapters.duckdb._native",
     package="vertebra-core[duckdb]",
     extra="duckdb",
     adapter_module="vertebra.db.adapters.duckdb",

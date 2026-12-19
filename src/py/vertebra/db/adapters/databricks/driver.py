@@ -467,7 +467,7 @@ class SyncDatabricksClientProtocol(Protocol):
 
 
 class SyncDatabricksDriver(_DatabricksDriverBase, SyncDatabaseDriver[DatabricksConfig]):
-    """Synchronous pure-Rust Databricks SQL driver backed by ``vertebra._databricks``."""
+    """Synchronous pure-Rust Databricks SQL driver backed by ``vertebra.db.adapters.databricks._native``."""
 
     __slots__ = ("_client",)
 
@@ -980,7 +980,7 @@ class AsyncDatabricksClientProtocol(Protocol):
 
 
 class AsyncDatabricksDriver(_DatabricksDriverBase, AsyncDatabaseDriver[DatabricksConfig]):
-    """Asynchronous pure-Rust Databricks SQL driver backed by ``vertebra._databricks``."""
+    """Asynchronous pure-Rust Databricks SQL driver backed by ``vertebra.db.adapters.databricks._native``."""
 
     __slots__ = ("_client",)
 

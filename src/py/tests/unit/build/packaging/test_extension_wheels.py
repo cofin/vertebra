@@ -71,72 +71,61 @@ def test_pyproject_sqlalchemy_dialect_entry_points_resolve(engine: str, suffix: 
 
 
 @pytest.mark.parametrize(
-    ("pkg_slug", "expected_module"),
+    ("pkg_slug", "expected_module", "expected_stub"),
     [
-        ("bigquery", "vertebra._bigquery"),
-        ("bundler", "vertebra._bundler"),
-        ("databricks", "vertebra._databricks"),
-        ("db2", "vertebra._db2"),
-        ("duckdb", "vertebra._duckdb"),
-        ("mongodb", "vertebra._mongodb"),
-        ("mssql", "vertebra._mssql"),
-        ("mysql", "vertebra._mysql"),
-        ("oracle", "vertebra._oracle"),
-        ("postgres", "vertebra._postgres"),
-        ("redis", "vertebra._redis"),
-        ("spanner", "vertebra._spanner"),
-        ("sqlite", "vertebra._sqlite"),
-        ("storage", "vertebra._storage"),
-        ("sybase", "vertebra._sybase"),
-        ("valkey", "vertebra._valkey"),
+        ("bigquery", "vertebra.db.adapters.bigquery._native", "vertebra/db/adapters/bigquery/_native.pyi"),
+        ("bundler", "vertebra.build._native", "vertebra/build/_native.pyi"),
+        ("databricks", "vertebra.db.adapters.databricks._native", "vertebra/db/adapters/databricks/_native.pyi"),
+        ("db2", "vertebra.db.adapters.db2._native", "vertebra/db/adapters/db2/_native.pyi"),
+        ("duckdb", "vertebra.db.adapters.duckdb._native", "vertebra/db/adapters/duckdb/_native.pyi"),
+        ("mongodb", "vertebra.db.adapters.mongodb._native", "vertebra/db/adapters/mongodb/_native.pyi"),
+        ("mssql", "vertebra.db.adapters.mssql._native", "vertebra/db/adapters/mssql/_native.pyi"),
+        ("mysql", "vertebra.db.adapters.mysql._native", "vertebra/db/adapters/mysql/_native.pyi"),
+        ("oracle", "vertebra.db.adapters.oracle._native", "vertebra/db/adapters/oracle/_native.pyi"),
+        ("postgres", "vertebra.db.adapters.postgres._native", "vertebra/db/adapters/postgres/_native.pyi"),
+        ("redis", "vertebra.db.adapters.redis._native", "vertebra/db/adapters/redis/_native.pyi"),
+        ("spanner", "vertebra.db.adapters.spanner._native", "vertebra/db/adapters/spanner/_native.pyi"),
+        ("sqlite", "vertebra.db.adapters.sqlite._native", "vertebra/db/adapters/sqlite/_native.pyi"),
+        ("storage", "vertebra.storage._native", "vertebra/storage/_native.pyi"),
+        ("sybase", "vertebra.db.adapters.sybase._native", "vertebra/db/adapters/sybase/_native.pyi"),
+        ("valkey", "vertebra.db.adapters.valkey._native", "vertebra/db/adapters/valkey/_native.pyi"),
     ],
 )
 def test_optional_extension_pyproject_isolation_and_bundler_extra(
     pkg_slug: str,
     expected_module: str,
+    expected_stub: str,
 ) -> None:
-    """Verify optional extension manifests isolate src/py/vertebra and exclude sibling stubs."""
+    """Verify optional extension manifests isolate src/py/vertebra and ship only their own relocated stub."""
     repo_root = _REPO_ROOT
     ext_toml = tomllib.loads(
         (repo_root / "src" / "rs" / f"vertebra-{pkg_slug}" / "pyproject.toml").read_text(encoding="utf-8")
     )
+    assert ext_toml["build-system"]["requires"] == ["maturin>=1.12,<2"]
     project = ext_toml["project"]
     assert project["name"] == f"vertebra-{pkg_slug}"
     assert project["description"]
-    assert project["license"] == {"text": "MIT"}
+    assert project["license"] == "MIT"
+    assert project["authors"] == [{"name": "Vertebra Contributors"}]
+    assert "Programming Language :: Python :: Free Threading :: 3 - Stable" in project["classifiers"]
+    assert not any(c.startswith("License ::") for c in project["classifiers"])
     maturin_cfg = ext_toml["tool"]["maturin"]
     assert maturin_cfg["python-source"] == "../../py"
+    assert maturin_cfg["python-packages"] == []
     assert maturin_cfg["module-name"] == expected_module
-    other_stubs = [
-        f"**/py/vertebra/_{other}.pyi"
-        for other in (
-            "bigquery",
-            "bundler",
-            "databricks",
-            "db2",
-            "duckdb",
-            "mongodb",
-            "mssql",
-            "mysql",
-            "oracle",
-            "postgres",
-            "redis",
-            "spanner",
-            "sqlite",
-            "storage",
-            "sybase",
-            "valkey",
-            "vertebra",
-        )
-        if other != pkg_slug
-    ]
-    expected_prefix = [
+    assert maturin_cfg["include"] == [{"path": expected_stub, "format": ["sdist", "wheel"]}]
+    excludes = maturin_cfg["exclude"]
+    for required_exclude in (
         "**/py/vertebra/**/*.py",
         "**/py/vertebra/**/*.so",
+        "**/py/vertebra/**/*.pyd",
+        "**/py/vertebra/**/*.dylib",
         "**/py/vertebra/py.typed",
-    ]
-    assert maturin_cfg["exclude"] == [*expected_prefix, *other_stubs]
-    assert all(not pattern.startswith("!") for pattern in maturin_cfg["exclude"])
+        "**/py/vertebra/_vertebra.pyi",
+    ):
+        assert required_exclude in excludes
+    assert all(not pattern.startswith("!") for pattern in excludes)
+    assert (repo_root / "src" / "py" / expected_stub).is_file()
 
 
 def test_build_rs_and_maturin_wheel_include_for_relocatable_server() -> None:

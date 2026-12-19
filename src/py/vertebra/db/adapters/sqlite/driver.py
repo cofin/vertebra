@@ -1,4 +1,4 @@
-"""Synchronous and asynchronous SQLite WAL drivers backed by `vertebra._sqlite`."""
+"""Synchronous and asynchronous SQLite WAL drivers backed by `vertebra.db.adapters.sqlite._native`."""
 
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
@@ -26,7 +26,7 @@ from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import quote_dialect_identifier, validate_identifier
 
 if TYPE_CHECKING:
-    from vertebra._sqlite import (
+    from vertebra.db.adapters.sqlite._native import (
         AsyncSQLiteClient,
         AsyncSQLiteCursor,
         SyncSQLiteClient,
@@ -121,9 +121,9 @@ class _SQLiteDriverBase[ClientT: _SQLiteClientShape](CommonDriverMixin[SQLiteCon
 
     @staticmethod
     def _load_native_module() -> Any:
-        """Import the native `vertebra._sqlite` extension module."""
+        """Import the native `vertebra.db.adapters.sqlite._native` extension module."""
         return ensure_module(
-            "vertebra._sqlite",
+            "vertebra.db.adapters.sqlite._native",
             package="vertebra-core[sqlite]",
             extra="sqlite",
         )
@@ -143,7 +143,7 @@ def _raise_closed(*args: Any, **kwargs: Any) -> NoReturn:
 
 
 class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver[SQLiteConfig]):
-    """Synchronous SQLite WAL driver backed by native `vertebra._sqlite.SyncSQLiteClient`."""
+    """Synchronous SQLite WAL driver backed by native `vertebra.db.adapters.sqlite._native.SyncSQLiteClient`."""
 
     if TYPE_CHECKING:
         __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_value", "_run_dml")
@@ -500,7 +500,7 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
 
 
 class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDriver[SQLiteConfig]):
-    """Asynchronous SQLite WAL driver backed by native `vertebra._sqlite.AsyncSQLiteClient`."""
+    """Asynchronous SQLite WAL driver backed by native `vertebra.db.adapters.sqlite._native.AsyncSQLiteClient`."""
 
     __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_value", "_run_dml")
 

@@ -1,4 +1,4 @@
-//! Python exception mapping for `vertebra._spanner`.
+//! Python exception mapping for `vertebra.db.adapters.spanner._native`.
 //!
 //! Resolves `GoogleCloudAuthError`, `SpannerError`, and `SpannerAbortedError` via
 //! `vertebra_db::py_errors` so Python callers catch the exact shared exception hierarchy.

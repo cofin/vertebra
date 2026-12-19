@@ -13,13 +13,13 @@ from tests.unit.db.adapters.oracle._doubles import (
     _StubAsyncOracleClient,
     _StubSyncOracleClient,
 )
-from vertebra import _oracle
 from vertebra._vertebra import VectorBatchView, VectorView
 from vertebra.db.adapters.oracle import (
     AsyncOracleDriver,
     OracleEmbeddingPushdown,
     SyncOracleDriver,
 )
+from vertebra.db.adapters.oracle import _native as _oracle
 from vertebra.db.adapters.oracle.config import (
     OracleConfig,
     OracleDriverFeatures,

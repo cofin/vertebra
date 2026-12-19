@@ -666,7 +666,12 @@ async fn run_mysql_executemany(
 }
 
 /// Synchronous PEP 249 cursor backed by [`MySQLClientCore`].
-#[pyclass(module = "vertebra._mysql", frozen, immutable_type, weakref)]
+#[pyclass(
+    module = "vertebra.db.adapters.mysql._native",
+    frozen,
+    immutable_type,
+    weakref
+)]
 pub struct SyncMySQLCursor {
     core: MySQLCursorCore,
     execute_lock: Mutex<()>,
@@ -821,7 +826,12 @@ impl SyncMySQLCursor {
 }
 
 /// Asynchronous PEP 249 cursor backed by [`MySQLClientCore`] and `vertebra_db::py_async`.
-#[pyclass(module = "vertebra._mysql", frozen, immutable_type, weakref)]
+#[pyclass(
+    module = "vertebra.db.adapters.mysql._native",
+    frozen,
+    immutable_type,
+    weakref
+)]
 pub struct AsyncMySQLCursor {
     core: MySQLCursorCore,
     executing: Arc<AtomicBool>,
@@ -995,7 +1005,7 @@ impl AsyncMySQLCursor {
     }
 }
 
-/// Register cursor classes and `compile_binds` on the `vertebra._mysql` module.
+/// Register cursor classes and `compile_binds` on the `vertebra.db.adapters.mysql._native` module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SyncMySQLCursor>()?;
     m.add_class::<AsyncMySQLCursor>()?;

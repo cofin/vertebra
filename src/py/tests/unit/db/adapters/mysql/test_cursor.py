@@ -9,14 +9,6 @@ import msgspec
 import pytest
 
 from tests.unit.db._doubles import settle
-from vertebra._mysql import (
-    AsyncMySQLClient,
-    AsyncMySQLCursor,
-    MySQLWireTestServer,
-    SyncMySQLClient,
-    SyncMySQLCursor,
-    compile_binds,
-)
 from vertebra.db import (
     ConnectionFailure,
     IntegrityError,
@@ -27,6 +19,14 @@ from vertebra.db.adapters.mysql import (
     AsyncMySQLDriver,
     MySQLConfig,
     SyncMySQLDriver,
+)
+from vertebra.db.adapters.mysql._native import (
+    AsyncMySQLClient,
+    AsyncMySQLCursor,
+    MySQLWireTestServer,
+    SyncMySQLClient,
+    SyncMySQLCursor,
+    compile_binds,
 )
 
 

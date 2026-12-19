@@ -37,7 +37,6 @@ from tests.unit.extensions.sqlspec._doubles import (
     RecordingSyncCursor,
 )
 from tests.unit.extensions.sqlspec.adapters._doubles import StoreFakeSpannerClient
-from vertebra._spanner import SyncSpannerCursor
 from vertebra._vertebra import SpannerError
 from vertebra.db.adapters.spanner import (
     AsyncSpannerDriver,
@@ -47,6 +46,7 @@ from vertebra.db.adapters.spanner import (
     StalenessBound,
     SyncSpannerDriver,
 )
+from vertebra.db.adapters.spanner._native import SyncSpannerCursor
 from vertebra.db.adapters.spanner.farmhash import farm_fingerprint64
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.dbapi import connect

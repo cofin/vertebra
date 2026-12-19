@@ -37,4 +37,4 @@ When a request batch arrives in a Python worker:
 ## Database Pools & Object Storage
 
 - **`vertebra-db`**: Implements Rust connection pools, prepared statement caches, cross-worker connection leases, Apache Arrow shared-memory cursors, and Cloud SQL (`:3307`) and AlloyDB (`:5433`) dialers exposed via `vertebra._vertebra`.
-- **`vertebra-storage`**: Compiles to `vertebra._storage`, wrapping the Rust `object_store` crate with zero-copy buffer views, random-access readers for PyArrow and Parquet, and presigned URL support for S3, GCS, Azure, R2, OCI, and HMAC schemes.
+- **`vertebra-storage`**: Compiles to `vertebra.storage._native`, wrapping the Rust `object_store` crate with zero-copy buffer views, random-access readers for PyArrow and Parquet, and presigned URL support for S3, GCS, Azure, R2, OCI, and HMAC schemes.

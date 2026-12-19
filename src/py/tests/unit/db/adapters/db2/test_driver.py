@@ -803,8 +803,8 @@ async def test_driver_cancel_without_interrupt_token_raises_not_supported(mode: 
 
 
 def test_sync_extension_gil_used_false_across_threads() -> None:
-    """Compiled ``vertebra._db2`` advertises ``GIL_USED is False`` across concurrent worker threads."""
-    db2_mod = pytest.importorskip("vertebra._db2")
+    """Compiled ``vertebra.db.adapters.db2._native`` advertises ``GIL_USED is False`` across concurrent worker threads."""
+    db2_mod = pytest.importorskip("vertebra.db.adapters.db2._native")
     assert db2_mod.GIL_USED is False
 
     barrier = threading.Barrier(4)
@@ -848,7 +848,7 @@ async def test_load_from_arrow_uses_unquoted_db2_identifiers(mode: _Mode) -> Non
 
 def test_native_enable_lowercase_column_names_property() -> None:
     """Native ``SyncDB2Client`` and ``AsyncDB2Client`` expose ``enable_lowercase_column_names``."""
-    db2_mod = pytest.importorskip("vertebra._db2")
+    db2_mod = pytest.importorskip("vertebra.db.adapters.db2._native")
     sync_default = db2_mod.SyncDB2Client("db2://db2inst1:secret@127.0.0.1:50000/testdb")
     assert sync_default.enable_lowercase_column_names is True
     async_disabled = db2_mod.AsyncDB2Client(

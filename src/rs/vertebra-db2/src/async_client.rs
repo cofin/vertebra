@@ -1,5 +1,5 @@
 //! Asynchronous PyO3 `AsyncDB2Client`, `AsyncDB2LobReader`, and `AsyncDB2ArrowStream` wired to
-//! the `vertebra._db2` completion drainer with non-blocking DRDA interrupt cancellation.
+//! the `vertebra.db.adapters.db2._native` completion drainer with non-blocking DRDA interrupt cancellation.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,8 +28,8 @@ struct AsyncLobInner {
     owner: Option<Arc<Db2ClientCore>>,
 }
 
-/// Asynchronous progressive LOB chunk reader (`vertebra._db2.AsyncDB2LobReader`).
-#[pyclass(module = "vertebra._db2", frozen, immutable_type)]
+/// Asynchronous progressive LOB chunk reader (`vertebra.db.adapters.db2._native.AsyncDB2LobReader`).
+#[pyclass(module = "vertebra.db.adapters.db2._native", frozen, immutable_type)]
 pub struct AsyncDB2LobReader {
     is_binary: bool,
     total_length: u64,
@@ -320,8 +320,8 @@ struct AsyncArrowInner {
     owner: Option<Arc<Db2ClientCore>>,
 }
 
-/// Lazy asynchronous Arrow IPC batch stream (`vertebra._db2.AsyncDB2ArrowStream`).
-#[pyclass(module = "vertebra._db2", frozen, immutable_type)]
+/// Lazy asynchronous Arrow IPC batch stream (`vertebra.db.adapters.db2._native.AsyncDB2ArrowStream`).
+#[pyclass(module = "vertebra.db.adapters.db2._native", frozen, immutable_type)]
 pub struct AsyncDB2ArrowStream {
     closed: Arc<AtomicBool>,
     state: Arc<tokio::sync::Mutex<AsyncArrowInner>>,
@@ -484,8 +484,8 @@ impl AsyncDB2ArrowStream {
     }
 }
 
-/// Asynchronous pure-Rust IBM Db2 LUW (DRDA) client (`vertebra._db2.AsyncDB2Client`).
-#[pyclass(module = "vertebra._db2", frozen, immutable_type)]
+/// Asynchronous pure-Rust IBM Db2 LUW (DRDA) client (`vertebra.db.adapters.db2._native.AsyncDB2Client`).
+#[pyclass(module = "vertebra.db.adapters.db2._native", frozen, immutable_type)]
 pub struct AsyncDB2Client {
     core: Arc<Db2ClientCore>,
 }

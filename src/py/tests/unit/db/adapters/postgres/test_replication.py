@@ -13,17 +13,17 @@ from typing import Any, cast
 import pytest
 
 from tests.unit.db.adapters.postgres._doubles.notification_harness import _DrainerController
-from vertebra._postgres import (
-    AsyncPostgresClient,
-    AsyncPostgresPool,
-    AsyncPostgresReplication,
-)
 from vertebra.db import (
     DataError,
     InterfaceError,
     NotSupportedError,
     OperationalError,
     ProgrammingError,
+)
+from vertebra.db.adapters.postgres._native import (
+    AsyncPostgresClient,
+    AsyncPostgresPool,
+    AsyncPostgresReplication,
 )
 from vertebra.db.adapters.postgres.change_stream import (
     AsyncPostgresChangeStreamSource,

@@ -12,7 +12,6 @@ import pytest
 
 import vertebra.db.dbapi as dbapi_pkg
 from tests.unit.db._doubles import settle
-from vertebra._sqlite import AsyncSQLiteClient, SyncSQLiteClient
 from vertebra._vertebra import (
     DatabaseError,
     IntegrityError,
@@ -22,6 +21,7 @@ from vertebra._vertebra import (
     ReadyAwaitable,
 )
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
+from vertebra.db.adapters.sqlite._native import AsyncSQLiteClient, SyncSQLiteClient
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])

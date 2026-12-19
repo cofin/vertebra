@@ -1,4 +1,4 @@
-"""Type stubs for the vertebra._bundler native extension module."""
+"""Type stubs for the vertebra.build._native native extension module."""
 
 from types import TracebackType
 from typing import Self, final

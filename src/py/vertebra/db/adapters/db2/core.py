@@ -7,7 +7,7 @@ from vertebra.db.driver._common import DB2_DIALECT_TAG, normalize_tls_profile
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from vertebra._db2 import AsyncDB2Client, AsyncDB2Pool, SyncDB2Client, SyncDB2Pool
+    from vertebra.db.adapters.db2._native import AsyncDB2Client, AsyncDB2Pool, SyncDB2Client, SyncDB2Pool
     from vertebra.db.adapters.db2.config import DB2Config
 
 __all__ = (
@@ -17,13 +17,13 @@ __all__ = (
 
 
 class DB2Core:
-    """Option normalization and native ``vertebra._db2`` client and pool factories."""
+    """Option normalization and native ``vertebra.db.adapters.db2._native`` client and pool factories."""
 
     @staticmethod
     def require_native_module() -> Any:
-        """Import and return ``vertebra._db2``, raising ``MissingDependencyError`` when absent."""
+        """Import and return ``vertebra.db.adapters.db2._native``, raising ``MissingDependencyError`` when absent."""
         return ensure_module(
-            "vertebra._db2",
+            "vertebra.db.adapters.db2._native",
             package="vertebra-core[db2]",
             install_package="vertebra-core[db2]",
             extra="db2",
@@ -46,7 +46,7 @@ class DB2Core:
 
     @classmethod
     def build_rust_kwargs(cls, config: "DB2Config") -> dict[str, Any]:
-        """Map ``DB2Config`` fields to native ``vertebra._db2`` constructor keyword arguments."""
+        """Map ``DB2Config`` fields to native ``vertebra.db.adapters.db2._native`` constructor keyword arguments."""
         normalized_security = cls.normalize_security_option(config.security)
         uses_token_auth = (
             config.krb_token is not None
@@ -91,28 +91,28 @@ class DB2Core:
 
     @classmethod
     def create_sync_rust_client(cls, config: "DB2Config") -> "SyncDB2Client":
-        """Instantiate a native ``vertebra._db2.SyncDB2Client`` from ``config``."""
+        """Instantiate a native ``vertebra.db.adapters.db2._native.SyncDB2Client`` from ``config``."""
         mod = cls.require_native_module()
         client: SyncDB2Client = mod.SyncDB2Client(**cls.build_rust_kwargs(config))
         return client
 
     @classmethod
     def create_async_rust_client(cls, config: "DB2Config") -> "AsyncDB2Client":
-        """Instantiate a native ``vertebra._db2.AsyncDB2Client`` from ``config``."""
+        """Instantiate a native ``vertebra.db.adapters.db2._native.AsyncDB2Client`` from ``config``."""
         mod = cls.require_native_module()
         client: AsyncDB2Client = mod.AsyncDB2Client(**cls.build_rust_kwargs(config))
         return client
 
     @classmethod
     def create_sync_rust_pool(cls, config: "DB2Config") -> "SyncDB2Pool":
-        """Instantiate a native ``vertebra._db2.SyncDB2Pool`` from ``config``."""
+        """Instantiate a native ``vertebra.db.adapters.db2._native.SyncDB2Pool`` from ``config``."""
         mod = cls.require_native_module()
         pool: SyncDB2Pool = mod.SyncDB2Pool(**cls.build_rust_kwargs(config))
         return pool
 
     @classmethod
     def create_async_rust_pool(cls, config: "DB2Config") -> "AsyncDB2Pool":
-        """Instantiate a native ``vertebra._db2.AsyncDB2Pool`` from ``config``."""
+        """Instantiate a native ``vertebra.db.adapters.db2._native.AsyncDB2Pool`` from ``config``."""
         mod = cls.require_native_module()
         pool: AsyncDB2Pool = mod.AsyncDB2Pool(**cls.build_rust_kwargs(config))
         return pool

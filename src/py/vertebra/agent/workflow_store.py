@@ -20,7 +20,7 @@ from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from vertebra._sqlite import AsyncSQLiteClient
+    from vertebra.db.adapters.sqlite._native import AsyncSQLiteClient
 
 __all__ = (
     "CacheWorkflowCheckpointStore",
@@ -402,7 +402,9 @@ class SQLiteWorkflowCheckpointStore:
             if self._closed:
                 raise RuntimeError("Workflow checkpoint store is closed")
             if self._client is None:
-                native = ensure_module("vertebra._sqlite", package="vertebra-core[sqlite]", extra="sqlite")
+                native = ensure_module(
+                    "vertebra.db.adapters.sqlite._native", package="vertebra-core[sqlite]", extra="sqlite"
+                )
                 self._client = cast(
                     "AsyncSQLiteClient",
                     native.AsyncSQLiteClient(

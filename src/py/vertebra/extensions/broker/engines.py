@@ -12,14 +12,14 @@ class BrokerEngineDiscovery:
     """Discover optional native database extensions and register their C-ABI capsules."""
 
     ENGINE_MODULES: Final[tuple[str, ...]] = (
-        "vertebra._postgres",
-        "vertebra._mysql",
-        "vertebra._oracle",
-        "vertebra._mssql",
-        "vertebra._duckdb",
-        "vertebra._sqlite",
-        "vertebra._db2",
-        "vertebra._sybase",
+        "vertebra.db.adapters.postgres._native",
+        "vertebra.db.adapters.mysql._native",
+        "vertebra.db.adapters.oracle._native",
+        "vertebra.db.adapters.mssql._native",
+        "vertebra.db.adapters.duckdb._native",
+        "vertebra.db.adapters.sqlite._native",
+        "vertebra.db.adapters.db2._native",
+        "vertebra.db.adapters.sybase._native",
     )
 
     @classmethod

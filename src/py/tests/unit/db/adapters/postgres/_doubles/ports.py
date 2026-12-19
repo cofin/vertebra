@@ -1,4 +1,4 @@
-"""Protocol-faithful in-memory native PostgreSQL test doubles matching ``vertebra._postgres``."""
+"""Protocol-faithful in-memory native PostgreSQL test doubles matching ``vertebra.db.adapters.postgres._native``."""
 
 import asyncio
 import contextlib

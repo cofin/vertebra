@@ -72,17 +72,22 @@ def discover_extension_manifests(rs_workspace: Path = _RS_WORKSPACE) -> tuple[Pa
     optional = sorted(
         pyproject.parent / "Cargo.toml"
         for pyproject in rs_workspace.glob("vertebra-*/pyproject.toml")
-        if (pyproject.parent / "Cargo.toml").is_file()
+        if pyproject.parent.name != "vertebra-http" and (pyproject.parent / "Cargo.toml").is_file()
     )
     return (rs_workspace / "vertebra-py" / "Cargo.toml", *optional)
 
 
 def extension_module_name(manifest_path: Path) -> str:
-    """Return the importable Python module for a PyO3 crate (`vertebra-duckdb` -> `vertebra._duckdb`)."""
+    """Return the importable Python module for a PyO3 crate (`vertebra-duckdb` -> `vertebra.db.adapters.duckdb._native`)."""
     crate_dir = manifest_path.parent.name
     if crate_dir == "vertebra-py":
         return "vertebra._vertebra"
-    return f"vertebra._{crate_dir.removeprefix('vertebra-')}"
+    slug = crate_dir.removeprefix("vertebra-")
+    if slug == "bundler":
+        return "vertebra.build._native"
+    if slug == "storage":
+        return "vertebra.storage._native"
+    return f"vertebra.db.adapters.{slug}._native"
 
 
 EXTENSION_MANIFESTS: tuple[Path, ...] = discover_extension_manifests()

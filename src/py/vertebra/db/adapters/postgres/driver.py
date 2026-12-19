@@ -1,4 +1,4 @@
-"""Synchronous and asynchronous PostgreSQL drivers backed by ``vertebra._postgres``."""
+"""Synchronous and asynchronous PostgreSQL drivers backed by ``vertebra.db.adapters.postgres._native``."""
 
 import asyncio
 import contextlib
@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     from collections.abc import Buffer
     from types import TracebackType
 
-    from vertebra._postgres import (
+    from vertebra.db.adapters.postgres._native import (
         AsyncPostgresArrowStream,
         AsyncPostgresClient,
         AsyncPostgresCopyIn,
@@ -215,7 +215,7 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
     def _native_cursor_if_available(self) -> Any | None:
         """Return a native cursor from an already-bound session or pool without opening network connections."""
         target: Any = self._tx_conn or self._tenant_conn or self._pool
-        if target is None or type(target).__module__ != "vertebra._postgres":
+        if target is None or type(target).__module__ != "vertebra.db.adapters.postgres._native":
             return None
         return target.cursor()
 

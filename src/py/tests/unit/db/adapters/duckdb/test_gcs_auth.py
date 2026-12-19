@@ -22,7 +22,7 @@ from vertebra.storage import (
 )
 from vertebra.typing import ImproperConfigurationError
 
-_DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
+_DUCKDB_SKIP_REASON = "vertebra.db.adapters.duckdb._native native extension is not built"
 
 
 def test_duckdb_multi_session_token_generation_secret_rotation(
@@ -30,7 +30,7 @@ def test_duckdb_multi_session_token_generation_secret_rotation(
     tmp_path: Path,
 ) -> None:
     """Verify DuckDB sessions keep an applied secret while it is current and rotate it on the next query after the provider asks for a refresh."""
-    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
     adc_path = tmp_path / "adc.json"
     adc_path.write_text(
         json.dumps(
@@ -96,7 +96,7 @@ async def test_async_duckdb_driver_token_generation_rotation(
     tmp_path: Path,
 ) -> None:
     """Verify AsyncDuckDBDriver keeps a current secret across queries and rotates it on the next query or refresh_secrets for sync and async providers."""
-    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
     adc_path = tmp_path / "adc.json"
     adc_path.write_text(
         json.dumps(
@@ -201,7 +201,7 @@ async def test_gcs_bearer_secret_provider_from_config_error_and_sync_driver_reje
         with pytest.raises(GoogleCloudAuthError):
             await provider()
 
-        if pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON):
+        if pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON):
             with pytest.raises(ImproperConfigurationError, match="requires a synchronous"):
                 SyncDuckDBDriver(
                     DuckDBConfig(
@@ -234,7 +234,7 @@ async def test_duckdb_driver_401_and_403_invalidates_gcs_bearer_secret_providers
     failures_before_success: int,
 ) -> None:
     """Verify 401/403 invalidates the secret, recovers on a single transient retry, and raises on persistent failure."""
-    native_duckdb = pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    native_duckdb = pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
     adc_path = tmp_path / "adc_401.json"
     adc_path.write_text(
         json.dumps(

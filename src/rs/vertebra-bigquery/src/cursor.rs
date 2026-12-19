@@ -525,7 +525,7 @@ impl BigQueryCursorCore {
 /// Synchronous PEP 249 cursor backed by a Google Cloud BigQuery client.
 #[pyclass(
     name = "SyncBigQueryCursor",
-    module = "vertebra._bigquery",
+    module = "vertebra.db.adapters.bigquery._native",
     frozen,
     immutable_type,
     weakref
@@ -675,7 +675,7 @@ impl SyncBigQueryCursor {
 /// Asynchronous PEP 249 cursor backed by a Google Cloud BigQuery client.
 #[pyclass(
     name = "AsyncBigQueryCursor",
-    module = "vertebra._bigquery",
+    module = "vertebra.db.adapters.bigquery._native",
     frozen,
     immutable_type,
     weakref
@@ -848,7 +848,7 @@ impl AsyncBigQueryCursor {
     }
 }
 
-/// Register BigQuery cursor classes on `vertebra._bigquery`.
+/// Register BigQuery cursor classes on `vertebra.db.adapters.bigquery._native`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SyncBigQueryCursor>()?;
     m.add_class::<AsyncBigQueryCursor>()?;

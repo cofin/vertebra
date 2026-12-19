@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 import pyarrow as pa
 import pytest
 
-import vertebra._postgres as native_pg
+import vertebra.db.adapters.postgres._native as native_pg
 from tests.unit.db.adapters.postgres._doubles.data_peers import (
     _INT4_OID,
     _PGCOPY_HEADER,
@@ -31,7 +31,7 @@ from tests.unit.db.adapters.postgres._doubles.data_peers import (
     _three_arrow_batches,
     _wrap_ipc_buffer,
 )
-from vertebra._postgres import (
+from vertebra.db.adapters.postgres._native import (
     AsyncPostgresClient,
     AsyncPostgresPool,
     SyncPostgresClient,

@@ -1,4 +1,4 @@
-"""Type stubs for the optional ``vertebra._db2`` Rust extension."""
+"""Type stubs for the optional ``vertebra.db.adapters.db2._native`` Rust extension."""
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import TracebackType

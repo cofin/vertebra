@@ -616,9 +616,11 @@ class R2Config(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     def chunk_uniform_parts(data: Buffer, part_size: int = 8 * 1024 * 1024) -> list[bytes]:
         """Split a payload into uniform-sized parts for Cloudflare R2 multipart uploads."""
         raw = memoryview(data).cast("B").tobytes()
-        native_mod = import_optional("vertebra._storage")
+        native_mod = import_optional("vertebra.storage._native")
         if native_mod is None:
-            raise MissingDependencyError("vertebra._storage", install_package="vertebra-storage", extra="storage")
+            raise MissingDependencyError(
+                "vertebra.storage._native", install_package="vertebra-storage", extra="storage"
+            )
         return [bytes(part) for part in native_mod.chunk_r2_uniform_parts(raw, part_size)]
 
     def resolved_endpoint(self) -> str:

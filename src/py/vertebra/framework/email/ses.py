@@ -132,7 +132,7 @@ class SESEmailTransport(_RetryableRestTransport):
         *,
         timestamp: int | None = None,
     ) -> dict[str, str]:
-        """Sign request headers using vertebra._storage or Python fallback."""
+        """Sign request headers using vertebra.storage._native or Python fallback."""
         access_key = self._config.aws_access_key_id or ""
         secret_key = self._config.aws_secret_access_key or ""
         session_token = self._config.aws_session_token
@@ -236,4 +236,4 @@ class SESEmailTransport(_RetryableRestTransport):
         return headers
 
 
-_py_sign_headers: Any = import_optional_attr("vertebra._storage", "sign_aws_sigv4_headers")
+_py_sign_headers: Any = import_optional_attr("vertebra.storage._native", "sign_aws_sigv4_headers")

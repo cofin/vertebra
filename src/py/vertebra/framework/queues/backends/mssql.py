@@ -92,7 +92,7 @@ class MSSQLQueueBackend(_SqlQueueBackendBase):
             self._store = AsyncMSSQLQueueStore(driver) if driver is not None else None
             self._sync_store = SyncMSSQLQueueStore(sync_driver) if sync_driver is not None else None
         else:
-            ensure_module("vertebra._mssql", package="vertebra-core[mssql]", extra="mssql")
+            ensure_module("vertebra.db.adapters.mssql._native", package="vertebra-core[mssql]", extra="mssql")
             dsn = (self._mssql_config.dsn if self._mssql_config is not None else self._config.backend_url).strip()
             if (
                 not dsn

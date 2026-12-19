@@ -335,7 +335,7 @@ pub fn decode_bson(
     Ok(raw_bytes_to_py_dict(py, data, opts)?.unbind())
 }
 
-/// Register BSON decoding functions on `vertebra._mongodb`.
+/// Register BSON decoding functions on `vertebra.db.adapters.mongodb._native`.
 pub fn register_bson_decode(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(decode_bson, m)?)?;
     Ok(())

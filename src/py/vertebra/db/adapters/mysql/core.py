@@ -63,7 +63,7 @@ class MySQLCore:
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
     ) -> tuple[str, tuple[Any, ...]]:
-        """Compile named or positional MySQL binds via `vertebra._mysql.compile_binds`."""
+        """Compile named or positional MySQL binds via `vertebra.db.adapters.mysql._native.compile_binds`."""
         if not parameters:
             return sql, ()
         result: tuple[str, tuple[Any, ...]] = MySQLCore.require_native_module().compile_binds(sql, parameters)
@@ -80,8 +80,8 @@ class MySQLCore:
 
     @staticmethod
     def require_native_module() -> Any:
-        """Import and return `vertebra._mysql`, raising `MissingDependencyError` when absent."""
-        return ensure_module("vertebra._mysql", package="vertebra-core[mysql]", extra="mysql")
+        """Import and return `vertebra.db.adapters.mysql._native`, raising `MissingDependencyError` when absent."""
+        return ensure_module("vertebra.db.adapters.mysql._native", package="vertebra-core[mysql]", extra="mysql")
 
     @staticmethod
     def coerce_scalar_value(val: Any, value_type: type[Any] | None) -> Any:

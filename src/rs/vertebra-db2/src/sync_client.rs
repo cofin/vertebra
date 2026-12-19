@@ -25,8 +25,8 @@ struct SyncLobInner {
     owner: Option<Arc<Db2ClientCore>>,
 }
 
-/// Synchronous progressive LOB chunk reader (`vertebra._db2.SyncDB2LobReader`).
-#[pyclass(module = "vertebra._db2", frozen, immutable_type)]
+/// Synchronous progressive LOB chunk reader (`vertebra.db.adapters.db2._native.SyncDB2LobReader`).
+#[pyclass(module = "vertebra.db.adapters.db2._native", frozen, immutable_type)]
 pub struct SyncDB2LobReader {
     is_binary: bool,
     total_length: u64,
@@ -270,8 +270,8 @@ struct SyncArrowInner {
     owner: Option<Arc<Db2ClientCore>>,
 }
 
-/// Lazy synchronous Arrow IPC batch stream (`vertebra._db2.SyncDB2ArrowStream`).
-#[pyclass(module = "vertebra._db2", frozen, immutable_type)]
+/// Lazy synchronous Arrow IPC batch stream (`vertebra.db.adapters.db2._native.SyncDB2ArrowStream`).
+#[pyclass(module = "vertebra.db.adapters.db2._native", frozen, immutable_type)]
 pub struct SyncDB2ArrowStream {
     closed: Arc<AtomicBool>,
     state: Arc<tokio::sync::Mutex<SyncArrowInner>>,
@@ -406,8 +406,8 @@ impl SyncDB2ArrowStream {
     }
 }
 
-/// Synchronous pure-Rust IBM Db2 LUW (DRDA) client (`vertebra._db2.SyncDB2Client`).
-#[pyclass(module = "vertebra._db2", frozen, immutable_type)]
+/// Synchronous pure-Rust IBM Db2 LUW (DRDA) client (`vertebra.db.adapters.db2._native.SyncDB2Client`).
+#[pyclass(module = "vertebra.db.adapters.db2._native", frozen, immutable_type)]
 pub struct SyncDB2Client {
     core: Arc<Db2ClientCore>,
 }

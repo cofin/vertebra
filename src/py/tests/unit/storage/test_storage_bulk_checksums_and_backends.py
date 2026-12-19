@@ -23,7 +23,7 @@ import pytest
 from sqlspec.protocols import ObjectStoreProtocol
 from sqlspec.storage.registry import StorageRegistry
 
-import vertebra._storage as native_st
+import vertebra.storage._native as native_st
 from vertebra.db.arrow import ArrowCursor
 from vertebra.extensions.sqlspec.storage import (
     ObjectStoreBackend,

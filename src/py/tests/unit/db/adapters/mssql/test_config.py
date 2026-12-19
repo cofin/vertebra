@@ -6,7 +6,7 @@ from urllib.parse import quote
 import msgspec
 import pytest
 
-import vertebra._mssql as mssql_native
+import vertebra.db.adapters.mssql._native as mssql_native
 from tests.unit.db._doubles import settle
 from tests.unit.db.adapters.mssql._doubles import _LoopbackTdsServer
 from vertebra._vertebra import (

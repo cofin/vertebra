@@ -502,9 +502,9 @@ def _child_takes_a_lease(results: "mp.Queue[tuple[str | None, int, bool]]") -> N
 def test_databricks_adapter_lazy_exports_and_registry_dispatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Databricks adapter exports and registry driver builders resolve lazily without importing ``vertebra._databricks``."""
-    monkeypatch.setitem(sys.modules, "vertebra._databricks", None)
-    reset_dependency_cache("vertebra._databricks")
+    """Databricks adapter exports and registry driver builders resolve lazily without importing ``vertebra.db.adapters.databricks._native``."""
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.databricks._native", None)
+    reset_dependency_cache("vertebra.db.adapters.databricks._native")
     try:
         adapter_mod = importlib.import_module("vertebra.db.adapters.databricks")
         assert adapter_mod.__all__ == (
@@ -536,7 +536,7 @@ def test_databricks_adapter_lazy_exports_and_registry_dispatch(
         assert isinstance(sync_drv, sync_cls)
         assert isinstance(async_drv, async_cls)
     finally:
-        reset_dependency_cache("vertebra._databricks")
+        reset_dependency_cache("vertebra.db.adapters.databricks._native")
 
 
 @pytest.mark.parametrize(
@@ -551,9 +551,9 @@ def test_mongodb_registry_url_dispatch(
     url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """MongoDB adapter exports and registry dispatch resolve both schemes lazily without importing vertebra._mongodb."""
-    monkeypatch.setitem(sys.modules, "vertebra._mongodb", None)
-    reset_dependency_cache("vertebra._mongodb")
+    """MongoDB adapter exports and registry dispatch resolve both schemes lazily without importing vertebra.db.adapters.mongodb._native."""
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.mongodb._native", None)
+    reset_dependency_cache("vertebra.db.adapters.mongodb._native")
     try:
         adapter_mod = importlib.import_module("vertebra.db.adapters.mongodb")
         assert adapter_mod.__all__ == (
@@ -597,7 +597,7 @@ def test_mongodb_registry_url_dispatch(
         assert isinstance(sync_drv, sync_cls)
         assert isinstance(async_drv, async_cls)
     finally:
-        reset_dependency_cache("vertebra._mongodb")
+        reset_dependency_cache("vertebra.db.adapters.mongodb._native")
 
 
 @pytest.mark.parametrize(
@@ -615,9 +615,9 @@ def test_db2_registry_url_dispatch(
     expected_port: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """DB2 adapter exports and registry dispatch resolve both schemes lazily without importing vertebra._db2."""
-    monkeypatch.setitem(sys.modules, "vertebra._db2", None)
-    reset_dependency_cache("vertebra._db2")
+    """DB2 adapter exports and registry dispatch resolve both schemes lazily without importing vertebra.db.adapters.db2._native."""
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.db2._native", None)
+    reset_dependency_cache("vertebra.db.adapters.db2._native")
     try:
         adapter_mod = importlib.import_module("vertebra.db.adapters.db2")
         assert adapter_mod.__all__ == (
@@ -653,15 +653,15 @@ def test_db2_registry_url_dispatch(
         assert isinstance(sync_drv, sync_cls)
         assert isinstance(async_drv, async_cls)
     finally:
-        reset_dependency_cache("vertebra._db2")
+        reset_dependency_cache("vertebra.db.adapters.db2._native")
 
 
 def test_sybase_adapter_scheme_dispatch_and_tls_defaults(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """SCHEME_REGISTRY dispatches sybase:// and sybases:// to SybaseConfig with distinct TLS defaults."""
-    monkeypatch.setitem(sys.modules, "vertebra._sybase", None)
-    reset_dependency_cache("vertebra._sybase")
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.sybase._native", None)
+    reset_dependency_cache("vertebra.db.adapters.sybase._native")
     try:
         assert SCHEME_REGISTRY["sybase"] is SybaseConfig
         assert SCHEME_REGISTRY["sybases"] is SybaseConfig
@@ -689,7 +689,7 @@ def test_sybase_adapter_scheme_dispatch_and_tls_defaults(
         assert isinstance(reg.get_sync_driver("ase"), sync_cls)
         assert isinstance(reg.get_driver("ase"), async_cls)
     finally:
-        reset_dependency_cache("vertebra._sybase")
+        reset_dependency_cache("vertebra.db.adapters.sybase._native")
 
 
 @pytest.mark.parametrize(

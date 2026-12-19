@@ -9,7 +9,7 @@ import time
 from collections.abc import Awaitable, Callable, Generator
 from typing import Any
 
-from vertebra._postgres import AsyncPostgresClient, SyncPostgresClient
+from vertebra.db.adapters.postgres._native import AsyncPostgresClient, SyncPostgresClient
 from vertebra.utils.serializers import encode_json_bytes
 
 

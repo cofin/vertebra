@@ -69,7 +69,6 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, rela
 from sqlalchemy.pool import StaticPool
 from sqlspec.core import SQL, ArrowResult
 
-import vertebra._storage as native_storage_mod
 import vertebra._vertebra as native_core_mod
 import vertebra.agent.mcp as mcp_mod
 import vertebra.build as build_mod
@@ -89,6 +88,7 @@ import vertebra.extensions.starlette as starlette_ext
 import vertebra.framework.email as email_mod
 import vertebra.framework.queues as queues_mod
 import vertebra.framework.stores as stores_mod
+import vertebra.storage._native as native_storage_mod
 from vertebra.build.codegen import CodegenConfig, CodegenPlugin
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.cli.plugin_registry import (

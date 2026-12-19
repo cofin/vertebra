@@ -108,20 +108,20 @@ sources:
   resource: repo:src/py/vertebra/_vertebra.pyi
   title: Python implementation module (src/py/vertebra/_vertebra.pyi)
 - id: src-bundler-pyi
-  resource: repo:src/py/vertebra/_bundler.pyi
-  title: Python implementation module (src/py/vertebra/_bundler.pyi)
+  resource: repo:src/py/vertebra/build/_native.pyi
+  title: Python implementation module (src/py/vertebra/build/_native.pyi)
 - id: src-storage-pyi
-  resource: repo:src/py/vertebra/_storage.pyi
-  title: Python implementation module (src/py/vertebra/_storage.pyi)
+  resource: repo:src/py/vertebra/storage/_native.pyi
+  title: Python implementation module (src/py/vertebra/storage/_native.pyi)
 - id: src-bigquery-pyi
-  resource: repo:src/py/vertebra/_bigquery.pyi
-  title: Python implementation module (src/py/vertebra/_bigquery.pyi)
+  resource: repo:src/py/vertebra/db/adapters/bigquery/_native.pyi
+  title: Python implementation module (src/py/vertebra/db/adapters/bigquery/_native.pyi)
 - id: src-spanner-pyi
-  resource: repo:src/py/vertebra/_spanner.pyi
-  title: Python implementation module (src/py/vertebra/_spanner.pyi)
+  resource: repo:src/py/vertebra/db/adapters/spanner/_native.pyi
+  title: Python implementation module (src/py/vertebra/db/adapters/spanner/_native.pyi)
 - id: src-postgres-pyi
-  resource: repo:src/py/vertebra/_postgres.pyi
-  title: Python stub module (src/py/vertebra/_postgres.pyi)
+  resource: repo:src/py/vertebra/db/adapters/postgres/_native.pyi
+  title: Python stub module (src/py/vertebra/db/adapters/postgres/_native.pyi)
 - id: src-vertebra-postgres-src-lib-rs
   resource: repo:src/rs/vertebra-postgres/src/lib.rs
   title: Native PostgreSQL PyO3 extension exports and gil_used = false
@@ -218,7 +218,7 @@ The native `Router` exposes the same route matcher used at ingress [^router-ffi]
 
 - `vertebra._vertebra` owns canonical database exceptions and `ArrowCursor`; optional drivers import them at runtime, drain per-loop queues through `spawn_rust_db_task_with_attr`[^src-db-py-async], and adopt unregistered `ShmCapsule`[^src-core-shm-capsule][^src-py-arrow-cursor] mappings zero-copy.
 - [`AsyncPostgresReplication`](../../../../../src/rs/vertebra-postgres/src/replication/mod.rs)[^src-vertebra-postgres-src-replication-mod-rs] uses `spawn_rust_db_task_with_attr_and_future` to re-check `py_fut.cancelled()` under the GIL before `delivery.publish()`, guarding pre-publish leases via `ReplicationInFlightGuard` / `ReplicationEventDelivery`[^src-db-py-async].
-- `vertebra._storage` exports `TaskAwaitable`[^src-storage-native-completion], shares `GcpTokenCache`[^src-storage-core-gcp][^src-storage-python-facade], and coordinates synchronous PyArrow codec callbacks via `_CodecBridge`[^src-storage-codec-bridge]. See [ADR-004](../../decisions/adr-004-optional-driver-wheels-and-shm-ownership.md).
+- `vertebra.storage._native` exports `TaskAwaitable`[^src-storage-native-completion], shares `GcpTokenCache`[^src-storage-core-gcp][^src-storage-python-facade], and coordinates synchronous PyArrow codec callbacks via `_CodecBridge`[^src-storage-codec-bridge]. See [ADR-004](../../decisions/adr-004-optional-driver-wheels-and-shm-ownership.md).
 
 Provenance sources: [^src-vertebra-py-src-transport-rs].
 
@@ -236,11 +236,11 @@ Provenance sources: [^src-vertebra-py-src-transport-rs].
 [^src-vertebra-py-src-vector-rs]: `src/rs/vertebra-py/src/vector.rs` — Vector views, cache, Gemini gRPC frame codecs & embedder core.
 [^src-vertebra-py-src-text-rs]: `src/rs/vertebra-py/src/text.rs` — Native text & fail-loud UUID/NanoID bindings.
 [^src-vertebra-pyi]: `src/py/vertebra/_vertebra.pyi` — Core extension type stubs.
-[^src-bundler-pyi]: `src/py/vertebra/_bundler.pyi` — Bundler extension type stubs.
-[^src-storage-pyi]: `src/py/vertebra/_storage.pyi` — Storage extension type stubs.
-[^src-bigquery-pyi]: `src/py/vertebra/_bigquery.pyi` — BigQuery extension type stubs.
-[^src-spanner-pyi]: `src/py/vertebra/_spanner.pyi` — Spanner extension type stubs.
-[^src-postgres-pyi]: `src/py/vertebra/_postgres.pyi` — PostgreSQL extension type stubs.
+[^src-bundler-pyi]: `src/py/vertebra/build/_native.pyi` — Bundler extension type stubs.
+[^src-storage-pyi]: `src/py/vertebra/storage/_native.pyi` — Storage extension type stubs.
+[^src-bigquery-pyi]: `src/py/vertebra/db/adapters/bigquery/_native.pyi` — BigQuery extension type stubs.
+[^src-spanner-pyi]: `src/py/vertebra/db/adapters/spanner/_native.pyi` — Spanner extension type stubs.
+[^src-postgres-pyi]: `src/py/vertebra/db/adapters/postgres/_native.pyi` — PostgreSQL extension type stubs.
 [^src-vertebra-postgres-src-lib-rs]: `src/rs/vertebra-postgres/src/lib.rs` — PostgreSQL extension exports & `gil_used = false`.
 [^src-vertebra-postgres-src-replication-mod-rs]: `src/rs/vertebra-postgres/src/replication/mod.rs` — `AsyncPostgresReplication` cancel-safe delivery bridge.
 [^src-server-worker-py]: `src/py/vertebra/server/worker/runner.py` — Worker batch loop & lifespan runner.

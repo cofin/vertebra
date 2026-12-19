@@ -45,20 +45,20 @@ from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
-    from vertebra._oracle import (
+    from vertebra.db.adapters.oracle._native import (
         AsyncOracleClient as NativeAsyncOracleClient,
     )
-    from vertebra._oracle import (
+    from vertebra.db.adapters.oracle._native import (
         AsyncOracleCursor,
         SyncOracleCursor,
     )
-    from vertebra._oracle import (
+    from vertebra.db.adapters.oracle._native import (
         AsyncOraclePool as NativeAsyncOraclePool,
     )
-    from vertebra._oracle import (
+    from vertebra.db.adapters.oracle._native import (
         SyncOracleClient as NativeSyncOracleClient,
     )
-    from vertebra._oracle import (
+    from vertebra.db.adapters.oracle._native import (
         SyncOraclePool as NativeSyncOraclePool,
     )
     from vertebra.db.cdc import ChangeFeed
@@ -518,7 +518,7 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
 
 
 class SyncOraclePool(_OraclePoolBase["NativeSyncOraclePool"]):
-    """Synchronous physical Oracle connection pool backed by `vertebra._oracle.SyncOraclePool`."""
+    """Synchronous physical Oracle connection pool backed by `vertebra.db.adapters.oracle._native.SyncOraclePool`."""
 
     _pool: "NativeSyncOraclePool"
 
@@ -701,7 +701,7 @@ class SyncOracleDriver(
     _OracleDriverBase[SyncOraclePool, "NativeSyncOraclePool", "NativeSyncOracleClient"],
     SyncDatabaseDriver[OracleConfig],
 ):
-    """Synchronous Oracle 26ai Thin driver backed by `vertebra._oracle.SyncOracleClient`."""
+    """Synchronous Oracle 26ai Thin driver backed by `vertebra.db.adapters.oracle._native.SyncOracleClient`."""
 
     _pinned_tx_var: ClassVar[ContextVar[dict[int, tuple[int, int | None, Any, bool]] | None]] = ContextVar(
         "_SYNC_PINNED_TX",
@@ -1665,7 +1665,7 @@ class SyncOracleDriver(
 
 
 class AsyncOraclePool(_OraclePoolBase["NativeAsyncOraclePool"]):
-    """Asynchronous physical Oracle connection pool backed by `vertebra._oracle.AsyncOraclePool`."""
+    """Asynchronous physical Oracle connection pool backed by `vertebra.db.adapters.oracle._native.AsyncOraclePool`."""
 
     _pool: "NativeAsyncOraclePool"
 
@@ -1847,7 +1847,7 @@ class AsyncOracleDriver(
     _OracleDriverBase[AsyncOraclePool, "NativeAsyncOraclePool", "NativeAsyncOracleClient"],
     AsyncDatabaseDriver[OracleConfig],
 ):
-    """Asynchronous Oracle 26ai Thin driver backed by `vertebra._oracle.AsyncOracleClient`."""
+    """Asynchronous Oracle 26ai Thin driver backed by `vertebra.db.adapters.oracle._native.AsyncOracleClient`."""
 
     _pinned_tx_var: ClassVar[ContextVar[dict[int, tuple[int, int | None, Any, bool]] | None]] = ContextVar(
         "_ASYNC_PINNED_TX",
@@ -2881,7 +2881,7 @@ def _has_out_bind_vars(parameters: Sequence[Any] | Mapping[str, Any] | None) -> 
 def __getattr__(name: str) -> Any:
     """Resolve optional native extension flags lazily without eager C-extension import."""
     if name == "ORACLESQL_NATIVE_TTC_PIPELINE_SUPPORTED":
-        oracle_mod = import_optional("vertebra._oracle")
+        oracle_mod = import_optional("vertebra.db.adapters.oracle._native")
         return bool(getattr(oracle_mod, "ORACLESQL_NATIVE_TTC_PIPELINE_SUPPORTED", False))
     msg = f"module {__name__!r} has no attribute {name!r}"
     raise AttributeError(msg)

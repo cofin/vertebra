@@ -312,7 +312,7 @@ def test_cli_build_invokes_orchestrator(tmp_path: Path, monkeypatch: pytest.Monk
 
 
 def test_native_build_real_extension_writes_bundle(tmp_path: Path) -> None:
-    """Real vertebra._bundler extension build should compile TypeScript entry to dist."""
+    """Real vertebra.build._native extension build should compile TypeScript entry to dist."""
     src_dir = tmp_path / "src"
     src_dir.mkdir()
     (src_dir / "main.ts").write_text("export const answer: number = 42;\n", encoding="utf-8")
@@ -330,7 +330,7 @@ def test_native_dev_retains_watcher_and_rebuilds_on_change(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """BuildOrchestrator.dev() should keep native watcher alive and rebuild on source change."""
-    import vertebra._bundler as bundler_mod
+    import vertebra.build._native as bundler_mod
 
     src_dir = tmp_path / "src"
     src_dir.mkdir()
@@ -384,7 +384,7 @@ def test_native_dev_retains_watcher_and_rebuilds_on_change(
 @pytest.mark.skipif(shutil.which("bun") is None, reason="Isolated dev exports use Bun's browser bundler")
 def test_isolated_dev_reuses_one_sdk_client_copy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Isolated dev mode copies the SDK client once per session and passes it to every rebuild."""
-    pytest.importorskip("vertebra._bundler")
+    pytest.importorskip("vertebra.build._native")
     src_dir = tmp_path / "src"
     src_dir.mkdir()
     main_ts = src_dir / "main.ts"
@@ -491,7 +491,7 @@ def test_native_dev_collects_watch_dirs_for_all_entries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Native dev mode collects watch roots across all resolved entry parent directories."""
-    import vertebra._bundler as bundler_mod
+    import vertebra.build._native as bundler_mod
 
     (tmp_path / "src").mkdir()
     (tmp_path / "workers").mkdir()
@@ -560,7 +560,7 @@ def test_native_dev_watches_frontend_root_src_public_and_html_template_parent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Native dev mode watches frontend_root/src, entry parents, html_template parent, and frontend_root/public."""
-    import vertebra._bundler as bundler_mod
+    import vertebra.build._native as bundler_mod
 
     fe_root = tmp_path / "frontend"
     (fe_root / "src").mkdir(parents=True)
@@ -764,7 +764,7 @@ def test_dev_css_changes_use_browser_paths(tmp_path: Path, monkeypatch: pytest.M
 
 def test_native_bundler_multifile_graph_sourcemap_and_quickjs(tmp_path: Path) -> None:
     """Bundler.build resolves relative, re-export, tsconfig @/*, and node_modules imports with combined source maps."""
-    bundler_mod = pytest.importorskip("vertebra._bundler")
+    bundler_mod = pytest.importorskip("vertebra.build._native")
 
     src_dir = tmp_path / "src"
     utils_dir = src_dir / "utils"
@@ -853,7 +853,7 @@ def test_native_bundler_missing_module_raises_with_context(
     importer_name: str,
 ) -> None:
     """Bundler.build fails with RuntimeError naming both the missing specifier and importing file."""
-    pytest.importorskip("vertebra._bundler")
+    pytest.importorskip("vertebra.build._native")
     src_dir = tmp_path / "src"
     src_dir.mkdir()
     entry_path = src_dir / importer_name
@@ -882,7 +882,7 @@ def test_native_build_orchestrator_writes_manifest_and_maps_sdk_aliases(
     sdk_available: bool,
 ) -> None:
     """BuildOrchestrator.build() passes project_root, aliases, and manifest=True while guarding None wheel sync."""
-    import vertebra._bundler as bundler_mod
+    import vertebra.build._native as bundler_mod
 
     fe_root = tmp_path / "frontend"
     src_dir = fe_root / "src"

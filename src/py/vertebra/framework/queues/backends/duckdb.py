@@ -134,7 +134,7 @@ class DuckDBQueueBackend(_SqlQueueBackendBase):
         elif unpacked_driver is not None or unpacked_sync_driver is not None:
             self._bind_drivers(unpacked_driver, unpacked_sync_driver)
         else:
-            ensure_module("vertebra._duckdb", package="vertebra-core[duckdb]", extra="duckdb")
+            ensure_module("vertebra.db.adapters.duckdb._native", package="vertebra-core[duckdb]", extra="duckdb")
             effective_dsn = resolved_dsn
             if effective_dsn is None and resolved_duckdb_cfg is None:
                 raw_url = self._config.backend_url

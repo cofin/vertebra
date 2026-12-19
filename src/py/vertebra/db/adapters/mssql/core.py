@@ -10,7 +10,7 @@ from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
-    from vertebra._mssql import AsyncMSSQLClient, SyncMSSQLClient
+    from vertebra.db.adapters.mssql._native import AsyncMSSQLClient, SyncMSSQLClient
     from vertebra.db.adapters.mssql.config import MSSQLConfig
 
 __all__ = (
@@ -32,9 +32,9 @@ class MSSQLCore:
 
     @staticmethod
     def require_native_module() -> Any:
-        """Import and return `vertebra._mssql`, raising `MissingDependencyError` when absent."""
+        """Import and return `vertebra.db.adapters.mssql._native`, raising `MissingDependencyError` when absent."""
         return ensure_module(
-            "vertebra._mssql",
+            "vertebra.db.adapters.mssql._native",
             package="vertebra-core[mssql]",
             install_package="vertebra-core[mssql]",
             extra="mssql",

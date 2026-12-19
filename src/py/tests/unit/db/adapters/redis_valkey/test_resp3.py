@@ -14,9 +14,9 @@ from typing import TYPE_CHECKING, Any, Literal
 import msgspec
 import pytest
 
-import vertebra._redis as native_redis
-import vertebra._valkey as native_valkey
+import vertebra.db.adapters.redis._native as native_redis
 import vertebra.db.adapters.redis.core as redis_core_mod
+import vertebra.db.adapters.valkey._native as native_valkey
 import vertebra.db.adapters.valkey.core as valkey_core_mod
 import vertebra.db.driver.resp as shared_resp_mod
 from tests.unit.db._doubles import RecordingBroker, settle
@@ -844,8 +844,8 @@ async def test_async_iam_token_provider_coroutine_refresh_on_reconnect() -> None
 
 def test_redis_notification_source_contracts_and_missing_wheel(monkeypatch: pytest.MonkeyPatch) -> None:
     """SyncRedisNotificationSource and AsyncRedisNotificationSource satisfy capability protocols and check wheel dependencies."""
-    monkeypatch.setitem(sys.modules, "vertebra._redis", None)
-    reset_dependency_cache("vertebra._redis")
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.redis._native", None)
+    reset_dependency_cache("vertebra.db.adapters.redis._native")
     try:
         with pytest.raises(MissingDependencyError) as exc_info:
             SyncRedisNotificationSource(client=None)
@@ -855,7 +855,7 @@ def test_redis_notification_source_contracts_and_missing_wheel(monkeypatch: pyte
             AsyncRedisNotificationSource(client=None)
         assert async_exc.value.package == "vertebra-core[redis]"
     finally:
-        reset_dependency_cache("vertebra._redis")
+        reset_dependency_cache("vertebra.db.adapters.redis._native")
 
 
 def test_sync_redis_notification_source_loopback(resp3_server: "Resp3FakeServer") -> None:
@@ -1123,14 +1123,14 @@ def test_redis_and_valkey_core_reexport_shared_resp_types_and_constants() -> Non
             id="default-auto-resolved-moved",
         ),
         pytest.param(
-            "vertebra._redis",
+            "vertebra.db.adapters.redis._native",
             "user:{42}:orders",
             "-ASK 12739 10.0.0.12:7002\r\n",
             ClusterRedirect(kind="ASK", slot=12739, host="10.0.0.12", port=7002),
             id="native-redis-ask",
         ),
         pytest.param(
-            "vertebra._valkey",
+            "vertebra.db.adapters.valkey._native",
             "user:{42}:cart",
             "-ASK 12739 10.0.0.12:7002\r\n",
             ClusterRedirect(kind="ASK", slot=12739, host="10.0.0.12", port=7002),
@@ -1139,7 +1139,7 @@ def test_redis_and_valkey_core_reexport_shared_resp_types_and_constants() -> Non
     ],
 )
 def test_shared_resp_helpers_dispatch_to_native_modules(
-    native_module: Literal["vertebra._redis", "vertebra._valkey"] | None,
+    native_module: Literal["vertebra.db.adapters.redis._native", "vertebra.db.adapters.valkey._native"] | None,
     key: str,
     redirect_msg: str,
     expected_redirect: ClusterRedirect,
@@ -1157,22 +1157,22 @@ def test_shared_resp_helpers_fallback_between_companions_and_raise_when_both_mis
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Default native_module auto-resolves installed companion and raises MissingDependencyError when both are absent."""
-    monkeypatch.setitem(sys.modules, "vertebra._valkey", None)
-    reset_dependency_cache("vertebra._valkey")
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.valkey._native", None)
+    reset_dependency_cache("vertebra.db.adapters.valkey._native")
     try:
         assert shared_resp_mod.crc16_xmodem(b"123456789") == 0x31C3
         assert shared_resp_mod.hash_slot("{user}1") == shared_resp_mod.hash_slot(
-            "{user}1", native_module="vertebra._redis"
+            "{user}1", native_module="vertebra.db.adapters.redis._native"
         )
         assert shared_resp_mod.parse_cluster_redirect("MOVED 3999 127.0.0.1:6381") == ClusterRedirect(
             kind="MOVED", slot=3999, host="127.0.0.1", port=6381
         )
         with pytest.raises(MissingDependencyError) as valkey_exc:
-            shared_resp_mod.hash_slot("{user}1", native_module="vertebra._valkey")
+            shared_resp_mod.hash_slot("{user}1", native_module="vertebra.db.adapters.valkey._native")
         assert valkey_exc.value.package == "vertebra-core[valkey]"
 
-        monkeypatch.setitem(sys.modules, "vertebra._redis", None)
-        reset_dependency_cache("vertebra._redis")
+        monkeypatch.setitem(sys.modules, "vertebra.db.adapters.redis._native", None)
+        reset_dependency_cache("vertebra.db.adapters.redis._native")
         with pytest.raises(MissingDependencyError):
             shared_resp_mod.crc16_xmodem(b"123456789")
         with pytest.raises(MissingDependencyError):
@@ -1181,8 +1181,8 @@ def test_shared_resp_helpers_fallback_between_companions_and_raise_when_both_mis
             shared_resp_mod.parse_cluster_redirect("MOVED 3999 127.0.0.1:6381")
     finally:
         monkeypatch.undo()
-        reset_dependency_cache("vertebra._valkey")
-        reset_dependency_cache("vertebra._redis")
+        reset_dependency_cache("vertebra.db.adapters.valkey._native")
+        reset_dependency_cache("vertebra.db.adapters.redis._native")
 
 
 async def _start_mock_cluster_nodes(

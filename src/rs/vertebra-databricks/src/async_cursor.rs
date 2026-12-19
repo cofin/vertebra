@@ -25,7 +25,7 @@ use crate::errors::{DatabricksError, databricks_error_to_py};
     name = "AsyncDatabricksCursor",
     frozen,
     immutable_type,
-    module = "vertebra._databricks"
+    module = "vertebra.db.adapters.databricks._native"
 )]
 pub struct AsyncDatabricksCursor {
     client: Arc<DatabricksClient>,
@@ -279,7 +279,7 @@ impl AsyncDatabricksCursor {
     }
 }
 
-/// Register `AsyncDatabricksCursor` on `vertebra._databricks`.
+/// Register `AsyncDatabricksCursor` on `vertebra.db.adapters.databricks._native`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AsyncDatabricksCursor>()?;
     Ok(())

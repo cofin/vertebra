@@ -41,7 +41,7 @@ def _close_arrow_batches(batches: Sequence[Any]) -> None:
 @pytest.fixture
 def mssql_config(request: pytest.FixtureRequest) -> MSSQLConfig:
     """Resolve a live ``MSSQLConfig`` from ``VERTEBRA_CONFORMANCE_MSSQL_DSN`` or ``vtb_mssql_config``."""
-    ensure_module("vertebra._mssql", package="vertebra-core[mssql]", extra="mssql")
+    ensure_module("vertebra.db.adapters.mssql._native", package="vertebra-core[mssql]", extra="mssql")
     dsn = os.environ.get("VERTEBRA_CONFORMANCE_MSSQL_DSN", "").strip()
     if dsn:
         return MSSQLConfig.from_url(dsn)

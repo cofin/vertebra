@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-import vertebra._storage as native_storage_mod
+import vertebra.storage._native as native_storage_mod
 from vertebra.storage import (
     AsyncObjectStore,
     AzureConfig,

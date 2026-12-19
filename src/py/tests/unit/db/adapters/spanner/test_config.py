@@ -9,10 +9,6 @@ from typing import Any
 import pytest
 
 import vertebra.db.adapters.spanner as sp_pkg
-from vertebra._spanner import (
-    AsyncSpannerClient,
-    SyncSpannerClient,
-)
 from vertebra._vertebra import (
     AsyncGcpTokenCache,
     BigQueryError,
@@ -27,6 +23,10 @@ from vertebra.db import DatabaseRegistry
 from vertebra.db.adapters.spanner import (
     SpannerConfig,
     SpannerCore,
+)
+from vertebra.db.adapters.spanner._native import (
+    AsyncSpannerClient,
+    SyncSpannerClient,
 )
 from vertebra.db.driver import DatabaseError, OperationalError
 from vertebra.typing import ImproperConfigurationError, VertebraError, reset_dependency_cache
@@ -166,14 +166,14 @@ def test_spanner_package_import_is_lazy() -> None:
         for name in list(sys.modules)
         if name == "vertebra.db.adapters.spanner"
         or name.startswith("vertebra.db.adapters.spanner.")
-        or name == "vertebra._spanner"
+        or name == "vertebra.db.adapters.spanner._native"
     }
-    reset_dependency_cache("vertebra._spanner")
+    reset_dependency_cache("vertebra.db.adapters.spanner._native")
     try:
         fresh_pkg = importlib.import_module("vertebra.db.adapters.spanner")
         assert "vertebra.db.adapters.spanner.driver" not in sys.modules
         assert "vertebra.db.adapters.spanner.mutations" not in sys.modules
-        assert "vertebra._spanner" not in sys.modules
+        assert "vertebra.db.adapters.spanner._native" not in sys.modules
         assert fresh_pkg.Mutation is importlib.import_module("vertebra.db.adapters.spanner.mutations").Mutation
         assert sp_pkg.Mutation is importlib.import_module("vertebra.db.adapters.spanner.mutations").Mutation or True
     finally:
@@ -181,7 +181,7 @@ def test_spanner_package_import_is_lazy() -> None:
             if name == "vertebra.db.adapters.spanner" or name.startswith("vertebra.db.adapters.spanner."):
                 sys.modules.pop(name, None)
         sys.modules.update(saved)
-        reset_dependency_cache("vertebra._spanner")
+        reset_dependency_cache("vertebra.db.adapters.spanner._native")
 
 
 @pytest.mark.parametrize("cache_kind", ["sync", "async", "capsule"])

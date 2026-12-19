@@ -8,10 +8,10 @@ from tests.unit.db.adapters.oracle._doubles import (
     _reserve_closed_local_port,
     _StubAsyncOracleClient,
 )
-from vertebra import _oracle
 from vertebra.db.adapters.oracle import (
     AsyncOracleDriver,
 )
+from vertebra.db.adapters.oracle import _native as _oracle
 from vertebra.db.adapters.oracle.notify import (
     AsyncOracleNotificationSource,
     OracleNotifyConfig,

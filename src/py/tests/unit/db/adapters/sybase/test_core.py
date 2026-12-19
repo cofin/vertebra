@@ -24,29 +24,29 @@ class _RecordingSybaseClient:
 
 
 def _install_fake_sybase_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
-    """Register a synthetic ``vertebra._sybase`` module with recording clients and placeholder rewriter."""
-    fake_mod = types.ModuleType("vertebra._sybase")
+    """Register a synthetic ``vertebra.db.adapters.sybase._native`` module with recording clients and placeholder rewriter."""
+    fake_mod = types.ModuleType("vertebra.db.adapters.sybase._native")
     fake_mod.__dict__["SyncSybaseClient"] = _RecordingSybaseClient
     fake_mod.__dict__["AsyncSybaseClient"] = _RecordingSybaseClient
     fake_mod.__dict__["rewrite_sybase_placeholders"] = lambda sql: (sql.replace(":a", "?"), sql.count(":a"))
-    monkeypatch.setitem(sys.modules, "vertebra._sybase", fake_mod)
-    reset_dependency_cache("vertebra._sybase")
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.sybase._native", fake_mod)
+    reset_dependency_cache("vertebra.db.adapters.sybase._native")
     return fake_mod
 
 
 def test_require_native_module_raises_missing_dependency_when_absent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Missing ``vertebra._sybase`` raises MissingDependencyError naming ``vertebra-core[sybase]``."""
-    monkeypatch.setitem(sys.modules, "vertebra._sybase", None)
-    reset_dependency_cache("vertebra._sybase")
+    """Missing ``vertebra.db.adapters.sybase._native`` raises MissingDependencyError naming ``vertebra-core[sybase]``."""
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.sybase._native", None)
+    reset_dependency_cache("vertebra.db.adapters.sybase._native")
     try:
         with pytest.raises(MissingDependencyError, match=r"vertebra-core\[sybase\]") as exc_info:
             SybaseCore.require_native_module()
         assert exc_info.value.package == "vertebra-core[sybase]"
         assert exc_info.value.hint == "Install it with: uv add vertebra-core[sybase]"
     finally:
-        reset_dependency_cache("vertebra._sybase")
+        reset_dependency_cache("vertebra.db.adapters.sybase._native")
 
 
 @pytest.mark.parametrize(
@@ -150,18 +150,18 @@ def test_create_rust_client_passes_all_single_session_fields(
         assert "pool_size" not in client.kwargs
         assert "max_overflow" not in client.kwargs
     finally:
-        reset_dependency_cache("vertebra._sybase")
+        reset_dependency_cache("vertebra.db.adapters.sybase._native")
 
 
 def test_rewrite_sybase_placeholders_delegates_to_native_module(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """rewrite_sybase_placeholders delegates to vertebra._sybase.rewrite_sybase_placeholders."""
+    """rewrite_sybase_placeholders delegates to vertebra.db.adapters.sybase._native.rewrite_sybase_placeholders."""
     _install_fake_sybase_module(monkeypatch)
     try:
         assert rewrite_sybase_placeholders("SELECT :a") == ("SELECT ?", 1)
     finally:
-        reset_dependency_cache("vertebra._sybase")
+        reset_dependency_cache("vertebra.db.adapters.sybase._native")
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -181,4 +181,4 @@ def test_create_rust_client_forwards_allow_plaintext_login(
         assert isinstance(client, _RecordingSybaseClient)
         assert client.kwargs["allow_plaintext_login"] is allow_plaintext
     finally:
-        reset_dependency_cache("vertebra._sybase")
+        reset_dependency_cache("vertebra.db.adapters.sybase._native")

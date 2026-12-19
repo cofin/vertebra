@@ -47,7 +47,7 @@ from vertebra.typing import (
 )
 from vertebra.utils import module_loader as module_loader_module
 
-_DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
+_DUCKDB_SKIP_REASON = "vertebra.db.adapters.duckdb._native native extension is not built"
 
 
 def test_native_arrow_cursor_pep3118_zero_copy_survives_shm_unlink() -> None:
@@ -295,7 +295,7 @@ async def test_enterprise_and_olap_load_from_arrow_rejects_unsafe_identifiers(
 ) -> None:
     """Sync and async MSSQL and DuckDB drivers reject unsafe table and column identifiers."""
     if driver_cls in {SyncDuckDBDriver, AsyncDuckDBDriver}:
-        pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+        pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
     driver = driver_cls()
     try:
         with pytest.raises(ValueError, match="Invalid"):

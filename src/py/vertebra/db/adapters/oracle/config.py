@@ -280,7 +280,7 @@ class OracleDRCPConfig(FrozenBaseStruct, frozen=True, gc=False):
 
 
 class OracleConfig(BaseDatabaseConfig, frozen=True):
-    """Configuration for the Oracle driver backed by the native `vertebra._oracle` module."""
+    """Configuration for the Oracle driver backed by the native `vertebra.db.adapters.oracle._native` module."""
 
     dialect: ClassVar[str] = "oracle"
     dialect_tag: ClassVar[int] = ORACLE_DIALECT_TAG

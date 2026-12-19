@@ -189,7 +189,7 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
             )
             return
 
-        ensure_module("vertebra._spanner", package="vertebra-core[spanner]", extra="spanner")
+        ensure_module("vertebra.db.adapters.spanner._native", package="vertebra-core[spanner]", extra="spanner")
         if spanner_config is None:
             if not raw_url or raw_url in {"spanner://", "spangres://", "spanner+googlesql://", "spanner+spangres://"}:
                 msg = "SpannerQueueBackend requires a configured spanner:// or spangres:// DSN, driver, or store"

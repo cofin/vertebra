@@ -37,10 +37,6 @@ from tests.unit.db.adapters.postgres._doubles.wire import (
     read_until_sync_or_query,
     row_desc,
 )
-from vertebra._postgres import (
-    AsyncPostgresClient,
-    SyncPostgresClient,
-)
 from vertebra._vertebra import (
     ConnectionFailure,
     DatabaseError,
@@ -71,6 +67,10 @@ from vertebra.db.adapters.postgres import (
     PostgreSQLConfig,
     PostgreSQLCore,
     SyncPostgreSQLDriver,
+)
+from vertebra.db.adapters.postgres._native import (
+    AsyncPostgresClient,
+    SyncPostgresClient,
 )
 from vertebra.db.adapters.postgres.options import build_native_client_options
 from vertebra.db.adapters.postgres.pipeline import _project_public_row
@@ -255,10 +255,10 @@ def test_sync_postgres_driver_pool_gucs_and_prepared_statements() -> None:
 async def test_postgres_sync_and_async_guards_name_native_postgres_extra(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Sync and async PostgreSQL drivers require vertebra._postgres and name vertebra-core[postgres]."""
+    """Sync and async PostgreSQL drivers require vertebra.db.adapters.postgres._native and name vertebra-core[postgres]."""
     cfg = PostgreSQLConfig(dsn="postgresql://unreachable-host:5432/db")
-    monkeypatch.setitem(sys.modules, "vertebra._postgres", None)
-    reset_dependency_cache("vertebra._postgres")
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.postgres._native", None)
+    reset_dependency_cache("vertebra.db.adapters.postgres._native")
 
     sync_driver = SyncPostgreSQLDriver(cfg)
     with pytest.raises(MissingDependencyError) as sync_exc:

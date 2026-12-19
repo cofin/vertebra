@@ -12,7 +12,12 @@ use crate::errors::OracleError;
 use crate::types::OracleValueOptions;
 
 /// Synchronous PEP 249 cursor backed by [`OracleWorkerHandle`].
-#[pyclass(module = "vertebra._oracle", frozen, immutable_type, weakref)]
+#[pyclass(
+    module = "vertebra.db.adapters.oracle._native",
+    frozen,
+    immutable_type,
+    weakref
+)]
 pub struct SyncOracleCursor {
     pub(super) core: OracleCursorCore,
     execute_lock: Mutex<()>,

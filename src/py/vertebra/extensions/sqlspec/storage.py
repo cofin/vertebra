@@ -50,8 +50,8 @@ if TYPE_CHECKING:
     from sqlspec.storage.registry import StorageBackendFactory
     from sqlspec.typing import ArrowRecordBatch, ArrowTable
 
-    from vertebra._storage import StorageBuffer
     from vertebra.db.arrow import ArrowCursor
+    from vertebra.storage._native import StorageBuffer
 
 __all__ = (
     "ArrowFlightSerializer",

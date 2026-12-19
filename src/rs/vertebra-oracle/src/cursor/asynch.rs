@@ -40,7 +40,12 @@ async fn dispatch_async_command(
 }
 
 /// Asynchronous PEP 249 cursor backed by [`OracleWorkerHandle`] and `vertebra_db::py_async`.
-#[pyclass(module = "vertebra._oracle", frozen, immutable_type, weakref)]
+#[pyclass(
+    module = "vertebra.db.adapters.oracle._native",
+    frozen,
+    immutable_type,
+    weakref
+)]
 pub struct AsyncOracleCursor {
     pub(super) core: OracleCursorCore,
     executing: Arc<AtomicBool>,

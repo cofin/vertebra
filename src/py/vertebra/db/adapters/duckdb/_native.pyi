@@ -1,4 +1,4 @@
-"""Type stubs for the vertebra._duckdb native extension module."""
+"""Type stubs for the vertebra.db.adapters.duckdb._native native extension module."""
 
 from collections.abc import Awaitable, Mapping, Sequence
 from typing import Any, Literal, final

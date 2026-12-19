@@ -48,14 +48,13 @@ from sqlalchemy.schema import CreateTable
 from sqlalchemy.sql import quoted_name
 from sqlalchemy.util.concurrency import greenlet_spawn
 
-import vertebra._oracle as _oracle_native
+import vertebra.db.adapters.oracle._native as _oracle_native
 from tests.unit.db.adapters.oracle._doubles import _StubAsyncOracleClient, _StubSyncOracleClient
 from tests.unit.db.adapters.postgres._doubles.ports import (
     FakePostgresCluster,
     FakeSyncPostgresPool,
 )
 from tests.unit.extensions.sqlspec._doubles import NativeBindConnection
-from vertebra._sqlite import SyncSQLiteCursor
 from vertebra.db import (
     DatabaseRegistry,
 )
@@ -77,6 +76,7 @@ from vertebra.db.adapters.sqlite import (
     SQLiteConfig,
     SyncSQLiteDriver,
 )
+from vertebra.db.adapters.sqlite._native import SyncSQLiteCursor
 from vertebra.db.cloud import DatabaseTokenProvider, aws_rds_root_ca_pem
 from vertebra.db.dbapi import (
     NUMBER,
@@ -132,7 +132,7 @@ from vertebra.extensions.sqlalchemy.dialects.oracle import OracleExecutionContex
 from vertebra.extensions.sqlalchemy.pool import AsyncBrokerPool, SyncBrokerPool
 from vertebra.storage import SyncObjectStore
 
-_DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
+_DUCKDB_SKIP_REASON = "vertebra.db.adapters.duckdb._native native extension is not built"
 
 
 @pytest.mark.parametrize("autocommit", [False, True])
@@ -1697,7 +1697,7 @@ def test_sqlalchemy_vtb_dialect_nullpool_selection(dialect_name: str) -> None:
 def test_sqlalchemy_dbapi_embedded_engines_take_no_broker_lease(url: str) -> None:
     """Verify embedded DB-API connections run statements on the native cursor and take no broker lease."""
     if url.startswith("duckdb"):
-        pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+        pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
     broker = _MockBroker()
     conn = SyncDBAPIConnection(url, broker=broker)
     cur = conn.cursor()
@@ -2071,7 +2071,7 @@ def test_mssql_is_disconnect_codes(
 
 async def test_duckdb_sqlalchemy21_real_execution() -> None:
     """Verify self-contained sync and async DuckDB dialects run DDL, DML, reflection, and do_ping."""
-    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
 
     def serializer(value: Any) -> str:
         return msgspec.json.encode(value).decode("utf-8")
@@ -2226,7 +2226,7 @@ async def test_duckdb_sqlalchemy21_real_execution() -> None:
 
 def test_duckdb_dialect_works_without_duckdb_engine() -> None:
     """Verify duckdb+vtb:///:memory: works in a cold subprocess with duckdb_engine and psycopg2 blocked."""
-    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
     script = (
         "import sys\n"
         "sys.modules['duckdb_engine'] = None\n"
@@ -2411,7 +2411,7 @@ def test_execution_context_classes_inherit_upstream_without_shadowing(
 
 def test_duckdb_ddl_pk_without_autoincrement_false_and_explicit_sequence() -> None:
     """Verify DuckDB emits INTEGER (not SERIAL) for PK columns and supports explicit Sequence defaults."""
-    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
     assert SyncDuckDBDialect.ddl_compiler is DuckDBDDLCompiler
     assert AsyncDuckDBDialect.ddl_compiler is DuckDBDDLCompiler
     assert SyncDuckDBDialect._supports_create_index_concurrently is False
@@ -2453,7 +2453,7 @@ def test_duckdb_ddl_pk_without_autoincrement_false_and_explicit_sequence() -> No
 
 def test_duckdb_sequences_temp_tables_and_quoted_schema_reflection() -> None:
     """Verify DuckDB reflects sequences, temp tables, multi-table existence, and preserves quoted_name schemas."""
-    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
     dialect = SyncDuckDBDialect()
     assert dialect._split_schema(quoted_name("my.schema", quote=True)) == (None, "my.schema")
     assert dialect._split_schema("other_db.analytics") == ("other_db", "analytics")

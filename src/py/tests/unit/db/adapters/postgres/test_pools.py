@@ -17,7 +17,6 @@ from tests.unit.db.adapters.postgres._doubles.data_peers import (
     _parse_frame_stmt_and_sql,
     _reply_extended_query,
 )
-from vertebra._postgres import AsyncPostgresPool, SyncPostgresPool
 from vertebra._vertebra import (
     DatabaseError,
     IntegrityError,
@@ -28,6 +27,7 @@ from vertebra._vertebra import (
     ProgrammingError,
     RawJsonResponse,
 )
+from vertebra.db.adapters.postgres._native import AsyncPostgresPool, SyncPostgresPool
 from vertebra.db.adapters.postgres.types import PG_UNCHANGED_TOAST
 
 

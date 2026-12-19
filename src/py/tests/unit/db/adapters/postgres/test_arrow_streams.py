@@ -23,8 +23,8 @@ from typing import Any, Literal
 import pyarrow as pa
 import pytest
 
-import vertebra._postgres as native_pg
 import vertebra._vertebra as native_vertebra
+import vertebra.db.adapters.postgres._native as native_pg
 from tests.unit.db._doubles import settle
 from tests.unit.db.adapters.postgres._doubles.data_peers import (
     _CUSTOM_ENUM_OID,
@@ -43,15 +43,15 @@ from tests.unit.db.adapters.postgres._doubles.ports import (
     FakePostgresCluster,
     FakeSyncPostgresPool,
 )
-from vertebra._postgres import (
+from vertebra._vertebra import ArrowCursor as NativeArrowCursor
+from vertebra.db import arrow as arrow_module
+from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
+from vertebra.db.adapters.postgres._native import (
     AsyncPostgresClient,
     AsyncPostgresPool,
     SyncPostgresClient,
     SyncPostgresPool,
 )
-from vertebra._vertebra import ArrowCursor as NativeArrowCursor
-from vertebra.db import arrow as arrow_module
-from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 from vertebra.db.adapters.postgres.types import PostgresArrowResult
 from vertebra.db.arrow import ArrowCursor, read_arrow_shm

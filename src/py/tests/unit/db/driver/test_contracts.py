@@ -20,7 +20,6 @@ from tests.unit.db.adapters.postgres._doubles.ports import (
     FakePostgresCluster,
     FakeSyncPostgresPool,
 )
-from vertebra._mysql import MySQLWireTestServer
 from vertebra._vertebra import ProgrammingError
 from vertebra.db import (
     ArrowCursor,
@@ -40,6 +39,7 @@ from vertebra.db.adapters.duckdb import (
 )
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver
 from vertebra.db.adapters.mysql import AsyncMySQLDriver, MySQLConfig, SyncMySQLDriver
+from vertebra.db.adapters.mysql._native import MySQLWireTestServer
 from vertebra.db.adapters.oracle import (
     AsyncOracleDriver,
     OracleConfig,
@@ -87,7 +87,7 @@ from vertebra.utils.serializers import (
     encode_json,
 )
 
-_DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
+_DUCKDB_SKIP_REASON = "vertebra.db.adapters.duckdb._native native extension is not built"
 
 
 _SQL_CONTRACT_ENGINES: tuple[str, ...] = (
@@ -869,7 +869,7 @@ def _make_contract_driver_pair(engine: str) -> tuple[Any, Any, str, Any, str, An
             lambda row_id: (row_id,),
         )
     if engine == "duckdb":
-        pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+        pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
         sync_dd = SyncDuckDBDriver(DuckDBConfig(database=":memory:"))
         async_dd = AsyncDuckDBDriver(DuckDBConfig(database=":memory:"))
         sync_dd.execute(ddl)
@@ -1406,7 +1406,7 @@ def test_enterprise_drivers_raise_missing_dependency_when_native_module_absent(
     """Oracle and MSSQL sync/async drivers, registry, SQLSpec sync session, and DB-API raise MissingDependencyError."""
     spec: dict[str, Any] = {
         "oracle": {
-            "module": "vertebra._oracle",
+            "module": "vertebra.db.adapters.oracle._native",
             "extra": "oracle",
             "sync_driver": SyncOracleDriver,
             "async_driver": AsyncOracleDriver,
@@ -1417,7 +1417,7 @@ def test_enterprise_drivers_raise_missing_dependency_when_native_module_absent(
             "dbapi_url": "oracle+vtb://localhost:1521/FREEPDB1",
         },
         "mssql": {
-            "module": "vertebra._mssql",
+            "module": "vertebra.db.adapters.mssql._native",
             "extra": "mssql",
             "sync_driver": SyncMSSQLDriver,
             "async_driver": AsyncMSSQLDriver,
@@ -1566,9 +1566,9 @@ async def test_sync_pool_submit_async_coalesced_loop_wakeups() -> None:
 
 
 def test_standalone_gcp_driver_modules_and_vertebra_clean_break() -> None:
-    """Verify vertebra._bigquery and vertebra._spanner expose free-threaded native clients."""
-    bq_mod = importlib.import_module("vertebra._bigquery")
-    spanner_mod = importlib.import_module("vertebra._spanner")
+    """Verify vertebra.db.adapters.bigquery._native and vertebra.db.adapters.spanner._native expose free-threaded native clients."""
+    bq_mod = importlib.import_module("vertebra.db.adapters.bigquery._native")
+    spanner_mod = importlib.import_module("vertebra.db.adapters.spanner._native")
 
     assert bq_mod.GIL_USED is False
     assert hasattr(bq_mod, "SyncBigQueryClient")
@@ -1583,10 +1583,10 @@ def test_bigquery_and_spanner_drivers_raise_missing_dependency_when_wheel_absent
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify Sync/Async BigQuery and Spanner drivers raise MissingDependencyError naming extras when wheel absent."""
-    monkeypatch.setitem(sys.modules, "vertebra._bigquery", None)
-    monkeypatch.setitem(sys.modules, "vertebra._spanner", None)
-    reset_dependency_cache("vertebra._bigquery")
-    reset_dependency_cache("vertebra._spanner")
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.bigquery._native", None)
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.spanner._native", None)
+    reset_dependency_cache("vertebra.db.adapters.bigquery._native")
+    reset_dependency_cache("vertebra.db.adapters.spanner._native")
     try:
         sync_bq = SyncBigQueryDriver(project_id="test-proj")
         async_bq = AsyncBigQueryDriver(project_id="test-proj")
@@ -1602,5 +1602,5 @@ def test_bigquery_and_spanner_drivers_raise_missing_dependency_when_wheel_absent
         with pytest.raises(MissingDependencyError, match=r"vertebra-core\[spanner\]"):
             async_spanner._ensure_client()
     finally:
-        reset_dependency_cache("vertebra._bigquery")
-        reset_dependency_cache("vertebra._spanner")
+        reset_dependency_cache("vertebra.db.adapters.bigquery._native")
+        reset_dependency_cache("vertebra.db.adapters.spanner._native")

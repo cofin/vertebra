@@ -25,7 +25,7 @@ fn raw_docs_to_bytes_list(py: Python<'_>, raw_docs: &[Vec<u8>]) -> PyResult<Py<P
     not(Py_GIL_DISABLED),
     pyclass(
         name = "SyncMongoDBRawCursor",
-        module = "vertebra._mongodb",
+        module = "vertebra.db.adapters.mongodb._native",
         frozen,
         immutable_type,
         weakref,
@@ -36,7 +36,7 @@ fn raw_docs_to_bytes_list(py: Python<'_>, raw_docs: &[Vec<u8>]) -> PyResult<Py<P
     Py_GIL_DISABLED,
     pyclass(
         name = "SyncMongoDBRawCursor",
-        module = "vertebra._mongodb",
+        module = "vertebra.db.adapters.mongodb._native",
         frozen,
         immutable_type,
         weakref
@@ -132,7 +132,7 @@ impl SyncMongoDBRawCursor {
     not(Py_GIL_DISABLED),
     pyclass(
         name = "AsyncMongoDBRawCursor",
-        module = "vertebra._mongodb",
+        module = "vertebra.db.adapters.mongodb._native",
         frozen,
         immutable_type,
         weakref,
@@ -143,7 +143,7 @@ impl SyncMongoDBRawCursor {
     Py_GIL_DISABLED,
     pyclass(
         name = "AsyncMongoDBRawCursor",
-        module = "vertebra._mongodb",
+        module = "vertebra.db.adapters.mongodb._native",
         frozen,
         immutable_type,
         weakref
@@ -273,7 +273,7 @@ impl AsyncMongoDBRawCursor {
     }
 }
 
-/// Register `SyncMongoDBRawCursor` and `AsyncMongoDBRawCursor` on `vertebra._mongodb`.
+/// Register `SyncMongoDBRawCursor` and `AsyncMongoDBRawCursor` on `vertebra.db.adapters.mongodb._native`.
 pub fn register_py_raw_cursors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SyncMongoDBRawCursor>()?;
     m.add_class::<AsyncMongoDBRawCursor>()?;

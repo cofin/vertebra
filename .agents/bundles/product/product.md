@@ -29,46 +29,46 @@ verified:
 sources:
   - id: src-vertebra-mysql-lib-rs
     resource: repo:src/rs/vertebra-mysql/src/lib.rs
-    title: "Rust PyO3 extension module (vertebra._mysql)"
+    title: "Rust PyO3 extension module (vertebra.db.adapters.mysql._native)"
   - id: src-vertebra-bigquery-lib-rs
     resource: repo:src/rs/vertebra-bigquery/src/lib.rs
-    title: "Rust PyO3 extension module (vertebra._bigquery)"
+    title: "Rust PyO3 extension module (vertebra.db.adapters.bigquery._native)"
   - id: src-vertebra-mssql-lib-rs
     resource: repo:src/rs/vertebra-mssql/src/lib.rs
-    title: "Rust PyO3 extension module (vertebra._mssql)"
+    title: "Rust PyO3 extension module (vertebra.db.adapters.mssql._native)"
   - id: src-vertebra-spanner-lib-rs
     resource: repo:src/rs/vertebra-spanner/src/lib.rs
-    title: "Rust PyO3 extension module (vertebra._spanner)"
+    title: "Rust PyO3 extension module (vertebra.db.adapters.spanner._native)"
   - id: src-vertebra-duckdb-lib-rs
     resource: repo:src/rs/vertebra-duckdb/src/lib.rs
-    title: "Rust PyO3 extension module (vertebra._duckdb)"
+    title: "Rust PyO3 extension module (vertebra.db.adapters.duckdb._native)"
   - id: src-vertebra-oracle-lib-rs
     resource: repo:src/rs/vertebra-oracle/src/lib.rs
-    title: "Rust PyO3 extension module (vertebra._oracle)"
+    title: "Rust PyO3 extension module (vertebra.db.adapters.oracle._native)"
   - id: src-vertebra-postgres-lib-rs
     resource: repo:src/rs/vertebra-postgres/src/lib.rs
-    title: "Rust PyO3 extension module (vertebra._postgres)"
+    title: "Rust PyO3 extension module (vertebra.db.adapters.postgres._native)"
   - id: src-vertebra-sqlite-lib-rs
     resource: repo:src/rs/vertebra-sqlite/src/lib.rs
-    title: "Rust PyO3 extension module (vertebra._sqlite)"
+    title: "Rust PyO3 extension module (vertebra.db.adapters.sqlite._native)"
   - id: src-vertebra-redis-lib-rs
     resource: repo:src/rs/vertebra-redis/src/lib.rs
-    title: "Rust PyO3 extension module (vertebra._redis)"
+    title: "Rust PyO3 extension module (vertebra.db.adapters.redis._native)"
   - id: src-vertebra-databricks-lib-rs
     resource: repo:src/rs/vertebra-databricks/src/lib.rs
-    title: "Rust PyO3 extension module (vertebra._databricks)"
+    title: "Rust PyO3 extension module (vertebra.db.adapters.databricks._native)"
   - id: src-vertebra-db2-lib-rs
     resource: repo:src/rs/vertebra-db2/src/lib.rs
-    title: "Rust PyO3 extension module (vertebra._db2)"
+    title: "Rust PyO3 extension module (vertebra.db.adapters.db2._native)"
   - id: src-vertebra-mongodb-lib-rs
     resource: repo:src/rs/vertebra-mongodb/src/lib.rs
-    title: "Rust PyO3 extension module (vertebra._mongodb)"
+    title: "Rust PyO3 extension module (vertebra.db.adapters.mongodb._native)"
   - id: src-vertebra-sybase-lib-rs
     resource: repo:src/rs/vertebra-sybase/src/lib.rs
-    title: "Rust PyO3 extension module (vertebra._sybase)"
+    title: "Rust PyO3 extension module (vertebra.db.adapters.sybase._native)"
   - id: src-vertebra-valkey-lib-rs
     resource: repo:src/rs/vertebra-valkey/src/lib.rs
-    title: "Rust PyO3 extension module (vertebra._valkey)"
+    title: "Rust PyO3 extension module (vertebra.db.adapters.valkey._native)"
   - id: src-tenant-rls-py
     resource: repo:src/py/vertebra/db/rls.py
     title: "Engine-neutral tenant configuration and ANSI predicates"
@@ -171,8 +171,8 @@ Adapter-owned `BigQueryToolProvider`[^src-bigquery-tools-py] and `SpannerToolPro
 | Rust Core IPC & Wire Protocol | [`src/rs/vertebra-core/`](../../../src/rs/vertebra-core/src/lib.rs) | Shared-memory regions, SPSC/MPMC rings, `BatchBridge`, `RingPair`/`TieredRingSet`, `ShmLeaseTable` + statement cache, compression, OS wakeups, `gcp_auth`, logging, tracing, JWT, and rate limiting |
 | Rust HTTP Ingress & Dispatch | [`src/rs/vertebra-http/`](../../../src/rs/vertebra-http/src/lib.rs) | `vertebra-server` binary, accept loop (`ServerState`), `matchit` radix router, `RequestBatcher`, `Dispatcher`/`ShmDispatcher`, `BackpressureController`, and `RingFactory` |
 | Rust Python FFI Extension | [`src/rs/vertebra-py/`](../../../src/rs/vertebra-py/src/lib.rs) | PyO3 `vertebra._vertebra`: zero-copy request/response/scope/environ types, C-API `msgspec_bridge`, batch drivers, `LeaseBroker`, cloud dialers, Google Cloud token caches, `ArrowCursor`, and `LogSink` |
-| Rust Native Bundler & SSR | [`src/rs/vertebra-bundler/`](../../../src/rs/vertebra-bundler/src/lib.rs) | PyO3 `vertebra._bundler`: Oxc TS/JSX transforms, `SourceWatcher`, and QuickJS `SSRPool` |
-| Rust Object Storage | [`src/rs/vertebra-storage/`](../../../src/rs/vertebra-storage/src/lib.rs) | PyO3 `vertebra._storage`: `object_store` backends, native OCI REST, GCS compose, streaming readers/writers, and presigning |
+| Rust Native Bundler & SSR | [`src/rs/vertebra-bundler/`](../../../src/rs/vertebra-bundler/src/lib.rs) | PyO3 `vertebra.build._native`: Oxc TS/JSX transforms, `SourceWatcher`, and QuickJS `SSRPool` |
+| Rust Object Storage | [`src/rs/vertebra-storage/`](../../../src/rs/vertebra-storage/src/lib.rs) | PyO3 `vertebra.storage._native`: `object_store` backends, native OCI REST, GCS compose, streaming readers/writers, and presigning |
 | Rust Database & Wire Core | [`src/rs/vertebra-db/`](../../../src/rs/vertebra-db/src/lib.rs) | Shared transport streams, cloud dialer URIs, pool budgets, wire codecs, and `VTBARROW` SHM framing |
 | Rust Relational Driver Wheels | [`mysql`](../../../src/rs/vertebra-mysql/src/lib.rs)[^src-vertebra-mysql-lib-rs], [`mssql`](../../../src/rs/vertebra-mssql/src/lib.rs)[^src-vertebra-mssql-lib-rs], [`oracle`](../../../src/rs/vertebra-oracle/src/lib.rs)[^src-vertebra-oracle-lib-rs], [`postgres`](../../../src/rs/vertebra-postgres/src/lib.rs)[^src-vertebra-postgres-lib-rs], [`sqlite`](../../../src/rs/vertebra-sqlite/src/lib.rs)[^src-vertebra-sqlite-lib-rs], [`duckdb`](../../../src/rs/vertebra-duckdb/src/lib.rs)[^src-vertebra-duckdb-lib-rs], [`db2`](../../../src/rs/vertebra-db2/src/lib.rs)[^src-vertebra-db2-lib-rs], [`sybase`](../../../src/rs/vertebra-sybase/src/lib.rs)[^src-vertebra-sybase-lib-rs] | Standalone PyO3 extensions (`_mysql`, `_mssql`, `_oracle`, `_postgres`, `_duckdb`, `_sqlite`, `_db2`, `_sybase`) with native wire protocols, pools, pinned broker capsules, pipelines, and `VTBARROW` SHM transport |
 | Rust Cloud, Document & Cache Driver Wheels | [`bigquery`](../../../src/rs/vertebra-bigquery/src/lib.rs)[^src-vertebra-bigquery-lib-rs], [`spanner`](../../../src/rs/vertebra-spanner/src/lib.rs)[^src-vertebra-spanner-lib-rs], [`databricks`](../../../src/rs/vertebra-databricks/src/lib.rs)[^src-vertebra-databricks-lib-rs], [`mongodb`](../../../src/rs/vertebra-mongodb/src/lib.rs)[^src-vertebra-mongodb-lib-rs], [`redis`](../../../src/rs/vertebra-redis/src/lib.rs)[^src-vertebra-redis-lib-rs], [`valkey`](../../../src/rs/vertebra-valkey/src/lib.rs)[^src-vertebra-valkey-lib-rs] | Standalone PyO3 extensions (`_bigquery`, `_spanner`, `_databricks`, `_mongodb`, `_redis`, `_valkey`) for Google Cloud/Databricks analytics, MongoDB, and RESP3 caching, Sentinel, Cluster, and Streams |
@@ -186,20 +186,20 @@ Adapter-owned `BigQueryToolProvider`[^src-bigquery-tools-py] and `SpannerToolPro
 
 Provenance sources: [^src-readme-md], [^src-pyproject-toml], [^src-wasm-init-py], [^src-cargo-toml], [^src-package-json].
 
-[^src-vertebra-mysql-lib-rs]: `src/rs/vertebra-mysql/src/lib.rs` — Rust PyO3 extension module (vertebra._mysql).
-[^src-vertebra-bigquery-lib-rs]: `src/rs/vertebra-bigquery/src/lib.rs` — Rust PyO3 extension module (vertebra._bigquery).
-[^src-vertebra-mssql-lib-rs]: `src/rs/vertebra-mssql/src/lib.rs` — Rust PyO3 extension module (vertebra._mssql).
-[^src-vertebra-spanner-lib-rs]: `src/rs/vertebra-spanner/src/lib.rs` — Rust PyO3 extension module (vertebra._spanner).
-[^src-vertebra-duckdb-lib-rs]: `src/rs/vertebra-duckdb/src/lib.rs` — Rust PyO3 extension module (vertebra._duckdb).
-[^src-vertebra-oracle-lib-rs]: `src/rs/vertebra-oracle/src/lib.rs` — Rust PyO3 extension module (vertebra._oracle).
-[^src-vertebra-postgres-lib-rs]: `src/rs/vertebra-postgres/src/lib.rs` — Rust PyO3 extension module (vertebra._postgres).
-[^src-vertebra-sqlite-lib-rs]: `src/rs/vertebra-sqlite/src/lib.rs` — Rust PyO3 extension module (vertebra._sqlite).
-[^src-vertebra-redis-lib-rs]: `src/rs/vertebra-redis/src/lib.rs` — Rust PyO3 extension module (vertebra._redis).
-[^src-vertebra-databricks-lib-rs]: `src/rs/vertebra-databricks/src/lib.rs` — Rust PyO3 extension module (vertebra._databricks).
-[^src-vertebra-db2-lib-rs]: `src/rs/vertebra-db2/src/lib.rs` — Rust PyO3 extension module (vertebra._db2).
-[^src-vertebra-mongodb-lib-rs]: `src/rs/vertebra-mongodb/src/lib.rs` — Rust PyO3 extension module (vertebra._mongodb).
-[^src-vertebra-sybase-lib-rs]: `src/rs/vertebra-sybase/src/lib.rs` — Rust PyO3 extension module (vertebra._sybase).
-[^src-vertebra-valkey-lib-rs]: `src/rs/vertebra-valkey/src/lib.rs` — Rust PyO3 extension module (vertebra._valkey).
+[^src-vertebra-mysql-lib-rs]: `src/rs/vertebra-mysql/src/lib.rs` — Rust PyO3 extension module (vertebra.db.adapters.mysql._native).
+[^src-vertebra-bigquery-lib-rs]: `src/rs/vertebra-bigquery/src/lib.rs` — Rust PyO3 extension module (vertebra.db.adapters.bigquery._native).
+[^src-vertebra-mssql-lib-rs]: `src/rs/vertebra-mssql/src/lib.rs` — Rust PyO3 extension module (vertebra.db.adapters.mssql._native).
+[^src-vertebra-spanner-lib-rs]: `src/rs/vertebra-spanner/src/lib.rs` — Rust PyO3 extension module (vertebra.db.adapters.spanner._native).
+[^src-vertebra-duckdb-lib-rs]: `src/rs/vertebra-duckdb/src/lib.rs` — Rust PyO3 extension module (vertebra.db.adapters.duckdb._native).
+[^src-vertebra-oracle-lib-rs]: `src/rs/vertebra-oracle/src/lib.rs` — Rust PyO3 extension module (vertebra.db.adapters.oracle._native).
+[^src-vertebra-postgres-lib-rs]: `src/rs/vertebra-postgres/src/lib.rs` — Rust PyO3 extension module (vertebra.db.adapters.postgres._native).
+[^src-vertebra-sqlite-lib-rs]: `src/rs/vertebra-sqlite/src/lib.rs` — Rust PyO3 extension module (vertebra.db.adapters.sqlite._native).
+[^src-vertebra-redis-lib-rs]: `src/rs/vertebra-redis/src/lib.rs` — Rust PyO3 extension module (vertebra.db.adapters.redis._native).
+[^src-vertebra-databricks-lib-rs]: `src/rs/vertebra-databricks/src/lib.rs` — Rust PyO3 extension module (vertebra.db.adapters.databricks._native).
+[^src-vertebra-db2-lib-rs]: `src/rs/vertebra-db2/src/lib.rs` — Rust PyO3 extension module (vertebra.db.adapters.db2._native).
+[^src-vertebra-mongodb-lib-rs]: `src/rs/vertebra-mongodb/src/lib.rs` — Rust PyO3 extension module (vertebra.db.adapters.mongodb._native).
+[^src-vertebra-sybase-lib-rs]: `src/rs/vertebra-sybase/src/lib.rs` — Rust PyO3 extension module (vertebra.db.adapters.sybase._native).
+[^src-vertebra-valkey-lib-rs]: `src/rs/vertebra-valkey/src/lib.rs` — Rust PyO3 extension module (vertebra.db.adapters.valkey._native).
 [^src-tenant-rls-py]: `src/py/vertebra/db/rls.py` — Engine-neutral tenant configuration and ANSI predicates.
 [^src-tenant-sqlspec-py]: `src/py/vertebra/extensions/sqlspec/driver/base.py` — Engine-owned session enforcement and unsupported-adapter refusal.
 [^src-bigquery-tools-py]: `src/py/vertebra/db/adapters/bigquery/tools.py` — Adapter-owned BigQuery tool provider.

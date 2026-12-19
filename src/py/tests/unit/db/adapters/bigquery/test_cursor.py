@@ -12,12 +12,6 @@ from typing import Any, Literal
 import pytest
 
 from tests.unit.db._doubles import settle
-from vertebra._bigquery import (
-    AsyncBigQueryClient,
-    AsyncBigQueryCursor,
-    SyncBigQueryClient,
-    SyncBigQueryCursor,
-)
 from vertebra._vertebra import (
     BigQueryError,
     InterfaceError,
@@ -28,6 +22,12 @@ from vertebra.db.adapters.bigquery import (
     AsyncBigQueryDriver,
     BigQueryConfig,
     SyncBigQueryDriver,
+)
+from vertebra.db.adapters.bigquery._native import (
+    AsyncBigQueryClient,
+    AsyncBigQueryCursor,
+    SyncBigQueryClient,
+    SyncBigQueryCursor,
 )
 
 

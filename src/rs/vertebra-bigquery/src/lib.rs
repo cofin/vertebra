@@ -1,4 +1,4 @@
-//! `vertebra-bigquery` crate and `vertebra._bigquery` PyO3 extension module.
+//! `vertebra-bigquery` crate and `vertebra.db.adapters.bigquery._native` PyO3 extension module.
 
 pub mod arrow_ipc;
 pub mod client;
@@ -410,10 +410,10 @@ macro_rules! impl_bigquery_client_pymethods {
     };
 }
 
-/// Synchronous pure-Rust Google Cloud BigQuery client exposed to Python (`vertebra._bigquery.SyncBigQueryClient`).
+/// Synchronous pure-Rust Google Cloud BigQuery client exposed to Python (`vertebra.db.adapters.bigquery._native.SyncBigQueryClient`).
 #[pyclass(
     name = "SyncBigQueryClient",
-    module = "vertebra._bigquery",
+    module = "vertebra.db.adapters.bigquery._native",
     frozen,
     immutable_type,
     weakref
@@ -571,10 +571,10 @@ impl_bigquery_client_pymethods!(
     }
 );
 
-/// Asynchronous pure-Rust Google Cloud BigQuery client exposed to Python (`vertebra._bigquery.AsyncBigQueryClient`).
+/// Asynchronous pure-Rust Google Cloud BigQuery client exposed to Python (`vertebra.db.adapters.bigquery._native.AsyncBigQueryClient`).
 #[pyclass(
     name = "AsyncBigQueryClient",
-    module = "vertebra._bigquery",
+    module = "vertebra.db.adapters.bigquery._native",
     frozen,
     immutable_type,
     weakref
@@ -756,7 +756,7 @@ impl_bigquery_client_pymethods!(
     }
 );
 
-#[pymodule(gil_used = false)]
+#[pymodule(name = "_native", gil_used = false)]
 pub fn _bigquery(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;

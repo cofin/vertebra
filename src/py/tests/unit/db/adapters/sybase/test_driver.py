@@ -8,7 +8,6 @@ import msgspec
 import pytest
 
 from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
-from vertebra._sybase import AsyncSybaseClient, SyncSybaseClient
 from vertebra._vertebra import InterfaceError, NotFoundError, OperationalError, PoolExhaustedError
 from vertebra.db.adapters.sybase import (
     AsyncSybaseDriver,
@@ -16,6 +15,7 @@ from vertebra.db.adapters.sybase import (
     SyncSybaseDriver,
     SyncSybasePipeline,
 )
+from vertebra.db.adapters.sybase._native import AsyncSybaseClient, SyncSybaseClient
 from vertebra.db.adapters.sybase.config import SybaseConfig
 from vertebra.db.adapters.sybase.core import SybaseCore
 from vertebra.db.arrow import ArrowCursor

@@ -441,9 +441,26 @@ class _OptionalImportVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+def _resolve_companion_native_module(module_name: str) -> tuple[str, str] | None:
+    """Resolve a relocated companion native module path to ``(extra, dist)``."""
+    if module_name == "vertebra.build._native" or module_name.startswith("vertebra.build._native."):
+        return "bundler", "vertebra-bundler"
+    if module_name == "vertebra.storage._native" or module_name.startswith("vertebra.storage._native."):
+        return "storage", "vertebra-storage"
+    if module_name.startswith("vertebra.db.adapters."):
+        parts = module_name.split(".")
+        if len(parts) >= 5 and parts[4] == "_native":
+            slug = parts[3]
+            return slug, f"vertebra-{slug}"
+    return None
+
+
 def _resolve_module_target(module_name: str) -> tuple[str | None, str | None] | None:
     """Resolve a module path to ``(canonical_extra, normalized_dist)`` or ``None`` if internal/stdlib."""
     if module_name == "vertebra" or module_name.startswith("vertebra."):
+        companion = _resolve_companion_native_module(module_name)
+        if companion is not None:
+            return companion
         if not module_name.startswith("vertebra._"):
             return None
         sub = module_name.split(".", 2)[1]
@@ -473,6 +490,9 @@ def _resolve_package_target(package_name: str) -> tuple[str | None, str | None] 
         return None
     if _is_app_provided_dist(_normalize_dist_name(package_name)):
         return None
+    companion = _resolve_companion_native_module(package_name)
+    if companion is not None:
+        return companion
     if package_name.startswith("vertebra._"):
         sub = package_name.split(".", 2)[1]
         slug = sub.lstrip("_")

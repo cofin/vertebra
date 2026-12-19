@@ -9,14 +9,14 @@ from typing import TYPE_CHECKING, Self
 if TYPE_CHECKING:
     from typing import TypedDict
 
-    from vertebra._storage import (
+    from vertebra.storage import AsyncObjectStore, SyncObjectStore
+    from vertebra.storage._native import (
         AsyncMultipartUpload,
         AsyncStreamReader,
         SyncMultipartUpload,
         SyncStreamReader,
     )
-    from vertebra._storage import ObjectMeta as NativeObjectMeta
-    from vertebra.storage import AsyncObjectStore, SyncObjectStore
+    from vertebra.storage._native import ObjectMeta as NativeObjectMeta
     from vertebra.storage.config import PutResult
 
     class _MultipartKwargs(TypedDict):

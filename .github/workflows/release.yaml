@@ -281,7 +281,7 @@ jobs:
             check_windows_postgres: false
             p1_name: duckdb
             p1_path: src/rs/vertebra-duckdb
-            p1_module: vertebra._duckdb
+            p1_module: vertebra.db.adapters.duckdb._native
             p1_exports: SyncDuckDBClient AsyncDuckDBClient
             p2_name: ""
             p2_path: ""
@@ -299,33 +299,33 @@ jobs:
             check_windows_postgres: true
             p1_name: postgres
             p1_path: src/rs/vertebra-postgres
-            p1_module: vertebra._postgres
+            p1_module: vertebra.db.adapters.postgres._native
             p1_exports: SyncPostgresClient AsyncPostgresClient SyncPostgresPool AsyncPostgresPool SyncPostgresPortal AsyncPostgresPortal SyncPostgresArrowStream AsyncPostgresArrowStream SyncPostgresCopyOut SyncPostgresCopyIn AsyncPostgresCopyOut AsyncPostgresCopyIn AsyncPostgresListener AsyncPostgresReplication
             p2_name: mysql
             p2_path: src/rs/vertebra-mysql
-            p2_module: vertebra._mysql
+            p2_module: vertebra.db.adapters.mysql._native
             p2_exports: SyncMySQLClient AsyncMySQLClient
             p3_name: mssql
             p3_path: src/rs/vertebra-mssql
-            p3_module: vertebra._mssql
+            p3_module: vertebra.db.adapters.mssql._native
             p3_exports: SyncMSSQLClient AsyncMSSQLClient
             p4_name: sqlite
             p4_path: src/rs/vertebra-sqlite
-            p4_module: vertebra._sqlite
+            p4_module: vertebra.db.adapters.sqlite._native
             p4_exports: SyncSQLiteClient AsyncSQLiteClient
           - name: sql-enterprise
             check_windows_postgres: false
             p1_name: oracle
             p1_path: src/rs/vertebra-oracle
-            p1_module: vertebra._oracle
+            p1_module: vertebra.db.adapters.oracle._native
             p1_exports: SyncOracleClient AsyncOracleClient SyncOraclePool AsyncOraclePool
             p2_name: db2
             p2_path: src/rs/vertebra-db2
-            p2_module: vertebra._db2
+            p2_module: vertebra.db.adapters.db2._native
             p2_exports: SyncDB2Client AsyncDB2Client SyncDB2Pool AsyncDB2Pool
             p3_name: sybase
             p3_path: src/rs/vertebra-sybase
-            p3_module: vertebra._sybase
+            p3_module: vertebra.db.adapters.sybase._native
             p3_exports: SyncSybaseClient AsyncSybaseClient
             p4_name: ""
             p4_path: ""
@@ -335,37 +335,37 @@ jobs:
             check_windows_postgres: false
             p1_name: bigquery
             p1_path: src/rs/vertebra-bigquery
-            p1_module: vertebra._bigquery
+            p1_module: vertebra.db.adapters.bigquery._native
             p1_exports: SyncBigQueryClient AsyncBigQueryClient
             p2_name: spanner
             p2_path: src/rs/vertebra-spanner
-            p2_module: vertebra._spanner
+            p2_module: vertebra.db.adapters.spanner._native
             p2_exports: SyncSpannerClient AsyncSpannerClient
             p3_name: databricks
             p3_path: src/rs/vertebra-databricks
-            p3_module: vertebra._databricks
+            p3_module: vertebra.db.adapters.databricks._native
             p3_exports: SyncDatabricksClient AsyncDatabricksClient SyncDatabricksCursor AsyncDatabricksCursor
             p4_name: mongodb
             p4_path: src/rs/vertebra-mongodb
-            p4_module: vertebra._mongodb
+            p4_module: vertebra.db.adapters.mongodb._native
             p4_exports: SyncMongoDBClient AsyncMongoDBClient SyncMongoDBCursor AsyncMongoDBCursor
           - name: cache-runtime
             check_windows_postgres: false
             p1_name: redis
             p1_path: src/rs/vertebra-redis
-            p1_module: vertebra._redis
+            p1_module: vertebra.db.adapters.redis._native
             p1_exports: SyncRedisClient AsyncRedisClient SyncRedisPipeline AsyncRedisPipeline SyncRedisListener AsyncRedisListener
             p2_name: valkey
             p2_path: src/rs/vertebra-valkey
-            p2_module: vertebra._valkey
+            p2_module: vertebra.db.adapters.valkey._native
             p2_exports: SyncValkeyClient AsyncValkeyClient SyncValkeyPipeline AsyncValkeyPipeline SyncValkeyListener AsyncValkeyListener
             p3_name: bundler
             p3_path: src/rs/vertebra-bundler
-            p3_module: vertebra._bundler
+            p3_module: vertebra.build._native
             p3_exports: Bundler BundleConfig minify_css
             p4_name: storage
             p4_path: src/rs/vertebra-storage
-            p4_module: vertebra._storage
+            p4_module: vertebra.storage._native
             p4_exports: SyncObjectStore AsyncObjectStore
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
@@ -378,7 +378,7 @@ jobs:
       CIBW_BEFORE_ALL_LINUX: "([ -x /root/.cargo/bin/cargo ] || curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-toolchain stable)"
       CIBW_ENVIRONMENT_LINUX: 'PATH="/tmp/cibw-bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="/tmp/cibw-target" CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" CARGO_INCREMENTAL="0"'
       CIBW_ENVIRONMENT_PASS_LINUX: "RUSTC_WRAPPER AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_KEY_PREFIX SCCACHE_GCS_BUCKET SCCACHE_GCS_KEY_PREFIX SCCACHE_GCS_RW_MODE"
-      CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: "delvewheel repair --namespace-pkg vertebra -w {dest_dir} -v {wheel}"
+      CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: "delvewheel repair --namespace-pkg \"vertebra;vertebra.build;vertebra.storage;vertebra.db;vertebra.db.adapters;vertebra.db.adapters.bigquery;vertebra.db.adapters.databricks;vertebra.db.adapters.db2;vertebra.db.adapters.duckdb;vertebra.db.adapters.mongodb;vertebra.db.adapters.mssql;vertebra.db.adapters.mysql;vertebra.db.adapters.oracle;vertebra.db.adapters.postgres;vertebra.db.adapters.redis;vertebra.db.adapters.spanner;vertebra.db.adapters.sqlite;vertebra.db.adapters.sybase;vertebra.db.adapters.valkey\" -w {dest_dir} -v {wheel}"
       CIBW_TEST_ENVIRONMENT: "PIP_NO_DEPS=1"
 
     steps:
@@ -658,7 +658,12 @@ jobs:
                   "AsyncValkeyListener",
               ),
           }.items():
-              module = importlib.import_module(f"vertebra._{name}")
+              mod_path = (
+                  "vertebra.build._native"
+                  if name == "bundler"
+                  else ("vertebra.storage._native" if name == "storage" else f"vertebra.db.adapters.{name}._native")
+              )
+              module = importlib.import_module(mod_path)
               assert pathlib.Path(module.__file__).is_relative_to(sys.prefix)
               assert all(hasattr(module, export) for export in exports)
               assert all(isinstance(getattr(module, export), type) for export in exports if export[0].isupper())

@@ -10,10 +10,6 @@ from typing import Any, cast
 import pyarrow as pa
 import pytest
 
-from vertebra._bigquery import (
-    AsyncBigQueryClient,
-    SyncBigQueryClient,
-)
 from vertebra._vertebra import (
     AsyncGcpTokenCache,
     SyncGcpTokenCache,
@@ -27,6 +23,10 @@ from vertebra.db.adapters.bigquery import (
     BigQueryCore,
     ObjectTableConfig,
     SyncBigQueryDriver,
+)
+from vertebra.db.adapters.bigquery._native import (
+    AsyncBigQueryClient,
+    SyncBigQueryClient,
 )
 from vertebra.typing import (
     ImproperConfigurationError,
@@ -205,21 +205,21 @@ def test_bigquery_package_import_is_lazy() -> None:
         for name in list(sys.modules)
         if name == "vertebra.db.adapters.bigquery"
         or name.startswith("vertebra.db.adapters.bigquery.")
-        or name == "vertebra._bigquery"
+        or name == "vertebra.db.adapters.bigquery._native"
     }
-    reset_dependency_cache("vertebra._bigquery")
+    reset_dependency_cache("vertebra.db.adapters.bigquery._native")
     try:
         fresh_pkg = importlib.import_module("vertebra.db.adapters.bigquery")
         assert "vertebra.db.adapters.bigquery.driver" not in sys.modules
         assert "vertebra.db.adapters.bigquery.object_tables" not in sys.modules
-        assert "vertebra._bigquery" not in sys.modules
+        assert "vertebra.db.adapters.bigquery._native" not in sys.modules
         assert fresh_pkg.ObjectRef is importlib.import_module("vertebra.db.adapters.bigquery.object_tables").ObjectRef
     finally:
         for name in list(sys.modules):
             if name == "vertebra.db.adapters.bigquery" or name.startswith("vertebra.db.adapters.bigquery."):
                 sys.modules.pop(name, None)
         sys.modules.update(saved)
-        reset_dependency_cache("vertebra._bigquery")
+        reset_dependency_cache("vertebra.db.adapters.bigquery._native")
 
 
 @pytest.mark.parametrize("cache_kind", ["sync", "async", "capsule"])

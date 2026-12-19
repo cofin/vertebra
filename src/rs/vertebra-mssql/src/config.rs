@@ -156,7 +156,7 @@ impl MssqlCloudSqlConfig {
     }
 }
 
-/// Validated configuration for a native `vertebra._mssql` client.
+/// Validated configuration for a native `vertebra.db.adapters.mssql._native` client.
 pub struct MssqlClientConfig {
     pub dsn: String,
     pub host: String,

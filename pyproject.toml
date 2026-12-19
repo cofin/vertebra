@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.5,<2"]
+requires = ["maturin>=1.12,<2"]
 build-backend = "maturin"
 
 [project]
@@ -8,7 +8,8 @@ version = "0.12.0"
 description = "Slim Rust core runtime for Vertebra — shared IPC, cloud auth, HTTP client, and standalone database and storage base for Python."
 readme = "README.md"
 requires-python = ">=3.12"
-license = { text = "MIT" }
+license = "MIT"
+authors = [{ name = "Vertebra Contributors" }]
 keywords = [
     "vertebra",
     "rust",
@@ -27,7 +28,6 @@ dependencies = [
 classifiers = [
     "Framework :: AsyncIO",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: MacOS",
     "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
@@ -36,9 +36,11 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Free Threading :: 3 - Stable",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Rust",
-    "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
+    "Topic :: Database",
+    "Topic :: Software Development :: Libraries :: Python Modules",
     "Typing :: Typed",
 ]
 
@@ -340,9 +342,10 @@ include = [
     { path = "src/py/vertebra/framework/assets/*", format = "sdist" },
 ]
 exclude = [
-    { path = "src/py/vertebra/*.so", format = ["sdist", "wheel"] },
-    { path = "src/py/vertebra/*.pyd", format = ["sdist", "wheel"] },
-    { path = "src/py/vertebra/*.dylib", format = ["sdist", "wheel"] },
+    { path = "src/py/vertebra/**/*.so", format = ["sdist", "wheel"] },
+    { path = "src/py/vertebra/**/*.pyd", format = ["sdist", "wheel"] },
+    { path = "src/py/vertebra/**/*.dylib", format = ["sdist", "wheel"] },
+    { path = "src/py/vertebra/**/_native.pyi", format = "wheel" },
     { path = "src/py/vertebra/__main__.py", format = "wheel" },
     { path = "src/py/vertebra/framework/**/*", format = "wheel" },
     { path = "src/py/vertebra/server/**/*", format = "wheel" },
@@ -367,22 +370,6 @@ exclude = [
     { path = "src/py/vertebra/extensions/sqlalchemy/store.py", format = "wheel" },
     { path = "src/py/vertebra/extensions/broker/plugin.py", format = "wheel" },
     { path = "src/py/vertebra/bin/**/*", format = "wheel" },
-    { path = "src/py/vertebra/_bigquery.pyi", format = "wheel" },
-    { path = "src/py/vertebra/_bundler.pyi", format = "wheel" },
-    { path = "src/py/vertebra/_databricks.pyi", format = "wheel" },
-    { path = "src/py/vertebra/_db2.pyi", format = "wheel" },
-    { path = "src/py/vertebra/_duckdb.pyi", format = "wheel" },
-    { path = "src/py/vertebra/_mongodb.pyi", format = "wheel" },
-    { path = "src/py/vertebra/_mssql.pyi", format = "wheel" },
-    { path = "src/py/vertebra/_mysql.pyi", format = "wheel" },
-    { path = "src/py/vertebra/_oracle.pyi", format = "wheel" },
-    { path = "src/py/vertebra/_postgres.pyi", format = "wheel" },
-    { path = "src/py/vertebra/_redis.pyi", format = "wheel" },
-    { path = "src/py/vertebra/_spanner.pyi", format = "wheel" },
-    { path = "src/py/vertebra/_sqlite.pyi", format = "wheel" },
-    { path = "src/py/vertebra/_storage.pyi", format = "wheel" },
-    { path = "src/py/vertebra/_sybase.pyi", format = "wheel" },
-    { path = "src/py/vertebra/_valkey.pyi", format = "wheel" },
 ]
 
 [tool.ruff]

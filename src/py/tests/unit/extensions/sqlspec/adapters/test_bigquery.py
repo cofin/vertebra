@@ -29,7 +29,6 @@ from tests.unit.extensions.sqlspec.adapters._doubles import (
     SimulatedAsyncCoreDriver,
     SimulatedSyncCoreDriver,
 )
-from vertebra._bigquery import SyncBigQueryCursor
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import (
     BigQueryError,
@@ -40,6 +39,7 @@ from vertebra.db.adapters.bigquery import (
 )
 from vertebra.db.adapters.bigquery import BigQueryConfig, BigQueryDryRunResult, ObjectRef, ObjectTableConfig
 from vertebra.db.adapters.bigquery import SyncBigQueryDriver as CoreSyncBigQueryDriver
+from vertebra.db.adapters.bigquery._native import SyncBigQueryCursor
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.dbapi import connect
 from vertebra.extensions.sqlspec.adapters.bigquery import (

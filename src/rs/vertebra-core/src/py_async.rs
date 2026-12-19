@@ -1,7 +1,7 @@
 //! Shared PyO3 Tokio completion bridge for Vertebra native extensions.
 //!
-//! Each native extension crate (`vertebra._vertebra`, `vertebra._storage`,
-//! `vertebra._bigquery`, `vertebra._spanner`, and future wheels) compiles its own copy
+//! Each native extension crate (`vertebra._vertebra`, `vertebra.storage._native`,
+//! `vertebra.db.adapters.bigquery._native`, `vertebra.db.adapters.spanner._native`, and future wheels) compiles its own copy
 //! of this module with an extension-specific `attr_name` (such as
 //! `"_vertebra_core_completion_drainer"` or `"_vertebra_storage_drainer"`) so multiple
 //! `.so` extensions attach independent [`AsyncCompletionQueue`] drainers to the same

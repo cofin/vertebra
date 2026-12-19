@@ -11,12 +11,6 @@ import pytest
 
 from tests.unit.db._doubles import settle
 from tests.unit.db.adapters.spanner._doubles import in_process_spanner_wire_server as _in_process_spanner_wire_server
-from vertebra._spanner import (
-    AsyncSpannerClient,
-    AsyncSpannerCursor,
-    SyncSpannerClient,
-    SyncSpannerCursor,
-)
 from vertebra._vertebra import (
     InterfaceError,
     LeaseBroker,
@@ -31,6 +25,12 @@ from vertebra.db.adapters.spanner import (
     StalenessBound,
     SyncSpannerDriver,
     SyncSpannerTransaction,
+)
+from vertebra.db.adapters.spanner._native import (
+    AsyncSpannerClient,
+    AsyncSpannerCursor,
+    SyncSpannerClient,
+    SyncSpannerCursor,
 )
 
 

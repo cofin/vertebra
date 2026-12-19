@@ -7,9 +7,9 @@ from typing import Any
 
 import pytest
 
-import vertebra._bigquery as bigquery_native
-import vertebra._spanner as spanner_native
 import vertebra.agent as vertebra_agent
+import vertebra.db.adapters.bigquery._native as bigquery_native
+import vertebra.db.adapters.spanner._native as spanner_native
 from tests.unit.db.adapters.bigquery._doubles import AsyncBigQueryToolClient, BigQueryToolClient
 from tests.unit.db.adapters.spanner._doubles import (
     ClosableFakeSpannerClient,

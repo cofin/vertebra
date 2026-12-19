@@ -858,15 +858,15 @@ async def test_missing_native_module_raises_missing_dependency_error(
     mode: Literal["sync", "async"],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Opening a driver without ``vertebra._databricks`` raises MissingDependencyError naming the extra."""
-    monkeypatch.setitem(sys.modules, "vertebra._databricks", None)
-    reset_dependency_cache("vertebra._databricks")
+    """Opening a driver without ``vertebra.db.adapters.databricks._native`` raises MissingDependencyError naming the extra."""
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.databricks._native", None)
+    reset_dependency_cache("vertebra.db.adapters.databricks._native")
     try:
         driver = _make_driver(mode)
         with pytest.raises(MissingDependencyError, match=r"vertebra-core\[databricks\]"):
             await settle(mode, driver.connect())
     finally:
-        reset_dependency_cache("vertebra._databricks")
+        reset_dependency_cache("vertebra.db.adapters.databricks._native")
 
 
 async def test_async_driver_propagates_task_cancellation_without_hanging() -> None:

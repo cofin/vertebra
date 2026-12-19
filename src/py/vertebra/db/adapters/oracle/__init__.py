@@ -1,4 +1,4 @@
-"""Oracle configuration, TNS descriptor and wallet parsing, and 26ai VECTOR/OSON codecs; the driver requires the native `vertebra._oracle` module."""
+"""Oracle configuration, TNS descriptor and wallet parsing, and 26ai VECTOR/OSON codecs; the driver requires the native `vertebra.db.adapters.oracle._native` module."""
 
 from typing import TYPE_CHECKING
 

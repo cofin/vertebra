@@ -1,4 +1,4 @@
-//! `vertebra-redis` — Standalone PyO3 extension (`vertebra._redis`) backed by `vertebra-resp`.
+//! `vertebra-redis` — Standalone PyO3 extension (`vertebra.db.adapters.redis._native`) backed by `vertebra-resp`.
 
 pub mod pubsub;
 pub mod py_client;
@@ -60,7 +60,7 @@ pub fn parse_cluster_redirect(
     Ok(vertebra_resp::parse_cluster_redirect(&s))
 }
 
-#[pymodule(gil_used = false)]
+#[pymodule(name = "_native", gil_used = false)]
 fn _redis(m: &Bound<'_, PyModule>) -> PyResult<()> {
     vertebra_resp::ensure_rustls_provider();
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

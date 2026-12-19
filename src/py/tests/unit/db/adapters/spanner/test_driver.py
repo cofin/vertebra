@@ -16,10 +16,6 @@ from tests.unit.db.adapters.spanner._doubles import (
     FakeSyncReadWriteTransaction,
 )
 from tests.unit.db.adapters.spanner._doubles import in_process_spanner_wire_server as _in_process_spanner_wire_server
-from vertebra._spanner import (
-    AsyncSpannerClient,
-    SyncSpannerClient,
-)
 from vertebra._vertebra import (
     NotSupportedError,
     SpannerAbortedError,
@@ -38,6 +34,10 @@ from vertebra.db.adapters.spanner import (
     SyncSpannerDriver,
     SyncSpannerPipeline,
     SyncSpannerTransaction,
+)
+from vertebra.db.adapters.spanner._native import (
+    AsyncSpannerClient,
+    SyncSpannerClient,
 )
 from vertebra.db.adapters.spanner.pipeline import (
     AsyncSpannerPipeline as DirectAsyncSpannerPipeline,

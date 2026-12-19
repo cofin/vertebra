@@ -1,4 +1,4 @@
-//! `vertebra-mssql` crate and `vertebra._mssql` PyO3 extension module.
+//! `vertebra-mssql` crate and `vertebra.db.adapters.mssql._native` PyO3 extension module.
 //!
 //! Provides pure-Rust Microsoft SQL Server (TDS 7.4) wire protocol execution, `PRELOGIN` and
 //! TLS-in-TDS / strict TLS negotiation, Cloud SQL for SQL Server (`:3307`) mTLS dialing,
@@ -32,7 +32,7 @@ pub use py_client::{AsyncMSSQLClient, SyncMSSQLClient};
 /// Whether this build targets free-threaded Python (3.14t+).
 pub use vertebra_db::py_broker::FREE_THREADED;
 
-/// Event-loop attribute name used by `vertebra._mssql` to attach its independent
+/// Event-loop attribute name used by `vertebra.db.adapters.mssql._native` to attach its independent
 /// [`vertebra_core::notify::AsyncCompletionQueue`] drainer without colliding with sibling extensions.
 pub const MSSQL_COMPLETION_DRAINER_ATTR: &str = "_vertebra_mssql_completion_drainer";
 
@@ -47,7 +47,7 @@ pub fn broker_engine_capsule(py: Python<'_>) -> PyResult<Bound<'_, PyCapsule>> {
     new_broker_engine_pycapsule(py, Arc::new(MssqlBrokerBackend::new_capsule_backend()))
 }
 
-#[pymodule(gil_used = false)]
+#[pymodule(name = "_native", gil_used = false)]
 pub fn _mssql(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;

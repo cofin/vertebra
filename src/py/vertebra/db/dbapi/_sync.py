@@ -1243,7 +1243,7 @@ def apply_dialect_metadata(module_obj: Any, dialect: str | None) -> None:
         module_obj.sqlite_version = sqlite3.sqlite_version
         module_obj.sqlite_version_info = sqlite3.sqlite_version_info
     elif lowered == "oracle":
-        oracle_mod = import_optional("vertebra._oracle")
+        oracle_mod = import_optional("vertebra.db.adapters.oracle._native")
         out_bind_var = getattr(oracle_mod, "OracleOutBindVar", None) if oracle_mod is not None else None
         if out_bind_var is not None:
             module_obj.Var = out_bind_var

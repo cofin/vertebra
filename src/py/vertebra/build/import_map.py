@@ -138,6 +138,7 @@ class ImportMapGenerator:
             "private": True,
             "description": "Wheel-packaged TypeScript client SDK for Vertebra",
             "type": "module",
+            "sideEffects": False,
             "main": "./index.js",
             "module": "./index.js",
             "types": "./index.d.ts",

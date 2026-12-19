@@ -17,10 +17,10 @@ from vertebra.utils.serializers import encode_json
 from vertebra.utils.type_converters import time_iso_convert
 
 if TYPE_CHECKING:
-    from vertebra._spanner import (
+    from vertebra.db.adapters.spanner._native import (
         AsyncSpannerClient as _RustAsyncSpannerClient,
     )
-    from vertebra._spanner import (
+    from vertebra.db.adapters.spanner._native import (
         SyncSpannerClient as _RustSyncSpannerClient,
     )
 
@@ -33,7 +33,9 @@ class SpannerCore:
     @staticmethod
     def create_sync_rust_client(config: SpannerConfig) -> "_RustSyncSpannerClient":
         """Instantiate the native Rust `SyncSpannerClient` from `config`."""
-        spanner_mod = ensure_module("vertebra._spanner", package="vertebra-core[spanner]", extra="spanner")
+        spanner_mod = ensure_module(
+            "vertebra.db.adapters.spanner._native", package="vertebra-core[spanner]", extra="spanner"
+        )
         client: _RustSyncSpannerClient = spanner_mod.SyncSpannerClient(
             database=config.database_uri,
             database_role=config.database_role,
@@ -53,7 +55,9 @@ class SpannerCore:
     @staticmethod
     def create_async_rust_client(config: SpannerConfig) -> "_RustAsyncSpannerClient":
         """Instantiate the native Rust `AsyncSpannerClient` from `config`."""
-        spanner_mod = ensure_module("vertebra._spanner", package="vertebra-core[spanner]", extra="spanner")
+        spanner_mod = ensure_module(
+            "vertebra.db.adapters.spanner._native", package="vertebra-core[spanner]", extra="spanner"
+        )
         client: _RustAsyncSpannerClient = spanner_mod.AsyncSpannerClient(
             database=config.database_uri,
             database_role=config.database_role,

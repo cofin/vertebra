@@ -34,12 +34,6 @@ from tests.unit.db.adapters.mysql._doubles import (
     _mysql_packet,
     _read_mysql_packet,
 )
-from vertebra._mysql import (
-    AsyncMySQLClient,
-    MySQLWireTestServer,
-    SyncMySQLClient,
-    map_mysql_error,
-)
 from vertebra.db import (
     ArrowCursor,
     AsyncPipelineCapable,
@@ -64,6 +58,12 @@ from vertebra.db.adapters.mysql import (
     SyncMySQLDriver,
     SyncMySQLPipeline,
     map_mysql_exception,
+)
+from vertebra.db.adapters.mysql._native import (
+    AsyncMySQLClient,
+    MySQLWireTestServer,
+    SyncMySQLClient,
+    map_mysql_error,
 )
 from vertebra.db.cloud import AZURE_MYSQL_SCOPE, AWSRDSIAMTokenProvider, AzureEntraTokenProvider
 from vertebra.db.dbapi import AsyncDBAPIConnection, SyncDBAPIConnection
@@ -403,9 +403,9 @@ async def test_mysql_missing_extension_raises_missing_dependency_error(
     monkeypatch: pytest.MonkeyPatch,
     asynchronous: bool,
 ) -> None:
-    """Verify SyncMySQLDriver and AsyncMySQLDriver raise MissingDependencyError when vertebra._mysql is absent."""
-    monkeypatch.setitem(sys.modules, "vertebra._mysql", None)
-    reset_dependency_cache("vertebra._mysql")
+    """Verify SyncMySQLDriver and AsyncMySQLDriver raise MissingDependencyError when vertebra.db.adapters.mysql._native is absent."""
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.mysql._native", None)
+    reset_dependency_cache("vertebra.db.adapters.mysql._native")
     try:
         cfg = MySQLConfig(dsn="mysql://localhost:3306/app")
         if asynchronous:
@@ -417,7 +417,7 @@ async def test_mysql_missing_extension_raises_missing_dependency_error(
             with pytest.raises(MissingDependencyError, match="vertebra-core\\[mysql\\]"):
                 driver.select("SELECT 1")
     finally:
-        reset_dependency_cache("vertebra._mysql")
+        reset_dependency_cache("vertebra.db.adapters.mysql._native")
 
 
 async def test_async_mysql_cancelled_error_not_swallowed() -> None:

@@ -1,4 +1,4 @@
-"""Type stubs for the native pure-Rust `vertebra._valkey` Valkey 8.0+/9.0 PyO3 module."""
+"""Type stubs for the native pure-Rust `vertebra.db.adapters.valkey._native` Valkey 8.0+/9.0 PyO3 module."""
 
 from collections.abc import Awaitable, Mapping, Sequence
 from types import TracebackType

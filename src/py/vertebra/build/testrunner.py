@@ -222,7 +222,7 @@ def _walk_test_files(directory: Path, output: set[Path]) -> None:
 def _resolve_runner_backend(runner: JsTestRunnerKind) -> tuple[_ResolvedRunner, Any]:
     """Resolve the active runner kind and either the bundler module or executable path."""
     if runner == "native":
-        mod = ensure_module("vertebra._bundler", package="vertebra-core[bundler]", extra="bundler")
+        mod = ensure_module("vertebra.build._native", package="vertebra-core[bundler]", extra="bundler")
         return "native", mod
 
     if runner == "bun":
@@ -238,7 +238,7 @@ def _resolve_runner_backend(runner: JsTestRunnerKind) -> tuple[_ResolvedRunner, 
         return "node", node_bin
 
     try:
-        mod = ensure_module("vertebra._bundler", package="vertebra-core[bundler]", extra="bundler")
+        mod = ensure_module("vertebra.build._native", package="vertebra-core[bundler]", extra="bundler")
         if hasattr(mod, "run_js_tests"):
             return "native", mod
     except ImportError:

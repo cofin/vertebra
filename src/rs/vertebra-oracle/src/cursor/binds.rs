@@ -25,7 +25,7 @@ struct OracleOutBindVarState {
 /// Mutable PEP 249 output bind variable returned by `cursor.var()`.
 #[pyclass(
     name = "OracleOutBindVar",
-    module = "vertebra._oracle",
+    module = "vertebra.db.adapters.oracle._native",
     frozen,
     immutable_type
 )]

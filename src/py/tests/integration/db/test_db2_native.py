@@ -65,7 +65,12 @@ def db2_config(request: pytest.FixtureRequest) -> DB2Config:
     """Resolve a live ``DB2Config`` from ``VERTEBRA_CONFORMANCE_DB2_DSN`` or ``vtb_db2_config``."""
     dsn = os.environ.get("VERTEBRA_CONFORMANCE_DB2_DSN", "").strip()
     if dsn:
-        ensure_module("vertebra._db2", package="vertebra-core[db2]", install_package="vertebra-core[db2]", extra="db2")
+        ensure_module(
+            "vertebra.db.adapters.db2._native",
+            package="vertebra-core[db2]",
+            install_package="vertebra-core[db2]",
+            extra="db2",
+        )
         return DB2Config.from_url(dsn)
     machine = platform.machine().lower()
     if machine not in _AMD64_MACHINES:
@@ -79,7 +84,12 @@ def db2_config(request: pytest.FixtureRequest) -> DB2Config:
         if token.strip()
     }
     if os.environ.get("VERTEBRA_CONFORMANCE_DOCKER") == "1" or "db2" in selected_engines:
-        ensure_module("vertebra._db2", package="vertebra-core[db2]", install_package="vertebra-core[db2]", extra="db2")
+        ensure_module(
+            "vertebra.db.adapters.db2._native",
+            package="vertebra-core[db2]",
+            install_package="vertebra-core[db2]",
+            extra="db2",
+        )
         fixture_cfg = request.getfixturevalue("vtb_db2_config")
         assert isinstance(fixture_cfg, DB2Config)
         return fixture_cfg
@@ -93,7 +103,12 @@ def db2_tls_config() -> tuple[str, bytes]:
     ca_path_raw = os.environ.get("VERTEBRA_DB2_TLS_CA_PEM", "").strip()
     if not tls_dsn or not ca_path_raw:
         pytest.skip("Db2 TLS tests require both VERTEBRA_DB2_TLS_DSN and VERTEBRA_DB2_TLS_CA_PEM")
-    ensure_module("vertebra._db2", package="vertebra-core[db2]", install_package="vertebra-core[db2]", extra="db2")
+    ensure_module(
+        "vertebra.db.adapters.db2._native",
+        package="vertebra-core[db2]",
+        install_package="vertebra-core[db2]",
+        extra="db2",
+    )
     ca_pem = Path(ca_path_raw).read_bytes()
     return tls_dsn, ca_pem
 

@@ -50,7 +50,7 @@ def test_discover_js_test_files_finds_ts_tsx_and_prunes_ignored_dirs(tmp_path: P
 
 def test_run_js_test_suite_native_executes_pass_fail_filter_and_client_alias(tmp_path: Path) -> None:
     """Verify native runner executes real QuickJS tests with filtering and @vertebra/client alias resolution."""
-    pytest.importorskip("vertebra._bundler")
+    pytest.importorskip("vertebra.build._native")
     src = tmp_path / "src"
     src.mkdir()
     (src / "sample.test.ts").write_text(
@@ -289,7 +289,7 @@ def test_run_js_test_suite_native_frontend_root_cwd_and_project_client_aliases(
     create_frontend_dir: bool,
 ) -> None:
     """Verify native runner uses frontend_root cwd with fallback while resolving .vertebra/client at project_dir."""
-    bundler_mod = pytest.importorskip("vertebra._bundler")
+    bundler_mod = pytest.importorskip("vertebra.build._native")
     (tmp_path / "pyproject.toml").write_text(
         '[tool.vertebra]\nfrontend_root = "frontend"\n',
         encoding="utf-8",

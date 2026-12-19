@@ -1,4 +1,4 @@
-"""DuckDB synchronous and asynchronous SQLSpec driver adapters over `vertebra._duckdb`."""
+"""DuckDB synchronous and asynchronous SQLSpec driver adapters over `vertebra.db.adapters.duckdb._native`."""
 
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, cast

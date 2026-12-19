@@ -1,5 +1,5 @@
 //! Python synchronous and asynchronous physical PostgreSQL connection pool facades
-//! (`vertebra._postgres.SyncPostgresPool`, `vertebra._postgres.AsyncPostgresPool`).
+//! (`vertebra.db.adapters.postgres._native.SyncPostgresPool`, `vertebra.db.adapters.postgres._native.AsyncPostgresPool`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -177,10 +177,10 @@ impl ArmedPooledLease {
     }
 }
 
-/// Synchronous physical PostgreSQL connection pool (`vertebra._postgres.SyncPostgresPool`).
+/// Synchronous physical PostgreSQL connection pool (`vertebra.db.adapters.postgres._native.SyncPostgresPool`).
 #[pyclass(
     name = "SyncPostgresPool",
-    module = "vertebra._postgres",
+    module = "vertebra.db.adapters.postgres._native",
     frozen,
     immutable_type,
     weakref
@@ -703,10 +703,10 @@ impl SyncPostgresPool {
     }
 }
 
-/// Asynchronous physical PostgreSQL connection pool (`vertebra._postgres.AsyncPostgresPool`).
+/// Asynchronous physical PostgreSQL connection pool (`vertebra.db.adapters.postgres._native.AsyncPostgresPool`).
 #[pyclass(
     name = "AsyncPostgresPool",
-    module = "vertebra._postgres",
+    module = "vertebra.db.adapters.postgres._native",
     frozen,
     immutable_type,
     weakref
@@ -1240,7 +1240,7 @@ impl AsyncPostgresPool {
     }
 }
 
-/// Register `SyncPostgresPool` and `AsyncPostgresPool` on the `vertebra._postgres` module.
+/// Register `SyncPostgresPool` and `AsyncPostgresPool` on the `vertebra.db.adapters.postgres._native` module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SyncPostgresPool>()?;
     m.add_class::<AsyncPostgresPool>()?;

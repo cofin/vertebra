@@ -21,7 +21,7 @@ pub(crate) use worker::{WorkerCommand, WorkerReply};
 use crate::errors::OracleError;
 use crate::types::{OracleCellValue, OracleColumn, OracleQueryResult};
 
-/// Attribute name used to attach `vertebra._oracle`'s `AsyncCompletionQueue` drainer to an `asyncio` event loop.
+/// Attribute name used to attach `vertebra.db.adapters.oracle._native`'s `AsyncCompletionQueue` drainer to an `asyncio` event loop.
 pub const ORACLE_COMPLETION_DRAINER_ATTR: &str = "_vertebra_oracle_completion_drainer";
 
 /// Capability constant indicating whether `oracledb` exposes non-blocking TTC wire pipelining (`false` on `=26.0.0-beta.5`).

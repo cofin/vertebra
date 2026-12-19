@@ -346,7 +346,7 @@ class AdapterContractCase:
     @property
     def optional_package(self) -> str:
         """Return the optional native driver extension module name for this engine."""
-        return self.optional_package_override or f"vertebra._{self.engine}"
+        return self.optional_package_override or f"vertebra.db.adapters.{self.engine}._native"
 
     @property
     def migration_spec(self) -> str:

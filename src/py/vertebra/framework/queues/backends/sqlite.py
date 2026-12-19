@@ -97,7 +97,7 @@ class SQLiteQueueBackend(_SqlQueueBackendBase):
         elif unpacked_driver is not None or unpacked_sync_driver is not None:
             self._bind_drivers(unpacked_driver, unpacked_sync_driver)
         else:
-            ensure_module("vertebra._sqlite", package="vertebra-core[sqlite]", extra="sqlite")
+            ensure_module("vertebra.db.adapters.sqlite._native", package="vertebra-core[sqlite]", extra="sqlite")
             effective_dsn = resolved_dsn
             if effective_dsn is None and resolved_sqlite_cfg is None:
                 raw_url = self._config.backend_url

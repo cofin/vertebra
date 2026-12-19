@@ -24,7 +24,7 @@ def _require_warehouse_config() -> DatabricksConfig:
     dsn = os.environ.get(_WAREHOUSE_DSN_ENV, "").strip()
     if not dsn:
         pytest.skip(f"Databricks live tests require {_WAREHOUSE_DSN_ENV}")
-    pytest.importorskip("vertebra._databricks")
+    pytest.importorskip("vertebra.db.adapters.databricks._native")
     return DatabricksConfig.from_url(dsn)
 
 
@@ -33,7 +33,7 @@ def _require_cluster_config() -> DatabricksConfig:
     dsn = os.environ.get(_CLUSTER_DSN_ENV, "").strip()
     if not dsn:
         pytest.skip(f"Databricks live cluster tests require {_CLUSTER_DSN_ENV}")
-    pytest.importorskip("vertebra._databricks")
+    pytest.importorskip("vertebra.db.adapters.databricks._native")
     return DatabricksConfig.from_url(dsn, protocol="thrift")
 
 
@@ -96,7 +96,7 @@ def test_databricks_live_warehouse_roundtrip() -> None:
     """Verify live Databricks SQL Warehouse SQLAlchemy execution and Unity Catalog reflection when opted in."""
     if os.environ.get("VERTEBRA_LIVE_DATABRICKS") != "1":
         pytest.skip("Live Databricks SQLAlchemy verification requires VERTEBRA_LIVE_DATABRICKS=1")
-    pytest.importorskip("vertebra._databricks")
+    pytest.importorskip("vertebra.db.adapters.databricks._native")
     register_sqlalchemy_dialects()
     dsn = os.environ.get(
         "VERTEBRA_DATABRICKS_URL",

@@ -1,11 +1,11 @@
-"""Public Python facade over the optional ``vertebra._bundler`` Rust extension."""
+"""Public Python facade over the optional ``vertebra.build._native`` Rust extension."""
 
 from typing import TYPE_CHECKING, Any
 
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from vertebra._bundler import (
+    from vertebra.build._native import (
         BundleConfig,
         BundleDevConfig,
         BundleEntrySpec,
@@ -51,9 +51,9 @@ _EXPORTS = frozenset(__all__)
 
 
 def __getattr__(name: str) -> Any:
-    """Lazy-load public bundler symbols from ``vertebra._bundler`` on first access."""
+    """Lazy-load public bundler symbols from ``vertebra.build._native`` on first access."""
     if name in _EXPORTS:
-        mod = ensure_module("vertebra._bundler", package="vertebra-core[bundler]", extra="bundler")
+        mod = ensure_module("vertebra.build._native", package="vertebra-core[bundler]", extra="bundler")
         value = getattr(mod, name)
         globals()[name] = value
         return value

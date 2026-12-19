@@ -64,7 +64,11 @@ where
 }
 
 /// Immutable BSON 12-byte ObjectId wrapper.
-#[pyclass(module = "vertebra._mongodb", frozen, immutable_type)]
+#[pyclass(
+    module = "vertebra.db.adapters.mongodb._native",
+    frozen,
+    immutable_type
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ObjectId {
     inner: bson::oid::ObjectId,
@@ -158,7 +162,11 @@ impl ObjectId {
 }
 
 /// Immutable BSON IEEE 754-2008 128-bit decimal floating-point wrapper.
-#[pyclass(module = "vertebra._mongodb", frozen, immutable_type)]
+#[pyclass(
+    module = "vertebra.db.adapters.mongodb._native",
+    frozen,
+    immutable_type
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Decimal128 {
     inner: bson::Decimal128,
@@ -250,7 +258,11 @@ impl Decimal128 {
 }
 
 /// Immutable BSON 64-bit signed integer wrapper.
-#[pyclass(module = "vertebra._mongodb", frozen, immutable_type)]
+#[pyclass(
+    module = "vertebra.db.adapters.mongodb._native",
+    frozen,
+    immutable_type
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Int64 {
     inner: i64,
@@ -305,7 +317,11 @@ impl Int64 {
 }
 
 /// Immutable BSON 32-bit signed integer wrapper.
-#[pyclass(module = "vertebra._mongodb", frozen, immutable_type)]
+#[pyclass(
+    module = "vertebra.db.adapters.mongodb._native",
+    frozen,
+    immutable_type
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Int32 {
     inner: i32,
@@ -359,7 +375,7 @@ impl Int32 {
     }
 }
 
-/// Register the four BSON scalar wrapper classes on `vertebra._mongodb`.
+/// Register the four BSON scalar wrapper classes on `vertebra.db.adapters.mongodb._native`.
 pub fn register_bson_types(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ObjectId>()?;
     m.add_class::<Decimal128>()?;

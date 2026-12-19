@@ -1,4 +1,4 @@
-//! PyO3 synchronous Sybase client (`vertebra._sybase.SyncSybaseClient`) and shared config builder.
+//! PyO3 synchronous Sybase client (`vertebra.db.adapters.sybase._native.SyncSybaseClient`) and shared config builder.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -284,10 +284,10 @@ pub(crate) fn stmt_cache_stats_to_py(
     Ok(Some(dict.unbind()))
 }
 
-/// Synchronous pure-Rust SAP ASE / Sybase (TDS 5.0) client (`vertebra._sybase.SyncSybaseClient`).
+/// Synchronous pure-Rust SAP ASE / Sybase (TDS 5.0) client (`vertebra.db.adapters.sybase._native.SyncSybaseClient`).
 #[pyclass(
     name = "SyncSybaseClient",
-    module = "vertebra._sybase",
+    module = "vertebra.db.adapters.sybase._native",
     frozen,
     immutable_type
 )]

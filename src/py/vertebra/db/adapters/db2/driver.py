@@ -16,7 +16,7 @@ from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
-    from vertebra._db2 import (
+    from vertebra.db.adapters.db2._native import (
         AsyncDB2Client,
         AsyncDB2Cursor,
         AsyncDB2LobReader,
@@ -25,10 +25,10 @@ if TYPE_CHECKING:
         SyncDB2Cursor,
         SyncDB2LobReader,
     )
-    from vertebra._db2 import (
+    from vertebra.db.adapters.db2._native import (
         AsyncDB2Pool as NativeAsyncDB2Pool,
     )
-    from vertebra._db2 import (
+    from vertebra.db.adapters.db2._native import (
         SyncDB2Pool as NativeSyncDB2Pool,
     )
     from vertebra.db.driver._common import DriverBroker
@@ -186,7 +186,7 @@ class _DB2DriverBase[ClientT: _DB2ClientShape](CommonDriverMixin[DB2Config]):
 
 
 class SyncDB2Pool:
-    """Synchronous physical IBM Db2 connection pool backed by ``vertebra._db2.SyncDB2Pool``."""
+    """Synchronous physical IBM Db2 connection pool backed by ``vertebra.db.adapters.db2._native.SyncDB2Pool``."""
 
     __slots__ = ("_config", "_pool")
 
@@ -283,7 +283,7 @@ class SyncDB2Pool:
 
 
 class SyncDB2Driver(_DB2DriverBase["SyncDB2Client"], SyncDatabaseDriver[DB2Config]):
-    """Synchronous IBM Db2 LUW DRDA driver backed by ``vertebra._db2.SyncDB2Client``."""
+    """Synchronous IBM Db2 LUW DRDA driver backed by ``vertebra.db.adapters.db2._native.SyncDB2Client``."""
 
     __slots__ = (
         "_client",
@@ -579,7 +579,7 @@ def _iter_sync_arrow_stream(stream: "SyncDB2ArrowStream") -> Generator[ArrowCurs
 
 
 class AsyncDB2Pool:
-    """Asynchronous physical IBM Db2 connection pool backed by ``vertebra._db2.AsyncDB2Pool``."""
+    """Asynchronous physical IBM Db2 connection pool backed by ``vertebra.db.adapters.db2._native.AsyncDB2Pool``."""
 
     __slots__ = ("_config", "_pool")
 
@@ -676,7 +676,7 @@ class AsyncDB2Pool:
 
 
 class AsyncDB2Driver(_DB2DriverBase["AsyncDB2Client"], AsyncDatabaseDriver[DB2Config]):
-    """Asynchronous IBM Db2 LUW DRDA driver backed by ``vertebra._db2.AsyncDB2Client``."""
+    """Asynchronous IBM Db2 LUW DRDA driver backed by ``vertebra.db.adapters.db2._native.AsyncDB2Client``."""
 
     __slots__ = (
         "_client",

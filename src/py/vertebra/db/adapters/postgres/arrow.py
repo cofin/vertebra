@@ -10,7 +10,7 @@ from vertebra.utils.module_loader import ensure_pyarrow
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator, Sequence
 
-    from vertebra._postgres import AsyncPostgresClient, SyncPostgresClient
+    from vertebra.db.adapters.postgres._native import AsyncPostgresClient, SyncPostgresClient
 
 
 __all__ = (

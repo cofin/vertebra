@@ -38,7 +38,9 @@ from tests.unit.db.adapters.postgres._doubles.ports import (
     FakePostgresCluster,
     FakeSyncPostgresPool,
 )
-from vertebra._postgres import (
+from vertebra.db import CDCConfig, ChangeFeed, ConnectionFailure, DatabaseError, InterfaceError, OperationalError
+from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
+from vertebra.db.adapters.postgres._native import (
     AsyncPostgresClient,
     AsyncPostgresListener,
     AsyncPostgresPool,
@@ -46,8 +48,6 @@ from vertebra._postgres import (
     SyncPostgresListener,
     SyncPostgresPool,
 )
-from vertebra.db import CDCConfig, ChangeFeed, ConnectionFailure, DatabaseError, InterfaceError, OperationalError
-from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.change_stream import MemoryPostgresCheckpointStore, PostgresChangeConfig
 from vertebra.db.adapters.postgres.config import PoolerMode, PostgreSQLConfig
 from vertebra.db.adapters.postgres.events import (
@@ -1469,7 +1469,7 @@ def test_notification_source_concurrent_listen_guard_and_lazy_extension_imports(
                 "import sys; "
                 "import vertebra.db.adapters.postgres.events; "
                 "import vertebra.db.adapters.postgres.notify; "
-                "assert 'vertebra._postgres' not in sys.modules"
+                "assert 'vertebra.db.adapters.postgres._native' not in sys.modules"
             ),
         ],
         check=False,

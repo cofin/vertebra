@@ -23,7 +23,7 @@ use crate::secrets::Db2StagedSecrets;
 use crate::streaming::Db2OwnedConn;
 use crate::transport::Db2CancelHandle;
 
-/// Event-loop attribute hosting the `vertebra._db2` completion drainer ring.
+/// Event-loop attribute hosting the `vertebra.db.adapters.db2._native` completion drainer ring.
 pub const DB2_COMPLETION_DRAINER_ATTR: &str = "_vertebra_db2_completion_drainer";
 
 /// Shared async connection slot owned by a Db2 client and borrowed by its cursors.
@@ -319,8 +319,8 @@ impl Db2CursorCore {
     }
 }
 
-/// Synchronous PEP 249 cursor backed by [`Db2StatementRunner`] (`vertebra._db2.SyncDB2Cursor`).
-#[pyclass(module = "vertebra._db2", frozen, immutable_type)]
+/// Synchronous PEP 249 cursor backed by [`Db2StatementRunner`] (`vertebra.db.adapters.db2._native.SyncDB2Cursor`).
+#[pyclass(module = "vertebra.db.adapters.db2._native", frozen, immutable_type)]
 pub struct SyncDB2Cursor {
     core: Db2CursorCore,
 }
@@ -488,8 +488,8 @@ impl SyncDB2Cursor {
     }
 }
 
-/// Asynchronous PEP 249 cursor backed by [`Db2StatementRunner`] (`vertebra._db2.AsyncDB2Cursor`).
-#[pyclass(module = "vertebra._db2", frozen, immutable_type)]
+/// Asynchronous PEP 249 cursor backed by [`Db2StatementRunner`] (`vertebra.db.adapters.db2._native.AsyncDB2Cursor`).
+#[pyclass(module = "vertebra.db.adapters.db2._native", frozen, immutable_type)]
 pub struct AsyncDB2Cursor {
     core: Db2CursorCore,
 }
@@ -693,7 +693,7 @@ impl AsyncDB2Cursor {
     }
 }
 
-/// Register `SyncDB2Cursor` and `AsyncDB2Cursor` on `vertebra._db2`.
+/// Register `SyncDB2Cursor` and `AsyncDB2Cursor` on `vertebra.db.adapters.db2._native`.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SyncDB2Cursor>()?;
     m.add_class::<AsyncDB2Cursor>()?;

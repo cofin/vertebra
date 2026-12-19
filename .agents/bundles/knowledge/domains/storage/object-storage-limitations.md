@@ -38,7 +38,7 @@ sources:
   title: Python SigningConfig and multicloud URL presigning/verification bridge
 - id: storage-lib-rs
   resource: repo:src/rs/vertebra-storage/src/lib.rs::extract_buffer_bytes
-  title: PyO3 buffer extraction for vertebra._storage
+  title: PyO3 buffer extraction for vertebra.storage._native
 - id: storage-store-rs
   resource: repo:src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine
   title: Rust ObjectStoreEngine file I/O, fsync, copy, rename, and compose
@@ -109,7 +109,7 @@ Open limitations include non-Unix parent-directory `fsync` omission in `get_file
 
 [^py-store]: `src/py/vertebra/storage/_sync.py::SyncObjectStore` — Python `SyncObjectStore` and `AsyncObjectStore` facades.
 [^py-signing]: `src/py/vertebra/storage/signing.py::SigningConfig` — Python `SigningConfig` and multicloud URL presigning/verification bridge.
-[^storage-lib-rs]: `src/rs/vertebra-storage/src/lib.rs::extract_buffer_bytes` — PyO3 buffer extraction for `vertebra._storage`.
+[^storage-lib-rs]: `src/rs/vertebra-storage/src/lib.rs::extract_buffer_bytes` — PyO3 buffer extraction for `vertebra.storage._native`.
 [^storage-store-rs]: `src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine` — Rust `ObjectStoreEngine` file I/O, `fsync`, rename, and compose.
 [^storage-multipart-rs]: `src/rs/vertebra-storage/src/store/multipart.rs::MultipartUploadSession` — Rust `MultipartUploadSession`, `LocalCreateOnlyUpload`, and `MemoryCreateOnlyUpload`.
 [^storage-config-rs]: `src/rs/vertebra-storage/src/store/config.rs::HttpTimeoutConfig` — Rust `HttpTimeoutConfig`, atomic rename capability, and GCS KMS validation.

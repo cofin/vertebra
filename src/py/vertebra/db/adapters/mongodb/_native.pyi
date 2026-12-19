@@ -1,4 +1,4 @@
-"""Type stubs for the optional ``vertebra._mongodb`` Rust extension."""
+"""Type stubs for the optional ``vertebra.db.adapters.mongodb._native`` Rust extension."""
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from decimal import Decimal

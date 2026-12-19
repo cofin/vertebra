@@ -1,4 +1,4 @@
-"""Type stubs for the vertebra._mysql native extension module."""
+"""Type stubs for the vertebra.db.adapters.mysql._native native extension module."""
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, final

@@ -1,4 +1,4 @@
-"""Type stubs for the vertebra._sqlite native extension module."""
+"""Type stubs for the vertebra.db.adapters.sqlite._native native extension module."""
 
 from collections.abc import Awaitable, Mapping, Sequence
 from types import TracebackType

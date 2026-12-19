@@ -18,12 +18,17 @@ pub use vertebra_resp::config::{
         immutable_type,
         from_py_object,
         freelist = 128,
-        module = "vertebra._valkey"
+        module = "vertebra.db.adapters.valkey._native"
     )
 )]
 #[cfg_attr(
     Py_GIL_DISABLED,
-    pyclass(frozen, immutable_type, from_py_object, module = "vertebra._valkey")
+    pyclass(
+        frozen,
+        immutable_type,
+        from_py_object,
+        module = "vertebra.db.adapters.valkey._native"
+    )
 )]
 #[derive(Clone, Debug)]
 pub struct ValkeyClientConfig {

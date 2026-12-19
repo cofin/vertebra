@@ -35,7 +35,7 @@ def sybase_config(request: pytest.FixtureRequest) -> SybaseConfig:
         pytest.skip(
             "Sybase live integration suite requires VERTEBRA_CONFORMANCE_SYBASE_DSN or VERTEBRA_CONFORMANCE_DOCKER=1"
         )
-    ensure_module("vertebra._sybase", package="vertebra-core[sybase]", extra="sybase")
+    ensure_module("vertebra.db.adapters.sybase._native", package="vertebra-core[sybase]", extra="sybase")
     if dsn:
         return SybaseConfig.from_url(dsn)
     fixture_cfg = request.getfixturevalue("vtb_sybase_config")

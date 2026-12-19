@@ -1,4 +1,4 @@
-//! Synchronous PEP 249 cursor (`vertebra._sybase.SyncSybaseCursor`).
+//! Synchronous PEP 249 cursor (`vertebra.db.adapters.sybase._native.SyncSybaseCursor`).
 
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ use crate::runtime::run_sync_with_completion_queue;
 /// Synchronous PEP 249 cursor backed by a shared [`SybaseClient`] handle.
 #[pyclass(
     name = "SyncSybaseCursor",
-    module = "vertebra._sybase",
+    module = "vertebra.db.adapters.sybase._native",
     frozen,
     immutable_type
 )]
@@ -163,7 +163,7 @@ impl SyncSybaseCursor {
     }
 }
 
-/// Register `SyncSybaseCursor` on `vertebra._sybase`.
+/// Register `SyncSybaseCursor` on `vertebra.db.adapters.sybase._native`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SyncSybaseCursor>()?;
     Ok(())

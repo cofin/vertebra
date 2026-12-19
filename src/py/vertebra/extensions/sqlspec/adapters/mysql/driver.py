@@ -1,4 +1,4 @@
-"""MySQL synchronous and asynchronous SQLSpec driver adapters over Vertebra `vertebra._mysql`."""
+"""MySQL synchronous and asynchronous SQLSpec driver adapters over Vertebra `vertebra.db.adapters.mysql._native`."""
 
 from typing import TYPE_CHECKING, Any, cast
 

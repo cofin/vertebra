@@ -1,4 +1,4 @@
-"""Type stubs for the vertebra._oracle native extension module."""
+"""Type stubs for the vertebra.db.adapters.oracle._native native extension module."""
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import TracebackType

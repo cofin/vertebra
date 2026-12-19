@@ -1847,7 +1847,7 @@ async def test_sqlite_and_adapter_contexts_surface_rollback_reset_and_release_fa
     assert async_pool.released == 1
 
 
-_DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
+_DUCKDB_SKIP_REASON = "vertebra.db.adapters.duckdb._native native extension is not built"
 
 
 @pytest.mark.parametrize(
@@ -1861,7 +1861,9 @@ _DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
             DuckDBSyncConfig,
             DuckDBAsyncConfig,
             AsyncDuckDBDriver,
-            marks=pytest.mark.skipif(not module_available("vertebra._duckdb"), reason=_DUCKDB_SKIP_REASON),
+            marks=pytest.mark.skipif(
+                not module_available("vertebra.db.adapters.duckdb._native"), reason=_DUCKDB_SKIP_REASON
+            ),
         ),
     ],
 )
@@ -1898,7 +1900,7 @@ async def test_sqlspec_adapters_and_async_drivers() -> None:
         assert session.select_value("SELECT v FROM t_sync WHERE k = ?", (1,)) == "one"
     sqlite_sync.close()
 
-    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
     duck_async = DuckDBAsyncConfig(path=":memory:")
     async with duck_async.provide_session() as asession:
         await asession.execute("CREATE TABLE t_async (k INTEGER, v TEXT)")
@@ -1916,8 +1918,8 @@ async def test_enterprise_async_sqlspec_session_raises_missing_dependency(
 ) -> None:
     """Oracle and MSSQL async SQLSpec configs raise MissingDependencyError when the native module is absent."""
     module_name, extra, async_config_cls = {
-        "oracle": ("vertebra._oracle", "oracle", OracleAsyncConfig),
-        "mssql": ("vertebra._mssql", "mssql", MSSQLAsyncConfig),
+        "oracle": ("vertebra.db.adapters.oracle._native", "oracle", OracleAsyncConfig),
+        "mssql": ("vertebra.db.adapters.mssql._native", "mssql", MSSQLAsyncConfig),
     }[engine]
     monkeypatch.setitem(sys.modules, module_name, None)
     reset_dependency_cache(module_name)

@@ -41,7 +41,7 @@ pytestmark = [pytest.mark.driver_engine("oracle")]
 def _resolve_oracle_config(request: pytest.FixtureRequest) -> OracleConfig:
     """Resolve a live `OracleConfig` from `VERTEBRA_CONFORMANCE_ORACLE_DSN` or the Docker fixture."""
     ensure_module(
-        "vertebra._oracle",
+        "vertebra.db.adapters.oracle._native",
         package="vertebra-core[oracle]",
         install_package="vertebra-core[oracle]",
         extra="oracle",
@@ -513,7 +513,7 @@ async def test_oracle_26ai_aq_wait_timeout_seconds_idle_liveness_and_delivery(
 def test_sync_single_call_client_matches_cursor(oracle_config: OracleConfig) -> None:
     """Verify `SyncOracleClient.fetch_rows`, `fetch_dicts`, and `fetch_value` match `SyncOracleCursor`."""
     mod = ensure_module(
-        "vertebra._oracle",
+        "vertebra.db.adapters.oracle._native",
         package="vertebra-core[oracle]",
         install_package="vertebra-core[oracle]",
         extra="oracle",
@@ -542,7 +542,7 @@ def test_sync_single_call_client_matches_cursor(oracle_config: OracleConfig) -> 
 def test_sync_single_call_pool_sequential_reuse(oracle_config: OracleConfig) -> None:
     """Verify 50 sequential `SyncOraclePool.fetch_value` calls reuse a size-1 pool with zero leaked borrows."""
     mod = ensure_module(
-        "vertebra._oracle",
+        "vertebra.db.adapters.oracle._native",
         package="vertebra-core[oracle]",
         install_package="vertebra-core[oracle]",
         extra="oracle",
@@ -560,7 +560,7 @@ def test_sync_single_call_pool_sequential_reuse(oracle_config: OracleConfig) -> 
 def test_sync_single_call_pool_recovers_after_statement_error(oracle_config: OracleConfig) -> None:
     """Verify a non-fatal statement error (`ORA-00942`) releases the pooled connection cleanly."""
     mod = ensure_module(
-        "vertebra._oracle",
+        "vertebra.db.adapters.oracle._native",
         package="vertebra-core[oracle]",
         install_package="vertebra-core[oracle]",
         extra="oracle",
@@ -582,7 +582,7 @@ def test_sync_single_call_execute_dml_unique_violation_raises_integrity_error(
 ) -> None:
     """Verify `SyncOracleClient.execute_dml` maps a unique constraint violation to `IntegrityError`."""
     mod = ensure_module(
-        "vertebra._oracle",
+        "vertebra.db.adapters.oracle._native",
         package="vertebra-core[oracle]",
         install_package="vertebra-core[oracle]",
         extra="oracle",
@@ -612,7 +612,7 @@ def test_sync_single_call_execute_dml_unique_violation_raises_integrity_error(
 def test_pool_release_reset_autocommit_dml_visible(oracle_config: OracleConfig) -> None:
     """Verify pooled autocommit DML commits cleanly and stays visible from a second connection."""
     mod = ensure_module(
-        "vertebra._oracle",
+        "vertebra.db.adapters.oracle._native",
         package="vertebra-core[oracle]",
         install_package="vertebra-core[oracle]",
         extra="oracle",
@@ -643,7 +643,7 @@ def test_pool_release_reset_autocommit_dml_visible(oracle_config: OracleConfig) 
 def test_pool_release_reset_abandoned_transaction_rolled_back(oracle_config: OracleConfig) -> None:
     """Verify releasing a pooled connection with an uncommitted transaction rolls back the insert."""
     mod = ensure_module(
-        "vertebra._oracle",
+        "vertebra.db.adapters.oracle._native",
         package="vertebra-core[oracle]",
         install_package="vertebra-core[oracle]",
         extra="oracle",
@@ -678,7 +678,7 @@ def test_pool_release_reset_abandoned_transaction_rolled_back(oracle_config: Ora
 def test_pool_release_reset_select_for_update_releases_row_lock(oracle_config: OracleConfig) -> None:
     """Verify pooled `SELECT ... FOR UPDATE` rolls back on release so another session updates without blocking."""
     mod = ensure_module(
-        "vertebra._oracle",
+        "vertebra.db.adapters.oracle._native",
         package="vertebra-core[oracle]",
         install_package="vertebra-core[oracle]",
         extra="oracle",
@@ -716,7 +716,7 @@ async def test_async_cursor_fetch_ready_does_not_iterate_event_loop(
 ) -> None:
     """Verify `AsyncOracleCursor` fetch and close awaitables resolve synchronously without turning the event loop."""
     mod = ensure_module(
-        "vertebra._oracle",
+        "vertebra.db.adapters.oracle._native",
         package="vertebra-core[oracle]",
         install_package="vertebra-core[oracle]",
         extra="oracle",
@@ -748,7 +748,7 @@ async def test_async_single_call_client_matches_cursor_and_shapes(
 ) -> None:
     """Verify `AsyncOracleClient` single-call methods match cursor output, handle out-binds, and validate at call time."""
     mod = ensure_module(
-        "vertebra._oracle",
+        "vertebra.db.adapters.oracle._native",
         package="vertebra-core[oracle]",
         install_package="vertebra-core[oracle]",
         extra="oracle",
@@ -795,7 +795,7 @@ async def test_async_single_call_pool_one_awaitable_shapes_and_error_recovery(
 ) -> None:
     """Verify `AsyncOraclePool` single-call methods return one non-coroutine awaitable and recover after errors."""
     mod = ensure_module(
-        "vertebra._oracle",
+        "vertebra.db.adapters.oracle._native",
         package="vertebra-core[oracle]",
         install_package="vertebra-core[oracle]",
         extra="oracle",
@@ -829,7 +829,7 @@ async def test_async_single_call_pool_cancel_returns_connection(
 ) -> None:
     """Verify cancelling a slow `AsyncOraclePool.fetch_value` releases the borrowed slot so a later call succeeds."""
     mod = ensure_module(
-        "vertebra._oracle",
+        "vertebra.db.adapters.oracle._native",
         package="vertebra-core[oracle]",
         install_package="vertebra-core[oracle]",
         extra="oracle",
@@ -863,7 +863,7 @@ async def test_async_single_call_pool_dml_and_abandoned_transaction(
 ) -> None:
     """Verify async pooled autocommit DML commits while an abandoned async transaction rolls back on release."""
     mod = ensure_module(
-        "vertebra._oracle",
+        "vertebra.db.adapters.oracle._native",
         package="vertebra-core[oracle]",
         install_package="vertebra-core[oracle]",
         extra="oracle",
@@ -908,7 +908,7 @@ async def test_async_single_call_pool_concurrent_gather(
 ) -> None:
     """Verify `asyncio.gather` over five concurrent `AsyncOraclePool.fetch_value` calls returns all five values."""
     mod = ensure_module(
-        "vertebra._oracle",
+        "vertebra.db.adapters.oracle._native",
         package="vertebra-core[oracle]",
         install_package="vertebra-core[oracle]",
         extra="oracle",

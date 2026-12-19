@@ -1,4 +1,4 @@
-//! Standalone SQLite 3.45+ PyO3 extension (`vertebra._sqlite`).
+//! Standalone SQLite 3.45+ PyO3 extension (`vertebra.db.adapters.sqlite._native`).
 
 pub mod arrow_bridge;
 mod broker;
@@ -16,7 +16,7 @@ use pyo3::prelude::*;
 pub use vertebra_db::py_broker::FREE_THREADED;
 
 /// Extension module initialization.
-#[pymodule(gil_used = false)]
+#[pymodule(name = "_native", gil_used = false)]
 fn _sqlite(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;

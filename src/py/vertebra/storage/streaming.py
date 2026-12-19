@@ -13,7 +13,7 @@ from vertebra.typing import ImproperConfigurationError
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Mapping
 
-    from vertebra._storage import StorageBuffer
+    from vertebra.storage._native import StorageBuffer
 
 __all__ = ("ByteRange", "RangeNotSatisfiableError", "StreamingStorageResponse", "parse_byte_range")
 

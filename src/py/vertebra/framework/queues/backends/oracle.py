@@ -118,7 +118,7 @@ class OracleQueueBackend(_SqlQueueBackendBase):
                 else None
             )
         else:
-            ensure_module("vertebra._oracle", package="vertebra-core[oracle]", extra="oracle")
+            ensure_module("vertebra.db.adapters.oracle._native", package="vertebra-core[oracle]", extra="oracle")
             dsn = self._config.backend_url
             if not dsn or dsn == "oracle://":
                 raise ImproperConfigurationError(

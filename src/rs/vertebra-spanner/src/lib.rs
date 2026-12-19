@@ -1,4 +1,4 @@
-//! `vertebra-spanner` crate and `vertebra._spanner` PyO3 extension module.
+//! `vertebra-spanner` crate and `vertebra.db.adapters.spanner._native` PyO3 extension module.
 
 pub mod arrow_ipc;
 pub mod client;
@@ -19,7 +19,7 @@ pub use vertebra_db::py_broker::FREE_THREADED;
 
 pub(crate) const SPANNER_COMPLETION_DRAINER_ATTR: &str = "_vertebra_spanner_completion_drainer";
 
-#[pymodule(gil_used = false)]
+#[pymodule(name = "_native", gil_used = false)]
 pub fn _spanner(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;

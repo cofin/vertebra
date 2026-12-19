@@ -175,12 +175,17 @@ fn extract_command_args(py: Python<'_>, args: &Bound<'_, PyAny>) -> PyResult<Vec
         immutable_type,
         weakref,
         freelist = 128,
-        module = "vertebra._valkey"
+        module = "vertebra.db.adapters.valkey._native"
     )
 )]
 #[cfg_attr(
     Py_GIL_DISABLED,
-    pyclass(frozen, immutable_type, weakref, module = "vertebra._valkey")
+    pyclass(
+        frozen,
+        immutable_type,
+        weakref,
+        module = "vertebra.db.adapters.valkey._native"
+    )
 )]
 pub struct SyncValkeyClient {
     engine: Arc<RespEngine>,
@@ -905,12 +910,17 @@ impl SyncValkeyClient {
         immutable_type,
         weakref,
         freelist = 128,
-        module = "vertebra._valkey"
+        module = "vertebra.db.adapters.valkey._native"
     )
 )]
 #[cfg_attr(
     Py_GIL_DISABLED,
-    pyclass(frozen, immutable_type, weakref, module = "vertebra._valkey")
+    pyclass(
+        frozen,
+        immutable_type,
+        weakref,
+        module = "vertebra.db.adapters.valkey._native"
+    )
 )]
 pub struct AsyncValkeyClient {
     engine: Arc<RespEngine>,
@@ -1745,12 +1755,12 @@ macro_rules! define_valkey_pipeline {
                 immutable_type,
                 weakref,
                 freelist = 128,
-                module = "vertebra._valkey"
+                module = "vertebra.db.adapters.valkey._native"
             )
         )]
         #[cfg_attr(
             Py_GIL_DISABLED,
-            pyclass(frozen, immutable_type, weakref, module = "vertebra._valkey")
+            pyclass(frozen, immutable_type, weakref, module = "vertebra.db.adapters.valkey._native")
         )]
         pub struct $name {
             inner: PipelineBuilder,

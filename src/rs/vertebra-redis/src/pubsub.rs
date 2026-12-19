@@ -48,7 +48,7 @@ fn next_msg<'py>(
     not(Py_GIL_DISABLED),
     pyclass(
         name = "SyncRedisListener",
-        module = "vertebra._redis",
+        module = "vertebra.db.adapters.redis._native",
         frozen,
         immutable_type,
         weakref,
@@ -59,7 +59,7 @@ fn next_msg<'py>(
     Py_GIL_DISABLED,
     pyclass(
         name = "SyncRedisListener",
-        module = "vertebra._redis",
+        module = "vertebra.db.adapters.redis._native",
         frozen,
         immutable_type,
         weakref
@@ -150,7 +150,7 @@ impl SyncRedisListener {
     not(Py_GIL_DISABLED),
     pyclass(
         name = "AsyncRedisListener",
-        module = "vertebra._redis",
+        module = "vertebra.db.adapters.redis._native",
         frozen,
         immutable_type,
         weakref,
@@ -161,7 +161,7 @@ impl SyncRedisListener {
     Py_GIL_DISABLED,
     pyclass(
         name = "AsyncRedisListener",
-        module = "vertebra._redis",
+        module = "vertebra.db.adapters.redis._native",
         frozen,
         immutable_type,
         weakref

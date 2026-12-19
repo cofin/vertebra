@@ -1,4 +1,4 @@
-//! Native pure-Rust Valkey 8.0+/9.0 PyO3 extension (`vertebra._valkey`).
+//! Native pure-Rust Valkey 8.0+/9.0 PyO3 extension (`vertebra.db.adapters.valkey._native`).
 
 pub mod client;
 pub mod config;
@@ -35,7 +35,7 @@ pub fn parse_cluster_redirect(message: &str) -> Option<(String, u16, String, u16
     vertebra_resp::parse_cluster_redirect(message)
 }
 
-#[pymodule(gil_used = false)]
+#[pymodule(name = "_native", gil_used = false)]
 fn _valkey(m: &Bound<'_, PyModule>) -> PyResult<()> {
     ensure_rustls_provider();
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

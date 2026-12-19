@@ -18,8 +18,8 @@ use crate::runner::Db2StatementRunner;
 use crate::streaming::{Db2OwnedConn, open_arrow_batch_stream, run_to_arrow_shm};
 use crate::sync_client::{SyncDB2ArrowStream, SyncDB2Client};
 
-/// Synchronous bounded IBM Db2 connection pool (`vertebra._db2.SyncDB2Pool`).
-#[pyclass(module = "vertebra._db2", frozen, immutable_type)]
+/// Synchronous bounded IBM Db2 connection pool (`vertebra.db.adapters.db2._native.SyncDB2Pool`).
+#[pyclass(module = "vertebra.db.adapters.db2._native", frozen, immutable_type)]
 pub struct SyncDB2Pool {
     pool: Db2PoolCore,
 }

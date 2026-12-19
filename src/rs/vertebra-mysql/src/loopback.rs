@@ -106,7 +106,7 @@ struct ServerSharedState {
 /// Real TCP MySQL v10 wire server speaking `HandshakeV10`, `caching_sha2_password` /
 /// `mysql_native_password`, `COM_QUERY`, `COM_STMT_PREPARE` / `COM_STMT_EXECUTE` /
 /// `COM_STMT_CLOSE`, binary result sets, transactions/savepoints, and `KILL QUERY <conn_id>`.
-#[pyclass(module = "vertebra._mysql", frozen, immutable_type)]
+#[pyclass(module = "vertebra.db.adapters.mysql._native", frozen, immutable_type)]
 pub struct MySQLWireTestServer {
     addr: std::net::SocketAddr,
     shared: Arc<ServerSharedState>,

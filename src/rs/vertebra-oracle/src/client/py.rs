@@ -35,7 +35,7 @@ const ARROW_SHM_THRESHOLD_ROWS: usize = 256;
 /// Per-operation outcome returned by [`SyncOracleClient::execute_pipeline_batch`] and [`AsyncOracleClient::execute_pipeline_batch`].
 #[pyclass(
     name = "OraclePipelineOutcome",
-    module = "vertebra._oracle",
+    module = "vertebra.db.adapters.oracle._native",
     frozen,
     immutable_type
 )]
@@ -647,11 +647,11 @@ macro_rules! impl_oracle_client_pymethods {
     };
 }
 
-/// Synchronous physical Oracle session client (`vertebra._oracle.SyncOracleClient`).
+/// Synchronous physical Oracle session client (`vertebra.db.adapters.oracle._native.SyncOracleClient`).
 #[derive(Clone)]
 #[pyclass(
     name = "SyncOracleClient",
-    module = "vertebra._oracle",
+    module = "vertebra.db.adapters.oracle._native",
     frozen,
     immutable_type,
     weakref
@@ -987,11 +987,11 @@ impl_oracle_client_pymethods!(
     }
 );
 
-/// Asynchronous physical Oracle session client (`vertebra._oracle.AsyncOracleClient`).
+/// Asynchronous physical Oracle session client (`vertebra.db.adapters.oracle._native.AsyncOracleClient`).
 #[derive(Clone)]
 #[pyclass(
     name = "AsyncOracleClient",
-    module = "vertebra._oracle",
+    module = "vertebra.db.adapters.oracle._native",
     frozen,
     immutable_type,
     weakref

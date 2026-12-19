@@ -27,7 +27,12 @@ from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
-    from vertebra._duckdb import AsyncDuckDBClient, AsyncDuckDBCursor, SyncDuckDBClient, SyncDuckDBCursor
+    from vertebra.db.adapters.duckdb._native import (
+        AsyncDuckDBClient,
+        AsyncDuckDBCursor,
+        SyncDuckDBClient,
+        SyncDuckDBCursor,
+    )
 
 __all__ = (
     "AsyncDuckDBDriver",
@@ -291,7 +296,7 @@ def _raise_closed(*args: Any, **kwargs: Any) -> NoReturn:
 
 
 class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
-    """Synchronous DuckDB analytical driver backed by `vertebra._duckdb.SyncDuckDBClient`."""
+    """Synchronous DuckDB analytical driver backed by `vertebra.db.adapters.duckdb._native.SyncDuckDBClient`."""
 
     __slots__ = (
         "_client",
@@ -336,7 +341,7 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
             self._bind_client(_client)
         else:
             native_mod = ensure_module(
-                "vertebra._duckdb",
+                "vertebra.db.adapters.duckdb._native",
                 package="vertebra-core[duckdb]",
                 extra="duckdb",
             )
@@ -648,7 +653,7 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
         batch_size: int = 65_536,
         **kwargs: Any,
     ) -> Generator[Any, None, None]:
-        """Stream Arrow record batches from `vertebra._duckdb` shared-memory cursors."""
+        """Stream Arrow record batches from `vertebra.db.adapters.duckdb._native` shared-memory cursors."""
         chunk = max(1, int(batch_size))
         native_cursors = self._stream_arrow_batches(
             sql,
@@ -823,7 +828,7 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
 
 
 class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
-    """Asynchronous DuckDB analytical driver backed by `vertebra._duckdb.AsyncDuckDBClient`."""
+    """Asynchronous DuckDB analytical driver backed by `vertebra.db.adapters.duckdb._native.AsyncDuckDBClient`."""
 
     __slots__ = (
         "_client",
@@ -868,7 +873,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
             self._bind_client(_client)
         else:
             native_mod = ensure_module(
-                "vertebra._duckdb",
+                "vertebra.db.adapters.duckdb._native",
                 package="vertebra-core[duckdb]",
                 extra="duckdb",
             )
@@ -1177,7 +1182,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         batch_size: int = 65_536,
         **kwargs: Any,
     ) -> AsyncGenerator[Any, None]:
-        """Stream Arrow record batches asynchronously via `vertebra._duckdb`."""
+        """Stream Arrow record batches asynchronously via `vertebra.db.adapters.duckdb._native`."""
         chunk = max(1, int(batch_size))
         native_cursors = await self._stream_arrow_batches(
             sql,

@@ -1,4 +1,4 @@
-"""Synchronous and asynchronous native MongoDB drivers powered by vertebra._mongodb."""
+"""Synchronous and asynchronous native MongoDB drivers powered by vertebra.db.adapters.mongodb._native."""
 
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, cast, overload
 
@@ -26,7 +26,7 @@ from vertebra.typing import ImproperConfigurationError
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from vertebra._mongodb import (
+    from vertebra.db.adapters.mongodb._native import (
         AsyncMongoDBClient,
         AsyncMongoDBCursor,
         AsyncMongoDBRawCursor,
@@ -113,7 +113,7 @@ _MAX_BSON_DOC_SIZE: Final[int] = 16 * 1024 * 1024
 
 
 class SyncMongoDBDriver(_MongoDBDriverBase):
-    """Synchronous non-SQL MongoDB document and command driver backed by ``vertebra._mongodb``."""
+    """Synchronous non-SQL MongoDB document and command driver backed by ``vertebra.db.adapters.mongodb._native``."""
 
     __slots__ = ("_client",)
 
@@ -484,7 +484,7 @@ class SyncMongoDBDriver(_MongoDBDriverBase):
 
 
 class AsyncMongoDBDriver(_MongoDBDriverBase):
-    """Asynchronous non-SQL MongoDB document and command driver backed by ``vertebra._mongodb``."""
+    """Asynchronous non-SQL MongoDB document and command driver backed by ``vertebra.db.adapters.mongodb._native``."""
 
     __slots__ = ("_client",)
 

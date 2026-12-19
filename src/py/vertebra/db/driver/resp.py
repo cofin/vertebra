@@ -101,7 +101,7 @@ class RESP3Error(DatabaseError):
 def crc16_xmodem(
     data: bytes | bytearray | memoryview | str,
     *,
-    native_module: Literal["vertebra._redis", "vertebra._valkey"] | None = None,
+    native_module: Literal["vertebra.db.adapters.redis._native", "vertebra.db.adapters.valkey._native"] | None = None,
 ) -> int:
     """Compute the CRC16-XMODEM checksum for RESP cluster keys via the native RESP companion extension."""
     raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
@@ -112,12 +112,12 @@ def crc16_xmodem(
 def hash_slot(
     key: str | bytes,
     *,
-    native_module: Literal["vertebra._redis", "vertebra._valkey"] | None = None,
+    native_module: Literal["vertebra.db.adapters.redis._native", "vertebra.db.adapters.valkey._native"] | None = None,
 ) -> int:
     """Compute the RESP cluster hash slot (0..16383) for a key string or bytes."""
     raw = key if isinstance(key, bytes) else key.encode("utf-8")
     resolved_name, native = _resolve_resp_native(native_module)
-    if resolved_name == "vertebra._valkey":
+    if resolved_name == "vertebra.db.adapters.valkey._native":
         return int(native.valkey_hash_slot(raw))
     return int(native.hash_slot(raw))
 
@@ -125,7 +125,7 @@ def hash_slot(
 def parse_cluster_redirect(
     error_message: str | bytes,
     *,
-    native_module: Literal["vertebra._redis", "vertebra._valkey"] | None = None,
+    native_module: Literal["vertebra.db.adapters.redis._native", "vertebra.db.adapters.valkey._native"] | None = None,
 ) -> ClusterRedirect | None:
     """Parse a RESP Cluster MOVED or ASK redirection error."""
     msg_str = (
@@ -413,23 +413,26 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
         return effective_user, effective_password
 
 
-type _RespNativeModuleName = Literal["vertebra._redis", "vertebra._valkey"]
+type _RespNativeModuleName = Literal["vertebra.db.adapters.redis._native", "vertebra.db.adapters.valkey._native"]
 
-_RESP_NATIVE_MODULES: Final[tuple[_RespNativeModuleName, ...]] = ("vertebra._valkey", "vertebra._redis")
+_RESP_NATIVE_MODULES: Final[tuple[_RespNativeModuleName, ...]] = (
+    "vertebra.db.adapters.valkey._native",
+    "vertebra.db.adapters.redis._native",
+)
 
 
 def _resolve_resp_native(native_module: str | None) -> tuple[_RespNativeModuleName, Any]:
     """Return `(module_name, module)` for the requested or installed RESP companion extension."""
     if native_module is not None:
         resolved_module: _RespNativeModuleName
-        if native_module == "vertebra._redis":
-            resolved_module = "vertebra._redis"
+        if native_module == "vertebra.db.adapters.redis._native":
+            resolved_module = "vertebra.db.adapters.redis._native"
             extra = "redis"
-        elif native_module == "vertebra._valkey":
-            resolved_module = "vertebra._valkey"
+        elif native_module == "vertebra.db.adapters.valkey._native":
+            resolved_module = "vertebra.db.adapters.valkey._native"
             extra = "valkey"
         else:
-            msg = f"Unsupported RESP native module {native_module!r}; expected 'vertebra._redis' or 'vertebra._valkey'"
+            msg = f"Unsupported RESP native module {native_module!r}; expected 'vertebra.db.adapters.redis._native' or 'vertebra.db.adapters.valkey._native'"
             raise ValueError(msg)
         native = import_optional(resolved_module)
         if native is None:

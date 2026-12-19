@@ -1,4 +1,4 @@
-"""Type stubs for the vertebra._spanner native extension module."""
+"""Type stubs for the vertebra.db.adapters.spanner._native native extension module."""
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, TypedDict, final, type_check_only
