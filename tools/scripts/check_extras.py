@@ -20,7 +20,11 @@ _IMPORT_HELPER_CALLEES: frozenset[str] = frozenset(
 
 _MODULE_TO_EXTRA: tuple[tuple[str, str], ...] = ()
 
-_MODULE_TO_DIST = {"yaml": "pyyaml"}
+_MODULE_TO_DIST = {
+    "grpc_health": "grpcio-health-checking",
+    "grpc_reflection": "grpcio-reflection",
+    "yaml": "pyyaml",
+}
 
 _COMPANION_SPLIT_EXTRAS: frozenset[str] = frozenset({"server"})
 
@@ -44,6 +48,8 @@ _APP_PROVIDED_MODULES: tuple[str, ...] = (
     "flask_caching",
     "google",
     "grpc",
+    "grpc_health",
+    "grpc_reflection",
     "jwt",
     "litestar",
     "ninja",
@@ -95,6 +101,8 @@ _APP_PROVIDED_DISTS: frozenset[str] = frozenset(
         "flask",
         "flask-caching",
         "grpcio",
+        "grpcio-health-checking",
+        "grpcio-reflection",
         "litestar",
         "numpy",
         "opentelemetry-api",

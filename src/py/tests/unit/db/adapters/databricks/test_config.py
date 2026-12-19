@@ -1,7 +1,6 @@
 """Unit tests for DATABRICKS_DIALECT_TAG and DatabricksConfig."""
 
 import hashlib
-from pathlib import Path
 from typing import Any, Literal, cast
 
 import pytest
@@ -18,7 +17,6 @@ def test_databricks_tls_defaults() -> None:
     assert default_cfg.client_cert_pem is None
     assert default_cfg.client_key_pem is None
     assert default_cfg.tls_profile == "compatible"
-
 
 
 @pytest.mark.parametrize(

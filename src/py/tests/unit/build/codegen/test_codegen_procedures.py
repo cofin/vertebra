@@ -64,46 +64,52 @@ def test_procedure_version_digest_sensitivity_and_order_invariance() -> None:
             else {"idempotentHint": True, "readOnlyHint": True}
         )
 
+        def _reg_header() -> None:
+            @procedure(
+                name="items.list",
+                mcp=mcp_enabled,
+                mcp_description=mcp_description,
+                mcp_hints=hints,
+                grpc=grpc_enabled,
+            )
+            async def list_items(
+                limit: Annotated[int, HeaderParameter(name="X-Limit", ge=min_limit)] = default_limit,
+            ) -> RecursiveNode:
+                return RecursiveNode(id=limit)
+
+        def _reg_stream() -> None:
+            @procedure(
+                name="items.list",
+                mcp=mcp_enabled,
+                mcp_description=mcp_description,
+                mcp_hints=hints,
+                grpc=grpc_enabled,
+            )
+            async def list_items(
+                limit: Annotated[int, QueryParameter(name="limit", ge=min_limit)] = default_limit,
+            ) -> AsyncIterator[RecursiveNode]:
+                yield RecursiveNode(id=limit)
+
+        def _reg_query() -> None:
+            @procedure(
+                name="items.list",
+                mcp=mcp_enabled,
+                mcp_description=mcp_description,
+                mcp_hints=hints,
+                grpc=grpc_enabled,
+            )
+            async def list_items(
+                limit: Annotated[int, QueryParameter(name="limit", ge=min_limit)] = default_limit,
+            ) -> RecursiveNode:
+                return RecursiveNode(id=limit)
+
         def reg_first() -> None:
             if location_header:
-
-                @procedure(
-                    name="items.list",
-                    mcp=mcp_enabled,
-                    mcp_description=mcp_description,
-                    mcp_hints=hints,
-                    grpc=grpc_enabled,
-                )
-                async def list_items(
-                    limit: Annotated[int, HeaderParameter(name="X-Limit", ge=min_limit)] = default_limit,
-                ) -> RecursiveNode:
-                    return RecursiveNode(id=limit)
+                _reg_header()
             elif stream:
-
-                @procedure(
-                    name="items.list",
-                    mcp=mcp_enabled,
-                    mcp_description=mcp_description,
-                    mcp_hints=hints,
-                    grpc=grpc_enabled,
-                )
-                async def list_items(
-                    limit: Annotated[int, QueryParameter(name="limit", ge=min_limit)] = default_limit,
-                ) -> AsyncIterator[RecursiveNode]:
-                    yield RecursiveNode(id=limit)
+                _reg_stream()
             else:
-
-                @procedure(
-                    name="items.list",
-                    mcp=mcp_enabled,
-                    mcp_description=mcp_description,
-                    mcp_hints=hints,
-                    grpc=grpc_enabled,
-                )
-                async def list_items(
-                    limit: Annotated[int, QueryParameter(name="limit", ge=min_limit)] = default_limit,
-                ) -> RecursiveNode:
-                    return RecursiveNode(id=limit)
+                _reg_query()
 
         def reg_second() -> None:
             @procedure(name="health.ping")

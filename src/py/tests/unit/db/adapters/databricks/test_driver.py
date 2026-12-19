@@ -2,7 +2,6 @@
 
 import asyncio
 import datetime
-import inspect
 import ipaddress
 import ssl
 import struct

@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncGenerator, Sequence
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -550,12 +550,17 @@ async def test_t02_stream_batches_max_hops_accounting_and_single_close() -> None
     )
     exhaust_tokens: list[str] = []
     emitted: list[ModelDelta] = []
+
+    def _record_and_return_exhaust(tok: str) -> Any:
+        exhaust_tokens.append(tok)
+        return exhaust_2
+
     with pytest.raises(ValueError, match="max_hops=2"):
         async for batch in stream_batches(
-            exhaust_1,  # type: ignore[arg-type]
+            cast("Any", exhaust_1),
             "incomplete",
             ModelDelta,
-            next_hop=lambda tok: (exhaust_tokens.append(tok), exhaust_2)[1],  # type: ignore[arg-type]
+            next_hop=_record_and_return_exhaust,
             max_hops=2,
         ):
             emitted.extend(batch)
@@ -573,10 +578,10 @@ async def test_t02_stream_batches_max_hops_accounting_and_single_close() -> None
     p_batches = [
         b
         async for b in stream_batches(
-            partial_1,  # type: ignore[arg-type]
+            cast("Any", partial_1),
             "incomplete",
             ModelDelta,
-            next_hop=lambda _: partial_2,  # type: ignore[arg-type]
+            next_hop=lambda _: cast("Any", partial_2),
             max_hops=2,
         )
     ]
@@ -594,10 +599,10 @@ async def test_t02_stream_batches_max_hops_accounting_and_single_close() -> None
     m_batches = [
         b
         async for b in stream_batches(
-            missing_1,  # type: ignore[arg-type]
+            cast("Any", missing_1),
             "incomplete",
             ModelDelta,
-            next_hop=lambda _: missing_2,  # type: ignore[arg-type]
+            next_hop=lambda _: cast("Any", missing_2),
             max_hops=2,
         )
     ]
@@ -608,7 +613,7 @@ async def test_t02_stream_batches_max_hops_accounting_and_single_close() -> None
     fail_open = _ScriptedStream([_FakeBatch([], first=True, summary=_FakeSummary(continuation_token="boom"))])
     with pytest.raises(RuntimeError, match="open failed"):
         async for _ in stream_batches(
-            fail_open,  # type: ignore[arg-type]
+            cast("Any", fail_open),
             "incomplete",
             ModelDelta,
             next_hop=lambda _: (_ for _ in ()).throw(RuntimeError("open failed")),

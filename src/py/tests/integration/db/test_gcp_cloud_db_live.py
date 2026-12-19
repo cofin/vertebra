@@ -522,9 +522,7 @@ def test_live_spanner_lazy_begin_sync_emulator(finish_action: Literal["commit", 
     """Verify synchronous Spanner ``lazy_begin=True`` inline transaction lifecycle on the emulator."""
     dsn = resolve_spanner_emulator_live_dsn()
     if dsn is None:
-        pytest.skip(
-            "Spanner emulator lazy_begin test requires VERTEBRA_LIVE_SPANNER=1 and SPANNER_EMULATOR_HOST"
-        )
+        pytest.skip("Spanner emulator lazy_begin test requires VERTEBRA_LIVE_SPANNER=1 and SPANNER_EMULATOR_HOST")
     pytest.importorskip("vertebra._spanner")
     config = SpannerConfig.from_dsn(dsn)
     with SyncSpannerDriver(config) as driver:
@@ -556,9 +554,7 @@ async def test_live_spanner_lazy_begin_async_emulator(
     """Verify asynchronous Spanner ``lazy_begin=True`` inline transaction lifecycle on the emulator."""
     dsn = resolve_spanner_emulator_live_dsn()
     if dsn is None:
-        pytest.skip(
-            "Spanner emulator lazy_begin test requires VERTEBRA_LIVE_SPANNER=1 and SPANNER_EMULATOR_HOST"
-        )
+        pytest.skip("Spanner emulator lazy_begin test requires VERTEBRA_LIVE_SPANNER=1 and SPANNER_EMULATOR_HOST")
     pytest.importorskip("vertebra._spanner")
     config = SpannerConfig.from_dsn(dsn)
     async with AsyncSpannerDriver(config) as driver:

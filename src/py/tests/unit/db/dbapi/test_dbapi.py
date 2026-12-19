@@ -2539,7 +2539,7 @@ def test_dbapi_unifies_ca_pem_and_ssl_ca_str_or_bytes_across_engines(
     )
     assert base_cfg is not None
     _, replaced_cfg = dbapi_sync._resolve_dbapi_config(
-        base_cfg,
+        cast("Any", base_cfg),
         driver=None,
         driver_broker=None,
         connect_kwargs={param_name: raw_value},

@@ -1093,7 +1093,7 @@ def test_prepare_response_coercer_validates_and_rejects_unsupported_shapes() -> 
         _extra_required_kw,
         _positional_status_collision,
         _posonly_required_status,
-        functools.partial(_legacy, status_code=418),
+        functools.partial(cast("Any", _legacy), status_code=418),
     ]
     for candidate in invalid_candidates:
         with pytest.raises(TypeError):
@@ -1592,14 +1592,14 @@ async def test_hot_path_signature_caches_and_guard_plan_cleanup(monkeypatch: pyt
         async def put(self, key: str, data: bytes) -> Any:
             return None
 
-    env = TaskEnvelope(task_id="t-1", task_name="demo", lane="default")
+    env = TaskEnvelope(task_id="t-1", task_name="demo", lane="io")
     backend_a = _TaskIdsBackend()
     backend_b = _TaskIdsBackend()
     worker_backend = _EnvelopeWorkerBackend()
 
     assert _invoke_backend_heartbeat(backend_a.heartbeat, env, worker_id="w-1", lease_seconds=10.0) is True
     assert _invoke_backend_heartbeat(worker_backend.heartbeat, env, worker_id="w-1", lease_seconds=10.0) is True
-    chunks_legacy_1 = [c async for c in ObjectStoreBackend._iter_async_data(_LegacyAsyncReader(b"one"), 4)]
+    chunks_legacy_1 = [c async for c in ObjectStoreBackend._iter_async_data(cast("Any", _LegacyAsyncReader(b"one")), 4)]
     chunks_bytes_1 = [c async for c in ObjectStoreBackend._iter_async_data(io.BytesIO(b"abcdef"), 4)]
     assert chunks_legacy_1 == [b"one"]
     assert chunks_bytes_1 == [b"abcd", b"ef"]
@@ -1612,7 +1612,7 @@ async def test_hot_path_signature_caches_and_guard_plan_cleanup(monkeypatch: pyt
     assert backend_b.seen == [(["t-1"], "w-2", 20.0)]
     assert _invoke_backend_heartbeat(worker_backend.heartbeat, env, worker_id="w-2", lease_seconds=20.0) is True
     assert worker_backend.seen[-1] == ("t-1", "w-2", 20.0)
-    chunks_legacy_2 = [c async for c in ObjectStoreBackend._iter_async_data(_LegacyAsyncReader(b"two"), 4)]
+    chunks_legacy_2 = [c async for c in ObjectStoreBackend._iter_async_data(cast("Any", _LegacyAsyncReader(b"two")), 4)]
     chunks_bytes_2 = [c async for c in ObjectStoreBackend._iter_async_data(io.BytesIO(b"ghijkl"), 4)]
     assert chunks_legacy_2 == [b"two"]
     assert chunks_bytes_2 == [b"ghij", b"kl"]

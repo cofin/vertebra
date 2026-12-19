@@ -196,8 +196,8 @@ def test_normalize_components_disambiguates_recursive_models_in_both_orders_with
     norm_ab = normalize_components([route_a, route_b])
     norm_ba = normalize_components([route_b, route_a])
 
-    assert route_a.return_type.name == "Node"  # type: ignore[union-attr]
-    assert route_b.receive_schema is not None and route_b.receive_schema.name == "Node"  # type: ignore[union-attr]
+    assert isinstance(route_a.return_type, ObjectType) and route_a.return_type.name == "Node"
+    assert isinstance(route_b.receive_schema, ObjectType) and route_b.receive_schema.name == "Node"
 
     a_out_1 = norm_ab[0].return_type
     b_out_1 = norm_ab[1].receive_schema

@@ -144,8 +144,6 @@ def test_grpc_proto_generator_complete_service_compiles_with_protoc(tmp_path: Pa
     @grpc_method(service="OrderService", package="shop.v1")
     async def watch_orders(stream: AsyncIterator[EmptyReq]) -> AsyncIterator[OrderRequest]:
         async for _ in stream:
-            break
-        if False:
             yield OrderRequest(
                 order_id=uuid.uuid4(),
                 amount=decimal.Decimal("1.00"),
@@ -155,6 +153,7 @@ def test_grpc_proto_generator_complete_service_compiles_with_protoc(tmp_path: Pa
                 beta_item=BetaScope.Item(b_count=1),
                 note_or_code="ok",
             )
+            break
 
     registry.register(submit_order)
     registry.register(watch_orders)
