@@ -63,5 +63,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-postgres --test brok
 
 ## Acceptance Criteria
 
-- [ ] Drive the backend through BEGIN, creation, rollback-to, release and final commit.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Drive the backend through BEGIN, creation, rollback-to, release and final commit.
+- [x] The listed checks pass without skipping the changed behavior.

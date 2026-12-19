@@ -61,5 +61,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-core statement_cache
 
 ## Acceptance Criteria
 
-- [ ] Use two handles and colliding probe positions.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Use two handles and colliding probe positions.
+- [x] The listed checks pass without skipping the changed behavior.

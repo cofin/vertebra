@@ -66,5 +66,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/broker/transport.py src/p
 
 ## Acceptance Criteria
 
-- [ ] Exercise both public transports with reversed dictionary order and positional tuples.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Exercise both public transports with reversed dictionary order and positional tuples.
+- [x] The listed checks pass without skipping the changed behavior.

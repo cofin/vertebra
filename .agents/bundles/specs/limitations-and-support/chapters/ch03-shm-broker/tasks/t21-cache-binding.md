@@ -63,5 +63,5 @@ uv run --no-sync ruff check src/py/vertebra/_vertebra.pyi
 
 ## Acceptance Criteria
 
-- [ ] Insert identical SQL for two tags through the binding.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Insert identical SQL for two tags through the binding.
+- [x] The listed checks pass without skipping the changed behavior.

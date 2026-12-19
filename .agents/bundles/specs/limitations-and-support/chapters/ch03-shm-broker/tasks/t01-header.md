@@ -61,5 +61,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-core dbrpc
 
 ## Acceptance Criteria
 
-- [ ] Round-trip every operation and maximum integer values.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Round-trip every operation and maximum integer values.
+- [x] The listed checks pass without skipping the changed behavior.

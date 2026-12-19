@@ -9,14 +9,14 @@ state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
-current_task: t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
 plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: "fe81a128"
 created_at: 2026-12-19T01:59:39Z
 tags: [broker, databases, compatibility]
 sources:
@@ -127,30 +127,4 @@ uv run --no-sync ruff check src/py/vertebra/extensions/broker src/py/tests/unit/
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All work is pending. Chapter 4 starts after these checks and review.
-
-- [x] [d503bf43] t01 Reject incompatible native headers
-- [x] [d503bf43] t02 Validate native request arrays and encode complete responses
-- [x] [e08ebde4] t03 Validate positional Python frames and correlate replies
-- [x] [f5f4aec0] t04 PostgreSQL capsule transaction controls
-- [x] [f5f4aec0] t05 MySQL capsule transaction controls
-- [x] [f5f4aec0] t06 SQLite capsule transaction controls
-- [x] [f5f4aec0] t07 DuckDB capsule transaction controls
-- [x] [f5f4aec0] t08 SQL Server capsule transaction controls
-- [x] [f5f4aec0] t09 Oracle capsule transaction controls
-- [x] [f5f4aec0] t10 Db2 capsule transaction controls
-- [x] [f5f4aec0] t11 Sybase capsule transaction controls
-- [x] [f5f4aec0] t12 Page native row results without replaying SQL
-- [x] [f5f4aec0] t13 Keep Arrow pages alive until the next fetch
-- [x] [e08ebde4] t14 Preserve named parameters and typed database failures
-- [x] [e08ebde4] t15 Consume every row and Arrow response in order
-- [x] [e08ebde4] t16 Align local and routed session lifecycles
-- [x] [e08ebde4] t17 Honor explicit attachment settings and pool limits
-- [x] [e08ebde4] t18 Renew only active lease generations
-- [x] [e08ebde4] t19 Wake only eligible partition waiters
-- [x] [d503bf43] t20 Evict a dialect or an exact native plan
-- [x] [d503bf43] t21 Expose selective eviction through the native binding
-- [x] [e08ebde4] t22 Keep unrelated compiled statements warm
-- [x] [e08ebde4] t23 Fail host startup before advertising readiness
-- [x] [e08ebde4] t24 Count only completed rollback and disposal actions
-- [x] [e08ebde4] t25 Isolate partition snapshots and verify broker interoperability
+All 25 tasks are completed and reviewed at `fe81a128`.

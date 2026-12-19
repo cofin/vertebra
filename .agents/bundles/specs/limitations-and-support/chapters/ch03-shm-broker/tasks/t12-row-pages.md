@@ -59,5 +59,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-postgres --test brok
 
 ## Acceptance Criteria
 
-- [ ] Return five distinct rows in pages 2,2,1 and four in 2,2.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Return five distinct rows in pages 2,2,1 and four in 2,2.
+- [x] The listed checks pass without skipping the changed behavior.

@@ -60,5 +60,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/broker/_config.py src/py/
 
 ## Acceptance Criteria
 
-- [ ] Test negative, zero and minimum valid bounds.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Test negative, zero and minimum valid bounds.
+- [x] The listed checks pass without skipping the changed behavior.

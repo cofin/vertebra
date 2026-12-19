@@ -67,5 +67,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-db --features broker
 
 ## Acceptance Criteria
 
-- [ ] Use EXECUTE with ID 42, lease (0,1), SQL SELECT ?, params [7], nil savepoint, zero chunk_rows and nil named_params.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Use EXECUTE with ID 42, lease (0,1), SQL SELECT ?, params [7], nil savepoint, zero chunk_rows and nil named_params.
+- [x] The listed checks pass without skipping the changed behavior.

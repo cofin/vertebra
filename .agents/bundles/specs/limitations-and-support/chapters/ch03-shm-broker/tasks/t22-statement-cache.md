@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/broker/transport.py src/p
 
 ## Acceptance Criteria
 
-- [ ] Seed distinct plans for two statements in each of two dialects. Read through the second transport and compare every returned plan after each eviction. Only selected entries change. Invalid filters preserve all values. Global invalidation replaces them all.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Seed distinct plans for two statements in each of two dialects. Read through the second transport and compare every returned plan after each eviction. Only selected entries change. Invalid filters preserve all values. Global invalidation replaces them all.
+- [x] The listed checks pass without skipping the changed behavior.

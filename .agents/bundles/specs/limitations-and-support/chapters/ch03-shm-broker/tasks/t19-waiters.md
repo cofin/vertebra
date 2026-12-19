@@ -62,5 +62,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/broker/transport.py src/p
 
 ## Acceptance Criteria
 
-- [ ] Block two partitions behind controlled leases.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Block two partitions behind controlled leases.
+- [x] The listed checks pass without skipping the changed behavior.

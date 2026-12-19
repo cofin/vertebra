@@ -61,5 +61,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-sqlite --lib --test 
 
 ## Acceptance Criteria
 
-- [ ] Read actual values and nulls across 2,2,1 and 2,2 pages.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Read actual values and nulls across 2,2,1 and 2,2 pages.
+- [x] The listed checks pass without skipping the changed behavior.

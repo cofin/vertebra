@@ -64,5 +64,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/broker/host.py src/py/tes
 
 ## Acceptance Criteria
 
-- [ ] Control the readiness event rather than sleeping.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Control the readiness event rather than sleeping.
+- [x] The listed checks pass without skipping the changed behavior.

@@ -66,5 +66,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/broker/_lease.py src/py/v
 
 ## Acceptance Criteria
 
-- [ ] Renew across the original expiry and reap after the refreshed TTL.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Renew across the original expiry and reap after the refreshed TTL.
+- [x] The listed checks pass without skipping the changed behavior.

@@ -68,5 +68,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/broker/ src/py/tests/unit
 
 ## Acceptance Criteria
 
-- [ ] Compare active and inactive partitions with nonzero global activity in both outputs.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Compare active and inactive partitions with nonzero global activity in both outputs.
+- [x] The listed checks pass without skipping the changed behavior.

@@ -62,5 +62,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/broker/transport.py src/p
 
 ## Acceptance Criteria
 
-- [ ] Check both modes with session IDs and leases, no native local calls, partial route rejection before acquisition, async rebind, stale pin, full rollback and failed nested actions..
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Check both modes with session IDs and leases, no native local calls, partial route rejection before acquisition, async rebind, stale pin, full rollback and failed nested actions..
+- [x] The listed checks pass without skipping the changed behavior.
