@@ -9,14 +9,14 @@ state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
-current_task: t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
 plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: "e41538a8"
 created_at: 2026-12-19T01:46:10Z
 tags: [documentation, compatibility]
 sources:
@@ -66,4 +66,4 @@ Run `gmake docs` and `flow okf validate --strict --json` after all three tasks c
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All 3 tasks are completed in commit `53b0e2f2`.
+All tasks are completed and reviewed at `e41538a8`.

@@ -60,5 +60,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Replace bare magic fixture with padded header. Test magic alone, each bad pad, wrong magic, offset views, negative lengths, every split point and identical buffered and streamed bytes.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Replace bare magic fixture with padded header. Test magic alone, each bad pad, wrong magic, offset views, negative lengths, every split point and identical buffered and streamed bytes.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

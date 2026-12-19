@@ -57,5 +57,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] At capacity two touch A after A and B, insert C and verify B expires. Repeat with duplicate add and assert false on duplicate.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] At capacity two touch A after A and B, insert C and verify B expires. Repeat with duplicate add and assert false on duplicate.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

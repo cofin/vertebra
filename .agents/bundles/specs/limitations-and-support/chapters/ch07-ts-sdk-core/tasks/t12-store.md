@@ -58,5 +58,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Read a missing key, write externally and read again. Repeat after delete and corrupt storage. Verify no storage access for temp keys and no subscriber calls.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Read a missing key, write externally and read again. Repeat after delete and corrupt storage. Verify no storage access for temp keys and no subscriber calls.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

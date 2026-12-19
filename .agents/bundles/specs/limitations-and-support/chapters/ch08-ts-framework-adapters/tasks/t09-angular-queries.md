@@ -59,4 +59,4 @@ cd src/ts/vertebra-client && bun run test tests/angular.test.ts && bun run typec
 
 ## Acceptance Criteria
 
-- [ ] Concurrent owners stay isolated and two local readers share a single refresh.
+- [x] Concurrent owners stay isolated and two local readers share a single refresh.

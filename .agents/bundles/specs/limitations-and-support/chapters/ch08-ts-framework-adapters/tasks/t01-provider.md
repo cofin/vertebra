@@ -60,4 +60,4 @@ cd src/ts/vertebra-client && bun run test tests/client.test.ts && bun run typech
 
 ## Acceptance Criteria
 
-- [ ] Factory instances never share data or invalidations.
+- [x] Factory instances never share data or invalidations.

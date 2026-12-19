@@ -62,5 +62,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Advance time past both deadlines and check one reconnect. Open just before expiry and close during connect. Interleave ack, error, malformed and event frames and assert callbacks, cursor and timer cleanup.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Advance time past both deadlines and check one reconnect. Open just before expiry and close during connect. Interleave ack, error, malformed and event frames and assert callbacks, cursor and timer cleanup.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

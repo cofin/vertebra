@@ -59,4 +59,4 @@ cd src/ts/vertebra-client && bun run test tests/client.test.ts && bun run typech
 
 ## Acceptance Criteria
 
-- [ ] An empty allowlist transfers nothing and valid hydration avoids a first fetch.
+- [x] An empty allowlist transfers nothing and valid hydration avoids a first fetch.

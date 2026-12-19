@@ -61,5 +61,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Assert ordered methods and negotiated versions with no duplicate tool execution. Check explicit modes, auth, incompatible versions, metadata, credentials and abort.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Assert ordered methods and negotiated versions with no duplicate tool execution. Check explicit modes, auth, incompatible versions, metadata, credentials and abort.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

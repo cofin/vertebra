@@ -58,5 +58,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Observe distinct topics for two rooms. Dispose twice, detach then reattach and invoke stale detach. Verify unrelated existing transport survives.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Observe distinct topics for two rooms. Dispose twice, detach then reattach and invoke stale detach. Verify unrelated existing transport survives.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

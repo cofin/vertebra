@@ -62,5 +62,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Capture upsert, delete and duality patch order, IDs and ETags. Verify conflict preserves suffix, concurrent edits survive, network failure removes nothing and retry reports accepted count.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Capture upsert, delete and duality patch order, IDs and ETags. Verify conflict preserves suffix, concurrent edits survive, network failure removes nothing and retry reports accepted count.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

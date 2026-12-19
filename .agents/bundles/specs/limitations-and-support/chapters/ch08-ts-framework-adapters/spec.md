@@ -9,14 +9,14 @@ state: completed
 planning_status: complete
 depends_on_chapters: [ch07-ts-sdk-core]
 replan_trigger: null
-current_task: t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
 plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: "e41538a8"
 created_at: 2026-12-19T02:16:41Z
 tags: [typescript, adapters, realtime]
 sources:
@@ -124,8 +124,8 @@ Compare domain records to the earlier chapter results. Update the frontend guide
 - [x] [f3527a1a] t11 — Bind Vue realtime listeners (tasks/t11-vue-streams.md)
 - [x] [f3527a1a] t12 — Bind Svelte realtime listeners (tasks/t12-svelte-streams.md)
 - [x] [f3527a1a] t13 — Bind Angular realtime listeners (tasks/t13-angular-streams.md)
-Run t01 through t05 in order. Run the four query bindings independently, then each matching realtime binding. After all four pass, check support records in parallel. Run make ts-test and compare concurrent SSR owners, cancelled reads and repeated teardown in each adapter. Finish with t22.
+Run t01 through t05 in order. Run the four query bindings independently, then each matching realtime binding. After all four pass, check support records in parallel. Run make ts-test and compare concurrent SSR owners, cancelled reads and repeated teardown in each adapter. Finish with t13.
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Chapter 7 (`ch07-ts-sdk-core`) provides realtime borrow contracts for `t10..t13`; `t01..t09` cache core can run in parallel. All worksheets remain pending. The combined check requires make dev, make lint-all, make test, make docs and strict bundle validation on one revision.
+All tasks are completed and reviewed at `e41538a8`.

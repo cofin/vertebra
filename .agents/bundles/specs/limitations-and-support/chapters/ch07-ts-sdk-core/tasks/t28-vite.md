@@ -57,5 +57,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Use deferred responses and fake timers for slow polling, replacement, server without HTTP listener, close rejection and double shutdown. Assert no late invalidation, reload or timer.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Use deferred responses and fake timers for slow polling, replacement, server without HTTP listener, close rejection and double shutdown. Assert no late invalidation, reload or timer.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

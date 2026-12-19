@@ -58,5 +58,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Compare model identity after invalid null delete, leading-zero index, scalar parent and reserved key. Check escaped segments, valid replacement and missing-property delete.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Compare model identity after invalid null delete, leading-zero index, scalar parent and reserved key. Check escaped segments, valid replacement and missing-property delete.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

@@ -58,4 +58,4 @@ cd src/ts/vertebra-client && bun run test tests/client.test.ts && bun run typech
 
 ## Acceptance Criteria
 
-- [ ] Only matching keys advance and each subscriber receives one notification.
+- [x] Only matching keys advance and each subscriber receives one notification.

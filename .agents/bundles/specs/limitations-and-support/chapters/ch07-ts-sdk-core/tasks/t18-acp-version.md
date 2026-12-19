@@ -59,5 +59,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Check mismatched then valid initialize, absent and advertised features, null capability, reconnect and canceled connect. Unsupported calls send nothing.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Check mismatched then valid initialize, absent and advertised features, null capability, reconnect and canceled connect. Unsupported calls send nothing.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

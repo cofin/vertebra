@@ -62,5 +62,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Check trusted and foreign targets including scheme-relative paths, explicit headers, form and JSON requests, two installations, repeated cleanup and no callbacks after disposal.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Check trusted and foreign targets including scheme-relative paths, explicit headers, form and JSON requests, two installations, repeated cleanup and no callbacks after disposal.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

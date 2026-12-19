@@ -59,5 +59,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Remove window and check missing-base rejection through both builders. Compare explicit HTTPS and WSS, browser HTTP, escaped parameters and port.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Remove window and check missing-base rejection through both builders. Compare explicit HTTPS and WSS, browser HTTP, escaped parameters and port.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

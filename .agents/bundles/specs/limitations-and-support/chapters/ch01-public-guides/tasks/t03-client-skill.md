@@ -73,5 +73,5 @@ git diff --check -- .agents/skills/typescript-client/SKILL.md .agents/bundles/kn
 
 ## Acceptance Criteria
 
-- [ ] The text matches each case above. Each changed knowledge claim cites its implementation.
-- [ ] The focused checks pass. Report skipped cases separately from verified behavior.
+- [x] The text matches each case above. Each changed knowledge claim cites its implementation.
+- [x] The focused checks pass. Report skipped cases separately from verified behavior.

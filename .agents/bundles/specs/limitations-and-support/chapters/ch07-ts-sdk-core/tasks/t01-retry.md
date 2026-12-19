@@ -61,5 +61,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Count requests for GET, HEAD, POST and PUT with and without bearer, mixed-case keys, both vetoes, 401, 400, 503 and abort during delay. Verify identical replay bytes and one send for a consumed stream even with opt-in.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Count requests for GET, HEAD, POST and PUT with and without bearer, mixed-case keys, both vetoes, 401, 400, 503 and abort during delay. Verify identical replay bytes and one send for a consumed stream even with opt-in.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

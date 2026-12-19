@@ -57,4 +57,4 @@ cd src/ts/vertebra-client && bun run test tests/vue.test.ts && bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Concurrent owners stay isolated and two local readers share a single refresh.
+- [x] Concurrent owners stay isolated and two local readers share a single refresh.

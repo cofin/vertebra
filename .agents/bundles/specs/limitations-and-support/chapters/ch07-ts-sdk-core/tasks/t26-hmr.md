@@ -61,5 +61,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Replace a client while reconnect is pending and trigger stale error and close events. Check no timers after destroy, no foreign link changes, all exact matches refreshed and overlay cleared.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Replace a client while reconnect is pending and trigger stale error and close events. Check no timers after destroy, no foreign link changes, all exact matches refreshed and overlay cleared.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

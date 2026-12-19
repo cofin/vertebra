@@ -67,4 +67,4 @@ cd src/ts/vertebra-client && test -f src/internal/query_cache.ts && test -z "$(f
 
 ## Acceptance Criteria
 
-- [ ] Both suites resolve one framework-neutral implementation.
+- [x] Both suites resolve one framework-neutral implementation.

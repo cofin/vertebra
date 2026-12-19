@@ -59,5 +59,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Simulate growth, traps, bad ranges, aliases, invalid JSON and free overwriting bytes. Verify stable MessagePack results, no implicit release and exact free counts.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Simulate growth, traps, bad ranges, aliases, invalid JSON and free overwriting bytes. Verify stable MessagePack results, no implicit release and exact free counts.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

@@ -61,5 +61,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Hold a handler, fill the limit and deliver a response plus further notifications. After timeout, verify the response completes but a further notification is refused while the dispatcher remains full. Settle one late handler and require one new admission. Check callback count, timeout report, late rejection and no timers after disconnect.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Hold a handler, fill the limit and deliver a response plus further notifications. After timeout, verify the response completes but a further notification is refused while the dispatcher remains full. Settle one late handler and require one new admission. Check callback count, timeout report, late rejection and no timers after disconnect.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

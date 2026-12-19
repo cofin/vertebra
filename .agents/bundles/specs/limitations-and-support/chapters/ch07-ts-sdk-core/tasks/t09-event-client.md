@@ -62,5 +62,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Use fake timers for pause during backoff, resume URL, reset after exhaustion, pre-abort and active abort. Deliver two events sharing an inherited ID and suppress one repeated explicit key. Verify raw and JSON modes.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Use fake timers for pause during backoff, resume URL, reset after exhaustion, pre-abort and active abort. Deliver two events sharing an inherited ID and suppress one repeated explicit key. Verify raw and JSON modes.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

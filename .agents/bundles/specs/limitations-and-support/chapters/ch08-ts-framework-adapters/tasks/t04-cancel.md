@@ -56,4 +56,4 @@ cd src/ts/vertebra-client && bun run test tests/react.test.ts && bun run typeche
 
 ## Acceptance Criteria
 
-- [ ] Settlement releases listeners and stale completions never replace fresh data.
+- [x] Settlement releases listeners and stale completions never replace fresh data.

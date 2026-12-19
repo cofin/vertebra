@@ -60,5 +60,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Compare native and injected fetch captures for foreign Request, URL, signal abort, body, overrides and used body. Abort a foreign signal after headers with a pending read. Require that read to reject and the forwarding listener to detach. Check allowed origin, similar hostname, different port and absent origin.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Compare native and injected fetch captures for foreign Request, URL, signal abort, body, overrides and used body. Abort a foreign signal after headers with a pending read. Require that read to reject and the forwarding listener to detach. Check allowed origin, similar hostname, different port and absent origin.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

@@ -59,5 +59,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Capture tokens on trusted POST, GET, untrusted absolute target, opt-out, requireBearer and keyed replay after token rotation. Verify no redirect forwarding.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Capture tokens on trusted POST, GET, untrusted absolute target, opt-out, requireBearer and keyed replay after token rotation. Verify no redirect forwarding.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

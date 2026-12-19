@@ -61,5 +61,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Assert no delivery on failed status, missing body or deceptive media type. Accept charset and mixed case. Split multibyte input and verify release after rejection and abort.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Assert no delivery on failed status, missing body or deceptive media type. Accept charset and mixed case. Split multibyte input and verify release after rejection and abort.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

@@ -61,4 +61,4 @@ cd src/ts/vertebra-client && bun run test tests/vue.test.ts && bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] All four helpers stop independently and leave caller transports usable.
+- [x] All four helpers stop independently and leave caller transports usable.

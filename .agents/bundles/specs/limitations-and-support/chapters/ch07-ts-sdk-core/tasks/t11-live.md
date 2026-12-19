@@ -60,5 +60,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Exercise real colliding names, unknown IDs followed by older valid timestamps, mixed patches, repeated sync, writes during sync, duplicate replies and detach. Assert no partial changes or notifications.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Exercise real colliding names, unknown IDs followed by older valid timestamps, mixed patches, repeated sync, writes during sync, duplicate replies and detach. Assert no partial changes or notifications.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

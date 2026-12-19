@@ -61,5 +61,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Check duplicate names, invalid schema, relative endpoint and foreign target, no context, asynchronous unregister failure, replacement ownership and repeated disposal. Verify mode and trusted headers on captured requests.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Check duplicate names, invalid schema, relative endpoint and foreign target, no context, asynchronous unregister failure, replacement ownership and repeated disposal. Verify mode and trusted headers on captured requests.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

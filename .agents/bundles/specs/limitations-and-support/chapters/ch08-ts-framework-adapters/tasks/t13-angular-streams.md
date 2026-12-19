@@ -61,4 +61,4 @@ cd src/ts/vertebra-client && bun run test tests/angular.test.ts && bun run typec
 
 ## Acceptance Criteria
 
-- [ ] All four helpers stop independently and leave caller transports usable.
+- [x] All four helpers stop independently and leave caller transports usable.

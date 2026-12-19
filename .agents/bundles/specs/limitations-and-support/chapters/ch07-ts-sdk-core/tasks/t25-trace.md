@@ -58,5 +58,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Test invalid lengths, extra fields, zero IDs and future version. Check mixed-case duplicate replacement, unchanged input, child span change and flags.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Test invalid lengths, extra fields, zero IDs and future version. Check mixed-case duplicate replacement, unchanged input, child span change and flags.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

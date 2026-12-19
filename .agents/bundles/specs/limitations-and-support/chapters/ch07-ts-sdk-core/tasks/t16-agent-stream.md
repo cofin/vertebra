@@ -61,5 +61,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Verify headers, split stream metadata, unary callbacks, timeout during read, caller abort and invalid response. Count one chat dispatch.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Verify headers, split stream metadata, unary callbacks, timeout during read, caller abort and invalid response. Count one chat dispatch.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

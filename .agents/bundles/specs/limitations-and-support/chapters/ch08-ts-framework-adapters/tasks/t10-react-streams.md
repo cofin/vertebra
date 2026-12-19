@@ -61,4 +61,4 @@ cd src/ts/vertebra-client && bun run test tests/react.test.ts && bun run typeche
 
 ## Acceptance Criteria
 
-- [ ] All four helpers stop independently and leave caller transports usable.
+- [x] All four helpers stop independently and leave caller transports usable.

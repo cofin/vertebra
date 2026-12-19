@@ -58,5 +58,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Hold initialization behind a deferred response. Abort first and later callers separately. Assert one handshake and only surviving RPCs. Exercise failure then retry, close during negotiation, late completion and repeated close with supplied session.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Hold initialization behind a deferred response. Abort first and later callers separately. Assert one handshake and only surviving RPCs. Exercise failure then retry, close during negotiation, late completion and repeated close with supplied session.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

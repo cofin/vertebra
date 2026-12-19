@@ -59,4 +59,4 @@ cd src/ts/vertebra-client && bun run test tests/svelte.test.ts && bun run typech
 
 ## Acceptance Criteria
 
-- [ ] Concurrent owners stay isolated and two local readers share a single refresh.
+- [x] Concurrent owners stay isolated and two local readers share a single refresh.

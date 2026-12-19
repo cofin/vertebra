@@ -59,5 +59,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Exercise custom URI and standard aliases, wrong version, insert and replacement at cap, delete and reuse and mixed invalid update without partial notification.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Exercise custom URI and standard aliases, wrong version, insert and replacement at cap, delete and reuse and mixed invalid update without partial notification.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.
