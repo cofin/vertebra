@@ -46,6 +46,6 @@ Root index for **Vertebra** — a Rust-backed Python and TypeScript web runtime 
 
 ## 3. Specifications, Research & Activity Log
 
-- **[`specs/`](specs/index.md)** — Active specifications ([`limitations-and-support`](specs/limitations-and-support/spec.md), [`cli-deps-and-package-topology`](specs/cli-deps-and-package-topology/spec.md)). Completed work is archived in the knowledge chapters above.
+- **[`specs/`](specs/index.md)** — Active specifications (lazy; materialized only when work is in flight). Completed work is archived in the knowledge chapters above.
 - **[`research/`](research/index.md)** — Open technical research briefs.
 - **[Bundle Activity Log](log.md)** — Chronological log of bundle initialization, syntheses, and archived flows.
