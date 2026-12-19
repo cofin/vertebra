@@ -6,7 +6,7 @@ title: "Reject invalid model paths without partial writes"
 description: "Reject invalid model paths without partial writes through the TypeScript client API."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t20"]
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 08cea3cd
 sources:
   - id: seam
     resource: "repo:src/ts/vertebra-client/src/agent/a2ui/pointer.ts::resolveA2UIPointer"
