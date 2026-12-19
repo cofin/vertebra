@@ -33,7 +33,7 @@ Commits remain local unless the user explicitly asks for delivery. Never create,
 ```bash
 make setup-env   # Configure public uv, bun/npm, and cargo registries on hosts whose mirrors replace them; no-op elsewhere
 make install     # Fresh setup: destroy .venv + clean, setup-env, pin Python 3.12, uv sync --all-extras --dev --group doc --group polars, bun install/build, make dev
-make dev         # Build non-extension Rust crates and install debug vertebra-server + 17 PyO3 extensions (_vertebra, _bundler, _storage, _mysql, _bigquery, _databricks, _db2, _mongodb, _mssql, _spanner, _duckdb, _oracle, _postgres, _sqlite, _sybase, _redis, _valkey)
+make dev         # Build non-extension Rust crates and install debug vertebra-server + 17 PyO3 extensions (vertebra._vertebra, vertebra.build._native, vertebra.storage._native, and 14 vertebra.db.adapters.<engine>._native)
 make lint        # Auto-fix TS (Biome), Python (Ruff), Rust (rustfmt + Clippy --features tls,http3,compression,gcp,vertebra-mysql/test-server), and run TS typecheck (tsc --noEmit + tsconfig.test.json) + Mypy + pyright --threads (src/py/vertebra, tools) + check_extras + check_package_metadata + 17-extension fail-loud stubtest + review-check
 make lint-all    # Composed read-only CI gate (lint-ts lint-py stubtest lint-rs): Biome, tsc --noEmit + tsconfig.test.json, Ruff, Mypy, pyright --threads (src/py/vertebra, tools), check_extras, check_package_metadata, 17-extension fail-loud stubtest, rustfmt, and Clippy (--features tls,http3,compression,gcp,vertebra-mysql/test-server)
 make review-check # Validate agentic review setup, skills, and manifests
@@ -45,8 +45,8 @@ make sqlite-test # Run vertebra-sqlite Rust tests, stubtest, and Python unit/con
 make duckdb-test # Run vertebra-duckdb Rust tests, stubtest, and Python unit/conformance suites (make duckdb-wheel-check verifies wheel payload isolation)
 make mysql-test  # Run vertebra-mysql Rust tests, stubtest, and Python MySQL suites (make mysql-wheel-check verifies wheel isolation)
 make mssql-test  # Run vertebra-mssql Rust tests, stubtest, and Python MSSQL suites (make mssql-wheel-check verifies wheel isolation)
-make oracle-test # Run vertebra-oracle Rust unit tests, _oracle stubtest, and Python Oracle adapter, context/notify/queue, and native suites (make oracle-wheel-check verifies wheel isolation)
-make postgres-test # Run vertebra-postgres Rust tests and _postgres stubtest (make postgres-wheel-check verifies wheel and sdist isolation)
+make oracle-test # Run vertebra-oracle Rust unit tests, vertebra.db.adapters.oracle._native stubtest, and Python Oracle adapter, context/notify/queue, and native suites (make oracle-wheel-check verifies wheel isolation)
+make postgres-test # Run vertebra-postgres Rust tests and vertebra.db.adapters.postgres._native stubtest (make postgres-wheel-check verifies wheel and sdist isolation)
 make redis-test  # Run vertebra-redis Rust unit tests, stubtest, and Python Redis, RESP3, and queue-backend/channel suites (make redis-wheel-check verifies wheel isolation)
 make valkey-test # Run vertebra-valkey Rust unit tests, stubtest, and Python Valkey, RESP3, and queue-backend/channel suites (make valkey-wheel-check verifies wheel isolation)
 make databricks-test # Run vertebra-databricks Rust tests, stubtest, and Python unit tests (make databricks-wheel-check verifies wheel and sdist isolation)

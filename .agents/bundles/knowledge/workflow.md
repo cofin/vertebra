@@ -14,6 +14,9 @@ generated:
   at: "2026-11-06T18:28:00Z"
 verified:
   - by: agent:flow-learn
+    at: "2026-12-19T23:45:00Z"
+    commit: "1a00d9f8"
+  - by: agent:flow-learn
     at: "2026-12-19T17:35:00Z"
     commit: "309c17a5"
   - by: agent:bb-executor
@@ -65,6 +68,12 @@ sources:
   - id: test-optional-driver-wheels
     resource: repo:src/py/tests/unit/db/test_optional_driver_wheels.py
     title: "Core, server, and companion wheel isolation and dependency-group boundary tests"
+  - id: src-build-ci-wheels
+    resource: repo:tools/scripts/build_ci_wheels.py::stage_wheel_binaries
+    title: "Recursive nested native extension staging for CI wheel installs"
+  - id: src-check-package-metadata
+    resource: repo:tools/scripts/check_package_metadata.py::find_metadata_problems
+    title: "PEP 639 metadata, maturin>=1.12,<2, and author parity checker across all 18 pyprojects"
 ---
 
 # Project Workflow
@@ -132,7 +141,7 @@ make mysql-test
 make mssql-test
 # vertebra-oracle Rust tests, stubtest, and Python Oracle suites (make oracle-wheel-check)
 make oracle-test
-# vertebra-postgres Rust tests and _postgres stubtest (make postgres-wheel-check)
+# vertebra-postgres Rust tests and vertebra.db.adapters.postgres._native stubtest (make postgres-wheel-check)
 make postgres-test
 # vertebra-redis Rust tests, stubtest, and Python Redis/queue suites (make redis-wheel-check)
 make redis-test
@@ -209,10 +218,10 @@ Use native Python annotations. Quote individual forward references and types imp
 
 - **GNU Make 4.0 or Newer**: The `Makefile` runs each recipe in one shell (`.ONESHELL`). GNU Make 3.81, the macOS system `make`, ignores `.ONESHELL`, so multi-line recipes such as `rs-test`, `py-test`, `lint`, and `check` fail; the `Makefile` prints a warning on that version. On macOS, `brew install make` and run `gmake`.
 - **Rust to Python FFI Rebuild**: Use `uv run --no-sync` to preserve installed extras in an existing `.venv` or linked `git worktree`. After editing any `.rs` file in `vertebra-core`, `vertebra-db`, `vertebra-resp`, or any of the 17 extension crates, rebuild the touched extension (or run `make dev`) before running `pytest`, `pyright`, or `mypy.stubtest`.
-- **Wheel Isolation & Release Guards**: [`pyproject.toml`](../../../pyproject.toml)[^src-pyproject-toml] publishes slim `vertebra-core` (`msgspec>=0.23.0` only, `module-name = "vertebra._vertebra"`), shipping `extensions/__init__.py`, `storage_common.py`, framework-free `sqlalchemy`/`sqlspec`/`alchemy`/`broker` modules, `sqlalchemy.dialects` entry points, and `[project.scripts] vtb = "vertebra:main_cli"` while excluding server/host subpackages (`apex`, `django`, `fastapi`, `flask`, `grpc`, `litestar`, `starlette`, `web`) and the seven framework-coupled extension files (`alchemy/{native,providers,exceptions}.py`, `sqlspec/{native,store}.py`, `sqlalchemy/store.py`, `broker/plugin.py`), which stay in `vertebra-server` (`vertebra-core==0.12.0`, `click>=8.1`, 16 mirrored companion extras) alongside server/CLI/agent entry points. Each of the 16 companion packages pins `vertebra-core==<version>`, includes only its own `.pyi` stub, and excludes `vertebra/*.py` files. Wheel/sdist layout, entry-point separation, and core+driver isolated venvs are enforced by `make core-wheel-check`, `make server-wheel-check`, and `make <name>-wheel-check` via `tools/scripts/verify_wheels.py` and `tools/scripts/check_package_metadata.py`, while [`src/py/tests/unit/db/test_optional_driver_wheels.py`](../../../src/py/tests/unit/db/test_optional_driver_wheels.py)[^test-optional-driver-wheels] covers slim-core, server, and companion wheel isolation and dependency-group boundaries offline. `.github/workflows/release.yaml` runs `validate_release_manifest` (failing if `[tool.uv.sources]` carries git pins or tags mismatch versions), checks artifacts with `twine check --strict`, builds sdists for core plus all 16 companions, and uploads to PyPI only on `release` events.
+- **Wheel Isolation & Release Guards**: [`pyproject.toml`](../../../pyproject.toml)[^src-pyproject-toml] publishes slim `vertebra-core` (`msgspec>=0.23.0` only, `module-name = "vertebra._vertebra"`, `maturin>=1.12,<2`, PEP 639 `license = "MIT"`), shipping `extensions/__init__.py`, `storage_common.py`, framework-free `sqlalchemy`/`sqlspec`/`alchemy`/`broker` modules, `sqlalchemy.dialects` entry points, and `[project.scripts] vtb = "vertebra:main_cli"` while excluding server/host subpackages (`apex`, `django`, `fastapi`, `flask`, `grpc`, `litestar`, `starlette`, `web`), the seven framework-coupled extension files (`alchemy/{native,providers,exceptions}.py`, `sqlspec/{native,store}.py`, `sqlalchemy/store.py`, `broker/plugin.py`), and all recursive `**/_native.pyi` / `**/*.{so,pyd,dylib}` companion files. `vertebra-server` (`vertebra-core==0.12.0`, `click>=8.1`, 16 mirrored companion extras) owns server/CLI/agent entry points while excluding `_vertebra.pyi` and recursive companion native files. Each of the 16 companion packages pins `vertebra-core==<version>`, declares `python-packages = []` with globset brace excludes, and ships only its owning subpackage `_native.<ext>` + `_native.pyi` stub (`vertebra.build._native`, `vertebra.storage._native`, or `vertebra.db.adapters.<engine>._native`). Wheel/sdist layout, Core Metadata 2.4 (`packaging.metadata.Metadata.from_email(..., validate=True)`), recursive CI wheel binary staging (`build_ci_wheels.py::stage_wheel_binaries`)[^src-build-ci-wheels], entry-point separation, and isolated core+driver / PEP 420 sub-namespace venvs are enforced by `make core-wheel-check`, `make server-wheel-check`, and `make <name>-wheel-check` via `tools/scripts/verify_wheels.py` and `tools/scripts/check_package_metadata.py`[^src-check-package-metadata], while [`src/py/tests/unit/db/test_optional_driver_wheels.py`](../../../src/py/tests/unit/db/test_optional_driver_wheels.py)[^test-optional-driver-wheels] covers wheel and dependency-group boundaries offline. `.github/workflows/release.yaml` runs `validate_release_manifest` (blocking git pins and tag/version mismatches), checks artifacts with `twine check --strict`, builds sdists for core plus all 16 companions, and uploads to PyPI only on `release` events.
 - **TypeScript Bundle Sync**: `make ts-build` compiles all 19 `@vertebra/client` entrypoints ([`package.json`](../../../src/ts/vertebra-client/package.json)[^src-package-json]) and copies `dist/` into `src/py/vertebra/server/_js/bundle/`.
 - **Shared-Memory Cleanup**: `make rs-test` clears `/dev/shm/test-*` and `/dev/shm/*vertebra*`. Parallel agents must run targeted `cargo test -p <crate>` commands instead so concurrent SHM segments are not unlinked.
-- **Dependency Group Isolation**: Keep upstream `duckdb>=1.0` in `[dependency-groups].duckdb` (composed into `bench`), HTTP benchmark servers (`granian`, `uvicorn[standard]`) in `bench-servers`, PostgreSQL comparators (`asyncpg`, `psycopg[binary,pool]`) in `postgres-bench`, remaining comparative drivers in `bench-db-comparators`/`bench-storage-comparators`/`bench-comparators`, fine-grained `test-*` subgroups composed into `test`, opt-in heavy packages in `test-integrations`, and Zensical packages in `doc` ([`pyproject.toml`](../../../pyproject.toml)[^src-pyproject-toml]). `tools/scripts/check_extras.py` enforces optional-import parity with `[project.optional-dependencies]` (companion wheels and `server`, treating third-party app libraries as user-supplied).
+- **Dependency Group Isolation**: Keep upstream `duckdb` in `[dependency-groups].duckdb` (composed into `bench`), HTTP benchmark servers (`granian`, `uvicorn[standard]`) in `bench-servers`, PostgreSQL comparators (`asyncpg`, `psycopg[binary,pool]`) in `postgres-bench`, remaining comparative drivers in `bench-db-comparators`/`bench-storage-comparators`/`bench-comparators`, fine-grained `test-*` subgroups composed into `test`, opt-in heavy packages in `test-integrations`, and Zensical plus `click` and `msgspec>=0.23.0` (needed by `generate_cli_docs.py` under `--only-group doc`) in `doc` ([`pyproject.toml`](../../../pyproject.toml)[^src-pyproject-toml]). `tools/scripts/check_extras.py` enforces optional-import parity with `[project.optional-dependencies]` (companion wheels and `server`, treating third-party app libraries as user-supplied).
 - **Docs, Secrets & Git Config**: Keep `navigation.indexes` disabled in `zensical.toml`; use `"mock-oauth-token"` in GCS/IAM tests (`git-secrets` blocks real OAuth2 prefixes); keep `extensions.worktreeConfig` and `core.hooksPath` unset in `.git/config`.
 
 ## GitHub Actions CI Tiers & Caching
@@ -242,3 +251,5 @@ Provenance sources: [`Makefile`](../../../Makefile)[^src-makefile], [`src/rs/Car
 [^src-package-json]: `src/ts/vertebra-client/package.json` — TypeScript package manifest (src/ts/vertebra-client/package.json).
 [^review-index]: `tools/scripts/review_setup/_loaders.py::_get_tracked_files` — Git inventory for review scope checks.
 [^test-optional-driver-wheels]: `src/py/tests/unit/db/test_optional_driver_wheels.py` — Core, server, and companion wheel isolation and dependency-group boundary tests.
+[^src-build-ci-wheels]: `tools/scripts/build_ci_wheels.py::stage_wheel_binaries` — Recursive nested native extension staging for CI wheel installs.
+[^src-check-package-metadata]: `tools/scripts/check_package_metadata.py::find_metadata_problems` — PEP 639 metadata, `maturin>=1.12,<2`, and author parity checker across all 18 pyprojects.

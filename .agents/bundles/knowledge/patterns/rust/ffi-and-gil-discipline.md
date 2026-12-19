@@ -14,6 +14,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-19T23:45:00Z"
+    commit: "1a00d9f8"
   - by: agent:flow-executor
     at: "2026-12-13T17:05:50Z"
     commit: a560d172
@@ -155,7 +158,7 @@ sources:
 # PyO3 0.30.1 FFI & GIL Discipline
 
 <!-- truth: start -->
-- All 17 PyO3 extension crates declare `#[pymodule(gil_used = false)]` and maintain `.pyi` stub parity in `src/py/vertebra/` (omitting `__new__` on non-instantiable classes, typing buffers as `collections.abc.Buffer`, and avoiding `Any` on concrete signatures).
+- All 17 PyO3 extension crates declare `#[pymodule(gil_used = false)]` (16 companions export `#[pymodule(name = "_native", gil_used = false)]` under `vertebra.build._native`, `vertebra.storage._native`, or `vertebra.db.adapters.<engine>._native` while retaining unique Cargo `[lib] name = "_<pkg>"`) and maintain `.pyi` stub parity across `src/py/vertebra/_vertebra.pyi` and nested `src/py/vertebra/{build,storage,db/adapters/<engine>}/_native.pyi` (omitting `__new__` on non-instantiable classes, typing buffers as `collections.abc.Buffer`, and avoiding `Any` on concrete signatures).
 - Blocking ring, condition, I/O, and SHM-mapping calls release the GIL via `py.detach(|| ...)`. `submit_batch_raw` pre-extracts batch items under the GIL and acquires `SHM_RESPONSE_LOCK` once per SHM batch. Large payloads and blocking retries on a full ring run detached. `LeaseBroker.try_acquire` / `try_acquire_in` attempt a lock-free checkout before calling `py.detach`; writable (`!readonly()`) or non-contiguous `PyBuffer<u8>` inputs copy via `to_vec(py)` and drop before `py.detach`.
 - `Headers` (`HeadersBacking::Snapshot`), `AsgiScope`, and `WsgiEnviron` keep zero-copy snapshot views, return `Option` from internal lookups (`get_item_opt`) to avoid exception-driven control flow, populate lists via direct `PyList_New`, and materialize ASGI/WSGI mappings in a single pass with canonical `HTTP_*` extras deduplication.
 - Non-GC hot-path `#[pyclass]` types gate `freelist = 128` behind `#[cfg_attr(not(Py_GIL_DISABLED), ...)]` and keep `immutable_type`. Cyclic-GC types (`_SteppedCoroutine`, `CachedCallableBox`) implement `__traverse__`/`__clear__` without `freelist`; decoder caches store `PyWeakrefReference` pairs; `Request` anchors `PyBuffer_FillInfo` with borrowed `slf.as_ptr()`.
@@ -169,7 +172,7 @@ sources:
 - `Request.parse_multipart` and module-level `parse_multipart_body` copy or read request body bytes, run `vertebra_core::multipart::parse_multipart_body_sync` inside `py.detach`, materialize `(name, filename, content_type, value, is_file)` tuples (`str` for UTF-8 text fields, `bytes` for files or non-UTF-8 parts), and map limit or boundary errors to `ValueError` [^src-vertebra-py-parse-multipart][^src-vertebra-core-src-multipart-rs].
 <!-- truth: end -->
 
-All 17 PyO3 extensions (`_vertebra`[^src-vertebra-py-src-lib-rs], `_bundler`, `_storage`[^src-vertebra-storage-src-lib-rs], `_bigquery`[^src-vertebra-bigquery-src-lib-rs], `_databricks`, `_db2`, `_duckdb`, `_mongodb`, `_mssql`, `_mysql`, `_oracle`, `_postgres`[^src-vertebra-postgres-src-lib-rs], `_redis`, `_spanner`[^src-vertebra-spanner-src-lib-rs], `_sqlite`, `_sybase`, and `_valkey`) use PyO3 0.30.1 (`Bound<'py, T>` API) and declare `#[pymodule(gil_used = false)]` so importing them under free-threaded Python leaves the GIL disabled. Keep that attribute on every new `#[pymodule]`.
+All 17 PyO3 extensions (`vertebra._vertebra`[^src-vertebra-py-src-lib-rs], `vertebra.build._native`, `vertebra.storage._native`[^src-vertebra-storage-src-lib-rs], and the 14 `vertebra.db.adapters.<engine>._native` drivers including `bigquery`[^src-vertebra-bigquery-src-lib-rs], `databricks`, `db2`, `duckdb`, `mongodb`, `mssql`, `mysql`, `oracle`, `postgres`[^src-vertebra-postgres-src-lib-rs], `redis`, `spanner`[^src-vertebra-spanner-src-lib-rs], `sqlite`, `sybase`, and `valkey`) use PyO3 0.30.1 (`Bound<'py, T>` API) and declare `#[pymodule(gil_used = false)]` (with `name = "_native"` on all 16 companions while preserving unique Cargo `[lib] name = "_<pkg>"` so shared `CARGO_TARGET_DIR` builds never collide) so importing them under free-threaded Python leaves the GIL disabled. Keep that attribute on every new `#[pymodule]`.
 
 ## GIL Release, Inline Writes & Buffer Discipline
 
