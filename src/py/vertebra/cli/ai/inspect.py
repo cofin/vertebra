@@ -5,7 +5,6 @@ from typing import Any
 from urllib.parse import urlparse
 
 import click
-from rich.table import Table
 
 from vertebra.agent.a2a.service import serialize_struct
 from vertebra.agent.acp.service import ACPService
@@ -482,16 +481,16 @@ def _render_acp_section(acp: Mapping[str, Any]) -> None:
 
 
 def _render_bots_section(entries: list[Mapping[str, Any]]) -> None:
-    table = Table(title="Configured Agent Bots", show_header=True)
-    table.add_column("Platform")
-    table.add_column("Webhook Route")
-    table.add_column("Auth Mode")
-    table.add_column("Dev Loop")
-    for entry in entries:
-        table.add_row(
-            str(entry["platform"]),
-            str(entry["webhook_path"]),
-            str(entry["auth_mode"]),
-            "yes" if entry["dev_loop_supported"] else "no",
-        )
-    console.raw(table)
+    console.table(
+        ["Platform", "Webhook Route", "Auth Mode", "Dev Loop"],
+        [
+            [
+                str(entry["platform"]),
+                str(entry["webhook_path"]),
+                str(entry["auth_mode"]),
+                "yes" if entry["dev_loop_supported"] else "no",
+            ]
+            for entry in entries
+        ],
+        title="Configured Agent Bots",
+    )

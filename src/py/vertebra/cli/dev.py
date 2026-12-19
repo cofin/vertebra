@@ -18,15 +18,15 @@ from vertebra.cli.launch import (
     resolve_worker_lanes,
     server_options,
 )
-from vertebra.cli.logging_setup import configure_logging
 from vertebra.cli.plugin_registry import (
     app_options,
-    enter_app_server_lifespan,
     resolve_cli_app_dir,
     resolve_cli_app_path,
 )
 from vertebra.cli.run import build_startup_summary, preflight_colocated_workers, resolve_logging_options
 from vertebra.supervisor import build_server_command, run_supervisor
+from vertebra.supervisor.integration import enter_app_server_lifespan
+from vertebra.telemetry.logging_setup import configure_logging
 from vertebra.utils.serializers import decode_json
 
 __all__ = ("dev",)
@@ -41,7 +41,6 @@ logger = logging.getLogger("vertebra.cli.dev")
 @click.option("--no-reload", is_flag=True, help="Disable file watching and auto-reload")
 @click.option("--no-bots", is_flag=True, default=False, help="Disable local Socket Mode and Gateway chat bot loops")
 @click.option("--no-banner", is_flag=True, help="Suppress startup banner")
-@click.option("--no-tui", is_flag=True, help="Disable interactive TUI dashboard")
 @click.option("--verbose", is_flag=True, help="Enable verbose tracebacks with local variables")
 def dev(
     app: str | None,
@@ -58,7 +57,6 @@ def dev(
     interface: str,
     loop: str,
     no_banner: bool,
-    no_tui: bool,
     verbose: bool,
     with_workers: bool | None,
     worker_queues: str | None,
@@ -83,7 +81,6 @@ def dev(
             level=effective_log_level,
             mode="dev",
             log_format=effective_log_format,
-            rich_tracebacks=verbose,
             tracebacks_show_locals=verbose,
         )
     except ValueError as exc:
@@ -96,11 +93,11 @@ def dev(
         lane_concurrency=lane_concurrency,
     )
 
-    use_tui = sys.stderr.isatty() and not no_tui
-    if use_tui and effective_access_log is None and not os.environ.get("VERTEBRA_ACCESS_LOG"):
+    is_tty = sys.stderr.isatty()
+    if is_tty and effective_access_log is None and not os.environ.get("VERTEBRA_ACCESS_LOG"):
         effective_access_log = True
     if (
-        use_tui
+        is_tty
         and effective_access_log is True
         and effective_access_log_format is None
         and not os.environ.get("VERTEBRA_ACCESS_LOG_FORMAT")
@@ -200,7 +197,6 @@ def dev(
                     env=env,
                     drain_timeout_ms=2000,
                     shutdown_timeout_ms=5000,
-                    tui=use_tui,
                 )
             except SystemExit as e:
                 raise CLIError(
@@ -210,10 +206,10 @@ def dev(
                 ) from e
     except CLIError:
         raise
-    except Exception:
+    except Exception as exc:
         if lifespan_entered:
             raise
-        logger.exception("Application startup failed")
+        logger.exception("Application startup failed: %s", exc)  # noqa: TRY401
         sys.exit(EXIT_STARTUP_FAILURE)
     finally:
         if frontend_orch is not None:

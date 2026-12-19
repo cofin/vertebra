@@ -74,8 +74,8 @@ def test_run_help_shows_options(runner: CliRunner, option: str) -> None:
 
 @pytest.mark.parametrize(
     "option",
-    ["--host", "--port", "--no-reload", "--no-banner", "--no-tui", "--verbose"],
-    ids=["host", "port", "no-reload", "no-banner", "no-tui", "verbose"],
+    ["--host", "--port", "--no-reload", "--no-banner", "--verbose"],
+    ids=["host", "port", "no-reload", "no-banner", "verbose"],
 )
 def test_dev_help_shows_options(runner: CliRunner, option: str) -> None:
     """Verify ``vtb dev --help`` displays dev-specific options."""
@@ -750,3 +750,14 @@ def test_subcommand_with_broken_app_exits_config_error(runner: CliRunner, launch
 
     assert result.exit_code == 2, result.output
     assert "Failed to load application 'broken_subcmd_mod:app'" in " ".join(result.output.split())
+
+
+def test_root_getattr_raises_actionable_vertebra_server_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Accessing a server-only export without vertebra.framework raises ModuleNotFoundError with install hint."""
+    import vertebra
+
+    monkeypatch.delattr(vertebra, "Vertebra", raising=False)
+    monkeypatch.setitem(sys.modules, "vertebra.framework", None)
+    monkeypatch.setitem(sys.modules, "vertebra.framework.app", None)
+    with pytest.raises(ModuleNotFoundError, match=r"uv add vertebra-server"):
+        vertebra.__getattr__("Vertebra")

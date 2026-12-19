@@ -21,12 +21,15 @@ from vertebra.cli.theme import (
     SYM_WARNING,
     WARNING,
     Console,
+    ansi_style,
+    format_table,
     get_shutdown_blocks,
     get_startup_blocks,
     register_shutdown_block,
     register_startup_block,
     render_shutdown_blocks,
     render_startup_blocks,
+    strip_ansi,
 )
 
 
@@ -246,3 +249,55 @@ def test_status_non_tty_prints_message() -> None:
         pass
     output = buf.getvalue()
     assert "building" in output
+
+
+def test_status_tty_spinner_renders_and_clears() -> None:
+    """Verify ``status()`` runs and clears cleanly in TTY mode."""
+    buf = io.StringIO()
+    vc = Console(file=buf, force_terminal=True)
+    with vc.status("compiling…"):
+        pass
+    output = buf.getvalue()
+    assert "\r" in output
+
+
+def test_force_color_and_term_dumb(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ``FORCE_COLOR`` enables ANSI on non-TTY and ``TERM=dumb`` suppresses ANSI."""
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("TERM", raising=False)
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    buf = io.StringIO()
+    vc = Console(file=buf, force_terminal=False)
+    assert vc.use_color is True
+    vc.success("forced")
+    assert "\x1b[" in buf.getvalue()
+
+    monkeypatch.setenv("TERM", "dumb")
+    buf2 = io.StringIO()
+    vc2 = Console(file=buf2, force_terminal=True)
+    assert vc2.use_color is False
+    vc2.success("dumb")
+    assert "\x1b[" not in buf2.getvalue()
+
+
+def test_format_table_and_console_table() -> None:
+    """Verify aligned table rendering accounts for ANSI sequences and right alignment."""
+    rendered = format_table(
+        ["Name", "Count"],
+        [[ansi_style("alpha", "green", color=True), "12"], ["beta-long", "3"]],
+        title="Summary",
+        align=["left", "right"],
+        color=False,
+    )
+    plain = strip_ansi(rendered)
+    lines = plain.splitlines()
+    assert lines[0].strip() == "Summary"
+    assert "Name" in lines[1] and "Count" in lines[1]
+    assert "alpha" in lines[3] and "12" in lines[3]
+    assert "beta-long" in lines[4] and lines[4].endswith(" 3")
+
+    buf = io.StringIO()
+    vc = Console(file=buf, force_terminal=False)
+    vc.table(["Col"], [["val"]])
+    assert "Col" in buf.getvalue()
+    assert "val" in buf.getvalue()

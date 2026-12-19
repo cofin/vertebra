@@ -39,7 +39,6 @@ _PLUGIN_EXPORTS: dict[str, tuple[str, str]] = {
 def _build_cli() -> Any:
     """Build and populate the root Click extension group on demand."""
     vertebra_mod = ensure_module("vertebra")
-    config_mod = ensure_module("vertebra.cli.config")
     plugin_registry = ensure_module("vertebra.cli.plugin_registry")
     ai_mod = ensure_module("vertebra.cli.ai")
     build_mod = ensure_module("vertebra.cli.build")
@@ -51,8 +50,6 @@ def _build_cli() -> Any:
     js_mod = ensure_module("vertebra.cli.js")
     queues_mod = ensure_module("vertebra.cli.queues")
     run_mod = ensure_module("vertebra.cli.run")
-
-    config_mod.configure_rich_click()
 
     @click.group(cls=plugin_registry.VertebraExtensionGroup, name="cli")
     @click.option(

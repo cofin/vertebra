@@ -14,17 +14,17 @@ from typing import Any
 
 import msgspec
 import pytest
-from rich.logging import RichHandler
 
-from vertebra.cli.logging_setup import (
+from vertebra.supervisor._supervisor import EmbeddedPythonRuntime, find_server_binary
+from vertebra.telemetry.logger import LoggingConfig
+from vertebra.telemetry.logging_setup import (
+    DevFormatter,
     JsonFormatter,
     StructuredFormatter,
     configure_logging,
     configure_logging_from_env,
     extract_extra_fields,
 )
-from vertebra.supervisor._supervisor import EmbeddedPythonRuntime, find_server_binary
-from vertebra.telemetry.logger import LoggingConfig
 from vertebra.utils.serializers import decode_json
 
 
@@ -106,12 +106,12 @@ def test_json_formatter_includes_exception() -> None:
     assert "ValueError" in data["exception"]
 
 
-def test_configure_logging_dev_mode_installs_rich_handler() -> None:
-    """Verify dev mode installs a ``RichHandler`` on the root logger."""
+def test_configure_logging_dev_mode_installs_dev_formatter() -> None:
+    """Verify dev mode installs a ``DevFormatter`` on the root logger."""
     configure_logging(level="info", mode="dev")
     root = logging.getLogger()
-    handler_types = [type(h).__name__ for h in root.handlers]
-    assert "RichHandler" in handler_types
+    assert len(root.handlers) == 1
+    assert isinstance(root.handlers[0].formatter, DevFormatter)
 
 
 def test_configure_logging_prod_mode_installs_structured_formatter() -> None:
@@ -232,7 +232,7 @@ class _OpaqueExtraValue:
     [
         pytest.param("plain", "prod", id="structured-plain"),
         pytest.param("json", "prod", id="json"),
-        pytest.param("rich", "dev", id="rich"),
+        pytest.param("pretty", "dev", id="pretty"),
     ],
 )
 def test_configured_logging_preserves_extra_and_protects_reserved_fields(
@@ -318,47 +318,43 @@ def test_json_formatter_omits_stack_info_when_absent() -> None:
 @pytest.mark.parametrize(
     ("kwargs", "expected"),
     [
-        pytest.param({}, False, id="default-plain-tracebacks"),
-        pytest.param({"rich_tracebacks": True}, True, id="opt-in-rich-tracebacks"),
+        pytest.param({}, False, id="default-no-locals"),
+        pytest.param({"tracebacks_show_locals": True}, True, id="opt-in-locals"),
     ],
 )
-def test_configure_logging_rich_tracebacks_flag(kwargs: dict[str, Any], expected: bool) -> None:
-    """Verify the ``RichHandler`` renders plain tracebacks unless ``rich_tracebacks`` is requested."""
+def test_configure_logging_tracebacks_show_locals_flag(kwargs: dict[str, Any], expected: bool) -> None:
+    """Verify ``DevFormatter`` omits frame locals unless ``tracebacks_show_locals`` is requested."""
     configure_logging(level="info", mode="dev", **kwargs)
     root = logging.getLogger()
     assert len(root.handlers) == 1
-    handler = root.handlers[0]
-    assert isinstance(handler, RichHandler)
-    assert handler.rich_tracebacks is expected
+    formatter = root.handlers[0].formatter
+    assert isinstance(formatter, DevFormatter)
+    assert formatter.tracebacks_show_locals is expected
 
 
 @pytest.mark.parametrize(
-    ("rich_tracebacks", "show_locals", "expect_box", "expect_locals"),
+    ("show_locals", "expect_locals"),
     [
-        pytest.param(False, False, False, False, id="plain-traceback"),
-        pytest.param(True, False, True, False, id="rich-boxed-traceback"),
-        pytest.param(True, True, True, True, id="rich-boxed-traceback-with-locals"),
+        pytest.param(False, False, id="plain-traceback"),
+        pytest.param(True, True, id="traceback-with-locals"),
     ],
 )
-def test_rich_handler_renders_plain_vs_boxed_traceback_stream(
+def test_dev_formatter_renders_traceback_locals_toggle(
     monkeypatch: pytest.MonkeyPatch,
-    rich_tracebacks: bool,
     show_locals: bool,
-    expect_box: bool,
     expect_locals: bool,
 ) -> None:
-    """Verify ``RichHandler`` stream output toggles boxed tracebacks and frame locals."""
+    """Verify ``DevFormatter`` stream output toggles frame locals via ``tracebacks_show_locals``."""
     stream = io.StringIO()
     monkeypatch.setattr(sys, "stderr", stream)
-    monkeypatch.setenv("COLUMNS", "120")
+    monkeypatch.setenv("NO_COLOR", "1")
     configure_logging(
         level="info",
         mode="dev",
-        log_format="rich",
-        rich_tracebacks=rich_tracebacks,
+        log_format="pretty",
         tracebacks_show_locals=show_locals,
     )
-    logger = logging.getLogger("vertebra.test.rich_traceback")
+    logger = logging.getLogger("vertebra.test.dev_traceback")
     try:
         local_secret = "trace-marker-42"
         _raise_value_error("boom")
@@ -368,9 +364,7 @@ def test_rich_handler_renders_plain_vs_boxed_traceback_stream(
     assert "failed" in output
     assert "ValueError: boom" in output
     assert "Traceback (most recent call last)" in output
-    assert ("╭" in output and "╰" in output) is expect_box
     assert (local_secret in output) is expect_locals
-    assert ("locals" in output) is expect_locals
 
 
 def test_logging_config_defaults() -> None:
@@ -422,10 +416,12 @@ def test_configure_logging_preserve_replaces_non_user_handlers(existing: list[lo
             {"VERTEBRA_LOG_LEVEL": "debug", "VERTEBRA_LOG_FORMAT": "json"}, logging.DEBUG, "json", id="json-debug"
         ),
         pytest.param({}, logging.INFO, "plain", id="defaults-prod-plain"),
-        pytest.param({"VERTEBRA_DEV": "1"}, logging.INFO, "rich", id="dev-flag-rich"),
-        pytest.param({"VERTEBRA_DEV": "true", "VERTEBRA_LOG_LEVEL": "warning"}, logging.WARNING, "rich", id="dev-true"),
-        pytest.param({"VERTEBRA_DEV": "yes"}, logging.INFO, "rich", id="dev-yes"),
-        pytest.param({"VERTEBRA_DEV": " ON "}, logging.INFO, "rich", id="dev-on-padded"),
+        pytest.param({"VERTEBRA_DEV": "1"}, logging.INFO, "pretty", id="dev-flag-pretty"),
+        pytest.param(
+            {"VERTEBRA_DEV": "true", "VERTEBRA_LOG_LEVEL": "warning"}, logging.WARNING, "pretty", id="dev-true"
+        ),
+        pytest.param({"VERTEBRA_DEV": "yes"}, logging.INFO, "pretty", id="dev-yes"),
+        pytest.param({"VERTEBRA_DEV": " ON "}, logging.INFO, "pretty", id="dev-on-padded"),
         pytest.param({"VERTEBRA_DEV": "0", "VERTEBRA_LOG_FORMAT": "plain"}, logging.INFO, "plain", id="dev-off-plain"),
     ],
 )
@@ -446,7 +442,7 @@ def test_configure_logging_from_env(
     kinds = {
         "json": isinstance(handler.formatter, JsonFormatter),
         "plain": isinstance(handler.formatter, StructuredFormatter),
-        "rich": isinstance(handler, RichHandler),
+        "pretty": isinstance(handler.formatter, DevFormatter),
     }
     assert kinds[expected_kind]
     assert sum(kinds.values()) == 1
@@ -517,7 +513,7 @@ def test_configure_logging_ignores_null_and_internal_named_handlers(
         named_logger.removeHandler(ignored_handler)
 
 
-@pytest.mark.parametrize("log_format", ["auto", "plain", "json", "rich"])
+@pytest.mark.parametrize("log_format", ["auto", "plain", "json", "pretty"])
 @pytest.mark.parametrize(
     ("level_name", "expected_level"),
     [
@@ -549,63 +545,51 @@ def test_configure_logging_aligns_root_and_handler_levels(
 
 
 @pytest.mark.parametrize(
-    ("rich_raw", "locals_raw", "expected_rich", "expected_locals"),
+    ("locals_raw", "expected_locals"),
     [
-        pytest.param("1", "0", True, False, id="rich-1-locals-0"),
-        pytest.param("true", "true", True, True, id="both-true"),
-        pytest.param("false", "1", False, True, id="rich-false-locals-1"),
-        pytest.param("0", "false", False, False, id="both-false"),
-        pytest.param(" YES ", " ON ", True, True, id="yes-on-padded"),
-        pytest.param("off", "no", False, False, id="off-no"),
+        pytest.param("0", False, id="locals-0"),
+        pytest.param("true", True, id="locals-true"),
+        pytest.param("1", True, id="locals-1"),
+        pytest.param("false", False, id="locals-false"),
+        pytest.param(" ON ", True, id="locals-on-padded"),
+        pytest.param("no", False, id="locals-no"),
     ],
 )
 def test_configure_logging_from_env_traceback_flags(
     monkeypatch: pytest.MonkeyPatch,
-    rich_raw: str,
     locals_raw: str,
-    expected_rich: bool,
     expected_locals: bool,
 ) -> None:
-    """Verify ``configure_logging_from_env()`` parses ``VERTEBRA_RICH_TRACEBACKS`` and ``VERTEBRA_TRACEBACKS_SHOW_LOCALS``."""
+    """Verify ``configure_logging_from_env()`` parses ``VERTEBRA_TRACEBACKS_SHOW_LOCALS``."""
     monkeypatch.setenv("VERTEBRA_DEV", "1")
-    monkeypatch.setenv("VERTEBRA_LOG_FORMAT", "rich")
-    monkeypatch.setenv("VERTEBRA_RICH_TRACEBACKS", rich_raw)
+    monkeypatch.setenv("VERTEBRA_LOG_FORMAT", "pretty")
     monkeypatch.setenv("VERTEBRA_TRACEBACKS_SHOW_LOCALS", locals_raw)
     root = logging.getLogger()
     root.handlers = []
     configure_logging_from_env(preserve_user_handlers=False)
     assert len(root.handlers) == 1
-    handler = root.handlers[0]
-    assert isinstance(handler, RichHandler)
-    assert handler.rich_tracebacks is expected_rich
-    assert handler.tracebacks_show_locals is expected_locals
+    formatter = root.handlers[0].formatter
+    assert isinstance(formatter, DevFormatter)
+    assert formatter.tracebacks_show_locals is expected_locals
 
 
 @pytest.mark.parametrize(
-    ("env", "expect_box", "expect_locals"),
+    ("env", "expect_locals"),
     [
-        pytest.param({}, False, False, id="env-default-plain-traceback"),
-        pytest.param({"VERTEBRA_RICH_TRACEBACKS": "1"}, True, False, id="env-rich-traceback"),
-        pytest.param(
-            {"VERTEBRA_RICH_TRACEBACKS": "1", "VERTEBRA_TRACEBACKS_SHOW_LOCALS": "1"},
-            True,
-            True,
-            id="env-rich-traceback-locals",
-        ),
+        pytest.param({}, False, id="env-default-no-locals"),
+        pytest.param({"VERTEBRA_TRACEBACKS_SHOW_LOCALS": "1"}, True, id="env-traceback-locals"),
     ],
 )
 def test_configure_logging_from_env_renders_traceback_options(
     monkeypatch: pytest.MonkeyPatch,
     env: dict[str, str],
-    expect_box: bool,
     expect_locals: bool,
 ) -> None:
-    """Verify ``configure_logging_from_env()`` renders plain vs Rich tracebacks and locals from env."""
-    for name in ("VERTEBRA_RICH_TRACEBACKS", "VERTEBRA_TRACEBACKS_SHOW_LOCALS"):
-        monkeypatch.delenv(name, raising=False)
+    """Verify ``configure_logging_from_env()`` renders tracebacks with optional locals from env."""
+    monkeypatch.delenv("VERTEBRA_TRACEBACKS_SHOW_LOCALS", raising=False)
     monkeypatch.setenv("VERTEBRA_DEV", "1")
-    monkeypatch.setenv("VERTEBRA_LOG_FORMAT", "rich")
-    monkeypatch.setenv("COLUMNS", "120")
+    monkeypatch.setenv("VERTEBRA_LOG_FORMAT", "pretty")
+    monkeypatch.setenv("NO_COLOR", "1")
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     stream = io.StringIO()
@@ -623,17 +607,15 @@ def test_configure_logging_from_env_renders_traceback_options(
     assert "env-failed" in output
     assert "ValueError: env-boom" in output
     assert "Traceback (most recent call last)" in output
-    assert ("╭" in output and "╰" in output) is expect_box
     assert (local_secret in output) is expect_locals
-    assert ("locals" in output) is expect_locals
 
 
 @pytest.mark.parametrize(
     "env",
     [
-        pytest.param({"VERTEBRA_RICH_TRACEBACKS": "maybe"}, id="invalid-rich-tracebacks-bool"),
         pytest.param({"VERTEBRA_TRACEBACKS_SHOW_LOCALS": "2"}, id="invalid-show-locals-bool"),
         pytest.param({"VERTEBRA_LOG_FORMAT": "yaml"}, id="invalid-log-format"),
+        pytest.param({"VERTEBRA_LOG_FORMAT": "rich"}, id="removed-rich-log-format"),
         pytest.param({"VERTEBRA_LOG_LEVEL": "bogus"}, id="invalid-log-level"),
     ],
 )
@@ -646,7 +628,6 @@ def test_configure_logging_from_env_rejects_invalid_values(
         "VERTEBRA_LOG_LEVEL",
         "VERTEBRA_LOG_FORMAT",
         "VERTEBRA_DEV",
-        "VERTEBRA_RICH_TRACEBACKS",
         "VERTEBRA_TRACEBACKS_SHOW_LOCALS",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -661,7 +642,6 @@ def test_configure_logging_from_env_rejects_invalid_values(
     [
         pytest.param(
             {
-                "VERTEBRA_RICH_TRACEBACKS": "",
                 "VERTEBRA_TRACEBACKS_SHOW_LOCALS": "   ",
                 "VERTEBRA_LOG_LEVEL": "",
                 "VERTEBRA_LOG_FORMAT": "   ",
@@ -682,10 +662,9 @@ def test_configure_logging_from_env_treats_blank_values_as_defaults(
     root.handlers = []
     configure_logging_from_env(preserve_user_handlers=False)
     assert len(root.handlers) == 1
-    handler = root.handlers[0]
-    assert isinstance(handler, RichHandler)
-    assert handler.rich_tracebacks is False
-    assert handler.tracebacks_show_locals is False
+    formatter = root.handlers[0].formatter
+    assert isinstance(formatter, DevFormatter)
+    assert formatter.tracebacks_show_locals is False
     assert root.level == logging.INFO
 
 

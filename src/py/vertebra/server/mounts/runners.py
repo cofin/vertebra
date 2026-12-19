@@ -71,7 +71,7 @@ def _resolve_mounts(
         except Exception as exc:
             raise WorkerStartupError(f"{parent_prefix}{prefix}", "import") from exc
         if isinstance(target, str):
-            integrations = ensure_module("vertebra.cli.plugin_registry")
+            integrations = ensure_module("vertebra.supervisor.integration")
             integrations.ensure_vertebra_integration(resolved_target, native=native)
         resolved.append((prefix, resolved_target, protocol))
     return resolved

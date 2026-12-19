@@ -1,9 +1,9 @@
-"""Unit tests for tools.benchmarks.reports matrix-aware Rich tables."""
+"""Unit tests for tools.benchmarks.reports matrix-aware aligned text tables."""
 
+import io
 from typing import Any
 
 import pytest
-from rich.console import Console
 from tools.benchmarks.reports import (
     _fmt_delta,
     _fmt_gil,
@@ -96,10 +96,10 @@ def test_has_matrix_dimensions(rows: list[dict[str, Any]], expected: bool) -> No
         (0.0, "+0.0%"),
         (1.5, "+1.5%"),
         (-1.9, "-1.9%"),
-        (2.0, "[green]+2.0%[/green]"),
-        (12.34, "[green]+12.3%[/green]"),
-        (-2.0, "[red]-2.0%[/red]"),
-        (-8.76, "[red]-8.8%[/red]"),
+        (2.0, "+2.0%"),
+        (12.34, "+12.3%"),
+        (-2.0, "-2.0%"),
+        (-8.76, "-8.8%"),
     ],
 )
 def test_fmt_delta(pct: float | None, expected: str) -> None:
@@ -137,9 +137,9 @@ def test_fmt_gil(gil_enabled: bool | None, expected: str) -> None:
 @pytest.mark.parametrize("stored_ms", [False, True])
 def test_print_summary_table_legacy_rows_omit_matrix_columns(stored_ms: bool) -> None:
     """Verify legacy HTTP/1.1 summary rows omit matrix columns and format latencies."""
-    recorded = Console(record=True, width=200)
-    print_summary_table([_legacy_summary_row(stored_ms=stored_ms)], output_console=recorded)
-    text = recorded.export_text()
+    buf = io.StringIO()
+    print_summary_table([_legacy_summary_row(stored_ms=stored_ms)], output_console=buf)
+    text = buf.getvalue()
 
     assert "Target" in text
     assert "Topology" in text
@@ -153,9 +153,9 @@ def test_print_summary_table_legacy_rows_omit_matrix_columns(stored_ms: bool) ->
 
 def test_print_summary_table_matrix_rows_auto_enable_columns() -> None:
     """Verify matrix summary rows auto-enable matrix columns and render formatted values."""
-    recorded = Console(record=True, width=200)
-    print_summary_table([_matrix_summary_row()], output_console=recorded)
-    text = recorded.export_text()
+    buf = io.StringIO()
+    print_summary_table([_matrix_summary_row()], output_console=buf)
+    text = buf.getvalue()
 
     for expected in (
         "Protocol",
@@ -208,9 +208,9 @@ def test_print_comparison_table_matrix_and_none_values() -> None:
         },
     ]
 
-    recorded = Console(record=True, width=220)
-    print_comparison_table(rows, "current", "baseline", output_console=recorded)
-    text = recorded.export_text()
+    buf = io.StringIO()
+    print_comparison_table(rows, "current", "baseline", output_console=buf)
+    text = buf.getvalue()
 
     for expected in (
         "Protocol",
@@ -248,9 +248,9 @@ def test_show_matrix_override_on_summary_and_comparison_tables(
 ) -> None:
     """Verify explicit show_matrix overrides auto-detection on both tables."""
     summary_rows = [_matrix_summary_row()] if use_matrix_row else [_legacy_summary_row()]
-    summary_console = Console(record=True, width=220)
-    print_summary_table(summary_rows, show_matrix=show_matrix, output_console=summary_console)
-    summary_text = summary_console.export_text()
+    summary_buf = io.StringIO()
+    print_summary_table(summary_rows, show_matrix=show_matrix, output_console=summary_buf)
+    summary_text = summary_buf.getvalue()
 
     for header in ("Protocol", "Adapter", "Broker", "Load", "GIL"):
         assert (header in summary_text) is expect_matrix
@@ -272,15 +272,15 @@ def test_show_matrix_override_on_summary_and_comparison_tables(
         comparison_row["broker_mode"] = "shm_broker"
         comparison_row["load_mode"] = "open_loop"
 
-    comparison_console = Console(record=True, width=220)
+    comparison_buf = io.StringIO()
     print_comparison_table(
         [comparison_row],
         "cur",
         "base",
         show_matrix=show_matrix,
-        output_console=comparison_console,
+        output_console=comparison_buf,
     )
-    comparison_text = comparison_console.export_text()
+    comparison_text = comparison_buf.getvalue()
 
     for header in ("Protocol", "Adapter", "Broker", "Load"):
         assert (header in comparison_text) is expect_matrix

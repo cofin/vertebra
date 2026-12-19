@@ -22,7 +22,7 @@ _MODULE_TO_EXTRA: tuple[tuple[str, str], ...] = ()
 
 _MODULE_TO_DIST = {"yaml": "pyyaml"}
 
-_COMPANION_SPLIT_EXTRAS: frozenset[str] = frozenset({"cli", "server"})
+_COMPANION_SPLIT_EXTRAS: frozenset[str] = frozenset({"server"})
 
 _APP_PROVIDED_MODULES: tuple[str, ...] = (
     "a2a",

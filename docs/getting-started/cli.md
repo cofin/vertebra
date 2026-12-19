@@ -10,7 +10,7 @@ The `vtb` CLI handles project setup, development servers, production runs, front
     ```
 === "uvx"
     ```bash
-    uvx vertebra-core --help
+    uvx --from vertebra-server vtb --help
     ```
 === "uv run"
     ```bash

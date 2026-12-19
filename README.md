@@ -18,8 +18,10 @@ Vertebra serves existing ASGI, WSGI, and RSGI apps (Litestar, FastAPI, Starlette
 ## Install
 
 ```bash
-uv add vertebra-core
+uv add vertebra-server
 ```
+
+For database drivers or storage only (without the HTTP server or `vtb` CLI), install `uv add "vertebra-core[postgres]"`.
 
 ## Run Your App
 
@@ -41,7 +43,7 @@ vtb run litestar_app:app --mount /admin=django_app:application --workers 4
 
 ## Works With
 
-Select a logo to open its guide. Database drivers need no C client libraries; install only the extras you need, such as `uv add "vertebra-core[postgres]"`.
+Select a logo to open its guide. Database drivers need no C client libraries; install only the extras you need, such as `uv add "vertebra-server[postgres]"` (or `uv add "vertebra-core[postgres]"` for data-only installs).
 
 ### Protocols
 

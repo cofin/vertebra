@@ -339,7 +339,7 @@ def test_http_arena_meta_schemas(
         (
             "vertebra-asgi",
             (
-                '"vertebra-core[cli]" asyncpg brotli',
+                '"vertebra-server" asyncpg brotli',
                 '"${SRC_DIR}/src/rs/vertebra-http"',
                 "EXPOSE 8080 8081",
             ),
@@ -347,7 +347,7 @@ def test_http_arena_meta_schemas(
         (
             "vertebra-grpc",
             (
-                '"vertebra-core[cli]"',
+                '"vertebra-server"',
                 '"${SRC_DIR}/src/rs/vertebra-http"',
                 "EXPOSE 8080 8443",
             ),
@@ -864,7 +864,7 @@ def test_the_benchmarker_v2_manifests() -> None:
 
     pyproject_data = tomllib.loads((_BENCHMARKER_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     deps = pyproject_data["project"]["dependencies"]
-    assert "vertebra-core[cli]>=0.12.0" in deps
+    assert "vertebra-server>=0.12.0" in deps
 
 
 def test_the_benchmarker_v2_user_and_root_routes(benchmarker_server_mod: ModuleType) -> None:

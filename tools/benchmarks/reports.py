@@ -1,23 +1,40 @@
-from typing import Any
+"""Aligned text report formatters for the Vertebra benchmark suite."""
 
-from rich.console import Console
-from rich.table import Table
+from typing import Any, Literal
 
-console = Console()
+import click
+
+from vertebra.cli.theme import ansi_style, format_table
 
 _RPS_GREEN_THRESHOLD = 10000
 _RPS_YELLOW_THRESHOLD = 5000
 _DELTA_SIGNIFICANT_PCT = 2.0
 
 
-def _fmt_rps(rps: float) -> str:
-    """Format RPS with color coding."""
+def _emit(text: str, output_console: Any = None) -> None:
+    """Write rendered report text to ``output_console`` or stdout."""
+    if output_console is None:
+        click.echo(text)
+        return
+    if hasattr(output_console, "raw"):
+        output_console.raw(text)
+        return
+    if hasattr(output_console, "print"):
+        output_console.print(text)
+        return
+    output_console.write(f"{text}\n")
+
+
+def _fmt_rps(rps: float, *, color: bool = False) -> str:
+    """Format RPS with optional ANSI color coding."""
     formatted = f"{rps:,.0f}"
+    if not color:
+        return formatted
     if rps > _RPS_GREEN_THRESHOLD:
-        return f"[green]{formatted}[/green]"
+        return ansi_style(formatted, "green", color=True)
     if rps > _RPS_YELLOW_THRESHOLD:
-        return f"[yellow]{formatted}[/yellow]"
-    return f"[red]{formatted}[/red]"
+        return ansi_style(formatted, "yellow", color=True)
+    return ansi_style(formatted, "red", color=True)
 
 
 def _fmt_ms(seconds: float) -> str:
@@ -45,15 +62,14 @@ def _has_matrix_dimensions(rows: list[dict[str, Any]]) -> bool:
     return False
 
 
-def _fmt_delta(pct: float | None) -> str:
-    """Format a delta percentage with color (green=improvement, red=regression)."""
+def _fmt_delta(pct: float | None, *, color: bool = False) -> str:
+    """Format a delta percentage with optional ANSI color (green=improvement, red=regression)."""
     if pct is None:
         return "-"
-    if abs(pct) < _DELTA_SIGNIFICANT_PCT:
-        return f"{pct:+.1f}%"
-    if pct > 0:
-        return f"[green]{pct:+.1f}%[/green]"
-    return f"[red]{pct:+.1f}%[/red]"
+    formatted = f"{pct:+.1f}%"
+    if not color or abs(pct) < _DELTA_SIGNIFICANT_PCT:
+        return formatted
+    return ansi_style(formatted, "green" if pct > 0 else "red", color=True)
 
 
 def _fmt_load(load_mode: str, target_rps: float | None) -> str:
@@ -92,28 +108,20 @@ def print_summary_table(
     results: list[dict[str, Any]],
     *,
     show_matrix: bool | None = None,
-    output_console: Console | None = None,
+    output_console: Any = None,
 ) -> None:
-    """Print a Rich table summarizing both live (seconds) and stored DuckDB (ms) results."""
-    target_console = output_console if output_console is not None else console
+    """Print an aligned table summarizing both live (seconds) and stored DuckDB (ms) results."""
     include_matrix = _has_matrix_dimensions(results) if show_matrix is None else show_matrix
 
-    table = Table(title="Benchmark Results", show_lines=True)
-    table.add_column("Target", style="cyan", no_wrap=True)
-    table.add_column("Topology", style="yellow")
-    table.add_column("Scenario", style="magenta")
+    headers: list[str] = ["Target", "Topology", "Scenario"]
+    align: list[Literal["left", "right"]] = ["left", "left", "left"]
     if include_matrix:
-        table.add_column("Protocol", style="blue")
-        table.add_column("Adapter", style="green")
-        table.add_column("Broker", style="cyan")
-        table.add_column("Load")
-        table.add_column("GIL", justify="center")
-    table.add_column("Conc", justify="right")
-    table.add_column("RPS", justify="right")
-    table.add_column("Avg (ms)", justify="right")
-    table.add_column("P99 (ms)", justify="right")
-    table.add_column("Errors", justify="right")
+        headers.extend(["Protocol", "Adapter", "Broker", "Load", "GIL"])
+        align.extend(["left", "left", "left", "left", "left"])
+    headers.extend(["Conc", "RPS", "Avg (ms)", "P99 (ms)", "Errors"])
+    align.extend(["right", "right", "right", "right", "right"])
 
+    table_rows: list[list[str]] = []
     for r in results:
         if "latency_mean_ms" in r:
             avg_ms = f"{r['latency_mean_ms']:.2f}"
@@ -146,9 +154,10 @@ def print_summary_table(
                 str(r.get("errors", 0)),
             ]
         )
-        table.add_row(*row_values)
+        table_rows.append(row_values)
 
-    target_console.print(table)
+    rendered = format_table(headers, table_rows, title="Benchmark Results", align=align, indent="")
+    _emit(rendered, output_console)
 
 
 def print_comparison_table(
@@ -157,28 +166,30 @@ def print_comparison_table(
     baseline_label: str,
     *,
     show_matrix: bool | None = None,
-    output_console: Console | None = None,
+    output_console: Any = None,
 ) -> None:
     """Print a comparison table between two benchmark runs, inverting P99 delta sign."""
-    target_console = output_console if output_console is not None else console
     include_matrix = _has_matrix_dimensions(rows) if show_matrix is None else show_matrix
 
-    table = Table(title=f"Comparison: {current_label} vs {baseline_label}", show_lines=True)
-    table.add_column("Target", style="cyan", no_wrap=True)
-    table.add_column("Scenario", style="magenta")
+    headers: list[str] = ["Target", "Scenario"]
+    align: list[Literal["left", "right"]] = ["left", "left"]
     if include_matrix:
-        table.add_column("Protocol", style="blue")
-        table.add_column("Adapter", style="green")
-        table.add_column("Broker", style="cyan")
-        table.add_column("Load")
-    table.add_column("Conc", justify="right")
-    table.add_column(f"RPS ({current_label})", justify="right")
-    table.add_column(f"RPS ({baseline_label})", justify="right")
-    table.add_column("RPS Delta", justify="right")
-    table.add_column(f"P99 ({current_label})", justify="right")
-    table.add_column(f"P99 ({baseline_label})", justify="right")
-    table.add_column("P99 Delta", justify="right")
+        headers.extend(["Protocol", "Adapter", "Broker", "Load"])
+        align.extend(["left", "left", "left", "left"])
+    headers.extend(
+        [
+            "Conc",
+            f"RPS ({current_label})",
+            f"RPS ({baseline_label})",
+            "RPS Delta",
+            f"P99 ({current_label})",
+            f"P99 ({baseline_label})",
+            "P99 Delta",
+        ]
+    )
+    align.extend(["right", "right", "right", "right", "right", "right", "right"])
 
+    table_rows: list[list[str]] = []
     for r in rows:
         rps_delta = r.get("rps_delta_pct")
         p99_delta = r.get("p99_delta_pct")
@@ -208,31 +219,33 @@ def print_comparison_table(
                 _fmt_delta(inverted_p99_delta),
             ]
         )
-        table.add_row(*row_values)
+        table_rows.append(row_values)
 
-    target_console.print(table)
+    rendered = format_table(
+        headers,
+        table_rows,
+        title=f"Comparison: {current_label} vs {baseline_label}",
+        align=align,
+        indent="",
+    )
+    _emit(rendered, output_console)
 
 
-def print_runs_table(runs: list[dict[str, Any]]) -> None:
+def print_runs_table(runs: list[dict[str, Any]], *, output_console: Any = None) -> None:
     """Print a table of benchmark runs."""
-    table = Table(title="Benchmark Runs", show_lines=True)
-    table.add_column("Run ID", style="cyan", no_wrap=True)
-    table.add_column("Branch", style="magenta")
-    table.add_column("SHA", style="dim")
-    table.add_column("OS/Python")
-    table.add_column("Results", justify="right")
-    table.add_column("Started At")
-    table.add_column("Note")
-
-    for r in runs:
-        table.add_row(
-            r.get("run_id", ""),
-            r.get("git_branch", ""),
-            r.get("git_sha", "")[:8] if r.get("git_sha") else "",
+    headers = ["Run ID", "Branch", "SHA", "OS/Python", "Results", "Started At", "Note"]
+    align: list[Literal["left", "right"]] = ["left", "left", "left", "left", "right", "left", "left"]
+    table_rows = [
+        [
+            str(r.get("run_id", "")),
+            str(r.get("git_branch", "")),
+            str(r.get("git_sha", ""))[:8] if r.get("git_sha") else "",
             f"{r.get('machine_os', '')}/{r.get('python_version', '')}",
             str(r.get("result_count", 0)),
             str(r.get("started_at", "")),
-            r.get("note", ""),
-        )
-
-    console.print(table)
+            str(r.get("note", "")),
+        ]
+        for r in runs
+    ]
+    rendered = format_table(headers, table_rows, title="Benchmark Runs", align=align, indent="")
+    _emit(rendered, output_console)

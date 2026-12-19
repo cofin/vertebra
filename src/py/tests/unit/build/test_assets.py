@@ -55,7 +55,7 @@ def test_dev_dispatch_receives_the_ready_scoped_vite_frontend(tmp_path: Path, mo
         return 0
 
     monkeypatch.setattr(dev, "run_supervisor", run)
-    result = CliRunner().invoke(dev.dev, ["wasm_app:app", "--no-tui", "--no-banner", "--no-reload"])
+    result = CliRunner().invoke(dev.dev, ["wasm_app:app", "--no-banner", "--no-reload"])
 
     assert result.exit_code == 0, result.output
     assert startup["VERTEBRA_VITE_PROXY"] == "http://127.0.0.1:5191"

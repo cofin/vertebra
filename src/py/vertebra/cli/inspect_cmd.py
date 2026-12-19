@@ -226,7 +226,7 @@ def schema(
         if yaml_mod is None:
             raise CLIError(
                 "YAML export requires PyYAML.",
-                hint="Install PyYAML or use --format json.",
+                hint="Install it with: uv add pyyaml (or use --format json).",
                 exit_code=EXIT_CONFIG_ERROR,
             )
         rendered = str(yaml_mod.safe_dump(doc, sort_keys=False))

@@ -703,7 +703,6 @@ def _base_core_wheel_entries(
             None,
             True,
             (
-                "[console_scripts]\nvtb = vertebra:main_cli\n\n"
                 "[sqlalchemy.dialects]\npostgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n\n"
                 "[vertebra.agent.host_adapters]\nlitestar = vertebra.extensions.litestar.agent:on_litestar_app_init\n"
             ),
@@ -715,7 +714,6 @@ def _base_core_wheel_entries(
             None,
             True,
             (
-                "[console_scripts]\nvtb = vertebra:main_cli\n\n"
                 "[sqlalchemy.dialects]\npostgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n\n"
                 "[vertebra.cli.litestar]\nrun = vertebra.cli.litestar:build_litestar_run_command\n"
             ),
@@ -727,11 +725,22 @@ def _base_core_wheel_entries(
             None,
             True,
             (
-                "[console_scripts]\nvtb = vertebra:main_cli\n\n"
                 "[sqlalchemy.dialects]\npostgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n\n"
                 "[vertebra.server.lifespan_hooks]\nlitestar = vertebra.extensions.litestar.plugin:enter_litestar_server_lifespan\n"
             ),
             "leaked server entry-point groups",
+        ),
+        (
+            None,
+            (),
+            None,
+            True,
+            (
+                "[console_scripts]\nvtb = vertebra:main_cli\n\n"
+                "[sqlalchemy.dialects]\npostgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n\n"
+                "[unexpected.group]\nfoo = bar:baz\n"
+            ),
+            "unexpected entry-point groups",
         ),
         (None, ("pyyaml>=6.0",), None, True, None, "must require only msgspec"),
     ],
@@ -826,7 +835,7 @@ def _base_server_wheel_entries(
         (
             {"vertebra/__init__.py": b""},
             (),
-            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            ("vertebra-core==0.12.0", "click>=8.1"),
             True,
             True,
             _DEFAULT_SERVER_ENTRY_POINTS,
@@ -835,7 +844,7 @@ def _base_server_wheel_entries(
         (
             {"vertebra/extensions/__init__.py": b""},
             (),
-            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            ("vertebra-core==0.12.0", "click>=8.1"),
             True,
             True,
             _DEFAULT_SERVER_ENTRY_POINTS,
@@ -844,7 +853,7 @@ def _base_server_wheel_entries(
         (
             {"vertebra/extensions/broker/__init__.py": b""},
             (),
-            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            ("vertebra-core==0.12.0", "click>=8.1"),
             True,
             True,
             _DEFAULT_SERVER_ENTRY_POINTS,
@@ -853,7 +862,7 @@ def _base_server_wheel_entries(
         (
             {},
             (),
-            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            ("vertebra-core==0.12.0", "click>=8.1"),
             False,
             True,
             _DEFAULT_SERVER_ENTRY_POINTS,
@@ -862,7 +871,7 @@ def _base_server_wheel_entries(
         (
             {},
             (),
-            ("pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            ("click>=8.1",),
             True,
             True,
             _DEFAULT_SERVER_ENTRY_POINTS,
@@ -871,7 +880,7 @@ def _base_server_wheel_entries(
         (
             {},
             (),
-            ("vertebra-core==0.12.0", "rich>=13.0", "rich-click>=1.7"),
+            ("vertebra-core==0.12.0",),
             True,
             True,
             _DEFAULT_SERVER_ENTRY_POINTS,
@@ -879,8 +888,17 @@ def _base_server_wheel_entries(
         ),
         (
             {},
+            (),
+            ("vertebra-core==0.12.0", "click>=8.1", "rich>=13.0"),
+            True,
+            True,
+            _DEFAULT_SERVER_ENTRY_POINTS,
+            "unexpected runtime dependencies",
+        ),
+        (
+            {},
             ("vertebra/extensions/broker/plugin.py",),
-            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            ("vertebra-core==0.12.0", "click>=8.1"),
             True,
             True,
             _DEFAULT_SERVER_ENTRY_POINTS,
@@ -889,7 +907,7 @@ def _base_server_wheel_entries(
         (
             {},
             ("vertebra/extensions/sqlspec/store.py",),
-            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            ("vertebra-core==0.12.0", "click>=8.1"),
             True,
             True,
             _DEFAULT_SERVER_ENTRY_POINTS,
@@ -898,7 +916,7 @@ def _base_server_wheel_entries(
         (
             {},
             ("vertebra/extensions/alchemy/native.py",),
-            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            ("vertebra-core==0.12.0", "click>=8.1"),
             True,
             True,
             _DEFAULT_SERVER_ENTRY_POINTS,
@@ -907,7 +925,7 @@ def _base_server_wheel_entries(
         (
             {},
             ("vertebra/extensions/sqlalchemy/store.py",),
-            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            ("vertebra-core==0.12.0", "click>=8.1"),
             True,
             True,
             _DEFAULT_SERVER_ENTRY_POINTS,
@@ -916,7 +934,7 @@ def _base_server_wheel_entries(
         (
             {},
             ("vertebra/extensions/litestar/__init__.py",),
-            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            ("vertebra-core==0.12.0", "click>=8.1"),
             True,
             True,
             _DEFAULT_SERVER_ENTRY_POINTS,
@@ -925,7 +943,7 @@ def _base_server_wheel_entries(
         (
             {},
             (),
-            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            ("vertebra-core==0.12.0", "click>=8.1"),
             True,
             False,
             _DEFAULT_SERVER_ENTRY_POINTS,
@@ -934,7 +952,7 @@ def _base_server_wheel_entries(
         (
             {},
             (),
-            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            ("vertebra-core==0.12.0", "click>=8.1"),
             True,
             True,
             _DEFAULT_SERVER_ENTRY_POINTS + "\n[sqlalchemy.dialects]\npostgresql.vertebra = a:b\n",
@@ -943,7 +961,7 @@ def _base_server_wheel_entries(
         (
             {},
             (),
-            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            ("vertebra-core==0.12.0", "click>=8.1"),
             True,
             True,
             "[vertebra.agent.host_adapters]\nlitestar = a:b\n[vertebra.cli.litestar]\nrun = a:b\n[vertebra.server.lifespan_hooks]\nlitestar = a:b\n",
@@ -969,7 +987,7 @@ def test_verify_server_wheel_accepts_disjoint_server_and_rejects_defects(
     )
     server_ok = _write_wheel_archive(
         tmp_path / "vertebra_server-0.12.0-cp312-cp312-linux_x86_64.whl",
-        _base_server_wheel_entries(requires=("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7")),
+        _base_server_wheel_entries(requires=("vertebra-core==0.12.0", "click>=8.1")),
     )
     verify_server_wheel(server_ok, core_whl)
 

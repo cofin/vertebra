@@ -27,19 +27,19 @@ hide:
 
 === "uv"
     ```bash
-    uv add vertebra-core
+    uv add vertebra-server
     ```
 === "pip"
     ```bash
-    pip install vertebra-core
+    pip install vertebra-server
     ```
 === "pdm"
     ```bash
-    pdm add vertebra-core
+    pdm add vertebra-server
     ```
 === "poetry"
     ```bash
-    poetry add vertebra-core
+    poetry add vertebra-server
     ```
 
 The `@vertebra/client` TypeScript SDK ships inside the Python wheel and is served directly by Vertebra, so you do not need npm to use it.

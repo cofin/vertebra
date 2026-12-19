@@ -46,7 +46,7 @@ vtb run [OPTIONS] [APP]
 | `--port` | `integer` | `8000` | Port to bind to |
 | `--stream-queue-depth` | `integer` | - | Bounded per-stream response frame queue depth (minimum 1, default 64) |
 | `--log-level` | `choice(trace | debug | info | warn | warning | error | critical)` | - | Log level (default: info) |
-| `--log-format` | `choice(auto | plain | json | rich)` | - | Log output format (auto, plain, json, or rich) |
+| `--log-format` | `choice(auto | plain | json | pretty)` | - | Log output format (auto, plain, json, or pretty) |
 | `--access-log`, `--no-access-log` | `flag` | - | Enable or disable HTTP access logs |
 | `--access-log-format` | `text` | - | HTTP access log format |
 | `--asgi` | `flag` | `False` | Run in ASGI mode (disable native pipeline) |
@@ -103,7 +103,7 @@ vtb dev [OPTIONS] [APP]
 | `--port` | `integer` | `8000` | Port to bind to |
 | `--stream-queue-depth` | `integer` | - | Bounded per-stream response frame queue depth (minimum 1, default 64) |
 | `--log-level` | `choice(trace | debug | info | warn | warning | error | critical)` | - | Log level (default: info) |
-| `--log-format` | `choice(auto | plain | json | rich)` | - | Log output format (auto, plain, json, or rich) |
+| `--log-format` | `choice(auto | plain | json | pretty)` | - | Log output format (auto, plain, json, or pretty) |
 | `--access-log`, `--no-access-log` | `flag` | - | Enable or disable HTTP access logs |
 | `--access-log-format` | `text` | - | HTTP access log format |
 | `--asgi` | `flag` | `False` | Run in ASGI mode (disable native pipeline) |
@@ -115,7 +115,6 @@ vtb dev [OPTIONS] [APP]
 | `--no-reload` | `flag` | `False` | Disable file watching and auto-reload |
 | `--no-bots` | `flag` | `False` | Disable local Socket Mode and Gateway chat bot loops |
 | `--no-banner` | `flag` | `False` | Suppress startup banner |
-| `--no-tui` | `flag` | `False` | Disable interactive TUI dashboard |
 | `--verbose` | `flag` | `False` | Enable verbose tracebacks with local variables |
 
 #### `vtb init`

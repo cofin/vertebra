@@ -232,7 +232,7 @@ def test_trace_level_registered_and_exported() -> None:
     [
         pytest.param("json", False, "json", id="explicit-json-wins"),
         pytest.param("plain", True, "plain", id="explicit-plain-wins"),
-        pytest.param("rich", True, "plain", id="rich-falls-back-to-plain"),
+        pytest.param("pretty", True, "plain", id="pretty-falls-back-to-plain"),
         pytest.param("auto", True, "json", id="auto-with-json-true"),
         pytest.param("auto", False, "plain", id="auto-with-json-false"),
     ],
@@ -317,7 +317,7 @@ def test_logging_config_from_pyproject_rejects_invalid_values(tmp_path: Path, se
     ("kwargs", "should_raise"),
     [
         pytest.param({"level": "info"}, False, id="lowercase-info"),
-        pytest.param({"level": "trace", "log_format": "rich"}, False, id="lowercase-trace-rich"),
+        pytest.param({"level": "trace", "log_format": "pretty"}, False, id="lowercase-trace-pretty"),
         pytest.param({"level": "warn", "log_format": "auto"}, False, id="lowercase-warn-auto"),
         pytest.param({"level": "bogus"}, True, id="invalid-level"),
         pytest.param({"log_format": "yaml"}, True, id="invalid-format-yaml"),
@@ -344,7 +344,7 @@ def test_logging_config_validation_accepts_case_insensitive_and_rejects_invalid(
         pytest.param("auto", "json", id="auto-defaults-json"),
         pytest.param("plain", "plain", id="plain"),
         pytest.param("text", "plain", id="text"),
-        pytest.param("rich", "plain", id="rich-fallback-plain"),
+        pytest.param("pretty", "plain", id="pretty-fallback-plain"),
     ],
 )
 def test_log_handler_formats_json_and_plain_with_extras_and_tracebacks(

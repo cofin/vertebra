@@ -98,12 +98,6 @@ bigquery = [
 bundler = [
     "vertebra-bundler==0.12.0",
 ]
-cli = [
-    "vertebra-server==0.12.0",
-    "pyyaml>=6.0",
-    "rich>=13.0",
-    "rich-click>=1.7",
-]
 databricks = [
     "vertebra-databricks==0.12.0",
 ]
@@ -254,8 +248,6 @@ build = [
 doc = [
     "mkdocstrings-python>=2.0.3",
     "pymdown-extensions>=10.16",
-    "rich>=13.0",
-    "rich-click>=1.7",
     "ruff>=0.15",
     "zensical>=0.0.71",
 ]
@@ -264,8 +256,6 @@ dev = [
     { include-group = "test-integrations" },
     { include-group = "lint" },
     { include-group = "build" },
-    "rich>=13.0",
-    "rich-click>=1.7",
 ]
 
 # Benchmark groups (composed via include-group)
@@ -562,7 +552,6 @@ markers = [
 ]
 filterwarnings = [
     "ignore:Legacy A2A tracing is deprecated:DeprecationWarning:a2a\\.utils\\.telemetry",
-    "ignore:'MultiCommand' is deprecated:DeprecationWarning:rich_click",
     "ignore:`use_(rich_)?mark(down|up)=` will be deprecated:PendingDeprecationWarning",
     "ignore:invalid character '\\+' in URL-safe Base64 data:FutureWarning:google\\.protobuf\\.json_format",
 ]
@@ -765,6 +754,86 @@ replace = 'version = "{new_version}"'
 filename = "src/rs/vertebra-http/pyproject.toml"
 search = 'vertebra-core=={current_version}'
 replace = 'vertebra-core=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-bigquery=={current_version}'
+replace = 'vertebra-bigquery=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-bundler=={current_version}'
+replace = 'vertebra-bundler=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-databricks=={current_version}'
+replace = 'vertebra-databricks=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-db2=={current_version}'
+replace = 'vertebra-db2=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-duckdb=={current_version}'
+replace = 'vertebra-duckdb=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-mongodb=={current_version}'
+replace = 'vertebra-mongodb=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-mssql=={current_version}'
+replace = 'vertebra-mssql=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-mysql=={current_version}'
+replace = 'vertebra-mysql=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-oracle=={current_version}'
+replace = 'vertebra-oracle=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-postgres=={current_version}'
+replace = 'vertebra-postgres=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-redis=={current_version}'
+replace = 'vertebra-redis=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-spanner=={current_version}'
+replace = 'vertebra-spanner=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-sqlite=={current_version}'
+replace = 'vertebra-sqlite=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-storage=={current_version}'
+replace = 'vertebra-storage=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-sybase=={current_version}'
+replace = 'vertebra-sybase=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-valkey=={current_version}'
+replace = 'vertebra-valkey=={new_version}'
 
 [[tool.bumpversion.files]]
 filename = "src/py/vertebra/__init__.py"

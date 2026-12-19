@@ -76,7 +76,7 @@ _CORE_REQUIRED_EXTENSION_FILES: tuple[str, ...] = (
     "vertebra/extensions/alchemy/__init__.py",
     "vertebra/extensions/broker/__init__.py",
 )
-_CORE_ALLOWED_ENTRY_POINT_GROUPS: frozenset[str] = frozenset({"sqlalchemy.dialects", "console_scripts"})
+_CORE_ALLOWED_ENTRY_POINT_GROUPS: frozenset[str] = frozenset({"console_scripts", "sqlalchemy.dialects"})
 _CORE_FORBIDDEN_ENTRY_POINT_GROUPS: frozenset[str] = frozenset(
     {"vertebra.agent.host_adapters", "vertebra.server.lifespan_hooks"}
 )
@@ -235,9 +235,13 @@ def verify_server_wheel(server_wheel: Path, core_wheel: Path) -> None:
         msg = f"Server wheel {server_wheel.name} must require {expected_pin!r} (found {sorted(raw_non_extra)})"
         raise RuntimeError(msg)
 
-    missing_deps = sorted({"pyyaml", "rich", "rich-click"} - non_extra)
+    missing_deps = sorted({"click"} - non_extra)
     if missing_deps:
         msg = f"Server wheel {server_wheel.name} is missing required CLI dependencies: {missing_deps}"
+        raise RuntimeError(msg)
+    unexpected_deps = sorted(non_extra - {"vertebra-core", "click"})
+    if unexpected_deps:
+        msg = f"Server wheel {server_wheel.name} carries unexpected runtime dependencies: {unexpected_deps}"
         raise RuntimeError(msg)
 
     entry_point_groups = _read_entry_point_groups(server_wheel)

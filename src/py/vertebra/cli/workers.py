@@ -10,13 +10,12 @@ from collections.abc import Callable, MutableMapping
 from pathlib import Path
 from typing import Any, cast
 
-from vertebra.cli.errors import EXIT_STARTUP_FAILURE
-from vertebra.cli.plugin_registry import enter_app_server_lifespan
 from vertebra.framework.app import Vertebra
 from vertebra.server.lanes import WorkerRunner
 from vertebra.server.platform import HealthProbeServer, LameDuckController, ZPagesRegistry
 from vertebra.server.worker import Worker, WorkerStartupError
 from vertebra.server.worker.runtime import loop_telemetry_enabled
+from vertebra.supervisor.integration import EXIT_STARTUP_FAILURE, enter_app_server_lifespan
 from vertebra.telemetry.otel import EventLoopMetricSample, EventLoopRecorder
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import run_async
@@ -49,8 +48,8 @@ def execute_worker_cli(
     try:
         try:
             app = import_app(app_path)
-        except Exception:
-            logger.exception("Worker startup failed during import of %r", app_path)
+        except Exception as exc:
+            logger.exception("Worker startup failed during import of %r: %s", app_path, exc)  # noqa: TRY401
             return EXIT_STARTUP_FAILURE
         if oneshot_job:
             return _run_with_worker_lifespan(
@@ -59,7 +58,11 @@ def execute_worker_cli(
                 lambda: run_async(WorkerRunner.run_oneshot(app, oneshot_job, payload=payload)),
             )
 
-        lanes = WorkerRunner.parse_lanes(queues, concurrency, drain_timeout_s=drain_timeout_s)
+        try:
+            lanes = WorkerRunner.parse_lanes(queues, concurrency, drain_timeout_s=drain_timeout_s)
+        except (ImproperConfigurationError, ValueError) as exc:
+            logger.exception("Worker startup failed due to invalid lane configuration: %s", exc)  # noqa: TRY401
+            return EXIT_STARTUP_FAILURE
         initial_state = getattr(app, "state", None)
         existing_ld = initial_state.get("lame_duck") if isinstance(initial_state, MutableMapping) else None
         existing_zp = initial_state.get("zpages") if isinstance(initial_state, MutableMapping) else None
@@ -77,17 +80,20 @@ def execute_worker_cli(
             run_app_lifespan = bool(getattr(queue_plugin, "run_app_lifespan", True))
             async with contextlib.AsyncExitStack() as async_stack:
                 if run_app_lifespan:
-                    if isinstance(app, Vertebra):
-                        await app.startup()
-                        async_stack.push_async_callback(app.shutdown)
-                    else:
-                        lifespan_fn = getattr(app, "lifespan", None)
-                        if callable(lifespan_fn):
-                            cm = lifespan_fn()
-                            if hasattr(cm, "__aenter__"):
-                                await async_stack.enter_async_context(
-                                    cast("contextlib.AbstractAsyncContextManager[Any]", cm)
-                                )
+                    try:
+                        if isinstance(app, Vertebra):
+                            await app.startup()
+                            async_stack.push_async_callback(app.shutdown)
+                        else:
+                            lifespan_fn = getattr(app, "lifespan", None)
+                            if callable(lifespan_fn):
+                                cm = lifespan_fn()
+                                if hasattr(cm, "__aenter__"):
+                                    await async_stack.enter_async_context(
+                                        cast("contextlib.AbstractAsyncContextManager[Any]", cm)
+                                    )
+                    except Exception as exc:
+                        raise WorkerStartupError("/", "lifespan") from exc
 
                 queue_service = WorkerRunner.resolve_queue_service(app)
                 app_di_registry = getattr(app, "dependency_registry", None)
@@ -245,8 +251,8 @@ def _run_with_worker_lifespan(app: Any, app_path: str, action: Callable[[], int]
                     exc_info=(type(cause), cause, cause.__traceback__),
                 )
                 return EXIT_STARTUP_FAILURE
-    except Exception:
+    except Exception as exc:
         if lifespan_entered:
             raise
-        logger.exception("Worker startup failed during lifespan startup for %r", app_path)
+        logger.exception("Worker startup failed during lifespan startup for %r: %s", app_path, exc)  # noqa: TRY401
         return EXIT_STARTUP_FAILURE

@@ -26,14 +26,13 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Any
 
-from vertebra.cli.errors import EXIT_STARTUP_FAILURE
-from vertebra.cli.logging_setup import configure_logging_from_env
-from vertebra.cli.plugin_registry import ensure_vertebra_integration
 from vertebra.framework.app import Vertebra, _make_handler_id
 from vertebra.server.gil_audit import GilAuditReport
 from vertebra.server.protocols.detect import InterfaceMode, detect_interface
 from vertebra.server.responses import _coerce_response
 from vertebra.server.worker import WorkerStartupError, run_worker
+from vertebra.supervisor.integration import EXIT_STARTUP_FAILURE, ensure_vertebra_integration
+from vertebra.telemetry.logging_setup import configure_logging_from_env
 from vertebra.utils.module_loader import import_app
 
 __all__ = ("EXIT_STARTUP_FAILURE", "main", "resolve_worker_targets")
@@ -64,18 +63,14 @@ def resolve_worker_targets(
             return {}, list(app.mounts)
         asgi_target = app if callable(app) else _build_app_asgi_adapter(app)
         protocol = "asgi" if normalized_interface == "auto" else normalized_interface
-        wrapped = Vertebra()
-        wrapped.mount("/", asgi_target, protocol=protocol)
-        return {}, list(wrapped.mounts)
+        return {}, [("/", asgi_target, protocol)]
 
     resolved_protocol = (
         "asgi"
         if not native and normalized_interface == "auto"
         else detect_interface(app, configured=normalized_interface)
     )
-    wrapped = Vertebra()
-    wrapped.mount("/", app, protocol=resolved_protocol)
-    return {}, list(wrapped.mounts)
+    return {}, [("/", app, resolved_protocol)]
 
 
 def main() -> None:
@@ -108,8 +103,9 @@ def main() -> None:
     except Exception as exc:
         configure_logging_from_env(preserve_user_handlers=True)
         logger.exception(
-            "Worker startup failed during import of %r",
+            "Worker startup failed during import of %r: %s",
             app_path,
+            exc,  # noqa: TRY401
             exc_info=(type(exc), exc, exc.__traceback__),
         )
         sys.exit(EXIT_STARTUP_FAILURE)
