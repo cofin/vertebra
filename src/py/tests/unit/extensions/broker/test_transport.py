@@ -17,10 +17,20 @@ from tests.unit.shm_test_support import unique_shm_name
 from vertebra import InitPlugin, Vertebra
 from vertebra._vertebra import (
     BrokerEngineRegistry,
+    ConnectionFailure,
     DatabaseError,
     DataError,
+    IntegrityError,
     InterfaceError,
+    InternalError,
     LeaseBroker,
+    NotFoundError,
+    NotSupportedError,
+    OperationalError,
+    PoolExhaustedError,
+    ProgrammingError,
+    QueryCancelledError,
+    SerializationFailure,
     StatementCache,
     stable_hash64,
 )
@@ -160,7 +170,7 @@ def test_broker_plugin_zpages_integration() -> None:
     plugin.on_app_init(SimpleNamespace(state={}, dependencies={}))
     assert isinstance(plugin.transport, SyncBrokerTransport)
 
-    lease = plugin.transport.acquire(worker_id=1, bind_key="test")
+    lease = plugin.transport.acquire(worker_id=1, bind_key="default")
     sample = plugin.snapshot_metrics()
     assert sample.active_leases == 1
     assert sample.max_capacity == 7
@@ -601,9 +611,10 @@ def test_dbrpc_roundtrip_all_ops(op: DBRPCOp) -> None:
 @pytest.mark.parametrize(
     "bad_header",
     [
-        b"\x01\x00\x01",
-        b"\x02\x00\x01" + b"\x00" * 20,
-        b"\x01\x00\xff" + b"\x00" * 20,
+        b"\x02\x00\x01",
+        b"\x01\x00\x01" + b"\x00" * 20,
+        b"\x03\x00\x01" + b"\x00" * 20,
+        b"\x02\x00\xff" + b"\x00" * 20,
     ],
 )
 def test_dbrpc_rejects_malformed_headers(bad_header: bytes) -> None:
@@ -781,8 +792,8 @@ def test_stream_dbrpc_vtbarrow_and_cancel_quarantine() -> None:
             6,
             pool_id,
             chunk_source=[
-                DBRPCResponse(request_id=1, status=0, rows=((1,),)),
-                DBRPCResponse(request_id=1, status=0, rows=((2,),)),
+                DBRPCResponse(request_id=1, status=0, rows=((1,),), has_more=True),
+                DBRPCResponse(request_id=1, status=0, rows=((2,),), has_more=False),
             ],
             lease=lease_cancel,
             on_cancel=lambda: cancel_called.append(True),
@@ -806,30 +817,33 @@ def test_stream_dbrpc_vtbarrow_and_cancel_quarantine() -> None:
 
 
 def test_execute_dbrpc_and_rollback_raise_and_quarantine_on_nonzero_status(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify non-zero DBRPC statuses raise BrokerAttachError before altering transaction state."""
+    """Verify non-zero DBRPC statuses raise typed DatabaseError before altering transaction state."""
     transport = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
     lease = transport.acquire(worker_id=79001)
     transport.begin_transaction(lease)
 
-    fail_raw = encode_dbrpc_response(
-        DBRPCResponse(
-            request_id=1,
-            status=1,
-            error_class="DatabaseError",
-            error_message="simulated rollback failure",
+    def _fail_execute(_dialect_tag: int, _engine_pool_id: int, frame: bytes) -> bytes:
+        hdr, _ = decode_dbrpc_request(frame)
+        return encode_dbrpc_response(
+            DBRPCResponse(
+                request_id=hdr.request_id,
+                status=1,
+                error_class="DatabaseError",
+                error_message="simulated rollback failure",
+            )
         )
-    )
-    monkeypatch.setattr(broker_transport_mod, "BrokerEngineRegistry", SimpleNamespace(execute=lambda *_args: fail_raw))
 
-    with pytest.raises(BrokerAttachError, match="simulated rollback failure"):
+    monkeypatch.setattr(broker_transport_mod, "BrokerEngineRegistry", SimpleNamespace(execute=_fail_execute))
+
+    with pytest.raises(DatabaseError, match="simulated rollback failure"):
         transport.execute_dbrpc(6, 1, DBRPCOp.EXECUTE, sql="SELECT 1", lease=lease)
 
-    with pytest.raises(BrokerAttachError, match="simulated rollback failure"):
+    with pytest.raises(DatabaseError, match="simulated rollback failure"):
         transport.commit_transaction(lease, dialect_tag=6, engine_pool_id=1)
     assert lease.in_transaction is True
     assert lease.is_released is False
 
-    with pytest.raises(BrokerAttachError, match="simulated rollback failure"):
+    with pytest.raises(DatabaseError, match="simulated rollback failure"):
         transport.rollback_transaction(lease, dialect_tag=6, engine_pool_id=1)
     assert lease.quarantined is True
     assert transport.quarantined_count() == 1
@@ -946,9 +960,13 @@ async def test_async_broker_stream_multi_frame_order_and_idempotent_aclose() -> 
     transport = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=100))
     lease = await transport.acquire(worker_id=82001)
     try:
-        frame_1 = encode_dbrpc_response(DBRPCResponse(request_id=10, status=0, rowcount=1, rows=((1, "a"),)))
-        frame_2 = encode_dbrpc_response(DBRPCResponse(request_id=10, status=0, rowcount=1, rows=((2, "b"),)))
-        frame_3 = DBRPCResponse(request_id=10, status=0, rowcount=1, rows=((3, "c"),))
+        frame_1 = encode_dbrpc_response(
+            DBRPCResponse(request_id=10, status=0, rowcount=1, rows=((1, "a"),), has_more=True)
+        )
+        frame_2 = encode_dbrpc_response(
+            DBRPCResponse(request_id=10, status=0, rowcount=1, rows=((2, "b"),), has_more=True)
+        )
+        frame_3 = DBRPCResponse(request_id=10, status=0, rowcount=1, rows=((3, "c"),), has_more=False)
 
         stream = transport.stream_dbrpc(
             6,
@@ -1556,3 +1574,469 @@ def test_broker_transport_forwards_max_tracked_segments(max_tracked_segments: in
             transport.unlink()
         transport.close()
         LeaseBroker(pool_size=1, max_overflow=0, max_tracked_segments=prev_tracked)
+
+
+def test_dbrpc_v2_hex_fixtures_and_strict_validation() -> None:
+    """Verify exact v2 hex fixtures, strict array length prefix checks, SQLSTATE, and correlation."""
+    req = DBRPCRequest(
+        version=2,
+        op=int(DBRPCOp.EXECUTE),
+        request_id=42,
+        lease_slot=0,
+        lease_generation=1,
+        sql="SELECT ?",
+        params=(7,),
+        savepoint=None,
+        chunk_rows=0,
+        named_params=None,
+    )
+    raw_req = encode_dbrpc_request(req)
+    assert raw_req[:DBRPC_HEADER_SIZE].hex() == "0200012a00000000000000000000000100000000000000"
+    assert raw_req[DBRPC_HEADER_SIZE:].hex() == "9a02012a0001a853454c454354203f9107c000c0"
+
+    resp = DBRPCResponse(request_id=42, status=0, rowcount=1)
+    raw_resp = encode_dbrpc_response(resp)
+    assert raw_resp.hex() == "9c2a0001c0c0c0c0c0c002c2c0"
+    assert decode_dbrpc_response(raw_resp, expected_request_id=42) == resp
+
+    with pytest.raises(ValueError, match="request_id mismatch"):
+        decode_dbrpc_response(raw_resp, expected_request_id=43)
+
+    with pytest.raises(ValueError, match="both params and named_params"):
+        DBRPCRequest(
+            version=2,
+            op=int(DBRPCOp.EXECUTE),
+            request_id=1,
+            lease_slot=0,
+            lease_generation=1,
+            params=(),
+            named_params={},
+        )
+
+    named_req = DBRPCRequest(
+        version=2,
+        op=int(DBRPCOp.EXECUTE),
+        request_id=9,
+        lease_slot=1,
+        lease_generation=2,
+        sql="SELECT :clé",
+        named_params={"clé": "värde", "num": 5},
+    )
+    _, decoded_named = decode_dbrpc_request(encode_dbrpc_request(named_req))
+    assert decoded_named == named_req
+
+    v1_nine_elem_req = raw_req[:DBRPC_HEADER_SIZE] + encode_msgpack_bytes([2, 1, 42, 0, 1, "SELECT ?", [7], None, 0])
+    with pytest.raises(ValueError, match="10-element"):
+        decode_dbrpc_request(v1_nine_elem_req)
+
+    v1_nine_elem_resp = encode_msgpack_bytes([42, 0, 1, None, None, None, None, None, None])
+    with pytest.raises(ValueError, match="12-element"):
+        decode_dbrpc_response(v1_nine_elem_resp)
+
+    map_resp = encode_msgpack_bytes({"request_id": 42, "status": 0})
+    with pytest.raises(ValueError, match="12-element"):
+        decode_dbrpc_response(map_resp)
+
+    old_ver_resp = encode_msgpack_bytes([42, 0, 1, None, None, None, None, None, None, 1, False, None])
+    with pytest.raises(ValueError, match="unsupported dbrpc response version"):
+        decode_dbrpc_response(old_ver_resp)
+
+    for bad_state in ("2350", "235055", "2350a", "23-05", ""):
+        bad_resp = encode_msgpack_bytes(
+            [42, 1, -1, None, None, None, None, "IntegrityError", "dup", 2, False, bad_state]
+        )
+        with pytest.raises(ValueError, match="malformed dbrpc sqlstate"):
+            decode_dbrpc_response(bad_resp)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_execute_dbrpc_named_params_typed_errors_and_dialect_validation(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify named parameter preservation, all 12 native error classes, unknown fallback, and dialect fail-fast."""
+    captured: list[DBRPCRequest] = []
+    next_reply: list[bytes] = []
+
+    def _fake_execute(_dialect_tag: int, _engine_pool_id: int, frame: bytes) -> bytes:
+        hdr, req = decode_dbrpc_request(frame)
+        captured.append(req)
+        if next_reply:
+            return next_reply.pop(0)
+        return encode_dbrpc_response(
+            DBRPCResponse(request_id=hdr.request_id, status=0, rowcount=1, rows=((req.named_params or req.params,),))
+        )
+
+    monkeypatch.setattr(broker_transport_mod, "BrokerEngineRegistry", SimpleNamespace(execute=_fake_execute))
+
+    transport_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": SyncBrokerTransport,
+        "async": AsyncBrokerTransport,
+    }
+    transport = transport_cls[mode](BrokerConfig(pool_size=2, max_overflow=0))
+    lease = await settle(mode, transport.acquire(worker_id=42001))
+    try:
+        await settle(
+            mode,
+            transport.execute_dbrpc(
+                3,
+                1,
+                DBRPCOp.EXECUTE,
+                sql="SELECT :z, :a",
+                params={"z": 2, "a": 1},
+                lease=lease,
+            ),
+        )
+        assert captured[0].params is None
+        assert captured[0].named_params == {"z": 2, "a": 1}
+
+        await settle(
+            mode,
+            transport.execute_dbrpc(3, 1, DBRPCOp.EXECUTE, sql="SELECT ?, ?", params=(10, 20), lease=lease),
+        )
+        assert captured[1].params == (10, 20)
+        assert captured[1].named_params is None
+
+        for bad_tag in (7, 8, 9, 0, -1, True):
+            before_count = len(captured)
+            with pytest.raises(NotSupportedError):
+                await settle(
+                    mode,
+                    transport.execute_dbrpc(bad_tag, 1, DBRPCOp.EXECUTE, sql="SELECT 1", lease=lease),
+                )
+            assert len(captured) == before_count
+
+        error_cases: list[tuple[str, type[DatabaseError], str | None]] = [
+            ("DataError", DataError, "22003"),
+            ("IntegrityError", IntegrityError, "23505"),
+            ("OperationalError", OperationalError, "08006"),
+            ("ProgrammingError", ProgrammingError, "42601"),
+            ("InterfaceError", InterfaceError, None),
+            ("NotSupportedError", NotSupportedError, "0A000"),
+            ("QueryCancelledError", QueryCancelledError, "57014"),
+            ("SerializationFailure", SerializationFailure, "40001"),
+            ("ConnectionFailure", ConnectionFailure, "08001"),
+            ("PoolExhaustedError", PoolExhaustedError, None),
+            ("InternalError", InternalError, "XX000"),
+            ("NotFoundError", NotFoundError, None),
+            ("UnknownVendorError", DatabaseError, "99999"),
+        ]
+        for err_name, expected_cls, sqlstate in error_cases:
+
+            def _make_err(
+                _tag: int,
+                _pool: int,
+                frame: bytes,
+                _name: str = err_name,
+                _state: str | None = sqlstate,
+            ) -> bytes:
+                hdr, _ = decode_dbrpc_request(frame)
+                return encode_dbrpc_response(
+                    DBRPCResponse(
+                        request_id=hdr.request_id,
+                        status=1,
+                        error_class=_name,
+                        error_message=f"boom {_name}",
+                        sqlstate=_state,
+                    )
+                )
+
+            monkeypatch.setattr(broker_transport_mod, "BrokerEngineRegistry", SimpleNamespace(execute=_make_err))
+            with pytest.raises(expected_cls, match=f"boom {err_name}") as exc_info:
+                await settle(mode, transport.execute_dbrpc(3, 1, DBRPCOp.EXECUTE, sql="SELECT 1", lease=lease))
+            assert exc_info.value.sqlstate == sqlstate
+
+        def _wrong_id_ok(_tag: int, _pool: int, frame: bytes) -> bytes:
+            hdr, _ = decode_dbrpc_request(frame)
+            return encode_dbrpc_response(DBRPCResponse(request_id=hdr.request_id + 99, status=0, rowcount=1))
+
+        monkeypatch.setattr(broker_transport_mod, "BrokerEngineRegistry", SimpleNamespace(execute=_wrong_id_ok))
+        with pytest.raises(DataError, match="request_id mismatch"):
+            await settle(mode, transport.execute_dbrpc(3, 1, DBRPCOp.EXECUTE, sql="SELECT 1", lease=lease))
+    finally:
+        await settle(mode, lease.release())
+        await settle(mode, transport.close())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_transaction_and_savepoint_lifecycles(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify local vs routed transactions, partial-route rejection before acquisition, rebind, and savepoints."""
+    ops_seen: list[tuple[int, str | None]] = []
+
+    def _fake_execute(_dialect_tag: int, _engine_pool_id: int, frame: bytes) -> bytes:
+        hdr, req = decode_dbrpc_request(frame)
+        ops_seen.append((hdr.op, req.savepoint))
+        return encode_dbrpc_response(DBRPCResponse(request_id=hdr.request_id, status=0, rowcount=0))
+
+    monkeypatch.setattr(broker_transport_mod, "BrokerEngineRegistry", SimpleNamespace(execute=_fake_execute))
+
+    transport_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": SyncBrokerTransport,
+        "async": AsyncBrokerTransport,
+    }
+    transport = transport_cls[mode](BrokerConfig(pool_size=2, max_overflow=0))
+    try:
+        for bad_tag, bad_pool in ((3, None), (0, 1), (-1, 1), (3, -1), (True, 1), (3, False)):
+            with pytest.raises(ValueError):
+                await settle(
+                    mode,
+                    transport.begin_transaction("bad-sess", dialect_tag=bad_tag, engine_pool_id=bad_pool),
+                )
+        assert transport.metrics().active_leases == 0
+        assert ops_seen == []
+
+        local_lease = await settle(mode, transport.begin_transaction("local-sess"))
+        assert local_lease.in_transaction is True
+        assert ops_seen == []
+        with pytest.raises(ValueError, match="active routed transaction"):
+            await settle(mode, transport.savepoint(local_lease, "sp1", dialect_tag=3, engine_pool_id=1))
+        assert await settle(mode, transport.commit_transaction("local-sess")) is True
+        assert ops_seen == []
+
+        routed_lease = await settle(
+            mode,
+            transport.begin_transaction("routed-sess", dialect_tag=3, engine_pool_id=1),
+        )
+        assert routed_lease.in_transaction is True
+        await settle(mode, transport.savepoint(routed_lease, "sp_1", dialect_tag=3, engine_pool_id=1))
+        await settle(mode, transport.rollback_to_savepoint("routed-sess", "sp_1", dialect_tag=3, engine_pool_id=1))
+        await settle(mode, transport.release_savepoint(routed_lease, "sp_1", dialect_tag=3, engine_pool_id=1))
+        assert routed_lease.in_transaction is True
+
+        for bad_sp in ("", "1bad", "sp-1", "sp;drop", "sp_é"):
+            with pytest.raises(ValueError, match="invalid savepoint name"):
+                await settle(mode, transport.savepoint(routed_lease, bad_sp, dialect_tag=3, engine_pool_id=1))
+
+        with pytest.raises(ValueError, match="does not match active transaction route"):
+            await settle(mode, transport.savepoint(routed_lease, "sp2", dialect_tag=6, engine_pool_id=1))
+
+        assert await settle(mode, transport.rollback_transaction(routed_lease, dialect_tag=3, engine_pool_id=1)) is True
+        assert ops_seen == [
+            (int(DBRPCOp.BEGIN), None),
+            (int(DBRPCOp.SAVEPOINT), "sp_1"),
+            (int(DBRPCOp.ROLLBACK_TO_SAVEPOINT), "sp_1"),
+            (int(DBRPCOp.RELEASE_SAVEPOINT), "sp_1"),
+            (int(DBRPCOp.ROLLBACK), None),
+        ]
+
+        rebind_lease = await settle(mode, transport.pin_session("rebind-sess"))
+        await settle(mode, transport.unpin_session("rebind-sess"))
+        rebind_lease._pinned_session_id = "rebind-sess"
+        await settle(mode, transport.begin_transaction(rebind_lease))
+        assert await settle(mode, transport.get_pinned_session("rebind-sess")) is rebind_lease
+        await settle(mode, transport.commit_transaction(rebind_lease))
+
+        with pytest.raises(RuntimeError, match="stale or released"):
+            await settle(mode, transport.begin_transaction(rebind_lease))
+    finally:
+        await settle(mode, transport.close())
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "field_name"),
+    [
+        ({"pool_size": 0}, "pool_size"),
+        ({"pool_size": -1}, "pool_size"),
+        ({"max_overflow": -1}, "max_overflow"),
+        ({"lease_ttl_ms": 0}, "lease_ttl_ms"),
+        ({"lease_ttl_ms": -5}, "lease_ttl_ms"),
+        ({"acquire_timeout_ms": 0}, "acquire_timeout_ms"),
+        ({"acquire_timeout_ms": -10}, "acquire_timeout_ms"),
+        ({"statement_cache_capacity": 0}, "statement_cache_capacity"),
+        ({"statement_cache_capacity": -2}, "statement_cache_capacity"),
+    ],
+)
+def test_broker_config_rejects_invalid_pool_and_timeout_bounds(kwargs: dict[str, Any], field_name: str) -> None:
+    """Verify BrokerConfig rejects non-positive pool/timeout/cache bounds and negative overflow with field-specific errors."""
+    with pytest.raises(ValueError, match=field_name):
+        BrokerConfig(**kwargs)
+
+
+def test_broker_transport_attachment_precedence_and_no_fallthrough(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify explicit owner ignores from_env, supplied native wins, and failed explicit attachment never falls through."""
+    env_calls = 0
+    sentinel_native = LeaseBroker(pool_size=3, max_overflow=0, stmt_capacity=16)
+
+    def _fake_from_env() -> LeaseBroker:
+        nonlocal env_calls
+        env_calls += 1
+        return sentinel_native
+
+    class _LeaseBrokerProxy:
+        from_env = staticmethod(_fake_from_env)
+        open_named = staticmethod(LeaseBroker.open_named)
+
+        def __call__(self, *args: Any, **kwargs: Any) -> LeaseBroker:
+            return LeaseBroker(*args, **kwargs)
+
+    monkeypatch.setattr("vertebra.extensions.broker.transport.LeaseBroker", _LeaseBrokerProxy())
+
+    explicit_owner = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, role="owner"))
+    try:
+        assert env_calls == 0
+        assert explicit_owner._native is not sentinel_native
+        assert explicit_owner.created is True
+    finally:
+        explicit_owner.close()
+
+    omitted_cfg = SyncBrokerTransport()
+    try:
+        assert env_calls == 1
+        assert omitted_cfg._native is sentinel_native
+        assert omitted_cfg.created is False
+    finally:
+        omitted_cfg.close()
+
+    supplied_native = LeaseBroker(pool_size=2, max_overflow=0, stmt_capacity=16)
+    explicit_native = SyncBrokerTransport(BrokerConfig(role="worker"), native=supplied_native)
+    try:
+        assert explicit_native._native is supplied_native
+    finally:
+        explicit_native.close()
+
+    with pytest.raises(BrokerAttachError) as exc_info:
+        SyncBrokerTransport(
+            BrokerConfig(
+                role="worker",
+                socket_path="/tmp/nonexistent-vtb-broker-test.sock",
+                attach_secret="super-secret-value-123",
+            )
+        )
+    assert "super-secret-value-123" not in str(exc_info.value)
+
+
+async def test_async_partition_waiters_do_not_cross_wake_and_drain_on_close() -> None:
+    """Verify releasing a partition lease wakes only the next live waiter in that partition, never another partition."""
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=500))
+    part_a = transport.register_partition("part_a", pool_size=1, max_overflow=0)
+    part_b = transport.register_partition("part_b", pool_size=1, max_overflow=0)
+    lease_a = await transport.acquire(worker_id=43001, partition=part_a)
+    lease_b = await transport.acquire(worker_id=43002, partition=part_b)
+    try:
+        waiter_a1 = asyncio.create_task(transport.acquire(worker_id=43003, partition=part_a, timeout_ms=500))
+        waiter_a2 = asyncio.create_task(transport.acquire(worker_id=43004, partition=part_a, timeout_ms=500))
+        waiter_b1 = asyncio.create_task(transport.acquire(worker_id=43005, partition=part_b, timeout_ms=500))
+        await asyncio.sleep(0.02)
+
+        waiter_a1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter_a1
+
+        await lease_a.release()
+        acquired_a2 = await asyncio.wait_for(waiter_a2, timeout=0.5)
+        assert acquired_a2.pool_id == part_a
+        assert waiter_b1.done() is False
+
+        await acquired_a2.release()
+        await lease_b.release()
+        acquired_b1 = await asyncio.wait_for(waiter_b1, timeout=0.5)
+        assert acquired_b1.pool_id == part_b
+        await acquired_b1.release()
+    finally:
+        await transport.aclose()
+
+
+def test_selective_statement_cache_invalidation_across_transports() -> None:
+    """Verify selective statement and dialect invalidation keeps unrelated plans warm across shared transports."""
+    native = LeaseBroker(pool_size=2, max_overflow=0, stmt_capacity=32)
+    t1 = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0), native=native)
+    t2 = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0), native=native)
+    version = 0
+
+    def _compile(sql: str) -> tuple[str, tuple[str, ...]]:
+        nonlocal version
+        version += 1
+        return (f"{sql} /* v{version} */", ())
+
+    try:
+        pg1 = t1.get_or_compile_statement("postgresql", "SELECT 1", _compile)
+        pg2 = t1.get_or_compile_statement("postgresql", "SELECT 2", _compile)
+        sq1 = t1.get_or_compile_statement("sqlite", "SELECT 1", _compile)
+        sq2 = t1.get_or_compile_statement("sqlite", "SELECT 2", _compile)
+        assert version == 4
+
+        assert t2.get_or_compile_statement("postgresql", "SELECT 1", _compile) == pg1
+        assert t2.get_or_compile_statement("postgresql", "SELECT 2", _compile) == pg2
+        assert t2.get_or_compile_statement("sqlite", "SELECT 1", _compile) == sq1
+        assert t2.get_or_compile_statement("sqlite", "SELECT 2", _compile) == sq2
+        assert version == 4
+
+        with pytest.raises(ValueError, match="dialect is required"):
+            t1.invalidate_statements(raw_sql="SELECT 1")
+        with pytest.raises(ValueError, match="unsupported broker statement dialect"):
+            t1.invalidate_statements(dialect="nosuchdialect")
+        assert t2.get_or_compile_statement("postgresql", "SELECT 1", _compile) == pg1
+        assert version == 4
+
+        t1.invalidate_statements(dialect="PostgreSQL", raw_sql="SELECT 1")
+        pg1_new = t2.get_or_compile_statement("postgresql", "SELECT 1", _compile)
+        assert pg1_new.compiled_sql != pg1.compiled_sql
+        assert t2.get_or_compile_statement("postgresql", "SELECT 2", _compile) == pg2
+        assert t2.get_or_compile_statement("sqlite", "SELECT 1", _compile) == sq1
+        assert t2.get_or_compile_statement("sqlite", "SELECT 2", _compile) == sq2
+        assert version == 5
+
+        t1.invalidate_statements(dialect="sqlite")
+        assert t2.get_or_compile_statement("postgresql", "SELECT 1", _compile) == pg1_new
+        assert t2.get_or_compile_statement("postgresql", "SELECT 2", _compile) == pg2
+        assert t2.get_or_compile_statement("sqlite", "SELECT 1", _compile).compiled_sql != sq1.compiled_sql
+        assert t2.get_or_compile_statement("sqlite", "SELECT 2", _compile).compiled_sql != sq2.compiled_sql
+        assert version == 7
+
+        t1.invalidate_statements()
+        assert t2.get_or_compile_statement("postgresql", "SELECT 2", _compile).compiled_sql != pg2.compiled_sql
+        assert version == 8
+    finally:
+        t2.close()
+        t1.close()
+
+
+def test_broker_plugin_partition_snapshot_isolation() -> None:
+    """Verify partitioned BrokerPlugin isolates PoolMetrics and zeros unavailable global counters in OTel and zpages."""
+    zpages = ZPagesRegistry()
+    recorder = DbPoolRecorder()
+    plugin_a = BrokerPlugin(
+        BrokerConfig(pool_size=4, max_overflow=1), zpages=zpages, otel_recorder=recorder, name="alpha"
+    )
+    plugin_a.on_app_init(SimpleNamespace(state={}, dependencies={}))
+    part_b = plugin_a.transport.register_partition("beta", pool_size=2, max_overflow=0)
+    assert isinstance(plugin_a.transport, SyncBrokerTransport)
+
+    plugin_a.transport.get_or_compile_statement("sqlite", "SELECT 1", lambda sql: (sql, ()))
+    lease_b = plugin_a.transport.acquire(worker_id=44001, partition=part_b)
+    try:
+        sample_inactive = plugin_a.snapshot_metrics()
+        assert sample_inactive.pool_name == "alpha"
+        assert sample_inactive.max_capacity == 5
+        assert sample_inactive.active_leases == 0
+        assert sample_inactive.primary_in_use == 0
+        assert sample_inactive.overflow_in_use == 0
+        assert sample_inactive.waiting_threads == 0
+        assert sample_inactive.statement_cache_misses == 0
+
+        code, raw = zpages.handle_zpage("/debug/zpages/broker")
+        assert code == 200
+        doc = decode_json(raw)["brokers"]["alpha"]
+        assert doc["active_leases"] == 0
+        assert doc["primary_in_use"] == 0
+        assert doc["statement_cache_misses"] == 0
+
+        lease_a = plugin_a.transport.acquire(worker_id=44002, partition=plugin_a.partition_id)
+        try:
+            sample_active = plugin_a.snapshot_metrics()
+            assert sample_active.active_leases == 1
+            assert sample_active.primary_in_use == 0
+            code, raw = zpages.handle_zpage("/debug/zpages/broker")
+            assert code == 200
+            doc_active = decode_json(raw)["brokers"]["alpha"]
+            assert doc_active["active_leases"] == 1
+            assert doc_active["total_acquired"] == 1
+            assert doc_active["primary_in_use"] == 0
+        finally:
+            lease_a.release()
+    finally:
+        lease_b.release()
+        plugin_a.transport.close()

@@ -36,13 +36,16 @@ from vertebra.extensions.broker import (
     BrokerPlugin,
     DBRPCOp,
     DBRPCRequest,
+    DBRPCResponse,
     ShutdownReport,
     SyncBrokerTransport,
 )
 from vertebra.extensions.broker import host as broker_host_mod
 from vertebra.extensions.broker.dbrpc import (
+    decode_dbrpc_request,
     decode_dbrpc_response,
     encode_dbrpc_request,
+    encode_dbrpc_response,
 )
 from vertebra.server.platform import ZPagesRegistry
 from vertebra.telemetry.otel import DbPoolMetricSample, DbPoolRecorder
@@ -420,7 +423,7 @@ def test_duckdb_broker_capsule_execute_vtbarrow_and_error_handling() -> None:
         err_resp = decode_dbrpc_response(BrokerEngineRegistry.execute(6, pool_id, err_req))
         assert err_resp.request_id == 4
         assert err_resp.status != 0
-        assert err_resp.error_class == "DuckDBError"
+        assert err_resp.error_class in {"ProgrammingError", "OperationalError", "DatabaseError"}
         assert err_resp.error_message is not None and "missing_table_xyz" in err_resp.error_message
 
         arrow_req = encode_dbrpc_request(
@@ -528,7 +531,7 @@ def test_broker_host_worker_exit_rollback_success_failure_disposal_and_bounded_s
         reclaimed_ok = host.on_worker_exit(81001)
         assert reclaimed_ok == 1
         assert seen_threads == [host_tid]
-        assert disposed_slots == []
+        assert disposed_slots == [g_ok.slot_index]
         assert host.transport.quarantined_count() == 0
 
         def _rollback_fail(lease: Any) -> None:
@@ -542,7 +545,7 @@ def test_broker_host_worker_exit_rollback_success_failure_disposal_and_bounded_s
         reclaimed_fail = host.on_worker_exit(81002)
         assert reclaimed_fail == 1
         assert seen_threads == [host_tid, host_tid]
-        assert disposed_slots == [g_fail.slot_index]
+        assert disposed_slots == [g_ok.slot_index, g_fail.slot_index]
         assert host.transport.quarantined_count() == 0
 
         reused = host.transport.acquire(worker_id=81003)
@@ -811,7 +814,7 @@ def test_broker_host_on_dispose_failure_surfaces_error_and_still_disposes_slot(
         host_status = host.status()
         assert host_status["rollback_errors"] == 1
         assert host_status["disposal_errors"] == 1
-        assert host_status["disposed_leases"] == 1
+        assert host_status["disposed_leases"] == 0
         assert host_status["last_disposal_error"] == host.last_disposal_error
 
         report = host.stop(timeout=2.0)
@@ -819,7 +822,7 @@ def test_broker_host_on_dispose_failure_surfaces_error_and_still_disposes_slot(
         assert report.completed is True
         assert report.rollback_errors == 1
         assert report.disposal_errors == 1
-        assert report.disposed_leases == 1
+        assert report.disposed_leases == 0
         assert report.last_disposal_error is not None
         assert "simulated on_dispose failure" in report.last_disposal_error
     finally:
@@ -1388,3 +1391,193 @@ def test_broker_host_engine_capsules_two_worker_interleaved_isolation_and_lease_
     finally:
         if host.started:
             host.stop(timeout=2.0)
+
+
+def test_broker_host_startup_rejects_worker_timeout_and_cleans_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify BrokerHost rejects worker role without transport, fails on readiness timeout, and stops idempotently."""
+    with pytest.raises(ValueError, match="owner role"):
+        BrokerHost(BrokerConfig(pool_size=1, max_overflow=0, role="worker"))
+
+    host = BrokerHost(
+        BrokerConfig(pool_size=1, max_overflow=0, socket_path="/tmp/vtb-never-bound.sock", attach_secret="s")
+    )
+    wait_timeouts: list[float | None] = []
+    discovery_called = False
+    attach_server_created = False
+
+    def _fake_wait(timeout: float | None = None) -> bool:
+        wait_timeouts.append(timeout)
+        return False
+
+    def _fake_discover() -> tuple[int, ...]:
+        nonlocal discovery_called
+        discovery_called = True
+        return ()
+
+    def _fake_attach_server(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal attach_server_created
+        attach_server_created = True
+        raise AssertionError("attach server must not be created after executor timeout")
+
+    monkeypatch.setattr(host._executor._ready, "wait", _fake_wait)
+    monkeypatch.setattr(
+        "vertebra.extensions.broker.host.BrokerEngineDiscovery.register_installed",
+        staticmethod(_fake_discover),
+    )
+    monkeypatch.setattr("vertebra.extensions.broker.host.BrokerAttachServer", _fake_attach_server)
+
+    with pytest.raises(BrokerAttachError, match="ready"):
+        host.start()
+
+    assert wait_timeouts == [5.0]
+    assert host.started is False
+    assert discovery_called is False
+    assert attach_server_created is False
+
+    report1 = host.stop(timeout=1.0)
+    report2 = host.stop(timeout=1.0)
+    assert report1.completed is True
+    assert report2.completed is True
+
+
+def test_broker_host_recovery_counters_fencing_and_sanitization(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify recovery counts only completed actions, fences reclaimed g+1 generation, preserves newer registrations, and sanitizes errors."""
+    host = BrokerHost(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50))
+    host.start()
+    sent_rollbacks: list[tuple[int, int, int, int]] = []
+    disposal_calls: list[tuple[int, int]] = []
+    try:
+        lease_no_route = host.transport.acquire(worker_id=95001)
+        assert host.on_worker_exit(95001) == 1
+        st = host.status()
+        assert st["rolled_back_leases"] == 0
+        assert st["rollback_errors"] == 0
+        assert st["disposed_leases"] == 1
+        _ = lease_no_route
+
+        def _ok_rollback(dialect_tag: int, engine_pool_id: int, frame: bytes) -> bytes:
+            hdr, _ = decode_dbrpc_request(frame)
+            sent_rollbacks.append((dialect_tag, engine_pool_id, hdr.lease_slot, hdr.lease_generation))
+            return encode_dbrpc_response(DBRPCResponse(request_id=hdr.request_id, status=0, rowcount=0))
+
+        class _RollbackRegistryProxy:
+            execute = staticmethod(_ok_rollback)
+
+        monkeypatch.setattr("vertebra.extensions.broker.host.BrokerEngineRegistry", _RollbackRegistryProxy)
+
+        lease_eng = host.transport.acquire(worker_id=95002)
+        orig_gen = lease_eng.generation
+        host.register_lease_session(lease_eng.slot_index, 0, dialect_tag=3, engine_pool_id=11)
+        host.register_lease_session(
+            lease_eng.slot_index,
+            orig_gen,
+            dialect_tag=3,
+            engine_pool_id=22,
+            on_dispose=lambda rec: disposal_calls.append((rec.slot_index, rec.generation)),
+        )
+        host.register_lease_session(lease_eng.slot_index, orig_gen + 5, dialect_tag=3, engine_pool_id=99)
+
+        assert host.on_worker_exit(95002) == 1
+        assert sent_rollbacks == [(3, 22, lease_eng.slot_index, orig_gen + 1)]
+        assert disposal_calls == [(lease_eng.slot_index, orig_gen + 1)]
+        assert (lease_eng.slot_index, 0) not in host._lease_sessions
+        assert (lease_eng.slot_index, orig_gen) not in host._lease_sessions
+        assert (lease_eng.slot_index, orig_gen + 5) in host._lease_sessions
+
+        st2 = host.status()
+        assert st2["rolled_back_leases"] == 1
+        assert st2["disposed_leases"] == 2
+
+        def _wrong_id_rollback(_dialect_tag: int, _engine_pool_id: int, frame: bytes) -> bytes:
+            hdr, _ = decode_dbrpc_request(frame)
+            return encode_dbrpc_response(DBRPCResponse(request_id=hdr.request_id + 1, status=0, rowcount=0))
+
+        class _WrongIdRegistryProxy:
+            execute = staticmethod(_wrong_id_rollback)
+
+        monkeypatch.setattr("vertebra.extensions.broker.host.BrokerEngineRegistry", _WrongIdRegistryProxy)
+        lease_bad_id = host.transport.acquire(worker_id=95003)
+        host.register_lease_session(
+            lease_bad_id.slot_index,
+            lease_bad_id.generation,
+            dialect_tag=3,
+            engine_pool_id=22,
+            on_dispose=lambda _rec: (_ for _ in ()).throw(
+                RuntimeError("password=topsecret SELECT * FROM users WHERE pin='1234'")
+            ),
+        )
+        assert host.on_worker_exit(95003) == 1
+        st3 = host.status()
+        assert st3["rolled_back_leases"] == 1
+        assert st3["rollback_errors"] == 1
+        assert st3["disposal_errors"] == 1
+        assert st3["disposed_leases"] == 2
+        assert st3["last_disposal_error"] is not None
+        assert "topsecret" not in st3["last_disposal_error"]
+        assert "SELECT" not in st3["last_disposal_error"]
+    finally:
+        host.stop(timeout=2.0)
+
+
+def test_sqlite_broker_v2_named_params_transaction_and_arrow_streaming() -> None:
+    """Verify real SQLite capsule interop with v2 named params, savepoints/rollback, and multi-region Arrow streaming."""
+    BrokerEngineDiscovery.register_installed()
+    pool_id = BrokerEngineRegistry.open_pool(3, ":memory:", 2)
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+    lease = transport.acquire(worker_id=96001)
+    try:
+        transport.execute_dbrpc(3, pool_id, DBRPCOp.EXECUTE, sql="CREATE TABLE kv (k TEXT, v INT)", lease=lease)
+        transport.begin_transaction(lease, dialect_tag=3, engine_pool_id=pool_id)
+        transport.execute_dbrpc(
+            3,
+            pool_id,
+            DBRPCOp.EXECUTE,
+            sql="INSERT INTO kv (k, v) VALUES (:k, :v)",
+            params={"v": 10, "k": "keep"},
+            lease=lease,
+        )
+        transport.savepoint(lease, "sp_inner", dialect_tag=3, engine_pool_id=pool_id)
+        transport.execute_dbrpc(
+            3,
+            pool_id,
+            DBRPCOp.EXECUTE,
+            sql="INSERT INTO kv (k, v) VALUES (:k, :v)",
+            params={"v": 20, "k": "drop"},
+            lease=lease,
+        )
+        transport.rollback_to_savepoint(lease, "sp_inner", dialect_tag=3, engine_pool_id=pool_id)
+        transport.release_savepoint(lease, "sp_inner", dialect_tag=3, engine_pool_id=pool_id)
+        transport.commit_transaction(lease, dialect_tag=3, engine_pool_id=pool_id, release=False)
+
+        sel = transport.execute_dbrpc(
+            3,
+            pool_id,
+            DBRPCOp.EXECUTE,
+            sql="SELECT k, v FROM kv WHERE k = :k",
+            params={"k": "keep"},
+            lease=lease,
+        )
+        assert sel.rowcount == 1
+        if sel.rows is not None:
+            assert sel.rows == (("keep", 10),)
+        else:
+            assert sel.arrow_shm is not None
+            from vertebra.extensions.broker._stream import _release_arrow_shm
+
+            _release_arrow_shm(sel.arrow_shm)
+
+        stream = transport.stream_dbrpc(
+            3,
+            pool_id,
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 5) SELECT x FROM cnt",
+            lease=lease,
+            chunk_size=2,
+        )
+        pages = list(stream)
+        assert len(pages) >= 1
+        assert pages[-1].has_more is False
+        stream.close()
+    finally:
+        lease.release()
+        transport.close()
+        BrokerEngineRegistry.close_pool(3, pool_id)

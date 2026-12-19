@@ -40,10 +40,22 @@ class BrokerConfig(msgspec.Struct, frozen=True, gc=False):
     max_tracked_segments: int | None = None
 
     def __post_init__(self) -> None:
-        """Validate partition and tracked-segment bounds."""
-        if not 1 <= self.max_partitions <= 4096:
+        """Validate pool, timeout, cache, partition, and tracked-segment bounds."""
+        if isinstance(self.pool_size, bool) or self.pool_size <= 0:
+            raise ValueError(f"pool_size must be positive, got {self.pool_size}")
+        if isinstance(self.max_overflow, bool) or self.max_overflow < 0:
+            raise ValueError(f"max_overflow must be non-negative, got {self.max_overflow}")
+        if isinstance(self.lease_ttl_ms, bool) or self.lease_ttl_ms <= 0:
+            raise ValueError(f"lease_ttl_ms must be positive, got {self.lease_ttl_ms}")
+        if isinstance(self.acquire_timeout_ms, bool) or self.acquire_timeout_ms <= 0:
+            raise ValueError(f"acquire_timeout_ms must be positive, got {self.acquire_timeout_ms}")
+        if isinstance(self.statement_cache_capacity, bool) or self.statement_cache_capacity <= 0:
+            raise ValueError(f"statement_cache_capacity must be positive, got {self.statement_cache_capacity}")
+        if isinstance(self.max_partitions, bool) or not 1 <= self.max_partitions <= 4096:
             raise ValueError(f"max_partitions must be between 1 and 4096, got {self.max_partitions}")
-        if self.max_tracked_segments is not None and not 1 <= self.max_tracked_segments <= 4096:
+        if self.max_tracked_segments is not None and (
+            isinstance(self.max_tracked_segments, bool) or not 1 <= self.max_tracked_segments <= 4096
+        ):
             raise ValueError(f"max_tracked_segments must be between 1 and 4096, got {self.max_tracked_segments}")
 
     def __repr__(self) -> str:

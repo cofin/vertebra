@@ -3,11 +3,12 @@
 import asyncio
 import contextlib
 import os
+import re
 import threading
 import time
 from collections import deque
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Final, Literal, Self
 from weakref import WeakKeyDictionary
 
 import msgspec
@@ -16,6 +17,7 @@ from vertebra._vertebra import (
     BrokerAttachClient,
     BrokerEngineRegistry,
     LeaseBroker,
+    NotSupportedError,
     ReclaimedLease,
     StatementCache,
     stable_hash64,
@@ -43,7 +45,7 @@ from vertebra.extensions.broker.dbrpc import (
     DBRPCOp,
     DBRPCRequest,
     DBRPCResponse,
-    decode_dbrpc_response,
+    checked_response,
     encode_dbrpc_request,
 )
 from vertebra.extensions.broker.errors import (
@@ -106,13 +108,17 @@ class _BaseBrokerTransport:
         "ase": 16,
     }
 
+    _SUPPORTED_BROKER_DIALECT_TAGS: Final[frozenset[int]] = frozenset({1, 2, 3, 4, 5, 6, 15, 16})
+    _SAVEPOINT_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$", re.ASCII)
+
     def __init__(
         self,
         config: BrokerConfig | None = None,
         *,
         native: LeaseBroker | None = None,
     ) -> None:
-        raw_cfg = config or BrokerConfig()
+        config_omitted = config is None
+        raw_cfg = config if config is not None else BrokerConfig()
         self._config = raw_cfg
 
         if raw_cfg.role not in ("owner", "worker"):
@@ -122,14 +128,14 @@ class _BaseBrokerTransport:
         self._native: LeaseBroker
         if native is not None:
             self._native = native
-        else:
+        elif self._config.role == "worker" and self._config.socket_path:
+            self._native = self._attach_unix_socket(self._config.socket_path)
+        elif self._config.shm_name:
+            self._native, self._created = self._attach_named_segment(self._config.shm_name)
+        elif self._config.role == "worker" or config_omitted:
             env_broker = LeaseBroker.from_env()
             if env_broker is not None:
                 self._native = env_broker
-            elif self._config.socket_path and self._config.role == "worker":
-                self._native = self._attach_unix_socket(self._config.socket_path)
-            elif self._config.shm_name:
-                self._native, self._created = self._attach_named_segment(self._config.shm_name)
             elif self._config.role == "worker":
                 raise BrokerAttachError("worker broker role requires shm_name, socket_path, or inherited SHM FD")
             else:
@@ -141,6 +147,15 @@ class _BaseBrokerTransport:
                     max_tracked_segments=self._config.max_tracked_segments,
                 )
                 self._created = True
+        else:
+            self._native = LeaseBroker(
+                self._config.pool_size,
+                self._config.max_overflow,
+                self._config.statement_cache_capacity,
+                max_partitions=self._config.max_partitions,
+                max_tracked_segments=self._config.max_tracked_segments,
+            )
+            self._created = True
 
         colocated_cache = self._native.statement_cache()
         self._stmt_cache = (
@@ -148,6 +163,7 @@ class _BaseBrokerTransport:
         )
         self._active_leases: dict[str, _BaseConnectionLease] = {}
         self._pinned_sessions: dict[str, _BaseConnectionLease] = {}
+        self._tx_routes: dict[str, tuple[int, int]] = {}
         self._partitions: dict[str, int] = {}
         self._partition_names: dict[int, str] = {}
         self._pool_routes: dict[str, _PoolRoute] = {}
@@ -313,9 +329,23 @@ class _BaseBrokerTransport:
         """Return count of currently quarantined connection slots."""
         return self._native.quarantined_count()
 
-    def invalidate_statements(self) -> None:
-        """Invalidate all cached statement plans in shared memory."""
-        self._stmt_cache.invalidate_all()
+    def invalidate_statements(
+        self,
+        *,
+        dialect: str | None = None,
+        raw_sql: str | None = None,
+    ) -> None:
+        """Invalidate all, dialect-scoped, or exact cached statement plans in shared memory."""
+        if dialect is None:
+            if raw_sql is not None:
+                raise ValueError("dialect is required when invalidating a specific statement")
+            self._stmt_cache.invalidate_all()
+            return
+        dialect_tag = self._DIALECT_TAGS.get(dialect.lower())
+        if dialect_tag is None:
+            raise ValueError(f"unsupported broker statement dialect: {dialect!r}")
+        raw_bytes = raw_sql.encode("utf-8") if raw_sql is not None else None
+        self._stmt_cache.invalidate(dialect_tag, raw_bytes)
 
     def get_or_compile_statement(
         self,
@@ -658,10 +688,47 @@ class _BaseBrokerTransport:
     def _on_slot_freed(self, partition: int | None) -> None:
         """Hook invoked after a local release or quarantined disposal frees a slot."""
 
+    @staticmethod
+    def _parse_lease_id(lease_id: str) -> tuple[int, int]:
+        parts = lease_id.split(":")
+        if len(parts) != 2:
+            raise ValueError(f"malformed lease_id: {lease_id!r}")
+        slot_str, gen_str = parts
+        if not (
+            slot_str
+            and gen_str
+            and slot_str.isascii()
+            and slot_str.isdigit()
+            and gen_str.isascii()
+            and gen_str.isdigit()
+        ):
+            raise ValueError(f"malformed lease_id: {lease_id!r}")
+        slot_idx = int(slot_str)
+        gen = int(gen_str)
+        if slot_idx > 0xFFFF_FFFF or gen > 0xFFFF_FFFF_FFFF_FFFF:
+            raise ValueError(f"lease_id component out of range: {lease_id!r}")
+        return slot_idx, gen
+
+    def _renew_impl(self, lease: _BaseConnectionLease) -> None:
+        with self._lock:
+            if lease._quarantined:
+                raise LeaseQuarantinedError(
+                    lease.slot_index,
+                    lease.generation,
+                    "quarantined lease cannot be renewed",
+                )
+            if lease._released or self._active_leases.get(lease.lease_id) is not lease:
+                raise RuntimeError(f"lease {lease.lease_id} is no longer active")
+            try:
+                self._native.heartbeat(lease.slot_index, lease.generation)
+            except KeyError as exc:
+                raise RuntimeError(f"lease {lease.lease_id} is stale or expired") from exc
+
     def _release_impl(self, lease_id: str) -> bool:
         """Release an acquired connection lease."""
         with self._lock:
             lease = self._active_leases.pop(lease_id, None)
+            self._tx_routes.pop(lease_id, None)
             if lease is not None and lease._pinned_session_id is not None:
                 self._pinned_sessions.pop(lease._pinned_session_id, None)
 
@@ -673,19 +740,12 @@ class _BaseBrokerTransport:
                 self._on_slot_freed(freed_partition)
             return released
 
-        try:
-            parts = lease_id.split(":")
-            if len(parts) == 2:
-                slot_idx = int(parts[0])
-                gen = int(parts[1])
-                released = self._native.release(slot_idx, gen)
-                if released:
-                    freed_partition = self._record_pool_release(slot_idx, gen)
-                    self._on_slot_freed(freed_partition)
-                return released
-        except (ValueError, TypeError):
-            pass
-        return False
+        slot_idx, gen = self._parse_lease_id(lease_id)
+        released = self._native.release(slot_idx, gen)
+        if released:
+            freed_partition = self._record_pool_release(slot_idx, gen)
+            self._on_slot_freed(freed_partition)
+        return released
 
     def _resolve_slot_generation(
         self,
@@ -724,6 +784,7 @@ class _BaseBrokerTransport:
             lease._in_transaction = False
             with self._lock:
                 self._active_leases.pop(lease.lease_id, None)
+                self._tx_routes.pop(lease.lease_id, None)
                 if lease._pinned_session_id is not None:
                     self._pinned_sessions.pop(lease._pinned_session_id, None)
         self._record_pool_quarantine(slot_idx, gen, gen, pool_id=pool_id)
@@ -744,8 +805,10 @@ class _BaseBrokerTransport:
             to_remove = [lid for lid, lease in self._active_leases.items() if lease.worker_id == worker_pid]
             for lid in to_remove:
                 removed = self._active_leases.pop(lid)
+                self._tx_routes.pop(lid, None)
                 removed._quarantined = True
                 removed._released = True
+                removed._in_transaction = False
                 if removed._pinned_session_id is not None:
                     self._pinned_sessions.pop(removed._pinned_session_id, None)
         for item in reclaimed:
@@ -758,6 +821,43 @@ class _BaseBrokerTransport:
             )
         return reclaimed
 
+    @classmethod
+    def _validate_tx_route(
+        cls,
+        dialect_tag: int,
+        engine_pool_id: int | None,
+    ) -> tuple[int, int] | None:
+        if isinstance(dialect_tag, bool) or isinstance(engine_pool_id, bool):
+            raise ValueError("dialect_tag and engine_pool_id must be integers, not bool")
+        if dialect_tag == 0 and engine_pool_id is None:
+            return None
+        if dialect_tag <= 0 or engine_pool_id is None or engine_pool_id < 0:
+            raise ValueError(
+                "routed transaction requires positive dialect_tag and non-negative engine_pool_id together"
+            )
+        return dialect_tag, engine_pool_id
+
+    def _validate_savepoint_request(
+        self,
+        lease: _BaseConnectionLease,
+        name: str,
+        dialect_tag: int,
+        engine_pool_id: int,
+    ) -> tuple[int, int]:
+        if self._SAVEPOINT_NAME_RE.fullmatch(name) is None:
+            raise ValueError(f"invalid savepoint name: {name!r}")
+        route = self._validate_tx_route(dialect_tag, engine_pool_id)
+        if route is None:
+            raise ValueError("savepoint operations require a routed transaction")
+        self._ensure_not_quarantined(lease, "cannot execute savepoint on a quarantined lease")
+        with self._lock:
+            active_route = self._tx_routes.get(lease.lease_id)
+        if not lease.in_transaction or active_route is None:
+            raise ValueError("savepoint operations require an active routed transaction")
+        if active_route != route:
+            raise ValueError("savepoint route does not match active transaction route")
+        return route
+
     def _execute_dbrpc_impl(
         self,
         dialect_tag: int,
@@ -769,32 +869,33 @@ class _BaseBrokerTransport:
         savepoint: str | None = None,
         lease: _BaseConnectionLease | None = None,
         chunk_rows: int = 0,
+        request_id: int | None = None,
     ) -> DBRPCResponse:
+        if isinstance(dialect_tag, bool) or dialect_tag not in self._SUPPORTED_BROKER_DIALECT_TAGS:
+            raise NotSupportedError(f"unsupported broker dialect tag: {dialect_tag}")
         if lease is not None:
             self._ensure_not_quarantined(lease, "cannot execute DBRPC on a quarantined lease")
-        resolved_params = tuple(params.values()) if isinstance(params, dict) else tuple(params)
+        req_id = request_id if request_id is not None else self._next_request_id()
+        if isinstance(params, dict):
+            resolved_params: tuple[Any, ...] | None = None
+            resolved_named_params: dict[str, Any] | None = dict(params) if params else None
+        else:
+            resolved_params = tuple(params) or None
+            resolved_named_params = None
         req = DBRPCRequest(
             version=DBRPC_VERSION,
             op=int(op),
-            request_id=self._next_request_id(),
+            request_id=req_id,
             lease_slot=lease.slot_index if lease is not None else 0,
             lease_generation=lease.generation if lease is not None else 0,
             sql=sql or None,
-            params=resolved_params or None,
+            params=resolved_params,
             savepoint=savepoint,
             chunk_rows=chunk_rows,
+            named_params=resolved_named_params,
         )
         raw = BrokerEngineRegistry.execute(dialect_tag, engine_pool_id, encode_dbrpc_request(req))
-        resp = decode_dbrpc_response(raw)
-        if resp.status != 0:
-            op_name = getattr(op, "name", str(op))
-            detail = (
-                f"{resp.error_class}: {resp.error_message}"
-                if resp.error_message
-                else (resp.error_class or f"status={resp.status}")
-            )
-            raise BrokerAttachError(f"DBRPC {op_name} failed ({detail})")
-        return resp
+        return checked_response(raw, req_id)
 
     def _publish_impl(self, channel: str, payload: bytes, lease_id: str | None = None) -> ChannelMessage:
         """Publish a message to a named shared-memory channel."""
@@ -838,6 +939,7 @@ class _BaseBrokerTransport:
             self._closed = True
             self._active_leases.clear()
             self._pinned_sessions.clear()
+            self._tx_routes.clear()
         self._release_native_handles()
 
     def _release_native_handles(self) -> None:
@@ -965,6 +1067,7 @@ class SyncBrokerTransport(_BaseBrokerTransport):
         partition: int | None = None,
     ) -> SyncConnectionLease:
         """Pin a lease to an explicit transaction and optionally send ``DBRPCOp.BEGIN``."""
+        route = self._validate_tx_route(dialect_tag, engine_pool_id)
         if isinstance(session_or_lease, str):
             lease = self.pin_session(session_or_lease, bind_key=bind_key, partition=partition)
             rebind_session = False
@@ -972,12 +1075,24 @@ class SyncBrokerTransport(_BaseBrokerTransport):
             lease = session_or_lease
             rebind_session = lease._pinned_session_id is not None
         self._ensure_not_quarantined(lease, "cannot begin transaction on a quarantined lease")
-        if rebind_session and lease._pinned_session_id is not None:
-            with self._lock:
+        with self._lock:
+            if lease._released or self._active_leases.get(lease.lease_id) is not lease:
+                raise RuntimeError(f"cannot begin transaction on stale or released lease {lease.lease_id}")
+            if rebind_session and lease._pinned_session_id is not None:
+                existing_pin = self._pinned_sessions.get(lease._pinned_session_id)
+                if existing_pin is not None and existing_pin is not lease:
+                    raise RuntimeError(
+                        f"session {lease._pinned_session_id!r} is already pinned to another active lease"
+                    )
                 self._pinned_sessions[lease._pinned_session_id] = lease
-        if dialect_tag > 0 and engine_pool_id is not None:
-            self._execute_dbrpc_impl(dialect_tag, engine_pool_id, DBRPCOp.BEGIN, lease=lease)
-        lease._in_transaction = True
+        if route is not None:
+            self._execute_dbrpc_impl(route[0], route[1], DBRPCOp.BEGIN, lease=lease)
+        with self._lock:
+            lease._in_transaction = True
+            if route is not None:
+                self._tx_routes[lease.lease_id] = route
+            else:
+                self._tx_routes.pop(lease.lease_id, None)
         return lease
 
     def commit_transaction(
@@ -989,11 +1104,14 @@ class SyncBrokerTransport(_BaseBrokerTransport):
         release: bool = True,
     ) -> bool:
         """Commit an active transaction and optionally release the pinned lease."""
+        route = self._validate_tx_route(dialect_tag, engine_pool_id)
         lease = self._resolve_tx_lease(session_or_lease)
         self._ensure_not_quarantined(lease, "cannot commit transaction on a quarantined lease")
-        if dialect_tag > 0 and engine_pool_id is not None:
-            self._execute_dbrpc_impl(dialect_tag, engine_pool_id, DBRPCOp.COMMIT, lease=lease)
-        lease._in_transaction = False
+        if route is not None:
+            self._execute_dbrpc_impl(route[0], route[1], DBRPCOp.COMMIT, lease=lease)
+        with self._lock:
+            lease._in_transaction = False
+            self._tx_routes.pop(lease.lease_id, None)
         if lease._pinned_session_id is not None:
             self.unpin_session(lease._pinned_session_id)
         if release and not lease.is_released:
@@ -1010,21 +1128,63 @@ class SyncBrokerTransport(_BaseBrokerTransport):
         release: bool = True,
     ) -> bool:
         """Rollback an active transaction, quarantining the lease if rollback fails."""
+        route = self._validate_tx_route(dialect_tag, engine_pool_id)
         lease = self._resolve_tx_lease(session_or_lease)
         self._ensure_not_quarantined(lease, "cannot rollback transaction on a quarantined lease")
-        if dialect_tag > 0 and engine_pool_id is not None:
+        if route is not None:
             try:
-                self._execute_dbrpc_impl(dialect_tag, engine_pool_id, DBRPCOp.ROLLBACK, lease=lease)
+                self._execute_dbrpc_impl(route[0], route[1], DBRPCOp.ROLLBACK, lease=lease)
             except Exception:
                 self.quarantine(lease)
                 raise
-        lease._in_transaction = False
+        with self._lock:
+            lease._in_transaction = False
+            self._tx_routes.pop(lease.lease_id, None)
         if lease._pinned_session_id is not None:
             self.unpin_session(lease._pinned_session_id)
         if release and not lease.is_released:
             lease.release()
             return True
         return False
+
+    def savepoint(
+        self,
+        session_or_lease: SyncConnectionLease | str,
+        name: str,
+        *,
+        dialect_tag: int,
+        engine_pool_id: int,
+    ) -> None:
+        """Create a named savepoint within an active routed transaction."""
+        lease = self._resolve_tx_lease(session_or_lease)
+        route = self._validate_savepoint_request(lease, name, dialect_tag, engine_pool_id)
+        self._execute_dbrpc_impl(route[0], route[1], DBRPCOp.SAVEPOINT, savepoint=name, lease=lease)
+
+    def release_savepoint(
+        self,
+        session_or_lease: SyncConnectionLease | str,
+        name: str,
+        *,
+        dialect_tag: int,
+        engine_pool_id: int,
+    ) -> None:
+        """Release a named savepoint within an active routed transaction."""
+        lease = self._resolve_tx_lease(session_or_lease)
+        route = self._validate_savepoint_request(lease, name, dialect_tag, engine_pool_id)
+        self._execute_dbrpc_impl(route[0], route[1], DBRPCOp.RELEASE_SAVEPOINT, savepoint=name, lease=lease)
+
+    def rollback_to_savepoint(
+        self,
+        session_or_lease: SyncConnectionLease | str,
+        name: str,
+        *,
+        dialect_tag: int,
+        engine_pool_id: int,
+    ) -> None:
+        """Rollback to a named savepoint within an active routed transaction."""
+        lease = self._resolve_tx_lease(session_or_lease)
+        route = self._validate_savepoint_request(lease, name, dialect_tag, engine_pool_id)
+        self._execute_dbrpc_impl(route[0], route[1], DBRPCOp.ROLLBACK_TO_SAVEPOINT, savepoint=name, lease=lease)
 
     def execute_dbrpc(
         self,
@@ -1275,21 +1435,38 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
         partition: int | None = None,
     ) -> AsyncConnectionLease:
         """Pin an async lease to an explicit transaction."""
-        lease = (
-            await self.pin_session(session_or_lease, bind_key=bind_key, partition=partition)
-            if isinstance(session_or_lease, str)
-            else session_or_lease
-        )
+        route = self._validate_tx_route(dialect_tag, engine_pool_id)
+        if isinstance(session_or_lease, str):
+            lease = await self.pin_session(session_or_lease, bind_key=bind_key, partition=partition)
+            rebind_session = False
+        else:
+            lease = session_or_lease
+            rebind_session = lease._pinned_session_id is not None
         self._ensure_not_quarantined(lease, "cannot begin transaction on a quarantined lease")
-        if dialect_tag > 0 and engine_pool_id is not None:
+        with self._lock:
+            if lease._released or self._active_leases.get(lease.lease_id) is not lease:
+                raise RuntimeError(f"cannot begin transaction on stale or released lease {lease.lease_id}")
+            if rebind_session and lease._pinned_session_id is not None:
+                existing_pin = self._pinned_sessions.get(lease._pinned_session_id)
+                if existing_pin is not None and existing_pin is not lease:
+                    raise RuntimeError(
+                        f"session {lease._pinned_session_id!r} is already pinned to another active lease"
+                    )
+                self._pinned_sessions[lease._pinned_session_id] = lease
+        if route is not None:
             await SyncPool.default().submit_async(
                 self._execute_dbrpc_impl,
-                dialect_tag,
-                engine_pool_id,
+                route[0],
+                route[1],
                 DBRPCOp.BEGIN,
                 lease=lease,
             )
-        lease._in_transaction = True
+        with self._lock:
+            lease._in_transaction = True
+            if route is not None:
+                self._tx_routes[lease.lease_id] = route
+            else:
+                self._tx_routes.pop(lease.lease_id, None)
         return lease
 
     async def commit_transaction(
@@ -1301,21 +1478,23 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
         release: bool = True,
     ) -> bool:
         """Commit an active async transaction and optionally release the pinned lease."""
+        route = self._validate_tx_route(dialect_tag, engine_pool_id)
         lease = self._resolve_async_tx_lease(session_or_lease)
         self._ensure_not_quarantined(lease, "cannot commit transaction on a quarantined lease")
-        if dialect_tag > 0 and engine_pool_id is not None:
+        if route is not None:
             await SyncPool.default().submit_async(
                 self._execute_dbrpc_impl,
-                dialect_tag,
-                engine_pool_id,
+                route[0],
+                route[1],
                 DBRPCOp.COMMIT,
                 lease=lease,
             )
-        lease._in_transaction = False
-        if lease._pinned_session_id is not None:
-            with self._lock:
+        with self._lock:
+            lease._in_transaction = False
+            self._tx_routes.pop(lease.lease_id, None)
+            if lease._pinned_session_id is not None:
                 self._pinned_sessions.pop(lease._pinned_session_id, None)
-            lease._pinned_session_id = None
+                lease._pinned_session_id = None
         if release and not lease.is_released:
             await lease.release()
             return True
@@ -1330,29 +1509,91 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
         release: bool = True,
     ) -> bool:
         """Rollback an active async transaction, quarantining the lease if rollback fails."""
+        route = self._validate_tx_route(dialect_tag, engine_pool_id)
         lease = self._resolve_async_tx_lease(session_or_lease)
         self._ensure_not_quarantined(lease, "cannot rollback transaction on a quarantined lease")
-        if dialect_tag > 0 and engine_pool_id is not None:
+        if route is not None:
             try:
                 await SyncPool.default().submit_async(
                     self._execute_dbrpc_impl,
-                    dialect_tag,
-                    engine_pool_id,
+                    route[0],
+                    route[1],
                     DBRPCOp.ROLLBACK,
                     lease=lease,
                 )
             except Exception:
                 await self.quarantine(lease)
                 raise
-        lease._in_transaction = False
-        if lease._pinned_session_id is not None:
-            with self._lock:
+        with self._lock:
+            lease._in_transaction = False
+            self._tx_routes.pop(lease.lease_id, None)
+            if lease._pinned_session_id is not None:
                 self._pinned_sessions.pop(lease._pinned_session_id, None)
-            lease._pinned_session_id = None
+                lease._pinned_session_id = None
         if release and not lease.is_released:
             await lease.release()
             return True
         return False
+
+    async def savepoint(
+        self,
+        session_or_lease: AsyncConnectionLease | str,
+        name: str,
+        *,
+        dialect_tag: int,
+        engine_pool_id: int,
+    ) -> None:
+        """Create a named savepoint within an active routed async transaction."""
+        lease = self._resolve_async_tx_lease(session_or_lease)
+        route = self._validate_savepoint_request(lease, name, dialect_tag, engine_pool_id)
+        await SyncPool.default().submit_async(
+            self._execute_dbrpc_impl,
+            route[0],
+            route[1],
+            DBRPCOp.SAVEPOINT,
+            savepoint=name,
+            lease=lease,
+        )
+
+    async def release_savepoint(
+        self,
+        session_or_lease: AsyncConnectionLease | str,
+        name: str,
+        *,
+        dialect_tag: int,
+        engine_pool_id: int,
+    ) -> None:
+        """Release a named savepoint within an active routed async transaction."""
+        lease = self._resolve_async_tx_lease(session_or_lease)
+        route = self._validate_savepoint_request(lease, name, dialect_tag, engine_pool_id)
+        await SyncPool.default().submit_async(
+            self._execute_dbrpc_impl,
+            route[0],
+            route[1],
+            DBRPCOp.RELEASE_SAVEPOINT,
+            savepoint=name,
+            lease=lease,
+        )
+
+    async def rollback_to_savepoint(
+        self,
+        session_or_lease: AsyncConnectionLease | str,
+        name: str,
+        *,
+        dialect_tag: int,
+        engine_pool_id: int,
+    ) -> None:
+        """Rollback to a named savepoint within an active routed async transaction."""
+        lease = self._resolve_async_tx_lease(session_or_lease)
+        route = self._validate_savepoint_request(lease, name, dialect_tag, engine_pool_id)
+        await SyncPool.default().submit_async(
+            self._execute_dbrpc_impl,
+            route[0],
+            route[1],
+            DBRPCOp.ROLLBACK_TO_SAVEPOINT,
+            savepoint=name,
+            lease=lease,
+        )
 
     async def execute_dbrpc(
         self,
@@ -1424,6 +1665,7 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
             self._closed = True
             self._active_leases.clear()
             self._pinned_sessions.clear()
+            self._tx_routes.clear()
 
         tasks_to_cancel: list[asyncio.Task[None]] = []
         pending_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[bool]]] = []
@@ -1618,7 +1860,7 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
                         to_wake.append((loop, fut))
                         break
 
-            if partition is not None:
+            if partition is not None and not to_wake:
                 for loop, loop_queues in ordered_loops:
                     unpart_queue = loop_queues.get(None)
                     if unpart_queue is not None:
@@ -1627,19 +1869,6 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
                             self._credit_local_wake_locked(unpart_queue, post_release_seq)
                             to_wake.append((loop, fut))
                             break
-
-            if not to_wake:
-                for loop, loop_queues in ordered_loops:
-                    for key, queue in loop_queues.items():
-                        if key == partition or key is None:
-                            continue
-                        fut = self._pop_live_waiter_locked(queue)
-                        if fut is not None:
-                            self._credit_local_wake_locked(queue, post_release_seq)
-                            to_wake.append((loop, fut))
-                            break
-                    if to_wake:
-                        break
 
         for loop, fut in to_wake:
             if loop is running_loop:
