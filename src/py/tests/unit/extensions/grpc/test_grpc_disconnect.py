@@ -1,6 +1,7 @@
 """Unit tests for ASGI pre-yield disconnect cancellation, single receive ownership, and deadline precedence."""
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -9,10 +10,11 @@ import pytest
 
 from vertebra.extensions.grpc import (
     GrpcServiceRegistry,
+    decode_lpm_frames,
     encode_lpm_frame,
     grpc_method,
 )
-from vertebra.utils.serializers import encode_msgpack_bytes
+from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 
 
 class _StreamReq(msgspec.Struct, gc=False):
@@ -280,3 +282,133 @@ async def test_deadline_precedence_over_untriggered_disconnect() -> None:
     }
     await asyncio.wait_for(registry.handle_asgi(scope, receive, send), 2.0)
     assert dict(sent[-1]["headers"])[b"grpc-status"] == b"4"
+
+
+async def test_failing_receive_cancels_stream_promptly_and_logs_error(caplog: pytest.LogCaptureFixture) -> None:
+    """A failing ASGI receive() logs the error, cancels work_task, and exits without deadlocking."""
+    finally_runs = 0
+
+    @grpc_method(service="DiscService", package="vertebra.disc")
+    async def bidi_consume(stream: AsyncIterator[_StreamReq]) -> AsyncIterator[_StreamResp]:
+        nonlocal finally_runs
+        try:
+            async for item in stream:
+                yield _StreamResp(value=item.value)
+        finally:
+            finally_runs += 1
+
+    registry = GrpcServiceRegistry()
+    registry.register(bidi_consume)
+
+    sent: list[dict[str, Any]] = []
+
+    async def failing_receive() -> dict[str, Any]:
+        raise RuntimeError("receive transport boom")
+
+    async def send(event: dict[str, Any]) -> None:
+        sent.append(event)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/vertebra.disc.DiscService/BidiConsume",
+        "headers": [(b"content-type", b"application/grpc+msgpack")],
+    }
+    with caplog.at_level(logging.ERROR, logger="vertebra.extensions.grpc.registry"):
+        await asyncio.wait_for(registry.handle_asgi(scope, failing_receive, send), 2.0)
+
+    assert finally_runs == 1
+    assert sent == []
+    assert any("receive transport boom" in rec.getMessage() or rec.exc_info is not None for rec in caplog.records)
+
+
+async def test_server_speaks_first_bidi_stream_yields_before_client_frame() -> None:
+    """Bidi handlers that yield before reading client frames never deadlock waiting on the first frame."""
+    greeting_seen = asyncio.Event()
+
+    @grpc_method(service="DiscService", package="vertebra.disc")
+    async def greet_then_echo(stream: AsyncIterator[_StreamReq]) -> AsyncIterator[_StreamResp]:
+        yield _StreamResp(value="hello-first")
+        async for item in stream:
+            yield _StreamResp(value=f"echo:{item.value}")
+
+    registry = GrpcServiceRegistry()
+    registry.register(greet_then_echo)
+
+    client_frame = encode_lpm_frame(encode_msgpack_bytes(_StreamReq(value="world")))
+    stage = 0
+    never_disconnect = asyncio.Event()
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        nonlocal stage
+        if stage == 0:
+            await asyncio.wait_for(greeting_seen.wait(), 2.0)
+            stage = 1
+            return {"type": "http.request", "body": client_frame, "more_body": False}
+        await never_disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(event: dict[str, Any]) -> None:
+        sent.append(event)
+        if event["type"] == "http.response.body" and event.get("body"):
+            greeting_seen.set()
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/vertebra.disc.DiscService/GreetThenEcho",
+        "headers": [(b"content-type", b"application/grpc+msgpack")],
+    }
+    await asyncio.wait_for(registry.handle_asgi(scope, receive, send), 2.0)
+
+    assert dict(sent[-1]["headers"])[b"grpc-status"] == b"0"
+    raw = b"".join(e["body"] for e in sent if e["type"] == "http.response.body")
+    decoded = [decode_msgpack(frame, type=_StreamResp).value for frame in decode_lpm_frames(raw)]
+    assert decoded == ["hello-first", "echo:world"]
+
+
+@pytest.mark.parametrize(
+    ("root_path", "path"),
+    [
+        ("/", "/grpc/vertebra.disc.DiscService/Ping"),
+        ("/custom", "/custom/vertebra.disc.DiscService/Ping"),
+    ],
+)
+async def test_root_path_slash_preserves_mount_prefix_fallback(root_path: str, path: str) -> None:
+    """ASGI root_path='/' does not suppress mount_prefix stripping while explicit root_path takes precedence."""
+
+    @grpc_method(service="DiscService", package="vertebra.disc")
+    async def ping(req: _StreamReq) -> _StreamResp:
+        return _StreamResp(value=f"pong:{req.value}")
+
+    registry = GrpcServiceRegistry(mount_prefix="/grpc")
+    registry.register(ping)
+
+    body = encode_lpm_frame(encode_msgpack_bytes(_StreamReq(value="ok")))
+    delivered = False
+    waiter = asyncio.Event()
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await waiter.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(event: dict[str, Any]) -> None:
+        sent.append(event)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "root_path": root_path,
+        "path": path,
+        "headers": [(b"content-type", b"application/grpc+msgpack")],
+    }
+    await registry.handle_asgi(scope, receive, send)
+    assert dict(sent[-1]["headers"])[b"grpc-status"] == b"0"
+    raw = b"".join(e["body"] for e in sent if e["type"] == "http.response.body")
+    assert decode_msgpack(decode_lpm_frames(raw)[0], type=_StreamResp).value == "pong:ok"

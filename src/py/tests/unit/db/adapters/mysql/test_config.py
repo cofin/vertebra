@@ -897,8 +897,9 @@ def test_mysql_effective_ssl_ca_recomputes_across_target_replacements_and_preser
     assert build_mysql_client_kwargs(remote_cfg)["ssl_ca"] == bundle
     assert build_mysql_client_kwargs(remote_cfg, "pre-resolved-token")["ssl_ca"] == bundle
 
+    readonly_attr = "effective_ssl_ca"
     with pytest.raises(AttributeError):
-        remote_cfg.effective_ssl_ca = "/tmp/other.pem"  # type: ignore[misc]
+        setattr(remote_cfg, readonly_attr, "/tmp/other.pem")
 
     loopback_cfg = msgspec.structs.replace(remote_cfg, dsn="mysql://iam_user@127.0.0.1:3306/appdb")
     assert loopback_cfg.ssl_ca is None

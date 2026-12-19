@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import contextlib
 import http.client
 import struct
 import textwrap
@@ -402,6 +403,8 @@ _GRPC_ROUTES_APP_MODULE = textwrap.dedent(
         with _ACTIVE_LOCK:
             _ACTIVE[0] += 1
         try:
+            if message.value == "hold-before-first":
+                await asyncio.sleep(60)
             for index in range(3):
                 yield StringValue(value=f"{message.value}-{index}").SerializeToString()
             if message.value == "hold":
@@ -496,6 +499,34 @@ async def test_native_route_deadline_and_client_cancel(
         await asyncio.sleep(0.05)
     stream.cancel()
     deadline = time.monotonic() + 2.0
+    active = b"1"
+    while time.monotonic() < deadline:
+        active = await asyncio.to_thread(_http, live_grpc_routes_server, "GET", "/streams")
+        if active == b"0":
+            break
+        await asyncio.sleep(0.05)
+    assert active == b"0"
+
+
+async def test_native_route_pre_first_yield_client_cancel(
+    echo_channel: Any, live_grpc_routes_server: LiveServerHandle
+) -> None:
+    """Cancelling a native stream before its first yielded item releases the server handler in both topologies."""
+    from google.protobuf.wrappers_pb2 import StringValue
+
+    _, ticks = _string_value_calls(echo_channel)
+    stream = ticks(StringValue(value="hold-before-first"), timeout=30)
+    reader = asyncio.create_task(anext(aiter(stream)))
+    deadline = time.monotonic() + 2.0
+    while await asyncio.to_thread(_http, live_grpc_routes_server, "GET", "/streams") != b"1":
+        assert time.monotonic() < deadline
+        await asyncio.sleep(0.05)
+
+    stream.cancel()
+    with contextlib.suppress(asyncio.CancelledError, grpc.aio.AioRpcError, StopAsyncIteration):
+        await asyncio.wait_for(reader, 2.0)
+
+    deadline = time.monotonic() + 3.0
     active = b"1"
     while time.monotonic() < deadline:
         active = await asyncio.to_thread(_http, live_grpc_routes_server, "GET", "/streams")

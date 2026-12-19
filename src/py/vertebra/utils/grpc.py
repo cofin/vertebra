@@ -294,13 +294,20 @@ def parse_grpc_metadata(
     return metadata, tuple(items), timeout_seconds
 
 
-def validate_outbound_metadata(name: str, value: str | bytes) -> tuple[str, str | bytes]:
+def validate_outbound_metadata(name: object, value: object) -> tuple[str, str | bytes]:
     """Validate and normalize an outbound gRPC initial or trailing metadata pair.
 
     Raises:
+        TypeError: ``name`` is not ``str`` or ``value`` is neither ``str`` nor ``bytes``.
         ValueError: ``name`` is reserved, pseudo, framing, content, or invalid, or ``value``
             violates ``-bin`` binary or printable-ASCII text rules.
     """
+    if not isinstance(name, str):
+        msg = f"gRPC metadata name must be str, got {type(name).__name__}"
+        raise TypeError(msg)
+    if not isinstance(value, str | bytes):
+        msg = f"gRPC metadata value must be str or bytes, got {type(value).__name__}"
+        raise TypeError(msg)
     key = name.lower()
     if not key:
         msg = "gRPC metadata name must not be empty"

@@ -27,6 +27,13 @@ const BRIDGE_SHARDS: usize = 8;
 const BRIDGE_SHARD_MASK: usize = BRIDGE_SHARDS - 1;
 pub(super) const DEFAULT_BRIDGE_MAX_INFLIGHT: usize = 65_536;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingProbe {
+    Open,
+    Closed,
+    Missing,
+}
+
 /// Sharded O(1) in-flight correlation table for embedded bridge mode.
 pub struct BridgeCorrelation {
     shards: [LayoutCacheLine<Mutex<InFlightRequests>>; BRIDGE_SHARDS],
@@ -156,17 +163,17 @@ impl BridgeCorrelation {
             && frame.body.is_empty()
             && frame.headers_raw.is_empty();
         if is_probe && !self.streams.is_active(frame.request_id) {
-            return if self.probe_pending_open(frame.request_id) {
-                StreamDelivery::Accepted
-            } else {
-                StreamDelivery::Closed
-            };
+            match self.probe_pending_open(frame.request_id) {
+                PendingProbe::Open => return StreamDelivery::Accepted,
+                PendingProbe::Closed => return StreamDelivery::Closed,
+                PendingProbe::Missing => {}
+            }
         }
         self.streams
             .deliver_blocking(frame, |id, response| self.complete(id, response))
     }
 
-    fn probe_pending_open(&self, correlation_id: u64) -> bool {
+    fn probe_pending_open(&self, correlation_id: u64) -> PendingProbe {
         let cid = CorrelationId::from_raw(correlation_id);
         let shard_idx = cid.shard() & BRIDGE_SHARD_MASK;
         let outcome = {
@@ -176,12 +183,12 @@ impl BridgeCorrelation {
             slab.probe_pending(cid)
         };
         match outcome {
-            Some((true, _)) => true,
+            Some((true, _)) => PendingProbe::Open,
             Some((false, _)) => {
                 self.active_requests.0.fetch_sub(1, Ordering::Release);
-                false
+                PendingProbe::Closed
             }
-            None => false,
+            None => PendingProbe::Missing,
         }
     }
 
@@ -886,5 +893,73 @@ pub(super) mod tests {
         ));
         assert_eq!(corr.in_flight(), 0);
         assert_eq!(norm_rx.try_recv().unwrap().status, 204);
+    }
+
+    #[test]
+    fn deliver_stream_frame_probe_distinguishes_open_closed_and_activated_streams() {
+        use vertebra_core::bridge::ResponseStreamFrame;
+        use vertebra_core::ipc::{FLAG_HEADERS_SENT, FLAG_STREAMING};
+
+        let probe_frame = |request_id: u64| ResponseStreamFrame {
+            request_id,
+            status: 200,
+            flags: FLAG_STREAMING,
+            headers_raw: Bytes::new(),
+            body: Bytes::new(),
+        };
+
+        let corr = Arc::new(BridgeCorrelation::with_capacity(64));
+        let (tx_open, mut rx_open) = oneshot::channel();
+        let (tx_closed, rx_closed) = oneshot::channel();
+        let id_open = corr.register_pending(tx_open).expect("register open");
+        let id_closed = corr.register_pending(tx_closed).expect("register closed");
+        assert_eq!(corr.in_flight(), 2);
+
+        assert_eq!(corr.probe_pending_open(id_open), PendingProbe::Open);
+        assert_eq!(
+            corr.deliver_stream_frame(probe_frame(id_open)),
+            StreamDelivery::Accepted
+        );
+        assert_eq!(corr.in_flight(), 2);
+
+        drop(rx_closed);
+        assert_eq!(
+            corr.deliver_stream_frame(probe_frame(id_closed)),
+            StreamDelivery::Closed
+        );
+        assert_eq!(corr.in_flight(), 1);
+        assert_eq!(corr.probe_pending_open(id_closed), PendingProbe::Missing);
+
+        let first = ResponseStreamFrame {
+            request_id: id_open,
+            status: 200,
+            flags: FLAG_STREAMING | FLAG_HEADERS_SENT,
+            headers_raw: Bytes::new(),
+            body: Bytes::from_static(b"hello"),
+        };
+        assert_eq!(corr.deliver_stream_frame(first), StreamDelivery::Accepted);
+        assert_eq!(corr.in_flight(), 0);
+        assert_eq!(corr.probe_pending_open(id_open), PendingProbe::Missing);
+        assert!(corr.stream_registry().is_active(id_open));
+
+        let pending_resp = rx_open.try_recv().expect("streaming response delivered");
+        let stream_rx = pending_resp.stream_rx.expect("active stream receiver");
+        assert_eq!(
+            corr.deliver_stream_frame(probe_frame(id_open)),
+            StreamDelivery::Accepted
+        );
+
+        drop(stream_rx);
+        assert_eq!(
+            corr.deliver_stream_frame(probe_frame(id_open)),
+            StreamDelivery::Closed
+        );
+
+        let unknown_id = CorrelationId::encode(0, 42, 7).raw();
+        assert_eq!(corr.probe_pending_open(unknown_id), PendingProbe::Missing);
+        assert_eq!(
+            corr.deliver_stream_frame(probe_frame(unknown_id)),
+            StreamDelivery::Closed
+        );
     }
 }

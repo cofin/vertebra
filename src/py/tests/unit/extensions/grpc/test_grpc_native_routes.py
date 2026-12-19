@@ -93,6 +93,10 @@ def test_grpc_response_stream_unbounded_none_and_nonpositive_rejection(native_ca
         GrpcResponseStream(503, max_message_bytes=0)
     with pytest.raises(ValueError, match="max_message_bytes"):
         GrpcResponseStream(504, max_message_bytes=-5)
+    with pytest.raises(ValueError, match="max_message_bytes"):
+        GrpcResponseStream(505, max_message_bytes=True)
+    with pytest.raises(ValueError, match="max_message_bytes"):
+        GrpcResponseStream(506, max_message_bytes=False)
 
 
 async def test_native_routes_accept_unbounded_none_request_and_response(native_capture: _NativeSinkCapture) -> None:

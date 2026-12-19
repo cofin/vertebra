@@ -78,10 +78,12 @@ fn validate_pem_blocks(
     text: &str,
     expected_match: impl Fn(&str) -> bool,
     forbidden_match: impl Fn(&str) -> bool,
+    allowed_extra_match: impl Fn(&str) -> bool,
 ) -> bool {
     let mut found_expected = false;
     let mut in_block = false;
     let mut current_label = "";
+    let mut current_is_expected = false;
     let mut body = String::new();
 
     for raw_line in text.lines() {
@@ -90,38 +92,53 @@ fn validate_pem_blocks(
             continue;
         }
         if !in_block {
-            if let Some(rest) = line.strip_prefix("-----BEGIN ")
-                && let Some(label) = rest.strip_suffix("-----")
-                && !label.is_empty()
-            {
+            if let Some(rest) = line.strip_prefix("-----BEGIN ") {
+                let Some(label) = rest.strip_suffix("-----").filter(|label| !label.is_empty())
+                else {
+                    return false;
+                };
                 if forbidden_match(label) {
                     return false;
                 }
                 if expected_match(label) {
                     in_block = true;
                     current_label = label;
+                    current_is_expected = true;
+                    body.clear();
+                } else if allowed_extra_match(label) {
+                    in_block = true;
+                    current_label = label;
+                    current_is_expected = false;
                     body.clear();
                 } else {
                     return false;
                 }
-            } else {
+            } else if line.starts_with("-----END ") {
                 return false;
             }
-        } else if let Some(rest) = line.strip_prefix("-----END ")
-            && let Some(label) = rest.strip_suffix("-----")
-        {
+        } else if line.starts_with("-----BEGIN ") {
+            return false;
+        } else if let Some(rest) = line.strip_prefix("-----END ") {
+            let Some(label) = rest.strip_suffix("-----") else {
+                return false;
+            };
             if label != current_label {
                 return false;
             }
             let Ok(der) = base64::engine::general_purpose::STANDARD.decode(&body) else {
                 return false;
             };
-            if der.len() < 4 || der[0] != 0x30 {
+            if current_is_expected {
+                if der.len() < 4 || der[0] != 0x30 {
+                    return false;
+                }
+                found_expected = true;
+            } else if der.is_empty() || (der[0] != 0x06 && der[0] != 0x30) {
                 return false;
             }
-            found_expected = true;
             in_block = false;
             current_label = "";
+            current_is_expected = false;
             body.clear();
         } else {
             body.push_str(line);
@@ -185,10 +202,12 @@ impl WorkspaceTls {
                     cert_str,
                     |label| label == "CERTIFICATE",
                     |label| label.ends_with("PRIVATE KEY"),
+                    |_| false,
                 ) || !validate_pem_blocks(
                     key_str,
                     |label| label.ends_with("PRIVATE KEY"),
                     |label| label == "CERTIFICATE",
+                    |label| label == "EC PARAMETERS",
                 ) {
                     return Err(DatabricksError::InvalidArgument(
                         INVALID_TLS_IDENTITY_MSG.to_string(),
@@ -911,6 +930,38 @@ ZS/UUuHUIma9r1Enp0/0Qou55w/ywyzyjA==
         assert!(WorkspaceTls::from_options(Some(cert), Some(key), "compatible").is_ok());
         assert!(WorkspaceTls::from_options(Some(cert), Some(key), "strict").is_ok());
 
+        let cert_with_bag = format!(
+            "Bag Attributes\n    friendlyName: client-cert\n    localKeyID: 01 02\nsubject=CN = valkey-client\nissuer=CN = VertebraTestCA\n{TEST_CLIENT_CERT_PEM}\n"
+        );
+        let key_with_ec_params = format!(
+            "Bag Attributes\n    friendlyName: client-key\n-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n{TEST_CLIENT_KEY_PEM}\n"
+        );
+        assert!(
+            WorkspaceTls::from_options(
+                Some(cert_with_bag.as_bytes()),
+                Some(key_with_ec_params.as_bytes()),
+                "compatible",
+            )
+            .is_ok()
+        );
+        assert!(
+            WorkspaceTls::from_options(
+                Some(cert_with_bag.as_bytes()),
+                Some(key_with_ec_params.as_bytes()),
+                "strict",
+            )
+            .is_ok()
+        );
+
+        let ec_params_only =
+            "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n";
+        let cert_with_ec_params = format!("{ec_params_only}{TEST_CLIENT_CERT_PEM}\n");
+        let unterminated_cert = TEST_CLIENT_CERT_PEM
+            .strip_suffix("-----END CERTIFICATE-----")
+            .expect("cert suffix");
+        let cert_plus_key_in_key = format!("{TEST_CLIENT_CERT_PEM}\n{TEST_CLIENT_KEY_PEM}\n");
+        let key_plus_cert_in_cert = format!("{TEST_CLIENT_KEY_PEM}\n{TEST_CLIENT_CERT_PEM}\n");
+
         for (c, k, profile) in [
             (Some(cert), None, "compatible"),
             (None, Some(key), "compatible"),
@@ -918,6 +969,28 @@ ZS/UUuHUIma9r1Enp0/0Qou55w/ywyzyjA==
             (Some(cert), Some(b"   ".as_slice()), "compatible"),
             (Some(key), Some(cert), "compatible"),
             (Some(b"not a pem".as_slice()), Some(key), "compatible"),
+            (Some(cert), Some(ec_params_only.as_bytes()), "compatible"),
+            (
+                Some(cert_with_ec_params.as_bytes()),
+                Some(key),
+                "compatible",
+            ),
+            (Some(unterminated_cert.as_bytes()), Some(key), "compatible"),
+            (
+                Some(cert),
+                Some(cert_plus_key_in_key.as_bytes()),
+                "compatible",
+            ),
+            (
+                Some(key_plus_cert_in_cert.as_bytes()),
+                Some(key),
+                "compatible",
+            ),
+            (
+                Some(b"-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----".as_slice()),
+                Some(key),
+                "compatible",
+            ),
             (
                 Some(b"-----BEGIN CERTIFICATE-----\nbad\n-----END CERTIFICATE-----".as_slice()),
                 Some(b"-----BEGIN PRIVATE KEY-----\nbad\n-----END PRIVATE KEY-----".as_slice()),

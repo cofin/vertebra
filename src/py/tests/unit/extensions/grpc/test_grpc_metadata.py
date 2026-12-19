@@ -268,6 +268,27 @@ def test_outbound_metadata_validation_rejects_invalid_headers_and_values(name: s
         ctx.add_trailing_metadata(name, value)
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        (123, "ok"),
+        (b"x-bytes-key", "ok"),
+        (None, "ok"),
+        ("x-text", 123),
+        ("x-text", None),
+        ("x-data-bin", bytearray(b"\x01")),
+        ("x-data-bin", ["a"]),
+    ],
+)
+def test_outbound_metadata_validation_raises_type_error_for_wrong_runtime_types(name: Any, value: Any) -> None:
+    """Non-str metadata names and values outside str | bytes raise TypeError."""
+    ctx = GrpcContext()
+    with pytest.raises(TypeError):
+        ctx.add_initial_metadata(name, value)
+    with pytest.raises(TypeError):
+        ctx.add_trailing_metadata(name, value)
+
+
 async def test_concurrent_calls_isolate_per_call_metadata_lists() -> None:
     """Concurrent invocations never leak initial or trailing metadata across calls."""
 

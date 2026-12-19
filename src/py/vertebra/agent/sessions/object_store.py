@@ -2,9 +2,6 @@
 
 import asyncio
 import inspect
-import threading
-import types
-import weakref
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING, Any, Final
@@ -24,14 +21,14 @@ from vertebra.agent.sessions._codec import (
 )
 from vertebra.agent.sessions.protocol import ANONYMOUS_OWNER, SessionRevisionConflictError
 from vertebra.typing import PreconditionError, UnsupportedBackendError
+from vertebra.utils._weak_cache import WeakIdentityCache, callable_cache_target
 
 if TYPE_CHECKING:
     from vertebra.storage import AsyncObjectStore
 
 __all__ = ("ObjectStoreSessionStore",)
 
-_CAS_SIG_LOCK: Final[threading.Lock] = threading.Lock()
-_CAS_SIG_CACHE: dict[tuple[int, str], tuple[weakref.ref[Any], bool]] = {}
+_CAS_SIG_CACHE: Final[WeakIdentityCache[str, bool]] = WeakIdentityCache()
 
 
 class ObjectStoreSessionStore:
@@ -299,51 +296,23 @@ class ObjectStoreSessionStore:
         return f"{self.prefix}_scopes/user/{quote(owner, safe='')}.json"
 
 
-def _put_cache_target(put_fn: Any) -> tuple[Any, str]:
-    """Return a weakref-friendly cache target and binding tag for an object-store ``put`` callable."""
-    if isinstance(put_fn, types.MethodType):
-        return put_fn.__func__, "bound"
-    if isinstance(put_fn, types.BuiltinMethodType):
-        owner = put_fn.__self__
-        if owner is not None and not isinstance(owner, types.ModuleType):
-            target = owner if isinstance(owner, type) else type(owner)
-            kind = "builtin_cls" if isinstance(owner, type) else "builtin"
-            return target, f"{kind}:{put_fn.__name__}"
-    return put_fn, "direct"
+def _inspect_put_fn_supports_cas(put_fn: Any) -> bool:
+    """Inspect whether ``put_fn`` exposes ``if_not_exists`` and ``if_match`` parameters."""
+    try:
+        params = inspect.signature(put_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "if_not_exists" in params and "if_match" in params
 
 
 def _put_fn_supports_cas(put_fn: Any) -> bool:
     """Return whether ``put_fn`` exposes ``if_not_exists`` and ``if_match`` parameters, cached by identity."""
-    target, tag = _put_cache_target(put_fn)
-    key = (id(target), tag)
-    with _CAS_SIG_LOCK:
-        entry = _CAS_SIG_CACHE.get(key)
-        if entry is not None and entry[0]() is target:
-            return entry[1]
-
-    try:
-        params = inspect.signature(put_fn).parameters
-    except (TypeError, ValueError):
-        supports_cas = False
-    else:
-        supports_cas = "if_not_exists" in params and "if_match" in params
-
-    entry_box: list[tuple[weakref.ref[Any], bool]] = []
-
-    def _evict(_ref: weakref.ref[Any]) -> None:
-        with _CAS_SIG_LOCK:
-            if entry_box and _CAS_SIG_CACHE.get(key) is entry_box[0]:
-                del _CAS_SIG_CACHE[key]
-
-    try:
-        ref = weakref.ref(target, _evict)
-    except TypeError:
-        return supports_cas
-    entry = (ref, supports_cas)
-    entry_box.append(entry)
-    with _CAS_SIG_LOCK:
-        _CAS_SIG_CACHE[key] = entry
-    return supports_cas
+    target, tag = callable_cache_target(put_fn)
+    return _CAS_SIG_CACHE.get_or_compute(
+        target,
+        tag,
+        lambda: _inspect_put_fn_supports_cas(put_fn),
+    )
 
 
 def _object_store_supports_cas(bucket_store: Any) -> bool:

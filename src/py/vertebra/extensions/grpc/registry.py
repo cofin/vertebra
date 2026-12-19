@@ -5,7 +5,6 @@ import base64
 import collections.abc
 import inspect
 import logging
-from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast, get_args, get_origin, get_type_hints
 
 import msgspec
@@ -208,7 +207,7 @@ class GrpcServiceRegistry:
     ) -> None:
         """Dispatch an inbound ASGI native gRPC or gRPC-Web request with frames and trailers."""
         method = str(scope.get("method", "POST")).upper()
-        fallback_prefix = "" if scope.get("root_path") else self._mount_prefix
+        fallback_prefix = "" if str(scope.get("root_path", "") or "").rstrip("/") else self._mount_prefix
         path = resolve_relative_path(scope, fallback_prefix)
         raw_headers: list[tuple[bytes, bytes]] = list(scope.get("headers", []))
         inbound_ct = self._extract_content_type(raw_headers)
@@ -431,35 +430,48 @@ class GrpcServiceRegistry:
         async def _watch_unary_disconnect() -> None:
             if work_task.done():
                 return
-            message = await receive()
+            try:
+                message = await receive()
+            except Exception:
+                _logger.exception("gRPC ASGI receive failed while watching disconnect")
+                if not work_task.done():
+                    responder.disconnected = True
+                    work_task.cancel()
+                return
             if message.get("type") == "http.disconnect" and not work_task.done():
                 responder.disconnected = True
                 work_task.cancel()
 
         async def _own_stream_receive() -> None:
             assert chunk_queue is not None
-            while True:
+            try:
+                while True:
+                    if work_task.done():
+                        return
+                    message = await receive()
+                    msg_type = message.get("type")
+                    if msg_type == "http.disconnect":
+                        if not work_task.done():
+                            responder.disconnected = True
+                            work_task.cancel()
+                        return
+                    raw_chunk = message.get("body", b"")
+                    chunk_bytes = raw_chunk if isinstance(raw_chunk, bytes) else bytes(raw_chunk)
+                    more_body = bool(message.get("more_body", False))
+                    await chunk_queue.put((chunk_bytes, more_body))
+                    if not more_body:
+                        break
                 if work_task.done():
                     return
                 message = await receive()
-                msg_type = message.get("type")
-                if msg_type == "http.disconnect":
-                    if not work_task.done():
-                        responder.disconnected = True
-                        work_task.cancel()
-                    return
-                raw_chunk = message.get("body", b"")
-                chunk_bytes = raw_chunk if isinstance(raw_chunk, bytes) else bytes(raw_chunk)
-                more_body = bool(message.get("more_body", False))
-                await chunk_queue.put((chunk_bytes, more_body))
-                if not more_body:
-                    break
-            if work_task.done():
-                return
-            message = await receive()
-            if message.get("type") == "http.disconnect" and not work_task.done():
-                responder.disconnected = True
-                work_task.cancel()
+                if message.get("type") == "http.disconnect" and not work_task.done():
+                    responder.disconnected = True
+                    work_task.cancel()
+            except Exception:
+                _logger.exception("gRPC ASGI receive failed during stream dispatch")
+                if not work_task.done():
+                    responder.disconnected = True
+                    work_task.cancel()
 
         receive_task: asyncio.Task[None] = asyncio.create_task(
             _own_stream_receive() if is_input_stream else _watch_unary_disconnect()
@@ -489,7 +501,8 @@ class GrpcServiceRegistry:
                 await responder.finish(GrpcStatus.OK, "")
         finally:
             await _cancel_and_await(receive_task)
-            await _cancel_and_await(work_task)
+            if not work_task.done():
+                await _cancel_and_await(work_task)
 
     async def _run_interceptors(
         self,
@@ -652,13 +665,9 @@ class GrpcServiceRegistry:
                 if not more_body:
                     eof = True
 
-        first_frame = await _next_raw_frame()
-
         async def _iter_requests() -> "AsyncIterator[Any]":
-            if first_frame is not None:
-                yield self._decode_message(first_frame, spec.input_type, codec)
-                while (nxt := await _next_raw_frame()) is not None:
-                    yield self._decode_message(nxt, spec.input_type, codec)
+            while (nxt := await _next_raw_frame()) is not None:
+                yield self._decode_message(nxt, spec.input_type, codec)
 
         req_stream = _iter_requests()
         try:
@@ -1058,8 +1067,15 @@ async def _cancel_and_await(task: asyncio.Task[Any]) -> None:
     """Cancel an owned task if incomplete and await its completion cleanly."""
     if not task.done():
         task.cancel()
-    with suppress(asyncio.CancelledError, Exception):
+    current = asyncio.current_task()
+    cancelling_before = current.cancelling() if current is not None else 0
+    try:
         await task
+    except asyncio.CancelledError:
+        if current is not None and current.cancelling() > cancelling_before:
+            raise
+    except Exception:
+        _logger.exception("gRPC background task raised unexpected exception during cleanup")
 
 
 async def _aclose_once(stream: Any) -> None:

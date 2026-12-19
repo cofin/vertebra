@@ -3,7 +3,7 @@
 import asyncio
 import struct
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any
 
 import msgspec
@@ -14,6 +14,7 @@ from vertebra.extensions.grpc import (
     GrpcPlugin,
     GrpcServiceRegistry,
     GrpcStatus,
+    build_registry_file_descriptors,
     decode_lpm_frames,
     encode_lpm_frame,
     grpc_method,
@@ -40,6 +41,22 @@ class _CatalogReq(msgspec.Struct, gc=False):
 class _CatalogResp(msgspec.Struct, gc=False):
     items: list[_NestedItem]
     ok: bool = True
+
+
+class _TreeNode(msgspec.Struct):
+    label: str
+    parent: "_TreeNode | None" = None
+    children: list["_TreeNode"] = []
+
+
+class _MutualA(msgspec.Struct):
+    name: str
+    other: "_MutualB | None" = None
+
+
+class _MutualB(msgspec.Struct):
+    code: int
+    back: _MutualA | None = None
 
 
 async def _invoke_proto_asgi(
@@ -339,3 +356,68 @@ async def test_reflection_lists_services_builds_valid_descriptors_and_enforces_a
         frames=[health_pb2.HealthCheckRequest(service="").SerializeToString()],
     )
     assert dict(unauth_health[-1]["headers"])[b"grpc-status"] == b"16"
+
+
+async def test_health_watch_stream_captures_status_updates_and_shutdown_during_initial_yield() -> None:
+    """Watch registers its watcher queue before the initial yield so updates and shutdown never race."""
+
+    @grpc_method(service="CatalogService", package="vertebra.catalog")
+    async def search(req: _CatalogReq) -> _CatalogResp:
+        _ = req
+        return _CatalogResp(items=[])
+
+    plugin = GrpcPlugin(handlers=[search], health=True)
+    health = plugin.health_service
+    assert health is not None
+
+    req = health_pb2.HealthCheckRequest(service="vertebra.catalog.CatalogService")
+    stream = health.watch_stream(req)
+    assert isinstance(stream, AsyncGenerator)
+    first = await anext(stream)
+    assert first.status == health_pb2.HealthCheckResponse.SERVING
+    assert health.active_watchers == 1
+
+    health.set_status("vertebra.catalog.CatalogService", health_pb2.HealthCheckResponse.NOT_SERVING)
+    second = await anext(stream)
+    assert second.status == health_pb2.HealthCheckResponse.NOT_SERVING
+    await stream.aclose()
+    assert health.active_watchers == 0
+
+    health.set_status("vertebra.catalog.CatalogService", health_pb2.HealthCheckResponse.SERVING)
+    shutdown_stream = health.watch_stream(req)
+    initial = await anext(shutdown_stream)
+    assert initial.status == health_pb2.HealthCheckResponse.SERVING
+    assert health.active_watchers == 1
+
+    health.shutdown()
+    transition = await anext(shutdown_stream)
+    assert transition.status == health_pb2.HealthCheckResponse.NOT_SERVING
+    with pytest.raises(StopAsyncIteration):
+        await anext(shutdown_stream)
+    assert health.active_watchers == 0
+
+
+def test_reflection_descriptors_handle_self_referential_and_mutually_recursive_structs() -> None:
+    """Synthetic FileDescriptorProto generation terminates and validates on recursive msgspec.Structs."""
+
+    @grpc_method(service="TreeService", package="vertebra.tree")
+    async def inspect_tree(req: _TreeNode) -> _MutualA:
+        return _MutualA(name=req.label)
+
+    registry = GrpcServiceRegistry()
+    registry.register(inspect_tree)
+
+    files = build_registry_file_descriptors(registry)
+    assert "vertebra/tree.proto" in files
+
+    pool = descriptor_pool.DescriptorPool()
+    pool.AddSerializedFile(files["vertebra/tree.proto"])
+
+    tree_desc = pool.FindMessageTypeByName("vertebra.tree._TreeNode")
+    assert tree_desc.fields_by_name["parent"].message_type.full_name == "vertebra.tree._TreeNode"
+    assert tree_desc.fields_by_name["children"].message_type.full_name == "vertebra.tree._TreeNode"
+
+    a_desc = pool.FindMessageTypeByName("vertebra.tree._MutualA")
+    b_desc = pool.FindMessageTypeByName("vertebra.tree._MutualB")
+    assert a_desc.fields_by_name["other"].message_type.full_name == "vertebra.tree._MutualB"
+    assert b_desc.fields_by_name["back"].message_type.full_name == "vertebra.tree._MutualA"

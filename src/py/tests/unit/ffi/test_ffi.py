@@ -692,6 +692,30 @@ def test_grpc_response_stream_closed_after_sink_reports_close(stream_capture: St
     assert unbounded.finished
     with pytest.raises(ValueError, match="max_message_bytes"):
         GrpcResponseStream(17, max_message_bytes=0)
+    with pytest.raises(ValueError, match="max_message_bytes"):
+        GrpcResponseStream(18, max_message_bytes=True)
+    with pytest.raises(ValueError, match="max_message_bytes"):
+        GrpcResponseStream(19, max_message_bytes=False)
+
+
+def test_grpc_response_stream_closed_returns_false_when_finished_during_probe(
+    stream_capture: StreamCapture,
+) -> None:
+    """Concurrent ``finish`` during a ``closed`` probe reports ``False`` rather than peer-closed."""
+    stream = GrpcResponseStream(20)
+    recorded = stream_capture.frames
+
+    def finish_on_probe(req_id: int, status: int, flags: int, headers: list[tuple[bytes, bytes]], body: bytes) -> bool:
+        recorded.append((req_id, status, flags, dict(headers), body))
+        if flags == STREAM_FLAG_STREAMING and not headers and not body:
+            stream.finish(0)
+            return False
+        return True
+
+    _set_stream_sink(finish_on_probe)
+    assert not stream.closed
+    assert stream.finished
+    assert not stream.closed
 
 
 @pytest.mark.parametrize(

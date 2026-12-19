@@ -7,10 +7,7 @@ import inspect
 import itertools
 import logging
 import signal
-import threading
 import time
-import types
-import weakref
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
@@ -19,6 +16,7 @@ import msgspec
 from vertebra.framework.queues.base import QUEUE_SERVICE_STATE_KEY
 from vertebra.telemetry.otel import SpanData, SpanExporter, TraceContext
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils._weak_cache import WeakIdentityCache, callable_cache_target
 from vertebra.utils.lifecycle import LameDuckController
 from vertebra.utils.module_loader import ensure_module
 
@@ -58,8 +56,7 @@ __all__ = (
 type _HeartbeatCallMode = Literal["task_ids", "envelope_with_worker", "envelope"]
 
 _HELD_LANE_KEY: contextvars.ContextVar[str | None] = contextvars.ContextVar("vertebra_held_lane_key", default=None)
-_HEARTBEAT_SIG_LOCK: Final[threading.Lock] = threading.Lock()
-_HEARTBEAT_SIG_CACHE: dict[tuple[int, str], tuple[weakref.ref[Any], _HeartbeatCallMode]] = {}
+_HEARTBEAT_SIG_CACHE: Final[WeakIdentityCache[str, _HeartbeatCallMode]] = WeakIdentityCache()
 
 log = logging.getLogger(__name__)
 
@@ -927,56 +924,28 @@ parse_lane_concurrency = WorkerRunner.parse_lane_concurrency
 run_oneshot = WorkerRunner.run_oneshot
 
 
-def _heartbeat_cache_target(heartbeat_fn: "Callable[..., Any]") -> tuple[Any, str]:
-    """Return a weakref-friendly cache target and binding tag for a heartbeat callable."""
-    if isinstance(heartbeat_fn, types.MethodType):
-        return heartbeat_fn.__func__, "bound"
-    if isinstance(heartbeat_fn, types.BuiltinMethodType):
-        owner = heartbeat_fn.__self__
-        if owner is not None and not isinstance(owner, types.ModuleType):
-            target = owner if isinstance(owner, type) else type(owner)
-            kind = "builtin_cls" if isinstance(owner, type) else "builtin"
-            return target, f"{kind}:{heartbeat_fn.__name__}"
-    return heartbeat_fn, "direct"
+def _inspect_heartbeat_mode(heartbeat_fn: "Callable[..., Any]") -> _HeartbeatCallMode:
+    """Inspect a backend heartbeat callable's calling convention."""
+    try:
+        sig = inspect.signature(heartbeat_fn)
+    except (TypeError, ValueError):
+        return "envelope"
+    params = list(sig.parameters.values())
+    if params and params[0].name == "task_ids":
+        return "task_ids"
+    if params and params[0].name == "envelope_or_ids" and "worker_id" in sig.parameters:
+        return "envelope_with_worker"
+    return "envelope"
 
 
 def _resolve_heartbeat_mode(heartbeat_fn: "Callable[..., Any]") -> _HeartbeatCallMode:
     """Resolve and weakref-cache a backend heartbeat callable's calling convention."""
-    target, tag = _heartbeat_cache_target(heartbeat_fn)
-    key = (id(target), tag)
-    with _HEARTBEAT_SIG_LOCK:
-        entry = _HEARTBEAT_SIG_CACHE.get(key)
-        if entry is not None and entry[0]() is target:
-            return entry[1]
-
-    mode: _HeartbeatCallMode = "envelope"
-    try:
-        sig = inspect.signature(heartbeat_fn)
-    except (TypeError, ValueError):
-        pass
-    else:
-        params = list(sig.parameters.values())
-        if params and params[0].name == "task_ids":
-            mode = "task_ids"
-        elif params and params[0].name == "envelope_or_ids" and "worker_id" in sig.parameters:
-            mode = "envelope_with_worker"
-
-    entry_box: list[tuple[weakref.ref[Any], _HeartbeatCallMode]] = []
-
-    def _evict(_ref: weakref.ref[Any]) -> None:
-        with _HEARTBEAT_SIG_LOCK:
-            if entry_box and _HEARTBEAT_SIG_CACHE.get(key) is entry_box[0]:
-                del _HEARTBEAT_SIG_CACHE[key]
-
-    try:
-        ref = weakref.ref(target, _evict)
-    except TypeError:
-        return mode
-    entry = (ref, mode)
-    entry_box.append(entry)
-    with _HEARTBEAT_SIG_LOCK:
-        _HEARTBEAT_SIG_CACHE[key] = entry
-    return mode
+    target, tag = callable_cache_target(heartbeat_fn)
+    return _HEARTBEAT_SIG_CACHE.get_or_compute(
+        target,
+        tag,
+        lambda: _inspect_heartbeat_mode(heartbeat_fn),
+    )
 
 
 def _invoke_backend_heartbeat(

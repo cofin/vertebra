@@ -1923,17 +1923,6 @@ impl OracleWorkerHandle {
         }
     }
 
-    /// Stage empty-string resets for all 4 session attributes (`client_identifier`, `module`, `action`, `ecid`)
-    /// so pooled sessions flush explicit clears on the next statement.
-    pub fn clear_session_attrs(&self) {
-        self.stage_session_attrs(
-            Some(String::new()),
-            Some(String::new()),
-            Some(String::new()),
-            Some(String::new()),
-        );
-    }
-
     /// Return a snapshot of any staged `OracleSessionAttrs` awaiting flush.
     #[must_use]
     pub fn pending_session_attrs(&self) -> Option<OracleSessionAttrs> {
@@ -3011,10 +3000,23 @@ mod tests {
         assert_eq!(cleared.ecid.as_deref(), Some(""));
 
         worker.stage_session_attrs(Some("tenant-77".to_owned()), None, None, None);
-        worker.clear_session_attrs();
+        let partial = worker
+            .pending_session_attrs()
+            .expect("partial update must preserve previously staged empty clears");
+        assert_eq!(partial.client_identifier.as_deref(), Some("tenant-77"));
+        assert_eq!(partial.module.as_deref(), Some(""));
+        assert_eq!(partial.action.as_deref(), Some(""));
+        assert_eq!(partial.ecid.as_deref(), Some(""));
+
+        worker.stage_session_attrs(
+            Some(String::new()),
+            Some(String::new()),
+            Some(String::new()),
+            Some(String::new()),
+        );
         let cleared_all = worker
             .pending_session_attrs()
-            .expect("clear_session_attrs must stage empty resets");
+            .expect("stage_session_attrs with empty strings must stage explicit resets");
         assert_eq!(cleared_all.client_identifier.as_deref(), Some(""));
         assert_eq!(cleared_all.module.as_deref(), Some(""));
         assert_eq!(cleared_all.action.as_deref(), Some(""));

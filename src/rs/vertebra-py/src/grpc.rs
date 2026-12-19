@@ -10,6 +10,7 @@ use base64::engine::general_purpose::STANDARD_NO_PAD;
 use pyo3::exceptions::{PyConnectionResetError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
+use pyo3::types::PyBool;
 use vertebra_core::bridge::StreamDelivery;
 use vertebra_core::grpc::{
     DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcStatus, encode_grpc_frame, parse_grpc_timeout,
@@ -37,6 +38,30 @@ const TRAILER_FLAGS: u16 = FLAG_STREAMING | FLAG_TRAILERS | FLAG_FINAL;
 /// `max_message_bytes` default as `4_194_304`; this assert fails the build if the core default
 /// drifts from that literal (and from the matching `_vertebra.pyi` default).
 const _: () = assert!(DEFAULT_MAX_GRPC_MESSAGE_SIZE == 4_194_304);
+
+const MAX_MESSAGE_BYTES_ERR: &str = "max_message_bytes must be a positive integer or None";
+
+#[derive(Clone, Copy)]
+struct MaxMessageBytesArg(Option<usize>);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for MaxMessageBytesArg {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if ob.is_none() {
+            return Ok(Self(None));
+        }
+        if ob.is_instance_of::<PyBool>() {
+            return Err(PyValueError::new_err(MAX_MESSAGE_BYTES_ERR));
+        }
+        let limit: isize = ob.extract()?;
+        if limit > 0 {
+            Ok(Self(Some(limit as usize)))
+        } else {
+            Err(PyValueError::new_err(MAX_MESSAGE_BYTES_ERR))
+        }
+    }
+}
 
 /// Encode `grpc-status`, `grpc-message`, and `grpc-status-details-bin` as compact headers.
 fn encode_trailers(status: GrpcStatus, message: &str, details: Option<&[u8]>) -> Vec<u8> {
@@ -218,21 +243,12 @@ impl GrpcResponseStream {
 #[pymethods]
 impl GrpcResponseStream {
     #[new]
-    #[pyo3(signature = (request_id, content_type="application/grpc+proto", max_message_bytes=Some(4_194_304)))]
+    #[pyo3(signature = (request_id, content_type="application/grpc+proto", max_message_bytes=MaxMessageBytesArg(Some(4_194_304))))]
     fn new(
         request_id: u64,
         content_type: &str,
-        max_message_bytes: Option<isize>,
+        max_message_bytes: MaxMessageBytesArg,
     ) -> PyResult<Self> {
-        let max_message_bytes = match max_message_bytes {
-            None => None,
-            Some(limit) if limit > 0 => Some(limit as usize),
-            Some(_) => {
-                return Err(PyValueError::new_err(
-                    "max_message_bytes must be a positive integer or None",
-                ));
-            }
-        };
         let mut content_type_header = Vec::with_capacity(16 + content_type.len());
         push_compact_pair(
             &mut content_type_header,
@@ -243,7 +259,7 @@ impl GrpcResponseStream {
         Ok(Self {
             request_id,
             content_type_header,
-            max_message_bytes,
+            max_message_bytes: max_message_bytes.0,
             state: AtomicU8::new(STATE_OPEN),
             messages_sent: AtomicU64::new(0),
             first_submit: Mutex::new(()),
@@ -370,24 +386,25 @@ impl GrpcResponseStream {
                 } else {
                     py.detach(|| closed_streams::stream_closed(request_id))
                 };
-                if closed {
-                    let mut current = state;
-                    while matches!(current, STATE_OPEN | STATE_HEADERS_SENT) {
-                        match self.state.compare_exchange(
-                            current,
-                            STATE_PEER_CLOSED,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        ) {
-                            Ok(_) => {
-                                closed_streams::forget_stream(request_id);
-                                break;
-                            }
-                            Err(next) => current = next,
+                if !closed {
+                    return false;
+                }
+                let mut current = state;
+                while matches!(current, STATE_OPEN | STATE_HEADERS_SENT) {
+                    match self.state.compare_exchange(
+                        current,
+                        STATE_PEER_CLOSED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            closed_streams::forget_stream(request_id);
+                            return true;
                         }
+                        Err(next) => current = next,
                     }
                 }
-                closed
+                current == STATE_PEER_CLOSED
             }
             _ => false,
         }
@@ -444,17 +461,41 @@ mod tests {
     }
 
     #[test]
-    fn max_message_bytes_allows_none_and_rejects_nonpositive() {
-        let unbounded = GrpcResponseStream::new(100, "application/grpc+proto", None)
-            .expect("None disables max_message_bytes");
-        assert!(unbounded.check_sendable(8 * 1024 * 1024).is_ok());
+    fn max_message_bytes_allows_none_and_rejects_nonpositive_and_bool() {
+        Python::initialize();
+        Python::attach(|py| {
+            let none_arg: MaxMessageBytesArg = py.None().bind(py).extract().expect("None allowed");
+            let unbounded = GrpcResponseStream::new(100, "application/grpc+proto", none_arg)
+                .expect("None disables max_message_bytes");
+            assert!(unbounded.check_sendable(8 * 1024 * 1024).is_ok());
 
-        let bounded = GrpcResponseStream::new(101, "application/grpc+proto", Some(8))
-            .expect("positive cap accepted");
-        assert!(bounded.check_sendable(8).is_ok());
-        assert!(bounded.check_sendable(9).is_err());
+            let bounded_arg: MaxMessageBytesArg = 8_isize
+                .into_pyobject(py)
+                .unwrap()
+                .extract()
+                .expect("positive cap accepted");
+            let bounded = GrpcResponseStream::new(101, "application/grpc+proto", bounded_arg)
+                .expect("positive cap accepted");
+            assert!(bounded.check_sendable(8).is_ok());
+            assert!(bounded.check_sendable(9).is_err());
 
-        assert!(GrpcResponseStream::new(102, "application/grpc+proto", Some(0)).is_err());
-        assert!(GrpcResponseStream::new(103, "application/grpc+proto", Some(-1)).is_err());
+            for bad_int in [0_isize, -1_isize] {
+                let obj = bad_int.into_pyobject(py).unwrap();
+                let err = obj
+                    .extract::<MaxMessageBytesArg>()
+                    .err()
+                    .expect("nonpositive must fail");
+                assert!(err.is_instance_of::<PyValueError>(py));
+            }
+
+            for bad_bool in [true, false] {
+                let obj = PyBool::new(py, bad_bool);
+                let err = obj
+                    .extract::<MaxMessageBytesArg>()
+                    .err()
+                    .expect("bool must fail");
+                assert!(err.is_instance_of::<PyValueError>(py));
+            }
+        });
     }
 }

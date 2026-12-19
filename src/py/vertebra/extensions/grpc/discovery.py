@@ -86,13 +86,14 @@ class GrpcHealthService:
         """Yield initial health status and subsequent updates until shutdown or client cancellation."""
         service = str(req.service)
         initial = self.watch_initial_status(service)
-        yield self._health_pb2.HealthCheckResponse(status=initial)
         if self._shutting_down:
+            yield self._health_pb2.HealthCheckResponse(status=initial)
             return
         queue: asyncio.Queue[int | None] = asyncio.Queue()
         entry = (service, queue)
         self._watchers.add(entry)
         try:
+            yield self._health_pb2.HealthCheckResponse(status=initial)
             while True:
                 next_status = await queue.get()
                 if next_status is None:
@@ -511,9 +512,9 @@ def _collect_struct_tree(struct_cls: Any, seen: dict[str, type[Any]]) -> None:
     info = msgspec.inspect.type_info(struct_cls)
     if not isinstance(info, msgspec.inspect.StructType):
         return
+    seen[struct_cls.__name__] = struct_cls
     for fld in info.fields:
         _discover_nested_structs(fld.type, seen)
-    seen[struct_cls.__name__] = struct_cls
 
 
 def _discover_nested_structs(type_info: msgspec.inspect.Type, seen: dict[str, type[Any]]) -> None:

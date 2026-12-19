@@ -29,6 +29,7 @@ from vertebra.framework.exceptions import (
 )
 from vertebra.framework.params.markers import ParamValidationError, _parse_msgspec_error
 from vertebra.telemetry.otel import TraceContext
+from vertebra.utils._weak_cache import WeakIdentityCache
 from vertebra.utils.concurrency import run_async
 from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with_encoders
 
@@ -58,9 +59,8 @@ log = logging.getLogger("vertebra.server.exceptions")
 _LOG_TRACEBACK_ATTR: Final[str] = "__vertebra_log_traceback__"
 _NOTIFIED_LOCK: Final[threading.Lock] = threading.Lock()
 _NOTIFIED_EXCEPTIONS: weakref.WeakSet[BaseException] = weakref.WeakSet()
-_COERCER_CACHE_LOCK: Final[threading.Lock] = threading.Lock()
-_PREPARED_COERCERS: dict[tuple[int, bool], tuple[weakref.ref[Any], bool]] = {}
-_DIRECT_COERCER_CACHE: dict[tuple[int, bool], tuple[weakref.ref[Any], bool]] = {}
+_PREPARED_COERCERS: Final[WeakIdentityCache[bool, bool]] = WeakIdentityCache()
+_DIRECT_COERCER_CACHE: Final[WeakIdentityCache[bool, bool]] = WeakIdentityCache()
 _IN_EXCEPTION_DISPATCH: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_vertebra_in_exception_dispatch",
     default=False,
@@ -524,8 +524,7 @@ def prepare_response_coercer[F: Callable[..., Any]](callback: F) -> F:
         return cast("F", callback)
     passes_status = _inspect_prepared_coercer(callback)
     target, is_bound = _coercer_cache_target(callback)
-    key = (id(target), is_bound)
-    if _store_weak_bool(_PREPARED_COERCERS, _COERCER_CACHE_LOCK, key, target, passes_status):
+    if _PREPARED_COERCERS.set(target, is_bound, passes_status):
         return callback
     return cast("F", _PreparedResponseCoercer(callback, passes_status))
 
@@ -776,32 +775,6 @@ def _coercer_cache_target(callback: Callable[..., Any]) -> tuple[Any, bool]:
     return callback, False
 
 
-def _store_weak_bool(
-    cache: dict[tuple[int, bool], tuple[weakref.ref[Any], bool]],
-    lock: threading.Lock,
-    key: tuple[int, bool],
-    target: Any,
-    value: bool,
-) -> bool:
-    """Store a weakref-evicted boolean by object identity under ``lock``, returning False if uncachable."""
-    entry_box: list[tuple[weakref.ref[Any], bool]] = []
-
-    def _evict(_ref: weakref.ref[Any]) -> None:
-        with lock:
-            if entry_box and cache.get(key) is entry_box[0]:
-                del cache[key]
-
-    try:
-        ref = weakref.ref(target, _evict)
-    except TypeError:
-        return False
-    entry = (ref, value)
-    entry_box.append(entry)
-    with lock:
-        cache[key] = entry
-    return True
-
-
 def _inspect_prepared_coercer(callback: Any) -> bool:
     """Validate a prepared coercer's signature and return whether it accepts ``status_code``."""
     if not callable(callback):
@@ -840,12 +813,7 @@ def _lookup_prepared_coercer(callback: Callable[..., Any]) -> bool | None:
     if isinstance(callback, _PreparedResponseCoercer):
         return callback.passes_status
     target, is_bound = _coercer_cache_target(callback)
-    key = (id(target), is_bound)
-    with _COERCER_CACHE_LOCK:
-        entry = _PREPARED_COERCERS.get(key)
-        if entry is not None and entry[0]() is target:
-            return entry[1]
-    return None
+    return _PREPARED_COERCERS.get(target, is_bound)
 
 
 def _lookup_prepared_partial(callback: functools.partial[Any]) -> bool | None:
@@ -878,15 +846,11 @@ def _resolve_coercer_passes_status(coerce_response: Callable[..., Any]) -> bool:
             return prepared
 
     target, is_bound = _coercer_cache_target(coerce_response)
-    key = (id(target), is_bound)
-    with _COERCER_CACHE_LOCK:
-        entry = _DIRECT_COERCER_CACHE.get(key)
-        if entry is not None and entry[0]() is target:
-            return entry[1]
-
-    passes_status = _inspect_direct_coercer(coerce_response)
-    _store_weak_bool(_DIRECT_COERCER_CACHE, _COERCER_CACHE_LOCK, key, target, passes_status)
-    return passes_status
+    return _DIRECT_COERCER_CACHE.get_or_compute(
+        target,
+        is_bound,
+        lambda: _inspect_direct_coercer(coerce_response),
+    )
 
 
 def _coerce_with_callback(

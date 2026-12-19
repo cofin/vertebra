@@ -459,28 +459,28 @@ async def test_grpc_content_type_alignment_and_unimplemented_proto_on_msgpack() 
 
 
 @pytest.mark.parametrize(
-    ("method_path", "oversized_body", "expect_handler_called"),
+    ("method_path", "oversized_body", "expected_items"),
     [
         (
             "/vertebra.echo.EchoService/StreamClient",
             encode_lpm_frame(encode_msgpack_bytes(EchoRequest(message="x" * 200, count=1))),
-            False,
+            [],
         ),
         (
             "/vertebra.echo.EchoService/StreamBidi",
             encode_lpm_frame(encode_msgpack_bytes(EchoRequest(message="x" * 200, count=1))),
-            False,
+            [],
         ),
         (
             "/vertebra.echo.EchoService/StreamClient",
             struct.pack(">BI", 0, 10_000_000) + b"tiny",
-            False,
+            [],
         ),
         (
             "/vertebra.echo.EchoService/StreamBidi",
             encode_lpm_frame(encode_msgpack_bytes(EchoRequest(message="ok", count=1)))
             + encode_lpm_frame(encode_msgpack_bytes(EchoRequest(message="x" * 200, count=1))),
-            True,
+            ["ok"],
         ),
     ],
     ids=["client-oversized", "bidi-oversized", "client-declared-huge-header", "bidi-second-frame-oversized"],
@@ -488,25 +488,23 @@ async def test_grpc_content_type_alignment_and_unimplemented_proto_on_msgpack() 
 async def test_grpc_streaming_frame_size_cap_returns_resource_exhausted(
     method_path: str,
     oversized_body: bytes,
-    expect_handler_called: bool,
+    expected_items: list[str],
 ) -> None:
-    """Verify streaming LPM frames exceeding max_message_bytes reject with grpc-status 8."""
-    invoked = False
+    """Verify streaming LPM frames exceeding max_message_bytes reject with grpc-status 8 without yielding oversized items."""
+    seen_items: list[str] = []
 
     @grpc_method(service="EchoService", package="vertebra.echo")
     async def stream_client(stream: AsyncIterator[EchoRequest]) -> EchoResponse:
-        nonlocal invoked
-        invoked = True
         total = 0
         async for item in stream:
+            seen_items.append(item.message)
             total += item.count
         return EchoResponse(reply="ok", sequence=total)
 
     @grpc_method(service="EchoService", package="vertebra.echo")
     async def stream_bidi(stream: AsyncIterator[EchoRequest]) -> AsyncIterator[EchoResponse]:
-        nonlocal invoked
-        invoked = True
         async for item in stream:
+            seen_items.append(item.message)
             yield EchoResponse(reply=item.message, sequence=item.count)
 
     registry = GrpcServiceRegistry(max_message_bytes=128)
@@ -520,7 +518,7 @@ async def test_grpc_streaming_frame_size_cap_returns_resource_exhausted(
         content_type=b"application/grpc+msgpack",
     )
     assert dict(events[-1]["headers"])[b"grpc-status"] == b"8"
-    assert invoked is expect_handler_called
+    assert seen_items == expected_items
 
 
 @pytest.mark.parametrize(
