@@ -167,7 +167,6 @@ def test_sync_oracle_client_fail_loud_connect_local_state_and_post_close() -> No
         client.execute("SELECT 1 FROM DUAL")
 
 
-@pytest.mark.anyio
 async def test_async_oracle_client_drainer_fail_loud_connect_and_lifecycle() -> None:
     """Verify AsyncOracleClient completion drainer, fail-loud connect(), and post-close checks."""
     closed_port = _reserve_closed_local_port()
@@ -211,7 +210,6 @@ async def test_async_oracle_client_drainer_fail_loud_connect_and_lifecycle() -> 
         await client.execute("SELECT 1 FROM DUAL")
 
 
-@pytest.mark.anyio
 async def test_oracle_execute_many_batches_and_empty_short_circuit() -> None:
     """Verify execute_many dispatches a single batch call and short-circuits empty inputs."""
     batch = [(1, "a"), (2, "b"), (3, "c")]
@@ -235,7 +233,6 @@ async def test_oracle_execute_many_batches_and_empty_short_circuit() -> None:
     await async_driver.close()
 
 
-@pytest.mark.anyio
 async def test_oracle_lowercase_column_names_toggle() -> None:
     """Verify enable_lowercase_column_names=True (default) vs False across description, dicts, and structs."""
     query = "SELECT 1 AS EMPLOYEE_ID, 'Ada' AS FIRST_NAME FROM DUAL"
@@ -282,7 +279,6 @@ async def test_oracle_lowercase_column_names_toggle() -> None:
     await async_upper.close()
 
 
-@pytest.mark.anyio
 async def test_oracle_arrow59_inline_and_shm_escalation() -> None:
     """Verify inline vs VTBARROW SHM escalation across SyncOracleDriver and AsyncOracleDriver."""
     query = "SELECT LEVEL AS ID, 'item_' AS NAME FROM DUAL CONNECT BY LEVEL <= 5"
@@ -323,7 +319,6 @@ async def test_oracle_arrow59_inline_and_shm_escalation() -> None:
     await async_driver.close()
 
 
-@pytest.mark.anyio
 async def test_oracle_stream_arrow_batches_sync_and_async() -> None:
     """Verify stream_arrow_batches yields chunked ArrowCursor batches with matching IPC streams."""
     query = "SELECT LEVEL AS ID, 'item' AS NAME FROM DUAL CONNECT BY LEVEL <= 5"
@@ -353,7 +348,6 @@ async def test_oracle_stream_arrow_batches_sync_and_async() -> None:
     await async_driver.close()
 
 
-@pytest.mark.anyio
 async def test_oracle_load_from_arrow_direct_path_and_identifier_validation() -> None:
     """Verify load_from_arrow APPEND_VALUES hint precedence, empty short-circuit, and identifier validation."""
     table = pa.Table.from_pydict({"id": [1, 2], "name": ["a", "b"]})
@@ -431,7 +425,6 @@ def test_oracle_pool_zero_io_init_and_bounds_validation(bad_kwargs: dict[str, An
         _oracle.AsyncOraclePool(host="nonexistent.invalid", **bad_kwargs)
 
 
-@pytest.mark.anyio
 async def test_native_oracle_pool_fail_loud_connect_rolls_back_opening_slot() -> None:
     """Verify native `_oracle` pools raise ConnectionFailure on dead ports and release reserved opening slots."""
     closed_port = _reserve_closed_local_port()
@@ -474,7 +467,6 @@ async def test_native_oracle_pool_fail_loud_connect_rolls_back_opening_slot() ->
     await apool.close()
 
 
-@pytest.mark.anyio
 async def test_oracle_pool_acquire_release_exhaustion_rollback_and_evict() -> None:
     """Verify Python pool facades propagate PoolExhaustedError (53300), rollback dirty leases, and evict."""
     pool = SyncOraclePool(native_pool=_StubSyncOraclePool(min_size=0, max_size=1))
@@ -524,7 +516,6 @@ async def test_oracle_pool_acquire_release_exhaustion_rollback_and_evict() -> No
     await apool.close()
 
 
-@pytest.mark.anyio
 async def test_oracle_drcp_purity_validation_and_tag_matching() -> None:
     """Verify DRCP cclass, purity (SELF vs NEW), and connection_tag matching on pool checkout."""
     pool = SyncOraclePool(native_pool=_StubSyncOraclePool(min_size=0, max_size=2, cclass="VTB_POOL", purity="SELF"))
@@ -582,7 +573,6 @@ def test_oracle_native_set_session_attrs_coalescing_and_ttc_frame_encoding() -> 
     assert frame.startswith(b"\x11\x6e\x03")
 
 
-@pytest.mark.anyio
 async def test_python_oracle_pool_lease_and_driver_piggyback() -> None:
     """Verify SyncOraclePool and AsyncOraclePool lease() checkout and driver last_piggyback_frame."""
     one_row = _oracle.OracleQueryResult([_oracle.OracleColumn("VAL", "NUMBER")], [(1,)], rowcount=1)
@@ -625,7 +615,6 @@ async def test_python_oracle_pool_lease_and_driver_piggyback() -> None:
     assert apool.closed is True
 
 
-@pytest.mark.anyio
 async def test_oracle_driver_transaction_pins_lease_and_guards_child_tasks() -> None:
     """Verify AsyncOracleDriver transaction() pins a dedicated lease and isolates spawned child tasks."""
     ok_res = _oracle.OracleQueryResult([_oracle.OracleColumn("OK", "NUMBER")], [(1,)], rowcount=1)
@@ -669,7 +658,6 @@ async def test_oracle_driver_transaction_pins_lease_and_guards_child_tasks() -> 
         await driver.close()
 
 
-@pytest.mark.anyio
 async def test_oracle_driver_savepoint_and_rollback_to_savepoint() -> None:
     """Verify savepoint, rollback_to_savepoint, release_savepoint, and identifier validation."""
     sync_stub = _StubSyncOracleClient()
@@ -883,7 +871,6 @@ def test_sync_oracle_driver_session_context_only_tracked_when_flagged(monkeypatc
     driver.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_driver_lease_no_broker_runs_no_lease_calls(mode: Literal["sync", "async"]) -> None:
     """Verify ten statements with broker=None never invoke lease attachment or release."""
@@ -957,7 +944,6 @@ def test_sync_oracle_driver_lease_pool_attach_failure_releases_client() -> None:
     pool.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_driver_lease_unpooled_lifecycle_refusal_and_gc(mode: Literal["sync", "async"]) -> None:
     """Verify single-client lease connect/close, refused acquire, and GC drop release."""
@@ -1200,7 +1186,6 @@ def test_sync_oracle_driver_single_call_pinned_transaction_route() -> None:
     pool.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("route", ["single", "pooled", "pinned"])
 async def test_oracle_driver_query_methods_skip_checkout_generators(
@@ -2100,7 +2085,6 @@ def test_async_oracle_driver_pooled_broker_autocommit_cancel_and_fatal_discard(
     asyncio.run(_run())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("source_kind", ["table", "reader", "stream_capsule", "arrow_cursor"])
 async def test_oracle_load_from_arrow_routes_c_data_interface_directly(source_kind: str) -> None:
     """Verify sync and async Oracle load_from_arrow pass Arrow C Data Interface sources straight to native client."""
@@ -2143,7 +2127,6 @@ async def test_oracle_load_from_arrow_routes_c_data_interface_directly(source_ki
         assert arrow_calls[0]["direct_path"] is False
 
 
-@pytest.mark.anyio
 async def test_oracle_session_callback_variants_and_sqlspec_hooks() -> None:
     """Verify 1-arg, 2-arg, sync/async, and PL/SQL `session_callback` plus SQLSpec `on_connection_create`."""
     events: list[tuple[str, Any]] = []
@@ -2234,7 +2217,6 @@ def test_oracle_driver_and_pool_base_mro_and_shared_limits() -> None:
     assert sync_pool.stats() == async_pool.stats()
 
 
-@pytest.mark.anyio
 async def test_oracle_pool_checkout_session_callbacks_and_driver_close() -> None:
     """Verify pool checkout session callbacks and driver close work directly on typed fakes."""
     sync_events: list[str | None] = []
@@ -2361,7 +2343,6 @@ def test_oracle_core_rejects_malicious_context_package_proc(bad_proc: str) -> No
         OracleCore.build_clear_context_sql(context_clear_proc=bad_proc)
 
 
-@pytest.mark.anyio
 async def test_tenant_connection_scope_resets_on_rollback_and_evicts_on_reset_error() -> None:
     """Verify SyncTenantConnectionScope and AsyncTenantConnectionScope reset on rollback and evict on reset failure."""
     sync_ok = _SyncDriverDouble(fail_reset=False)
@@ -2392,7 +2373,6 @@ async def test_tenant_connection_scope_resets_on_rollback_and_evicts_on_reset_er
     assert [e[0] for e in async_bad.events] == ["enter", "exit", "evict"]
 
 
-@pytest.mark.anyio
 async def test_sqlspec_oracle_drivers_declare_named_colon_and_compile_stack() -> None:
     """Verify OracleSyncDriver and OracleAsyncDriver declare NAMED_COLON and execute_stack uses pipeline()."""
     assert OracleSyncDriver._execution_parameter_style == ParameterStyle.NAMED_COLON
@@ -2446,7 +2426,6 @@ async def test_sqlspec_oracle_drivers_declare_named_colon_and_compile_stack() ->
         assert astack_results[1].result.data == [{"id": 9, "label": "nine"}]
 
 
-@pytest.mark.anyio
 async def test_sqlspec_oracle_apply_tenant_predicate_and_driver_scope_dispatches() -> None:
     """Verify apply_tenant_predicate and driver tenant scope hooks issue SET_IDENTIFIER or trusted PL/SQL."""
     sync_stub = _StubSyncOracleClient()
@@ -2610,7 +2589,6 @@ def test_oracle_26ai_vector_oson_and_ttc_piggyback_codecs() -> None:
     assert decoded_attrs["ecid"] == "00af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
 
 
-@pytest.mark.anyio
 async def test_oracle_embedding_pushdown_batches_via_utl_to_embeddings() -> None:
     """OracleEmbeddingPushdown batches multi-text calls into a single DBMS_VECTOR.UTL_TO_EMBEDDINGS query."""
 
@@ -2642,7 +2620,6 @@ async def test_oracle_embedding_pushdown_batches_via_utl_to_embeddings() -> None
     assert batch[2].to_list() == pytest.approx([8.0 / 17.0, 0.0, 15.0 / 17.0, 0.0])
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("use_pool", [False, True])
 async def test_oracle_session_callback_runs_before_query_set_session_attrs(
@@ -2740,7 +2717,6 @@ async def test_oracle_session_callback_runs_before_query_set_session_attrs(
         await settle(mode, pool.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("method_name", ["select", "execute_tuples", "execute_with_description", "select_value"])
 async def test_oracle_driver_out_binds_preserved_when_supplied_and_reset_when_none(
@@ -2789,7 +2765,6 @@ async def test_oracle_driver_out_binds_preserved_when_supplied_and_reset_when_no
     await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("rollback_fails", [False, True])
 async def test_oracle_driver_close_rolls_back_uncommitted_pooled_transaction(
@@ -3015,7 +2990,6 @@ class _SessionlessAsyncClient(_StubAsyncOracleClient):
         )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_native_client_sessionless_and_priority_validation(mode: Literal["sync", "async"]) -> None:
     """Verify native SyncOracleClient/AsyncOracleClient sessionless validation and deferred state."""
@@ -3073,7 +3047,6 @@ async def test_oracle_native_client_sessionless_and_priority_validation(mode: Li
         await settle(mode, client.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_driver_sessionless_lifecycle_priority_and_pool_release_without_rollback(
     mode: Literal["sync", "async"],
@@ -3149,7 +3122,6 @@ async def test_oracle_driver_sessionless_lifecycle_priority_and_pool_release_wit
     await settle(mode, pool.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_driver_unpooled_sessionless_and_priority_lifecycle(mode: Literal["sync", "async"]) -> None:
     """Verify unpooled Sync/AsyncOracleDriver sessionless lifecycle, priority, and suspend_on_success."""
@@ -3181,7 +3153,6 @@ async def test_oracle_driver_unpooled_sessionless_and_priority_lifecycle(mode: L
     await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_driver_suspend_on_success_preserves_pinned_lease_on_error(
     mode: Literal["sync", "async"],
@@ -3218,7 +3189,6 @@ async def test_oracle_driver_suspend_on_success_preserves_pinned_lease_on_error(
     await settle(mode, pool.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_driver_suspend_on_success_tracks_session_context(
     mode: Literal["sync", "async"],

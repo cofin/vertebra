@@ -57,7 +57,6 @@ def mssql_config(request: pytest.FixtureRequest) -> MSSQLConfig:
     pytest.skip("MSSQL live integration suite requires VERTEBRA_CONFORMANCE_MSSQL_DSN or VERTEBRA_CONFORMANCE_DOCKER=1")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mssql_tds_types_lobs_and_duplicate_key(
     mssql_config: MSSQLConfig,
@@ -142,7 +141,6 @@ async def test_mssql_tds_types_lobs_and_duplicate_key(
                 await driver.execute(f"DROP TABLE IF EXISTS {table}")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mssql_bulk_load_arrow_shm_pipeline_and_savepoints(
     mssql_config: MSSQLConfig,

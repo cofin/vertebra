@@ -275,11 +275,9 @@ Advanced Alchemy fixture helpers with `open_fixture_sync`, `open_fixture_async`,
 ```python
 from pathlib import Path
 import msgspec
-import pytest
 from vertebra import Vertebra, get
 from vertebra.testing import (
     AsyncTestClient,
-    SyncTestClient,
     load_fixture_async,
     open_fixture_async,
 )
@@ -295,7 +293,6 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@pytest.mark.anyio
 async def test_app_and_fixtures(fixtures_dir: Path) -> None:
     raw = await open_fixture_async(fixtures_dir, "users")
     users = await load_fixture_async(fixtures_dir, "users", type=list[SeedUser])

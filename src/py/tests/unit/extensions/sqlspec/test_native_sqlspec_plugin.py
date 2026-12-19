@@ -483,7 +483,6 @@ def test_extension_config_vertebra_overrides_litestar_per_key() -> None:
     assert "bg_connection" not in app.dependency_registry.providers
 
 
-@pytest.mark.anyio
 async def test_distinct_async_driver_types_inject_by_type(tmp_path: "Path") -> None:
     """Verify two async configs with distinct driver types both inject by type and commit on HTTP 200."""
     primary_cfg = SQLiteAsyncConfig(path=str(tmp_path / "primary.db"), share_pool=False, bind_key="primary")
@@ -525,7 +524,6 @@ async def test_distinct_async_driver_types_inject_by_type(tmp_path: "Path") -> N
             assert [row["name"] for row in rows] == ["analytics_row"]
 
 
-@pytest.mark.anyio
 async def test_shared_driver_type_keys_default_binding_only() -> None:
     """Verify a driver type held by two configs injects by type only for the default binding."""
     default_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False, bind_key="default")
@@ -567,7 +565,6 @@ def test_sync_and_async_driver_types_inject_by_type() -> None:
         assert resp.json() == {"sync": True, "async": True}
 
 
-@pytest.mark.anyio
 async def test_replica_session_reads_without_commit_or_rollback(tmp_path: "Path") -> None:
     """Verify a replica read beside a primary write commits the write and only exits the replica session."""
     cfg = SQLiteAsyncConfig(path=str(tmp_path / "app.db"), replicas=True)
@@ -603,7 +600,6 @@ async def test_replica_session_reads_without_commit_or_rollback(tmp_path: "Path"
     assert recording_cfg.events == ["replica:exit:None", "primary:commit", "primary:exit:None"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("config_cls", [_RecordingSyncConfig, _RecordingAsyncConfig])
 @pytest.mark.parametrize(
     ("dependency_key", "expected_events"),
@@ -635,7 +631,6 @@ async def test_secondary_only_request_finalizes_at_response(
     assert cfg.events == expected_events
 
 
-@pytest.mark.anyio
 async def test_replica_connection_key_exposes_replica_session_connection(tmp_path: "Path") -> None:
     """Verify ``db_replica_connection`` resolves to the replica session's connection."""
     cfg = SQLiteAsyncConfig(path=str(tmp_path / "app.db"), replicas=True)
@@ -679,7 +674,6 @@ def test_replica_keys_follow_session_key_naming() -> None:
     assert "db_routing" not in providers
 
 
-@pytest.mark.anyio
 async def test_routing_session_commits_and_rolls_back_with_commit_mode(tmp_path: "Path") -> None:
     """Verify a routing session commits on HTTP 200 and rolls back when the handler raises."""
     cfg = SQLiteAsyncConfig(
@@ -769,7 +763,6 @@ def test_disable_di_config_keys_do_not_clash() -> None:
     assert "db_session" in Vertebra(plugins=[plugin]).dependency_registry.providers
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("config_cls", [_RecordingSyncConfig, _RecordingAsyncConfig])
 async def test_secondary_handle_failure_still_finalizes_primary(
     config_cls: type[_RecordingSyncConfig | _RecordingAsyncConfig],
@@ -805,7 +798,6 @@ _EXCEPTION_EVENTS = [
 ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("config_cls", [_RecordingSyncConfig, _RecordingAsyncConfig])
 async def test_handler_exception_rolls_back_routing_and_exits_replica_with_exception(
     config_cls: type[_RecordingSyncConfig | _RecordingAsyncConfig],
@@ -827,7 +819,6 @@ async def test_handler_exception_rolls_back_routing_and_exits_replica_with_excep
     assert cfg.events == _EXCEPTION_EVENTS
 
 
-@pytest.mark.anyio
 async def test_proxy_async_config_delegates_replica_and_routing_sessions() -> None:
     """Verify an unbrokered ``ProxyAsyncConfig`` serves replica and routing sessions from the wrapped config."""
     inner = _RecordingAsyncConfig()
@@ -842,7 +833,6 @@ async def test_proxy_async_config_delegates_replica_and_routing_sessions() -> No
         assert inner.events == ["routing:commit", "routing:exit:None", "replica:exit:None"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("config_cls", [_RecordingSyncConfig, _RecordingAsyncConfig])
 async def test_non_http_dicontext_replica_and_routing_lifecycle(
     config_cls: type[_RecordingSyncConfig | _RecordingAsyncConfig],
@@ -972,7 +962,6 @@ def test_sync_http_di_transactions_direct_submit_and_shutdown(use_native_driver:
     assert cfg.connection_instance is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_native_driver", [True, False])
 async def test_async_http_di_transactions_direct_submit_and_shutdown(use_native_driver: bool) -> None:
     """Verify async HTTP DI, commit/rollback semantics, direct submit, and pool shutdown across native and upstream SQLite."""
@@ -1075,7 +1064,6 @@ async def test_async_http_di_transactions_direct_submit_and_shutdown(use_native_
     assert cfg.connection_instance is None
 
 
-@pytest.mark.anyio
 async def test_commit_mode_redirect_and_async_manual_semantics() -> None:
     """Verify ``autocommit_include_redirect`` commits on 302 and async ``manual`` rolls back unless committed."""
     redirect_cfg = AiosqliteConfig(
@@ -1173,7 +1161,6 @@ def test_sync_manual_commit_mode_and_redirect_semantics() -> None:
             assert [row["name"] for row in rows] == ["sync_redir_302"]
 
 
-@pytest.mark.anyio
 async def test_non_http_dicontext_sync_and_async_lifecycle() -> None:
     """Verify non-HTTP ``DIContext('request')`` commits on clean exit and rolls back on exception."""
     async_cfg = AiosqliteConfig(bind_key="async_db")
@@ -1221,7 +1208,6 @@ async def test_non_http_dicontext_sync_and_async_lifecycle() -> None:
         await app.shutdown()
 
 
-@pytest.mark.anyio
 async def test_proxy_async_config_without_create_pool_startup_and_shutdown() -> None:
     """Verify ``ProxyAsyncConfig`` whose sync ``create_pool()`` returns ``None`` completes lifespan cleanly."""
     proxy = ProxyAsyncConfig(_DummyNoPoolTarget())
@@ -1236,7 +1222,6 @@ async def test_proxy_async_config_without_create_pool_startup_and_shutdown() -> 
     assert "proxied_pool" not in app.state
 
 
-@pytest.mark.anyio
 async def test_commit_failure_logs_secondary_rollback_error_and_exits_context(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1337,7 +1322,6 @@ def test_route_requires_session_teardown() -> None:
     assert not plugin.route_requires_session_teardown(None, ())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("config_cls", [_RecordingSyncConfig, _RecordingAsyncConfig])
 @pytest.mark.parametrize("guarded", [False, True])
 @pytest.mark.parametrize(
@@ -1397,7 +1381,6 @@ async def test_route_commit_and_rollback_by_status(
     assert cfg.events == [f"primary:{action}", "primary:exit:None"]
 
 
-@pytest.mark.anyio
 async def test_handler_exception_rolls_back_even_when_handler_maps_to_200() -> None:
     """The application error handler runs after SQLSpec has rolled back."""
     cfg = _RecordingAsyncConfig()
@@ -1419,7 +1402,6 @@ async def test_handler_exception_rolls_back_even_when_handler_maps_to_200() -> N
     assert cfg.events == ["primary:rollback", "primary:exit:ValueError", "recover"]
 
 
-@pytest.mark.anyio
 async def test_multiple_commit_failures_preserve_each_exception() -> None:
     """Every failed transaction rolls back and exits even if another commit fails."""
     sync_error = ValueError("sync failure")
@@ -1446,7 +1428,6 @@ async def test_multiple_commit_failures_preserve_each_exception() -> None:
     ]
 
 
-@pytest.mark.anyio
 async def test_dynamic_session_and_mixed_bindings_share_lifo_cleanup() -> None:
     """Dynamically acquired sync and async sessions unwind in global checkout order."""
     sync = _RecordingSyncConfig()
@@ -1481,7 +1462,6 @@ async def test_dynamic_session_and_mixed_bindings_share_lifo_cleanup() -> None:
     ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("config_cls", [_RecordingSyncConfig, _RecordingAsyncConfig])
 async def test_checkout_losing_scope_close_exits_manager(
     config_cls: type[_RecordingSyncConfig | _RecordingAsyncConfig],
@@ -1504,7 +1484,6 @@ async def test_checkout_losing_scope_close_exits_manager(
     assert cfg.events == ["primary:rollback", "primary:exit:DIContextClosedError"]
 
 
-@pytest.mark.anyio
 async def test_concurrent_requests_keep_handles_separate() -> None:
     """Overlapping requests with different outcomes each finalize their own session."""
     cfg = _RecordingAsyncConfig()
@@ -1807,7 +1786,6 @@ class _LifecycleAsyncPoolConfig(AsyncDatabaseConfig[Any, Any, Any]):
         yield object()
 
 
-@pytest.mark.anyio
 async def test_startup_partial_failure_rolls_back_created_pools_and_clears_state(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1848,7 +1826,6 @@ async def test_startup_partial_failure_rolls_back_created_pools_and_clears_state
     assert rollback_logs[0].exc_info is not None
 
 
-@pytest.mark.anyio
 async def test_shutdown_isolates_failing_pool_close_and_closes_remaining_pools(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1905,7 +1882,6 @@ class _NoPoolAsyncTestConfig(NoPoolAsyncConfig[Any, Any]):
         yield object()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_replica_pool_key_registration_lifecycle_and_fallback(
     is_async: bool,
@@ -1966,7 +1942,6 @@ async def test_replica_pool_key_registration_lifecycle_and_fallback(
     assert "db_pool" not in app.state
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_replica_pool_key_cleared_on_startup_rollback(
     is_async: bool,
@@ -2017,7 +1992,6 @@ def test_routing_off_registers_no_middleware_hooks_or_routing_provider(
     assert "db_routing" not in app_config.dependencies
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("use_secret", [False, True])
 async def test_routing_middleware_sticky_primary_headers_and_pin_cookies(
@@ -2129,7 +2103,6 @@ async def test_routing_middleware_sticky_primary_headers_and_pin_cookies(
             assert forged_read.json() == ["replica"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_routing_middleware_default_primary_mode_and_replica_header_override(
     is_async: bool,
@@ -2313,7 +2286,6 @@ def test_native_routing_imports_and_serves_with_litestar_blocked(
     assert all(sys.modules[key] is None for key in blocked)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_routing_middleware_pinned_get_does_not_reemit_set_cookie(
     is_async: bool,
@@ -2401,7 +2373,6 @@ async def test_routing_middleware_pinned_get_does_not_reemit_set_cookie(
         assert pinned_get.get_headers("set-cookie") == []
 
 
-@pytest.mark.anyio
 async def test_routing_middleware_multi_bind_isolation(tmp_path: "Path") -> None:
     """Verify default-bind routing entries and write-pin cookies do not leak to named binds."""
     default_primary = str(tmp_path / "default_primary.db")

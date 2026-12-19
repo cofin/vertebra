@@ -82,7 +82,6 @@ class OrderLiveState(LiveState):
     status: str = "DRAFT"
 
 
-@pytest.mark.anyio
 async def test_oracle_session_manager_attach_vpd_and_guaranteed_detach() -> None:
     """Verify OracleSessionManager attaches VPD + APEX session state and detaches on exit."""
     pool = FakeOraclePool()
@@ -214,7 +213,6 @@ def test_apex_island_registry_and_live_state_two_way_sync() -> None:
     assert updated_ctx.page_items["P12_STATUS"] == "APPROVED"
 
 
-@pytest.mark.anyio
 async def test_apex_offline_sync_engine_hlc_lww_and_etag_conflicts() -> None:
     """Verify ApexOfflineSyncEngine reconciles offline APEX mutations with HLC watermarks and ETags."""
     pool = FakeOraclePool()
@@ -316,7 +314,6 @@ def test_apex_federated_query_plan_with_session_bindings() -> None:
     assert plan["session_binds"]["P12_WAREHOUSE_ID"] == "WH_WEST"
 
 
-@pytest.mark.anyio
 async def test_apex_gateway_policy_page_tools_and_confirmation_gate() -> None:
     """Verify ApexGateway exposes APEX page tools and enforces ApexAccessPolicy + AsyncConfirmationGate."""
     pool = FakeOraclePool()
@@ -491,7 +488,6 @@ def test_ords_openapi_and_duality_view_generator() -> None:
     assert tools[1].name == "duality_order_dv"
 
 
-@pytest.mark.anyio
 async def test_oracle_session_manager_trusted_package_and_evict_on_failed_detach() -> None:
     """Verify OracleSessionManager supports trusted context procedures, set_session_attrs, and detach eviction."""
 
@@ -604,7 +600,6 @@ def test_ords_rest_transport_clean_break_export() -> None:
     assert not hasattr(apex_gateway_mod, "OrdsRestTransport")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("ords_base_url", "service_alias", "expected_url"),
     [
@@ -664,7 +659,6 @@ async def test_apex_gateway_execute_ords_rest_default_http_transport_urls(
     await gateway.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("status", "content", "expected"),
     [
@@ -695,7 +689,6 @@ async def test_apex_gateway_execute_ords_rest_payload_shapes(
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("status", [400, 403, 500])
 async def test_apex_gateway_execute_ords_rest_http_errors(status: int) -> None:
     """Verify HTTP status >= 400 raises RuntimeError from default ORDS transport."""
@@ -715,7 +708,6 @@ async def test_apex_gateway_execute_ords_rest_http_errors(status: int) -> None:
         await gateway.execute_ords_rest(policy, "orders", {"id": 1}, bearer_token="test-token-placeholder")
 
 
-@pytest.mark.anyio
 async def test_apex_gateway_custom_ords_transport_precedence() -> None:
     """Verify explicit ords_transport overrides default AsyncHttpClient transport."""
     stub = StubRequester(lambda *_args: HttpResponse(500))
@@ -744,7 +736,6 @@ async def test_apex_gateway_custom_ords_transport_precedence() -> None:
     assert gateway._owned_http_client is None
 
 
-@pytest.mark.anyio
 async def test_duality_view_handler_default_http_transport() -> None:
     """Verify DualityViewMCPHandler performs real GET/PUT HTTP requests through AsyncHttpRequester."""
     spec = DualityViewSpec(view_name="ORDER_DV", root_table="ORDERS", etag_checked=True)
@@ -778,7 +769,6 @@ async def test_duality_view_handler_default_http_transport() -> None:
     await handler.aclose()
 
 
-@pytest.mark.anyio
 async def test_ords_mcp_synthesizer_default_http_transport() -> None:
     """Verify ORDSMCPSynthesizer executes endpoint and duality view tools via AsyncHttpRequester."""
     gen = ApexOpenAPIGenerator("https://ords.example.com/ords/hr/")
@@ -832,7 +822,6 @@ async def test_ords_mcp_synthesizer_default_http_transport() -> None:
     await synthesizer.aclose()
 
 
-@pytest.mark.anyio
 async def test_apex_owned_async_http_client_lifecycle_with_wire_server(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify default owned AsyncHttpClient executes live HTTP calls and closes cleanly on aclose."""
     for env_var in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
@@ -895,7 +884,6 @@ async def test_apex_owned_async_http_client_lifecycle_with_wire_server(monkeypat
         await synth.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("offset", "expected_applied", "expected_conflict"),
     [
@@ -930,7 +918,6 @@ async def test_apex_offline_sync_engine_strict_watermark_rejection(
     assert res.conflict_ids == expected_conflict
 
 
-@pytest.mark.anyio
 async def test_apex_offline_sync_engine_etag_bump_and_row_handler_required() -> None:
     """Verify applied mutations bump tracked ETags and non-set_item mutations reject without row_handler."""
     pool = FakeOraclePool()
@@ -1060,7 +1047,6 @@ def test_oracle_session_manager_workspace_and_default_vpd_detach(
         assert detach_binds == {"vpd_ns_0": "APEX_CTX", "vpd_attr_0": "TENANT"}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("bearer_token", "expected_auth"),
     [
@@ -1090,7 +1076,6 @@ async def test_apex_gateway_execute_ords_rest_bearer_header_guard(
     await gateway.aclose()
 
 
-@pytest.mark.anyio
 async def test_apex_offline_sync_engine_retries_after_oracle_execute_failure() -> None:
     """Verify transient Oracle SQL failures leave watermarks, ETags, and live_state unmutated for retry."""
 

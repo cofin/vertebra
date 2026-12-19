@@ -1,12 +1,12 @@
 """Unit tests for OAuth token retention, refresh/revoke helpers, account linking, and encrypted token vault."""
 
+import asyncio
 import time
 from collections.abc import Buffer, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-import anyio
 import jwt
 import msgspec
 import pytest
@@ -14,6 +14,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 
+from tests.async_helpers import wait_all_tasks_blocked
 from vertebra._vertebra import HttpResponse
 from vertebra.framework.auth.oauth import (
     InvalidProviderGrantError,
@@ -43,9 +44,8 @@ from vertebra.framework.auth.oauth_accounts import (
 from vertebra.framework.security.crypto import AESGCMSecretProtector, SecretProtectorKey
 from vertebra.framework.security.events import MemorySecurityEventSink
 from vertebra.framework.security.revocation import MemorySecurityEpochStore
+from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
-
-pytestmark = pytest.mark.anyio
 
 _ISSUER = "https://idp.example"
 _REDIRECT = "https://app.example/oauth/callback"
@@ -100,8 +100,8 @@ class _OAuthHTTPStub:
         self.revoke_status = 200
         self.refresh_calls: list[dict[str, str]] = []
         self.revoke_calls: list[dict[str, str]] = []
-        self.refresh_gate: anyio.Event | None = None
-        self.refresh_started: anyio.Event | None = None
+        self.refresh_gate: asyncio.Event | None = None
+        self.refresh_started: asyncio.Event | None = None
 
     async def request(
         self,
@@ -561,8 +561,8 @@ async def test_service_unlink_final_method_guard_and_upstream_revocation() -> No
 async def test_service_single_flight_refresh_cas_invalid_grant_and_key_rotation() -> None:
     """Concurrent refresh() calls hit upstream once, rotate keys when needed, and discard tokens on invalid_grant."""
     stub = _OAuthHTTPStub(include_revocation=True)
-    stub.refresh_started = anyio.Event()
-    stub.refresh_gate = anyio.Event()
+    stub.refresh_started = asyncio.Event()
+    stub.refresh_gate = asyncio.Event()
 
     async def issue(identity: OAuthIdentity, context: OAuthContext) -> str:
         _ = (identity, context)
@@ -610,7 +610,7 @@ async def test_service_single_flight_refresh_cas_invalid_grant_and_key_rotation(
             assert stub.refresh_started is not None
             assert stub.refresh_gate is not None
             await stub.refresh_started.wait()
-            await anyio.wait_all_tasks_blocked()
+            await wait_all_tasks_blocked()
             stub.refresh_gate.set()
 
         results: list[ProviderTokenSet] = []
@@ -618,7 +618,7 @@ async def test_service_single_flight_refresh_cas_invalid_grant_and_key_rotation(
         async def run_refresh() -> None:
             results.append(await service.refresh("acct-1", "oidc", "sub-1"))
 
-        async with anyio.create_task_group() as tg:
+        async with TaskGroup() as tg:
             for _ in range(5):
                 tg.start_soon(run_refresh)
             tg.start_soon(release_when_started)

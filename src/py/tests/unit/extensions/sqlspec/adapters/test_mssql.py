@@ -89,7 +89,6 @@ def test_mssql_core_odbc_rewrites_savepoints_and_stores() -> None:
     assert "WHERE expires_at IS NOT NULL" in lit_ddl
 
 
-@pytest.mark.anyio
 async def test_mssql_async_driver_savepoints() -> None:
     """Verify `MSSQLAsyncDriver` delegates T-SQL savepoints and exposes `MSSQLAsyncDataDictionary`."""
     conn = RecordingAsyncConn()
@@ -101,7 +100,6 @@ async def test_mssql_async_driver_savepoints() -> None:
     assert isinstance(driver.data_dictionary, MSSQLAsyncDataDictionary)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchronous: bool) -> None:
     """Verify MSSQL SQLSpec cache hit performs one native execute, CRUD/many/OUTPUT/errors, and DB-API cursor."""
@@ -316,7 +314,6 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(asynchr
         native_sync.close()
 
 
-@pytest.mark.anyio
 async def test_mssql_session_context_isolation_streams_and_mark_closed() -> None:
     """Verify sync/async MSSQL session contexts yield distinct drivers, close open streams, and mark closed."""
     sync_conn = RecordingSyncConn()
@@ -360,7 +357,6 @@ async def test_mssql_session_context_isolation_streams_and_mark_closed() -> None
         _ = ad2.connection.execute("SELECT 1")
 
 
-@pytest.mark.anyio
 async def test_mssql_reset_session_on_release_and_connection_hooks() -> None:
     """Verify `reset_session_on_release=True` rolls back state, executes `sp_reset_connection`, and runs hooks."""
     sync_conn = RecordingSyncConn()
@@ -423,7 +419,6 @@ def test_mssql_replicas_reject_boolean_shorthand(config_cls: type[Any]) -> None:
         )
 
 
-@pytest.mark.anyio
 async def test_mssql_replicas_routing_and_derive_pool() -> None:
     """Verify MSSQL `replicas=` routes reads/writes and `derive_pool` preserves concrete specialization."""
     pri_sync_conn = RecordingSyncConn(rows=[{"src": "primary"}], columns=["src"])
@@ -494,7 +489,6 @@ async def test_mssql_replicas_routing_and_derive_pool() -> None:
     assert any(call[1] == "INSERT INTO notes (id) VALUES (2)" for call in pri_async_conn.calls)
 
 
-@pytest.mark.anyio
 async def test_mssql_session_exit_releases_and_rolls_back_on_savepoint_error() -> None:
     """Verify savepoint/session exit errors roll back uncommitted transactions, release leases, and close drivers."""
     events: list[str] = []
@@ -596,7 +590,6 @@ class _RecordingMSSQLReconcileAsyncConn(RecordingAsyncConn):
         return [], ["value"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("is_async_mode", "index_already_present"),
     [
@@ -1071,7 +1064,6 @@ def test_mssql_sqlspec_forwards_ca_pem(ca_pem_value: str | bytes, via: str) -> N
     assert cfg.ca_pem == expected_bytes
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 async def test_mssql_driver_apply_tenant_predicate(is_async_mode: bool) -> None:
     """MSSQL sync and async drivers bind sp_set_session_context and return the tenant predicate."""

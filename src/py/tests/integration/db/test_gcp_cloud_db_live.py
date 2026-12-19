@@ -343,7 +343,6 @@ def test_resolve_spanner_live_dsn(env: dict[str, str], expected: str | None) -> 
 
 @pytest.mark.live_cloud
 @pytest.mark.live_gcp
-@pytest.mark.anyio
 @pytest.mark.parametrize("engine", ["postgres", "mysql", "mssql"])
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_live_cloud_sql_mtls_and_select_one(
@@ -383,7 +382,6 @@ async def test_live_cloud_sql_mtls_and_select_one(
 
 @pytest.mark.live_cloud
 @pytest.mark.live_gcp
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_live_alloydb_metadata_exchange_and_select_one(mode: Literal["sync", "async"]) -> None:
     """Verify zero-sidecar AlloyDB (:5433) mTLS, MetadataExchangeRequest, and ``SELECT 1`` roundtrip."""
@@ -406,7 +404,6 @@ async def test_live_alloydb_metadata_exchange_and_select_one(mode: Literal["sync
 
 @pytest.mark.live_cloud
 @pytest.mark.live_gcp
-@pytest.mark.anyio
 @pytest.mark.parametrize("service", ["bigquery", "spanner"])
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_live_bigquery_and_spanner_driver_select_one(

@@ -44,7 +44,6 @@ def test_a2a_config_accepts_sql_cache_urls(sql_url: str) -> None:
     assert cfg.cache_url == sql_url
 
 
-@pytest.mark.anyio
 async def test_a2a_distributed_cache_stores_cross_worker_resubscribe_and_close() -> None:
     """Verify CacheA2ATaskStore, cache-backed PushNotificationDispatcher, and CacheSseStreamBroker across workers."""
     shared_sync = SyncCacheStore("memory://")

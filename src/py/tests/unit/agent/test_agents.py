@@ -231,7 +231,6 @@ def test_agent_rejects_invalid_mode_or_reserved_or_duplicate_tools(
         Agent(**kwargs)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_real_workflow", [True, False], ids=["real-workflow", "duck-workflow"])
 async def test_agent_tools_auto_wraps_workflow_and_node(use_real_workflow: bool) -> None:
     """Workflow, Workflow-like, and @node tools wrap into Tool instances with skip_summarization=True."""
@@ -290,7 +289,6 @@ def test_agent_tools_rejects_unknown_entries(bad_tool: Any) -> None:
         Agent(name="bad_tools", tools=(bad_tool,))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("input_schema", "output_schema", "call_args", "reply_text", "expected_output", "expect_error"),
     [
@@ -366,7 +364,6 @@ async def test_agent_as_tool_input_and_output_validation(
             assert len(provider.seen_prompts) == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("finish_args", "expect_error"),
     [

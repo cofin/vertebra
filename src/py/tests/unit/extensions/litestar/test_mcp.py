@@ -15,6 +15,7 @@ from litestar_mcp import MCPConfig as LitestarMCPConfig
 from litestar_mcp import MCPSkillsConfig as LitestarMCPSkillsConfig
 from litestar_queues import QueuePlugin, WorkerConfig
 
+from tests.async_helpers import sleep_forever
 from vertebra.agent.mcp import MCPConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.extensions.litestar.mcp import (
@@ -107,7 +108,6 @@ def test_jsonrpc_frame_accelerator_rejects_composite_id() -> None:
         JSONRPCFrameClassifier.classify(b'{"jsonrpc":"2.0","method":"ping","id":[1]}')
 
 
-@pytest.mark.anyio
 async def test_object_store_skill_source_empty_list() -> None:
     """Verify ObjectStoreSkillSource lists skills from backing ObjectStore."""
     store_mock = MagicMock()
@@ -282,7 +282,6 @@ def test_litestar_mcp_well_known_merges_skill_catalog_names(tmp_path: Path) -> N
         assert init_resp.json()["result"]["protocolVersion"] == "2025-11-25"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("store_mode", ["sync", "async"])
 async def test_object_store_skill_source_read_file_sync_and_async(store_mode: str) -> None:
     """Verify ObjectStoreSkillSource.read_file supports both sync and async stores via inspect.isawaitable."""
@@ -437,7 +436,6 @@ def test_same_path_discovery_uses_filtered_upstream_catalog() -> None:
 
 def test_litestar_mounts_configured_native_a2a_json_rpc_rest_and_streaming() -> None:
     """Exercise the shared Vertebra A2A binding on the Litestar HTTP stack."""
-    import anyio
     from a2a.types import a2a_pb2 as wire
     from a2a.utils.signing import create_signature_verifier
     from google.protobuf.json_format import ParseDict
@@ -498,7 +496,7 @@ def test_litestar_mounts_configured_native_a2a_json_rpc_rest_and_streaming() -> 
         assert client.post("/a2a", json=payload, headers=headers).status_code == 404
 
         async def wait_for_cancel(*args: Any) -> Any:
-            await anyio.sleep_forever()
+            await sleep_forever()
 
         assert agent.a2a_service is not None
         agent.a2a_service.executor = wait_for_cancel
@@ -557,7 +555,6 @@ def test_explicit_litestar_a2a_mount_accepts_sdk_handler_and_keeps_guards(monkey
         assert "TASK_STATE_COMPLETED" in streamed.text
 
 
-@pytest.mark.anyio
 async def test_object_store_skills_bound_aggregate_and_publish_live_catalog() -> None:
     """Serve bounded indexed data and reflect replacements/removals through actual MCP."""
     from dataclasses import replace

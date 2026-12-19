@@ -5,9 +5,9 @@ import threading
 from collections.abc import AsyncGenerator, AsyncIterable
 from typing import Any, cast
 
-import anyio
 import pytest
 
+from tests.async_helpers import sleep_forever
 from tests.unit.agent._sse import FakeSharedStore, HubCapture, reset_shared_relay
 from tests.unit.agent.a2a._doubles import _sample_card, caller, message
 from vertebra.agent.a2a import (
@@ -38,15 +38,17 @@ from vertebra.agent.a2a.service import (
     UNSUPPORTED_OPERATION,
     A2AService,
     A2ATaskStore,
+    execution,
     streaming,
 )
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
 from vertebra.agent.core.sse import SseStreamBroker
+from vertebra.utils import concurrency
+from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
-@pytest.mark.anyio
 async def test_v03_foreign_continuation_cannot_write_or_execute() -> None:
     """Reject a caller-supplied task ID owned by another caller before invoking work."""
     calls = 0
@@ -75,7 +77,6 @@ async def test_v03_foreign_continuation_cannot_write_or_execute() -> None:
     assert calls == 1
 
 
-@pytest.mark.anyio
 async def test_standalone_response_reuses_the_verified_context_without_creating_a_task() -> None:
     """Give a direct responder the same verified caller context as task executions."""
     seen: list[tuple[Message, AgentContext]] = []
@@ -119,7 +120,6 @@ async def test_standalone_response_reuses_the_verified_context_without_creating_
     assert (await service.send_message(declined, who)).status.state == "completed"
 
 
-@pytest.mark.anyio
 async def test_standalone_response_defers_all_task_bound_requests() -> None:
     """Keep continuation, asynchronous execution and notifications on the task path."""
 
@@ -144,11 +144,10 @@ async def test_standalone_response_defers_all_task_bound_requests() -> None:
     assert invalid.value.error.code == INVALID_PARAMS
 
 
-@pytest.mark.anyio
 async def test_duplicate_send_and_cancel_share_the_persisted_outcome() -> None:
     """Run the executor once and return the canceled task to every waiting caller."""
-    started = anyio.Event()
-    release = anyio.Event()
+    started = asyncio.Event()
+    release = asyncio.Event()
     calls = 0
 
     async def execute(
@@ -170,8 +169,8 @@ async def test_duplicate_send_and_cancel_share_the_persisted_outcome() -> None:
     async def send() -> None:
         replies.append(await service.send_message(request, who))
 
-    with anyio.fail_after(3):
-        async with anyio.create_task_group() as group:
+    async with asyncio.timeout(3):
+        async with TaskGroup() as group:
             group.start_soon(send)
             await started.wait()
             group.start_soon(send)
@@ -189,10 +188,9 @@ async def test_duplicate_send_and_cancel_share_the_persisted_outcome() -> None:
     assert error.value.error.code == INVALID_PARAMS
 
 
-@pytest.mark.anyio
 async def test_detaching_one_stream_does_not_cancel_or_close_the_other() -> None:
     """Keep the shared task alive after the starting client closes its stream."""
-    release = anyio.Event()
+    release = asyncio.Event()
 
     async def execute(
         _message: Message, _context_id: str | None, _task_id: str
@@ -210,18 +208,17 @@ async def test_detaching_one_stream_does_not_cancel_or_close_the_other() -> None
     await starter.aclose()
     release.set()
 
-    with anyio.fail_after(3):
+    async with asyncio.timeout(3):
         updates = [event async for event in subscriber]
     assert [event.status.state for event in updates if isinstance(event, TaskStatusUpdateEvent)] == ["completed"]
     assert service.get_task(snapshot.task_id, who).status.state == "completed"
     await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_two_service_handles_share_atomic_reservations_and_cancellation() -> None:
     """Protect one shared task against a stale completion from another service."""
-    started = anyio.Event()
-    release = anyio.Event()
+    started = asyncio.Event()
+    release = asyncio.Event()
     calls = 0
 
     async def execute(
@@ -239,7 +236,7 @@ async def test_two_service_handles_share_atomic_reservations_and_cancellation() 
     who = caller("alice")
     request = message("shared")
     snapshot = await one.send_message(request, who, options=A2ASendOptions(return_immediately=True))
-    with anyio.fail_after(3):
+    async with asyncio.timeout(3):
         await started.wait()
         canceled = await two.cancel_task(snapshot.task_id, who)
         release.set()
@@ -251,7 +248,6 @@ async def test_two_service_handles_share_atomic_reservations_and_cancellation() 
     await two.aclose()
 
 
-@pytest.mark.anyio
 async def test_history_context_and_authorized_tenant_are_scoped() -> None:
     """Continue a suspended task within its authorized tenant and context."""
     seen_tenants: list[str] = []
@@ -293,7 +289,6 @@ async def test_history_context_and_authorized_tenant_are_scoped() -> None:
     assert terminal.value.error.code == UNSUPPORTED_OPERATION
 
 
-@pytest.mark.anyio
 async def test_task_cursor_remains_ordered_when_a_newer_task_is_created() -> None:
     """Page by the prior timestamp boundary without repeating an existing task."""
     service = A2AService()
@@ -313,7 +308,6 @@ async def test_task_cursor_remains_ordered_when_a_newer_task_is_created() -> Non
     assert error.value.error.code == INVALID_PARAMS
 
 
-@pytest.mark.anyio
 async def test_executor_exception_settles_as_a_failed_task() -> None:
     """Expose failure as a settled outcome without replaying failed effects."""
     calls = 0
@@ -335,7 +329,6 @@ async def test_executor_exception_settles_as_a_failed_task() -> None:
     assert calls == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("replay_capacity", (1024, 8))
 async def test_slow_stream_recovers_retained_artifacts_or_reports_a_gap(replay_capacity: int) -> None:
     """Consume a burst larger than the subscriber queue without losing the terminal status."""
@@ -351,9 +344,9 @@ async def test_slow_stream_recovers_retained_artifacts_or_reports_a_gap(replay_c
     stream = service.send_streaming_message(message("burst"), who)
     snapshot = await anext(stream)
     assert isinstance(snapshot, Task)
-    with anyio.fail_after(2):
+    async with asyncio.timeout(2):
         while service.get_task(snapshot.task_id, who).status.state != "completed":
-            await anyio.sleep(0)
+            await asyncio.sleep(0)
         if replay_capacity < len(artifacts):
             with pytest.raises(JSONRPCException, match="replay window") as error:
                 await anext(stream)
@@ -366,11 +359,10 @@ async def test_slow_stream_recovers_retained_artifacts_or_reports_a_gap(replay_c
     await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_cancel_on_another_handle_notifies_stream_and_executor() -> None:
     """Signal execution and its original subscriber after cancellation from another service."""
-    started = anyio.Event()
-    stopped = anyio.Event()
+    started = asyncio.Event()
+    stopped = asyncio.Event()
     signals: list[bool] = []
 
     async def execute(
@@ -380,7 +372,7 @@ async def test_cancel_on_another_handle_notifies_stream_and_executor() -> None:
         assert context is not None
         try:
             started.set()
-            await anyio.sleep_forever()
+            await sleep_forever()
         finally:
             signals.append(context.cancellation_token.is_cancelled)
             stopped.set()
@@ -396,7 +388,7 @@ async def test_cancel_on_another_handle_notifies_stream_and_executor() -> None:
     assert isinstance(snapshot, Task)
     separate_stream = observer.subscribe_to_task(snapshot.task_id, who)
     try:
-        with anyio.fail_after(2):
+        async with asyncio.timeout(2):
             await started.wait()
             assert await anext(separate_stream) == snapshot
             canceled = await writer.cancel_task(snapshot.task_id, who)
@@ -415,7 +407,6 @@ async def test_cancel_on_another_handle_notifies_stream_and_executor() -> None:
         await writer.aclose()
 
 
-@pytest.mark.anyio
 async def test_v1_owners_are_structured_and_distinct_from_v03_records() -> None:
     """Isolate colon-containing principals and tag anonymous access separately."""
     service = A2AService()
@@ -442,24 +433,28 @@ async def test_v1_owners_are_structured_and_distinct_from_v03_records() -> None:
     assert old_error.value.error.code == TASK_NOT_FOUND
 
 
+_REAL_SLEEP = asyncio.sleep
+
+
 def _forbid_timers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make every anyio timer fail so a test proves a path never polls."""
+    """Make every timer fail so a test proves a path never polls."""
 
     def forbidden(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("A2A stream code started a timer")
 
-    monkeypatch.setattr(anyio, "move_on_after", forbidden)
-    monkeypatch.setattr(anyio, "sleep", forbidden)
+    monkeypatch.setattr(asyncio, "sleep", forbidden)
+    monkeypatch.setattr(streaming, "poll_updates", forbidden)
+    monkeypatch.setattr(concurrency, "move_on_after", forbidden)
+    monkeypatch.setattr(execution, "move_on_after", forbidden)
 
 
 async def _assert_parked(pending: asyncio.Future[Any]) -> None:
     """Give a pending read twenty loop turns, then require that it is still waiting."""
     for _ in range(20):
-        await asyncio.sleep(0)
+        await _REAL_SLEEP(0)
     assert not pending.done()
 
 
-@pytest.mark.anyio
 async def test_local_stream_delivers_events_without_timer_wakeups(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stream the snapshot, artifact, and final status from the subscription without a poll timer."""
     release = asyncio.Event()
@@ -487,7 +482,6 @@ async def test_local_stream_delivers_events_without_timer_wakeups(monkeypatch: p
     await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_subscriber_on_second_handle_ends_on_settlement(monkeypatch: pytest.MonkeyPatch) -> None:
     """End a reader on a handle with its own broker when another handle settles the task."""
     release = asyncio.Event()
@@ -518,7 +512,6 @@ async def test_subscriber_on_second_handle_ends_on_settlement(monkeypatch: pytes
     await two.aclose()
 
 
-@pytest.mark.anyio
 async def test_subscribe_with_empty_replay_skips_frames_of_earlier_messages() -> None:
     """Show a new subscriber only the events of the message running when it subscribed."""
     release = asyncio.Event()
@@ -543,7 +536,7 @@ async def test_subscribe_with_empty_replay_skips_frames_of_earlier_messages() ->
     snapshot = await anext(subscriber)
     assert isinstance(snapshot, Task) and snapshot.status.state == "working"
     release.set()
-    with anyio.fail_after(2):
+    async with asyncio.timeout(2):
         updates = [event async for event in subscriber]
 
     assert [event.artifact.artifact_id for event in updates if isinstance(event, TaskArtifactUpdateEvent)] == ["late"]
@@ -551,7 +544,6 @@ async def test_subscribe_with_empty_replay_skips_frames_of_earlier_messages() ->
     await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_duplicate_send_on_another_loop_waits_for_settlement(monkeypatch: pytest.MonkeyPatch) -> None:
     """Return the settled task to a duplicate send whose job runs on another event loop, without polling."""
     started = threading.Event()
@@ -594,7 +586,6 @@ async def test_duplicate_send_on_another_loop_waits_for_settlement(monkeypatch: 
     assert results == [settled]
 
 
-@pytest.mark.anyio
 async def test_evicted_task_closes_its_replay_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
     """Release a task's replay buffer when the store expires the task."""
     clock = [1_000_000.0]
@@ -612,7 +603,6 @@ async def test_evicted_task_closes_its_replay_buffer(monkeypatch: pytest.MonkeyP
     await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_service_close_releases_all_stream_buffers() -> None:
     """Release the replay buffer of every task the service published to when it closes."""
     broker = SseStreamBroker()
@@ -625,7 +615,6 @@ async def test_service_close_releases_all_stream_buffers() -> None:
     assert all(broker.replay_after_checked(task.task_id, "evt-1") is None for task in tasks)
 
 
-@pytest.mark.anyio
 async def test_stream_event_is_encoded_once_per_publish(monkeypatch: pytest.MonkeyPatch) -> None:
     """Encode each published event once and hand in-process readers the published event."""
     encoded: list[object] = []
@@ -653,7 +642,7 @@ async def test_stream_event_is_encoded_once_per_publish(monkeypatch: pytest.Monk
         return TaskStatus(state="completed"), artifacts
 
     service = A2AService(executor=execute)
-    with anyio.fail_after(2):
+    async with asyncio.timeout(2):
         updates = [event async for event in service.send_streaming_message(message("once"), caller("alice"))][1:]
 
     assert len(updates) == 4
@@ -663,7 +652,6 @@ async def test_stream_event_is_encoded_once_per_publish(monkeypatch: pytest.Monk
     await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_duplicate_detection_ignores_metadata_key_order() -> None:
     """Treat a resend whose metadata keys arrive in another order as the same message."""
     service = A2AService()
@@ -685,7 +673,6 @@ async def _settle_at_one_instant(
     return TaskStatus(state="completed", timestamp="2026-01-01T00:00:00+00:00"), ()
 
 
-@pytest.mark.anyio
 async def test_list_tasks_pages_through_equal_timestamps_without_loss() -> None:
     """Walk tasks sharing one status timestamp page by page, ordered by task id, with none repeated."""
     service = A2AService(executor=_settle_at_one_instant)
@@ -705,7 +692,6 @@ async def test_list_tasks_pages_through_equal_timestamps_without_loss() -> None:
     await service.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("context_id", "expected"), [("ctx-a", 3), ("ctx-b", 2), (None, 5)])
 async def test_list_tasks_total_counts_filtered_tasks(context_id: str | None, expected: int) -> None:
     """Report the number of tasks passing the filter, not the number on the page."""
@@ -735,7 +721,6 @@ def test_close_wire_stream_releases_a_task_id_that_contains_colons(a2a_hub: Any)
     service.close()
 
 
-@pytest.mark.anyio
 async def test_native_service_with_redis_cache_shares_its_hub_stream_log(
     a2a_hub: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -752,7 +737,7 @@ async def test_native_service_with_redis_cache_shares_its_hub_stream_log(
         assert cast("object", hub.shared_store) is store
         stream_id = service.open_wire_stream("task-1", "alice", "0.3")
         hub.publish_event(stream_id, "status-update", b"{}")
-        with anyio.fail_after(2):
+        async with asyncio.timeout(2):
             while not store.logs:
                 await asyncio.sleep(0.005)
         assert list(store.logs) == [f"vtb:sse:log:a2a:{stream_id}"]
@@ -761,7 +746,6 @@ async def test_native_service_with_redis_cache_shares_its_hub_stream_log(
         reset_shared_relay()
 
 
-@pytest.mark.anyio
 async def test_v03_message_stream_on_hub_publishes_each_event_once_with_hub_ids(a2a_hub: Any) -> None:
     """A native 0.3 message stream attaches to the hub; each task event is one id-assigning publish, the last terminal."""
     from vertebra._vertebra import TopicSubscription
@@ -793,7 +777,6 @@ async def test_v03_message_stream_on_hub_publishes_each_event_once_with_hub_ids(
     assert attach_ops and attach_ops[0]["owner"] == "team:alice"
 
 
-@pytest.mark.anyio
 async def test_wire_stream_pause_publish_and_eviction_close_its_topic(a2a_hub: Any) -> None:
     """An open wire stream receives a pause publish at input-required, and task eviction closes its topic."""
     service = A2AService()
@@ -812,7 +795,6 @@ async def test_wire_stream_pause_publish_and_eviction_close_its_topic(a2a_hub: A
     assert [frame["op"] for frame in a2a_hub.frames()] == ["close"]
 
 
-@pytest.mark.anyio
 async def test_publish_event_without_wire_streams_sends_nothing_to_the_hub(a2a_hub: Any) -> None:
     """A task with no hub stream attached publishes no hub frame."""
     service = A2AService()
@@ -821,7 +803,6 @@ async def test_publish_event_without_wire_streams_sends_nothing_to_the_hub(a2a_h
     assert a2a_hub.frames() == []
 
 
-@pytest.mark.anyio
 async def test_send_message_completes_under_an_eager_task_factory() -> None:
     """Webhook queueing starts its drainer outside the queue lock, so an eager task factory cannot deadlock it."""
 
@@ -835,14 +816,13 @@ async def test_send_message_completes_under_an_eager_task_factory() -> None:
     loop.set_task_factory(asyncio.eager_task_factory)
     try:
         service = A2AService(executor=execute)
-        with anyio.fail_after(5):
+        async with asyncio.timeout(5):
             task = await service.send_message(message("eager-1"), caller("alice"))
     finally:
         loop.set_task_factory(previous)
     assert task.status.state == "completed"
 
 
-@pytest.mark.anyio
 async def test_a2a_message_send_get_list_and_owner_scoped_cancel() -> None:
     """Verify message/send, tasks/get, tasks/list, and owner isolation on cancellation."""
     card = _sample_card()
@@ -931,7 +911,6 @@ async def test_a2a_message_send_get_list_and_owner_scoped_cancel() -> None:
     assert unknown_resp["error"]["code"] == -32001
 
 
-@pytest.mark.anyio
 async def test_a2a_message_stream_and_tasks_resubscribe_sse_replay() -> None:
     """Verify SSE streaming for message/stream and Last-Event-ID event replay via tasks/resubscribe."""
     card = _sample_card()
@@ -1042,7 +1021,6 @@ async def test_a2a_message_stream_and_tasks_resubscribe_sse_replay() -> None:
     assert replayed_events[-1]["status"]["state"] == "completed"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("stream_method", ["message/stream", "tasks/resubscribe"])
 @pytest.mark.parametrize("abort_mode", ["aclose", "exception"])
 async def test_a2a_stream_cleanup_releases_broker_subscriptions_on_abort(
@@ -1051,7 +1029,7 @@ async def test_a2a_stream_cleanup_releases_broker_subscriptions_on_abort(
 ) -> None:
     """Verify interrupted stream_message and stream_resubscribe release broker state in finally."""
     card = _sample_card()
-    released_gate = anyio.Event()
+    released_gate = asyncio.Event()
 
     async def _slow_executor(
         msg: Message,
@@ -1127,7 +1105,6 @@ async def test_a2a_stream_cleanup_releases_broker_subscriptions_on_abort(
     assert service.stream_broker.active_stream_ids() == ()
 
 
-@pytest.mark.anyio
 async def test_handle_decoded_matches_handle_payload() -> None:
     """Answer an already decoded 0.3 request or batch with the bytes the raw body path returns."""
     service = A2AService()
@@ -1143,7 +1120,6 @@ async def test_handle_decoded_matches_handle_payload() -> None:
     await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_blocking_task_store_runs_off_the_event_loop() -> None:
     """Call a store that does network I/O from a worker thread inside async handlers."""
     reads: list[int] = []
@@ -1166,7 +1142,6 @@ async def test_blocking_task_store_runs_off_the_event_loop() -> None:
     await service.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("action", "expected_rejected"),
     [
@@ -1265,7 +1240,6 @@ async def test_a2a_service_and_wire_enforce_file_uri_policy(
         await service.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("action", "expect_error"),
     [

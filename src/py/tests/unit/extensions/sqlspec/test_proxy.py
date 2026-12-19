@@ -116,7 +116,6 @@ class StrictPositiveRow(msgspec.Struct, frozen=True, gc=False):
             raise msgspec.ValidationError("expected integer name")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_proxy_driver_small_inline_results(mode: Literal["sync", "async"]) -> None:
     """Verify small result sets (< 256 rows) return inline via ProxySyncDriver and ProxyAsyncDriver."""
@@ -205,7 +204,6 @@ async def test_proxy_driver_small_inline_results(mode: Literal["sync", "async"])
         broker.close()
 
 
-@pytest.mark.anyio
 async def test_large_result_sets_and_select_to_arrow_zero_copy_shm_spill_and_cleanup(tmp_path: Path) -> None:
     """Verify >= 256 row results and select_to_arrow spill to VTBARROW ArrowCursor and always unlink."""
     db_path = str(tmp_path / "large_items.db")
@@ -314,7 +312,6 @@ async def test_large_result_sets_and_select_to_arrow_zero_copy_shm_spill_and_cle
         broker.close()
 
 
-@pytest.mark.anyio
 async def test_multi_statement_transaction_pinning_sync_and_async(tmp_path: Path) -> None:
     """Verify begin -> execute -> commit/rollback stays pinned to the exact (slot_idx, generation) lease."""
     db_path = str(tmp_path / "tx_pin.db")
@@ -394,7 +391,6 @@ def test_raw_frame_serialization_and_error_handling() -> None:
         cfg.close_pool()
 
 
-@pytest.mark.anyio
 async def test_alchemy_plugin_and_shm_session_broker_proxied_sessions() -> None:
     """Verify AlchemyPlugin and SessionBroker acquire leases, roll back on error, and release cleanly."""
     transport = SyncBrokerTransport(BrokerConfig(pool_size=3, max_overflow=1))
@@ -524,7 +520,6 @@ async def test_alchemy_plugin_and_shm_session_broker_proxied_sessions() -> None:
         engine.dispose()
 
 
-@pytest.mark.anyio
 async def test_proxy_sync_driver_releases_and_quarantines_async_shm_transport_synchronously() -> None:
     """Verify ProxySyncDriver releases via lease.release_sync() and rejects sync transport quarantine."""
     async_broker = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=100))
@@ -591,7 +586,6 @@ def test_proxy_raise_for_error_mapping(error_type: str, expected_cls: type[Excep
             assert str(exc_info.value) == "BrokerRPCError: remote failure"
 
 
-@pytest.mark.anyio
 async def test_proxy_sync_and_async_chunked_streaming_and_early_close() -> None:
     """Verify select_stream uses paged stream_open/stream_fetch RPCs and cleans up on early close or error."""
     sync_conn = SyncSQLiteDriver()
@@ -666,7 +660,6 @@ async def test_proxy_sync_and_async_chunked_streaming_and_early_close() -> None:
         await async_conn.close()
 
 
-@pytest.mark.anyio
 async def test_proxy_malformed_rpc_frame_raises_data_error() -> None:
     """Verify malformed msgpack broker RPC frames fail loudly with DataError / SQLSpecError."""
     sync_driver = ProxySyncDriver(lambda _payload: b"\xc1\xff\x00invalid-msgpack")
@@ -681,7 +674,6 @@ async def test_proxy_malformed_rpc_frame_raises_data_error() -> None:
         await async_driver.execute("SELECT 1")
 
 
-@pytest.mark.anyio
 async def test_proxy_configs_provide_connection_leasing_arg_forwarding_and_savepoints() -> None:
     """Verify ProxySyncConfig/ProxyAsyncConfig provide_connection leases via broker, forwards args, and honors savepoints."""
     broker = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
@@ -920,7 +912,6 @@ def test_proxy_sync_config_real_lease_broker_release_and_quarantine() -> None:
         native_broker.unlink()
 
 
-@pytest.mark.anyio
 async def test_proxy_configs_reject_duck_typed_brokers_without_quarantine_and_accept_protocol_sources() -> None:
     """Verify ProxySyncConfig and ProxyAsyncConfig reject non-conforming brokers with TypeError."""
 
@@ -1046,7 +1037,6 @@ def test_proxy_drivers_subclass_sqlspec_bases_and_preserve_statement_config(
     assert sync_driver.provider.resolve_upstream_optional("primary") is not None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("count_with_window", [False, True])
 async def test_proxy_drivers_compile_sql_filters_stacks_and_common_driver_params(count_with_window: bool) -> None:
     """Verify proxy drivers compile SQL/filters/styles, dispatch stacks/totals, bind single strings, and unwrap configs."""
@@ -1201,7 +1191,6 @@ async def test_proxy_drivers_compile_sql_filters_stacks_and_common_driver_params
         await async_upstream_cfg.close_pool()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("return_format", ["table", "batch", "batches", "reader"])
 async def test_proxy_drivers_streams_arrow_formats_stacks_nested_tx_and_rpc_type_error(
     return_format: Literal["table", "batch", "batches", "reader"],
@@ -1416,7 +1405,6 @@ async def test_proxy_drivers_streams_arrow_formats_stacks_nested_tx_and_rpc_type
         await async_upstream_cfg.close_pool()
 
 
-@pytest.mark.anyio
 async def test_proxy_async_driver_contended_sync_shm_broker_does_not_block_event_loop() -> None:
     """Verify ProxyAsyncDriver offloads contended SyncBrokerTransport and SyncBrokerLeaseSource without blocking."""
     transport = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
@@ -1486,7 +1474,6 @@ async def test_proxy_async_driver_contended_sync_shm_broker_does_not_block_event
         await double_upstream_cfg.close_pool()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("replica_owner", ["local", "wrapped", "none"])
 async def test_proxy_config_replica_properties_and_routing_local_vs_wrapped(
@@ -1537,7 +1524,6 @@ async def test_proxy_config_replica_properties_and_routing_local_vs_wrapped(
         await settle(mode, replica_inner.close_pool())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("spill", [False, True])
 async def test_proxy_projections_and_cached_statements(mode: Literal["sync", "async"], spill: bool) -> None:
@@ -1647,7 +1633,6 @@ def test_proxy_mapping_frames_and_malformed_metadata() -> None:
             proxy.execute("SELECT id FROM items", return_format="json_bytes")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_proxy_cached_reads_keep_custom_result_hooks(mode: Literal["sync", "async"]) -> None:
     """Repeated projections must use result data supplied by a driver subclass."""
@@ -1683,7 +1668,6 @@ async def test_proxy_cached_reads_keep_custom_result_hooks(mode: Literal["sync",
         await settle(mode, cfg.close_pool())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("spill", [False, True])
 async def test_proxy_json_positions_across_messagepack_frames(mode: Literal["sync", "async"], spill: bool) -> None:
@@ -1745,7 +1729,6 @@ def test_proxy_struct_construction_trusts_driver_values() -> None:
         cfg.close_pool()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_provider_execute_empty_returning_and_execute_many_parity(mode: Literal["sync", "async"]) -> None:
     """Verify sync and async providers preserve empty SELECT columns, RETURNING rows, and zero execute_many counts."""
@@ -1853,7 +1836,6 @@ async def test_provider_execute_empty_returning_and_execute_many_parity(mode: Li
         await settle(mode, cfg.close_pool())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_provider_select_to_arrow_preserves_empty_schema_across_shm(mode: Literal["sync", "async"]) -> None:
     """Verify select_to_arrow preserves PyArrow column names and field types for empty results across VTBARROW SHM."""
@@ -1907,7 +1889,6 @@ async def test_provider_select_to_arrow_preserves_empty_schema_across_shm(mode: 
         await settle(mode, cfg.close_pool())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_provider_error_response_preserves_subclasses_and_stack_metadata(mode: Literal["sync", "async"]) -> None:
     """Verify providers preserve exact SQLSpec exception subclass names and encode StackExecutionError metadata."""
@@ -2129,7 +2110,6 @@ def test_proxy_raise_for_error_covers_all_sqlspec_subclasses_validation_and_stac
     assert "UNIQUE constraint failed" in str(stack_err.original_error)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("spill", [False, True])
 async def test_proxy_vs_native_sqlite_driver_parity(mode: Literal["sync", "async"], spill: bool) -> None:
@@ -2288,7 +2268,6 @@ async def test_proxy_vs_native_sqlite_driver_parity(mode: Literal["sync", "async
         await settle(mode, inner_cfg.close_pool())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_proxy_config_copies_driver_features_and_strips_cache_holder_on_override(
     mode: Literal["sync", "async"],

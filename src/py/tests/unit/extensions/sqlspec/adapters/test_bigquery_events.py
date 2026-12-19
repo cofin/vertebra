@@ -56,7 +56,6 @@ def test_bigquery_sync_litestar_and_event_stores() -> None:
     assert eq_store.drop_statements() == ["DROP TABLE IF EXISTS `test-proj`.`app_ds`.`vertebra_event_queue`"]
 
 
-@pytest.mark.anyio
 async def test_bigquery_async_config_driver_and_async_stores() -> None:
     """Verify BigQueryAsyncConfig, BigQueryAsyncDriver, and async sub-extension stores."""
     engine = InMemoryBigQueryEngine()
@@ -87,7 +86,6 @@ async def test_bigquery_async_config_driver_and_async_stores() -> None:
         assert any("PARTITION BY DATE(available_at)" in ddl for ddl in eq.create_statements())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 async def test_bigquery_reconcile_and_downgrade_litestar_events(is_async_mode: bool) -> None:
     """Verify GoogleSQL reconcile -> non-transactional DDL -> additive alter -> reverse-order downgrade."""

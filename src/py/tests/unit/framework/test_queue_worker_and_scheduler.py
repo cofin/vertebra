@@ -61,7 +61,6 @@ from vertebra.server.platform import LameDuckController
 from vertebra.telemetry.otel import SpanExporter, TraceContext
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "backend_url",
     [
@@ -116,7 +115,6 @@ async def test_queue_backends_fifo_and_lane_isolation(backend_url: str) -> None:
     await backend.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "backend_url",
     [
@@ -165,7 +163,6 @@ async def test_queue_backends_concurrent_workers_no_duplicate_delivery(backend_u
     await backend.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "backend_url",
     [
@@ -231,7 +228,6 @@ async def test_queue_backends_visibility_timeout_reclaims_unacked_tasks(
         await backend_b.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "backend_url",
     [
@@ -277,7 +273,6 @@ async def test_queue_backends_delayed_schedule_promotion(
     await backend.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "backend_url",
     [
@@ -342,7 +337,6 @@ async def test_queue_backends_retry_backoff_and_dlq_replay(
     await backend.close()
 
 
-@pytest.mark.anyio
 async def test_distributed_cron_scheduler_leader_election_and_failover(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -391,7 +385,6 @@ async def test_distributed_cron_scheduler_leader_election_and_failover(
     await backend.close()
 
 
-@pytest.mark.anyio
 async def test_multi_lane_worker_runner_lame_duck_drain_and_otel_spans() -> None:
     """Verify WorkerRunner drains in-flight jobs on lame-duck shutdown and exports spans."""
     backend = MemoryQueueBackend()
@@ -483,7 +476,6 @@ class _AppScopedClient:
         self.instance_id = instance_id
 
 
-@pytest.mark.anyio
 async def test_worker_runner_scoped_di_and_cron_scheduler_register() -> None:
     """Verify WorkerRunner per-task DI v3 resolution, generator teardown before ack, and CronScheduler.register."""
     events: list[str] = []
@@ -537,7 +529,6 @@ async def test_worker_runner_scoped_di_and_cron_scheduler_register() -> None:
     await qsvc.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_async_generator", [False, True])
 async def test_queue_service_task_failure_lifo_generator_teardown_before_nack(
     use_async_generator: bool,
@@ -620,7 +611,6 @@ async def test_queue_service_task_failure_lifo_generator_teardown_before_nack(
     await qsvc.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("supply_app_context", [False, True])
 async def test_worker_runner_shared_app_scope_initializes_once_across_tasks(
     supply_app_context: bool,
@@ -678,7 +668,6 @@ async def test_worker_runner_shared_app_scope_initializes_once_across_tasks(
     assert closed_count == 1
 
 
-@pytest.mark.anyio
 async def test_queue_service_task_envelope_and_task_id_seeds_and_asgi_lifespan() -> None:
     """Verify TaskEnvelope/task_id request seeds, DI override rejection at enqueue, and ASGI helpers forward DI v3."""
     registry = DIRegistry([Provider.value("job", key="prefix", scope="app")])
@@ -723,7 +712,6 @@ async def test_queue_service_task_envelope_and_task_id_seeds_and_asgi_lifespan()
     assert by_label["second"] == ("second", env1.task_id, env1.task_id, f"override:{env1.task_id}")
 
 
-@pytest.mark.anyio
 async def test_worker_runner_concurrent_batch_lane_alignment_and_periodic_reap() -> None:
     """WorkerRunner dispatches claimed tasks concurrently up to concurrency, aligns queue_name/lane metrics, and reaps periodically."""
     store = StatefulAsyncQueueStore()
@@ -771,7 +759,6 @@ async def test_worker_runner_concurrent_batch_lane_alignment_and_periodic_reap()
     await pg_backend.close()
 
 
-@pytest.mark.anyio
 async def test_django_task_backend_list_arg_queues_filter_and_bad_import_dlq() -> None:
     """Django TaskBackend preserves list/tuple user args and vertebra_worker honors --queues and DLQs unimportable tasks."""
     backend = DjangoTaskBackend(
@@ -850,7 +837,6 @@ async def _distributed_store_worker_echo(item: str) -> str:
     return f"echo:{item}"
 
 
-@pytest.mark.anyio
 async def test_store_queue_backend_stateful_store_worker_and_reservations() -> None:
     """Verify StoreQueueBackend over StatefulAsyncQueueStore executes real Worker batches and retains reservations."""
     store = StatefulAsyncQueueStore()
@@ -1033,7 +1019,6 @@ class _DrainRecordingQueueBackend(_MinimalQueueBackend):
         await super().close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "release_mode",
     [
@@ -1069,7 +1054,6 @@ async def test_released_tasks_skip_ack_and_nack_and_count_as_released(release_mo
     assert metrics.dlq_total == 0
 
 
-@pytest.mark.anyio
 async def test_worker_runner_fenced_ack_and_nack_skip_processed_and_dlq_counters() -> None:
     """Verify a lost claim does not count as processed on ack or as dead-lettered on nack."""
     queue_service = QueueService(backend=_FencedQueueBackend())
@@ -1098,7 +1082,6 @@ async def test_worker_runner_fenced_ack_and_nack_skip_processed_and_dlq_counters
     assert runner.metrics["io"].dlq_total == 0
 
 
-@pytest.mark.anyio
 async def test_worker_runner_stop_accepts_backend_without_on_drain() -> None:
     """Verify a custom backend that omits on_drain still satisfies QueueBackend and stops cleanly."""
     backend = _MinimalQueueBackend()
@@ -1112,7 +1095,6 @@ async def test_worker_runner_stop_accepts_backend_without_on_drain() -> None:
     assert runner.lame_duck.is_lame_duck is True
 
 
-@pytest.mark.anyio
 async def test_worker_runner_runs_backend_then_config_on_drain_once_before_close() -> None:
     """Verify repeated stop() calls run the backend hook, then QueueConfig.on_drain, exactly once each."""
     events: list[str] = []
@@ -1131,7 +1113,6 @@ async def test_worker_runner_runs_backend_then_config_on_drain_once_before_close
     assert events == ["backend_on_drain", "config_on_drain", "backend_close"]
 
 
-@pytest.mark.anyio
 async def test_worker_runner_runs_backend_on_drain_once_when_also_passed_as_runner_hook() -> None:
     """Verify the backend hook is not repeated when the same callable is passed as WorkerRunner(on_drain=...)."""
     events: list[str] = []
@@ -1147,7 +1128,6 @@ async def test_worker_runner_runs_backend_on_drain_once_when_also_passed_as_runn
     assert events == ["backend_on_drain"]
 
 
-@pytest.mark.anyio
 async def test_worker_runner_on_drain_failure_still_runs_later_hooks_and_waits_for_in_flight_jobs() -> None:
     """Verify a failing backend hook does not stop the runner hook or the wait for in-flight jobs."""
     events: list[str] = []
@@ -1179,7 +1159,6 @@ async def test_worker_runner_on_drain_failure_still_runs_later_hooks_and_waits_f
     assert "job_done" in events
 
 
-@pytest.mark.anyio
 async def test_worker_runner_concurrent_stop_waits_for_running_on_drain_hook() -> None:
     """Verify a second concurrent stop() call awaits the in-flight drain hook instead of returning early."""
     hook_started = asyncio.Event()
@@ -1208,7 +1187,6 @@ async def test_worker_runner_concurrent_stop_waits_for_running_on_drain_hook() -
     assert events == ["hook_start", "hook_done"]
 
 
-@pytest.mark.anyio
 async def test_worker_runner_stop_times_out_hanging_on_drain_hook() -> None:
     """Verify stop() bounds a hung on_drain hook to the lane drain timeout."""
     never = asyncio.Event()
@@ -1226,7 +1204,6 @@ async def test_worker_runner_stop_times_out_hanging_on_drain_hook() -> None:
     assert (time.monotonic() - started) < 0.8
 
 
-@pytest.mark.anyio
 async def test_queue_service_cancellation_releases_claim_and_marks_outcome_cancelled() -> None:
     """Verify cancelling an executing task releases the backend claim and records cancelled status."""
     backend = MemoryQueueBackend()
@@ -1257,7 +1234,6 @@ async def test_queue_service_cancellation_releases_claim_and_marks_outcome_cance
     assert reclaimed[0].attempt == 1
 
 
-@pytest.mark.anyio
 async def test_worker_runner_cancels_running_task_on_store_request_cancel(tmp_path: Path) -> None:
     """Verify WorkerRunner observes store.request_cancel via renew_claims and cancels the running task."""
     backend = SQLiteQueueBackend(dsn=f"sqlite:///{tmp_path / 'runner_cancel.db'}", auto_create_schema=True)
@@ -1325,7 +1301,6 @@ def test_detect_heartbeat_claim_loss_handles_all_return_shapes(
     assert _detect_heartbeat_claim_loss(result, "t-1") == expected
 
 
-@pytest.mark.anyio
 async def test_worker_runner_prefers_store_renew_claims_over_heartbeat() -> None:
     """Verify WorkerRunner prefers store.renew_claims over store.heartbeat when both are present."""
     renew_calls: list[tuple[Sequence[str], str, float]] = []

@@ -1,11 +1,11 @@
 """Run the official gRPC stub against the Vertebra request handler over a real socket."""
 
+import asyncio
 from collections.abc import Callable
 from contextlib import aclosing
 from types import SimpleNamespace
 from typing import Any
 
-import anyio
 import grpc
 import pytest
 from a2a.types import a2a_pb2 as proto
@@ -19,14 +19,14 @@ from vertebra.agent.a2a.service import A2AService
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.identity import CallableIdentitySource, IdentityRequest
 from vertebra.telemetry.otel import TraceContext
+from vertebra.utils.concurrency import TaskGroup
 
 
-@pytest.mark.anyio
 async def test_official_grpc_peer_uses_same_service_and_identity() -> None:
     """Scope unary and streaming operations using trusted caller identity."""
     alice = CallerIdentity(user_id="alice", tenant_id="stock", auth_scheme="connection")
     bob = CallerIdentity(user_id="bob", tenant_id="stock", auth_scheme="connection")
-    finish = anyio.Event()
+    finish = asyncio.Event()
 
     def resolve(request: IdentityRequest) -> CallerIdentity | None:
         assert request.peer == "127.0.0.1"
@@ -165,7 +165,7 @@ async def native_grpc() -> Any:
 
     alice = CallerIdentity(user_id="alice", tenant_id="stock", auth_scheme="connection")
     bob = CallerIdentity(user_id="bob", tenant_id="stock", auth_scheme="connection")
-    gate = anyio.Event()
+    gate = asyncio.Event()
 
     def resolve(request: IdentityRequest) -> CallerIdentity | None:
         return {"alice": alice, "bob": bob}.get(request.headers.get("x-fixture-caller", ""))
@@ -207,7 +207,6 @@ def _status(trailers: dict[bytes, bytes]) -> int:
     return int(trailers[b"grpc-status"])
 
 
-@pytest.mark.anyio
 async def test_mount_registers_every_service_method(native_grpc: Any) -> None:
     """Every ``lf.a2a.v1.A2AService`` method is a ``POST`` route tagged ``grpc``."""
     service = proto.DESCRIPTOR.services_by_name["A2AService"]
@@ -242,7 +241,6 @@ def test_call_metadata_matches_grpcio_builder_rules(
     assert (metadata.headers, metadata.version, metadata.extensions) == (headers, version, extensions)
 
 
-@pytest.mark.anyio
 async def test_native_send_message_and_get_task_share_identity_scope(native_grpc: Any) -> None:
     """Alice reads her task; Bob gets 5; anonymous gets 16; version 1.1 gets 9."""
     client = native_grpc.client
@@ -263,7 +261,6 @@ async def test_native_send_message_and_get_task_share_identity_scope(native_grpc
         assert (messages, _status(trailers)) == ([], expected)
 
 
-@pytest.mark.anyio
 async def test_native_error_carries_error_info_details(native_grpc: Any) -> None:
     """Mapped errors carry ``google.rpc.Status`` with ``ErrorInfo`` in the A2A domain."""
     import base64
@@ -281,7 +278,6 @@ async def test_native_error_carries_error_info_details(native_grpc: Any) -> None
     assert info.reason
 
 
-@pytest.mark.anyio
 async def test_native_streaming_message_emits_task_then_completion(native_grpc: Any) -> None:
     """``SendStreamingMessage`` starts with the task, ends with completion, then OK trailers."""
     messages, trailers = await native_grpc.client.call("SendStreamingMessage", _send("two"), _ALICE)
@@ -291,7 +287,6 @@ async def test_native_streaming_message_emits_task_then_completion(native_grpc: 
     assert _status(trailers) == 0
 
 
-@pytest.mark.anyio
 async def test_native_subscribe_follows_task_to_completion(native_grpc: Any) -> None:
     """``SubscribeToTask`` sends the snapshot, waits for the executor, then completes."""
     client = native_grpc.client
@@ -299,10 +294,10 @@ async def test_native_subscribe_follows_task_to_completion(native_grpc: Any) -> 
     task_id = proto.SendMessageResponse.FromString(messages[0]).task.id
 
     async def release() -> None:
-        await anyio.sleep(0.05)
+        await asyncio.sleep(0.05)
         native_grpc.gate.set()
 
-    async with anyio.create_task_group() as group:
+    async with TaskGroup() as group:
         group.start_soon(release)
         messages, trailers = await client.call(
             "SubscribeToTask", proto.SubscribeToTaskRequest(id=task_id, tenant="stock"), _ALICE
@@ -313,7 +308,6 @@ async def test_native_subscribe_follows_task_to_completion(native_grpc: Any) -> 
     assert _status(trailers) == 0
 
 
-@pytest.mark.anyio
 async def test_native_push_config_methods_round_trip(native_grpc: Any) -> None:
     """Create, get, list, and delete a push config; delete answers an empty message."""
     client = native_grpc.client
@@ -345,14 +339,12 @@ async def test_native_push_config_methods_round_trip(native_grpc: Any) -> None:
     assert _status(trailers) == 5
 
 
-@pytest.mark.anyio
 async def test_native_extended_card_requires_capability(native_grpc: Any) -> None:
     """``GetExtendedAgentCard`` answers status 9 when no extended card is configured."""
     _, trailers = await native_grpc.client.call("GetExtendedAgentCard", proto.GetExtendedAgentCardRequest(), _ALICE)
     assert _status(trailers) == 9
 
 
-@pytest.mark.anyio
 async def test_native_rpc_spans_join_caller_trace(native_grpc: Any) -> None:
     """The ``a2a.rpc.SendMessage`` span joins the caller's ``traceparent``."""
     trace = TraceContext.generate()

@@ -84,7 +84,6 @@ def _make_envelope(
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("use_file", [False, True], ids=["memory", "wal_file"])
 async def test_sqlite_queue_store_schema_pragmas_and_protocols(
@@ -130,7 +129,6 @@ async def test_sqlite_queue_store_schema_pragmas_and_protocols(
         await settle(mode, store.close() if mode == "sync" else store.aclose())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_queue_store_priority_scheduling_expiration_and_ack_result(
     mode: Literal["sync", "async"],
@@ -201,7 +199,6 @@ async def test_sqlite_queue_store_priority_scheduling_expiration_and_ack_result(
         await settle(mode, store.close() if mode == "sync" else store.aclose())
 
 
-@pytest.mark.anyio
 async def test_sqlite_queue_store_concurrent_async_workers_never_double_claim(tmp_path: "Path") -> None:
     """Concurrent async workers against a shared WAL file database claim every job exactly once."""
     db_path = tmp_path / "concurrent_async.db"
@@ -276,7 +273,6 @@ def test_sqlite_queue_store_concurrent_sync_threads_never_double_claim(tmp_path:
         seed_store.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_queue_store_nack_retry_dlq_heartbeat_and_reap_stale(
     mode: Literal["sync", "async"],
@@ -359,7 +355,6 @@ async def test_sqlite_queue_store_nack_retry_dlq_heartbeat_and_reap_stale(
         await settle(mode, store.close() if mode == "sync" else store.aclose())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_queue_store_leases_idempotency_introspection_purge_and_events(
     mode: Literal["sync", "async"],
@@ -493,7 +488,6 @@ async def test_sqlite_queue_store_leases_idempotency_introspection_purge_and_eve
         await settle(mode, store.close() if mode == "sync" else store.aclose())
 
 
-@pytest.mark.anyio
 async def test_sqlite_queue_backend_full_lifecycle_and_lazy_schema(tmp_path: "Path") -> None:
     """Verify SQLiteQueueBackend QueueBackend contract, lazy schema init, introspection, DLQ, and events."""
     db_file = tmp_path / "backend.db"
@@ -579,7 +573,6 @@ async def test_sqlite_queue_backend_full_lifecycle_and_lazy_schema(tmp_path: "Pa
         await backend.close()
 
 
-@pytest.mark.anyio
 async def test_sqlite_queue_backend_memory_sync_and_ownership_close(tmp_path: "Path") -> None:
     """Verify enqueue_sync shares in-memory DB, from_settings works, and close leaves caller resources open."""
     mem_backend = SQLiteQueueBackend()
@@ -652,7 +645,6 @@ async def test_sqlite_queue_backend_memory_sync_and_ownership_close(tmp_path: "P
         await raw_backend.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_queue_store_auxiliary_methods_and_validation(mode: Literal["sync", "async"]) -> None:
     """Verify assign_worker, touch/null heartbeats, interrupt_task, expire_overdue, unique keys, and bounds checks."""
@@ -717,7 +709,6 @@ async def test_sqlite_queue_store_auxiliary_methods_and_validation(mode: Literal
         await settle(mode, store.close() if mode == "sync" else store.aclose())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_queue_store_metadata_persistence_and_migration(mode: Literal["sync", "async"]) -> None:
     """Verify SQLite queue stores persist nested JSON metadata, store NULL for empty metadata, and migrate legacy schemas."""
@@ -837,7 +828,6 @@ async def test_sqlite_queue_store_metadata_persistence_and_migration(mode: Liter
         await settle(mode, store.close() if mode == "sync" else store.aclose())
 
 
-@pytest.mark.anyio
 async def test_sqlite_queue_backend_heartbeat_returns_result_and_cancel_requested(tmp_path: "Path") -> None:
     """Verify SQLiteQueueBackend.heartbeat returns QueueHeartbeatResult and cancel_task falls back cleanly."""
     backend = SQLiteQueueBackend(dsn=f"sqlite:///{tmp_path / 'hb_cancel.db'}", auto_create_schema=True)
@@ -870,7 +860,6 @@ async def test_sqlite_queue_backend_heartbeat_returns_result_and_cancel_requeste
         await backend.close()
 
 
-@pytest.mark.anyio
 async def test_sqlite_queue_backend_request_cancel_initializes_schema(tmp_path: "Path") -> None:
     """Verify request_cancel lazily initializes the SQLite schema before querying the store."""
     backend = SQLiteQueueBackend(dsn=f"sqlite:///{tmp_path / 'req_cancel_init.db'}", auto_create_schema=True)

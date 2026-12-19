@@ -134,7 +134,6 @@ class MockSmtpClient:
         self.connected = False
 
 
-@pytest.mark.anyio
 async def test_memory_transport_idempotency_and_recipient_lookup() -> None:
     """Test MemoryEmailTransport stores outbox, enforces idempotency, and filters."""
     transport = MemoryEmailTransport()
@@ -177,7 +176,6 @@ async def test_memory_transport_idempotency_and_recipient_lookup() -> None:
     assert len(transport.receipts) == 0
 
 
-@pytest.mark.anyio
 async def test_smtp_transport_mime_multipart_attachments_pooling_and_header_injection_guard() -> None:
     """Test SMTPEmailTransport builds RFC 5322 MIME, reuses pool, and refuses injection."""
     config = EmailConfig(backend="smtp", pool_size=2)
@@ -266,7 +264,6 @@ async def test_smtp_transport_mime_multipart_attachments_pooling_and_header_inje
     await reconnect_transport.close()
 
 
-@pytest.mark.anyio
 async def test_resend_transport_single_batch_and_429_retry_after() -> None:
     """Test ResendEmailTransport single, batch, idempotency key, and 429 retry."""
     config = EmailConfig(
@@ -325,7 +322,6 @@ async def test_resend_transport_single_batch_and_429_retry_after() -> None:
     assert mock_http.calls[-1]["url"] == "https://api.resend.com/emails/batch"
 
 
-@pytest.mark.anyio
 async def test_sendgrid_and_mailgun_transports_contract_and_error_handling() -> None:
     """Test SendGrid and Mailgun request formation and 401 error propagation."""
     sg_config = EmailConfig(backend="sendgrid", api_key="sg_secret_key")
@@ -484,7 +480,6 @@ def test_webhook_verifier_resend_sendgrid_and_mailgun_signatures() -> None:
     assert mg_event.message_id == "<opened_msg@mg.example.com>"
 
 
-@pytest.mark.anyio
 async def test_ses_transport_rust_sigv4_headers_simple_and_raw_mime() -> None:
     """Test SESEmailTransport SigV4 signing, Simple body, and Raw MIME attachment payload."""
     config = EmailConfig(
@@ -584,7 +579,6 @@ async def test_ses_transport_rust_sigv4_headers_simple_and_raw_mime() -> None:
         ),
     ],
 )
-@pytest.mark.anyio
 async def test_ses_transport_raw_mime_attachments_inline_and_headers(
     attachments: tuple[EmailAttachment, ...],
     custom_headers: dict[str, str],
@@ -651,7 +645,6 @@ async def test_ses_transport_raw_mime_attachments_inline_and_headers(
         assert part["Content-ID"] == expected_cid
 
 
-@pytest.mark.anyio
 async def test_ses_transport_propagates_native_sigv4_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -692,7 +685,6 @@ async def test_ses_transport_propagates_native_sigv4_error(
     assert mock_http.calls == []
 
 
-@pytest.mark.anyio
 async def test_ses_transport_uses_fallback_sigv4_when_native_signer_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -738,7 +730,6 @@ async def test_ses_transport_uses_fallback_sigv4_when_native_signer_missing(
     assert headers["x-amz-date"] == "20231114T221320Z"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_url", ["memory://", "redis://localhost:6379/0"])
 async def test_email_service_enqueue_and_enqueue_batch_via_queue_service(backend_url: str) -> None:
     """Test EmailService integrates with QueueService for async background delivery."""
@@ -813,7 +804,6 @@ class _RecordingQueueBackend(MemoryQueueBackend):
         await super().close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("state_key", "dependency_key"),
     [
@@ -866,7 +856,6 @@ async def test_email_plugin_standalone_registration_send_and_shutdown(
     assert transport.close_calls == 1
 
 
-@pytest.mark.anyio
 async def test_email_plugin_prebuilt_service_and_lazy_property() -> None:
     """EmailPlugin reuses pre-built EmailService verbatim and builds lazily on early property access."""
     transport = _RecordingEmailTransport()
@@ -891,7 +880,6 @@ async def test_email_plugin_prebuilt_service_and_lazy_property() -> None:
     await lazy_app.shutdown()
 
 
-@pytest.mark.anyio
 async def test_email_plugin_composes_with_queue_plugin_and_shuts_down_both() -> None:
     """QueuePlugin followed by EmailPlugin binds queue_service and closes both services on shutdown."""
     queue_backend = _RecordingQueueBackend(QueueConfig(backend_url="memory://"))
@@ -1004,7 +992,6 @@ def test_additional_rest_transports_require_api_key(
         ),
     ],
 )
-@pytest.mark.anyio
 async def test_additional_rest_transports_payload_and_headers(
     transport_cls: type[Any],
     backend: Any,
@@ -1168,7 +1155,6 @@ async def test_additional_rest_transports_payload_and_headers(
         ),
     ],
 )
-@pytest.mark.anyio
 async def test_additional_rest_transports_send_batch(
     transport_cls: type[Any],
     backend: Any,
@@ -1209,7 +1195,6 @@ async def test_additional_rest_transports_send_batch(
         (SparkPostEmailTransport, "sparkpost", b'{"results":{"id":"sp-retry-ok"}}', "sp-retry-ok"),
     ],
 )
-@pytest.mark.anyio
 async def test_additional_rest_transports_retry_429_and_reject_401(
     transport_cls: type[Any],
     backend: Any,
@@ -1252,7 +1237,6 @@ async def test_additional_rest_transports_retry_429_and_reject_401(
         b'{"ErrorCode":"300","Message":"String error code"}',
     ],
 )
-@pytest.mark.anyio
 async def test_postmark_send_raises_on_http_200_logical_error(response_body: bytes) -> None:
     """Verify PostmarkEmailTransport.send raises EmailDeliveryError on non-zero ErrorCode in HTTP 200."""
     config = EmailConfig(backend="postmark", api_key="test-token-placeholder")
@@ -1275,7 +1259,6 @@ async def test_postmark_send_raises_on_http_200_logical_error(response_body: byt
         b'{"ErrorCode":300,"Message":"Invalid batch payload"}',
     ],
 )
-@pytest.mark.anyio
 async def test_postmark_send_batch_raises_on_http_200_logical_error(response_body: bytes) -> None:
     """Verify PostmarkEmailTransport.send_batch raises EmailDeliveryError on non-zero ErrorCode in HTTP 200."""
     config = EmailConfig(backend="postmark", api_key="test-token-placeholder")
@@ -1304,7 +1287,6 @@ async def test_postmark_send_batch_raises_on_http_200_logical_error(response_bod
         ("<cid:logo1>", "cid:logo1"),
     ],
 )
-@pytest.mark.anyio
 async def test_postmark_normalizes_attachment_content_id(
     raw_content_id: str,
     expected_content_id: str,
@@ -1343,7 +1325,6 @@ async def test_postmark_normalizes_attachment_content_id(
         ("logo3", "logo3"),
     ],
 )
-@pytest.mark.anyio
 async def test_sparkpost_and_brevo_strip_angle_brackets_from_content_id(
     raw_content_id: str,
     expected_name: str,

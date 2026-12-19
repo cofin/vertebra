@@ -4,10 +4,10 @@ import asyncio
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any, Literal
 
-import anyio
 import msgspec
 import pytest
 
+from tests.async_helpers import sleep_forever
 from tests.unit.agent._doubles import DummyMockModel
 from vertebra.agent import (
     Agent,
@@ -43,9 +43,9 @@ from vertebra.agent.providers.types import ServiceTier
 from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions, RetryPolicy, TurnResponse
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.telemetry.genai import GenAiUsage
+from vertebra.utils.concurrency import TaskGroup
 
 
-@pytest.mark.anyio
 async def test_agent_runtime_tool_calling_and_budget() -> None:
     """Verify multi-turn tool calling loop and TurnBudget enforcement."""
     call_log: list[str] = []
@@ -98,7 +98,6 @@ async def test_agent_runtime_tool_calling_and_budget() -> None:
     assert spans["gen_ai.tool.calc_area"].attributes["gen_ai.tool.call.id"] == "call_1"
 
 
-@pytest.mark.anyio
 async def test_agent_group_specialist_transfer() -> None:
     """Verify specialist agent delegation via synthesized transfer_to_agent tool."""
     agent_triage = Agent(name="TriageAgent", description="Triages customer requests")
@@ -144,7 +143,6 @@ async def test_agent_group_specialist_transfer() -> None:
     assert frames[-1].agent_name == "BillingAgent"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("replay_tool", "replay_args"),
     [
@@ -219,7 +217,6 @@ async def test_agent_runtime_confirmation_binds_tool_and_arguments(
     assert executed == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("streaming", [False, True])
 async def test_multi_call_step_preserves_approved_ticket_when_sibling_call_blocks(streaming: bool) -> None:
     """Approved ticket is not consumed if a sibling tool call in the same step pauses for confirmation."""
@@ -272,7 +269,6 @@ def test_agent_runtime_takes_no_session_store() -> None:
         AgentRuntime(**options)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("emit_before_failure", [False, True])
 async def test_stream_turn_retries_only_before_visible_output(emit_before_failure: bool) -> None:
     """A transient provider failure retries only before the client sees any output."""
@@ -312,7 +308,6 @@ async def test_stream_turn_retries_only_before_visible_output(emit_before_failur
     assert turn_span.status_code == (500 if emit_before_failure else 200)
 
 
-@pytest.mark.anyio
 async def test_runtime_records_reported_model_cost_and_response_identity() -> None:
     """Terminal provider metadata reaches the same accounting used by the turn result."""
     model = DummyMockModel(
@@ -342,7 +337,6 @@ async def test_runtime_records_reported_model_cost_and_response_identity() -> No
     assert sample.usd_cost == 0.0123 and sample.cost_source == "reported"
 
 
-@pytest.mark.anyio
 async def test_agent_stream_keeps_inference_span_out_of_consumer_context() -> None:
     """Streaming and cross-task closure preserve the caller's active tracing span."""
     sdk = pytest.importorskip("opentelemetry.sdk.trace")
@@ -360,22 +354,22 @@ async def test_agent_stream_keeps_inference_span_out_of_consumer_context() -> No
             context: AgentContext | None = None,
         ) -> AsyncIterator[ModelDelta]:
             yield ModelDelta(event_type="delta", text="First chunk")
-            await anyio.sleep_forever()
+            await sleep_forever()
 
     telemetry = AgentTelemetryRecorder(emit_otel=True, tracer_provider=tracer_provider)
     runtime = AgentRuntime(model_provider=WaitingProvider(), telemetry=telemetry)
-    with tracer.start_as_current_span("request") as parent, anyio.fail_after(2):
-        stream = runtime.stream_turn(TurnRequest(prompt="Hello"))
-        frame = await anext(stream)
-        assert frame.text == "First chunk"
-        assert trace.get_current_span() is parent
-        await asyncio.create_task(stream.aclose())
-        assert trace.get_current_span() is parent
-        model_span = next(span for span in telemetry.span_exporter.get_spans() if span.name == "gen_ai.chat")
-        assert model_span.trace_id == f"{parent.get_span_context().trace_id:032x}"
+    with tracer.start_as_current_span("request") as parent:
+        async with asyncio.timeout(2):
+            stream = runtime.stream_turn(TurnRequest(prompt="Hello"))
+            frame = await anext(stream)
+            assert frame.text == "First chunk"
+            assert trace.get_current_span() is parent
+            await asyncio.create_task(stream.aclose())
+            assert trace.get_current_span() is parent
+            model_span = next(span for span in telemetry.span_exporter.get_spans() if span.name == "gen_ai.chat")
+            assert model_span.trace_id == f"{parent.get_span_context().trace_id:032x}"
 
 
-@pytest.mark.anyio
 async def test_runtime_preserves_provider_stream_scopes_and_incremental_usage() -> None:
     """Providers can wrap a stream in a deadline and emit multiple usage increments."""
 
@@ -388,7 +382,7 @@ async def test_runtime_preserves_provider_stream_scopes_and_incremental_usage() 
             *,
             context: AgentContext | None = None,
         ) -> AsyncIterator[ModelDelta]:
-            with anyio.fail_after(2):
+            async with asyncio.timeout(2):
                 yield ModelDelta(event_type="delta", text="One", usage=GenAiUsage(input_tokens=3))
                 yield ModelDelta(event_type="delta", text=" two", usage=GenAiUsage(input_tokens=4))
 
@@ -401,7 +395,6 @@ async def test_runtime_preserves_provider_stream_scopes_and_incremental_usage() 
     assert response.usage is not None and response.usage.input_tokens == 7
 
 
-@pytest.mark.anyio
 async def test_runtime_resolves_configured_provider_after_handoff() -> None:
     """The receiving specialist uses its configured provider for the next model step."""
     triage = Agent(name="Triage")
@@ -432,12 +425,11 @@ async def test_runtime_resolves_configured_provider_after_handoff() -> None:
     assert [message.role for message in response.messages] == ["user", "assistant", "tool", "assistant"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("streaming", [False, True])
 async def test_caller_cancellation_closes_idle_provider(streaming: bool) -> None:
     """Cooperative cancellation interrupts a provider waiting for its first chunk."""
-    started = anyio.Event()
-    closed = anyio.Event()
+    started = asyncio.Event()
+    closed = asyncio.Event()
     outcomes: list[str] = []
 
     class IdleProvider:
@@ -451,7 +443,7 @@ async def test_caller_cancellation_closes_idle_provider(streaming: bool) -> None
         ) -> AsyncIterator[ModelDelta]:
             started.set()
             try:
-                await anyio.sleep_forever()
+                await asyncio.Event().wait()
                 yield ModelDelta(event_type="delta", text="Unexpected output")
             finally:
                 closed.set()
@@ -471,8 +463,8 @@ async def test_caller_cancellation_closes_idle_provider(streaming: bool) -> None
             response = await runtime.run_turn(request, context=context)
             outcomes.append(response.status)
 
-    with anyio.fail_after(2):
-        async with anyio.create_task_group() as group:
+    async with asyncio.timeout(2):
+        async with TaskGroup() as group:
             group.start_soon(run)
             await started.wait()
             context.cancellation_token.cancel()
@@ -480,7 +472,6 @@ async def test_caller_cancellation_closes_idle_provider(streaming: bool) -> None
     assert outcomes == ["cancelled"]
 
 
-@pytest.mark.anyio
 async def test_stream_turn_delivers_batched_provider_deltas_in_order() -> None:
     """A batched provider reaches the stream in upstream order and its tool call executes."""
     single_delta_calls = 0
@@ -558,7 +549,6 @@ async def test_stream_turn_delivers_batched_provider_deltas_in_order() -> None:
     assert single_delta_calls == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("emit_before_failure", [False, True])
 async def test_batched_provider_retries_only_before_visible_output(emit_before_failure: bool) -> None:
     """A batched provider failure retries only before the client sees any output."""
@@ -598,7 +588,6 @@ async def test_batched_provider_retries_only_before_visible_output(emit_before_f
     assert sample.status == ("error" if emit_before_failure else "ok")
 
 
-@pytest.mark.anyio
 async def test_stream_turn_applies_backpressure_and_resumes() -> None:
     """A provider that never awaits is parked while the consumer is not reading."""
     produced = 0
@@ -618,11 +607,11 @@ async def test_stream_turn_applies_backpressure_and_resumes() -> None:
                 yield ModelDelta(event_type="delta", text=str(index))
 
     runtime = AgentRuntime(model_provider=EagerProvider())
-    with anyio.fail_after(10):
+    async with asyncio.timeout(10):
         stream = runtime.stream_turn(TurnRequest(prompt="Hello"))
         first = await anext(stream)
         for _ in range(5):
-            await anyio.sleep(0)
+            await asyncio.sleep(0)
         assert first.text == "0"
         assert 0 < produced <= 128
         rest = [frame async for frame in stream]
@@ -632,7 +621,6 @@ async def test_stream_turn_applies_backpressure_and_resumes() -> None:
     assert rest[-1].event_type == "done"
 
 
-@pytest.mark.anyio
 async def test_stream_turn_surfaces_turn_failure_after_queued_frames() -> None:
     """Frames queued before a turn failure reach the consumer ahead of the exception."""
     compactions = 0
@@ -671,7 +659,6 @@ async def test_stream_turn_surfaces_turn_failure_after_queued_frames() -> None:
     assert frames[0].text == "Checking"
 
 
-@pytest.mark.anyio
 async def test_run_turn_runs_in_the_callers_task() -> None:
     """A buffered turn drives its provider without leaving the awaiting task."""
     provider_tasks: list[asyncio.Task[Any] | None] = []
@@ -687,7 +674,7 @@ async def test_run_turn_runs_in_the_callers_task() -> None:
         ) -> AsyncIterator[ModelDelta]:
             provider_tasks.append(asyncio.current_task())
             yield ModelDelta(event_type="delta", text="Hello")
-            await anyio.sleep(0)
+            await asyncio.sleep(0)
             provider_tasks.append(asyncio.current_task())
 
     runtime = AgentRuntime(model_provider=RecordingProvider())
@@ -697,7 +684,6 @@ async def test_run_turn_runs_in_the_callers_task() -> None:
     assert provider_tasks == [asyncio.current_task(), asyncio.current_task()]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["run_turn", "stream_turn"])
 async def test_agent_runtime_single_use_confirmation_rejects_replay(mode: str) -> None:
     """Approved confirmation tokens execute once in run_turn and stream_turn and reject replay."""
@@ -766,7 +752,6 @@ async def test_agent_runtime_single_use_confirmation_rejects_replay(mode: str) -
         assert executed == ["staging"]
 
 
-@pytest.mark.anyio
 async def test_transfer_to_agent_blocked_from_non_coordinator() -> None:
     """Only the AgentGroup coordinator/default agent may perform transfer_to_agent handoffs."""
     coordinator = Agent(name="Coordinator")
@@ -787,7 +772,6 @@ async def test_transfer_to_agent_blocked_from_non_coordinator() -> None:
     assert resp.agent_name == "Specialist"
 
 
-@pytest.mark.anyio
 async def test_runtime_extra_tools_are_session_scoped_and_do_not_mutate_agent() -> None:
     """extra_tools passed to run_turn/stream_turn are available only for that call."""
     calls: list[str] = []
@@ -819,7 +803,6 @@ async def test_runtime_extra_tools_are_session_scoped_and_do_not_mutate_agent() 
     assert calls == ["a"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("decision", "expected_status", "expected_executed"),
     [
@@ -934,7 +917,6 @@ def test_generation_options_rejects_invalid_values(kwargs: dict[str, Any]) -> No
         GenerationOptions(**kwargs)
 
 
-@pytest.mark.anyio
 async def test_agent_runtime_aclose_deduplicates_providers_and_is_idempotent() -> None:
     """AgentRuntime.aclose closes shared async and sync providers once each and is idempotent."""
 
@@ -993,7 +975,6 @@ async def test_agent_runtime_aclose_deduplicates_providers_and_is_idempotent() -
     assert specialist_sync.close_calls == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["stream_chat", "stream_chat_batches"])
 @pytest.mark.parametrize("with_caller_context", [True, False])
 async def test_turn_request_generation_options_propagate_on_forked_context(
@@ -1065,7 +1046,6 @@ async def test_turn_request_generation_options_propagate_on_forked_context(
         assert GENERATION_OPTIONS_CONTEXT_KEY not in caller_context.metadata
 
 
-@pytest.mark.anyio
 async def test_agent_runtime_aclose_closes_remaining_providers_after_failure() -> None:
     """AgentRuntime.aclose closes all unique providers even when an earlier close raises."""
 
@@ -1136,7 +1116,6 @@ class _StructuredReport(msgspec.Struct, frozen=True):
     score: int
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("status_code", "use_code", "emit_raw_started", "emit_visible", "should_failover"),
     [
@@ -1267,7 +1246,6 @@ async def test_fallback_provider_pre_delta_failover_and_408_exclusion(
     assert closed == ["primary", "secondary"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("status_code", "emit_visible", "expected_attempts", "expected_status"),
     [
@@ -1315,7 +1293,6 @@ async def test_retry_policy_retries_http_529(
         assert response.text == "ok"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("streaming", [False, True], ids=["run-turn", "stream-turn"])
 async def test_runtime_hook_lifecycle_order_and_integration(streaming: bool) -> None:
     """All 10 RuntimeHook callbacks fire in order with integrity signing, gate verdicts, reflection, and screening."""
@@ -1481,7 +1458,6 @@ async def test_runtime_hook_lifecycle_order_and_integration(streaming: bool) -> 
     assert final_response.tool_results[2].output == "updated:raw"
 
 
-@pytest.mark.anyio
 async def test_runtime_integrity_confirm_resume_and_error_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
     """Integrity MACs verify across confirmation pause/resume, ClassifierToolGateHook gates confirm/block, and error hooks recover."""
     gate = AsyncConfirmationGate()
@@ -1630,18 +1606,17 @@ async def test_runtime_integrity_confirm_resume_and_error_hooks(monkeypatch: pyt
     assert tool_recovered.text == "after tool recovery"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "cancel_mode", ["token", "asyncio_cancel"], ids=["cancellation-token", "asyncio-cancelled-error"]
 )
 async def test_runtime_seals_dangling_tool_calls_on_cancel(cancel_mode: str) -> None:
     """CancellationToken and asyncio.CancelledError seal every unclosed ToolCall before returning or persisting."""
-    tool_started = anyio.Event()
+    tool_started = asyncio.Event()
     persisted: list[TurnResponse] = []
 
     async def slow_tool(step: str) -> str:
         tool_started.set()
-        await anyio.sleep_forever()
+        await asyncio.Event().wait()
         return step
 
     model = DummyMockModel(
@@ -1664,7 +1639,7 @@ async def test_runtime_seals_dangling_tool_calls_on_cancel(cancel_mode: str) -> 
             await tool_started.wait()
             ctx.cancellation_token.cancel()
 
-        async with anyio.create_task_group() as group:
+        async with TaskGroup() as group:
             group.start_soon(cancel_when_started)
             response = await runtime.run_turn(TurnRequest(prompt="run"), context=ctx)
 
@@ -1702,7 +1677,6 @@ async def test_runtime_seals_dangling_tool_calls_on_cancel(cancel_mode: str) -> 
         )
 
 
-@pytest.mark.anyio
 async def test_runtime_skip_summarization_and_task_single_turn_modes() -> None:
     """skip_summarization and finish_task end turns without a second model call; single_turn validates output_schema."""
 
@@ -1771,7 +1745,6 @@ async def test_runtime_skip_summarization_and_task_single_turn_modes() -> None:
         await invalid_single_runtime.run_turn(TurnRequest(prompt="review"))
 
 
-@pytest.mark.anyio
 async def test_runtime_forwards_generation_options_service_tier_and_aclose() -> None:
     """TurnRequest forwards generation_options and service_tier to capable providers and aclose closes unique resources."""
     seen_capable: list[tuple[AgentContext | None, GenerationOptions | None, ServiceTier | None]] = []
@@ -1867,7 +1840,6 @@ async def test_runtime_forwards_generation_options_service_tier_and_aclose() -> 
     assert sync_hook.close_calls == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "transport_error",
     [
@@ -1879,8 +1851,8 @@ async def test_fallback_provider_isolates_concurrent_turns_and_fails_over_on_tra
     transport_error: Exception,
 ) -> None:
     """FallbackModelProvider isolates active model per task and fails over on transport/timeout errors."""
-    started_primary = anyio.Event()
-    release_primary = anyio.Event()
+    started_primary = asyncio.Event()
+    release_primary = asyncio.Event()
     seen_models: dict[str, str] = {}
 
     class _ConditionalProvider:
@@ -1924,7 +1896,7 @@ async def test_fallback_provider_isolates_concurrent_turns_and_fails_over_on_tra
         seen_models["fail"] = fallback.model
         release_primary.set()
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(_run_holding_turn)
         tg.start_soon(_run_failing_turn)
 
@@ -1932,7 +1904,6 @@ async def test_fallback_provider_isolates_concurrent_turns_and_fails_over_on_tra
     assert fallback.model == "primary-m"
 
 
-@pytest.mark.anyio
 async def test_runtime_skips_after_tool_when_on_tool_error_recovers(monkeypatch: pytest.MonkeyPatch) -> None:
     """AgentRuntime skips after_tool for a ToolResult recovered by on_tool_error so failures are not double-counted."""
     after_tool_calls: list[ToolResult] = []
@@ -1967,7 +1938,6 @@ async def test_runtime_skips_after_tool_when_on_tool_error_recovers(monkeypatch:
     assert after_tool_calls == []
 
 
-@pytest.mark.anyio
 async def test_stream_turn_buffers_deltas_until_output_schema_validates_with_retry_hook() -> None:
     """stream_turn with output_schema and on_model_error hook buffers invalid deltas and emits validated output."""
 

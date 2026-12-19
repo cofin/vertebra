@@ -1,5 +1,6 @@
 """Bedrock ConverseStream provider contract over REST event streams."""
 
+import asyncio
 import struct
 import zlib
 from base64 import b64encode
@@ -7,7 +8,6 @@ from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
-import anyio
 import pytest
 
 from tests.unit._wire import WireRequest, WireResponse, WireServer
@@ -89,7 +89,6 @@ def _provider(server: WireServer, **options: Any) -> BedrockProvider:
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("successful", [True, False], ids=["tool-replay", "incomplete"])
 async def test_bedrock_uses_terminal_reason_and_replays_signed_content(successful: bool) -> None:
     """Assemble one complete tool call and return its result with the signed reasoning."""
@@ -157,19 +156,17 @@ async def test_bedrock_uses_terminal_reason_and_replays_signed_content(successfu
         assert not observed and len(bedrock.requests) == 1
 
 
-@pytest.mark.anyio
 async def test_bedrock_deadline_closes_late_stream() -> None:
     """A turn deadline drops the stalled connection at once."""
     async with _endpoint([_stream([], hold_open=True)]) as (_, server):
         runtime = AgentRuntime(agent=Agent(name="test"), model_provider=_provider(server))
-        with anyio.fail_after(1):
+        async with asyncio.timeout(1):
             result = await runtime.run_turn(TurnRequest(prompt="Hi", budget=TurnBudget(timeout_seconds=0.05)))
         assert result.status == "budget_exceeded"
         await server.wait_disconnect(1.0)
-    assert anyio.to_thread.current_default_thread_limiter().borrowed_tokens == 0
+    assert [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()] == []
 
 
-@pytest.mark.anyio
 async def test_bedrock_retries_sdk_event_error_before_output() -> None:
     """A modeled throttling exception before any output retries as HTTP 429."""
     throttled = _stream([("messageStart", {"role": "assistant"}), _exception("throttlingException")])
@@ -186,7 +183,6 @@ async def test_bedrock_retries_sdk_event_error_before_output() -> None:
     assert len(bedrock.requests) == 2
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("status", "error_type", "attempts"),
     [(403, "AccessDeniedException", 1), (400, "ThrottlingException:http://internal.amazon.com/", 2)],
@@ -206,7 +202,6 @@ async def test_bedrock_http_error_type_maps_retry_status(status: int, error_type
     assert result.status == ("error" if attempts == 1 else "completed")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("late_input", [False, True], ids=["missing-input", "post-terminal-input"])
 async def test_bedrock_rejects_missing_or_late_tool_arguments(late_input: bool) -> None:
     """Require a valid tool input within a block completed before the terminal event."""
@@ -247,7 +242,6 @@ def _final() -> WireResponse:
     )
 
 
-@pytest.mark.anyio
 async def test_bedrock_transcript_reuse_does_not_mutate_cached_blocks() -> None:
     """Merged tool results keep their size on every step and match a new provider's transcript."""
     redacted = {"reasoningContent": {"redactedContent": b64encode(b"opaque").decode("ascii")}}
@@ -322,7 +316,6 @@ async def test_bedrock_transcript_reuse_does_not_mutate_cached_blocks() -> None:
         assert request["messages"] == rebuilt["messages"]
 
 
-@pytest.mark.anyio
 async def test_bedrock_replay_sends_redacted_content_unchanged() -> None:
     """A replayed assistant message merged with its neighbour sends the same blocks on every step."""
     encoded = b64encode(b"opaque reasoning").decode("ascii")
@@ -347,7 +340,6 @@ async def test_bedrock_replay_sends_redacted_content_unchanged() -> None:
         assert request["messages"][1] == {"role": "assistant", "content": merged}
 
 
-@pytest.mark.anyio
 async def test_bedrock_signs_requests_with_sigv4() -> None:
     """Constructor keys sign each request with SigV4 for the bedrock service."""
     async with _endpoint([_final()]) as (bedrock, server):
@@ -366,7 +358,6 @@ async def test_bedrock_signs_requests_with_sigv4() -> None:
     assert request.target == "/model/test-model/converse-stream"
 
 
-@pytest.mark.anyio
 async def test_bedrock_bearer_api_key_skips_signature() -> None:
     """A Bedrock API key is sent as a bearer token without a signature."""
     async with _endpoint([_final()]) as (bedrock, server):
@@ -377,7 +368,6 @@ async def test_bedrock_bearer_api_key_skips_signature() -> None:
     assert bedrock.wire[0].header("x-amz-date") is None
 
 
-@pytest.mark.anyio
 async def test_bedrock_credentials_provider_is_awaited_per_request() -> None:
     """An async credentials provider runs before each request."""
     calls: list[int] = []
@@ -410,7 +400,6 @@ def test_bedrock_requires_one_credential_source(options: dict[str, Any]) -> None
         BedrockProvider("test-model", region="us-east-1", **options)
 
 
-@pytest.mark.anyio
 async def test_bedrock_without_credentials_raises_before_request(monkeypatch: pytest.MonkeyPatch) -> None:
     """No credential source fails before any request is sent."""
     for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_BEARER_TOKEN_BEDROCK"):
@@ -477,7 +466,6 @@ def test_bedrock_requires_region_eagerly(monkeypatch: pytest.MonkeyPatch, endpoi
         BedrockProvider("test-model", endpoint_url=endpoint_url, api_key="test-token-placeholder")
 
 
-@pytest.mark.anyio
 async def test_bedrock_generation_options_populate_inference_config() -> None:
     """BedrockProvider merges constructor defaults and per-request GenerationOptions into inferenceConfig."""
     async with _endpoint([_final(), _final(), _final(), _final()]) as (bedrock, server):
@@ -530,7 +518,6 @@ async def test_bedrock_generation_options_populate_inference_config() -> None:
     assert "inferenceConfig" not in bedrock.requests[3]
 
 
-@pytest.mark.anyio
 async def test_bedrock_generation_options_and_multimodal_parts() -> None:
     """Verify Bedrock capabilities, multimodal ContentParts, cachePoint, toolChoice, and aclose."""
     raw_image = b"\x89PNG\r\n"
@@ -633,7 +620,6 @@ async def test_bedrock_generation_options_and_multimodal_parts() -> None:
     ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("tool_choice", "expected_choice"),
     [
@@ -668,7 +654,6 @@ async def test_bedrock_tool_choice_variants(tool_choice: str, expected_choice: d
         assert bedrock.requests[0]["toolConfig"]["toolChoice"] == expected_choice
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("bad_tier", "bad_uri"),
     [
@@ -695,7 +680,6 @@ async def test_bedrock_rejects_unsupported_tier_and_non_s3_uri(
             _ = [event async for event in provider.stream_chat(messages, (), "", service_tier=bad_tier)]
 
 
-@pytest.mark.anyio
 async def test_bedrock_http_529_raises_provider_http_error() -> None:
     """Surface HTTP 529 from Bedrock streams as ProviderHttpError(529)."""
     async with _endpoint([WireResponse(status=529, chunks=(b"overloaded",))]) as (_, server):

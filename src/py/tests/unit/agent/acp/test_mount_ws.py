@@ -1,12 +1,12 @@
 """In-process WebSocket and HTTP mount tests for ACPMount via SyncTestClient and AsyncTestClient."""
 
+import asyncio
 import hashlib
 import math
 from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-import anyio
 import pytest
 
 from vertebra import Vertebra, WebSocketDisconnect
@@ -37,6 +37,7 @@ from vertebra.framework.security.websocket import (
     WebSocketSecurityConfig,
 )
 from vertebra.testing import AsyncTestClient, SyncTestClient
+from vertebra.utils.concurrency import TaskGroup, move_on_after
 from vertebra.utils.serializers import decode_json, encode_json
 
 
@@ -201,7 +202,6 @@ def test_acp_mount_http_returns_426_and_sync_ws_roundtrip() -> None:
             assert decode_json(ws2.receive_text())["result"]["stopReason"] == "end_turn"
 
 
-@pytest.mark.anyio
 async def test_acp_mount_ws_security_origin_and_single_use_connect_token() -> None:
     """ACPMount enforces allowed origins (4403) and single-use WebSocketConnectTokenService tokens (4401)."""
     store = MemoryWebSocketConnectTokenStore()
@@ -279,7 +279,6 @@ def _parse_sse_data_events(body: str) -> list[dict[str, Any]]:
     return events
 
 
-@pytest.mark.anyio
 async def test_acp_http_transport_full_lifecycle_and_sse_stream() -> None:
     """When enable_http_transport=True, ACPMount serves JSON-RPC POST, GET SSE updates, and DELETE close."""
     provider = _CountingProvider()
@@ -338,9 +337,9 @@ async def test_acp_http_transport_full_lifecycle_and_sse_stream() -> None:
             sse_result["session_header"] = resp.headers.get("acp-session-id")
             sse_result["text"] = resp.text
 
-        async with anyio.create_task_group() as tg:
+        async with TaskGroup() as tg:
             tg.start_soon(collect_sse)
-            await anyio.sleep(0.02)
+            await asyncio.sleep(0.02)
 
             prompt_resp = await client.post(
                 "/acp",
@@ -430,7 +429,6 @@ async def test_acp_http_transport_full_lifecycle_and_sse_stream() -> None:
         assert gone_resp.json()["error"]["code"] == ACP_RESOURCE_NOT_FOUND
 
 
-@pytest.mark.anyio
 async def test_acp_http_transport_enforces_host_origin_auth_and_owner_isolation() -> None:
     """HTTP transport enforces allowed_hosts (403), allowed_origins (403), auth (401), and owner isolation."""
     app = Vertebra(
@@ -502,7 +500,6 @@ async def test_acp_http_transport_enforces_host_origin_auth_and_owner_isolation(
         assert hijack_delete.status_code == 404
 
 
-@pytest.mark.anyio
 async def test_acp_http_transport_isolates_unauthenticated_callers() -> None:
     """Unauthenticated HTTP callers receive isolated per-session owners and cannot view each other's sessions."""
     app = Vertebra(
@@ -573,7 +570,6 @@ async def test_acp_http_transport_isolates_unauthenticated_callers() -> None:
         assert load_a_from_b.json()["error"]["code"] == ACP_RESOURCE_NOT_FOUND
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("raw_body", "expected_code"),
     [
@@ -608,7 +604,6 @@ async def test_acp_http_transport_rejects_malformed_jsonrpc_envelopes(
         assert resp.json()["error"]["code"] == expected_code
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("method", ["PUT", "PATCH"])
 async def test_acp_http_transport_rejects_unsupported_methods_with_405(method: str) -> None:
     """Unsupported HTTP methods return 405 Method Not Allowed with an Allow header."""
@@ -629,7 +624,6 @@ async def test_acp_http_transport_rejects_unsupported_methods_with_405(method: s
         assert "POST" in (resp.headers.get("allow") or "")
 
 
-@pytest.mark.anyio
 async def test_acp_http_transport_enforces_max_message_bytes_and_get_accept_headers() -> None:
     """Oversized POST payloads return 413; GET requires text/event-stream (406) and session header (400)."""
     app = Vertebra(
@@ -721,7 +715,7 @@ async def _read_sse_events_once(
         "raw_path": b"/acp",
         "headers": raw_headers,
     }
-    disconnect = anyio.Event()
+    disconnect = asyncio.Event()
     chunks: list[bytes] = []
     status_holder: list[int] = []
 
@@ -742,7 +736,7 @@ async def _read_sse_events_once(
             if not message.get("more_body", False):
                 disconnect.set()
 
-    with anyio.move_on_after(5.0):
+    async with move_on_after(5.0):
         await mount(scope, receive, send)
     assert status_holder == [200]
     return _parse_sse_blocks(b"".join(chunks).decode("utf-8"))
@@ -777,7 +771,6 @@ def test_acp_config_cache_url_and_http_session_ttl_validation(
     assert cfg.http_session_ttl_seconds == ttl_seconds
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("initialized", [False, True])
 async def test_acp_service_connection_state_snapshot_and_restore_seam(initialized: bool) -> None:
     """build_connection restores state snapshots without bypassing -32600 for uninitialized connections."""
@@ -839,7 +832,6 @@ async def test_acp_service_connection_state_snapshot_and_restore_seam(initialize
     await client_transport.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("cache_url", [None, "memory://"])
 async def test_acp_mount_cache_url_memory_and_default_process_local(cache_url: str | None) -> None:
     """Default cache_url=None keeps process-local state; cache_url='memory://' hashes keys and isolates workers."""
@@ -892,7 +884,6 @@ async def test_acp_mount_cache_url_memory_and_default_process_local(cache_url: s
         assert mount_b._http_sessions == {}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("cache_kind", ["file", "sqlite"])
 async def test_acp_mount_shared_http_sessions_and_sse_resume_across_workers(
     cache_kind: str,
@@ -1041,7 +1032,6 @@ async def test_acp_mount_shared_http_sessions_and_sse_resume_across_workers(
         assert mount_a._shared_closed is True
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("invalidation_mode", ["delete", "ttl_expiry"])
 async def test_acp_mount_shared_http_sessions_delete_and_ttl_expiry_reject_on_both_workers(
     invalidation_mode: str,
@@ -1090,7 +1080,7 @@ async def test_acp_mount_shared_http_sessions_delete_and_ttl_expiry_reject_on_bo
             del_resp = await client_b.delete("/acp", headers=session_headers)
             assert del_resp.status_code == 204
         else:
-            await anyio.sleep(0.08)
+            await asyncio.sleep(0.08)
 
         for client in (client_a, client_b):
             post_gone = await client.post(
@@ -1108,7 +1098,6 @@ async def test_acp_mount_shared_http_sessions_delete_and_ttl_expiry_reject_on_bo
             assert del_gone.status_code == 404
 
 
-@pytest.mark.anyio
 async def test_acp_mount_shared_http_session_refreshes_local_conn_state_across_workers(tmp_path: Path) -> None:
     """Worker A refreshes its cached local session state from the shared store after Worker B authenticates."""
     cache_url = f"sqlite:///{tmp_path / 'acp_auth.sqlite'}"

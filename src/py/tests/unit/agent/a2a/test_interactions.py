@@ -43,7 +43,6 @@ class _FakeTokenCache:
             self.generation += 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("api_status", "expected_state"),
     [
@@ -149,7 +148,6 @@ async def test_interactions_api_transport_send_message_and_status_mapping(
     assert task.artifacts[0].parts == task.status.message.parts
 
 
-@pytest.mark.anyio
 async def test_interactions_api_transport_send_stream_get_and_policy() -> None:
     """Stream SSE frames, fetch GET tasks with traversal protection, refresh 401 tokens, and close owned clients."""
     attempts = 0
@@ -231,7 +229,6 @@ async def test_interactions_api_transport_send_stream_get_and_policy() -> None:
     assert owned._client is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "bad_task_id",
     [
@@ -260,7 +257,6 @@ def test_interactions_api_transport_rejects_ambient_credentials_on_non_googleapi
         InteractionsAPITransport(vertexai=True, project="proj-1", base_url="http://127.0.0.1:9999")
 
 
-@pytest.mark.anyio
 async def test_interactions_api_transport_raises_provider_http_error_and_policy_error() -> None:
     """Raise ProviderHttpError on non-2xx responses and FileUriPolicyError on REJECT."""
     async with WireServer(lambda _: WireResponse(status=503, chunks=(b"{}",))) as server:

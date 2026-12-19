@@ -378,7 +378,6 @@ class _FakeAsyncOracleSessionlessClient(_FakeAsyncOracleClient):
         self.sessionless_calls.append(("suspend", None))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("raise_on_exit", [False, True], ids=["clean-exit", "error-exit"])
 async def test_oracle_session_isolation_cleanup_hook_and_reset_on_release(
@@ -496,7 +495,6 @@ async def test_oracle_session_isolation_cleanup_hook_and_reset_on_release(
     await async_cfg.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 async def test_oracle_replicas_routing_session_and_fallback(is_async_mode: bool) -> None:
     """OracleSyncConfig and OracleAsyncConfig route replica reads and primary writes cleanly."""
@@ -587,7 +585,6 @@ def test_oracle_duality_view_etag_extract_inject_and_update_sql(
         build_duality_etag_update_sql("ORDERS_DV", id_column="ID = 1 OR 1=1")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 async def test_oracle_26ai_sessionless_transaction_priority_and_unsupported_error(is_async_mode: bool) -> None:
     """Sessionless transactions, suspend_on_success, transaction priority, and DialectNotSupportedError behave cleanly."""
@@ -851,7 +848,6 @@ class _OracleMatrixStubClient(_StubSyncOracleClient):
         return _oracle_native.OracleQueryResult([], [], rowcount=1)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 async def test_oracle_sqlspec_single_call_rows_dml_many_returning_and_errors(
     is_async_mode: bool,
@@ -930,7 +926,6 @@ async def test_oracle_sqlspec_single_call_rows_dml_many_returning_and_errors(
         await async_session.execute("INSERT INTO DUP_FAIL (id) VALUES (:id)", id=1)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 async def test_oracle_sqlspec_pooled_session_checks_out_and_returns_one_client_per_statement(
     is_async_mode: bool,
@@ -1055,7 +1050,6 @@ async def _run_oracle_execute(adapter: Any, mode: str, sql: str, *parameters: An
     return await adapter.execute(sql, *parameters, **kwargs)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("sql", "expected_key", "other_key"),
@@ -1089,7 +1083,6 @@ async def test_oracle_cache_hit_makes_one_native_call_without_checkout(
     assert [name for name, _ in client.calls].count(operation) == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("sql", "result_factory"),
@@ -1152,7 +1145,6 @@ async def test_oracle_cache_hit_result_matches_method_path(
         assert exec_res.last_inserted_id == "AAAR3sAAEAAAACXAAB"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_cache_hit_records_out_binds(mode: str) -> None:
     """Verify cached runs update `connection._last_out_binds` to cursor `out_binds` and clear it to `None`."""
@@ -1184,7 +1176,6 @@ async def test_oracle_cache_hit_records_out_binds(mode: str) -> None:
     assert proxy._last_out_binds is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_cached_out_vars_require_cursors(mode: str) -> None:
     """An OUT descriptor on a cached statement still populates the variable and the connection."""
@@ -1206,7 +1197,6 @@ async def test_oracle_cached_out_vars_require_cursors(mode: str) -> None:
     assert proxy.out_binds is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_execute_response_and_sessionless_options(mode: str) -> None:
     """Response options leave ordinary bind names available and reject incompatible sessionless requests."""
@@ -1230,7 +1220,6 @@ async def test_oracle_execute_response_and_sessionless_options(mode: str) -> Non
     assert client.calls == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_cache_hit_not_registered_with_execution_args(
     mode: str,
@@ -1262,7 +1251,6 @@ async def test_oracle_cache_hit_not_registered_with_execution_args(
     assert second.all() == [{"a": 1}]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_cache_hit_not_registered_without_checkout_cursor(
     mode: str,
@@ -1292,7 +1280,6 @@ async def test_oracle_cache_hit_not_registered_without_checkout_cursor(
     assert cached.all() == [{"a": 1}]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_cache_hit_errors_match_method_path(mode: str) -> None:
     """Verify native errors on a cached statement map identically to the method path and preserve `__cause__`."""
@@ -1325,7 +1312,6 @@ async def test_oracle_cache_hit_errors_match_method_path(mode: str) -> None:
     assert exec_proxy.checkout_calls == before_checkouts
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_suspend_on_success_skips_executor(mode: str) -> None:
     """Verify `execute(..., suspend_on_success=True)` bypasses the cache-hit executor."""
@@ -1344,7 +1330,6 @@ async def test_oracle_suspend_on_success_skips_executor(mode: str) -> None:
     assert counts["dml"] == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("hook_name", ["with_cursor", "resolve_last_inserted_id"])
 async def test_oracle_subclass_overriding_watched_hook_declines_executor(mode: str, hook_name: str) -> None:
@@ -1602,7 +1587,6 @@ class _RealDriverSessionlessAsyncClient(_StubAsyncOracleClient):
         self._sessionless_sync.suspend_sessionless_transaction()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 async def test_oracle_sqlspec_detects_native_suspend_on_success_and_priority(is_async_mode: bool) -> None:
     """SQLSpec Oracle drivers detect native suspend_on_success and set_transaction_priority on real drivers."""
@@ -1878,7 +1862,6 @@ class _AsyncTxSession:
         self._owner.rollbacks += 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_oracle_table_events_ack_and_nack_transactional_redelivery(is_async: bool) -> None:
     """Table-backed nack resets status to pending without double-incrementing attempts or buffering locally."""
@@ -2006,7 +1989,6 @@ async def test_oracle_table_events_ack_and_nack_transactional_redelivery(is_asyn
         await async_worker_b.shutdown()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_oracle_aq_events_ack_commit_and_nack_rollback_or_reenqueue(is_async: bool) -> None:
     """AQ ack commits transactional sessions; nack rolls back or re-enqueues with incremented attempts."""
@@ -2162,7 +2144,6 @@ async def test_oracle_aq_events_ack_commit_and_nack_rollback_or_reenqueue(is_asy
         await async_aq_c2.shutdown()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_oracle_events_preserve_unacked_on_transient_failure_and_restart_pump(
     monkeypatch: pytest.MonkeyPatch,

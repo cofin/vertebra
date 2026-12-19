@@ -10,7 +10,6 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
 
-import anyio
 import pytest
 
 from tests.unit.agent.core._sse_doubles import _drain, _run_threads, _take
@@ -26,6 +25,7 @@ from vertebra.agent.mcp.routes import AsgiMCPApp
 from vertebra.cache import SyncCacheStore
 from vertebra.storage import SyncObjectStore
 from vertebra.typing import PreconditionError
+from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.serializers import encode_json_bytes
 
 
@@ -160,7 +160,6 @@ def test_cache_sse_two_workers_keep_every_frame() -> None:
         assert [i for i in ids if i.startswith(producer)] == [f"{producer}{n}" for n in range(count)]
 
 
-@pytest.mark.anyio
 async def test_cache_sse_resume_across_workers_is_complete() -> None:
     """A follower and a byte stream on a second worker resume every frame after the cursor."""
     store = SyncCacheStore("memory://", capacity=65536)
@@ -179,7 +178,6 @@ async def test_cache_sse_resume_across_workers_is_complete() -> None:
     assert chunks == [b"id: %d\ndata: x\n\n" % n for n in range(1, 499)]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("cursor", ["never-published", "1", ""], ids=["unknown", "evicted", "start-after-eviction"])
 async def test_cache_sse_gap_when_cursor_evicted_or_unknown(cursor: str) -> None:
     """A shared-log cursor that is unknown or evicted reads as a gap through every replay surface."""
@@ -204,7 +202,6 @@ async def test_cache_sse_gap_when_cursor_evicted_or_unknown(cursor: str) -> None
     assert chunks[1:] == [b"id: %d\ndata: x\n\n" % n for n in range(7, 11)]
 
 
-@pytest.mark.anyio
 async def test_cache_sse_retained_attach_before_first_publish_has_no_gap() -> None:
     """A retained attach opened before the session's first shared write streams frames, not a resync."""
     broker = CacheSseStreamBroker(SyncCacheStore("memory://"))
@@ -213,12 +210,12 @@ async def test_cache_sse_retained_attach_before_first_publish_has_no_gap() -> No
     assert isinstance(stream, SseAttachStream)
 
     async def publish_later() -> None:
-        await anyio.sleep(0.05)
+        await asyncio.sleep(0.05)
         broker.publish("req-1", SseFrame(id="e1", data=b"progress"))
         broker.publish("req-1", SseFrame(id="e2", data=b"final"), terminal=True)
 
     chunks: list[bytes] = []
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(publish_later)
         chunks.extend([chunk async for chunk in stream])
     assert chunks == [b"id: e1\ndata: progress\n\n", b"id: e2\ndata: final\n\n"]
@@ -229,7 +226,6 @@ async def test_cache_sse_retained_attach_before_first_publish_has_no_gap() -> No
     assert [f.id for f in frames] == ["f1"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("cursor", "drop_index", "expected", "max_calls"),
     [
@@ -266,7 +262,6 @@ async def test_cache_sse_cursor_resolution_costs_bounded_store_calls(
         assert [f.id for f in frames] == [str(n) for n in range(1024 - expected, 1024)]
 
 
-@pytest.mark.anyio
 async def test_cache_sse_async_replay_reads_network_store_off_loop() -> None:
     """The async replay reads run every store call of a network-scheme store on a worker thread."""
     store = _RemoteStore(delay=0.0005)
@@ -318,7 +313,6 @@ def test_cache_sse_new_epoch_after_head_loss() -> None:
     assert _shared_ids(reader, "s", "") == ["new-0", "new-1"]
 
 
-@pytest.mark.anyio
 async def test_cache_sse_follow_merges_shared_prefix_and_local_frames() -> None:
     """A resuming follower yields other workers' frames from the shared log and its own from the local log, once each."""
     store = SyncCacheStore("memory://")
@@ -421,7 +415,6 @@ def _writer_threads_alive() -> int:
     return sum(1 for thread in threading.enumerate() if thread.name == "vtb-sse-replay-writer" and thread.is_alive())
 
 
-@pytest.mark.anyio
 async def test_cache_sse_publish_does_not_call_slow_store_on_caller_thread() -> None:
     """Publishing to a network-scheme store never calls the store on the event loop thread."""
     store = _RemoteStore(delay=0.02)
@@ -463,7 +456,6 @@ def test_cache_sse_replay_reads_own_pending_frames() -> None:
     broker.close()
 
 
-@pytest.mark.anyio
 async def test_cache_sse_follow_resume_runs_shared_read_off_loop() -> None:
     """A resuming follower over a network-scheme store reads the shared log on a worker thread."""
     store = _RemoteStore(delay=0.0005)
@@ -484,7 +476,6 @@ async def test_cache_sse_follow_resume_runs_shared_read_off_loop() -> None:
     reader.close()
 
 
-@pytest.mark.anyio
 async def test_cache_sse_pending_limit_marks_gap() -> None:
     """Frames over the writer queue bound still fan out locally and leave a gap in the shared log."""
     store = _RemoteStore()
@@ -563,7 +554,6 @@ def test_cache_sse_broker_module_split() -> None:
     assert not hasattr(sse_mod, "CacheSseStreamBroker")
 
 
-@pytest.mark.anyio
 async def test_cache_broker_attach_resumes_frames_from_another_broker() -> None:
     """A cache broker attach resumes after a cursor with frames another broker published, including marks."""
     store = SyncCacheStore("memory://")
@@ -751,7 +741,6 @@ def test_cache_sse_poll_interval_validation(min_s: Any, max_s: Any) -> None:
         )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("store_kind", ["memory", "file"])
 @pytest.mark.parametrize("surface", ["follow", "open_stream", "attach_async"])
 async def test_cache_sse_live_cross_worker_fanout_in_order(tmp_path: Path, store_kind: str, surface: str) -> None:
@@ -773,7 +762,7 @@ async def test_cache_sse_live_cross_worker_fanout_in_order(tmp_path: Path, store
             stream = await worker_b.attach_async("s", replay="live", heartbeat_seconds=2.0)
 
         if store_kind == "file" and surface != "attach_async":
-            await anyio.sleep(0.03)
+            await asyncio.sleep(0.03)
 
         worker_a.publish("s", SseFrame(id="live-1", data=b"one"))
         worker_a.publish("s", SseFrame(id="live-2", data=b"two"))
@@ -815,7 +804,6 @@ async def test_cache_sse_live_cross_worker_fanout_in_order(tmp_path: Path, store
         store.close()
 
 
-@pytest.mark.anyio
 async def test_cache_sse_poller_backoff_off_loop_and_cleanup() -> None:
     """Write-behind polling runs off-loop, backs off while idle, resets on new frames, and stops on close."""
     store = _RemoteStore(delay=0.0)
@@ -823,10 +811,10 @@ async def test_cache_sse_poller_backoff_off_loop_and_cleanup() -> None:
     reader = CacheSseStreamBroker(store, poll_interval_min_s=0.01, poll_interval_max_s=0.16)
     try:
         sub = reader.follow("s")
-        await anyio.sleep(0.03)
+        await asyncio.sleep(0.03)
         store.threads.clear()
         calls_before_idle = store.calls if hasattr(store, "calls") else len(store.threads)
-        await anyio.sleep(0.25)
+        await asyncio.sleep(0.25)
         idle_calls = len(store.threads) - calls_before_idle
         assert store.threads
         assert threading.get_ident() not in store.threads
@@ -847,7 +835,7 @@ async def test_cache_sse_poller_backoff_off_loop_and_cleanup() -> None:
         assert reader._pollers == {}
 
         sub2 = reader.follow("s2")
-        await anyio.sleep(0.02)
+        await asyncio.sleep(0.02)
         assert "s2" in reader._pollers
         reader.close_session("s2")
         await asyncio.sleep(0)
@@ -855,7 +843,7 @@ async def test_cache_sse_poller_backoff_off_loop_and_cleanup() -> None:
         await sub2.aclose()
 
         reader.follow("s3")
-        await anyio.sleep(0.02)
+        await asyncio.sleep(0.02)
         assert "s3" in reader._pollers
         reader.close()
         await asyncio.sleep(0)
@@ -866,7 +854,6 @@ async def test_cache_sse_poller_backoff_off_loop_and_cleanup() -> None:
         store.close()
 
 
-@pytest.mark.anyio
 async def test_cache_sse_poller_propagates_remote_pause_and_tombstone_gap() -> None:
     """Remote pause marks and shared-log tombstones close or resync local streams cleanly."""
     store = _SmallValueStore("memory://")
@@ -907,7 +894,6 @@ async def test_cache_sse_poller_propagates_remote_pause_and_tombstone_gap() -> N
         store.close()
 
 
-@pytest.mark.anyio
 async def test_asgi_mcp_app_cross_worker_live_sse_and_reconnect(tmp_path: Path) -> None:
     """Two AsgiMCPApp workers sharing a file:// cache deliver live SSE events and honor Last-Event-ID."""
     cache_url = f"file://{tmp_path}"
@@ -969,9 +955,9 @@ async def test_asgi_mcp_app_cross_worker_live_sse_and_reconnect(tmp_path: Path) 
             publish_after_start: Any,
             expected_chunks: int,
         ) -> list[bytes]:
-            started = anyio.Event()
-            done_chunks = anyio.Event()
-            disconnect = anyio.Event()
+            started = asyncio.Event()
+            done_chunks = asyncio.Event()
+            disconnect = asyncio.Event()
             chunks: list[bytes] = []
             headers: list[tuple[bytes, bytes]] = [
                 (b"accept", b"text/event-stream"),
@@ -1000,7 +986,7 @@ async def test_asgi_mcp_app_cross_worker_live_sse_and_reconnect(tmp_path: Path) 
                         done_chunks.set()
 
             scope: dict[str, Any] = {"type": "http", "method": "GET", "path": "/mcp", "headers": headers}
-            async with anyio.create_task_group() as tg:
+            async with TaskGroup() as tg:
                 tg.start_soon(app_b, scope, _receive, _send)
                 async with asyncio.timeout(3.0):
                     await started.wait()

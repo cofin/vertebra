@@ -47,7 +47,6 @@ from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHea
 from vertebra.utils.serializers import decode_json
 
 
-@pytest.mark.anyio
 async def test_sdk_checks_version_and_required_extension_before_work() -> None:
     """Reject unsupported wire requests and accept an official protobuf message."""
     options = A2ABindingsConfig(
@@ -75,7 +74,6 @@ async def test_sdk_checks_version_and_required_extension_before_work() -> None:
         assert result.status.message.role == proto.ROLE_AGENT
 
 
-@pytest.mark.anyio
 async def test_sdk_rejects_unknown_task_filter() -> None:
     """Reject undeclared values that are valid Protobuf enum representations."""
     async with A2AServiceContext() as service:
@@ -107,7 +105,6 @@ def test_signed_card_survives_official_protojson_roundtrip() -> None:
         verifier(restored)
 
 
-@pytest.mark.anyio
 async def test_advertised_capabilities_and_media_types_gate_execution() -> None:
     """Apply the same capability flags to discovery and all wire operations."""
     card = AgentCard(
@@ -139,7 +136,6 @@ async def test_advertised_capabilities_and_media_types_gate_execution() -> None:
         assert response.status.state == proto.TASK_STATE_COMPLETED
 
 
-@pytest.mark.anyio
 async def test_direct_responder_outputs_message_as_an_official_wire_variant() -> None:
     """Support a pure message reply for both unary and streaming sends."""
 
@@ -186,7 +182,6 @@ def _wire_context() -> ServerCallContext:
     return ServerCallContext(state={"headers": {"a2a-version": "1.0"}})
 
 
-@pytest.mark.anyio
 async def test_model_send_and_proto_send_return_the_same_task() -> None:
     """Return equal results from the model operation and the protobuf method for equal input."""
     async with A2AServiceContext() as service:
@@ -203,7 +198,6 @@ async def test_model_send_and_proto_send_return_the_same_task() -> None:
         assert [part.text for part in model.status.message.parts if isinstance(part, TextPart)] == ["Processed: model"]
 
 
-@pytest.mark.anyio
 async def test_stream_span_covers_the_stream_and_parents_the_task_span() -> None:
     """End the RPC span at aclose and parent the executor's task span on it."""
     async with A2AServiceContext() as service:
@@ -223,7 +217,6 @@ async def test_stream_span_covers_the_stream_and_parents_the_task_span() -> None
         assert isinstance(events[-1], TaskStatusUpdateEvent) and events[-1].status.state == "completed"
 
 
-@pytest.mark.anyio
 async def test_stream_can_be_consumed_from_a_different_task() -> None:
     """Read the first event in one task and the rest, plus aclose, in another without error."""
     async with A2AServiceContext() as service:
@@ -245,7 +238,6 @@ async def test_stream_can_be_consumed_from_a_different_task() -> None:
         assert len(rpc) == 1 and rpc[0].status_code == 200
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("operation", ["send", "subscribe"])
 async def test_open_stream_fails_before_any_event_when_streaming_is_disabled(operation: str) -> None:
     """Raise from open_* when streaming is disabled, before the service starts any work."""
@@ -264,7 +256,6 @@ async def test_open_stream_fails_before_any_event_when_streaming_is_disabled(ope
         assert [span.status_code for span in spans if span.name.startswith("a2a.rpc")] == [500]
 
 
-@pytest.mark.anyio
 async def test_no_producer_task_or_memory_stream_per_stream() -> None:
     """Keep only the consumer and the executor job alive while a stream is open."""
     release = asyncio.Event()
@@ -334,7 +325,6 @@ def test_a2a_version_header_validation_checks_all_values_and_truncates() -> None
         A2ARequestHandler._validate_a2a_version_headers(dup)
 
 
-@pytest.mark.anyio
 async def test_a2a_extended_card_rejects_conflicting_path_and_param_tenant() -> None:
     """GetExtendedAgentCard rejects conflicting URL path tenant and params.tenant with InvalidParamsError."""
     card = AgentCard(name="tenant-agent")

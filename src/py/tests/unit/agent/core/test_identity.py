@@ -199,7 +199,6 @@ def test_iap_identity_source_rejects_negative_refresh_interval() -> None:
         IapIdentitySource("/projects/123456789/global/backendServices/987654321", min_refresh_interval_seconds=-1.0)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("token_case", "expect_valid"),
     [

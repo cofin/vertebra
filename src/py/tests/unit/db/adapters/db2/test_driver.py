@@ -9,7 +9,6 @@ from typing import Any, Literal, cast
 
 import msgspec
 import pytest
-from anyio import Event, create_task_group
 
 from vertebra._vertebra import InterfaceError, LeaseBroker, NotSupportedError, OperationalError
 from vertebra.db.adapters.db2 import AsyncDB2Driver, AsyncDB2Pipeline, SyncDB2Driver, SyncDB2Pipeline
@@ -17,6 +16,7 @@ from vertebra.db.adapters.db2.config import DB2Config
 from vertebra.db.adapters.db2.driver import AsyncDB2Pool, SyncDB2Pool, _DB2DriverBase
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver.capabilities import AsyncPipeline, AsyncPipelineCapable, SyncPipeline, SyncPipelineCapable
+from vertebra.utils.concurrency import TaskGroup
 
 type _Mode = Literal["sync", "async"]
 
@@ -509,7 +509,6 @@ def _build_driver(
     return AsyncDB2Driver(cfg, broker=broker, client=cast("Any", fake)), fake
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_single_call_methods_delegate_and_hydrate(mode: _Mode) -> None:
     """Single-call methods delegate directly to the native client and hydrate ``schema_type`` / ``value_type``."""
@@ -542,7 +541,6 @@ async def test_driver_single_call_methods_delegate_and_hydrate(mode: _Mode) -> N
     assert "execute_many" in called_methods
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_cursor_and_arrow_stream_forward_parameters(mode: _Mode) -> None:
     """Cursor, ``select_to_arrow``, and ``stream_arrow_batches`` forward args and close native streams on early break."""
@@ -596,7 +594,6 @@ async def test_driver_cursor_and_arrow_stream_forward_parameters(mode: _Mode) ->
     assert ("stream_arrow_batches", ("SELECT id, label FROM items", (1,), 256)) in fake.calls
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_stream_lob_iterates_chunks_and_early_drop_returns_pool_slot(mode: _Mode) -> None:
     """``stream_lob`` iterates chunks and early close returns the borrowed pool slot."""
@@ -629,7 +626,6 @@ async def test_driver_stream_lob_iterates_chunks_and_early_drop_returns_pool_slo
         await pool_async.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_transaction_rolls_back_on_base_exception(mode: _Mode) -> None:
     """``transaction()`` rolls back on ``BaseException`` and resets ``in_transaction``."""
@@ -660,10 +656,9 @@ async def test_driver_transaction_rolls_back_on_base_exception(mode: _Mode) -> N
     assert "commit" not in method_names
 
 
-@pytest.mark.anyio
 async def test_async_driver_transaction_rollback_shielded_on_cancellation() -> None:
-    """Cancelling an AnyIO cancel scope still runs async rollback to completion under ``shield=True``."""
-    entered = Event()
+    """Cancelling an asyncio task still runs async rollback to completion under ``shield_cleanup``."""
+    entered = asyncio.Event()
     rollback_completed = False
 
     async def _slow_rollback() -> None:
@@ -677,19 +672,18 @@ async def test_async_driver_transaction_rollback_shielded_on_cancellation() -> N
     async def _worker() -> None:
         async with driver.transaction():
             entered.set()
-            await Event().wait()
+            await asyncio.Event().wait()
 
-    async with create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(_worker)
         await entered.wait()
-        tg.cancel_scope.cancel()
+        tg.cancel()
 
     assert rollback_completed is True
     in_tx = driver.in_transaction
     assert in_tx is False
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_close_releases_lease_once(mode: _Mode) -> None:
     """Broker leases attach on connect and release exactly once on repeated close or connect failure."""
@@ -708,7 +702,6 @@ async def test_driver_close_releases_lease_once(mode: _Mode) -> None:
     assert broker.try_acquire(1) is not None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_closed_raises_interface_error(mode: _Mode) -> None:
     """All driver operations after ``close()`` raise ``InterfaceError``."""
@@ -735,7 +728,6 @@ async def test_driver_closed_raises_interface_error(mode: _Mode) -> None:
         driver.cursor()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_pool_acquire_release_and_metrics(mode: _Mode) -> None:
     """Pool acquire/release updates metrics and closing a pooled driver returns its slot without closing the pool."""
@@ -803,7 +795,6 @@ async def test_pool_acquire_release_and_metrics(mode: _Mode) -> None:
             await pool_async.acquire()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_cancel_without_interrupt_token_raises_not_supported(mode: _Mode) -> None:
     """``cancel()`` delegates directly to the native client and propagates ``NotSupportedError``."""
@@ -887,7 +878,6 @@ def test_sync_extension_gil_used_false_across_threads() -> None:
     assert all(entry == (False, 50_000) for entry in results)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_load_from_arrow_uses_unquoted_db2_identifiers(mode: _Mode) -> None:
     """``load_from_arrow`` emits unquoted SQL identifiers so Db2 folds names consistently with DDL."""
@@ -919,7 +909,6 @@ def test_native_enable_lowercase_column_names_property() -> None:
     assert async_disabled.enable_lowercase_column_names is False
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_pipeline_satisfies_protocol_and_commits_owned_transaction(mode: _Mode) -> None:
     """``pipeline()`` performs zero I/O until flush, returns ordered results, and commits owned transactions."""
@@ -978,7 +967,6 @@ async def test_driver_pipeline_satisfies_protocol_and_commits_owned_transaction(
     ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_pipeline_savepoints_and_error_rollback_clear_queue(mode: _Mode) -> None:
     """Nested pipelines use savepoints/release_savepoint and roll back on error while clearing queued ops."""
@@ -1107,10 +1095,9 @@ async def test_driver_pipeline_savepoints_and_error_rollback_clear_queue(mode: _
     ]
 
 
-@pytest.mark.anyio
 async def test_async_driver_pipeline_rollback_shielded_on_cancellation() -> None:
-    """Cancelling an AnyIO cancel scope still runs async pipeline rollback under ``shield=True``."""
-    entered = Event()
+    """Cancelling an asyncio task still runs async pipeline rollback under ``shield_cleanup``."""
+    entered = asyncio.Event()
     rollback_completed = False
 
     async def _slow_rollback() -> None:
@@ -1126,12 +1113,12 @@ async def test_async_driver_pipeline_rollback_shielded_on_cancellation() -> None
             pipe.execute("INSERT INTO items VALUES (?)", (1,))
             await pipe.results()
             entered.set()
-            await Event().wait()
+            await asyncio.Event().wait()
 
-    async with create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(_worker)
         await entered.wait()
-        tg.cancel_scope.cancel()
+        tg.cancel()
 
     assert rollback_completed is True
     in_tx = driver.in_transaction

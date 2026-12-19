@@ -131,7 +131,6 @@ def resolve_oidc_live_options(environ: Mapping[str, str] | None = None) -> dict[
 
 @pytest.mark.live_cloud
 @pytest.mark.live_gcp
-@pytest.mark.anyio
 async def test_live_vertex_embedder_text_and_adc() -> None:
     """Verify live ``VertexEmbedder`` query and batch text embeddings over ADC."""
     cfg = resolve_vertex_live_config()
@@ -158,7 +157,6 @@ async def test_live_vertex_embedder_text_and_adc() -> None:
 
 @pytest.mark.live_cloud
 @pytest.mark.live_gcp
-@pytest.mark.anyio
 async def test_live_vertex_embedder_multimodal() -> None:
     """Verify live ``VertexEmbedder.embed_multimodal`` with inline PNG and optional GCS URI."""
     cfg = resolve_vertex_live_config()
@@ -189,7 +187,6 @@ async def test_live_vertex_embedder_multimodal() -> None:
 
 @pytest.mark.live_cloud
 @pytest.mark.live_gcp
-@pytest.mark.anyio
 async def test_live_gemini_embedder_grpc_and_multimodal(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify live ``GeminiEmbedder`` gRPC query, batch, and opt-in inline multimodal embeddings."""
     cfg = resolve_gemini_live_config()
@@ -235,7 +232,6 @@ async def test_live_gemini_embedder_grpc_and_multimodal(monkeypatch: pytest.Monk
 
 @pytest.mark.live_cloud
 @pytest.mark.live_gcp
-@pytest.mark.anyio
 async def test_live_gcp_oidc_id_token_cache() -> None:
     """Verify live ``SyncGcpIdTokenCache`` and ``AsyncGcpIdTokenCache`` resolve 3-segment OIDC JWTs."""
     audience = resolve_oidc_live_audience()

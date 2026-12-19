@@ -142,7 +142,6 @@ def _assert_tsql_binds_complete(sql: str, params: Any) -> None:
     assert placeholders.issubset(params.keys()), f"Missing binds: {placeholders - params.keys()}"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mssql_queue_store_ddl_and_lifecycle(mode: Literal["sync", "async"]) -> None:
     """Verify MSSQL queue store protocols, idempotent T-SQL DDL, UPDLOCK/READPAST/ROWLOCK claims, and lifecycle."""
@@ -296,7 +295,6 @@ async def test_mssql_queue_store_ddl_and_lifecycle(mode: Literal["sync", "async"
     _assert_tsql_binds_complete(pop_sql, pop_params)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mssql_queue_store_merge_leases_and_reservations(mode: Literal["sync", "async"]) -> None:
     """Verify MSSQL MERGE statements for leases and identity reservations terminate with semicolons."""
@@ -357,7 +355,6 @@ async def test_mssql_queue_store_merge_leases_and_reservations(mode: Literal["sy
     _assert_tsql_binds_complete(*drv.executed[-1])
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mssql_queue_store_top_queries_and_metadata_decode(mode: Literal["sync", "async"]) -> None:
     """Verify T-SQL TOP (@limit_val) overrides on list/maintenance queries and JSON metadata decoding."""
@@ -430,7 +427,6 @@ async def test_mssql_queue_store_top_queries_and_metadata_decode(mode: Literal["
     assert empty_entry.metadata == {}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mssql_queue_store_request_cancel_and_renew_claims(mode: Literal["sync", "async"]) -> None:
     """Verify request_cancel sets cancel_requested=1 and renew_claims uses OUTPUT INSERTED."""
@@ -476,7 +472,6 @@ async def test_mssql_queue_store_request_cancel_and_renew_claims(mode: Literal["
     _assert_tsql_binds_complete(renew_sql, renew_params)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mssql_queue_store_cancel_task_and_reserve_identity_race_exhaustion(
     mode: Literal["sync", "async"],

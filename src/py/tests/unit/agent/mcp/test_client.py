@@ -6,7 +6,6 @@ import sys
 import threading
 from typing import Any, cast
 
-import anyio
 import pytest
 
 from tests.unit._wire import WireRequest, WireResponse, WireServer
@@ -18,6 +17,7 @@ from vertebra.agent.mcp.client import (
     MCPStreamableHttpClient,
 )
 from vertebra.agent.mcp.stdio_bridge import PooledBridgeTransport
+from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.http_client import AsyncHttpClient
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
@@ -43,7 +43,6 @@ def _complete(req: WireRequest) -> WireResponse:
     return _json(200, {"jsonrpc": "2.0", "id": frame["id"], "result": {"content": []}})
 
 
-@pytest.mark.anyio
 async def test_mcp_client_reuses_connections_until_closed() -> None:
     """Sequential calls reuse pooled connections, and a call after ``aclose`` opens a new one."""
     async with WireServer(_complete) as server:
@@ -61,7 +60,6 @@ async def test_mcp_client_reuses_connections_until_closed() -> None:
     assert all(request.target == "/rpc" for request in server.requests)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("fails", [False, True])
 async def test_mcp_client_context_manager_closes_owned_client(fails: bool) -> None:
     """Leaving the context closes the owned client on success and on error."""
@@ -77,7 +75,6 @@ async def test_mcp_client_context_manager_closes_owned_client(fails: bool) -> No
         await server.wait_disconnect()
 
 
-@pytest.mark.anyio
 async def test_mcp_client_never_closes_an_injected_client() -> None:
     """An injected client carries every call and stays open after ``aclose``."""
     async with WireServer(_complete) as server:
@@ -89,7 +86,6 @@ async def test_mcp_client_never_closes_an_injected_client() -> None:
         assert 1 <= server.connections < 8
 
 
-@pytest.mark.anyio
 async def test_mcp_client_ends_session_before_closing_owned_client() -> None:
     """A session-mode client sends ``DELETE`` on its owned client and then closes it."""
     methods: list[str] = []
@@ -121,7 +117,6 @@ async def test_mcp_client_ends_session_before_closing_owned_client() -> None:
     assert client.session_id is None
 
 
-@pytest.mark.anyio
 async def test_mcp_client_shares_one_owned_client_across_event_loops() -> None:
     """A second event loop reuses the same native client and pool."""
     async with WireServer(_complete) as server:
@@ -141,7 +136,6 @@ async def test_mcp_client_shares_one_owned_client_across_event_loops() -> None:
             other.close()
 
 
-@pytest.mark.anyio
 async def test_mcp_client_reads_sse_response_split_across_chunks() -> None:
     """A notification split across chunks is observed before the final result."""
     observed: list[str] = []
@@ -166,7 +160,6 @@ async def test_mcp_client_reads_sse_response_split_across_chunks() -> None:
     assert observed == ["notifications/progress"]
 
 
-@pytest.mark.anyio
 async def test_mcp_client_default_transport_needs_no_optional_package(monkeypatch: pytest.MonkeyPatch) -> None:
     """The owned transport works with ``httpx`` and ``httpx2`` blocked."""
     monkeypatch.setitem(sys.modules, "httpx", None)
@@ -175,7 +168,6 @@ async def test_mcp_client_default_transport_needs_no_optional_package(monkeypatc
         assert await client.call_tool("lookup") == {"content": []}
 
 
-@pytest.mark.anyio
 async def test_mcp_client_rejects_named_call_to_known_malformed_tool_until_repaired() -> None:
     """Only a newly listed valid descriptor makes an excluded tool callable again."""
     schema_type = "array"
@@ -210,7 +202,6 @@ async def test_mcp_client_rejects_named_call_to_known_malformed_tool_until_repai
     assert called == ["lookup"]
 
 
-@pytest.mark.anyio
 async def test_mcp_bearer_does_not_follow_even_same_origin_redirects() -> None:
     """A redirect reaches the caller as a status, and a redirect-following client is refused."""
     requests: list[str] = []
@@ -230,7 +221,6 @@ async def test_mcp_bearer_does_not_follow_even_same_origin_redirects() -> None:
     assert error.value.status == 307 and requests == ["/rpc"]
 
 
-@pytest.mark.anyio
 async def test_mcp_client_drives_sse_mrtr_with_fresh_id_and_routing_headers() -> None:
     """The continuation repeats the request with an unchanged token and one response map."""
     calls: list[dict[str, Any]] = []
@@ -297,7 +287,6 @@ def test_mcp_client_rejects_unknown_mode(mode: Any) -> None:
         MCPStreamableHttpClient("https://mcp.example/rpc", mode=mode)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["session", "auto"])
 async def test_mcp_client_session_handshake_and_shutdown(mode: Any) -> None:
     """A session connection negotiates a revision and terminates its session explicitly."""
@@ -350,7 +339,6 @@ async def test_mcp_client_session_handshake_and_shutdown(mode: Any) -> None:
     ]
 
 
-@pytest.mark.anyio
 async def test_mcp_client_auto_does_not_downgrade_on_stateless_header_error() -> None:
     """A recognized stateless response is surfaced with its protocol code and error data."""
     calls: list[str] = []
@@ -379,10 +367,9 @@ async def test_mcp_client_auto_does_not_downgrade_on_stateless_header_error() ->
     assert raised.value.data == {"header": "Mcp-Method"}
 
 
-@pytest.mark.anyio
 async def test_mcp_client_cancellation_closes_live_response() -> None:
     """Abandoning a stateless call closes its HTTP stream without a second request."""
-    notified = anyio.Event()
+    notified = asyncio.Event()
     methods: list[str] = []
 
     def request(req: WireRequest) -> WireResponse:
@@ -399,16 +386,15 @@ async def test_mcp_client_cancellation_closes_live_response() -> None:
 
     async with WireServer(request) as server:
         client = MCPStreamableHttpClient(f"{server.url}/rpc", client=AsyncHttpClient(), on_notification=notify)
-        async with anyio.create_task_group() as group:
+        async with TaskGroup() as group:
             group.start_soon(client.call_tool, "pending")
-            with anyio.fail_after(2):
+            async with asyncio.timeout(2):
                 await notified.wait()
-            group.cancel_scope.cancel()
+            group.cancel()
         await server.wait_disconnect()
     assert methods == ["tools/call"]
 
 
-@pytest.mark.anyio
 async def test_mcp_client_tasks_flat_results_and_deduplicated_input() -> None:
     """Polling handles eventual acknowledgements and invokes an input handler once."""
     methods: list[str] = []
@@ -459,7 +445,6 @@ async def test_mcp_client_tasks_flat_results_and_deduplicated_input() -> None:
     assert methods == ["tools/call", "tasks/get", "tasks/update", "tasks/get", "tasks/get", "tasks/cancel"]
 
 
-@pytest.mark.anyio
 async def test_mcp_client_refresh_tool_detects_cyclic_cursor() -> None:
     """MCPStreamableHttpClient._refresh_tool raises MCPClientError when pagination repeats a cursor."""
     cursors = iter(["c1", "c2", "c1"])
@@ -479,7 +464,6 @@ async def test_mcp_client_refresh_tool_detects_cyclic_cursor() -> None:
         await client._refresh_tool("missing")
 
 
-@pytest.mark.anyio
 async def test_mcp_client_refresh_tool_enforces_page_limit() -> None:
     """MCPStreamableHttpClient._refresh_tool stops with MCPClientError after 1000 pages."""
     counter = 0
@@ -521,7 +505,6 @@ def test_server_url_rejects_non_public_addresses(host: str) -> None:
     assert validate_mcp_server_url(url, allow_private_addresses=True) == url
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("include_output_schema", "use_oversized", "expect_schema"),
     [
@@ -604,7 +587,6 @@ async def test_mcp_client_output_schema_cap_filtering(
         assert any("outputSchema" in rec.message and "sample_tool" in rec.message for rec in caplog.records)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("expired_status", "consecutive_failures", "mode"),
     [

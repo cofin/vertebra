@@ -51,7 +51,6 @@ def test_run_in_transaction_retries_only_aborted(error_factory: Callable[[], Exc
     assert len(calls) == expected_calls
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_context_manager", [False, True])
 async def test_spanner_interactive_rw_transaction_commits_mixed_dml_and_mutations_and_rolls_back(
     use_context_manager: bool,
@@ -150,7 +149,6 @@ def test_spanner_interactive_tx_rejects_ddl_and_nesting(use_context_manager: boo
     driver.close()
 
 
-@pytest.mark.anyio
 async def test_spanner_max_commit_delay_propagates_to_clients_and_drivers() -> None:
     """Verify max_commit_delay_ms configures Rust clients and forwards through sync and async drivers."""
     cfg = SpannerConfig(
@@ -198,7 +196,6 @@ async def test_spanner_max_commit_delay_propagates_to_clients_and_drivers() -> N
     await async_driver.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("retry_delay_ms", "expected_min_s", "expected_max_s"),
@@ -262,7 +259,6 @@ async def test_spanner_run_in_transaction_abort_backoff_and_previous_tx_id(
     await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 async def test_spanner_driver_base_and_generic_run_in_transaction() -> None:
     """Verify generic run_in_transaction inference across sync and async callbacks."""
     cfg = SpannerConfig(project_id="test-proj", instance_id="inst", database_id="db")
@@ -344,7 +340,6 @@ async def _sync_cm(cm: Any) -> AsyncIterator[Any]:
         yield value
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("entry_mode", ["begin", "transaction_cm", "cursor"])
 async def test_spanner_lazy_begin_transactions_defer_rpc_and_commit_or_rollback(
@@ -459,7 +454,6 @@ async def test_spanner_lazy_begin_transactions_defer_rpc_and_commit_or_rollback(
             await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_spanner_lazy_begin_rejects_non_strong_staleness(mode: Literal["sync", "async"]) -> None:
     """Verify non-strong staleness with lazy_begin=True raises NotSupportedError even inside an active transaction."""

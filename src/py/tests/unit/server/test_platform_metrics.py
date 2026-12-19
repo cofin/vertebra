@@ -18,7 +18,6 @@ class _RunnerStub:
         self.metrics = metrics
 
 
-@pytest.mark.anyio
 async def test_health_probe_prometheus_metrics_renders_lanes_and_backlog() -> None:
     """HealthProbeServer.render_prometheus_metrics formats lane counters, concurrency, and queue backlog."""
     lame_duck = LameDuckController()
@@ -54,7 +53,6 @@ async def test_health_probe_prometheus_metrics_renders_lanes_and_backlog() -> No
     assert "vertebra_worker_ready 0" in draining_output
 
 
-@pytest.mark.anyio
 async def test_health_probe_prometheus_metrics_with_sync_provider_and_real_runner() -> None:
     """HealthProbeServer supports synchronous metrics_provider callbacks and real WorkerRunner instances."""
     zpages = ZPagesRegistry("vertebra-worker")

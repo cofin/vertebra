@@ -225,7 +225,6 @@ class _RecordingAsyncMigrationDriver(AsyncDriverAdapterBase):
         return []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("engine", "is_async"),
     [

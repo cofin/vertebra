@@ -1,10 +1,10 @@
 """Unit tests for the framework-neutral sync/async JSON/JSONL/YAML fixture loader."""
 
+import os
 from collections.abc import Buffer
 from pathlib import Path
 from typing import Any
 
-import anyio
 import msgspec
 import pytest
 
@@ -86,23 +86,34 @@ def test_resolution_priority_and_explicit_extension(tmp_path: Path) -> None:
     assert open_fixture_sync(tmp_path, "dup.json") == {"source": "json"}
 
 
-@pytest.mark.anyio
-async def test_open_and_load_fixture_async_with_anyio_path(tmp_path: Path) -> None:
-    """Support ``anyio.Path`` and async loading for both raw and typed fixtures."""
+class _CustomPathLike:
+    """Minimal ``os.PathLike[str]`` wrapper used to verify generic PathLike fixture loading."""
+
+    __slots__ = ("_path",)
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    def __fspath__(self) -> str:
+        return str(self._path)
+
+
+async def test_open_and_load_fixture_async_with_pathlike(tmp_path: Path) -> None:
+    """Support arbitrary ``os.PathLike[str]`` directories for raw and typed async fixture loading."""
     (tmp_path / "user.yaml").write_text("id: 7\nname: Katherine\n", encoding="utf-8")
     (tmp_path / "users.jsonl").write_text(
         '{"id": 1, "name": "Ada"}\n{"id": 2, "name": "Grace", "active": false}\n',
         encoding="utf-8",
     )
 
-    anyio_dir = anyio.Path(tmp_path)
-    raw = await open_fixture_async(anyio_dir, "user")
+    pathlike_dir: os.PathLike[str] = _CustomPathLike(tmp_path)
+    raw = await open_fixture_async(pathlike_dir, "user")
     assert raw == {"id": 7, "name": "Katherine"}
 
-    user = await load_fixture_async(anyio_dir, "user", type=UserFixture)
+    user = await load_fixture_async(pathlike_dir, "user", type=UserFixture)
     assert user == UserFixture(id=7, name="Katherine", active=True)
 
-    users = await load_fixture_async(anyio_dir, "users", type=list[UserFixture])
+    users = await load_fixture_async(pathlike_dir, "users", type=list[UserFixture])
     assert users == [
         UserFixture(id=1, name="Ada", active=True),
         UserFixture(id=2, name="Grace", active=False),

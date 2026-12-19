@@ -213,7 +213,6 @@ def test_hitl_action_id_rejects_malformed_inputs(malformed: str) -> None:
     assert parse_hitl_action_id(malformed) is None
 
 
-@pytest.mark.anyio
 async def test_router_isolates_owners_and_threads_with_buffered_session_flush() -> None:
     """BotRouter separates histories by owner and thread and flushes BufferedSessionStore per turn."""
     backing = MemorySessionStore()
@@ -272,7 +271,6 @@ async def test_router_isolates_owners_and_threads_with_buffered_session_flush() 
     await router.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("decision", ["confirmation_approve", "confirmation_reject"])
 async def test_router_confirmation_approve_reject_and_cross_owner_denial(decision: BotActionKind) -> None:
     """Cross-owner clicks are denied ephemally; owner approve executes tool and owner reject cancels."""
@@ -348,7 +346,6 @@ async def test_router_confirmation_approve_reject_and_cross_owner_denial(decisio
         assert rejected_ticket is not None and rejected_ticket.status == "rejected"
 
 
-@pytest.mark.anyio
 async def test_router_double_delivery_idempotency_across_separate_routers() -> None:
     """Delivering an approval twice across two routers sharing ticket and session stores executes once."""
     executed: list[str] = []
@@ -440,7 +437,6 @@ async def test_router_double_delivery_idempotency_across_separate_routers() -> N
     assert [msg.role for msg in history] == ["user", "assistant", "tool", "assistant"]
 
 
-@pytest.mark.anyio
 async def test_router_confirmation_expiry_denies_approval() -> None:
     """Approvals arriving after ticket TTL expiration are denied without executing the tool."""
     now = [1000.0]
@@ -484,7 +480,6 @@ async def test_router_confirmation_expiry_denies_approval() -> None:
     assert executed == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "case_kind", ["valid_form", "invalid_schema", "missing_engine", "stale_completed", "stale_missing"]
 )
@@ -612,7 +607,6 @@ async def test_router_workflow_request_input_resume_and_stale_submissions(case_k
         assert finalize_runs == ["approve:lgtm"]
 
 
-@pytest.mark.anyio
 async def test_router_custom_interaction_handler_and_fallback() -> None:
     """Custom interactions invoke interaction_handler when configured or delegate to handle_message."""
     captured: list[tuple[str, str | None]] = []
@@ -654,7 +648,6 @@ async def test_router_custom_interaction_handler_and_fallback() -> None:
     assert fallback_reply.text == "fallback-reply"
 
 
-@pytest.mark.anyio
 async def test_router_confirmation_approve_verifies_session_pending_before_mutating_gate() -> None:
     """BotRouter refuses confirmation approval and leaves the gate unapproved when session lacks matching token."""
     gate = AsyncConfirmationGate()

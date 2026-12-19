@@ -150,7 +150,6 @@ def _dummy_tool(name: str = "lookup") -> Tool:
     return Tool(lookup, name=name, description="Lookup helper")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("method_name", "args"),
     [
@@ -405,7 +404,6 @@ def test_context_filter_pair_safe_trim_and_dynamic_context(
         assert "prod" in updated.messages[-1].text_content or "req-9" in updated.messages[-1].text_content
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("large_kind", "max_payload_bytes", "use_custom_compactor", "expect_trimmed"),
     [
@@ -475,7 +473,6 @@ async def test_compaction_hook_measures_serialized_tool_payload_bytes(
     assert updated.messages[-1].text_content == "latest"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("mode", "screener_factory", "max_buffer_bytes", "expect_allowed", "expected_text"),
     [
@@ -595,7 +592,6 @@ async def test_output_screening_hook_buffers_flushes_and_replaces(
         assert emitted[0].text == expected_text
 
 
-@pytest.mark.anyio
 async def test_output_screening_hook_standalone_on_event_and_cancellation() -> None:
     """Standalone on_event screens inline when after_run was skipped and propagates CancelledError."""
     hook = OutputScreeningHook(lambda text, ctx: "bad" not in text, refusal_text="Denied")
@@ -616,7 +612,6 @@ async def test_output_screening_hook_standalone_on_event_and_cancellation() -> N
         )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_batched", [False, True], ids=["stream-provider", "batched-provider"])
 async def test_model_consult_tool_bounds_context_and_budget(use_batched: bool) -> None:
     """ModelConsultTool truncates context, enforces max_consultations, and closes advisor provider."""
@@ -666,7 +661,6 @@ async def test_model_consult_tool_bounds_context_and_budget(use_batched: bool) -
     assert provider.closed_count == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("outcome", "expected_action", "expected_reason_substr"),
     [
@@ -713,7 +707,6 @@ async def test_classifier_tool_gate_hook_verdicts_and_fail_closed(
     }
 
 
-@pytest.mark.anyio
 async def test_classifier_tool_gate_hook_propagates_cancelled_error() -> None:
     """ClassifierToolGateHook never swallows asyncio.CancelledError."""
     hook = ClassifierToolGateHook(_StubToolGate(asyncio.CancelledError()))
@@ -722,7 +715,6 @@ async def test_classifier_tool_gate_hook_propagates_cancelled_error() -> None:
         await hook.before_tool(call, None, _make_ctx())
 
 
-@pytest.mark.anyio
 async def test_model_consult_tool_scopes_budget_per_turn() -> None:
     """ModelConsultTool resets consultation budget across distinct AgentRuntime turns."""
     recorded_questions: list[str] = []

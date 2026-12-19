@@ -63,7 +63,6 @@ def mysql_family_config(request: pytest.FixtureRequest) -> tuple[str, MySQLConfi
     pytest.skip(f"{family} live integration suite requires {env_var} or VERTEBRA_CONFORMANCE_DOCKER=1")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_family_binary_prepared_types_lastrowid_and_duplicate_key(
     mysql_family_config: tuple[str, MySQLConfig],
@@ -145,7 +144,6 @@ async def test_mysql_family_binary_prepared_types_lastrowid_and_duplicate_key(
                 await driver.execute(f"DROP TABLE IF EXISTS {table}")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_family_multi_result_call_arrow_shm_and_pipeline(
     mysql_family_config: tuple[str, MySQLConfig],

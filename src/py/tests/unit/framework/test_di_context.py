@@ -169,7 +169,6 @@ def test_three_scope_hierarchy_sync_lifecycle_and_properties() -> None:
     ]
 
 
-@pytest.mark.anyio
 async def test_three_scope_hierarchy_async_and_solve_many() -> None:
     """Verify async resolution and solve_many across app, request, and handler scopes."""
     events: list[str] = []
@@ -213,7 +212,6 @@ async def test_three_scope_hierarchy_async_and_solve_many() -> None:
     assert events == ["enter:app", "enter:req", "make:hdl", "exit:req", "exit:app"]
 
 
-@pytest.mark.anyio
 async def test_strict_scope_enforcement_prevents_request_leak_into_app() -> None:
     """Resolving a request generator inside an app-only context raises ScopeMismatchError without leaking."""
     entered = False
@@ -341,7 +339,6 @@ def test_seed_resolution_and_has_seed(supply_seed: bool, seed_value: Any) -> Non
         ({}, None, None, True),
     ],
 )
-@pytest.mark.anyio
 async def test_provider_request_param_forwarding_from_parent_and_defaults(
     request_params: dict[ParamKey, Any],
     handler_params: dict[ParamKey, Any] | None,
@@ -531,7 +528,6 @@ def test_rebind_registry_preserves_cache_and_teardowns_and_rejects_divergence() 
         app_ctx.rebind_registry(extended_registry)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("async_close", [False, True])
 async def test_reopen_closed_root_context_builds_fresh_instances_and_keeps_seeds(async_close: bool) -> None:
     """Verify reopen() lets a closed root context serve child scopes again with fresh app instances and kept seeds."""
@@ -574,7 +570,6 @@ async def test_reopen_closed_root_context_builds_fresh_instances_and_keeps_seeds
     assert events == ["enter:A-1", "exit:A-1", "enter:A-2", "exit:A-2", "enter:A-3", "exit:A-3"]
 
 
-@pytest.mark.anyio
 async def test_solve_sync_rejects_async_subgraph_and_sync_close_rejects_async_gen() -> None:
     """Verify solve_sync rejects direct or transitive async subgraphs and sync close rejects async generators."""
 
@@ -620,7 +615,6 @@ async def test_solve_sync_rejects_async_subgraph_and_sync_close_rejects_async_ge
     assert sync_closed is True
 
 
-@pytest.mark.anyio
 async def test_lifo_exception_propagation_across_sync_and_async_generators() -> None:
     """Verify LIFO exception throwing across mixed sync and async generators preserves exact unwind order."""
     events: list[str] = []
@@ -656,7 +650,6 @@ async def test_lifo_exception_propagation_across_sync_and_async_generators() -> 
 
 
 @pytest.mark.parametrize("use_async", [False, True])
-@pytest.mark.anyio
 async def test_lifo_teardown_swallowed_exception_still_propagates_from_scope_exit(use_async: bool) -> None:
     """Verify a generator that swallows the body exception hides it from earlier generators but not from the caller."""
     events: list[str] = []
@@ -707,7 +700,6 @@ async def test_lifo_teardown_swallowed_exception_still_propagates_from_scope_exi
 
 
 @pytest.mark.parametrize("mode", ["sync", "async", "sync_to_thread"])
-@pytest.mark.anyio
 async def test_double_yield_generator_raises_di_exception(mode: str) -> None:
     """Verify any generator yielding a second time during teardown is closed and raises DIException."""
 
@@ -738,7 +730,6 @@ async def test_double_yield_generator_raises_di_exception(mode: str) -> None:
 
 
 @pytest.mark.parametrize("is_async", [False, True])
-@pytest.mark.anyio
 async def test_empty_generator_without_yield_raises_di_exception(is_async: bool) -> None:
     """Verify a generator provider returning without yielding raises DIException."""
 
@@ -762,7 +753,6 @@ async def test_empty_generator_without_yield_raises_di_exception(is_async: bool)
                 ctx.solve_sync("empty")
 
 
-@pytest.mark.anyio
 async def test_sync_to_thread_runs_off_main_thread_and_preserves_contextvar_token() -> None:
     """Verify sync_to_thread runs callables and generators off the main thread with shared ContextVar context."""
     main_tid = threading.get_ident()
@@ -861,7 +851,6 @@ def test_concurrent_app_scope_init_runs_once_across_eight_threads(mode: str) -> 
     assert all(item is first for item in results)
 
 
-@pytest.mark.anyio
 async def test_concurrent_init_failure_recovers_without_wedging_waiters() -> None:
     """Verify a failed first provider init resets cell state to UNSET so subsequent callers recover."""
     attempts = 0
@@ -884,7 +873,6 @@ async def test_concurrent_init_failure_recovers_without_wedging_waiters() -> Non
         assert attempts == 2
 
 
-@pytest.mark.anyio
 async def test_handler_scope_caches_within_context_and_isolates_siblings() -> None:
     """Verify providers always cache within their owning scope and instantiate fresh across sibling scopes."""
     events: list[str] = []
@@ -912,7 +900,6 @@ async def test_handler_scope_caches_within_context_and_isolates_siblings() -> No
     assert events == ["enter:inst-1", "exit:inst-1", "enter:inst-2", "exit:inst-2"]
 
 
-@pytest.mark.anyio
 async def test_teardown_replacement_exception_and_direct_aclose_with_exc() -> None:
     """Verify independent LIFO teardown passes the original body exception to each generator and direct aclose works."""
     events: list[str] = []
@@ -978,7 +965,6 @@ class OptionalSeedCarrier(msgspec.Struct):
 
 
 @pytest.mark.parametrize("supply_seed", [False, True])
-@pytest.mark.anyio
 async def test_optional_and_defaulted_seed_resolution_across_sync_async_and_fast(supply_seed: bool) -> None:
     """Optional and defaulted seed parameters fall back cleanly when absent from an active scope."""
     fallback = SamplePrincipal("fallback-token")
@@ -1054,7 +1040,6 @@ class FactorySeedCarrier(msgspec.Struct):
         pytest.param(True, "live-token", id="seed-wins"),
     ],
 )
-@pytest.mark.anyio
 async def test_default_factory_seed_field_runs_factory_only_when_seed_absent(
     supply_seed: bool, expected_token: str
 ) -> None:
@@ -1163,7 +1148,6 @@ def test_atomic_seed_and_enter_nested_missing_seed_guard() -> None:
             req_ctx.seed({})
 
 
-@pytest.mark.anyio
 async def test_get_has_solved_solve_arguments_and_inject() -> None:
     """Verify get, has_solved, solve_arguments, and inject including DIContext self-injection and sync_to_thread."""
     main_tid = threading.get_ident()
@@ -1208,7 +1192,6 @@ async def test_get_has_solved_solve_arguments_and_inject() -> None:
 
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize("include_base_exc", [False, True])
-@pytest.mark.anyio
 async def test_teardown_collects_multiple_errors_into_exception_group(
     use_async: bool,
     include_base_exc: bool,
@@ -1258,7 +1241,6 @@ async def test_teardown_collects_multiple_errors_into_exception_group(
     assert isinstance(exc_info.value.exceptions[1], _CustomBaseError if include_base_exc else ValueError)
 
 
-@pytest.mark.anyio
 async def test_async_teardown_shields_remaining_generators_from_mid_teardown_cancel() -> None:
     """Cancelling the task mid-teardown finishes in-flight and earlier generators before propagating cancellation."""
     events: list[str] = []
@@ -1314,7 +1296,6 @@ class _ForbiddenLock:
 
 
 @pytest.mark.parametrize("cached_value", [AppConfig("ready"), None], ids=["instance", "none-value"])
-@pytest.mark.anyio
 async def test_lock_free_ready_cell_fast_path_skips_locks_sync_and_async(cached_value: Any) -> None:
     """Ready cells return cached values lock-free in _resolve_plan_sync and _resolve_plan_async."""
     sync_calls = 0
@@ -1430,7 +1411,6 @@ def test_concurrent_reads_of_ready_app_provider_hit_lock_free_path(mode: str) ->
     assert all(item is expected for item in results)
 
 
-@pytest.mark.anyio
 async def test_outer_scope_seed_resolution_and_missing_or_mismatched_scope_errors() -> None:
     """Outer-scope seeds resolve from inner scopes and report owning scope or scope mismatch cleanly."""
 
@@ -1481,7 +1461,6 @@ async def test_outer_scope_seed_resolution_and_missing_or_mismatched_scope_error
         DIContext.solve_sync_fast(registry, 0, SamplePrincipal)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("close_mode", ["sync", "async"])
 async def test_lazy_child_context_allocation_and_unused_close(close_mode: str) -> None:
     """Root DIContext allocates _lock eagerly; unused child request scope skips _lock, _cells, _teardown, and empty _missing_seeds."""
@@ -1703,7 +1682,6 @@ def test_concurrent_first_attachments_share_one_child_mapping() -> None:
     assert child.get_attachment(0) is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["with", "async with", "close", "aclose"])
 async def test_child_scope_teardown_callbacks_lifo(mode: str) -> None:
     """Callbacks see the scope's status and run before its generator providers."""
@@ -1745,7 +1723,6 @@ async def test_child_scope_teardown_callbacks_lifo(mode: str) -> None:
             request.add_teardown(record)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_async", [True, False])
 async def test_teardown_callback_receives_body_exception_and_runs_remaining(use_async: bool) -> None:
     """Callback failures preserve the original exception for every remaining callback."""
@@ -1806,12 +1783,12 @@ def test_async_teardown_callback_in_sync_scope_raises_di_scope_error(is_async: b
         assert inspect.getcoroutinestate(results[0]) == inspect.CORO_CLOSED
 
 
-@pytest.mark.anyio
 async def test_cancellation_when_callback_finishes_still_unwinds_the_scope() -> None:
     """A cancellation racing callback completion waits for all registered cleanup."""
     seen: list[str] = []
 
     async def cancel_close(ctx: DIContext, exc: BaseException | None) -> None:
+        await asyncio.sleep(0)
         closing.cancel()
         seen.append("cancelled")
 

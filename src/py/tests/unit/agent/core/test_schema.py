@@ -43,7 +43,6 @@ class MetadataDict(TypedDict):
     active: bool
 
 
-@pytest.mark.anyio
 async def test_schema_builder_and_tool_descriptor_validation() -> None:
     """Test SchemaBuilder, @tool decorator, DI stripping, and execution."""
     builder = SchemaBuilder()
@@ -187,7 +186,6 @@ def test_schema_digest_cache_native_and_python_digests_match() -> None:
     assert native.combined_etag() == python.combined_etag()
 
 
-@pytest.mark.anyio
 async def test_toolspec_and_msgspec_schema_components() -> None:
     """Verify ToolSpec, ToolAnnotations, and msgspec.defstruct/schema_components derivation."""
 
@@ -367,7 +365,6 @@ def test_validate_tool_descriptions_walks_keywords_unescapes_pointers_and_dedups
     assert validate_tool_descriptions([{"name": "ok", "description": "short", "inputSchema": {"type": "object"}}]) == []
 
 
-@pytest.mark.anyio
 async def test_tool_resolved_dependencies_separation_and_collision_rejection() -> None:
     """Trusted resolved_dependencies bind cleanly while colliding caller arguments fail fast."""
 
@@ -386,7 +383,6 @@ async def test_tool_resolved_dependencies_separation_and_collision_rejection() -
         await tool_obj.invoke({"name": "world", "context": ctx}, context=ctx, resolved_dependencies={"db": "pg"})
 
 
-@pytest.mark.anyio
 async def test_execute_tool_calls_sanitizes_unexpected_exceptions() -> None:
     """Unexpected exceptions from tools return generic text while preserving ToolArgumentError."""
 

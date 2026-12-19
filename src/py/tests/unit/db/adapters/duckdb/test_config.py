@@ -299,7 +299,6 @@ def test_duckdb_database_error_export_and_temporary_secret_read_only(tmp_path: P
         reader.close()
 
 
-@pytest.mark.anyio
 async def test_duckdb_driver_base_bootstrap_closed_and_loose_config_coercion() -> None:
     """Both drivers share identical bootstrap tuples, closed errors, and loose config coercion."""
     loose_cfg = DuckDBConfig(pool_max_size=cast("Any", 2.9))
@@ -353,7 +352,6 @@ async def test_duckdb_driver_base_bootstrap_closed_and_loose_config_coercion() -
         AsyncDuckDBDriver(bad_float_cfg)
 
 
-@pytest.mark.anyio
 async def test_async_duckdb_dynamic_secret_propagates_improper_configuration_error() -> None:
     """Optional dynamic secrets re-raise ImproperConfigurationError in AsyncDuckDBDriver, matching sync parity."""
 
@@ -569,7 +567,6 @@ def test_duckdb_config_pool_defaults() -> None:
     assert cfg.pool_recycle_seconds is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "driver_cls",
     [SyncDuckDBDriver, AsyncDuckDBDriver],

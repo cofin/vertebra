@@ -6,7 +6,6 @@ from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
-import anyio
 import pytest
 
 from tests.unit.agent._cache_doubles import CountingCacheStore, YieldingCacheStore
@@ -31,10 +30,10 @@ from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
 from vertebra.agent.mcp.sessions import CacheMCPSessionStore, MCPSession
 from vertebra.cache import AsyncCacheStore
 from vertebra.typing import VertebraError
+from vertebra.utils.concurrency import TaskGroup, checkpoint
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
-@pytest.mark.anyio
 async def test_mcp_session_store_ttl_owner_isolation_and_capacity() -> None:
     """MCPSessionStore enforces deterministic TTL expiry, exact owner isolation, reverse index, and max_sessions."""
     now = [100.0]
@@ -130,7 +129,6 @@ def _slot_index(buckets: int = 16) -> tuple[CacheSlotIndex, CountingCacheStore, 
     return CacheSlotIndex(store, "idx", horizon_s=10.0 * buckets, buckets=buckets, clock=clock), store, clock
 
 
-@pytest.mark.anyio
 async def test_cache_slot_index_lists_members_newest_first_across_buckets() -> None:
     """Members come back newest first, and the order holds across a bucket boundary."""
     index, _, clock = _slot_index()
@@ -149,7 +147,6 @@ async def test_cache_slot_index_lists_members_newest_first_across_buckets() -> N
     assert await index.count() == 4
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("page_size", [1, 2, 3, 7])
 async def test_cache_slot_index_pages_without_gaps_or_repeats(page_size: int) -> None:
     """Paging with ``after`` and ``limit`` visits every member exactly once."""
@@ -169,7 +166,6 @@ async def test_cache_slot_index_pages_without_gaps_or_repeats(page_size: int) ->
     assert seen == ["e", "d", "c", "b", "a"]
 
 
-@pytest.mark.anyio
 async def test_cache_slot_index_keeps_every_concurrent_append() -> None:
     """Twenty concurrent appends take twenty distinct slots and list twenty members."""
     index, _, _ = _slot_index()
@@ -178,7 +174,7 @@ async def test_cache_slot_index_keeps_every_concurrent_append() -> None:
     async def append(member: str) -> None:
         positions.append(await index.append(member))
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         for number in range(20):
             tg.start_soon(append, f"member-{number}")
 
@@ -189,7 +185,6 @@ async def test_cache_slot_index_keeps_every_concurrent_append() -> None:
     assert await index.count() == 20
 
 
-@pytest.mark.anyio
 async def test_cache_slot_index_expires_past_horizon_and_counts_removals() -> None:
     """Removals lower the count, and a horizon without appends empties the index."""
     index, _, clock = _slot_index()
@@ -206,7 +201,6 @@ async def test_cache_slot_index_expires_past_horizon_and_counts_removals() -> No
     assert await index.count() == 1
 
 
-@pytest.mark.anyio
 async def test_cache_slot_index_skips_unreadable_slots() -> None:
     """A claimed slot without a member, an expired member, and a corrupt counter are skipped."""
     index, store, clock = _slot_index()
@@ -226,7 +220,6 @@ async def test_cache_slot_index_skips_unreadable_slots() -> None:
         await index.append("d")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("buckets", [1, 4, 16])
 async def test_cache_slot_index_bounds_cache_calls(buckets: int) -> None:
     """An append issues at most three cache calls and a count reads two counters per bucket."""
@@ -246,7 +239,6 @@ async def test_cache_slot_index_bounds_cache_calls(buckets: int) -> None:
     assert store.calls == []
 
 
-@pytest.mark.anyio
 async def test_cache_claim_revision_grants_one_concurrent_claim() -> None:
     """One of two concurrent claims on a revision wins, and the next revision is free."""
     store = AsyncCacheStore("memory://", key_prefix="slot-claim-test:")
@@ -255,7 +247,7 @@ async def test_cache_claim_revision_grants_one_concurrent_claim() -> None:
     async def claim() -> None:
         granted.append(await claim_revision(store, "task:1", 2, ttl=60.0))
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(claim)
         tg.start_soon(claim)
 
@@ -299,7 +291,7 @@ class _ClaimedCacheStore(YieldingCacheStore):
     """Cache store on which every conditional write finds the key already taken by another worker."""
 
     async def add(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
-        await anyio.lowlevel.checkpoint()
+        await checkpoint()
         return False
 
 
@@ -316,7 +308,6 @@ def _cache_session_workers(
     return workers, clock
 
 
-@pytest.mark.anyio
 async def test_cache_session_delete_releases_the_bucket_create_counted(monkeypatch: pytest.MonkeyPatch) -> None:
     """Deleting a session created as the clock crosses a bucket boundary releases the bucket it counted in.
 
@@ -357,7 +348,6 @@ def session_stores(request: pytest.FixtureRequest) -> _SessionStoreFactory:
     return build
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("owner_id", "other_owner"),
     [("t1:alice", "t1:bob"), ("t1:alice", None), (None, "t1:alice")],
@@ -385,7 +375,6 @@ async def test_session_store_returns_a_session_to_its_owner_only(
     assert await store.active_sessions() == (created,)
 
 
-@pytest.mark.anyio
 async def test_session_store_expires_each_session_after_its_own_lifetime(session_stores: _SessionStoreFactory) -> None:
     """A session disappears once its lifetime passes, and a session created later stays."""
     store, clock = session_stores()
@@ -425,7 +414,6 @@ class _CountedSeconds(float):
         return float(self) < cast("float", other)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("expired", [0, 5])
 async def test_memory_session_store_lookup_cost_follows_expired_sessions_not_live_ones(expired: int) -> None:
     """With 10,000 sessions a lookup inspects the expired ones, the first live one, and the one it returns."""
@@ -449,7 +437,6 @@ async def test_memory_session_store_lookup_cost_follows_expired_sessions_not_liv
     assert _CountedSeconds.comparisons <= 2
 
 
-@pytest.mark.anyio
 async def test_memory_session_store_hides_an_expired_session_from_a_clock_that_moves_back() -> None:
     """A session past its own deadline is not returned while an older session still heads the queue."""
     now = [100.0]
@@ -464,7 +451,6 @@ async def test_memory_session_store_hides_an_expired_session_from_a_clock_that_m
     assert await store.get(late.session_id, "o") == late
 
 
-@pytest.mark.anyio
 async def test_session_store_update_keeps_the_deadline_and_reports_log_levels(
     session_stores: _SessionStoreFactory,
 ) -> None:
@@ -496,7 +482,6 @@ async def test_session_store_update_keeps_the_deadline_and_reports_log_levels(
     assert await store.log_levels([session.session_id, quiet.session_id]) == {}
 
 
-@pytest.mark.anyio
 async def test_session_store_subscription_index_follows_current_subscriptions(
     session_stores: _SessionStoreFactory,
 ) -> None:
@@ -525,7 +510,6 @@ async def test_session_store_subscription_index_follows_current_subscriptions(
     assert await store.subscribed_session_ids(other_uri) == (first.session_id,)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("max_sessions", [0, 1, 3])
 async def test_session_store_refuses_at_capacity_and_admits_after_delete(
     session_stores: _SessionStoreFactory, max_sessions: int
@@ -547,7 +531,6 @@ async def test_session_store_refuses_at_capacity_and_admits_after_delete(
             await store.create(owner_id="o", protocol_version="2025-11-25")
 
 
-@pytest.mark.anyio
 async def test_session_store_admits_again_once_expired_sessions_leave_the_count(
     session_stores: _SessionStoreFactory,
 ) -> None:
@@ -567,7 +550,6 @@ async def test_session_store_admits_again_once_expired_sessions_leave_the_count(
     assert await store.active_session_ids() == (admitted.session_id,)
 
 
-@pytest.mark.anyio
 async def test_cache_session_store_keeps_both_concurrent_updates() -> None:
     """Two updates that overlap on a shared cache both land, each on its own revision."""
     (worker_a, worker_b), _ = _cache_session_workers(2)
@@ -580,7 +562,7 @@ async def test_cache_session_store_keeps_both_concurrent_updates() -> None:
     async def subscribe() -> None:
         results.append(await worker_b.update(session.session_id, "o", subscriptions=frozenset({"file:///a.txt"})))
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(set_level)
         tg.start_soon(subscribe)
 
@@ -592,7 +574,6 @@ async def test_cache_session_store_keeps_both_concurrent_updates() -> None:
     assert await worker_b.log_levels([session.session_id]) == {session.session_id: "debug"}
 
 
-@pytest.mark.anyio
 async def test_cache_session_store_update_gives_up_when_the_claimed_revision_is_never_written() -> None:
     """An update raises VertebraError after three attempts lose the claim on the same revision."""
     (store,), _ = _cache_session_workers(cache_type=_ClaimedCacheStore)
@@ -604,7 +585,6 @@ async def test_cache_session_store_update_gives_up_when_the_claimed_revision_is_
     assert await store.update(session.session_id, "o", log_level="info") == session
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("creators", [2, 8])
 async def test_cache_session_store_lists_every_concurrent_create(creators: int) -> None:
     """Sessions created at the same moment by separate workers are all listed afterwards."""
@@ -614,7 +594,7 @@ async def test_cache_session_store_lists_every_concurrent_create(creators: int) 
     async def create(worker: CacheMCPSessionStore) -> None:
         created.append((await worker.create(owner_id="o", protocol_version="2025-11-25")).session_id)
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         for worker in workers:
             tg.start_soon(create, worker)
 
@@ -654,7 +634,6 @@ def test_memory_session_store_serves_several_threads() -> None:
     assert len(asyncio.run(store.log_levels([s.session_id for s in sessions]))) == len(sessions)
 
 
-@pytest.mark.anyio
 async def test_mcp_core_session_lifecycle_runs_on_either_session_store(session_stores: _SessionStoreFactory) -> None:
     """Initialize, a session request, logging/setLevel, and DELETE behave the same on both stores."""
     store, _ = session_stores()
@@ -747,7 +726,6 @@ def _stalling_session_workers(
     return workers, cache, clock
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("ttl", "lease"), [(60.0, CLAIM_LEASE_S), (1.5, 1.5)], ids=["lease", "record-ttl"])
 async def test_cache_claim_revision_is_free_again_once_the_lease_lapses(ttl: float, lease: float) -> None:
     """An unwritten claim blocks its revision for the lease or the record lifetime, whichever is shorter."""
@@ -763,7 +741,6 @@ async def test_cache_claim_revision_is_free_again_once_the_lease_lapses(ttl: flo
     assert await claim_revision(store, "task:1", 2, ttl=ttl) is False
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("claimants", [2, 8])
 async def test_cache_claim_revision_grants_one_live_claimant_per_lease(claimants: int) -> None:
     """Concurrent claimants on one revision yield one winner, before and after the lease lapses."""
@@ -776,7 +753,7 @@ async def test_cache_claim_revision_grants_one_live_claimant_per_lease(claimants
         async def claim() -> None:
             granted.append(await claim_revision(store, "task:1", 4, ttl=60.0))
 
-        async with anyio.create_task_group() as tg:
+        async with TaskGroup() as tg:
             for _ in range(claimants):
                 tg.start_soon(claim)
         return granted
@@ -787,7 +764,6 @@ async def test_cache_claim_revision_grants_one_live_claimant_per_lease(claimants
     assert sorted(await contend()) == [False] * (claimants - 1) + [True]
 
 
-@pytest.mark.anyio
 async def test_cache_session_store_update_recovers_after_an_abandoned_claim_lapses() -> None:
     """A worker that stops after its claim blocks updates for the lease, and the next update then lands."""
     (stopped, survivor), cache, clock = _stalling_session_workers(2)
@@ -814,7 +790,6 @@ async def test_cache_session_store_update_recovers_after_an_abandoned_claim_laps
     assert await stopped.get(session.session_id, "o") == updated
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("operation", "occurrence", "competing_updates", "revision"),
     [("add", 1, 2, 3), ("get", 2, 2, 3), ("get", 2, 1, 2), ("set", 1, 0, 1)],
@@ -846,7 +821,6 @@ async def test_cache_session_store_update_with_a_lapsed_lease_keeps_newer_revisi
         assert await slow.subscribed_session_ids(uri) == (session.session_id,)
 
 
-@pytest.mark.anyio
 async def test_cache_session_store_update_indexes_a_subscription_whose_write_returned_late() -> None:
     """A subscription stored by a write that returns after the lease is still listed for its URI."""
     (store,), cache, clock = _stalling_session_workers(1)
@@ -863,7 +837,6 @@ async def test_cache_session_store_update_indexes_a_subscription_whose_write_ret
     assert await store.subscribed_session_ids("file:///a.txt") == (session.session_id,)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("racers", "free"), [(2, 1), (4, 1), (4, 2), (8, 3)])
 async def test_cache_session_store_never_admits_past_capacity_when_creates_race(racers: int, free: int) -> None:
     """Workers racing for the last places admit no more than are free, and refused places are given back."""
@@ -880,7 +853,7 @@ async def test_cache_session_store_never_admits_past_capacity_when_creates_race(
         except SessionLimitExceededError as exc:
             refused.append(exc)
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         for worker in workers:
             tg.start_soon(create, worker)
 
@@ -895,7 +868,6 @@ async def test_cache_session_store_never_admits_past_capacity_when_creates_race(
         await workers[0].create(owner_id="o", protocol_version="2025-11-25")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("delete_delay", range(14))
 async def test_cache_session_store_delete_racing_update_removes_once_and_stays_deleted(delete_delay: int) -> None:
     """An update interleaved with a delete never restores the session or frees two capacity places."""
@@ -909,10 +881,10 @@ async def test_cache_session_store_delete_racing_update_removes_once_and_stays_d
 
     async def delete() -> None:
         for _ in range(delete_delay):
-            await anyio.lowlevel.checkpoint()
+            await checkpoint()
         deleted.append(await worker_b.delete(victim.session_id, "o"))
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(update)
         tg.start_soon(delete)
 
@@ -928,7 +900,6 @@ async def test_cache_session_store_delete_racing_update_removes_once_and_stays_d
         await worker_a.create(owner_id="o", protocol_version="2025-11-25")
 
 
-@pytest.mark.anyio
 async def test_mcp_session_store_uses_urlsafe_32_byte_tokens() -> None:
     """MCPSessionStore mints session IDs with the mcp_ prefix and >= 43 token_urlsafe(32) characters."""
     store = MCPSessionStore()

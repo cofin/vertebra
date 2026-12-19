@@ -199,7 +199,6 @@ def test_sync_cursor_parameters_executemany_tx_ddl_lazy_begin_and_errors() -> No
             client.close()
 
 
-@pytest.mark.anyio
 async def test_async_cursor_select_stale_dml_ddl_and_fetch_controls() -> None:
     """Verify AsyncSpannerCursor SELECT, staleness, DML, DML THEN RETURN, DDL, and fetch controls."""
     with _in_process_spanner_wire_server() as (endpoint, admin_endpoint, handler):
@@ -268,7 +267,6 @@ async def test_async_cursor_select_stale_dml_ddl_and_fetch_controls() -> None:
             client.close()
 
 
-@pytest.mark.anyio
 async def test_async_cursor_fetch_returns_completed_awaitable() -> None:
     """Verify AsyncSpannerCursor.fetchall returns a completed awaitable without yielding."""
     with _in_process_spanner_wire_server() as (endpoint, admin_endpoint, _handler):
@@ -293,7 +291,6 @@ async def test_async_cursor_fetch_returns_completed_awaitable() -> None:
             client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("method", ["fetchone", "fetchmany", "close"])
 async def test_async_cursor_ready_methods_complete_without_loop(method: str) -> None:
     """Verify fetchone, fetchmany, and close return completed awaitables."""
@@ -321,7 +318,6 @@ async def test_async_cursor_ready_methods_complete_without_loop(method: str) -> 
             client.close()
 
 
-@pytest.mark.anyio
 async def test_async_cursor_state_errors_raise_at_call() -> None:
     """Verify AsyncSpannerCursor fetch state errors raise immediately at the call."""
     with _in_process_spanner_wire_server() as (endpoint, admin_endpoint, _handler):
@@ -346,7 +342,6 @@ async def test_async_cursor_state_errors_raise_at_call() -> None:
             client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("params", [(), [], {}])
 async def test_async_cursor_empty_container_matches_no_parameters(
     params: tuple[Any, ...] | list[Any] | dict[str, Any],
@@ -370,7 +365,6 @@ async def test_async_cursor_empty_container_matches_no_parameters(
             client.close()
 
 
-@pytest.mark.anyio
 async def test_async_cursor_parameters_executemany_tx_ddl_concurrency_and_errors() -> None:
     """Verify AsyncSpannerCursor encoding, executemany, tx DDL, lazy_begin, concurrency, and SpannerError."""
     with _in_process_spanner_wire_server() as (endpoint, admin_endpoint, handler):
@@ -476,7 +470,6 @@ class _RecordingStatementCache:
         return None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_spanner_driver_on_native_cursor_matrix(mode: Literal["sync", "async"]) -> None:
     """Verify sync and async Spanner drivers query, DML, DDL, tx, staleness, params, error class, and zero SHM cache access."""
@@ -579,7 +572,6 @@ async def test_spanner_driver_on_native_cursor_matrix(mode: Literal["sync", "asy
             await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("sql", "expected_kind", "has_returning"),
@@ -709,7 +701,6 @@ def _lazy_spanner_wire_server() -> Iterator[tuple[str, str, Any, dict[str, list[
         yield endpoint, admin_endpoint, handler, tracked
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("first_stmt", ["dml", "select", "executemany"])
 async def test_client_cursor_lazy_begin_matrix(
@@ -774,7 +765,6 @@ async def test_client_cursor_lazy_begin_matrix(
             client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_read_write_transaction_lazy_begin_and_zero_rpc_noop(
     mode: Literal["sync", "async"],
@@ -842,7 +832,6 @@ async def test_read_write_transaction_lazy_begin_and_zero_rpc_noop(
             client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_client_cursor_lazy_begin_commit_rollback_and_close_cleanup(
     mode: Literal["sync", "async"],
@@ -924,7 +913,6 @@ async def test_client_cursor_lazy_begin_commit_rollback_and_close_cleanup(
             client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("raise_exc", [False, True])
 async def test_async_cursor_context_manager_closes_and_propagates(raise_exc: bool) -> None:
     """Verify AsyncSpannerCursor async context manager closes on exit and propagates exceptions."""

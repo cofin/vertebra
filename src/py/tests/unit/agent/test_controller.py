@@ -5,10 +5,10 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager
 from typing import Any, Literal
 
-import anyio
 import msgspec
 import pytest
 
+from tests.async_helpers import wait_all_tasks_blocked
 from tests.unit.agent._doubles import DummyMockModel
 from tests.unit.agent._sse import python_stream
 from vertebra.agent import (
@@ -43,7 +43,6 @@ from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.validation import FrozenDict
 
 
-@pytest.mark.anyio
 async def test_agent_chat_controller_endpoints() -> None:
     """Verify AgentChatController turns, confirmation, session history, and owner isolation."""
     mock_model = DummyMockModel(
@@ -114,7 +113,6 @@ async def test_agent_chat_controller_endpoints() -> None:
         msgspec.convert({"decision": "approve", "unexpected_field": 1}, ConfirmationDecisionRequest)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["buffered", "sse", "queued"])
 async def test_chat_persists_complete_tool_round_in_all_modes(mode: str) -> None:
     """A tool-only assistant message and its structured result survive the controller boundary."""
@@ -157,7 +155,7 @@ async def test_chat_persists_complete_tool_round_in_all_modes(mode: str) -> None
             assert status == 200
         else:
             stream = await controller.chat(request, context=owner)
-        with anyio.fail_after(2):
+        async with asyncio.timeout(2):
             frames = [frame async for frame in python_stream(stream)]
         assert sum(b"event: done\n" in frame for frame in frames) == 1
 
@@ -169,7 +167,6 @@ async def test_chat_persists_complete_tool_round_in_all_modes(mode: str) -> None
     assert history[2].tool_result.output == {"stock": 7}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["turns", "chat", "turns_async"])
 async def test_controller_saves_each_turn_once(mode: str) -> None:
     """The controller is the only writer of a turn's transcript, and writes it before the terminal frame."""
@@ -216,7 +213,7 @@ async def test_controller_saves_each_turn_once(mode: str) -> None:
             else:
                 ticket = await controller.turns_async(request, context=owner)
                 stream = python_stream(await controller.get_turn_stream(ticket.turn_id, context=owner))
-            with anyio.fail_after(5):
+            async with asyncio.timeout(5):
                 async for frame in stream:
                     if b"event: done\n" in frame:
                         assert len(saves) == turn
@@ -225,10 +222,9 @@ async def test_controller_saves_each_turn_once(mode: str) -> None:
     assert len({saved_owner for saved_owner, _, _ in saves}) == 1
 
 
-@pytest.mark.anyio
 async def test_live_queued_stream_recovers_burst_from_replay() -> None:
     """Frames retained in replay are delivered even when the live subscriber queue fills."""
-    ready = anyio.Event()
+    ready = asyncio.Event()
 
     class BurstProvider:
         async def stream_chat(
@@ -247,11 +243,11 @@ async def test_live_queued_stream_recovers_burst_from_replay() -> None:
     controller = AgentChatController(AgentRuntime(model_provider=BurstProvider()))
     ticket = await controller.turns_async(ChatRequest(message="Hello"))
     stream = python_stream(await controller.get_turn_stream(ticket.turn_id))
-    with anyio.fail_after(2):
+    async with asyncio.timeout(2):
         opening = await anext(stream)
         assert opening.startswith(b"id: 1\n")
         ready.set()
-        await anyio.wait_all_tasks_blocked()
+        await wait_all_tasks_blocked()
         frames = [frame async for frame in stream]
 
     assert [int(frame.splitlines()[0].removeprefix(b"id: ")) for frame in frames] == list(range(2, 303))
@@ -290,13 +286,12 @@ async def _finish_turn(controller: AgentChatController, provider: _GatedProvider
     """Start a turn, read its stream to the end, and return its id."""
     provider.gate.set()
     ticket = await controller.turns_async(ChatRequest(message="Hello"))
-    with anyio.fail_after(2):
+    async with asyncio.timeout(2):
         frames = [frame async for frame in python_stream(await controller.get_turn_stream(ticket.turn_id))]
     assert b"event: done\n" in frames[-1]
     return ticket.turn_id
 
 
-@pytest.mark.anyio
 async def test_expired_turn_stream_is_closed_and_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
     """A finished turn past its replay window is pruned and its replay buffer is released."""
     clock = _TurnClock()
@@ -312,7 +307,6 @@ async def test_expired_turn_stream_is_closed_and_not_found(monkeypatch: pytest.M
     assert not list(controller.stream_broker.replay_after(turn_id, ""))
 
 
-@pytest.mark.anyio
 async def test_unexpired_turn_stream_survives_pruning(monkeypatch: pytest.MonkeyPatch) -> None:
     """Expiring an earlier turn leaves a later finished turn readable."""
     clock = _TurnClock()
@@ -326,12 +320,11 @@ async def test_unexpired_turn_stream_survives_pruning(monkeypatch: pytest.Monkey
     clock.now += 3595.0
     with pytest.raises(SessionNotFoundError):
         await controller.get_turn_stream(earlier)
-    with anyio.fail_after(2):
+    async with asyncio.timeout(2):
         frames = [frame async for frame in python_stream(await controller.get_turn_stream(later))]
     assert b"event: done\n" in frames[-1]
 
 
-@pytest.mark.anyio
 async def test_running_turn_is_never_pruned(monkeypatch: pytest.MonkeyPatch) -> None:
     """A turn whose background task is still running stays readable past the replay window."""
     clock = _TurnClock()
@@ -346,14 +339,13 @@ async def test_running_turn_is_never_pruned(monkeypatch: pytest.MonkeyPatch) -> 
     with pytest.raises(SessionNotFoundError):
         await controller.get_turn_stream(finished)
     stream = python_stream(await controller.get_turn_stream(running.turn_id))
-    with anyio.fail_after(2):
+    async with asyncio.timeout(2):
         assert b"Working" in await anext(stream)
         provider.gate.set()
         frames = [frame async for frame in stream]
     assert b"event: done\n" in frames[-1]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("authenticated", [False, True])
 async def test_chat_resumes_approved_tool_round_without_replanning(authenticated: bool) -> None:
     """An approval resumes the stored call and keeps one transcript across entry points."""
@@ -390,7 +382,6 @@ async def test_chat_resumes_approved_tool_round_without_replanning(authenticated
     assert history[2].tool_call_id == "note-1"
 
 
-@pytest.mark.anyio
 async def test_chat_persists_successful_tool_after_model_failure() -> None:
     """The next turn can see completed work when the follow-up model call fails."""
 
@@ -422,7 +413,6 @@ async def test_chat_persists_successful_tool_after_model_failure() -> None:
     assert history[-1].tool_result.output == "committed"
 
 
-@pytest.mark.anyio
 async def test_chat_resumes_after_each_sibling_tool_is_approved() -> None:
     """Approvals accumulate for one proposed batch without executing it early."""
     saved_notes: list[str] = []
@@ -458,7 +448,6 @@ async def test_chat_resumes_after_each_sibling_tool_is_approved() -> None:
     assert sorted(saved_notes) == ["A", "B"]
 
 
-@pytest.mark.anyio
 async def test_chat_continues_after_rejecting_pending_tool() -> None:
     """A rejected call becomes a tool error and leaves the session usable."""
     saved: list[str] = []
@@ -489,7 +478,6 @@ async def test_chat_continues_after_rejecting_pending_tool() -> None:
     assert history[2].tool_result is not None and history[2].tool_result.is_error
 
 
-@pytest.mark.anyio
 async def test_chat_approval_cannot_authorize_another_agents_same_named_tool() -> None:
     """Approval for one configured action cannot grant another agent's action."""
     applied: list[str] = []
@@ -530,13 +518,12 @@ async def test_chat_approval_cannot_authorize_another_agents_same_named_tool() -
     assert other.confirmation_token != paused.confirmation_token
 
 
-@pytest.mark.anyio
 async def test_turn_stream_reconnect_replays_after_cursor_and_ends_at_terminal() -> None:
     """A reconnect with Last-Event-ID reads only later frames; the terminal id yields an empty stream."""
     provider = _GatedProvider()
     controller = AgentChatController(AgentRuntime(model_provider=provider))
     turn_id = await _finish_turn(controller, provider)
-    with anyio.fail_after(2):
+    async with asyncio.timeout(2):
         everything = [frame async for frame in python_stream(await controller.get_turn_stream(turn_id))]
         later = [frame async for frame in python_stream(await controller.get_turn_stream(turn_id, last_event_id="1"))]
         last_id = everything[-1].splitlines()[0].removeprefix(b"id: ").decode()
@@ -547,7 +534,6 @@ async def test_turn_stream_reconnect_replays_after_cursor_and_ends_at_terminal()
     assert after_terminal == []
 
 
-@pytest.mark.anyio
 async def test_turn_stream_on_hub_returns_marker_and_publishes_terminal_last(monkeypatch: pytest.MonkeyPatch) -> None:
     """Under a native mount with the hub ready, the route returns a marker and the turn ends with a terminal op."""
     from vertebra._vertebra import TopicSubscription, _sse_capture, _sse_captured, init_transport
@@ -566,7 +552,7 @@ async def test_turn_stream_on_hub_returns_marker_and_publishes_terminal_last(mon
         assert type(marker) is TopicSubscription
         assert (marker.topic, marker.replay, marker.cursor) == (f"turn:{ticket.turn_id}", "cursor", "2")
         frames: list[dict[str, Any]] = []
-        with anyio.fail_after(2):
+        async with asyncio.timeout(2):
             while not frames or frames[-1]["op"] != "terminal":
                 frames += [frame for frame in _sse_captured() if frame["op"] in {"event", "terminal"}]
                 await asyncio.sleep(0.01)
@@ -589,7 +575,6 @@ def test_agent_turn_channel_owner_scoping_and_percent_encoding(turn_id: str, own
     assert agent_turn_channel(turn_id, owner=owner) == expected
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("allow", [False, True])
 async def test_chat_controller_dynamic_context_opt_in(allow: bool) -> None:
     """Client-supplied dynamic_context is stripped unless allow_client_dynamic_context=True."""
@@ -605,7 +590,6 @@ async def test_chat_controller_dynamic_context_opt_in(allow: bool) -> None:
         assert turn_req.dynamic_context is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("endpoint", ["/agent/chat", "/agent/turns", "/agent/turns/async"])
 async def test_chat_controller_rejects_caller_turn_id_with_400(endpoint: str) -> None:
     """Unknown fields including caller-supplied turn_id return HTTP 400 on chat and turn endpoints."""
@@ -634,7 +618,6 @@ class _StubQueueService:
         self.calls.append((task_name, payload))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("task_name", ["vertebra.agent.turn", "custom.agent.turn"])
 async def test_turns_async_dispatches_via_queue_service_and_shares_owner_on_peers(
     monkeypatch: pytest.MonkeyPatch,
@@ -739,7 +722,7 @@ async def test_turns_async_dispatches_via_queue_service_and_shares_owner_on_peer
         with pytest.raises(SessionNotFoundError):
             await peer_reader_ctrl.get_turn_stream("turn_missing", context=owner_ctx)
 
-        with anyio.fail_after(2):
+        async with asyncio.timeout(2):
             frames = [
                 frame
                 async for frame in python_stream(
@@ -755,7 +738,6 @@ async def test_turns_async_dispatches_via_queue_service_and_shares_owner_on_peer
         shared_cache.close()
 
 
-@pytest.mark.anyio
 async def test_turns_async_with_real_queue_service_and_cache_store() -> None:
     """Real QueueService registers turn_task_name, executes queued turns, and streams via cache_store."""
     qs = QueueService(QueueBackendSettings(kind="memory"))
@@ -778,7 +760,7 @@ async def test_turns_async_with_real_queue_service_and_cache_store() -> None:
         with pytest.raises(SessionNotFoundError):
             await controller.get_turn_stream(ticket.turn_id, context=outsider_ctx)
 
-        with anyio.fail_after(2):
+        async with asyncio.timeout(2):
             frames = [
                 frame
                 async for frame in python_stream(await controller.get_turn_stream(ticket.turn_id, context=owner_ctx))
@@ -790,7 +772,6 @@ async def test_turns_async_with_real_queue_service_and_cache_store() -> None:
         await qs.close()
 
 
-@pytest.mark.anyio
 async def test_turns_async_cleans_up_turn_owner_on_enqueue_failure_and_supports_async_cache_store() -> None:
     """Failed enqueue cleans up turn_owner metadata, and AsyncCacheStore works as configured cache_store."""
     async_cache = AsyncCacheStore("memory://")
@@ -809,7 +790,6 @@ async def test_turns_async_cleans_up_turn_owner_on_enqueue_failure_and_supports_
         await async_cache.aclose()
 
 
-@pytest.mark.anyio
 async def test_turns_async_hub_broker_verifies_shared_turn_owner_on_peer(monkeypatch: pytest.MonkeyPatch) -> None:
     """Peer controller with HubStreamBroker and shared cache_store enforces turn_owner before attach."""
     from vertebra._vertebra import TopicSubscription, _sse_capture, init_transport
@@ -848,7 +828,6 @@ async def test_turns_async_hub_broker_verifies_shared_turn_owner_on_peer(monkeyp
         shared_cache.close()
 
 
-@pytest.mark.anyio
 async def test_turns_async_without_queue_service_uses_local_create_task_and_owner_check(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -857,8 +836,11 @@ async def test_turns_async_without_queue_service_uses_local_create_task_and_owne
     real_create_task = asyncio.create_task
 
     def _spy_create_task(coro: Any, *args: Any, **kwargs: Any) -> asyncio.Task[Any]:
+        code = getattr(coro, "cr_code", None)
+        is_controller_task = code is not None and code.co_name == "_background_task"
         task = real_create_task(coro, *args, **kwargs)
-        spawned.append(task)
+        if is_controller_task:
+            spawned.append(task)
         return task
 
     monkeypatch.setattr("vertebra.agent.controller.asyncio.create_task", _spy_create_task)
@@ -873,7 +855,7 @@ async def test_turns_async_without_queue_service_uses_local_create_task_and_owne
     with pytest.raises(SessionNotFoundError):
         await controller.get_turn_stream(ticket.turn_id, context=other_ctx)
 
-    with anyio.fail_after(2):
+    async with asyncio.timeout(2):
         frames = [
             frame async for frame in python_stream(await controller.get_turn_stream(ticket.turn_id, context=owner_ctx))
         ]
@@ -881,7 +863,6 @@ async def test_turns_async_without_queue_service_uses_local_create_task_and_owne
     assert b"event: done\n" in frames[-1]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("mode", "task_name", "service_tier"),
     [
@@ -929,8 +910,11 @@ async def test_controller_queued_generation_and_replay(
         real_create_task = asyncio.create_task
 
         def _spy_create_task(coro: Any, *args: Any, **kwargs: Any) -> asyncio.Task[Any]:
+            code = getattr(coro, "cr_code", None)
+            is_controller_task = code is not None and code.co_name == "_background_task"
             task = real_create_task(coro, *args, **kwargs)
-            spawned.append(task)
+            if is_controller_task:
+                spawned.append(task)
             return task
 
         monkeypatch.setattr("vertebra.agent.controller.asyncio.create_task", _spy_create_task)
@@ -939,7 +923,7 @@ async def test_controller_queued_generation_and_replay(
         assert len(spawned) == 1
         with pytest.raises(SessionNotFoundError):
             await controller.get_turn_stream(ticket.turn_id, context=other_ctx)
-        with anyio.fail_after(2):
+        async with asyncio.timeout(2):
             all_frames = [
                 frame
                 async for frame in python_stream(await controller.get_turn_stream(ticket.turn_id, context=owner_ctx))
@@ -998,7 +982,7 @@ async def test_controller_queued_generation_and_replay(
         with pytest.raises(SessionNotFoundError):
             await peer_ctrl.get_turn_stream(ticket.turn_id, context=other_ctx)
 
-        with anyio.fail_after(2):
+        async with asyncio.timeout(2):
             replayed_after_1 = [
                 frame
                 async for frame in python_stream(
@@ -1033,7 +1017,6 @@ def _build_resumable_workflow() -> Workflow:
     return Workflow("controller_resume_wf", (Edge(source=wait_input, target=complete_run),))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("raw_run_id", "decoded_run_id", "body", "use_engine", "expected_status"),
     [
@@ -1090,7 +1073,6 @@ async def test_controller_workflow_resume_endpoint(
         await shared_cache.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["turns", "chat"])
 async def test_controller_forwards_generation_options_and_flushes_buffered_store(mode: str) -> None:
     """ChatRequest.generation_options and service_tier reach TurnRequest, and BufferedSessionStore flushes before completion."""
@@ -1147,7 +1129,6 @@ async def test_controller_forwards_generation_options_and_flushes_buffered_store
     assert captured == [(gen_opts, "priority")]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("decision", ["approve", "reject"])
 async def test_controller_decide_confirmation_async_cache_store_and_aclose(
     decision: Literal["approve", "reject"],
@@ -1162,8 +1143,8 @@ async def test_controller_decide_confirmation_async_cache_store_and_aclose(
 
     backing = MemorySessionStore()
     buffered = BufferedSessionStore(backing)
-    gate_started = anyio.Event()
-    release_gate = anyio.Event()
+    gate_started = asyncio.Event()
+    release_gate = asyncio.Event()
 
     class HangingProvider:
         async def stream_chat(

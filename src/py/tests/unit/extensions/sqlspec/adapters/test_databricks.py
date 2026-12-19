@@ -439,7 +439,6 @@ def test_databricks_map_exception(exc: BaseException, expected_cls: type[Excepti
         assert isinstance(mapped, expected_cls)
 
 
-@pytest.mark.anyio
 async def test_databricks_data_dictionaries_sync_and_async() -> None:
     """Verify sync and async Databricks data dictionaries including metadata getters and SHOW/DESCRIBE fallback."""
     sync_dd = DatabricksSyncDataDictionary()
@@ -516,7 +515,6 @@ def test_databricks_format_qualified_table(
     assert _format_qualified_table(catalog_name, schema_name, table_name) == expected
 
 
-@pytest.mark.anyio
 async def test_databricks_connection_context_cleanup_rest_vs_thrift() -> None:
     """Verify contexts skip rollback on stateless REST connections and roll back open Thrift transactions."""
     rest_sync = _DatabricksSyncConnDouble(stateless_rest=True)
@@ -603,7 +601,6 @@ def test_databricks_sync_driver_queries_arrow_transactions_and_errors() -> None:
         err_driver.select("SELECT * FROM missing_tbl")
 
 
-@pytest.mark.anyio
 async def test_databricks_async_driver_queries_arrow_transactions_and_errors() -> None:
     """Verify `DatabricksAsyncDriver` QMARK execution, typed records, Arrow results, and error mapping."""
     conn = _DatabricksAsyncConnDouble(rows=[{"id": 2, "name": "beta"}], columns=["id", "name"])
@@ -636,7 +633,6 @@ async def test_databricks_async_driver_queries_arrow_transactions_and_errors() -
         await err_driver.select("SELECT * FROM secret_tbl")
 
 
-@pytest.mark.anyio
 async def test_databricks_configs_derive_pool_replicas_and_lifecycle() -> None:
     """Verify Databricks sync/async configs, replica parsing, `derive_pool`, and session/connection lifecycles."""
     parent_features: dict[str, Any] = {"reset_session_on_release": False}

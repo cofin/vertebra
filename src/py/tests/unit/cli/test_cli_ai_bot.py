@@ -11,7 +11,6 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
-import anyio
 import pytest
 from click.testing import CliRunner
 from litestar import Litestar, get
@@ -289,7 +288,7 @@ def test_vtb_doctor_fails_on_broken_adapter_config(
             _ = (channel_id, response, thread_id)
             return {}
 
-        async def run_dev_loop(self, router: BotRouter, *, stop_event: anyio.Event | None = None) -> None:
+        async def run_dev_loop(self, router: BotRouter, *, stop_event: asyncio.Event | None = None) -> None:
             _ = (router, stop_event)
 
         async def aclose(self) -> None:
@@ -313,8 +312,8 @@ def test_vtb_run_bots_only_runs_adapters_concurrently_and_closes_on_exit(
 ) -> None:
     """Verify ``vtb run --bots-only`` runs enabled adapters concurrently, skips HTTP-only bots, and closes on exit."""
     events: list[str] = []
-    slack_started = anyio.Event()
-    discord_started = anyio.Event()
+    slack_started = asyncio.Event()
+    discord_started = asyncio.Event()
 
     class FakeDevAdapter:
         def __init__(self, target_platform: BotPlatform, *, dev_loop: bool) -> None:
@@ -347,7 +346,7 @@ def test_vtb_run_bots_only_runs_adapters_concurrently_and_closes_on_exit(
             _ = (channel_id, response, thread_id)
             return {}
 
-        async def run_dev_loop(self, router: BotRouter, *, stop_event: anyio.Event | None = None) -> None:
+        async def run_dev_loop(self, router: BotRouter, *, stop_event: asyncio.Event | None = None) -> None:
             _ = (router, stop_event)
             events.append(f"start:{self._platform}")
             if self._platform == "slack":
@@ -418,7 +417,7 @@ def test_vtb_run_bots_only_filters_by_bot_platform(
             _ = (channel_id, response, thread_id)
             return {}
 
-        async def run_dev_loop(self, router: BotRouter, *, stop_event: anyio.Event | None = None) -> None:
+        async def run_dev_loop(self, router: BotRouter, *, stop_event: asyncio.Event | None = None) -> None:
             _ = (router, stop_event)
             events.append(f"run:{self._platform}")
 
@@ -449,7 +448,7 @@ def test_vtb_run_bots_only_handles_keyboard_interrupt_and_closes(
     closed: list[str] = []
 
     class InterruptingSlackAdapter(SlackBotAdapter):
-        async def run_dev_loop(self, router: BotRouter, *, stop_event: anyio.Event | None = None) -> None:
+        async def run_dev_loop(self, router: BotRouter, *, stop_event: asyncio.Event | None = None) -> None:
             _ = (router, stop_event)
             raise KeyboardInterrupt
 
@@ -501,7 +500,7 @@ def test_vtb_run_bots_only_converts_taskgroup_bot_error_and_signals_siblings(
     events: list[str] = []
 
     class FailingSlackAdapter(SlackBotAdapter):
-        async def run_dev_loop(self, router: BotRouter, *, stop_event: anyio.Event | None = None) -> None:
+        async def run_dev_loop(self, router: BotRouter, *, stop_event: asyncio.Event | None = None) -> None:
             _ = (router, stop_event)
             events.append("fail:start")
             raise BotError("boom inside taskgroup")
@@ -511,7 +510,7 @@ def test_vtb_run_bots_only_converts_taskgroup_bot_error_and_signals_siblings(
             await super().aclose()
 
     class SiblingDiscordAdapter(DiscordBotAdapter):
-        async def run_dev_loop(self, router: BotRouter, *, stop_event: anyio.Event | None = None) -> None:
+        async def run_dev_loop(self, router: BotRouter, *, stop_event: asyncio.Event | None = None) -> None:
             _ = router
             events.append("sibling:start")
             if stop_event is not None:
@@ -586,7 +585,6 @@ def test_vtb_run_bots_only_rejects_conflicting_flags(
     assert "--bots-only" in result.output
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("env_value", ["0", "1"], ids=["disabled", "enabled"])
 async def test_agent_plugin_start_bot_loops_and_aclose_lifecycle(
     monkeypatch: pytest.MonkeyPatch,
@@ -627,7 +625,7 @@ async def test_agent_plugin_start_bot_loops_and_aclose_lifecycle(
             _ = (channel_id, response, thread_id)
             return {}
 
-        async def run_dev_loop(self, router: BotRouter, *, stop_event: anyio.Event | None = None) -> None:
+        async def run_dev_loop(self, router: BotRouter, *, stop_event: asyncio.Event | None = None) -> None:
             _ = router
             events.append(f"start:{self._platform}")
             loop_entered.set()
@@ -663,7 +661,6 @@ async def test_agent_plugin_start_bot_loops_and_aclose_lifecycle(
         assert "stop:slack" in events
 
 
-@pytest.mark.anyio
 async def test_agent_plugin_start_bot_loops_logs_warning_when_websockets_missing(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -699,7 +696,7 @@ async def test_agent_plugin_start_bot_loops_logs_warning_when_websockets_missing
             _ = (channel_id, response, thread_id)
             return {}
 
-        async def run_dev_loop(self, router: BotRouter, *, stop_event: anyio.Event | None = None) -> None:
+        async def run_dev_loop(self, router: BotRouter, *, stop_event: asyncio.Event | None = None) -> None:
             _ = (router, stop_event)
             raise MissingDependencyError("websockets", extra="bots", install_package="websockets")
 
@@ -728,7 +725,7 @@ def test_litestar_agent_plugin_registers_bots_mounts_webhooks_and_runs_lifecycle
         def dev_loop_supported(self) -> bool:
             return True
 
-        async def run_dev_loop(self, router: BotRouter, *, stop_event: anyio.Event | None = None) -> None:
+        async def run_dev_loop(self, router: BotRouter, *, stop_event: asyncio.Event | None = None) -> None:
             _ = router
             lifecycle_events.append("dev_loop:start")
             try:

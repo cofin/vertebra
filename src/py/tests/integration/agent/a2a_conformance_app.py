@@ -1,11 +1,11 @@
 """Serve one task service over native Vertebra HTTP and the official A2A gRPC listener."""
 
+import asyncio
 import os
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
-import anyio
 import grpc
 
 from vertebra._vertebra import HttpResponse
@@ -42,7 +42,7 @@ async def execute(message: Message, context_id: str | None, task_id: str) -> tup
     """Produce the data types exercised by the official conformance suite."""
     scenario = message.message_id
     if scenario.startswith("test-resubscribe-message-id"):
-        await anyio.sleep(0.2)
+        await asyncio.sleep(0.2)
     if scenario.startswith("tck-input-required"):
         return TaskStatus(state="input-required"), ()
     if scenario.startswith("tck-reject-task"):

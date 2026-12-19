@@ -90,7 +90,6 @@ async def _fresh_wire(
     return messages
 
 
-@pytest.mark.anyio
 async def test_openrouter_replays_streamed_reasoning_and_reports_gateway_usage() -> None:
     """Tool follow-ups replay opaque blocks and count an accounting frame exactly once."""
     bodies: list[dict[str, Any]] = []
@@ -172,7 +171,6 @@ async def test_openrouter_replays_streamed_reasoning_and_reports_gateway_usage()
     ]
 
 
-@pytest.mark.anyio
 async def test_openrouter_reasoning_replay_requires_matching_routing_policy() -> None:
     """Equivalent policies replay reasoning while a changed route receives visible history."""
     bodies: list[dict[str, Any]] = []
@@ -229,7 +227,6 @@ async def test_openrouter_reasoning_replay_requires_matching_routing_policy() ->
         assert body["messages"][-2] == {"role": "assistant", "content": "Answer"}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("failure", ["truncated", "provider_error", "length", "missing_args"])
 async def test_chat_stream_failure_never_dispatches_a_buffered_tool(failure: str) -> None:
     """A complete-looking function call is provisional until the stream completes successfully."""
@@ -265,7 +262,6 @@ async def test_chat_stream_failure_never_dispatches_a_buffered_tool(failure: str
     assert invocations == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "profile,endpoint",
     [
@@ -305,7 +301,6 @@ async def test_compatible_profiles_use_provider_endpoint(profile: ChatProfile, e
     assert response.usage is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "profile,reasoning_deltas,history_field,replayed",
     [
@@ -371,7 +366,6 @@ async def test_compatible_reasoning_replays_only_to_originating_endpoint(
     assert bodies[2]["messages"][-2] == {"role": "assistant", "content": "World"}
 
 
-@pytest.mark.anyio
 async def test_mistral_handoff_aliases_foreign_tool_ids_and_preserves_native_replay() -> None:
     """Cross-provider history keeps ID correlation and leaves signed native replay intact."""
     bodies: list[dict[str, Any]] = []
@@ -422,7 +416,6 @@ async def test_mistral_handoff_aliases_foreign_tool_ids_and_preserves_native_rep
     assert [call.id for call in response.messages[1].tool_calls] == list(incoming_ids)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("truncate", [False, True])
 async def test_ollama_ndjson_preserves_thinking_and_native_tool_result(truncate: bool) -> None:
     """Ollama results refer to the called function name and keep native thinking in replay."""
@@ -478,7 +471,6 @@ async def test_ollama_ndjson_preserves_thinking_and_native_tool_result(truncate:
         assert [sample.cached_input_tokens for sample in runtime.telemetry.genai_recorder.samples] == [0, 4]
 
 
-@pytest.mark.anyio
 async def test_chat_history_is_identical_with_and_without_reuse() -> None:
     """A provider that reuses fragments sends the history a new provider builds."""
     bodies: list[dict[str, Any]] = []
@@ -509,7 +501,6 @@ async def test_chat_history_is_identical_with_and_without_reuse() -> None:
     assert bodies[1]["messages"] == fresh
 
 
-@pytest.mark.anyio
 async def test_chat_history_encodes_each_tool_result_once_per_turn(monkeypatch: pytest.MonkeyPatch) -> None:
     """Unchanged tool results and call arguments are serialized on their first step only."""
     bodies: list[dict[str, Any]] = []
@@ -551,7 +542,6 @@ async def test_chat_history_encodes_each_tool_result_once_per_turn(monkeypatch: 
     assert [decode_json(message["content"])["order"] for message in results] == ["A-0", "A-1", "A-2"]
 
 
-@pytest.mark.anyio
 async def test_mistral_aliases_stay_correct_when_reused() -> None:
     """A later call ID that takes an alias moves that alias on every affected message."""
     bodies: list[dict[str, Any]] = []
@@ -614,7 +604,6 @@ async def test_mistral_aliases_stay_correct_when_reused() -> None:
     assert sorted(wire_ids) == sorted(message["tool_call_id"] for message in moved if message["role"] == "tool")
 
 
-@pytest.mark.anyio
 async def test_ollama_history_reuses_fragments_and_keeps_tool_names() -> None:
     """Reused Ollama fragments keep each result paired with its called function name."""
     bodies: list[dict[str, Any]] = []
@@ -702,7 +691,6 @@ def test_wire_history_memo_is_bounded_and_identity_keyed() -> None:
         WireHistoryMemo(capacity=0)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("provider_kind", ["openai", "openrouter"])
 @pytest.mark.parametrize(
     ("request_options", "generation", "expected_present", "expected_absent"),
@@ -781,7 +769,6 @@ async def test_chat_providers_forward_generation_options_without_mutation(
         assert second_payload["stop"] == snapshot["stop"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("options", "generation", "expected_options"),
     [
@@ -864,7 +851,6 @@ def test_chat_providers_reject_reserved_request_fields(provider_kind: str, field
             OpenAICompatibleProvider("fixture", api_key="test-token-placeholder", request_options={field: "override"})
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("provider_kind", ["openai", "openrouter", "ollama"])
 async def test_chat_and_ollama_reject_non_generation_options_context_metadata(provider_kind: str) -> None:
     """Chat and Ollama providers fail loudly when agent.generation_options metadata is not GenerationOptions."""
@@ -917,7 +903,6 @@ def _make_chat_or_ollama_provider(
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("provider_kind", "expected_thinking", "expected_caching", "expected_tiers", "tier", "expected_wire_tier"),
     [
@@ -1084,7 +1069,6 @@ async def test_chat_openrouter_and_ollama_options_multimodal_and_capabilities(
         ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("provider_kind", "bad_tier"),
     [
@@ -1114,7 +1098,6 @@ async def test_chat_and_ollama_reject_unsupported_service_tiers(
             ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("provider_kind", ["openai", "openrouter"])
 @pytest.mark.parametrize(
     "field", ["model", "messages", "stream", "n", "tools", "functions", "function_call", "provider"]
@@ -1138,7 +1121,6 @@ async def test_chat_providers_reject_reserved_fields_in_generation_options_extra
             ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "bad_part",
     [

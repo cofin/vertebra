@@ -23,7 +23,6 @@ from vertebra.agent.core.schema import (
 )
 
 
-@pytest.mark.anyio
 async def test_agent_context_identity_and_guard_chain_inheritance() -> None:
     """Test CallerIdentity resolution across headers and hierarchical GuardChain execution."""
 
@@ -77,7 +76,6 @@ async def test_agent_context_identity_and_guard_chain_inheritance() -> None:
     await chain.execute(valid_ctx)
 
 
-@pytest.mark.anyio
 async def test_tool_authorize_call_split_and_single_guard_execution() -> None:
     """Tool.call bypasses guards, Tool.authorize runs guards once, and Tool.invoke composes both."""
     bucket = TokenBucketGuard(rate_per_second=0.0, capacity=1.0)
@@ -116,7 +114,6 @@ class _MethodConnectionGuard:
         connection["checked_by"] = ("method", route_handler)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("guard_obj", "expected_tag"),
     [

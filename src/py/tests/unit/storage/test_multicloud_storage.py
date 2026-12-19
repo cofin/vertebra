@@ -344,7 +344,6 @@ def test_object_store_accepts_empty_and_mutable_pep3118_buffers(
     assert bytes(view) == expected
 
 
-@pytest.mark.anyio
 async def test_async_object_store_roundtrip_and_buffer_safety() -> None:
     """AsyncObjectStore resolves Tokio completions and handles empty memoryviews."""
     store = AsyncObjectStore("memory://")
@@ -356,7 +355,6 @@ async def test_async_object_store_roundtrip_and_buffer_safety() -> None:
 
 
 @pytest.mark.parametrize("backend_kind", ["local", "memory"])
-@pytest.mark.anyio
 async def test_multibackend_streaming_conditional_and_rename(
     backend_kind: str,
     tmp_path: Path,
@@ -636,7 +634,6 @@ def test_native_object_store_weakref_support(store_cls: type[Any]) -> None:
     assert ref() is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_paths", ["abc", b"abc", Path("abc")])
 async def test_delete_many_rejects_scalar_string_bytes_or_path(bad_paths: Any) -> None:
     """Verify delete_many rejects str, bytes, and Path rather than iterating characters."""
@@ -935,7 +932,6 @@ def test_object_stores_reject_invalid_timeout_options(option_key: str, bad_optio
         AsyncObjectStore("http://127.0.0.1:9/assets", options=opts)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "config_factory",
     [

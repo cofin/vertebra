@@ -3,8 +3,6 @@
 import asyncio
 from typing import Any
 
-import pytest
-
 from vertebra._vertebra import Request, Response, WsgiEnviron
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.server.dispatch.batch import (
@@ -31,7 +29,6 @@ def test_asgi_response_request_id_explicit_request_id() -> None:
     assert resp.request_id == 42
 
 
-@pytest.mark.anyio
 async def test_asgi_response_request_id_runner_propagates_request_id() -> None:
     async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
         await send({"type": "http.response.start", "status": 200, "headers": []})
@@ -42,7 +39,6 @@ async def test_asgi_response_request_id_runner_propagates_request_id() -> None:
     assert results[0].request_id == 99
 
 
-@pytest.mark.anyio
 async def test_asgi_response_request_id_runner_propagates_request_id_on_failure() -> None:
     async def bad_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
         raise ValueError("boom")

@@ -715,7 +715,6 @@ def test_inertia_plugin_isolates_per_app_ssr_and_csp_state(
 
 
 @pytest.mark.parametrize("close_kind", ["aclose", "stop"])
-@pytest.mark.anyio
 async def test_inertia_plugin_refcounts_owned_ssr_client_shutdown(
     close_kind: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -770,7 +769,6 @@ def test_queue_plugin_fails_fast_on_second_app_and_allows_same_app_reinit(prebou
     assert (len(same_cfg.on_app_ready), len(same_cfg.on_startup), len(same_cfg.on_shutdown)) == hook_counts
 
 
-@pytest.mark.anyio
 async def test_security_plugin_refcounts_owned_jwks_and_iap_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
     """Owned JWKSVerifier and IapIdentitySource instances close only after the last attached app shuts down."""
     closed_jwks: list[JWKSVerifier] = []

@@ -6,7 +6,6 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any
 
-import anyio
 import httpx2
 import pytest
 
@@ -27,6 +26,7 @@ from vertebra.framework.realtime.live import LiveState, LiveStateRoom, StateDelt
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.server.protocols.asgi import run_asgi_websocket
+from vertebra.utils.concurrency import MemoryReceiveStream, MemorySendStream, create_memory_channel
 from vertebra.utils.serializers import decode_msgpack
 
 ORIGIN = "tauri://localhost"
@@ -112,7 +112,6 @@ async def _open(
     return handshake.result(), frames
 
 
-@pytest.mark.anyio
 async def test_native_origin_preflight_and_protected_ticket_exchange(mount: LiveStateTicketMount) -> None:
     """The ticket route authenticates bearer use and emits a non-cacheable response."""
     async with httpx2.AsyncClient(
@@ -155,7 +154,6 @@ async def test_native_origin_preflight_and_protected_ticket_exchange(mount: Live
     assert (replay.accepted, replay.status) == (False, 401)
 
 
-@pytest.mark.anyio
 async def test_denied_session_cannot_redeem_and_room_rechecks_authority() -> None:
     """Expired and revoked credentials cannot authorize a new socket."""
     now = 100.0
@@ -191,7 +189,6 @@ async def test_denied_session_cannot_redeem_and_room_rechecks_authority() -> Non
     assert (denied.accepted, denied.status) == (False, 401)
 
 
-@pytest.mark.anyio
 async def test_cookie_and_native_bearer_have_the_same_verified_room_identity() -> None:
     """Both opt-in socket credentials populate the same safe room security context."""
     owner = Principal(subject="editor", tenant_id="team")
@@ -227,12 +224,11 @@ async def test_cookie_and_native_bearer_have_the_same_verified_room_identity() -
     assert identities == [owner, owner]
 
 
-@pytest.mark.anyio
 async def test_policy_revocation_cancels_blocked_actions_and_publications() -> None:
     """An active operation cannot delay policy revocation for the rest of its socket."""
-    entered = anyio.Event()
-    stopped = anyio.Event()
-    published = anyio.Event()
+    entered = asyncio.Event()
+    stopped = asyncio.Event()
+    published = asyncio.Event()
 
     class WaitingRoom(LiveStateRoom):
         async def handle_client_frame(
@@ -245,7 +241,7 @@ async def test_policy_revocation_cancels_blocked_actions_and_publications() -> N
             del raw_bytes, principal, publish_fn
             entered.set()
             try:
-                await anyio.sleep_forever()
+                await asyncio.Event().wait()
             finally:
                 stopped.set()
             return []
@@ -257,7 +253,7 @@ async def test_policy_revocation_cancels_blocked_actions_and_publications() -> N
 
     async def updates(_room: LiveStateRoom) -> AsyncIterator[bytes]:
         try:
-            await anyio.sleep_forever()
+            await asyncio.Event().wait()
             yield b"publication"
         finally:
             published.set()
@@ -272,7 +268,7 @@ async def test_policy_revocation_cancels_blocked_actions_and_publications() -> N
         subscribe=updates,
         recheck_seconds=0.01,
     )
-    with anyio.fail_after(1):
+    async with asyncio.timeout(1):
         handshake, frames = await _open(mount, headers=((b"authorization", b"Bearer verified"),))
     assert handshake.accepted
     assert stopped.is_set() and published.is_set()
@@ -319,7 +315,6 @@ class _Socket:
         return events
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("rechecked_channel", "stays_open"),
     [("team:document", True), ("team:other", False)],
@@ -328,7 +323,7 @@ class _Socket:
 async def test_recheck_identifies_the_room_by_channel(rechecked_channel: str, stays_open: bool) -> None:
     """A resolver that builds a room per call keeps the socket only while the channel is unchanged."""
     resolved = 0
-    rechecked_twice = anyio.Event()
+    rechecked_twice = asyncio.Event()
 
     async def resolve(_context: SecurityContext, _topic: str) -> LiveStateRoom:
         nonlocal resolved
@@ -346,7 +341,7 @@ async def test_recheck_identifies_the_room_by_channel(rechecked_channel: str, st
         resolve_room=resolve,
         recheck_seconds=0.01,
     )
-    with anyio.fail_after(20):
+    async with asyncio.timeout(20):
         socket = _Socket(mount, ((b"authorization", b"Bearer verified"),))
         assert (await socket.handshake).accepted
         if stays_open:
@@ -360,10 +355,11 @@ async def test_recheck_identifies_the_room_by_channel(rechecked_channel: str, st
             assert resolved == 2
 
 
-@pytest.mark.anyio
 async def test_action_result_is_direct_and_its_delta_arrives_once_through_the_stream() -> None:
     """With a publication stream the socket writes the action result itself and leaves the delta to the stream."""
-    publish, published = anyio.create_memory_object_stream[bytes](16)
+    publish: MemorySendStream[bytes]
+    published: MemoryReceiveStream[bytes]
+    publish, published = create_memory_channel(16)
 
     async def publish_frame(_channel: str, payload: bytes) -> None:
         await publish.send(payload)
@@ -387,7 +383,7 @@ async def test_action_result_is_direct_and_its_delta_arrives_once_through_the_st
         resolve_room=resolve,
         subscribe=updates,
     )
-    with anyio.fail_after(20):
+    async with asyncio.timeout(20):
         socket = _Socket(mount, ((b"authorization", b"Bearer verified"),))
         assert (await socket.handshake).accepted
         socket.send(
@@ -407,7 +403,6 @@ async def test_action_result_is_direct_and_its_delta_arrives_once_through_the_st
     assert len(room.published_frames) == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("allow_credentials", "origin", "cookie_visible"),
     [(True, ORIGIN, True), (False, ORIGIN, False), (True, None, False)],
@@ -479,7 +474,6 @@ async def _post_ticket(mount: LiveStateTicketMount) -> httpx2.Response:
         )
 
 
-@pytest.mark.anyio
 async def test_attached_mount_inserts_grant_through_ingress_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """An ingress-attached mount sends the grant to the ingress store and leaves the Python store empty."""
     store = MemoryRealtimeTicketStore()
@@ -505,7 +499,6 @@ async def test_attached_mount_inserts_grant_through_ingress_store(monkeypatch: p
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("outcome", [False, RuntimeError, ValueError], ids=["full", "no-store", "too-large"])
 async def test_attached_mount_answers_503_when_store_refuses(
     monkeypatch: pytest.MonkeyPatch, mount: LiveStateTicketMount, outcome: bool | type[Exception]
@@ -543,7 +536,6 @@ class _RecordingSink:
         self.publications.append((topic, payload))
 
 
-@pytest.mark.anyio
 async def test_ticket_grant_goes_to_bound_sink(mount: LiveStateTicketMount) -> None:
     """A bound sink receives the ingress grant with every binding and the MessagePack session."""
     sink = _RecordingSink()
@@ -561,7 +553,6 @@ async def test_ticket_grant_goes_to_bound_sink(mount: LiveStateTicketMount) -> N
     assert session_expires_at_ms == int(session.expires_at * 1000)
 
 
-@pytest.mark.anyio
 async def test_publish_goes_to_bound_sink_topic(mount: LiveStateTicketMount) -> None:
     """Room publications reach the bound sink on the mount's private room topic."""
     sink = _RecordingSink()
@@ -571,7 +562,6 @@ async def test_publish_goes_to_bound_sink_topic(mount: LiveStateTicketMount) -> 
     assert sink.publications == [("\x00rt:/live:team:document", b"frame")]
 
 
-@pytest.mark.anyio
 async def test_unbinding_restores_server_sink(monkeypatch: pytest.MonkeyPatch, mount: LiveStateTicketMount) -> None:
     """Unbinding a sink sends grants to the native ingress store again."""
     native = _GrantRecorder(True)
@@ -586,7 +576,6 @@ async def test_unbinding_restores_server_sink(monkeypatch: pytest.MonkeyPatch, m
     assert len(native.calls) == 1
 
 
-@pytest.mark.anyio
 async def test_detach_ingress_returns_tickets_to_store() -> None:
     """A detached mount stores tickets in its Python store and can attach at another prefix."""
     store = MemoryRealtimeTicketStore()

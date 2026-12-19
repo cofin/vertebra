@@ -14,7 +14,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("scheme", ["shm", "memory", "file"])
 async def test_django_cache_backend_sync_and_async_matrix(scheme: str, tmp_path: "Path") -> None:
     """CacheBackend executes full sync and async operations across multiple backends with L1 SHM."""
@@ -79,7 +78,6 @@ async def test_django_cache_backend_sync_and_async_matrix(scheme: str, tmp_path:
         await cache.aclose()
 
 
-@pytest.mark.anyio
 async def test_django_cache_relative_ttl_and_zero_timeout_semantics() -> None:
     """CacheBackend passes relative TTL durations rather than epoch timestamps and honors <=0/None timeouts."""
     cache = CacheBackend("memory://", {"TIMEOUT": 60, "KEY_PREFIX": "ttltest"})
@@ -141,7 +139,6 @@ async def test_django_cache_relative_ttl_and_zero_timeout_semantics() -> None:
         await cache.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("timeout", "expected_present"),
     [
@@ -171,7 +168,6 @@ async def test_django_cache_backend_ttl_variants_and_shared_memory_consistency(
         await cache.aclose()
 
 
-@pytest.mark.anyio
 async def test_django_cache_batching_serializers_list_location_and_atomic_add() -> None:
     """CacheBackend supports batched *_many, list LOCATION, configurable SERIALIZER, and single-RTT add()."""
     cache_list = CacheBackend(["memory://", "memory://secondary"], {"KEY_PREFIX": "batch"})

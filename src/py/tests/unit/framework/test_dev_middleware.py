@@ -30,7 +30,6 @@ def test_invalidation_notifies_with_the_generated_version(type_bridge: TypeBridg
     notifier.notify_types_update.assert_called_once_with(version=type_bridge.version)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("path", ["/__vertebra/ws", "/__vertebra/ws/chat", "/chat"])
 async def test_websockets_pass_through(type_bridge: TypeBridge, path: str) -> None:
     app, send, receive = AsyncMock(), AsyncMock(), AsyncMock()
@@ -40,7 +39,6 @@ async def test_websockets_pass_through(type_bridge: TypeBridge, path: str) -> No
     send.assert_not_called()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "req_path",
     ["/__vertebra/client/index.js", "/__vertebra/client/hmr.js"],
@@ -60,7 +58,6 @@ async def test_dev_middleware_serves_wheel_bundled_client_and_hmr_subpath(
     assert len(body["body"]) > 50
 
 
-@pytest.mark.anyio()
 async def test_dev_middleware_injects_hmr_script_into_welcome_page(type_bridge: TypeBridge) -> None:
     """DevMiddleware injects the /__vertebra/hmr script into the WelcomePageRenderer HTML response."""
     app = Vertebra(debug=True)
@@ -84,7 +81,6 @@ async def test_dev_middleware_injects_hmr_script_into_welcome_page(type_bridge: 
     assert b"VERTEBRA" in body["body"]
 
 
-@pytest.mark.anyio()
 async def test_dev_middleware_serves_valibot_schemas_and_updates_version(
     tmp_path: Path,
 ) -> None:
@@ -107,7 +103,6 @@ async def test_dev_middleware_serves_valibot_schemas_and_updates_version(
     assert body["body"] == valibot_source.encode("utf-8")
 
 
-@pytest.mark.anyio()
 async def test_dev_middleware_client_asset_oserror_falls_through_while_send_error_propagates(
     middleware: DevMiddleware,
     monkeypatch: pytest.MonkeyPatch,
@@ -139,7 +134,6 @@ async def test_dev_middleware_client_asset_oserror_falls_through_while_send_erro
         await middleware({"type": "http", "path": "/__vertebra/client/custom"}, AsyncMock(), failing_send)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("method", ["GET", "HEAD", "POST"])
 async def test_boot_module(middleware: DevMiddleware, method: str) -> None:
     send = AsyncMock()
@@ -158,7 +152,6 @@ async def test_boot_module(middleware: DevMiddleware, method: str) -> None:
     assert body["body"] == (expected if method == "GET" else b"")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("relative", ["/tmp/no.js", r"\tmp\file.js", "../dev.py", "bad\x00.js"])
 async def test_client_asset_path_rejected_before_read(
     middleware: DevMiddleware, monkeypatch: pytest.MonkeyPatch, relative: str
@@ -171,7 +164,6 @@ async def test_client_asset_path_rejected_before_read(
     lookup.assert_not_called()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("method", "status", "encoding", "inject"),
     [
@@ -219,7 +211,6 @@ async def test_html_injection_preserves_framing(
     assert start["headers"] == [*headers[:2], *headers[-2:], (b"content-length", str(len(body["body"])).encode())]
 
 
-@pytest.mark.anyio
 async def test_oversized_html_stream_flushes_once(type_bridge: TypeBridge, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("vertebra.framework.frontend.dev._MAX_HTML_BYTES", 6)
     messages = [

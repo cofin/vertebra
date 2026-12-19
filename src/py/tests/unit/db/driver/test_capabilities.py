@@ -774,7 +774,6 @@ def test_capability_protocols_runtime_isinstance_and_sqlite_negative_checks(
         sqlite_sync.close()
 
 
-@pytest.mark.anyio
 async def test_capability_protocols_static_subtyping_and_end_to_end_behavior() -> None:
     """Verify static structural typing and end-to-end execution across all capability protocols."""
     sync_capable: SyncPipelineCapable = _ConformingSyncPipelineDriver()

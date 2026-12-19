@@ -40,7 +40,6 @@ def test_channel_bus_clean_break_imports() -> None:
     assert ServerChannelBus is ChannelBus
 
 
-@pytest.mark.anyio
 async def test_channel_bus_fanout_history_and_lifecycle() -> None:
     """Subscriptions fan out bytes, bound replay, detach topics, and stop on shutdown."""
     bus = ChannelBus(history=2)
@@ -79,7 +78,6 @@ async def test_channel_bus_fanout_history_and_lifecycle() -> None:
     await bus.on_shutdown()
 
 
-@pytest.mark.anyio
 async def test_channel_bus_notification_without_feed_keeps_local_fanout() -> None:
     """Absent feeds do not suppress local publications and protocols receive subscriptions."""
     source = ConformingNotificationSource()
@@ -101,7 +99,6 @@ async def test_channel_bus_notification_without_feed_keeps_local_fanout() -> Non
     await bus.on_shutdown()
 
 
-@pytest.mark.anyio
 async def test_channel_bus_shared_feed_publish_and_notification_hydration() -> None:
     """Shared PostgreSQL feeds deliver local bytes once and hydrate remote spill envelopes."""
 
@@ -135,7 +132,6 @@ async def test_channel_bus_shared_feed_publish_and_notification_hydration() -> N
     await bus.on_shutdown()
 
 
-@pytest.mark.anyio
 async def test_channel_bus_change_feed_and_async_source() -> None:
     """Feed listeners and async source pumps preserve serialized CDC and PUBLISH bytes."""
     feed = ChangeFeed(CDCConfig(channel="orders"))
@@ -224,7 +220,6 @@ class _SpannerChangeStreamCursor:
         self._rows.clear()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("channel", [None, "orders", "override"])
 @pytest.mark.parametrize("shared_feed", [False, True], ids=["independent-feed", "shared-feed"])
 async def test_channel_bus_spanner_source_delivers_once_per_output_channel(
@@ -276,7 +271,6 @@ async def test_channel_bus_spanner_source_delivers_once_per_output_channel(
         await driver.close()
 
 
-@pytest.mark.anyio
 async def test_channel_bus_change_source_without_feeds_keeps_local_delivery() -> None:
     """A source without a feed still forwards events when the bus also has no feed."""
     bus = ChannelBus(change_source=ConformingAsyncChangeSource(), history=5)
@@ -286,7 +280,6 @@ async def test_channel_bus_change_source_without_feeds_keeps_local_delivery() ->
     assert decode_json(history[0])["operation"] == "UPDATE"
 
 
-@pytest.mark.anyio
 async def test_channel_bus_pumps_decode_binary_and_preserve_raw_payloads() -> None:
     """Notification and CDC pumps decode wrappers without treating plain JSON as a feed."""
     source = ConformingNotificationSource()
@@ -317,7 +310,6 @@ async def test_channel_bus_pumps_decode_binary_and_preserve_raw_payloads() -> No
     assert await bus.get_history("orders", 1) == [b"\xffcdc"]
 
 
-@pytest.mark.anyio
 async def test_channel_bus_pumps_propagate_failure_and_cancellation() -> None:
     """Explicit pumps expose transport failures and release cancelled source generators."""
 
@@ -363,7 +355,6 @@ async def test_channel_bus_pumps_propagate_failure_and_cancellation() -> None:
     await bus.pump_change_source()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("state_key", "dependency_key"),
     [
@@ -398,7 +389,6 @@ async def test_channels_plugin_setup_and_shutdown(state_key: str, dependency_key
     assert plugin.backend._running is False
 
 
-@pytest.mark.anyio
 async def test_channels_plugin_preserves_existing_dependency() -> None:
     """Verify ChannelsPlugin preserves an existing user-defined channels dependency via setdefault."""
     custom_bus = ChannelBus(history=2)
@@ -414,7 +404,6 @@ async def test_channels_plugin_preserves_existing_dependency() -> None:
     await app.shutdown()
 
 
-@pytest.mark.anyio
 async def test_channels_plugin_registers_typed_backend_and_bus() -> None:
     """ChannelsPlugin exposes its backend and bus by type."""
     app = Vertebra(plugins=[ChannelsPlugin(backend="memory", history=4)])

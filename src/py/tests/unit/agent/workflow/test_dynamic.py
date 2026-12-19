@@ -1,11 +1,11 @@
 """Behavior tests for event-driven WorkflowEngine, durable restart, HITL schemas, and isolation."""
 
+import asyncio
 import enum
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-import anyio
 import msgspec
 import pytest
 
@@ -34,6 +34,7 @@ from vertebra.agent.workflow_store import (
 )
 from vertebra.cache import AsyncCacheStore
 from vertebra.framework.realtime.live import LiveStateRoom, StateDeltaFrame
+from vertebra.utils.concurrency import CancelScope, TaskGroup
 
 
 class _DecisionKind(enum.Enum):
@@ -93,11 +94,11 @@ class _CountingStore:
 
 
 class _AsyncBarrier:
-    """Simple async rendezvous barrier built on anyio.Event."""
+    """Simple async rendezvous barrier built on asyncio.Event."""
 
     def __init__(self, parties: int) -> None:
         self._remaining = parties
-        self._event = anyio.Event()
+        self._event = asyncio.Event()
 
     async def wait(self) -> None:
         self._remaining -= 1
@@ -160,7 +161,6 @@ def _build_hitl_workflow() -> Workflow:
     return Workflow("hitl_order", (Edge(source=ask_approval, target=finalize),))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("case_kind", "response_payload", "expected_exc", "use_init_workflows"),
     [
@@ -273,7 +273,6 @@ async def test_engine_hitl_pause_schema_registration_and_resume(
         await shared_cache.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("bad_schema", "expected_fragment"),
     [
@@ -304,7 +303,6 @@ async def test_engine_rejects_invalid_interrupt_schemas_before_pausing(
     assert expected_fragment in ctx.node_errors["bad_ask"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("schema_kind", "bad_input", "good_input"),
     [
@@ -356,7 +354,6 @@ async def test_engine_validates_workflow_input_schema_and_rejects_duplicate_defi
     assert ok_ctx.node_outputs["echo"] == "ai"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_async_callback", [False, True], ids=["sync-progress", "async-progress"])
 async def test_engine_on_progress_callbacks_for_run_and_resume(use_async_callback: bool) -> None:
     """on_progress fires after each node completion and upon RequestInput pause during run and resume."""
@@ -366,7 +363,7 @@ async def test_engine_on_progress_callbacks_for_run_and_resume(use_async_callbac
         events.append((node_name, ctx.status))
 
     async def async_cb(node_name: str, ctx: WorkflowContext) -> None:
-        await anyio.sleep(0)
+        await asyncio.sleep(0)
         events.append((node_name, ctx.status))
 
     callback = async_cb if use_async_callback else sync_cb
@@ -396,11 +393,10 @@ async def test_engine_on_progress_callbacks_for_run_and_resume(use_async_callbac
     assert events == [("ask", "running"), ("step2", "completed")]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("cancel_mode", ["cancel_scope", "cancellation_token"])
 async def test_engine_task_cancellation_writes_cancelled_and_clears_interrupts(cancel_mode: str) -> None:
     """Graph cancellation records cancelled status in a shielded commit, clears interrupts, and propagates."""
-    entered = anyio.Event()
+    entered = asyncio.Event()
     store = MemoryWorkflowCheckpointStore()
     owner_ctx = _owner_context()
     owner_key = owner_ctx.identity.owner_key()
@@ -413,7 +409,7 @@ async def test_engine_task_cancellation_writes_cancelled_and_clears_interrupts(c
     @node
     async def hang_after(ctx: WorkflowContext, val: Any) -> str:
         entered.set()
-        await anyio.sleep(5)
+        await asyncio.sleep(5)
         return "never"
 
     wf = Workflow("cancel_wf", (Edge(source=ask_first, target=hang_after),))
@@ -423,22 +419,21 @@ async def test_engine_task_cancellation_writes_cancelled_and_clears_interrupts(c
 
     if cancel_mode == "cancel_scope":
 
-        async def _trigger_cancel(scope: anyio.CancelScope) -> None:
+        async def _trigger_cancel(scope: CancelScope) -> None:
             await entered.wait()
             scope.cancel()
 
-        with anyio.CancelScope() as scope:
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(_trigger_cancel, scope)
-                await engine.resume("run-cancel-graph", "stale_intr", "ok", context=owner_ctx)
+        async with CancelScope() as scope, TaskGroup() as tg:
+            tg.start_soon(_trigger_cancel, scope)
+            await engine.resume("run-cancel-graph", "stale_intr", "ok", context=owner_ctx)
     else:
 
         async def _trigger_token() -> None:
             await entered.wait()
             owner_ctx.cancellation_token.cancel("abort")
 
-        with pytest.raises(anyio.get_cancelled_exc_class()):
-            async with anyio.create_task_group() as tg:
+        with pytest.raises(asyncio.CancelledError):
+            async with TaskGroup() as tg:
                 tg.start_soon(_trigger_token)
                 await engine.resume("run-cancel-graph", "stale_intr", "ok", context=owner_ctx)
 
@@ -449,14 +444,13 @@ async def test_engine_task_cancellation_writes_cancelled_and_clears_interrupts(c
     assert persisted.pending_interrupts == ()
 
 
-@pytest.mark.anyio
 async def test_engine_timeout_coalesced_parallel_cas_and_live_state_frames() -> None:
     """Timeout persists failed __workflow__ error; 4 parallel completions coalesce CAS; LiveState includes routes, interrupts, and errors."""
     room = LiveStateRoom(channel="wf:live", state=WorkflowLiveState())
 
     @node
     async def slow_node(ctx: WorkflowContext) -> str:
-        await anyio.sleep(1.0)
+        await asyncio.sleep(1.0)
         return "never"
 
     timeout_wf = Workflow("timeout_wf", nodes=(slow_node,))
@@ -545,7 +539,6 @@ async def test_engine_timeout_coalesced_parallel_cas_and_live_state_frames() -> 
     assert all(frame.state_id == live_room.state.state_id for frame in decoded_frames)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend", ["sqlite", "cache"])
 async def test_engine_restart_after_nested_parallel_interruption(tmp_path: Path, backend: str) -> None:
     """Reopening SQLite or separate cache handles resumes nested parallel interruptions without repeating completed peers."""
@@ -638,7 +631,6 @@ async def test_engine_restart_after_nested_parallel_interruption(tmp_path: Path,
             await shared_cache.aclose()
 
 
-@pytest.mark.anyio
 async def test_engine_owner_isolation_ttl_expiry_and_simultaneous_replies(tmp_path: Path) -> None:
     """Enforce owner scoping, missing-identity rejection, TTL expiry, partial multi-interrupt wait, and single-winner CAS."""
     now = 1000.0
@@ -731,7 +723,7 @@ async def test_engine_owner_isolation_ttl_expiry_and_simultaneous_replies(tmp_pa
             outcomes.append(("ok", res.node_outputs["after_ask"]))
 
     try:
-        async with anyio.create_task_group() as tg:
+        async with TaskGroup() as tg:
             tg.start_soon(_attempt_reply, store_r1, "winner_a")
             tg.start_soon(_attempt_reply, store_r2, "winner_b")
     finally:
@@ -742,7 +734,6 @@ async def test_engine_owner_isolation_ttl_expiry_and_simultaneous_replies(tmp_pa
     assert kinds == ["error", "ok"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("bad_value_factory", "expected_exc"),
     [
@@ -833,7 +824,6 @@ async def test_engine_rejects_non_durable_values_plan_records_and_tampered_resum
     assert cancelled_plan.status == "completed"
 
 
-@pytest.mark.anyio
 async def test_engine_capacity_one_nested_and_dynamic_child_no_deadlock() -> None:
     """Nested Workflow and dynamic ctx.run_node execute and pause/resume without deadlock at capacity=1."""
 
@@ -864,7 +854,6 @@ async def test_engine_capacity_one_nested_and_dynamic_child_no_deadlock() -> Non
     assert resumed.node_outputs["outer_runner"] == "outer:leaf:x:yes"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("raise_on_error", [False, True])
 async def test_engine_retries_dynamic_replay_parallel_worker_and_raise_on_error(raise_on_error: bool) -> None:
     """Engine enforces retries with sibling isolation, dynamic replay options, parallel_worker, and raise_on_error."""

@@ -50,7 +50,6 @@ from vertebra.utils.module_loader import reset_dependency_cache
 from vertebra.utils.serializers import decode_json
 
 
-@pytest.mark.anyio
 async def test_zpages_plugin_and_telemetry_plugin_end_to_end_wiring() -> None:
     """ZPagesPlugin and TelemetryPlugin wire DI, automatic /rpcz & span recording, traceparent headers, and Worker adoption."""
     zpages_plugin = ZPagesPlugin(
@@ -621,7 +620,6 @@ def test_plugins_registered_on_a_built_application_cover_its_existing_routes() -
     assert _rpcz(zpages_plugin) == {"GET /early": {"count": 1, "errors": 0}}
 
 
-@pytest.mark.anyio
 async def test_telemetry_logging_handler_follows_started_applications(monkeypatch: pytest.MonkeyPatch) -> None:
     """One LogHandler is attached while any application sharing the plugin is started, then removed and closed."""
     root = logging.getLogger()
@@ -759,7 +757,6 @@ def test_open_span_eviction_hook_fires_on_same_key_replacement_and_isolates_erro
     assert spans[0].trace_id == "b" * 32
 
 
-@pytest.mark.anyio
 async def test_open_span_eviction_hook_flushes_remaining_spans_on_shutdown() -> None:
     """Application shutdown evicts every remaining open span in FIFO order outside the lock."""
     clock = _ManualClock()
@@ -997,7 +994,6 @@ def test_telemetry_plugin_otel_records_exceptions_and_error_status_for_5xx(
     assert [event.name for event in server_span.events] == ["exception"]
 
 
-@pytest.mark.anyio
 async def test_telemetry_plugin_otel_eviction_and_shutdown_end_spans_and_decrement_active_requests() -> None:
     """Eviction and shutdown end OTel spans and decrement ``http.server.active_requests`` before starting the next span."""
     sdk_metrics = pytest.importorskip("opentelemetry.sdk.metrics")
@@ -1083,7 +1079,6 @@ def test_telemetry_plugin_otel_skips_proxy_tracer_provider(monkeypatch: pytest.M
     assert _header_values(response, "traceparent") == [f"00-{spans[0].trace_id}-{spans[0].span_id}-01"]
 
 
-@pytest.mark.anyio
 async def test_telemetry_plugin_streaming_direct_submit_closes_span_and_active_requests() -> None:
     """Verify streaming direct-submit responses close open spans and decrement active_requests without eviction."""
     sdk_metrics = pytest.importorskip("opentelemetry.sdk.metrics")
@@ -1160,7 +1155,6 @@ async def test_telemetry_plugin_streaming_direct_submit_closes_span_and_active_r
     assert finished[1].attributes.get("vertebra.span.evicted") is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("path", "expected_status"),
     [
@@ -1232,7 +1226,6 @@ async def test_telemetry_plugin_records_spans_and_traceparent_on_all_special_ret
     assert spans[0].attributes["http.status_code"] == expected_status
 
 
-@pytest.mark.anyio
 async def test_telemetry_plugin_closes_span_with_500_when_stream_errors_after_headers() -> None:
     """When an async stream raises after headers flush, TelemetryPlugin closes the span as 500 with zero leaks."""
     plugin = TelemetryPlugin(TelemetryConfig(service_name="stream-err", span_capacity=16))
@@ -1304,7 +1297,6 @@ def test_sync_test_client_applies_before_send_and_telemetry_on_special_returns()
     assert [s.status_code for s in spans] == [200, 201]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["stream-ok", "stream-error", "middleware-replaced"])
 async def test_telemetry_plugin_streaming_through_middleware_lifecycle(
     monkeypatch: pytest.MonkeyPatch,

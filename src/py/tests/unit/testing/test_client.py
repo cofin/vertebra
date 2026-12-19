@@ -303,7 +303,6 @@ def test_sync_client_routes_params_verbs_and_url_for() -> None:
         assert tup_res.text == "accepted"
 
 
-@pytest.mark.anyio
 async def test_async_client_routes_params_verbs_and_url_for() -> None:
     """Exercise the same routing, params, msgpack, verbs, and ``url_for`` flow via ``AsyncTestClient``."""
     app = _build_core_app()
@@ -394,7 +393,6 @@ def test_discovery_document_republished_at_same_path_serves_new_body() -> None:
         assert client.get("/.well-known/service.json").json() == {"service": "v2"}
 
 
-@pytest.mark.anyio
 async def test_di_scopes_generator_teardown_and_overrides() -> None:
     """Verify app, request, and handler DI scopes, generator teardown, and dependency overrides."""
     events: list[str] = []
@@ -531,7 +529,6 @@ def test_sync_client_reused_app_resolves_dependencies_in_every_lifespan(reuse: s
     assert events == _REUSED_DI_EVENTS
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("reuse", ["new_client", "reentered_client"])
 async def test_async_client_reused_app_resolves_dependencies_in_every_lifespan(reuse: str) -> None:
     """Verify an app reused across sequential or re-entered ``AsyncTestClient`` lifespans keeps resolving DI."""
@@ -579,7 +576,6 @@ def test_sync_client_guards_allow_and_deny() -> None:
         assert client.get("/async-guarded", headers={"x-token": "secret", "x-role": "admin"}).json() == {"admin": True}
 
 
-@pytest.mark.anyio
 async def test_async_client_guards_allow_and_deny() -> None:
     """Verify sync and async guards enforce 401 and 403 rejections through ``AsyncTestClient``."""
     app = _build_guarded_app()
@@ -668,7 +664,6 @@ def test_sync_client_exception_handlers_problem_details_and_hooks() -> None:
     assert seen_after == ["DomainFailure", "ProblemDetailsException", "NotFoundException", "RuntimeError"]
 
 
-@pytest.mark.anyio
 async def test_async_client_raise_server_exceptions_and_validation() -> None:
     """Verify ``raise_server_exceptions=True`` re-raises server errors but not HTTP or validation errors."""
     seen_after: list[str] = []
@@ -806,7 +801,6 @@ def test_sync_client_streaming_and_sse_responses() -> None:
     assert direct_notified == [200, 200, 200]
 
 
-@pytest.mark.anyio
 async def test_async_client_streaming_and_sse_responses() -> None:
     """Verify async generator streaming and SSE parsing via ``AsyncTestClient`` without nested ``asyncio.run``."""
     direct_notified: list[int] = []
@@ -872,7 +866,6 @@ def test_sync_client_lifespan_shared_event_loop_and_direct_calls() -> None:
     assert lifecycle == ["startup", "shutdown"]
 
 
-@pytest.mark.anyio
 async def test_async_client_lifespan_hooks_and_sync_guard_error() -> None:
     """Verify ``AsyncTestClient`` runs startup/shutdown hooks and ``SyncTestClient`` rejects entering a running loop."""
     lifecycle: list[str] = []
@@ -987,7 +980,6 @@ def test_sync_client_unserializable_response_policy_and_strict_mode() -> None:
                 strict_client.get(path)
 
 
-@pytest.mark.anyio
 async def test_async_client_unserializable_response_policy_and_strict_mode() -> None:
     """Verify ``AsyncTestClient`` routes coercion failures to 500 + hooks or raises ``TypeError`` when strict."""
     seen_after: list[str] = []
@@ -1040,7 +1032,6 @@ def test_stream_errors_surface_when_raise_server_exceptions_enabled() -> None:
             strict.get("/broken-async-stream")
 
 
-@pytest.mark.anyio
 async def test_async_client_stream_errors_surface_when_strict() -> None:
     """Verify ``AsyncTestClient`` surfaces mid-stream generator errors when ``raise_server_exceptions=True``."""
 
@@ -1251,7 +1242,6 @@ def test_sync_client_mount_prefix_boundaries_and_native_precedence(
                 assert body["path"] == expected_subpath
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("path", "expected_status", "expected_source", "expected_root", "expected_subpath"),
     [
@@ -1420,7 +1410,6 @@ def test_sync_client_live_state_ticket_mount_dispatch() -> None:
         assert res.json()["ticket"]
 
 
-@pytest.mark.anyio
 async def test_async_client_live_state_ticket_mount_dispatch() -> None:
     """Verify ``AsyncTestClient`` dispatches ``LiveStateTicketMount`` ``POST /_live/ticket`` over HTTPS URLs."""
     app = _build_live_state_ticket_app(allow_insecure_loopback=False)
@@ -1481,7 +1470,6 @@ def test_sync_client_asgi_mount_lifespan_order_state_and_unsupported(run_lifespa
         assert events == []
 
 
-@pytest.mark.anyio
 async def test_async_client_mount_lifespan_startup_failure_unwinds_lifo() -> None:
     """Verify a failing mount lifespan unwinds earlier started mounts and root app in LIFO order."""
     events: list[str] = []
@@ -1580,7 +1568,6 @@ def test_sync_client_nested_vertebra_mounts_and_single_lazy_factory_resolution(
     ]
 
 
-@pytest.mark.anyio
 async def test_async_client_nested_vertebra_mounts_and_invalid_lazy_mount() -> None:
     """Verify nested ``Vertebra`` mounts in ``AsyncTestClient`` and invalid lazy mount error propagation."""
     events: list[str] = []
@@ -1677,7 +1664,6 @@ def test_sync_and_async_clients_mount_dispatch_with_active_middleware() -> None:
     assert observed_mount_flags == [True, True]
 
 
-@pytest.mark.anyio
 async def test_async_client_mount_dispatch_with_active_middleware() -> None:
     """Verify ``AsyncTestClient`` wraps mounted sub-app responses in active app middleware."""
 
@@ -1788,7 +1774,6 @@ def test_sync_client_wsgi_rsgi_dispatch_and_bidirectional_cookies() -> None:
         assert "root_sid=from-root" in after_asgi
 
 
-@pytest.mark.anyio
 async def test_async_client_wsgi_rsgi_dispatch_and_bidirectional_cookies() -> None:
     """Verify WSGI/RSGI mount dispatch, RSGI client address forwarding, and cookie round-trips in ``AsyncTestClient``."""
     app = _build_wsgi_rsgi_cookie_app()
@@ -1891,7 +1876,6 @@ def test_sync_client_mount_exception_handling(protocol: str, with_middleware: bo
         strict.get("/boom/fail")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("protocol", ["asgi", "wsgi", "rsgi"])
 @pytest.mark.parametrize("with_middleware", [False, True])
 async def test_async_client_mount_exception_handling(protocol: str, with_middleware: bool) -> None:
@@ -1959,7 +1943,6 @@ def test_sync_client_answers_nested_mount_errors_like_top_level_mounts(
         strict.get("/sub/boom/fail")
 
 
-@pytest.mark.anyio
 @_NESTED_MOUNT_ERROR_CASES
 async def test_async_client_answers_nested_mount_errors_like_top_level_mounts(
     protocol: str,
@@ -2123,7 +2106,6 @@ def test_sync_client_websocket_full_duplex_and_close(use_context: bool) -> None:
         _exercise(SyncTestClient(app))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_context", [True, False])
 async def test_async_client_websocket_full_duplex_and_close(use_context: bool) -> None:
     """Verify ``AsyncTestClient.websocket_connect`` full-duplex text/bytes/JSON, subprotocols, and clean teardown."""
@@ -2236,7 +2218,6 @@ def test_sync_and_async_nested_websocket_mount_root_path_and_state() -> None:
         assert info == {"root_path": "/v1/ws", "path": "/stream", "state": {"db_ready": True}}
 
 
-@pytest.mark.anyio
 async def test_async_nested_websocket_mount_root_path_and_state() -> None:
     """Verify ``AsyncTestClient`` preserves nested ``root -> /v1 -> /ws`` root_path and lifespan state."""
     app = _build_nested_websocket_app()
@@ -2281,7 +2262,6 @@ def test_sync_client_websocket_http_denial_and_cookies(status_code: int) -> None
         assert client.cookies["denial_marker"] == str(status_code)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("status_code", [401, 403])
 async def test_async_client_websocket_http_denial_and_cookies(status_code: int) -> None:
     """Verify ``AsyncTestClient`` raises ``WebSocketDenialError`` and updates jar cookies without leaking tasks."""
@@ -2351,7 +2331,6 @@ def test_sync_client_websocket_close_code_preservation(close_code: int, stage: s
                 assert ws.closed
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("close_code", [4401, 4403, 1013])
 @pytest.mark.parametrize("stage", ["pre_accept", "post_accept"])
 async def test_async_client_websocket_close_code_preservation(close_code: int, stage: str) -> None:
@@ -2535,7 +2514,6 @@ def test_sync_client_live_state_ticket_mount_websocket_end_to_end(via_plugin: bo
         assert unavailable_close.value.code == 1013
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("via_plugin", [False, True])
 async def test_async_client_live_state_ticket_mount_websocket_end_to_end(via_plugin: bool) -> None:
     """Verify ``AsyncTestClient`` end-to-end ``LiveStateTicketMount`` handshake, sync frames, and denials."""
@@ -2673,7 +2651,6 @@ def test_sync_client_mounted_sse_responses() -> None:
             assert list(res.iter_sse()) == _MOUNTED_SSE_EVENTS
 
 
-@pytest.mark.anyio
 async def test_async_client_mounted_sse_responses() -> None:
     """Verify ``AsyncTestClient`` ``iter_sse()`` reads every event from mounted ASGI and nested ``Vertebra`` SSE."""
     async with AsyncTestClient(_build_mounted_sse_app()) as client:
@@ -2780,7 +2757,6 @@ def test_sync_client_websocket_server_exception_propagation(stage: str, raise_se
                     assert exc_info.value.reason == "Internal Server Error"
 
 
-@pytest.mark.anyio
 async def test_sync_client_websocket_connect_inside_running_loop_raises() -> None:
     """Verify calling ``SyncTestClient.websocket_connect`` inside an active event loop raises ``RuntimeError``."""
     app = _build_echo_websocket_app()
@@ -2789,7 +2765,6 @@ async def test_sync_client_websocket_connect_inside_running_loop_raises() -> Non
         pass
 
 
-@pytest.mark.anyio
 async def test_websocket_post_accept_server_close_sets_state_before_receive() -> None:
     """Verify post-accept server close updates close_code/closed and rejects send_* without calling receive_*."""
     server_closed = asyncio.Event()
@@ -2948,7 +2923,6 @@ def test_sync_client_rsgi_mount_websocket(layout: str, root_path: str) -> None:
             assert denial.value.status_code == status
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("layout", "root_path"), _RSGI_WS_LAYOUTS)
 async def test_async_client_rsgi_mount_websocket(layout: str, root_path: str) -> None:
     """Verify ``AsyncTestClient.websocket_connect`` reaches RSGI mounts and preserves pre-accept rejection."""
@@ -2988,7 +2962,6 @@ def test_native_route_serves_http_while_covering_rsgi_mount_serves_websocket(pre
             assert ws.receive_json()["path"] == "/status"
 
 
-@pytest.mark.anyio
 async def test_websocket_handshake_timeout_cancels_server_task() -> None:
     """Verify hung ASGI WebSocket handshakes time out with TimeoutError and cancel the server task cleanly."""
     cancelled = False
@@ -3057,7 +3030,6 @@ def test_sync_client_dynamic_shell_spa_does_not_shadow_mounted_subapp(tmp_path: 
         assert unmounted_post.status_code == 405
 
 
-@pytest.mark.anyio
 async def test_async_client_dynamic_shell_spa_does_not_shadow_mounted_subapp(tmp_path: Path) -> None:
     """Verify AsyncTestClient dispatches GET and POST on mounted sub-apps without dynamic-shell SPA shadowing."""
     app = _build_dynamic_shell_spa_with_mount_app(tmp_path)
@@ -3150,7 +3122,6 @@ def test_parameterized_asgi_mount_populates_root_path_and_path_params(
             assert payload["path_params"] == expected_params
 
 
-@pytest.mark.anyio
 async def test_parameterized_mounts_across_vertebra_wsgi_and_rsgi_targets() -> None:
     """Verify concrete ``root_path`` and ``path_params`` propagation across Vertebra, WSGI, and RSGI mounts."""
     nested_vertebra = Vertebra()
@@ -3381,7 +3352,6 @@ def test_sync_test_client_query_routes_and_payload(registration: str) -> None:
         assert "QUERY" in disallowed.headers["allow"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("payload_mode", "kwargs", "expected_body"),
     [
@@ -3539,7 +3509,6 @@ def test_sync_client_encodes_multipart_files_and_form_data(
             sync_client.post("/upload-file", json={"a": 1}, files={"file": b"x"})
 
 
-@pytest.mark.anyio
 async def test_async_client_encodes_multipart_files_and_form_data() -> None:
     """Verify AsyncTestClient encodes RFC 7578 multipart payloads from ``files=`` and ``data=``."""
 

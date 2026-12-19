@@ -1,10 +1,8 @@
 """Unit tests for MCP stdio server elicitation routing and continuation isolation."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from typing import Any
-
-import anyio
-import pytest
 
 from vertebra.agent.core.context import (
     current_agent_context,
@@ -19,10 +17,10 @@ from vertebra.agent.mcp import (
 )
 from vertebra.agent.mcp.mrtr import CONTINUATION_CONTEXT_KEY
 from vertebra.agent.mcp.stdio import run_stdio_server
+from vertebra.utils.concurrency import MemoryReceiveStream, MemorySendStream, TaskGroup, create_memory_channel
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
-@pytest.mark.anyio
 async def test_mcp_stdio_routes_client_elicitation_responses_for_confirmation_and_input_required() -> None:
     """Verify run_stdio_server routes client JSON-RPC responses back to awaiting confirmation and MCPInputRequired calls."""
     executed: list[str] = []
@@ -40,9 +38,11 @@ async def test_mcp_stdio_routes_client_elicitation_responses_for_confirmation_an
     registry.register_tool(stdio_delete)
     core = MCPCore(registry=registry, config=MCPConfig())
 
-    send_in, recv_in = anyio.create_memory_object_stream[bytes](16)
+    send_in: MemorySendStream[bytes]
+    recv_in: MemoryReceiveStream[bytes]
+    send_in, recv_in = create_memory_channel(16)
     outbound: list[dict[str, Any]] = []
-    call_done = anyio.Event()
+    call_done = asyncio.Event()
 
     async def _stdout(payload: bytes) -> None:
         frame = decode_json(payload)
@@ -69,7 +69,7 @@ async def test_mcp_stdio_routes_client_elicitation_responses_for_confirmation_an
     async def _run_stdio() -> None:
         await run_stdio_server(core, stdin=_stdin_iter(), stdout=_stdout)
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(_run_stdio)
         await send_in.send(
             encode_json_bytes(
@@ -96,7 +96,7 @@ async def test_mcp_stdio_routes_client_elicitation_responses_for_confirmation_an
             )
             + b"\n"
         )
-        with anyio.fail_after(5.0):
+        async with asyncio.timeout(5.0):
             await call_done.wait()
         await send_in.aclose()
 
@@ -107,7 +107,6 @@ async def test_mcp_stdio_routes_client_elicitation_responses_for_confirmation_an
     await core.aclose()
 
 
-@pytest.mark.anyio
 async def test_mcp_stdio_tool_elicitation_continuation_does_not_leak_across_sequential_or_concurrent_calls() -> None:
     """Verify tool-level elicitation continuations stay request-local on stdio across sequential and concurrent calls."""
     prompts: list[str] = []
@@ -141,10 +140,12 @@ async def test_mcp_stdio_tool_elicitation_continuation_does_not_leak_across_sequ
     core = MCPCore(config=MCPConfig(server_name="stdio-isolation"))
     core.registry.register_tool(wipe_dataset)
 
-    send_in, recv_in = anyio.create_memory_object_stream[bytes](64)
+    send_in: MemorySendStream[bytes]
+    recv_in: MemoryReceiveStream[bytes]
+    send_in, recv_in = create_memory_channel(64)
     outbound: list[dict[str, Any]] = []
     done_ids: set[int] = set()
-    all_done = anyio.Event()
+    all_done = asyncio.Event()
 
     async def _write(payload: bytes) -> None:
         frame = decode_json(payload)
@@ -172,7 +173,7 @@ async def test_mcp_stdio_tool_elicitation_continuation_does_not_leak_across_sequ
     async def _run_stdio() -> None:
         await run_stdio_server(core, stdin=_stdin_lines(), stdout=_write)
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(_run_stdio)
         await send_in.send(
             encode_json_bytes(
@@ -200,9 +201,9 @@ async def test_mcp_stdio_tool_elicitation_continuation_does_not_leak_across_sequ
             )
             + b"\n"
         )
-        with anyio.fail_after(5.0):
+        async with asyncio.timeout(5.0):
             while 2 not in done_ids:
-                await anyio.sleep(0.01)
+                await asyncio.sleep(0.01)
 
         await send_in.send(
             encode_json_bytes(
@@ -237,7 +238,7 @@ async def test_mcp_stdio_tool_elicitation_continuation_does_not_leak_across_sequ
             )
             + b"\n"
         )
-        with anyio.fail_after(5.0):
+        async with asyncio.timeout(5.0):
             await all_done.wait()
         await send_in.aclose()
 

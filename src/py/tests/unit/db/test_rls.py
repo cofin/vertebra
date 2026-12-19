@@ -222,7 +222,6 @@ class _AsyncOracleSessionPort:
         """Release nothing; the stub holds no resources."""
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_tenant_predicate_raises_when_guc_set_fails(mode: Literal["sync", "async"]) -> None:
     """A failing tenant GUC SET propagates instead of returning an unenforced predicate."""
@@ -244,7 +243,6 @@ async def test_tenant_predicate_raises_when_guc_set_fails(mode: Literal["sync", 
         await settle(mode, config.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("engine", ["postgres", "oracle"])
 async def test_tenant_session_setting_preserves_failure_identity(
@@ -284,7 +282,6 @@ async def test_tenant_session_setting_preserves_failure_identity(
         await settle(mode, native.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("config_defaults", [False, True])
 async def test_postgresql_tenant_session_prepares_numeric_binds(
@@ -316,7 +313,6 @@ async def test_postgresql_tenant_session_prepares_numeric_binds(
         await settle(mode, native.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_tenant_predicate_sets_session_identifier_through_native_port(
     mode: Literal["sync", "async"],

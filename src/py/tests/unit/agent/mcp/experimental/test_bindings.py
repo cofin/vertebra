@@ -3,9 +3,6 @@
 from collections.abc import Mapping
 from typing import Any, cast
 
-import anyio
-import pytest
-
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.mcp.experimental.resource_operations import (
     RESOURCE_OPERATIONS_EXTENSION,
@@ -16,6 +13,7 @@ from vertebra.agent.mcp.experimental.resource_operations import (
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPConfig, MCPHttpRequest
 from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.service import MCPCore
+from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 ALICE = AgentContext(CallerIdentity(tenant_id="one", user_id="a"))
@@ -59,7 +57,6 @@ async def request(
     return cast("dict[str, Any]", decode_json(response.body))
 
 
-@pytest.mark.anyio
 async def test_resource_operations_revision_negotiation_and_atomic_writes() -> None:
     core = MCPCore(MCPConfig())
     uri = "mem://team/notes/plan.md"
@@ -111,7 +108,7 @@ async def test_resource_operations_revision_negotiation_and_atomic_writes() -> N
             )
         )
 
-    async with anyio.create_task_group() as group:
+    async with TaskGroup() as group:
         group.start_soon(write, "first")
         group.start_soon(write, "second")
     assert {r.get("error", {}).get("code", 0) for r in results} == {-32010, 0}
@@ -138,7 +135,6 @@ async def test_resource_operations_revision_negotiation_and_atomic_writes() -> N
     assert denied["error"]["code"] == -32011 and denied["error"]["data"]["reason"] == "notSupported"
 
 
-@pytest.mark.anyio
 async def test_variants_narrow_catalog_and_require_valid_explicit_selection() -> None:
     from vertebra.agent.core.schema import tool
     from vertebra.agent.mcp.experimental.variants import (
@@ -208,7 +204,6 @@ async def test_variants_narrow_catalog_and_require_valid_explicit_selection() ->
     ] == -32602
 
 
-@pytest.mark.anyio
 async def test_annotations_are_negotiated_as_metadata_and_preserve_core_hints() -> None:
     from vertebra.agent.core.schema import ToolAnnotations, tool
     from vertebra.agent.mcp.experimental.tool_annotations import (
@@ -269,7 +264,6 @@ async def test_annotations_are_negotiated_as_metadata_and_preserve_core_hints() 
     assert TRUST_ANNOTATIONS_EXTENSION not in (await request(core, "tools/call", params))["result"]["_meta"]
 
 
-@pytest.mark.anyio
 async def test_interceptor_provider_and_ordered_native_request_pipeline() -> None:
     from vertebra.agent.core.schema import tool
     from vertebra.agent.mcp.experimental.interceptors import (
@@ -352,7 +346,6 @@ async def test_interceptor_provider_and_ordered_native_request_pipeline() -> Non
     assert observed == [{"name": "transform", "arguments": {"text": "allowedAB"}}]
 
 
-@pytest.mark.anyio
 async def test_file_targets_bind_verified_bytes_to_one_authorized_tool_call() -> None:
     import base64
     import hashlib

@@ -179,7 +179,6 @@ _CURSOR_CLASSES: dict[Literal["sync", "async"], type[Any]] = {
 }
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cursor_lifecycle_and_constructor_guard(mode: Literal["sync", "async"]) -> None:
     """Verify cursor creation does no I/O, constructor is hidden, and closed/state errors match PEP 249."""
@@ -222,7 +221,6 @@ async def test_cursor_lifecycle_and_constructor_guard(mode: Literal["sync", "asy
         await settle(mode, cur.fetchall())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cursor_select_and_fetch_modes(mode: Literal["sync", "async"]) -> None:
     """Verify SELECT tuples, 7-item description, fetchone/fetchmany/fetchall, and row replacement."""
@@ -295,7 +293,6 @@ async def test_cursor_select_and_fetch_modes(mode: Literal["sync", "async"]) -> 
     assert not errors
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("sql", "cols", "rows", "tag", "expected_rowcount", "expect_desc", "expected_rows"),
@@ -414,7 +411,6 @@ def test_sync_cursor_named_format_and_normalized_parameters() -> None:
     assert seen_params[2] == [b"\\x616263"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cursor_executemany_counts_and_empty(mode: Literal["sync", "async"]) -> None:
     """Verify executemany sums row counts across parameter sets, handles empty input, and rejects bad params."""
@@ -472,7 +468,6 @@ async def test_cursor_executemany_counts_and_empty(mode: Literal["sync", "async"
     assert exec_count == 3
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cursor_server_errors_and_result_clearing(mode: Literal["sync", "async"]) -> None:
     """Verify IntegrityError(23505) and ProgrammingError(42601) match dbapi classes and clear state."""
@@ -565,7 +560,6 @@ def test_sync_cursor_timeout_matches_client_query() -> None:
     assert issubclass(cursor_exc_type, OperationalError)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cursor_lazy_begin_and_default_cursor(mode: Literal["sync", "async"]) -> None:
     """Verify lazy_begin opens transactions on demand, reopens after commit, clears on failed begin, and default opens none."""
@@ -735,7 +729,6 @@ async def test_cursor_lazy_begin_and_default_cursor(mode: Literal["sync", "async
     assert begin_count == 5
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cursor_client_lease_attach_release_close_and_drop(mode: Literal["sync", "async"]) -> None:
     """Verify attach_lease, release_lease, close, and GC drop release semantics on sync and async clients."""
@@ -784,7 +777,6 @@ async def test_cursor_client_lease_attach_release_close_and_drop(mode: Literal["
     assert calls_d == 1
 
 
-@pytest.mark.anyio
 async def test_async_cursor_concurrent_execute_raises_interface_error() -> None:
     """Verify starting a second execute while one is in flight raises InterfaceError with the expected message."""
     query_received = threading.Event()
@@ -826,7 +818,6 @@ async def test_async_cursor_concurrent_execute_raises_interface_error() -> None:
     assert not errors
 
 
-@pytest.mark.anyio
 async def test_async_cursor_cancellation_cancels_server_and_recovers() -> None:
     """Verify cancelling an awaiting task sends CancelRequest, clears cursor state, and allows the next execute."""
     sleep_started = threading.Event()
@@ -905,7 +896,6 @@ async def test_async_cursor_cancellation_cancels_server_and_recovers() -> None:
     assert cancel_payload == [struct.pack("!iiii", 16, 80877102, 101, 202)]
 
 
-@pytest.mark.anyio
 async def test_async_cursor_fetch_ready_does_not_iterate_loop() -> None:
     """Verify fetchone, fetchmany, fetchall, and close return ReadyAwaitable and complete without a loop turn."""
 
@@ -972,7 +962,6 @@ async def test_async_cursor_fetch_ready_does_not_iterate_loop() -> None:
     assert not errors
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("method_name", ["fetchone", "fetchmany", "fetchall"])
 async def test_async_cursor_fetch_ready_closed_error_on_await(method_name: str) -> None:
     """Verify fetch methods on a closed async cursor return ReadyAwaitable and raise InterfaceError on await."""
@@ -985,7 +974,6 @@ async def test_async_cursor_fetch_ready_closed_error_on_await(method_name: str) 
         await aw
 
 
-@pytest.mark.anyio
 async def test_async_cursor_fetch_ready_negative_size_error_on_await() -> None:
     """Verify fetchmany(-1) on an open async cursor returns ReadyAwaitable and raises ProgrammingError on await."""
     client = make_async_client(1)
@@ -996,7 +984,6 @@ async def test_async_cursor_fetch_ready_negative_size_error_on_await() -> None:
         await aw
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("backing", ["session", "pool"])
 @pytest.mark.parametrize("parameter_oids", [(1043, 20), (0, 20)])
@@ -1073,7 +1060,6 @@ async def test_cursor_executemany_forwards_parameter_oids_across_batches(
         assert seen_params == [[b"alpha", b"1"], [b"beta", b"2"], [b"gamma", b"3"]]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("backing", ["session", "pool"])
 @pytest.mark.parametrize(
@@ -1147,7 +1133,6 @@ async def test_cursor_executemany_rejects_invalid_parameter_oids_before_io(
     assert executed_queries == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("backing", ["session", "pool"])
 async def test_cursor_executemany_enforces_cumulative_timeout_budget(
@@ -1213,7 +1198,6 @@ async def test_cursor_executemany_enforces_cumulative_timeout_budget(
         thread.join(timeout=5.0)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("backing", ["session", "pool"])
 @pytest.mark.parametrize("bad_timeout", [0.0, -0.5, math.nan, math.inf, -math.inf, True, "bad"])
@@ -1267,7 +1251,6 @@ async def test_cursor_executemany_rejects_invalid_timeout_on_empty_batch(
     assert executed_queries == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_driver_execute_many_forwards_parameter_oids_and_timeout(is_async: bool) -> None:
     """Verify SyncPostgreSQLDriver and AsyncPostgreSQLDriver forward parameter_oids and timeout end-to-end."""
@@ -1362,7 +1345,6 @@ async def test_driver_execute_many_forwards_parameter_oids_and_timeout(is_async:
         thread.join(timeout=5.0)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize(
     ("sql", "parameter_oids", "expected_exc"),
@@ -1453,7 +1435,6 @@ def test_sync_cursor_context_manager_closes_on_exit(raise_exc: bool) -> None:
     assert not errors
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("raise_exc", [False, True])
 async def test_async_cursor_context_manager_closes_on_exit(raise_exc: bool) -> None:
     """Verify AsyncPostgresCursor closes reliably and never suppresses exceptions on async exit."""

@@ -10,7 +10,6 @@ from vertebra.framework.middleware import builtin as _builtin
 from vertebra.framework.middleware.config import CompressionConfig
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("backend", "encoding"), [("gzip", "gzip"), ("brotli", "br"), ("zstd", "zstd")])
 async def test_compression_binds_codec_once(backend: Any, encoding: str, monkeypatch: pytest.MonkeyPatch) -> None:
     if backend == "gzip":
@@ -44,7 +43,6 @@ async def test_compression_binds_codec_once(backend: Any, encoding: str, monkeyp
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("backend", "expected_encoding", "accept_encoding", "should_compress"),
     [

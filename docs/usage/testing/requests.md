@@ -130,7 +130,6 @@ exposing `.content`, `.iter_bytes()`, `.iter_lines()`, and `.iter_sse()`:
 
 ```python
 from collections.abc import AsyncIterator
-import pytest
 from vertebra import Vertebra, get
 from vertebra.testing import AsyncTestClient
 
@@ -144,7 +143,6 @@ async def events() -> tuple[int, list[tuple[str, str]], AsyncIterator[bytes]]:
     return 200, [("content-type", "text/event-stream")], stream()
 
 
-@pytest.mark.anyio
 async def test_sse_stream() -> None:
     app = Vertebra(route_handlers=[events])
     async with AsyncTestClient(app) as client:

@@ -136,7 +136,6 @@ def test_sqlspec_stack_ordered_results_and_binds(pipeline_capable: bool) -> None
         native.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("pipeline_capable", [False, True])
 async def test_sqlspec_async_stack_ordered_results_and_binds(pipeline_capable: bool) -> None:
     """Async SQLSpec stack results retain every row set and bound SQL value in order."""
@@ -192,7 +191,6 @@ def test_sqlspec_stack_errors_roll_back_or_continue(continue_on_error: bool, pip
         native.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("pipeline_capable", [False, True])
 @pytest.mark.parametrize("continue_on_error", [False, True])
 async def test_sqlspec_async_stack_errors_roll_back_or_continue(
@@ -253,7 +251,6 @@ def test_sqlspec_stack_uses_processed_row_metadata(pipeline_capable: bool) -> No
         native.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("pipeline_capable", [False, True])
 async def test_sqlspec_async_stack_uses_processed_row_metadata(pipeline_capable: bool) -> None:
     """Async dispatch follows SQLSpec row metadata through comments and mutations."""
@@ -303,7 +300,6 @@ def test_sqlspec_stack_non_execute_methods_use_sequential_fallback() -> None:
         native.close()
 
 
-@pytest.mark.anyio
 async def test_sqlspec_async_stack_non_execute_methods_use_sequential_fallback() -> None:
     """Async batch, script, Arrow, and single-operation stacks bypass native pipelines."""
     native = _AsyncPipelinePort()
@@ -344,7 +340,6 @@ def test_sqlspec_pipeline_result_count_mismatch_rolls_back() -> None:
         native.close()
 
 
-@pytest.mark.anyio
 async def test_sqlspec_async_pipeline_result_count_mismatch_rolls_back() -> None:
     """Async native result omissions propagate and roll back queued writes."""
     native = _AsyncPipelinePort(result_count=1)
@@ -526,7 +521,6 @@ def test_sqlspec_stack_preserves_native_dbapi_binds_and_rows(engine: str, config
         native.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("engine", ["postgres", "mysql"])
 @pytest.mark.parametrize("config_defaults", [False, True])
 async def test_sqlspec_async_stack_preserves_native_dbapi_binds_and_rows(engine: str, config_defaults: bool) -> None:
@@ -604,7 +598,6 @@ def test_sqlspec_explicit_statement_config_remains_authoritative() -> None:
         port.close()
 
 
-@pytest.mark.anyio
 async def test_sqlspec_async_explicit_statement_config_remains_authoritative() -> None:
     """Async native defaults yield to the caller's SQLSpec parameter configuration."""
     port = _AsyncNativeBindConnection()
@@ -653,7 +646,6 @@ def test_sqlspec_arrow_stack_prepares_binds_and_retains_statement(prebound: bool
         native.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("prebound", [False, True])
 @pytest.mark.parametrize("override_config", [False, True])
 async def test_sqlspec_async_arrow_stack_prepares_binds_and_retains_statement(
@@ -727,7 +719,6 @@ def test_sqlspec_batch_stack_compiles_native_binds(override_config: bool) -> Non
         native.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("override_config", [False, True])
 async def test_sqlspec_async_batch_stack_compiles_native_binds(override_config: bool) -> None:
     """Async batch stack parameters compile to native numeric binds or the explicit override."""
@@ -785,7 +776,6 @@ def test_sqlspec_batch_stack_applies_filters(sql_object: bool) -> None:
         native.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("sql_object", [False, True])
 async def test_sqlspec_async_batch_stack_applies_filters(sql_object: bool) -> None:
     """Async batch filters preserve row scope when normalizing batched parameters."""

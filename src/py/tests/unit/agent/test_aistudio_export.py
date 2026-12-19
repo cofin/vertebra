@@ -483,7 +483,6 @@ async def relay_upstream(request: pytest.FixtureRequest, tmp_path: Path) -> Asyn
         yield _RelayUpstream(acp=acp, bundle=bundle, port=port, seen=seen)
 
 
-@pytest.mark.anyio
 async def test_web_server_relays_acp_websocket_to_vertebra_url(node: list[str], relay_upstream: _RelayUpstream) -> None:
     """The relay tunnels /api/acp to the source ACP path, forwards the browser Origin, and passes refusals through."""
     browser_headers = {
@@ -508,7 +507,6 @@ async def test_web_server_relays_acp_websocket_to_vertebra_url(node: list[str], 
     assert relayed["sec-websocket-protocol"] == "acp.v1"
 
 
-@pytest.mark.anyio
 async def test_web_server_acp_relay_without_vertebra_url_rejects_upgrade_and_serves_mock(
     node: list[str], web_bundle: Path
 ) -> None:
@@ -521,7 +519,6 @@ async def test_web_server_acp_relay_without_vertebra_url_rejects_upgrade_and_ser
     assert response.json()["status"] == "mock"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "relay_upstream",
     [
@@ -560,7 +557,6 @@ async def test_web_server_acp_relay_forwards_query_connect_token_to_ws_security_
     assert reply["result"]["protocolVersion"] == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "vertebra_url",
     [
@@ -577,7 +573,6 @@ async def test_web_server_acp_relay_rejects_invalid_vertebra_url(
         assert await _handshake_status(f"ws://127.0.0.1:{port}/api/acp", origin=_STUDIO_ORIGIN) == 502
 
 
-@pytest.mark.anyio
 async def test_web_server_acp_relay_reports_unreachable_upstream(node: list[str], web_bundle: Path) -> None:
     """An unreachable VERTEBRA_URL fails the handshake with 502."""
     closed_port = _free_port()
@@ -585,14 +580,12 @@ async def test_web_server_acp_relay_reports_unreachable_upstream(node: list[str]
         assert await _handshake_status(f"ws://127.0.0.1:{port}/api/acp", origin=_STUDIO_ORIGIN) == 502
 
 
-@pytest.mark.anyio
 async def test_web_server_rejects_upgrade_on_unknown_path(node: list[str], web_bundle: Path) -> None:
     """WebSocket upgrades on paths other than /api/acp fail with 404."""
     async with _run_generated_server(node, web_bundle, {}) as port:
         assert await _handshake_status(f"ws://127.0.0.1:{port}/api/other", origin=_STUDIO_ORIGIN) == 404
 
 
-@pytest.mark.anyio
 async def test_web_server_acp_relay_closes_upstream_when_client_leaves_before_101(
     node: list[str], web_bundle: Path
 ) -> None:
@@ -622,7 +615,6 @@ async def test_web_server_acp_relay_closes_upstream_when_client_leaves_before_10
         await asyncio.wait_for(upstream_eof.wait(), timeout=2.0)
 
 
-@pytest.mark.anyio
 async def test_web_server_proxies_mcp_session_headers_and_streams_body(node: list[str], tmp_path: Path) -> None:
     """POST /api/mcp forwards session headers both ways, drops cookies, and streams the upstream SSE body."""
     bundle = tmp_path / "web_bundle"
@@ -672,7 +664,6 @@ async def test_web_server_proxies_mcp_session_headers_and_streams_body(node: lis
     assert "cookie" not in seen[0]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "request_head",
     [

@@ -105,7 +105,6 @@ async def _wait_for_slot_state(
     raise AssertionError(f"Slot {slot_name!r} did not reach active={expect_active!r} within {timeout}s")
 
 
-@pytest.mark.anyio
 async def test_live_pgoutput_toast_bytea_checkpoint_resume_and_slot_contention(
     logical_pg_config: PostgreSQLConfig,
 ) -> None:

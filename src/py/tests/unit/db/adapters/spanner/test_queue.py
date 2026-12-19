@@ -72,7 +72,6 @@ from vertebra.utils.serializers import decode_json, encode_json
 from vertebra.utils.uuids import uuid4
 
 
-@pytest.mark.anyio
 async def test_spanner_queue_backend_requires_spanner_extension_and_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1320,7 +1319,6 @@ class _InMemorySpannerQueueWire:
         raise AssertionError(msg)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
 async def test_spanner_queue_stores_interactive_rw_claim_abort_retry_fencing_and_leases(
     dialect: Literal["googlesql", "spangres"],
@@ -1416,7 +1414,6 @@ async def test_spanner_queue_stores_interactive_rw_claim_abort_retry_fencing_and
     sync_store.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
 async def test_spanner_queue_backend_integrations_and_stateless_receipt_handles(
     dialect: Literal["googlesql", "spangres"],
@@ -1494,7 +1491,6 @@ async def test_spanner_queue_backend_integrations_and_stateless_receipt_handles(
     await qsvc.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
 async def test_spanner_queue_store_table_validation_and_store_dlq_replay(
     dialect: Literal["googlesql", "spangres"],
@@ -1596,7 +1592,6 @@ def test_compute_spanner_shard_id_uses_farm_fingerprint_and_delegates(task_id: s
     assert SpannerQueueBackend.compute_shard_id(task_id, shard_count) == expected
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
 async def test_spanner_queue_store_extended_capabilities_across_dialects(
     dialect: Literal["googlesql", "spangres"],
@@ -1829,7 +1824,6 @@ def test_spanner_queue_dml_builders_fence_on_consumer_name(is_pg: bool) -> None:
         assert release_params["worker_id"] == "w-1"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
 async def test_spanner_queue_stores_release_returns_the_attempt_and_fences_on_worker(
     dialect: Literal["googlesql", "spangres"],
@@ -2027,7 +2021,6 @@ def test_spanner_queue_cancel_requested_schema_and_dml_builders(
         assert "cancel_requested = FALSE" in dml
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
 async def test_spanner_queue_stores_request_cancel_and_renew_claims(
     dialect: Literal["googlesql", "spangres"],
@@ -2149,7 +2142,6 @@ async def test_spanner_queue_stores_request_cancel_and_renew_claims(
     sync_store.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
 async def test_spanner_queue_store_enqueue_preserves_metadata(

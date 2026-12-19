@@ -143,7 +143,6 @@ async def _init_session(
     return resp.headers["Mcp-Session-Id"]
 
 
-@pytest.mark.anyio
 async def test_mcp_list_changed_logging_and_progress_notifications() -> None:
     """Registry listeners, level-gated MCPCore.log, and POST/session progress notifications deliver frames."""
     zero_arg_calls: list[str] = []
@@ -254,7 +253,6 @@ async def test_mcp_list_changed_logging_and_progress_notifications() -> None:
     await _aclose(disabled_stream_resp.stream)
 
 
-@pytest.mark.anyio
 async def test_mcp_resource_subscriptions_fanout_cleanup_and_listen() -> None:
     """Authorized resources/subscribe, notify_resource_updated, cleanup, and 2026-07-28 subscriptions/listen work."""
     now_mono = [100.0]
@@ -392,7 +390,6 @@ async def test_mcp_resource_subscriptions_fanout_cleanup_and_listen() -> None:
     await _aclose(ttl_stream_resp.stream)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("denied_uri", ["doc://forbidden", "doc://explode"])
 async def test_mcp_resource_subscribe_denied_uris(denied_uri: str) -> None:
     """Resource subscription enforces resource authorization and fails closed on authorizer errors."""
@@ -419,7 +416,6 @@ async def test_mcp_resource_subscribe_denied_uris(denied_uri: str) -> None:
     assert decode_json(denied_resp.body)["error"]["code"] == PERMISSION_DENIED
 
 
-@pytest.mark.anyio
 async def test_mcp_resource_subscription_limits_and_disabled_flag() -> None:
     """Enforce max_subscriptions_per_session and resource_subscriptions=False gating."""
     limited_core = MCPCore(config=MCPConfig(max_subscriptions_per_session=2))
@@ -453,7 +449,6 @@ async def test_mcp_resource_subscription_limits_and_disabled_flag() -> None:
 
 
 @pytest.mark.parametrize("method", ("resources/subscribe", "resources/unsubscribe"))
-@pytest.mark.anyio
 async def test_mcp_resource_subscriptions_disabled_rejects_methods(method: str) -> None:
     """Reject subscription methods with -32601 when resource_subscriptions=False."""
     disabled_core = MCPCore(config=MCPConfig(resource_subscriptions=False))
@@ -549,7 +544,6 @@ def test_skill_catalog_filtering_uri_lookup_unregister_and_refresh(tmp_path: Pat
     assert len(listener_calls) == 3
 
 
-@pytest.mark.anyio
 async def test_mcp_skills_extension_pagination_blobs_prompts_and_notifications(tmp_path: Path) -> None:
     """MCPCore exposes io.modelcontextprotocol/skills, binary PNG blobs, skill prompts, and list_changed SSE."""
     png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x01"
@@ -722,7 +716,6 @@ def test_mcp_apps_validate_ui_links_rejects_broken_configs(bad_case: str) -> Non
         core.validate()
 
 
-@pytest.mark.anyio
 async def test_mcp_apps_projection_app_only_filtering_etag_and_webmcp() -> None:
     """SEP-1865 UI metadata flows through tools/resources/templates/ETag, filters app-only tools, and excludes WebMCP."""
 
@@ -909,7 +902,6 @@ def _build_demo_skills_config(tmp_path: Path) -> MCPSkillsConfig:
     return MCPSkillsConfig(paths=(tmp_path,))
 
 
-@pytest.mark.anyio
 async def test_agent_plugin_native_and_litestar_skills_and_ui_validation(tmp_path: Path) -> None:
     """Verify AgentPlugin wires SkillCatalog, well-known skills, and mount-time ui:// validation."""
     skills_cfg = _build_demo_skills_config(tmp_path)
@@ -1065,7 +1057,6 @@ async def _aclose(stream: Any) -> None:
     await stream.aclose()
 
 
-@pytest.mark.anyio
 async def test_mcp_completions_capability_sync_async_pagination_and_unknown_ref() -> None:
     """Verify completions capability discovery, sync/async providers, 100-item truncation, and unknown refs."""
     registry = ToolRegistry()
@@ -1161,7 +1152,6 @@ async def test_mcp_completions_capability_sync_async_pagination_and_unknown_ref(
     assert decode_json(missing_resp.body)["error"]["code"] == INVALID_PARAMS
 
 
-@pytest.mark.anyio
 async def test_mcp_task_store_ttl_pruning_and_queue_service_dispatch_cancellation() -> None:
     """Verify MCPTaskStore injected-clock TTL pruning and QueueService task dispatch/cancellation."""
     now = [1000.0]
@@ -1237,7 +1227,6 @@ async def test_mcp_task_store_ttl_pruning_and_queue_service_dispatch_cancellatio
     assert executed == ["alpha"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_url", ["ftp://example.com/cache", "not-a-url"])
 async def test_mcp_config_rejects_invalid_cache_urls(bad_url: str) -> None:
     """Verify MCPConfig raises ValueError for unsupported cache URL schemes."""
@@ -1245,7 +1234,6 @@ async def test_mcp_config_rejects_invalid_cache_urls(bad_url: str) -> None:
         MCPConfig(cache_url=bad_url)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("sql_url", ["sqlite:///local.db", "postgresql://user:pass@localhost/db"])
 async def test_mcp_config_accepts_sql_cache_urls(sql_url: str) -> None:
     """Verify MCPConfig accepts SQL cache URL schemes supported by vertebra.cache."""
@@ -1253,7 +1241,6 @@ async def test_mcp_config_accepts_sql_cache_urls(sql_url: str) -> None:
     assert cfg.cache_url == sql_url
 
 
-@pytest.mark.anyio
 async def test_mcp_distributed_cache_stores_cross_worker_and_aclose() -> None:
     """Verify CacheMCPSessionStore, CacheMCPTaskStore, and CacheSseStreamBroker across two MCPCore workers."""
     shared_async = AsyncCacheStore("memory://")
@@ -1366,7 +1353,6 @@ def test_resolve_relative_key_prefix_rules(
         store.close()
 
 
-@pytest.mark.anyio
 async def test_cache_wrappers_store_single_prefixed_keys_and_isolate_shared_stores() -> None:
     """Verify MCP/A2A/SSE/Flask/Django cache wrappers never double-prefix keys and preserve shared-store isolation."""
     task_store_owned = CacheMCPTaskStore(cache_url="memory://", key_prefix="app:mcp:task:")
@@ -1491,7 +1477,6 @@ def test_parse_skill_frontmatter_rejects_yaml_aliases() -> None:
     assert body == "Body text\n"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "bad_uri",
     [
@@ -1528,7 +1513,6 @@ def test_filesystem_skill_source_ignores_symlinked_files_and_dirs(tmp_path: Path
     assert "leak.txt" not in skills[0].files
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_uri", [None, 123, ["skill://demo/SKILL.md"]])
 async def test_skills_binding_authorizers_fail_closed_on_non_string_uri(bad_uri: Any) -> None:
     """SkillsBinding resource authorization helpers return False for non-string URI values."""
@@ -1545,7 +1529,6 @@ def test_skill_file_from_content_rejects_invalid_path(bad_path: str) -> None:
         SkillFile.from_content(bad_path, "x")
 
 
-@pytest.mark.anyio
 async def test_skill_from_content_async_source_shadowing_duplicates_and_integrity(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
@@ -1657,7 +1640,6 @@ async def test_skill_from_content_async_source_shadowing_duplicates_and_integrit
     assert notified == ["skills"]
 
 
-@pytest.mark.anyio
 async def test_hybrid_skill_catalog_loads_static_sources_alongside_manual_and_async_sources() -> None:
     """Hybrid SkillCatalog loads static SyncSkillSource entries when manual skills and AsyncSkillSource are combined."""
     manual_only = Skill.build("manual-only", "Manual skill", body="Manual body")

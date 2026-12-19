@@ -916,7 +916,6 @@ def test_provider_plan_has_params_precomputed_for_all_param_kinds() -> None:
     assert registry.get_plan("default_user").has_params is True
 
 
-@pytest.mark.anyio
 async def test_di_container_topological_resolution_and_cycle_detection() -> None:
     """Verify DIRegistry topological compilation, app/request scopes, and cycle detection."""
     calls = 0
@@ -957,7 +956,6 @@ async def test_di_container_topological_resolution_and_cycle_detection() -> None
         cycle_registry.freeze()
 
 
-@pytest.mark.anyio
 async def test_di_type_resolution_generators_inject_markers_and_scopes() -> None:
     """Verify type-indexed DI resolution, Dependency markers, sync/async generator teardown, and uncached providers."""
     events: list[str] = []

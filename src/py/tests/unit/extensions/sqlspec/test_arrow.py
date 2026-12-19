@@ -20,7 +20,6 @@ from vertebra.extensions.sqlspec.adapters.sqlite.driver import SQLiteAsyncDriver
 from vertebra.extensions.sqlspec.provider import arrow as provider_arrow
 
 
-@pytest.mark.anyio
 async def test_sqlspec_select_to_arrow_batches_returns_list_and_releases_cursor() -> None:
     """`return_format='batches'` returns a multi-pass `list` and releases raw `ArrowCursor` in `finally:`."""
     release_events: list[str] = []
@@ -64,7 +63,6 @@ async def test_sqlspec_select_to_arrow_batches_returns_list_and_releases_cursor(
     assert len(release_events) == 2
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("return_format", "batch_size"),
     [
@@ -100,7 +98,6 @@ async def test_sqlspec_select_to_arrow_reports_table_rows_for_every_return_forma
     assert (sync_res.rows_affected, async_res.rows_affected) == (3, 3)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("batch_size", "expected_declared", "expected_undeclared"),
     [
@@ -153,7 +150,6 @@ async def test_sqlspec_select_to_arrow_forwards_batch_size_only_to_connections_d
     }
 
 
-@pytest.mark.anyio
 async def test_base_drivers_arrow_dispatch_branches_on_native_streaming() -> None:
     """BaseSyncDriver and BaseAsyncDriver branch directly on native Arrow methods."""
 

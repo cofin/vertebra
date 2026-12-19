@@ -132,7 +132,6 @@ class _SQLSpecRangeServer:
         self._thread.join()
 
 
-@pytest.mark.anyio
 async def test_sqlspec_arrow_async_io_stays_on_caller_loop(monkeypatch: pytest.MonkeyPatch) -> None:
     """Async Table reads and writes use native async I/O rather than synchronous stores."""
     backend = SQLSpecObjectStoreBackend(MemoryConfig(namespace="sqlspec-arrow-native-async"))
@@ -150,7 +149,6 @@ async def test_sqlspec_arrow_async_io_stays_on_caller_loop(monkeypatch: pytest.M
     assert (await backend.read_arrow_async("output.parquet")).equals(table)
 
 
-@pytest.mark.anyio
 async def test_sqlspec_arrow_stream_demands_one_file_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
     """A first batch is delivered before reading a later matching object."""
     backend = SQLSpecObjectStoreBackend(MemoryConfig(namespace="sqlspec-arrow-demand"), base_path="warehouse")
@@ -184,7 +182,6 @@ async def test_sqlspec_arrow_stream_demands_one_file_at_a_time(monkeypatch: pyte
         await stream.aclose()
 
 
-@pytest.mark.anyio
 async def test_sqlspec_arrow_explicit_prefetch_options() -> None:
     """Accepted Parquet constructor options remain distinct from batch iteration options."""
     backend = SQLSpecObjectStoreBackend(MemoryConfig(namespace="sqlspec-arrow-prefetch"))
@@ -200,7 +197,6 @@ async def test_sqlspec_arrow_explicit_prefetch_options() -> None:
     assert pa.Table.from_batches(batches).to_pydict() == {"id": list(range(250))}
 
 
-@pytest.mark.anyio
 async def test_sqlspec_arrow_default_prefetch_preserves_rowgroup_demand() -> None:
     """The public SQLSpec stream returns its first batch before native later-rowgroup reads."""
     table = pa.table({"id": range(250), "payload": [b"x" * 4096] * 250})
@@ -258,7 +254,6 @@ def test_sqlspec_arrow_ipc_table_reads_native_ranges(monkeypatch: pytest.MonkeyP
     assert result.num_rows == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("file_format", ["parquet", "arrow-ipc"])
 @pytest.mark.parametrize("as_view", [False, True])
@@ -287,7 +282,6 @@ class _ParquetOptions(TypedDict, total=False):
     row_group_size: int | None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("compression", [None, "gzip"])
 async def test_sqlspec_arrow_parquet_preserves_codec_defaults(asynchronous: bool, compression: str | None) -> None:
@@ -311,7 +305,6 @@ async def test_sqlspec_arrow_parquet_preserves_codec_defaults(asynchronous: bool
     assert actual.row_group(0).column(0).compression == expected.row_group(0).column(0).compression
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("cursor_input", [False, True])
 @pytest.mark.parametrize(
@@ -351,7 +344,6 @@ async def test_sqlspec_parquet_default_row_groups(
     assert actual.read().equals(table)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("row_group_size", [0, -2])
 async def test_sqlspec_parquet_invalid_row_group_size(asynchronous: bool, row_group_size: int) -> None:
@@ -368,7 +360,6 @@ async def test_sqlspec_parquet_invalid_row_group_size(asynchronous: bool, row_gr
     assert not await backend.exists_async("invalid.parquet")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_sqlspec_arrow_ipc_invalid_options_abort(asynchronous: bool) -> None:
     """Invalid codec keywords retain PyArrow errors and leave no completed native object."""
@@ -382,7 +373,6 @@ async def test_sqlspec_arrow_ipc_invalid_options_abort(asynchronous: bool) -> No
     assert not await backend.exists_async("bad.ipc")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_sqlspec_arrow_empty_ipc_file_retains_schema(asynchronous: bool) -> None:
     """The complete-Table contract retains typed zero-row IPC file schemas on both APIs."""
@@ -399,7 +389,6 @@ async def test_sqlspec_arrow_empty_ipc_file_retains_schema(asynchronous: bool) -
     assert result.num_rows == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("cancel_pending", [False, True])
 @pytest.mark.parametrize("file_format", ["parquet", "arrow-ipc"])
 async def test_sqlspec_arrow_outer_stream_closes_native_source(
@@ -505,7 +494,6 @@ def test_sqlspec_backend_store_uri_resolution(tmp_path: Path, uri: str) -> None:
     assert store.get("object.bin") == b"value"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("async_store", [False, True])
 async def test_sqlspec_shared_store_conditional_writes_and_rename(tmp_path: Path, async_store: bool) -> None:
     """Paired handles retain bytes and native write conditions across moves."""
@@ -529,7 +517,6 @@ async def test_sqlspec_shared_store_conditional_writes_and_rename(tmp_path: Path
     assert backend.sync_store.get("tenant-a/b.bin") == b"123"
 
 
-@pytest.mark.anyio
 async def test_sqlspec_write_metadata_and_conditions() -> None:
     """Native metadata and etag conditions survive both byte and text writes."""
     backend = SQLSpecObjectStoreBackend(MemoryConfig(), base_path="tenant-a")
@@ -547,7 +534,6 @@ async def test_sqlspec_write_metadata_and_conditions() -> None:
     assert backend.read_text_sync("meta.bin") == "updated"
 
 
-@pytest.mark.anyio
 async def test_sqlspec_native_streams_and_namespace_pages(tmp_path: Path) -> None:
     """Native streams retain chunk bytes and pages share opaque sync/async cursors."""
     store = SyncObjectStore.from_local(tmp_path)
@@ -576,7 +562,6 @@ async def test_sqlspec_native_streams_and_namespace_pages(tmp_path: Path) -> Non
         await backend.list_page_async(limit=0)
 
 
-@pytest.mark.anyio
 async def test_sqlspec_seekable_reader_factories(tmp_path: Path) -> None:
     """Native readers preserve seek/read/close and their metadata lookup behavior."""
     backend = SQLSpecObjectStoreBackend(store=SyncObjectStore.from_local(tmp_path), base_path="tenant-a")
@@ -616,7 +601,6 @@ def test_sqlspec_rejects_namespace_traversal(path: str, operation: str) -> None:
             list(result)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "operation", ["read_bytes_async", "get_stream_async", "open_async", "glob_async", "list_page_async", "sign_async"]
 )
@@ -640,7 +624,6 @@ def test_sqlspec_rejects_configured_namespace_traversal(namespace: dict[str, Any
         SQLSpecObjectStoreBackend(MemoryConfig(), **namespace)
 
 
-@pytest.mark.anyio
 async def test_sqlspec_stream_options_and_failed_uploads() -> None:
     """Streaming uploads preserve write options and abort incomplete objects."""
     backend = SQLSpecObjectStoreBackend(MemoryConfig(), base_path="tenant-a")
@@ -681,7 +664,6 @@ async def test_sqlspec_stream_options_and_failed_uploads() -> None:
     assert not await backend.exists_async("failed-async.bin")
 
 
-@pytest.mark.anyio
 async def test_sqlspec_unsupported_signing_preserves_adapter_error() -> None:
     """Unconfigured native signing is reported using SQLSpec's adapter contract."""
     backend = SQLSpecObjectStoreBackend(MemoryConfig())
@@ -692,7 +674,6 @@ async def test_sqlspec_unsupported_signing_preserves_adapter_error() -> None:
         await backend.sign_async(["object.bin"], for_upload=True)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("for_upload", [False, True], ids=["get", "put"])
 async def test_sqlspec_signing_propagates_native_argument_errors(for_upload: bool) -> None:
     """Configured signing surfaces the native expiry error unchanged instead of reporting missing support."""
@@ -833,7 +814,6 @@ def test_sqlspec_object_store_backend_protocol_arrow_and_sync_pipeline(tmp_path:
     assert ArrowFlightSerializer.deserialize_descriptor(encoded) == descriptor
 
 
-@pytest.mark.anyio
 async def test_sqlspec_object_store_backend_async_pipeline_and_arrow_streaming(tmp_path: Path) -> None:
     """AsyncStoragePipeline streams bytes, Arrow tables, and copy/move/delete over ObjectStoreBackend."""
     local_store = SyncObjectStore.from_local(tmp_path)
@@ -920,7 +900,6 @@ async def test_sqlspec_object_store_backend_async_pipeline_and_arrow_streaming(t
     assert await backend.list_objects_async("folder") == []
 
 
-@pytest.mark.anyio
 async def test_streaming_storage_response_chunks_match_across_sync_and_async_iteration() -> None:
     """A store-backed StreamingStorageResponse yields identical bounded chunks through sync and async iteration."""
     store = SyncObjectStore.from_memory("streaming-export-test")
@@ -932,7 +911,6 @@ async def test_streaming_storage_response_chunks_match_across_sync_and_async_ite
     assert async_chunks == [b"abcd", b"efgh", b"ij"]
 
 
-@pytest.mark.anyio
 async def test_object_store_backend_write_arrow_cursor_and_uri_qualified_globs(tmp_path: Path) -> None:
     """Verify ObjectStoreBackend write_arrow_cursor_[sync|async], URI-qualified globs, and token_cache handoff."""
     cursor_part_0 = ArrowCursor.from_rows(
@@ -990,7 +968,6 @@ async def test_object_store_backend_write_arrow_cursor_and_uri_qualified_globs(t
     cursor_part_1.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_sqlspec_integrity_read_write_and_stream_options(asynchronous: bool) -> None:
     """SQLSpec ObjectStoreBackend advertises direct Arrow writes and enforces integrity options."""
@@ -1045,7 +1022,6 @@ async def test_sqlspec_integrity_read_write_and_stream_options(asynchronous: boo
         assert (stream_res.sha256, stream_res.crc32c, stream_res.md5) == (exp_sha, exp_crc, exp_md5)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_sqlspec_arrow_write_options_normalization_and_validation(asynchronous: bool) -> None:
     """SQLSpec normalizes format_hint, write_options, and None compression while failing on bad kwargs."""
@@ -1087,7 +1063,6 @@ async def test_sqlspec_arrow_write_options_normalization_and_validation(asynchro
     assert meta.row_group(0).column(0).compression == "ZSTD"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("method", ["write_arrow", "write_arrow_cursor"])
 async def test_sqlspec_arrow_integrity_mismatch_preserves_prior_object(asynchronous: bool, method: str) -> None:
@@ -1113,7 +1088,6 @@ async def test_sqlspec_arrow_integrity_mismatch_preserves_prior_object(asynchron
     assert backend.read_bytes_sync(key) == sentinel
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_sqlspec_midstream_reader_failure_aborts_multipart_upload(asynchronous: bool) -> None:
     """Mid-stream RecordBatchReader failure aborts multipart upload and keeps prior bytes intact."""
@@ -1137,7 +1111,6 @@ async def test_sqlspec_midstream_reader_failure_aborts_multipart_upload(asynchro
     assert backend.read_bytes_sync(key) == prior
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_sqlspec_large_arrow_write_emits_bounded_chunks(
     asynchronous: bool, monkeypatch: pytest.MonkeyPatch
@@ -1189,7 +1162,6 @@ async def test_sqlspec_large_arrow_write_emits_bounded_chunks(
     assert max(chunk_sizes) < table.nbytes / 5
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("adapter", ["sqlspec", "alchemy"])
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
@@ -1233,7 +1205,6 @@ async def test_arrow_adapters_normalize_case_insensitive_formats(
         assert raw.startswith(b'"id","tag"\n')
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("adapter", ["sqlspec", "alchemy"])
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("bad_format", ["jsonl", "json", "orc"])
@@ -1269,7 +1240,6 @@ def _arrow_extension(file_format: ArrowWriteFormat) -> str:
     return "ipc"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("file_format", ["parquet", "arrow-ipc", "csv"])
 async def test_sqlspec_pipeline_and_backend_arrow_formats_roundtrip(
@@ -1335,7 +1305,6 @@ async def test_sqlspec_pipeline_and_backend_arrow_formats_roundtrip(
         assert pa.Table.from_batches(projected).to_pydict() == {"id": [1, 2, 3, 4]}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("file_format", ["parquet", "arrow-ipc", "csv"])
 @pytest.mark.parametrize("surface", ["pipeline", "backend_table", "backend_cursor", "if_not_exists"])
@@ -1405,7 +1374,6 @@ async def test_sqlspec_arrow_overwrite_false_preserves_existing_object(
         assert backend.read_arrow_sync(key, file_format=file_format).to_pydict() == replacement.to_pydict()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("file_format", ["parquet", "arrow-ipc", "csv"])
 @pytest.mark.parametrize("surface", ["pipeline", "backend"])
 async def test_sqlspec_arrow_midstream_failure_and_cancellation_abort_upload(
@@ -1509,7 +1477,6 @@ async def test_sqlspec_arrow_midstream_failure_and_cancellation_abort_upload(
     ).to_pydict() == prior_table.to_pydict()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("file_format", ["parquet", "arrow-ipc", "csv"])
 @pytest.mark.parametrize("surface", ["pipeline", "backend"])
@@ -1661,7 +1628,6 @@ async def _run_arrow_format_surface(
     return await backend.read_arrow_async(key, **kwargs)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("surface", _ARROW_FORMAT_SURFACES)
 @pytest.mark.parametrize(
     ("file_format", "format_hint"),
@@ -1685,7 +1651,6 @@ async def test_sqlspec_arrow_accepts_matching_file_format_and_format_hint(
     assert stored.equals(table)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("surface", _ARROW_FORMAT_SURFACES)
 @pytest.mark.parametrize(
     ("file_format", "format_hint"),
@@ -1708,7 +1673,6 @@ async def test_sqlspec_arrow_rejects_conflicting_file_format_and_format_hint(
     assert backend.exists_sync("data.bin") is surface.startswith("read")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("surface", ["write_sync", "write_async", "cursor_sync", "cursor_async"])
 async def test_sqlspec_arrow_overwrite_none_uses_default_overwrite(surface: str) -> None:
     """`overwrite=None` means the default, so an existing object is replaced."""
@@ -1762,7 +1726,6 @@ def test_sqlspec_storage_registry_custom_backend_and_live_instance_alias(tmp_pat
     assert vtb_registry.is_backend_registered("vertebra") is True
 
 
-@pytest.mark.anyio
 async def test_fastpath_zero_copy_arrow_cursor_and_streaming_storage() -> None:
     """Verify DirectRouteDispatcher zero-copy ArrowCursor and StreamingStorageResponse across all framework adapters."""
     ipc_payload = b"ARROW1\x00\x00test-arrow-ipc-payload"

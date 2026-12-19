@@ -81,7 +81,6 @@ def test_sync_dbapi_connection_driver_ownership_and_broker_isolation() -> None:
     assert shared_driver._closed is False
 
 
-@pytest.mark.anyio
 async def test_async_dbapi_connection_driver_ownership_broker_isolation_and_close_settlement(
     tmp_path: Path,
 ) -> None:
@@ -239,7 +238,6 @@ def test_sync_broker_pool_checkout_rollback_quarantine_and_recreate(tmp_path: Pa
         transport.close()
 
 
-@pytest.mark.anyio
 async def test_async_broker_pool_checkout_rollback_and_quarantine() -> None:
     """Verify AsyncBrokerPool coordinates greenlet checkouts with AsyncBrokerTransport and quarantines failures."""
     url = "sqlite+vtb_async:///:memory:"
@@ -303,7 +301,6 @@ def test_alchemy_plugin_wires_broker_pool_classes(is_async: bool) -> None:
             broker.close()
 
 
-@pytest.mark.anyio
 async def test_broker_pool_partitions_timeouts_real_rollback_invalidate_and_alchemy_execution(tmp_path: Path) -> None:
     """Verify partition isolation, pool_size=1 timeouts, real rollback quarantine, recreate/invalidate, and Alchemy SQL."""
     db1 = tmp_path / "one.db"
@@ -559,7 +556,6 @@ def test_broker_pool_shared_contention_dispose_creator_failure_bind_class_and_no
     assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
 
 
-@pytest.mark.anyio
 async def test_async_broker_pool_shared_contention_dispose_and_real_rollback_failure(
     tmp_path: Path,
 ) -> None:
@@ -947,7 +943,6 @@ def test_broker_pool_dispose_keeps_checked_out_and_closes_idle(tmp_path: Path) -
         transport.close()
 
 
-@pytest.mark.anyio
 async def test_async_broker_pool_in_greenlet_and_unawaited_guard(tmp_path: Path) -> None:
     """Verify AsyncBrokerPool reuses connections in greenlets and emits zero RuntimeWarnings outside greenlet."""
     transport = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50))

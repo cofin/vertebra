@@ -227,7 +227,6 @@ def test_sync_spanner_arrow_and_object_store_roundtrip() -> None:
     driver.close()
 
 
-@pytest.mark.anyio
 async def test_async_spanner_driver_and_embedder_and_datafusion() -> None:
     """Verify AsyncSpannerDriver, SpannerEmbeddingPushdown SQL/slab pushdown, and DataFusionEngine registration."""
     cfg = SpannerConfig(
@@ -292,7 +291,6 @@ class _StubSpannerSelectDriver:
         return list(self.rows)
 
 
-@pytest.mark.anyio
 async def test_spanner_embedder_propagates_driver_errors() -> None:
     """Driver failures surface to the caller instead of becoming synthetic vectors."""
     driver = _StubSpannerSelectDriver(error=RuntimeError("model endpoint unavailable"))
@@ -301,7 +299,6 @@ async def test_spanner_embedder_propagates_driver_errors() -> None:
         await embedder.embed_documents(["alpha", "beta"])
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "rows",
     [[{"embedding": [0.6, 0.8]}], [{"embedding": [0.6, 0.8]}, {"other": 1}]],
@@ -314,7 +311,6 @@ async def test_spanner_embedder_rejects_row_count_mismatch(rows: list[dict[str, 
         await embedder.embed_documents(["alpha", "beta"])
 
 
-@pytest.mark.anyio
 async def test_spanner_embedder_returns_driver_vectors() -> None:
     """Rows map to texts in order, including the nested ``values`` shape."""
     driver = _StubSpannerSelectDriver(rows=[{"embedding": [0.6, 0.8]}, {"embedding": {"values": [0.0, 1.0]}}])
@@ -360,7 +356,6 @@ def test_spanner_client_invalid_params_raise_typed_error() -> None:
     assert isinstance(excinfo.value, VertebraError)
 
 
-@pytest.mark.anyio
 async def test_spanner_client_invalid_params_raise_typed_error_async() -> None:
     """Async binding raises the same SpannerError as the sync binding."""
     client = AsyncSpannerClient(database="projects/p/instances/i/databases/d", endpoint="http://127.0.0.1:9")
@@ -385,7 +380,6 @@ def test_partitioned_query_fallback_ignores_untyped_errors() -> None:
     assert SpannerCore.is_partitioned_query_fallback_error(RuntimeError("PERMISSION_DENIED")) is False
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
     "bad_uri",
@@ -425,7 +419,6 @@ async def test_spanner_staging_rejects_missing_or_ephemeral_memory_store(
             sync_driver.close()
 
 
-@pytest.mark.anyio
 async def test_spanner_pushdown_ai_function_binds_and_embed_batch() -> None:
     """SpannerEmbeddingPushdown exposes embed_batch and binds AI.GENERATE_EMBEDDING options when enabled."""
     ai_driver = _StubSpannerSelectDriver(rows=[{"embedding": [1.0, 2.0]}, {"embedding": [3.0, 4.0]}])
@@ -460,7 +453,6 @@ async def test_spanner_pushdown_ai_function_binds_and_embed_batch() -> None:
     assert ml_driver.calls[0][1] == {"texts": ["find me"]}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_top_k", [0, -1])
 async def test_spanner_pushdown_rejects_non_positive_top_k(bad_top_k: int) -> None:
     """SpannerEmbeddingPushdown.similarity_search rejects non-positive top_k."""
@@ -469,7 +461,6 @@ async def test_spanner_pushdown_rejects_non_positive_top_k(bad_top_k: int) -> No
         await embedder.similarity_search([1.0, 0.0], table="docs", top_k=bad_top_k)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_task", ["", "   ", "unknown_task", "translate"])
 @pytest.mark.parametrize("use_ai_function", [True, False])
 async def test_spanner_pushdown_rejects_unsupported_task(bad_task: str, use_ai_function: bool) -> None:
@@ -481,7 +472,6 @@ async def test_spanner_pushdown_rejects_unsupported_task(bad_task: str, use_ai_f
     assert driver.calls == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_vec", [[True, False], [1.0], [1.0, 2.0, 3.0]])
 async def test_spanner_pushdown_rejects_invalid_vector_rows(bad_vec: list[Any]) -> None:
     """SpannerEmbeddingPushdown rejects boolean elements and dimension drift with DataError."""
@@ -494,7 +484,6 @@ async def test_spanner_pushdown_rejects_invalid_vector_rows(bad_vec: list[Any]) 
         await bad_embedder.embed_documents(["alpha"])
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("mode", "awaitable_close"),
     [
@@ -709,7 +698,6 @@ async def test_spanner_driver_close_invokes_client_close_and_clears_state(
     assert events == expected
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     "method_name",
@@ -758,7 +746,6 @@ async def test_spanner_native_client_close_is_idempotent_and_rejects_operations(
     assert "Spanner client is closed" in str(excinfo.value)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("source_kind", ["table", "reader", "stream_capsule", "arrow_cursor"])
 async def test_spanner_load_from_arrow_routes_c_data_interface_and_wire_commit(source_kind: str) -> None:
     """Verify sync and async Spanner load_from_arrow stream Arrow C Data Interface inputs natively."""
@@ -870,7 +857,6 @@ def _lazy_wire_server() -> Iterator[tuple[str, str, Any, dict[str, list[Any]]]]:
         yield endpoint, admin_endpoint, handler, tracked
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("outcome", ["commit", "rollback"])
 async def test_spanner_driver_cursor_lazy_begin_lifecycle(
@@ -951,7 +937,6 @@ async def test_spanner_driver_cursor_lazy_begin_lifecycle(
             await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     "staleness_factory",
@@ -1102,7 +1087,6 @@ def test_spanner_pipeline_package_exports_and_capabilities() -> None:
         sync_driver.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_spanner_pipeline_coalesces_contiguous_dml_and_preserves_order(
     mode: Literal["sync", "async"],
@@ -1182,7 +1166,6 @@ async def test_spanner_pipeline_coalesces_contiguous_dml_and_preserves_order(
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_spanner_pipeline_transaction_lifecycle(
     mode: Literal["sync", "async"],
@@ -1307,7 +1290,6 @@ async def test_spanner_pipeline_transaction_lifecycle(
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_spanner_pipeline_sqlspec_execute_stack_integration(
     mode: Literal["sync", "async"],
@@ -1396,7 +1378,6 @@ def test_spanner_pipeline_batch_dml_classifier(sql: str, expected: bool) -> None
     assert _is_batch_dml_eligible(sql) is expected
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_spanner_pipeline_excludes_select_returning_dml_and_hinted_ddl_from_batch_dml(
     mode: Literal["sync", "async"],

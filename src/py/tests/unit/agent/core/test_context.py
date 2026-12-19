@@ -1,9 +1,9 @@
 """Unit tests for AgentContext, CallerIdentity, LoweredHeaders, and CancellationToken."""
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 
-import anyio
 import pytest
 from starlette.requests import Request
 
@@ -22,6 +22,7 @@ from vertebra.agent.core.identity import (
     CallableIdentitySource,
     MtlsIdentitySource,
 )
+from vertebra.utils.concurrency import TaskGroup
 
 
 @pytest.mark.parametrize(
@@ -139,7 +140,6 @@ def test_agent_context_from_headers_accepts_lowered_headers_and_metadata() -> No
     assert context.metadata == {"mcp_http_scheme": "https"}
 
 
-@pytest.mark.anyio
 async def test_enter_request_task_returns_at_once_inside_a_task() -> None:
     """Inside a running task the helper completes without suspending."""
     coroutine = enter_request_task()
@@ -147,24 +147,23 @@ async def test_enter_request_task_returns_at_once_inside_a_task() -> None:
         coroutine.send(None)
 
 
-@pytest.mark.anyio
 async def test_cancellation_token_wakes_waiters_and_returns_after_cancel() -> None:
     """A waiter wakes on ``cancel``, and a wait after ``cancel`` returns at once."""
     token = CancellationToken()
     cancelled_before = token.is_cancelled
     assert not cancelled_before
     token.raise_if_cancelled()
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(token.wait_cancelled)
-        await anyio.sleep(0)
+        await asyncio.sleep(0)
         token.cancel("stop")
     assert token.is_cancelled and token.reason == "stop"
     early = CancellationToken()
     early.cancel()
-    with anyio.fail_after(1):
+    async with asyncio.timeout(1):
         await token.wait_cancelled()
         await early.wait_cancelled()
-    with pytest.raises(anyio.get_cancelled_exc_class()):
+    with pytest.raises(asyncio.CancelledError):
         token.raise_if_cancelled()
 
 

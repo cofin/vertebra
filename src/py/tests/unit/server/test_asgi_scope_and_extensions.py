@@ -117,7 +117,6 @@ def test_request_scopes_report_the_transport_scheme(tls: bool, http_scheme: str,
     assert request.wsgi_environ()["wsgi.url_scheme"] == http_scheme
 
 
-@pytest.mark.anyio
 async def test_zero_copy_send_response_extension() -> None:
     """Verify ZeroCopySendResponse emits http.response.zerocopysend when supported."""
     payload = memoryview(b"zero-copy-binary-payload")
@@ -140,7 +139,6 @@ async def test_zero_copy_send_response_extension() -> None:
     assert sent[1]["more_body"] is False
 
 
-@pytest.mark.anyio
 async def test_path_send_response_extension(tmp_path: Path) -> None:
     """Verify PathSendResponse emits http.response.pathsend when supported."""
     sample = tmp_path / "static.txt"
@@ -161,7 +159,6 @@ async def test_path_send_response_extension(tmp_path: Path) -> None:
     assert sent[1] == {"type": "http.response.pathsend", "path": str(sample)}
 
 
-@pytest.mark.anyio
 async def test_trailer_response_extension() -> None:
     """Verify TrailerResponse advertises trailers and sends http.response.trailers."""
     sent: list[dict[str, Any]] = []
@@ -186,7 +183,6 @@ async def test_trailer_response_extension() -> None:
     assert sent[2]["headers"] == [(b"grpc-status", b"0"), (b"x-checksum", b"deadbeef")]
 
 
-@pytest.mark.anyio
 async def test_asgi_runner_lifespan_state_and_zerocopysend_integration() -> None:
     """Verify AsgiRunner injects lifespan state copy and collects zerocopysend bodies."""
     lifespan_state = {"db_pool": "active", "counter": 1}
@@ -209,7 +205,6 @@ async def test_asgi_runner_lifespan_state_and_zerocopysend_integration() -> None
         runner.close()
 
 
-@pytest.mark.anyio
 async def test_asgi_trailers_forwarded_to_native_response(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify AsgiRunner forwards trailer headers via submit_stream_frame."""
     submitted: list[tuple[int, int, int, list[tuple[bytes, bytes]] | None, bytes]] = []
@@ -252,7 +247,6 @@ async def test_asgi_trailers_forwarded_to_native_response(monkeypatch: pytest.Mo
         runner.close()
 
 
-@pytest.mark.anyio
 async def test_asgi_zerocopysend_retains_buffer_without_bytes_copy() -> None:
     """Verify http.response.zerocopysend retains the memoryview buffer and passes it to Response.from_buffer."""
     backing = bytearray(b"zero-copy-shared-memory-view")
@@ -279,7 +273,6 @@ async def test_asgi_zerocopysend_retains_buffer_without_bytes_copy() -> None:
         runner.close()
 
 
-@pytest.mark.anyio
 async def test_websocket_http_response_rejection_helper() -> None:
     """Verify WebSocketHttpResponse sends websocket.http.response.start and body."""
     sent: list[dict[str, Any]] = []
@@ -304,7 +297,6 @@ async def test_websocket_http_response_rejection_helper() -> None:
     assert sent[1]["body"] == b"Forbidden"
 
 
-@pytest.mark.anyio
 async def test_asgi_protocol_zerocopysend_pathsend_and_lifespan_batch(tmp_path: Path) -> None:
     """Verify AsgiProtocol handles zerocopysend, pathsend, root_path, and isolated lifespan_state."""
     init_transport()
@@ -478,7 +470,6 @@ def test_asgi_scope_path_is_the_decoded_path_as_sent(wire_path: str, native_path
     assert scope["raw_path"] == wire_path.encode()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("mount_prefix", "wire_path", "path_params", "expected_root_path", "expected_path"),
     [

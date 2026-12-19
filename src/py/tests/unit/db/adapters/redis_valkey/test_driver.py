@@ -323,7 +323,6 @@ def test_encode_hello3_handshake_parameters() -> None:
     assert b"test-client" in raw
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_redis_driver_store_operations(
     mode: Literal["sync", "async"],
@@ -364,7 +363,6 @@ async def test_redis_driver_store_operations(
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 async def test_resp3_wire_loopback_server_execution_and_invalidation() -> None:
     """AsyncValkeyDriver over real loopback socket executes commands and handles push invalidations."""
     stored_kv: dict[str, bytes] = {}
@@ -473,7 +471,6 @@ def test_valkey_subclasses_redis_and_handles_invalidation_push(resp3_server: "Re
     driver.close()
 
 
-@pytest.mark.anyio
 async def test_valkey_resp3_client_tracking_and_litestar_integration(resp3_server: "Resp3FakeServer") -> None:
     """MemoryStore must propagate delete_all, expires_in, and Valkey push invalidations."""
     store = MemoryStore.from_valkey(resp3_server.valkey_url)
@@ -494,7 +491,6 @@ async def test_valkey_resp3_client_tracking_and_litestar_integration(resp3_serve
         await store.driver.close()
 
 
-@pytest.mark.anyio
 async def test_key_value_store_batch_and_namespace(resp3_server: "Resp3FakeServer") -> None:
     """Key/value caching preserves batch operations and namespaced key isolation over Valkey."""
     kv = KeyValueStore.from_valkey(resp3_server.valkey_url)
@@ -513,7 +509,6 @@ async def test_key_value_store_batch_and_namespace(resp3_server: "Resp3FakeServe
     await kv.close()
 
 
-@pytest.mark.anyio
 async def test_resp3_loopback_server_pipeline_evalsha_and_valkey_push_invalidation() -> None:
     """Valkey caching and pub/sub execute against a synchronized loopback RESP3 server."""
     stored_kv: dict[str, bytes] = {}
@@ -647,7 +642,6 @@ _STORE_CLASSES: list[type[Any]] = [KeyValueStore, MemoryStore]
 _STORE_IDS = ["framework", "litestar"]
 
 
-@pytest.mark.anyio
 async def test_redis_driver_scan_unlink_and_px(resp3_server: "Resp3FakeServer") -> None:
     """The RESP3 driver supports PX TTLs, prefix SCAN, and UNLINK."""
     driver = AsyncRedisDriver(RedisConfig(url=resp3_server.redis_url))
@@ -666,7 +660,6 @@ async def test_redis_driver_scan_unlink_and_px(resp3_server: "Resp3FakeServer") 
     await driver.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("store_cls", _STORE_CLASSES, ids=_STORE_IDS)
 async def test_store_delete_all_removes_only_its_prefix(
     store_cls: type[Any],
@@ -686,7 +679,6 @@ async def test_store_delete_all_removes_only_its_prefix(
     await driver.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("store_cls", _STORE_CLASSES, ids=_STORE_IDS)
 async def test_store_sends_sub_second_ttl_as_milliseconds(
     store_cls: type[Any],
@@ -701,7 +693,6 @@ async def test_store_sends_sub_second_ttl_as_milliseconds(
     await driver.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("store_cls", _STORE_CLASSES, ids=_STORE_IDS)
 @pytest.mark.parametrize("backed", [False, True], ids=["local", "driver"])
 async def test_store_expires_in_returns_none_without_expiry(
@@ -720,7 +711,6 @@ async def test_store_expires_in_returns_none_without_expiry(
         await driver.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("store_cls", _STORE_CLASSES, ids=_STORE_IDS)
 @pytest.mark.parametrize("expires_in", [0, -5, timedelta(0)], ids=["zero", "negative", "zero-delta"])
 async def test_store_rejects_non_positive_ttl(store_cls: type[Any], expires_in: int | timedelta) -> None:
@@ -811,7 +801,6 @@ def test_redis_and_valkey_pool_key_compact_defaults_and_option_expansion(
     assert key[: len(expected_prefix)] == expected_prefix
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("cfg_cls", "url", "sync_cls", "async_cls"),
     [
@@ -885,7 +874,6 @@ def test_redis_drivers_and_store_factories_reject_memory_url(factory: Callable[[
         factory()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_valkey_9_hash_field_expiration(
     mode: Literal["sync", "async"],
@@ -933,7 +921,6 @@ def test_valkey_client_capa_negotiation(resp3_server: "Resp3FakeServer") -> None
         driver.close()
 
 
-@pytest.mark.anyio
 async def test_async_redis_driver_reconnect_awaits_native_client() -> None:
     """AsyncRedisDriver.reconnect awaits the native AsyncRedisClient.reconnect coroutine."""
     reconnected_passwords: list[str | None] = []
@@ -947,7 +934,6 @@ async def test_async_redis_driver_reconnect_awaits_native_client() -> None:
     await driver.close()
 
 
-@pytest.mark.anyio
 async def test_async_redis_notification_source_nonblocking_notifier_fd(monkeypatch: pytest.MonkeyPatch) -> None:
     """AsyncRedisNotificationSource uses submit_*subscribe, notifier_fd, and drain_* without blocking calls."""
     monkeypatch.setattr(redis_notify_mod, "ensure_module", lambda *_args, **_kwargs: object())
@@ -1050,7 +1036,6 @@ async def test_async_redis_notification_source_nonblocking_notifier_fd(monkeypat
         os.close(w_fd)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_valkey_discover_sentinel_master_passes_valkey_client_config(
     mode: Literal["sync", "async"],
@@ -1165,7 +1150,6 @@ def test_driver_split_preserves_import_identity(
         pytest.param("valkey", "sentinel", id="valkey-sentinel"),
     ],
 )
-@pytest.mark.anyio
 async def test_native_non_cluster_clients_return_empty_slot_map(
     backend: str,
     topology: str,
@@ -1212,7 +1196,6 @@ async def test_native_non_cluster_clients_return_empty_slot_map(
 @pytest.mark.parametrize("engine", ["redis", "valkey"])
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("use_tls", [False, True], ids=["plain", "tls"])
-@pytest.mark.anyio
 async def test_discover_sentinel_master_preserves_tls_tracking_and_iam(
     monkeypatch: pytest.MonkeyPatch,
     engine: Literal["redis", "valkey"],
@@ -1331,7 +1314,6 @@ async def test_discover_sentinel_master_preserves_tls_tracking_and_iam(
 @pytest.mark.parametrize("engine", ["redis", "valkey"])
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("empty_nodes", [False, True], ids=["all-fail", "empty-nodes"])
-@pytest.mark.anyio
 async def test_discover_sentinel_master_raises_last_failure_and_preserves_client(
     monkeypatch: pytest.MonkeyPatch,
     engine: Literal["redis", "valkey"],
@@ -1477,7 +1459,6 @@ def test_redis_and_valkey_azure_entra_config_scope_redaction_and_conflict(
         )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("engine", ["redis", "valkey"])
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_redis_and_valkey_drivers_azure_entra_wire_auth_refresh_and_auth_retry(
@@ -1660,7 +1641,6 @@ async def test_redis_and_valkey_drivers_azure_entra_wire_auth_refresh_and_auth_r
 @pytest.mark.parametrize("engine", ["redis", "valkey"])
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("use_tls", [False, True], ids=["plain", "tls"])
-@pytest.mark.anyio
 async def test_discover_sentinel_master_preserves_azure_entra_token_provider_and_refreshes(
     monkeypatch: pytest.MonkeyPatch,
     engine: Literal["redis", "valkey"],
@@ -1874,7 +1854,6 @@ def test_resp_adapters_forward_tls_profile_to_native_clients() -> None:
     assert native_cfg.tls_profile == "strict"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "expected_exc",
     [
@@ -1895,7 +1874,6 @@ async def test_async_redis_notify_detach_reader_suppresses_expected_loop_errors(
     assert source._loop is None
 
 
-@pytest.mark.anyio
 async def test_async_redis_notify_detach_reader_propagates_unexpected_errors() -> None:
     """AsyncRedisNotificationSource.aclose propagates unexpected errors outside OSError/RuntimeError/ValueError."""
     source = AsyncRedisNotificationSource(client=cast("Any", _DummyNotifyClient()))
@@ -2190,7 +2168,6 @@ def test_native_redis_client_rejects_sentinel_username_without_password(
         )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("client_cls_name", ["SyncRedisClient", "AsyncRedisClient"])
 @pytest.mark.parametrize("protocol", [3, 2], ids=["resp3", "resp2"])
 @pytest.mark.parametrize(
@@ -2255,7 +2232,6 @@ async def test_native_redis_client_authenticates_against_local_sentinel_socket(
             assert any([cmd[0].upper(), *cmd[1:]] == expected_auth for cmd in seen_commands)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("client_cls_name", ["SyncRedisClient", "AsyncRedisClient"])
 async def test_native_redis_client_sentinel_wrong_password_fails(
     resp3_server: "Resp3FakeServer",
@@ -2318,7 +2294,6 @@ def test_resp_adapters_forward_sentinel_credentials_to_native_configs(
     assert native_cfg.sentinel_service_name == "mymaster"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("dialect", ["redis", "valkey"])
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("protocol", [3, 2], ids=["resp3", "resp2"])
@@ -2396,7 +2371,6 @@ async def test_resp_drivers_forward_sentinel_credentials_to_native_handshake(
             assert any([cmd[0].upper(), *cmd[1:]] == expected_auth for cmd in seen_commands)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("dialect", ["redis", "valkey"])
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_resp_drivers_sentinel_wrong_password_fails(

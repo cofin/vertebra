@@ -3,7 +3,6 @@
 import asyncio
 from typing import Any
 
-import anyio
 import pytest
 
 from tests.unit.agent.mcp._doubles import (
@@ -22,7 +21,6 @@ from vertebra.agent.mcp import (
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
-@pytest.mark.anyio
 async def test_mcp_tasks_store_and_async_promotion() -> None:
     """Verify MCPTaskStore lifecycle, owner isolation, input resumption, and tools/call async promotion."""
     store = MCPTaskStore()
@@ -75,12 +73,11 @@ async def test_mcp_tasks_store_and_async_promotion() -> None:
     assert async_task_id.startswith("task_")
 
 
-@pytest.mark.anyio
 async def test_mcp_task_cancel_stops_execution() -> None:
     """Promoted tasks own cancellation state and cannot complete after cancellation."""
     core = MCPCore()
-    started = anyio.Event()
-    stopped = anyio.Event()
+    started = asyncio.Event()
+    stopped = asyncio.Event()
     contexts: list[AgentContext] = []
     task_handles: list[asyncio.Task[Any]] = []
 
@@ -94,7 +91,7 @@ async def test_mcp_task_cancel_stops_execution() -> None:
         task_handles.append(current)
         started.set()
         try:
-            await anyio.Event().wait()
+            await asyncio.Event().wait()
         finally:
             stopped.set()
         return "unexpected"
@@ -114,7 +111,7 @@ async def test_mcp_task_cancel_stops_execution() -> None:
     )
     assert promoted is not None
     task_id = decode_json(promoted)["result"]["task"]["taskId"]
-    with anyio.fail_after(2):
+    async with asyncio.timeout(2):
         await started.wait()
     assert contexts[0] is not owner
     assert contexts[0].identity is owner.identity
@@ -136,7 +133,7 @@ async def test_mcp_task_cancel_stops_execution() -> None:
         context=owner,
     )
     assert cancelled is not None and decode_json(cancelled)["result"]["task"]["status"] == "cancelled"
-    with anyio.fail_after(2):
+    async with asyncio.timeout(2):
         await stopped.wait()
         with pytest.raises(asyncio.CancelledError):
             await task_handles[0]
@@ -148,13 +145,12 @@ async def test_mcp_task_cancel_stops_execution() -> None:
     assert await core.task_store.fail(task_id, {"message": "late"}) is record
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("method", ["tasks/get", "tasks/update", "tasks/cancel"])
 async def test_mcp_task_anonymous_requests_rejected(method: str) -> None:
     """Anonymous callers cannot inspect, update, or cancel a bound promoted task."""
     core = MCPCore()
-    started = anyio.Event()
-    gate = anyio.Event()
+    started = asyncio.Event()
+    gate = asyncio.Event()
 
     @tool(name="waiting")
     async def waiting() -> str:
@@ -177,7 +173,7 @@ async def test_mcp_task_anonymous_requests_rejected(method: str) -> None:
     )
     assert promoted is not None
     task_id = decode_json(promoted)["result"]["task"]["taskId"]
-    with anyio.fail_after(2):
+    async with asyncio.timeout(2):
         await started.wait()
     try:
         anonymous = await core.handle_payload(
@@ -189,7 +185,6 @@ async def test_mcp_task_anonymous_requests_rejected(method: str) -> None:
         gate.set()
 
 
-@pytest.mark.anyio
 async def test_mcp_promoted_task_inherits_bound_identity() -> None:
     """A completed promoted tool observes its caller identity through the bound context."""
     core = MCPCore()
@@ -220,7 +215,6 @@ async def test_mcp_promoted_task_inherits_bound_identity() -> None:
     assert result.result["content"][0]["text"] == "ana"
 
 
-@pytest.mark.anyio
 async def test_mcp_task_store_enforces_max_tasks_evicting_terminal_first() -> None:
     """MCPTaskStore bounds entries to max_tasks, preferring completed/terminal tasks for eviction."""
     store = MCPTaskStore(max_tasks=3)

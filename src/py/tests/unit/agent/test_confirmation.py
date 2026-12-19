@@ -12,7 +12,6 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-import anyio
 import msgspec
 import pytest
 
@@ -40,9 +39,9 @@ from vertebra.agent.confirmation import (
 from vertebra.cache import SyncCacheStore
 from vertebra.db.driver import DatabaseError
 from vertebra.typing import ToolPolicyError, VertebraError
+from vertebra.utils.concurrency import TaskGroup, run_sync
 
 
-@pytest.mark.anyio
 async def test_confirmation_gate_pause_and_approval() -> None:
     """Verify tools requiring confirmation pause the turn until approved."""
     gate = AsyncConfirmationGate()
@@ -122,7 +121,6 @@ class _ConfirmedToolProvider:
         return result
 
 
-@pytest.mark.anyio
 async def test_provider_confirmation_binds_arguments_defaults_and_trusted_owner() -> None:
     """Approval binds deep-copied canonical arguments and injected caller identity."""
     provider = _ConfirmedToolProvider()
@@ -190,7 +188,6 @@ async def test_provider_confirmation_binds_arguments_defaults_and_trusted_owner(
     assert len(provider.calls) == 2
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("token_kind", ["missing", "unknown", "pending", "rejected", "wrong-tool", "wrong-arguments"])
 async def test_provider_confirmation_denies_invalid_tickets(token_kind: str) -> None:
     """Only actual approved tickets for the same operation and arguments execute."""
@@ -217,7 +214,6 @@ async def test_provider_confirmation_denies_invalid_tickets(token_kind: str) -> 
     assert provider.calls == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "failure_factory",
     [
@@ -239,7 +235,6 @@ async def test_provider_tools_preserve_native_failures(failure_factory: Any) -> 
     assert exc.value is failure
 
 
-@pytest.mark.anyio
 async def test_provider_tools_translate_explicit_policy_errors() -> None:
     """Explicit ToolPolicyError refusals translate to PermissionDeniedError."""
     provider = _ConfirmedToolProvider()
@@ -249,7 +244,6 @@ async def test_provider_tools_translate_explicit_policy_errors() -> None:
         await tool.invoke({"sql": "SELECT 1"})
 
 
-@pytest.mark.anyio
 async def test_provider_execution_uses_isolated_approved_arguments() -> None:
     """Caller mutations after authorization cannot change parameters awaiting execution."""
     entered = asyncio.Event()
@@ -283,7 +277,6 @@ async def test_provider_execution_uses_isolated_approved_arguments() -> None:
     assert ticket.arguments["params"] == {"ids": [1]}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("approved,replacement", [(1, True), (True, 1), (1, 1.0), (1.0, 1)])
 async def test_provider_confirmation_distinguishes_nested_scalar_types(approved: Any, replacement: Any) -> None:
     """Equal Python scalars with different native bind types require separate approval."""
@@ -340,7 +333,6 @@ class _RecordConfirmedProvider(_ConfirmedToolProvider):
         return record
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("record_type", ["struct", "dataclass"])
 @pytest.mark.parametrize("approved,replacement", [(1, True), (1, 1.0)])
 async def test_provider_confirmation_compares_converted_record_fields(
@@ -369,7 +361,6 @@ async def test_provider_confirmation_compares_converted_record_fields(
     assert len(provider.calls) == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("container", [tuple, set, frozenset])
 @pytest.mark.parametrize("replacement", [True, 1.0])
 async def test_provider_confirmation_compares_container_element_types(container: Any, replacement: Any) -> None:
@@ -988,7 +979,6 @@ def test_confirmation_gate_async_methods_preserve_sync_signatures(method_name: s
     assert sync_sig == async_sig
 
 
-@pytest.mark.anyio
 async def test_confirmation_gate_async_local_fallback_runs_directly_and_enforces_capacity() -> None:
     """With store=None, async methods execute on the caller thread and preserve local capacity checks."""
     caller_thread = threading.get_ident()
@@ -1049,7 +1039,6 @@ async def test_confirmation_gate_async_local_fallback_runs_directly_and_enforces
     assert all(tid == caller_thread for tid in clock_threads)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend", ["memory", "sqlite"], ids=["memory", "sqlite"])
 @pytest.mark.parametrize(
     ("decision_mode", "consume_mode"),
@@ -1182,7 +1171,6 @@ async def test_confirmation_gate_mixed_sync_and_async_decisions_across_handles(
         cache.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "method",
     ["consume", "consume_call_approval", "consume_call_approvals"],
@@ -1227,7 +1215,7 @@ async def test_confirmation_gate_async_barrier_single_consumption_and_delayed_wr
         assert await gate_b.approve(ticket.token) is True
 
         ready = 0
-        both_ready = anyio.Event()
+        both_ready = asyncio.Event()
         barrier_results: list[bool] = []
 
         async def _consume(gate: AsyncConfirmationGate) -> bool:
@@ -1245,7 +1233,7 @@ async def test_confirmation_gate_async_barrier_single_consumption_and_delayed_wr
             await both_ready.wait()
             barrier_results.append(await _consume(gate))
 
-        async with anyio.create_task_group() as tg:
+        async with TaskGroup() as tg:
             tg.start_soon(_racer, gate_a)
             tg.start_soon(_racer, gate_b)
 
@@ -1268,7 +1256,7 @@ async def test_confirmation_gate_async_barrier_single_consumption_and_delayed_wr
                 lag_outcomes["a"] = await gate_a.consume_call_approvals([(lag_ticket.token, "op", {"id": 2}, None)])
 
         async def _challenger() -> None:
-            await anyio.to_thread.run_sync(delayed_store.put_entered.wait, 5.0)
+            await run_sync(delayed_store.put_entered.wait, 5.0)
             if method == "consume":
                 lag_outcomes["b"] = await gate_b.consume(lag_ticket.token, target="op", payload={"id": 2})
             elif method == "consume_call_approval":
@@ -1279,7 +1267,7 @@ async def test_confirmation_gate_async_barrier_single_consumption_and_delayed_wr
                 lag_outcomes["b"] = await gate_b.consume_call_approvals([(lag_ticket.token, "op", {"id": 2}, None)])
             delayed_store.put_release.set()
 
-        async with anyio.create_task_group() as tg:
+        async with TaskGroup() as tg:
             tg.start_soon(_delayed_winner)
             tg.start_soon(_challenger)
 
@@ -1289,7 +1277,6 @@ async def test_confirmation_gate_async_barrier_single_consumption_and_delayed_wr
         cache.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_store", [False, True], ids=["local", "shared-cache"])
 async def test_confirmation_gate_async_batch_duplicates_conflicts_and_empty(use_store: bool) -> None:
     """Async batch consumption accepts empty batches, rejects duplicates, and rolls back claimed tokens."""
@@ -1335,7 +1322,6 @@ async def test_confirmation_gate_async_batch_duplicates_conflicts_and_empty(use_
             cache.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend", ["local", "memory", "sqlite"], ids=["local", "cache-memory", "cache-sqlite"])
 @pytest.mark.parametrize("approve_first", [False, True], ids=["pending-expiry", "approved-expiry"])
 async def test_confirmation_gate_async_expired_or_evicted_ticket_never_revives(
@@ -1400,7 +1386,6 @@ async def test_confirmation_gate_async_expired_or_evicted_ticket_never_revives(
             cache.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("should_fail", [False, True], ids=["succeeds-off-loop", "propagates-backend-error"])
 async def test_confirmation_gate_async_blocked_store_keeps_event_loop_alive_and_no_retry(
     should_fail: bool,
@@ -1469,16 +1454,16 @@ async def test_confirmation_gate_async_blocked_store_keeps_event_loop_alive_and_
 
         async def _heartbeat() -> None:
             nonlocal heartbeat_ticks
-            await anyio.to_thread.run_sync(blocking_store.entered.wait, 5.0)
-            await anyio.sleep(0.005)
+            await run_sync(blocking_store.entered.wait, 5.0)
+            await asyncio.sleep(0.005)
             heartbeat_ticks += 1
-            await anyio.sleep(0.005)
+            await asyncio.sleep(0.005)
             heartbeat_ticks += 1
-            await anyio.sleep(0.005)
+            await asyncio.sleep(0.005)
             heartbeat_ticks += 1
             blocking_store.release.set()
 
-        async with anyio.create_task_group() as tg:
+        async with TaskGroup() as tg:
             tg.start_soon(_run_consume)
             tg.start_soon(_heartbeat)
 

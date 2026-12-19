@@ -22,7 +22,6 @@ async def inspect_request(params: Mapping[str, Any], context: AgentContext) -> d
     return {"caller": context.identity.user_id, "value": params.get("value")}
 
 
-@pytest.mark.anyio
 async def test_binding_is_frozen_and_negotiates_per_request() -> None:
     """Use only the declared revision, methods and current caller's peer settings."""
     advertised: dict[str, Any] = {"revision": "2026-07-28", "features": {"poll": ["visible"]}}
@@ -176,7 +175,6 @@ async def rpc(
     return dict(decode_json(response.body))
 
 
-@pytest.mark.anyio
 async def test_native_apps_tools_list_and_dispatch_share_policy_and_guards() -> None:
     """Negotiate Apps per request and retain native tool authorization."""
     core = MCPCore()
@@ -232,7 +230,6 @@ async def test_native_apps_tools_list_and_dispatch_share_policy_and_guards() -> 
     await core.aclose()
 
 
-@pytest.mark.anyio
 async def test_native_dispatch_uses_only_the_current_peers_extension_admission() -> None:
     """Expose an installed adapter and require its exact revision on every call."""
     core = MCPCore()

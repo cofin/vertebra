@@ -148,7 +148,6 @@ def test_bigquery_sync_config_driver_data_dictionary_and_connection_shim() -> No
     assert job.job_id == "job-sim-1"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("config_created", [False, True])
 async def test_bigquery_statement_stack_preserves_rows_over_native_rest_port(
@@ -412,7 +411,6 @@ class _AsyncArrowOptionsBigQueryClient:
         self.sync.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_bigquery_arrow_stack_preserves_native_storage_options(mode: Literal["sync", "async"]) -> None:
     """BigQuery sync and async stack options reach the real native driver's external Storage Read port."""
@@ -474,7 +472,6 @@ def test_configured_tenant_predicate_rejected_before_constructor_effects(
         constructors[kind]()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     "method_name",
@@ -512,7 +509,6 @@ async def test_bigquery_driver_rejects_per_call_tenant_id(mode: Literal["sync", 
     assert engine.executed_sql == []
 
 
-@pytest.mark.anyio
 async def test_bigquery_execute_many_compiles_parameters_and_maps_arrow_dry_run_exceptions() -> None:
     """BigQuery drivers compile execute_many parameters and map native errors on select_to_arrow, load_from_arrow, and dry_run."""
     recorded_many: list[tuple[str, list[Any]]] = []
@@ -1029,7 +1025,6 @@ def test_bigquery_sync_driver_zero_row_arrow_object_table_and_dry_run() -> None:
             driver.create_savepoint("sp_unsupported")
 
 
-@pytest.mark.anyio
 async def test_bigquery_async_driver_dispatch_and_arrow() -> None:
     """Verify `BigQueryAsyncDriver` query dispatch, Arrow I/O, and dry-run delegation."""
     native = _RecordingBigQueryAsyncNative()
@@ -1499,7 +1494,6 @@ class _CountingBigQueryConnection:
         self.last_query_metadata = dict(metadata)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_bigquery_cached_bound_queries_use_native_calls(
     mode: Literal["sync", "async"], monkeypatch: pytest.MonkeyPatch
@@ -2031,7 +2025,6 @@ def test_bigquery_config_preserves_session_enabled_and_tenant_key(
     assert cfg.driver_features.get("tenant_session_key") == expected_key
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("use_dsn", [False, True])
 async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
@@ -2229,7 +2222,6 @@ async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
         server.server_close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("bad_key", ["123bad", "bad-key", "tenant; DROP TABLE x"])
 async def test_bigquery_session_mode_rejects_invalid_tenant_session_key(
@@ -2249,7 +2241,6 @@ async def test_bigquery_session_mode_rejects_invalid_tenant_session_key(
     assert engine.executed_sql == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_bigquery_session_disabled_config_rejects_tenant_id(mode: Literal["sync", "async"]) -> None:
     """Explicit session_enabled=False on BigQuery configs keeps rejecting tenant_id calls."""
@@ -2266,7 +2257,6 @@ async def test_bigquery_session_disabled_config_rejects_tenant_id(mode: Literal[
     assert engine.executed_sql == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_bigquery_pending_tenant_id_cleared_on_prepare_and_cursor_open_errors(
     mode: Literal["sync", "async"],

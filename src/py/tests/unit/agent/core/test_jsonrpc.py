@@ -42,7 +42,6 @@ from vertebra.utils.serializers import decode_json, encode_json_bytes
 _vertebra = import_optional("vertebra._vertebra")
 
 
-@pytest.mark.anyio
 async def test_jsonrpc_single_batch_and_notification_silence() -> None:
     """Test JSON-RPC single, batch, notification silence, and sensitive error masking."""
     router = JSONRPCRouter()
@@ -217,7 +216,6 @@ def test_classify_jsonrpc_frame_rejects_invalid_envelopes(payload: bytes) -> Non
         _vertebra.classify_jsonrpc_frame(payload)
 
 
-@pytest.mark.anyio
 async def test_jsonrpc_router_passes_dict_params_without_unwrapping() -> None:
     """Handlers declaring ``params`` receive the request params dict as-is, nested keys included."""
     router = JSONRPCRouter()
@@ -234,7 +232,6 @@ async def test_jsonrpc_router_passes_dict_params_without_unwrapping() -> None:
     assert received == [nested]
 
 
-@pytest.mark.anyio
 async def test_jsonrpc_router_does_not_retry_handler_type_errors() -> None:
     """A TypeError raised inside a sync params handler is reported once, with the params unchanged."""
     router = JSONRPCRouter()
@@ -285,7 +282,6 @@ class _UnsignedCallable:
 _SHAPE_CONTEXT = AgentContext(identity=CallerIdentity(tenant_id="shape"))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("handler", "params", "expected"),
     [
@@ -307,7 +303,6 @@ async def test_jsonrpc_router_dispatches_from_registered_shape(handler: Any, par
     assert response == {"jsonrpc": "2.0", "id": 1, "result": expected}
 
 
-@pytest.mark.anyio
 async def test_jsonrpc_router_reregistration_uses_new_shape() -> None:
     """Registering a method again replaces both the handler and its stored shape."""
     router = JSONRPCRouter()
@@ -368,7 +363,6 @@ def test_truncate_method_name_caps_at_128_chars() -> None:
     assert truncate_method_name("ping") == "ping"
 
 
-@pytest.mark.anyio
 async def test_dispatch_payload_skips_decoding_params_for_unregistered_method(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -431,7 +425,6 @@ async def test_dispatch_payload_skips_decoding_params_for_unregistered_method(
     assert decode_calls[1][0] is msgspec.Raw
 
 
-@pytest.mark.anyio
 async def test_dispatch_payload_mixed_batch_responses() -> None:
     """Batch payloads mixing valid, notification, non-object, invalid params, and unknown method return exact responses."""
     router = JSONRPCRouter()
@@ -464,7 +457,6 @@ async def test_dispatch_payload_mixed_batch_responses() -> None:
     ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("raw_payload", "expected_code", "expected_id"),
     [
@@ -497,7 +489,6 @@ async def test_dispatch_payload_envelope_errors(
     assert decoded["error"]["code"] == expected_code
 
 
-@pytest.mark.anyio
 async def test_jsonrpc_raw_result_and_raw_params_support() -> None:
     """JSONRPCResponse encodes msgspec.Raw verbatim and direct callers may pass msgspec.Raw params."""
     raw_result = msgspec.Raw(b'{"pre":1}')

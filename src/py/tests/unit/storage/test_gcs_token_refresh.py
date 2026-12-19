@@ -200,7 +200,6 @@ def test_rust_object_store_refreshing_gcp_credential_provider(
     assert token_server.last_headers.get("authorization") == f"Bearer mock-oauth-token-user-{calls_after_first + 1}"
 
 
-@pytest.mark.anyio
 async def test_high_concurrency_async_storage_and_token_refresh_no_gil_blocking(
     token_server: _MockTokenServer,
     tmp_path: Path,
@@ -279,7 +278,6 @@ async def test_high_concurrency_async_storage_and_token_refresh_no_gil_blocking(
     assert max_loop_lag_s < 0.5
 
 
-@pytest.mark.anyio
 async def test_storage_completion_ring_eventfd_coalesced_wakeup(tmp_path: Path) -> None:
     """Verify AsyncObjectStore async operations use per-loop Notifier (eventfd/kqueue) + completion ring."""
     store = AsyncObjectStore(f"file://{tmp_path / 'ring_bucket'}")
@@ -310,7 +308,6 @@ async def test_storage_completion_ring_eventfd_coalesced_wakeup(tmp_path: Path) 
     assert csts_calls == 0
 
 
-@pytest.mark.anyio
 async def test_vertebra_core_gcp_token_cache_service_account_and_audience_jwt(
     token_server: _MockTokenServer,
 ) -> None:
@@ -463,7 +460,6 @@ def test_gcs_config_ambient_adc_precedence_and_isolation(
     assert token_server.metadata_calls == 0
 
 
-@pytest.mark.anyio
 async def test_gcs_config_resolve_adc_token_catches_google_cloud_auth_error(
     token_server: _MockTokenServer,
     tmp_path: Path,
@@ -512,7 +508,6 @@ def test_gcp_token_cache_capsule_export_parity() -> None:
     assert ctypes.pythonapi.PyCapsule_GetName(async_capsule) == b"vertebra.GcpTokenCacheCapsule"
 
 
-@pytest.mark.anyio
 async def test_sync_and_async_object_store_share_token_cache_across_data_plane_and_sign(
     token_server: _MockTokenServer,
     tmp_path: Path,
@@ -627,7 +622,6 @@ async def test_sync_and_async_object_store_share_token_cache_across_data_plane_a
     assert token_server.oauth_calls == 4
 
 
-@pytest.mark.anyio
 async def test_gcs_config_to_url_and_options_is_non_blocking_and_preserves_env(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -712,7 +706,6 @@ def test_gcs_config_to_token_cache_options_delegates_metadata_fallback(
         cfg.sync_token_cache(allow_ambient_adc=False)
 
 
-@pytest.mark.anyio
 async def test_gcp_id_token_cache_sync_async_parity_and_redaction(
     monkeypatch: pytest.MonkeyPatch,
     token_server: _MockTokenServer,
@@ -763,7 +756,6 @@ async def test_gcp_id_token_cache_sync_async_parity_and_redaction(
     assert token_server.metadata_id_calls == 3
 
 
-@pytest.mark.anyio
 async def test_gcp_id_token_cache_authorized_user_adc_and_errors(
     token_server: _MockTokenServer,
     tmp_path: Path,
@@ -801,7 +793,6 @@ async def test_gcp_id_token_cache_authorized_user_adc_and_errors(
         await async_cache.get_token("user-client-id")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_audience", ["", "   ", "https://bad\n.run.app"])
 async def test_gcp_id_token_cache_validation_and_upstream_errors(
     monkeypatch: pytest.MonkeyPatch,
@@ -906,7 +897,6 @@ def test_sync_gcp_token_cache_external_account_adc_proactive_refresh(
         assert token_server.oidc_url_calls >= 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("source_mode", ["file_text", "url_json"])
 async def test_async_gcp_token_cache_external_account_adc_refresh_and_executable_rejection(
     token_server: _MockTokenServer,

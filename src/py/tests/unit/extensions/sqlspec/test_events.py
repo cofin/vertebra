@@ -176,7 +176,6 @@ def test_changefeed_event_backend_rejects_mismatched_queue_store_mode(tmp_path: 
         ChangeFeedAsyncEventsBackend(queue_store=sync_store)
 
 
-@pytest.mark.anyio
 async def test_changefeed_spilled_wakeup_without_queue_store_raises() -> None:
     """Receiving a spilled wakeup envelope without a configured queue store raises ImproperConfigurationError."""
 
@@ -200,7 +199,6 @@ async def test_changefeed_spilled_wakeup_without_queue_store_raises() -> None:
         await async_backend.shutdown()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_changefeed_schema_reconciliation_and_publish_many_order(
     mode: Literal["sync", "async"],
@@ -310,7 +308,6 @@ async def test_changefeed_schema_reconciliation_and_publish_many_order(
         await settle(mode, backend.shutdown())
 
 
-@pytest.mark.anyio
 async def test_changefeed_table_queue_publish_many_preserves_order(tmp_path: Path) -> None:
     """Table-queue-only publish_many batches through native TableEventQueue in input order."""
 
@@ -339,7 +336,6 @@ async def test_changefeed_table_queue_publish_many_preserves_order(tmp_path: Pat
         await async_backend.shutdown()
 
 
-@pytest.mark.anyio
 async def test_sqlspec_events_async_pump_survives_timeout_sync_poll_interval_and_oracle_skip_locked() -> None:
     """Async event backends keep source.listen() alive across poll timeouts, honor sync poll_interval, and use SKIP LOCKED in Oracle."""
 
@@ -503,7 +499,6 @@ async def test_sqlspec_events_async_pump_survives_timeout_sync_poll_interval_and
     assert any("AND status = 'pending'" in q for q in executed_oracle_sql)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_changefeed_event_backend_lifecycle(mode: Literal["sync", "async"]) -> None:
     """SQLSpec sync and async ChangeFeed backends hydrate stored spills, redeliver nacks, and clear queued work on shutdown."""
@@ -537,7 +532,6 @@ async def test_changefeed_event_backend_lifecycle(mode: Literal["sync", "async"]
     assert await settle(mode, backend.dequeue("other", 0)) is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("ceiling", "blob"), [(MAX_NOTIFY_BYTES, "x" * 9200), (512, "雪" * 200)], ids=["transport", "local"]
@@ -592,7 +586,6 @@ async def test_changefeed_checkpoint_restart_and_notify_spill(
         await settle(mode, restarted.shutdown())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(("ceiling", "size"), [(MAX_NOTIFY_BYTES, 9200), (300, 250)])
 async def test_notify_spill_requires_queue(mode: Literal["sync", "async"], ceiling: int, size: int) -> None:

@@ -89,7 +89,6 @@ def test_sync_cursor_creation_options_and_validation(vector_return_format: str) 
         client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("raise_exc", [False, True])
 async def test_async_cursor_context_manager_closes_and_propagates_exceptions(raise_exc: bool) -> None:
     """Verify AsyncOracleCursor async context manager yields self, closes on exit, and propagates exceptions."""
@@ -120,7 +119,6 @@ async def test_async_cursor_context_manager_closes_and_propagates_exceptions(rai
         await client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cursor_closed_bind_validation_and_session_flag(mode: Literal["sync", "async"]) -> None:
     """Verify sync and async OracleCursor closed errors, bind InterfaceError mapping, and session flag tracking."""
@@ -178,7 +176,6 @@ async def test_cursor_closed_bind_validation_and_session_flag(mode: Literal["syn
         await settle(mode, client.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cursor_lazy_begin_and_lease_lifecycle(mode: Literal["sync", "async"]) -> None:
     """Verify sync and async OracleClient lazy_begin transaction opening and LeaseGuard attach/release/drop."""
@@ -250,7 +247,6 @@ async def test_cursor_lazy_begin_and_lease_lifecycle(mode: Literal["sync", "asyn
     assert drop_calls == [1]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("vector_return_format", ["list", "vector_view", "bytes"])
 async def test_async_cursor_creation_options_and_validation(vector_return_format: str) -> None:
     """Verify AsyncOracleClient.cursor() zero-I/O creation, options, and fetch controls."""
@@ -333,7 +329,6 @@ def test_cursor_out_bind_var_and_surface() -> None:
     assert var.getvalue(1) == "b"
 
 
-@pytest.mark.anyio
 async def test_cursor_out_bind_cursor_var_and_size_noops() -> None:
     """Verify SyncOracleCursor and AsyncOracleCursor var(), setinputsizes(), setoutputsize(), and out_binds."""
     sync_client = _oracle.SyncOracleClient(
@@ -390,7 +385,6 @@ async def test_cursor_out_bind_cursor_var_and_size_noops() -> None:
 
 
 @pytest.mark.parametrize("param_shape", ["named", "positional", "duck_typed"])
-@pytest.mark.anyio
 async def test_cursor_out_bind_executemany_rejected(param_shape: str) -> None:
     """Verify executemany rejects out-bind variables with NotSupportedError on sync and async cursors."""
 
@@ -467,7 +461,6 @@ async def test_cursor_out_bind_executemany_rejected(param_shape: str) -> None:
         ),
     ],
 )
-@pytest.mark.anyio
 async def test_cursor_out_bind_execute_accepts_vars_and_keyword_hints(
     sql: str,
     params_factory: Any,
@@ -505,7 +498,6 @@ async def test_cursor_out_bind_execute_accepts_vars_and_keyword_hints(
         await async_client.close()
 
 
-@pytest.mark.anyio
 async def test_cursor_out_bind_execute_keyword_only_and_validation() -> None:
     """Verify execute rejects positional out_binds with TypeError and string out_binds with InterfaceError."""
     sync_client = _oracle.SyncOracleClient(
@@ -543,7 +535,6 @@ async def test_cursor_out_bind_execute_keyword_only_and_validation() -> None:
         await async_client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("lowercase", "expected_rows"),
@@ -588,7 +579,6 @@ async def test_oracle_driver_cursor_select_and_casing(
     await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("lazy_begin", [False, True])
 async def test_oracle_driver_cursor_and_checkout_cursor_contracts(
@@ -711,7 +701,6 @@ def test_oracle_native_objects_support_weakref_and_cursor_rowfactory_validation(
     sync_pool.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_native_cursor_execute_suspend_on_success_signature_and_validation(
     mode: Literal["sync", "async"],

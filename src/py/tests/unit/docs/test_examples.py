@@ -383,7 +383,6 @@ async def _example_response(
     return response
 
 
-@pytest.mark.anyio
 async def test_native_example_responses() -> None:
     """Dispatch the documented quickstart, inventory, search, and MCP requests."""
     quickstart = _load_example_module(EXAMPLES_DIR / "quickstart_app.py")
@@ -430,7 +429,6 @@ async def test_native_example_responses() -> None:
     assert decode_json(response.body)["result"]["tools"][0]["name"] == "check_stock"
 
 
-@pytest.mark.anyio
 async def test_live_example_streams_state() -> None:
     """Consume two independent native event streams and observe published changes."""
     live = _load_example_module(EXAMPLES_DIR / "live_state_and_ssr.py")
@@ -451,7 +449,6 @@ async def test_live_example_streams_state() -> None:
         ]
 
 
-@pytest.mark.anyio
 async def test_wasm_example_serves_page_and_module() -> None:
     """Serve the browser form and its versioned WebAssembly module."""
     wasm = _load_example_module(EXAMPLES_DIR / "wasm_in_browser.py")

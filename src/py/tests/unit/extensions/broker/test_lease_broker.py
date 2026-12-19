@@ -425,7 +425,6 @@ def test_sync_session_broker_transport_delegation_and_non_underflow(use_minimal_
     assert broker.in_use == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_minimal_source", [False, True])
 async def test_async_session_broker_transport_delegation_and_sync_hook_error(use_minimal_source: bool) -> None:
     """Verify AsyncSessionBroker delegates async acquire/release/in_use and rejects sync pool hooks."""
@@ -493,7 +492,6 @@ def test_sync_session_broker_single_index_checkout_and_checkin() -> None:
     assert transport.metrics().total_released == 1
 
 
-@pytest.mark.anyio
 async def test_session_broker_attach_and_acquire_avoid_placeholder_compile_and_signature_inspection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -537,7 +535,6 @@ async def test_session_broker_attach_and_acquire_avoid_placeholder_compile_and_s
     assert await async_broker.release_lease(async_lease) is True
 
 
-@pytest.mark.anyio
 async def test_async_driver_releases_async_broker_transport_lease_without_warnings() -> None:
     """Verify an async driver releases AsyncBrokerTransport leases cleanly on query and transaction end."""
     transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
@@ -584,7 +581,6 @@ def test_session_brokers_reject_non_conforming_transport_without_quarantine() ->
         SyncSessionBroker(transport=cast("Any", object()))
 
 
-@pytest.mark.anyio
 async def test_async_broker_release_bypasses_sync_pool_waiters(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -603,7 +599,6 @@ async def test_async_broker_release_bypasses_sync_pool_waiters(
     assert transport.metrics().active_leases == 0
 
 
-@pytest.mark.anyio
 async def test_async_broker_c128_contention_bypasses_sync_pool(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -664,7 +659,6 @@ async def _wait_until_waiters_queued(
         await asyncio.sleep(0)
 
 
-@pytest.mark.anyio
 async def test_async_broker_leader_cancel_promotes_follower() -> None:
     """Verify cancelling the oldest waiter still wakes remaining followers on remote/native release."""
     transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
@@ -696,7 +690,6 @@ async def test_async_broker_leader_cancel_promotes_follower() -> None:
     assert transport.metrics().active_leases == 0
 
 
-@pytest.mark.anyio
 async def test_async_broker_multi_slot_remote_release_wakes_all_waiters() -> None:
     """Verify remote multi-slot releases wake queued waiters without losing the cross-process watcher."""
     transport = AsyncBrokerTransport(BrokerConfig(pool_size=3, max_overflow=0, acquire_timeout_ms=2000))
@@ -722,7 +715,6 @@ async def test_async_broker_multi_slot_remote_release_wakes_all_waiters() -> Non
     assert transport.metrics().active_leases == 0
 
 
-@pytest.mark.anyio
 async def test_async_broker_sustained_local_contention_fifo_no_starvation() -> None:
     """Verify oldest queued waiter acquires in FIFO order without starvation under continuous local churn."""
     transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
@@ -750,7 +742,6 @@ async def test_async_broker_sustained_local_contention_fifo_no_starvation() -> N
     assert transport.metrics().active_leases == 0
 
 
-@pytest.mark.anyio
 async def test_async_broker_cross_thread_release_sync_wakes_other_loop() -> None:
     """Verify release_sync() from another OS thread wakes a waiting coroutine via call_soon_threadsafe."""
     transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
@@ -798,7 +789,6 @@ def test_async_broker_weakref_evicts_closed_event_loop() -> None:
     assert loop_ref() is None
 
 
-@pytest.mark.anyio
 async def test_async_broker_release_sync_wakes_local_waiter() -> None:
     """Verify lease.release_sync() wakes a queued async waiter directly on the same loop."""
     transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
@@ -823,7 +813,6 @@ async def test_async_broker_release_sync_wakes_local_waiter() -> None:
     assert transport.metrics().active_leases == 0
 
 
-@pytest.mark.anyio
 async def test_async_broker_cross_process_wake_via_named_shm() -> None:
     """Verify a remote OS process releasing a named SHM slot wakes AsyncBrokerTransport promptly."""
     name = unique_shm_name("wake")
@@ -858,7 +847,6 @@ async def test_async_broker_cross_process_wake_via_named_shm() -> None:
             transport.unlink()
 
 
-@pytest.mark.anyio
 async def test_async_broker_multi_partition_waiters_no_starvation() -> None:
     """Verify releasing partition A wakes a waiter blocked on global capacity in partition B."""
     transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
@@ -877,7 +865,6 @@ async def test_async_broker_multi_partition_waiters_no_starvation() -> None:
     assert transport.metrics().active_leases == 0
 
 
-@pytest.mark.anyio
 async def test_async_broker_zero_and_short_timeout_cleanup() -> None:
     """Verify zero-timeout fails immediately and short timeouts leave zero leaked waiters or leases."""
     transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
@@ -906,7 +893,6 @@ async def test_async_broker_zero_and_short_timeout_cleanup() -> None:
     assert transport.metrics().active_leases == 0
 
 
-@pytest.mark.anyio
 async def test_async_broker_cross_thread_release_no_stale_local_wake_debt() -> None:
     """Verify late _on_slot_freed after watcher advances seq never swallows a subsequent remote release."""
     transport = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=2000))
@@ -1135,7 +1121,6 @@ def test_lease_broker_named_honors_custom_bounds(
         LeaseBroker(pool_size=1, max_overflow=0, max_tracked_segments=prev_tracked)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("replica_input", "expected_replica_names"),
     [

@@ -57,7 +57,6 @@ def _socket(
     )
 
 
-@pytest.mark.anyio
 async def test_accept_selects_first_preferred_offered_protocol() -> None:
     peer = _Peer()
     socket = _socket(peer, offered=["chat.v2", "chat.v1"], preference=("chat.v1", "chat.v2"))
@@ -75,7 +74,6 @@ async def test_accept_selects_first_preferred_offered_protocol() -> None:
     assert socket.headers.get("host") == "app.test"
 
 
-@pytest.mark.anyio
 async def test_accept_without_offered_preference_selects_none() -> None:
     peer = _Peer()
     socket = _socket(peer, offered=["other"], preference=("chat.v1",))
@@ -87,7 +85,6 @@ async def test_accept_without_offered_preference_selects_none() -> None:
 
 
 @pytest.mark.parametrize("requested", ["chat.v9", "wsct.abc.def", "connect_token.wsct.abc.def"])
-@pytest.mark.anyio
 async def test_accept_rejects_unoffered_and_token_protocols(requested: str) -> None:
     peer = _Peer()
     socket = _socket(peer, offered=["chat.v1", "wsct.abc.def", "connect_token.wsct.abc.def"])
@@ -120,7 +117,6 @@ def test_subprotocols_hide_connect_token_items(parameter: str, offered: list[str
         ({"type": "websocket.disconnect", "code": 1001, "reason": "away"}, None),
     ],
 )
-@pytest.mark.anyio
 async def test_receive_returns_raw_frame_or_raises_disconnect(
     inbound: dict[str, Any],
     expected: dict[str, Any] | None,
@@ -139,7 +135,6 @@ async def test_receive_returns_raw_frame_or_raises_disconnect(
         assert await socket.receive() == expected
 
 
-@pytest.mark.anyio
 async def test_receive_kinds_and_mismatch_codes() -> None:
     peer = _Peer()
     socket = _socket(peer)
@@ -173,7 +168,6 @@ async def test_receive_kinds_and_mismatch_codes() -> None:
     assert (bad_json.value.code, bad_json.value.reason) == (1007, "Invalid JSON")
 
 
-@pytest.mark.anyio
 async def test_disconnect_raises_and_iterators_stop() -> None:
     peer = _Peer()
     socket = _socket(peer)
@@ -195,7 +189,6 @@ async def test_disconnect_raises_and_iterators_stop() -> None:
     assert (excinfo.value.code, excinfo.value.reason) == (1001, "away")
 
 
-@pytest.mark.anyio
 async def test_send_after_close_raises() -> None:
     peer = _Peer()
     closed_by_server = _socket(peer)
@@ -216,7 +209,6 @@ async def test_send_after_close_raises() -> None:
     assert gone.value.code == 1006
 
 
-@pytest.mark.anyio
 async def test_close_before_and_after_accept() -> None:
     before = _Peer()
     rejected = _socket(before)
@@ -236,7 +228,6 @@ async def test_close_before_and_after_accept() -> None:
     assert accepted.connection_state == "closed"
 
 
-@pytest.mark.anyio
 async def test_send_json_uses_type_encoders() -> None:
     peer = _Peer()
     socket = _socket(peer, type_encoders={_Money: lambda value: f"${value.cents / 100:.2f}"})

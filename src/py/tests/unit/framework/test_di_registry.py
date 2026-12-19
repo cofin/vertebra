@@ -758,7 +758,6 @@ def test_mapping_and_keyed_registration_bind_anonymous_providers() -> None:
     assert reg.get_plan(SampleRepo).provider.resolved_kind is ProviderKind.TYPE
 
 
-@pytest.mark.anyio
 async def test_provider_injects_di_context_sync_and_async() -> None:
     """A provider receives its owning scope even when a nested scope resolves it."""
 

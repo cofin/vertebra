@@ -10,7 +10,6 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
 dependencies = [
-    "anyio>=4.0",
     "msgspec>=0.23.0",
 ]
 classifiers = [
@@ -221,7 +220,6 @@ dev = [
     "rich-click>=1.7",
 ]
 doc = [
-    "anyio>=4.0",
     "mkdocstrings-python>=2.0.3",
     "msgspec>=0.23.0",
     "pymdown-extensions>=10.16",
@@ -235,7 +233,6 @@ test = [
     "pytest-cov>=5.0",
     "pytest-databases>=0.22.0",
     "pytest-xdist>=3.6.1",
-    "anyio",
     "sqlspec>=0.76.2",
     "aiosqlite>=0.20",
     "opentelemetry-sdk>=1.28.0",
@@ -453,6 +450,7 @@ max-returns = 28
 "vertebra._typing".msg = "Import from `vertebra.typing` instead of private `vertebra._typing`."
 "importlib.import_module".msg = "Use `vertebra.utils.module_loader` instead of `importlib.import_module`."
 "msgspec.json.schema_components".msg = "Use `vertebra.utils.serializers.schema_components` instead of `msgspec.json.schema_components`."
+"anyio".msg = "Use Python 3.12+ stdlib `asyncio` and `vertebra.utils.concurrency` instead of `anyio`."
 
 [tool.ruff.lint.per-file-ignores]
 "src/py/vertebra/__init__.py" = ["PLC0415"]
@@ -472,6 +470,7 @@ max-returns = 28
 known-first-party = ["vertebra"]
 
 [tool.pytest.ini_options]
+addopts = ["-p", "no:anyio"]
 testpaths = ["src/py/tests"]
 pythonpath = [".", "src/py"]
 markers = [

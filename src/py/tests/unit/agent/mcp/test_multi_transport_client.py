@@ -1,11 +1,11 @@
 """Unit tests for multi-transport MCPClient, CallToolResult, InMemory, Stdio, StreamableHTTP, and MultiServer transports."""
 
+import asyncio
 import sys
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
 
-import anyio
 import msgspec
 import pytest
 
@@ -27,6 +27,7 @@ from vertebra.agent.mcp.transports import (
     StdioServerConfig,
     parse_mcp_servers_config,
 )
+from vertebra.utils.concurrency import MemoryReceiveStream, MemorySendStream, create_memory_channel
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
@@ -203,7 +204,6 @@ def test_call_tool_result_text_and_typed_decoding() -> None:
         empty.decode(_CalcOutput)
 
 
-@pytest.mark.anyio
 async def test_in_memory_transport_full_roundtrip_lifespan_and_callbacks() -> None:
     """MCPClient(MCPServer) drives all protocol methods, lifespan, notifications, and callbacks with zero sockets."""
     lifespan_events: list[str] = []
@@ -212,7 +212,7 @@ async def test_in_memory_transport_full_roundtrip_lifespan_and_callbacks() -> No
     logs: list[dict[str, Any]] = []
     progress_updates: list[dict[str, Any]] = []
     notifications: list[dict[str, Any]] = []
-    resource_updated = anyio.Event()
+    resource_updated = asyncio.Event()
 
     async def _elicit(params: dict[str, Any]) -> dict[str, Any]:
         if params.get("mode") == "url":
@@ -304,7 +304,7 @@ async def test_in_memory_transport_full_roundtrip_lifespan_and_callbacks() -> No
         await client.subscribe_resource("mem://guide")
         delivered = await server.core.notify_resource_updated("mem://guide")
         assert delivered == 1
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             await resource_updated.wait()
         await client.unsubscribe_resource("mem://guide")
 
@@ -318,7 +318,7 @@ async def test_in_memory_transport_full_roundtrip_lifespan_and_callbacks() -> No
                 elif frame.get("method") == "notifications/resources/updated":
                     return
 
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             await _consume_listen()
         assert [evt["method"] for evt in listen_events] == [
             "notifications/subscriptions/acknowledged",
@@ -330,7 +330,6 @@ async def test_in_memory_transport_full_roundtrip_lifespan_and_callbacks() -> No
         await client.ping()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("target_kind", ["server", "core", "http_handler"])
 async def test_mcp_client_auto_infers_in_memory_targets(target_kind: str) -> None:
     """MCPClient auto-infers InMemoryMCPTransport for MCPServer, MCPCore, and MCPHttpHandler."""
@@ -492,7 +491,6 @@ time.sleep(30)
 """
 
 
-@pytest.mark.anyio
 async def test_stdio_transport_real_subprocess_large_frame_callbacks_and_close_guard() -> None:
     """StdioMCPTransport runs a real Python subprocess handling >64 KiB frames, callbacks, stderr capture, and close guards."""
     logs: list[dict[str, Any]] = []
@@ -554,7 +552,6 @@ async def test_stdio_transport_real_subprocess_large_frame_callbacks_and_close_g
         await client.transport.start()
 
 
-@pytest.mark.anyio
 async def test_stdio_transport_sigterm_to_sigkill_escalation_and_bare_string_rejection() -> None:
     """StdioMCPTransport rejects bare shell strings, supports list argv inference, and escalates SIGTERM to SIGKILL."""
     with pytest.raises(TypeError, match="explicit command sequence"):
@@ -570,12 +567,11 @@ async def test_stdio_transport_sigterm_to_sigkill_escalation_and_bare_string_rej
         timeout_s=5.0,
     )
     await transport.initialize()
-    with anyio.fail_after(3.0):
+    async with asyncio.timeout(3.0):
         await transport.aclose()
     assert transport.is_closed is True
 
 
-@pytest.mark.anyio
 async def test_streamable_http_unconfigured_server_request_returns_jsonrpc_error_and_get_sse_handles_request() -> None:
     """MCPStreamableHttpClient replies with JSON-RPC error when unconfigured and handles server requests on GET SSE."""
     server = MCPServer("http-err-reply")
@@ -597,8 +593,10 @@ async def test_streamable_http_unconfigured_server_request_returns_jsonrpc_error
             await unconfigured.call_tool("needs_sampling")
 
     posted_replies: list[dict[str, Any]] = []
-    reply_received = anyio.Event()
-    get_send, get_recv = anyio.create_memory_object_stream[bytes](8)
+    reply_received = asyncio.Event()
+    get_send: MemorySendStream[bytes]
+    get_recv: MemoryReceiveStream[bytes]
+    get_send, get_recv = create_memory_channel(8)
 
     async def _get_sse_transport(
         method: str,
@@ -649,7 +647,7 @@ async def test_streamable_http_unconfigured_server_request_returns_jsonrpc_error
         await get_send.send(
             b'data: {"jsonrpc":"2.0","id":"srv-get-9","method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"hi"}}],"maxTokens":16}}\n\n'
         )
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             await reply_received.wait()
         await get_send.aclose()
 
@@ -663,7 +661,6 @@ async def test_streamable_http_unconfigured_server_request_returns_jsonrpc_error
     await server.core.aclose()
 
 
-@pytest.mark.anyio
 async def test_streamable_http_client_full_methods_bidirectional_sse_and_get_listener() -> None:
     """MCPStreamableHttpClient supports full protocol methods, 2025-11-25 SSE server replies, and GET SSE listening."""
     server = _build_rich_server()
@@ -683,8 +680,8 @@ async def test_streamable_http_client_full_methods_bidirectional_sse_and_get_lis
     logs: list[dict[str, Any]] = []
     progress: list[dict[str, Any]] = []
     notifications: list[dict[str, Any]] = []
-    got_resource_update = anyio.Event()
-    got_broadcast_log = anyio.Event()
+    got_resource_update = asyncio.Event()
+    got_broadcast_log = asyncio.Event()
 
     async def _elicit(params: dict[str, Any]) -> dict[str, Any]:
         if params.get("mode") == "url":
@@ -750,7 +747,7 @@ async def test_streamable_http_client_full_methods_bidirectional_sse_and_get_lis
         await client.subscribe_resource("mem://guide")
         assert await server.core.notify_resource_updated("mem://guide") == 1
         assert await server.core.log("warning", "broadcast-alert", logger="ops") == 1
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             await got_resource_update.wait()
             await got_broadcast_log.wait()
         await client.unsubscribe_resource("mem://guide")
@@ -779,7 +776,7 @@ async def test_streamable_http_client_full_methods_bidirectional_sse_and_get_lis
                 elif frame.get("method") == "notifications/resources/updated":
                     return
 
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             await _consume_stateless_listen()
     assert [frame["method"] for frame in listen_frames] == [
         "notifications/subscriptions/acknowledged",
@@ -788,7 +785,6 @@ async def test_streamable_http_client_full_methods_bidirectional_sse_and_get_lis
     await server.core.aclose()
 
 
-@pytest.mark.anyio
 async def test_multi_server_transport_aggregation_namespacing_and_routing() -> None:
     """MultiServerMCPTransport aggregates tools, resources, templates, prompts, and completions across servers."""
     math_srv = MCPServer("math")
@@ -905,7 +901,7 @@ async def test_multi_server_transport_aggregation_namespacing_and_routing() -> N
                 elif frame.get("method") == "notifications/resources/updated":
                     return
 
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             await _consume_multi_listen()
         assert [evt["method"] for evt in multi_events] == [
             "notifications/subscriptions/acknowledged",
@@ -917,7 +913,6 @@ async def test_multi_server_transport_aggregation_namespacing_and_routing() -> N
     await docs_srv.core.aclose()
 
 
-@pytest.mark.anyio
 async def test_mcp_client_accepts_explicit_transport_instance_directly() -> None:
     """MCPClient uses an explicitly provided MCPTransport instance without wrapping."""
     server = _build_rich_server()
@@ -1024,7 +1019,6 @@ def test_multi_server_config_fails_closed(
         parse_mcp_servers_config(bad_config, allowed_hosts=allowed_hosts)
 
 
-@pytest.mark.anyio
 async def test_multi_server_allows_stdio_only_when_explicitly_opted_in() -> None:
     """MultiServerMCPTransport allows stdio servers from mcpServers config only when allow_stdio=True."""
     cfg = {

@@ -166,7 +166,6 @@ def test_map_mysql_exception_hierarchy_and_transience(
     assert isinstance(rust_mapped, expected_cls)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_dml_returns_statement_local_insert_id(
     mysql_server: MySQLWireTestServer, mode: Literal["sync", "async"]
@@ -340,7 +339,6 @@ def test_sync_mysql_arrow_cursor_stream_and_bulk_load(mysql_server: MySQLWireTes
         driver.close()
 
 
-@pytest.mark.anyio
 async def test_async_mysql_driver_lifecycle_pipeline_arrow_and_cancel(
     mysql_server: MySQLWireTestServer,
 ) -> None:
@@ -393,7 +391,6 @@ async def test_async_mysql_driver_lifecycle_pipeline_arrow_and_cancel(
         await driver.select("SELECT 1")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_mysql_missing_extension_raises_missing_dependency_error(
     monkeypatch: pytest.MonkeyPatch,
@@ -416,7 +413,6 @@ async def test_mysql_missing_extension_raises_missing_dependency_error(
         reset_dependency_cache("vertebra._mysql")
 
 
-@pytest.mark.anyio
 async def test_async_mysql_cancelled_error_not_swallowed() -> None:
     """Verify AsyncMySQLDriver propagates asyncio.CancelledError without wrapping into OperationalError."""
     client = MagicMock()
@@ -466,7 +462,6 @@ def test_dbapi_connection_routes_mysql_and_dialect_compilation(
     assert AsyncMySQLClient is not None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_drivers_rds_iam_wire_auth_and_close_isolation(mode: str) -> None:
     """Verify Sync and Async MySQL drivers authenticate with SigV4 RDS tokens and isolate close state."""
@@ -546,7 +541,6 @@ async def test_mysql_drivers_rds_iam_wire_auth_and_close_isolation(mode: str) ->
         srv.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_drivers_token_provider_refresh_and_auth_retry(mode: str) -> None:
     """Verify Sync and Async MySQL drivers rotate expiring IAM tokens and force-refresh once on 1045."""
@@ -698,7 +692,6 @@ async def test_mysql_drivers_token_provider_refresh_and_auth_retry(mode: str) ->
     assert all(matched for _, matched in auth_results)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("explicit_scope", "expected_scope"),
@@ -1087,7 +1080,6 @@ class _FakeMySQLAsyncProtocolDriver:
         return self._sync.execute_with_description(sql, parameters)
 
 
-@pytest.mark.anyio
 async def test_mysql_sync_and_async_engine_initialize_and_isolation() -> None:
     """Verify create_engine('mysql+vtb://...') and create_async_engine('mysql+vtb_async://...') lifecycle."""
     sync_driver = _FakeMySQLSyncProtocolDriver()
@@ -1146,7 +1138,6 @@ async def test_mysql_sync_and_async_engine_initialize_and_isolation() -> None:
         await async_engine.dispose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_driver_broker_lease_lifecycle(
     mysql_server: MySQLWireTestServer,
@@ -1247,7 +1238,6 @@ async def test_mysql_driver_broker_lease_lifecycle(
         assert len(drop_async_broker.release_calls) == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_driver_lease_across_auth_refresh(mode: str) -> None:
     """Verify broker lease is released and re-acquired around an authentication refresh retry."""
@@ -1457,7 +1447,6 @@ def test_mysql_driver_base_azure_token_provider_default_scope() -> None:
     assert async_drv.config.token_provider.scope == AZURE_MYSQL_SCOPE
 
 
-@pytest.mark.anyio
 async def test_mysql_driver_statement_cache_len_and_direct_client_calls() -> None:
     """Verify `statement_cache_len`, `cancel_query`, and `execute_script` call typed native client members directly."""
     empty_sync = SyncMySQLDriver()
@@ -1488,7 +1477,6 @@ async def test_mysql_driver_statement_cache_len_and_direct_client_calls() -> Non
     assert async_fake.events == ["cancel_query:66", "cancel", "execute_script:SELECT 1; SELECT 2"]
 
 
-@pytest.mark.anyio
 async def test_mysql_driver_close_releases_lease_then_closes_directly() -> None:
     """Verify `close()` invokes `release_lease()` then `close()` once each directly when a broker is attached."""
     sync_fake = _SyncDirectCallFakeMySQLClient()
@@ -1506,7 +1494,6 @@ async def test_mysql_driver_close_releases_lease_then_closes_directly() -> None:
     assert async_drv.closed is True
 
 
-@pytest.mark.anyio
 async def test_mysql_driver_cleanup_surfaces_normal_close_errors_and_preserves_primary_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

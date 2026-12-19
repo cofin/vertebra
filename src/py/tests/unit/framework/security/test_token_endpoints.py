@@ -271,7 +271,6 @@ _OUTCOME_CASES = {
 }
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["cookie", "bearer"])
 @pytest.mark.parametrize("case_id", list(_OUTCOME_CASES))
 async def test_refresh_endpoint_maps_every_failure(case_id: str, mode: str) -> None:
@@ -293,7 +292,6 @@ async def test_refresh_endpoint_maps_every_failure(case_id: str, mode: str) -> N
         assert response.get_headers("set-cookie") == []
 
 
-@pytest.mark.anyio
 async def test_refresh_endpoint_keeps_cookie_when_failing_token_came_from_body() -> None:
     """A failing body token never clears a valid refresh cookie from another family."""
     harness = _harness()
@@ -315,7 +313,6 @@ async def test_refresh_endpoint_keeps_cookie_when_failing_token_came_from_body()
     assert isinstance(await harness.service.refresh_pair(cookie_pair.refresh_token), TokenPair)
 
 
-@pytest.mark.anyio
 async def test_logout_endpoint_returns_503_without_cookies_when_revocation_store_fails() -> None:
     """A failing access-token revocation write answers 503 and leaves the browser cookies in place."""
     harness = _harness(revocation_store=_RevokeFailingStore())
@@ -338,7 +335,6 @@ async def test_logout_endpoint_returns_503_without_cookies_when_revocation_store
     assert response.get_headers("set-cookie") == []
 
 
-@pytest.mark.anyio
 async def test_logout_endpoint_ignores_refresh_token_of_another_subject() -> None:
     """Logging out with A's access token and B's refresh token revokes A's access token and leaves B's family active."""
     harness = _harness()

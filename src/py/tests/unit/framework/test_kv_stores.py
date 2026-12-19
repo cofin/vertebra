@@ -1,5 +1,6 @@
 """Unit tests for KeyValueStoreProtocol, ExpirableStoreProtocol, SQLSpecStore, and SQLAlchemyStore."""
 
+import asyncio
 import importlib.metadata
 import inspect
 import subprocess
@@ -9,7 +10,6 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-import anyio
 import pytest
 from sqlalchemy import MetaData, create_engine, select
 from sqlalchemy.dialects import registry as sa_dialect_registry
@@ -237,7 +237,7 @@ async def _exercise_expirable_store(store: ExpirableStoreProtocol) -> None:
 
     await store.set("short-lived", b"gone-soon", expires_in=timedelta(milliseconds=40))
     await store.set("also-short-lived", b"stale", expires_in=timedelta(milliseconds=25))
-    await anyio.sleep(0.08)
+    await asyncio.sleep(0.08)
 
     assert await store.get("short-lived") is None
     assert await store.exists("short-lived") is False
@@ -286,7 +286,6 @@ def test_store_protocols_and_lazy_exports() -> None:
     assert ExtSQLAlchemyStore is SQLAlchemyStore
 
 
-@pytest.mark.anyio
 async def test_namespaced_store_full_protocol_and_scoped_delete_all() -> None:
     """NamespacedStore wraps any KeyValueStoreProtocol and scopes delete_all on BaseKeyValueStore."""
     base = MemoryStore()
@@ -321,7 +320,6 @@ async def test_namespaced_store_full_protocol_and_scoped_delete_all() -> None:
     assert custom.closed == 1
 
 
-@pytest.mark.anyio
 async def test_stores_plugin_registers_protocol_and_custom_stores_in_di() -> None:
     """StoresPlugin accepts any KeyValueStoreProtocol, wires DI, and invokes aclose on shutdown."""
     custom = _CustomExpirableStore()
@@ -342,7 +340,6 @@ async def test_stores_plugin_registers_protocol_and_custom_stores_in_di() -> Non
     assert secondary.closed == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "config_factory",
     [
@@ -382,7 +379,6 @@ async def test_sqlspec_store_sqlite_end_to_end(config_factory: Callable[[], Any]
             await close_result
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     (
         "config_kwargs",
@@ -526,7 +522,6 @@ def test_sqlspec_store_rejects_unsafe_table_names(bad_name: str) -> None:
         SQLSpecStore(cfg, table_name=bad_name)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "bad_duration",
     [
@@ -585,7 +580,7 @@ class _BlockOptional(MetaPathFinder):
 
 sys.meta_path.insert(0, _BlockOptional())
 
-import anyio
+from vertebra.utils.concurrency import run_async
 from sqlalchemy import create_engine
 from sqlalchemy.pool import StaticPool
 from sqlspec.adapters.sqlite import SqliteConfig
@@ -609,7 +604,7 @@ async def run():
     await s2.aclose()
     eng.dispose()
 
-anyio.run(run)
+run_async(run())
 assert "litestar" not in sys.modules
 assert "advanced_alchemy" not in sys.modules
 """
@@ -734,7 +729,6 @@ async def _run_sa_sync_sessionmaker() -> None:
         engine.dispose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "runner",
     [
@@ -805,7 +799,6 @@ def test_sqlalchemy_store_metadata_alembic_and_dialect_upserts() -> None:
         engine.dispose()
 
 
-@pytest.mark.anyio
 async def test_sqlalchemy_store_portable_upsert_fallback() -> None:
     """Portable UPDATE-then-INSERT fallback inserts and updates rows when dialect has no native upsert."""
     engine = create_engine(
@@ -824,7 +817,6 @@ async def test_sqlalchemy_store_portable_upsert_fallback() -> None:
         engine.dispose()
 
 
-@pytest.mark.anyio
 async def test_sqlalchemy_store_fallback_upsert_savepoint_rollback_sync() -> None:
     """Sync fallback upsert isolates IntegrityError inside a savepoint so outer Session stays healthy."""
     engine = create_engine(
@@ -848,7 +840,6 @@ async def test_sqlalchemy_store_fallback_upsert_savepoint_rollback_sync() -> Non
         engine.dispose()
 
 
-@pytest.mark.anyio
 async def test_sqlalchemy_store_fallback_upsert_savepoint_rollback_async() -> None:
     """Async fallback upsert isolates IntegrityError inside a savepoint so outer AsyncSession stays healthy."""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")

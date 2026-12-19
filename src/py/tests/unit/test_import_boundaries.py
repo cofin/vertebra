@@ -251,6 +251,16 @@ def test_valkey_queue_backend_does_not_import_redis() -> None:
     assert _find_forbidden_imports(source_path, ("vertebra.framework.queues.backends.redis", "redis")) == []
 
 
+def test_vertebra_runtime_does_not_import_anyio() -> None:
+    """No module under src/py/vertebra imports anyio; concurrency runs natively on asyncio."""
+    py_files = sorted(_VERTEBRA_ROOT.rglob("*.py"))
+    assert py_files, f"Expected runtime modules under {_VERTEBRA_ROOT}"
+    violations: list[str] = []
+    for py_path in py_files:
+        violations.extend(_find_forbidden_imports(py_path, ("anyio",)))
+    assert violations == []
+
+
 def test_underscore_modules_private_to_directory() -> None:
     """Single-underscore modules and packages remain private to their containing directory or package scope."""
     py_files = sorted(_VERTEBRA_ROOT.rglob("*.py"))

@@ -68,7 +68,6 @@ def test_extract_last_event_id_from_asgi_scope() -> None:
     assert extract_last_event_id(scope) == "evt-77"
 
 
-@pytest.mark.anyio
 async def test_sse_response_emits_asgi_extension_and_fallback_body_frames() -> None:
     """Verify SseResponse emits http.response.sse when supported and http.response.body otherwise."""
 
@@ -133,7 +132,6 @@ async def test_sse_response_emits_asgi_extension_and_fallback_body_frames() -> N
     assert sent_body[3] == {"type": "http.response.body", "body": b"", "more_body": False}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("stream_kind", ["sync", "async"])
 @pytest.mark.parametrize("scenario", ["multi_chunk", "empty", "mid_stream_error", "disconnect"])
 async def test_native_dispatch_tuple_streaming_modes(stream_kind: str, scenario: str) -> None:
@@ -346,7 +344,6 @@ def test_stopped_inline_loop_and_suspended_native_async_stream_complete_fully() 
         pool.stop()
 
 
-@pytest.mark.anyio
 async def test_native_special_returns_support_storage_response_and_body_iterator() -> None:
     """Verify StreamingStorageResponse (sync + async) and .body_iterator stream objects dispatch cleanly."""
     init_transport()

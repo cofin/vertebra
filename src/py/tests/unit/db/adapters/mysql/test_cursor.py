@@ -187,7 +187,6 @@ def test_sync_cursor_matrix_and_fetch_controls(mysql_server: MySQLWireTestServer
         client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cursor_lazy_begin_and_lease_lifecycle(
     mode: Literal["sync", "async"],
@@ -269,7 +268,6 @@ async def test_cursor_lazy_begin_and_lease_lifecycle(
     assert drop_calls == [1]
 
 
-@pytest.mark.anyio
 async def test_async_cursor_matrix_and_fetch_controls(mysql_server: MySQLWireTestServer) -> None:
     """Verify AsyncMySQLCursor select, DML, positional/named binds, executemany, errors, and fetch APIs."""
     client = AsyncMySQLClient(mysql_server.dsn)
@@ -397,7 +395,6 @@ async def test_async_cursor_matrix_and_fetch_controls(mysql_server: MySQLWireTes
         await client.close()
 
 
-@pytest.mark.anyio
 async def test_async_cursor_fetch_returns_completed_awaitable(mysql_server: MySQLWireTestServer) -> None:
     """Verify AsyncMySQLCursor.fetchall returns an immediately completed awaitable."""
     client = AsyncMySQLClient(mysql_server.dsn)
@@ -442,7 +439,6 @@ def test_async_cursor_ready_methods_complete_without_loop(
         asyncio.run(_close_client())
 
 
-@pytest.mark.anyio
 async def test_async_cursor_state_errors_raise_at_call(mysql_server: MySQLWireTestServer) -> None:
     """Verify AsyncMySQLCursor state errors raise immediately at the call site without awaiting."""
     client = AsyncMySQLClient(mysql_server.dsn)
@@ -461,7 +457,6 @@ async def test_async_cursor_state_errors_raise_at_call(mysql_server: MySQLWireTe
         await client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("raise_exc", [False, True])
 async def test_async_cursor_context_manager_closes_and_propagates(
     mysql_server: MySQLWireTestServer,
@@ -491,7 +486,6 @@ async def test_async_cursor_context_manager_closes_and_propagates(
         await client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("params", [(), [], {}])
 async def test_async_cursor_empty_container_matches_no_parameters(
     mysql_server: MySQLWireTestServer,
@@ -512,7 +506,6 @@ class _MySQLSchemaRow(msgspec.Struct, frozen=True):
     b: str = ""
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_driver_native_cursor_query_matrix(
     mysql_server: MySQLWireTestServer,

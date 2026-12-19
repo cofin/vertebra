@@ -1151,7 +1151,6 @@ def test_strip_mount_prefix_parameterized_and_cumulative_root_path(path: str, ex
     assert stripped_req.state["root_path"] == "/tenants/42"
 
 
-@pytest.mark.anyio
 async def test_compile_flattened_mount_spec_ancestor_middleware_and_sync_to_thread() -> None:
     """Flattened mount specs preserve ancestor middleware header mutation, sync_to_thread leaves, and parameterized mounts."""
     caller_thread_id = threading.get_ident()
@@ -1220,7 +1219,6 @@ async def test_compile_flattened_mount_spec_ancestor_middleware_and_sync_to_thre
     assert seen_threads and seen_threads[0] != caller_thread_id
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("with_root_pipeline", [False, True], ids=["no-root-pipeline", "with-root-pipeline"])
 async def test_compile_flattened_mount_spec_streams_with_and_without_root_pipeline(
     with_root_pipeline: bool,
@@ -1302,7 +1300,6 @@ async def test_compile_flattened_mount_spec_streams_with_and_without_root_pipeli
         assert collected == [b"one", b"two", b"three"]
 
 
-@pytest.mark.anyio
 async def test_compile_flattened_mount_spec_ancestor_exception_clears_worker_mw_contextvars() -> None:
     """When ancestor middleware raises, ``_WORKER_MW_SPECIAL`` and ``_WORKER_MW_BG_TASKS`` are cleared before exception handling."""
 
@@ -1384,7 +1381,6 @@ def test_data_tuple_does_not_override_route_status(data: tuple[Any, ...]) -> Non
     assert responses._direct_submit_status(data, 201) == 201
 
 
-@pytest.mark.anyio
 async def test_middleware_awaits_mapping_subclasses_and_skips_plain_containers(monkeypatch: pytest.MonkeyPatch) -> None:
     from vertebra.server.dispatch import handlers as _handler_spec
 

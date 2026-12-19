@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any, Final
 from urllib.parse import parse_qs, parse_qsl
 
-import anyio
 import msgspec
 
 from vertebra.utils.module_loader import import_optional
@@ -344,7 +343,7 @@ async def _serve_static(
         target_file = gz_sidecar
         extra_headers.extend([(b"content-encoding", b"gzip"), (b"vary", b"Accept-Encoding")])
 
-    payload = await anyio.to_thread.run_sync(target_file.read_bytes)
+    payload = await asyncio.to_thread(target_file.read_bytes)
 
     await _send_response(
         send,

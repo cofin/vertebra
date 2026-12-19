@@ -1,9 +1,9 @@
 """Unit tests for the event-driven graph workflow scheduler, replay, retries, and interrupts."""
 
+import asyncio
 import contextlib
 from typing import Any
 
-import anyio
 import pytest
 
 from vertebra.agent.telemetry import AgentTelemetryRecorder
@@ -69,7 +69,6 @@ def _ctx_from_checkpoint(checkpoint: WorkflowCheckpoint) -> WorkflowContext:
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("selected_route", "expected_ran", "expected_skipped", "expected_join_output"),
     [
@@ -91,8 +90,8 @@ async def test_scheduler_diamond_skip_and_unblocked_sibling(
 ) -> None:
     """Fast branch and diamond JoinNode complete without waiting on an unrelated blocked sibling."""
     events: list[str] = []
-    release_slow = anyio.Event()
-    join_done = anyio.Event()
+    release_slow = asyncio.Event()
+    join_done = asyncio.Event()
 
     @node
     async def start(ctx: WorkflowContext) -> str:
@@ -163,7 +162,6 @@ async def test_scheduler_diamond_skip_and_unblocked_sibling(
     assert commits[-1][0] == "completed"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("trigger_all_unreachable", "expected_status", "expected_join_ran"),
     [
@@ -179,7 +177,7 @@ async def test_scheduler_join_any_semantics(
 ) -> None:
     """JoinNode(mode='any') fires once on first arrival or skips when all incoming edges are unreachable."""
     join_calls = 0
-    release_branch_b = anyio.Event()
+    release_branch_b = asyncio.Event()
 
     @node
     async def gate(ctx: WorkflowContext) -> RouteResult:
@@ -235,7 +233,6 @@ async def test_scheduler_join_any_semantics(
         assert "sink" in ctx.skipped_nodes
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("max_node_visits", "expected_status", "expected_join_history"),
     [
@@ -320,7 +317,6 @@ async def test_scheduler_routed_loop_arrival_reset_and_visit_cap(
         assert "max_node_visits" in ctx.node_errors["loop_head"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("input_payload", "max_parallel_workers", "engine_limit", "expected_output", "expected_peak"),
     [
@@ -347,7 +343,7 @@ async def test_scheduler_parallel_worker_bounds_and_order(
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
-        await anyio.sleep(0.01 if isinstance(item, int) else 0.0)
+        await asyncio.sleep(0.01 if isinstance(item, int) else 0.0)
         active -= 1
         if isinstance(item, int):
             return item * 2
@@ -366,7 +362,6 @@ async def test_scheduler_parallel_worker_bounds_and_order(
     assert peak <= expected_peak
 
 
-@pytest.mark.anyio
 async def test_scheduler_dynamic_run_node_guards_and_duplicate_id_rejection() -> None:
     """ctx.run_node rejects inactive calls, rerun_on_resume=False parents, and duplicate run_ids."""
     outside_ctx = WorkflowContext("outside", "wf")
@@ -403,7 +398,6 @@ async def test_scheduler_dynamic_run_node_guards_and_duplicate_id_rejection() ->
     assert "Duplicate ctx.run_node run_id" in ctx2.node_errors["duplicate_id_parent"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("use_as_output", "use_sub_branch", "expected_parent_output", "expected_state_leaked"),
     [
@@ -475,7 +469,6 @@ async def test_scheduler_dynamic_run_node_replay_and_pause_resume(
     assert ("child1_wrote" in resumed_ctx.state) is expected_state_leaked
 
 
-@pytest.mark.anyio
 async def test_scheduler_dynamic_run_node_recorded_failure_and_visit_cap() -> None:
     """Recorded dynamic failures re-raise as RuntimeError on replay and dynamic loops respect max_node_visits."""
     target_calls = 0
@@ -542,7 +535,6 @@ async def test_scheduler_dynamic_run_node_recorded_failure_and_visit_cap() -> No
     assert "max_node_visits" in cap_ctx.node_errors["visit_hog"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("retry_cfg", "fail_count", "expected_status", "expected_attempts"),
     [
@@ -583,7 +575,7 @@ async def test_scheduler_retries_and_sibling_isolation(
     @node
     async def healthy_sibling(ctx: WorkflowContext) -> str:
         nonlocal sibling_finished
-        await anyio.sleep(0.01)
+        await asyncio.sleep(0.01)
         sibling_finished = True
         return "sibling_ok"
 
@@ -601,7 +593,6 @@ async def test_scheduler_retries_and_sibling_isolation(
     assert ctx.status == expected_status
 
 
-@pytest.mark.anyio
 async def test_scheduler_per_node_timeout_enforced_per_attempt() -> None:
     """node.timeout_seconds times out slow attempts and can recover on a faster retry attempt."""
     attempts = 0
@@ -614,7 +605,7 @@ async def test_scheduler_per_node_timeout_enforced_per_attempt() -> None:
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            await anyio.sleep(0.2)
+            await asyncio.sleep(0.2)
         return "fast_retry_ok"
 
     wf = Workflow("timeout_retry", nodes=(timed_step,))
@@ -630,7 +621,6 @@ async def test_scheduler_per_node_timeout_enforced_per_attempt() -> None:
     assert ctx.node_outputs["timed_step"] == "fast_retry_ok"
 
 
-@pytest.mark.anyio
 async def test_scheduler_capacity_one_nested_workflow_and_dynamic_child() -> None:
     """Nested Workflow and dynamic ctx.run_node execute without deadlock at capacity=1 and bubble RequestInput."""
 
@@ -727,10 +717,9 @@ async def test_scheduler_capacity_one_nested_workflow_and_dynamic_child() -> Non
     assert resumed_top.node_outputs["after_nested"] == "after:done_b:go_b"
 
 
-@pytest.mark.anyio
 async def test_scheduler_tick_isolation_graph_order_and_bool_int_routes() -> None:
     """Simultaneous tick completions apply state in graph order, coalesce commit, and keep bool != int."""
-    gate = anyio.Event()
+    gate = asyncio.Event()
 
     @node
     async def first_in_graph(ctx: WorkflowContext) -> str:
@@ -787,7 +776,6 @@ async def test_scheduler_tick_isolation_graph_order_and_bool_int_routes() -> Non
     assert len(commit_batches) <= 3
 
 
-@pytest.mark.anyio
 async def test_scheduler_parallel_worker_pause_and_resume_preserves_finished_items() -> None:
     """Paused parallel_worker skips already-finished items on resume and preserves order."""
     calls: dict[str, int] = {"a": 0, "b": 0, "c": 0}
@@ -825,7 +813,6 @@ async def test_scheduler_parallel_worker_pause_and_resume_preserves_finished_ite
     assert resumed.state["done_c"] is True
 
 
-@pytest.mark.anyio
 async def test_scheduler_plain_output_start_backedge_and_telemetry_spans() -> None:
     """Plain outputs route only to unconditional edges, start nodes ignore back-edges, and spans record."""
     exporter = SpanExporter()
@@ -913,7 +900,6 @@ def test_validate_json_schema_handles_cyclic_refs_and_depth(mode: str) -> None:
         validate_json_schema(deep, linked_schema)
 
 
-@pytest.mark.anyio
 async def test_scheduler_enforces_nested_max_concurrency_and_propagates_parallel_worker_errors() -> None:
     """Nested Workflow.max_concurrency caps concurrency and parallel worker exceptions precede sibling interrupts."""
     active = 0
@@ -924,7 +910,7 @@ async def test_scheduler_enforces_nested_max_concurrency_and_propagates_parallel
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
-        await anyio.sleep(0.02)
+        await asyncio.sleep(0.02)
         active -= 1
         return 1
 
@@ -933,7 +919,7 @@ async def test_scheduler_enforces_nested_max_concurrency_and_propagates_parallel
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
-        await anyio.sleep(0.02)
+        await asyncio.sleep(0.02)
         active -= 1
         return 2
 

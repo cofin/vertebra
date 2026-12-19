@@ -5,7 +5,6 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-import anyio
 import pytest
 
 from vertebra.agent.core.context import AgentContext, CallerIdentity, bind_agent_context, reset_agent_context
@@ -27,6 +26,7 @@ from vertebra.agent.mcp.mrtr import (
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.sessions import MCPSessionStore
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
+from vertebra.utils.concurrency import TaskGroup
 
 _METHOD = "tools/call"
 _PARAMS = {"name": "stock", "arguments": {"item": "A", "quantity": 2}}
@@ -202,7 +202,6 @@ class _NoGetdelRedisClient:
         return self.data.pop(key, None)
 
 
-@pytest.mark.anyio
 async def test_redis_mrtr_store_getdel_lua_fallback_and_namespace_isolation() -> None:
     """RedisMRTRStore supports atomic GETDEL, Lua fallback, expiry, and namespace-isolated MRTRManager."""
     now = 1000.0
@@ -283,7 +282,6 @@ async def test_redis_mrtr_store_getdel_lua_fallback_and_namespace_isolation() ->
     assert no_getdel.used_eval is True
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("store_kind", ["sync", "async"])
 async def test_cache_mrtr_store_works_with_sync_and_async_cache_stores(store_kind: str) -> None:
     """CacheMRTRStore enforces one-time atomic redemption across SyncCacheStore and AsyncCacheStore."""
@@ -359,7 +357,6 @@ def test_confirm_tool_call_validation_and_capability_checks() -> None:
         reset_agent_context(tok)
 
 
-@pytest.mark.anyio
 async def test_mrtr_compare_hash_digest_utf8_and_async_sync_store_roundtrip() -> None:
     """_compare_hash_digest compares UTF-8 bytes safely and MRTRManager aissue/aconsume work on sync stores."""
     assert _compare_hash_digest("caf\u00e9", "caf\u00e9") is True
@@ -374,7 +371,6 @@ async def test_mrtr_compare_hash_digest_utf8_and_async_sync_store_roundtrip() ->
     assert consumed.state == {"step": 2}
 
 
-@pytest.mark.anyio
 async def test_cache_mrtr_store_layered_l1_l2_concurrent_single_use_and_prefix(tmp_path: Path) -> None:
     """Layered L1+L2 AsyncCacheStore supports atomic single-use claims across instances without prefix duplication."""
     l2_url = f"file://{tmp_path}"
@@ -415,7 +411,7 @@ async def test_cache_mrtr_store_layered_l1_l2_concurrent_single_use_and_prefix(t
             except JSONRPCException:
                 outcomes.append(None)
 
-        async with anyio.create_task_group() as tg:
+        async with TaskGroup() as tg:
             tg.start_soon(try_consume, manager_a)
             tg.start_soon(try_consume, manager_b)
 
@@ -433,7 +429,6 @@ async def test_cache_mrtr_store_layered_l1_l2_concurrent_single_use_and_prefix(t
         await default_prefix_backend.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("custom_session_store", [False, True])
 async def test_mcp_core_auto_wires_shared_mrtr_continuation_from_cache_url(
     tmp_path: Path,
@@ -507,7 +502,6 @@ async def test_mcp_core_auto_wires_shared_mrtr_continuation_from_cache_url(
         assert core_b._owned_continuation_cache is None
 
 
-@pytest.mark.anyio
 async def test_mcp_config_continuation_signing_key_validation_and_warning_fallback(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,

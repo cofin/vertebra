@@ -28,7 +28,6 @@ from vertebra.db.driver.capabilities import (
 )
 
 
-@pytest.mark.anyio
 async def test_oracle_notification_and_listener_exports_validation_and_fail_loud_worker() -> None:
     """Verify OracleNotification attributes, AQ validation, and fail-loud AsyncOracleListener connect error."""
     notification = _oracle.OracleNotification(
@@ -92,7 +91,6 @@ async def test_oracle_notification_and_listener_exports_validation_and_fail_loud
         await client.close()
 
 
-@pytest.mark.anyio
 async def test_enqueue_propagates_worker_connection_errors() -> None:
     client = _oracle.AsyncOracleClient(
         host="127.0.0.1", port=_reserve_closed_local_port(), user="app", password="secret", connect_timeout=0.5
@@ -143,7 +141,6 @@ def test_validate_oracle_channel_name_rejects_invalid_identifiers(
     assert exc_info.value.sqlstate == "42602"
 
 
-@pytest.mark.anyio
 async def test_oracle_notification_source_protocol_publish_subscribe_listen_and_change_feed() -> None:
     """Verify notification source protocol compliance, publish/subscribe/listen, and ChangeFeed envelopes."""
     async_stub = _StubAsyncOracleClient()
@@ -191,7 +188,6 @@ async def test_oracle_notification_source_protocol_publish_subscribe_listen_and_
         assert len(feed.replay_since(0)) == 1
 
 
-@pytest.mark.anyio
 async def test_oracle_notification_source_reconnect_backoff_and_cancellation_cleanup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

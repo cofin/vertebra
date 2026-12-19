@@ -1075,7 +1075,6 @@ def test_adapter_exception_mapping(engine: str) -> None:
             )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("engine", ["postgres", "oracle", "sqlite", "duckdb", "bigquery", "spanner"])
 @pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 async def test_adapter_connection_and_spanner_session_strict_cleanup_never_swallows_errors(

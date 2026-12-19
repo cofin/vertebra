@@ -33,7 +33,6 @@ from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("answer_shape", ["list", "dict"])
 async def test_openai_decisions_wire_contract_and_decoding(answer_shape: str) -> None:
     """OpenAIDecisionsClassifier encodes predicate/choice/score, forces BinaryAnswer.confidence=None, and decodes refusals and usage."""
@@ -184,7 +183,6 @@ async def test_openai_decisions_wire_contract_and_decoding(answer_shape: str) ->
     assert response.answers["blocked"] == RefusalAnswer(reason="policy_violation", code="safety")
 
 
-@pytest.mark.anyio
 async def test_openai_decisions_sequence_input_and_rejects_binary_parts() -> None:
     """OpenAIDecisionsClassifier accepts text ClassifierInputPart and rejects bytes/uri parts."""
     received_inputs: list[Any] = []
@@ -229,7 +227,6 @@ async def test_openai_decisions_sequence_input_and_rejects_binary_parts() -> Non
     assert received_inputs == [["first", "second", {"meta": True}]]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "questions",
     [
@@ -262,7 +259,6 @@ async def test_openai_decisions_enforces_question_and_level_limits(questions: di
     assert calls == 0
 
 
-@pytest.mark.anyio
 async def test_openai_decisions_scopes_ambient_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ambient OPENAI_API_KEY is read only on default base_url and never leaked to custom endpoints."""
     monkeypatch.setenv("OPENAI_API_KEY", "test-token-placeholder")
@@ -297,7 +293,6 @@ async def test_openai_decisions_scopes_ambient_api_key(monkeypatch: pytest.Monke
     assert observed_auth == [None]
 
 
-@pytest.mark.anyio
 async def test_typesafe_decisions_wire_contract_and_ambient_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """TypesafeDecisionsClassifier targets /v1/systemone with jev-latest, state/noul/choice/score, and scoped ambient key."""
     monkeypatch.setenv("TYPESAFE_API_KEY", "test-token-placeholder")
@@ -424,7 +419,6 @@ async def test_typesafe_decisions_wire_contract_and_ambient_key(monkeypatch: pyt
     assert response.answers["safety"] == RefusalAnswer(reason="blocked", code="content_policy")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("vendor", ["openai", "typesafe"])
 @pytest.mark.parametrize("status_code", [429, 500, 503, 529])
 async def test_vendor_classifiers_retry_transient_http_statuses(vendor: str, status_code: int) -> None:
@@ -476,7 +470,6 @@ async def test_vendor_classifiers_retry_transient_http_statuses(vendor: str, sta
     assert response.answers["q"] == BinaryAnswer(probability=0.75, confidence=None)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("vendor", ["openai", "typesafe"])
 @pytest.mark.parametrize("status_code", [302, 400])
 async def test_vendor_classifiers_reject_redirects_and_non_2xx_errors(vendor: str, status_code: int) -> None:
@@ -518,7 +511,6 @@ async def test_vendor_classifiers_reject_redirects_and_non_2xx_errors(vendor: st
         assert exc_info.value.code == "invalid_input"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("vendor", ["openai", "typesafe"])
 async def test_vendor_classifiers_aclose_respects_client_ownership(vendor: str) -> None:
     """aclose closes internally created clients and leaves caller-supplied clients open."""

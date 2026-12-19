@@ -5,9 +5,7 @@ import contextlib
 import threading
 from typing import Any, cast
 
-import anyio
 import pytest
-from anyio.streams.memory import MemoryObjectSendStream
 
 from tests.unit.agent.core._sse_doubles import _drain, _run_threads, _take
 from vertebra.agent.core.sse import (
@@ -22,6 +20,7 @@ from vertebra.agent.core.sse import (
     SseSubscription,
     StreamLimitExceededError,
 )
+from vertebra.utils.concurrency import MemorySendStream, WouldBlock
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
@@ -48,7 +47,7 @@ def test_sse_replay_buffer_and_stream_broker_resumption() -> None:
     while True:
         try:
             replayed.append(recv_resumed.receive_nowait())
-        except anyio.WouldBlock:
+        except WouldBlock:
             break
 
     assert len(replayed) == 3
@@ -125,7 +124,7 @@ def _drain_queue(recv_stream: Any) -> list[SseFrame]:
     while True:
         try:
             frames.append(recv_stream.receive_nowait())
-        except anyio.WouldBlock:
+        except WouldBlock:
             return frames
 
 
@@ -208,7 +207,6 @@ def test_sse_replay_is_a_list() -> None:
         assert snapshot.gap is False
 
 
-@pytest.mark.anyio
 async def test_sse_follow_delivers_every_frame_to_a_slow_subscriber() -> None:
     """A follower that reads nothing while 1000 frames are published still receives all of them."""
     broker = SseStreamBroker(replay_capacity=1024)
@@ -228,7 +226,6 @@ async def test_sse_follow_delivers_every_frame_to_a_slow_subscriber() -> None:
     assert broker.publish("s", SseFrame(id="1001", data=b"x")) is False
 
 
-@pytest.mark.anyio
 async def test_sse_follow_resumes_after_cursor_without_slot_limit() -> None:
     """Resuming from the first of 499 retained frames yields the other 498 in order."""
     broker = SseStreamBroker(replay_capacity=1024)
@@ -240,7 +237,6 @@ async def test_sse_follow_resumes_after_cursor_without_slot_limit() -> None:
     assert [f.id for f in frames] == [str(n) for n in range(1, 499)]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("cursor", ["never-published", "1", ""], ids=["unknown", "evicted", "start-after-eviction"])
 async def test_sse_follow_raises_gap_for_unknown_and_evicted_cursor(cursor: str) -> None:
     """A cursor the retained window cannot honor raises a typed gap error and closes the subscription."""
@@ -259,7 +255,6 @@ async def test_sse_follow_raises_gap_for_unknown_and_evicted_cursor(cursor: str)
     await subscription.aclose()
 
 
-@pytest.mark.anyio
 async def test_sse_follow_raises_gap_when_subscriber_falls_behind() -> None:
     """A follower overtaken by eviction gets the gap error instead of a silent skip."""
     broker = SseStreamBroker(replay_capacity=4)
@@ -276,7 +271,6 @@ async def test_sse_follow_raises_gap_when_subscriber_falls_behind() -> None:
     assert broker.active_stream_ids() == ()
 
 
-@pytest.mark.anyio
 async def test_sse_follow_live_only_when_cursor_is_none() -> None:
     """Without a cursor a follower starts at the log head, and ``""`` starts at the oldest retained frame."""
     broker = SseStreamBroker(replay_capacity=16)
@@ -300,7 +294,6 @@ async def test_sse_follow_live_only_when_cursor_is_none() -> None:
     assert broker.active_stream_ids() == ()
 
 
-@pytest.mark.anyio
 async def test_sse_follow_ends_after_disconnect_and_close_session() -> None:
     """``disconnect`` lets a follower drain its unread frames, and ``close_session`` stops it at once."""
     broker = SseStreamBroker(replay_capacity=16)
@@ -332,7 +325,6 @@ async def test_sse_follow_ends_after_disconnect_and_close_session() -> None:
     assert broker.replay_after("s", "") == []
 
 
-@pytest.mark.anyio
 async def test_sse_open_stream_emits_resync_then_continues() -> None:
     """A byte stream whose cursor was evicted sends one resync frame and continues from the oldest frame."""
     broker = SseStreamBroker(replay_capacity=4)
@@ -357,7 +349,6 @@ async def test_sse_open_stream_emits_resync_then_continues() -> None:
     assert broker.owner_stream_count() == 0
 
 
-@pytest.mark.anyio
 async def test_sse_open_stream_exposes_cursor_attributes() -> None:
     """A byte stream reports its session, owner, and opening cursor and releases its owner slot once."""
     broker = SseStreamBroker(replay_capacity=8)
@@ -384,7 +375,6 @@ async def test_sse_open_stream_exposes_cursor_attributes() -> None:
     assert broker.active_stream_ids() == ()
 
 
-@pytest.mark.anyio
 async def test_sse_follow_receives_frames_published_from_another_thread(monkeypatch: pytest.MonkeyPatch) -> None:
     """Frames published on a plain thread arrive in order, and the follower's wake runs on its own loop."""
     broker = SseStreamBroker(replay_capacity=1024)
@@ -417,7 +407,6 @@ async def test_sse_follow_receives_frames_published_from_another_thread(monkeypa
     assert set(set_threads) == {loop_thread}
 
 
-@pytest.mark.anyio
 async def test_sse_follow_receives_frames_published_from_another_loop() -> None:
     """A publisher running on a second event loop thread reaches a follower on the test loop."""
     broker = SseStreamBroker(replay_capacity=1024)
@@ -448,18 +437,17 @@ async def test_sse_follow_receives_frames_published_from_another_loop() -> None:
     assert [f.id for f in frames] == [str(n) for n in range(300)]
 
 
-@pytest.mark.anyio
 async def test_sse_queue_subscriber_delivery_runs_on_owner_loop(monkeypatch: pytest.MonkeyPatch) -> None:
     """Queue frames published from a thread are enqueued on the subscriber's loop, never on the publisher thread."""
     broker = SseStreamBroker(replay_capacity=64)
     send_threads: list[int] = []
-    original_send = MemoryObjectSendStream.send_nowait
+    original_send = MemorySendStream.send_nowait
 
-    def recording_send(stream: MemoryObjectSendStream[SseFrame], item: SseFrame) -> None:
+    def recording_send(stream: MemorySendStream[SseFrame], item: SseFrame) -> None:
         send_threads.append(threading.get_ident())
         original_send(stream, item)
 
-    monkeypatch.setattr(MemoryObjectSendStream, "send_nowait", recording_send)
+    monkeypatch.setattr(MemorySendStream, "send_nowait", recording_send)
     publisher_threads: list[int] = []
 
     def publish_all() -> None:
@@ -575,7 +563,6 @@ def test_sse_event_id_sequence_rejects_invalid_prefix(prefix: str) -> None:
         SseEventIdSequence(prefix)
 
 
-@pytest.mark.anyio
 async def test_sse_broker_open_stream_replay_keepalive_limits_and_cleanup() -> None:
     """SseStreamBroker.open_stream replays missed frames, emits keepalives, enforces owner limits, and cleans up."""
     broker = SseStreamBroker(replay_capacity=16)
@@ -643,7 +630,6 @@ def _attach_stream(broker: SseStreamBroker, *args: Any, **kwargs: Any) -> SseAtt
     return stream
 
 
-@pytest.mark.anyio
 async def test_attach_yields_prelude_replay_then_live() -> None:
     """``attach`` sends the prelude, the retained replay, then live frames."""
     broker = SseStreamBroker()
@@ -655,7 +641,6 @@ async def test_attach_yields_prelude_replay_then_live() -> None:
     await stream.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("replay", "cursor"), [("cursor", "evicted"), ("cursor", "1"), ("retained", "")])
 async def test_attach_outside_window_yields_exceeded_frame_and_stops(replay: Any, cursor: str) -> None:
     """A cursor or retained start outside the window yields the exceeded frame and ends."""
@@ -667,7 +652,6 @@ async def test_attach_outside_window_yields_exceeded_frame_and_stops(replay: Any
     assert await _drain(stream) == [exceeded.encode()]
 
 
-@pytest.mark.anyio
 async def test_attach_envelope_wraps_each_event() -> None:
     """The envelope wraps replayed and live data; the prelude passes through unchanged."""
     broker = SseStreamBroker()
@@ -682,7 +666,6 @@ async def test_attach_envelope_wraps_each_event() -> None:
     await stream.aclose()
 
 
-@pytest.mark.anyio
 async def test_terminal_publish_ends_stream_and_keeps_replay() -> None:
     """A terminal frame ends live readers; a later attach replays it and ends; a cursor at it ends at once."""
     broker = SseStreamBroker()
@@ -697,7 +680,6 @@ async def test_terminal_publish_ends_stream_and_keeps_replay() -> None:
     assert await _drain(_attach_stream(broker, "s", replay="cursor", cursor="2")) == []
 
 
-@pytest.mark.anyio
 async def test_pause_publish_ends_only_end_on_pause_iterators() -> None:
     """A pause frame ends iterators attached with ``end_on_pause`` and leaves the others open."""
     broker = SseStreamBroker()
@@ -710,7 +692,6 @@ async def test_pause_publish_ends_only_end_on_pause_iterators() -> None:
     await steady.aclose()
 
 
-@pytest.mark.anyio
 async def test_attach_owner_limit_raises_stream_limit_error() -> None:
     """The Python transport refuses an attach over the owner limit and frees the slot on close."""
     broker = SseStreamBroker()
@@ -723,7 +704,6 @@ async def test_attach_owner_limit_raises_stream_limit_error() -> None:
     await second.aclose()
 
 
-@pytest.mark.anyio
 async def test_attach_on_detach_runs_once_and_evicts() -> None:
     """``on_detach`` runs once when the iterator closes, and ``evict_on_detach`` drops the stream's buffer."""
     broker = SseStreamBroker()

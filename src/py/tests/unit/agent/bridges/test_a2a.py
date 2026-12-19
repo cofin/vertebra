@@ -38,7 +38,6 @@ from vertebra.utils.http_client import AsyncHttpClient, HttpResponse
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
-@pytest.mark.anyio
 async def test_inbound_bridge_dispatch_obeys_a2a_exposure() -> None:
     """Apply the advertised A2A allowlist to named and default execution."""
     calls: list[str] = []
@@ -67,7 +66,6 @@ async def test_inbound_bridge_dispatch_obeys_a2a_exposure() -> None:
         await service.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("variant", ["task", "message"])
 async def test_remote_a2a_bridge_uses_generated_protobuf_message(variant: str) -> None:
     """Configured discovery, trace, and message parts reach an unmodified ProtoJSON parser."""
@@ -116,7 +114,6 @@ async def test_remote_a2a_bridge_uses_generated_protobuf_message(variant: str) -
     assert result == wire[variant]
 
 
-@pytest.mark.anyio
 async def test_remote_a2a_bridge_sends_v03_slash_method() -> None:
     """The 0.3 dialect sends the slash method and returns the flattened response."""
     card = AgentCard(name="Inventory", skills=(AgentSkill(id="stock", name="Check stock"),))
@@ -147,7 +144,6 @@ def test_remote_a2a_bridge_rejects_unknown_dialect(dialect: Any) -> None:
         a2a_card_to_mcp_tools(card, transport, dialect=dialect)
 
 
-@pytest.mark.anyio
 async def test_remote_a2a_bridge_validates_identifier_before_unwrapping() -> None:
     """A response for a different operation cannot be consumed by this MCP tool."""
     card = AgentCard(name="Inventory", skills=(AgentSkill(id="stock", name="Check stock"),))
@@ -180,7 +176,6 @@ def _v03_reply(request: WireRequest) -> WireResponse:
     return WireResponse(headers=(("Content-Type", "application/json"),), chunks=(payload,))
 
 
-@pytest.mark.anyio
 async def test_tool_bridge_instance_pools_one_client_across_tools() -> None:
     """Every tool of one bridge sends through one native client that ``aclose`` closes."""
     async with WireServer(_v03_reply) as server:
@@ -198,7 +193,6 @@ async def test_tool_bridge_instance_pools_one_client_across_tools() -> None:
         await bridge.aclose()
 
 
-@pytest.mark.anyio
 async def test_tool_bridge_context_manager_closes_owned_client() -> None:
     """Leaving the bridge context closes its owned client."""
     async with WireServer(_v03_reply) as server:
@@ -207,7 +201,6 @@ async def test_tool_bridge_context_manager_closes_owned_client() -> None:
         await server.wait_disconnect()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("source", ["client", "transport"])
 async def test_tool_bridge_instance_creates_no_client_for_caller_supplied_io(source: str) -> None:
     """An injected client stays open after ``aclose`` and a custom transport needs no client."""
@@ -231,7 +224,6 @@ def test_remote_tool_functions_require_transport_or_client(build: Any) -> None:
         build(_V03_CARD)
 
 
-@pytest.mark.anyio
 async def test_tool_bridge_needs_no_optional_http_package(monkeypatch: pytest.MonkeyPatch) -> None:
     """The owned transport works with ``httpx`` and ``httpx2`` blocked."""
     monkeypatch.setitem(sys.modules, "httpx", None)
@@ -240,7 +232,6 @@ async def test_tool_bridge_needs_no_optional_http_package(monkeypatch: pytest.Mo
         assert await bridge.tools[0].invoke({"prompt": "Hello"}) == {"skill": "stock"}
 
 
-@pytest.mark.anyio
 async def test_bidirectional_mcp_and_a2a_bridges_preserve_trace_context() -> None:
     """Verify MCP -> A2AAgentBridge -> MCPToolBridge -> MCP preserves unified trace context."""
     mcp_service = MCPCore(config=MCPConfig(server_name="native-mcp"))
@@ -345,7 +336,6 @@ class _StaticTurnRuntime(AgentRuntime):
         )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("target_mode", "action", "expect_error"),
     [
@@ -494,7 +484,6 @@ def test_a2a_to_tools_rejects_invalid_endpoint_urls(bad_url: str) -> None:
         a2a_to_tools(bad_url)
 
 
-@pytest.mark.anyio
 async def test_agent_to_a2a_enforces_bounded_store_and_file_uri_policy() -> None:
     """agent_to_a2a forwards max_tasks, task_ttl_seconds, and fail-closed FileUriPolicy."""
     runtime = _StaticTurnRuntime("ok")
@@ -521,7 +510,6 @@ async def test_agent_to_a2a_enforces_bounded_store_and_file_uri_policy() -> None
         await service.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "private_url",
     [

@@ -36,7 +36,6 @@ def queue_config(request: pytest.FixtureRequest) -> PostgreSQLConfig:
     pytest.skip("Set VERTEBRA_CONFORMANCE_POSTGRES_DSN or VERTEBRA_CONFORMANCE_DOCKER=1")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_postgres_queue_lifecycle(queue_config: PostgreSQLConfig, mode: Literal["sync", "async"]) -> None:
     """Check wire binding, fenced transitions, cleanup and permanent reservations."""

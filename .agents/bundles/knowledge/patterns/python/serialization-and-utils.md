@@ -102,15 +102,15 @@ sources:
 - id: src-utils-serializers-pydantic-py
   resource: repo:src/py/vertebra/utils/serializers/pydantic.py
   title: Unified Pydantic v2 inspection and bounded TypeAdapter cache (src/py/vertebra/utils/serializers/pydantic.py)
-- id: src-utils-sync-tools-py
-  resource: repo:src/py/vertebra/utils/sync_tools.py
-  title: Python implementation module (src/py/vertebra/utils/sync_tools.py)
-- id: src-utils-portal-py
-  resource: repo:src/py/vertebra/utils/portal.py
-  title: Python implementation module (src/py/vertebra/utils/portal.py)
-- id: src-tests-unit-utils-test-sync-tools-py
-  resource: repo:src/py/tests/unit/utils/test_sync_tools.py
-  title: Python implementation module (src/py/tests/unit/utils/test_sync_tools.py)
+- id: src-utils-concurrency-py
+  resource: repo:src/py/vertebra/utils/concurrency/__init__.py
+  title: Python implementation package (src/py/vertebra/utils/concurrency)
+- id: src-utils-concurrency-portal-py
+  resource: repo:src/py/vertebra/utils/concurrency/_portal.py
+  title: Python implementation module (src/py/vertebra/utils/concurrency/_portal.py)
+- id: src-tests-unit-utils-test-concurrency-py
+  resource: repo:src/py/tests/unit/utils/test_concurrency.py
+  title: Python implementation module (src/py/tests/unit/utils/test_concurrency.py)
 - id: src-storage-codec-ownership
   resource: repo:src/py/vertebra/storage/arrow.py::_CodecBridge
   title: Storage codec scheduling and cancellation ownership
@@ -158,19 +158,19 @@ sources:
 
 `normalize_fallback_value` and `_dump_msgspec_fields(value)` in [`_schema.py`](../../../../../src/py/vertebra/utils/serializers/_schema.py)[^src-utils-serializers-schema-py] convert `Decimal` to `str`, serialize Pydantic v2 instances strictly via `__pydantic_serializer__.to_python(value, mode="json")` (or `model_dump(mode="json")` on `BaseModel` subclasses without `__pydantic_serializer__`, with zero `.dict()` v1 fallbacks), and resolve `uuid.UUID` / `uuid_utils.UUID` through `resolve_uuid_utils_type()` and `is_uuid_instance(value)` for both `_json.py` and `_msgpack.py`. In [`schema.py`](../../../../../src/py/vertebra/utils/schema.py)[^src-utils-schema-py], `to_schema` caches compiled `(single, batch)` hydrators per `(schema_type, normalize_nested)` in a 1,024-entry copy-on-write `_HYDRATOR_CACHE` (routing batch Pydantic sequences through cached `get_pydantic_list_adapter`), while `can_vectorcall_hydrate_schema` caches eligibility for flat safe `msgspec.Struct`, `@dataclass`, `@attrs.define`, and plain classes while returning `False` for Pydantic models, `@pydantic.dataclasses.dataclass`, `__get_pydantic_core_schema__`, `TypedDict`, non-`type` annotations, and nested or renamed schemas. CDC change-feed envelope decoding and shared-feed local fan-out rules are documented in [Query Pipeline, CDC & Multi-Tenancy](../../domains/data/query-pipeline-cdc-and-tenancy.md).
 
-## 3. Async/Sync Bridging (`sync_tools.py`, `portal.py`)
+## 3. Native AsyncIO & Sync Bridging (`utils/concurrency/`)
 
 | Symbol | Behavior |
 |---|---|
-| `async_(fn, *, limiter=None)` | Wraps a blocking callable. On free-threaded builds (`sys._is_gil_enabled() is False`) it runs on `SyncPool.default()`; otherwise it uses `asyncio.to_thread`. An optional `CapacityLimiter` bounds concurrency. |
-| `run_(async_fn)` | Blocking wrapper. Inside a running loop it uses the global portal. Otherwise it calls `asyncio.run`, installing `uvloop` first when available on non-Windows GIL builds. |
+| `async_(fn, *, limiter=None)` / `run_sync(fn, *args, limiter=None, abandon_on_cancel=True)` | Runs a blocking callable off the event loop. On free-threaded builds (`sys._is_gil_enabled() is False`) it runs on `SyncPool.default()`; otherwise it uses `asyncio.to_thread`. An optional `CapacityLimiter` bounds concurrency. |
+| `run_(async_fn)` / `run_async(coro)` / `create_runner()` | Blocking bridge and runner helpers backed by `create_event_loop()` with automatic detection (`winloop`, `uvloop`, `zuvloop`, `rloop`, custom registered backends, `VERTEBRA_LOOP=module:factory`, or `asyncio`). Inside a running loop, `run_()` uses the global portal. |
 | `SyncPool` | Lazily created `ThreadPoolExecutor` (`max_workers` default `2 × cpu_count`, thread prefix `vertebra-ft-sync`). `submit` / `submit_async` copy `contextvars`. The executor is rebuilt after `fork` (PID check). `SyncPool.default()` is a double-checked singleton. |
 | `CapacityLimiter` | One `asyncio.Semaphore` per event loop (`WeakKeyDictionary`), reset after fork. Assigning `total_tokens` drops existing semaphores. |
+| `CancelScope`, `shield_cleanup`, `TaskGroup`, `fail_after`, `move_on_after`, `create_memory_channel` | Native `asyncio` structured concurrency, cancellation shielding, timeout, and in-memory channel primitives. |
 | `SyncLoopShardedResource[T]` / `AsyncLoopShardedResource[T]` | One resource per event loop from `factory` (`get()`) or async `factory` (`await get()`). |
-| `configure_event_loop_policy()`, `LoopDiagnostics`, `LoopMismatchError` | Event-loop policy installation (uvloop on non-Windows GIL builds unless `VERTEBRA_UVLOOP` disables it) and nested-loop/thread-affinity diagnostics in `sync_tools.py`. |
-| [`PortalProvider` / `Portal` / `PortalManager` / `get_global_portal`](../../../../../src/py/vertebra/utils/portal.py)[^src-utils-portal-py] | A background thread running its own event loop. `PortalManager` is a singleton that restarts the provider after fork or if the thread died, and stops it at exit. |
+| [`PortalProvider` / `Portal`](../../../../../src/py/vertebra/utils/concurrency/_portal.py)[^src-utils-concurrency-portal-py] | A background thread running its own event loop created via `create_event_loop()`. `PortalProvider.default()` returns the process-global `Portal`, restarting after fork or if the thread stops, and shutting down at exit. |
 
-Storage codecs and `vertebra.extensions.sqlalchemy.dialects` also use `SyncPool`. Tests for the utility scheduler are in [`test_sync_tools.py`](../../../../../src/py/tests/unit/utils/test_sync_tools.py)[^src-tests-unit-utils-test-sync-tools-py].
+Storage codecs and `vertebra.extensions.sqlalchemy.dialects` also use `SyncPool`. Tests for the concurrency package are in [`test_concurrency.py`](../../../../../src/py/tests/unit/utils/test_concurrency.py)[^src-tests-unit-utils-test-concurrency-py].
 
 ### Storage codec callbacks
 
@@ -187,7 +187,7 @@ Cancellation marks the bridge stopped, cancels pending cross-thread I/O, and wai
 - [`module_loader.py`](../../../../../src/py/vertebra/utils/module_loader.py)[^src-utils-module-loader-py] & [`config_tools.py`](../../../../../src/py/vertebra/utils/config_tools.py)[^src-utils-config-tools-py]: `import_app`, `import_string`, `import_optional` (fast-pathing `sys.modules.get(module_name)` hits and honoring `sys.modules[name] is None` before cached `module_available` probes), `import_optional_attr`, `module_to_os_path`, `ensure_module`, `ensure_{pyarrow,numpy,pandas}`, `lazy_exports`, `SingletonMeta`, `get_env`, `get_env_with_aliases`, `is_env_set`, `find_pyproject_toml`, `read_pyproject_section` (reading `[tool.vertebra]` with `[tool.vtb]` fallback), `get_config_val`, `get_config_val_with_aliases`, and `parse_odbc_connection_string`.
 - [`correlation.py`](../../../../../src/py/vertebra/utils/correlation.py)[^src-utils-correlation-py]: `CorrelationContext` (`context()`, `extract_from_headers()`, `to_headers()`, `get_correlation_adapter()`).
 
-Provenance sources: [^src-vertebra-py-src-text-rs], [^src-utils-serializers-numpy-py], [^src-utils-sync-tools-py].
+Provenance sources: [^src-vertebra-py-src-text-rs], [^src-utils-serializers-numpy-py], [^src-utils-concurrency-py].
 
 ## API wire field names
 
@@ -214,9 +214,9 @@ Code generation reads the serialized field name from each msgspec descriptor. Ty
 [^src-utils-serializers-numpy-py]: `src/py/vertebra/utils/serializers/_numpy.py` — Python implementation module (src/py/vertebra/utils/serializers/_numpy.py).
 [^src-utils-serializers-zero-copy-py]: `src/py/vertebra/utils/serializers/_zero_copy.py` — Python implementation module (src/py/vertebra/utils/serializers/_zero_copy.py).
 [^src-utils-serializers-pydantic-py]: `src/py/vertebra/utils/serializers/pydantic.py` — Unified Pydantic v2 inspection and bounded TypeAdapter cache (src/py/vertebra/utils/serializers/pydantic.py).
-[^src-utils-sync-tools-py]: `src/py/vertebra/utils/sync_tools.py` — Python implementation module (src/py/vertebra/utils/sync_tools.py).
-[^src-utils-portal-py]: `src/py/vertebra/utils/portal.py` — Python implementation module (src/py/vertebra/utils/portal.py).
-[^src-tests-unit-utils-test-sync-tools-py]: `src/py/tests/unit/utils/test_sync_tools.py` — Python implementation module (src/py/tests/unit/utils/test_sync_tools.py).
+[^src-utils-concurrency-py]: `src/py/vertebra/utils/concurrency/__init__.py` — Python implementation package (src/py/vertebra/utils/concurrency).
+[^src-utils-concurrency-portal-py]: `src/py/vertebra/utils/concurrency/_portal.py` — Python implementation module (src/py/vertebra/utils/concurrency/_portal.py).
+[^src-tests-unit-utils-test-concurrency-py]: `src/py/tests/unit/utils/test_concurrency.py` — Python implementation module (src/py/tests/unit/utils/test_concurrency.py).
 
 [^src-storage-codec-ownership]: `src/py/vertebra/storage/arrow.py::_CodecBridge` — Storage codec scheduling and cancellation ownership.
 [^codec-pool]: `src/py/vertebra/utils/serializers/_schema.py::get_thread_json_encoder` — Thread-local encoder pools.

@@ -87,9 +87,9 @@ sources:
   - id: src-db-driver-common-py
     resource: repo:src/py/vertebra/db/driver/_common.py
     title: "Python implementation module (src/py/vertebra/db/driver/_common.py)"
-  - id: src-utils-sync-tools-py
-    resource: repo:src/py/vertebra/utils/sync_tools.py
-    title: "Python implementation module (src/py/vertebra/utils/sync_tools.py)"
+  - id: src-utils-concurrency-py
+    resource: repo:src/py/vertebra/utils/concurrency/_pool.py
+    title: "Python implementation module (src/py/vertebra/utils/concurrency/_pool.py)"
   - id: src-tests-unit-db-test-registry-py
     resource: repo:src/py/tests/unit/db/test_registry.py
     title: "DatabaseRegistry pool_key isolation, provide_driver, and shared SHM broker resolution"
@@ -150,7 +150,7 @@ Key modules: [`transport.py`](../../../../../src/py/vertebra/extensions/broker/t
 
 - **Checkout-Scoped Driver Leases**: [`CommonDriverMixin`](../../../../../src/py/vertebra/db/driver/_common.py)[^src-db-driver-common-py] classifies broker inputs against `LeaseBroker`, `SyncBrokerTransport`, `AsyncBrokerTransport`, `SyncBrokerLeaseSource`, or `AsyncBrokerLeaseSource` (rejecting non-conforming brokers with `TypeError` at construction), acquires one broker lease at connection checkout (`_attach_checkout_lease`) for network adapters (`postgres`, `mysql`, `mssql`, `oracle`), and returns it on release via a Rust drop guard. Single-client drivers hold their lease while open; embedded SQLite and DuckDB take no lease.
 - **Shared Pool Registry**: [`DatabaseRegistry`](../../../../../src/py/vertebra/db/registry.py)[^src-db-registry-py] deduplicates pools by `BaseDatabaseConfig.pool_key()` (`None` isolates `:memory:` SQLite/DuckDB). `DatabaseRegistry.default()`, `default_broker()`, and `provide_driver()` let Django, Litestar/SQLSpec, SQLAlchemy `+vtb`, and native apps share the same underlying pools, cloud dialers, and SHM `LeaseBroker` unless `share_pool=False`.
-- **Thread Pools & Loop-Sharded Resources**: [`SyncPool`](../../../../../src/py/vertebra/utils/sync_tools.py)[^src-utils-sync-tools-py] runs a `ThreadPoolExecutor` (`cpu_count * 2` default), propagates `contextvars`, recreates after `fork`, and coalesces `submit_async` completions per event loop via `_AsyncCompletionQueue`. `SyncLoopShardedResource[T]` / `AsyncLoopShardedResource[T]` shard non-thread-safe primitives per event-loop thread.
+- **Thread Pools & Loop-Sharded Resources**: [`SyncPool`](../../../../../src/py/vertebra/utils/concurrency/_pool.py)[^src-utils-concurrency-py] runs a `ThreadPoolExecutor` (`cpu_count * 2` default), propagates `contextvars`, recreates after `fork`, and coalesces `submit_async` completions per event loop via `_AsyncCompletionQueue`. `SyncLoopShardedResource[T]` / `AsyncLoopShardedResource[T]` shard non-thread-safe primitives per event-loop thread.
 
 Provenance sources: [^src-vertebra-py-src-lib-rs], [^src-tests-unit-db-test-registry-py], [^src-tests-unit-db-driver-test-lease-py], [^src-tests-unit-extensions-broker-test-transport-py], [^src-tests-unit-extensions-broker-test-shm-broker-py], [^src-tests-unit-extensions-broker-test-lease-broker-py].
 
@@ -170,7 +170,7 @@ Provenance sources: [^src-vertebra-py-src-lib-rs], [^src-tests-unit-db-test-regi
 [^src-db-dbapi-sync-py]: `src/py/vertebra/db/dbapi/_sync.py` — Python implementation module (src/py/vertebra/db/dbapi/_sync.py).
 [^src-db-registry-py]: `src/py/vertebra/db/registry.py` — Python implementation module (src/py/vertebra/db/registry.py).
 [^src-db-driver-common-py]: `src/py/vertebra/db/driver/_common.py` — Python implementation module (src/py/vertebra/db/driver/_common.py).
-[^src-utils-sync-tools-py]: `src/py/vertebra/utils/sync_tools.py` — Python implementation module (src/py/vertebra/utils/sync_tools.py).
+[^src-utils-concurrency-py]: `src/py/vertebra/utils/concurrency/_pool.py` — Python implementation module (src/py/vertebra/utils/concurrency/_pool.py).
 [^src-tests-unit-db-test-registry-py]: `src/py/tests/unit/db/test_registry.py` — `DatabaseRegistry` `pool_key` isolation, `provide_driver`, and shared SHM broker resolution.
 [^src-tests-unit-db-driver-test-lease-py]: `src/py/tests/unit/db/driver/test_lease.py` — Sync and async driver broker lease acquisition, attachment, and release tests.
 [^src-tests-unit-extensions-broker-test-transport-py]: `src/py/tests/unit/extensions/broker/test_transport.py` — SHM broker transport, DBRPC stream, and `BrokerPlugin` tests.

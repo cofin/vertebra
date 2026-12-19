@@ -29,7 +29,6 @@ from vertebra.storage import SyncObjectStore
 from vertebra.utils.serializers import encode_json
 
 
-@pytest.mark.anyio
 async def test_spanner_change_stream_source_partitions_and_object_store_spill() -> None:
     """Verify SpannerChangeStreamSource GoogleSQL/Spangres queries, child partition scheduling, and ObjectStore spill."""
     driver = SyncSpannerDriver(SpannerConfig(), client=FakeSpannerClient())
@@ -161,7 +160,6 @@ _EXPECTED_READ_PARAMS: dict[str, Any] = {
 }
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("dialect", ["spangres", "googlesql"])
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_spanner_change_stream_poll_binds_params_for_dialect(
@@ -239,7 +237,6 @@ class _AsyncPartitionSpannerDriver:
         return self.recording.select(sql, parameters)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
 async def test_spanner_change_source_stream_uses_constructor_defaults(
@@ -277,7 +274,6 @@ async def test_spanner_change_source_stream_uses_constructor_defaults(
         assert reader.completed_partitions == frozenset({"root", "child"})
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_spanner_poll_constructor_defaults_and_call_overrides(

@@ -23,7 +23,6 @@ class _WidgetOut(msgspec.Struct, frozen=True):
     tenant_id: int | None = None
 
 
-@pytest.mark.anyio
 async def test_root_openapi_merges_nested_mounts_and_tags() -> None:
     """Nested ``Vertebra`` sub-apps appear under joined mount prefixes without mutating child apps."""
 
@@ -86,7 +85,6 @@ async def test_root_openapi_merges_nested_mounts_and_tags() -> None:
     assert "/api/tenants/{tenant_id:int}/v2/widgets" not in child_doc["paths"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("include_in_schema", "expected_present"),
     [(True, True), (False, False)],

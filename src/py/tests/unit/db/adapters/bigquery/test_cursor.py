@@ -409,7 +409,6 @@ def test_sync_cursor_session_params_encoder_options_errors_and_executemany() -> 
         server.close()
 
 
-@pytest.mark.anyio
 async def test_async_cursor_select_dml_ddl_empty_and_metadata() -> None:
     """Verify AsyncBigQueryCursor select, DML, DDL, empty set, fetch, metadata, and close."""
     server = _CursorBigQueryRestServer()
@@ -482,7 +481,6 @@ async def test_async_cursor_select_dml_ddl_empty_and_metadata() -> None:
         server.close()
 
 
-@pytest.mark.anyio
 async def test_async_cursor_fetch_returns_completed_awaitable() -> None:
     """Verify AsyncBigQueryCursor.fetchall returns a completed awaitable with buffered rows."""
     server = _CursorBigQueryRestServer()
@@ -529,7 +527,6 @@ def test_async_cursor_ready_methods_complete_without_loop(method: str) -> None:
         server.close()
 
 
-@pytest.mark.anyio
 async def test_async_cursor_state_errors_raise_at_call() -> None:
     """Verify AsyncBigQueryCursor state errors are raised when calling fetch methods before awaiting."""
     server = _CursorBigQueryRestServer()
@@ -553,7 +550,6 @@ async def test_async_cursor_state_errors_raise_at_call() -> None:
         server.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("params", [(), [], {}])
 async def test_async_cursor_empty_container_matches_no_parameters(
     params: tuple[Any, ...] | list[Any] | dict[str, Any],
@@ -576,7 +572,6 @@ async def test_async_cursor_empty_container_matches_no_parameters(
         server.close()
 
 
-@pytest.mark.anyio
 async def test_async_cursor_session_params_encoder_options_errors_and_concurrency() -> None:
     """Verify AsyncBigQueryCursor session reuse, parameters, encoder, labels, limits, errors, executemany, and concurrency."""
     server = _CursorBigQueryRestServer()
@@ -804,7 +799,6 @@ class _DriverCursorMockServer:
         self._server.server_close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_bigquery_driver_native_cursor_matrix(mode: Literal["sync", "async"]) -> None:
     """Verify sync and async BigQuery drivers native cursor query, DML, metadata, session, options, and error matrix."""
@@ -890,7 +884,6 @@ async def test_bigquery_driver_native_cursor_matrix(mode: Literal["sync", "async
         server.close()
 
 
-@pytest.mark.anyio
 async def test_bigquery_execute_cursor_closes_cursor_on_base_exception() -> None:
     """Sync and async BigQuery drivers close cursors and re-raise on BaseException cancellation."""
 
@@ -1036,7 +1029,6 @@ def test_sync_cursor_rejects_malformed_cell_values(marker: str) -> None:
         server.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_codec", ["SNAPPY", "GZIP", "BROTLI"])
 async def test_clients_reject_unknown_arrow_compression_codec(bad_codec: str) -> None:
     """Verify unknown Arrow compression codecs raise BigQueryError instead of falling back."""
@@ -1188,7 +1180,6 @@ def test_sync_cursor_create_session_captures_and_reuses_session() -> None:
         server.close()
 
 
-@pytest.mark.anyio
 async def test_async_cursor_create_session_captures_and_reuses_session() -> None:
     """Verify AsyncBigQueryCursor(create_session=True) sends createSession once and reuses sessionId."""
     server = _CursorBigQueryRestServer()
@@ -1226,7 +1217,6 @@ async def test_async_cursor_create_session_captures_and_reuses_session() -> None
         server.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("raise_exc", [False, True])
 async def test_async_bigquery_cursor_context_manager_closes_and_propagates(raise_exc: bool) -> None:
     """AsyncBigQueryCursor supports async with, closes on exit, and propagates exceptions."""

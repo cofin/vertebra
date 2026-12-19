@@ -572,7 +572,6 @@ _VALKEY_QUEUE_STORE_SPECS: dict[Literal["sync", "async"], tuple[type[Any], type[
 }
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_valkey_queue_store_full_lifecycle(mode: Literal["sync", "async"]) -> None:
     """Verify Sync/AsyncValkeyQueueStore exports and full QueueStore lifecycle."""
@@ -647,7 +646,6 @@ async def test_valkey_queue_store_full_lifecycle(mode: Literal["sync", "async"])
         assert fake_driver.closed is True
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_resp_queue_store_metadata_roundtrip_and_legacy_default(mode: Literal["sync", "async"]) -> None:
     """Verify Sync/AsyncRESPQueueStore round-trip metadata and default missing metadata to {}."""
@@ -703,7 +701,6 @@ async def test_resp_queue_store_metadata_roundtrip_and_legacy_default(mode: Lite
     assert [entry.metadata for entry in claimed] == [meta, {}]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_resp_queue_store_request_cancel_and_renew_claims(mode: Literal["sync", "async"]) -> None:
     """Verify Sync/AsyncRESPQueueStore request_cancel, renew_claims, and cancel flag clearing."""

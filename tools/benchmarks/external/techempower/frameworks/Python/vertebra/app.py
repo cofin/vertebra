@@ -20,7 +20,6 @@ from typing import Any, Final
 from urllib.parse import quote
 
 import msgspec
-from anyio import CancelScope
 
 from vertebra._vertebra import Response
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig
@@ -28,6 +27,7 @@ from vertebra.db.driver import DatabaseError, NotFoundError
 from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.broker import AsyncBrokerTransport, BrokerConfig
 from vertebra.framework.app import Vertebra
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -433,12 +433,10 @@ class _TfbRepository:
         finally:
             try:
                 if client is not None:
-                    with CancelScope(shield=True):
-                        await client.close()
+                    await shield_cleanup(client.close())
             finally:
                 if lease is not None:
-                    with CancelScope(shield=True):
-                        lease.release_sync()
+                    lease.release_sync()
 
     async def get_world(self) -> WorldRow:
         """Fetch one random ``world`` row."""
@@ -514,8 +512,8 @@ class _TfbRepository:
                         updated.append(WorldRow(id=row_id, randomNumber=new_value))
                     await client.commit()
                 except BaseException:
-                    with CancelScope(shield=True), contextlib.suppress(DatabaseError, RuntimeError):
-                        await client.rollback()
+                    with contextlib.suppress(DatabaseError, RuntimeError):
+                        await shield_cleanup(client.rollback())
                     raise
         with self._cache_lock:
             for row in updated:

@@ -40,7 +40,6 @@ from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.typing import ImproperConfigurationError
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
 async def test_postgres_inherits_direct_cached_calls(async_mode: bool) -> None:
     """The PostgreSQL adapter registers the native pair without a cursor wrapper."""
@@ -135,7 +134,6 @@ class _ResettableFakePostgresCluster(FakePostgresCluster):
         )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("raise_on_exit", [False, True], ids=["clean-exit", "error-exit"])
 async def test_postgres_configs_distinct_sessions_stream_close_and_reset_on_release(
@@ -240,7 +238,6 @@ async def test_postgres_configs_distinct_sessions_stream_close_and_reset_on_rele
     await async_cfg.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 async def test_postgres_provide_session_and_connection_forward_args_and_route_replicas(
     is_async_mode: bool,
@@ -400,7 +397,6 @@ async def test_postgres_provide_session_and_connection_forward_args_and_route_re
     await primary_async_cfg.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("engine", ["postgres", "oracle"])
 @pytest.mark.parametrize("is_async_mode", [False, True])
 async def test_postgres_and_oracle_session_cleanup_surfaces_rollback_and_chains_notes(
@@ -541,7 +537,6 @@ async def test_postgres_and_oracle_session_cleanup_surfaces_rollback_and_chains_
 _OMITTED_STRATEGY: Any = object()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("strategy", "expected_sql"),

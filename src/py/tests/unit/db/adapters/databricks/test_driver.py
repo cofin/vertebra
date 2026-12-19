@@ -766,7 +766,6 @@ def test_driver_mro_and_shared_base_helpers(
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_context_manager_double_close_and_query_after_close(
     mode: Literal["sync", "async"],
@@ -794,7 +793,6 @@ async def test_context_manager_double_close_and_query_after_close(
         await settle(mode, driver.fetch_rows("SELECT 1"))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_query_methods_forward_encoded_parameters_and_cancel_semantics(
     mode: Literal["sync", "async"],
@@ -833,7 +831,6 @@ async def test_query_methods_forward_encoded_parameters_and_cancel_semantics(
     assert call_map["cancel"] == {"statement_id": "stmt-99"}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cursor_forwards_param_encoder_and_iterates_rows(
     mode: Literal["sync", "async"],
@@ -854,7 +851,6 @@ async def test_cursor_forwards_param_encoder_and_iterates_rows(
     assert collected == [(10,), (20,)]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_broker_attaches_one_checkout_lease_on_client_creation(
     mode: Literal["sync", "async"],
@@ -882,7 +878,6 @@ async def test_broker_attaches_one_checkout_lease_on_client_creation(
     assert fake.close_count == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_missing_native_module_raises_missing_dependency_error(
     mode: Literal["sync", "async"],
@@ -899,7 +894,6 @@ async def test_missing_native_module_raises_missing_dependency_error(
         reset_dependency_cache("vertebra._databricks")
 
 
-@pytest.mark.anyio
 async def test_async_driver_propagates_task_cancellation_without_hanging() -> None:
     """Cancelling an in-flight async ``fetch_rows`` task propagates CancelledError cleanly."""
     never = asyncio.Event()
@@ -920,7 +914,7 @@ async def test_async_driver_propagates_task_cancellation_without_hanging() -> No
 def test_async_driver_close_awaits_directly_without_isawaitable_probe() -> None:
     """``AsyncDatabricksDriver.close`` awaits ``client.close()`` directly without ``inspect.isawaitable``."""
     source = inspect.getsource(AsyncDatabricksDriver.close)
-    assert "await client.close()" in source
+    assert "await shield_cleanup(client.close())" in source
     assert "isawaitable" not in source
 
 
@@ -938,7 +932,6 @@ def _make_tx_config(
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_session_transactions_begin_commit_rollback_lifecycle(
     mode: Literal["sync", "async"],
@@ -998,7 +991,6 @@ async def test_session_transactions_begin_commit_rollback_lifecycle(
     ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_close_rolls_back_active_transaction_cleanly(
     mode: Literal["sync", "async"],
@@ -1038,7 +1030,6 @@ async def test_close_rolls_back_active_transaction_cleanly(
     assert failing_fake.close_count == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("protocol", "http_path", "client_protocol"),
@@ -1095,7 +1086,6 @@ def test_databricks_pipeline_package_exports_match_direct_imports() -> None:
     assert AsyncDatabricksPipeline is DirectAsyncDatabricksPipeline
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_pipeline_queues_ordered_results_handles_empty_and_clears_on_failure(
     mode: Literal["sync", "async"],
@@ -1166,7 +1156,6 @@ async def test_pipeline_queues_ordered_results_handles_empty_and_clears_on_failu
     ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_pipeline_transaction_delegation_and_rest_mode_rejection(
     mode: Literal["sync", "async"],
@@ -1220,7 +1209,6 @@ async def test_pipeline_transaction_delegation_and_rest_mode_rejection(
     ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     "source_kind",
@@ -1311,7 +1299,6 @@ async def test_load_from_arrow_ingests_supported_sources_and_batches_inserts(
     ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_load_from_arrow_handles_empty_sources_and_validates_identifiers(
     mode: Literal["sync", "async"],
@@ -1343,7 +1330,6 @@ async def test_load_from_arrow_handles_empty_sources_and_validates_identifiers(
     assert fake.calls == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_load_from_arrow_stages_parquet_and_executes_copy_into(
     mode: Literal["sync", "async"],
@@ -1390,7 +1376,6 @@ async def test_load_from_arrow_stages_parquet_and_executes_copy_into(
     ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_load_from_arrow_closes_owned_staging_cursor_and_enables_gc(
     mode: Literal["sync", "async"],

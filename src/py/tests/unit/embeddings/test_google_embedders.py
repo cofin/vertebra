@@ -84,7 +84,6 @@ def test_clean_domain_naming_and_default_factory() -> None:
     assert emb.dimensions == 768
 
 
-@pytest.mark.anyio
 async def test_vertex_embedder_grpc_microbatching_adc_headers_and_401_retry() -> None:
     """Verify VertexEmbedder coalesces concurrent embed_query calls onto Vertex REST predict, attaches ADC + quota project, and retries 401."""
     token_cache: Any = _FakeTokenCache(prefix="mock-vertex-token", quota_project="quota-proj-123")
@@ -140,7 +139,6 @@ async def test_vertex_embedder_grpc_microbatching_adc_headers_and_401_retry() ->
     assert cached_v1.to_list() == pytest.approx(v1.to_list(), rel=1e-6)
 
 
-@pytest.mark.anyio
 async def test_gemini_embedder_api_key_multimodal_and_embed_arrow() -> None:
     """Verify GeminiEmbedder supports api_key, MultimodalPart inputs, and embed_arrow SHM output."""
     recorded_headers: list[dict[str, str]] = []
@@ -179,7 +177,6 @@ async def test_gemini_embedder_api_key_multimodal_and_embed_arrow() -> None:
     arrow_cursor.release()
 
 
-@pytest.mark.anyio
 async def test_remote_embedder_and_grpc_service_roundtrip() -> None:
     """Verify RemoteEmbedder roundtrips embed_query and embed_many through create_embedding_grpc_service."""
 
@@ -288,7 +285,6 @@ class _AsyncSelectPort(AsyncDatabaseDriver[Any]):
 _PROVIDERS = (BigQueryEmbeddingPushdown, SpannerEmbeddingPushdown, PostgresEmbeddingPushdown, OracleEmbeddingPushdown)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("provider", _PROVIDERS)
 @pytest.mark.parametrize("port_type", [_SelectPort, _AsyncSelectPort])
 async def test_pushdown_capability_dispatch_and_order(provider: Any, port_type: Any) -> None:
@@ -311,7 +307,6 @@ async def test_pushdown_capability_dispatch_and_order(provider: Any, port_type: 
         assert "ORDER BY" in port.calls[0][0]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("provider", _PROVIDERS)
 @pytest.mark.parametrize(
     "rows",
@@ -329,7 +324,6 @@ async def test_pushdown_rejects_invalid_vectors(provider: Any, rows: Any) -> Non
         await DatabaseEmbedder(pushdown, dimensions=4).embed_document("bad")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("provider", _PROVIDERS)
 @pytest.mark.parametrize("metric", ["cosine", "euclidean", "dot"])
 async def test_pushdown_search_parameters_and_validation(provider: Any, metric: str) -> None:
@@ -345,7 +339,6 @@ async def test_pushdown_search_parameters_and_validation(provider: Any, metric: 
         assert {"cosine": "<=>", "euclidean": "<->", "dot": "<#>"}[metric] in sql
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("provider", _PROVIDERS)
 @pytest.mark.parametrize(
     "invalid_kwargs",
@@ -367,7 +360,6 @@ async def test_pushdown_search_rejects_invalid_arguments(
         await pushdown.similarity_search([1.0], **invalid_kwargs)
 
 
-@pytest.mark.anyio
 async def test_pushdown_embedder_inherited_surfaces_and_cache() -> None:
     """The facade preserves query/document dispatch, cache, Arrow, and SIMD search."""
     port = _SelectPort([{"embedding": [3.0, 4.0, 0.0, 0.0]}])
@@ -414,7 +406,6 @@ def test_postgres_sql_expression_model_binding_and_clean_break() -> None:
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("port_type", [_SelectPort, _AsyncSelectPort])
 @pytest.mark.parametrize("async_cache", [False, True])
 async def test_oracle_url_bytes_and_token_rotation(port_type: Any, async_cache: bool) -> None:
@@ -462,7 +453,6 @@ async def test_oracle_url_bytes_and_token_rotation(port_type: Any, async_cache: 
         OracleEmbeddingPushdown(port, credential_name="bad.name")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("provider", "cell"),
     [
@@ -511,7 +501,6 @@ class _CapabilityPort:
         return [{"id": 9}]
 
 
-@pytest.mark.anyio
 async def test_facade_dispatches_query_and_document_capability_methods() -> None:
     """Query and document APIs use the declared capability with caller options."""
     capability = _CapabilityPort()
@@ -530,7 +519,6 @@ async def test_facade_dispatches_query_and_document_capability_methods() -> None
     assert capability.calls[-1][2] == {"table": "docs", "embedding_column": "embedding", "top_k": 2, "metric": "dot"}
 
 
-@pytest.mark.anyio
 async def test_embed_document_and_embed_many_vector_cache_parity_and_partial_misses() -> None:
     """embed_document and embed_many share title-scoped VectorCache keys and record cached_input_tokens."""
     batch_calls: list[tuple[list[str], str, list[str | None] | None]] = []
@@ -592,7 +580,6 @@ async def test_embed_document_and_embed_many_vector_cache_parity_and_partial_mis
     assert emb.last_usage.cached_input_tokens > 0
 
 
-@pytest.mark.anyio
 async def test_pushdown_embedder_preserves_document_titles() -> None:
     """DatabaseEmbedder prefixes non-empty document titles before delegating to embed_documents."""
     capability = _CapabilityPort()
@@ -611,7 +598,6 @@ async def test_pushdown_embedder_preserves_document_titles() -> None:
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("driver_kind", ["sync", "async"])
 async def test_postgres_embedding_pushdown_placeholder_selection(driver_kind: str) -> None:
     """PostgresEmbeddingPushdown unconditionally emits native $1/$2 positional parameters."""
@@ -622,7 +608,6 @@ async def test_postgres_embedding_pushdown_placeholder_selection(driver_kind: st
     assert "embedding($1, t.txt)::vector FROM unnest($2::text[])" in port.calls[-1][0]
 
 
-@pytest.mark.anyio
 async def test_embedder_default_factory_initializes_once_and_run_sync_reuses_portal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -670,7 +655,6 @@ def test_embedder_cached_constructor_skips_duplicate_init(
     assert instance._queues is orig_queues
 
 
-@pytest.mark.anyio
 async def test_gemini_embedder_multimodal_preserves_full_inline_data_and_rust_http2_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -787,7 +771,6 @@ def test_google_embedder_sync_token_cache_normalization_and_model_catalog() -> N
     )
 
 
-@pytest.mark.anyio
 async def test_google_and_gemini_error_mapping_and_missing_adc_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify HTTP 401 double-failure, non-zero grpc-status, row drift, and missing ambient ADC raise EmbeddingError or ImproperConfigurationError."""
     monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
@@ -832,7 +815,6 @@ async def test_google_and_gemini_error_mapping_and_missing_adc_isolation(monkeyp
         await drifting.embed_many(["one", "two"])
 
 
-@pytest.mark.anyio
 async def test_google_micro_batch_per_loop_isolation_and_gemini_multimodal_validation() -> None:
     """Verify concurrent embed_query_sync (portal loop) and embed_query (main loop) isolate queues and Gemini validates multimodal parts."""
     call_threads: list[int] = []
@@ -858,7 +840,6 @@ async def test_google_micro_batch_per_loop_isolation_and_gemini_multimodal_valid
     assert len(embedder._queues) == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "bad_part",
     [
@@ -874,7 +855,6 @@ async def test_gemini_embedder_rejects_invalid_multimodal_parts(bad_part: Multim
         await embedder.embed_multimodal([bad_part])
 
 
-@pytest.mark.anyio
 async def test_vertex_rest_predict_chunking_embed_content_multimodal_and_validation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1008,7 +988,6 @@ async def test_vertex_rest_predict_chunking_embed_content_multimodal_and_validat
         await failing.embed_many(["one", "two"])
 
 
-@pytest.mark.anyio
 async def test_remote_embedder_id_token_auth_audience_and_401_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify RemoteEmbedder supports Sync/Async ID token caches, endpoint-origin default audience, mutual exclusion, and single 401 retry."""
     fake_id: Any = _FakeIdTokenCache()
@@ -1096,7 +1075,6 @@ async def test_remote_embedder_id_token_auth_audience_and_401_retry(monkeypatch:
         await double_401_remote.embed_many(["fail"])
 
 
-@pytest.mark.anyio
 async def test_remote_embedder_concurrent_401_coalesces_single_id_token_mint() -> None:
     """Concurrent 401 retries pass force_refresh=False so generation-fenced single-flight mints once."""
 
@@ -1157,7 +1135,6 @@ async def test_remote_embedder_concurrent_401_coalesces_single_id_token_mint() -
     assert sf_cache.mint_count == 2
 
 
-@pytest.mark.anyio
 async def test_oracle_pushdown_explicit_cache_and_oversized_vector_rejection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1193,7 +1170,6 @@ async def test_oracle_pushdown_explicit_cache_and_oversized_vector_rejection(
         await oversized_pushdown.embed_query("oversized")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "exc",
     [RuntimeError("oauth daemon offline"), GoogleCloudAuthError("expired grant")],
@@ -1216,7 +1192,6 @@ async def test_oracle_pushdown_propagates_token_cache_errors(exc: Exception) -> 
         await failing_pushdown.embed_query("fail-loud")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_top_k", [0, -3])
 async def test_oracle_pushdown_rejects_non_positive_top_k(bad_top_k: int) -> None:
     """OracleEmbeddingPushdown.similarity_search rejects non-positive top_k."""
@@ -1225,7 +1200,6 @@ async def test_oracle_pushdown_rejects_non_positive_top_k(bad_top_k: int) -> Non
         await pushdown.similarity_search([1.0, 0.0, 0.0, 0.0], table="docs", top_k=bad_top_k)
 
 
-@pytest.mark.anyio
 async def test_remote_embedder_default_http_transport_handles_http_401_and_retries() -> None:
     """RemoteEmbedder._default_http_transport returns HTTPError status/headers/body so 401 retry runs."""
     seen_auths: list[str | None] = []
@@ -1369,7 +1343,6 @@ def test_google_embedder_uses_vertebra_gcp_token_cache(
     assert embedder._ensure_token_cache() is resolved_cache
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("model_name", "should_reject"),
     [
@@ -1417,7 +1390,6 @@ async def test_vertex_embed_multimodal_allows_custom_models_and_rejects_predict_
         assert seen_urls[0].endswith(":embedContent")
 
 
-@pytest.mark.anyio
 async def test_gemini_embedder_uses_application_grpc_retries_unauthenticated_and_decodes_message() -> None:
     """Verify GeminiEmbedder sends application/grpc, retries gRPC status 16 once, and unquotes grpc-message."""
     calls: list[dict[str, str]] = []

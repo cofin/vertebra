@@ -32,7 +32,6 @@ from vertebra.extensions.litestar.agent import on_litestar_app_init
 from vertebra.extensions.litestar.mcp import create_mcp_plugin
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mcp_mode", ["disabled", "real_litestar_mcp", "duck_typed_writable", "duck_typed_readonly"])
 async def test_litestar_agent_extension_forwards_hooks_options_and_shutdown(mcp_mode: str) -> None:
     """on_litestar_app_init registers shutdown hooks without MCP, populates state, and duck-types litestar-mcp."""

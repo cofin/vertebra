@@ -1,9 +1,9 @@
 """Unit tests for SyncMongoDBChangeStreamSource and AsyncMongoDBChangeStreamSource."""
 
+import asyncio
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from typing import Any
 
-import anyio
 import pytest
 
 from vertebra._vertebra import InterfaceError, OperationalError, SerializationFailure
@@ -420,7 +420,6 @@ def test_sync_change_stream_consumes_documents_and_persists_checkpoint(use_fetch
     assert restarted.build_pipeline()[0]["$changeStream"]["resumeAfter"] == {"_data": "tok-2"}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_fetch_batch", [False, True])
 async def test_async_change_stream_consumes_documents_and_acks(use_fetch_batch: bool) -> None:
     """AsyncMongoDBChangeStreamSource polls batches, streams asynchronously, and closes cleanly."""
@@ -481,7 +480,6 @@ def test_sync_change_stream_reconnects_with_latest_resume_token() -> None:
     assert "startAfter" not in driver.calls[2]["pipeline"][0]["$changeStream"]
 
 
-@pytest.mark.anyio
 async def test_async_change_stream_reconnects_and_enforces_max_attempts() -> None:
     """AsyncMongoDBChangeStreamSource reconnects on transient errors and stops at max_reconnect_attempts."""
     doc1 = _make_change_doc("atok-1", "insert", full_document={"_id": "1"})
@@ -626,7 +624,6 @@ class _CountingAwaitableCheckpointStore:
         return _TaskAwaitable(checkpoint)
 
 
-@pytest.mark.anyio
 async def test_mongodb_poll_once_non_blocking_fetch_and_native_eof_reopen() -> None:
     """poll_once fetches at most 1 doc via fetch_batch(1) and closes/reopens on native EOF (closed=False)."""
     doc1 = _make_change_doc("tok-1", "insert")
@@ -654,7 +651,6 @@ async def test_mongodb_poll_once_non_blocking_fetch_and_native_eof_reopen() -> N
     assert len(adriver.calls) == 2
 
 
-@pytest.mark.anyio
 async def test_mongodb_acknowledge_earlier_event_does_not_regress_resume_token() -> None:
     """Acknowledging a superseded ChangeEvent or event_id is a no-op and never rewinds resume_token."""
     doc1 = _make_change_doc("tok-1", "insert")
@@ -718,7 +714,6 @@ def test_mongodb_poll_once_spill_error_outside_reconnect_loop() -> None:
     assert len(src.replay_since(0)) == 1
 
 
-@pytest.mark.anyio
 async def test_mongodb_async_source_supports_non_coroutine_awaitable_store_and_loads_once() -> None:
     """AsyncMongoDBChangeStreamSource defers checkpoint load out of __init__ and caches _initialized."""
     store = _CountingAwaitableCheckpointStore()
@@ -736,7 +731,6 @@ async def test_mongodb_async_source_supports_non_coroutine_awaitable_store_and_l
         MongoDBCheckpoint(stream_key="mongodb:appdb:orders", resume_token={"_data": "t1"}, next_event_id=True)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mongodb_stream_crash_before_yield_ack_preserves_checkpoint(mode: str) -> None:
     """Consumer exception while handling a streamed event must not save its resume token."""
@@ -794,7 +788,6 @@ async def test_mongodb_stream_crash_before_yield_ack_preserves_checkpoint(mode: 
         assert aresumed_driver.calls[0]["pipeline"][0]["$changeStream"]["resumeAfter"] == {"_data": "tok-1"}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mongodb_invalidate_event_resumes_with_start_after(mode: str) -> None:
     """Invalidate events switch the next reconnect pipeline from resumeAfter to startAfter."""
@@ -835,7 +828,6 @@ async def test_mongodb_invalidate_event_resumes_with_start_after(mode: str) -> N
     assert "resumeAfter" not in cs_opt
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mongodb_reconnect_exponential_backoff_bounded_and_resets(
     mode: str,
@@ -871,7 +863,7 @@ async def test_mongodb_reconnect_exponential_backoff_bounded_and_resets(
         async def _fake_sleep(d: float) -> None:
             delays.append(d)
 
-        monkeypatch.setattr(anyio, "sleep", _fake_sleep)
+        monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
         adriver = _FakeAsyncAggregateDriver(
             [
                 OperationalError("e1"),

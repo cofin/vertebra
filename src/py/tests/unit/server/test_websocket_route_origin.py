@@ -10,8 +10,6 @@ from vertebra.framework.middleware.config import ProxyHeadersConfig
 from vertebra.framework.routing.websocket import WebSocket
 from vertebra.server.dispatch.websocket import WebSocketRouteApp, WebSocketRouter
 
-pytestmark = pytest.mark.anyio
-
 _TRUSTED_PEER = ("10.0.0.5", 40000)
 _UNTRUSTED_PEER = ("203.0.113.9", 40000)
 

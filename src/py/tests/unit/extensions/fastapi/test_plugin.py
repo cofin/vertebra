@@ -15,9 +15,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, cast
 
+import anyio.from_thread
 import msgspec
 import pydantic
 import pytest
+import starlette.concurrency
 import starlette.requests
 from advanced_alchemy.config import EngineConfig, RoutingConfig
 from advanced_alchemy.extensions.fastapi import (
@@ -126,6 +128,7 @@ from vertebra.extensions.litestar.router import ExtractedRoute as LitestarExtrac
 from vertebra.extensions.litestar.router import RouterTable as LitestarRouterTable
 from vertebra.extensions.starlette import VertebraPlugin as StarletteVertebraPlugin
 from vertebra.extensions.starlette.fastpath import serialize_buffered_response
+from vertebra.extensions.web import threadpool as _web_threadpool
 from vertebra.framework.app import Vertebra
 from vertebra.framework.frontend.vite import clear_vite_bridges
 from vertebra.framework.queues import MemoryQueueBackend, task
@@ -208,7 +211,6 @@ def _make_mock_fastapi_app() -> tuple[Any, Any]:
     return app, call_counter
 
 
-@pytest.mark.anyio
 async def test_fastapi_plugin_compiled_dependant_and_zero_copy_fastpath() -> None:
     """Verify VertebraPlugin flattens Depends() DAG, caches sub-dependencies, and decodes msgspec zero-copy."""
     app, call_counter = _make_mock_fastapi_app()
@@ -263,7 +265,6 @@ async def test_fastapi_plugin_compiled_dependant_and_zero_copy_fastpath() -> Non
     assert call_counter["tenant"] == 1
 
 
-@pytest.mark.anyio
 async def test_compiled_dependant_generator_and_overrides() -> None:
     """Verify CompiledDependantPlan handles generator dependencies and dependency_overrides."""
     events: list[str] = []
@@ -311,7 +312,6 @@ async def test_compiled_dependant_generator_and_overrides() -> None:
     assert offloaded.openapi is not None
 
 
-@pytest.mark.anyio
 async def test_fastapi_fastpath_lazy_request_inline_sync_and_send_raw_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -406,7 +406,6 @@ async def test_fastapi_fastpath_lazy_request_inline_sync_and_send_raw_response(
     assert decode_json(proto_th.take_response().body) == {"item_id": 15}
 
 
-@pytest.mark.anyio
 async def test_multi_framework_stacked_app_mount_auto_attaches_fastpath() -> None:
     """Verify Vertebra.mount() and _instantiate_mount_runners auto-attach stacked FastPaths across Litestar, FastAPI, Starlette, Flask, and Django."""
 
@@ -573,7 +572,6 @@ async def test_multi_framework_stacked_app_mount_auto_attaches_fastpath() -> Non
     assert decode_json(bytes(dj_resp.body)) == {"fw": "django", "id": 42}
 
 
-@pytest.mark.anyio
 async def test_fastapi_mount_mcp_routes_uses_shared_asgi_mcp_app() -> None:
     """FastAPI mount_mcp_routes shares AsgiMCPApp over MCPCore with 2026-07-28 HTTP semantics."""
     app, _ = _make_mock_fastapi_app()
@@ -645,7 +643,6 @@ def test_fastapi_compiled_route_base_attachment_and_buffered_response_types() ->
     assert serialize_buffered_response(_CustomJSONResponse({"fast": False})) is None
 
 
-@pytest.mark.anyio
 async def test_fastapi_queue_extension() -> None:
     """Verify FastAPI attach_queue_service, get_queue_service, and queue_lifespan."""
     app, _ = _make_mock_fastapi_app()
@@ -1040,7 +1037,6 @@ def test_fastapi_subprocess_import_isolation_and_missing_dependency(submodule: s
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
 
 
-@pytest.mark.anyio
 async def test_fastapi_feature_adapters_neutral_roundtrips(tmp_path: Path) -> None:
     """Verify FastAPI Vite, storage, security, cache store, and channels adapters via neutral modules."""
     clear_vite_bridges()
@@ -1139,7 +1135,6 @@ async def test_fastapi_feature_adapters_neutral_roundtrips(tmp_path: Path) -> No
         pytest.param({}, {"aud": "billing-api"}, None, id="audience-carried-but-none-expected"),
     ],
 )
-@pytest.mark.anyio
 async def test_fastapi_jwt_auth_backend_checks_issuer_and_audience(
     backend_kwargs: dict[str, Any], claims: dict[str, Any], expected_subject: str | None
 ) -> None:
@@ -1202,7 +1197,6 @@ def test_fastapi_fastpath_response_model_filtering_strips_private_fields() -> No
         assert client.get("/defaults-user").json() == {"userName": "erin"}
 
 
-@pytest.mark.anyio
 async def test_fastapi_offload_middleware_streaming_single_execution_and_cors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1354,7 +1348,6 @@ def test_fastapi_fastpath_rejects_unsupported_parameter_shapes(case_name: str) -
     assert fp.compiled_routes[entry.handler_id].is_bypass_eligible is False
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("raw_headers", "expected_status", "expected_payload", "expected_loc"),
     [
@@ -1537,7 +1530,6 @@ async def test_fastapi_fastpath_header_and_cookie_params(
         assert decoded["detail"][0]["loc"] == expected_loc
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("query_string", "expected_status", "expected_payload", "expected_loc"),
     [
@@ -1923,7 +1915,6 @@ def test_fastapi_msgspec_json_response_starlette_compat_and_cookies() -> None:
     assert any(c.startswith("c=") and "Max-Age=0" in c for c in cookies)
 
 
-@pytest.mark.anyio
 async def test_fastapi_dependencies_uncached_slots_and_generator_overrides() -> None:
     """Uncached dependencies keep separate cache slots, and overrides determine generator execution mode."""
     caller_tid = threading.get_ident()
@@ -2150,7 +2141,6 @@ def test_fastapi_compiled_route_gc_enabled() -> None:
     assert CompiledRoute.__struct_config__.gc is True
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("raw_body", "expected_status", "expected_error_type"),
     [
@@ -2236,7 +2226,6 @@ async def test_fastapi_compiled_route_msgspec_body_decoder_and_no_double_decode(
     assert seen_types == [memoryview]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("use_native_scope", "raw_body", "expected_status"),
     [
@@ -2308,7 +2297,6 @@ async def test_fastapi_compiled_route_pydantic_body_decoder_and_422(
     assert fallback_calls == (0 if use_native_scope else 1)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("body_type", "raw_body", "expected_status", "expected_payload"),
     [
@@ -2405,7 +2393,6 @@ async def test_fastapi_compiled_route_typed_generic_body_decoder(
         assert "detail" in decode_json(bytes(resp_body))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("body_type", "use_native_scope", "raw_body", "expected_status", "expected_payload"),
     [
@@ -2577,7 +2564,6 @@ class _ReturnProbeAltModel(BaseModel):
     flag: bool
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("return_type", "handler_result", "expected_json", "uses_type_adapter_cache"),
     [
@@ -2786,3 +2772,75 @@ def test_compile_dependant_plan_marks_uninspectable_callable_unsupported() -> No
     plan = compile_dependant_plan(dep_tree)
     assert plan is not None
     assert plan.has_unsupported_params is True
+
+
+async def test_fastapi_fastpath_auto_binds_anyio_from_thread_and_shields_sync_generator_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FastAPI sync fastpath auto-binds anyio.from_thread on cold start and shields sync generator exit under re-cancel."""
+    exit_events: list[str] = []
+    entered = asyncio.Event()
+    exit_started = threading.Event()
+    allow_exit_finish = threading.Event()
+
+    async def _async_double(value: int) -> int:
+        await asyncio.sleep(0)
+        return value * 2
+
+    def _sync_resource() -> Any:
+        exit_events.append("enter")
+        try:
+            yield "res"
+        finally:
+            exit_started.set()
+            allow_exit_finish.wait(timeout=2.0)
+            exit_events.append("exit")
+
+    app = FastAPI()
+
+    @app.get("/bridge")
+    def _bridge_route() -> dict[str, Any]:
+        anyio.from_thread.check_cancelled()
+        doubled = anyio.from_thread.run(_async_double, 21)
+        synced = anyio.from_thread.run_sync(lambda label: f"sync:{label}", "ok")
+        return {"value": doubled, "sync": synced}
+
+    @app.get("/cancel-dep")
+    async def _cancel_dep_route(res: str = Depends(_sync_resource)) -> dict[str, str]:
+        entered.set()
+        await asyncio.sleep(10)
+        return {"res": res}
+
+    fp = DirectRouteDispatcher.from_app(app)
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    async def _forbid_starlette_fallback(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("Expected native claim_worker_thread bridge instead of starlette.concurrency.run_in_threadpool")
+
+    monkeypatch.setattr(_web_threadpool, "_cached_bridge", _web_threadpool._BRIDGE_UNRESOLVED)
+    monkeypatch.delitem(sys.modules, "anyio._backends._asyncio", raising=False)
+    monkeypatch.setattr(starlette.concurrency, "run_in_threadpool", _forbid_starlette_fallback)
+
+    res = await fp.dispatch(AsgiScope.from_parts(method="GET", path="/bridge"), noop_receive, noop_send)
+    assert res is not None
+    assert res[0] == 200
+    assert decode_json(bytes(res[2])) == {"value": 42, "sync": "sync:ok"}
+
+    task = asyncio.create_task(
+        fp.dispatch(AsgiScope.from_parts(method="GET", path="/cancel-dep"), noop_receive, noop_send)
+    )
+    await entered.wait()
+    task.cancel("first")
+    assert await asyncio.to_thread(exit_started.wait, 2.0)
+    task.cancel("second")
+    await asyncio.sleep(0)
+    assert not task.done()
+    allow_exit_finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert exit_events == ["enter", "exit"]

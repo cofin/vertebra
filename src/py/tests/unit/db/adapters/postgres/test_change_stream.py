@@ -221,7 +221,6 @@ def _identity(
     )
 
 
-@pytest.mark.anyio
 async def test_event_session_registry_prunes_closed_and_preserves_primary_error() -> None:
     """Verify EventSessionRegistry prunes closed pairs and closes all without masking errors."""
     registry = EventSessionRegistry()
@@ -249,7 +248,6 @@ async def test_event_session_registry_prunes_closed_and_preserves_primary_error(
     assert len(registry) == 0
 
 
-@pytest.mark.anyio
 async def test_checkpoint_store_cas_conflict_and_monotonicity() -> None:
     """Verify MemoryPostgresCheckpointStore enforces CAS fencing and monotone cursors."""
     store = MemoryPostgresCheckpointStore()
@@ -280,7 +278,6 @@ async def test_checkpoint_store_cas_conflict_and_monotonicity() -> None:
         saved_second.advance(commit_end_lsn=199, next_event_id=4)
 
 
-@pytest.mark.anyio
 async def test_change_source_identity_before_load_and_no_ack_on_yield_or_close() -> None:
     """Verify identity resolution precedes store load, reconnect=False, and yield/close never ack."""
     ident = _identity()
@@ -315,7 +312,6 @@ async def test_change_source_identity_before_load_and_no_ack_on_yield_or_close()
     assert await store.load(ident.identity_key) is None
 
 
-@pytest.mark.anyio
 async def test_change_source_shielded_save_before_wire_ack_preserves_stream() -> None:
     """Verify save-before-wire-ack survives caller cancellation and keeps stream open on success."""
     ident = _identity()
@@ -364,7 +360,6 @@ async def test_change_source_shielded_save_before_wire_ack_preserves_stream() ->
     await source.aclose()
 
 
-@pytest.mark.anyio
 async def test_change_source_uncertain_failure_reconciles_and_discards_stale_pending() -> None:
     """Verify uncertain ack closes old generation, discards gated _pending_record, and reconciles."""
     ident = _identity()
@@ -426,7 +421,6 @@ async def test_change_source_uncertain_failure_reconciles_and_discards_stale_pen
     await source.aclose()
 
 
-@pytest.mark.anyio
 async def test_change_source_cas_conflict_terminates_ownership() -> None:
     """Verify CAS checkpoint conflict closes active stream and terminates future yields/acks."""
     ident = _identity()
@@ -467,7 +461,6 @@ async def test_change_source_cas_conflict_terminates_ownership() -> None:
     await source.aclose()
 
 
-@pytest.mark.anyio
 async def test_change_source_spill_and_replay_across_feed() -> None:
     """Verify AsyncPostgresChangeStreamSource preserves ChangeFeed object spill, Parquet flush, and replay continuity."""
     ident = _identity()
@@ -523,7 +516,6 @@ async def test_change_source_spill_and_replay_across_feed() -> None:
     assert closed_ack_err.value.reason == "closed"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("error", "expected_reason"),
     [
@@ -558,7 +550,6 @@ async def test_change_source_fail_closed_gap_errors(
     await source.aclose()
 
 
-@pytest.mark.anyio
 async def test_change_source_retries_exhausted_without_chaining_outer_exception() -> None:
     """Verify connect/EOF retry exhaustion raises retries_exhausted with clean exception chaining."""
     ident = _identity()
@@ -610,7 +601,6 @@ async def test_change_source_retries_exhausted_without_chaining_outer_exception(
         await eof_source.aclose()
 
 
-@pytest.mark.anyio
 async def test_change_source_bounded_aclose_raises_when_in_flight_ack_stalls() -> None:
     """Verify bounded aclose fails closed with checkpoint_uncertain when save stalls past deadline."""
     ident = _identity()
@@ -644,7 +634,6 @@ async def test_change_source_bounded_aclose_raises_when_in_flight_ack_stalls() -
         await hung_ack
 
 
-@pytest.mark.anyio
 async def test_change_source_reconnects_when_dead_stream_aclose_raises() -> None:
     """Verify failed cleanup on a dead native stream does not prevent reconnect recovery."""
     ident = _identity()
@@ -671,7 +660,6 @@ async def test_change_source_reconnects_when_dead_stream_aclose_raises() -> None
     await source.aclose()
 
 
-@pytest.mark.anyio
 async def test_change_source_no_reconnect_propagates_terminal_stream_error() -> None:
     """Verify reconnect=False propagates terminal native stream errors directly."""
     ident = _identity()
@@ -685,7 +673,6 @@ async def test_change_source_no_reconnect_propagates_terminal_stream_error() -> 
             await anext(source.stream())
 
 
-@pytest.mark.anyio
 async def test_change_source_wal_unavailable_closes_dead_stream_without_retry() -> None:
     """Verify removed WAL error fails closed with wal_unavailable and closes dead generation."""
     ident = _identity()
@@ -707,7 +694,6 @@ async def test_change_source_wal_unavailable_closes_dead_stream_without_retry() 
     assert driver.open_count == 1
 
 
-@pytest.mark.anyio
 async def test_change_source_wire_ack_failure_recovers_on_next_generation() -> None:
     """Verify wire ack loss marks checkpoint_uncertain and resumes cleanly on next generation."""
     ident = _identity()
@@ -735,7 +721,6 @@ async def test_change_source_wire_ack_failure_recovers_on_next_generation() -> N
         assert resumed.payload == {"kind": "insert", "generation": 0, "commit_end_lsn": 200, "n": 2}
 
 
-@pytest.mark.anyio
 async def test_change_source_concurrent_uncertain_ack_reconciles_on_stream_eof() -> None:
     """Verify concurrent stream EOF reconciles after wire ack failure even with reconnect=False."""
     ident = _identity()
@@ -762,7 +747,6 @@ async def test_change_source_concurrent_uncertain_ack_reconciles_on_stream_eof()
     await source.aclose()
 
 
-@pytest.mark.anyio
 async def test_change_source_concurrent_close_during_open() -> None:
     """Verify concurrent aclose aborts pending stream open cleanly and closes late-arriving stream."""
     ident = _identity()
@@ -805,7 +789,6 @@ async def test_change_source_concurrent_close_during_open() -> None:
     assert driver.open_count == 1
 
 
-@pytest.mark.anyio
 async def test_change_source_concurrent_close_during_next() -> None:
     """Verify concurrent aclose terminates an awaited idle stream without triggering reconnect."""
     ident = _identity()
@@ -834,7 +817,6 @@ async def test_change_source_concurrent_close_during_next() -> None:
     assert driver.open_count == 1
 
 
-@pytest.mark.anyio
 async def test_change_source_cas_conflict_interrupts_blocked_next() -> None:
     """Verify CAS fencing mid-ack terminates an awaited stream iteration with conflict error."""
     ident = _identity()
@@ -871,7 +853,6 @@ async def test_change_source_cas_conflict_interrupts_blocked_next() -> None:
     await source.aclose()
 
 
-@pytest.mark.anyio
 async def test_change_source_aclose_external_timeout_stops_anext_and_shields_ack() -> None:
     """Verify external wait_for cancellation of aclose shields in-flight ack and halts __anext__."""
     ident = _identity()
@@ -905,7 +886,6 @@ async def test_change_source_aclose_external_timeout_stops_anext_and_shields_ack
     assert saved_after_close.commit_end_lsn == 100
 
 
-@pytest.mark.anyio
 async def test_change_source_aclose_reconciles_after_post_commit_timeout() -> None:
     """Verify aclose reconciles uncertain state after a committed-before-timeout save failure."""
     ident = _identity()
@@ -928,7 +908,6 @@ async def test_change_source_aclose_reconciles_after_post_commit_timeout() -> No
     assert source.checkpoint.version == 1
 
 
-@pytest.mark.anyio
 async def test_change_source_aclose_reconciles_after_in_flight_ack_cancellation() -> None:
     """Verify aclose handles a cancelled pending ack task and reconciles durable checkpoint state."""
     ident = _identity()
@@ -955,7 +934,6 @@ async def test_change_source_aclose_reconciles_after_in_flight_ack_cancellation(
     assert store.load_count == 2
 
 
-@pytest.mark.anyio
 async def test_change_source_aclose_reconciles_after_pending_gap_and_conflict_errors() -> None:
     """Verify aclose reconciles uncertain pending GapError and finishes cleanly on CAS conflict."""
     ident = _identity()
@@ -1010,7 +988,6 @@ async def test_change_source_aclose_reconciles_after_pending_gap_and_conflict_er
     assert conflict_store.load_count == 1
 
 
-@pytest.mark.anyio
 async def test_change_source_aclose_enforces_deadline_across_contended_reconcile() -> None:
     """Verify aclose fails closed within checkpoint_timeout_seconds even when _reconcile_lock is contended."""
     ident = _identity()
@@ -1048,7 +1025,6 @@ async def test_change_source_aclose_enforces_deadline_across_contended_reconcile
         await contending_ack
 
 
-@pytest.mark.anyio
 async def test_change_source_aclose_preserves_caller_cancellation_on_cancelled_ack_tick() -> None:
     """Verify cancelling the task calling aclose is not masked if pending ack also cancelled."""
     ident = _identity()
@@ -1076,7 +1052,6 @@ async def test_change_source_aclose_preserves_caller_cancellation_on_cancelled_a
         await ack_task
 
 
-@pytest.mark.anyio
 async def test_change_source_reconcile_after_commit_preserves_monotonic_event_ids() -> None:
     """Verify post-commit timeout reconciliation preserves ChangeFeed event_id and replay continuity."""
     ident = _identity()
@@ -1115,7 +1090,6 @@ async def test_change_source_reconcile_after_commit_preserves_monotonic_event_id
     await source.aclose()
 
 
-@pytest.mark.anyio
 async def test_change_source_retry_ack_without_commit_preserves_monotonic_event_ids() -> None:
     """Verify failed pre-commit ack retry does not reset ChangeFeed event_ids backwards."""
     ident = _identity()
@@ -1150,7 +1124,6 @@ async def test_change_source_retry_ack_without_commit_preserves_monotonic_event_
     await source.aclose()
 
 
-@pytest.mark.anyio
 async def test_change_source_concurrent_ack_serializes_single_flight() -> None:
     """Verify concurrent uncertain acknowledge callers serialize onto a single reconcile and save."""
     ident = _identity()
@@ -1182,7 +1155,6 @@ async def test_change_source_concurrent_ack_serializes_single_flight() -> None:
     await source.aclose()
 
 
-@pytest.mark.anyio
 async def test_change_source_acknowledge_does_not_block_on_idle_stream_next() -> None:
     """Verify acknowledge completes immediately even while __anext__ is parked on an idle stream."""
     ident = _identity()
@@ -1204,7 +1176,6 @@ async def test_change_source_acknowledge_does_not_block_on_idle_stream_next() ->
     await source.aclose()
 
 
-@pytest.mark.anyio
 async def test_change_source_concurrent_initialize_serializes_checkpoint_load() -> None:
     """Verify _init_lock prevents concurrent callers from observing uninitialized checkpoint state."""
     ident = _identity()
@@ -1242,7 +1213,6 @@ async def test_change_source_concurrent_initialize_serializes_checkpoint_load() 
     await init_source.aclose()
 
 
-@pytest.mark.anyio
 async def test_change_source_initialize_bounds_stalled_store_load() -> None:
     """Verify initial checkpoint store load under _init_lock obeys checkpoint_timeout_seconds."""
     ident = _identity()
@@ -1266,7 +1236,6 @@ async def test_change_source_initialize_bounds_stalled_store_load() -> None:
     await stalled_source.aclose()
 
 
-@pytest.mark.anyio
 async def test_change_source_open_fresh_stream_reconciles_mid_connect_ack_failure() -> None:
     """Verify _open_fresh_stream discards a stream opened with stale LSN after concurrent ack failure."""
     ident = _identity()
@@ -1327,7 +1296,6 @@ async def test_change_source_open_fresh_stream_reconciles_mid_connect_ack_failur
     await source.aclose()
 
 
-@pytest.mark.anyio
 async def test_change_source_cancelled_ack_marks_reconcile() -> None:
     """Verify BaseException cancellation inside checkpoint save triggers reconciliation on retry."""
     ident = _identity()
@@ -1349,7 +1317,6 @@ async def test_change_source_cancelled_ack_marks_reconcile() -> None:
     await source.aclose()
 
 
-@pytest.mark.anyio
 async def test_change_source_interruptible_backoff_wakes_immediately_on_aclose() -> None:
     """Verify long reconnect backoff terminates immediately when aclose() is called."""
     ident = _identity()
@@ -1460,7 +1427,6 @@ class _FakeSqlCheckpointDriver:
         raise AssertionError(f"Unexpected select_one_or_none SQL: {sql}")
 
 
-@pytest.mark.anyio
 async def test_sql_checkpoint_store_export_protocol_and_ddl() -> None:
     """Verify SQLPostgresCheckpointStore export, protocol conformance, DDL, and single-flight ensure_table."""
     assert ExportedSQLPostgresCheckpointStore is SQLPostgresCheckpointStore
@@ -1499,7 +1465,6 @@ def test_sql_checkpoint_store_rejects_invalid_table_name(bad_table: str) -> None
         SQLPostgresCheckpointStore(driver, table_name=bad_table)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "bad_key",
     [
@@ -1516,7 +1481,6 @@ async def test_sql_checkpoint_store_rejects_malformed_identity_keys(bad_key: Any
         await store.load(bad_key)
 
 
-@pytest.mark.anyio
 async def test_sql_checkpoint_store_identity_key_punctuation_roundtrip() -> None:
     """Verify canonical JSON array encoding keeps punctuated IdentityKeys collision-free."""
     key_a = ("sys:1|prod", "app.db/v2,main", "cdc_slot_a", "pub=orders:v1,2")
@@ -1532,7 +1496,6 @@ async def test_sql_checkpoint_store_identity_key_punctuation_roundtrip() -> None
     assert await store.load(key_b) == cp_b
 
 
-@pytest.mark.anyio
 async def test_sql_checkpoint_store_cas_insert_update_and_conflicts() -> None:
     """Verify SQLPostgresCheckpointStore enforces CAS insert, update, version, and monotonicity."""
     driver = _FakeSqlCheckpointDriver()
@@ -1612,7 +1575,6 @@ async def test_sql_checkpoint_store_cas_insert_update_and_conflicts() -> None:
         )
 
 
-@pytest.mark.anyio
 async def test_change_source_resumes_from_sql_checkpoint_store() -> None:
     """Verify AsyncPostgresChangeStreamSource persists and resumes next_event_id continuity via SQLPostgresCheckpointStore."""
     sql_driver = _FakeSqlCheckpointDriver()
@@ -1718,7 +1680,6 @@ def test_postgres_change_config_rejects_invalid_v2_streaming_combinations(
     assert valid_cfg.streaming is True
 
 
-@pytest.mark.anyio
 async def test_change_source_handles_v2_stream_events_and_stream_commit_checkpoint() -> None:
     """Yield stream_start, streamed DML, stream_stop, stream_abort, and checkpoint stream_commit LSNs."""
     ident = _identity()

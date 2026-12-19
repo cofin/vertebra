@@ -382,7 +382,6 @@ def test_vertebra_app_route_registration_handler_info_is_msgspec_struct() -> Non
     assert issubclass(HandlerInfo, msgspec.Struct)
 
 
-@pytest.mark.anyio
 async def test_vertebra_app_route_registration_lifecycle_hooks_delegate_to_inner_app() -> None:
     app = Vertebra()
     calls: list[str] = []
@@ -457,7 +456,6 @@ class _ConstructorInjectedController(Controller):
         return self.repo.fetch(widget_id)
 
 
-@pytest.mark.anyio
 async def test_controller_router_procedure_registration_and_openapi_codegen_filtering() -> None:
     """Verify Controller, nested Router, ProcedureRouter, OpenAPI schema, and RouteCollector DI filtering."""
     api_router = Router(
@@ -791,7 +789,6 @@ def _generate_rsa_jwk_pair(kid: str) -> tuple[rsa.RSAPrivateKey, dict[str, Any]]
     return private_key, jwk
 
 
-@pytest.mark.anyio
 async def test_jwks_verifier_caches_keys_and_coalesces_kid_rotation() -> None:
     rsa_priv_1, rsa_jwk_1 = _generate_rsa_jwk_pair("kid-1")
     ec_priv_2 = ec.generate_private_key(ec.SECP256R1())
@@ -1030,7 +1027,6 @@ def test_jwks_verifier_checks_audience_against_configured_or_per_call_value(
         verifier.close()
 
 
-@pytest.mark.anyio
 async def test_jwks_verifier_fetches_over_native_client() -> None:
     """A verifier without an injected client fetches its key set over the native client."""
     rsa_priv, rsa_jwk = _generate_rsa_jwk_pair("kid-native")
@@ -1056,7 +1052,6 @@ async def test_jwks_verifier_fetches_over_native_client() -> None:
     ]
 
 
-@pytest.mark.anyio
 async def test_jwks_verifier_fetch_failures_and_guards() -> None:
     rsa_priv, _ = _generate_rsa_jwk_pair("kid-1")
     token = pyjwt.encode(
@@ -1458,7 +1453,6 @@ def test_imperative_plugin_register_enforces_late_guards_on_bound_routes_and_pro
     assert bound_routes["/_rpc/guarded_rpc"].guards == (deny_late,)
 
 
-@pytest.mark.anyio
 async def test_store_shutdown_cleanup_closes_async_and_sync_stores() -> None:
     """Verify Vertebra.shutdown() awaits aclose() on async stores and calls close() on sync stores."""
     events: list[str] = []
@@ -1502,7 +1496,6 @@ def test_vertebra_openapi_config_enables_docs_and_uses_vertebra_qualnames() -> N
     assert app.handler_index[rpc_id].handler_name == "Vertebra.rpc_ping_rpc"
 
 
-@pytest.mark.anyio
 async def test_mounted_rpc_http_handler_supports_json_and_grpc_native_requests() -> None:
     """Mounted RPC handlers decode JSON and gRPC native Requests and frame gRPC responses."""
 

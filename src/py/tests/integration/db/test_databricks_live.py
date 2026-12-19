@@ -61,7 +61,6 @@ def test_databricks_live_select_to_arrow(sql: str, expected_rows: int) -> None:
         assert cursor.row_count == expected_rows
 
 
-@pytest.mark.anyio
 async def test_databricks_live_async_cursor_and_cancel() -> None:
     """Verify asynchronous cursor round trip, ``SELECT 1``, and ``cancel()`` on a live warehouse."""
     config = _require_warehouse_config()

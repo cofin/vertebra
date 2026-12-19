@@ -114,7 +114,6 @@ def test_grpc_method_introspects_all_four_streaming_kinds() -> None:
     assert ctx.peer == "127.0.0.1:50051"
 
 
-@pytest.mark.anyio
 async def test_grpc_service_registry_unary_and_streaming_asgi_dispatch() -> None:
     """Verify GrpcServiceRegistry dispatches unary, server-stream, client-stream, and bidi-stream over ASGI."""
     registry = GrpcServiceRegistry()
@@ -186,7 +185,6 @@ async def test_grpc_service_registry_unary_and_streaming_asgi_dispatch() -> None
     assert [decode_msgpack(f, type=EchoResponse).reply for f in bidi_frames] == ["A", "B"]
 
 
-@pytest.mark.anyio
 async def test_grpc_error_maps_to_trailers_status_and_percent_encoded_message() -> None:
     """Verify GrpcError emits non-zero grpc-status and percent-encoded grpc-message trailers."""
     registry = GrpcServiceRegistry()
@@ -211,7 +209,6 @@ def test_decode_lpm_frames_rejects_trailing_partial_header() -> None:
     assert exc_info.value.status is GrpcStatus.INTERNAL
 
 
-@pytest.mark.anyio
 async def test_grpc_method_injects_grpc_context() -> None:
     """Verify @grpc_method supports 2-parameter handlers receiving GrpcContext from ASGI scope."""
 
@@ -361,7 +358,6 @@ class _ProtoStringValue:
         return cls(value=str(parsed.value))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("inbound_ct", "expected_response_ct"),
     [
@@ -426,7 +422,6 @@ async def test_grpc_protobuf_codec_unary_and_streaming(
     assert [_ProtoStringValue.FromString(f).value for f in bidi_frames] == ["ONE", "TWO"]
 
 
-@pytest.mark.anyio
 async def test_grpc_content_type_alignment_and_unimplemented_proto_on_msgpack() -> None:
     """Verify MsgPack handlers emit +msgpack on default application/grpc and return UNIMPLEMENTED for +proto."""
     called = False
@@ -463,7 +458,6 @@ async def test_grpc_content_type_alignment_and_unimplemented_proto_on_msgpack() 
     assert called is False
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("method_path", "oversized_body", "expect_handler_called"),
     [
@@ -529,7 +523,6 @@ async def test_grpc_streaming_frame_size_cap_returns_resource_exhausted(
     assert invoked is expect_handler_called
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("token_case", "expected_status"),
     [
@@ -714,7 +707,6 @@ def _string_value(text: str) -> bytes:
     return payload
 
 
-@pytest.mark.anyio
 async def test_grpc_unary_route_replies_with_ok_trailers(frame_capture: _FrameCapture) -> None:
     """A unary route decodes the request, replies with one message, and sends OK trailers."""
     from google.protobuf import wrappers_pb2
@@ -735,7 +727,6 @@ async def test_grpc_unary_route_replies_with_ok_trailers(frame_capture: _FrameCa
     assert frame_capture.trailers == {b"grpc-status": b"0"}
 
 
-@pytest.mark.anyio
 async def test_grpc_unary_route_maps_grpc_error_with_details(frame_capture: _FrameCapture) -> None:
     """``GrpcError`` becomes status, percent-encoded message, and status details trailers."""
     from google.protobuf import wrappers_pb2
@@ -755,7 +746,6 @@ async def test_grpc_unary_route_maps_grpc_error_with_details(frame_capture: _Fra
     }
 
 
-@pytest.mark.anyio
 async def test_grpc_unary_route_reports_unknown_for_unexpected_error(frame_capture: _FrameCapture) -> None:
     """Unexpected exceptions end with status 2 and the exception type name only."""
     from google.protobuf import wrappers_pb2
@@ -771,7 +761,6 @@ async def test_grpc_unary_route_reports_unknown_for_unexpected_error(frame_captu
     assert b"secret" not in b"".join(frame[2] for frame in frame_capture.frames)
 
 
-@pytest.mark.anyio
 async def test_grpc_unary_route_enforces_grpc_timeout(frame_capture: _FrameCapture) -> None:
     """A call that outlives ``grpc-timeout`` ends with status 4."""
     import asyncio
@@ -789,7 +778,6 @@ async def test_grpc_unary_route_enforces_grpc_timeout(frame_capture: _FrameCaptu
     assert frame_capture.trailers == {b"grpc-status": b"4", b"grpc-message": b"deadline%20exceeded"}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("body", [None, b"\xff\xff\xff"])
 async def test_grpc_unary_route_rejects_undecodable_request(frame_capture: _FrameCapture, body: bytes | None) -> None:
     """A missing or malformed request message ends with status 3."""
@@ -806,7 +794,6 @@ async def test_grpc_unary_route_rejects_undecodable_request(frame_capture: _Fram
     assert frame_capture.trailers[b"grpc-status"] == b"3"
 
 
-@pytest.mark.anyio
 async def test_grpc_unary_route_maps_oversize_reply_to_resource_exhausted(frame_capture: _FrameCapture) -> None:
     """A reply over ``max_message_bytes`` ends with status 8 and sends no message."""
     from google.protobuf import wrappers_pb2
@@ -823,7 +810,6 @@ async def test_grpc_unary_route_maps_oversize_reply_to_resource_exhausted(frame_
     assert frame_capture.trailers[b"grpc-status"] == b"8"
 
 
-@pytest.mark.anyio
 async def test_grpc_stream_route_sends_each_item_then_ok(frame_capture: _FrameCapture) -> None:
     """A streaming route sends one headers frame, one frame per item, and OK trailers."""
     from google.protobuf import wrappers_pb2
@@ -842,7 +828,6 @@ async def test_grpc_stream_route_sends_each_item_then_ok(frame_capture: _FrameCa
     assert frame_capture.trailers == {b"grpc-status": b"0"}
 
 
-@pytest.mark.anyio
 async def test_grpc_stream_route_error_after_items_sets_trailers(frame_capture: _FrameCapture) -> None:
     """Items sent before a ``GrpcError`` are delivered, then the trailers carry its status."""
     from google.protobuf import wrappers_pb2
@@ -859,7 +844,6 @@ async def test_grpc_stream_route_error_after_items_sets_trailers(frame_capture: 
     assert frame_capture.trailers == {b"grpc-status": b"9", b"grpc-message": b"stopped"}
 
 
-@pytest.mark.anyio
 async def test_grpc_stream_route_stops_when_peer_closes(frame_capture: _FrameCapture) -> None:
     """A closed delivery closes the source iterator and writes no trailers."""
     from google.protobuf import wrappers_pb2
@@ -883,7 +867,6 @@ async def test_grpc_stream_route_stops_when_peer_closes(frame_capture: _FrameCap
     assert frame_capture.trailers is None
 
 
-@pytest.mark.anyio
 async def test_grpc_stream_route_polls_close_while_idle(frame_capture: _FrameCapture) -> None:
     """An idle source is cancelled once the close poll sees the peer gone."""
     import asyncio
@@ -912,7 +895,6 @@ async def test_grpc_stream_route_polls_close_while_idle(frame_capture: _FrameCap
     assert frame_capture.trailers is None
 
 
-@pytest.mark.anyio
 async def test_grpc_stream_route_deadline_mid_stream_sets_deadline_status(frame_capture: _FrameCapture) -> None:
     """A deadline that passes while the source waits ends with status 4 and closes the source."""
     import asyncio
@@ -936,7 +918,6 @@ async def test_grpc_stream_route_deadline_mid_stream_sets_deadline_status(frame_
     assert frame_capture.trailers == {b"grpc-status": b"4", b"grpc-message": b"deadline%20exceeded"}
 
 
-@pytest.mark.anyio
 async def test_grpc_plugin_registers_methods_routes_di_and_mount(frame_capture: _FrameCapture) -> None:
     """GrpcPlugin serves @grpc_method handlers over one ASGI mount, registers native routes, and wires DI."""
 
@@ -1097,7 +1078,6 @@ def test_decode_lpm_frames_compressed_validation(
     assert exc_info.value.status is expected_status
 
 
-@pytest.mark.anyio
 async def test_grpc_registry_gzip_compression_negotiation_and_rejection() -> None:
     """Verify GrpcServiceRegistry negotiates inbound/outbound gzip framing and rejects bad encodings."""
 
@@ -1149,7 +1129,6 @@ async def test_grpc_registry_gzip_compression_negotiation_and_rejection() -> Non
     assert dict(bomb_events[-1]["headers"])[b"grpc-status"] == b"8"
 
 
-@pytest.mark.anyio
 async def test_grpc_registry_deadline_details_redaction_and_pre_dispatch_checks() -> None:
     """Verify timeout enforcement, status_details trailers, INTERNAL redaction, and pre-dispatch rejection."""
     invoked = False
@@ -1222,7 +1201,6 @@ async def test_grpc_registry_deadline_details_redaction_and_pre_dispatch_checks(
     assert dict(get_events[-1]["headers"])[b"grpc-status"] in (b"3", b"12")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("route_kind", ["unary", "stream"])
 async def test_native_grpc_routes_inbound_limits_bad_timeout_and_cancellation(
     frame_capture: _FrameCapture,

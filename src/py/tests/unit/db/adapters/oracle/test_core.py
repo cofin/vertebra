@@ -30,7 +30,6 @@ from vertebra.db.driver import (
 )
 
 
-@pytest.mark.anyio
 async def test_async_pool_releases_and_evicts_unborrowed_client() -> None:
     pool = _oracle.AsyncOraclePool(host="nonexistent.invalid", min_size=0, max_size=1)
     client = _oracle.AsyncOracleClient(host="nonexistent.invalid")
@@ -211,7 +210,6 @@ def test_oracle_uuid_raw16_feature_toggle() -> None:
     assert raw_passthrough == u.bytes
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("sql", "params", "is_mapping"),
     [
@@ -299,7 +297,6 @@ async def test_oracle_positional_and_named_bind_lowering(
     await async_driver.close()
 
 
-@pytest.mark.anyio
 async def test_oracle_dml_returning_into_single_round_trip() -> None:
     """Verify DML ... RETURNING ... INTO routes via execute() once and projects out_binds."""
     dml_sql = "INSERT INTO items (name) VALUES (:name) RETURNING id, name INTO :id, :name"
@@ -407,7 +404,6 @@ def test_oracle_embedding_pushdown_extracts_native_vector_view_bytes_and_sequenc
         OracleEmbeddingPushdown._extract_vector({"vec": "not-json"}, 3)
 
 
-@pytest.mark.anyio
 async def test_oracle_embedding_pushdown_batch_vectors_and_similarity_search() -> None:
     """Verify embed_documents and similarity_search unwrap and bind native VectorView over protocol doubles."""
     v1 = VectorBatchView.from_f32_rows([[0.25, -0.5, 1.0]], normalize=False)[0]

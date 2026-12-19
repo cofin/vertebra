@@ -56,6 +56,7 @@ from vertebra.utils.serializers import (
     encode_msgpack_bytes,
     encode_msgpack_into,
     encode_msgpack_into_arena,
+    format_json,
     get_default_json_serializer,
     get_default_msgpack_serializer,
     get_pydantic_type_adapter,
@@ -87,6 +88,13 @@ def test_encode_decode_basic() -> None:
     data = {"a": 1, "b": "test"}
     encoded = encode_json(data, as_bytes=True)
     assert decode_json(encoded) == data
+
+
+def test_format_json_pretty_prints_payload() -> None:
+    """Verify format_json returns indented UTF-8 JSON text."""
+    formatted = format_json({"b": 2, "a": [1, 2]}, indent=2)
+    assert "\n  " in formatted
+    assert decode_json(formatted) == {"b": 2, "a": [1, 2]}
 
 
 def test_encode_datetime() -> None:

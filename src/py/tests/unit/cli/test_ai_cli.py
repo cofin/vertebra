@@ -7,7 +7,6 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 
-import anyio
 import click
 import pytest
 from click.testing import CliRunner
@@ -41,6 +40,7 @@ from vertebra.cli.ai._helpers import (
 )
 from vertebra.framework.app import Vertebra
 from vertebra.framework.queues import QueueConfig, QueuePlugin
+from vertebra.utils.concurrency import run_async
 from vertebra.utils.http_client import HttpClientError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -618,7 +618,7 @@ def test_a2a_http_errors_redact_url_userinfo_query_and_fragment(
         return await http_json_request("POST", sensitive_url, headers={}, client_cls=cast("Any", NonObjectClient))
 
     with pytest.raises(ValueError) as val_exc:
-        anyio.run(_call_http)
+        run_async(_call_http())
     val_msg = str(val_exc.value)
     assert "https://host.test/a2a" in val_msg
     assert "secret" not in val_msg

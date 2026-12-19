@@ -7,7 +7,6 @@ import time
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
-import anyio
 import msgspec
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -35,6 +34,7 @@ from vertebra.agent.runtime import AgentRuntime, ModelDelta
 from vertebra.agent.sessions import MemorySessionStore
 from vertebra.agent.workflow import Edge, RequestInput, Workflow, WorkflowContext, WorkflowEngine, node
 from vertebra.agent.workflow_store import MemoryWorkflowCheckpointStore
+from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.http_client import AsyncHttpClient
 from vertebra.utils.module_loader import MissingDependencyError, reset_dependency_cache
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
@@ -137,7 +137,6 @@ def _make_discord_config(
         ("missing_cryptography", "raises_missing_dep"),
     ],
 )
-@pytest.mark.anyio
 async def test_discord_ed25519_verification_and_missing_dependency(
     case_name: str,
     expected_result: bool | str,
@@ -191,7 +190,6 @@ async def test_discord_ed25519_verification_and_missing_dependency(
 
 
 @pytest.mark.parametrize("defer_turns", [True, False])
-@pytest.mark.anyio
 async def test_discord_ping_and_slash_command_followup(defer_turns: bool) -> None:
     """PING returns type 1 and slash commands execute via deferred PATCH or inline type 4."""
     priv_key, pub_hex = _make_ed25519_pair()
@@ -289,7 +287,6 @@ async def test_discord_ping_and_slash_command_followup(defer_turns: bool) -> Non
         ("reject", "U_MALLORY", False),
     ],
 )
-@pytest.mark.anyio
 async def test_discord_confirmation_component_owner_isolation(
     decision: str,
     actor_id: str,
@@ -388,7 +385,6 @@ async def test_discord_confirmation_component_owner_isolation(
 
 
 @pytest.mark.parametrize("preload_cache", [True, False])
-@pytest.mark.anyio
 async def test_discord_request_input_modal_end_to_end_flow(preload_cache: bool) -> None:
     """RequestInput emits trigger button, type 3 opens type 9 modal, and type 5 resumes workflow."""
     priv_key, pub_hex = _make_ed25519_pair()
@@ -568,7 +564,6 @@ def test_discord_component_builders_and_config_redaction(scenario: str, expected
 
 
 @pytest.mark.parametrize("use_stop_event", [False, True])
-@pytest.mark.anyio
 async def test_discord_gateway_run_dev_loop_and_self_message_filter(use_stop_event: bool) -> None:
     """Gateway dev loop sends IDENTIFY and heartbeats, ignores bot self-messages, and replies via REST."""
     _, pub_hex = _make_ed25519_pair()
@@ -629,14 +624,14 @@ async def test_discord_gateway_run_dev_loop_and_self_message_filter(use_stop_eve
             ws_factory=lambda _url: fake_ws,
         )
         try:
-            stop_event = anyio.Event() if use_stop_event else None
+            stop_event = asyncio.Event() if use_stop_event else None
             if stop_event is not None:
 
                 async def _trigger_stop() -> None:
-                    await anyio.sleep(0.05)
+                    await asyncio.sleep(0.05)
                     stop_event.set()
 
-                async with anyio.create_task_group() as tg:
+                async with TaskGroup() as tg:
                     tg.start_soon(_trigger_stop)
                     await adapter.run_dev_loop(router, stop_event=stop_event)
             else:
@@ -673,7 +668,6 @@ def test_discord_config_validation_rejects_invalid_fields(bad_kwargs: dict[str, 
         DiscordBotConfig(**bad_kwargs)
 
 
-@pytest.mark.anyio
 async def test_discord_adapter_rejects_redirect_client_and_aclose_cleans_up() -> None:
     """Injected redirect clients raise ValueError and aclose cancels pending tasks and closes owned client."""
     priv_key, pub_hex = _make_ed25519_pair()
@@ -737,7 +731,6 @@ async def test_discord_adapter_rejects_redirect_client_and_aclose_cleans_up() ->
         ("unmentioned_guild", False, None),
     ],
 )
-@pytest.mark.anyio
 async def test_discord_gateway_dm_thread_and_unmentioned_filtering(
     event_kind: str,
     expected_posted: bool,
@@ -815,7 +808,6 @@ async def test_discord_gateway_dm_thread_and_unmentioned_filtering(
             client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("timestamp", "expected_valid"),
     [
@@ -837,7 +829,6 @@ async def test_discord_verify_request_replay_timestamp_window(timestamp: str, ex
     assert await adapter.verify_request(headers, body) is expected_valid
 
 
-@pytest.mark.anyio
 async def test_discord_deferred_error_sends_generic_message_without_leaking_exception() -> None:
     """Deferred Discord command failures reply with a generic user-safe error string."""
     priv_key, pub_hex = _make_ed25519_pair()

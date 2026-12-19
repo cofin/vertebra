@@ -24,7 +24,6 @@ from vertebra._vertebra import (
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(("placeholder", "params"), [("?", (7,)), (":id", {"id": 7})])
 async def test_sqlite_driver_wire_and_struct_queries(
@@ -61,7 +60,6 @@ async def test_sqlite_driver_wire_and_struct_queries(
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_driver_closed_projections(mode: Literal["sync", "async"]) -> None:
     """No projection may reopen a closed driver."""
@@ -176,7 +174,6 @@ def test_sync_cursor_fetch_walk_and_sizes() -> None:
         client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cursor_lazy_begin_opens_transactions(mode: Literal["sync", "async"]) -> None:
     """Open a transaction before each statement when none is active, and only when asked."""
@@ -330,7 +327,6 @@ async def _seeded_async_cursor_client(path: str = ":memory:") -> AsyncSQLiteClie
     return client
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("sql", "params", "names", "rows", "rowcount", "lastrowid"),
     [
@@ -372,7 +368,6 @@ async def test_async_cursor_execute_outcome(
         await client.close()
 
 
-@pytest.mark.anyio
 async def test_async_cursor_fetch_walk_and_sizes() -> None:
     """Walk one buffered result through every awaitable fetch method and size rule."""
     client = await _seeded_async_cursor_client()
@@ -406,7 +401,6 @@ async def test_async_cursor_fetch_walk_and_sizes() -> None:
         await client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("method", "args"),
     [
@@ -437,7 +431,6 @@ async def test_async_cursor_state_errors_raise_at_the_call(method: str, args: tu
         await client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("method", "sql", "params", "error", "at_call"),
     [
@@ -486,7 +479,6 @@ async def test_async_cursor_failed_statement_clears_result(
         await client.close()
 
 
-@pytest.mark.anyio
 async def test_async_cursor_rejects_execute_in_flight() -> None:
     """Reject a second statement while one is in flight and leave the first untouched."""
     client = await _seeded_async_cursor_client()
@@ -503,7 +495,6 @@ async def test_async_cursor_rejects_execute_in_flight() -> None:
         await client.close()
 
 
-@pytest.mark.anyio
 async def test_async_cursor_cancelled_execute_clears_result_and_releases_cursor() -> None:
     """Clear the prior result when an awaited statement is cancelled and accept a later statement."""
     client = await _seeded_async_cursor_client()
@@ -531,7 +522,6 @@ async def test_async_cursor_cancelled_execute_clears_result_and_releases_cursor(
         await client.close()
 
 
-@pytest.mark.anyio
 async def test_async_cursor_shares_pool_with_sync_cursor(tmp_path: Path) -> None:
     """Read through a sync cursor a row that the async cursor inserted on the same pool."""
     client = await _seeded_async_cursor_client(str(tmp_path / "shared.db"))
@@ -849,7 +839,6 @@ async def _seeded_async_single_call_client() -> AsyncSQLiteClient:
     return client
 
 
-@pytest.mark.anyio
 async def test_async_single_call_results_equal_sync() -> None:
     """Return results identical to SyncSQLiteClient across all single-call queries and DML shapes."""
     async_client = await _seeded_async_single_call_client()
@@ -907,7 +896,6 @@ async def test_async_single_call_results_equal_sync() -> None:
         await async_client.close()
 
 
-@pytest.mark.anyio
 async def test_async_single_call_one_awaitable() -> None:
     """Return one awaitable from fetch_rows whose awaited value matches the expected rows and names."""
     client = AsyncSQLiteClient(":memory:")
@@ -918,7 +906,6 @@ async def test_async_single_call_one_awaitable() -> None:
         await client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("method_name", ["fetch_rows", "fetch_dicts", "fetch_value", "execute_dml"])
 async def test_async_single_call_error_timing(method_name: str) -> None:
     """Raise bind errors at the call and engine or NotFound errors on await."""
@@ -943,7 +930,6 @@ async def test_async_single_call_error_timing(method_name: str) -> None:
         await client.close()
 
 
-@pytest.mark.anyio
 async def test_async_last_statement_rowid_lifecycle_and_isolation() -> None:
     """Update last_statement_rowid on completion, isolate it from sync/cursor calls, and preserve on failure."""
     client = await _seeded_async_cursor_client()
@@ -994,7 +980,6 @@ async def test_async_last_statement_rowid_lifecycle_and_isolation() -> None:
         await client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("method_name", "expected"),
     [
@@ -1057,7 +1042,6 @@ def test_async_cursor_ready_awaitable_no_loop_reuse_and_create_task_rejected() -
         client.to_sync().close()
 
 
-@pytest.mark.anyio
 async def test_async_single_call_cancel_recovers() -> None:
     """Cancel an in-flight single-call query, keep last_statement_rowid intact, and serve subsequent queries."""
     client = await _seeded_async_cursor_client()
@@ -1084,7 +1068,6 @@ async def test_async_single_call_cancel_recovers() -> None:
         await client.close()
 
 
-@pytest.mark.anyio
 async def test_sync_and_async_cursor_lazy_begin_skips_read_only_select() -> None:
     """Verify lazy_begin cursors leave in_transaction False on read-only SELECTs including audit columns."""
     sync_driver = SyncSQLiteDriver()
@@ -1129,7 +1112,6 @@ async def test_sync_and_async_cursor_lazy_begin_skips_read_only_select() -> None
         await async_driver.close()
 
 
-@pytest.mark.anyio
 async def test_lazy_begin_read_then_write_opens_rollbackable_tx() -> None:
     """Verify SELECT followed by DML or WITH REPLACE on lazy_begin cursor opens a rollbackable transaction."""
     driver = AsyncSQLiteDriver()
@@ -1160,7 +1142,6 @@ async def test_lazy_begin_read_then_write_opens_rollbackable_tx() -> None:
         await driver.close()
 
 
-@pytest.mark.anyio
 async def test_lazy_begin_raw_sql_transaction_control_syncs_in_transaction() -> None:
     """Verify raw BEGIN/COMMIT on lazy_begin cursors keeps driver.in_transaction synchronized."""
     driver = AsyncSQLiteDriver()
@@ -1219,7 +1200,6 @@ def test_sync_client_row_lists_have_exact_length(row_count: int) -> None:
         client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("uri", "table_name"),
     [
@@ -1256,7 +1236,6 @@ async def test_sqlite_shared_in_memory_uri_shares_tables_across_clients(
         sync_a.close()
 
 
-@pytest.mark.anyio
 async def test_async_cursor_cancelled_parameterized_fetch_reuses_clean_statement() -> None:
     """Reset cached statement bindings and cursor state when an awaited parameterized fetch is cancelled."""
     client = await _seeded_async_cursor_client()
@@ -1328,7 +1307,6 @@ def test_sync_cursor_context_manager(raise_exc: bool) -> None:
         client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("raise_exc", [False, True])
 async def test_async_cursor_context_manager(raise_exc: bool) -> None:
     """Close `AsyncSQLiteCursor` on `async with` exit and propagate exceptions."""

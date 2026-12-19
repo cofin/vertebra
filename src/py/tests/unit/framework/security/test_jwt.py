@@ -139,7 +139,6 @@ def test_jwks_verifier_validates_jwks_url(url: str, allow_loopback: bool, should
             JWKSVerifier(cfg)
 
 
-@pytest.mark.anyio
 async def test_jwks_verifier_size_lifetime_subject_and_503() -> None:
     """Enforce max_jwks_bytes, max_token_bytes, max_lifetime_seconds, subject_required, and 503 mapping."""
     priv, jwk = _rsa_pair("kid-lim")
@@ -202,7 +201,6 @@ async def test_jwks_verifier_size_lifetime_subject_and_503() -> None:
     assert plugin_exc.value.status_code == 503
 
 
-@pytest.mark.anyio
 async def test_jwt_and_jwks_verify_inputs_and_sync_async_paths() -> None:
     """JWTAuthGuard and JWKSVerifier reject non-str inputs and verify valid tokens on sync and async paths."""
     hmac_secret = b"shared-hmac-secret-32-bytes-long"
@@ -250,7 +248,6 @@ async def test_jwt_and_jwks_verify_inputs_and_sync_async_paths() -> None:
     assert jwks_principal.sub == "u-jwks"
 
 
-@pytest.mark.anyio
 async def test_jwks_verifier_caches_keys_and_refetches_unknown_kid_once() -> None:
     """Cached JWKS keys verify without refetching, and an unknown kid refetches once."""
     priv_a, jwk_a = _rsa_pair("kid-a")

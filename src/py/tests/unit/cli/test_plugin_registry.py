@@ -217,7 +217,6 @@ def test_duplicate_prefix_raises(monkeypatch: pytest.MonkeyPatch) -> None:
         pass
 
 
-@pytest.mark.anyio
 async def test_root_mount_stays_on_asgi(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     """A LiveState mount at ``/`` does not abort startup; it skips the ingress and grants tickets over ASGI."""
     import httpx2

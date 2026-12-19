@@ -97,7 +97,6 @@ def _resolve_batch_sql(frames: Sequence[tuple[bytes, bytes]], prepared: dict[str
     return ""
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_single_call_select_equality_dicts_and_null(mode: Literal["sync", "async"]) -> None:
     """Verify fetch_rows matches cursor output on cold and cached runs, fetch_dicts builds dicts, and fetch_value returns NULL as None."""
@@ -169,7 +168,6 @@ async def test_single_call_select_equality_dicts_and_null(mode: Literal["sync", 
     assert not errors
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_single_call_empty_result_no_result_set_dml_and_returning(mode: Literal["sync", "async"]) -> None:
     """Verify empty result sets, DDL without result set, DML counts, and INSERT RETURNING on sync and async clients."""
@@ -219,7 +217,6 @@ async def test_single_call_empty_result_no_result_set_dml_and_returning(mode: Li
     assert not errors
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_single_call_parameters_and_validation_errors(mode: Literal["sync", "async"]) -> None:
     """Verify named params, empty params, mismatched positional params, and unsupported parameter errors."""
@@ -262,7 +259,6 @@ async def test_single_call_parameters_and_validation_errors(mode: Literal["sync"
     assert seen_sql == ["SELECT $1::int", "SELECT 1"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_single_call_timeout_and_server_error(mode: Literal["sync", "async"]) -> None:
     """Verify unique violation raises IntegrityError(23505) and timeout matches cursor exception class."""
@@ -318,7 +314,6 @@ async def test_single_call_timeout_and_server_error(mode: Literal["sync", "async
     assert issubclass(single_exc, OperationalError)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_single_call_in_transaction_rollback(mode: Literal["sync", "async"]) -> None:
     """Verify client single-call methods run inside an open transaction without starting one and respect rollback."""
@@ -377,7 +372,6 @@ async def test_single_call_in_transaction_rollback(mode: Literal["sync", "async"
     assert sum(1 for cmd in seen_commands if cmd.upper() == "BEGIN") == 1
 
 
-@pytest.mark.anyio
 async def test_async_single_call_cancellation() -> None:
     """Verify cancelling an in-flight fetch_rows sends CancelRequest and cancelling a queued call leaves the client usable."""
     first_started = threading.Event()
@@ -512,7 +506,6 @@ def test_wire_options_fail_before_connecting(mode: Literal["sync", "async"]) -> 
         client.fetch_structs("SELECT 1", None, dict, json_decode_mode="other")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_wire_responses_and_struct_projection(mode: Literal["sync", "async"]) -> None:
     """Run raw, decoded, and typed projections over one real protocol connection."""

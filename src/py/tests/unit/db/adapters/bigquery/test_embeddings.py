@@ -66,7 +66,6 @@ class _BigQuerySessionContext:
         raise RuntimeError(msg)
 
 
-@pytest.mark.anyio
 async def test_bigquery_embedder_and_datafusion_registration(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify BigQueryEmbeddingPushdown ML.GENERATE_EMBEDDING and DataFusionEngine.register_arrow_table."""
     server = MockBigQueryRestServer()
@@ -159,7 +158,6 @@ def test_bigquery_embedder_generate_sql_orders_rows_by_input_index(use_ai_functi
     assert sql.endswith(") ORDER BY idx")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "rows",
     [[{"embedding": [0.25, 0.5]}], [{"embedding": [0.25, 0.5]}, {"embedding": []}]],
@@ -174,7 +172,6 @@ async def test_bigquery_embedder_rejects_incomplete_results(rows: list[dict[str,
         await embedder.embed_documents(["alpha", "beta"])
 
 
-@pytest.mark.anyio
 async def test_bigquery_pushdown_embed_batch() -> None:
     """BigQueryEmbeddingPushdown exposes embed_batch delegating to embed_documents."""
     driver = _StubBigQuerySelectDriver([{"embedding": [3.0, 4.0]}, {"embedding": [0.0, 2.0]}])
@@ -183,7 +180,6 @@ async def test_bigquery_pushdown_embed_batch() -> None:
     assert batch.to_list() == [[3.0, 4.0], [0.0, 2.0]]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_top_k", [0, -2])
 async def test_bigquery_pushdown_rejects_non_positive_top_k(bad_top_k: int) -> None:
     """BigQueryEmbeddingPushdown.similarity_search rejects non-positive top_k."""
@@ -192,7 +188,6 @@ async def test_bigquery_pushdown_rejects_non_positive_top_k(bad_top_k: int) -> N
         await embedder.similarity_search([1.0, 0.0], table="proj.ds.docs", top_k=bad_top_k)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_task", ["", "   ", "unknown_task", "summarize"])
 async def test_bigquery_pushdown_rejects_unsupported_task(bad_task: str) -> None:
     """BigQueryEmbeddingPushdown.embed_documents rejects unknown embedding task names."""
@@ -201,7 +196,6 @@ async def test_bigquery_pushdown_rejects_unsupported_task(bad_task: str) -> None
         await embedder.embed_documents(["alpha"], task=bad_task)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_vec", [[True, False], [1.0], [1.0, 2.0, 3.0]])
 async def test_bigquery_pushdown_rejects_invalid_vector_rows(bad_vec: list[Any]) -> None:
     """BigQueryEmbeddingPushdown rejects boolean elements and dimension drift with DataError."""

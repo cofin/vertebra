@@ -229,7 +229,6 @@ def test_background_response_defer_sync_and_async_handlers_via_test_client() -> 
         assert delivered == drained
 
 
-@pytest.mark.anyio
 async def test_background_response_defer_sync_and_async_handlers_via_async_test_client() -> None:
     """Verify AsyncTestClient executes BackgroundResponse deferred enqueue with middleware and drains with DI."""
     app, queue_plugin, delivered = _build_background_defer_app(
@@ -259,7 +258,6 @@ async def test_background_response_defer_sync_and_async_handlers_via_async_test_
         assert delivered == drained
 
 
-@pytest.mark.anyio
 async def test_background_response_multiple_tasks_and_exception_isolation(caplog: pytest.LogCaptureFixture) -> None:
     """Verify AsyncTestClient runs multiple background tasks in order and logs failures without breaking response."""
     app, queue_plugin, events = _build_multi_task_app(
@@ -304,7 +302,6 @@ def test_background_response_multiple_tasks_and_exception_isolation_sync(caplog:
     assert "async background task failed" in caplog.text
 
 
-@pytest.mark.anyio
 async def test_live_responses_submits_before_executing_background_tasks() -> None:
     """Verify the server submits the HTTP response strictly before running BackgroundResponse tasks."""
     async_order: list[str] = []
@@ -405,7 +402,6 @@ async def test_live_responses_submits_before_executing_background_tasks() -> Non
     assert submitted_bs_sync[0].status == 201
 
 
-@pytest.mark.anyio
 async def test_async_on_direct_submit_hook_awaited_without_runtime_warnings() -> None:
     """Verify the server awaits async on_direct_submit hooks cleanly with zero RuntimeWarnings."""
     events: list[tuple[str, int, int]] = []
@@ -476,7 +472,6 @@ async def test_async_on_direct_submit_hook_awaited_without_runtime_warnings() ->
     assert len(frames) >= 3
 
 
-@pytest.mark.anyio
 async def test_test_clients_await_async_on_direct_submit_hooks_cleanly() -> None:
     """Verify AsyncTestClient and SyncTestClient await async on_direct_submit hooks with zero RuntimeWarnings."""
     async_events: list[tuple[str, int, int]] = []
@@ -550,7 +545,6 @@ def test_sync_test_client_runs_async_on_direct_submit_hook_without_warnings() ->
     assert [status for kind, _req_id, status in sync_events if kind == "on_direct_submit"] == [200, 201]
 
 
-@pytest.mark.anyio
 async def test_alchemy_plugin_direct_response_and_background_response_commit_without_warnings() -> None:
     """Verify AlchemyPlugin finalizes async sessions cleanly for direct Response and BackgroundResponse handlers."""
     post_commit_counts: list[int] = []
@@ -617,7 +611,6 @@ async def test_alchemy_plugin_direct_response_and_background_response_commit_wit
     assert runtime_warnings == []
 
 
-@pytest.mark.anyio
 async def test_background_response_submits_before_running_tasks() -> None:
     """Background tasks start only after native response submission."""
     events: list[str] = []
@@ -669,7 +662,6 @@ async def test_background_response_submits_before_running_tasks() -> None:
     assert {k.lower(): v for k, v in submitted[1].headers}[b"x-fastpath"] == b"async"
 
 
-@pytest.mark.anyio
 async def test_background_response_worker_app_and_route_middleware_runs_after_submit(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -788,7 +780,6 @@ async def test_background_response_worker_app_and_route_middleware_runs_after_su
     assert batch_submitted[0].status == 202
 
 
-@pytest.mark.anyio
 async def test_background_response_route_middleware_without_app_middleware() -> None:
     """Verify route-level middleware without app middleware preserves headers and runs tasks after submit."""
     events: list[str] = []
@@ -841,7 +832,6 @@ async def test_background_response_route_middleware_without_app_middleware() -> 
     assert events == ["handler", "route_mw:after", "bg_work"]
 
 
-@pytest.mark.anyio
 async def test_background_response_preserved_when_proxy_headers_middleware_rebuilds_request() -> None:
     """Verify ProxyHeadersMiddleware rebuilding Request preserves BackgroundResponse tasks in SyncTestClient and Worker."""
     executed: list[str] = []
@@ -913,7 +903,6 @@ def test_direct_submit_types_include_topic_and_grpc_streams(direct_type: type[An
     assert direct_type in _DIRECT_SUBMIT_TYPES
 
 
-@pytest.mark.anyio
 async def test_async_test_client_special_return_forwards_updated_status_box_to_before_send() -> None:
     """Verify AsyncTestClient passes on_status-updated status codes to before_send hooks."""
     async_events: list[tuple[str, int, int]] = []

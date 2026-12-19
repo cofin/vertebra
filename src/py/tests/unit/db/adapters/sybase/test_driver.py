@@ -1,5 +1,6 @@
 """Mode-parametrized unit tests for SyncSybaseDriver, AsyncSybaseDriver, and lazy package exports."""
 
+import asyncio
 import importlib
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -7,7 +8,6 @@ from typing import Any, Literal, cast
 
 import msgspec
 import pytest
-from anyio import Event, create_task_group
 
 from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
 from vertebra._sybase import AsyncSybaseClient, SyncSybaseClient
@@ -31,6 +31,7 @@ from vertebra.db.driver.capabilities import (
     SyncPipelineCapable,
 )
 from vertebra.typing import reset_dependency_cache
+from vertebra.utils.concurrency import TaskGroup
 
 
 class _ItemRow(msgspec.Struct, frozen=True):
@@ -440,7 +441,6 @@ def test_driver_mro_and_slots(driver_cls: type[Any], mode_base_cls: type[Any]) -
     assert driver_cls.dialect_tag == SYBASE_DIALECT_TAG
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_lease_attach_on_connect_and_release_on_close_even_when_close_raises(
     mode: Literal["sync", "async"],
@@ -465,7 +465,6 @@ async def test_lease_attach_on_connect_and_release_on_close_even_when_close_rais
     assert fake.close_count == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_lease_failure_closes_fresh_client_and_reraises_pool_exhausted(
     mode: Literal["sync", "async"],
@@ -485,7 +484,6 @@ async def test_lease_failure_closes_fresh_client_and_reraises_pool_exhausted(
     assert driver._client is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_connect_database_and_use_database_share_broker(
     mode: Literal["sync", "async"],
@@ -519,7 +517,6 @@ async def test_connect_database_and_use_database_share_broker(
     await settle(mode, connected.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_transaction_rollback_on_error_and_savepoint_validation(
     mode: Literal["sync", "async"],
@@ -557,7 +554,6 @@ async def test_transaction_rollback_on_error_and_savepoint_validation(
     assert len(fake.calls) == before_count
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_single_call_queries_arrow_and_unsupported_bulk_load(
     mode: Literal["sync", "async"],
@@ -623,23 +619,22 @@ async def test_single_call_queries_arrow_and_unsupported_bulk_load(
         await settle(mode, driver.select("SELECT 1"))
 
 
-@pytest.mark.anyio
 async def test_async_transaction_rolls_back_under_shielded_cancel_scope() -> None:
     """Cancellation inside AsyncSybaseDriver.transaction() runs rollback under a shielded scope."""
-    rollback_finished = Event()
-    entered = Event()
+    rollback_finished = asyncio.Event()
+    entered = asyncio.Event()
     fake = _FakeAsyncClient(rollback_hook=rollback_finished.set)
     driver = AsyncSybaseDriver(SybaseConfig(), client=cast("Any", fake))
 
     async def _worker() -> None:
         async with driver.transaction():
             entered.set()
-            await Event().wait()
+            await asyncio.Event().wait()
 
-    async with create_task_group() as group:
+    async with TaskGroup() as group:
         group.start_soon(_worker)
         await entered.wait()
-        group.cancel_scope.cancel()
+        group.cancel()
 
     assert rollback_finished.is_set()
     assert driver.in_transaction is False
@@ -680,7 +675,6 @@ def test_sybase_package_lazy_exports_do_not_import_native_module(
         reset_dependency_cache("vertebra._sybase")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_pipeline_execution_savepoints_and_rollback(
     mode: Literal["sync", "async"],
@@ -801,7 +795,6 @@ async def test_pipeline_execution_savepoints_and_rollback(
     assert [name for name, _ in fake.calls] == ["begin", "execute_dml", "rollback"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("payload_kind", ["table", "record_batch", "record_batch_reader", "arrow_cursor", "empty"])
 async def test_load_from_arrow_payloads_and_identifier_validation(
@@ -885,7 +878,6 @@ def test_native_sybase_client_enable_lowercase_column_names(
     assert client.enable_lowercase_column_names is expected
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("flush_via_exit", [False, True])
@@ -967,7 +959,6 @@ def test_native_sybase_client_allow_plaintext_login(
     assert client.allow_plaintext_login is expected
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sybase_driver_lazily_creates_client_on_first_use(
     mode: Literal["sync", "async"],
@@ -1038,7 +1029,6 @@ class _AsyncOneSlotBroker(_OneSlotBrokerBase):
         return self._take_slot()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_connect_after_lazy_open_reuses_single_broker_lease(
     mode: Literal["sync", "async"],
@@ -1069,7 +1059,6 @@ async def test_connect_after_lazy_open_reuses_single_broker_lease(
     assert broker.active == 0
 
 
-@pytest.mark.anyio
 async def test_async_lazy_open_acquires_broker_lease_and_cleans_up_on_exhaustion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

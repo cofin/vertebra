@@ -128,7 +128,6 @@ _QUEUE_CANCEL_PROTOCOLS: dict[Literal["sync", "async"], type[Any]] = {
 }
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_postgres_queue_store_lifecycle(mode: Literal["sync", "async"]) -> None:
     """Verify Sync/AsyncPostgresQueueStore protocol conformance, queries, claims, fencing, and DLQ."""
@@ -209,7 +208,6 @@ async def test_postgres_queue_store_lifecycle(mode: Literal["sync", "async"]) ->
     await settle(mode, store.release_lease("lease-1", owner_id="worker-1"))
 
 
-@pytest.mark.anyio
 async def test_postgres_queue_store_table_validation_reap_stale_and_pop_dead_letter() -> None:
     """Verify Postgres queue stores validate table_name, bump or dead-letter stale claims, and pop dead-letter rows."""
     sync_drv = _FakeSyncPostgresDriver()
@@ -253,7 +251,6 @@ async def test_postgres_queue_store_table_validation_reap_stale_and_pop_dead_let
 
 
 @pytest.mark.parametrize("bad_limit", [0, -1, -100])
-@pytest.mark.anyio
 async def test_postgres_queue_store_rejects_non_positive_limits(bad_limit: int) -> None:
     """Sync and async Postgres queue stores raise ValueError for zero or negative limits."""
     sync_store = SyncPostgresQueueStore(cast("Any", _FakeSyncPostgresDriver()))
@@ -274,7 +271,6 @@ async def test_postgres_queue_store_rejects_non_positive_limits(bad_limit: int) 
         await async_store.expire_overdue(now_ms=1000, limit=bad_limit)
 
 
-@pytest.mark.anyio
 async def test_postgres_queue_store_extended_capabilities_sync_and_async() -> None:
     """Verify cleanup_terminal, identity reservations, heartbeats, expire_overdue, interrupt_task, and list_entries."""
     sync_drv = _FakeSyncPostgresDriver()
@@ -452,7 +448,6 @@ def test_postgres_queue_store_rejects_three_part_table_name() -> None:
         SyncPostgresQueueStore(cast("Any", _FakeSyncPostgresDriver()), table_name="a.b.c")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_postgres_queue_store_fences_ack_nack_and_release_on_worker_id(mode: Literal["sync", "async"]) -> None:
     """Verify Sync/AsyncPostgresQueueStore bind worker_id on ack, nack, and release, and release keeps the attempt."""
@@ -498,7 +493,6 @@ async def test_postgres_queue_store_fences_ack_nack_and_release_on_worker_id(mod
     assert await settle(mode, store.release("j1", attempt=2, worker_id="w-other")) is False
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_postgres_queue_store_metadata_ddl_bind_and_decode(mode: Literal["sync", "async"]) -> None:
     """Verify Postgres queue stores migrate metadata JSONB, bind serialized metadata, and decode text/dict rows."""
@@ -599,7 +593,6 @@ async def test_postgres_queue_store_metadata_ddl_bind_and_decode(mode: Literal["
     assert fetched_empty.metadata == {}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_postgres_queue_store_request_cancel_and_renew_claims(mode: Literal["sync", "async"]) -> None:
     """Verify PostgreSQL queue stores persist cancel_requested, expose request_cancel, and return QueueHeartbeatResult."""

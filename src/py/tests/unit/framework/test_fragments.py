@@ -155,7 +155,6 @@ def test_fragment_engine_render_sync_static_and_island_with_xss_escaping_and_str
         engine.render_fragment_sync("src/Card.tsx", mode=cast("Any", "invalid"))
 
 
-@pytest.mark.anyio
 async def test_fragment_engine_async_render_and_circuit_breaker_fallback_policies() -> None:
     """FragmentEngine consults SSRCircuitBreaker and honors fallback_to_csr in async renders."""
     breaker = SSRCircuitBreaker(failure_threshold=2, reset_timeout=60.0)
@@ -245,7 +244,6 @@ def test_vite_fragment_uses_active_vite_bridge() -> None:
         "trailing-newline",
     ],
 )
-@pytest.mark.anyio
 async def test_fragment_engine_rejects_invalid_extra_attr_names(bad_attr: str) -> None:
     """FragmentEngine rejects malformed HTML attribute names in extra_attrs for sync and async renders."""
     engine = FragmentEngine()
@@ -255,7 +253,6 @@ async def test_fragment_engine_rejects_invalid_extra_attr_names(bad_attr: str) -
         await engine.render_fragment("Widget", mode="island", include_css=False, extra_attrs={bad_attr: "1"})
 
 
-@pytest.mark.anyio
 async def test_fragment_engine_cancelled_half_open_probe_does_not_wedge_breaker() -> None:
     """Cancelling an in-flight HALF_OPEN fragment SSR render releases the probe slot in both async and sync paths."""
     now = [10.0]

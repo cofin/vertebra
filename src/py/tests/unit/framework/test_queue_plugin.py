@@ -45,7 +45,6 @@ class _RecordingMemoryQueueBackend(MemoryQueueBackend):
         await super().close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("config", "state_key", "dependency_key"),
     [
@@ -80,7 +79,6 @@ async def test_queue_plugin_registers_state_dependency_and_registry(
     await app.shutdown()
 
 
-@pytest.mark.anyio
 async def test_queue_plugin_reuses_prebuilt_service_and_respects_existing_dependency() -> None:
     """QueuePlugin reuses a pre-built QueueService verbatim and preserves explicit dependency overrides."""
     prebuilt = QueueService(QueueConfig(backend_url="memory://"))
@@ -106,7 +104,6 @@ async def test_queue_plugin_reuses_prebuilt_service_and_respects_existing_depend
     await override_service.close()
 
 
-@pytest.mark.anyio
 async def test_queue_plugin_shutdown_awaits_queue_service_close() -> None:
     """Application shutdown awaits QueueService.close registered by QueuePlugin."""
     backend = _RecordingMemoryQueueBackend(QueueConfig(backend_url="memory://"))
@@ -118,7 +115,6 @@ async def test_queue_plugin_shutdown_awaits_queue_service_close() -> None:
     assert backend.close_calls == 1
 
 
-@pytest.mark.anyio
 async def test_queue_and_email_plugin_composition_enqueues_and_drains() -> None:
     """EmailPlugin automatically binds to QueuePlugin's QueueService and delivers queued emails."""
     queue_plugin = QueuePlugin()
@@ -163,7 +159,6 @@ class _GreetingPrefix:
         self.prefix = prefix
 
 
-@pytest.mark.anyio
 async def test_queue_plugin_declarative_tasks_inject_app_dependencies() -> None:
     """QueuePlugin(tasks=[...]) registers @task functions and binds app DI for task execution."""
     observed: list[str] = []
@@ -351,7 +346,6 @@ def test_queue_service_build_backend_rejects_unknown_kind_and_scheme(
     assert str(exc_info.value) == expected_message
 
 
-@pytest.mark.anyio
 async def test_queues_channels_stores_email_and_procedures() -> None:
     """Verify QueueService, ChannelsBackend, NamespacedStore, EmailService, and ProcedureRouter."""
     qsvc = QueueService(QueueBackendSettings(kind="shm", dsn=f"shm://vtb-q-{uuid.uuid4().hex[:12]}"))
@@ -404,7 +398,6 @@ async def test_queues_channels_stores_email_and_procedures() -> None:
     assert await router.call("double_value", 21) == 42
 
 
-@pytest.mark.anyio
 async def test_run_due_schedules_uses_the_calendar_for_weekdays() -> None:
     """Use an actual leap day and accept both cron spellings of Sunday."""
     service = QueueService(backend=MemoryQueueBackend())
@@ -431,7 +424,6 @@ async def test_run_due_schedules_uses_the_calendar_for_weekdays() -> None:
         await service.close()
 
 
-@pytest.mark.anyio
 async def test_queue_and_email_backend_validation_and_policies(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify UnsupportedBackendError enforcement, QueueService retries/cron, and EmailService dispatch."""
     with pytest.raises(UnsupportedBackendError, match="Unsupported queue backend URL scheme"):

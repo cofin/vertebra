@@ -15,7 +15,6 @@ from tests.unit.db._pipeline_contract import (
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("scenario", PIPELINE_EXIT_SCENARIOS)
 async def test_sqlite_pipeline_exit_contract(

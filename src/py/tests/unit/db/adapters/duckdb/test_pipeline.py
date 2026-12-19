@@ -34,7 +34,6 @@ class _PipelineAbortError(RuntimeError):
     """Sentinel error used to verify delayed-commit pipeline rollback."""
 
 
-@pytest.mark.anyio
 async def test_duckdb_savepoint_and_nested_transaction_lifecycle() -> None:
     """Sync and async drivers support savepoint creation, partial rollback, release, and nested `transaction()`."""
     sync_driver = SyncDuckDBDriver()
@@ -89,7 +88,6 @@ async def test_duckdb_savepoint_and_nested_transaction_lifecycle() -> None:
         await async_driver.close()
 
 
-@pytest.mark.anyio
 async def test_duckdb_delayed_commit_sync_and_async_pipelines() -> None:
     """`SyncDuckDBPipeline` and `AsyncDuckDBPipeline` batch operations, nest via savepoints, and roll back on error."""
     sync_driver = SyncDuckDBDriver()
@@ -154,7 +152,6 @@ class _PipeRow(msgspec.Struct, frozen=True):
     label: str
 
 
-@pytest.mark.anyio
 async def test_duckdb_secret_escaping_notfound_and_pipeline_schema() -> None:
     """Verify secret SQL escaping, native NotFoundError, and pipeline schema_type."""
     escaped_secret = DuckDBSecretConfig(
@@ -276,7 +273,6 @@ def test_duckdb_driver_and_pipeline_resolution_identity(
 _DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("scenario", PIPELINE_EXIT_SCENARIOS)
 async def test_duckdb_pipeline_exit_contract(

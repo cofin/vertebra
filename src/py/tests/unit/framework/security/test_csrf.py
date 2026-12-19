@@ -534,7 +534,6 @@ def test_security_plugin_resolves_csrf_binding_sources(
     assert plugin._resolve_csrf_binding(request) == expected_binding
 
 
-@pytest.mark.anyio
 async def test_security_plugin_end_to_end_session_bound_ttl_csrf() -> None:
     """``SecurityPlugin`` issues session-bound TTL CSRF cookies and rejects cross-session or anonymous replays."""
     kv_store = MemoryStore()

@@ -179,7 +179,6 @@ def test_sync_dbapi_native_dml_transaction_ownership(autocommit: bool) -> None:
         conn.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("autocommit", [False, True])
 async def test_async_dbapi_native_dml_transaction_ownership(autocommit: bool) -> None:
     """Async cursors honor implicit transaction boundaries for single and batched DML."""
@@ -274,7 +273,6 @@ def test_sqlite_vtb_sync_engine_ddl_dml_and_rollback() -> None:
     engine.dispose()
 
 
-@pytest.mark.anyio
 async def test_sqlite_vtb_async_engine_ddl_dml_and_rollback() -> None:
     """Verify create_async_engine with sqlite+vtb_async:///:memory: persists across sessions."""
     engine = create_async_engine("sqlite+vtb_async:///:memory:")
@@ -313,7 +311,6 @@ async def test_sqlite_vtb_async_engine_ddl_dml_and_rollback() -> None:
     await engine.dispose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_sqlite_vtb_autocommit_and_isolation_level_switching(is_async: bool) -> None:
     """Verify sqlite+vtb and sqlite+vtb_async support AUTOCOMMIT and switching back to SERIALIZABLE."""
@@ -406,7 +403,6 @@ async def test_sqlite_vtb_autocommit_and_isolation_level_switching(is_async: boo
         await async_engine.dispose()
 
 
-@pytest.mark.anyio
 async def test_advanced_alchemy_audit_and_stored_object_lifecycle() -> None:
     """Verify real UUIDAuditBase, SQLAlchemyAsyncRepositoryService CRUD, and StoredObject rollback cleanup."""
     object_store = SyncObjectStore("memory://")
@@ -505,7 +501,6 @@ def test_alchemy_sync_config_factory() -> None:
     assert sync_cfg.connection_string == "sqlite+vtb:///:memory:"
 
 
-@pytest.mark.anyio
 async def test_pep249_sync_and_async_dbapi_dml_rowcount_routing() -> None:
     """Verify non-row-returning UPDATE and DELETE statements report affected rowcount == 1 across sync and async cursors."""
     raw_sync = SyncDBAPIConnection("sqlite+vtb:///:memory:")
@@ -691,7 +686,6 @@ def test_base_dialect_driver_connection_terminate_and_disconnect(
     assert hasattr(AsyncSQLiteDialect.import_dbapi(), "sqlite_version")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("asynchronous", "version_text", "expected_tuple", "expected_native_bool"),
     [
@@ -885,7 +879,6 @@ async def test_oracle_get_server_version_info_queries_and_initializes_capabiliti
         bad_sync_engine.dispose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_oracle_execution_context_returning_into_cursor_var(asynchronous: bool) -> None:
     """Verify INSERT ... RETURNING ... INTO executes via cursor.var() and out_binds on sync and async Oracle."""
@@ -1197,7 +1190,6 @@ def test_sqlite_get_pool_class_broker_routes_to_bound_broker_pool(
         fake_broker.close()
 
 
-@pytest.mark.anyio
 async def test_sqlite_do_ping_leaves_no_open_transaction() -> None:
     """Verify SQLite do_ping with pool_pre_ping=True executes SELECT 1 without leaving an open transaction."""
     sync_dialect = cast("Any", SyncSQLiteDialect)()
@@ -1247,7 +1239,6 @@ async def test_sqlite_do_ping_leaves_no_open_transaction() -> None:
         await async_engine.dispose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("dialect_cls", [SyncSQLiteDialect, AsyncSQLiteDialect])
 async def test_sqlite_is_disconnect_closed_connection(dialect_cls: type[Any]) -> None:
     """Verify SQLite is_disconnect matches closed-database errors and 08* SQLSTATEs cleanly."""
@@ -1318,7 +1309,6 @@ def test_sqlalchemy_sync_engines_run_on_native_cursor(url: str) -> None:
         engine.dispose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "url",
     [
@@ -1387,7 +1377,6 @@ def test_sqlalchemy_native_cursor_integrity_error_and_lastrowid() -> None:
         engine.dispose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_oracle_dbapi_native_cursor_type_and_out_bind_var(asynchronous: bool) -> None:
     """Verify Oracle DB-API connections return native cursors and cursor.var(NUMBER) yields OracleOutBindVar."""
@@ -1501,7 +1490,6 @@ def test_sqlite_dialect_defaults_max_readers_zero_and_respects_override(tmp_path
         override_engine.dispose()
 
 
-@pytest.mark.anyio
 async def test_async_sqlite_sqlalchemy_reads_succeed_while_writer_holds_lock(tmp_path: Path) -> None:
     """Verify sqlite+vtb_async concurrent SELECTs do not block when another WAL connection holds BEGIN IMMEDIATE."""
     db_path = tmp_path / "wal_read_concurrency.db"
@@ -1538,7 +1526,6 @@ async def test_async_sqlite_sqlalchemy_reads_succeed_while_writer_holds_lock(tmp
         setup.close()
 
 
-@pytest.mark.anyio
 async def test_async_sqlite_sqlalchemy_concurrent_read_modify_write_sessions(tmp_path: Path) -> None:
     """Verify concurrent sqlite+vtb_async read-then-write sessions commit cleanly without SQLITE_BUSY upgrades."""
     db_path = tmp_path / "wal_rmw.db"
@@ -1580,7 +1567,6 @@ async def test_async_sqlite_sqlalchemy_concurrent_read_modify_write_sessions(tmp
         await engine.dispose()
 
 
-@pytest.mark.anyio
 async def test_sqlite_sqlalchemy_begin_nested_savepoint_and_outer_rollback(tmp_path: Path) -> None:
     """Verify SQLAlchemy begin_nested SAVEPOINT opens an outer transaction and rolls back on outer abort."""
     sync_db = tmp_path / "nested_sync.db"
@@ -1962,7 +1948,6 @@ class _FakeMSSQLAsyncProtocolDriver:
         (False, (15, 0, 2000, 5), (15, 0, 2000, 5)),
     ],
 )
-@pytest.mark.anyio
 async def test_mssql_get_server_version_info_queries_and_falls_back_to_version(
     fail_serverproperty: bool,
     preset_version: tuple[int, ...] | None,
@@ -2009,7 +1994,6 @@ async def test_mssql_get_server_version_info_queries_and_falls_back_to_version(
         await async_engine.dispose()
 
 
-@pytest.mark.anyio
 async def test_mssql_execution_context_output_and_nextset() -> None:
     """Verify OUTPUT inserted/deleted advance cursor.nextset() across sync and async MSSQL engines."""
     metadata = MetaData()
@@ -2103,7 +2087,6 @@ def test_mssql_is_disconnect_codes(
     assert dialect.is_disconnect(err) is expected
 
 
-@pytest.mark.anyio
 async def test_duckdb_sqlalchemy21_real_execution() -> None:
     """Verify self-contained sync and async DuckDB dialects run DDL, DML, reflection, and do_ping."""
     pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
@@ -2340,7 +2323,6 @@ class _StaticTokenProvider(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("sync_dialect_cls", "async_dialect_cls", "sync_url", "async_url", "ca_kwarg", "ca_is_bytes"),
     [

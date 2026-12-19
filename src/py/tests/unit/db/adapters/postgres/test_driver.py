@@ -90,7 +90,6 @@ from vertebra.typing import (
 )
 
 
-@pytest.mark.anyio
 async def test_async_postgres_pool_transaction_and_affected_rows() -> None:
     """Async PostgreSQL transactions own the acquired connection and report command status counts."""
     cluster = FakePostgresCluster()
@@ -110,7 +109,6 @@ async def test_async_postgres_pool_transaction_and_affected_rows() -> None:
         await driver.close()
 
 
-@pytest.mark.anyio
 async def test_async_postgres_pool_rollback_and_cancel_release_connection() -> None:
     """Aborted and cancelled transactions discard writes before releasing their connection."""
     cluster = FakePostgresCluster()
@@ -145,7 +143,6 @@ async def test_async_postgres_pool_rollback_and_cancel_release_connection() -> N
         await driver.close()
 
 
-@pytest.mark.anyio
 async def test_async_postgres_pool_failed_begin_evicts_connection() -> None:
     """A failed transaction start evicts the leased client and permits a retry."""
     cluster = FakePostgresCluster()
@@ -255,7 +252,6 @@ def test_sync_postgres_driver_pool_gucs_and_prepared_statements() -> None:
     assert driver.closed is True
 
 
-@pytest.mark.anyio
 async def test_postgres_sync_and_async_guards_name_native_postgres_extra(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -301,7 +297,6 @@ def test_pgcopy_binary_parser_success_and_error_handling() -> None:
         SyncPostgreSQLDriver.parse_pgcopy_binary_rows(bad_trailer)
 
 
-@pytest.mark.anyio
 async def test_async_postgres_driver_and_arrow_copy_streaming() -> None:
     """Verify AsyncPostgreSQLDriver and stream_arrow_batches chunking."""
     cluster = FakePostgresCluster()
@@ -547,7 +542,6 @@ def test_native_sync_core_exception_identity(
         worker.join(timeout=2.0)
 
 
-@pytest.mark.anyio
 async def test_native_async_lifecycle_and_concurrent_progress() -> None:
     """Verify 8 concurrent AsyncPostgresClient connects allow background event-loop progress and reject overlap."""
     gate = asyncio.Event()
@@ -613,7 +607,6 @@ async def test_native_async_lifecycle_and_concurrent_progress() -> None:
         assert all(c.closed for c in clients)
 
 
-@pytest.mark.anyio
 async def test_native_async_ready_noop_cancel_and_callback_setup_failure() -> None:
     """Verify cancelling an already-Ready connect preserves the session and callback setup failure aborts the worker."""
     eof_observed = asyncio.Event()
@@ -687,7 +680,6 @@ async def test_native_async_ready_noop_cancel_and_callback_setup_failure() -> No
             await client_fail.connect()
 
 
-@pytest.mark.anyio
 async def test_native_async_cancel_inflight_and_queued_completion_race() -> None:
     """Verify in-flight cancellation and queued-completion cancellation race both leave client closed and close socket."""
     accepted_inflight = asyncio.Event()
@@ -969,7 +961,6 @@ def test_native_constructor_unix_socket_reachability() -> None:
             worker.join(timeout=2.0)
 
 
-@pytest.mark.anyio
 async def test_postgres_drivers_take_one_lease_per_checkout_and_cache_no_statement_plan(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1406,7 +1397,6 @@ def test_postgres_pool_without_execution_surface_raises() -> None:
         driver.execute_with_description("SELECT 1")
 
 
-@pytest.mark.anyio
 async def test_async_postgres_pool_without_execution_surface_raises() -> None:
     """AsyncPostgreSQLDriver raises ImproperConfigurationError when its pool exposes no execution method."""
     driver = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=object())
@@ -1414,7 +1404,6 @@ async def test_async_postgres_pool_without_execution_surface_raises() -> None:
         await driver.execute_with_description("SELECT 1")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_wire_projections_route_by_transaction(
     mode: Literal["sync", "async"], monkeypatch: pytest.MonkeyPatch
@@ -1551,7 +1540,6 @@ def test_sync_postgres_cursor_checkout_lease_lifecycle(exit_mode: str) -> None:
         driver.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("broker_kind", ["native", "async_transport"])
 @pytest.mark.parametrize(
     "op_mode", ["execute", "execute_error", "executemany", "callproc", "context_ok", "context_error"]
@@ -1653,7 +1641,6 @@ async def test_async_postgres_cursor_deferred_checkout_lease_lifecycle(
         await driver.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("scope", ["unleased_pool", "transaction", "tenant_scope"])
 async def test_postgres_pinned_and_unleased_cursor_contracts(

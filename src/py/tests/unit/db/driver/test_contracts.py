@@ -14,7 +14,6 @@ from typing import Any, Literal, cast
 
 import msgspec
 import pytest
-from anyio import Event, create_task_group
 
 from tests.unit.db.adapters.postgres._doubles.ports import (
     FakeAsyncPostgresPool,
@@ -82,11 +81,11 @@ from vertebra.typing import (
     MissingDependencyError,
     reset_dependency_cache,
 )
+from vertebra.utils.concurrency import SyncPool, TaskGroup
 from vertebra.utils.serializers import (
     decode_json,
     encode_json,
 )
-from vertebra.utils.sync_tools import SyncPool
 
 _DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
 
@@ -777,7 +776,6 @@ class _ContractMSSQLClient:
         return self._wrap(batches)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("engine", ["bigquery", "spanner", "spangres"])
 async def test_cloud_dbapi_preserves_statement_autocommit(engine: str) -> None:
     """Cloud DBAPI statements retain DDL support, immediate counts, and read-your-writes."""
@@ -1000,7 +998,6 @@ def _make_contract_driver_pair(engine: str) -> tuple[Any, Any, str, Any, str, An
     raise ValueError(msg)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("engine", _SQL_CONTRACT_ENGINES)
 async def test_unified_driver_contract_across_sql_engines(engine: str) -> None:
     """Verify unified signatures, return types, NotFoundError, Arrow, and transactions."""
@@ -1126,7 +1123,6 @@ def test_sqlite_driver_error_translation_and_parameter_normalization() -> None:
         driver.close()
 
 
-@pytest.mark.anyio
 async def test_spanner_snapshots_and_transactions_not_found_and_buffered_mutations() -> None:
     """Verify Spanner snapshot/transaction NotFoundError, select_one_or_none, select_to_arrow, and mutation buffering."""
     sync_drv, async_drv, _, _, by_id_sql, by_id_params = _make_contract_driver_pair("spanner")
@@ -1188,7 +1184,6 @@ async def test_spanner_snapshots_and_transactions_not_found_and_buffered_mutatio
         await async_drv.close()
 
 
-@pytest.mark.anyio
 async def test_dialect_tag_uniqueness_deterministic_file_urls_and_spanner_cdc_protocol() -> None:
     """Verify non-overlapping dialect_tag values, deterministic SQLite/DuckDB from_url paths, and Spanner CDC protocols."""
     tags = [tag for cfg_cls in REGISTERED_CONFIG_TYPES if (tag := getattr(cfg_cls, "dialect_tag", 0)) != 0]
@@ -1479,7 +1474,6 @@ def test_sync_transaction_rolls_back_base_exception() -> None:
         assert driver.execute_tuples("SELECT value FROM interrupted") == [(2,)]
 
 
-@pytest.mark.anyio
 async def test_async_transaction_rolls_back_cancelled_task() -> None:
     """Cancelling a task rolls back its transaction before another task reuses the driver."""
     async with AsyncSQLiteDriver() as driver:
@@ -1503,30 +1497,28 @@ async def test_async_transaction_rolls_back_cancelled_task() -> None:
         assert await driver.execute_tuples("SELECT value FROM interrupted") == [(2,)]
 
 
-@pytest.mark.anyio
-async def test_async_transaction_rolls_back_anyio_cancel_scope() -> None:
+async def test_async_transaction_rolls_back_cancel_scope() -> None:
     """Level cancellation cannot interrupt rollback before another transaction starts."""
     async with AsyncSQLiteDriver() as driver:
         await driver.execute("CREATE TABLE interrupted (value INTEGER)")
-        inserted = Event()
+        inserted = asyncio.Event()
 
         async def insert_until_cancelled() -> None:
             async with driver.transaction():
                 await driver.execute("INSERT INTO interrupted VALUES (?)", (1,))
                 inserted.set()
-                await Event().wait()
+                await asyncio.Event().wait()
 
-        async with create_task_group() as group:
+        async with TaskGroup() as group:
             group.start_soon(insert_until_cancelled)
             await inserted.wait()
-            group.cancel_scope.cancel()
+            group.cancel()
         assert await driver.select_value("SELECT COUNT(*) FROM interrupted") == 0
         async with driver.transaction():
             await driver.execute("INSERT INTO interrupted VALUES (?)", (2,))
         assert await driver.execute_tuples("SELECT value FROM interrupted") == [(2,)]
 
 
-@pytest.mark.anyio
 async def test_sync_pool_submit_async_coalesced_loop_wakeups() -> None:
     """Verify SyncPool.submit_async coalesces concurrent worker thread completions via a per-loop completion queue."""
     pool = SyncPool(max_workers=8)

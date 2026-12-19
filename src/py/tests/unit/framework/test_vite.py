@@ -226,7 +226,6 @@ def test_storage_registry_lookup_and_missing_alias_diagnostics(
     assert "missing-bucket" in str(exc_info.value)
 
 
-@pytest.mark.anyio
 async def test_channel_bus_multi_subscriber_broadcast_and_unsubscribe_cleanup() -> None:
     bus = ChannelBus()
     await bus.on_startup()
@@ -288,7 +287,6 @@ class _TrackedMemoryBackend(MemoryQueueBackend):
 
 
 @pytest.mark.parametrize("raise_on_body", [False, True])
-@pytest.mark.anyio
 async def test_asgi_queue_helpers_and_lifespan_cleanup(raise_on_body: bool) -> None:
     app = SimpleNamespace(state=SimpleNamespace())
     backend = _TrackedMemoryBackend()

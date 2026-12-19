@@ -55,7 +55,6 @@ from vertebra.typing import (
 )
 
 
-@pytest.mark.anyio
 async def test_local_sync_reads_match_async_range_and_error_semantics(tmp_path: Path) -> None:
     store = SyncObjectStore(tmp_path.as_uri())
     store.put("nested/file", b"abcdef")
@@ -184,7 +183,6 @@ def _s3_multipart_completion_server() -> Generator[tuple[S3Config, dict[int, byt
         thread.join(timeout=2)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("file_format", ["arrow-ipc", "parquet"])
 @pytest.mark.parametrize("async_write", [False, True])
 @pytest.mark.parametrize("large", [False, True])
@@ -253,7 +251,6 @@ def test_native_sync_bulk_file_io_conditional_copy_and_compose(tmp_path: Path, s
         store.compose([], "bulk/empty.bin")
 
 
-@pytest.mark.anyio
 async def test_native_async_bulk_file_io_conditional_copy_and_compose(tmp_path: Path) -> None:
     """Native AsyncObjectStore exposes awaitable bulk file I/O, conditional copy, and compose."""
     store = native_st.AsyncObjectStore("memory://bulk-async")
@@ -302,7 +299,6 @@ def _write_bulk_sources(root: Path) -> list[Path]:
     return paths
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_upload_many_download_many_and_get_file_roundtrip(tmp_path: Path, asynchronous: bool) -> None:
     """upload_many writes prefixed keys, download_many restores basenames, and get_file streams one object."""
@@ -329,7 +325,6 @@ async def test_upload_many_download_many_and_get_file_roundtrip(tmp_path: Path, 
     assert [result.path for result in unprefixed] == ["file-0.bin"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("explicit_destination", [False, True])
 @pytest.mark.parametrize("fail", [False, True])
@@ -375,7 +370,6 @@ async def test_staged_download_removes_staged_files_on_exit(
         assert sorted(child.name for child in destination.iterdir()) == ["keep.txt"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_staged_download_defaults_to_dev_shm_or_tempdir(asynchronous: bool) -> None:
     """Without a destination, staged files land in a unique directory under /dev/shm or the system temp dir."""
@@ -395,7 +389,6 @@ async def test_staged_download_defaults_to_dev_shm_or_tempdir(asynchronous: bool
     assert not staged[0].parent.exists()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("fail_download", [False, True])
 async def test_staged_download_keeps_preexisting_destination_files(
@@ -430,7 +423,6 @@ async def test_staged_download_keeps_preexisting_destination_files(
     assert (destination / "ghost.bin").read_bytes() == b"caller-ghost"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("alias", ["a//b", "./a/./b", "/a//./b", " a/b "])
 async def test_object_keys_collapse_empty_and_dot_segments(asynchronous: bool, alias: str) -> None:
@@ -443,7 +435,6 @@ async def test_object_keys_collapse_empty_and_dot_segments(asynchronous: bool, a
     assert [meta.path for meta in await _resolve(store.list("a"))] == ["a/b"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("key", ["../a", "a/../b", "a//../b", "./a/.."])
 async def test_object_keys_reject_parent_segments(asynchronous: bool, key: str) -> None:
@@ -454,7 +445,6 @@ async def test_object_keys_reject_parent_segments(asynchronous: bool, key: str) 
     assert await _resolve(store.list()) == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_bulk_transfers_reject_duplicates_before_io_and_accept_empty(tmp_path: Path, asynchronous: bool) -> None:
     """Duplicate basenames or keys raise ValueError before any transfer, and empty inputs return []."""
@@ -493,7 +483,6 @@ async def test_bulk_transfers_reject_duplicates_before_io_and_accept_empty(tmp_p
             assert paths == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_copy_overwrite_false_raises_file_exists(asynchronous: bool) -> None:
     """copy(..., overwrite=False) refuses to replace an existing destination and keeps its payload."""
@@ -509,7 +498,6 @@ async def test_copy_overwrite_false_raises_file_exists(asynchronous: bool) -> No
     assert await _resolve(store.get("b")) == b"1"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
     ("pattern", "expected"),
@@ -535,7 +523,6 @@ async def test_glob_wildcards_literal_fast_path_and_missing(
     assert [meta.size for meta in matched] == [len(path) for path in expected]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_glob_strips_store_uri_prefix(tmp_path: Path, asynchronous: bool) -> None:
     """glob accepts patterns prefixed with the store URL and resolves them relative to the store root."""
@@ -581,7 +568,6 @@ class _PlaceholderListingNative:
         return [*listed, self.placeholder]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_glob_skips_trailing_slash_directory_placeholders(
     asynchronous: bool, monkeypatch: pytest.MonkeyPatch
@@ -596,7 +582,6 @@ async def test_glob_skips_trailing_slash_directory_placeholders(
     assert [meta.path for meta in matched] == ["runs/2026/part-00.parquet"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_compose_concatenates_sources_and_rejects_empty(asynchronous: bool) -> None:
     """compose writes the concatenation of its sources and rejects an empty source list before I/O."""
@@ -679,7 +664,6 @@ async def _write_with_method(
     return writer.result, writer
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("write_method", ["put", "put_stream", "put_multipart", "put_file", "open_writer"])
 async def test_write_default_checksum_false_returns_none_receipts(
@@ -713,7 +697,6 @@ async def test_write_default_checksum_false_returns_none_receipts(
     assert await _resolve(store.get("items/default.bin")) == payload
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("write_method", ["put", "put_stream", "put_multipart", "put_file", "open_writer"])
 @pytest.mark.parametrize(
@@ -753,7 +736,6 @@ async def test_write_checksum_true_populates_sha256_crc32c_and_md5_receipts(
     assert await _resolve(store.get("items/checked.bin")) == payload
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("write_method", ["put", "put_stream", "put_multipart", "put_file", "open_writer"])
 @pytest.mark.parametrize("digest_field", ["expected_sha256", "expected_crc32c", "expected_md5"])
@@ -803,7 +785,6 @@ async def test_write_expected_digests_pass_and_selective_receipt_population(
     assert all_three.md5 == digests["md5"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("write_method", ["put", "put_stream", "put_multipart", "put_file", "open_writer"])
 @pytest.mark.parametrize(
@@ -869,7 +850,6 @@ async def test_write_expected_digest_mismatch_raises_integrity_error_and_preserv
     assert not await _resolve(store.exists("items/never-committed.bin"))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("write_method", ["put_stream", "put_file", "open_writer"])
 async def test_s3_multipart_write_receipts_and_mismatch_abort(
@@ -923,7 +903,6 @@ async def test_s3_multipart_write_receipts_and_mismatch_abort(
         assert result.md5 == digests["md5"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_verified_get_and_get_file_pass_and_mismatch_preserves_destination(
     tmp_path: Path,
@@ -965,7 +944,6 @@ async def test_verified_get_and_get_file_pass_and_mismatch_preserves_destination
     assert not [item for item in tmp_path.iterdir() if item.name.endswith(".part")]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_verified_get_stream_and_open_reader_pass_mismatch_and_early_close(
     asynchronous: bool,
@@ -1102,7 +1080,6 @@ async def test_verified_get_stream_and_open_reader_pass_mismatch_and_early_close
             assert prefix == payload[:16]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("chunked_reads", [False, True], ids=["exact-size", "split-exact-size"])
 async def test_verified_open_reader_exact_length_reads_enforce_sha256(
@@ -1155,7 +1132,6 @@ async def test_verified_open_reader_exact_length_reads_enforce_sha256(
                     bad_reader.read(total)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
     ("operation", "bad_kwargs"),
@@ -1224,7 +1200,6 @@ async def test_malformed_expected_digest_raises_value_error_before_io(
             store.open_reader("bad/missing.bin", **bad_kwargs)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("file_format", ["parquet", "arrow-ipc"])
 async def test_write_batches_checksum_and_expected_digests(asynchronous: bool, file_format: str) -> None:
@@ -1275,7 +1250,6 @@ async def test_write_batches_checksum_and_expected_digests(asynchronous: bool, f
     assert (verified.sha256, verified.crc32c, verified.md5) == (exp_sha, exp_crc, exp_md5)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
     "bad_digest",
@@ -1308,7 +1282,6 @@ async def test_write_batches_expected_digest_mismatch_preserves_prior_object(
     assert bytes(await _resolve(store.get(key))) == sentinel
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_write_batches_midstream_reader_failure_aborts_upload(asynchronous: bool) -> None:
     """Mid-stream RecordBatchReader errors abort multipart upload and preserve prior bytes."""

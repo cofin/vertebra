@@ -191,7 +191,6 @@ def test_rsgi_scope_properties() -> None:
     assert scope.headers.get("x-trace") == "abc"
 
 
-@pytest.mark.anyio
 async def test_rsgi_http_protocol_response_methods(tmp_path: Path) -> None:
     """Verify RsgiHttpProtocol handles str, bytes, empty, file, file_range, and stream."""
     app = SampleRsgiApp()
@@ -238,7 +237,6 @@ async def test_rsgi_http_protocol_response_methods(tmp_path: Path) -> None:
     assert range_resp.body == b"456789"
 
 
-@pytest.mark.anyio
 async def test_rsgi_transport_direct() -> None:
     """Verify RsgiTransport can be instantiated and used via response_stream."""
     proto = RsgiHttpProtocol(body=b"req-body", request_id=99)
@@ -254,7 +252,6 @@ async def test_rsgi_transport_direct() -> None:
     assert resp.request_id == 99
 
 
-@pytest.mark.anyio
 async def test_rsgi_client_disconnect_remains_pending_until_signaled() -> None:
     """Verify client_disconnect() waits until notify_disconnect() is signaled on an active protocol."""
     proto = RsgiHttpProtocol(body=b"active", request_id=105)
@@ -265,7 +262,6 @@ async def test_rsgi_client_disconnect_remains_pending_until_signaled() -> None:
     await asyncio.wait_for(proto.client_disconnect(), timeout=0.5)
 
 
-@pytest.mark.anyio
 async def test_rsgi_websocket_protocol_and_interface_detection() -> None:
     """Verify RsgiWebsocketProtocol message exchange and automatic interface detection."""
     ws_proto = RsgiWebsocketProtocol(incoming=[b"ping", "text-frame"])
@@ -384,7 +380,6 @@ def test_rsgi_done_concurrent_awaits_across_threads() -> None:
     assert len(resp.body) > 128
 
 
-@pytest.mark.anyio
 async def test_rsgi_http_protocol_direct_submit_and_drive_rsgi_batch() -> None:
     """Verify direct-submitting RsgiHttpProtocol and zero-task unary drive_rsgi_batch."""
     init_transport()
@@ -469,7 +464,6 @@ async def test_rsgi_http_protocol_direct_submit_and_drive_rsgi_batch() -> None:
     ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("send_kind", ["str", "bytes"])
 @pytest.mark.parametrize("scenario", ["live", "empty", "crash", "disconnect", "disconnect_before_first_send"])
 async def test_rsgi_http_protocol_progressive_flush_error_and_disconnect(send_kind: str, scenario: str) -> None:
@@ -617,7 +611,6 @@ async def test_rsgi_http_protocol_progressive_flush_error_and_disconnect(send_ki
         _set_stream_sink(None)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("method", "path", "request_id", "suspend"),
     [
@@ -669,7 +662,6 @@ async def test_drive_rsgi_batch_exception_logs_exc_info_and_request_context(
     assert extra["request_id"] == request_id
 
 
-@pytest.mark.anyio
 async def test_rsgi_adapter_run_single_preserves_native_headers_and_mount_prefix() -> None:
     """Verify RsgiAdapter.run_single forwards native Request headers and strips mount_prefix."""
     captured: dict[str, Any] = {}
@@ -700,7 +692,6 @@ async def test_rsgi_adapter_run_single_preserves_native_headers_and_mount_prefix
     assert ("accept", "application/json") in captured["headers"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("file_range", "expected_body"),
     [
@@ -733,7 +724,6 @@ async def test_rsgi_adapter_run_single_returns_file_responses(
     assert (b"content-type", b"application/octet-stream") in resp.headers
 
 
-@pytest.mark.anyio
 async def test_rsgi_adapter_run_single_keeps_bytes_responses() -> None:
     """``run_single`` returns a bytes response unchanged."""
 
@@ -745,7 +735,6 @@ async def test_rsgi_adapter_run_single_keeps_bytes_responses() -> None:
     assert (b"x-kind", b"bytes") in resp.headers
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("method", ["PROPFIND", "PURGE", "TRACE"])
 async def test_rsgi_custom_method_round_trip(method: str) -> None:
     """Custom HTTP methods round-trip through RsgiScope and RsgiAdapter."""

@@ -23,7 +23,6 @@ def test_default_stream_queue_maxsize_is_256() -> None:
     assert pair.maxsize == 256
 
 
-@pytest.mark.anyio
 async def test_stream_queue_pair_pauses_at_high_watermark_and_resumes_at_low() -> None:
     """Verify high/low watermark pause and resume notification on AsgiStreamChannel."""
     pair = AsgiStreamChannel(maxsize=8, high_watermark=4, low_watermark=2)
@@ -42,7 +41,6 @@ async def test_stream_queue_pair_pauses_at_high_watermark_and_resumes_at_low() -
     assert pair.is_send_paused is False
 
 
-@pytest.mark.anyio
 async def test_asgi_runner_executes_streaming_session_with_bounded_queues() -> None:
     """Verify AsgiRunner.run_stream_session streams chunks through bounded queues."""
 
@@ -132,7 +130,6 @@ class _ConformingSyncNotificationSource:
         self._events.append(NotificationEvent(channel=channel, payload=payload, sender_id=sender_id))
 
 
-@pytest.mark.anyio
 async def test_channel_bus_bounded_backpressure_drops_oldest() -> None:
     """Verify ChannelBus stream queue does not block or grow unboundedly when consumer stalls."""
     bus = ChannelBus(maxsize=3)
@@ -158,7 +155,6 @@ async def test_channel_bus_bounded_backpressure_drops_oldest() -> None:
     await bus.on_shutdown()
 
 
-@pytest.mark.anyio
 async def test_channel_bus_origin_node_deduplication() -> None:
     """Verify cross-node frames originating from the same node are not delivered twice."""
     source1 = _ConformingAsyncNotificationSource()
@@ -210,7 +206,6 @@ async def test_channel_bus_origin_node_deduplication() -> None:
     await bus2.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "redis", "valkey", "postgres", "oracle"])
 async def test_channels_backend_factory_and_django_layer_integration(backend_kind: str) -> None:
     """Verify create_channels_backend and Django ChannelLayer across all 5 backend types."""

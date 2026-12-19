@@ -543,7 +543,6 @@ class _OracleJsonBlobClient(_StubSyncOracleClient):
         )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
     ("row_id", "payload"),

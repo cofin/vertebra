@@ -175,7 +175,6 @@ def test_sync_sql_crud_batch_and_stats(mode: str, tmp_path: "Path") -> None:
         store.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["memory", "file"])
 async def test_async_sql_crud_batch_and_stats(mode: str, tmp_path: "Path") -> None:
     """Async SQL cache store supports CRUD, conditional add, batched ops, and live stats."""
@@ -213,7 +212,6 @@ async def test_async_sql_crud_batch_and_stats(mode: str, tmp_path: "Path") -> No
         await store.aclose()
 
 
-@pytest.mark.anyio
 async def test_from_sql_driver_and_sqlite3_scheme(tmp_path: "Path") -> None:
     """``from_sql_driver`` and ``sqlite3://`` construct working sync and async SQL cache stores."""
     db_file = tmp_path / "shared.db"
@@ -239,7 +237,6 @@ async def test_from_sql_driver_and_sqlite3_scheme(tmp_path: "Path") -> None:
     sync_store.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["memory", "file"])
 async def test_async_from_sync_sql_shares_data_and_survives_aclose(mode: str, tmp_path: "Path") -> None:
     """``AsyncCacheStore.from_sync`` works for both ``:memory:`` and file-backed SQLite stores."""
@@ -260,7 +257,6 @@ async def test_async_from_sync_sql_shares_data_and_survives_aclose(mode: str, tm
         sync_store.close()
 
 
-@pytest.mark.anyio
 async def test_sql_ttl_expiration_touch_add_remaining_and_renew(tmp_path: "Path") -> None:
     """TTL expiration, ``add`` on expired keys, ``touch``, ``remaining_ttl``, and ``get_and_renew`` honor fake clock."""
     now = [1000.0]
@@ -323,7 +319,6 @@ async def test_sql_ttl_expiration_touch_add_remaining_and_renew(tmp_path: "Path"
         await async_store.aclose()
 
 
-@pytest.mark.anyio
 async def test_sql_incr_decr_preserves_ttl_and_rejects_non_integer_bytes(tmp_path: "Path") -> None:
     """``incr`` supports positive/negative deltas, preserves TTL, handles expiry, and rejects bad integer bytes."""
     now = [500.0]
@@ -391,7 +386,6 @@ def test_sql_incr_is_atomic_across_concurrent_threads(tmp_path: "Path") -> None:
             store.close()
 
 
-@pytest.mark.anyio
 async def test_sql_like_escaping_prefix_deletion_and_namespace_isolation(tmp_path: "Path") -> None:
     """``delete_prefix`` escapes ``%``, ``_``, and ``\\`` and ``clear`` isolates ``key_prefix`` namespaces."""
     assert _escape_sql_like(r"a\b%c_d") == r"a\\b\%c\_d"
@@ -432,7 +426,6 @@ async def test_sql_like_escaping_prefix_deletion_and_namespace_isolation(tmp_pat
         await async_b.aclose()
 
 
-@pytest.mark.anyio
 async def test_sql_capped_logs_sync_and_async_with_ttl_and_trimming(tmp_path: "Path") -> None:
     """SQL capped logs support atomic sequence numbering, trimming, TTL refresh, and deletion."""
     now = [1000.0]
@@ -468,7 +461,6 @@ async def test_sql_capped_logs_sync_and_async_with_ttl_and_trimming(tmp_path: "P
         await async_store.aclose()
 
 
-@pytest.mark.anyio
 async def test_sql_l1_memory_plus_l2_sqlite_tiered_caching(tmp_path: "Path") -> None:
     """Tiered ``memory://`` L1 + ``sqlite://`` L2 stores synchronize reads, writes, TTLs, and invalidations."""
     now = [200.0]

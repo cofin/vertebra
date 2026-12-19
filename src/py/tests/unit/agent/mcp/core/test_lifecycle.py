@@ -38,7 +38,6 @@ from vertebra.agent.mcp.sessions import CacheMCPSessionStore
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
-@pytest.mark.anyio
 async def test_mcp_core_discover_and_removed_2024_methods() -> None:
     """Verify server/discover 2026-07-28 metadata and -32601 rejection on removed 2024-11-05 methods."""
     core = MCPCore(config=MCPConfig(server_name="test-mcp", server_version="1.2.3"))
@@ -61,7 +60,6 @@ async def test_mcp_core_discover_and_removed_2024_methods() -> None:
     "removed_method",
     ("initialize", "ping", "logging/setLevel", "resources/subscribe", "resources/unsubscribe"),
 )
-@pytest.mark.anyio
 async def test_mcp_core_rejects_removed_2024_methods(removed_method: str) -> None:
     """Verify server/discover 2026-07-28 mode rejects session-only methods with -32601."""
     core = MCPCore(config=MCPConfig(server_name="test-mcp", server_version="1.2.3"))
@@ -75,7 +73,6 @@ async def test_mcp_core_rejects_removed_2024_methods(removed_method: str) -> Non
 
 
 @pytest.mark.parametrize("protocol_version", ["2026-07-28", "2025-11-25", "2025-06-18"])
-@pytest.mark.anyio
 async def test_mcp_tasks_result_removed_across_all_protocol_versions(protocol_version: str) -> None:
     """Verify tasks/result is absent from SESSION_ONLY_METHODS/MCP_NAME_FIELDS and returns -32601 everywhere."""
     assert "tasks/result" not in SESSION_ONLY_METHODS
@@ -90,7 +87,6 @@ async def test_mcp_tasks_result_removed_across_all_protocol_versions(protocol_ve
     assert decode_json(resp.body)["error"]["code"] == METHOD_NOT_FOUND
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("entrypoint", ["handle", "handle_payload"])
 @pytest.mark.parametrize("user_id", ["ana", None])
 async def test_mcp_core_binds_agent_context(entrypoint: str, user_id: str | None) -> None:
@@ -123,7 +119,6 @@ async def test_mcp_core_binds_agent_context(entrypoint: str, user_id: str | None
     assert AgentContext.current() is None
 
 
-@pytest.mark.anyio
 async def test_mcp_core_aclose_closes_owned_cache_stores_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """MCPCore.aclose closes owned CacheMCPSessionStore and CacheSseStreamBroker once even on repeated close."""
     core = MCPCore(config=MCPConfig(cache_url="memory://"))
@@ -157,7 +152,6 @@ async def test_mcp_core_aclose_closes_owned_cache_stores_once(monkeypatch: pytes
     assert broker_closes == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("config_kwargs", "disabled_key", "method", "params"),
     [
@@ -232,7 +226,6 @@ async def test_mcp_disabled_capabilities_omitted_and_gated_with_method_not_found
     assert decode_json(call_resp.body)["error"]["code"] == METHOD_NOT_FOUND
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("level", MCP_LOG_LEVELS)
 async def test_mcp_session_logging_set_level_accepts_valid_levels(level: str) -> None:
     """Session logging/setLevel updates session log_level across all RFC 5424 severity names."""
@@ -265,7 +258,6 @@ async def test_mcp_session_logging_set_level_accepts_valid_levels(level: str) ->
     assert stored.log_level == level
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_level", ["trace", "", 42, None])
 async def test_mcp_session_logging_set_level_rejects_invalid_levels(bad_level: Any) -> None:
     """Invalid logging/setLevel arguments fail with JSON-RPC -32602."""
@@ -284,7 +276,6 @@ async def test_mcp_session_logging_set_level_rejects_invalid_levels(bad_level: A
     assert decode_json(resp.body)["error"]["code"] == INVALID_PARAMS
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("requested", "expected"),
     [
@@ -376,7 +367,6 @@ async def test_mcp_session_initialize_ping_and_client_capabilities(requested: st
     assert seen_caps == [{"roots": {"listChanged": True}}]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_case", ["unknown", "expired", "wrong-owner", "anonymous-on-owned"])
 async def test_mcp_invalid_session_returns_404_and_stateless_strips_session(bad_case: str) -> None:
     """Unknown, expired, or wrong-owner sessions return 404 while 2026-07-28 never echoes Mcp-Session-Id."""
@@ -445,7 +435,6 @@ async def test_mcp_invalid_session_returns_404_and_stateless_strips_session(bad_
     assert "Mcp-Session-Id" not in stateless_resp.headers
 
 
-@pytest.mark.anyio
 async def test_mcp_method_not_found_truncates_method_and_null_id_returns_response() -> None:
     """Explicit null id produces a JSON-RPC response and unknown methods are truncated to 128 chars."""
     core = MCPCore()

@@ -445,7 +445,6 @@ def test_bounded_lru_client_cache_and_live_socket_push_invalidation() -> None:
                 s.close()
 
 
-@pytest.mark.anyio
 async def test_async_cluster_moved_and_ask_redirection() -> None:
     """AsyncRedisDriver must update _slot_map on MOVED and send ASKING without mutating _slot_map on ASK."""
     node2_commands: list[list[str]] = []
@@ -578,7 +577,6 @@ async def test_async_cluster_moved_and_ask_redirection() -> None:
         await srv3.wait_closed()
 
 
-@pytest.mark.anyio
 async def test_sentinel_master_discovery_and_failover() -> None:
     """SyncRedisDriver and AsyncRedisDriver must discover master address via SENTINEL get-master-addr-by-name."""
 
@@ -667,7 +665,6 @@ async def test_sentinel_master_discovery_and_failover() -> None:
         await master_srv.wait_closed()
 
 
-@pytest.mark.anyio
 async def test_multiplexed_resp3_pubsub_and_broker_forwarding() -> None:
     """SUBSCRIBE, PSUBSCRIBE, SSUBSCRIBE, and drain_messages must multiplex push frames and forward to broker."""
     received_cmds: list[list[str]] = []
@@ -791,7 +788,6 @@ def test_sync_multiplexed_pubsub_and_cluster_moved_ask(resp3_server: "Resp3FakeS
         driver.close()
 
 
-@pytest.mark.anyio
 async def test_async_iam_token_provider_coroutine_refresh_on_reconnect() -> None:
     """AsyncValkeyDriver must await async token_provider callables on connect and reconnect."""
     tokens = collections.deque(["async-iam-tok-1", "async-iam-tok-2"])
@@ -936,7 +932,6 @@ def test_sync_redis_notification_source_loopback(resp3_server: "Resp3FakeServer"
     driver.close()
 
 
-@pytest.mark.anyio
 async def test_async_redis_notification_source_loopback_and_channelbus(resp3_server: "Resp3FakeServer") -> None:
     """AsyncRedisNotificationSource streams live frames, hydrates envelopes, and bridges ChannelBus."""
     driver = AsyncRedisDriver(RedisConfig(url=f"redis://127.0.0.1:{resp3_server.port}/0"))
@@ -979,7 +974,6 @@ async def test_async_redis_notification_source_loopback_and_channelbus(resp3_ser
     await driver.close()
 
 
-@pytest.mark.anyio
 async def test_resp_notify_channel_guards_hydration_and_valkey_sources() -> None:
     """Shared RESP notify bases enforce channel sequence guards, hydrate b64/ChangeFeed payloads, and run Valkey sources."""
     feed = ChangeFeed()
@@ -1371,7 +1365,6 @@ _CLUSTER_DRIVER_SPECS: dict[
 
 @pytest.mark.parametrize("engine", ["redis", "valkey"])
 @pytest.mark.parametrize("mode", ["sync", "async"])
-@pytest.mark.anyio
 async def test_native_cluster_slot_map_and_moved_redirection(
     engine: Literal["redis", "valkey"],
     mode: Literal["sync", "async"],
@@ -1436,7 +1429,6 @@ async def test_native_cluster_slot_map_and_moved_redirection(
 
 @pytest.mark.parametrize("engine", ["redis", "valkey"])
 @pytest.mark.parametrize("mode", ["sync", "async"])
-@pytest.mark.anyio
 async def test_driver_slot_map_delegates_cluster_slots_and_moved(
     engine: Literal["redis", "valkey"],
     mode: Literal["sync", "async"],
@@ -1477,7 +1469,6 @@ async def test_driver_slot_map_delegates_cluster_slots_and_moved(
             await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 async def test_valkey_resp3_client_tracking_and_litestar_integration(resp3_server: "Resp3FakeServer") -> None:
     """Verify Valkey RESP3 handshake, client-side cache invalidation push, and Litestar Store/Channels."""
     vcfg = ValkeyConfig(
@@ -1685,7 +1676,6 @@ _SHARED_PUBSUB_SPECS: dict[
 
 @pytest.mark.parametrize("engine", ["redis", "valkey"])
 @pytest.mark.parametrize("mode", ["sync", "async"])
-@pytest.mark.anyio
 async def test_resp_shared_pubsub_socket_interleaved_commands_and_push(
     engine: Literal["redis", "valkey"],
     mode: Literal["sync", "async"],

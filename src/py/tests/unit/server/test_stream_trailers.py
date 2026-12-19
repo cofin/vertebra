@@ -47,7 +47,6 @@ async def _collect(body: _TrailingBody) -> list[Frame]:
     return frames
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("trailers", "expected_last"),
     [

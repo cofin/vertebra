@@ -268,7 +268,6 @@ def test_arrow_cursor_decodes_ipc_stream_once(monkeypatch: pytest.MonkeyPatch) -
     assert len(opened) == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("mode", "driver_cls"),
     [

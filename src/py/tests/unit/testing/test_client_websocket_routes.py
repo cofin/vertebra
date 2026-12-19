@@ -45,7 +45,6 @@ def test_websocket_routes_echo_with_path_param_and_di() -> None:
         assert ws.receive_json() == {"room_id": 7, "greeting": "hello ada"}
 
 
-@pytest.mark.anyio
 async def test_async_websocket_routes_echo() -> None:
     async with AsyncTestClient(_room_app()) as client, client.websocket_connect("/rooms/9") as ws:
         await ws.send_json({"name": "grace"})

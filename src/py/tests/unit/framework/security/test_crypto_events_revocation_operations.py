@@ -285,7 +285,6 @@ def test_aes_gcm_secret_protector_roundtrip_rotation_and_aad_rejection(
     assert exc_info.value.install_package == "cryptography"
 
 
-@pytest.mark.anyio
 async def test_security_events_immutability_and_failsafe_emission(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -330,7 +329,6 @@ async def test_security_events_immutability_and_failsafe_emission(
     assert any("Security event sink failed" in record.getMessage() for record in caplog.records)
 
 
-@pytest.mark.anyio
 async def test_revocation_stores_and_security_epoch_store() -> None:
     """Verify memory and KV revocation stores (including fail-closed outage) and security epoch increments."""
     clock = _MutableClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
@@ -372,7 +370,6 @@ async def test_revocation_stores_and_security_epoch_store() -> None:
     assert await epochs.bump_epoch("user-new") == 1
 
 
-@pytest.mark.anyio
 async def test_operation_constants_parity_and_dual_bucket_rate_limit_guard() -> None:
     """Verify exact 19-operation litestar-security 0.10.0 parity, dual-bucket limits, peppering, and fail-closed."""
     expected_constants = {
@@ -452,7 +449,6 @@ async def test_operation_constants_parity_and_dual_bucket_rate_limit_guard() -> 
     assert outage.code == "verification_unavailable"
 
 
-@pytest.mark.anyio
 async def test_step_up_service_bindings_single_use_ttl_and_key_rotation() -> None:
     """Verify StepUpService enforces digest-only storage, single-use, purpose, epoch, transport, and 15m TTL."""
     clock = _MutableClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
@@ -600,7 +596,6 @@ def test_keyring_non_ascii_signatures_return_false_without_type_error() -> None:
         SecretProtectorKey(key_version="v1\x7f", key=b"1" * 32)
 
 
-@pytest.mark.anyio
 async def test_step_up_issue_preserves_factor_recency_and_bounds_expiry() -> None:
     """StepUpService.issue preserves authenticated_at and bounds expires_at to auth_utc + ttl."""
     clock = _MutableClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
@@ -687,7 +682,6 @@ class _RecordingKVStore:
         return await self._inner.expires_in(key)
 
 
-@pytest.mark.anyio
 async def test_kv_session_store_same_id_rebind_mixed_ttls_and_index_ttl_preservation() -> None:
     """KVSessionStore preserves same-ID rebind, mixed-TTL account index bounds, and legacy index compatibility."""
     clock = _MutableClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
@@ -819,7 +813,6 @@ def test_session_auth_mechanism_exposes_session_and_binding_cookie_metadata() ->
     assert "x-session-cookie" not in plain_descriptor.security_scheme
 
 
-@pytest.mark.anyio
 async def test_sqlspec_revocation_and_session_store_direct_table_and_purge(tmp_path: Any) -> None:
     """SQLSpecAccessTokenRevocationStore and SQLSpecSessionStore directly create tables and purge expired rows."""
     clock = _MutableClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
@@ -849,7 +842,6 @@ async def test_sqlspec_revocation_and_session_store_direct_table_and_purge(tmp_p
         await sqlite_cfg.close_pool()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_char", ["\x00", "\n", "\x1f", "\x7f"])
 async def test_uniform_control_char_rejection_across_security_primitives(bad_char: str) -> None:
     """Revocation, rate-limit operations, step-up, and session primitives reject ASCII control and DEL chars."""

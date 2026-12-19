@@ -244,7 +244,6 @@ def test_workflow_classifier_allows_extra_default_route_fallback() -> None:
     assert wf.start_nodes == ("router",)
 
 
-@pytest.mark.anyio
 async def test_nested_workflow_run_and_ctx_run_node_guards() -> None:
     """Calling Workflow.run or ctx.run_node outside an active engine raises RuntimeError, else delegates."""
     child = Workflow("nested", nodes=(FunctionNode(_noop_sync, name="leaf"),))
@@ -292,7 +291,6 @@ async def test_nested_workflow_run_and_ctx_run_node_guards() -> None:
     }
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     (
         "questions_factory",
@@ -449,7 +447,6 @@ async def test_classifier_node_routing_and_passthrough(
     assert len(classifier.calls) == 1
 
 
-@pytest.mark.anyio
 async def test_classifier_node_validation_and_fractional_score_errors() -> None:
     """ClassifierNode rejects ambiguous multi-question configs and fractional scores without threshold/route_fn."""
     clf = _StubClassifier(ClassifierResponse(answers={"score_node": ScoreAnswer(score=1.5)}))
@@ -477,7 +474,6 @@ async def test_classifier_node_validation_and_fractional_score_errors() -> None:
         await fractional_node.run(WorkflowContext("r", "w"), "hi")
 
 
-@pytest.mark.anyio
 async def test_function_node_decorator_arity_captured_defaults_and_thread_offload() -> None:
     """@node supports bare/parameterized forms, preserves captured defaults, and offloads sync functions."""
     loop_thread_id = threading.get_ident()
@@ -523,7 +519,6 @@ async def test_function_node_decorator_arity_captured_defaults_and_thread_offloa
     assert await varargs_input.run(ctx, "incoming") == "run-fn:('incoming',)"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("reducer", "arrivals", "expected"),
     [
@@ -546,7 +541,6 @@ async def test_join_node_default_and_reducer(
         assert outcome is not arrivals
 
 
-@pytest.mark.anyio
 async def test_tool_node_invokes_tool_with_guards_and_rejects_non_mapping_args() -> None:
     """ToolNode runs Tool.invoke with agent_context guards and rejects non-mapping args before invocation."""
     invoked: list[tuple[int, str | None]] = []

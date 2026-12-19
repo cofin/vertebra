@@ -1,5 +1,6 @@
 """Unit tests for vertebra.extensions.starlette and 24-slot AsgiScope C-API fastpath."""
 
+import asyncio
 import contextlib
 import subprocess
 import sys
@@ -10,9 +11,11 @@ from datetime import timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
+import anyio.from_thread
 import jwt
 import msgspec
 import pytest
+import starlette.concurrency
 from advanced_alchemy.config import EngineConfig, RoutingConfig
 from advanced_alchemy.extensions.starlette import (
     SQLAlchemyAsyncConfig as StarletteSQLAlchemyAsyncConfig,
@@ -85,6 +88,7 @@ from vertebra.extensions.starlette.queues import (
 from vertebra.extensions.starlette.queues import (
     queue_lifespan as starlette_queue_lifespan,
 )
+from vertebra.extensions.web import threadpool as _web_threadpool
 from vertebra.framework.queues import MemoryQueueBackend, task
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
 from vertebra.server.channels import ChannelBus
@@ -182,7 +186,6 @@ def test_asgi_scope_24_slots_and_preseed_request_body() -> None:
     assert dummy_req._body == b'{"name":"widget","qty":5}'
 
 
-@pytest.mark.anyio
 async def test_starlette_plugin_route_compiler_and_fastpath(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify VertebraPlugin compiles routes, offloads middleware, and dispatches fastpath."""
     monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", "1")
@@ -246,7 +249,6 @@ async def test_starlette_plugin_route_compiler_and_fastpath(monkeypatch: pytest.
     assert decode_json(bytes(res_sync[2])) == {"pong": "fast"}
 
 
-@pytest.mark.anyio
 async def test_starlette_ecosystem_bridges() -> None:
     """Verify Starlette CacheStore (sync + async), StorageRegistry, ChannelsBackend, and Security."""
     app = _make_mock_starlette_app()
@@ -290,7 +292,6 @@ async def test_starlette_ecosystem_bridges() -> None:
     assert plan.compression is not None
 
 
-@pytest.mark.anyio
 async def test_starlette_fastpath_inline_sync_and_send_raw_response() -> None:
     """Verify Starlette DirectRouteDispatcher runs sync endpoints inline by default and wrap_asgi uses send_raw_response."""
     caller_tid = threading.get_ident()
@@ -337,7 +338,6 @@ async def test_starlette_fastpath_inline_sync_and_send_raw_response() -> None:
     assert decode_json(proto.take_response().body) == {"pong": "inline"}
 
 
-@pytest.mark.anyio
 async def test_cache_store_delete_all_removes_only_its_prefix(resp3_server: "Resp3FakeServer") -> None:
     """Starlette CacheStore.delete_all removes its prefixed keys and leaves other keys in place."""
     driver = AsyncRedisDriver(RedisConfig(url=resp3_server.redis_url))
@@ -351,7 +351,6 @@ async def test_cache_store_delete_all_removes_only_its_prefix(resp3_server: "Res
     await driver.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("driver_kind", ["valkey", "redis"])
 async def test_starlette_cache_store_driver_isolation_and_invalidation(
     resp3_server: "Resp3FakeServer",
@@ -408,7 +407,6 @@ def test_channels_backend_accepts_engine_neutral_bus() -> None:
     assert app.state.channels is bus
 
 
-@pytest.mark.anyio
 async def test_starlette_mount_mcp_routes_uses_shared_asgi_mcp_app() -> None:
     """Starlette mount_mcp_routes delegates /mcp to shared AsgiMCPApp over MCPCore."""
     app = _make_mock_starlette_app()
@@ -458,7 +456,6 @@ async def test_starlette_mount_mcp_routes_uses_shared_asgi_mcp_app() -> None:
     assert bytes(resp_notify.body) == b""
 
 
-@pytest.mark.anyio
 async def test_starlette_compiled_route_base_attachment_and_buffered_responses() -> None:
     """Starlette plugin attaches __vertebra_fastpath__ and copies zero buffered bytes."""
 
@@ -513,7 +510,6 @@ async def test_starlette_compiled_route_base_attachment_and_buffered_responses()
     assert bg_called is False
 
 
-@pytest.mark.anyio
 async def test_starlette_queue_service_and_lifespan() -> None:
     """Verify Starlette attach_queue_service, get_queue_service, and queue_lifespan."""
     app = _make_mock_starlette_app()
@@ -536,7 +532,6 @@ async def test_starlette_queue_service_and_lifespan() -> None:
         assert executed == [21]
 
 
-@pytest.mark.anyio
 async def test_starlette_alchemy_factory_routing_and_engine_instance() -> None:
     """Verify Starlette Alchemy config factories, routing_config, engine_instance, and app binding."""
     with pytest.raises(ValueError, match="at least one configuration"):
@@ -803,7 +798,6 @@ for fn in (
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
 
 
-@pytest.mark.anyio
 async def test_starlette_jwt_auth_backend_and_vite_extension_delegation() -> None:
     """Verify Starlette JWTAuthBackend validates Bearer tokens and ViteExtension delegates to ViteBridge."""
     secret = "test-token-placeholder-secret-32b"
@@ -862,7 +856,6 @@ async def test_starlette_jwt_auth_backend_and_vite_extension_delegation() -> Non
         pytest.param({}, {"aud": "billing-api"}, None, id="audience-carried-but-none-expected"),
     ],
 )
-@pytest.mark.anyio
 async def test_starlette_jwt_auth_backend_checks_issuer_and_audience(
     backend_kwargs: dict[str, Any], claims: dict[str, Any], expected_subject: str | None
 ) -> None:
@@ -889,7 +882,6 @@ def test_starlette_jwt_auth_backend_rejects_issuer_or_audience_with_jwks_verifie
         JWTAuthBackend(jwks_verifier=verifier, **backend_kwargs)
 
 
-@pytest.mark.anyio
 async def test_starlette_msgspec_response_static_mount_guards_and_cache_lru(
     tmp_path: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -1077,7 +1069,6 @@ def test_alchemy_plugin_imports_without_litestar() -> None:
         pytest.param("mount", "/sub/ping", {"sub": "ok"}, id="added-mount"),
     ],
 )
-@pytest.mark.anyio
 async def test_starlette_plugin_reinit_app_compiles_new_routes_without_duplicate_mounts(
     monkeypatch: pytest.MonkeyPatch,
     route_kind: str,
@@ -1235,3 +1226,40 @@ def test_starlette_plugin_reinit_app_recompiles_added_middleware(
             assert resp.status_code == 200
             assert resp.json() == {"ok": True}
             assert resp.headers["x-added-mw"] == "active"
+
+
+async def test_starlette_fastpath_sync_route_auto_binds_anyio_from_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Starlette sync fastpath auto-binds anyio.from_thread on cold start via the native bridge."""
+
+    async def _async_label(name: str) -> str:
+        await asyncio.sleep(0)
+        return f"hello:{name}"
+
+    def _sync_endpoint(_request: Any) -> StarletteJSONResponse:
+        anyio.from_thread.check_cancelled()
+        msg = anyio.from_thread.run(_async_label, "starlette")
+        sync_val = anyio.from_thread.run_sync(lambda n: n + 1, 41)
+        return StarletteJSONResponse({"msg": msg, "count": sync_val})
+
+    app = Starlette(routes=[Route("/sync-bridge", _sync_endpoint, methods=["GET"])])
+    fp = DirectRouteDispatcher.from_app(app, sync_to_thread=True)
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    async def _forbid_starlette_fallback(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("Expected native claim_worker_thread bridge instead of starlette.concurrency.run_in_threadpool")
+
+    monkeypatch.setattr(_web_threadpool, "_cached_bridge", _web_threadpool._BRIDGE_UNRESOLVED)
+    monkeypatch.delitem(sys.modules, "anyio._backends._asyncio", raising=False)
+    monkeypatch.setattr(starlette.concurrency, "run_in_threadpool", _forbid_starlette_fallback)
+
+    res = await fp.dispatch(AsgiScope.from_parts(method="GET", path="/sync-bridge"), noop_receive, noop_send)
+    assert res is not None
+    assert res[0] == 200
+    assert decode_json(bytes(res[2])) == {"msg": "hello:starlette", "count": 42}

@@ -525,7 +525,6 @@ def _make_cloud_dialer_pair(
     return SyncAzureEntraDialer(endpoint_host, **common_azure), AsyncAzureEntraDialer(endpoint_host, **common_azure)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("dialer_kind", "endpoint_host", "mismatch_host"),
     [
@@ -659,7 +658,6 @@ async def test_aws_and_azure_dialers_tls13_verify_full_untrusted_and_hostname_mi
         server_sock.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("dialer_kind", "endpoint_host", "pre_margin_ts", "rotate_ts"),
     [
@@ -909,7 +907,6 @@ def test_aws_rds_dialer_resolves_engine_before_default_username(
     assert parse_qs(urlsplit(f"https://{signed}").query)["DBUser"] == [expected_user]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("dialer_cls", "endpoint_host", "is_async"),
     [

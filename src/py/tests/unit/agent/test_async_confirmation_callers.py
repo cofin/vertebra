@@ -53,7 +53,6 @@ class _ConfirmedToolProvider:
         return f"rotated:{key_id}"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("caller_kind", ["mcp_core", "build_tools"])
 async def test_mcp_core_and_build_tools_with_cache_confirmation_store(caller_kind: str) -> None:
     """MCPCore and build_tools request and consume shared CacheConfirmationStore tickets asynchronously."""

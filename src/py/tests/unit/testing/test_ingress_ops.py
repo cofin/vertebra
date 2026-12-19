@@ -115,7 +115,6 @@ def test_operation_encoders_match_the_ingress_layout() -> None:
     assert len(clamped) == 1 + 8 + 1 + 255 + 2 + 65_535 + 2 + 65_535
 
 
-@pytest.mark.anyio
 async def test_open_op_accepted_by_worker_decoder() -> None:
     """The worker accepts an encoded open, and the reply decodes to the room topic and expiry."""
     room = LiveStateRoom("doc", Document())

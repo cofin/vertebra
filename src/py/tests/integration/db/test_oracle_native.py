@@ -8,7 +8,6 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-import anyio
 import msgspec
 import pytest
 
@@ -70,7 +69,6 @@ def oracle_config(request: pytest.FixtureRequest) -> OracleConfig:
     return _resolve_oracle_config(request)
 
 
-@pytest.mark.anyio
 async def test_oracle_26ai_oson_and_vector_roundtrip_and_similarity_search(
     oracle_config: OracleConfig,
 ) -> None:
@@ -150,7 +148,6 @@ async def test_oracle_26ai_oson_and_vector_roundtrip_and_similarity_search(
             await driver.execute("DROP TABLE IF EXISTS vtb_ora_native_vec PURGE")
 
 
-@pytest.mark.anyio
 async def test_oracle_26ai_arrow_shm_cursor_above_threshold(
     oracle_config: OracleConfig,
 ) -> None:
@@ -175,7 +172,6 @@ async def test_oracle_26ai_arrow_shm_cursor_above_threshold(
         assert tuple(name.lower() for name in async_table.column_names) == ("id", "label")
 
 
-@pytest.mark.anyio
 async def test_oracle_26ai_dml_returning_into_single_roundtrip(
     oracle_config: OracleConfig,
 ) -> None:
@@ -206,7 +202,6 @@ async def test_oracle_26ai_dml_returning_into_single_roundtrip(
             await driver.execute("DROP TABLE IF EXISTS vtb_ora_native_ret PURGE")
 
 
-@pytest.mark.anyio
 async def test_oracle_26ai_pipeline_delayed_commit_rolls_back_on_caller_error(
     oracle_config: OracleConfig,
 ) -> None:
@@ -271,7 +266,6 @@ async def test_oracle_26ai_pipeline_delayed_commit_rolls_back_on_caller_error(
             await async_driver.execute("DROP TABLE IF EXISTS vtb_ora_native_pipe_async PURGE")
 
 
-@pytest.mark.anyio
 async def test_oracle_26ai_vpd_client_identifier_reset_across_rollback(
     oracle_config: OracleConfig,
 ) -> None:
@@ -336,7 +330,6 @@ async def test_oracle_26ai_vpd_client_identifier_reset_across_rollback(
             assert cleared_async_row["act_name"] is None
 
 
-@pytest.mark.anyio
 async def test_oracle_26ai_out_of_band_cancel_aborts_sleep(
     oracle_config: OracleConfig,
 ) -> None:
@@ -378,7 +371,6 @@ async def test_oracle_26ai_out_of_band_cancel_aborts_sleep(
         assert int(async_probe_val) == 1
 
 
-@pytest.mark.anyio
 async def test_oracle_26ai_plsql_out_binds_and_subhour_tz_roundtrip(
     oracle_config: OracleConfig,
 ) -> None:
@@ -407,7 +399,6 @@ async def test_oracle_26ai_plsql_out_binds_and_subhour_tz_roundtrip(
             await driver.execute("DROP TABLE IF EXISTS vtb_ora_native_tstz PURGE")
 
 
-@pytest.mark.anyio
 async def test_oracle_26ai_aq_raw_binary_notification_and_clean_close(
     oracle_config: OracleConfig,
 ) -> None:
@@ -472,7 +463,6 @@ async def test_oracle_26ai_aq_raw_binary_notification_and_clean_close(
             await driver.execute(cleanup_plsql)
 
 
-@pytest.mark.anyio
 async def test_oracle_26ai_aq_wait_timeout_seconds_idle_liveness_and_delivery(
     oracle_config: OracleConfig,
 ) -> None:
@@ -503,7 +493,7 @@ async def test_oracle_26ai_aq_wait_timeout_seconds_idle_liveness_and_delivery(
         try:
             stream = source.listen_aq(qname)
             try:
-                await anyio.sleep(2.4)
+                await asyncio.sleep(2.4)
                 msg_id = await source.publish_aq(qname, payload)
                 event = await anext(stream)
                 assert event.channel == qname
@@ -721,7 +711,6 @@ def test_pool_release_reset_select_for_update_releases_row_lock(oracle_config: O
         pool.close()
 
 
-@pytest.mark.anyio
 async def test_async_cursor_fetch_ready_does_not_iterate_event_loop(
     oracle_config: OracleConfig,
 ) -> None:
@@ -754,7 +743,6 @@ async def test_async_cursor_fetch_ready_does_not_iterate_event_loop(
         await client.close()
 
 
-@pytest.mark.anyio
 async def test_async_single_call_client_matches_cursor_and_shapes(
     oracle_config: OracleConfig,
 ) -> None:
@@ -802,7 +790,6 @@ async def test_async_single_call_client_matches_cursor_and_shapes(
         await client.close()
 
 
-@pytest.mark.anyio
 async def test_async_single_call_pool_one_awaitable_shapes_and_error_recovery(
     oracle_config: OracleConfig,
 ) -> None:
@@ -837,7 +824,6 @@ async def test_async_single_call_pool_one_awaitable_shapes_and_error_recovery(
         await pool.close()
 
 
-@pytest.mark.anyio
 async def test_async_single_call_pool_cancel_returns_connection(
     oracle_config: OracleConfig,
 ) -> None:
@@ -872,7 +858,6 @@ async def test_async_single_call_pool_cancel_returns_connection(
         await pool.close()
 
 
-@pytest.mark.anyio
 async def test_async_single_call_pool_dml_and_abandoned_transaction(
     oracle_config: OracleConfig,
 ) -> None:
@@ -918,7 +903,6 @@ async def test_async_single_call_pool_dml_and_abandoned_transaction(
         await pool.close()
 
 
-@pytest.mark.anyio
 async def test_async_single_call_pool_concurrent_gather(
     oracle_config: OracleConfig,
 ) -> None:
@@ -939,7 +923,6 @@ async def test_async_single_call_pool_concurrent_gather(
         await pool.close()
 
 
-@pytest.mark.anyio
 async def test_oracle_26ai_queue_store_extra_columns_and_cancel_requests(
     oracle_config: OracleConfig,
 ) -> None:

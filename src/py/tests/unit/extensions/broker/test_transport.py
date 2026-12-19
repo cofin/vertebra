@@ -99,7 +99,6 @@ def test_shm_broker_transport_sync_lifecycle() -> None:
     assert transport.release(l4.lease_id) is True
 
 
-@pytest.mark.anyio
 async def test_shm_broker_transport_async_and_cache() -> None:
     """Verify BrokerTransport async acquire, release, and prepared statement caching."""
     name = unique_shm_name("trans")
@@ -416,7 +415,6 @@ def test_broker_engine_discovery_loads_db2_and_sybase_capsules(
         transport.close()
 
 
-@pytest.mark.anyio
 async def test_async_shm_session_broker_int_transport_and_sync_checkout_checkin() -> None:
     """Verify AsyncSessionBroker async lifecycle, InterfaceError on sync hooks, and SyncSessionBroker checkout/checkin."""
     broker = AsyncSessionBroker(2)
@@ -680,7 +678,6 @@ def test_dbrpc_struct_gc_configuration() -> None:
 
 
 @pytest.mark.parametrize("bind_key", [None, "writer", "default"])
-@pytest.mark.anyio
 async def test_deterministic_bind_keys_and_partitions(bind_key: str | None) -> None:
     """Verify bind_key=None uses 0 and partition exhaustion raises BrokerAttachError."""
     expected_hash = 0 if bind_key is None else stable_hash64(bind_key)
@@ -840,7 +837,6 @@ def test_execute_dbrpc_and_rollback_raise_and_quarantine_on_nonzero_status(monke
     assert transport.quarantined_count() == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("exc_cls", [DatabaseError, RuntimeError])
 async def test_lease_release_preserves_state_on_failure_and_retries(
@@ -881,7 +877,6 @@ async def test_lease_release_preserves_state_on_failure_and_retries(
     assert transport.metrics().total_released == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("exc_cls", [DatabaseError, RuntimeError])
 async def test_async_lease_release_sync_preserves_state_on_failure_and_retries(
     monkeypatch: pytest.MonkeyPatch,
@@ -914,7 +909,6 @@ async def test_async_lease_release_sync_preserves_state_on_failure_and_retries(
     assert transport.metrics().total_released == 1
 
 
-@pytest.mark.anyio
 async def test_async_lease_release_sync_uses_native_path() -> None:
     """Verify release_sync runs synchronously on SHM transport without warnings and is idempotent."""
     transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
@@ -947,7 +941,6 @@ def test_broker_config_millisecond_timeouts_and_rejected_aliases() -> None:
     assert transport.config.lease_ttl_ms == 1500
 
 
-@pytest.mark.anyio
 async def test_async_broker_stream_multi_frame_order_and_idempotent_aclose() -> None:
     """Verify AsyncBrokerTransport.stream_dbrpc returns AsyncBrokerStream with ordered iteration and idempotent aclose."""
     transport = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=100))
@@ -1029,7 +1022,6 @@ async def test_async_broker_stream_multi_frame_order_and_idempotent_aclose() -> 
         await transport.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "corrupt_frame",
     [
@@ -1068,7 +1060,6 @@ def test_async_shm_broker_transport_removes_sync_methods(method_name: str) -> No
     assert hasattr(transport, method_name) is False
 
 
-@pytest.mark.anyio
 async def test_async_shm_broker_transport_offloads_shm_ops_and_pins_sessions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1131,7 +1122,6 @@ async def test_async_shm_broker_transport_offloads_shm_ops_and_pins_sessions(
 
 
 @pytest.mark.parametrize("broker_first", [True, False], ids=["broker-then-zpages", "zpages-then-broker"])
-@pytest.mark.anyio
 async def test_broker_plugin_and_zpages_plugin_order_independent_composition(broker_first: bool) -> None:
     """BrokerPlugin and ZPagesPlugin register TypeDependency providers and wire /brokerz in either plugin order."""
     broker_plugin = BrokerPlugin(BrokerConfig(pool_size=2, max_overflow=1))
@@ -1186,7 +1176,6 @@ def test_get_or_compile_statement_rejects_unknown_dialect(bad_dialect: str) -> N
         transport.close()
 
 
-@pytest.mark.anyio
 async def test_broker_streams_emit_close_once_for_started_native_streams_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1321,7 +1310,6 @@ async def test_broker_streams_emit_close_once_for_started_native_streams_only(
         ("primary_broker", "db_broker"),
     ],
 )
-@pytest.mark.anyio
 async def test_broker_plugin_multiple_instances_preserve_distinct_state_keys(
     first_key: str,
     second_key: str,
@@ -1364,7 +1352,6 @@ async def test_broker_plugin_multiple_instances_preserve_distinct_state_keys(
 
 
 @pytest.mark.parametrize("async_mode", [False, True], ids=["sync-plugin", "async-plugin"])
-@pytest.mark.anyio
 async def test_broker_plugin_on_shutdown_unlinks_owned_and_closes_transport(async_mode: bool) -> None:
     """Verify BrokerPlugin registers on_shutdown cleanup that unlinks owned segments and closes transports."""
     shm_name = unique_shm_name("plugshut")
@@ -1416,7 +1403,6 @@ async def test_broker_plugin_on_shutdown_unlinks_owned_and_closes_transport(asyn
     assert owner_plugin.transport._active_leases == {}
 
 
-@pytest.mark.anyio
 async def test_sync_and_async_broker_transport_close_cleanup_and_idempotency() -> None:
     """Verify SyncBrokerTransport.close and AsyncBrokerTransport.aclose cancel watchers, clear state, and tolerate pre-unlink."""
     sync_name = unique_shm_name("synccls")

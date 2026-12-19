@@ -91,7 +91,6 @@ def test_duckdb_multi_session_token_generation_secret_rotation(
         driver_b.close()
 
 
-@pytest.mark.anyio
 async def test_async_duckdb_driver_token_generation_rotation(
     token_server: _MockTokenServer,
     tmp_path: Path,
@@ -163,7 +162,6 @@ async def test_async_duckdb_driver_token_generation_rotation(
         await async_drv.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_async", [False, True])
 async def test_gcs_bearer_secret_provider_from_config_error_and_sync_driver_rejection(
     token_server: _MockTokenServer,
@@ -227,7 +225,6 @@ async def test_gcs_bearer_secret_provider_from_config_error_and_sync_driver_reje
             sync_provider()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("http_code", [401, 403])
 @pytest.mark.parametrize("failures_before_success", [1, 2])
 async def test_duckdb_driver_401_and_403_invalidates_gcs_bearer_secret_providers(

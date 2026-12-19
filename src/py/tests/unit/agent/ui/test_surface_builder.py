@@ -352,7 +352,6 @@ def test_surface_builder_has_zero_pydantic_dependency() -> None:
     )
 
 
-@pytest.mark.anyio
 async def test_mcp_server_tool_ui_registers_dual_a2ui_and_sep1865_resources() -> None:
     """@mcp.tool(ui=Surface.template(...)) registers both a2ui:// and ui:// resources and binds both _meta keys."""
     mcp = MCPServer("travel-mcp")

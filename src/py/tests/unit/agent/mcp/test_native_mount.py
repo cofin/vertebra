@@ -5,7 +5,6 @@ import logging
 from pathlib import Path
 from typing import Any, cast
 
-import anyio
 import pytest
 
 from tests.unit.agent._sse import FakeSharedStore, HubCapture, reset_shared_relay
@@ -42,7 +41,6 @@ class HeaderIdentity:
         return CallerIdentity(user_id=request.headers["x-test-identity"], auth_scheme="connection")
 
 
-@pytest.mark.anyio
 async def test_native_mcp_dispatch_resolves_identity_and_preserves_protocol_gates() -> None:
     identity_source = HeaderIdentity()
     plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(path="/rpc/mcp"), identity_source=identity_source))
@@ -82,7 +80,6 @@ async def test_native_mcp_dispatch_resolves_identity_and_preserves_protocol_gate
     assert (await routes.request("POST", "/rpc/mcp", duplicate, body))[0] == 400
 
 
-@pytest.mark.anyio
 async def test_native_cards_are_opt_in_static_and_conditionally_cached() -> None:
     unconfigured = NativeRoutes(AgentPlugin(AgentPluginConfig(mcp=MCPConfig(expose_well_known=False))))
     assert (await unconfigured.request("GET", "/mcp/server-card"))[0] == 404
@@ -164,7 +161,6 @@ async def test_native_cards_are_opt_in_static_and_conditionally_cached() -> None
     assert status == 200 and decode_json(body)["endpoint"] == "/sandbox/mcp"
 
 
-@pytest.mark.anyio
 async def test_public_manifests_do_not_disclose_guarded_tools_or_protected_skills(tmp_path: Path) -> None:
     private = tmp_path / "private-report"
     private.mkdir()
@@ -205,7 +201,6 @@ def _published(routes: NativeRoutes) -> dict[str, Any]:
     return {document.path: document for document in routes.app.discovery_documents}
 
 
-@pytest.mark.anyio
 async def test_mcp_documents_are_published_on_the_app() -> None:
     card = MCPServerCard(
         name="com.example/weather",
@@ -236,7 +231,6 @@ async def test_mcp_documents_are_published_on_the_app() -> None:
     assert published["/.well-known/ai-catalog.json"].preflight_headers
 
 
-@pytest.mark.anyio
 async def test_well_known_manifest_is_memoized_and_conditional() -> None:
     plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig()))
     routes = NativeRoutes(plugin)
@@ -254,7 +248,6 @@ async def test_well_known_manifest_is_memoized_and_conditional() -> None:
     assert await routes.request("HEAD", "/.well-known/mcp.json") == (200, headers, b"")
 
 
-@pytest.mark.anyio
 async def test_registry_change_republishes_manifest() -> None:
     plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig()))
     routes = NativeRoutes(plugin)
@@ -280,7 +273,6 @@ def test_skill_change_republishes_manifest(tmp_path: Path) -> None:
     assert decode_json(_published(routes)["/.well-known/mcp.json"].body)["skills"] == ["weather-report"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("method", "extra", "expected_status", "expected_allow"),
     [
@@ -324,7 +316,6 @@ async def test_native_mount_rejects_early_without_entering_a_task(
     assert built == []
 
 
-@pytest.mark.anyio
 async def test_native_mount_builds_one_context_per_tool_call(monkeypatch: pytest.MonkeyPatch) -> None:
     """A dispatched tools/call constructs exactly one AgentContext and yields once into a task."""
     import vertebra.agent.mcp.routes as routes_mod
@@ -378,7 +369,6 @@ def _native_core(**config: Any) -> Any:
     return core
 
 
-@pytest.mark.anyio
 async def test_native_core_resolves_hub_broker_and_python_hosts_keep_python(hub: Any) -> None:
     """A natively mounted core streams through the hub; an ASGI-hosted core keeps a Python broker."""
     from vertebra.agent.core.sse import SseStreamBroker
@@ -407,7 +397,6 @@ def shared_log(hub: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     reset_shared_relay()
 
 
-@pytest.mark.anyio
 async def test_native_core_with_redis_cache_resumes_session_streams_from_the_shared_log(
     shared_log: FakeSharedStore,
 ) -> None:
@@ -424,7 +413,7 @@ async def test_native_core_with_redis_cache_resumes_session_streams_from_the_sha
         assert cast("object", broker.shared_store) is shared_log
         for index in (1, 2, 3):
             broker.publish("sess", SseFrame(id=f"e{index}", data=b"x"))
-        with anyio.fail_after(2):
+        async with asyncio.timeout(2):
             while sum(len(entries) for _, entries in shared_log.logs.values()) < 3:
                 await asyncio.sleep(0.005)
         marker = await second.open_session_stream("sess", owner_id=None, last_event_id="e1")
@@ -451,7 +440,6 @@ def test_embedded_worker_without_shared_mode_warns_once(
     assert len([record for record in caplog.records if "process-local" in record.getMessage()]) == 1
 
 
-@pytest.mark.anyio
 async def test_session_get_returns_marker_with_cursor_limit_and_rejection(hub: Any) -> None:
     """A session GET opens the topic at initialize and returns the marker inside the response tuple body."""
     from vertebra._vertebra import TopicSubscription
@@ -474,7 +462,6 @@ async def test_session_get_returns_marker_with_cursor_limit_and_rejection(hub: A
     assert response.headers["Mcp-Session-Id"] == session_id
 
 
-@pytest.mark.anyio
 async def test_listen_marker_prelude_and_detach_remove_registration(hub: Any) -> None:
     """A listen stream's marker carries the acknowledgement as prelude; its detach drops the registration."""
     from vertebra._vertebra import _sse_push_detached
@@ -518,7 +505,6 @@ async def test_listen_marker_prelude_and_detach_remove_registration(hub: Any) ->
     assert [f["op"] for f in hub.frames()] == ["close"]
 
 
-@pytest.mark.anyio
 async def test_post_progress_publishes_terminal_final_response(hub: Any) -> None:
     """A POST progress stream publishes progress frames and the final response as a terminal op."""
     from vertebra.agent.mcp.models import MCPHttpRequest
@@ -559,7 +545,6 @@ async def test_post_progress_publishes_terminal_final_response(hub: Any) -> None
     assert decode_json(frames[1]["data"])["id"] == 9
 
 
-@pytest.mark.anyio
 async def test_log_reaches_every_live_session_on_the_hub(hub: Any) -> None:
     """On the hub, ``log`` targets sessions from the shared session store, not only streams this worker opened."""
     core = _native_core()
@@ -571,7 +556,6 @@ async def test_log_reaches_every_live_session_on_the_hub(hub: Any) -> None:
     assert published == sorted([f"mcp:{session_a}", f"mcp:{session_b}"])
 
 
-@pytest.mark.anyio
 async def test_vertebra_plugin_mount_discovers_mcp_tool_before_on_app_ready() -> None:
     """Passing AgentPlugin in Vertebra(plugins=...) discovers @mcp_tool routes before publishing manifests."""
 

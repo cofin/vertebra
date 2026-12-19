@@ -71,7 +71,6 @@ class MockOraclePool:
         yield self.conn
 
 
-@pytest.mark.anyio
 async def test_ords_openapi_tool_synthesis_and_execution() -> None:
     """Verify ApexOpenAPIGenerator synthesizes executable Tool instances interpolating path parameters."""
     transport = MockORDSTransport()
@@ -116,7 +115,6 @@ async def test_ords_openapi_tool_synthesis_and_execution() -> None:
     assert "fields=name%2Csalary" in url
 
 
-@pytest.mark.anyio
 async def test_duality_view_mcp_tools_and_resources() -> None:
     """Verify 26ai Duality View tools and static ResourceEntry generation with ETag support."""
     transport = MockORDSTransport()
@@ -155,7 +153,6 @@ async def test_duality_view_mcp_tools_and_resources() -> None:
     assert put_call[2].get("If-Match") == "etag-v1"
 
 
-@pytest.mark.anyio
 async def test_apex_gateway_page_and_plsql_tool_registration() -> None:
     """Verify ApexGateway builds executable APEX page and PL/SQL tools enforcing policy and confirmation."""
     gate = AsyncConfirmationGate()
@@ -259,7 +256,6 @@ class _SampleSkillController(SkillController):
         return {"target": target, "tag": self.tag}
 
 
-@pytest.mark.anyio
 async def test_tool_registry_provider_controller_and_route_discovery() -> None:
     """Verify ToolRegistry ingests neutral ToolProviders, BigQuery/Spanner providers, SkillControllers, and routes."""
     gate = RuntimeConfirmationGate()

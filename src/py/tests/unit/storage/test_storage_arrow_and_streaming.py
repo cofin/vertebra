@@ -75,7 +75,6 @@ class _AsyncThreadEvent:
 
 
 @pytest.mark.parametrize("file_format", ["arrow-ipc", "parquet"])
-@pytest.mark.anyio
 async def test_storage_arrow_batch_readers(file_format: str) -> None:
     """Public sync and async readers decode exact batches and Parquet projections."""
     pa = pytest.importorskip("pyarrow")
@@ -104,7 +103,6 @@ async def test_storage_arrow_batch_readers(file_format: str) -> None:
     assert pa.Table.from_batches(async_batches).equals(expected)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("empty", [False, True])
 async def test_storage_arrow_ipc_file_table_fallback(empty: bool) -> None:
     """Seekable IPC file reads preserve data and zero-row schemas."""
@@ -119,7 +117,6 @@ async def test_storage_arrow_ipc_file_table_fallback(empty: bool) -> None:
     assert (await read_table_async(store.to_async(), "file", file_format="arrow-ipc")).equals(table)
 
 
-@pytest.mark.anyio
 async def test_storage_arrow_dictionary_stream_and_early_close(monkeypatch: pytest.MonkeyPatch) -> None:
     """One persistent IPC decoder retains dictionary state and closes native streams."""
     pa = pytest.importorskip("pyarrow")
@@ -152,7 +149,6 @@ async def test_storage_arrow_dictionary_stream_and_early_close(monkeypatch: pyte
     ]
 
 
-@pytest.mark.anyio
 async def test_storage_parquet_reader_native_range_demand(monkeypatch: pytest.MonkeyPatch) -> None:
     """Later rowgroups remain unread until the consumer asks for their batches."""
     pa = pytest.importorskip("pyarrow")
@@ -204,7 +200,6 @@ async def test_storage_parquet_reader_native_range_demand(monkeypatch: pytest.Mo
     assert handles[0].closed
 
 
-@pytest.mark.anyio
 async def test_storage_parquet_explicit_prefetch_option(monkeypatch: pytest.MonkeyPatch) -> None:
     """The private SQLSpec seam forwards an explicit prefetch opt-in."""
     pa = pytest.importorskip("pyarrow")
@@ -232,7 +227,6 @@ async def test_storage_parquet_explicit_prefetch_option(monkeypatch: pytest.Monk
     assert seen == [True]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("batch_size", [0, -1])
 async def test_storage_parquet_rejects_batch_size_before_io(batch_size: int) -> None:
     """Invalid demand sizes fail before looking up a missing native object."""
@@ -254,7 +248,6 @@ def _parquet_column_encodings(store: SyncObjectStore, key: str) -> dict[str, set
     }
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
     ("use_dictionary", "use_byte_stream_split", "dictionary_columns", "split_columns"),
@@ -300,7 +293,6 @@ async def test_storage_parquet_encoding_options_reach_column_metadata(
     assert pa.Table.from_batches(batches).equals(table)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_storage_parquet_options_override_explicit_keywords(asynchronous: bool) -> None:
     """Writer options replace compression and rowgroup defaults without duplicate keyword errors."""
@@ -319,7 +311,6 @@ async def test_storage_parquet_options_override_explicit_keywords(asynchronous: 
     assert "RLE_DICTIONARY" not in metadata.row_group(0).column(0).encodings
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_storage_parquet_reader_options_select_row_groups(asynchronous: bool) -> None:
     """Reader options forward rowgroup selection to demand-paged Parquet iteration."""
@@ -338,7 +329,6 @@ async def test_storage_parquet_reader_options_select_row_groups(asynchronous: bo
     assert pa.Table.from_batches(batches).equals(table.slice(10, 10))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_storage_arrow_ipc_compression_options_round_trip(asynchronous: bool) -> None:
     """IPC write options compress record batch bodies and read options decode them in bounded slices."""
@@ -363,7 +353,6 @@ async def test_storage_arrow_ipc_compression_options_round_trip(asynchronous: bo
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.anyio
 async def test_storage_arrow_ipc_options_reject_conflicting_write_options(asynchronous: bool) -> None:
     """A prebuilt IpcWriteOptions cannot be combined with loose IPC option keys."""
     pa = pytest.importorskip("pyarrow")
@@ -378,7 +367,6 @@ async def test_storage_arrow_ipc_options_reject_conflicting_write_options(asynch
     assert not store.exists("conflict.arrow")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("file_format", ["arrow-ipc", "parquet"])
 @pytest.mark.parametrize("wrapper", ["pyarrow-buffer", "memoryview", "bytes", "bytearray"])
@@ -413,7 +401,6 @@ async def test_storage_writers_accept_raw_ipc_buffers(asynchronous: bool, file_f
     assert pa.Table.from_batches(batches).equals(table)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("options", "expected"), [(None, True), ({"pre_buffer": False}, False)])
 async def test_storage_parquet_table_reads_default_to_pre_buffer(
     options: dict[str, Any] | None, expected: bool, monkeypatch: pytest.MonkeyPatch
@@ -462,7 +449,6 @@ def test_storage_stream_file_read_buffer_slices_pending_chunk(
     assert stream.tell() == sum(len(chunk) for chunk in chunks)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("file_format", ["arrow-ipc", "parquet"])
 async def test_storage_arrow_corruption_closes_sources(file_format: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """Corrupt codecs raise their original errors and close real native sources."""
@@ -495,7 +481,6 @@ async def test_storage_arrow_corruption_closes_sources(file_format: str, monkeyp
         next(sync_iterator)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("file_format", ["arrow-ipc", "parquet"])
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_storage_arrow_native_network_barrier(
@@ -610,7 +595,6 @@ async def test_storage_arrow_native_network_barrier(
         thread.join(timeout=2)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("file_format", ["arrow-ipc", "parquet"])
 async def test_storage_arrow_schema_only_batches(file_format: str) -> None:
     """Schema-only streams yield no batches without losing full-Table schema."""
@@ -640,7 +624,6 @@ async def test_storage_arrow_schema_only_batches(file_format: str) -> None:
     assert (await read_table_async(async_store, "empty", file_format=file_format)).equals(table)
 
 
-@pytest.mark.anyio
 async def test_storage_arrow_missing_codec_before_io(monkeypatch: pytest.MonkeyPatch) -> None:
     """Optional Arrow dependencies fail explicitly before native reads begin."""
     store = SyncObjectStore("memory://")
@@ -654,7 +637,6 @@ async def test_storage_arrow_missing_codec_before_io(monkeypatch: pytest.MonkeyP
     reset_dependency_cache()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("file_format", ["arrow-ipc", "parquet"])
 @pytest.mark.parametrize("key", ["sync", "async"])
 async def test_storage_arrow_writers_roundtrip(file_format: str, key: str) -> None:
@@ -738,7 +720,6 @@ class _ObservedArrowStore:
         return _ObservedArrowUpload(upload, self.events, False)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("file_format", ["arrow-ipc", "parquet"])
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("fail", [False, True])
@@ -790,7 +771,6 @@ async def test_storage_arrow_writer_demand_and_abort(
     assert closed == [True]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("file_format", ["arrow-ipc", "parquet"])
 @pytest.mark.parametrize("input_kind", ["empty-table", "batch", "cursor", "empty-iterable"])
 @pytest.mark.parametrize("key", ["sync", "async"])
@@ -830,7 +810,6 @@ async def test_storage_arrow_writer_input_contracts(
             cursor.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("file_format", ["arrow-ipc", "parquet"])
 @pytest.mark.parametrize("case", ["zero-size", "empty", "schema-mismatch", "bad-option", "missing-codec"])
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -871,7 +850,6 @@ async def test_storage_arrow_writer_rejections(
     assert not store.exists("missing")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("file_format", ["arrow-ipc", "parquet"])
 async def test_storage_arrow_writer_native_network_cancellation(
     file_format: str, monkeypatch: pytest.MonkeyPatch
@@ -970,7 +948,6 @@ async def test_storage_arrow_writer_native_network_cancellation(
         thread.join(timeout=2)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("file_format", ["arrow-ipc", "parquet"])
 async def test_storage_arrow_writer_dictionary_state(file_format: str) -> None:
     """Persistent writers preserve dictionary batches and native media metadata."""
@@ -990,7 +967,6 @@ async def test_storage_arrow_writer_dictionary_state(file_format: str) -> None:
     assert store.head("dictionary").content_type == expected
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("file_format", ["arrow-ipc", "parquet"])
 @pytest.mark.parametrize("cancellations", [1, 2, 3])
 async def test_storage_arrow_writer_waits_for_cancelled_codec_worker(file_format: str, cancellations: int) -> None:
@@ -1104,7 +1080,6 @@ def _recording_store(
     return paired, base, native
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_put_forwards_buffers_without_memoryview_wrapping(
     asynchronous: bool, monkeypatch: pytest.MonkeyPatch
@@ -1173,7 +1148,6 @@ def test_sync_reader_read_ahead_coalesces_range_calls(
         assert calls == [(0, len(_READ_AHEAD_OBJECT))]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("read_ahead", "after_reads", "after_seek"), [(4_194_304, 1, 1), (0, 16, 17)])
 async def test_async_reader_read_ahead_coalesces_range_calls(
     monkeypatch: pytest.MonkeyPatch, read_ahead: int, after_reads: int, after_seek: int
@@ -1200,7 +1174,6 @@ async def test_async_reader_read_ahead_coalesces_range_calls(
         assert calls == [(0, len(_READ_AHEAD_OBJECT))]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_reader_bypasses_cache_for_large_reads_and_refills_on_miss(
     monkeypatch: pytest.MonkeyPatch, asynchronous: bool
@@ -1260,7 +1233,6 @@ def _writer_chunk(index: int) -> bytes:
     return bytes([index % 251]) * _WRITER_CHUNK
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_open_writer_streams_multipart_parts_from_reusable_bytearray(
     asynchronous: bool, monkeypatch: pytest.MonkeyPatch
@@ -1315,7 +1287,6 @@ def test_sync_writer_supports_gzip_and_buffered_writer() -> None:
     assert store.get("buffered.bin") == payload
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("part_size", [8_388_608, 4])
 async def test_open_writer_aborts_on_exception(
@@ -1339,7 +1310,6 @@ async def test_open_writer_aborts_on_exception(
     assert native.parts == ([] if part_size > 4 else [4, 4, 4])
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_open_writer_explicit_abort_and_closed_writes(
     asynchronous: bool, monkeypatch: pytest.MonkeyPatch
@@ -1364,7 +1334,6 @@ async def test_open_writer_explicit_abort_and_closed_writes(
     assert not base.exists("dropped.bin")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_open_writer_zero_bytes_creates_empty_object(asynchronous: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     """Closing a writer that received no bytes completes a valid zero-byte object."""
@@ -1381,7 +1350,6 @@ async def test_open_writer_zero_bytes_creates_empty_object(asynchronous: bool, m
     assert base.get("empty.bin") == b""
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_open_writer_if_not_exists_preserves_existing_object(
     asynchronous: bool, monkeypatch: pytest.MonkeyPatch
@@ -1456,7 +1424,6 @@ class _FailingNative:
         return self.upload.resolve(self.upload)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("asynchronous", "error"),
     [
@@ -1490,7 +1457,6 @@ async def test_writer_part_failure_aborts_and_blocks_later_commit(
     assert not base.exists("failed.bin")
 
 
-@pytest.mark.anyio
 async def test_async_writer_flush_and_aclose_return_put_result() -> None:
     """flush() keeps the tail pending, and aclose() returns the stored PutResult on every call."""
     store = AsyncObjectStore(MemoryConfig(namespace="writer-aclose-result"))
@@ -1510,7 +1476,6 @@ async def test_async_writer_flush_and_aclose_return_put_result() -> None:
     assert await store.get("done.bin") == b"abcdef"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_put_stream_normalizes_typed_buffer_chunks(asynchronous: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     """put_stream uploads typed array chunks as raw bytes, matching put."""
@@ -1526,7 +1491,6 @@ async def test_put_stream_normalizes_typed_buffer_chunks(asynchronous: bool, mon
     assert base.get("typed.bin") == expected
 
 
-@pytest.mark.anyio
 async def test_async_writer_collected_open_emits_resource_warning() -> None:
     """Collecting an open AsyncWritableFile warns about the uncompleted multipart upload."""
     store = AsyncObjectStore(MemoryConfig(namespace="writer-unclosed"))
@@ -1538,7 +1502,6 @@ async def test_async_writer_collected_open_emits_resource_warning() -> None:
     assert not await store.exists("leaked.bin")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("finish", ["aclose", "abort"])
 async def test_async_writer_collected_after_finish_is_silent(finish: str) -> None:
     """A completed or aborted AsyncWritableFile is collected without a ResourceWarning."""
@@ -1690,7 +1653,6 @@ def test_sqlspec_write_arrow_sync_overwrite_false_concurrent_writers(
         _assert_no_staging_files(tmp_path)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend", ["file", "memory"])
 @pytest.mark.parametrize("file_format", ["parquet", "arrow-ipc"])
 async def test_sqlspec_write_arrow_async_overwrite_false_concurrent_writers(

@@ -4,7 +4,6 @@ import asyncio
 import socket
 from typing import Any
 
-import anyio
 import pytest
 
 from tests.unit._wire import StubRequester, WireResponse, WireServer
@@ -30,7 +29,6 @@ from vertebra.utils.http_client import HttpAddressDeniedError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
-@pytest.mark.anyio
 async def test_named_push_configs_keep_credentials_in_delivery_only() -> None:
     """Deliver with configured credentials while paging owner-scoped public views."""
     webhook = StubRequester(lambda *_: HttpResponse(204))
@@ -88,7 +86,6 @@ def _artifact_event(task_id: str, index: int) -> TaskArtifactUpdateEvent:
     )
 
 
-@pytest.mark.anyio
 async def test_send_message_returns_before_a_slow_webhook_completes() -> None:
     """Settle the task without waiting for its webhook deliveries."""
     release = asyncio.Event()
@@ -102,21 +99,20 @@ async def test_send_message_returns_before_a_slow_webhook_completes() -> None:
     dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=StubRequester(webhook))
     service = A2AService(push_dispatcher=dispatcher)
     config = PushNotificationConfig(url="http://127.0.0.1/hook")
-    with anyio.fail_after(2):
+    async with asyncio.timeout(2):
         task = await service.send_message(
             message("slow-hook"), caller("alice"), options=A2ASendOptions(push_notification_config=config)
         )
     assert task.status.state == "completed"
     assert delivered == []
     release.set()
-    with anyio.fail_after(2):
+    async with asyncio.timeout(2):
         await dispatcher.drain()
     assert [decode_json(body)["status"]["state"] for body in delivered] == ["working", "completed"]
     await service.aclose()
     await dispatcher.aclose()
 
 
-@pytest.mark.anyio
 async def test_webhook_events_for_one_task_arrive_in_order() -> None:
     """Deliver each task's events in publish order while other tasks use other shards."""
     received: dict[str, list[str]] = {}
@@ -133,13 +129,12 @@ async def test_webhook_events_for_one_task_arrive_in_order() -> None:
     for index in range(20):
         for task_id in ("task-a", "task-b", "task-c"):
             assert dispatcher.enqueue(task_id, _artifact_event(task_id, index), owner_id="owner")
-    with anyio.fail_after(5):
+    async with asyncio.timeout(5):
         await dispatcher.drain()
     assert received == {task_id: [str(index) for index in range(20)] for task_id in ("task-a", "task-b", "task-c")}
     await dispatcher.aclose()
 
 
-@pytest.mark.anyio
 async def test_one_owned_client_serves_every_delivery() -> None:
     """Fifty deliveries reuse keep-alive connections of the dispatcher's own client."""
     async with WireServer(lambda _: WireResponse(status=204)) as server:
@@ -147,7 +142,7 @@ async def test_one_owned_client_serves_every_delivery() -> None:
         dispatcher.add_config("task", PushNotificationConfig(url=f"{server.url}/hook"), "owner")
         for index in range(50):
             dispatcher.enqueue("task", _artifact_event("task", index), owner_id="owner")
-        with anyio.fail_after(5):
+        async with asyncio.timeout(5):
             await dispatcher.drain()
         await dispatcher.aclose()
         await server.wait_disconnect()
@@ -156,7 +151,6 @@ async def test_one_owned_client_serves_every_delivery() -> None:
     assert {request.target for request in server.requests} == {"/hook"}
 
 
-@pytest.mark.anyio
 async def test_delivery_targets_the_configured_hostname(monkeypatch: pytest.MonkeyPatch) -> None:
     """Send to the configured URL, so the HTTP host and TLS name follow the hostname, not a resolved address."""
     _resolve_all_to(monkeypatch, "93.184.216.34")
@@ -166,7 +160,7 @@ async def test_delivery_targets_the_configured_hostname(monkeypatch: pytest.Monk
         dispatcher.add_config("task", PushNotificationConfig(id=host, url=f"https://{host}/hook"), "owner")
     for index in range(3):
         dispatcher.enqueue("task", _artifact_event("task", index), owner_id="owner")
-    with anyio.fail_after(5):
+    async with asyncio.timeout(5):
         await dispatcher.drain()
     assert (
         sorted(url for _, url, _, _ in webhook.calls)
@@ -176,7 +170,6 @@ async def test_delivery_targets_the_configured_hostname(monkeypatch: pytest.Monk
     await dispatcher.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("allow_insecure", "delivered"), [(False, 0), (True, 1)])
 async def test_push_delivery_refuses_private_address_at_connect(
     monkeypatch: pytest.MonkeyPatch, allow_insecure: bool, delivered: int
@@ -192,13 +185,12 @@ async def test_push_delivery_refuses_private_address_at_connect(
         )
         dispatcher.add_config("task", PushNotificationConfig(url=hook), "owner")
         dispatcher.enqueue("task", _artifact_event("task", 0), owner_id="owner")
-        with anyio.fail_after(5):
+        async with asyncio.timeout(5):
             await dispatcher.drain()
         await dispatcher.aclose()
     assert len(server.requests) == delivered
 
 
-@pytest.mark.anyio
 async def test_push_delivery_does_not_follow_redirects() -> None:
     """A webhook redirect is not followed, so the payload and credentials reach only the configured URL."""
     async with WireServer(
@@ -211,7 +203,7 @@ async def test_push_delivery_does_not_follow_redirects() -> None:
         dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True)
         dispatcher.add_config("task", PushNotificationConfig(url=f"{server.url}/hook", token="secret"), "owner")
         dispatcher.enqueue("task", _artifact_event("task", 0), owner_id="owner")
-        with anyio.fail_after(5):
+        async with asyncio.timeout(5):
             await dispatcher.drain()
         await dispatcher.aclose()
     assert [request.target for request in server.requests] == ["/hook"]
@@ -236,14 +228,13 @@ def test_dispatcher_rejects_injected_requester_that_cannot_enforce_the_address_p
     PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=requester)
 
 
-@pytest.mark.anyio
 async def test_insecure_webhooks_still_refuse_link_local_addresses_at_connect() -> None:
     """With insecure webhooks the owned client reaches loopback but refuses link-local metadata addresses."""
     async with WireServer(lambda _: WireResponse(status=204)) as server:
         dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True)
         client = dispatcher._client()
         assert (await client.request("POST", f"http://127.0.0.1:{server.port}/hook")).status == 204
-        with anyio.fail_after(2):
+        async with asyncio.timeout(2):
             for url in ("http://169.254.169.254/latest/meta-data/", "http://[fe80::1]/hook"):
                 with pytest.raises(HttpAddressDeniedError):
                     await client.request("POST", url)
@@ -251,7 +242,6 @@ async def test_insecure_webhooks_still_refuse_link_local_addresses_at_connect() 
     assert len(server.requests) == 1
 
 
-@pytest.mark.anyio
 async def test_dns_validation_is_cached_for_the_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
     """Resolve a webhook host once per DNS TTL however many events are delivered."""
     lookups = _resolve_all_to(monkeypatch, "93.184.216.34")
@@ -265,19 +255,18 @@ async def test_dns_validation_is_cached_for_the_ttl(monkeypatch: pytest.MonkeyPa
     dispatcher.add_config("task", PushNotificationConfig(url="https://hooks.example.test/a2a"), "owner")
     for index in range(50):
         dispatcher.enqueue("task", _artifact_event("task", index), owner_id="owner")
-    with anyio.fail_after(5):
+    async with asyncio.timeout(5):
         await dispatcher.drain()
     assert lookups == ["hooks.example.test"]
 
     now[0] += 0.25
     dispatcher.enqueue("task", _artifact_event("task", 50), owner_id="owner")
-    with anyio.fail_after(5):
+    async with asyncio.timeout(5):
         await dispatcher.drain()
     assert lookups == ["hooks.example.test"] * 2
     await dispatcher.aclose()
 
 
-@pytest.mark.anyio
 async def test_full_queue_drops_and_counts() -> None:
     """Drop events beyond max_pending without suspending and count every drop."""
     release = asyncio.Event()
@@ -294,12 +283,11 @@ async def test_full_queue_drops_and_counts() -> None:
     assert accepted == [True, True, False, False, False]
     assert dispatcher.dropped == 3
     release.set()
-    with anyio.fail_after(2):
+    async with asyncio.timeout(2):
         await dispatcher.drain()
     await dispatcher.aclose()
 
 
-@pytest.mark.anyio
 async def test_aclose_drains_then_closes_the_owned_client_only() -> None:
     """Deliver queued events, close the owned client, keep an injected client open, and count abandoned events."""
     async with WireServer(lambda _: WireResponse(status=204)) as server:
@@ -328,12 +316,11 @@ async def test_aclose_drains_then_closes_the_owned_client_only() -> None:
     stuck.add_config("task", PushNotificationConfig(url="http://127.0.0.1/hook"), "owner")
     for index in range(3):
         stuck.enqueue("task", _artifact_event("task", index), owner_id="owner")
-    with anyio.fail_after(2):
+    async with asyncio.timeout(2):
         await stuck.aclose(timeout=0.05)
     assert stuck.dropped == 2
 
 
-@pytest.mark.anyio
 async def test_a2a_push_notification_crud_delivery_and_ssrf_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify push notification configuration CRUD and SSRF rejection."""
     monkeypatch.setattr(
@@ -473,7 +460,6 @@ def test_a2a_push_dispatcher_rejects_internal_and_mixed_dns_records(
         dispatcher.validate_webhook_url(webhook_url)
 
 
-@pytest.mark.anyio
 async def test_a2a_push_dispatcher_sends_to_validated_url_and_blocks_dns_rebinding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

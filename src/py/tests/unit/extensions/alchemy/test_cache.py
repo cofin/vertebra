@@ -339,7 +339,6 @@ def test_sync_cache_region_protocol_and_value_framing() -> None:
     assert stats.hits >= 2
 
 
-@pytest.mark.anyio
 async def test_async_cache_region_methods_and_ttl_forwarding() -> None:
     """AsyncCacheRegion supports async get, get_or_create, set, delete, invalidate, and sync configure."""
     now = 200.0
@@ -672,7 +671,6 @@ def test_decode_enum_rejects_invalid_or_non_enum_targets(target_path: str, membe
         alchemy_cache_mod._decode_column_value({"__vtb_enum__": [target_path, member_value]})
 
 
-@pytest.mark.anyio
 async def test_zero_copy_service_mixin_async_repository_pagination() -> None:
     """SchemaServiceMixin with SQLAlchemyAsyncRepositoryService returns OffsetPagination and single schemas."""
     engine = create_async_engine("sqlite+vtb_async:///:memory:")
@@ -880,7 +878,6 @@ def test_zero_copy_service_mixin_delegates_pydantic_dataclass_validation() -> No
         engine.dispose()
 
 
-@pytest.mark.anyio
 async def test_alchemy_cache_region_roundtrip_and_manager_invalidation(tmp_path: "Path") -> None:
     """Alchemy cache regions preserve bytes vs str, wire CacheManager over file/memory/shm, and reject legacy classes."""
     from vertebra.cache import AsyncCacheStore, SyncCacheStore

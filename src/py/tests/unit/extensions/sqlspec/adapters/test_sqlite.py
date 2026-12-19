@@ -113,7 +113,6 @@ def test_sqlite_real_driver_execution_dictionary_and_litestar(tmp_path: Path) ->
     assert events_store._column_types() == ("TEXT", "TEXT", "TIMESTAMP")
 
 
-@pytest.mark.anyio
 async def test_sqlite_real_async_driver_execution(tmp_path: Path) -> None:
     """Verify real `SQLiteAsyncConfig` and `SQLiteAsyncDriver` async query and data-dictionary flows."""
     cfg = SQLiteAsyncConfig(database=str(tmp_path / "async_unit.db"))
@@ -191,7 +190,6 @@ def test_sqlite_default_statement_config_executes_qmark_only(
     assert compiled_params == expected_params
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_named_parameters_round_trip_through_session(mode: str) -> None:
     """Verify repeated `:name` bindings and literal `':x'` strings round-trip through SQLite sessions."""
@@ -211,7 +209,6 @@ async def test_sqlite_named_parameters_round_trip_through_session(mode: str) -> 
             assert literal_row == {"a": 1, "lit": ":x"}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_named_execute_many_inserts_all_rows(mode: str) -> None:
     """Verify `execute_many` with named dict batches inserts all rows and reports `rows_affected`."""
@@ -238,7 +235,6 @@ async def test_sqlite_named_execute_many_inserts_all_rows(mode: str) -> None:
             assert rows == batch
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_select_to_arrow_with_named_parameters(mode: str) -> None:
     """Verify `select_to_arrow` with `:name` parameters returns the expected single row in sync and async modes."""
@@ -254,7 +250,6 @@ async def test_sqlite_select_to_arrow_with_named_parameters(mode: str) -> None:
             assert arrow_result.to_dict() == [{"a": 7}]
 
 
-@pytest.mark.anyio
 async def test_sqlite_concurrent_sessions_yield_distinct_drivers_and_share_shared_memory_broker() -> None:
     """Verify concurrent sessions yield distinct drivers while shared `:memory:` URIs reuse the registry broker."""
     sync_cfg = SQLiteSyncConfig(
@@ -303,7 +298,6 @@ def test_sqlite_readonly_uri_rejects_non_deferred_transaction_mode(
         )
 
 
-@pytest.mark.anyio
 async def test_sqlite_reset_session_on_release_and_connection_hooks(tmp_path: Path) -> None:
     """Verify `reset_session_on_release=True` rolls back uncommitted work, cleans temp tables, and runs hooks."""
     sync_hooks: list[Any] = []
@@ -345,7 +339,6 @@ async def test_sqlite_reset_session_on_release_and_connection_hooks(tmp_path: Pa
     await async_cfg.close()
 
 
-@pytest.mark.anyio
 async def test_sqlite_replicas_read_routing_and_select_to_storage(tmp_path: Path) -> None:
     """Verify SQLite `replicas=` routes read sessions to read-only replicas and streams `select_to_storage`."""
     primary_path = tmp_path / "primary.db"
@@ -395,7 +388,6 @@ async def test_sqlite_replicas_read_routing_and_select_to_storage(tmp_path: Path
     await async_cfg.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True])
 async def test_sqlite_reconcile_and_downgrade_live_stores(tmp_path: Path, is_async_mode: bool) -> None:
     """Run live SQLite reconcile -> PRAGMAs/companion indexes -> Litestar & Events CRUD -> downgrade."""
@@ -503,7 +495,6 @@ async def test_sqlite_reconcile_and_downgrade_live_stores(tmp_path: Path, is_asy
         sync_cfg.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True])
 async def test_sqlite_add_extension_migrations_runner_integration(tmp_path: Path, is_async_mode: bool) -> None:
     """Verify `add_extension_migrations` discovers and runs SQLite reconcile/downgrade via MigrationCommands."""
@@ -577,7 +568,6 @@ async def test_sqlite_add_extension_migrations_runner_integration(tmp_path: Path
         sync_cfg.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_raw_select_executor_skips_sql_result_and_preserves_wire_formats(
     mode: Literal["sync", "async"],
@@ -689,7 +679,6 @@ async def test_sqlite_raw_select_executor_skips_sql_result_and_preserves_wire_fo
         await settle(mode, cfg.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_raw_select_executor_disabled_for_subclass_overrides(mode: Literal["sync", "async"]) -> None:
     """Subclassing SQLite drivers with custom execute or with_cursor leaves _raw_select_executor unset."""

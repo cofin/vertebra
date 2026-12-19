@@ -1,5 +1,6 @@
 """Unit tests for native SlackBotAdapter, SlackBotConfig, Block Kit, and Socket Mode."""
 
+import asyncio
 import gc
 import hashlib
 import hmac
@@ -7,7 +8,6 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlencode
 
-import anyio
 import msgspec
 import pytest
 
@@ -136,7 +136,6 @@ def _make_router(
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("case_name", "expected_valid"),
     [
@@ -210,7 +209,6 @@ async def test_slack_signature_verification_and_replay_window(
         assert decode_json(webhook_resp.body)["ok"] is False
 
 
-@pytest.mark.anyio
 async def test_slack_webhook_rejects_oversized_body() -> None:
     """Payloads exceeding max_body_bytes fail with HTTP 413 before signature verification."""
     adapter = SlackBotAdapter(_make_config(max_body_bytes=32))
@@ -221,7 +219,6 @@ async def test_slack_webhook_rejects_oversized_body() -> None:
     assert decode_json(resp.body)["error"] == "payload_too_large"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "case_name",
     [
@@ -360,7 +357,6 @@ async def test_slack_events_api_url_verification_mention_dm_and_bot_filter(case_
         client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("content_type", "body"),
     [
@@ -379,7 +375,6 @@ async def test_slack_events_api_invalid_and_unsupported_payloads(content_type: s
     assert decode_json(resp.body)["ok"] is False
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("is_ephemeral", "expected_response_type"),
     [
@@ -449,7 +444,6 @@ async def test_slack_slash_command_returns_block_kit_json(
         assert body_json["text"] == "Cluster healthy"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("decision", ["approve", "reject"])
 async def test_slack_block_actions_confirmation_approve_reject_and_wrong_user(decision: str) -> None:
     """Wrong-user block_actions are denied ephemally; matching-user approve/reject updates via chat.update."""
@@ -557,7 +551,6 @@ async def test_slack_block_actions_confirmation_approve_reject_and_wrong_user(de
         client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("with_channel_metadata", [True, False])
 async def test_slack_view_submission_resumes_request_input(with_channel_metadata: bool) -> None:
     """Slack view_submission extracts callback_id, state.values, and private_metadata without actions/channel."""
@@ -735,7 +728,6 @@ def test_slack_config_validation_rejects_invalid_fields(kwargs: dict[str, Any], 
         SlackBotConfig(**kwargs)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("envelope_type", ["events_api", "slash_commands", "interactive"])
 async def test_slack_socket_mode_run_dev_loop(envelope_type: str) -> None:
     """Socket Mode run_dev_loop ACKs envelopes immediately, routes through BotRouter, and exits on disconnect."""
@@ -819,7 +811,6 @@ async def test_slack_socket_mode_run_dev_loop(envelope_type: str) -> None:
         client.close()
 
 
-@pytest.mark.anyio
 async def test_slack_run_dev_loop_requires_app_token_and_honors_stop_event() -> None:
     """run_dev_loop rejects missing app_token and exits immediately when stop_event is already set."""
     no_token_adapter = SlackBotAdapter(_make_config(app_token=None))
@@ -832,7 +823,7 @@ async def test_slack_run_dev_loop_requires_app_token_and_honors_stop_event() -> 
         return WireResponse(status=200, chunks=(encode_json_bytes({"ok": True, "url": "wss://example.invalid/ws"}),))
 
     fake_ws = _FakeWebSocket([encode_json({"type": "hello"})])
-    stop_event = anyio.Event()
+    stop_event = asyncio.Event()
     stop_event.set()
     client = AsyncHttpClient(follow_redirects=False, trust_env=False)
     try:
@@ -848,7 +839,6 @@ async def test_slack_run_dev_loop_requires_app_token_and_honors_stop_event() -> 
         client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("status_code", "response_body", "expected_status"),
     [
@@ -874,7 +864,6 @@ async def test_slack_api_errors_raise_bot_error(
         client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["redirect_rejected", "injected_kept_open", "owned_closed"])
 async def test_slack_adapter_redirect_client_rejection_and_aclose(mode: str) -> None:
     """Redirect-following clients are rejected; aclose closes only adapter-owned clients."""
@@ -907,7 +896,6 @@ async def test_slack_adapter_redirect_client_rejection_and_aclose(mode: str) -> 
     await adapter.aclose()
 
 
-@pytest.mark.anyio
 async def test_slack_event_id_dedup_retry_header_and_async_dispatch() -> None:
     """SlackBotAdapter deduplicates event_id, skips X-Slack-Retry-Num, and drains dispatch_async tasks."""
     posted: list[dict[str, Any]] = []

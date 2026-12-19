@@ -87,7 +87,6 @@ def test_bearer_token_slot_extraction() -> None:
     assert type(res_malformed).__name__ == "InvalidCredentials"
 
 
-@pytest.mark.anyio
 async def test_jwt_authenticator_valid_token() -> None:
     """Verify JWTAuthenticator verifies valid JWT tokens and extracts claims."""
     authenticator = JWTAuthenticator(TEST_SECRET)
@@ -106,7 +105,6 @@ async def test_jwt_authenticator_valid_token() -> None:
     assert outcome.claims["name"] == "Jane Doe"
 
 
-@pytest.mark.anyio
 async def test_jwt_authenticator_expired_token() -> None:
     """Verify JWTAuthenticator rejects expired tokens with InvalidCredentials."""
     authenticator = JWTAuthenticator(TEST_SECRET, leeway_secs=0)
@@ -122,7 +120,6 @@ async def test_jwt_authenticator_expired_token() -> None:
     assert type(outcome).__name__ == "InvalidCredentials"
 
 
-@pytest.mark.anyio
 async def test_jwt_identity_resolver_principal() -> None:
     """Verify JWTIdentityResolver creates an authenticated Principal."""
     resolver = JWTIdentityResolver()
@@ -153,7 +150,6 @@ def test_ingress_identity_slot_extraction() -> None:
     assert type(slot.extract(conn_empty)).__name__ == "NoCredentials"
 
 
-@pytest.mark.anyio
 async def test_ingress_identity_authenticator_trusted_prefixes() -> None:
     """Verify IngressIdentityAuthenticator enforces trusted SAN prefixes."""
     auth_trusted = IngressIdentityAuthenticator(
@@ -176,7 +172,6 @@ async def test_ingress_identity_authenticator_trusted_prefixes() -> None:
     assert type(outcome_untrusted).__name__ == "InvalidCredentials"
 
 
-@pytest.mark.anyio
 async def test_ingress_identity_resolver() -> None:
     """Verify IngressIdentityResolver maps claims to Principal."""
     resolver = IngressIdentityResolver()
@@ -317,7 +312,6 @@ def test_security_submodules_import_with_host_packages_blocked(module_name: str)
         pytest.param({}, {"aud": "billing-api"}, "InvalidCredentials", id="audience-carried-but-none-expected"),
     ],
 )
-@pytest.mark.anyio
 async def test_jwt_authenticator_checks_issuer_and_audience(
     authenticator_kwargs: dict[str, Any], claims: dict[str, Any], expected_outcome: str
 ) -> None:
@@ -335,7 +329,6 @@ async def test_jwt_authenticator_checks_issuer_and_audience(
         pytest.param("billing-api", "InvalidCredentials", id="another"),
     ],
 )
-@pytest.mark.anyio
 async def test_create_jwt_authentication_mechanism_passes_issuer_and_audience(
     audience: str, expected_outcome: str
 ) -> None:
@@ -364,7 +357,6 @@ def test_configure_vertebra_exclusions_wraps_bare_string_and_anchors() -> None:
     assert cfg.exclude == ("^/health$", "^/__vertebra(?:/|$)")
 
 
-@pytest.mark.anyio
 async def test_jwt_authenticator_jwks_unavailable_and_exp_bounds() -> None:
     """JWKS fetch errors yield VerificationUnavailable, and invalid/overflow exp claims are rejected."""
 
@@ -394,7 +386,6 @@ async def test_jwt_authenticator_jwks_unavailable_and_exp_bounds() -> None:
     assert type(await auth.authenticate("tok", MagicMock())).__name__ == "InvalidCredentials"
 
 
-@pytest.mark.anyio
 async def test_ingress_identity_trusted_proxies_san_boundary_and_xfcc_parsing() -> None:
     """Ingress identity enforces CIDR allowlists, SAN prefix boundaries, and quote-aware multi-hop XFCC."""
     slot = IngressIdentitySlot(trusted_proxies=("10.0.0.0/8",))

@@ -1019,7 +1019,6 @@ def register_databricks_dialects(monkeypatch: pytest.MonkeyPatch) -> None:
             )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_databricks_engine_execution_ping_rollback_and_version(
     register_databricks_dialects: None,
@@ -1123,7 +1122,6 @@ def test_databricks_server_version_info_and_fallback(
         engine.dispose()
 
 
-@pytest.mark.anyio
 async def test_databricks_unity_catalog_reflection_two_and_three_part(
     register_databricks_dialects: None,
 ) -> None:
@@ -1351,7 +1349,6 @@ def test_databricks_pool_selection_and_connect_args(
         fake_broker.close()
 
 
-@pytest.mark.anyio
 async def test_databricks_rest_autocommit_default_avoids_begin_error_while_thrift_begins(
     register_databricks_dialects: None,
 ) -> None:

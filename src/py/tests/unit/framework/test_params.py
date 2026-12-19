@@ -1775,7 +1775,6 @@ def test_plain_scalar_enum_uuid_routes_keep_dec_hook_none() -> None:
     assert compiled._dec_hook is None
 
 
-@pytest.mark.anyio
 async def test_upload_file_methods_and_lazy_exports() -> None:
     """Verify UploadFile sync/async buffer methods and lazy exports across package roots."""
     from vertebra import UploadFile as TopUploadFile
@@ -1853,7 +1852,6 @@ def test_multipart_upload_file_variants_sync_client() -> None:
         ]
 
 
-@pytest.mark.anyio
 async def test_multipart_upload_file_variants_async_client() -> None:
     """Verify UploadFile, UploadFile | None, and list[UploadFile] decode via AsyncTestClient."""
     from vertebra import UploadFile

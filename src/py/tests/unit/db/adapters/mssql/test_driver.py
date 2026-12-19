@@ -103,7 +103,6 @@ def test_mssql_drivers_fail_loud_when_native_extension_blocked(
         reset_dependency_cache("vertebra._mssql")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mssql_dml_normalizes_rowcounts(mode: Literal["sync", "async"]) -> None:
     """SQL Server returns no insert ID, and unknown counts cannot indicate successful writes."""
@@ -214,7 +213,6 @@ def test_sync_mssql_driver_maps_tds_error_numbers_to_database_error_hierarchy(
         server.close()
 
 
-@pytest.mark.anyio
 async def test_async_mssql_driver_loopback_execution_arrow_and_cancel() -> None:
     """Verify `AsyncMSSQLDriver` executes via the Tokio completion ring and attaches its own loop drainer."""
     server = _LoopbackTdsServer()
@@ -265,7 +263,6 @@ def test_mssql_clean_break_surface_and_zero_row_colmetadata() -> None:
         server.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mssql_driver_azure_entra_token_wire_and_reconnect_refresh(mode: str) -> None:
     """Verify Sync and Async MSSQL drivers pass `FEDAUTH` tokens on `LOGIN7` and refresh via `set_aad_token`."""
@@ -370,7 +367,6 @@ async def test_mssql_driver_azure_entra_token_wire_and_reconnect_refresh(mode: s
     assert all(s == AZURE_MSSQL_SCOPE for s in seen_scopes)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("mode", "broker_cls"),
     [
@@ -451,7 +447,6 @@ def test_mssql_driver_base_mro_slots_and_shared_members() -> None:
         asyncio.run(async_drv.close())
 
 
-@pytest.mark.anyio
 async def test_mssql_driver_close_calls_release_lease_and_close_directly() -> None:
     """Sync and async MSSQL drivers invoke `release_lease` and `close` directly on the native client."""
     sync_events: list[str] = []
@@ -525,7 +520,6 @@ async def test_mssql_driver_close_calls_release_lease_and_close_directly() -> No
     assert async_events == ["release_lease", "close"]
 
 
-@pytest.mark.anyio
 async def test_mssql_driver_aad_token_refresh_and_invalidate_probe_parity() -> None:
     """Expired AAD tokens refresh via direct `set_aad_token` and optional `token_provider.invalidate` on both drivers."""
     sync_tokens: list[str | None] = []
@@ -732,7 +726,6 @@ class _HeaderRecordingLoopbackTdsServer(_LoopbackTdsServer):
         super()._handle_client(cast("socket.socket", proxy))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mssql_client_reset_session_arms_tds_resetconnection_bit(
     mode: Literal["sync", "async"],

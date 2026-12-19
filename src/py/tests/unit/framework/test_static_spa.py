@@ -443,7 +443,6 @@ def test_static_fail_closed_protected_metadata_and_traversal(tmp_path: Path, blo
     assert resp.status_code == 404
 
 
-@pytest.mark.anyio
 async def test_static_blocked_path_renders_problem_details(tmp_path: Path) -> None:
     """Verify a blocked static path raises through the exception policy and renders RFC 9457 Problem Details."""
     (tmp_path / ".litestar.json").write_bytes(b'{"secret": true}')
@@ -659,7 +658,6 @@ def test_static_exclude_prefixes_segment_boundary_and_non_get_passthrough(tmp_pa
         assert post_resp.json() == {"method": "POST"}
 
 
-@pytest.mark.anyio
 async def test_static_async_client_and_rust_offload_bypass(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -930,7 +928,6 @@ def test_spa_missing_disk_index_file_returns_404(tmp_path: Path) -> None:
         assert client.get("/dashboard", headers={"Accept": "text/html"}).status_code == 404
 
 
-@pytest.mark.anyio
 async def test_spa_excluded_prefix_renders_problem_details(tmp_path: Path) -> None:
     """Verify an excluded SPA prefix keeps an unknown HTML navigation as the app's Problem Details 404."""
     (tmp_path / "index.html").write_bytes(b"<html>disk-spa-shell</html>")
@@ -979,7 +976,6 @@ def test_spa_non_root_mount_prefix_boundary(tmp_path: Path) -> None:
         assert client.get("/app2", headers={"Accept": "text/html"}).status_code == 404
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("rust_offload_flag", ["0", "1"])
 async def test_spa_asset_manifest_shell_csp_nonce_early_hints_and_offload_parity(
     tmp_path: Path,
@@ -1310,7 +1306,6 @@ def test_spa_canonical_exclusion_blocks_shadow_file_and_shell_bypass(
     assert b"main-12345678.js" not in resp.content
 
 
-@pytest.mark.anyio
 async def test_spa_middleware_preserves_mount_404_without_test_client_state_flag(tmp_path: Path) -> None:
     """Verify disk SPA middleware checks registered app mounts so non-test paths do not overwrite mount 404s."""
     (tmp_path / "index.html").write_bytes(b"<html>disk-spa</html>")
@@ -1523,7 +1518,6 @@ def test_spa_fallback_range_requests(
     assert resp.headers["accept-ranges"] == "bytes"
 
 
-@pytest.mark.anyio
 async def test_static_fallback_streams_bounded_chunks_without_read_bytes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1589,7 +1583,6 @@ async def test_static_fallback_streams_bounded_chunks_without_read_bytes(
     assert b"".join(body_chunks) == payload[65000:140001]
 
 
-@pytest.mark.anyio
 async def test_register_middleware_stream_response_closes_iterator_outside_worker(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

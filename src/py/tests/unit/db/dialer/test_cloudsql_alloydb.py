@@ -14,7 +14,6 @@ import time
 from pathlib import Path
 from typing import Any, cast
 
-import anyio
 import pytest
 
 import vertebra.db as db_pkg
@@ -45,6 +44,7 @@ from vertebra.db.cloud.gcp import (
     SyncCloudSQLDialer,
 )
 from vertebra.storage import GcpTokenSnapshot
+from vertebra.utils.concurrency import TaskGroup, checkpoint
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
@@ -345,7 +345,6 @@ def test_cloud_dialers_default_tls_cert_required_and_native_ephemeral_keypair(
     assert priv_pem_1 != priv_pem_2
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("dialer_kind", ["cloudsql", "alloydb"])
 async def test_cloud_dialers_propagate_token_cache_errors_and_serialize_async_refresh(
     dialer_kind: str,
@@ -386,9 +385,9 @@ async def test_cloud_dialers_propagate_token_cache_errors_and_serialize_async_re
     in_flight = 0
     max_in_flight = 0
     calls = 0
-    first_entered = anyio.Event()
-    release_first = anyio.Event()
-    second_started = anyio.Event()
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    second_started = asyncio.Event()
 
     async def _async_http(_url: str, _payload: bytes, _headers: dict[str, str]) -> bytes:
         nonlocal in_flight, max_in_flight, calls
@@ -422,12 +421,12 @@ async def test_cloud_dialers_propagate_token_cache_errors_and_serialize_async_re
                 http_transport=_async_http,
             )
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(lambda: _invoke(is_second=False))
         await first_entered.wait()
         tg.start_soon(lambda: _invoke(is_second=True))
         await second_started.wait()
-        await anyio.lowlevel.checkpoint()
+        await checkpoint()
         assert calls == 1
         assert in_flight == 1
         release_first.set()
@@ -524,7 +523,6 @@ def test_cloud_dialers_sync_connect_uses_cached_cert_bundle_and_callable_token_c
         server_sock.close()
 
 
-@pytest.mark.anyio
 async def test_cloud_dialers_async_connect_uses_cached_cert_bundle() -> None:
     """Async CloudSQL/AlloyDB connect uses cached mTLS cert bundles when ssl_context is omitted."""
     cert_pem, key_pem = _generate_test_tls_credentials()
@@ -717,7 +715,6 @@ def test_cloudsql_and_alloydb_dialers() -> None:
     assert alloy_dialer.port == 5433
 
 
-@pytest.mark.anyio
 async def test_cloudsql_and_alloydb_dialers_unwrap_gcp_token_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify Sync/Async CloudSQL and AlloyDB dialers unwrap GcpTokenSnapshot access_token and cache it."""
     snapshot = GcpTokenSnapshot(
@@ -841,7 +838,6 @@ def test_gcp_sync_and_async_dialer_connect_signature_parity(sync_cls: type[Any],
     assert async_params["timeout"].default == 10.0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("dialer_kind", "hang_phase"),
     [

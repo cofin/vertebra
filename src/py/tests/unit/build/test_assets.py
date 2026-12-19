@@ -95,7 +95,6 @@ def test_static_manifest_exposes_hashed_wasm_and_copies_public_worker(tmp_path: 
     assert f"/site/{wasm.name}" in (output / root.file).read_text()
 
 
-@pytest.mark.anyio
 async def test_python_dev_route_serves_packaged_wasm_as_a_binary_asset(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

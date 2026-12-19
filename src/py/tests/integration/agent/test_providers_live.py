@@ -22,7 +22,6 @@ from vertebra.agent import (
 
 
 @pytest.mark.live_cloud
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "endpoint",
     [

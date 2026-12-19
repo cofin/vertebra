@@ -90,7 +90,6 @@ def test_signing_functions_default_to_current_utc_timestamp() -> None:
     assert store.verify_presigned_url(presigned, method="GET")
 
 
-@pytest.mark.anyio
 async def test_gcs_from_gcs_ambient_service_account_adc_presigns_zero_rtt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -245,7 +244,6 @@ def test_gcs_keyless_presign_reuses_object_store_token_cache(tmp_path: Path) -> 
         assert server.seen_auth_headers == _KEYLESS_EXPECTED_AUTH_HEADERS
 
 
-@pytest.mark.anyio
 async def test_gcs_keyless_presign_reuses_async_object_store_token_cache(tmp_path: Path) -> None:
     """Verify a keyless AsyncObjectStore reuses its token cache and retries IAM signBlob once on HTTP 401."""
     with _KeylessSignBlobServer() as server:
@@ -399,7 +397,6 @@ def test_native_oci_par_and_gcs_iam_assembly_exports() -> None:
         native_storage_mod.assemble_gcs_iam_v4_url(c_uri, c_qs, "not-valid-hex!!")
 
 
-@pytest.mark.anyio
 async def test_native_gcs_custom_endpoint_presign_and_capsule_validation(tmp_path: Path) -> None:
     """Verify custom GCS endpoint V4 signing, token_cache_capsule IAM quota project, and invalid capsule rejection."""
     with pytest.raises(ValueError, match="capsule"):
@@ -517,7 +514,6 @@ async def test_native_gcs_custom_endpoint_presign_and_capsule_validation(tmp_pat
         srv_thread.join(timeout=2.0)
 
 
-@pytest.mark.anyio
 async def test_multicloud_store_sign_sync_and_async(tmp_path: Path) -> None:
     """Verify store.sign across GCS (RSA + IAM signBlob), S3, R2, Azure SAS, and OCI PAR for sync and async stores."""
     ts = 1_794_009_600
@@ -677,7 +673,6 @@ async def test_multicloud_store_sign_sync_and_async(tmp_path: Path) -> None:
         srv_thread.join(timeout=2.0)
 
 
-@pytest.mark.anyio
 async def test_gcs_config_custom_endpoint_store_sign_preserves_no_proxy_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -765,7 +760,6 @@ def test_s3_sigv4_virtual_hosted_style_py_bindings(endpoint: str | None, expecte
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_s3_config_virtual_hosted_style_forwards_option_and_presigns_bucket_host(asynchronous: bool) -> None:
     """S3Config(virtual_hosted_style=True) forwards the builder option and presigns `{bucket}.s3.{region}` URLs."""
@@ -825,7 +819,6 @@ def test_signing_config_virtual_hosted_style_drives_explicit_s3_presigning() -> 
     assert store.verify_presigned_url(signed, method="GET", timestamp=1_700_000_060)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_r2_config_custom_domain_forwards_option_and_presigns_on_s3_api_host(asynchronous: bool) -> None:
     """R2Config(custom_domain=...) forwards the domain while SigV4 presigning stays on the R2 S3 API host.
@@ -858,7 +851,6 @@ async def test_r2_config_custom_domain_forwards_option_and_presigns_on_s3_api_ho
     assert verifier.verify_presigned_url(signed, method="GET", timestamp=ts + 10)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("provider_kind", ["hmac", "s3", "r2", "gcs-rsa", "gcs-hmac", "azure", "oci"])
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_verify_presigned_url_multicloud_matrix(provider_kind: str, asynchronous: bool) -> None:
@@ -1032,7 +1024,6 @@ def test_storage_exports_unprefixed_functions_without_py_aliases(fn_name: str) -
     assert not hasattr(native_storage_mod, f"py_{fn_name}")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "kms_key_name",
     [

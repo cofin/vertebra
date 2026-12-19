@@ -68,9 +68,9 @@ sources:
   - id: src-telemetry-otel-py
     resource: repo:src/py/vertebra/telemetry/otel.py
     title: "Python implementation module (src/py/vertebra/telemetry/otel.py)"
-  - id: src-utils-sync-tools-py
-    resource: repo:src/py/vertebra/utils/sync_tools.py
-    title: "Python implementation module (src/py/vertebra/utils/sync_tools.py)"
+  - id: src-utils-concurrency-py
+    resource: repo:src/py/vertebra/utils/concurrency/__init__.py
+    title: "Python implementation package (src/py/vertebra/utils/concurrency)"
   - id: src-vertebra-http-src-health-rs
     resource: repo:src/rs/vertebra-http/src/health.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/health.rs)"
@@ -83,7 +83,7 @@ sources:
 
 <!-- truth: start -->
 - `run_supervisor` launches `vertebra-server` resolved by `find_server_binary`, applies `EmbeddedPythonRuntime` metadata, forwards `SIGTERM` to the child process, exports `VERTEBRA_*` env config, and bounds shutdown with `SIGINT` and then `SIGKILL` escalation.
-- `create_event_loop()` attaches `_eager_task_factory` (eager `asyncio.Task` start that defers `anyio` `_run_coro` wrappers) across every resolved `LoopBackend` (`uvloop`, `winloop`, `zuvloop`, `rloop`, `asyncio`); `sync_tools.run_()` delegates blocking loop creation to it.
+- `create_event_loop()` attaches `_eager_task_factory` (eager `asyncio.Task` start that defers third-party `anyio` `_run_coro` wrappers when present) across every resolved `LoopBackend` (`winloop`, `uvloop`, `zuvloop`, `rloop`, custom registered backends, `VERTEBRA_LOOP=module:factory`, and `asyncio`); `vertebra.utils.concurrency` (`run_async`, `create_runner`, `run_`) delegates blocking loop creation to it.
 - `EventLoopPool` manages 1 inline/background shard on GIL builds and `N` shards on free-threaded Python, names shard tasks `vertebra.loop.shard.{idx}.task.{seq}`, and drains pending tasks plus async generators on `stop()`.
 - `EventLoopMetricSample` and `EventLoopRecorder` (`vertebra.telemetry`) record per-shard scheduling lag, active-task counts, Python 3.14+ `zuvloop` callbacks, and optional OpenTelemetry metrics.
 - `WorkerRunner` names background tasks `vertebra.worker.runner` and `vertebra.worker.lane.{lane}.{seq}`; `ZPagesPlugin`, `ZPagesRegistry`, and `HealthProbeServer` serve `/taskz` and `/debug/zpages/tasks` via Python 3.14+ `asyncio.capture_call_graph` (with Python 3.12–3.13 stack fallbacks) and share `app.state["zpages"]` and `app.state["lame_duck"]` across HTTP and queue workers.
@@ -120,10 +120,11 @@ This chapter covers the Python runtime that launches `vertebra-server` and execu
 - **Loop Telemetry (`telemetry/otel.py`)**: [`EventLoopMetricSample` and `EventLoopRecorder`](../../../../../src/py/vertebra/telemetry/otel.py)[^src-telemetry-otel-py] track lag histograms, active-task snapshots, `zuvloop` telemetry callbacks, and optional `opentelemetry.metrics` instruments (`vertebra.loop.lag_ms`, `vertebra.loop.active_tasks`).
 - **Sharded ASGI Mounts**: When `EventLoopPool` has multiple shards, [`_instantiate_mount_runners`](../../../../../src/py/vertebra/server/mounts/spec.py)[^src-server-mounts-py] creates [`_AsgiMountRunner`](../../../../../src/py/vertebra/server/mounts/spec.py), wrapping one `AsgiRunner` (bound to `pool.primary_loop`) and dispatching across shards via `pool.schedule_batch` / `pool.next_loop()`. Direct `_AsgiMountRunner.__call__` batches wait up to `VERTEBRA_ASGI_BATCH_TIMEOUT` (default 30 s, `0`/`none` disables), returning `504` and cancelling timed-out tasks.
 
-## Sync Pools & Loop-Affine Resources (`utils/sync_tools.py`)
+## Concurrency Primitives, Sync Pools & Loop-Affine Resources (`utils/concurrency/`)
 
-- **`run_()`**: Delegates to `PortalProvider.default().call(...)` when a loop is already running on the thread; otherwise calls `asyncio.run(..., loop_factory=create_event_loop)` [^src-utils-sync-tools-py].
-- **`SyncPool`**: Lazy `ThreadPoolExecutor` (`cpu_count * 2` default) with per-loop `_AsyncCompletionQueue` wakeups coalesced via `loop.call_soon_threadsafe(self.drain)`, `contextvars` propagation, and post-`fork` recreation. `async_()` uses `SyncPool.default()` instead of `asyncio.to_thread` when the GIL is disabled.
+- **`run_()` / `run_async()`**: `run_()` delegates to `PortalProvider.default().call(...)` when a loop is already running on the thread; otherwise calls `run_async(...)` (`asyncio.run(..., loop_factory=create_event_loop)`) [^src-utils-concurrency-py].
+- **`SyncPool` & `run_sync()`**: Lazy `ThreadPoolExecutor` (`cpu_count * 2` default) with per-loop `_AsyncCompletionQueue` wakeups coalesced via `loop.call_soon_threadsafe(self.drain)`, `contextvars` propagation, and post-`fork` recreation. `run_sync()` and `async_()` use `SyncPool.default()` instead of `asyncio.to_thread` when the GIL is disabled.
+- **Structured Tasks & Channels**: Native `asyncio` `CancelScope`, `shield_cleanup`, `TaskGroup`, `fail_after`, `move_on_after`, and `create_memory_channel` replace AnyIO across all runtime modules.
 - **`SyncLoopShardedResource[T]` / `AsyncLoopShardedResource[T]`**: Caches one resource per event loop in a `WeakKeyDictionary`.
 
 ## Platform Helpers (`platform.py`)
@@ -133,7 +134,7 @@ This chapter covers the Python runtime that launches `vertebra-server` and execu
 - **`ZPagesPlugin`, `ZPagesRegistry` & `HealthProbeServer`**: `ZPagesPlugin(ZPagesConfig(...))` registers `ZPagesRegistry` and `LameDuckController` in `app.state` and DI (`TypeDependency`), wires `BrokerPlugin` `/brokerz` metrics, tracks per-route `/rpcz` latencies via `before_send`, and optionally mounts diagnostic routes directly (`mount_routes=True`); `Worker` and `execute_worker_cli` adopt `app.state["zpages"]` and `app.state["lame_duck"]`. `ZPagesRegistry` and `HealthProbeServer` serve `/healthz`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`, and `/taskz` (`/debug/zpages/tasks`) over async HTTP/1.1, and discover `vertebra.platform_adapters` entry points (`PlatformAdapter`). The Rust `HealthEndpoint` ([`response.rs`](../../../../../src/rs/vertebra-http/src/response/mod.rs)[^src-vertebra-http-src-response-rs], [`health.rs`](../../../../../src/rs/vertebra-http/src/health.rs)[^src-vertebra-http-src-health-rs]) intercepts `/healthz`, `/livez`, `/__vertebra/health`, and `/readyz` separately in Rust.
 - **`SHMAllocationPolicy`**: Allocates anonymous SHM FDs via `os.memfd_create` (or duplicated tmpfile fallback) and passes FDs across `AF_UNIX` sockets via `SCM_RIGHTS`.
 
-Provenance sources: [^src-cli-run-py], [^src-cli-launch-py], [^src-cli-dev-py], [^src-utils-sync-tools-py].
+Provenance sources: [^src-cli-run-py], [^src-cli-launch-py], [^src-cli-dev-py], [^src-utils-concurrency-py].
 
 [^src-supervisor-supervisor-py]: `src/py/vertebra/supervisor/_supervisor.py` — Python implementation module (src/py/vertebra/supervisor/_supervisor.py).
 [^src-cli-run-py]: `src/py/vertebra/cli/run.py` — Python implementation module (src/py/vertebra/cli/run.py).
@@ -147,6 +148,6 @@ Provenance sources: [^src-cli-run-py], [^src-cli-launch-py], [^src-cli-dev-py], 
 [^src-server-gil-audit-py]: `src/py/vertebra/server/gil_audit.py` — Python implementation module (src/py/vertebra/server/gil_audit.py).
 [^src-server-platform-py]: `src/py/vertebra/server/platform.py` — Python implementation module (src/py/vertebra/server/platform.py).
 [^src-telemetry-otel-py]: `src/py/vertebra/telemetry/otel.py` — Python implementation module (src/py/vertebra/telemetry/otel.py).
-[^src-utils-sync-tools-py]: `src/py/vertebra/utils/sync_tools.py` — Python implementation module (src/py/vertebra/utils/sync_tools.py).
+[^src-utils-concurrency-py]: `src/py/vertebra/utils/concurrency/__init__.py` — Python implementation package (src/py/vertebra/utils/concurrency).
 [^src-vertebra-http-src-health-rs]: `src/rs/vertebra-http/src/health.rs` — Rust implementation module (src/rs/vertebra-http/src/health.rs).
 [^src-vertebra-http-src-response-rs]: `src/rs/vertebra-http/src/response/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/response/mod.rs).

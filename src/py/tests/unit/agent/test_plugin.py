@@ -96,7 +96,6 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
-@pytest.mark.anyio
 async def test_agent_plugin_dual_host_mounting() -> None:
     """Verify AgentPlugin mounting on native Vertebra and Litestar route discovery."""
     plugin = AgentPlugin(
@@ -267,7 +266,6 @@ def test_skill_catalog_from_config_uses_resolved_paths(
     assert loaded.description == "Demo skill"
 
 
-@pytest.mark.anyio
 async def test_agent_plugin_mcp_confirmation_uses_runtime_gate() -> None:
     """AgentPlugin approvals through the chat controller unlock MCP confirmation tickets."""
     plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="confirm-mcp")))
@@ -291,7 +289,6 @@ async def test_agent_plugin_mcp_confirmation_uses_runtime_gate() -> None:
     assert result["content"][0]["text"] == "purged"
 
 
-@pytest.mark.anyio
 async def test_guarded_skill_controller_and_agent_plugin_preserve_webmcp_and_guards() -> None:
     """SkillController guards wrap @mcp_tool methods while preserving webmcp, and AgentPlugin route opt['mcp_tool'] preserves schema and webmcp."""
 
@@ -353,7 +350,6 @@ async def test_guarded_skill_controller_and_agent_plugin_preserve_webmcp_and_gua
     assert await ping_tool.invoke({"target": "edge"}, context=authed_ctx) == "pong:edge"
 
 
-@pytest.mark.anyio
 async def test_native_app_agent_plugin_routes_through_mcp_core_and_unifies_well_known() -> None:
     """Native Vertebra + AgentPlugin enforces MCPCore 2026-07-28 HTTP semantics and shares canonical /.well-known/mcp.json across all mounts."""
     plugin = AgentPlugin(
@@ -442,7 +438,6 @@ async def test_native_app_agent_plugin_routes_through_mcp_core_and_unifies_well_
     assert dj_wk_doc["protocolVersion"] == "2026-07-28"
 
 
-@pytest.mark.anyio
 async def test_webmcp_manifest_projects_strictly_from_toolspec_exposure() -> None:
     """WebMCP manifest projects strictly from ToolSpec exposure ('webmcp'), emitting title, outputSchema, and consequentialHint."""
 
@@ -512,7 +507,6 @@ async def test_webmcp_manifest_projects_strictly_from_toolspec_exposure() -> Non
     assert webmcp_doc["tools"][0]["annotations"]["consequentialHint"] is True
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("trusted", [False, True])
 async def test_native_plugin_context_and_delete_route(trusted: bool) -> None:
     """Native plugin endpoints honor explicit identity policies and register DELETE."""
@@ -750,7 +744,6 @@ def test_agent_plugin_litestar_a2a_merges_agent_card_route_opt() -> None:
         assert handler.opt == {"exclude_from_auth": True}
 
 
-@pytest.mark.anyio
 async def test_agent_plugin_registers_deduplicated_mcp_shutdown_hook_across_hosts() -> None:
     """AgentPlugin registers mcp_service.aclose once across native mount_native, AppConfig, and Litestar."""
     pytest.importorskip("litestar")
@@ -793,7 +786,6 @@ async def test_agent_plugin_registers_deduplicated_mcp_shutdown_hook_across_host
     assert closed_hosts == ["mount_native", "app_config", "litestar"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("host", ["native", "litestar"])
 async def test_agent_plugin_mounts_mcp_server_facade_and_runs_lifespan(host: str) -> None:
     """AgentPluginConfig(mcp=MCPServer(...)) shares registry/core and wires startup/shutdown lifespan."""
@@ -843,7 +835,6 @@ async def test_agent_plugin_mounts_mcp_server_facade_and_runs_lifespan(host: str
         assert events == ["enter:billing-mcp", "exit:billing-mcp"]
 
 
-@pytest.mark.anyio
 async def test_agent_plugin_mounts_gemini_live_bridge_on_native_vertebra() -> None:
     """AgentPluginConfig(live=GeminiLiveConfig(...)) constructs and mounts GeminiLiveBridge wired to plugin services."""
 
@@ -893,7 +884,6 @@ async def test_agent_plugin_mounts_gemini_live_bridge_on_native_vertebra() -> No
         assert resp.status_code == 426
 
 
-@pytest.mark.anyio
 async def test_agent_plugin_registers_deduplicated_runtime_shutdown_hook() -> None:
     """AgentPlugin registers runtime.aclose once on native Vertebra, AppConfig, and host fallback."""
 
@@ -957,7 +947,6 @@ async def test_agent_plugin_registers_deduplicated_runtime_shutdown_hook() -> No
     assert host_provider.aclose_calls == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("engine_mode", "host_mode", "prebuilt_runtime"),
     [
@@ -1147,7 +1136,6 @@ def test_providers_lazy_exports_resolve_and_are_sorted(export_name: str) -> None
     assert getattr(agent_providers, export_name) is not None
 
 
-@pytest.mark.anyio
 async def test_agent_plugin_mounts_bot_routes_registers_services_and_closes_on_shutdown() -> None:
     """AgentPlugin mounts Slack, Discord, and Google Chat webhook routes and closes adapters on shutdown."""
     closed: list[str] = []
@@ -1273,7 +1261,6 @@ def test_agent_plugin_rejects_duplicate_bot_webhook_paths(path_a: str, path_b: s
         AgentPlugin(AgentPluginConfig(mcp=None, bots=(slack, gchat)))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("host_mode", ["mount_native", "generic"])
 async def test_agent_plugin_bot_mounting_host_modes(host_mode: str) -> None:
     """AgentPlugin registers bots on AgentServices and shuts down adapters across native and generic hosts."""

@@ -1,12 +1,12 @@
 """Unit tests for GeminiLiveBridge ASGI WebSocket mount, security, relay, and tool dispatch."""
 
+import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Literal
 
-import anyio
 import msgspec
 import pytest
 
@@ -32,6 +32,14 @@ from vertebra.framework.security.websocket import (
     WebSocketSecurityConfig,
 )
 from vertebra.testing import AsyncTestClient
+from vertebra.utils.concurrency import (
+    BrokenResourceError,
+    ClosedResourceError,
+    EndOfStream,
+    MemoryReceiveStream,
+    MemorySendStream,
+    create_memory_channel,
+)
 from vertebra.utils.serializers import decode_json, encode_json
 
 
@@ -39,11 +47,15 @@ class _FakeGeminiLiveUpstream:
     """In-memory bidirectional upstream WebSocket double for zero-network Gemini Live tests."""
 
     def __init__(self) -> None:
-        self._to_client_send, self._to_client_recv = anyio.create_memory_object_stream[str | bytes](64)
-        self._from_client_send, self._from_client_recv = anyio.create_memory_object_stream[str | bytes](64)
+        self._to_client_send: MemorySendStream[str | bytes]
+        self._to_client_recv: MemoryReceiveStream[str | bytes]
+        self._to_client_send, self._to_client_recv = create_memory_channel(64)
+        self._from_client_send: MemorySendStream[str | bytes]
+        self._from_client_recv: MemoryReceiveStream[str | bytes]
+        self._from_client_send, self._from_client_recv = create_memory_channel(64)
         self.sent_frames: list[str | bytes] = []
         self.closed = False
-        self.closed_event = anyio.Event()
+        self.closed_event = asyncio.Event()
 
     async def send(self, message: str | bytes) -> None:
         """Record one frame sent by the bridge toward Gemini Live."""
@@ -70,7 +82,7 @@ class _FakeGeminiLiveUpstream:
             async with self._to_client_recv:
                 async for item in self._to_client_recv:
                     yield item
-        except (anyio.ClosedResourceError, anyio.EndOfStream):
+        except (ClosedResourceError, EndOfStream):
             return
 
     async def aclose(self) -> None:
@@ -79,13 +91,13 @@ class _FakeGeminiLiveUpstream:
             return
         self.closed = True
         self.closed_event.set()
-        with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+        with contextlib.suppress(ClosedResourceError, BrokenResourceError):
             await self._to_client_send.aclose()
-        with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+        with contextlib.suppress(ClosedResourceError, BrokenResourceError):
             await self._to_client_recv.aclose()
-        with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+        with contextlib.suppress(ClosedResourceError, BrokenResourceError):
             await self._from_client_send.aclose()
-        with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+        with contextlib.suppress(ClosedResourceError, BrokenResourceError):
             await self._from_client_recv.aclose()
 
 
@@ -115,7 +127,6 @@ def _resolve_header_user(request: IdentityRequest) -> CallerIdentity | None:
     return CallerIdentity(user_id=user_id, auth_scheme="connection")
 
 
-@pytest.mark.anyio
 async def test_gemini_live_bridge_setup_bidirectional_relay_and_cleanup() -> None:
     """Bridge keeps API keys server-side, sends setup with tools, relays audio/text, and closes upstream."""
     registry = ToolRegistry()
@@ -223,12 +234,11 @@ async def test_gemini_live_bridge_setup_bidirectional_relay_and_cleanup() -> Non
             assert decoded_reply["serverContent"]["turnComplete"] is True
             assert decoded_reply["serverContent"]["modelTurn"]["parts"][0]["text"] == "Hello back"
 
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             await fake_upstream.closed_event.wait()
         assert fake_upstream.closed is True
 
 
-@pytest.mark.anyio
 async def test_gemini_live_bridge_tool_call_dispatch_unknown_and_confirmation_gate() -> None:
     """Upstream toolCall frames execute server-side respecting ToolRegistry, unknown tools, and ConfirmationGate."""
     executed_orders: list[tuple[str, int]] = []
@@ -368,7 +378,6 @@ async def test_gemini_live_bridge_tool_call_dispatch_unknown_and_confirmation_ga
         assert consumed_ticket.status == "consumed"
 
 
-@pytest.mark.anyio
 async def test_gemini_live_bridge_enforces_host_origin_auth_and_ws_security() -> None:
     """Bridge rejects disallowed Host/Origin, unauthenticated callers, and invalid connect tokens before accept."""
     factory_calls = 0
@@ -500,7 +509,6 @@ async def test_gemini_live_bridge_enforces_host_origin_auth_and_ws_security() ->
         assert unavail_err.value.code == 1013
 
 
-@pytest.mark.anyio
 async def test_gemini_live_bridge_vertex_adc_and_missing_key_validation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -542,7 +550,6 @@ async def test_gemini_live_bridge_vertex_adc_and_missing_key_validation(
     )
 
 
-@pytest.mark.anyio
 async def test_gemini_live_bridge_enforces_max_message_bytes_and_lazy_exports() -> None:
     """Oversized client frames close the WebSocket with 1009 and tear down upstream; package exports resolve lazily."""
     assert live_pkg.GeminiLiveBridge is GeminiLiveBridge
@@ -569,12 +576,11 @@ async def test_gemini_live_bridge_enforces_max_message_bytes_and_lazy_exports() 
                 await ws.receive_text()
             assert too_big.value.code == 1009
 
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             await fake_upstream.closed_event.wait()
         assert fake_upstream.closed is True
 
 
-@pytest.mark.anyio
 async def test_gemini_live_bridge_drops_client_setup_in_binary_frames() -> None:
     """Binary WebSocket frames containing JSON setup overrides are stripped while raw audio bytes still pass."""
     fake_upstream = _FakeGeminiLiveUpstream()
@@ -650,7 +656,6 @@ def test_gemini_live_normalize_tool_output_json_builtins(raw_output: Any, expect
     ],
     ids=["enabled", "disabled"],
 )
-@pytest.mark.anyio
 async def test_live_context_update_manual_and_on_turn_complete(
     enable_live_context_updates: bool,
     expect_updates: bool,
@@ -742,7 +747,7 @@ async def test_live_context_update_manual_and_on_turn_complete(
                 "city": "Austin",
                 "forecast": "sunny",
             }
-            with anyio.fail_after(2.0):
+            async with asyncio.timeout(2.0):
                 turn_update_after_tool = decode_json(await fake_upstream.next_from_bridge())
             assert turn_update_after_tool["clientContent"] == {
                 "turns": [{"role": "user", "parts": [{"text": "Turn-complete instruction"}]}],
@@ -778,21 +783,20 @@ async def test_live_context_update_manual_and_on_turn_complete(
     ],
     ids=["single-cancel", "cancel-with-unknown-id"],
 )
-@pytest.mark.anyio
 async def test_live_background_tool_does_not_block_audio_and_cancels_on_barge_in(
     cancel_ids: list[str],
     expected_fast_result: dict[str, str],
 ) -> None:
     """Slow background tool does not block audio/interrupted streaming and cancels cleanly on toolCallCancellation."""
-    slow_started = anyio.Event()
-    slow_cancelled = anyio.Event()
+    slow_started = asyncio.Event()
+    slow_cancelled = asyncio.Event()
 
     async def slow_tool() -> dict[str, str]:
         """Simulate a long-running background tool."""
         slow_started.set()
         try:
-            await anyio.sleep(10.0)
-        except anyio.get_cancelled_exc_class():
+            await asyncio.sleep(10.0)
+        except asyncio.CancelledError:
             slow_cancelled.set()
             raise
         return {"slow": "completed"}
@@ -828,7 +832,7 @@ async def test_live_background_tool_does_not_block_audio_and_cancels_on_barge_in
                 }
             )
         )
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             await slow_started.wait()
             fast_resp = decode_json(await fake_upstream.next_from_bridge())
         assert fast_resp["toolResponse"]["functionResponses"][0]["id"] == "call-fast"
@@ -841,17 +845,17 @@ async def test_live_background_tool_does_not_block_audio_and_cancels_on_barge_in
         await fake_upstream.push_from_upstream(audio_frame)
         await fake_upstream.push_from_upstream(interrupted_frame)
 
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             assert decode_json(await ws.receive_text()) == decode_json(audio_frame)
             assert decode_json(await ws.receive_text()) == decode_json(interrupted_frame)
 
         cancel_frame = encode_json({"toolCallCancellation": {"ids": cancel_ids}})
         await fake_upstream.push_from_upstream(cancel_frame)
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             assert decode_json(await ws.receive_text()) == decode_json(cancel_frame)
             await slow_cancelled.wait()
 
-        await anyio.sleep(0.05)
+        await asyncio.sleep(0.05)
         tool_response_ids = [
             resp["id"]
             for frame in fake_upstream.sent_frames
@@ -883,14 +887,13 @@ class _CloseOrderTrackingUpstream(_FakeGeminiLiveUpstream):
     ],
     ids=["single-tool", "two-tools"],
 )
-@pytest.mark.anyio
 async def test_live_background_tool_cancels_cleanly_on_disconnect(
     call_ids: tuple[str, ...],
     max_concurrent_tool_calls: int,
 ) -> None:
     """Client WebSocket disconnect cancels all active background tool scopes before closing upstream."""
     started_calls: list[str] = []
-    all_started = anyio.Event()
+    all_started = asyncio.Event()
     cancelled_calls: list[str] = []
 
     async def blocking_tool(label: str) -> dict[str, str]:
@@ -899,8 +902,8 @@ async def test_live_background_tool_cancels_cleanly_on_disconnect(
         if len(started_calls) == len(call_ids):
             all_started.set()
         try:
-            await anyio.sleep(10.0)
-        except anyio.get_cancelled_exc_class():
+            await asyncio.sleep(10.0)
+        except asyncio.CancelledError:
             cancelled_calls.append(label)
             raise
         return {"label": label}
@@ -935,10 +938,10 @@ async def test_live_background_tool_cancels_cleanly_on_disconnect(
                     }
                 )
             )
-            with anyio.fail_after(2.0):
+            async with asyncio.timeout(2.0):
                 await all_started.wait()
 
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             await fake_upstream.closed_event.wait()
 
     assert sorted(fake_upstream.cancelled_at_close) == sorted(call_ids)
@@ -957,7 +960,6 @@ async def test_live_background_tool_cancels_cleanly_on_disconnect(
     ],
     ids=["approve", "reject", "cancel"],
 )
-@pytest.mark.anyio
 async def test_live_confirmation_gate_uses_cache_tickets(
     decision: Literal["approve", "reject", "cancel"],
     expected_invocations: int,
@@ -1028,7 +1030,7 @@ async def test_live_confirmation_gate_uses_cache_tickets(
                     }
                 )
             )
-            with anyio.fail_after(2.0):
+            async with asyncio.timeout(2.0):
                 tool_resp = decode_json(await fake_upstream.next_from_bridge())
 
         entry = tool_resp["toolResponse"]["functionResponses"][0]
@@ -1066,7 +1068,6 @@ async def test_live_confirmation_gate_uses_cache_tickets(
     ],
     ids=["config-handle", "metadata-handle", "metadata-overrides-config", "no-handle"],
 )
-@pytest.mark.anyio
 async def test_live_session_resumption_update_and_go_away_graceful_close(
     config_handle: str | None,
     metadata_handle: str | None,
@@ -1115,14 +1116,14 @@ async def test_live_session_resumption_update_and_go_away_graceful_close(
             }
         }
         await fake_upstream.push_from_upstream(encode_json(resumption_update))
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             forwarded_resumption = decode_json(await ws.receive_text())
         assert forwarded_resumption == resumption_update
         assert session.resumption_handle == "handle-new-42"
         assert bool(session.resumable) is True
 
         await fake_upstream.push_from_upstream(encode_json({"goAway": {"timeLeft": "30s"}}))
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             go_away_notice = decode_json(await ws.receive_text())
         assert go_away_notice == {
             "type": "live.go_away",
@@ -1136,6 +1137,6 @@ async def test_live_session_resumption_update_and_go_away_graceful_close(
         assert disconnect_exc.value.code == 1001
         assert disconnect_exc.value.reason == "Server going away"
 
-    with anyio.fail_after(2.0):
+    async with asyncio.timeout(2.0):
         await fake_upstream.closed_event.wait()
     assert fake_upstream.closed is True

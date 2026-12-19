@@ -94,7 +94,6 @@ def test_postgres_config_token_provider_redaction_and_dsql_sslmode_rejection() -
         build_native_client_options(valid_dsql_cfg, env={"PGSSLMODE": "disable"})
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_postgres_drivers_token_provider_refresh_and_auth_retry(mode: str) -> None:
     """Verify Sync and Async PostgreSQL drivers rotate expired IAM tokens and force-refresh on 28P01."""
@@ -225,7 +224,6 @@ async def test_postgres_drivers_token_provider_refresh_and_auth_retry(mode: str)
             srv_thread.join(timeout=2.0)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("explicit_scope", "expected_scope"),
     [

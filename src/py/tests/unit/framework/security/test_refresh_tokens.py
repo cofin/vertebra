@@ -1,5 +1,6 @@
 """Public-seam unit tests for refresh-token stores, services, cookies, and token-pair lifecycle."""
 
+import asyncio
 import base64
 import hashlib
 from collections.abc import Awaitable, Callable
@@ -7,7 +8,6 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-import anyio
 import jwt as pyjwt
 import pytest
 
@@ -62,6 +62,7 @@ from vertebra.framework.security.revocation import (
 from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
 from vertebra.framework.stores import AtomicKeyValueStoreProtocol, ExpirableStoreProtocol, MemoryStore, NamespacedStore
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 BASE_NOW = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
@@ -144,7 +145,6 @@ STORE_FACTORIES = [
 ]
 
 
-@pytest.mark.anyio
 async def test_digest_only_persistence_and_redaction() -> None:
     """Raw refresh tokens hash to 64-char SHA-256 hex and never appear in KV bytes or repr output."""
     raw_token = "test-token-placeholder-raw-secret-value"
@@ -191,7 +191,6 @@ def test_hash_refresh_token_rejects_invalid_inputs(bad_token: str) -> None:
         hash_refresh_token(bad_token)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("store_factory", STORE_FACTORIES)
 async def test_single_use_rotation_and_replay_containment(
     store_factory: Callable[[_MutableClock], Awaitable[RefreshTokenStore]],
@@ -270,7 +269,6 @@ async def test_single_use_rotation_and_replay_containment(
         await store.create(t4)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("store_factory", STORE_FACTORIES)
 async def test_explicit_family_and_subject_revocation(
     store_factory: Callable[[_MutableClock], Awaitable[RefreshTokenStore]],
@@ -350,7 +348,6 @@ async def test_explicit_family_and_subject_revocation(
     assert await store.is_family_revoked("fam-c") is False
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("store_factory", STORE_FACTORIES)
 async def test_logical_expiry_across_all_backends(
     store_factory: Callable[[_MutableClock], Awaitable[RefreshTokenStore]],
@@ -382,7 +379,6 @@ async def test_logical_expiry_across_all_backends(
     assert result.family_revoked is False
 
 
-@pytest.mark.anyio
 async def test_memory_store_purge_expired_removes_tokens_and_revoked_markers() -> None:
     """MemoryRefreshTokenStore.purge_expired removes clock-expired tokens and expired family revocations."""
     clock = _MutableClock(BASE_NOW)
@@ -416,7 +412,6 @@ async def test_memory_store_purge_expired_removes_tokens_and_revoked_markers() -
     assert await store.get_by_hash(long.token_hash) == long
 
 
-@pytest.mark.anyio
 async def test_kv_store_purge_expired_delegation() -> None:
     """KVRefreshTokenStore.purge_expired returns 0 on MemoryStore and delegates on ExpirableStoreProtocol."""
     kv_memory = KVRefreshTokenStore(MemoryStore())
@@ -429,7 +424,6 @@ async def test_kv_store_purge_expired_delegation() -> None:
     assert expirable.delete_expired_calls == 1
 
 
-@pytest.mark.anyio
 async def test_sqlspec_store_purge_expired_wall_clock() -> None:
     """SQLSpecRefreshTokenStore.purge_expired returns 0 on active rows and deletes wall-clock expired rows."""
     config = SQLiteSyncConfig(path=":memory:", share_pool=False)
@@ -458,7 +452,7 @@ async def test_sqlspec_store_purge_expired_wall_clock() -> None:
         expires_at=now_wall + timedelta(milliseconds=40),
     )
     await store.create(short)
-    await anyio.sleep(0.08)
+    await asyncio.sleep(0.08)
 
     removed = await store.purge_expired()
     assert removed >= 1
@@ -466,7 +460,6 @@ async def test_sqlspec_store_purge_expired_wall_clock() -> None:
     assert await store.get_by_hash(active.token_hash) == active
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("store_factory", STORE_FACTORIES)
 async def test_concurrent_single_use_rotation_race(
     store_factory: Callable[[_MutableClock], Awaitable[RefreshTokenStore]],
@@ -494,7 +487,7 @@ async def test_concurrent_single_use_rotation_race(
     )
     results: list[RefreshRotationResult] = []
     ready_count = 0
-    both_ready = anyio.Event()
+    both_ready = asyncio.Event()
 
     async def _attempt(replacement: RefreshTokenRecord) -> None:
         nonlocal ready_count
@@ -505,7 +498,7 @@ async def test_concurrent_single_use_rotation_race(
         outcome = await store.rotate(t1.token_hash, replacement, now=BASE_NOW + timedelta(seconds=10))
         results.append(outcome)
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(_attempt, rep_a)
         tg.start_soon(_attempt, rep_b)
 
@@ -535,7 +528,6 @@ async def test_concurrent_single_use_rotation_race(
     assert followup.family_revoked is True
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_namespace", [False, True], ids=["direct-memory", "namespaced-memory"])
 async def test_cross_instance_kv_concurrent_rotation_race(use_namespace: bool) -> None:
     """Two separate KVRefreshTokenStore instances sharing one MemoryStore enforce single-use rotation atomically."""
@@ -568,7 +560,7 @@ async def test_cross_instance_kv_concurrent_rotation_race(use_namespace: bool) -
 
     results: list[RefreshRotationResult] = []
     ready_count = 0
-    both_ready = anyio.Event()
+    both_ready = asyncio.Event()
 
     async def _attempt(target_store: KVRefreshTokenStore, replacement: RefreshTokenRecord) -> None:
         nonlocal ready_count
@@ -578,7 +570,7 @@ async def test_cross_instance_kv_concurrent_rotation_race(use_namespace: bool) -
         await both_ready.wait()
         results.append(await target_store.rotate(t1.token_hash, replacement, now=BASE_NOW + timedelta(seconds=10)))
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(_attempt, store_a, rep_a)
         tg.start_soon(_attempt, store_b, rep_b)
 
@@ -609,7 +601,6 @@ async def test_cross_instance_kv_concurrent_rotation_race(use_namespace: bool) -
     assert followup.family_revoked is True
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_async_sqlite", [False, True], ids=["sqlite-sync", "sqlite-async"])
 async def test_cross_instance_sqlspec_concurrent_rotation_race(
     tmp_path: Path,
@@ -649,7 +640,7 @@ async def test_cross_instance_sqlspec_concurrent_rotation_race(
 
     results: list[RefreshRotationResult] = []
     ready_count = 0
-    both_ready = anyio.Event()
+    both_ready = asyncio.Event()
 
     async def _attempt(target_store: SQLSpecRefreshTokenStore, replacement: RefreshTokenRecord) -> None:
         nonlocal ready_count
@@ -659,7 +650,7 @@ async def test_cross_instance_sqlspec_concurrent_rotation_race(
         await both_ready.wait()
         results.append(await target_store.rotate(t1.token_hash, replacement, now=BASE_NOW + timedelta(seconds=10)))
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(_attempt, store_a, rep_a)
         tg.start_soon(_attempt, store_b, rep_b)
 
@@ -769,7 +760,6 @@ def test_refresh_token_record_validation_and_utc_normalization(overrides: dict[s
     assert normalized.expires_at.tzinfo is UTC
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("store_factory", STORE_FACTORIES)
 async def test_store_methods_reject_naive_timestamps(
     store_factory: Callable[[_MutableClock], Awaitable[RefreshTokenStore]],
@@ -1026,7 +1016,6 @@ def test_security_package_exports_refresh_token_symbols(symbol: str) -> None:
     assert getattr(security_pkg, symbol) is getattr(refresh_tokens_mod, symbol)
 
 
-@pytest.mark.anyio
 async def test_refresh_service_issue_epoch_resolution_and_replay_vs_revoked() -> None:
     """RefreshTokenService resolves epochs, distinguishes replay (epoch bump) from explicit revoke (no bump)."""
     clock = _MutableClock(BASE_NOW)
@@ -1086,7 +1075,6 @@ async def test_refresh_service_issue_epoch_resolution_and_replay_vs_revoked() ->
     assert successor_res.epoch_bumped is False
 
 
-@pytest.mark.anyio
 async def test_refresh_service_rate_limit_epoch_mismatch_expiry_and_unavailable() -> None:
     """RefreshTokenService enforces REFRESH_ROTATE rate limits, expiry, epoch mismatch, and fail-closed errors."""
     clock = _MutableClock(BASE_NOW)
@@ -1161,7 +1149,6 @@ async def no_epoch_svc_issue(service: RefreshTokenService, *, subject: str) -> t
     return await service.issue(subject=subject)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("subject_kind", "expected_subject", "expected_tenant"),
     [
@@ -1228,7 +1215,6 @@ async def test_token_pair_service_issue_pair_shares_resolved_epoch(
     assert pair.refresh_token not in pair_repr
 
 
-@pytest.mark.anyio
 async def test_token_pair_service_cookies_refresh_extraction_and_error_guards() -> None:
     """TokenPairService handles dual cookie emission, extract_refresh_token, and fail-fast cookie_config checks."""
     clock = _MutableClock(BASE_NOW)
@@ -1298,7 +1284,6 @@ async def test_token_pair_service_cookies_refresh_extraction_and_error_guards() 
     assert no_cookie_svc.extract_refresh_token(cookie_req) is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "failure_mode",
     [
@@ -1355,7 +1340,6 @@ async def test_token_pair_service_refresh_pair_clears_cookies_on_terminal_failur
     assert "__Host-vtb-refresh=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT" in cleared[1]
 
 
-@pytest.mark.anyio
 async def test_token_pair_service_logout_scoping_jti_revocation_and_readonly_store_rejection() -> None:
     """logout scopes single-device vs all-device revocation, requires subject for JTI revocation, and rejects read-only stores."""
     clock = _MutableClock(BASE_NOW)
@@ -1442,7 +1426,6 @@ def _principal_for(pair: TokenPair, subject: str) -> Principal[Any]:
     return Principal(subject=subject, claims=claims)
 
 
-@pytest.mark.anyio
 async def test_token_pair_service_deliver_cookie_body_omits_token_values() -> None:
     """deliver(COOKIE) returns a secret-free body and queues both HttpOnly cookies on the request."""
     clock = _MutableClock(BASE_NOW)
@@ -1470,7 +1453,6 @@ async def test_token_pair_service_deliver_cookie_body_omits_token_values() -> No
     assert all("HttpOnly" in header for header in pending)
 
 
-@pytest.mark.anyio
 async def test_token_pair_service_deliver_bearer_returns_pair_without_cookies() -> None:
     """deliver(BEARER) returns the pair itself and emits no Set-Cookie headers."""
     clock = _MutableClock(BASE_NOW)
@@ -1485,7 +1467,6 @@ async def test_token_pair_service_deliver_bearer_returns_pair_without_cookies() 
     assert not [key for key, _ in response.headers if key.lower() == b"set-cookie"]
 
 
-@pytest.mark.anyio
 async def test_token_pair_service_deliver_cookie_requires_cookie_config() -> None:
     """deliver(COOKIE) without cookie_config raises ImproperConfigurationError."""
     clock = _MutableClock(BASE_NOW)
@@ -1497,7 +1478,6 @@ async def test_token_pair_service_deliver_cookie_requires_cookie_config() -> Non
         service.deliver(pair, TokenDelivery.COOKIE, request=Request.from_parts("POST", "/auth/login", b""))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "raw_token",
     [
@@ -1518,7 +1498,6 @@ async def test_token_pair_service_end_session_ignores_malformed_or_unknown_refre
     assert await store.is_family_revoked(pair.family_id) is False
 
 
-@pytest.mark.anyio
 async def test_token_pair_service_end_session_revokes_family_from_rotated_token() -> None:
     """A rotated-out refresh token still identifies its family, and a second logout revokes nothing new."""
     clock = _MutableClock(BASE_NOW)
@@ -1533,7 +1512,6 @@ async def test_token_pair_service_end_session_revokes_family_from_rotated_token(
     assert await service.end_session(refresh_token=rotated.refresh_token) == 0
 
 
-@pytest.mark.anyio
 async def test_token_pair_service_end_session_revokes_only_presented_family() -> None:
     """end_session revokes the presented family and the caller's access JTI while other devices keep rotating."""
     clock = _MutableClock(BASE_NOW)
@@ -1561,7 +1539,6 @@ async def test_token_pair_service_end_session_revokes_only_presented_family() ->
     assert isinstance(await service.refresh_pair(second.refresh_token), TokenPair)
 
 
-@pytest.mark.anyio
 async def test_token_pair_service_end_session_refuses_foreign_refresh_token() -> None:
     """end_session ignores a refresh token owned by another subject but still revokes the caller's JTI."""
     clock = _MutableClock(BASE_NOW)
@@ -1583,7 +1560,6 @@ async def test_token_pair_service_end_session_refuses_foreign_refresh_token() ->
     assert isinstance(await service.refresh_pair(foreign.refresh_token), TokenPair)
 
 
-@pytest.mark.anyio
 async def test_token_pair_service_end_session_edge_cases() -> None:
     """end_session handles absent inputs, principals without jti, and rejects clear_cookies without cookie_config."""
     clock = _MutableClock(BASE_NOW)
@@ -1607,7 +1583,6 @@ async def test_token_pair_service_end_session_edge_cases() -> None:
     assert await store.is_family_revoked(pair.family_id) is True
 
 
-@pytest.mark.anyio
 async def test_token_pair_refresh_preserves_claims_and_original_auth_time() -> None:
     """refresh_pair preserves email, roles, tenant, scopes, amr, traits, and original auth_time without resetting max_age."""
     clock = _MutableClock(BASE_NOW)
@@ -1731,7 +1706,6 @@ class _FailingClaimsIssuer:
         return self._failure
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "failure",
     [

@@ -108,7 +108,6 @@ def test_mssql_secret_redaction_in_repr() -> None:
     assert "[REDACTED]" in repr(async_client)
 
 
-@pytest.mark.anyio
 async def test_mssql_cloudsql_dialer_wiring_to_driver_and_client() -> None:
     """Verify `SyncCloudSQLDialer` and `AsyncCloudSQLDialer` wire instance metadata through to the native client."""
     dialer_cfg = CloudSQLConfig(
@@ -503,7 +502,6 @@ def test_mssql_config_pool_key_distinguishes_instances_and_ignores_case() -> Non
         MSSQLConfig.from_url("mssql://sa:pw@db%5CSQLEXPRESS/mydb"),
     ],
 )
-@pytest.mark.anyio
 async def test_mssql_core_creates_native_clients_for_named_instances(cfg: MSSQLConfig) -> None:
     """Verify `MSSQLCore` constructs real sync and async native clients preserving `port=None` and `instance_name`."""
     sync_client = MSSQLCore.create_sync_rust_client(cfg)
@@ -768,7 +766,6 @@ def test_mssql_entra_and_aad_token_enforce_remote_transport_security(
             )
 
 
-@pytest.mark.anyio
 async def test_mssql_core_forwards_static_aad_token_to_native_clients() -> None:
     """Verify `MSSQLCore` forwards `config.aad_token` to both `SyncMSSQLClient` and `AsyncMSSQLClient`."""
     token = "test-token-placeholder-static-aad"
@@ -794,7 +791,6 @@ async def test_mssql_core_forwards_static_aad_token_to_native_clients() -> None:
         await async_client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mssql_driver_reset_session_clears_transaction_and_requires_open(
     mode: Literal["sync", "async"],
@@ -822,7 +818,6 @@ async def test_mssql_driver_reset_session_clears_transaction_and_requires_open(
         await settle(mode, driver.reset_session())
 
 
-@pytest.mark.anyio
 async def test_async_mssql_token_cursor_nextset_advances_result_sets() -> None:
     """Verify `_AsyncMSSQLTokenCursor.nextset()` delegates to `AsyncMSSQLCursor.nextset()`."""
     server = _LoopbackTdsServer()

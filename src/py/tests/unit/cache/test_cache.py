@@ -1,5 +1,6 @@
 """Public-seam unit tests for the framework-neutral ``vertebra.cache`` package."""
 
+import asyncio
 import inspect
 import subprocess
 import sys
@@ -9,7 +10,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
-import anyio
 import pytest
 
 from vertebra._vertebra import LeaseBroker, SharedCache
@@ -154,7 +154,6 @@ def test_missing_native_driver_raises_missing_dependency_error(
         reset_dependency_cache()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("backend_kind", "expected"),
     [("memory", "memory"), ("shm", "shm"), ("file", "file"), ("memory+shm", "memory")],
@@ -228,7 +227,6 @@ def test_sync_crud_across_backends(backend_kind: str, tmp_path: "Path") -> None:
             store.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "shm", "file", "memory+shm"])
 async def test_async_crud_across_backends(backend_kind: str, tmp_path: "Path") -> None:
     """AsyncCacheStore supports full async CRUD, conditional add, batch ops, and stats across backends."""
@@ -262,7 +260,6 @@ async def test_async_crud_across_backends(backend_kind: str, tmp_path: "Path") -
             await store.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("l1_mode", [False, True])
 async def test_async_from_sync_shares_memory_state_and_survives_aclose(l1_mode: bool) -> None:
     """``AsyncCacheStore.from_sync`` shares memory state with sync store and ``aclose()`` keeps data intact."""
@@ -285,7 +282,6 @@ async def test_async_from_sync_shares_memory_state_and_survives_aclose(l1_mode: 
             sync_store.close()
 
 
-@pytest.mark.anyio
 async def test_async_from_sync_shares_shm_segment() -> None:
     """``AsyncCacheStore.from_sync`` attaches to the same POSIX SHM segment without clobbering on ``aclose()``."""
     with _shm_segment("vtb-shm-from-sync") as seg:
@@ -332,7 +328,6 @@ def test_incr_initializes_default_ttl_and_rejects_non_integer_bytes(
             store.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "shm", "file"])
 async def test_async_incr_and_non_integer_rejection(backend_kind: str, tmp_path: "Path") -> None:
     """Async ``incr`` initializes missing keys with ``default_ttl`` and rejects non-integer bytes."""
@@ -356,7 +351,6 @@ async def test_async_incr_and_non_integer_rejection(backend_kind: str, tmp_path:
             await store.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "file"])
 async def test_ttl_expiration_and_touch_with_injected_clock(backend_kind: str, tmp_path: "Path") -> None:
     """TTL expiration, non-positive TTL immediate expiry, and ``touch`` honor an injected clock."""
@@ -497,7 +491,6 @@ def test_shm_long_keys_above_128_bytes_roundtrip_and_stay_isolated() -> None:
             store_b.close()
 
 
-@pytest.mark.anyio
 async def test_oversize_shm_payloads_evict_stale_l1_and_pure_shm() -> None:
     """Payloads above configured SHM limits evict stale entries in pure SHM and L1+L2 stores."""
     with (
@@ -539,7 +532,6 @@ async def test_oversize_shm_payloads_evict_stale_l1_and_pure_shm() -> None:
             pure_shm.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("payload_size", [856, 857, 1024, 16_384, 65_536])
 async def test_shm_store_large_payload_roundtrip_overwrite_and_delete(payload_size: int) -> None:
     """Default ``shm://`` stores round-trip payloads up to 64 KiB across sync and async handles."""
@@ -572,7 +564,6 @@ async def test_shm_store_large_payload_roundtrip_overwrite_and_delete(payload_si
             sync_store.close()
 
 
-@pytest.mark.anyio
 async def test_shm_url_query_params_kwarg_overrides_and_cross_attach() -> None:
     """``shm://`` query parameters configure limits cleanly and cross-handle attaches adopt creator limits."""
     with (
@@ -692,7 +683,6 @@ class _ShmTargetHandle:
             await self._async.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("target", ["shared_cache", "sync", "async"])
 @pytest.mark.parametrize("keep_ttl", [None, 60.0])
 async def test_shm_arena_reclaims_expired_entries_before_evicting_live_entries(
@@ -709,7 +699,7 @@ async def test_shm_arena_reclaims_expired_entries_before_evicting_live_entries(
             await handle.set("exp-2", b"2" * 4096, ttl=0.05)
             await handle.set("exp-3", b"3" * 4096, ttl=0.05)
 
-            await anyio.sleep(0.15)
+            await asyncio.sleep(0.15)
 
             new_payload_1 = b"N" * 6000
             new_payload_2 = b"M" * 6000
@@ -730,7 +720,6 @@ async def test_shm_arena_reclaims_expired_entries_before_evicting_live_entries(
             await handle.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("target", ["shared_cache", "sync", "async"])
 async def test_shm_arena_evicts_soonest_ttl_live_entry_first(target: str) -> None:
     """Full arena evicts unreferenced live entries in soonest-expiry order and increments ``stats().evictions``."""
@@ -770,7 +759,6 @@ async def test_shm_arena_evicts_soonest_ttl_live_entry_first(target: str) -> Non
             await handle.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("target", ["shared_cache", "sync", "async"])
 @pytest.mark.parametrize("touch_method", ["get", "has"])
 async def test_shm_arena_clock_protects_recently_read_entry_over_shorter_ttl(
@@ -924,7 +912,6 @@ def _capped_stores(
     return sync_store, async_store
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "file"])
 async def test_append_capped_returns_increasing_sequence_and_trims(backend_kind: str, tmp_path: "Path") -> None:
     """``append_capped`` numbers entries from 1 and keeps the newest ``maxlen``, on both store flavors."""
@@ -938,7 +925,6 @@ async def test_append_capped_returns_increasing_sequence_and_trims(backend_kind:
         assert await async_store.read_capped("log") == expected
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "file"])
 async def test_read_capped_missing_key_returns_zero_and_empty(backend_kind: str, tmp_path: "Path") -> None:
     """A log that was never appended reads as ``(0, [])``."""
@@ -965,7 +951,6 @@ def test_append_capped_refreshes_ttl_and_expired_log_restarts(backend_kind: str,
         assert sync_store.append_capped("log", b"c", maxlen=4, ttl=10.0) == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "file"])
 async def test_delete_capped_removes_log_and_sequence(backend_kind: str, tmp_path: "Path") -> None:
     """Deleting a log removes its entries and restarts its sequence."""
@@ -991,7 +976,6 @@ def test_capped_calls_bypass_l1(tmp_path: "Path") -> None:
         store.close()
 
 
-@pytest.mark.anyio
 async def test_append_capped_rejects_shm_and_non_positive_maxlen(tmp_path: "Path") -> None:
     """``shm://`` cannot hold a capped log, and ``maxlen`` must be positive."""
     with _shm_segment("vtb-test-capshm") as seg:
@@ -1017,7 +1001,6 @@ def test_append_capped_with_non_positive_default_ttl_is_noop() -> None:
     assert store.read_capped("log") == (0, [])
 
 
-@pytest.mark.anyio
 async def test_append_capped_driver_script_arguments() -> None:
     """Redis and Valkey stores append with one script call over hash-tagged keys and relay to ``channel``."""
     sync_store = SyncCacheStore("memory://", key_prefix="vtb:capped:", default_ttl=2.5)
@@ -1064,7 +1047,6 @@ def test_append_capped_is_atomic_across_threads() -> None:
     assert len(entries) == 64
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("flavor", ["sync", "async"])
 async def test_object_store_add_claims_a_key_once(flavor: str, tmp_path: "Path") -> None:
     """Object-store ``add`` uses a conditional create, so a second claim of a live key fails."""
@@ -1087,7 +1069,6 @@ async def test_object_store_add_claims_a_key_once(flavor: str, tmp_path: "Path")
     assert await async_store.get("slot") == b"c"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("url_suffix", ["memory://", "file", "sqlite:///:memory:"])
 async def test_relay_listener_rejects_non_driver_schemes(url_suffix: str, tmp_path: "Path") -> None:
     """Only Redis and Valkey stores can relay; memory, object, and SQL stores refuse."""
@@ -1219,7 +1200,6 @@ def test_object_store_add_race_on_expired_key_has_one_winner(object_backend: str
     store.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("object_backend", ["file", "memory"])
 async def test_async_object_store_add_race_on_expired_key_has_one_winner(object_backend: str, tmp_path: "Path") -> None:
     """Two tasks reclaiming one expired key: exactly one ``add`` wins and its value survives."""
@@ -1251,7 +1231,6 @@ async def test_async_object_store_add_race_on_expired_key_has_one_winner(object_
     await store.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("flavor", ["sync", "async"])
 @pytest.mark.parametrize("backend_kind", ["memory", "resp", "file"])
 async def test_append_capped_keeps_retained_entries_while_log_ttl_is_refreshed(
@@ -1502,7 +1481,6 @@ def test_cache_envelope_rejects_truncated_or_bad_magic(bad_frame: bytes | memory
         _decode_envelope(bad_frame)
 
 
-@pytest.mark.anyio
 async def test_driver_cache_capacity_renewal_and_snapshot() -> None:
     now = [10.0]
     disabled = AsyncCacheStore.from_driver(capacity=0)
@@ -1530,7 +1508,6 @@ async def test_driver_cache_capacity_renewal_and_snapshot() -> None:
     assert "p:a" in snapshot
 
 
-@pytest.mark.anyio
 async def test_injected_cache_does_not_retain_failed_writes_or_expired_reads() -> None:
     class Driver:
         def __init__(self) -> None:
@@ -1561,7 +1538,6 @@ async def test_injected_cache_does_not_retain_failed_writes_or_expired_reads() -
     assert not cache.l1_snapshot()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_shm_l1_invalidation_ring_across_handles(mode: str) -> None:
     """Mutations in one ``shm://`` handle evict stale L1 entries in sibling handles across lookups."""
@@ -1696,7 +1672,6 @@ def test_shm_invalidation_wire_frames_distinguish_key_prefix_and_clear() -> None
             cache.close()
 
 
-@pytest.mark.anyio
 async def test_shm_l1_default_broker_and_from_sync_invalidation() -> None:
     """Default ``LeaseBroker`` attachment evicts stale L1 entries across sync and async handles."""
     with _shm_segment("vtb-shm-def-broker") as seg:
@@ -1716,7 +1691,6 @@ async def test_shm_l1_default_broker_and_from_sync_invalidation() -> None:
             sync_a.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_shm_l1_pending_queue_bounded_collapses_to_full_clear(mode: str) -> None:
     """Verify sibling _pending_shm_invalidations bounds at 4096 and collapses to full L1 clear sentinel."""
@@ -1765,7 +1739,6 @@ async def test_shm_l1_pending_queue_bounded_collapses_to_full_clear(mode: str) -
                 await store_a.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_shm_l1_empty_prefix_delete_and_ring_overflow_evict_sibling_l1(mode: str) -> None:
     """Verify delete_prefix with count==0 and SHM ring overflow both evict stale sibling L1 entries."""

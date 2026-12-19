@@ -6,7 +6,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-import anyio
 import pytest
 
 from vertebra._vertebra import Request
@@ -102,6 +101,7 @@ from vertebra.framework.security.revocation import (
     RevocationUnavailable,
 )
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
+from vertebra.utils.concurrency import run_async
 
 _PEPPER = b"0123456789abcdef0123456789abcdef"
 _ALT_PEPPER = b"fedcba9876543210fedcba9876543210"
@@ -157,7 +157,6 @@ def _req(headers: dict[str, str] | None = None) -> Request:
     return Request.from_parts("GET", "/protected", headers=pairs)
 
 
-@pytest.mark.anyio
 async def test_purpose_token_codec_and_notification_email_bridge() -> None:
     """Verify PurposeTokenCodec digest binding, cross-purpose rejection, and EmailService bridge."""
     codec = PurposeTokenCodec(_PEPPER)
@@ -198,7 +197,6 @@ async def test_purpose_token_codec_and_notification_email_bridge() -> None:
     assert sent.tags["template"] == "local.verify"
 
 
-@pytest.mark.anyio
 async def test_registration_modes_and_enumeration_resistance() -> None:
     """Verify OPEN, INVITATION_ONLY, and CLOSED registration flows plus duplicate enumeration resistance."""
     clock = _MutableClock()
@@ -294,7 +292,6 @@ async def test_registration_modes_and_enumeration_resistance() -> None:
     assert any(ev.outcome == "closed" for ev in events.events)
 
 
-@pytest.mark.anyio
 async def test_verification_recovery_and_password_change_lifecycle() -> None:
     """Verify verification confirm/resend, recovery epoch bump + session callback, and password change."""
     clock = _MutableClock()
@@ -395,7 +392,6 @@ async def test_verification_recovery_and_password_change_lifecycle() -> None:
     assert revoked_sessions[-1] == (account.account_id, 2)
 
 
-@pytest.mark.anyio
 async def test_password_policy_scrypt_hasher_and_argon2_missing_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify PasswordPolicy checks, Scrypt dummy-hash & upgrade rehash, and Argon2 MissingDependencyError."""
     compromised_set = {"correct-horse-battery-staple"}
@@ -451,7 +447,6 @@ async def test_password_policy_scrypt_hasher_and_argon2_missing_dependency(monke
     assert exc_info.value.install_package == "argon2-cffi"
 
 
-@pytest.mark.anyio
 async def test_local_access_token_issuer_bearer_resolver_and_local_auth_service() -> None:
     """Verify HS256 token issuance, key rotation, epoch/revocation fail-closed checks, login, logout, and plugin DI."""
     clock = _MutableClock()
@@ -620,7 +615,6 @@ def test_rfc6238_totp_test_vectors_and_provisioning_uri() -> None:
     assert query["period"] == ["30"]
 
 
-@pytest.mark.anyio
 async def test_mfa_service_replay_protection_recovery_codes_and_mfa_login_flow() -> None:
     """Verify TOTP enroll/confirm/verify replay rejection, recovery code single-use & replace, and 2-step MFA login."""
     clock = _MutableClock()
@@ -748,7 +742,6 @@ async def test_mfa_service_replay_protection_recovery_codes_and_mfa_login_flow()
     assert any(ev.operation == MFA_TOTP_REMOVE for ev in events.events)
 
 
-@pytest.mark.anyio
 async def test_api_key_lifecycle_usage_buffer_and_authentication_mechanism() -> None:
     """Verify APIKeyService issue/verify/rotate-with-overlap/revoke, BufferedAPIKeyUsage, and mechanism."""
     clock = _MutableClock()
@@ -848,7 +841,6 @@ async def test_api_key_lifecycle_usage_buffer_and_authentication_mechanism() -> 
     assert isinstance(await failing_mech.authenticate(_req({"X-API-Key": rotated.value})), VerificationUnavailable)
 
 
-@pytest.mark.anyio
 async def test_non_ascii_tokens_and_account_ids_do_not_raise_type_error() -> None:
     """Non-ASCII purpose tokens and account IDs are handled via UTF-8 constant-time comparison without TypeError."""
     codec = PurposeTokenCodec(_PEPPER)
@@ -946,7 +938,7 @@ def test_memory_account_and_token_store_concurrent_register_and_reset_no_deadloc
             assert rec_proof is not None
             recovery_proofs.append(rec_proof)
 
-    anyio.run(_seed)
+    run_async(_seed())
 
     barrier = threading.Barrier(2)
     errors: list[Exception] = []
@@ -974,7 +966,7 @@ def test_memory_account_and_token_store_concurrent_register_and_reset_no_deadloc
                 reg_statuses.append(outcome.status)
 
         try:
-            anyio.run(_run)
+            run_async(_run())
         except (threading.BrokenBarrierError, AssertionError, RuntimeError, ValueError, TypeError) as exc:
             errors.append(exc)
 
@@ -997,7 +989,7 @@ def test_memory_account_and_token_store_concurrent_register_and_reset_no_deadloc
                 reset_statuses.append(outcome.status)
 
         try:
-            anyio.run(_run)
+            run_async(_run())
         except (threading.BrokenBarrierError, AssertionError, RuntimeError, ValueError, TypeError) as exc:
             errors.append(exc)
 
@@ -1065,7 +1057,6 @@ def test_approved_return_url_and_del_control_char_rejection() -> None:
         LocalAuthConfig(issuer="vertebra\x7f")
 
 
-@pytest.mark.anyio
 async def test_buffered_api_key_usage_prunes_expired_and_caps_last_written() -> None:
     """BufferedAPIKeyUsage.flush() prunes expired _last_written entries and caps size to capacity."""
     sink = _RecordingUsageSink()
@@ -1094,7 +1085,6 @@ async def test_buffered_api_key_usage_prunes_expired_and_caps_last_written() -> 
     assert all(key.startswith("key-c-") for key in usage._last_written)
 
 
-@pytest.mark.anyio
 async def test_api_key_mechanism_uses_service_deterministic_clock() -> None:
     """create_api_key_mechanism populates AuthenticationEvidence.authenticated_at from APIKeyService.clock."""
     fixed_now = datetime(2026, 6, 1, 15, 30, 0, tzinfo=UTC)
@@ -1113,7 +1103,6 @@ async def test_api_key_mechanism_uses_service_deterministic_clock() -> None:
     assert result.evidence.authenticated_at == fixed_now
 
 
-@pytest.mark.anyio
 async def test_local_access_token_issuer_from_principal_and_jwt_guard_roundtrip() -> None:
     """Issue HS256 access tokens from a populated Principal and verify via issuer and JWTAuthGuard."""
     now = datetime.now(UTC).replace(microsecond=0)
@@ -1170,7 +1159,6 @@ async def test_local_access_token_issuer_from_principal_and_jwt_guard_roundtrip(
     assert narrowed_claims["scope"] == "admin"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "principal",
     [
@@ -1193,7 +1181,6 @@ async def test_local_access_token_issuer_rejects_anonymous_or_invalid_principal(
     assert isinstance(result, InvalidCredentials)
 
 
-@pytest.mark.anyio
 async def test_local_access_token_issuer_issue_claims_and_jwt_guard_roundtrip() -> None:
     """issue_claims mints HS256 JWTs with explicit claims, merged traits, and JWTAuthGuard compatibility."""
     now = datetime.now(UTC).replace(microsecond=0)
@@ -1247,7 +1234,6 @@ async def test_local_access_token_issuer_issue_claims_and_jwt_guard_roundtrip() 
     assert hydrated.scopes == frozenset({"billing:read", "profile:read"})
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -1291,7 +1277,6 @@ async def test_local_access_token_issuer_issue_claims_rejects_invalid_and_reserv
         await issuer.issue_claims(**kwargs)
 
 
-@pytest.mark.anyio
 async def test_local_bearer_identity_resolver_propagates_tenant_id() -> None:
     """LocalBearerIdentityResolver propagates tenant_id from verified claims onto Principal."""
     clock = _MutableClock()

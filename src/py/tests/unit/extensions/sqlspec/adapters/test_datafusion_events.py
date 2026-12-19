@@ -90,7 +90,6 @@ def test_datafusion_event_queue_store_live() -> None:
 
 
 @_REQUIRES_DATAFUSION
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_litestar_store_crud_expiry_and_validation(mode: str) -> None:
     """Verify `DataFusionLitestarStore` DDL, queries, missing-table handling, and live CRUD."""
@@ -153,7 +152,6 @@ def test_datafusion_litestar_store_rejects_invalid_table_names(bad_name: str) ->
 
 
 @_REQUIRES_DATAFUSION
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_reconcile_and_downgrade_live(mode: str) -> None:
     """Verify `reconcile` and `downgrade` create and drop Events and Litestar tables on DataFusion."""
@@ -210,7 +208,6 @@ def test_datafusion_package_lazy_exports_and_unknown_attr() -> None:
 
 
 @_REQUIRES_DATAFUSION
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_reconcile_drop_and_recreate_lifecycle_live(mode: str) -> None:
     """Verify `reconcile_schema()` runs without `commit()` errors on Events and Litestar stores."""

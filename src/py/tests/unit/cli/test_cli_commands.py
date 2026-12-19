@@ -369,7 +369,6 @@ def test_resolve_worker_targets_omits_dev_welcome_route_in_production(
     assert _make_handler_id("GET", "/") not in handlers
 
 
-@pytest.mark.anyio
 async def test_resolve_worker_targets_asgi_fallback_serves_dev_welcome_route(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

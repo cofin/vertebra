@@ -89,7 +89,6 @@ def _make_ctx(turn_id: str = "turn-1", *, streaming: bool = False) -> HookContex
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("target_url", "expect_allowed"),
     [
@@ -175,7 +174,6 @@ async def test_gcp_auth_provider_oauth_id_token_and_host_guard(
             await ambient_injected_check.get_headers(target_url=None)
 
 
-@pytest.mark.anyio
 async def test_gcp_transport_rejects_redirects_and_refreshes_on_401() -> None:
     """Verify AsyncHttpClient(follow_redirects=True) raises ValueError and HTTP 401 retries once with refresh."""
     redirect_client = AsyncHttpClient(follow_redirects=True, trust_env=False)
@@ -272,7 +270,6 @@ async def test_gcp_transport_rejects_redirects_and_refreshes_on_401() -> None:
         client_err.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("request_field", "scenario", "fail_closed", "max_buffer_bytes", "expect_allowed"),
     [
@@ -434,7 +431,6 @@ async def test_model_armor_hook_input_and_sse_output_buffering(
         client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("support_score", "block_unsupported", "use_provider", "expected_text"),
     [
@@ -530,7 +526,6 @@ async def test_grounding_hook_attaches_citations_and_optional_block(
         client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["http_insert_all", "insert_errors_preserve", "custom_writer"])
 async def test_bigquery_analytics_batches_flushes_and_handles_insert_errors(mode: str) -> None:
     """Verify buffering, auto-flush at batch_size, insertAll payload, insertErrors rollback, writer, and aclose."""
@@ -637,7 +632,6 @@ async def test_bigquery_analytics_batches_flushes_and_handles_insert_errors(mode
         client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("sanitization_result", "fail_closed", "expect_blocked"),
     [
@@ -682,7 +676,6 @@ async def test_model_armor_hook_invocation_result_fail_closed(
         client.close()
 
 
-@pytest.mark.anyio
 async def test_grounding_hook_buffers_stream_and_clears_tool_calls_when_blocking() -> None:
     """GroundingHook(block_unsupported=True) buffers streaming deltas and clears tool_calls on block."""
 
@@ -717,7 +710,6 @@ async def test_grounding_hook_buffers_stream_and_clears_tool_calls_when_blocking
         client.close()
 
 
-@pytest.mark.anyio
 async def test_bigquery_analytics_stable_insert_id_chunking_and_partial_retry() -> None:
     """BigQueryAgentAnalytics keeps stable insertIds on retry, chunks by batch_size, and restores only failed rows."""
     received_batches: list[list[dict[str, Any]]] = []

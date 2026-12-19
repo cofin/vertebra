@@ -181,8 +181,8 @@ def verify_slim_core_wheel(wheel_path: Path) -> None:
 
     _, requires = _read_wheel_metadata(wheel_path)
     non_extra, raw_non_extra = _split_requires_dist(requires)
-    if non_extra != {"anyio", "msgspec"}:
-        msg = f"Core wheel {wheel_path.name} must require only anyio and msgspec (found {sorted(raw_non_extra)})"
+    if non_extra != {"msgspec"}:
+        msg = f"Core wheel {wheel_path.name} must require only msgspec (found {sorted(raw_non_extra)})"
         raise RuntimeError(msg)
 
 

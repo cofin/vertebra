@@ -156,7 +156,6 @@ def test_shm_delete_compares_the_original_record_once(*, deleted: bool) -> None:
     ring.cas_record.assert_called_once_with("k", b"owner", None)
 
 
-@pytest.mark.anyio
 async def test_oracle_queue_backend_requires_native_oracle_and_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -196,7 +195,6 @@ async def test_oracle_queue_backend_requires_native_oracle_and_store(
         reset_dependency_cache("vertebra._oracle")
 
 
-@pytest.mark.anyio
 async def test_postgres_queue_backend_requires_native_postgres_and_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -365,7 +363,6 @@ def test_mysql_queue_backend_accepts_injected_drivers_and_stores(
         reset_dependency_cache("vertebra._mysql")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("url", ["mysql://user:pw@localhost/db", "mariadb://user:pw@localhost/db"])
 async def test_mysql_queue_backend_lifecycle_operations(url: str) -> None:
     """MySQLQueueBackend supports enqueue, dequeue, ack, nack, and cancel_task over its queue store."""
@@ -518,7 +515,6 @@ def test_mssql_queue_backend_accepts_injected_drivers_and_stores(
         reset_dependency_cache("vertebra._mssql")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("url", ["mssql://sa:pw@localhost/db", "sqlserver://sa:pw@localhost/db"])
 async def test_mssql_queue_backend_lifecycle_operations(url: str) -> None:
     """MSSQLQueueBackend supports enqueue, dequeue, ack, nack, and cancel_task over its queue store."""
@@ -680,7 +676,6 @@ def test_valkey_queue_backend_isolation(monkeypatch: pytest.MonkeyPatch) -> None
     assert backend.client is fake
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("backend_cls", "backend_url", "lua_src"),
     [
@@ -728,7 +723,6 @@ async def test_redis_and_valkey_lua_promote_array_like_envelope(
     await backend.close()
 
 
-@pytest.mark.anyio
 async def test_oracle_and_postgres_queue_stores_reap_fencing_and_sql_validation() -> None:
     """Oracle and Postgres queue stores validate table_name and fence zombie workers in reap_stale."""
     dummy_drv: Any = object()
@@ -804,7 +798,6 @@ async def test_oracle_and_postgres_queue_stores_reap_fencing_and_sql_validation(
     assert await store.claim(["io"], limit=1, worker_id="worker-3", lease_seconds=30.0) == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("backend_kind", "backend_cls"),
     [
@@ -852,7 +845,6 @@ async def test_native_queue_store_settings_and_dlq_replay(
     await native_backend.ack(reclaimed_after_replay[0])
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("payload", "expected"), [(b'{"sum":42}', {"sum": 42}), (b"\xff\x00", b"\xff\x00")])
 async def test_store_queue_result_preserves_binary_payloads(payload: bytes, expected: object) -> None:
     store = StatefulAsyncQueueStore()
@@ -863,7 +855,6 @@ async def test_store_queue_result_preserves_binary_payloads(payload: bytes, expe
     assert record.result == expected
 
 
-@pytest.mark.anyio
 async def test_litestar_targeted_claim_requires_safe_release(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delattr(StatefulAsyncQueueStore, "claim_job")
     monkeypatch.delattr(StatefulAsyncQueueStore, "release")
@@ -878,7 +869,6 @@ async def test_litestar_targeted_claim_requires_safe_release(monkeypatch: pytest
     assert [(item.id, item.retry_count) for item in claimed] == [(first.id, 0), (target.id, 0)]
 
 
-@pytest.mark.anyio
 async def test_litestar_batch_claim_releases_a_retried_target(monkeypatch: pytest.MonkeyPatch) -> None:
     """A retry between lookup and batch claim must not change the caller's attempt."""
     store = StatefulAsyncQueueStore()
@@ -900,7 +890,6 @@ async def test_litestar_batch_claim_releases_a_retried_target(monkeypatch: pytes
     assert [(entry.job_id, entry.attempt) for entry in available] == [(str(task.id), 2)]
 
 
-@pytest.mark.anyio
 async def test_litestar_store_and_shm_queue_backend_configs_and_fenced_lifecycle() -> None:
     """StoreQueueBackendConfig and SharedQueueBackendConfig are frozen and StoreQueueBackend enforces retry fencing."""
     store = StatefulAsyncQueueStore()
@@ -1035,7 +1024,6 @@ def test_create_channels_backend_postgres_and_oracle_wiring(monkeypatch: pytest.
     assert len(recorded) == 2
 
 
-@pytest.mark.anyio
 async def test_async_queue_store_extended_protocol_and_reservations() -> None:
     """Verify QueueEntry defaults, QueueReservation, and extended AsyncQueueStore protocol methods."""
     store = StatefulAsyncQueueStore()
@@ -1149,7 +1137,6 @@ async def test_async_queue_store_extended_protocol_and_reservations() -> None:
     assert await store.reset_identity("idem-uncond") is True
 
 
-@pytest.mark.anyio
 async def test_redis_queue_backend_dlq_replay_via_shared_resp_module() -> None:
     """Verify RedisQueueBackend inherits RESPStreamQueueBackend and supports DLQ + replay."""
     assert issubclass(RedisQueueBackend, resp_queue_mod.RESPStreamQueueBackend)
@@ -1251,7 +1238,6 @@ def test_sync_redis_queue_store_full_lifecycle() -> None:
     assert fake_driver.closed is True
 
 
-@pytest.mark.anyio
 async def test_async_redis_queue_store_full_lifecycle() -> None:
     """Verify AsyncRedisQueueStore exports and full AsyncQueueStore lifecycle over RESP test double."""
     assert AsyncRedisQueueStore is DirectAsyncRedisQueueStore
@@ -1411,7 +1397,6 @@ def test_sync_resp_queue_store_fences_ack_nack_and_release_on_worker_id() -> Non
     assert store.ack(job_id, attempt=1, worker_id="w-next") is True
 
 
-@pytest.mark.anyio
 async def test_async_resp_queue_store_fences_release_on_worker_id() -> None:
     """Verify AsyncRESPQueueStore rejects release from a non-owning worker and release keeps the attempt."""
     store = AsyncRESPQueueStore(InMemoryAsyncRESPQueueStoreDriver())
@@ -1430,7 +1415,6 @@ async def test_async_resp_queue_store_fences_release_on_worker_id() -> None:
     assert await store.ack(job_id, attempt=1, worker_id="aw-2") is True
 
 
-@pytest.mark.anyio
 async def test_memory_queue_backend_release_keeps_attempt_and_stale_settlement_skips_dlq() -> None:
     """Verify MemoryQueueBackend releases without burning an attempt and ignores settlement of a lost claim."""
     backend = MemoryQueueBackend(QueueConfig(consumer_name="w-1"))
@@ -1450,7 +1434,6 @@ async def test_memory_queue_backend_release_keeps_attempt_and_stale_settlement_s
     assert await backend.list_dlq() == []
 
 
-@pytest.mark.anyio
 async def test_shm_queue_backend_release_keeps_attempt_and_stale_settlement_skips_dlq() -> None:
     """Verify SharedQueueBackend releases without burning an attempt and ignores settlement of a lost claim."""
     backend = SharedQueueBackend(
@@ -1473,7 +1456,6 @@ async def test_shm_queue_backend_release_keeps_attempt_and_stale_settlement_skip
         await backend.close()
 
 
-@pytest.mark.anyio
 async def test_redis_queue_backend_repeated_ack_and_stale_nack_skip_dlq() -> None:
     """Verify RedisQueueBackend reports a repeated ack as False and a stale nack never reaches the DLQ."""
     backend = RedisQueueBackend(
@@ -1490,7 +1472,6 @@ async def test_redis_queue_backend_repeated_ack_and_stale_nack_skip_dlq() -> Non
     await backend.on_drain()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "consumer_pair_factory",
     [
@@ -1542,7 +1523,6 @@ def _default_spanner_store_pair() -> tuple[Any, Any]:
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "pair_factory",
     [
@@ -1574,7 +1554,6 @@ async def test_default_config_backends_get_distinct_claim_ids_and_fence_after_re
     assert await worker_b.ack(claimed_b[0]) is True
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("backend_cls", "backend_url"),
     [
@@ -1676,7 +1655,6 @@ async def test_resp_enqueue_logs_warning_on_wakeup_client_error_and_propagates_n
         buggy_backend.enqueue_sync(TaskEnvelope(task_id="w-bug-s", task_name="job", lane="io"))
 
 
-@pytest.mark.anyio
 async def test_resp_dequeue_ignores_busygroup_and_propagates_other_xgroup_create_errors() -> None:
     """xgroup_create ignores BUSYGROUP DatabaseError and re-raises every other error."""
 
@@ -1719,7 +1697,6 @@ async def test_resp_dequeue_ignores_busygroup_and_propagates_other_xgroup_create
         await non_client_backend.dequeue(["io"], batch_size=1)
 
 
-@pytest.mark.anyio
 async def test_resp_stream_adapters_share_identical_members_and_valkey_aclose_awaits_directly() -> None:
     """Redis and Valkey stream adapters delegate shared RESP operations and close their underlying clients."""
 
@@ -1872,7 +1849,6 @@ def test_decode_entry_envelope_raises_on_corrupt_payload(
     assert isinstance(exc_info.value.__cause__, cause_type)
 
 
-@pytest.mark.anyio
 async def test_sql_queue_backend_dequeue_propagates_corrupt_payload_error() -> None:
     """SQL queue backends propagate payload decode errors on dequeue instead of yielding empty-args envelopes."""
     store = StatefulAsyncQueueStore()
@@ -2033,7 +2009,6 @@ def test_decode_envelope_bytes_and_entry_reject_corrupt_or_incomplete_payload(
     assert isinstance(exc_info.value.__cause__, expected_exc)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("payload_kind", ["str", "bytes"])
 async def test_resp_queue_single_pass_typed_decode_for_str_and_bytes(
     payload_kind: Literal["str", "bytes"],
@@ -2186,7 +2161,6 @@ def test_queue_service_coerce_task_record_single_pass_buffer_and_str(
     assert fallback_record.result == b"opaque-binary-result"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "backend_url",
     [
@@ -2272,7 +2246,6 @@ async def test_queue_backends_roundtrip_job_metadata(
         await backend.close()
 
 
-@pytest.mark.anyio
 async def test_memory_queue_backend_preserves_metadata_across_release_and_retry() -> None:
     """MemoryQueueBackend isolates TaskRecord.metadata copies and preserves metadata on release and retry."""
     backend = MemoryQueueBackend(QueueConfig(consumer_name="mem-meta-worker"))
@@ -2352,7 +2325,6 @@ def test_sql_queue_metadata_conversion_and_store_merge(
     assert record.envelope.metadata == expected_metadata
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "metadata",
     [
@@ -2432,7 +2404,6 @@ async def test_shm_queue_backend_roundtrip_job_metadata(metadata: dict[str, Any]
         SharedQueue.unlink(ring_name)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "backend_kind",
     ["redis", "valkey", "shm"],
@@ -2535,7 +2506,6 @@ async def test_resp_and_shm_request_cancel_and_heartbeat_result(
             SharedQueue.unlink(ring_name)
 
 
-@pytest.mark.anyio
 async def test_resp_backend_request_cancel_forwards_to_resp_queue_store() -> None:
     """RESPStreamQueueBackend forwards request_cancel and heartbeat to a bound RESPQueueStoreBase."""
     store = AsyncRESPQueueStore(InMemoryAsyncRESPQueueStoreDriver())
@@ -2566,7 +2536,6 @@ async def test_resp_backend_request_cancel_forwards_to_resp_queue_store() -> Non
         await store.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("target", ["memory", "file"], ids=["memory", "file"])
 async def test_duckdb_queue_backend_end_to_end_lifecycle(
     target: Literal["memory", "file"],
@@ -2643,7 +2612,6 @@ async def test_duckdb_queue_backend_end_to_end_lifecycle(
         assert db_file.exists()
 
 
-@pytest.mark.anyio
 async def test_duckdb_queue_backend_settings_injection_and_native_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2705,7 +2673,6 @@ async def test_duckdb_queue_backend_settings_injection_and_native_guard(
         sync_driver._bind_client(None)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("url", ["mongodb://localhost:27017/app", "mongodb+srv://cluster.example/app"])
 async def test_mongodb_queue_backend_requires_native_module_and_builds_from_url(
     monkeypatch: pytest.MonkeyPatch,
@@ -2797,7 +2764,6 @@ def test_mongodb_queue_backend_accepts_injected_drivers_and_stores(
             reset_dependency_cache("vertebra._mongodb")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("url", ["mongodb://localhost:27017/app", "mongodb+srv://cluster.example/app"])
 async def test_mongodb_queue_backend_lifecycle_operations(url: str) -> None:
     """MongoDBQueueBackend supports enqueue, dequeue, ack, nack, and cancel_task over its queue store."""
@@ -2861,7 +2827,6 @@ async def test_mongodb_queue_backend_lifecycle_operations(url: str) -> None:
     await service.close()
 
 
-@pytest.mark.anyio
 async def test_shared_queue_backend_enqueue_sync_roundtrip() -> None:
     """SharedQueueBackend.enqueue_sync inserts tasks into SHM and deduplicates by idempotency key."""
     ring_name = f"vtb-test-shm-sync-{uuid.uuid4().hex[:8]}"
@@ -3310,7 +3275,6 @@ def test_shared_queue_backend_rejects_invalid_bounds_and_queries(
         SharedQueue.unlink(ring_name)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["url-shm-overflow", "settings-file-spill"])
 async def test_shared_queue_backend_roundtrips_oversized_payload_with_spill(
     tmp_path: Path,
@@ -3418,7 +3382,6 @@ def _spawn_shared_queue_backend_consumer(
     out_queue.put(asyncio.run(_run()))
 
 
-@pytest.mark.anyio
 async def test_shared_queue_backend_cross_process_spawn_roundtrip() -> None:
     """Verify SharedQueueBackend enqueue, dequeue, and ack round-trip across spawned processes."""
     ring_name = f"vtb-test-shm-spawn-{uuid.uuid4().hex[:8]}"
@@ -3458,7 +3421,6 @@ async def test_shared_queue_backend_cross_process_spawn_roundtrip() -> None:
         SharedQueue.unlink(ring_name)
 
 
-@pytest.mark.anyio
 async def test_sql_backends_ddl_parity_owned_drivers_and_zero_delay_nack() -> None:
     """Verify MSSQL/MySQL DDL exports match store schema, caller drivers stay open on close, and delay=0.0 is preserved."""
     assert "_SqlQueueBackendBase" not in sql_queue_mod.__all__
@@ -3550,7 +3512,6 @@ async def test_sql_backends_ddl_parity_owned_drivers_and_zero_delay_nack() -> No
     assert recorded_delays == [0.0]
 
 
-@pytest.mark.anyio
 async def test_resp_stream_heartbeat_xclaims_pel_validates_lease_and_avoids_xrange_scan() -> None:
     """RESPStreamQueueBackend.heartbeat resets PEL idle via XCLAIM, validates lease_seconds, and avoids xrange scans."""
     inner = FakeRedisStreamClient()

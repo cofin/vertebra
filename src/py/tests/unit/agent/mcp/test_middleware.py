@@ -64,7 +64,6 @@ class _TraceMiddleware(MCPMiddleware):
         return result
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("protocol", ["2026-07-28", "2025-11-25"])
 async def test_middleware_runs_in_registration_order_across_hooks_and_protocol_eras(protocol: str) -> None:
     """MCPMiddleware runs in registration order for tools/call, tools/list, resources/read, and prompts/get."""
@@ -161,7 +160,6 @@ async def test_middleware_runs_in_registration_order_across_hooks_and_protocol_e
     ]
 
 
-@pytest.mark.anyio
 async def test_middleware_short_circuit_param_mutation_and_exact_error_mapping() -> None:
     """Middleware can short-circuit, mutate params, and raise JSONRPCException or PermissionDeniedError cleanly."""
     handler_calls: list[str] = []
@@ -212,7 +210,6 @@ async def test_middleware_short_circuit_param_mutation_and_exact_error_mapping()
     assert rpc_resp["error"] == {"code": -32042, "message": "Custom error", "data": {"detail": "x"}}
 
 
-@pytest.mark.anyio
 async def test_empty_middleware_skips_wrapper_allocation_fast_path(monkeypatch: pytest.MonkeyPatch) -> None:
     """When middleware is empty, MCPCore dispatches directly via router without entering _dispatch_with_middleware."""
     mcp = MCPServer("fast-path")
@@ -232,7 +229,6 @@ async def test_empty_middleware_skips_wrapper_allocation_fast_path(monkeypatch: 
     assert decode_json(resp.body)["result"]["content"][0]["text"] == "pong"
 
 
-@pytest.mark.anyio
 async def test_response_limiting_middleware_truncates_tool_and_resource_payloads() -> None:
     """ResponseLimitingMiddleware keeps small payloads intact and caps oversized payloads within max_bytes."""
     limit = 260
@@ -305,7 +301,6 @@ async def test_response_limiting_middleware_truncates_tool_and_resource_payloads
     assert len(encode_json_bytes(res_resp)) <= limit
 
 
-@pytest.mark.anyio
 async def test_response_caching_middleware_enforces_ttl_and_strict_tenant_isolation() -> None:
     """ResponseCachingMiddleware respects TTL, never leaks across tenants/roles, and skips errors/MRTR."""
     now = [100.0]

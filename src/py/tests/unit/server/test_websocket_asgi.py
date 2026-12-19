@@ -51,7 +51,6 @@ def test_websocket_disconnect_exception_attributes() -> None:
     assert err.reason == "policy violation"
 
 
-@pytest.mark.anyio
 async def test_asgi_websocket_accepts_subprotocol_and_exchanges_frames() -> None:
     """Verify standard websocket.connect -> websocket.accept -> receive/send -> close."""
     incoming: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=16)
@@ -103,7 +102,6 @@ async def test_asgi_websocket_accepts_subprotocol_and_exchanges_frames() -> None
     assert close_frame == {"type": "websocket.close", "code": 1000, "reason": "done"}
 
 
-@pytest.mark.anyio
 async def test_asgi_websocket_pre_upgrade_http_response_rejection() -> None:
     """Verify websocket.http.response.start + body rejects handshake with custom status and body."""
     incoming: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=16)
@@ -198,7 +196,6 @@ def _decode_out_stream(chunks: list[bytes]) -> list[tuple[int, bytes | tuple[int
     return out
 
 
-@pytest.mark.anyio
 async def test_ws_bridge_scope_chunking_mount_routing_and_shutdown() -> None:
     """Verify AsgiWebSocketRegistry propagates scope metadata, chunked frames, mounts, and shutdown."""
     raw_replies: list[tuple[int, int, bytes]] = []
@@ -345,7 +342,6 @@ async def test_ws_bridge_scope_chunking_mount_routing_and_shutdown() -> None:
     assert registry.active_count == 0
 
 
-@pytest.mark.anyio
 async def test_ws_bridge_preupgrade_rejection_and_starlette_app() -> None:
     """Verify AsgiWebSocketRegistry drives a real Starlette WebSocket app and pre-upgrade rejection."""
     starlette_apps = pytest.importorskip("starlette.applications")
@@ -469,7 +465,6 @@ def _ws_request(request_id: int, path: bytes, body: bytes, *, query: bytes = b""
     )
 
 
-@pytest.mark.anyio
 async def test_ws_bridge_serves_rsgi_mount_websocket_protocol() -> None:
     """Verify an RSGI mount registered as ``RsgiWebSocketApp`` handles rejection, scope, echo, and close codes."""
     raw_replies: list[tuple[int, int, bytes]] = []
@@ -520,7 +515,6 @@ async def test_ws_bridge_serves_rsgi_mount_websocket_protocol() -> None:
     assert registry.active_count == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("path", "expected_status"),
     [("/api/legacy/ws", 404), ("/api/legacy", 404), ("/api/legacyx/ws", 101), ("/api/ws", 101)],
@@ -609,7 +603,6 @@ async def _mount_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
     await send({"type": "websocket.close", "code": 1000})
 
 
-@pytest.mark.anyio
 async def test_native_route_beats_covering_asgi_mount() -> None:
     """Verify a native route is served ahead of an ASGI target covering the same path."""
     seen: list[Any] = []
@@ -623,7 +616,6 @@ async def test_native_route_beats_covering_asgi_mount() -> None:
     assert recorder.records() == [(OUT_TEXT, b"native"), (OUT_CLOSE, (1000, ""))]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("path", "expected"), [(b"/legacy/ws", 101), (b"/legacy/other", 404)])
 async def test_native_route_under_wsgi_prefix_is_served(path: bytes, expected: int) -> None:
     """Verify a native route under a blocked WSGI prefix is served while its siblings are denied."""
@@ -645,7 +637,6 @@ async def test_native_route_under_wsgi_prefix_is_served(path: bytes, expected: i
         assert recorder.statuses[0] == 101
 
 
-@pytest.mark.anyio
 async def test_unmatched_path_falls_back_to_mounts() -> None:
     """Verify a path no native route matches reaches the mount target."""
     recorder = _BridgeRecorder()
@@ -660,7 +651,6 @@ async def test_unmatched_path_falls_back_to_mounts() -> None:
     assert recorder.records() == [(OUT_TEXT, b"mount:/chat/room"), (OUT_CLOSE, (1000, ""))]
 
 
-@pytest.mark.anyio
 async def test_native_handler_exception_after_accept_closes_1011() -> None:
     """Verify an error raised after accept closes the connection with 1011."""
     app = Vertebra()
@@ -681,7 +671,6 @@ async def test_native_handler_exception_after_accept_closes_1011() -> None:
     assert [record for record in recorder.records() if record[0] == OUT_CLOSE] == [(OUT_CLOSE, (1011, ""))]
 
 
-@pytest.mark.anyio
 async def test_close_all_drains_native_session() -> None:
     """Verify shutdown delivers a 1001 disconnect to a waiting native handler."""
     codes: list[int] = []
@@ -719,7 +708,6 @@ async def _accept_and_close(_scope: dict[str, Any], receive: Any, send: Any) -> 
     await send({"type": "websocket.close", "code": 4000, "reason": "done"})
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("app", "client_closes", "expected_records"),
     [
@@ -761,7 +749,6 @@ async def test_session_end_submits_final_streaming_frame_through_native_transpor
     assert registry.active_count == 0
 
 
-@pytest.mark.anyio
 async def test_frame_polled_by_another_registry_reaches_the_session_owner() -> None:
     """Verify a frame received by a registry that did not open the session is served on the owner's loop."""
     app = Vertebra()
@@ -836,7 +823,6 @@ class _ForwardBehaviorRegistry(AsgiWebSocketRegistry):
             await asyncio.Event().wait()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("conn_id", "teardown"), [(7, "drop"), (8, "close_all")])
 async def test_stale_session_teardown_preserves_reused_conn_id_owner(conn_id: int, teardown: str) -> None:
     """Verify stale `_drop_session` and `close_all` calls do not evict a new owner reusing `conn_id`."""
@@ -865,7 +851,6 @@ async def test_stale_session_teardown_preserves_reused_conn_id_owner(conn_id: in
         assert conn_id not in _SESSION_OWNERS
 
 
-@pytest.mark.anyio
 async def test_stale_session_teardown_preserves_same_registry_on_different_loop() -> None:
     """Verify teardown checks both registry and loop identity before removing `_SESSION_OWNERS`."""
     registry = _make_echo_registry()
@@ -889,7 +874,6 @@ async def test_stale_session_teardown_preserves_same_registry_on_different_loop(
         other_loop.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("conn_id", "teardown"), [(9, "drop"), (10, "close_all")])
 async def test_matching_owner_teardown_releases_session_owner(conn_id: int, teardown: str) -> None:
     """Verify matching `_drop_session` and `close_all` calls remove `conn_id` from `_SESSION_OWNERS`."""
@@ -921,7 +905,6 @@ async def _drain_loop_tasks() -> None:
         await asyncio.gather(*pending, return_exceptions=True)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("mode", "conn_id"), [("cancel_remote", 11), ("runtime_error", 12), ("closed_loop", 13)])
 async def test_forward_submits_410_on_remote_cancellation_or_runtime_error(mode: str, conn_id: int) -> None:
     """Verify `_forward` answers 410 cleanly when the remote loop cancels or raises `RuntimeError`."""
@@ -953,7 +936,6 @@ async def test_forward_submits_410_on_remote_cancellation_or_runtime_error(mode:
     assert replies == [(100 + conn_id, 410, b"")]
 
 
-@pytest.mark.anyio
 async def test_forward_propagates_local_task_cancellation() -> None:
     """Verify cancelling the local task awaiting `_forward` propagates `asyncio.CancelledError`."""
     replies: list[tuple[int, int, bytes]] = []
