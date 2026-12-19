@@ -7,11 +7,24 @@ describe("ArrowStreamClient", () => {
     vi.restoreAllMocks();
   });
 
-  it("detects Apache Arrow IPC stream and file headers", () => {
-    expect(ArrowStreamClient.hasIpcHeader(ARROW_FILE_MAGIC)).toBe(true);
+  it("detects Apache Arrow IPC stream and file headers with 6-byte magic and separate 2-byte zero padding", () => {
+    expect(ARROW_FILE_MAGIC.byteLength).toBe(6);
+    expect(ArrowStreamClient.hasIpcHeader(ARROW_FILE_MAGIC)).toBe(false);
+    const paddedFile = new Uint8Array([...ARROW_FILE_MAGIC, 0x00, 0x00]);
+    expect(ArrowStreamClient.hasIpcHeader(paddedFile)).toBe(true);
+    expect(ArrowStreamClient.hasIpcHeader(new Uint8Array([...ARROW_FILE_MAGIC, 0x01, 0x00]))).toBe(false);
+    expect(ArrowStreamClient.hasIpcHeader(new Uint8Array([...ARROW_FILE_MAGIC, 0x00, 0x01]))).toBe(false);
+
     const continuation = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0x10, 0x00, 0x00, 0x00]);
+    const endOfStream = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00]);
+    const negativeLen = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
     expect(ArrowStreamClient.hasIpcHeader(continuation)).toBe(true);
+    expect(ArrowStreamClient.hasIpcHeader(endOfStream)).toBe(true);
+    expect(ArrowStreamClient.hasIpcHeader(negativeLen)).toBe(false);
     expect(ArrowStreamClient.hasIpcHeader(new Uint8Array([0x00, 0x01]))).toBe(false);
+
+    const backing = new Uint8Array([0x99, 0x88, ...continuation]);
+    expect(ArrowStreamClient.hasIpcHeader(backing.subarray(2))).toBe(true);
   });
 
   it("sets Accept header to application/vnd.apache.arrow.stream", () => {
@@ -113,10 +126,11 @@ describe("ArrowStreamClient", () => {
     expect(received[1]).toEqual(chunk3);
   });
 
-  it("fetchStream accepts arrow file mime and streamChunks rejects invalid status, content-type, and IPC header", async () => {
+  it("streamChunks accepts padded arrow file mime and rejects invalid status, content-type, and IPC header", async () => {
+    const paddedFile = new Uint8Array([...ARROW_FILE_MAGIC, 0x00, 0x00]);
     const fileStream = new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(ARROW_FILE_MAGIC);
+        controller.enqueue(paddedFile);
         controller.close();
       },
     });
@@ -126,9 +140,7 @@ describe("ArrowStreamClient", () => {
         .fn()
         .mockResolvedValueOnce(new Response(fileStream, { status: 200, headers: { "content-type": ARROW_FILE_MIME } }))
         .mockResolvedValueOnce(new Response("nope", { status: 502 }))
-        .mockResolvedValueOnce(
-          new Response(ARROW_FILE_MAGIC, { status: 200, headers: { "content-type": "text/html" } }),
-        )
+        .mockResolvedValueOnce(new Response(paddedFile, { status: 200, headers: { "content-type": "text/html" } }))
         .mockResolvedValueOnce(
           new Response(new Uint8Array([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]), {
             status: 200,
@@ -140,10 +152,10 @@ describe("ArrowStreamClient", () => {
     const client = new ArrowStreamClient({ endpoint: "/api/stream" });
 
     const validChunks: Uint8Array[] = [];
-    for await (const chunk of client.fetchStream()) {
+    for await (const chunk of client.streamChunks()) {
       validChunks.push(chunk);
     }
-    expect(validChunks).toEqual([ARROW_FILE_MAGIC]);
+    expect(validChunks).toEqual([paddedFile]);
 
     await expect(
       (async () => {

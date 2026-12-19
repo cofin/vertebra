@@ -8,8 +8,6 @@ class SessionStore {
   private state: Map<string, unknown> = new Map();
   private listeners: Set<StoreListener> = new Set();
 
-  private readonly loadedKeys = new Set<string>();
-
   /**
    * Set a value in the store.
    * - user: prefix -> Persists to localStorage
@@ -19,7 +17,6 @@ class SessionStore {
     this.state.set(key, value);
 
     if (key.startsWith("user:")) {
-      this.loadedKeys.add(key);
       this.saveToDisk(key, value);
     }
 
@@ -31,8 +28,7 @@ class SessionStore {
    */
   get<T = unknown>(key: string): T | undefined {
     if (this.state.has(key)) return this.state.get(key) as T;
-    if (!key.startsWith("user:") || this.loadedKeys.has(key)) return undefined;
-    this.loadedKeys.add(key);
+    if (!key.startsWith("user:")) return undefined;
     try {
       if (typeof localStorage === "undefined") return undefined;
       const raw = localStorage.getItem(`vtb:${key}`);
@@ -51,7 +47,6 @@ class SessionStore {
   delete(key: string): void {
     this.state.delete(key);
     if (key.startsWith("user:")) {
-      this.loadedKeys.add(key);
       try {
         if (typeof localStorage !== "undefined") localStorage.removeItem(`vtb:${key}`);
       } catch {
@@ -85,5 +80,11 @@ class SessionStore {
   }
 }
 
-export const store = new SessionStore();
+/** Create an isolated SessionStore instance (recommended for SSR request isolation). */
+export function createSessionStore(): SessionStore {
+  return new SessionStore();
+}
+
+/** Default browser SessionStore instance. For SSR, prefer {@link createSessionStore} per request. */
+export const store = createSessionStore();
 export { SessionStore };

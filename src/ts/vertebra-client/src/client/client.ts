@@ -1,10 +1,11 @@
+import { type CsrfFetchOptions, csrfFetch } from "../csrf";
 import { abortableDelay, forwardAbort, raceWithAbort } from "../internal/abort";
 import type { WebSocketClient } from "../websocket";
 import { NetworkError, TimeoutError, throwParsedError } from "./errors";
 import { computeBackoffDelay } from "./retry";
 import type { ClientCallOptions, ClientConfig, RouteResponse } from "./types";
 
-type OptionalConfig = Pick<ClientConfig, "getAccessToken" | "onUnauthorized" | "credentials" | "wsOptions">;
+type OptionalConfig = Pick<ClientConfig, "getAccessToken" | "onUnauthorized" | "credentials" | "wsOptions" | "csrf">;
 type ResolvedConfig = Required<Omit<ClientConfig, keyof OptionalConfig>> & OptionalConfig;
 
 interface BasePreparedRequest {
@@ -55,6 +56,7 @@ class HttpClient {
       onUnauthorized: config.onUnauthorized,
       credentials: config.credentials,
       allowInsecureLoopback: config.allowInsecureLoopback ?? false,
+      csrf: config.csrf,
       retry: {
         maxAttempts: config.retry?.maxAttempts ?? 3,
         initialDelay: config.retry?.initialDelay ?? 1000,
@@ -201,11 +203,6 @@ class HttpClient {
     this.authRefreshes.clear();
   }
 
-  /** Alias for {@link close}. */
-  dispose(): void {
-    this.close();
-  }
-
   /** Parse the configured base URL on first use and reuse the result. */
   private base(): { origin: string; protocol: string; loopback: boolean; hasUserInfo: boolean } {
     if (!this.parsedBase) {
@@ -282,7 +279,6 @@ class HttpClient {
     if (authRequired) {
       this.verifyAuthTarget(url, bearerProtected, fullPath);
     }
-    const base = this.buildBasePreparedRequest(url, method, bodyInput, options, bearerProtected, authRequired);
     if (options.headers) {
       validateHeaders(options.headers);
     }
@@ -298,6 +294,15 @@ class HttpClient {
       delete nextHeaders["content-type"];
       mergedHeaders = nextHeaders;
     }
+    const base = this.buildBasePreparedRequest(
+      url,
+      method,
+      bodyInput,
+      mergedHeaders,
+      options,
+      bearerProtected,
+      authRequired,
+    );
     if (managedAuth) {
       return { ...base, managedAuth: true, reqHeaders: new Headers(mergedHeaders) };
     }
@@ -308,21 +313,39 @@ class HttpClient {
     url: string,
     method: string,
     bodyInput: unknown,
+    mergedHeaders: Readonly<Record<string, string>>,
     options: ClientCallOptions,
     bearerProtected: boolean,
     authRequired: boolean,
   ): BasePreparedRequest {
     const upperMethod = method.toUpperCase();
     const safeMethod = upperMethod === "GET" || upperMethod === "HEAD";
-    const canRetry = options.retry ?? (!bearerProtected || safeMethod);
+    const rawIdempotencyKey = mergedHeaders["idempotency-key"];
+    const hasIdempotencyKey = typeof rawIdempotencyKey === "string" && rawIdempotencyKey.trim().length > 0;
+    const defaultReplayable = safeMethod || hasIdempotencyKey;
+
+    let body = serializeRequestBody(bodyInput);
+    if (typeof ReadableStream !== "undefined" && body instanceof ReadableStream && body.locked) {
+      throw new TypeError("Request body ReadableStream is locked");
+    }
+
+    const bodyReplayable = !isNonReplayableBody(body);
+    const canRetry = bodyReplayable && (options.retry ?? defaultReplayable);
+    const canReplayUnauthorized =
+      bodyReplayable && (options.retryUnauthorized ?? (options.retry === false ? false : defaultReplayable));
+
+    if (canRetry || canReplayUnauthorized) {
+      body = snapshotReplayableBody(body);
+    }
+
     const defaultCredentials: RequestCredentials = bearerProtected ? "omit" : "same-origin";
 
     return {
       url,
       method,
-      body: serializeRequestBody(bodyInput),
+      body,
       requireBearer: Boolean(options.requireBearer),
-      canReplayUnauthorized: options.retryUnauthorized ?? safeMethod,
+      canReplayUnauthorized,
       credentials: options.requireBearer ? "omit" : (this.config.credentials ?? defaultCredentials),
       redirect: authRequired ? "manual" : undefined,
       maxAttempts: canRetry ? (this.config.retry.maxAttempts ?? 3) : 0,
@@ -336,8 +359,23 @@ class HttpClient {
     signal: AbortSignal,
     authRetried: boolean,
   ): Promise<{ response: Response; authRetried: boolean }> {
-    const fetchAttempt = (headers: HeadersInit) =>
-      fetchResponse(req.url, {
+    const csrfConfig = !req.requireBearer ? this.config.csrf : undefined;
+    const csrfOptions: CsrfFetchOptions | null =
+      csrfConfig === true ? {} : csrfConfig && typeof csrfConfig === "object" ? csrfConfig : null;
+
+    const fetchAttempt = (headers: HeadersInit) => {
+      if (csrfOptions !== null) {
+        return fetchCsrfResponse(req.url, {
+          ...csrfOptions,
+          method: req.method,
+          headers: new Headers(headers),
+          body: req.body,
+          signal,
+          credentials: req.credentials,
+          redirect: req.redirect,
+        });
+      }
+      return fetchResponse(req.url, {
         method: req.method,
         headers,
         body: req.body,
@@ -345,6 +383,7 @@ class HttpClient {
         credentials: req.credentials,
         redirect: req.redirect,
       });
+    };
     if (req.managedAuth) {
       const headers = await this.authHeaders(req.reqHeaders, signal);
       if (req.requireBearer && !headers.has("authorization")) {
@@ -574,6 +613,35 @@ function serializeRequestBody(bodyInput: unknown): BodyInit | undefined {
   return isRawBodyInit(bodyInput) ? bodyInput : JSON.stringify(bodyInput);
 }
 
+function isNonReplayableBody(body: BodyInit | undefined): boolean {
+  if (body === undefined) {
+    return false;
+  }
+  if (isFormDataBody(body)) {
+    return true;
+  }
+  if (typeof ReadableStream !== "undefined" && body instanceof ReadableStream) {
+    return true;
+  }
+  return false;
+}
+
+function snapshotReplayableBody(body: BodyInit | undefined): BodyInit | undefined {
+  if (body === undefined || typeof body === "string") {
+    return body;
+  }
+  if (body instanceof ArrayBuffer) {
+    return body.slice(0);
+  }
+  if (ArrayBuffer.isView(body)) {
+    return new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
+  }
+  if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) {
+    return new URLSearchParams(body);
+  }
+  return body;
+}
+
 function deriveWsUrl(baseURL: string): string {
   if (/^https?:\/\//i.test(baseURL)) {
     return `${baseURL.replace(/^http/i, "ws")}/__vertebra/ws`;
@@ -752,6 +820,17 @@ function extractRemainingBody(
 async function fetchResponse(url: string, init: RequestInit): Promise<Response> {
   try {
     return await fetch(url, init);
+  } catch (error) {
+    if (error instanceof TypeError && !init.signal?.aborted) {
+      throw new NetworkError(error.message);
+    }
+    throw error;
+  }
+}
+
+async function fetchCsrfResponse(url: string, init: RequestInit & CsrfFetchOptions): Promise<Response> {
+  try {
+    return await csrfFetch(url, init);
   } catch (error) {
     if (error instanceof TypeError && !init.signal?.aborted) {
       throw new NetworkError(error.message);

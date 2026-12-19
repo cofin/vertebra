@@ -33,14 +33,46 @@ function assertSignalNotAborted(signal?: AbortSignal): void {
  *
  * @returns The number of events dispatched.
  */
+function cancelUnlockedBody(response: Response): void {
+  if (response.body && !response.body.locked) {
+    void response.body.cancel().catch(() => undefined);
+  }
+}
+
+function hasEventStreamMediaType(contentType: string | null): boolean {
+  if (contentType === null) {
+    return false;
+  }
+  const mediaType = (contentType.split(";", 1)[0] ?? "").trim().toLowerCase();
+  return mediaType === "text/event-stream";
+}
+
+function acquireEventStreamReader(response: Response, signal?: AbortSignal): ReadableStreamDefaultReader<Uint8Array> {
+  if (signal?.aborted) {
+    cancelUnlockedBody(response);
+    throw signal.reason ?? new Error("The operation was aborted");
+  }
+  if (!response.ok) {
+    cancelUnlockedBody(response);
+    throw new TypeError(`Event stream request failed with status ${response.status}`);
+  }
+  if (!hasEventStreamMediaType(response.headers.get("content-type"))) {
+    cancelUnlockedBody(response);
+    throw new TypeError("Event stream response must have content-type text/event-stream");
+  }
+  if (!response.body) {
+    throw new TypeError("Event stream has no response body");
+  }
+  return response.body.getReader();
+}
+
 export async function readSseEvents(
   response: Response,
   onEvent: (data: string, eventName: string, meta: SseEventMeta) => boolean | undefined | Promise<boolean | undefined>,
   options: SseEventReadOptions = {},
 ): Promise<number> {
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error("Event stream has no response body");
   const { signal, flushAtEnd, onLastEventId, onRetry } = options;
+  const reader = acquireEventStreamReader(response, signal);
   const decoder = new TextDecoder();
   let lineParts: string[] = [];
   let heldCr = false;

@@ -4,7 +4,7 @@
 
 export const ARROW_STREAM_MIME = "application/vnd.apache.arrow.stream";
 export const ARROW_FILE_MIME = "application/vnd.apache.arrow.file";
-export const ARROW_FILE_MAGIC = new Uint8Array([0x41, 0x52, 0x52, 0x4f, 0x57, 0x31, 0x00, 0x00]);
+export const ARROW_FILE_MAGIC = new Uint8Array([0x41, 0x52, 0x52, 0x4f, 0x57, 0x31]);
 export const ARROW_CONTINUATION_MARKER = 0xffffffff;
 
 export interface ArrowStreamOptions {
@@ -73,14 +73,14 @@ export class ArrowStreamClient {
     }
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     if (view.getUint32(0, true) === ARROW_CONTINUATION_MARKER) {
-      return true;
+      return view.getInt32(4, true) >= 0;
     }
-    for (let i = 0; i < 6; i += 1) {
+    for (let i = 0; i < ARROW_FILE_MAGIC.byteLength; i += 1) {
       if (bytes[i] !== ARROW_FILE_MAGIC[i]) {
         return false;
       }
     }
-    return true;
+    return bytes[6] === 0x00 && bytes[7] === 0x00;
   }
 
   public get url(): string {
@@ -94,7 +94,8 @@ export class ArrowStreamClient {
   public async fetchBytes(init?: RequestInit): Promise<Uint8Array> {
     const response = await fetch(this.endpoint, {
       ...init,
-      headers: buildHeadersRecord(this.baseHeaders, init?.headers),
+      headers:
+        init?.headers !== undefined ? buildHeadersRecord(this.baseHeaders, init.headers) : { ...this.baseHeaders },
     });
     validateArrowResponse(response);
     const buffer = await response.arrayBuffer();
@@ -108,7 +109,8 @@ export class ArrowStreamClient {
   public async *streamChunks(init?: RequestInit): AsyncGenerator<Uint8Array> {
     const response = await fetch(this.endpoint, {
       ...init,
-      headers: buildHeadersRecord(this.baseHeaders, init?.headers),
+      headers:
+        init?.headers !== undefined ? buildHeadersRecord(this.baseHeaders, init.headers) : { ...this.baseHeaders },
     });
     validateArrowResponse(response);
     if (response.body === null) {
@@ -155,9 +157,5 @@ export class ArrowStreamClient {
       }
       reader.releaseLock();
     }
-  }
-
-  public fetchStream(init?: RequestInit): AsyncIterable<Uint8Array> {
-    return this.streamChunks(init);
   }
 }

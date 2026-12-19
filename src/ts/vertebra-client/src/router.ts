@@ -7,9 +7,11 @@ export type RouteRegistry = Readonly<Record<string, RouteDefinition>>;
 
 export type RouteParamValue = string | number | boolean;
 
+export type RouteQueryValue = RouteParamValue | readonly (RouteParamValue | null | undefined)[] | null | undefined;
+
 export interface RouteUrlOptions {
   baseUrl?: string;
-  query?: Record<string, string | number | boolean | null | undefined>;
+  query?: Record<string, RouteQueryValue>;
 }
 
 type EmptyRouteRegistry = Readonly<Record<never, RouteDefinition>>;
@@ -153,13 +155,20 @@ function encodeCatchAllPath(name: string, rawValue: string): string {
   return encoded.join("/");
 }
 
-function appendQuery(path: string, query?: Record<string, string | number | boolean | null | undefined>): string {
+function appendQuery(path: string, query?: Record<string, RouteQueryValue>): string {
   if (!query) {
     return path;
   }
   const pairs: string[] = [];
   for (const [k, v] of Object.entries(query)) {
     if (v === undefined || v === null) continue;
+    if (Array.isArray(v)) {
+      for (const item of v) {
+        if (item === undefined || item === null) continue;
+        pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(item))}`);
+      }
+      continue;
+    }
     pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);
   }
   return pairs.length > 0 ? `${path}?${pairs.join("&")}` : path;
@@ -191,7 +200,7 @@ function mergeRouteOptions(
 export function interpolateRoutePath(
   pathTemplate: string,
   params?: Record<string, RouteParamValue>,
-  query?: Record<string, string | number | boolean | null | undefined>,
+  query?: Record<string, RouteQueryValue>,
 ): string {
   let resolved = pathTemplate.replace(
     PLACEHOLDER_PATTERN,
@@ -244,6 +253,33 @@ export function routeUrl<R extends RouteRegistry, K extends keyof R & string>(
   return `${cleanBase}${path}`;
 }
 
+function normalizeWsBase(rawBase: string | undefined): string {
+  if (rawBase === undefined || rawBase.trim() === "") {
+    throw new TypeError("wsUrl requires an explicit baseUrl outside browser environments");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawBase);
+  } catch {
+    throw new TypeError(`Invalid WebSocket baseUrl: "${rawBase}"`);
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new TypeError("WebSocket baseUrl must not contain embedded credentials");
+  }
+  let wsProtocol: string;
+  if (parsed.protocol === "http:") {
+    wsProtocol = "ws:";
+  } else if (parsed.protocol === "https:") {
+    wsProtocol = "wss:";
+  } else if (parsed.protocol === "ws:" || parsed.protocol === "wss:") {
+    wsProtocol = parsed.protocol;
+  } else {
+    throw new TypeError(`Unsupported WebSocket baseUrl protocol: "${parsed.protocol}"`);
+  }
+  const basePath = parsed.pathname.replace(/\/+$/, "");
+  return `${wsProtocol}//${parsed.host}${basePath}`;
+}
+
 /**
  * Build a WebSocket (`ws:` or `wss:`) URL from a WebSocket route registry map,
  * route key, path parameters, and options.
@@ -260,11 +296,8 @@ export function wsUrl<R extends RouteRegistry, K extends keyof R & string>(
   }
   const path = interpolateRoutePath(entry.path, params, options?.query);
   const rawBase =
-    options?.baseUrl ?? (typeof window !== "undefined" && window.location ? window.location.origin : "ws://localhost");
-  const wsBase = rawBase
-    .replace(/^http:/i, "ws:")
-    .replace(/^https:/i, "wss:")
-    .replace(/\/+$/, "");
+    options?.baseUrl ?? (typeof window !== "undefined" && window.location ? window.location.origin : undefined);
+  const wsBase = normalizeWsBase(rawBase);
   return `${wsBase}${path}`;
 }
 

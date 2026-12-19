@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { SessionStore } from "../src/store/index";
+import { createSessionStore, SessionStore } from "../src/store/index";
 
 describe("SessionStore (ADK Pattern)", () => {
   let store: SessionStore;
@@ -63,17 +63,28 @@ describe("SessionStore (ADK Pattern)", () => {
     expect(length).not.toHaveBeenCalled();
   });
 
-  it("caches misses and malformed data without resurrecting deleted keys", () => {
+  it("rechecks localStorage on misses, malformed data, and deletes, and isolates createSessionStore instances", () => {
     localStorage.setItem("vtb:user:bad", "{");
-    const read = vi.spyOn(localStorage, "getItem");
-    for (const name of ["user:bad", "user:missing"]) {
-      expect(store.get(name)).toBeUndefined();
-      expect(store.get(name)).toBeUndefined();
-    }
+    const listener = vi.fn();
+    store.subscribe(listener);
+
+    expect(store.get("user:bad")).toBeUndefined();
+    localStorage.setItem("vtb:user:bad", JSON.stringify("recovered"));
+    expect(store.get("user:bad")).toBe("recovered");
+
+    expect(store.get("user:missing")).toBeUndefined();
+    localStorage.setItem("vtb:user:missing", JSON.stringify(false));
+    expect(store.get("user:missing")).toBe(false);
+
     store.delete("user:other");
     localStorage.setItem("vtb:user:other", "1");
-    expect(store.get("user:other")).toBeUndefined();
-    expect(read).toHaveBeenCalledTimes(2);
+    expect(store.get("user:other")).toBe(1);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    const reqA = createSessionStore();
+    const reqB = createSessionStore();
+    reqA.set("temp:user", "alice");
+    expect(reqB.get("temp:user")).toBeUndefined();
   });
 
   it("keeps memory working when browser storage is absent or inaccessible", () => {

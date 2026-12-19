@@ -39,9 +39,10 @@ export interface WebSocketClientOptions {
   /** HTTP API origin authorized to receive credentials for this socket. */
   authOrigin?: string;
   allowInsecureLoopback?: boolean;
-  /** Bound ticket acquisition and the upgrade together. Managed connections default to 30 seconds. */
+  /** Bound ticket acquisition and the upgrade together. Defaults to 30 seconds for browser and managed sockets. */
   connectTimeoutMs?: number;
   onConnectionChange?: (connected: boolean) => void;
+  onAck?: (frame: PubSubWireFrame) => void;
   onError?: (error: unknown) => void;
   onClose?: (event: { code: number; reason: string }) => void;
   onReconnectExhausted?: () => void;
@@ -51,8 +52,15 @@ export interface WebSocketClientOptions {
   binaryHeartbeat?: () => WebSocketBinaryFrame;
 }
 
+export interface WebSocketSubscribeOptions {
+  /** Open the connection automatically when subscribing to an idle socket. Defaults to true. */
+  readonly autoConnect?: boolean;
+  /** Close the connection automatically when the last subscription is removed. Defaults to true. */
+  readonly autoClose?: boolean;
+}
+
 export interface PubSubWireFrame<T = unknown> {
-  type: "subscribe" | "unsubscribe" | "publish" | "event" | "ping" | "pong";
+  type: "subscribe" | "unsubscribe" | "publish" | "event" | "ping" | "pong" | "ack" | "error";
   topic?: string;
   channel?: string;
   channels?: string[];
@@ -146,11 +154,13 @@ export class WebSocketClient {
     return this.lastEventIds.get(topic) ?? null;
   }
 
-  /** Subscribe to `topic`. Lazy-connects on first subscription and returns an unsubscribe closure. */
-  subscribe<T = unknown>(topic: string, callback: TopicCallback<T>): () => void {
+  /** Subscribe to `topic`. Lazy-connects on first subscription unless `autoConnect: false`, and returns an unsubscribe closure. */
+  subscribe<T = unknown>(topic: string, callback: TopicCallback<T>, options?: WebSocketSubscribeOptions): () => void {
     if (this.options.onBinaryMessage) {
       throw new TypeError("Binary WebSocket connections operate on an explicitly bound route");
     }
+    const autoConnect = options?.autoConnect ?? true;
+    const autoClose = options?.autoClose ?? true;
     let subs = this.subscriptions.get(topic);
     const isNewTopic = !subs;
     if (!subs) {
@@ -163,7 +173,9 @@ export class WebSocketClient {
     subs.add(wrapped);
 
     if (!this.ws) {
-      this.connect();
+      if (autoConnect) {
+        this.connect();
+      }
     } else if (this.connected && isNewTopic) {
       this.sendSubscribeFrame(topic);
     }
@@ -179,7 +191,7 @@ export class WebSocketClient {
           this.sendFrame({ type: "unsubscribe", topic, channels: [topic] });
         }
       }
-      if (this.subscriptions.size === 0) {
+      if (autoClose && this.subscriptions.size === 0) {
         this.close();
       }
     };
@@ -210,10 +222,8 @@ export class WebSocketClient {
     };
     this.attempt = attempt;
     const managed = this.options.getAuthTicket || this.options.connectSocket;
-    const timeoutMs = this.options.connectTimeoutMs ?? (managed ? DEFAULT_CONNECT_TIMEOUT_MS : undefined);
-    if (timeoutMs !== undefined) {
-      attempt.timeout = setTimeout(() => this.failAttempt(attempt), timeoutMs);
-    }
+    const timeoutMs = this.options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    attempt.timeout = setTimeout(() => this.failAttempt(attempt), timeoutMs);
     if (managed) {
       void this.openManaged(attempt)
         .then((socket) => {
@@ -500,8 +510,24 @@ export class WebSocketClient {
     if (frame.type === "pong") {
       return;
     }
+    if (frame.type === "ack") {
+      try {
+        this.options.onAck?.(frame);
+      } catch (error) {
+        this.options.onError?.(error);
+      }
+      return;
+    }
+    if (frame.type === "error") {
+      this.options.onError?.(new Error("WebSocket server error", { cause: frame }));
+      return;
+    }
 
-    if (frame.idempotencyKey && !this.seenIdempotencyKeys.add(frame.idempotencyKey)) {
+    if (
+      typeof frame.idempotencyKey === "string" &&
+      frame.idempotencyKey.trim().length > 0 &&
+      !this.seenIdempotencyKeys.add(frame.idempotencyKey)
+    ) {
       return;
     }
 

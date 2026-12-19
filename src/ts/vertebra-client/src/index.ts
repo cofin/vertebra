@@ -194,6 +194,7 @@ export {
   type RouteHelpers,
   type RouteParamsInput,
   type RouteParamValue,
+  type RouteQueryValue,
   type RouteRegistry,
   type RouteUrlOptions,
   routeUrl,
@@ -205,12 +206,13 @@ export {
   type SseEventHandler,
   type SseMessageMeta,
 } from "./sse";
-export { SessionStore, store } from "./store/index";
+export { createSessionStore, SessionStore, store } from "./store/index";
 export { TraceContext } from "./telemetry";
 export {
   WASM_MAGIC_BYTES,
   WASMClient,
   type WASMClientOptions,
+  type WasmMemoryAbi,
 } from "./wasm";
 export {
   type BrowserModelContext,
@@ -235,4 +237,5 @@ export {
   type WebSocketConnection,
   type WebSocketConnectOptions,
   type WebSocketConnector,
+  type WebSocketSubscribeOptions,
 } from "./websocket";

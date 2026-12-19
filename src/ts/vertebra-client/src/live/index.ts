@@ -214,7 +214,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     codec: LiveStateTransportCodec;
     onError?: (error: unknown) => void;
   } | null = null;
-  private syncMarks: bigint[] = [];
+  private syncMark: bigint | null = null;
 
   constructor(
     stateName: string,
@@ -290,7 +290,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
       binaryHeartbeat: () => this.syncRequestFrame(codec),
       onConnectionChange: (connected) => {
         if (this.transport?.socket !== socket) return;
-        this.syncMarks = [];
+        this.syncMark = null;
         this.setConnected(connected);
         if (connected) this.requestSync();
         try {
@@ -307,7 +307,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
       if (this.transport?.socket !== socket) return;
       const wasConnected = this.connected;
       this.transport = null;
-      this.syncMarks = [];
+      this.syncMark = null;
       this.setConnected(false);
       socket.close();
       if (wasConnected) {
@@ -353,6 +353,11 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
   batchMutate(updates: Partial<TState>, nowMs?: bigint): StateDeltaMessage[] {
     const keys = Object.keys(updates);
     if (keys.length === 0) return [];
+    const preflight = this.preflightKeys(keys);
+    if (!preflight.ok) {
+      throw preflight.error;
+    }
+    this.commitPreflight(preflight.newEntries);
     const current: Record<string, unknown> = this.state;
     const source: Record<string, unknown> = updates;
     let next: Record<string, unknown> | null = null;
@@ -571,20 +576,31 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
 
   /** Encode a `SyncRequest` and record the clock reading its snapshot is compared against. */
   private syncRequestFrame(codec: LiveStateTransportCodec): WebSocketBinaryFrame {
-    this.syncMarks.push(this.hlc.pack());
+    this.syncMark ??= this.hlc.pack();
     return codec.encode({ opcode: StateOpcode.SyncRequest, stateId: this.stateId });
   }
 
   private requestSync(): void {
     if (!this.transport) return;
+    if (this.syncMark !== null) return;
     const { socket, codec } = this.transport;
-    if (!socket.sendBinary(this.syncRequestFrame(codec))) this.syncMarks.pop();
+    const mark = this.hlc.pack();
+    this.syncMark = mark;
+    if (!socket.sendBinary(codec.encode({ opcode: StateOpcode.SyncRequest, stateId: this.stateId }))) {
+      if (this.syncMark === mark) {
+        this.syncMark = null;
+      }
+    }
+  }
+
+  private reportError(error: unknown): void {
+    (this.transport?.onError ?? this.onError)?.(error);
   }
 
   /** List the fields stamped after `mark`, which a snapshot requested at `mark` cannot reflect. */
-  private fieldsWrittenAfter(mark: bigint | undefined): string[] {
+  private fieldsWrittenAfter(mark: bigint | null): string[] {
     const keys: string[] = [];
-    if (mark === undefined) return keys;
+    if (mark === null) return keys;
     for (const [fieldId, timestamp] of this.fieldTimestamps) {
       const key = timestamp > mark ? this.fieldIdToKey.get(fieldId) : undefined;
       if (key !== undefined) keys.push(key);
@@ -592,10 +608,56 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     return keys;
   }
 
+  private preflightKeys(
+    keys: readonly string[],
+  ): { ok: true; newEntries: Map<number, string> } | { ok: false; error: TypeError } {
+    const newEntries = new Map<number, string>();
+    for (const key of keys) {
+      if (!isSafeFieldKey(key)) {
+        return { ok: false, error: new TypeError(`Unsafe LiveState field name: "${key}"`) };
+      }
+      const existingId = this.fieldIds.get(key);
+      if (existingId !== undefined) {
+        continue;
+      }
+      const fieldId = fnv1aFieldId(key);
+      const registeredKey = this.fieldIdToKey.get(fieldId);
+      if (registeredKey !== undefined && registeredKey !== key) {
+        return {
+          ok: false,
+          error: new TypeError(`LiveState field name "${key}" collides with "${registeredKey}" (fieldId ${fieldId})`),
+        };
+      }
+      const pendingKey = newEntries.get(fieldId);
+      if (pendingKey !== undefined && pendingKey !== key) {
+        return {
+          ok: false,
+          error: new TypeError(`LiveState field name "${key}" collides with "${pendingKey}" (fieldId ${fieldId})`),
+        };
+      }
+      newEntries.set(fieldId, key);
+    }
+    return { ok: true, newEntries };
+  }
+
+  private commitPreflight(newEntries: Map<number, string>): void {
+    for (const [fieldId, key] of newEntries) {
+      this.fieldIds.set(key, fieldId);
+      this.fieldIdToKey.set(fieldId, key as keyof TState & string);
+    }
+  }
+
   private fieldIdFor(key: string): number {
     let fieldId = this.fieldIds.get(key);
     if (fieldId === undefined) {
+      if (!isSafeFieldKey(key)) {
+        throw new TypeError(`Unsafe LiveState field name: "${key}"`);
+      }
       fieldId = fnv1aFieldId(key);
+      const existingKey = this.fieldIdToKey.get(fieldId);
+      if (existingKey !== undefined && existingKey !== key) {
+        throw new TypeError(`LiveState field name "${key}" collides with "${existingKey}" (fieldId ${fieldId})`);
+      }
       this.fieldIds.set(key, fieldId);
       this.fieldIdToKey.set(fieldId, key as keyof TState & string);
     }
@@ -636,16 +698,24 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     ) {
       return { accepted: false, next };
     }
+    const key = this.fieldIdToKey.get(delta.fieldId);
+    if (key === undefined) {
+      this.reportError(new TypeError(`Unknown LiveState fieldId: ${delta.fieldId}`));
+      if (this.transport?.socket.isConnected()) {
+        this.requestSync();
+      }
+      return { accepted: false, next };
+    }
+    if (!isSafeFieldKey(key)) {
+      this.reportError(new TypeError(`Unsafe LiveState field name: "${key}"`));
+      return { accepted: false, next };
+    }
     const currentTs = this.fieldTimestamps.get(delta.fieldId) ?? 0n;
     if (delta.timestampNs < currentTs) {
       return { accepted: false, next };
     }
     this.hlc.receive(delta.timestampNs);
     this.fieldTimestamps.set(delta.fieldId, delta.timestampNs);
-    const key = this.fieldIdToKey.get(delta.fieldId);
-    if (key === undefined || !isSafeFieldKey(key)) {
-      return { accepted: true, next };
-    }
     const base: Record<string, unknown> = next ?? this.state;
     if (isSet) {
       if (Object.is(base[key], delta.value) && Object.hasOwn(base, key)) {
@@ -671,6 +741,12 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     if (timestampNs === undefined || !isFieldRecord(value)) {
       return { accepted: false, next };
     }
+    const keys = Object.keys(value);
+    const preflight = this.preflightKeys(keys);
+    if (!preflight.ok) {
+      this.reportError(preflight.error);
+      return { accepted: false, next };
+    }
     let maxFieldTimestamp = 0n;
     for (const ts of this.fieldTimestamps.values()) {
       if (ts > maxFieldTimestamp) maxFieldTimestamp = ts;
@@ -678,12 +754,12 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     if (timestampNs < maxFieldTimestamp) {
       return { accepted: false, next };
     }
+    this.commitPreflight(preflight.newEntries);
     this.hlc.receive(timestampNs);
     for (const fieldId of this.fieldIdToKey.keys()) {
       this.fieldTimestamps.set(fieldId, timestampNs);
     }
     const base: Record<string, unknown> = next ?? this.state;
-    const keys = Object.keys(value).filter(isSafeFieldKey);
     let differs = keys.length !== countOwnKeys(base);
     for (const key of keys) {
       const fieldId = this.fieldIdFor(key);
@@ -703,11 +779,17 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     if (timestampNs === undefined || !isFieldRecord(value)) {
       return { accepted: false, next };
     }
+    const keys = Object.keys(value);
+    const preflight = this.preflightKeys(keys);
+    if (!preflight.ok) {
+      this.reportError(preflight.error);
+      return { accepted: false, next };
+    }
+    this.commitPreflight(preflight.newEntries);
     this.hlc.receive(timestampNs);
     let draft = next;
     let accepted = false;
-    for (const key of Object.keys(value)) {
-      if (!isSafeFieldKey(key)) continue;
+    for (const key of keys) {
       const fieldId = this.fieldIdFor(key);
       if (timestampNs < (this.fieldTimestamps.get(fieldId) ?? 0n)) continue;
       this.fieldTimestamps.set(fieldId, timestampNs);
@@ -738,11 +820,26 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     if (delta.stateId !== this.stateId || !isFieldRecord(delta.value)) {
       return { accepted: false, changed: false };
     }
+    if (replace && this.transport !== null && this.syncMark === null) {
+      this.reportError(new TypeError("Rejected unsolicited LiveState replacement snapshot"));
+      return { accepted: false, changed: false };
+    }
+    const rawKeys = Object.keys(delta.value);
+    const preflight = this.preflightKeys(rawKeys);
+    if (!preflight.ok) {
+      this.reportError(preflight.error);
+      return { accepted: false, changed: false };
+    }
+    this.commitPreflight(preflight.newEntries);
     const current: Record<string, unknown> = this.state;
-    const kept = replace ? this.fieldsWrittenAfter(this.syncMarks.shift()) : [];
+    const mark = replace ? this.syncMark : null;
+    if (replace) {
+      this.syncMark = null;
+    }
+    const kept = replace ? this.fieldsWrittenAfter(mark) : [];
     const incomingCloned = kept.length > 0;
     const incoming = incomingCloned ? overlayKeptFields(delta.value, current, kept) : delta.value;
-    const keys = Object.keys(incoming).filter(isSafeFieldKey);
+    const keys = Object.keys(incoming);
     let differs = false;
     for (const key of keys) {
       this.fieldIdFor(key);
