@@ -702,6 +702,60 @@ engine = FragmentEngine(circuit_breaker=breaker, fallback_to_csr=True)
 snippet = vite_fragment("PricingCard", {"plan": "pro"}, mode="static")
 ```
 
+### Scoped query cache, SSR transfer & realtime cleanup
+
+All four `@vertebra/client` UI adapters (`react`, `vue`, `svelte`, and `angular`) share a per-provider `QueryCache` created via `createQueryCache()` with no process-global query cache singleton. During SSR, construct a fresh `QueryCache` (and `createSessionStore()` from `@vertebra/client/store` when using `SessionStore`) per request so responses cannot leak across concurrent renders.
+
+To pass pre-fetched public `GET` data from server rendering to the browser, opt in explicitly on both sides with `dehydrate(cache, publicPaths)` and `hydrate(cache, payload, publicPaths)`:
+
+```tsx
+import {
+  ClientProvider,
+  createQueryCache,
+  dehydrate,
+  hydrate,
+} from "@vertebra/client/react";
+
+const PUBLIC_PATHS = ["/api/catalog", "/api/announcements"] as const;
+
+export function serializeServerCache(cache: ReturnType<typeof createQueryCache>): string {
+  // Emits a version-1, HTML-script-safe JSON envelope containing only fulfilled
+  // anonymous public GET entries whose paths match PUBLIC_PATHS.
+  return dehydrate(cache, PUBLIC_PATHS);
+}
+
+export function mountBrowserApp(payload: string) {
+  const cache = createQueryCache();
+  // Atomically rejects unknown versions, extra fields, disallowed or duplicate paths,
+  // prototype keys, and credential-named fields before writing, without overwriting
+  // active cache entries.
+  hydrate(cache, payload, PUBLIC_PATHS);
+
+  return (
+    <ClientProvider config={{ baseURL: "/" }} cache={cache}>
+      {/* App tree */}
+    </ClientProvider>
+  );
+}
+```
+
+Transfer and invalidation boundaries:
+
+- **Anonymous public `GET` allowlist only**: `dehydrate` exports only fulfilled `GET` entries with no input payload, custom `headers`, or `requireBearer: true`. Parameterized, authenticated, private-header, pending, and failed entries remain excluded from transfer.
+- **Provider isolation and invalidation filters**: `ClientProvider` resets its owned cache whenever client identity changes, and all providers (`ClientProvider`, `provideClient`, `setClient`, `provideVertebra` / `provideQueryCache`) clear owned caches and close owned `HttpClient` instances on teardown (`useEffect`, `onScopeDispose`, `onDestroy`, or `DestroyRef.onDestroy`). `QueryCache.invalidate(filter?)` accepts a key prefix (`"GET:/api/items"`), a path prefix (`"/api/items"`), a `*` glob (`"/api/items/*"`), or a predicate `(key) => boolean`.
+- **Adapter mutation and tracking notes**: React `useMutation` accepts `invalidatePattern?: QueryFilter | false`, while Vue (`useMutation`), Svelte (`createMutation`), and Angular (`injectMutation`) leave invalidation explicit via `useQueryCache().invalidate(...)`, `getQueryCache().invalidate(...)`, or `injectQueryCache().invalidate(...)` in `onSuccess`. In Svelte, `createQuery` function `input` or `enabled` callbacks without a `Readable` store do not auto-track reactive updates; pass a `Readable` store or call `refresh()`. React `useQuery` omits `select`, `placeholderData`/`initialData`, polling, focus/reconnect refetch, and stale-while-revalidate.
+
+Each adapter also provides lifecycle-managed realtime bindings that return a `RealtimeDisposer`, accept an optional `AbortSignal`, act as SSR no-ops when `window` or `document` is undefined, and leave underlying socket connection lifecycle to the caller:
+
+| Adapter | Query Cache & Provider | Realtime Helpers | Automatic Cleanup Hook |
+| --- | --- | --- | --- |
+| `@vertebra/client/react` | `ClientProvider`, `useQueryCache`, `useInvalidateQueries` | `useSubscription`, `useSse`, `useLiveState`, `useACP` | `useEffect` unmount cleanup |
+| `@vertebra/client/vue` | `provideClient(config, cache?)`, `useQueryCache` | `useSubscription`, `useSse`, `useLiveState`, `useACP` | `onScopeDispose` |
+| `@vertebra/client/svelte` | `setClient(config, cache?)`, `getQueryCache` | `createSubscription`, `createSse`, `createLiveState`, `createACP` | `onDestroy` (or manual `destroy()` / disposer outside component init) |
+| `@vertebra/client/angular` | `provideVertebra`, `provideQueryCache`, `injectQueryCache` | `injectSubscription`, `injectSse`, `injectLiveState`, `injectACP` | `DestroyRef.onDestroy` |
+
+See the [`@vertebra/client` API Reference](../reference/typescript-client.md#frontend-framework-adapters) for full adapter exports.
+
 ## HTMX & Vite Helpers
 
 Register `HTMXPlugin` to inject `TypeDependency[HTMXRequest]` and return

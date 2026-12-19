@@ -12,6 +12,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:executor
+    at: "2026-12-19T17:35:03Z"
+    commit: "309c17a5"
   - by: agent:flow-executor
     at: "2026-12-13T15:59:32Z"
     commit: b8b0ffe3
@@ -109,15 +112,24 @@ sources:
   - id: src-live-index-ts
     resource: repo:src/ts/vertebra-client/src/live/index.ts
     title: "LiveState client, offline queue, and sync ordering"
+  - id: src-internal-query-cache-ts
+    resource: repo:src/ts/vertebra-client/src/internal/query_cache.ts::QueryCache
+    title: "Shared scoped QueryCache with private key isolation and prefix/glob/predicate invalidation"
+  - id: src-internal-query-transfer-ts
+    resource: repo:src/ts/vertebra-client/src/internal/query_transfer.ts::dehydrate
+    title: "Allowlisted public GET query transfer dehydrate and hydrate helpers"
+  - id: src-internal-realtime-binding-ts
+    resource: repo:src/ts/vertebra-client/src/internal/realtime_binding.ts::bindRealtime
+    title: "Browser-guarded realtime binding lifecycle helpers shared across framework adapters"
 ---
 
 # Client SDK Root Exports, Subpaths & Build Entries
 
 <!-- truth: start -->
-- `@vertebra/client` is an ESM-only package (`"type": "module"`, `"sideEffects": false`, zero runtime `dependencies`) shipped in the `vertebra-core` Python wheel under `src/py/vertebra/server/_js/bundle/`.
-- `src/index.ts` re-exports `HttpClient`, `SseClient`, `WebSocketClient`, `SessionStore`, `LiveStateClient`, `HotReloadClient`, `RouteDefinition`/`RouteRegistry`/`routeUrl`/`wsUrl`, `registerWebMCPTools`, `ArrowStreamClient`, `WASMClient`, `TraceContext`, `ApexRegion`, and `MCPClient`/`A2AClient`.
+- `@vertebra/client` is an ESM-only package (`"type": "module"`, `"sideEffects": false`, zero runtime `dependencies`, `19` exports: `.` plus `18` subpaths) shipped in the `vertebra-core` Python wheel under `src/py/vertebra/server/_js/bundle/`.
+- `src/index.ts` re-exports `HttpClient`, `SseClient`, `WebSocketClient`, `SessionStore`/`createSessionStore`, `LiveStateClient`, `HotReloadClient`, `RouteDefinition`/`RouteRegistry`/`createRoutes`/`routeUrl`/`wsUrl`, `registerWebMCPTools`, `ArrowStreamClient`, `WASMClient`, `TraceContext`, `ApexRegion`/`ApexConflictError`, `MCPClient`/`A2AClient`/`A2AClientError`, and `ACPClient`.
 - Subpath exports (`./csrf`, `./react`, `./vue`, `./svelte`, `./angular`, `./htmx`, `./vite`, `./store`, `./hmr`, `./live`, `./apex`, `./telemetry`, `./wasm`, `./arrow`, `./router`, `./webmcp`, `./agent`, and `./acp`) stay in lockstep across `package.json` `exports` and `tsup.config.ts` `entry`.
-- Peer framework imports (`react`, `vue`, `svelte`, `@angular/core`, `vite`) are declared in `peerDependencies` with `peerDependenciesMeta` `optional: true`, live strictly in their subpath modules, and are marked `external` in `tsup.config.ts`.
+- Peer framework imports (`react`, `vue`, `svelte`, `@angular/core`, `vite`) are declared in `peerDependencies` with `peerDependenciesMeta` `optional: true`, live strictly in their subpath modules, and are marked `external` in `tsup.config.ts`. All four UI framework adapters (`./react`, `./vue`, `./svelte`, `./angular`) share scoped `QueryCache` (`createQueryCache()`, no global singleton), allowlisted `dehydrate`/`hydrate`, and browser-guarded realtime lifecycle bindings [^src-internal-query-cache-ts] [^src-internal-query-transfer-ts] [^src-internal-realtime-binding-ts].
 - Type safety enforces `strict`, `noUncheckedIndexedAccess`, `noUnusedLocals`, `noUnusedParameters`, `noImplicitOverride`, `noFallthroughCasesInSwitch`, and `noImplicitReturns` in `tsconfig.json` / `tsconfig.test.json` and Biome `noExplicitAny`, `noExcessiveCognitiveComplexity <= 25`, `noEmptyBlockStatements`, and `noConsole` (allowing `warn`/`error`), while route types and `fnv1aStateId` / `fnv1aFieldId` stay synchronized with `src/py/vertebra/build/codegen/` and `LiveState`.
 - `tsup` sets `minify: true` and `sourcemap: false`. The wheel contains ESM and declarations without source maps. `src/index.ts` retains all 18 root export groups [^client-build][^client-root].
 <!-- truth: end -->
@@ -129,22 +141,22 @@ sources:
 The root entry re-exports the core client and every feature module. Framework adapters are subpath-only.
 
 ```typescript
-export { A2AClient, type A2AClientOptions, AgentStreamClient, type AgentStreamClientOptions, encodeMcpHeaderValue, MCP_PROTOCOL_VERSION, MCPClient, type MCPClientOptions, type WorkflowLiveStatePayload, WorkflowLiveSubscriber } from "./agent/index";
-export { type ApexGlobalNamespace, type ApexItemHandle, type ApexOfflineMutationEntry, type ApexOfflineOperation, ApexOfflineOutbox, ApexRegion, type ApexRegionBridgeOptions, type IslandDescriptor } from "./apex/index";
-export { ARROW_CONTINUATION_MARKER, ARROW_FILE_MAGIC, ARROW_STREAM_MIME, ArrowStreamClient, type ArrowStreamOptions } from "./arrow";
+export { A2AClient, A2AClientError, type A2AClientOptions, AgentStreamClient, type AgentStreamClientOptions, encodeMcpHeaderValue, MCP_PROTOCOL_VERSION, MCPClient, type MCPClientOptions, type SseEventMeta, type WorkflowLiveStatePayload, WorkflowLiveSubscriber } from "./agent/index";
+export { ApexConflictError, type ApexGlobalNamespace, type ApexItemHandle, type ApexOfflineMutationEntry, type ApexOfflineOperation, ApexOfflineOutbox, ApexRegion, type ApexRegionBridgeOptions, type IslandDescriptor } from "./apex/index";
+export { ARROW_CONTINUATION_MARKER, ARROW_FILE_MAGIC, ARROW_FILE_MIME, ARROW_STREAM_MIME, ArrowStreamClient, type ArrowStreamOptions } from "./arrow";
 export { HttpClient } from "./client/client";
 export * from "./client/errors";
 export { computeBackoffDelay } from "./client/retry";
-export type { ClientConfig, RetryConfig, RouteResponse } from "./client/types";
+export type { ClientCallOptions, ClientConfig, RetryConfig, RouteResponse } from "./client/types";
 export { HotReloadClient, initHotReload, type ServerMessage } from "./hmr/index";
 export { fnv1aFieldId, fnv1aStateId, HybridLogicalClock, LiveStateClient, type LiveStateListener, OfflineDeltaQueue, type StateDeltaMessage, StateOpcode, type StateOpcodeValue } from "./live/index";
-export { interpolateRoutePath, type RouteDefinition, type RouteRegistry, type RouteUrlOptions, routeUrl, wsUrl } from "./router";
+export { createRoutes, interpolateRoutePath, type RouteDefinition, type RouteQueryValue, type RouteRegistry, type RouteUrlOptions, routeUrl, wsUrl } from "./router";
 export { SseClient, type SseClientOptions, type SseEventHandler, type SseMessageMeta } from "./sse";
-export { SessionStore, store } from "./store/index";
+export { createSessionStore, SessionStore, store } from "./store/index";
 export { TraceContext } from "./telemetry";
-export { WASM_MAGIC_BYTES, WASMClient, type WASMClientOptions } from "./wasm";
+export { WASM_MAGIC_BYTES, WASMClient, type WASMClientOptions, type WasmMemoryAbi } from "./wasm";
 export { type BrowserModelContext, type BrowserModelContextTool, type RegisterWebMCPOptions, registerWebMCPTools, type WebMCPManifest, type WebMCPRegistrationHandle, type WebMCPToolDescriptor } from "./webmcp";
-export { type PubSubWireFrame, WebSocketClient, type WebSocketClientOptions } from "./websocket";
+export { type PubSubWireFrame, WebSocketClient, type WebSocketClientOptions, type WebSocketSubscribeOptions } from "./websocket";
 ```
 
 `SseClient`, `WebSocketClient`, `HotReloadClient`, `initHotReload`, `routeUrl`, `wsUrl`, and `registerWebMCPTools` are exported from the root entry. The root entry also re-exports `ACPClient`, `ACPClientError`, and the ACP constants and types from `./acp` [^src-acp-ts], the A2UI helpers (`A2UISurfaceStore`, `projectA2UISurface`, `renderA2UISurfaceToHtml`, `A2UI_*` constants) from `./agent` [^src-agent-a2ui-ts], and `csrfFetch`, `createCsrfFetch`, `getCsrfToken`, and `isTrustedOrigin` from `./csrf` [^src-csrf-ts].
@@ -157,29 +169,29 @@ export { type PubSubWireFrame, WebSocketClient, type WebSocketClientOptions } fr
 | --- | --- | --- | --- |
 | `.` | `src/index.ts` | Everything above | yes |
 | `./csrf` | `src/csrf.ts` | `csrfFetch`, `createCsrfFetch`, `getCsrfToken`, `isTrustedOrigin`, `isSafeMethod`, `DEFAULT_CSRF_COOKIE_NAME` (`vtb_csrf`), `DEFAULT_CSRF_HEADER_NAME` (`x-csrf-token`) | yes |
-| `./react` | `src/react/index.tsx` | `ClientProvider`, `ClientContext`, `QueryCacheContext`, `useClient`, `useQueryCache`, `useQuery` (`staleTime: 0` epoch-stable via `QueryCache` + `useSyncExternalStore`), `useMutation`, `useInvalidateQueries`, `QueryCache`, `createQueryCache`, `hydrate`, `dehydrate`, `useSubscription`, `useSse`, `useLiveState`, `useACP` | yes (`src/react/index.tsx`) |
-| `./vue` | `src/vue/index.ts` | `provideClient`, `useClient`, `useQuery`, `useMutation` | yes |
-| `./svelte` | `src/svelte/index.ts` | `setClient`, `getClient`, `createQuery`/`createMutation` backed by `svelte/store` (`writable`, `derived`) without Svelte 5 runes | yes |
-| `./angular` | `src/angular/index.ts` | `@Injectable ClientService`, signal-based `injectQuery`/`injectMutation` | yes |
-| `./htmx` | `src/htmx/index.ts` | `initHtmx(config)` with `detail`/header guards and `hasFormEncoding` check before injecting `application/json` | yes |
-| `./vite` | `src/vite/index.ts` | `vitePlugin(options)` (also default export) fetching `/__vertebra/manifest.json` (`{ method, path }`, `{ method: "WS", path }`), `VitePluginOptions` | yes |
-| `./store` | `src/store/index.ts` | `SessionStore`, `store` | yes |
+| `./react` | `src/react/index.tsx` | `ClientProvider`, `ClientContext`, `QueryCacheContext`, `useClient`, `useQueryCache`, `useQuery` (`{ data, refresh }`, `staleTime: 0` epoch-stable via scoped `QueryCache` + `useSyncExternalStore`), `useMutation`, `useInvalidateQueries`, `QueryCache`, `createQueryCache`, `hydrate`, `dehydrate`, `useSubscription`, `useSse`, `useLiveState`, `useACP` | yes (`src/react/index.tsx`) |
+| `./vue` | `src/vue/index.ts` | `provideClient`, `useClient`, `useQueryCache`, `useQuery`, `useMutation`, `QueryCache`, `createQueryCache`, `hydrate`, `dehydrate`, `useSubscription`, `useSse`, `useLiveState`, `useACP` | yes |
+| `./svelte` | `src/svelte/index.ts` | `setClient`, `getClient`, `getQueryCache`, `createQuery`/`createMutation` backed by `svelte/store` (`writable`, `derived`) without Svelte 5 runes, `QueryCache`, `createQueryCache`, `hydrate`, `dehydrate`, `createSubscription`, `createSse`, `createLiveState`, `createACP` | yes |
+| `./angular` | `src/angular/index.ts` | `VERTEBRA_CLIENT`, `VERTEBRA_QUERY_CACHE`, `provideVertebra`, `provideQueryCache`, `@Injectable ClientService`, `injectQueryCache`, signal-based `injectQuery`/`injectMutation`, `QueryCache`, `createQueryCache`, `hydrate`, `dehydrate`, `injectSubscription`, `injectSse`, `injectLiveState`, `injectACP` | yes |
+| `./htmx` | `src/htmx/index.ts` | `initHtmx(config)`, `HtmxConfig` (standalone config with `baseURL`, `headers`, `csrf`, `trustedOrigins`, `onError`, `detail`/header guards, and `hasFormEncoding` check) | yes |
+| `./vite` | `src/vite/index.ts` | `vitePlugin(options)` (also default export), `generateManifestTypes`, `VitePluginOptions`, `ManifestRouteEntry`, `ManifestPayload` | yes |
+| `./store` | `src/store/index.ts` | `SessionStore`, `store`, `createSessionStore` | yes |
 | `./hmr` | `src/hmr/index.ts` | `HotReloadClient`, `initHotReload`, `ServerMessage` | yes |
 | `./live` | `src/live/index.ts` | `LiveStateClient`, `HybridLogicalClock`, `OfflineDeltaQueue`, `StateOpcode`, `fnv1aStateId`, `fnv1aFieldId` | yes |
-| `./apex` | `src/apex/index.ts` | `ApexRegion`, `ApexOfflineOutbox` | yes |
-| `./telemetry` | `src/telemetry.ts` | `TraceContext` | yes |
-| `./wasm` | `src/wasm.ts` | `WASMClient`, `WASM_MAGIC_BYTES` | yes |
-| `./arrow` | `src/arrow.ts` | `ArrowStreamClient`, `ARROW_*` constants | yes |
-| `./router` | `src/router.ts` | `RouteDefinition`, `RouteRegistry`, `routeUrl`, `wsUrl`, `interpolateRoutePath`, `RouteUrlOptions` | yes |
-| `./webmcp` | `src/webmcp.ts` | `registerWebMCPTools`, `WebMCPConfirmationHandler` (fail-closed `requiresConfirmation`), `WebMCPRegistrationHandle`, `WebMCPManifest`, `WebMCPToolDescriptor`, `RegisterWebMCPOptions` | yes |
-| `./agent` | `src/agent/index.ts` | `MCPClient`, `A2AClient`, `AgentStreamClient`, `WorkflowLiveSubscriber`, `parseMcpJsonRpcResponse`, and the A2UI v1.0 surface helpers (`A2UISurfaceStore`, `projectA2UISurface`, `renderA2UISurfaceToHtml`) | yes |
+| `./apex` | `src/apex/index.ts` | `ApexRegion`, `ApexOfflineOutbox`, `ApexConflictError` | yes |
+| `./telemetry` | `src/telemetry.ts` | `TraceContext` (`traceparent` and `tracestate`) | yes |
+| `./wasm` | `src/wasm.ts` | `WASMClient`, `WASM_MAGIC_BYTES`, `WasmMemoryAbi` | yes |
+| `./arrow` | `src/arrow.ts` | `ArrowStreamClient`, `ARROW_FILE_MAGIC` (6-byte `ARROW1`), `ARROW_CONTINUATION_MARKER`, `ARROW_STREAM_MIME`, `ARROW_FILE_MIME` | yes |
+| `./router` | `src/router.ts` | `RouteDefinition`, `RouteRegistry`, `RouteQueryValue`, `createRoutes`, `routeUrl`, `wsUrl`, `interpolateRoutePath`, `RouteUrlOptions` | yes |
+| `./webmcp` | `src/webmcp.ts` | `registerWebMCPTools`, `WebMCPConfirmationHandler`, `WebMCPConfirmationDeclinedError`, `WebMCPRegistrationHandle`, `WebMCPManifest`, `WebMCPToolDescriptor`, `RegisterWebMCPOptions` | yes |
+| `./agent` | `src/agent/index.ts` | `MCPClient`, `A2AClient`, `A2AClientError`, `AgentStreamClient`, `WorkflowLiveSubscriber`, `parseMcpJsonRpcResponse`, and A2UI v1.0 surface helpers (`A2UISurfaceStore`, `projectA2UISurface`, `renderA2UISurfaceToHtml`) | yes |
 | `./acp` | `src/acp.ts` | `ACPClient`, `ACPClientError`, `ACP_PROTOCOL_VERSION` (`1`), ACP error codes, and wire types | yes |
 
 `bun run build` runs `tsup` and then [`scripts/sync-bundle.mjs`](../../../../../src/ts/vertebra-client/scripts/sync-bundle.mjs)[^src-sync-bundle-mjs], which replaces `src/py/vertebra/server/_js/bundle/` (ignored by Git) with the full `dist/` directory for `DevMiddleware` and `ImportMapGenerator.sync_wheel_client`. tsup places shared declarations in hashed chunk files such as `index-<hash>.d.ts`, and `index.d.ts` re-exports from them. `load_client_subpaths` derives `_CLIENT_SUBPATHS` dynamically from `src/ts/vertebra-client/package.json` `exports` so subpath additions never drift. When `src/py/vertebra/server/_js/bundle/` is absent in source checkouts (such as `make py-test` running before `make ts-build`), `DevMiddleware` and `ImportMapGenerator.sync_wheel_client` fall back to `src/ts/vertebra-client/dist/` or `src/ts/vertebra-client/src/`.
 
 `src/acp.ts` and `src/agent/a2ui.ts` expose implementations from `src/acp/` and `src/agent/a2ui/`. Protocol clients share `src/internal/abort.ts` and `src/agent/json.ts`. The root barrel exports `computeBackoffDelay` directly from `client/retry` [^client-root][^abort-helper][^agent-json].
 
-Angular applies `Injectable(...)(ClientService)`. Vue uses `shallowRef`, React preserves hook identities and Svelte uses `derived` with an identity check in `selectField`. It queues changes to loading, data and error together so combined subscribers observe one completion. `SessionStore` reads `localStorage` lazily on access to persisted keys [^lazy-store].
+Angular applies `Injectable(...)(ClientService)` and scopes its default `QueryCache` per `EnvironmentInjector`. Vue uses `shallowRef`, React resets owned caches on client identity changes and preserves hook identities, and Svelte uses `derived` with an identity check in `selectField`, queuing loading, data, and error changes together so combined subscribers observe one completion. `SessionStore` reads `localStorage` lazily on access to `user:` keys without caching misses, and `createSessionStore()` constructs request-isolated SSR instances [^lazy-store].
 
 ## Rules
 
@@ -194,14 +206,14 @@ Provenance sources: [^src-biome-json], [^src-src-index-ts], [^src-src-router-ts]
 
 ## Fetch and socket credentials
 
-`HttpClient` validates the API origin before sending Authorization and avoids redirects. Rejected bearer credentials key refresh coalescing. GET and HEAD can replay after refresh or transient failures. Mutations opt in to each replay policy separately. `LiveStateClient.connectTransport` obtains a new single-use ticket per browser connection attempt. An injected native connector can send an actual bearer header. [Example](../../../../../docs/usage/queues-and-realtime.md#authenticated-livestate-for-a-native-webview)
+`HttpClient` validates the API origin before sending Authorization, defaults `redirect: "manual"`, and supports optional `csrf` injection on non-`requireBearer` calls. Rejected bearer credentials key refresh coalescing. Retries run only on replayable bodies for `GET`/`HEAD`, non-blank `Idempotency-Key`, or explicit `retry: true`, while `retry: false` disables both retries and 401 replay. `LiveStateClient.connectTransport` obtains a new single-use ticket per browser connection attempt. An injected native connector can send an actual bearer header. [Example](../../../../../docs/usage/queues-and-realtime.md#authenticated-livestate-for-a-native-webview)
 
 ## Reconnect, sync ordering, and event streams
 
 - **Reconnect rule**: `WebSocketClient`, `SseClient`, and `HotReloadClient` share [`ReconnectScheduler`](../../../../../src/ts/vertebra-client/src/internal/reconnect.ts)[^src-internal-reconnect-ts]. `schedule` waits `computeBackoffDelay`, which caps the exponential delay at `maxDelayMs` and then applies equal jitter, so the delay lies in `[capped / 2, capped]`. Transports call `opened()` and `closed()`. Attempts return to zero only after a connection stays open for `stableConnectionMs` (default 5000 ms; `0` resets on open). A server that accepts and then closes each connection inside that period exhausts `maxReconnectAttempts`, and the client stops.
 - **Liveness**: `WebSocketClient` sends a JSON `ping` every `heartbeatIntervalMs` (20 s) and ends the attempt with code 4000 after `heartbeatTimeoutMs` (45 s) without an inbound frame. The timeout reconnects any client that was not manually closed. Binary mode runs the heartbeat only when `binaryHeartbeat` is set and sends that probe after an interval with no inbound frame. `LiveStateClient.connectTransport` sets `binaryHeartbeat` to a `SyncRequest`.
 - **Topic pruning**: `lastEventIds` holds entries for subscribed topics only. The last unsubscribe for a topic deletes its entry.
-- **Sync ordering**: on connect [`LiveStateClient`](../../../../../src/ts/vertebra-client/src/live/index.ts)[^src-live-index-ts] flushes `OfflineDeltaQueue` and then sends `SyncRequest`. Each request pushes the packed HLC onto a first-in, first-out list of sync marks. A snapshot removes the oldest mark, keeps the local value of every field stamped after it, and sends one more `SyncRequest` when it kept a field. A disconnect clears the list, and a snapshot that finds no mark replaces state in full.
+- **Sync ordering**: on connect [`LiveStateClient`](../../../../../src/ts/vertebra-client/src/live/index.ts)[^src-live-index-ts] flushes `OfflineDeltaQueue` and then sends `SyncRequest`, recording a single pending `syncMark` packed HLC. A matching `SyncResponse` clears `syncMark`, keeps the local value of every field stamped after it, and sends one more `SyncRequest` when any local field was preserved. Unsolicited replacement snapshots without a pending `syncMark` are rejected via `onError`, and disconnect clears `syncMark`.
 - **Offline queue**: `OfflineDeltaQueue` holds one delta per field and at most `maxOfflineDeltas` entries (default 256, matching Python `LiveState._max_pending_deltas`). The newest timestamp wins per field, and a new field at capacity evicts the oldest entry.
 - **Event streams**: [`internal/sse_events.ts`](../../../../../src/ts/vertebra-client/src/internal/sse_events.ts)[^src-internal-sse-events-ts] exports `readSseEvents`, which serves `AgentStreamClient.streamChat` and the MCP and A2A JSON-RPC streams. It follows the WHATWG line and field rules, takes an `AbortSignal`, and releases the reader on every exit. Chat passes `flushAtEnd` so a final unterminated event is delivered; JSON-RPC streams discard it. An empty `data:` event reaches chat `onFrame` as `""`.
 - **Per-request work**: `MCPClient` filters reserved headers once and walks each tool schema once. `registerWebMCPTools` keeps one `MCPClient` per resolved endpoint, and `fetchImpl` receives the `Request`'s own signal, which follows the caller's signal. `HttpClient` parses its base URL once.
@@ -229,4 +241,7 @@ Provenance sources: [^src-biome-json], [^src-src-index-ts], [^src-src-router-ts]
 [^client-root]: `src/ts/vertebra-client/src/index.ts` — Public SDK entry point.
 [^abort-helper]: `src/ts/vertebra-client/src/internal/abort.ts` — Cancellation helpers.
 [^agent-json]: `src/ts/vertebra-client/src/agent/json.ts` — Shared JSON types and checks.
-[^lazy-store]: `src/ts/vertebra-client/src/store/index.ts` — Session persistence.
+[^lazy-store]: `src/ts/vertebra-client/src/store/index.ts` — Session persistence and `createSessionStore()`.
+[^src-internal-query-cache-ts]: `src/ts/vertebra-client/src/internal/query_cache.ts::QueryCache` — Shared scoped `QueryCache` with private key isolation and prefix/glob/predicate invalidation.
+[^src-internal-query-transfer-ts]: `src/ts/vertebra-client/src/internal/query_transfer.ts::dehydrate` — Allowlisted public `GET` query transfer `dehydrate` and `hydrate` helpers.
+[^src-internal-realtime-binding-ts]: `src/ts/vertebra-client/src/internal/realtime_binding.ts::bindRealtime` — Browser-guarded realtime binding lifecycle helpers shared across framework adapters.

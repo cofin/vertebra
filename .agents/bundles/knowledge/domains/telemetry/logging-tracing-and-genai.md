@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-19T17:35:00Z"
+    commit: "309c17a5"
   - by: agent:flow-executor
     at: "2026-11-28T22:42:42.598631+00:00"
     commit: 4c730da7
@@ -50,6 +53,9 @@ sources:
   - id: src-telemetry-logger-py
     resource: repo:src/py/vertebra/telemetry/logger.py
     title: "Python implementation module (src/py/vertebra/telemetry/logger.py)"
+  - id: src-telemetry-logging-setup-py
+    resource: repo:src/py/vertebra/telemetry/logging_setup.py
+    title: "Zero-dependency root logger setup and ANSI/structured/JSON formatters (src/py/vertebra/telemetry/logging_setup.py)"
   - id: src-telemetry-otel-py
     resource: repo:src/py/vertebra/telemetry/otel.py
     title: "Python implementation module (src/py/vertebra/telemetry/otel.py)"
@@ -67,10 +73,7 @@ sources:
     title: "Telemetry logger unit tests (src/py/tests/unit/telemetry/test_logger.py)"
   - id: src-tests-unit-telemetry-test-otel-py
     resource: repo:src/py/tests/unit/telemetry/test_otel.py
-    title: "Telemetry OTel unit tests (src/py/tests/unit/telemetry/test_otel.py)"
-  - id: src-tests-unit-telemetry-test-genai-py
-    resource: repo:src/py/tests/unit/telemetry/test_genai.py
-    title: "Telemetry GenAI unit tests (src/py/tests/unit/telemetry/test_genai.py)"
+    title: "Telemetry OTel, span ring, pool, event-loop, and GenAI unit tests (src/py/tests/unit/telemetry/test_otel.py)"
   - id: src-tests-unit-telemetry-test-db-propagation-py
     resource: repo:src/py/tests/unit/telemetry/test_db_propagation.py
     title: "Telemetry DB propagation unit tests (src/py/tests/unit/telemetry/test_db_propagation.py)"
@@ -83,12 +86,12 @@ sources:
 
 <!-- truth: start -->
 - `vertebra-core` provides batched JSONL logging (`AsyncLogCore`), W3C `traceparent` parsing and formatting (`W3cTraceContext`), and SQL literal sanitization (`sanitize_sql_statement`), exposed to Python through `vertebra._vertebra`.
-- `vertebra.telemetry` exposes `LogSink`, `LogHandler`, `TraceContext`, `SpanExporter`, `SqlTracePropagator` (`sqlcommenter`), `DbPoolRecorder`, `GenAiUsage`, and `GenAiRecorder`, consumed across `agent`, `db`, `embeddings`, `extensions`, `framework.queues`, and `server.lanes`.
+- `vertebra.telemetry` exposes `LogSink`, `LogHandler`, `TraceContext`, `SpanExporter`, `SqlTracePropagator` (`sqlcommenter`), `DbPoolRecorder`, `GenAiUsage`, and `GenAiRecorder`, plus zero-dependency root logger setup (`configure_logging`, `configure_logging_from_env`, `DevFormatter`, `StructuredFormatter`, `JsonFormatter`) in `vertebra.telemetry.logging_setup`, consumed across `agent`, `cli`, `db`, `embeddings`, `extensions`, `framework.queues`, `server.lanes`, and `supervisor`.
 - `SpanExporter`, `GenAiRecorder`, and `DbPoolRecorder` guard their ring/sample buffers with per-instance `threading.Lock` instances for free-threaded safety, and `telemetry/genai.py` places its tuple `__all__` directly after top-level imports.
 - `TelemetryPlugin` supports optional native OpenTelemetry `TracerProvider` and `MeterProvider` integration, invokes `on_open_span_evicted` outside `_open_spans_lock` prior to replacement insertion (setting `vertebra.span.evicted=True` on evicted SDK spans), and closes open spans and `http.server.active_requests` on direct-submit streaming responses via `_RequestSpanHook.on_direct_submit`.
 <!-- truth: end -->
 
-Telemetry spans `vertebra-core` and `vertebra-py` Rust FFI primitives, the Python [`vertebra.telemetry`](../../../../../src/py/vertebra/telemetry/__init__.py)[^src-telemetry-init-py] package, and the TypeScript `@vertebra/client/telemetry` subpath. In production Python code, `vertebra.telemetry` is consumed across `vertebra.agent` (`AgentTelemetryRecorder`, `AgentRuntime`, `AgentChatController`, `MCPStreamableHttpClient`, and `MCPToolBridge`), `vertebra.db` (`_common.py` and the BigQuery and Spanner adapters via `TraceContext` and `SqlTracePropagator`), `vertebra.embeddings` (`GenAiUsage`), `vertebra.extensions` (`broker/plugin.py` `DbPoolRecorder` and `apex/openapi.py` `inject_w3c_trace_context`), `vertebra.framework.queues` (`TraceContext` propagation), and `vertebra.server.lanes` (`SpanData`, `SpanExporter`, `TraceContext`), with unit coverage across [`test_logger.py`](../../../../../src/py/tests/unit/telemetry/test_logger.py)[^src-tests-unit-telemetry-test-logger-py], [`test_otel.py`](../../../../../src/py/tests/unit/telemetry/test_otel.py)[^src-tests-unit-telemetry-test-otel-py], [`test_genai.py`](../../../../../src/py/tests/unit/telemetry/test_genai.py)[^src-tests-unit-telemetry-test-genai-py], [`test_db_propagation.py`](../../../../../src/py/tests/unit/telemetry/test_db_propagation.py)[^src-tests-unit-telemetry-test-db-propagation-py], and [`test_plugin.py`](../../../../../src/py/tests/unit/telemetry/test_plugin.py)[^src-tests-unit-telemetry-test-plugin-py].
+Telemetry spans `vertebra-core` and `vertebra-py` Rust FFI primitives, the Python [`vertebra.telemetry`](../../../../../src/py/vertebra/telemetry/__init__.py)[^src-telemetry-init-py] package, and the TypeScript `@vertebra/client/telemetry` subpath. In production Python code, `vertebra.telemetry` is consumed across `vertebra.agent` (`AgentTelemetryRecorder`, `AgentRuntime`, `AgentChatController`, `MCPStreamableHttpClient`, and `MCPToolBridge`), `vertebra.cli` and `vertebra.supervisor` (`logging_setup.py`), `vertebra.db` (`_common.py` and the BigQuery and Spanner adapters via `TraceContext` and `SqlTracePropagator`), `vertebra.embeddings` (`GenAiUsage`), `vertebra.extensions` (`broker/plugin.py` `DbPoolRecorder` and `apex/openapi.py` `inject_w3c_trace_context`), `vertebra.framework.queues` (`TraceContext` propagation), and `vertebra.server.lanes` (`SpanData`, `SpanExporter`, `TraceContext`), with unit coverage across [`test_logger.py`](../../../../../src/py/tests/unit/telemetry/test_logger.py)[^src-tests-unit-telemetry-test-logger-py], [`test_otel.py`](../../../../../src/py/tests/unit/telemetry/test_otel.py)[^src-tests-unit-telemetry-test-otel-py] (covering trace context, span rings, DB pool, event-loop, and GenAI recorders), [`test_db_propagation.py`](../../../../../src/py/tests/unit/telemetry/test_db_propagation.py)[^src-tests-unit-telemetry-test-db-propagation-py], and [`test_plugin.py`](../../../../../src/py/tests/unit/telemetry/test_plugin.py)[^src-tests-unit-telemetry-test-plugin-py].
 
 ## 1. Rust Primitives (`vertebra-core`, `vertebra-py`)
 
@@ -101,14 +104,15 @@ Telemetry spans `vertebra-core` and `vertebra-py` Rust FFI primitives, the Pytho
 | `sanitize_sql_statement` | `telemetry.rs` | Collapses `IN (...)` to `IN (?)` with paren-depth tracking (`vertebra._vertebra.sanitize_sql`). |
 | `AccessLogger` / `AccessLogFormat` / `format_utc_clf_timestamp` | `vertebra-http/src/access_log.rs` | `AccessLogger::new` writes access records to `stderr`. `AccessLogFormat` covers `Common`, `Combined`, `Json`, `Custom`, and `Tty { color }`, a concise terminal line with optional ANSI styling. `format_utc_clf_timestamp` is the Common Log Format UTC timestamp helper. Environment resolution is in [Rust HTTP Ingress](../http/server-and-dispatch.md). |
 
-## 2. Python Logging (`logger.py`)
+## 2. Python Logging (`logger.py` & `logging_setup.py`)
 
 | Symbol | Responsibility |
 |---|---|
 | `LogOverflowPolicy` | `Literal["drop_oldest", "drop_newest", "block"]`. |
-| [`LoggingConfig`](../../../../../src/py/vertebra/telemetry/logger.py)[^src-telemetry-logger-py] | Frozen struct: `level`, `json_format`, `queue_capacity=8192`, `overflow_policy`, `access_log_enabled`, `access_log_format`, `log_format="auto"`. `from_pyproject(path)` reads `[tool.vertebra.logging]` and replaces unknown policies with `drop_oldest`. `log_format` comes from the `format` key; without it an explicit `json_format` selects `json` or `plain`, and otherwise the value stays `auto`. `extract_litestar_formatter` (static) rebuilds a callable formatter from a Litestar `LoggingConfig`: it uses `formatter`, then the `standard` entry of `formatters`, then a default format. |
+| [`LoggingConfig`](../../../../../src/py/vertebra/telemetry/logger.py)[^src-telemetry-logger-py] | Frozen struct: `level`, `json_format`, `queue_capacity=8192`, `overflow_policy`, `access_log_enabled`, `access_log_format`, `log_format="auto"` (`VALID_LOG_FORMATS = {"auto", "plain", "json", "pretty"}`). `from_pyproject(path)` reads `[tool.vertebra.logging]` and replaces unknown policies with `drop_oldest`. `log_format` comes from the `format` key; without it an explicit `json_format` selects `json` or `plain`, and otherwise the value stays `auto`. `extract_litestar_formatter` (static) rebuilds a callable formatter from a Litestar `LoggingConfig`: it uses `formatter`, then the `standard` entry of `formatters`, then a default format. |
 | `LogSink` | Non-blocking byte sink backed by [`vertebra._vertebra.LogSink`](../../../../../src/rs/vertebra-py/src/telemetry.rs)[^src-vertebra-py-src-telemetry-rs] (`AsyncLogCore`, off-GIL `emit`, Condvar-synchronized `flush` / `drain`, `enqueued_count`, `dropped_count`). `build_structlog_processor` returns a final structlog processor that adds `level`, `timestamp`, `trace_id`, `span_id` and encodes with `encode_json_bytes`. `build_structlog_sink` accepts `bytes`, `str`, or `dict`. |
 | `LogHandler` | `logging.Handler` that encodes `{timestamp, level, logger, message, trace_id?, span_id?, exception?, stack_info?}` with `encode_json_bytes` into a `LogSink`. `exception` carries the formatted traceback when the record has `exc_info`, and `stack_info` carries the formatted stack when the record has one. Trace ids come from record attributes, then `TraceContext.current()`. |
+| [`configure_logging` / `configure_logging_from_env`](../../../../../src/py/vertebra/telemetry/logging_setup.py)[^src-telemetry-logging-setup-py] | Zero-dependency root logger setup for CLI and worker processes (`DevFormatter` for ANSI `pretty` dev output with optional `tracebacks_show_locals`, `StructuredFormatter` for `plain` text, and `JsonFormatter` for `json` lines), reading `VERTEBRA_LOG_LEVEL`, `VERTEBRA_LOG_FORMAT`, `VERTEBRA_DEV`, and `VERTEBRA_TRACEBACKS_SHOW_LOCALS` while honoring `preserve_user_handlers`. |
 
 ## 3. Python Trace Context, Spans, Pool & GenAI Metrics (`otel.py`, `genai.py`)
 
@@ -144,13 +148,13 @@ Provenance sources: [^src-vertebra-http-src-access-log-rs].
 [^src-vertebra-http-src-access-log-rs]: `src/rs/vertebra-http/src/access_log.rs` — Rust implementation module (src/rs/vertebra-http/src/access_log.rs).
 [^src-telemetry-init-py]: `src/py/vertebra/telemetry/__init__.py` — Python implementation module (src/py/vertebra/telemetry/__init__.py).
 [^src-telemetry-logger-py]: `src/py/vertebra/telemetry/logger.py` — Python implementation module (src/py/vertebra/telemetry/logger.py).
+[^src-telemetry-logging-setup-py]: `src/py/vertebra/telemetry/logging_setup.py` — Zero-dependency root logger setup and ANSI/structured/JSON formatters.
 [^src-telemetry-otel-py]: `src/py/vertebra/telemetry/otel.py` — Python implementation module (src/py/vertebra/telemetry/otel.py).
 [^src-telemetry-genai-py]: `src/py/vertebra/telemetry/genai.py` — Python implementation module (src/py/vertebra/telemetry/genai.py).
 [^src-telemetry-db-propagation-py]: `src/py/vertebra/telemetry/db_propagation.py` — Python implementation module (src/py/vertebra/telemetry/db_propagation.py).
 [^src-src-telemetry-ts]: `src/ts/vertebra-client/src/telemetry.ts` — TypeScript client module (src/ts/vertebra-client/src/telemetry.ts).
 [^src-tests-unit-telemetry-test-logger-py]: `src/py/tests/unit/telemetry/test_logger.py` — Telemetry logger unit tests (src/py/tests/unit/telemetry/test_logger.py).
-[^src-tests-unit-telemetry-test-otel-py]: `src/py/tests/unit/telemetry/test_otel.py` — Telemetry OTel unit tests (src/py/tests/unit/telemetry/test_otel.py).
-[^src-tests-unit-telemetry-test-genai-py]: `src/py/tests/unit/telemetry/test_genai.py` — Telemetry GenAI unit tests (src/py/tests/unit/telemetry/test_genai.py).
+[^src-tests-unit-telemetry-test-otel-py]: `src/py/tests/unit/telemetry/test_otel.py` — Telemetry OTel, span ring, pool, event-loop, and GenAI unit tests.
 [^src-tests-unit-telemetry-test-db-propagation-py]: `src/py/tests/unit/telemetry/test_db_propagation.py` — Telemetry DB propagation unit tests (src/py/tests/unit/telemetry/test_db_propagation.py).
 [^src-tests-unit-telemetry-test-plugin-py]: `src/py/tests/unit/telemetry/test_plugin.py` — Telemetry plugin unit tests (src/py/tests/unit/telemetry/test_plugin.py).
 
