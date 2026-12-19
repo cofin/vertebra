@@ -39,11 +39,24 @@ export interface ApexOfflineMutationEntry {
   etag?: string;
 }
 
+export class ApexConflictError extends Error {
+  readonly mutationId: string;
+  readonly status: number;
+
+  constructor(mutationId: string, status: number, message = `APEX mutation conflict (${status}) for ${mutationId}`) {
+    super(message);
+    this.name = "ApexConflictError";
+    this.mutationId = mutationId;
+    this.status = status;
+  }
+}
+
 export class ApexOfflineOutbox {
   private readonly maxCapacity: number;
   private readonly queue: ApexOfflineMutationEntry[] = [];
   private logicalCounter = 0;
   private lastWallMs = 0n;
+  private flushChain: Promise<unknown> = Promise.resolve();
 
   constructor(maxCapacity = 512) {
     this.maxCapacity = Math.max(1, maxCapacity);
@@ -120,6 +133,35 @@ export class ApexOfflineOutbox {
 
   drain(): ApexOfflineMutationEntry[] {
     return this.queue.splice(0, this.queue.length);
+  }
+
+  flush(send: (entry: ApexOfflineMutationEntry) => Promise<number>): Promise<number> {
+    const run = async (): Promise<number> => {
+      const snapshot = this.queue.slice();
+      let accepted = 0;
+      for (const entry of snapshot) {
+        if (!this.queue.includes(entry)) {
+          continue;
+        }
+        const status = await send(entry);
+        if (status >= 200 && status < 300) {
+          const idx = this.queue.indexOf(entry);
+          if (idx >= 0) {
+            this.queue.splice(idx, 1);
+          }
+          accepted += 1;
+          continue;
+        }
+        if (status === 409 || status === 412) {
+          throw new ApexConflictError(entry.mutationId, status);
+        }
+        break;
+      }
+      return accepted;
+    };
+    const next = this.flushChain.then(run, run);
+    this.flushChain = next.catch(() => undefined);
+    return next;
   }
 }
 
@@ -271,6 +313,18 @@ export class ApexRegion {
     if (apexRef) {
       apexRef.item(itemName).setValue(value, undefined, suppressChangeEvent);
     }
+  }
+
+  enqueueRowMutation(
+    operation: Exclude<ApexOfflineOperation, "set_item">,
+    value: unknown,
+    options?: { mutationId?: string; etag?: string; nowMs?: number },
+  ): ApexOfflineMutationEntry {
+    return this.outbox.enqueueRowMutation(this.regionId, operation, value, options);
+  }
+
+  flush(send: (entry: ApexOfflineMutationEntry) => Promise<number>): Promise<number> {
+    return this.outbox.flush(send);
   }
 
   triggerRegionEvent(eventName: string, data: Record<string, unknown> = {}): boolean {

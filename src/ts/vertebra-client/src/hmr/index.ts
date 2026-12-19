@@ -22,60 +22,9 @@ const RECONNECT_BASE_MS = 1000;
 const RECONNECT_MAX_MS = 30_000;
 const PING_TIMEOUT_MS = 45_000;
 
-let overlayElement: HTMLDivElement | null = null;
-
-function showErrorOverlay(error: Error, filePath: string): void {
-  if (typeof document === "undefined") return;
-  hideErrorOverlay();
-
-  const overlay = document.createElement("div");
-  overlay.id = "__vertebra_error_overlay";
-  overlay.style.cssText = [
-    "position:fixed",
-    "inset:0",
-    "z-index:99999",
-    "background:rgba(0,0,0,0.85)",
-    "color:#ff5555",
-    "font-family:monospace",
-    "font-size:14px",
-    "padding:32px",
-    "overflow:auto",
-    "white-space:pre-wrap",
-  ].join(";");
-
-  const container = document.createElement("div");
-  container.style.cssText = "max-width:960px;margin:0 auto";
-
-  const title = document.createElement("h2");
-  title.style.cssText = "color:#ff7777;margin:0 0 16px";
-  title.textContent = "[HMR] Update failed";
-  container.appendChild(title);
-
-  const modInfo = document.createElement("p");
-  modInfo.style.cssText = "color:#aaa;margin:0 0 8px";
-  modInfo.textContent = `File: ${filePath}`;
-  container.appendChild(modInfo);
-
-  const pre = document.createElement("pre");
-  pre.style.cssText = "color:#ff5555;margin:0";
-  pre.textContent = `${error.message}\n\n${error.stack ?? ""}`;
-  container.appendChild(pre);
-
-  const hint = document.createElement("p");
-  hint.style.cssText = "color:#666;margin:16px 0 0;font-size:12px";
-  hint.textContent = "Click to dismiss";
-  container.appendChild(hint);
-
-  overlay.appendChild(container);
-  overlay.addEventListener("click", () => hideErrorOverlay());
-  document.body.appendChild(overlay);
-  overlayElement = overlay;
-}
-
-function hideErrorOverlay(): void {
-  if (overlayElement) {
-    overlayElement.remove();
-    overlayElement = null;
+function clearErrorOverlay(): void {
+  if (typeof document !== "undefined" && typeof document.getElementById === "function") {
+    document.getElementById("__vertebra_error_overlay")?.remove();
   }
 }
 
@@ -91,6 +40,7 @@ class HotReloadClient {
   private ws: WebSocket | null = null;
   private readonly reconnect = new ReconnectScheduler(RECONNECT_MAX_ATTEMPTS, RECONNECT_BASE_MS, RECONNECT_MAX_MS);
   private pingTimer: ReturnType<typeof setTimeout> | null = null;
+  private destroyed = false;
 
   private readonly hmrPath: string;
   private readonly debug: boolean;
@@ -108,21 +58,35 @@ class HotReloadClient {
 
   /** Whether the WebSocket is currently connected. */
   isConnected(): boolean {
-    return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+    return !this.destroyed && this.ws !== null && this.ws.readyState === WebSocket.OPEN;
   }
 
   /** Open the WebSocket connection. */
   connect(): void {
-    if (this.ws || typeof window === "undefined") return;
+    if (this.destroyed || this.ws || typeof window === "undefined") return;
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const url = `${protocol}//${window.location.host}${this.hmrPath}`;
 
     try {
-      this.ws = new WebSocket(url);
-      this.ws.onopen = this.onOpen.bind(this);
-      this.ws.onmessage = this.onMessage.bind(this);
-      this.ws.onclose = this.onClose.bind(this);
+      const socket = new WebSocket(url);
+      this.ws = socket;
+      socket.onopen = () => {
+        if (this.destroyed || this.ws !== socket) return;
+        this.onOpen();
+      };
+      socket.onmessage = (event) => {
+        if (this.destroyed || this.ws !== socket) return;
+        this.onMessage(event);
+      };
+      socket.onerror = () => {
+        if (this.destroyed || this.ws !== socket) return;
+        this.handleSocketClose(socket, 1006);
+      };
+      socket.onclose = (event) => {
+        if (this.destroyed || this.ws !== socket) return;
+        this.handleSocketClose(socket, event.code);
+      };
     } catch {
       this.scheduleReconnect();
     }
@@ -130,6 +94,8 @@ class HotReloadClient {
 
   /** Close the WebSocket connection and stop reconnection. */
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
     this.reconnect.cancel();
     this.disconnect();
     if (typeof window !== "undefined" && window.__vertebra_hmr === this) {
@@ -137,18 +103,46 @@ class HotReloadClient {
     }
   }
 
+  private detachSocket(socket: WebSocket): void {
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onerror = null;
+    socket.onclose = null;
+  }
+
   private disconnect(): void {
     this.clearPingTimer();
-    if (!this.ws) return;
-    this.ws.onopen = null;
-    this.ws.onmessage = null;
-    this.ws.onclose = null;
-    this.ws.close();
+    const socket = this.ws;
+    if (!socket) return;
     this.ws = null;
+    this.detachSocket(socket);
+    try {
+      socket.close();
+    } catch {
+      // Socket already closed.
+    }
+  }
+
+  private handleSocketClose(socket: WebSocket, code: number): void {
+    this.ws = null;
+    this.detachSocket(socket);
+    if (socket.readyState !== WebSocket.CLOSED && socket.readyState !== WebSocket.CLOSING) {
+      try {
+        socket.close();
+      } catch {
+        // Socket already closed.
+      }
+    }
+    this.reconnect.closed();
+    this.clearPingTimer();
+    if (!this.destroyed && code !== 1000) {
+      this.scheduleReconnect();
+    }
   }
 
   private onOpen(): void {
     this.log("[vertebra] HMR connected");
+    clearErrorOverlay();
     this.reconnect.opened();
     this.resetPingTimer();
   }
@@ -172,6 +166,7 @@ class HotReloadClient {
 
     switch (kind) {
       case "connected":
+        clearErrorOverlay();
         this.log("[vertebra] HMR server ready");
         break;
 
@@ -190,12 +185,14 @@ class HotReloadClient {
 
       case "css-update":
         if (typeof msg.path === "string") {
+          clearErrorOverlay();
           this.hotSwapCss(msg.path);
         }
         break;
 
       case "full-reload":
         this.log(`[vertebra] full reload: ${String(msg.reason ?? msg.path ?? "")}`);
+        clearErrorOverlay();
         window.location.reload();
         break;
 
@@ -214,51 +211,69 @@ class HotReloadClient {
     }
   }
 
-  private onClose(event: CloseEvent): void {
-    this.ws = null;
-    this.reconnect.closed();
-    this.clearPingTimer();
-    if (event.code !== 1000) {
-      this.scheduleReconnect();
-    }
-  }
-
   private handleUpdate(updates: Array<{ path: string; timestamp: number }>): void {
     for (const { path } of updates) {
-      try {
-        if (path.toLowerCase().endsWith(".css")) {
-          this.hotSwapCss(path);
-        } else {
-          this.log(`[vertebra] file changed: ${path}`);
-          window.location.reload();
-          return;
-        }
-        hideErrorOverlay();
-      } catch (err) {
-        console.error(`[vertebra] HMR update failed for ${path}:`, err);
-        showErrorOverlay(err instanceof Error ? err : new Error(String(err)), path);
+      if (path.toLowerCase().endsWith(".css")) {
+        clearErrorOverlay();
+        this.hotSwapCss(path);
+      } else {
+        this.log(`[vertebra] file changed: ${path}`);
+        clearErrorOverlay();
+        window.location.reload();
+        return;
       }
     }
   }
 
   private hotSwapCss(path: string): void {
+    const baseHref = window.location.href || `${window.location.protocol}//${window.location.host}/`;
+    const pageOrigin = new URL(baseHref).origin;
+    let targetUrl: URL;
+    try {
+      targetUrl = new URL(path, baseHref);
+    } catch {
+      clearErrorOverlay();
+      window.location.reload();
+      return;
+    }
+    if (targetUrl.origin !== pageOrigin) {
+      clearErrorOverlay();
+      window.location.reload();
+      return;
+    }
+
     const links = document.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]');
+    const stamp = String(Date.now());
+    let matched = 0;
     for (const link of links) {
-      const href = link.getAttribute("href");
-      if (href && (link.href.includes(path) || href.includes(path))) {
-        const url = new URL(link.href);
-        url.searchParams.set("t", String(Date.now()));
-        link.href = url.toString();
-        this.log(`[vertebra] CSS hot-swapped: ${path}`);
-        return;
+      const rawHref = link.href || link.getAttribute("href");
+      if (!rawHref) continue;
+      let linkUrl: URL;
+      try {
+        linkUrl = new URL(rawHref, baseHref);
+      } catch {
+        continue;
+      }
+      if (linkUrl.origin === pageOrigin && linkUrl.pathname === targetUrl.pathname) {
+        linkUrl.searchParams.set("t", stamp);
+        link.href = linkUrl.toString();
+        matched += 1;
       }
     }
+
+    if (matched > 0) {
+      this.log(`[vertebra] CSS hot-swapped: ${path}`);
+      return;
+    }
+    clearErrorOverlay();
     window.location.reload();
   }
 
   private resetPingTimer(): void {
     this.clearPingTimer();
+    if (this.destroyed) return;
     this.pingTimer = setTimeout(() => {
+      if (this.destroyed) return;
       this.log("[vertebra] ping timeout, reconnecting");
       this.disconnect();
       this.scheduleReconnect();
@@ -273,6 +288,7 @@ class HotReloadClient {
   }
 
   private scheduleReconnect(): void {
+    if (this.destroyed) return;
     if (!this.reconnect.schedule(() => this.connect())) {
       console.error("[vertebra] HMR max reconnect attempts reached");
     }

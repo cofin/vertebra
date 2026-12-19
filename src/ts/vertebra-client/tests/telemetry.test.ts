@@ -23,4 +23,47 @@ describe("W3C Trace Context client propagation", () => {
     expect(child?.traceId).toBe("4bf92f3577b34da6a3ce929d0e0e4736");
     expect(child?.spanId).not.toBe("00f067aa0ba902b7");
   });
+
+  it("rejects invalid traceparent headers, accepts valid future versions, replaces mixed-case headers, and propagates tracestate (t25)", () => {
+    for (const invalid of [
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+      "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+      "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+      "00-4bf92f3577b34da6a3ce929d0e0e473z-00f067aa0ba902b7-01",
+      "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-",
+    ]) {
+      expect(TraceContext.parse(invalid)).toBeNull();
+    }
+
+    const future = TraceContext.parse(
+      "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-ext1",
+      "rojo=00f067aa0ba902b7",
+    );
+    expect(future).not.toBeNull();
+    expect(future?.version).toBe("01");
+    expect(future?.traceFlags).toBe(3);
+
+    const inputHeaders = {
+      TraceParent: "00-11111111111111111111111111111111-2222222222222222-00",
+      TRACEPARENT: "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-00",
+      TraceState: "old=1",
+      "X-Keep": "yes",
+    };
+    const snapshot = { ...inputHeaders };
+    const injected = TraceContext.injectHeader(inputHeaders, future);
+
+    // Input untouched, single lowercase traceparent + tracestate
+    expect(inputHeaders).toEqual(snapshot);
+    expect(Object.keys(injected).filter((k) => k.toLowerCase() === "traceparent")).toEqual(["traceparent"]);
+    expect(Object.keys(injected).filter((k) => k.toLowerCase() === "tracestate")).toEqual(["tracestate"]);
+    expect(injected["X-Keep"]).toBe("yes");
+    expect(injected.tracestate).toBe("rojo=00f067aa0ba902b7");
+
+    const child = TraceContext.parse(injected.traceparent ?? "");
+    expect(child?.version).toBe("00");
+    expect(child?.traceId).toBe("4bf92f3577b34da6a3ce929d0e0e4736");
+    expect(child?.spanId).not.toBe("00f067aa0ba902b7");
+    expect(child?.traceFlags).toBe(3);
+  });
 });

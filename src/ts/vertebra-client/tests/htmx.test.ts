@@ -336,4 +336,68 @@ describe("HTMX adapter", () => {
     expect(customLowerCase["content-type"]).toBe("text/plain");
     expect(customLowerCase["Content-Type"]).toBeUndefined();
   });
+
+  it("preserves explicit headers case-insensitively, leaves FormData intact, and scopes teardown across installations (t27)", () => {
+    const doc = Object.assign(new EventTarget(), {
+      URL: "https://app.test/dashboard",
+      cookie: "vtb_csrf=csrf-tok",
+    });
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("location", { origin: "https://app.test", href: "https://app.test/dashboard" });
+
+    const disposeA = initHtmx({
+      baseURL: "https://api.test",
+      headers: { Authorization: "Bearer default-a", "X-App": "A" },
+    });
+    const disposeB = initHtmx({
+      headers: { "X-Second": "B" },
+    });
+
+    // Explicit lowercase authorization is preserved (not overwritten by Authorization)
+    const headers: Record<string, string> = { authorization: "Bearer explicit" };
+    const formData = new FormData();
+    formData.append("name", "ada");
+    doc.dispatchEvent(
+      new CustomEvent("htmx:configRequest", {
+        detail: { verb: "POST", path: "items", headers, parameters: formData },
+      }),
+    );
+    expect(headers.authorization).toBe("Bearer explicit");
+    expect(headers.Authorization).toBeUndefined();
+    expect(headers["X-App"]).toBe("A");
+    expect(headers["X-Second"]).toBe("B");
+    expect(headers["x-csrf-token"]).toBe("csrf-tok");
+    expect(headers["Content-Type"]).toBeUndefined();
+
+    // Scheme-relative path resolves against document URL and is rejected as foreign
+    const foreignHeaders: Record<string, string> = {};
+    doc.dispatchEvent(
+      new CustomEvent("htmx:configRequest", {
+        detail: { verb: "POST", path: "//evil.test/steal", headers: foreignHeaders },
+      }),
+    );
+    expect(foreignHeaders.Authorization).toBeUndefined();
+    expect(foreignHeaders["x-csrf-token"]).toBeUndefined();
+
+    // Disposing A twice never removes B
+    disposeA();
+    disposeA();
+    const afterA: Record<string, string> = {};
+    doc.dispatchEvent(
+      new CustomEvent("htmx:configRequest", {
+        detail: { verb: "GET", path: "/items", headers: afterA },
+      }),
+    );
+    expect(afterA["X-App"]).toBeUndefined();
+    expect(afterA["X-Second"]).toBe("B");
+
+    disposeB();
+    const afterB: Record<string, string> = {};
+    doc.dispatchEvent(
+      new CustomEvent("htmx:configRequest", {
+        detail: { verb: "GET", path: "/items", headers: afterB },
+      }),
+    );
+    expect(afterB["X-Second"]).toBeUndefined();
+  });
 });

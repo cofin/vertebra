@@ -1,15 +1,22 @@
-import type { ClientConfig } from "../client/types";
 import { type CsrfFetchOptions, DEFAULT_CSRF_HEADER_NAME, getCsrfToken, isSafeMethod, isTrustedOrigin } from "../csrf";
 
 /** Configuration options for {@link initHtmx}. */
-export interface HtmxConfig extends ClientConfig {
+export interface HtmxConfig {
+  /**
+   * Optional API base URL whose exact HTTP(S) origin is permitted to receive configured headers.
+   */
+  readonly baseURL?: string;
+  /**
+   * Default headers injected on trusted HTMX requests without overriding explicit headers.
+   */
+  readonly headers?: Record<string, string>;
   /**
    * Automatic CSRF header injection on unsafe HTMX requests targeting trusted origins.
    * Enabled by default; pass `false` to opt out or a {@link CsrfFetchOptions} object to customize.
    */
   readonly csrf?: boolean | CsrfFetchOptions;
   /**
-   * Additional exact HTTP(S) origins permitted to receive configured {@link ClientConfig.headers}.
+   * Additional exact HTTP(S) origins permitted to receive configured {@link HtmxConfig.headers}.
    */
   readonly trustedOrigins?: readonly string[];
   /**
@@ -61,12 +68,24 @@ function hasFormHeader(headers: Record<string, string>): boolean {
   );
 }
 
+function isFormDataBody(detail: Record<string, unknown>): boolean {
+  if (typeof FormData === "undefined") {
+    return false;
+  }
+  return detail.parameters instanceof FormData || detail.formData instanceof FormData;
+}
+
 function hasFormEncoding(
   detail: Record<string, unknown>,
   headers: Record<string, string>,
   target: EventTarget | null,
 ): boolean {
-  return hasFormHeader(headers) || isFormContentType(detail.encoding) || targetHasFormEncoding(detail.elt ?? target);
+  return (
+    isFormDataBody(detail) ||
+    hasFormHeader(headers) ||
+    isFormContentType(detail.encoding) ||
+    targetHasFormEncoding(detail.elt ?? target)
+  );
 }
 
 function hasHeaderCaseInsensitive(headers: Record<string, string>, headerName: string): boolean {
@@ -94,6 +113,42 @@ function resolveBaseUrlOrigin(baseURL: string | undefined): string | null {
   return null;
 }
 
+function resolveDocumentBase(doc: Document): { readonly href: string; readonly origin: string } | null {
+  const candidates = [
+    typeof doc.URL === "string" ? doc.URL : "",
+    typeof globalThis.location?.href === "string" ? globalThis.location.href : "",
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      const parsed = new URL(candidate);
+      if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.origin !== "null") {
+        return { href: parsed.href, origin: parsed.origin };
+      }
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return null;
+}
+
+function resolveRequestTarget(
+  rawPath: unknown,
+  docBase: { readonly href: string; readonly origin: string } | null,
+): string | null {
+  if (typeof rawPath !== "string" || rawPath.trim() === "") {
+    return null;
+  }
+  if (docBase !== null) {
+    try {
+      return new URL(rawPath, docBase.href).href;
+    } catch {
+      return null;
+    }
+  }
+  return rawPath;
+}
+
 function resolveHeaderTrustedOrigins(config: HtmxConfig): readonly string[] | undefined {
   const csrfOptions = typeof config.csrf === "object" && config.csrf !== null ? config.csrf : undefined;
   const origins: string[] = [];
@@ -112,18 +167,19 @@ function resolveHeaderTrustedOrigins(config: HtmxConfig): readonly string[] | un
 
 function applyHtmxCsrfHeader(
   config: HtmxConfig,
-  detail: Record<string, unknown>,
+  target: string | null,
+  currentOrigin: string | undefined,
   headers: Record<string, string>,
   verb: string,
 ): void {
-  if (config.csrf === false || verb === "") {
+  if (config.csrf === false || verb === "" || target === null) {
     return;
   }
   const csrfOptions: CsrfFetchOptions = typeof config.csrf === "object" && config.csrf !== null ? config.csrf : {};
   if (isSafeMethod(verb, csrfOptions.safeMethods)) {
     return;
   }
-  if (typeof detail.path !== "string" || !isTrustedOrigin(detail.path, csrfOptions.trustedOrigins)) {
+  if (!isTrustedOrigin(target, csrfOptions.trustedOrigins, csrfOptions.currentOrigin ?? currentOrigin)) {
     return;
   }
   const headerName = csrfOptions.headerName ?? DEFAULT_CSRF_HEADER_NAME;
@@ -152,6 +208,7 @@ export function initHtmx(config: HtmxConfig): () => void {
 
   const doc = document;
   const headerTrustedOrigins = resolveHeaderTrustedOrigins(config);
+  let disposed = false;
 
   const onConfigRequest = (event: Event): void => {
     if (!("detail" in event) || typeof event.detail !== "object" || event.detail === null) {
@@ -162,9 +219,15 @@ export function initHtmx(config: HtmxConfig): () => void {
       return;
     }
     const headers = detail.headers as Record<string, string>;
+    const docBase = resolveDocumentBase(doc);
+    const target = resolveRequestTarget(detail.path, docBase);
 
-    if (config.headers && typeof detail.path === "string" && isTrustedOrigin(detail.path, headerTrustedOrigins)) {
-      Object.assign(headers, config.headers);
+    if (config.headers && target !== null && isTrustedOrigin(target, headerTrustedOrigins, docBase?.origin)) {
+      for (const [key, value] of Object.entries(config.headers)) {
+        if (!hasHeaderCaseInsensitive(headers, key)) {
+          headers[key] = value;
+        }
+      }
     }
 
     const rawVerb =
@@ -178,7 +241,7 @@ export function initHtmx(config: HtmxConfig): () => void {
       headers["Content-Type"] = "application/json";
     }
 
-    applyHtmxCsrfHeader(config, detail, headers, verb);
+    applyHtmxCsrfHeader(config, target, docBase?.origin, headers, verb);
   };
 
   const onResponseError = (event: Event): void => {
@@ -194,6 +257,10 @@ export function initHtmx(config: HtmxConfig): () => void {
   doc.addEventListener("htmx:responseError", onResponseError);
 
   return () => {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
     doc.removeEventListener("htmx:configRequest", onConfigRequest);
     doc.removeEventListener("htmx:responseError", onResponseError);
   };

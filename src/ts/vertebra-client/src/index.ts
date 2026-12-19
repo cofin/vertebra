@@ -58,6 +58,7 @@ export {
 } from "./acp";
 export {
   A2AClient,
+  A2AClientError,
   type A2AClientOptions,
   A2UI_A2A_EXTENSION,
   A2UI_BASIC_CATALOG_ID,
@@ -131,11 +132,13 @@ export {
   resolveA2UIBinding,
   resolveA2UIPointer,
   type ServiceTier,
+  type SseEventMeta,
   type WorkflowLiveStatePayload,
   WorkflowLiveSubscriber,
   type WorkflowResumeResult,
 } from "./agent/index";
 export {
+  ApexConflictError,
   type ApexGlobalNamespace,
   type ApexItemHandle,
   type ApexOfflineMutationEntry,

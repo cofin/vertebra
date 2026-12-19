@@ -237,6 +237,7 @@ export interface MCPClientOptions {
   mode?: MCPMode;
   protocolVersion?: string;
   sessionId?: string;
+  credentials?: RequestCredentials;
   traceContext?: TraceContext;
   headers?: HeadersInit;
   clientInfo?: JsonObject | null;

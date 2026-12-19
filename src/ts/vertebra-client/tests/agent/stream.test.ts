@@ -6,6 +6,7 @@ import {
   isAgentStreamFrame,
   isGeminiLiveGoAwayEvent,
   isGeminiLiveSessionResumptionUpdateEvent,
+  type SseEventMeta,
 } from "../../src/agent/index";
 import { eventStreamResponse, utf8 } from "./helpers";
 
@@ -64,35 +65,11 @@ describe("AgentStreamClient", () => {
   });
 
   it.each([
-    {
-      label: "JSON detail",
-      body: JSON.stringify({ detail: "Invalid confirmation token" }),
-      status: 404,
-      expected: "404",
-      detail: "Invalid confirmation token",
-    },
-    {
-      label: "JSON message",
-      body: JSON.stringify({ message: "Turn rate limited" }),
-      status: 429,
-      expected: "429",
-      detail: "Turn rate limited",
-    },
-    {
-      label: "JSON error",
-      body: JSON.stringify({ error: "Upstream unavailable" }),
-      status: 502,
-      expected: "502",
-      detail: "Upstream unavailable",
-    },
-    {
-      label: "plain-text error body",
-      body: "Bad Gateway",
-      status: 502,
-      expected: "502",
-      detail: "Bad Gateway",
-    },
-  ])("rejects non-OK requestJson responses with $label", async (scenario) => {
+    { label: "JSON detail", body: JSON.stringify({ detail: "Invalid confirmation token" }), status: 404 },
+    { label: "JSON message", body: JSON.stringify({ message: "Turn rate limited" }), status: 429 },
+    { label: "JSON error", body: JSON.stringify({ error: "Upstream unavailable" }), status: 502 },
+    { label: "plain-text error body", body: "Bad Gateway", status: 502 },
+  ])("rejects non-OK requestJson responses with fixed status error for $label", async (scenario) => {
     const client = new AgentStreamClient({
       baseUrl: "https://agent.example.com",
       transport: async () =>
@@ -104,8 +81,7 @@ describe("AgentStreamClient", () => {
 
     const err = await client.runTurn({ message: "hi" }).catch((caught: unknown) => caught);
     expect(err).toBeInstanceOf(Error);
-    expect((err as Error).message).toContain(scenario.expected);
-    expect((err as Error).message).toContain(scenario.detail);
+    expect((err as Error).message).toBe(`Agent request failed: ${scenario.status}`);
   });
 
   it("forwards AbortSignal on runTurn, approveConfirmation, rejectConfirmation, and getSessionHistory", async () => {
@@ -128,8 +104,8 @@ describe("AgentStreamClient", () => {
     expect(signals.every((entry) => entry.aborted === false)).toBe(true);
 
     controller.abort(new Error("cancelled"));
-    await client.getSessionHistory("sess-2", { signal: controller.signal });
-    expect(signals[4]?.aborted).toBe(true);
+    await expect(client.getSessionHistory("sess-2", { signal: controller.signal })).rejects.toThrow("cancelled");
+    expect(signals).toHaveLength(4);
   });
 
   it("serializes camelCase AgentChatRequest and GenerationOptions to snake-case for streamChat and runTurn", async () => {
@@ -237,8 +213,10 @@ describe("AgentStreamClient", () => {
     ]);
 
     controller.abort(new Error("resume cancelled"));
-    await client.resumeWorkflow("run/1", "int_1", { approved: false }, { signal: controller.signal });
-    expect(requests[1]?.aborted).toBe(true);
+    await expect(
+      client.resumeWorkflow("run/1", "int_1", { approved: false }, { signal: controller.signal }),
+    ).rejects.toThrow("resume cancelled");
+    expect(requests).toHaveLength(1);
 
     const errorClient = new AgentStreamClient({
       baseUrl: "https://agent.example.com",
@@ -248,9 +226,7 @@ describe("AgentStreamClient", () => {
           headers: { "content-type": "application/json" },
         }),
     });
-    await expect(errorClient.resumeWorkflow("missing", "int_1", null)).rejects.toThrow(
-      "Agent request failed (404): Workflow run not found",
-    );
+    await expect(errorClient.resumeWorkflow("missing", "int_1", null)).rejects.toThrow("Agent request failed: 404");
   });
 
   it("validates and narrows all 12 AgentStreamFrame variants", async () => {
@@ -368,19 +344,83 @@ describe("AgentStreamClient.streamChat", () => {
     ["an unterminated final frame", [utf8('data: {"a":1}\n\ndata: {"done":true}')], [{ a: 1 }, { done: true }]],
     ["a held CR at end of stream", [utf8('data: {"a":1}\r\n\r')], [{ a: 1 }]],
     ["a leading byte order mark", [utf8('\ufeffdata: {"a":1}\n\n')], [{ a: 1 }]],
-    ["a payload that is not JSON", [utf8("data:hello\n\n")], ["hello"]],
   ])("delivers frames for %s", async (_name, chunks, expected) => {
     expect(await chatFrames(chunks)).toEqual(expected);
   });
 
-  it("resolves without frames when the response has no body", async () => {
+  it("rejects malformed non-JSON payloads and missing response bodies with fixed errors", async () => {
+    const malformedClient = new AgentStreamClient({
+      baseUrl: "https://agent.example.com",
+      transport: async () => eventStreamResponse([utf8("data:hello\n\n")]).response,
+    });
+    await expect(malformedClient.streamChat({ message: "hi" }, vi.fn())).rejects.toThrow("Invalid chat stream payload");
+
     const onFrame = vi.fn();
+    const emptyClient = new AgentStreamClient({
+      baseUrl: "https://agent.example.com",
+      transport: async () => new Response(null, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    });
+    await expect(emptyClient.streamChat({ message: "hi" }, onFrame)).rejects.toThrow(
+      "Chat stream response has no body",
+    );
+    expect(onFrame).not.toHaveBeenCalled();
+  });
+
+  it("delivers SSE event metadata, enforces headers/credentials/CSRF/manual redirects, and times out reads", async () => {
+    const received: Array<{ frame: unknown; meta: SseEventMeta & { event: string } }> = [];
+    const seenRequests: Request[] = [];
     const client = new AgentStreamClient({
       baseUrl: "https://agent.example.com",
-      transport: async () => new Response(null, { status: 200 }),
+      headers: { "x-custom": "yes", "content-type": "text/plain", accept: "text/plain" },
+      credentials: "include",
+      csrf: { token: "csrf-123", trustedOrigins: ["https://agent.example.com"] },
+      transport: async (req) => {
+        seenRequests.push(req);
+        return eventStreamResponse([
+          utf8('id: evt-1\nretry: 1500\nevent: token\ndata: {"n":1}\n\n'),
+          utf8('data: {"n":2}\n\n'),
+        ]).response;
+      },
     });
-    await client.streamChat({ message: "hi" }, onFrame);
-    expect(onFrame).not.toHaveBeenCalled();
+
+    await client.streamChat({ message: "hi" }, (frame, meta) => received.push({ frame, meta }));
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0]?.headers.get("content-type")).toBe("application/json");
+    expect(seenRequests[0]?.headers.get("accept")).toBe("text/event-stream");
+    expect(seenRequests[0]?.headers.get("x-custom")).toBe("yes");
+    expect(seenRequests[0]?.headers.get("x-csrf-token")).toBe("csrf-123");
+    expect(seenRequests[0]?.credentials).toBe("include");
+    expect(seenRequests[0]?.redirect).toBe("manual");
+    expect(received).toEqual([
+      { frame: { n: 1 }, meta: { id: "evt-1", retry: 1500, event: "token" } },
+      { frame: { n: 2 }, meta: { id: "evt-1", retry: 1500, event: "message" } },
+    ]);
+
+    vi.useFakeTimers();
+    try {
+      let dispatches = 0;
+      const { response, cancel } = eventStreamResponse([utf8('data: {"n":1}\n\n')], { open: true });
+      const timeoutClient = new AgentStreamClient({
+        baseUrl: "https://agent.example.com",
+        timeoutMs: 50,
+        transport: async () => {
+          dispatches += 1;
+          return response;
+        },
+      });
+      const frames: unknown[] = [];
+      const streamPromise = timeoutClient
+        .streamChat({ message: "slow" }, (f) => frames.push(f))
+        .catch((err: unknown) => err);
+      await vi.advanceTimersByTimeAsync(60);
+      const err = await streamPromise;
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toContain("timed out");
+      expect(cancel).toHaveBeenCalled();
+      expect(dispatches).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("releases the reader when onFrame throws", async () => {
@@ -439,8 +479,7 @@ describe("AgentStreamClient.streamChat", () => {
     );
     expect(outcome).toBe(reason);
     expect(onFrame).not.toHaveBeenCalled();
-    expect(cancel).toHaveBeenCalled();
-    expect(response.body?.locked).toBe(false);
+    expect(cancel).not.toHaveBeenCalled();
   });
 
   it("rejects with the abort reason and cancels the stream when aborted mid-stream", async () => {
