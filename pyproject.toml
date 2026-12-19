@@ -159,62 +159,62 @@ valkey = [
 [dependency-groups]
 # Fine-grained test subgroups composed into `test`
 test-core = [
-    "click>=8.1",
-    "pytest>=9.0",
-    "pytest-cov>=5.0",
-    "pytest-databases>=0.22.0",
-    "pytest-xdist>=3.6.1",
-    "pyyaml>=6.0",
+    "click",
+    "pytest",
+    "pytest-cov",
+    "pytest-databases",
+    "pytest-xdist",
+    "pyyaml",
 ]
 test-frameworks = [
-    "django>=6.0",
-    "fastapi>=0.115.0",
-    "flask>=3.0.0",
-    "flask-caching>=2.3.0",
-    "litestar>=2.23.0",
-    "python-multipart>=0.0.20",
-    "starlette>=0.40.0",
-    "uvicorn>=0.30",
+    "django",
+    "fastapi",
+    "flask",
+    "flask-caching",
+    "litestar",
+    "python-multipart",
+    "starlette",
+    "uvicorn",
 ]
 test-litestar-plugins = [
-    "httpx2>=2.16",
-    "litestar-asyncapi>=0.2.0",
-    "litestar-autowire>=0.2.0",
-    "litestar-email>=0.4.0",
-    "litestar-htmx>=0.5.0",
-    "litestar-mcp>=0.22.0",
-    "litestar-queues>=0.16.0",
-    "litestar-security>=0.10.0",
-    "litestar-vite>=0.35.0",
+    "httpx2",
+    "litestar-asyncapi",
+    "litestar-autowire",
+    "litestar-email",
+    "litestar-htmx",
+    "litestar-mcp",
+    "litestar-queues",
+    "litestar-security",
+    "litestar-vite",
 ]
 test-db = [
     "advanced-alchemy>=1.13.0b5",
-    "aiosqlite>=0.20",
-    "alembic>=1.18.0",
-    "sqlalchemy>=2.1.0",
-    "sqlspec>=0.76.2",
+    "aiosqlite",
+    "alembic",
+    "sqlalchemy",
+    "sqlspec",
 ]
 test-data = [
-    "attrs>=24.0.0",
-    "pandas>=2.2",
-    "pyarrow>=18.0.0",
-    "pydantic>=2.9.0",
+    "attrs",
+    "pandas",
+    "pyarrow",
+    "pydantic",
 ]
 test-protocols = [
-    "a2a-sdk[signing]>=1.3.1",
-    "cryptography>=42.0",
-    "grpcio>=1.60",
-    "grpcio-health-checking>=1.60",
-    "grpcio-reflection>=1.60",
-    "opentelemetry-sdk>=1.28.0",
-    "protobuf>=5.0",
-    "pyjwt[crypto]>=2.10.1",
-    "webauthn>=3.0.1",
-    "websockets>=15.0",
+    "a2a-sdk[signing]",
+    "cryptography",
+    "grpcio",
+    "grpcio-health-checking",
+    "grpcio-reflection",
+    "opentelemetry-sdk",
+    "protobuf",
+    "pyjwt[crypto]",
+    "webauthn",
+    "websockets",
 ]
 test-loops = [
-    "uvloop>=0.23.0; sys_platform != 'win32'",
-    "winloop>=0.8.1; sys_platform == 'win32'",
+    "uvloop; sys_platform != 'win32'",
+    "winloop; sys_platform == 'win32'",
 ]
 test = [
     { include-group = "test-core" },
@@ -228,42 +228,42 @@ test = [
 
 # Opt-in heavy / non-free-threaded packages (excluded from 3.14t/3.15t `test`)
 test-integrations = [
-    "botocore>=1.35",
-    "brotli>=1.1",
-    "datafusion>=40.0",
-    "fastembed>=0.6.0",
-    "numpy>=1.26",
-    "rloop>=0.5.0; sys_platform != 'win32'",
-    "uuid-utils>=0.9",
-    "wasmtime>=25.0",
-    "zstandard>=0.23",
-    "zuvloop>=0.0.17; python_version >= '3.14'",
+    "botocore",
+    "brotli",
+    "datafusion",
+    "fastembed",
+    "numpy",
+    "rloop; sys_platform != 'win32'",
+    "uuid-utils",
+    "wasmtime",
+    "zstandard",
+    "zuvloop; python_version >= '3.14'",
 ]
 polars = [
-    "polars>=1.0.0",
+    "polars",
 ]
 duckdb = [
-    "duckdb>=1.0",
+    "duckdb",
 ]
 
 # Tooling groups
 lint = [
-    "django-stubs>=6.1.2",
-    "mypy>=1.15",
-    "pyright>=1.1.414",
-    "ruff>=0.15",
+    "django-stubs",
+    "mypy",
+    "pyright",
+    "ruff",
 ]
 build = [
-    "bump-my-version>=0.31.1",
-    "maturin>=1.5,<2",
+    "bump-my-version",
+    "maturin",
 ]
 doc = [
-    "click>=8.1",
-    "mkdocstrings-python>=2.0.3",
+    "click",
+    "mkdocstrings-python",
     "msgspec>=0.23.0",
-    "pymdown-extensions>=10.16",
-    "ruff>=0.15",
-    "zensical>=0.0.71",
+    "pymdown-extensions",
+    "ruff",
+    "zensical",
 ]
 dev = [
     { include-group = "test" },
@@ -274,8 +274,8 @@ dev = [
 
 # Benchmark groups (composed via include-group)
 bench-servers = [
-    "granian>=1.6",
-    "uvicorn[standard]>=0.30",
+    "granian",
+    "uvicorn[standard]",
 ]
 bench = [
     { include-group = "duckdb" },
@@ -283,23 +283,23 @@ bench = [
     { include-group = "test-loops" },
 ]
 postgres-bench = [
-    "asyncpg>=0.30",
-    "psycopg[binary,pool]>=3.2",
+    "asyncpg",
+    "psycopg[binary,pool]",
 ]
 bench-db-comparators = [
     { include-group = "postgres-bench" },
-    "aiomysql>=0.2",
-    "aiosqlite>=0.20",
-    "oracledb>=2.5",
-    "pymssql>=2.3",
-    "pymysql>=1.1",
-    "redis[hiredis]>=5.2",
+    "aiomysql",
+    "aiosqlite",
+    "oracledb",
+    "pymssql",
+    "pymysql",
+    "redis[hiredis]",
 ]
 bench-storage-comparators = [
-    "aiobotocore>=2.15",
-    "azure-storage-blob>=12.23",
-    "boto3>=1.35",
-    "obstore>=0.5",
+    "aiobotocore",
+    "azure-storage-blob",
+    "boto3",
+    "obstore",
 ]
 bench-comparators = [
     { include-group = "bench-db-comparators" },
