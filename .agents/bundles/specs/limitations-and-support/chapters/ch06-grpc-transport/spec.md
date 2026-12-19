@@ -15,8 +15,8 @@ planning_degraded_reason: null
 kind: Spec
 plan_revision: 2
 plan_commit: "c6dca30"
-state_revision: 2
-last_reviewed_commit: null
+state_revision: 3
+last_reviewed_commit: "a004684f"
 created_at: 2026-12-19T02:06:31Z
 tags: [grpc, http, compatibility]
 sources:
