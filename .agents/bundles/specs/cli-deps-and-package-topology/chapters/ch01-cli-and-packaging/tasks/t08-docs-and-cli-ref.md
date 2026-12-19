@@ -63,4 +63,4 @@ gmake docs
 
 ## Acceptance Criteria
 
-- [ ] CLI reference and install guides match the new 2-dep `vertebra-server` topology and `gmake docs` exits 0.
+- [x] CLI reference and install guides match the new 2-dep `vertebra-server` topology and `gmake docs` exits 0.

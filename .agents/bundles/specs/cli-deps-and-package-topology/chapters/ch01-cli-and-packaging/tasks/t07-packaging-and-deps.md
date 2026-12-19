@@ -62,4 +62,4 @@ uv run --no-sync python tools/scripts/check_extras.py && uv run --no-sync python
 
 ## Acceptance Criteria
 
-- [ ] Core and server manifests, mirrored extras, and wheel verifiers pass with `vertebra-server` depending only on `msgspec` and `click`.
+- [x] Core and server manifests, mirrored extras, and wheel verifiers pass with `vertebra-server` depending only on `msgspec` and `click`.

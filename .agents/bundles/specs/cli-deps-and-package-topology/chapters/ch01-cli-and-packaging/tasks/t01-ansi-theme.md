@@ -60,4 +60,4 @@ uv run --no-sync pytest -q src/py/tests/unit/cli/test_cli_theme.py src/py/tests/
 
 ## Acceptance Criteria
 
-- [ ] Zero `rich` imports remain in `cli/theme.py`, `cli/banner/renderer.py`, or `cli/errors.py`.
+- [x] Zero `rich` imports remain in `cli/theme.py`, `cli/banner/renderer.py`, or `cli/errors.py`.

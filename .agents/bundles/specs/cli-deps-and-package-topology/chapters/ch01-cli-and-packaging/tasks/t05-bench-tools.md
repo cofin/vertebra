@@ -52,4 +52,4 @@ uv run --no-sync python -m tools.benchmarks --help && uv run --no-sync ruff chec
 
 ## Acceptance Criteria
 
-- [ ] Zero `rich` or `rich_click` imports remain under `tools/benchmarks/`.
+- [x] Zero `rich` or `rich_click` imports remain under `tools/benchmarks/`.

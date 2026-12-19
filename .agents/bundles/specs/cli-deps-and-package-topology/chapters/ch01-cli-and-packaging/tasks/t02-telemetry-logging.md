@@ -60,4 +60,4 @@ cargo check --manifest-path src/rs/Cargo.toml -p vertebra-http && uv run --no-sy
 
 ## Acceptance Criteria
 
-- [ ] Logging lives in `telemetry.logging_setup` with zero `rich` imports and `vertebra-http` compiles cleanly.
+- [x] Logging lives in `telemetry.logging_setup` with zero `rich` imports and `vertebra-http` compiles cleanly.

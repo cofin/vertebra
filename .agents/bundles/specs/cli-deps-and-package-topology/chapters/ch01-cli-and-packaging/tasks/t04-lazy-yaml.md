@@ -57,4 +57,4 @@ uv run --no-sync pytest -q src/py/tests/unit/testing/test_fixtures.py src/py/tes
 
 ## Acceptance Criteria
 
-- [ ] Zero eager runtime `import yaml` statements remain under `src/py/vertebra/`.
+- [x] Zero eager runtime `import yaml` statements remain under `src/py/vertebra/`.

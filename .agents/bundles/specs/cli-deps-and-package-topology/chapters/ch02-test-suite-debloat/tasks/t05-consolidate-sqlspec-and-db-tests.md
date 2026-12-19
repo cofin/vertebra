@@ -59,4 +59,4 @@ uv run --no-sync pytest -q src/py/tests/unit/extensions/sqlspec/adapters src/py/
 
 ## Acceptance Criteria
 
-- [ ] ~8,000-12,000 LOC cut across SQLSpec and DB/extension test suites with 100% pass rate.
+- [x] ~8,000-12,000 LOC cut across SQLSpec and DB/extension test suites with 100% pass rate.

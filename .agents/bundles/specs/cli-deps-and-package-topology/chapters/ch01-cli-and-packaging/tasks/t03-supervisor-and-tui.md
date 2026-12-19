@@ -65,4 +65,4 @@ uv run --no-sync pytest -q src/py/tests/unit/server/test_lazy_mounts.py src/py/t
 
 ## Acceptance Criteria
 
-- [ ] Frozen `cli/tui.py` deleted, worker boot never imports `click`, and `cli/workers.py` exits 78 on startup errors.
+- [x] Frozen `cli/tui.py` deleted, worker boot never imports `click`, and `cli/workers.py` exits 78 on startup errors.

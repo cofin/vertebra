@@ -64,4 +64,4 @@ uv run --no-sync pytest -q src/py/tests/unit/cli/
 
 ## Acceptance Criteria
 
-- [ ] All CLI unit tests pass with zero `rich` or `rich_click` imports anywhere in `src/py/vertebra/`.
+- [x] All CLI unit tests pass with zero `rich` or `rich_click` imports anywhere in `src/py/vertebra/`.

@@ -60,4 +60,4 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-postgres --test post
 
 ## Acceptance Criteria
 
-- [ ] ~5,000-6,000 LOC cut across Rust integration tests with all wire tests passing.
+- [x] ~5,000-6,000 LOC cut across Rust integration tests with all wire tests passing.

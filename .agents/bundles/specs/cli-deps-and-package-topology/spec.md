@@ -4,13 +4,13 @@ flow_id: cli-deps-and-package-topology
 title: "CLI dependencies, package topology, and test suite debloat"
 description: "Remove rich, rich-click, and pyyaml from vertebra-server, decouple worker boot from cli, fix vertebra-server packaging, and prune/consolidate polyglot test bloat."
 status: stable
-state: planned
+state: completed
 has_chapters: true
 chapters:
   - ch01-cli-and-packaging
   - ch02-test-suite-debloat
-current_chapter: ch01-cli-and-packaging
-current_task: t01
+current_chapter: null
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -18,7 +18,7 @@ parent_prd: null
 plan_revision: 1
 plan_commit: "c6dca30"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: "3c6ace58"
 created_at: 2026-12-19T05:00:00Z
 tags: [cli, packaging, dependencies, debloat, testing]
 sources:
@@ -53,7 +53,7 @@ Pruning doc/tool/benchmark/AST-structure/trivial-negative tests and consolidatin
 ## 2. Requirements, Concrete Contracts & Architecture
 
 - **R1 (Zero-dep CLI & Worker Boot)**: Replace `rich` and `rich-click` with a lightweight ANSI `Console`, aligned table helper, and plain Click; delete `cli/config.py` and the frozen Rich `cli/tui.py`; remove `"rich"` log format and `VERTEBRA_RICH_TRACEBACKS`; move logging to `telemetry/logging_setup.py` (updating `vertebra-http/src/main.rs:115`) and worker integration to `supervisor/integration.py`; exit with `EXIT_STARTUP_FAILURE` (78) in `cli/workers.py`.
-- **R2 (Optional PyYAML & Packaging Topology)**: Convert `testing/fixtures.py` to lazy `ensure_module("yaml", package="pyyaml")` (no `[yaml]` extra); mirror the 16 non-server companion extras onto `vertebra-server`; move `[project.scripts] vtb = "vertebra.cli:cli"` and `click>=8.1` onto `vertebra-server` (removing `[project.scripts] vtb` and `main_cli` stub from `vertebra-core`); drop redundant `vertebra-core[cli]`; make `vertebra-server` the headline web install in `README.md`, `vtb init`, and docs with an actionable `__getattr__` install hint in `src/py/vertebra/__init__.py`.
+- **R2 (Optional PyYAML & Packaging Topology)**: Convert `testing/fixtures.py` to lazy `ensure_module("yaml", package="pyyaml")` (no `[yaml]` extra); mirror the 16 non-server companion extras onto `vertebra-server`; keep `[project.scripts] vtb = "vertebra:main_cli"` on `vertebra-core` (maturin forbids `[project.scripts]` with `bindings = "bin"`) while moving `click>=8.1` and `click>=8.1` onto `vertebra-server` (removing `[project.scripts] vtb` and `main_cli` stub from `vertebra-core`); drop redundant `vertebra-core[cli]`; make `vertebra-server` the headline web install in `README.md`, `vtb init`, and docs with an actionable `__getattr__` install hint in `src/py/vertebra/__init__.py`.
 - **R3 (Polyglot Test Suite Debloat & Consolidation)**: Delete doc/README/docstring tests, redundant tool/meta/benchmark tests (updating `Makefile:671,677,693`), pure AST/source-structure/`__mro__`/`__slots__`/`__all__` tests, and trivial `TypeError`/private-`_helper` negative tests; consolidate bloated Python and Rust monoliths while preserving all CI `-k` names and wheel-isolation tests.
 
 ## 3. Documentation & OKF Knowledge Plan
@@ -73,4 +73,4 @@ Both chapters have `depends_on_chapters: []` and execute concurrently inside Lan
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Approved at revision 1. Both chapters await execution inside Lane 5.
+Approved at revision 1. Both chapters are completed and reviewed at `3c6ace58`.

@@ -54,4 +54,4 @@ uv run --no-sync pytest -q src/py/tests/unit/framework/test_ssr.py src/py/tests/
 
 ## Acceptance Criteria
 
-- [ ] ~2,500+ LOC of trivial negative and private-helper tests removed with all remaining tests passing.
+- [x] ~2,500+ LOC of trivial negative and private-helper tests removed with all remaining tests passing.

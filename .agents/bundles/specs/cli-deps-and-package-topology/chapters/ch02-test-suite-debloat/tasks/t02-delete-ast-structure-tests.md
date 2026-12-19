@@ -52,4 +52,4 @@ uv run --no-sync pytest -q src/py/tests/unit/test_typing.py
 
 ## Acceptance Criteria
 
-- [ ] Pure AST/source-structure tests deleted (~3,200+ LOC cut) while behavioral typing and lazy-export tests pass.
+- [x] Pure AST/source-structure tests deleted (~3,200+ LOC cut) while behavioral typing and lazy-export tests pass.

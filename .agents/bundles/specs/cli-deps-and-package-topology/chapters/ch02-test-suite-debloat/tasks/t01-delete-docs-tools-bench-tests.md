@@ -52,4 +52,4 @@ uv run --no-sync pytest -q src/py/tests/unit/build/packaging src/py/tests/unit/e
 
 ## Acceptance Criteria
 
-- [ ] All 32 low-signal doc/tool/benchmark test files removed (~15,480 LOC cut) and remaining suites pass.
+- [x] All 32 low-signal doc/tool/benchmark test files removed (~15,480 LOC cut) and remaining suites pass.

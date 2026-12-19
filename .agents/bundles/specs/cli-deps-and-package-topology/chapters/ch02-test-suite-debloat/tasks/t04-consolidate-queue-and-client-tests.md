@@ -54,4 +54,4 @@ uv run --no-sync pytest -q src/py/tests/unit/framework/test_queue_backends_and_c
 
 ## Acceptance Criteria
 
-- [ ] ~3,300 LOC removed across both monoliths with all CI `-k` filters green.
+- [x] ~3,300 LOC removed across both monoliths with all CI `-k` filters green.
