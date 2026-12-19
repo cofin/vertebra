@@ -1,7 +1,7 @@
 """BrokerPlugin integration for Vertebra applications."""
 
 import contextlib
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from vertebra.extensions.broker.engines import BrokerEngineDiscovery
 from vertebra.extensions.broker.transport import (
@@ -16,11 +16,31 @@ from vertebra.telemetry.otel import DbPoolMetricSample
 from vertebra.utils.concurrency import SyncPool
 
 if TYPE_CHECKING:
-    from vertebra.extensions.broker.transport import BrokerMetrics, PoolMetrics
+    from vertebra.extensions.broker.transport import BrokerMetrics
     from vertebra.server.platform import ZPagesRegistry
     from vertebra.telemetry.otel import DbPoolRecorder
 
 __all__ = ("BrokerPlugin",)
+
+
+class _ProjectedBrokerMetrics(NamedTuple):
+    """Unified partition-scoped or global broker metric projection."""
+
+    active_leases: int
+    primary_in_use: int
+    overflow_in_use: int
+    waiting_threads: int
+    quarantined: int
+    total_acquired: int
+    total_released: int
+    total_expired: int
+    total_timeouts: int
+    total_reclaimed: int
+    total_quarantined: int
+    total_disposed: int
+    statement_cache_hits: int
+    statement_cache_misses: int
+    statement_cache_evictions: int
 
 
 class BrokerPlugin(InitPlugin):
@@ -66,22 +86,21 @@ class BrokerPlugin(InitPlugin):
 
     def snapshot_metrics(self) -> DbPoolMetricSample:
         """Create a point-in-time OpenTelemetry metric sample and record it."""
-        m = self._transport.metrics()
-        pf = self._resolve_pool_metrics(m)
+        projected = self._project_metrics(self._transport.metrics())
         sample = DbPoolMetricSample(
             pool_name=self.name,
-            active_leases=pf.active_leases,
-            primary_in_use=m.primary_in_use,
-            overflow_in_use=m.overflow_in_use,
+            active_leases=projected.active_leases,
+            primary_in_use=projected.primary_in_use,
+            overflow_in_use=projected.overflow_in_use,
             max_capacity=self.config.pool_size + self.config.max_overflow,
-            waiting_threads=m.waiting_threads,
-            total_timeouts=m.total_timeouts,
-            total_reclaimed=pf.total_reclaimed,
-            statement_cache_hits=m.statement_cache_hits,
-            statement_cache_misses=m.statement_cache_misses,
-            quarantined=pf.quarantined,
-            total_quarantined=pf.total_quarantined,
-            total_disposed=pf.total_disposed,
+            waiting_threads=projected.waiting_threads,
+            total_timeouts=projected.total_timeouts,
+            total_reclaimed=projected.total_reclaimed,
+            statement_cache_hits=projected.statement_cache_hits,
+            statement_cache_misses=projected.statement_cache_misses,
+            quarantined=projected.quarantined,
+            total_quarantined=projected.total_quarantined,
+            total_disposed=projected.total_disposed,
         )
         if self.otel_recorder is not None:
             self.otel_recorder.record_sample(sample)
@@ -92,31 +111,30 @@ class BrokerPlugin(InitPlugin):
         self.zpages = zpages
 
         def provider() -> dict[str, object]:
-            m = self._transport.metrics()
-            pf = self._resolve_pool_metrics(m)
+            projected = self._project_metrics(self._transport.metrics())
             total_cap = self.config.pool_size + self.config.max_overflow
-            utilization = pf.active_leases / total_cap if total_cap > 0 else 0.0
-            total_lookups = m.statement_cache_hits + m.statement_cache_misses
-            hit_ratio = m.statement_cache_hits / total_lookups if total_lookups > 0 else 0.0
+            utilization = projected.active_leases / total_cap if total_cap > 0 else 0.0
+            total_lookups = projected.statement_cache_hits + projected.statement_cache_misses
+            hit_ratio = projected.statement_cache_hits / total_lookups if total_lookups > 0 else 0.0
             return {
                 "pool_size": self.config.pool_size,
                 "max_overflow": self.config.max_overflow,
-                "active_leases": pf.active_leases,
-                "primary_in_use": m.primary_in_use,
-                "overflow_in_use": m.overflow_in_use,
-                "quarantined": pf.quarantined,
+                "active_leases": projected.active_leases,
+                "primary_in_use": projected.primary_in_use,
+                "overflow_in_use": projected.overflow_in_use,
+                "quarantined": projected.quarantined,
                 "utilization_ratio": utilization,
-                "waiting_threads": m.waiting_threads,
-                "total_acquired": pf.total_acquired,
-                "total_released": pf.total_released,
-                "total_expired": m.total_expired,
-                "total_timeouts": m.total_timeouts,
-                "total_reclaimed": pf.total_reclaimed,
-                "total_quarantined": pf.total_quarantined,
-                "total_disposed": pf.total_disposed,
-                "statement_cache_hits": m.statement_cache_hits,
-                "statement_cache_misses": m.statement_cache_misses,
-                "statement_cache_evictions": m.statement_cache_evictions,
+                "waiting_threads": projected.waiting_threads,
+                "total_acquired": projected.total_acquired,
+                "total_released": projected.total_released,
+                "total_expired": projected.total_expired,
+                "total_timeouts": projected.total_timeouts,
+                "total_reclaimed": projected.total_reclaimed,
+                "total_quarantined": projected.total_quarantined,
+                "total_disposed": projected.total_disposed,
+                "statement_cache_hits": projected.statement_cache_hits,
+                "statement_cache_misses": projected.statement_cache_misses,
+                "statement_cache_evictions": projected.statement_cache_evictions,
                 "statement_cache_hit_ratio": hit_ratio,
             }
 
@@ -198,27 +216,61 @@ class BrokerPlugin(InitPlugin):
 
         return app_config
 
-    def _resolve_pool_metrics(self, m: "BrokerMetrics") -> "BrokerMetrics | PoolMetrics":
+    def _project_metrics(self, m: "BrokerMetrics") -> _ProjectedBrokerMetrics:
         pool_m = m.pools.get(self.name)
-        if pool_m is not None:
-            has_pool_activity = (
-                pool_m.active_leases > 0
-                or pool_m.quarantined > 0
-                or pool_m.total_acquired > 0
-                or pool_m.total_released > 0
-                or pool_m.total_reclaimed > 0
-                or pool_m.total_quarantined > 0
-                or pool_m.total_disposed > 0
+        if self._partition_id is not None or pool_m is not None:
+            if pool_m is None:
+                return _ProjectedBrokerMetrics(
+                    active_leases=0,
+                    primary_in_use=0,
+                    overflow_in_use=0,
+                    waiting_threads=0,
+                    quarantined=0,
+                    total_acquired=0,
+                    total_released=0,
+                    total_expired=0,
+                    total_timeouts=0,
+                    total_reclaimed=0,
+                    total_quarantined=0,
+                    total_disposed=0,
+                    statement_cache_hits=0,
+                    statement_cache_misses=0,
+                    statement_cache_evictions=0,
+                )
+            return _ProjectedBrokerMetrics(
+                active_leases=pool_m.active_leases,
+                primary_in_use=0,
+                overflow_in_use=0,
+                waiting_threads=0,
+                quarantined=pool_m.quarantined,
+                total_acquired=pool_m.total_acquired,
+                total_released=pool_m.total_released,
+                total_expired=0,
+                total_timeouts=0,
+                total_reclaimed=pool_m.total_reclaimed,
+                total_quarantined=pool_m.total_quarantined,
+                total_disposed=pool_m.total_disposed,
+                statement_cache_hits=0,
+                statement_cache_misses=0,
+                statement_cache_evictions=0,
             )
-            if has_pool_activity:
-                return pool_m
-            has_other_pool_activity = any(
-                name != self.name and (counts.active_leases > 0 or counts.quarantined > 0 or counts.total_acquired > 0)
-                for name, counts in m.pools.items()
-            )
-            if has_other_pool_activity:
-                return pool_m
-        return m
+        return _ProjectedBrokerMetrics(
+            active_leases=m.active_leases,
+            primary_in_use=m.primary_in_use,
+            overflow_in_use=m.overflow_in_use,
+            waiting_threads=m.waiting_threads,
+            quarantined=m.quarantined,
+            total_acquired=m.total_acquired,
+            total_released=m.total_released,
+            total_expired=m.total_expired,
+            total_timeouts=m.total_timeouts,
+            total_reclaimed=m.total_reclaimed,
+            total_quarantined=m.total_quarantined,
+            total_disposed=m.total_disposed,
+            statement_cache_hits=m.statement_cache_hits,
+            statement_cache_misses=m.statement_cache_misses,
+            statement_cache_evictions=m.statement_cache_evictions,
+        )
 
     async def _shutdown_transport(self) -> None:
         transport = self._transport

@@ -6,7 +6,7 @@ title: "Validate native request arrays and encode complete responses"
 description: "Validate native request arrays and encode complete responses for the shared-memory broker."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t01"]
@@ -26,7 +26,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: d503bf43
 sources:
   - id: seam
     resource: "repo:src/rs/vertebra-db/src/broker_capsule.rs::decode_dbrpc_request_frame"
@@ -67,5 +67,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-db --features broker
 
 ## Acceptance Criteria
 
-- [ ] Use EXECUTE with ID 42, lease (0,1), SQL SELECT ?, params [7], nil savepoint, zero chunk_rows and nil named_params.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Use EXECUTE with ID 42, lease (0,1), SQL SELECT ?, params [7], nil savepoint, zero chunk_rows and nil named_params.
+- [x] The listed checks pass without skipping the changed behavior.

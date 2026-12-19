@@ -6,7 +6,7 @@ title: "Align local and routed session lifecycles"
 description: "Align local and routed session lifecycles for the shared-memory broker."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t14"]
@@ -22,7 +22,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e08ebde4
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/extensions/broker/transport.py::SyncBrokerTransport"
@@ -62,5 +62,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/broker/transport.py src/p
 
 ## Acceptance Criteria
 
-- [ ] Check both modes with session IDs and leases, no native local calls, partial route rejection before acquisition, async rebind, stale pin, full rollback and failed nested actions..
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Check both modes with session IDs and leases, no native local calls, partial route rejection before acquisition, async rebind, stale pin, full rollback and failed nested actions..
+- [x] The listed checks pass without skipping the changed behavior.

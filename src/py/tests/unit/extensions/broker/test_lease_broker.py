@@ -1276,3 +1276,48 @@ def test_broker_plugin_declares_explicit_all() -> None:
 
     assert broker_plugin.__all__ == ("BrokerPlugin",)
     assert hasattr(broker_plugin, "BrokerPlugin")
+
+
+async def test_lease_renew_extends_ttl_rejects_stale_and_strict_release_id_parsing() -> None:
+    """Verify sync/async renew() extends TTL, rejects stale/quarantined leases, and release parses ASCII decimal IDs."""
+    sync_t = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, lease_ttl_ms=120, acquire_timeout_ms=50))
+    try:
+        lease = sync_t.acquire(worker_id=52001)
+        time.sleep(0.07)
+        lease.renew()
+        time.sleep(0.07)
+        assert sync_t._native.reap_expired() == 0
+        time.sleep(0.15)
+        assert sync_t._native.reap_expired() == 1
+
+        replacement = sync_t.acquire(worker_id=52002)
+        with pytest.raises(RuntimeError, match="stale"):
+            lease.renew()
+        replacement.renew()
+
+        sync_t.quarantine(replacement)
+        with pytest.raises(LeaseQuarantinedError):
+            replacement.renew()
+        sync_t.dispose_quarantined(replacement)
+
+        fresh = sync_t.acquire(worker_id=52003)
+        fresh_id = fresh.lease_id
+        assert sync_t.release(fresh_id) is True
+        assert sync_t.release(fresh_id) is False
+        with pytest.raises(RuntimeError, match="no longer active|released"):
+            fresh.renew()
+
+        for bad_id in ("", "abc", "-1:1", "1:-2", "1:²", "4294967296:1", "1:18446744073709551616", "1:2:3", " 1:2"):
+            with pytest.raises(ValueError):
+                sync_t.release(bad_id)
+    finally:
+        sync_t.close()
+
+    async_t = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, lease_ttl_ms=120, acquire_timeout_ms=50))
+    try:
+        async with await async_t.acquire(worker_id=52004) as alease:
+            await alease.renew()
+        with pytest.raises(RuntimeError):
+            await alease.renew()
+    finally:
+        await async_t.close()

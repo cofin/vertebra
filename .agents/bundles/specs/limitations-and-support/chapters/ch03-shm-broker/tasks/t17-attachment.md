@@ -6,7 +6,7 @@ title: "Honor explicit attachment settings and pool limits"
 description: "Honor explicit attachment settings and pool limits for the shared-memory broker."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t16"]
@@ -22,7 +22,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e08ebde4
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/extensions/broker/_config.py::BrokerConfig"
@@ -60,5 +60,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/broker/_config.py src/py/
 
 ## Acceptance Criteria
 
-- [ ] Test negative, zero and minimum valid bounds.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Test negative, zero and minimum valid bounds.
+- [x] The listed checks pass without skipping the changed behavior.

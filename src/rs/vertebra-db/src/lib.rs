@@ -83,10 +83,13 @@ pub use arrow_shm::{
 pub use broker_capsule::new_broker_engine_pycapsule;
 #[cfg(feature = "broker")]
 pub use broker_capsule::{
-    BROKER_ENGINE_ABI_VERSION, BROKER_ENGINE_CAPSULE_NAME, BrokerBytesVisitFn, BrokerEngineBackend,
-    BrokerEngineCapsule, BrokerPoolBackend, DbRpcDecodedRequest, DbRpcEncodedResponse, DbRpcScalar,
-    ForeignEngineCapsule, PlaceholderStyle, decode_dbrpc_request_frame,
-    encode_dbrpc_response_frame, new_broker_engine_capsule, normalize_placeholders,
+    BROKER_ENGINE_ABI_VERSION, BROKER_ENGINE_CAPSULE_NAME, BrokerBytesVisitFn, BrokerDbrpcHandler,
+    BrokerEngineBackend, BrokerEngineCapsule, BrokerPoolBackend, DbRpcDecodedRequest,
+    DbRpcEncodedResponse, DbRpcScalar, ForeignEngineCapsule, MAX_BROKER_SAVEPOINT_NAME_LEN,
+    PlaceholderStyle, decode_dbrpc_request_frame, dispatch_dbrpc_request,
+    encode_dbrpc_response_frame, encode_stale_generation_err, is_valid_sqlstate,
+    new_broker_engine_capsule, normalize_placeholders, validate_broker_savepoint_name,
+    validate_dbrpc_request_frame,
 };
 #[cfg(feature = "transport")]
 pub use connection::{

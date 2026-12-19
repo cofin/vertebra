@@ -180,46 +180,7 @@ fn make_dbrpc_frame(
     sql: Option<&str>,
     savepoint: Option<&str>,
 ) -> Vec<u8> {
-    use vertebra_core::dbrpc::{DBRPC_VERSION, DbRpcHeader};
-
-    let hdr = DbRpcHeader::new(op, request_id, 0, 1);
-    let mut frame = Vec::new();
-    frame.extend_from_slice(&hdr.encode());
-    frame.push(0x99);
-    frame.push(DBRPC_VERSION as u8);
-    frame.push(op as u8);
-    if request_id <= 0x7f {
-        frame.push(request_id as u8);
-    } else if request_id <= u8::MAX as u64 {
-        frame.push(0xcc);
-        frame.push(request_id as u8);
-    } else {
-        frame.push(0xcd);
-        frame.extend_from_slice(&(request_id as u16).to_be_bytes());
-    }
-    frame.push(0);
-    frame.push(1);
-    match sql {
-        Some(s) => {
-            let b = s.as_bytes();
-            frame.push(0xd9);
-            frame.push(b.len() as u8);
-            frame.extend_from_slice(b);
-        }
-        None => frame.push(0xc0),
-    }
-    frame.push(0x90);
-    match savepoint {
-        Some(sp) => {
-            let b = sp.as_bytes();
-            frame.push(0xd9);
-            frame.push(b.len() as u8);
-            frame.extend_from_slice(b);
-        }
-        None => frame.push(0xc0),
-    }
-    frame.push(0);
-    frame
+    vertebra_db::dbrpc_test_codec::encode_request_frame(op, request_id, 0, 1, sql, savepoint)
 }
 
 async fn drda_read_chain(
@@ -487,13 +448,16 @@ async fn test_broker_execute_rejects_oversized_progressive_lob() {
         .expect("join execute")
         .expect("execute returns encoded error frame");
 
-    let expected = encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
-        102,
-        "Db2Error",
-        format!(
-            "Db2 progressive LOB in column `col_0` ({oversized_len} bytes) exceeds broker cap ({DEFAULT_LOB_CHUNK_SIZE} bytes)"
-        ),
-    ));
+    let expected = encode_dbrpc_response_frame(
+        &DbRpcEncodedResponse::error(
+            102,
+            "DataError",
+            format!(
+                "Db2 progressive LOB in column `col_0` ({oversized_len} bytes) exceeds broker cap ({DEFAULT_LOB_CHUNK_SIZE} bytes)"
+            ),
+        )
+        .with_sqlstate(Some("22000".to_owned())),
+    );
     assert_eq!(resp, expected);
 
     tokio::task::spawn_blocking(move || broker.close_pool(pool_id))
@@ -590,8 +554,8 @@ async fn test_broker_cancel_interrupts_active_drda_query() {
     );
     let msg = String::from_utf8_lossy(&exec_resp);
     assert!(
-        msg.contains("Db2Error"),
-        "expected Db2Error frame, got {msg}"
+        msg.contains("QueryCancelledError"),
+        "expected QueryCancelledError frame, got {msg}"
     );
     assert!(
         msg.contains("-952") || msg.contains("57014"),

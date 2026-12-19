@@ -6,7 +6,7 @@ title: "Renew only active lease generations"
 description: "Renew only active lease generations for the shared-memory broker."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t17"]
@@ -24,7 +24,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e08ebde4
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/extensions/broker/_lease.py::SyncConnectionLease"
@@ -66,5 +66,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/broker/_lease.py src/py/v
 
 ## Acceptance Criteria
 
-- [ ] Renew across the original expiry and reap after the refreshed TTL.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Renew across the original expiry and reap after the refreshed TTL.
+- [x] The listed checks pass without skipping the changed behavior.

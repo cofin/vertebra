@@ -3,10 +3,11 @@
 import contextlib
 import logging
 import queue
+import re
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 import msgspec
 
@@ -15,7 +16,7 @@ from vertebra.extensions.broker.dbrpc import (
     DBRPC_VERSION,
     DBRPCOp,
     DBRPCRequest,
-    decode_dbrpc_response,
+    checked_response,
     encode_dbrpc_request,
 )
 from vertebra.extensions.broker.engines import BrokerEngineDiscovery
@@ -59,7 +60,9 @@ class BrokerHost:
     ) -> None:
         base_cfg = config or BrokerConfig()
         if transport is None and base_cfg.role != "owner":
-            base_cfg = msgspec.structs.replace(base_cfg, role="owner")
+            raise ValueError(
+                f"BrokerHost requires owner role when transport is not injected, got role={base_cfg.role!r}"
+            )
         self._config = base_cfg
         self._socket_path = socket_path if socket_path is not None else base_cfg.socket_path
         self._secret = secret if secret is not None else base_cfg.attach_secret
@@ -72,6 +75,8 @@ class BrokerHost:
         self._default_dispose: Callable[[ReclaimedLease], None] | None = None
         self._default_disposal_error: Callable[[ReclaimedLease, Exception], None] | None = on_disposal_error
         self._lock = threading.Lock()
+        self._start_lock = threading.Lock()
+        self._stop_gen = 0
         self._started = False
         self._stopped = False
         self._closed_pools = 0
@@ -157,29 +162,68 @@ class BrokerHost:
                 "last_pool_close_error": self._last_pool_close_error,
             }
 
+    def _build_attach_server(self) -> BrokerAttachServer | None:
+        if self._socket_path is None:
+            return None
+        if not self._secret:
+            raise BrokerAuthenticationError("attach secret is required when socket_path is configured")
+        shm_fd = self._transport.shm_fd
+        if shm_fd is None:
+            raise BrokerAttachError("broker SHM file descriptor is unavailable for UDS attach")
+        return BrokerAttachServer(
+            self._socket_path,
+            self._secret,
+            shm_fd,
+            self._transport.shm_size,
+        )
+
     def start(self) -> None:
         """Start the owning session executor, discover installed engines, and bind UDS attach."""
-        with self._lock:
-            if self._started and not self._stopped:
-                return
-            self._stopped = False
+        with self._start_lock:
+            with self._lock:
+                if self._started and not self._stopped:
+                    return
+                self._stopped = False
+                stop_gen = self._stop_gen
             self._executor.start()
-            BrokerEngineDiscovery.register_installed()
-            if self._socket_path is not None:
-                if not self._secret:
-                    raise BrokerAuthenticationError("attach secret is required when socket_path is configured")
-                shm_fd = self._transport.shm_fd
-                if shm_fd is None:
-                    raise BrokerAttachError("broker SHM file descriptor is unavailable for UDS attach")
-                server = BrokerAttachServer(
-                    self._socket_path,
-                    self._secret,
-                    shm_fd,
-                    self._transport.shm_size,
-                )
-                server.start()
-                self._attach_server = server
-            self._started = True
+            server: BrokerAttachServer | None = None
+            try:
+                with self._lock:
+                    aborted = self._stopped or self._stop_gen != stop_gen
+                if aborted:
+                    self._executor.stop(timeout=1.0)
+                    return
+                BrokerEngineDiscovery.register_installed()
+                server = self._build_attach_server()
+                if server is not None:
+                    server.start()
+                with self._lock:
+                    if self._stopped or self._stop_gen != stop_gen:
+                        aborted = True
+                    else:
+                        self._attach_server = server
+                        self._started = True
+                        aborted = False
+                if aborted:
+                    if server is not None:
+                        try:
+                            server.stop()
+                        except Exception:
+                            logger.debug("Broker attach server stop during aborted startup failed", exc_info=True)
+                    self._executor.stop(timeout=1.0)
+                    return
+            except BaseException:
+                if server is not None:
+                    try:
+                        server.stop()
+                    except Exception:
+                        logger.debug("Broker attach server cleanup after startup failure failed", exc_info=True)
+                with self._lock:
+                    if self._attach_server is server:
+                        self._attach_server = None
+                    self._started = False
+                self._executor.stop(timeout=1.0)
+                raise
 
     def register_engine_pool(self, pool_id: int, dialect_tag: int, engine_pool_id: int) -> None:
         """Associate a broker partition ID with an open native engine pool handle."""
@@ -342,12 +386,16 @@ class BrokerHost:
         deadline = time.monotonic() + max(0.0, timeout)
 
         with self._lock:
+            already_stopped = self._stopped
             server = self._attach_server
             self._attach_server = None
             self._stopped = True
+            self._started = False
+            self._stop_gen += 1
 
         if server is not None:
-            server.stop()
+            with contextlib.suppress(Exception):
+                server.stop()
 
         remaining_s = max(0.0, deadline - time.monotonic())
         close_timed_out = False
@@ -361,9 +409,12 @@ class BrokerHost:
         exec_completed, pending = self._executor.stop(timeout=remaining_s)
         completed = exec_completed and not close_timed_out
 
-        if self._transport.created:
-            self._transport.unlink()
-        self._transport.close()
+        if not already_stopped:
+            if self._transport.created:
+                with contextlib.suppress(OSError, RuntimeError):
+                    self._transport.unlink()
+            with contextlib.suppress(OSError, RuntimeError):
+                self._transport.close()
 
         elapsed_ms = (time.monotonic_ns() - start_ns) / 1_000_000.0
         with self._lock:
@@ -409,46 +460,59 @@ class BrokerHost:
         exc: Exception,
         callback: "Callable[[ReclaimedLease, Exception], None] | None",
     ) -> None:
+        err_cls = type(exc).__name__
+        sqlstate = getattr(exc, "sqlstate", None)
+        safe_msg = _sanitize_recovery_message(str(exc))
+        sqlstate_part = f" sqlstate={sqlstate}" if isinstance(sqlstate, str) and sqlstate else ""
         detail = (
-            f"{stage} failed for slot={lease.slot_index} generation={lease.generation}: {type(exc).__name__}: {exc}"
+            f"{stage} failed for slot={lease.slot_index} generation={lease.generation}: "
+            f"{err_cls}{sqlstate_part}: {safe_msg}"
         )
         with self._lock:
             self._disposal_errors += 1
             self._last_disposal_error = detail
         logger.warning(
-            "Broker lease disposal failed during recovery (stage=%s slot=%s generation=%s pool_id=%s): %s",
+            "Broker lease disposal failed during recovery (stage=%s slot=%s generation=%s pool_id=%s error_type=%s%s): %s",
             stage,
             lease.slot_index,
             lease.generation,
             lease.pool_id,
-            exc,
-            exc_info=exc,
+            err_cls,
+            sqlstate_part,
+            safe_msg,
             extra={
                 "stage": stage,
                 "slot_index": lease.slot_index,
                 "generation": lease.generation,
                 "pool_id": lease.pool_id,
-                "error_type": type(exc).__name__,
+                "error_type": err_cls,
+                "sqlstate": sqlstate if isinstance(sqlstate, str) else None,
             },
         )
         if callback is not None:
             try:
                 callback(lease, exc)
-            except Exception as cb_exc:
+            except Exception as cb_exc:  # noqa: BLE001
                 logger.warning(
-                    "Broker on_disposal_error callback failed (stage=%s slot=%s generation=%s): %s",
+                    "Broker on_disposal_error callback failed (stage=%s slot=%s generation=%s error_type=%s): %s",
                     stage,
                     lease.slot_index,
                     lease.generation,
-                    cb_exc,
-                    exc_info=cb_exc,
+                    type(cb_exc).__name__,
+                    _sanitize_recovery_message(str(cb_exc)),
                 )
 
     def _recover_single_lease(self, lease: ReclaimedLease) -> None:
         with self._lock:
             reg = self._lease_sessions.pop((lease.slot_index, lease.generation), None)
+            matched_gen = lease.generation
             if reg is None and lease.generation > 0:
                 reg = self._lease_sessions.pop((lease.slot_index, lease.generation - 1), None)
+                if reg is not None:
+                    matched_gen = lease.generation - 1
+            stale_keys = [key for key in self._lease_sessions if key[0] == lease.slot_index and key[1] < matched_gen]
+            for key in stale_keys:
+                self._lease_sessions.pop(key, None)
             pool_binding = self._pools.get(lease.pool_id) if lease.pool_id is not None else None
             default_rollback = self._default_rollback
             default_dispose = self._default_dispose
@@ -460,10 +524,13 @@ class BrokerHost:
             reg.on_disposal_error if reg is not None and reg.on_disposal_error is not None else default_disposal_error
         )
 
+        rollback_attempted = False
         try:
             if rollback_fn is not None:
+                rollback_attempted = True
                 rollback_fn(lease)
             elif reg is not None and reg.engine_pool_id is not None and reg.dialect_tag > 0:
+                rollback_attempted = True
                 self._send_rollback(
                     reg.dialect_tag,
                     reg.engine_pool_id,
@@ -472,36 +539,50 @@ class BrokerHost:
                 )
             elif pool_binding is not None:
                 dialect_tag, engine_pool_id = pool_binding
+                rollback_attempted = True
                 self._send_rollback(dialect_tag, engine_pool_id, lease.slot_index, lease.generation)
-            with self._lock:
-                self._rolled_back_leases += 1
-        except Exception:
-            logger.debug("Broker rollback failed for reclaimed lease %s", lease.slot_index, exc_info=True)
+            if rollback_attempted:
+                with self._lock:
+                    self._rolled_back_leases += 1
+        except Exception as exc:  # noqa: BLE001
+            err_cls = type(exc).__name__
+            sqlstate = getattr(exc, "sqlstate", None)
+            logger.debug(
+                "Broker rollback failed for reclaimed lease %s (error_type=%s sqlstate=%s): %s",
+                lease.slot_index,
+                err_cls,
+                sqlstate,
+                _sanitize_recovery_message(str(exc)),
+            )
             with self._lock:
                 self._rollback_errors += 1
-            if dispose_fn is not None:
-                try:
-                    dispose_fn(lease)
-                except Exception as exc:
-                    logger.debug("Broker on_dispose callback failed", exc_info=True)
-                    self._record_disposal_error(
-                        lease=lease,
-                        stage="on_dispose",
-                        exc=exc,
-                        callback=disposal_error_fn,
-                    )
-        finally:
+
+        dispose_hook_failed = False
+        if dispose_fn is not None:
             try:
-                self._transport.dispose_quarantined(lease.slot_index, lease.generation)
+                dispose_fn(lease)
             except Exception as exc:
-                logger.debug("Broker dispose_quarantined failed", exc_info=True)
+                dispose_hook_failed = True
+                logger.debug("Broker on_dispose callback failed", exc_info=True)
                 self._record_disposal_error(
                     lease=lease,
-                    stage="dispose_quarantined",
+                    stage="on_dispose",
                     exc=exc,
                     callback=disposal_error_fn,
                 )
-            else:
+
+        try:
+            self._transport.dispose_quarantined(lease.slot_index, lease.generation)
+        except Exception as exc:
+            logger.debug("Broker dispose_quarantined failed", exc_info=True)
+            self._record_disposal_error(
+                lease=lease,
+                stage="dispose_quarantined",
+                exc=exc,
+                callback=disposal_error_fn,
+            )
+        else:
+            if not dispose_hook_failed:
                 with self._lock:
                     self._disposed_leases += 1
 
@@ -512,17 +593,16 @@ class BrokerHost:
         lease_slot: int,
         lease_generation: int,
     ) -> None:
+        req_id = max(1, time.monotonic_ns() & 0x7FFF_FFFF_FFFF_FFFF)
         req = DBRPCRequest(
             version=DBRPC_VERSION,
             op=int(DBRPCOp.ROLLBACK),
-            request_id=max(1, time.monotonic_ns() & 0x7FFF_FFFF_FFFF_FFFF),
+            request_id=req_id,
             lease_slot=lease_slot,
             lease_generation=lease_generation,
         )
         raw_resp = BrokerEngineRegistry.execute(dialect_tag, engine_pool_id, encode_dbrpc_request(req))
-        resp = decode_dbrpc_response(raw_resp)
-        if resp.status != 0:
-            raise BrokerAttachError(f"engine rollback returned non-zero status {resp.status}")
+        checked_response(raw_resp, req_id)
 
     def _close_registered_pools(self) -> None:
         with self._lock:
@@ -560,6 +640,24 @@ class BrokerHost:
 
 logger = logging.getLogger(__name__)
 
+_CREDENTIAL_URI_RE: Final[re.Pattern[str]] = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+_SECRET_KV_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?i)\b(password|passwd|pwd|secret|token|apikey|api_key)\s*=\s*[^\s,;'\"]+"
+)
+_SQL_FRAGMENT_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?i)\b(select|insert|update|delete|create|drop|alter|values|where)\b.*"
+)
+
+
+def _sanitize_recovery_message(message: str) -> str:
+    cleaned = "".join(" " if ch in "\r\n\t" else ch for ch in message if ch >= " " or ch in "\r\n\t").strip()
+    cleaned = _CREDENTIAL_URI_RE.sub("://[REDACTED]@", cleaned)
+    cleaned = _SECRET_KV_RE.sub(r"\1=[REDACTED]", cleaned)
+    cleaned = _SQL_FRAGMENT_RE.sub("[REDACTED_SQL]", cleaned)
+    if len(cleaned) > 200:
+        cleaned = f"{cleaned[:197]}..."
+    return cleaned or "recovery error"
+
 
 class _SessionRegistration(msgspec.Struct, frozen=True):
     """Registered rollback and disposal metadata for a leased slot."""
@@ -582,35 +680,62 @@ class _HostExecutor:
         self._thread: threading.Thread | None = None
         self._thread_id: int | None = None
         self._ready = threading.Event()
+        self._aborted = threading.Event()
         self._lock = threading.Lock()
 
     @property
     def owning_thread_id(self) -> int | None:
         """Return OS thread identifier of the dedicated broker host thread."""
-        return self._thread_id
+        with self._lock:
+            return self._thread_id
+
+    def _wait_ready(self, ready_evt: threading.Event, timeout: float = 5.0) -> bool:
+        return ready_evt.wait(timeout=timeout)
 
     def start(self) -> None:
         """Start the dedicated single-thread executor if not already active."""
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
+            if self._thread is not None and self._thread.is_alive() and self._ready.is_set():
                 return
-            self._queue = queue.Queue()
-            self._ready.clear()
-            self._thread = threading.Thread(
-                target=self._run_loop,
-                name="vtb-broker-host",
-                daemon=True,
-            )
-            self._thread.start()
-        self._ready.wait(timeout=5.0)
+            if self._thread is not None and self._thread.is_alive():
+                thread = self._thread
+                q = self._queue
+                ready_evt = self._ready
+                aborted_evt = self._aborted
+            else:
+                q = queue.Queue()
+                ready_evt = threading.Event()
+                aborted_evt = threading.Event()
+                self._queue = q
+                self._ready = ready_evt
+                self._aborted = aborted_evt
+                self._thread_id = None
+                thread = threading.Thread(
+                    target=self._run_loop,
+                    args=(q, ready_evt, aborted_evt),
+                    name="vtb-broker-host",
+                    daemon=True,
+                )
+                self._thread = thread
+                thread.start()
+        if not self._wait_ready(ready_evt, timeout=5.0):
+            with self._lock:
+                aborted_evt.set()
+                if self._thread is thread:
+                    self._thread = None
+                    self._thread_id = None
+            q.put(None)
+            raise BrokerAttachError("broker host executor failed to become ready within 5.0s")
 
     def submit(self, fn: "Callable[[], Any]", *, timeout: float | None = 10.0) -> Any:
         """Execute ``fn`` synchronously on the owning executor thread."""
         self.start()
+        with self._lock:
+            q = self._queue
         done = threading.Event()
         result_box: list[Any] = []
         error_box: list[BaseException] = []
-        self._queue.put((fn, done, result_box, error_box))
+        q.put((fn, done, result_box, error_box))
         if not done.wait(timeout=timeout):
             raise TimeoutError("broker host executor task timed out")
         if error_box:
@@ -621,28 +746,45 @@ class _HostExecutor:
         """Drain queued work and terminate the owning thread within ``timeout``."""
         with self._lock:
             thread = self._thread
+            q = self._queue
         if thread is None or not thread.is_alive():
-            pending = self._drain_pending_count()
-            self._thread = None
-            self._thread_id = None
+            pending = self._drain_pending_count(q)
+            with self._lock:
+                if self._thread is thread:
+                    self._thread = None
+                    self._thread_id = None
             return True, pending
-        self._queue.put(None)
+        q.put(None)
         thread.join(timeout=max(0.0, timeout))
         if thread.is_alive():
-            pending = 1 + self._drain_pending_count()
+            pending = 1 + self._drain_pending_count(q)
             return False, pending
         with self._lock:
-            self._thread = None
-            self._thread_id = None
+            if self._thread is thread:
+                self._thread = None
+                self._thread_id = None
         return True, 0
 
-    def _run_loop(self) -> None:
-        self._thread_id = threading.get_ident()
-        self._ready.set()
+    def _run_loop(
+        self,
+        q: "queue.Queue[tuple[Callable[[], Any], threading.Event, list[Any], list[BaseException]] | None]",
+        ready_evt: threading.Event,
+        aborted_evt: threading.Event,
+    ) -> None:
+        with self._lock:
+            if aborted_evt.is_set():
+                return
+            self._thread_id = threading.get_ident()
+            ready_evt.set()
         while True:
-            item = self._queue.get()
+            if aborted_evt.is_set():
+                return
+            item = q.get()
             if item is None:
-                self._queue.task_done()
+                q.task_done()
+                break
+            if aborted_evt.is_set():
+                q.task_done()
                 break
             fn, done, result_box, error_box = item
             try:
@@ -652,13 +794,16 @@ class _HostExecutor:
                 error_box.append(exc)
             finally:
                 done.set()
-                self._queue.task_done()
+                q.task_done()
 
-    def _drain_pending_count(self) -> int:
+    @staticmethod
+    def _drain_pending_count(
+        q: "queue.Queue[tuple[Callable[[], Any], threading.Event, list[Any], list[BaseException]] | None]",
+    ) -> int:
         count = 0
         while True:
             try:
-                item = self._queue.get_nowait()
+                item = q.get_nowait()
             except queue.Empty:
                 break
             if item is not None:

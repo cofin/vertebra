@@ -6,7 +6,7 @@ title: "Page native row results without replaying SQL"
 description: "Page native row results without replaying SQL for the shared-memory broker."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t04"]
@@ -22,7 +22,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: f5f4aec0
 sources:
   - id: seam
     resource: "repo:src/rs/vertebra-postgres/src/lib.rs::PostgresBrokerBackend"
@@ -59,5 +59,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-postgres --test brok
 
 ## Acceptance Criteria
 
-- [ ] Return five distinct rows in pages 2,2,1 and four in 2,2.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Return five distinct rows in pages 2,2,1 and four in 2,2.
+- [x] The listed checks pass without skipping the changed behavior.

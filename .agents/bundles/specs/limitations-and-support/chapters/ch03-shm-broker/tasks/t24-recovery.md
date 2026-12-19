@@ -6,7 +6,7 @@ title: "Count only completed rollback and disposal actions"
 description: "Count only completed rollback and disposal actions for the shared-memory broker."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t23", "t14"]
@@ -23,7 +23,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e08ebde4
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/extensions/broker/host.py::BrokerHost"
@@ -64,5 +64,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/broker/host.py src/py/tes
 
 ## Acceptance Criteria
 
-- [ ] Assert counter deltas for missing routes, hook and engine success, wrong ID, engine failure, failed disposal and stale registration.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Assert counter deltas for missing routes, hook and engine success, wrong ID, engine failure, failed disposal and stale registration.
+- [x] The listed checks pass without skipping the changed behavior.

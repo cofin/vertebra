@@ -6,7 +6,7 @@ title: "Keep Arrow pages alive until the next fetch"
 description: "Keep Arrow pages alive until the next fetch for the shared-memory broker."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t06"]
@@ -23,7 +23,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: f5f4aec0
 sources:
   - id: seam
     resource: "repo:src/rs/vertebra-sqlite/src/broker.rs::SqliteBrokerBackend"
@@ -61,5 +61,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-sqlite --lib --test 
 
 ## Acceptance Criteria
 
-- [ ] Read actual values and nulls across 2,2,1 and 2,2 pages.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Read actual values and nulls across 2,2,1 and 2,2 pages.
+- [x] The listed checks pass without skipping the changed behavior.

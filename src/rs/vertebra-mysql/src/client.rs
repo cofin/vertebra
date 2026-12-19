@@ -1404,10 +1404,6 @@ pub(crate) async fn execute_result_set_on_conn(
     })
 }
 
-pub(crate) fn validate_savepoint_name(name: &str) -> Result<String, MySQLError> {
-    validate_savepoint_identifier(name)
-}
-
 fn validate_savepoint_identifier(name: &str) -> Result<String, MySQLError> {
     let trimmed = name.trim();
     if trimmed.is_empty()

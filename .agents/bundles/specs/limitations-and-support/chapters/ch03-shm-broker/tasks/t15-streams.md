@@ -6,7 +6,7 @@ title: "Consume every row and Arrow response in order"
 description: "Consume every row and Arrow response in order."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t14"]
@@ -26,7 +26,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e08ebde4
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/extensions/broker/_stream.py::_BaseBrokerStream"
@@ -69,7 +69,7 @@ uv run --no-sync ruff check src/py/vertebra/extensions/broker/_stream.py src/py/
 
 ## Acceptance Criteria
 
-- [ ] Pause EXECUTE and FETCH_CHUNK separately at a barrier. Cancel the consumer and verify the lease stays unavailable. Release the worker and verify no late region survives and no second cleanup runs.
+- [x] Pause EXECUTE and FETCH_CHUNK separately at a barrier. Cancel the consumer and verify the lease stays unavailable. Release the worker and verify no late region survives and no second cleanup runs.
 
-- [ ] Exercise both iterators with short and empty intermediate rows, exact final pages, multiple Arrow handles, source failure, failed callback and nonzero cancel.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Exercise both iterators with short and empty intermediate rows, exact final pages, multiple Arrow handles, source failure, failed callback and nonzero cancel.
+- [x] The listed checks pass without skipping the changed behavior.

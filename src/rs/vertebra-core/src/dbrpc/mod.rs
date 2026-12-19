@@ -1,7 +1,7 @@
 //! Versioned DBRPC binary frame header and operation codec.
 
 /// Active DBRPC wire protocol version.
-pub const DBRPC_VERSION: u16 = 1;
+pub const DBRPC_VERSION: u16 = 2;
 
 /// Fixed byte width of an encoded [`DbRpcHeader`] in little-endian layout.
 pub const DBRPC_HEADER_SIZE: usize = 23;
@@ -19,6 +19,8 @@ pub enum DbRpcOp {
     FetchChunk = 7,
     Cancel = 8,
     Close = 9,
+    ReleaseSavepoint = 10,
+    RollbackToSavepoint = 11,
 }
 
 impl DbRpcOp {
@@ -34,6 +36,8 @@ impl DbRpcOp {
             7 => Ok(Self::FetchChunk),
             8 => Ok(Self::Cancel),
             9 => Ok(Self::Close),
+            10 => Ok(Self::ReleaseSavepoint),
+            11 => Ok(Self::RollbackToSavepoint),
             other => Err(DbRpcError::InvalidOp(other)),
         }
     }
@@ -137,6 +141,8 @@ mod tests {
             DbRpcOp::FetchChunk,
             DbRpcOp::Cancel,
             DbRpcOp::Close,
+            DbRpcOp::ReleaseSavepoint,
+            DbRpcOp::RollbackToSavepoint,
         ];
         for (idx, op) in ops.into_iter().enumerate() {
             let hdr = DbRpcHeader::new(op, 1000 + idx as u64, idx as u32, 99 + idx as u64);
@@ -144,30 +150,58 @@ mod tests {
             let decoded = DbRpcHeader::decode(&encoded).expect("decode valid header");
             assert_eq!(decoded, hdr);
         }
+
+        let max_hdr = DbRpcHeader::new(DbRpcOp::RollbackToSavepoint, u64::MAX, u32::MAX, u64::MAX);
+        let max_encoded = max_hdr.encode();
+        assert_eq!(
+            DbRpcHeader::decode(&max_encoded).expect("decode max values"),
+            max_hdr
+        );
     }
 
     #[test]
     fn decode_rejects_truncated_version_and_op() {
         assert_eq!(
-            DbRpcHeader::decode(&[1, 0, 1]),
+            DbRpcHeader::decode(&[2, 0, 1]),
             Err(DbRpcError::Truncated {
                 expected: DBRPC_HEADER_SIZE,
                 actual: 3,
             })
         );
-
-        let mut bad_ver = DbRpcHeader::new(DbRpcOp::Execute, 1, 0, 1).encode();
-        bad_ver[0..2].copy_from_slice(&2u16.to_le_bytes());
         assert_eq!(
-            DbRpcHeader::decode(&bad_ver),
-            Err(DbRpcError::UnsupportedVersion(2))
+            DbRpcHeader::decode(&[0u8; 22]),
+            Err(DbRpcError::Truncated {
+                expected: DBRPC_HEADER_SIZE,
+                actual: 22,
+            })
         );
 
-        let mut bad_op = DbRpcHeader::new(DbRpcOp::Execute, 1, 0, 1).encode();
-        bad_op[2] = 0xFE;
+        let mut bad_ver_1 = DbRpcHeader::new(DbRpcOp::Execute, 1, 0, 1).encode();
+        bad_ver_1[0..2].copy_from_slice(&1u16.to_le_bytes());
         assert_eq!(
-            DbRpcHeader::decode(&bad_op),
-            Err(DbRpcError::InvalidOp(0xFE))
+            DbRpcHeader::decode(&bad_ver_1),
+            Err(DbRpcError::UnsupportedVersion(1))
+        );
+
+        let mut bad_ver_3 = DbRpcHeader::new(DbRpcOp::Execute, 1, 0, 1).encode();
+        bad_ver_3[0..2].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(
+            DbRpcHeader::decode(&bad_ver_3),
+            Err(DbRpcError::UnsupportedVersion(3))
+        );
+
+        let mut bad_op_0 = DbRpcHeader::new(DbRpcOp::Execute, 1, 0, 1).encode();
+        bad_op_0[2] = 0;
+        assert_eq!(
+            DbRpcHeader::decode(&bad_op_0),
+            Err(DbRpcError::InvalidOp(0))
+        );
+
+        let mut bad_op_12 = DbRpcHeader::new(DbRpcOp::Execute, 1, 0, 1).encode();
+        bad_op_12[2] = 12;
+        assert_eq!(
+            DbRpcHeader::decode(&bad_op_12),
+            Err(DbRpcError::InvalidOp(12))
         );
     }
 }

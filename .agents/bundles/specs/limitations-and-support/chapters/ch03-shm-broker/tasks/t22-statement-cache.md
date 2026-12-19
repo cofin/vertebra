@@ -6,7 +6,7 @@ title: "Keep unrelated compiled statements warm"
 description: "Keep unrelated compiled statements warm for the shared-memory broker."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t19", "t21"]
@@ -21,7 +21,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e08ebde4
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/extensions/broker/transport.py::_BaseBrokerTransport"
@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/broker/transport.py src/p
 
 ## Acceptance Criteria
 
-- [ ] Seed distinct plans for two statements in each of two dialects. Read through the second transport and compare every returned plan after each eviction. Only selected entries change. Invalid filters preserve all values. Global invalidation replaces them all.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Seed distinct plans for two statements in each of two dialects. Read through the second transport and compare every returned plan after each eviction. Only selected entries change. Invalid filters preserve all values. Global invalidation replaces them all.
+- [x] The listed checks pass without skipping the changed behavior.

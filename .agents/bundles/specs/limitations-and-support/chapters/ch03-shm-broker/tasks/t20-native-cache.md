@@ -6,7 +6,7 @@ title: "Evict a dialect or an exact native plan"
 description: "Evict a dialect or an exact native plan for the shared-memory broker."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -22,7 +22,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: d503bf43
 sources:
   - id: seam
     resource: "repo:src/rs/vertebra-core/src/broker/statement_cache.rs::ShmStatementCache"
@@ -61,5 +61,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-core statement_cache
 
 ## Acceptance Criteria
 
-- [ ] Use two handles and colliding probe positions.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Use two handles and colliding probe positions.
+- [x] The listed checks pass without skipping the changed behavior.

@@ -5,18 +5,18 @@ chapter_id: ch03-shm-broker
 title: "Upgrade the shared-memory broker and engine capsules"
 description: "Return complete results and preserve transaction, lease and partition boundaries across DBRPC v2."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
-current_task: t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
 plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: "fe81a128"
 created_at: 2026-12-19T01:59:39Z
 tags: [broker, databases, compatibility]
 sources:
@@ -127,30 +127,4 @@ uv run --no-sync ruff check src/py/vertebra/extensions/broker src/py/tests/unit/
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All work is pending. Chapter 4 starts after these checks and review.
-
-- [ ] t01 Reject incompatible native headers
-- [ ] t02 Validate native request arrays and encode complete responses
-- [ ] t03 Validate positional Python frames and correlate replies
-- [ ] t04 PostgreSQL capsule transaction controls
-- [ ] t05 MySQL capsule transaction controls
-- [ ] t06 SQLite capsule transaction controls
-- [ ] t07 DuckDB capsule transaction controls
-- [ ] t08 SQL Server capsule transaction controls
-- [ ] t09 Oracle capsule transaction controls
-- [ ] t10 Db2 capsule transaction controls
-- [ ] t11 Sybase capsule transaction controls
-- [ ] t12 Page native row results without replaying SQL
-- [ ] t13 Keep Arrow pages alive until the next fetch
-- [ ] t14 Preserve named parameters and typed database failures
-- [ ] t15 Consume every row and Arrow response in order
-- [ ] t16 Align local and routed session lifecycles
-- [ ] t17 Honor explicit attachment settings and pool limits
-- [ ] t18 Renew only active lease generations
-- [ ] t19 Wake only eligible partition waiters
-- [ ] t20 Evict a dialect or an exact native plan
-- [ ] t21 Expose selective eviction through the native binding
-- [ ] t22 Keep unrelated compiled statements warm
-- [ ] t23 Fail host startup before advertising readiness
-- [ ] t24 Count only completed rollback and disposal actions
-- [ ] t25 Isolate partition snapshots and verify broker interoperability
+All 25 tasks are completed and reviewed at `fe81a128`.

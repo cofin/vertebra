@@ -18,19 +18,16 @@ use mysql_async::{Conn, Params, Value};
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use vertebra_core::broker::DIALECT_TAG_MYSQL;
-use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_db::py_async::block_on_db;
 use vertebra_db::py_broker::BrokerPoolRegistry;
 pub use vertebra_db::py_broker::FREE_THREADED;
 use vertebra_db::{
-    BrokerEngineBackend, BrokerPoolBackend, DbRpcEncodedResponse, DbRpcScalar,
-    decode_dbrpc_request_frame, encode_dbrpc_response_frame, new_broker_engine_pycapsule,
+    BrokerDbrpcHandler, BrokerEngineBackend, BrokerPoolBackend, DbRpcDecodedRequest,
+    DbRpcEncodedResponse, DbRpcScalar, dispatch_dbrpc_request, encode_dbrpc_response_frame,
+    encode_stale_generation_err, new_broker_engine_pycapsule,
 };
 
-use crate::client::{
-    DecodedCell, DecodedResultSet, MySQLClientCore, execute_result_set_on_conn,
-    validate_savepoint_name,
-};
+use crate::client::{DecodedCell, DecodedResultSet, MySQLClientCore, execute_result_set_on_conn};
 
 pub use arrow_ipc::{
     DEFAULT_MYSQL_ARROW_SHM_CAPACITY, MYSQL_ARROW_DECIMAL_SCALE, ShmArrowBatchHandle,
@@ -86,12 +83,18 @@ fn mysql_cell_to_scalar(cell: &DecodedCell) -> DbRpcScalar {
     }
 }
 
+fn mysql_error_class(kind: MySQLErrorKind) -> &'static str {
+    match kind {
+        MySQLErrorKind::ImproperConfiguration => "DatabaseError",
+        other => other.python_exception_name(),
+    }
+}
+
 fn encode_mysql_err(request_id: u64, err: &MySQLError) -> Vec<u8> {
-    encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
-        request_id,
-        "MySQLError",
-        err.to_string(),
-    ))
+    encode_dbrpc_response_frame(
+        &DbRpcEncodedResponse::error(request_id, mysql_error_class(err.kind), err.to_string())
+            .with_sqlstate(err.sqlstate.clone()),
+    )
 }
 
 fn encode_mysql_result_set(req_id: u64, rs: DecodedResultSet) -> Vec<u8> {
@@ -191,8 +194,19 @@ impl MySQLBrokerBackend {
         MySQLError::operational("stale lease generation for active pinned transaction")
     }
 
-    fn encode_stale_generation_err(req_id: u64) -> Vec<u8> {
-        encode_mysql_err(req_id, &Self::stale_generation_err())
+    fn encode_stale_generation(&self, pool_id: u64, req: &DbRpcDecodedRequest) -> Vec<u8> {
+        let expected = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(pool_id, req.lease_slot))
+            .map_or(req.lease_generation, |s| s.high_water_gen);
+        encode_stale_generation_err(
+            req.request_id,
+            req.lease_slot,
+            expected,
+            req.lease_generation,
+        )
     }
 
     fn has_pool(&self, pool_id: u64) -> bool {
@@ -573,6 +587,343 @@ impl BrokerEngineBackend for MySQLBrokerBackend {
     }
 }
 
+struct MySQLDbrpcDispatch<'a> {
+    backend: &'a MySQLBrokerBackend,
+    pool_id: u64,
+}
+
+impl MySQLDbrpcDispatch<'_> {
+    fn require_pool(&self) -> Result<Arc<MySQLClientCore>, String> {
+        self.backend
+            .pools
+            .get(self.pool_id)
+            .ok_or_else(|| format!("unknown pool id {}", self.pool_id))
+    }
+
+    fn run_savepoint_stmt(
+        &self,
+        req: &DbRpcDecodedRequest,
+        op_name: &'static str,
+        stmt: String,
+    ) -> Result<Vec<u8>, String> {
+        let _core = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        let outcome = block_on_db(async move {
+            self.backend
+                .run_pinned_action(
+                    target,
+                    PinnedActionSpec {
+                        op_name,
+                        allow_missing_or_unleased: false,
+                        control: PinnedOpControl::Keep,
+                        sql_op: PinnedSqlOp::QueryDrop(stmt),
+                    },
+                )
+                .await
+        });
+        match outcome {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_mysql_err(req.request_id, &err)),
+        }
+    }
+}
+
+impl BrokerDbrpcHandler for MySQLDbrpcDispatch<'_> {
+    fn handle_execute(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let core = self.require_pool()?;
+        let req_id = req.request_id;
+        let raw_sql = req
+            .sql
+            .as_deref()
+            .ok_or_else(|| "DBRPC Execute frame missing SQL".to_string())?;
+        let (norm_sql, _) = self.backend.normalize_statement(raw_sql);
+        let params = if req.params.is_empty() {
+            Params::Empty
+        } else {
+            Params::Positional(req.params.iter().map(scalar_to_mysql_value).collect())
+        };
+        let pinned = if req.lease_generation > 0 {
+            match self.backend.inspect_pinned_for_execute(
+                self.pool_id,
+                req.lease_slot,
+                req.lease_generation,
+            ) {
+                Ok(found) => found,
+                Err(()) => {
+                    return Ok(self.backend.encode_stale_generation(self.pool_id, req));
+                }
+            }
+        } else {
+            None
+        };
+        let pool_id = self.pool_id;
+        let outcome: Result<DecodedResultSet, MySQLError> = block_on_db(async move {
+            if let Some((_, pinned_conn)) = pinned {
+                let mut stale_to_evict: Option<Conn> = None;
+                {
+                    let mut guard = pinned_conn.lock().await;
+                    if let Some((pinned_gen, conn)) = guard.as_mut() {
+                        if *pinned_gen == req.lease_generation {
+                            return execute_result_set_on_conn(conn, norm_sql, params).await;
+                        }
+                        if req.lease_generation > *pinned_gen && *pinned_gen > 0 {
+                            if let Some((_, c)) = guard.take() {
+                                stale_to_evict = Some(c);
+                            }
+                        } else {
+                            return Err(MySQLBrokerBackend::stale_generation_err());
+                        }
+                    } else {
+                        drop(guard);
+                        return Err(self.backend.error_on_drained_execute(
+                            pool_id,
+                            req.lease_slot,
+                            req.lease_generation,
+                        ));
+                    }
+                }
+                if let Some(stale) = stale_to_evict {
+                    self.backend.clear_stale_pinned_after_eviction(
+                        pool_id,
+                        req.lease_slot,
+                        req.lease_generation,
+                        &pinned_conn,
+                    );
+                    let _ = MySQLBrokerBackend::rollback_and_release(stale).await;
+                }
+            }
+            core.execute_result_set(norm_sql, params).await
+        });
+        match outcome {
+            Ok(rs) => Ok(encode_mysql_result_set(req_id, rs)),
+            Err(err) => Ok(encode_mysql_err(req_id, &err)),
+        }
+    }
+
+    fn handle_execute_many(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _core = self.require_pool()?;
+        Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+            req.request_id,
+            "NotSupportedError",
+            "EXECUTE_MANY is not supported in MySQL broker pool",
+        )))
+    }
+
+    fn handle_begin(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let core = self.require_pool()?;
+        let req_id = req.request_id;
+        if req.lease_generation == 0 {
+            return Err("DBRPC Begin frame requires non-zero lease_generation".to_string());
+        }
+        let (begin_seq, previous) =
+            match self
+                .backend
+                .begin_pinned_slot(self.pool_id, req.lease_slot, req.lease_generation)
+            {
+                Ok(res) => res,
+                Err(()) => return Ok(self.backend.encode_stale_generation(self.pool_id, req)),
+            };
+        let outcome: Result<Conn, MySQLError> = block_on_db(async move {
+            let _ = MySQLBrokerBackend::release_pinned_entry(previous).await;
+            let mut conn = core.acquire_pool_conn().await?;
+            if let Err(err) = conn
+                .query_drop("START TRANSACTION")
+                .await
+                .map_err(MySQLError::from)
+            {
+                let _ = conn.disconnect().await;
+                return Err(err);
+            }
+            Ok(conn)
+        });
+        match outcome {
+            Ok(conn) => {
+                let conn_id = conn.id();
+                let entry = Arc::new(tokio::sync::Mutex::new(Some((req.lease_generation, conn))));
+                let pool_alive = self.backend.has_pool(self.pool_id);
+                let stale = if pool_alive {
+                    self.backend
+                        .install_pinned_entry(
+                            self.pool_id,
+                            req.lease_slot,
+                            req.lease_generation,
+                            begin_seq,
+                            conn_id,
+                            Arc::clone(&entry),
+                        )
+                        .ok()
+                } else {
+                    None
+                };
+                let installed = stale.is_some();
+                let stale_entry = stale.flatten();
+                let pool_still_alive = installed && self.backend.has_pool(self.pool_id);
+                let raced = if installed && !pool_still_alive {
+                    self.backend
+                        .take_pinned_if_same(self.pool_id, req.lease_slot, &entry)
+                } else {
+                    None
+                };
+                let reject_entry = if !installed { Some(entry) } else { None };
+                if reject_entry.is_some() || raced.is_some() || stale_entry.is_some() {
+                    block_on_db(async move {
+                        let _ = MySQLBrokerBackend::release_pinned_entry(reject_entry).await;
+                        let _ = MySQLBrokerBackend::release_pinned_entry(raced).await;
+                        let _ = MySQLBrokerBackend::release_pinned_entry(stale_entry).await;
+                    });
+                }
+                if !pool_alive || (installed && !pool_still_alive) {
+                    return Err(format!("unknown pool id {}", self.pool_id));
+                }
+                if !installed {
+                    return Ok(self.backend.encode_stale_generation(self.pool_id, req));
+                }
+                Ok(encode_dbrpc_response_frame(
+                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                ))
+            }
+            Err(err) => Ok(encode_mysql_err(req_id, &err)),
+        }
+    }
+
+    fn handle_commit(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _core = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        let outcome = block_on_db(async move {
+            self.backend
+                .run_pinned_action(
+                    target,
+                    PinnedActionSpec {
+                        op_name: "COMMIT",
+                        allow_missing_or_unleased: false,
+                        control: PinnedOpControl::Take,
+                        sql_op: PinnedSqlOp::Commit,
+                    },
+                )
+                .await
+        });
+        match outcome {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_mysql_err(req.request_id, &err)),
+        }
+    }
+
+    fn handle_rollback(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _core = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        let outcome = block_on_db(async move {
+            self.backend
+                .run_pinned_action(
+                    target,
+                    PinnedActionSpec {
+                        op_name: "ROLLBACK",
+                        allow_missing_or_unleased: true,
+                        control: PinnedOpControl::Take,
+                        sql_op: PinnedSqlOp::Rollback,
+                    },
+                )
+                .await
+        });
+        match outcome {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_mysql_err(req.request_id, &err)),
+        }
+    }
+
+    fn handle_savepoint(&self, req: &DbRpcDecodedRequest, name: &str) -> Result<Vec<u8>, String> {
+        self.run_savepoint_stmt(req, "SAVEPOINT", format!("SAVEPOINT `{name}`"))
+    }
+
+    fn handle_release_savepoint(
+        &self,
+        req: &DbRpcDecodedRequest,
+        name: &str,
+    ) -> Result<Vec<u8>, String> {
+        self.run_savepoint_stmt(
+            req,
+            "RELEASE SAVEPOINT",
+            format!("RELEASE SAVEPOINT `{name}`"),
+        )
+    }
+
+    fn handle_rollback_to_savepoint(
+        &self,
+        req: &DbRpcDecodedRequest,
+        name: &str,
+    ) -> Result<Vec<u8>, String> {
+        self.run_savepoint_stmt(
+            req,
+            "ROLLBACK TO SAVEPOINT",
+            format!("ROLLBACK TO SAVEPOINT `{name}`"),
+        )
+    }
+
+    fn handle_fetch_chunk(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _core = self.require_pool()?;
+        Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+            req.request_id,
+            "DataError",
+            "unknown or exhausted cursor for FETCH_CHUNK",
+        )))
+    }
+
+    fn handle_cancel(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let core = self.require_pool()?;
+        if req.lease_generation > 0 {
+            match self.backend.lookup_pinned_cancel_conn_id(
+                self.pool_id,
+                req.lease_slot,
+                req.lease_generation,
+            ) {
+                Err(()) => Ok(self.backend.encode_stale_generation(self.pool_id, req)),
+                Ok(Some(conn_id)) => {
+                    match block_on_db(async move { core.cancel_query_by_id(conn_id).await }) {
+                        Ok(_) => Ok(encode_dbrpc_response_frame(
+                            &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+                        )),
+                        Err(err) => Ok(encode_mysql_err(req.request_id, &err)),
+                    }
+                }
+                Ok(None) => Ok(encode_dbrpc_response_frame(
+                    &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+                )),
+            }
+        } else {
+            match block_on_db(async move { core.cancel_active_query().await }) {
+                Ok(_) => Ok(encode_dbrpc_response_frame(
+                    &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+                )),
+                Err(err) => Ok(encode_mysql_err(req.request_id, &err)),
+            }
+        }
+    }
+
+    fn handle_close(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _core = self.require_pool()?;
+        Ok(encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+        ))
+    }
+}
+
 impl BrokerPoolBackend for MySQLBrokerBackend {
     fn open_pool(&self, dsn: &str, max_size: u32) -> Result<u64, String> {
         if max_size == 0 {
@@ -614,289 +965,11 @@ impl BrokerPoolBackend for MySQLBrokerBackend {
     }
 
     fn execute(&self, pool_id: u64, frame: &[u8]) -> Result<Vec<u8>, String> {
-        let core = self
-            .pools
-            .get(pool_id)
-            .ok_or_else(|| format!("unknown pool id {pool_id}"))?;
-
-        let req = decode_dbrpc_request_frame(frame)?;
-        let req_id = req.request_id;
-        match req.op {
-            DbRpcOp::Execute => {
-                let raw_sql = req
-                    .sql
-                    .as_deref()
-                    .ok_or_else(|| "DBRPC Execute frame missing SQL".to_string())?;
-                let (norm_sql, _) = self.normalize_statement(raw_sql);
-                let params = if req.params.is_empty() {
-                    Params::Empty
-                } else {
-                    Params::Positional(req.params.iter().map(scalar_to_mysql_value).collect())
-                };
-                let pinned = if req.lease_generation > 0 {
-                    match self.inspect_pinned_for_execute(
-                        pool_id,
-                        req.lease_slot,
-                        req.lease_generation,
-                    ) {
-                        Ok(found) => found,
-                        Err(()) => {
-                            return Ok(Self::encode_stale_generation_err(req_id));
-                        }
-                    }
-                } else {
-                    None
-                };
-                let outcome: Result<DecodedResultSet, MySQLError> = block_on_db(async move {
-                    if let Some((_, pinned_conn)) = pinned {
-                        let mut stale_to_evict: Option<Conn> = None;
-                        {
-                            let mut guard = pinned_conn.lock().await;
-                            if let Some((pinned_gen, conn)) = guard.as_mut() {
-                                if *pinned_gen == req.lease_generation {
-                                    return execute_result_set_on_conn(conn, norm_sql, params)
-                                        .await;
-                                }
-                                if req.lease_generation > *pinned_gen && *pinned_gen > 0 {
-                                    if let Some((_, c)) = guard.take() {
-                                        stale_to_evict = Some(c);
-                                    }
-                                } else {
-                                    return Err(Self::stale_generation_err());
-                                }
-                            } else {
-                                drop(guard);
-                                return Err(self.error_on_drained_execute(
-                                    pool_id,
-                                    req.lease_slot,
-                                    req.lease_generation,
-                                ));
-                            }
-                        }
-                        if let Some(stale) = stale_to_evict {
-                            self.clear_stale_pinned_after_eviction(
-                                pool_id,
-                                req.lease_slot,
-                                req.lease_generation,
-                                &pinned_conn,
-                            );
-                            let _ = Self::rollback_and_release(stale).await;
-                        }
-                    }
-                    core.execute_result_set(norm_sql, params).await
-                });
-                match outcome {
-                    Ok(rs) => Ok(encode_mysql_result_set(req_id, rs)),
-                    Err(err) => Ok(encode_mysql_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Begin => {
-                if req.lease_generation == 0 {
-                    return Err("DBRPC Begin frame requires non-zero lease_generation".to_string());
-                }
-                let (begin_seq, previous) =
-                    match self.begin_pinned_slot(pool_id, req.lease_slot, req.lease_generation) {
-                        Ok(res) => res,
-                        Err(()) => return Ok(Self::encode_stale_generation_err(req_id)),
-                    };
-                let outcome: Result<Conn, MySQLError> = block_on_db(async move {
-                    let _ = Self::release_pinned_entry(previous).await;
-                    let mut conn = core.acquire_pool_conn().await?;
-                    if let Err(err) = conn
-                        .query_drop("START TRANSACTION")
-                        .await
-                        .map_err(MySQLError::from)
-                    {
-                        let _ = conn.disconnect().await;
-                        return Err(err);
-                    }
-                    Ok(conn)
-                });
-                match outcome {
-                    Ok(conn) => {
-                        let conn_id = conn.id();
-                        let entry =
-                            Arc::new(tokio::sync::Mutex::new(Some((req.lease_generation, conn))));
-                        let pool_alive = self.has_pool(pool_id);
-                        let stale = if pool_alive {
-                            self.install_pinned_entry(
-                                pool_id,
-                                req.lease_slot,
-                                req.lease_generation,
-                                begin_seq,
-                                conn_id,
-                                Arc::clone(&entry),
-                            )
-                            .ok()
-                        } else {
-                            None
-                        };
-                        let installed = stale.is_some();
-                        let stale_entry = stale.flatten();
-                        let pool_still_alive = installed && self.has_pool(pool_id);
-                        let raced = if installed && !pool_still_alive {
-                            self.take_pinned_if_same(pool_id, req.lease_slot, &entry)
-                        } else {
-                            None
-                        };
-                        let reject_entry = if !installed { Some(entry) } else { None };
-                        if reject_entry.is_some() || raced.is_some() || stale_entry.is_some() {
-                            block_on_db(async move {
-                                let _ = Self::release_pinned_entry(reject_entry).await;
-                                let _ = Self::release_pinned_entry(raced).await;
-                                let _ = Self::release_pinned_entry(stale_entry).await;
-                            });
-                        }
-                        if !pool_alive || (installed && !pool_still_alive) {
-                            return Err(format!("unknown pool id {pool_id}"));
-                        }
-                        if !installed {
-                            return Ok(Self::encode_stale_generation_err(req_id));
-                        }
-                        Ok(encode_dbrpc_response_frame(
-                            &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                        ))
-                    }
-                    Err(err) => Ok(encode_mysql_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Commit => {
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let outcome = block_on_db(async move {
-                    self.run_pinned_action(
-                        target,
-                        PinnedActionSpec {
-                            op_name: "COMMIT",
-                            allow_missing_or_unleased: false,
-                            control: PinnedOpControl::Take,
-                            sql_op: PinnedSqlOp::Commit,
-                        },
-                    )
-                    .await
-                });
-                match outcome {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    )),
-                    Err(err) => Ok(encode_mysql_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Rollback => {
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let outcome = if let Some(sp) = req.savepoint {
-                    let valid = validate_savepoint_name(&sp).map_err(|e| e.to_string())?;
-                    let stmt = format!("ROLLBACK TO SAVEPOINT `{valid}`");
-                    block_on_db(async move {
-                        self.run_pinned_action(
-                            target,
-                            PinnedActionSpec {
-                                op_name: "ROLLBACK TO SAVEPOINT",
-                                allow_missing_or_unleased: false,
-                                control: PinnedOpControl::Keep,
-                                sql_op: PinnedSqlOp::QueryDrop(stmt),
-                            },
-                        )
-                        .await
-                    })
-                } else {
-                    block_on_db(async move {
-                        self.run_pinned_action(
-                            target,
-                            PinnedActionSpec {
-                                op_name: "ROLLBACK",
-                                allow_missing_or_unleased: true,
-                                control: PinnedOpControl::Take,
-                                sql_op: PinnedSqlOp::Rollback,
-                            },
-                        )
-                        .await
-                    })
-                };
-                match outcome {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    )),
-                    Err(err) => Ok(encode_mysql_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Savepoint => {
-                let sp = req
-                    .savepoint
-                    .ok_or_else(|| "DBRPC Savepoint frame missing savepoint name".to_string())?;
-                let valid = validate_savepoint_name(&sp).map_err(|e| e.to_string())?;
-                let stmt = format!("SAVEPOINT `{valid}`");
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let outcome = block_on_db(async move {
-                    self.run_pinned_action(
-                        target,
-                        PinnedActionSpec {
-                            op_name: "SAVEPOINT",
-                            allow_missing_or_unleased: false,
-                            control: PinnedOpControl::Keep,
-                            sql_op: PinnedSqlOp::QueryDrop(stmt),
-                        },
-                    )
-                    .await
-                });
-                match outcome {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    )),
-                    Err(err) => Ok(encode_mysql_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Cancel => {
-                if req.lease_generation > 0 {
-                    match self.lookup_pinned_cancel_conn_id(
-                        pool_id,
-                        req.lease_slot,
-                        req.lease_generation,
-                    ) {
-                        Err(()) => Ok(Self::encode_stale_generation_err(req_id)),
-                        Ok(Some(conn_id)) => {
-                            match block_on_db(async move { core.cancel_query_by_id(conn_id).await })
-                            {
-                                Ok(_) => Ok(encode_dbrpc_response_frame(
-                                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                                )),
-                                Err(err) => Ok(encode_mysql_err(req_id, &err)),
-                            }
-                        }
-                        Ok(None) => Ok(encode_dbrpc_response_frame(
-                            &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                        )),
-                    }
-                } else {
-                    match block_on_db(async move { core.cancel_active_query().await }) {
-                        Ok(_) => Ok(encode_dbrpc_response_frame(
-                            &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                        )),
-                        Err(err) => Ok(encode_mysql_err(req_id, &err)),
-                    }
-                }
-            }
-            DbRpcOp::Close => {
-                self.close_pool(pool_id);
-                Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                ))
-            }
-            other => Err(format!(
-                "unsupported DBRPC op {other:?} in MySQL broker pool"
-            )),
-        }
+        let dispatch = MySQLDbrpcDispatch {
+            backend: self,
+            pool_id,
+        };
+        dispatch_dbrpc_request(&dispatch, frame)
     }
 
     fn close_pool(&self, pool_id: u64) {

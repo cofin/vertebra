@@ -6,7 +6,7 @@ title: "Expose selective eviction through the native binding"
 description: "Expose selective eviction through the native binding for the shared-memory broker."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t20"]
@@ -23,7 +23,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: d503bf43
 sources:
   - id: seam
     resource: "repo:src/rs/vertebra-py/src/broker/cache.rs::StatementCache"
@@ -63,5 +63,5 @@ uv run --no-sync ruff check src/py/vertebra/_vertebra.pyi
 
 ## Acceptance Criteria
 
-- [ ] Insert identical SQL for two tags through the binding.
-- [ ] The listed checks pass without skipping the changed behavior.
+- [x] Insert identical SQL for two tags through the binding.
+- [x] The listed checks pass without skipping the changed behavior.

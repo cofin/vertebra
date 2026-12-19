@@ -19,7 +19,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_db::BrokerPoolBackend;
-use vertebra_db::dbrpc_test_codec::{decode_response_status, encode_request_frame};
+use vertebra_db::dbrpc_test_codec::{
+    BrokerContractOptions, assert_broker_concurrent_slot_pinning_and_begin_race,
+    assert_broker_higher_gen_eviction_contract, assert_broker_tx_pinning_contract,
+    assert_broker_v2_wire_contract, decode_response_status, encode_request_frame,
+};
 
 async fn read_mysql_packet(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
     loop {
@@ -360,199 +364,7 @@ impl Drop for MockMySqlServer {
 }
 
 #[test]
-fn mysql_broker_backend_pins_generations_handles_idle_rollback_and_drains_on_close() {
-    let srv = MockMySqlServer::start();
-    let backend = MySQLBrokerBackend::new();
-    let dsn = format!(
-        "mysql://root@{}:{}/prod?ssl_mode=disable",
-        srv.addr.ip(),
-        srv.addr.port()
-    );
-    let pool_id = backend.open_pool(&dsn, 2).expect("open pool");
-
-    let idle_rb = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Rollback, 1, 0, 1, None, None),
-        )
-        .expect("idle rollback ok");
-    assert_eq!(decode_response_status(&idle_rb).0, 0);
-
-    for (req_id, op, sql, sp) in [
-        (2, DbRpcOp::Begin, None, None),
-        (
-            3,
-            DbRpcOp::Execute,
-            Some("INSERT INTO items VALUES (1)"),
-            None,
-        ),
-        (4, DbRpcOp::Execute, Some("SELECT 1"), None),
-        (5, DbRpcOp::Savepoint, None, Some("sp1")),
-        (6, DbRpcOp::Rollback, None, Some("sp1")),
-        (7, DbRpcOp::Commit, None, None),
-    ] {
-        let resp = backend
-            .execute(pool_id, &encode_request_frame(op, req_id, 0, 1, sql, sp))
-            .expect("pinned op");
-        assert_eq!(decode_response_status(&resp), (0, None));
-    }
-
-    let pin_conn_id = {
-        let ev = srv.events.lock().unwrap();
-        let begin_ev = ev
-            .iter()
-            .find(|(_, s)| s == "Q:START TRANSACTION")
-            .expect("START TRANSACTION logged");
-        let exec_ev = ev
-            .iter()
-            .find(|(_, s)| s == "E:INSERT INTO items VALUES (1)")
-            .expect("Execute DML logged");
-        let sel_ev = ev
-            .iter()
-            .find(|(_, s)| s == "E:SELECT 1")
-            .expect("Execute SELECT logged");
-        let sp_ev = ev
-            .iter()
-            .find(|(_, s)| s == "Q:SAVEPOINT `sp1`")
-            .expect("SAVEPOINT logged");
-        let rb_sp_ev = ev
-            .iter()
-            .find(|(_, s)| s == "Q:ROLLBACK TO SAVEPOINT `sp1`")
-            .expect("ROLLBACK TO SAVEPOINT logged");
-        let commit_ev = ev
-            .iter()
-            .find(|(_, s)| s == "Q:COMMIT")
-            .expect("COMMIT logged");
-        assert_eq!(exec_ev.0, begin_ev.0);
-        assert_eq!(sel_ev.0, begin_ev.0);
-        assert_eq!(sp_ev.0, begin_ev.0);
-        assert_eq!(rb_sp_ev.0, begin_ev.0);
-        assert_eq!(commit_ev.0, begin_ev.0);
-        begin_ev.0
-    };
-    assert!(pin_conn_id >= 1);
-
-    let b2 = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Begin, 10, 0, 2, None, None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&b2).0, 0);
-
-    let unleased = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Execute, 11, 0, 0, Some("SELECT 42"), None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&unleased).0, 0);
-
-    for (req_id, op, sql, sp) in [
-        (
-            12,
-            DbRpcOp::Execute,
-            Some("INSERT INTO bad VALUES (1)"),
-            None,
-        ),
-        (13, DbRpcOp::Savepoint, None, Some("sp_stale")),
-        (14, DbRpcOp::Commit, None, None),
-        (15, DbRpcOp::Rollback, None, None),
-    ] {
-        let stale = backend
-            .execute(pool_id, &encode_request_frame(op, req_id, 0, 1, sql, sp))
-            .unwrap();
-        let (status, msg) = decode_response_status(&stale);
-        assert_ne!(status, 0);
-        assert!(msg.unwrap_or_default().contains("stale lease generation"));
-    }
-
-    let double_b2 = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Begin, 16, 0, 2, None, None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&double_b2).0, 0);
-
-    let reclaim_rb = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Rollback, 17, 0, 3, None, None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&reclaim_rb), (0, None));
-
-    {
-        let ev = srv.events.lock().unwrap();
-        let begin_positions: Vec<(usize, usize)> = ev
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, s))| s == "Q:START TRANSACTION")
-            .map(|(idx, (cid, _))| (idx, *cid))
-            .collect();
-        let (unleased_idx, unleased_cid) = ev
-            .iter()
-            .enumerate()
-            .find(|(_, (_, s))| s == "E:SELECT 42")
-            .map(|(idx, (cid, _))| (idx, *cid))
-            .expect("unleased SELECT 42 logged");
-        assert!(begin_positions.len() >= 3);
-        let (gen2_begin_idx, gen2_begin_cid) = begin_positions[1];
-        let (double_begin_idx, _) = begin_positions[2];
-        assert!(gen2_begin_idx < unleased_idx && unleased_idx < double_begin_idx);
-        assert_ne!(unleased_cid, gen2_begin_cid);
-        assert!(!ev.iter().any(|(_, s)| s == "E:INSERT INTO bad VALUES (1)"));
-    }
-
-    let b_stale = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Begin, 18, 0, 4, None, None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&b_stale).0, 0);
-    let ev_before_evict = srv.events.lock().unwrap().len();
-    let evicted = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Execute, 19, 0, 5, Some("SELECT 99"), None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&evicted).0, 0);
-    {
-        let ev = srv.events.lock().unwrap();
-        assert!(
-            ev[ev_before_evict..].iter().any(|(_, s)| s == "Q:ROLLBACK"),
-            "higher-gen Execute must rollback stale pinned transaction"
-        );
-    }
-
-    let b_close = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Begin, 20, 0, 6, None, None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&b_close).0, 0);
-    let ev_before_close = srv.events.lock().unwrap().len();
-    let close_start = std::time::Instant::now();
-    backend.close_pool(pool_id);
-    assert!(
-        close_start.elapsed() < std::time::Duration::from_secs(2),
-        "close_pool must drain active pinned connections immediately"
-    );
-    {
-        let ev = srv.events.lock().unwrap();
-        assert!(
-            ev[ev_before_close..].iter().any(|(_, s)| s == "Q:ROLLBACK"),
-            "close_pool must rollback active pinned transaction"
-        );
-    }
-}
-
-#[test]
-fn mysql_broker_begin_fencing_idle_errors_and_concurrent_slots() {
+fn mysql_broker_v2_wire_and_tx_pinning_contract() {
     let srv = MockMySqlServer::start();
     let backend = MySQLBrokerBackend::new();
     let dsn = format!(
@@ -561,193 +373,78 @@ fn mysql_broker_begin_fencing_idle_errors_and_concurrent_slots() {
         srv.addr.port()
     );
     let pool_id = backend.open_pool(&dsn, 4).expect("open pool");
+    let opts = BrokerContractOptions::default();
 
-    assert!(
-        backend
-            .execute(
-                pool_id,
-                &encode_request_frame(DbRpcOp::Begin, 100, 0, 0, None, None),
-            )
-            .is_err()
-    );
+    assert_broker_v2_wire_contract(&backend, pool_id, &opts);
+    assert_broker_tx_pinning_contract(&backend, pool_id, &opts);
 
-    for (req_id, op, sp, expected) in [
-        (101, DbRpcOp::Commit, None, "cannot COMMIT: no transaction"),
+    let ev_start = srv.events.lock().unwrap().len();
+    for (req_id, op, sql, sp) in [
+        (101, DbRpcOp::Begin, None, None),
         (
             102,
-            DbRpcOp::Savepoint,
-            Some("sp_idle"),
-            "cannot SAVEPOINT: no transaction",
+            DbRpcOp::Execute,
+            Some("INSERT INTO items VALUES (1)"),
+            None,
         ),
-        (
-            103,
-            DbRpcOp::Rollback,
-            Some("sp_idle"),
-            "cannot ROLLBACK TO SAVEPOINT: no transaction",
-        ),
+        (103, DbRpcOp::Savepoint, None, Some("sp_my")),
+        (104, DbRpcOp::RollbackToSavepoint, None, Some("sp_my")),
+        (105, DbRpcOp::ReleaseSavepoint, None, Some("sp_my")),
+        (106, DbRpcOp::Commit, None, None),
     ] {
         let resp = backend
-            .execute(pool_id, &encode_request_frame(op, req_id, 0, 1, None, sp))
-            .unwrap();
-        let (status, msg) = decode_response_status(&resp);
-        assert_ne!(status, 0);
-        assert!(msg.unwrap_or_default().contains(expected));
+            .execute(pool_id, &encode_request_frame(op, req_id, 1, 1, sql, sp))
+            .expect("pinned op");
+        assert_eq!(decode_response_status(&resp), (0, None));
+    }
+    {
+        let ev = srv.events.lock().unwrap();
+        let slice = &ev[ev_start..];
+        let begin_ev = slice
+            .iter()
+            .find(|(_, s)| s == "Q:START TRANSACTION")
+            .expect("START TRANSACTION logged");
+        let exec_ev = slice
+            .iter()
+            .find(|(_, s)| s == "E:INSERT INTO items VALUES (1)")
+            .expect("Execute DML logged");
+        let sp_ev = slice
+            .iter()
+            .find(|(_, s)| s == "Q:SAVEPOINT `sp_my`")
+            .expect("SAVEPOINT logged");
+        let rb_ev = slice
+            .iter()
+            .find(|(_, s)| s == "Q:ROLLBACK TO SAVEPOINT `sp_my`")
+            .expect("ROLLBACK TO SAVEPOINT logged");
+        let rel_ev = slice
+            .iter()
+            .find(|(_, s)| s == "Q:RELEASE SAVEPOINT `sp_my`")
+            .expect("RELEASE SAVEPOINT logged");
+        let commit_ev = slice
+            .iter()
+            .find(|(_, s)| s == "Q:COMMIT")
+            .expect("COMMIT logged");
+        assert_eq!(exec_ev.0, begin_ev.0);
+        assert_eq!(sp_ev.0, begin_ev.0);
+        assert_eq!(rb_ev.0, begin_ev.0);
+        assert_eq!(rel_ev.0, begin_ev.0);
+        assert_eq!(commit_ev.0, begin_ev.0);
     }
 
-    let b5 = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Begin, 104, 0, 5, None, None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&b5), (0, None));
-
-    let stale_begin = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Begin, 105, 0, 2, None, None),
-        )
-        .unwrap();
-    let (status, msg) = decode_response_status(&stale_begin);
-    assert_ne!(status, 0);
-    assert!(msg.unwrap_or_default().contains("stale lease generation"));
-
-    let unleased_rb = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Rollback, 106, 0, 0, None, None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&unleased_rb), (0, None));
-
-    let c5 = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Commit, 107, 0, 5, None, None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&c5), (0, None));
-
-    for (base_req, stale_gen, newer_gen, op, sp, expected) in [
-        (
-            110,
-            6u64,
-            7u64,
-            DbRpcOp::Commit,
-            None,
-            "cannot COMMIT: no transaction is in progress for lease generation",
-        ),
-        (
-            120,
-            8u64,
-            9u64,
-            DbRpcOp::Savepoint,
-            Some("sp_newer"),
-            "cannot SAVEPOINT: no transaction is in progress for lease generation",
-        ),
-        (
-            130,
-            10u64,
-            11u64,
-            DbRpcOp::Rollback,
-            Some("sp_newer"),
-            "cannot ROLLBACK TO SAVEPOINT: no transaction is in progress for lease generation",
-        ),
-    ] {
-        let b = backend
-            .execute(
-                pool_id,
-                &encode_request_frame(DbRpcOp::Begin, base_req, 0, stale_gen, None, None),
-            )
-            .unwrap();
-        assert_eq!(decode_response_status(&b), (0, None));
-        let ev_before = srv.events.lock().unwrap().len();
-        let newer = backend
-            .execute(
-                pool_id,
-                &encode_request_frame(op, base_req + 1, 0, newer_gen, None, sp),
-            )
-            .unwrap();
-        let (st, m) = decode_response_status(&newer);
-        assert_ne!(st, 0);
-        assert!(m.unwrap_or_default().contains(expected));
-        {
-            let ev = srv.events.lock().unwrap();
-            assert!(
-                ev[ev_before..].iter().any(|(_, s)| s == "Q:ROLLBACK"),
-                "expected server-side ROLLBACK during eviction of gen={stale_gen} by {op:?}(gen={newer_gen})"
-            );
-        }
-        let stale_commit = backend
-            .execute(
-                pool_id,
-                &encode_request_frame(DbRpcOp::Commit, base_req + 2, 0, stale_gen, None, None),
-            )
-            .unwrap();
-        let (sc_st, sc_msg) = decode_response_status(&stale_commit);
-        assert_ne!(sc_st, 0);
+    // Verify higher-gen eviction issues server-side ROLLBACK.
+    let ev_before_evict = srv.events.lock().unwrap().len();
+    assert_broker_higher_gen_eviction_contract(&backend, pool_id, 0, 6, &opts);
+    {
+        let ev = srv.events.lock().unwrap();
         assert!(
-            sc_msg
-                .unwrap_or_default()
-                .contains("stale lease generation"),
-            "evicted stale gen must remain rejected after newer gen"
-        );
-        let newer_idle_commit = backend
-            .execute(
-                pool_id,
-                &encode_request_frame(DbRpcOp::Commit, base_req + 3, 0, newer_gen, None, None),
-            )
-            .unwrap();
-        let (nc_st, nc_msg) = decode_response_status(&newer_idle_commit);
-        assert_ne!(nc_st, 0);
-        assert!(
-            nc_msg
-                .unwrap_or_default()
-                .contains("cannot COMMIT: no transaction")
+            ev[ev_before_evict..].iter().any(|(_, s)| s == "Q:ROLLBACK"),
+            "expected server-side ROLLBACK during higher-gen eviction"
         );
     }
 
+    // Verify barrier-synchronized concurrent slots pin distinct backend connections + Begin race.
     let conc_ev_start = srv.events.lock().unwrap().len();
-    let barrier = std::sync::Barrier::new(2);
-    std::thread::scope(|scope| {
-        for slot in [1u32, 2u32] {
-            let backend_ref = &backend;
-            let barrier_ref = &barrier;
-            scope.spawn(move || {
-                let req_base = 200 + u64::from(slot) * 10;
-                barrier_ref.wait();
-                let b = backend_ref
-                    .execute(
-                        pool_id,
-                        &encode_request_frame(DbRpcOp::Begin, req_base, slot, 1, None, None),
-                    )
-                    .unwrap();
-                assert_eq!(decode_response_status(&b), (0, None));
-                barrier_ref.wait();
-                let e = backend_ref
-                    .execute(
-                        pool_id,
-                        &encode_request_frame(
-                            DbRpcOp::Execute,
-                            req_base + 1,
-                            slot,
-                            1,
-                            Some("SELECT 1"),
-                            None,
-                        ),
-                    )
-                    .unwrap();
-                assert_eq!(decode_response_status(&e), (0, None));
-                let c = backend_ref
-                    .execute(
-                        pool_id,
-                        &encode_request_frame(DbRpcOp::Commit, req_base + 2, slot, 1, None, None),
-                    )
-                    .unwrap();
-                assert_eq!(decode_response_status(&c), (0, None));
-            });
-        }
-    });
+    assert_broker_concurrent_slot_pinning_and_begin_race(&backend, pool_id, 2, 3, 4, &opts);
     {
         let ev = srv.events.lock().unwrap();
         let distinct_cids: BTreeMap<usize, usize> = ev[conc_ev_start..]
@@ -757,55 +454,29 @@ fn mysql_broker_begin_fencing_idle_errors_and_concurrent_slots() {
                 *acc.entry(*cid).or_insert(0) += 1;
                 acc
             });
-        assert_eq!(
-            distinct_cids.len(),
-            2,
+        assert!(
+            distinct_cids.len() >= 2,
             "concurrent slots must pin distinct backend connections"
         );
     }
 
-    let race_barrier = std::sync::Barrier::new(2);
-    std::thread::scope(|scope| {
-        let b1 = &race_barrier;
-        let backend1 = &backend;
-        scope.spawn(move || {
-            b1.wait();
-            let _ = backend1
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 300, 3, 10, None, None),
-                )
-                .unwrap();
-        });
-        let b2 = &race_barrier;
-        let backend2 = &backend;
-        scope.spawn(move || {
-            b2.wait();
-            let resp = backend2
-                .execute(
-                    pool_id,
-                    &encode_request_frame(DbRpcOp::Begin, 301, 3, 11, None, None),
-                )
-                .unwrap();
-            assert_eq!(decode_response_status(&resp), (0, None));
-        });
-    });
-    let commit_gen10 = backend
+    // close_pool drains active pinned transaction cleanly.
+    let b_close = backend
         .execute(
             pool_id,
-            &encode_request_frame(DbRpcOp::Commit, 302, 3, 10, None, None),
+            &encode_request_frame(DbRpcOp::Begin, 300, 5, 1, None, None),
         )
         .unwrap();
-    assert_ne!(decode_response_status(&commit_gen10).0, 0);
-    let commit_gen11 = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Commit, 303, 3, 11, None, None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&commit_gen11), (0, None));
-
+    assert_eq!(decode_response_status(&b_close), (0, None));
+    let ev_before_close = srv.events.lock().unwrap().len();
     backend.close_pool(pool_id);
+    {
+        let ev = srv.events.lock().unwrap();
+        assert!(
+            ev[ev_before_close..].iter().any(|(_, s)| s == "Q:ROLLBACK"),
+            "close_pool must roll back active pinned transaction"
+        );
+    }
 }
 
 #[test]
@@ -936,7 +607,6 @@ fn mysql_broker_cancel_is_per_lease_scoped_and_fences_stale_generations() {
     );
     let pool_id = backend.open_pool(&dsn, 4).expect("open pool");
 
-    // Pin two concurrent slots on distinct connections.
     let b0 = backend
         .execute(
             pool_id,
@@ -964,7 +634,6 @@ fn mysql_broker_cancel_is_per_lease_scoped_and_fences_stale_generations() {
         (begins[0], begins[1])
     };
 
-    // Cancel slot=0, gen=1: must emit KILL QUERY <cid0> ONLY (never cid1).
     let ev_before_cancel = srv.events.lock().unwrap().len();
     let cancel0 = backend
         .execute(
@@ -983,7 +652,6 @@ fn mysql_broker_cancel_is_per_lease_scoped_and_fences_stale_generations() {
         assert_eq!(kills, vec![format!("Q:KILL QUERY {cid0}").as_str()]);
     }
 
-    // Advance slot=0 to gen=2; stale Cancel(slot=0, gen=1) must be rejected without KILL QUERY.
     let b0_g2 = backend
         .execute(
             pool_id,
@@ -1016,7 +684,6 @@ fn mysql_broker_cancel_is_per_lease_scoped_and_fences_stale_generations() {
         );
     }
 
-    // Cancel slot=1, gen=1 still targets cid1 specifically.
     let ev_before_cancel1 = srv.events.lock().unwrap().len();
     let cancel1 = backend
         .execute(
@@ -1034,34 +701,6 @@ fn mysql_broker_cancel_is_per_lease_scoped_and_fences_stale_generations() {
             .collect();
         assert_eq!(kills, vec![format!("Q:KILL QUERY {cid1}").as_str()]);
     }
-
-    backend.close_pool(pool_id);
-}
-
-#[test]
-fn mysql_rollback_on_missing_slot_records_high_water_gen_fencing_delayed_begin() {
-    let srv = MockMySqlServer::start();
-    let backend = MySQLBrokerBackend::new();
-    let dsn = format!("mysql://root@127.0.0.1:{}/testdb", srv.addr.port());
-    let pool_id = backend.open_pool(&dsn, 2).expect("open pool");
-
-    let rb = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Rollback, 1, 9, 2, None, None),
-        )
-        .unwrap();
-    assert_eq!(decode_response_status(&rb), (0, None));
-
-    let stale_begin = backend
-        .execute(
-            pool_id,
-            &encode_request_frame(DbRpcOp::Begin, 2, 9, 1, None, None),
-        )
-        .unwrap();
-    let (st, msg) = decode_response_status(&stale_begin);
-    assert_ne!(st, 0);
-    assert!(msg.unwrap_or_default().contains("stale lease generation"));
 
     backend.close_pool(pool_id);
 }

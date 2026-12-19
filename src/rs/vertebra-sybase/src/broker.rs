@@ -7,29 +7,26 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+pub use vertebra_core::broker::DIALECT_TAG_SYBASE;
 use vertebra_core::broker::{
     LeaseGrant, LeaseTableStats, ShmLeaseTable, ShmStatementCache, StatementCacheStats,
 };
-use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::py_async::block_on_db;
 use vertebra_db::py_broker::BrokerPoolRegistry;
 use vertebra_db::py_cursor::lock_state;
 use vertebra_db::{
-    BrokerEngineBackend, BrokerPoolBackend, DbRpcEncodedResponse, DbRpcScalar,
-    decode_dbrpc_request_frame, encode_dbrpc_response_frame,
+    BrokerDbrpcHandler, BrokerEngineBackend, BrokerPoolBackend, DbRpcDecodedRequest,
+    DbRpcEncodedResponse, DbRpcScalar, dispatch_dbrpc_request, encode_dbrpc_response_frame,
+    encode_stale_generation_err,
 };
 
 use crate::codecs::{SybaseCellValue, SybaseQueryResult};
 use crate::config::SybaseClientConfig;
-use crate::errors::{SybaseError, is_untyped_dynamic_param_error};
-use crate::exec::validate_savepoint_name;
+use crate::errors::{SybaseError, SybaseErrorKind, is_untyped_dynamic_param_error};
 use crate::params::{SybaseParam, requires_language_params, rewrite_sybase_placeholders};
 use crate::session::SybaseSession;
 use crate::transport::SybaseCancelState;
-
-/// Canonical broker dialect tag for SAP ASE / Sybase (`16`), matching `SYBASE_DIALECT_TAG` in Python.
-pub const DIALECT_TAG_SYBASE: u16 = 16;
 
 static NEXT_BROKER_STMT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -423,11 +420,59 @@ impl SybaseBrokerBackend {
     }
 
     fn stale_generation_err() -> SybaseError {
-        SybaseError::config("stale lease generation for active pinned transaction")
+        SybaseError::new(
+            SybaseErrorKind::Operational,
+            "stale lease generation for active pinned transaction",
+            None,
+            None,
+            false,
+        )
     }
 
-    fn encode_stale_generation_err(req_id: u64) -> Vec<u8> {
-        encode_sybase_err(req_id, &Self::stale_generation_err())
+    fn encode_stale_generation(&self, pool_id: u64, req: &DbRpcDecodedRequest) -> Vec<u8> {
+        let expected = lock_state(&self.pinned)
+            .get(&(pool_id, req.lease_slot))
+            .map_or(req.lease_generation, |s| s.high_water_gen);
+        encode_stale_generation_err(
+            req.request_id,
+            req.lease_slot,
+            expected,
+            req.lease_generation,
+        )
+    }
+
+    fn check_active_pinned_generation(
+        &self,
+        pool_id: u64,
+        req: &DbRpcDecodedRequest,
+        op_name: &'static str,
+    ) -> Result<(), Vec<u8>> {
+        let guard = lock_state(&self.pinned);
+        let Some(state) = guard.get(&(pool_id, req.lease_slot)) else {
+            return Err(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                req.request_id,
+                "InterfaceError",
+                format!("cannot {op_name}: no transaction is in progress"),
+            )));
+        };
+        if req.lease_generation < state.high_water_gen {
+            let expected = state.high_water_gen;
+            drop(guard);
+            return Err(encode_stale_generation_err(
+                req.request_id,
+                req.lease_slot,
+                expected,
+                req.lease_generation,
+            ));
+        }
+        if state.entry.is_none() || req.lease_generation != state.high_water_gen {
+            return Err(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                req.request_id,
+                "InterfaceError",
+                format!("cannot {op_name}: no transaction is in progress"),
+            )));
+        }
+        Ok(())
     }
 
     fn has_pool(&self, pool_id: u64) -> bool {
@@ -840,12 +885,29 @@ fn sybase_cell_to_scalar(cell: &SybaseCellValue) -> DbRpcScalar {
     }
 }
 
+fn sybase_error_class(kind: SybaseErrorKind) -> &'static str {
+    match kind {
+        SybaseErrorKind::Database => "DatabaseError",
+        SybaseErrorKind::Interface => "InterfaceError",
+        SybaseErrorKind::Data => "DataError",
+        SybaseErrorKind::NotFound => "NotFoundError",
+        SybaseErrorKind::Operational => "OperationalError",
+        SybaseErrorKind::ConnectionFailure => "ConnectionFailure",
+        SybaseErrorKind::PoolExhausted => "PoolExhaustedError",
+        SybaseErrorKind::QueryCancelled => "QueryCancelledError",
+        SybaseErrorKind::SerializationFailure => "SerializationFailure",
+        SybaseErrorKind::Integrity => "IntegrityError",
+        SybaseErrorKind::Internal => "InternalError",
+        SybaseErrorKind::Programming => "ProgrammingError",
+        SybaseErrorKind::NotSupported => "NotSupportedError",
+    }
+}
+
 fn encode_sybase_err(request_id: u64, err: &SybaseError) -> Vec<u8> {
-    encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
-        request_id,
-        "SybaseError",
-        err.to_string(),
-    ))
+    encode_dbrpc_response_frame(
+        &DbRpcEncodedResponse::error(request_id, sybase_error_class(err.kind), err.to_string())
+            .with_sqlstate(err.sqlstate.clone()),
+    )
 }
 
 impl BrokerEngineBackend for SybaseBrokerBackend {
@@ -862,6 +924,388 @@ impl BrokerEngineBackend for SybaseBrokerBackend {
     }
 }
 
+struct SybaseDbrpcDispatch<'a> {
+    backend: &'a SybaseBrokerBackend,
+    pool_id: u64,
+}
+
+impl SybaseDbrpcDispatch<'_> {
+    fn require_pool(&self) -> Result<Arc<SybaseBrokerPool>, String> {
+        self.backend
+            .pools
+            .get(self.pool_id)
+            .ok_or_else(|| format!("unknown pool id {}", self.pool_id))
+    }
+}
+
+impl BrokerDbrpcHandler for SybaseDbrpcDispatch<'_> {
+    fn handle_execute(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        let req_id = req.request_id;
+        let raw_sql = req
+            .sql
+            .as_deref()
+            .ok_or_else(|| "DBRPC Execute frame missing SQL".to_string())?;
+        let (rewritten, _) = self.backend.resolve_or_rewrite_sql(raw_sql);
+        let params: Vec<SybaseParam> = req.params.iter().map(scalar_to_sybase_param).collect();
+        let pinned = if req.lease_generation > 0 {
+            match self.backend.inspect_pinned_for_execute(
+                self.pool_id,
+                req.lease_slot,
+                req.lease_generation,
+            ) {
+                Ok(found) => found,
+                Err(()) => {
+                    return Ok(self.backend.encode_stale_generation(self.pool_id, req));
+                }
+            }
+        } else {
+            None
+        };
+        let pool_id = self.pool_id;
+        match block_on_db(async move {
+            if let Some((_, pinned_sess)) = pinned {
+                let mut stale_to_evict: Option<PooledSybaseSession> = None;
+                {
+                    let mut guard = pinned_sess.lock().await;
+                    if let Some((pinned_gen, pooled)) = guard.as_mut() {
+                        if *pinned_gen == req.lease_generation {
+                            return execute_session_statement(
+                                pooled.session_mut(),
+                                &rewritten,
+                                &params,
+                            )
+                            .await;
+                        }
+                        if req.lease_generation > *pinned_gen && *pinned_gen > 0 {
+                            if let Some((_, sess)) = guard.take() {
+                                stale_to_evict = Some(sess);
+                            }
+                        } else {
+                            return Err(SybaseBrokerBackend::stale_generation_err());
+                        }
+                    } else {
+                        drop(guard);
+                        return Err(self.backend.error_on_drained_execute(
+                            pool_id,
+                            req.lease_slot,
+                            req.lease_generation,
+                        ));
+                    }
+                }
+                if let Some(stale) = stale_to_evict {
+                    self.backend.clear_stale_pinned_after_eviction(
+                        pool_id,
+                        req.lease_slot,
+                        req.lease_generation,
+                        &pinned_sess,
+                    );
+                    let _ = SybaseBrokerBackend::rollback_and_release(stale).await;
+                }
+            }
+            let mut pooled = pool.acquire().await?;
+            let unpinned_lease =
+                (req.lease_generation > 0).then_some((req.lease_slot, req.lease_generation));
+            let cancel_guard = pool.register_unpinned_cancel(unpinned_lease, pooled.cancel_state());
+            let res = execute_session_statement(pooled.session_mut(), &rewritten, &params).await;
+            drop(cancel_guard);
+            pooled.release().await;
+            res
+        }) {
+            Ok(res) => {
+                if res.columns.is_empty() {
+                    Ok(encode_dbrpc_response_frame(
+                        &DbRpcEncodedResponse::ok_count(req_id, res.rows_affected.max(0), None),
+                    ))
+                } else {
+                    let cols = res
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, c)| {
+                            if !c.label.is_empty() {
+                                c.label.clone()
+                            } else if !c.name.is_empty() {
+                                c.name.clone()
+                            } else {
+                                format!("col_{idx}")
+                            }
+                        })
+                        .collect();
+                    let rows = res
+                        .rows
+                        .iter()
+                        .map(|r| r.iter().map(sybase_cell_to_scalar).collect())
+                        .collect();
+                    Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_rows(
+                        req_id,
+                        res.rows_affected.max(0),
+                        cols,
+                        rows,
+                    )))
+                }
+            }
+            Err(err) => Ok(encode_sybase_err(req_id, &err)),
+        }
+    }
+
+    fn handle_execute_many(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+            req.request_id,
+            "NotSupportedError",
+            "EXECUTE_MANY is not supported in Sybase broker pool",
+        )))
+    }
+
+    fn handle_begin(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        let req_id = req.request_id;
+        if req.lease_generation == 0 {
+            return Err("DBRPC Begin frame requires non-zero lease_generation".to_string());
+        }
+        let (begin_seq, previous) =
+            match self
+                .backend
+                .begin_pinned_slot(self.pool_id, req.lease_slot, req.lease_generation)
+            {
+                Ok(res) => res,
+                Err(()) => return Ok(self.backend.encode_stale_generation(self.pool_id, req)),
+            };
+        let outcome: Result<PooledSybaseSession, SybaseError> = block_on_db(async move {
+            let _ = SybaseBrokerBackend::release_pinned_entry(previous).await;
+            let mut pooled = pool.acquire().await?;
+            if let Err(err) = pooled.session_mut().begin(None).await {
+                pooled.release().await;
+                return Err(err);
+            }
+            Ok(pooled)
+        });
+        match outcome {
+            Ok(pooled) => {
+                let cancel_state = pooled.cancel_state();
+                let entry = Arc::new(AsyncMutex::new(Some((req.lease_generation, pooled))));
+                let pool_alive = self.backend.has_pool(self.pool_id);
+                let stale = if pool_alive {
+                    self.backend
+                        .install_pinned_entry(
+                            self.pool_id,
+                            req.lease_slot,
+                            req.lease_generation,
+                            begin_seq,
+                            cancel_state,
+                            Arc::clone(&entry),
+                        )
+                        .ok()
+                } else {
+                    None
+                };
+                let installed = stale.is_some();
+                let stale_entry = stale.flatten();
+                let pool_still_alive = installed && self.backend.has_pool(self.pool_id);
+                let raced = if installed && !pool_still_alive {
+                    self.backend
+                        .take_pinned_if_same(self.pool_id, req.lease_slot, &entry)
+                } else {
+                    None
+                };
+                let reject_entry = if !installed { Some(entry) } else { None };
+                if reject_entry.is_some() || raced.is_some() || stale_entry.is_some() {
+                    block_on_db(async move {
+                        let _ = SybaseBrokerBackend::release_pinned_entry(reject_entry).await;
+                        let _ = SybaseBrokerBackend::release_pinned_entry(raced).await;
+                        let _ = SybaseBrokerBackend::release_pinned_entry(stale_entry).await;
+                    });
+                }
+                if !pool_alive || (installed && !pool_still_alive) {
+                    return Err(format!("unknown pool id {}", self.pool_id));
+                }
+                if !installed {
+                    return Ok(self.backend.encode_stale_generation(self.pool_id, req));
+                }
+                Ok(encode_dbrpc_response_frame(
+                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                ))
+            }
+            Err(err) => Ok(encode_sybase_err(req_id, &err)),
+        }
+    }
+
+    fn handle_commit(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        let outcome = block_on_db(async move {
+            self.backend
+                .run_pinned_action(
+                    target,
+                    PinnedActionSpec {
+                        op_name: "COMMIT",
+                        allow_missing_or_unleased: false,
+                        control: PinnedOpControl::Take,
+                        tx_op: PinnedTxOp::Commit,
+                    },
+                )
+                .await
+        });
+        match outcome {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_sybase_err(req.request_id, &err)),
+        }
+    }
+
+    fn handle_rollback(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        let outcome = block_on_db(async move {
+            self.backend
+                .run_pinned_action(
+                    target,
+                    PinnedActionSpec {
+                        op_name: "ROLLBACK",
+                        allow_missing_or_unleased: true,
+                        control: PinnedOpControl::Take,
+                        tx_op: PinnedTxOp::Rollback,
+                    },
+                )
+                .await
+        });
+        match outcome {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_sybase_err(req.request_id, &err)),
+        }
+    }
+
+    fn handle_savepoint(&self, req: &DbRpcDecodedRequest, name: &str) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        let sp = name.to_owned();
+        let outcome = block_on_db(async move {
+            self.backend
+                .run_pinned_action(
+                    target,
+                    PinnedActionSpec {
+                        op_name: "SAVEPOINT",
+                        allow_missing_or_unleased: false,
+                        control: PinnedOpControl::Keep,
+                        tx_op: PinnedTxOp::Savepoint(sp),
+                    },
+                )
+                .await
+        });
+        match outcome {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_sybase_err(req.request_id, &err)),
+        }
+    }
+
+    fn handle_release_savepoint(
+        &self,
+        req: &DbRpcDecodedRequest,
+        _name: &str,
+    ) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        if let Err(err_frame) =
+            self.backend
+                .check_active_pinned_generation(self.pool_id, req, "RELEASE SAVEPOINT")
+        {
+            return Ok(err_frame);
+        }
+        Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+            req.request_id,
+            "NotSupportedError",
+            "Sybase ASE does not support RELEASE SAVEPOINT",
+        )))
+    }
+
+    fn handle_rollback_to_savepoint(
+        &self,
+        req: &DbRpcDecodedRequest,
+        name: &str,
+    ) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        let target = LeaseTarget {
+            pool_id: self.pool_id,
+            slot: req.lease_slot,
+            generation: req.lease_generation,
+        };
+        let sp = name.to_owned();
+        let outcome = block_on_db(async move {
+            self.backend
+                .run_pinned_action(
+                    target,
+                    PinnedActionSpec {
+                        op_name: "ROLLBACK TO SAVEPOINT",
+                        allow_missing_or_unleased: false,
+                        control: PinnedOpControl::Keep,
+                        tx_op: PinnedTxOp::RollbackToSavepoint(sp),
+                    },
+                )
+                .await
+        });
+        match outcome {
+            Ok(()) => Ok(encode_dbrpc_response_frame(
+                &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+            )),
+            Err(err) => Ok(encode_sybase_err(req.request_id, &err)),
+        }
+    }
+
+    fn handle_fetch_chunk(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+            req.request_id,
+            "DataError",
+            "unknown or exhausted cursor for FETCH_CHUNK",
+        )))
+    }
+
+    fn handle_cancel(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let pool = self.require_pool()?;
+        if req.lease_generation > 0 {
+            match self.backend.lookup_pinned_cancel_state(
+                self.pool_id,
+                req.lease_slot,
+                req.lease_generation,
+            ) {
+                Err(()) => return Ok(self.backend.encode_stale_generation(self.pool_id, req)),
+                Ok(Some(cancel)) => cancel.trigger(),
+                Ok(None) => {}
+            }
+            pool.cancel_leased(req.lease_slot, req.lease_generation);
+        } else {
+            pool.cancel_unleased();
+        }
+        Ok(encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+        ))
+    }
+
+    fn handle_close(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String> {
+        let _pool = self.require_pool()?;
+        Ok(encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::ok_count(req.request_id, 0, None),
+        ))
+    }
+}
+
 impl BrokerPoolBackend for SybaseBrokerBackend {
     fn open_pool(&self, dsn: &str, max_size: u32) -> Result<u64, String> {
         if max_size == 0 {
@@ -874,319 +1318,11 @@ impl BrokerPoolBackend for SybaseBrokerBackend {
     }
 
     fn execute(&self, pool_id: u64, frame: &[u8]) -> Result<Vec<u8>, String> {
-        let pool = self
-            .pools
-            .get(pool_id)
-            .ok_or_else(|| format!("unknown pool id {pool_id}"))?;
-
-        let req = decode_dbrpc_request_frame(frame)?;
-        let req_id = req.request_id;
-        match req.op {
-            DbRpcOp::Execute => {
-                let raw_sql = req
-                    .sql
-                    .ok_or_else(|| "DBRPC Execute frame missing SQL".to_string())?;
-                let (rewritten, _) = self.resolve_or_rewrite_sql(&raw_sql);
-                let params: Vec<SybaseParam> =
-                    req.params.iter().map(scalar_to_sybase_param).collect();
-                let pinned = if req.lease_generation > 0 {
-                    match self.inspect_pinned_for_execute(
-                        pool_id,
-                        req.lease_slot,
-                        req.lease_generation,
-                    ) {
-                        Ok(found) => found,
-                        Err(()) => {
-                            return Ok(Self::encode_stale_generation_err(req_id));
-                        }
-                    }
-                } else {
-                    None
-                };
-                match block_on_db(async move {
-                    if let Some((_, pinned_sess)) = pinned {
-                        let mut stale_to_evict: Option<PooledSybaseSession> = None;
-                        {
-                            let mut guard = pinned_sess.lock().await;
-                            if let Some((pinned_gen, pooled)) = guard.as_mut() {
-                                if *pinned_gen == req.lease_generation {
-                                    return execute_session_statement(
-                                        pooled.session_mut(),
-                                        &rewritten,
-                                        &params,
-                                    )
-                                    .await;
-                                }
-                                if req.lease_generation > *pinned_gen && *pinned_gen > 0 {
-                                    if let Some((_, sess)) = guard.take() {
-                                        stale_to_evict = Some(sess);
-                                    }
-                                } else {
-                                    return Err(Self::stale_generation_err());
-                                }
-                            } else {
-                                drop(guard);
-                                return Err(self.error_on_drained_execute(
-                                    pool_id,
-                                    req.lease_slot,
-                                    req.lease_generation,
-                                ));
-                            }
-                        }
-                        if let Some(stale) = stale_to_evict {
-                            self.clear_stale_pinned_after_eviction(
-                                pool_id,
-                                req.lease_slot,
-                                req.lease_generation,
-                                &pinned_sess,
-                            );
-                            let _ = Self::rollback_and_release(stale).await;
-                        }
-                    }
-                    let mut pooled = pool.acquire().await?;
-                    let unpinned_lease = (req.lease_generation > 0)
-                        .then_some((req.lease_slot, req.lease_generation));
-                    let cancel_guard =
-                        pool.register_unpinned_cancel(unpinned_lease, pooled.cancel_state());
-                    let res =
-                        execute_session_statement(pooled.session_mut(), &rewritten, &params).await;
-                    drop(cancel_guard);
-                    pooled.release().await;
-                    res
-                }) {
-                    Ok(res) => {
-                        if res.columns.is_empty() {
-                            Ok(encode_dbrpc_response_frame(
-                                &DbRpcEncodedResponse::ok_count(
-                                    req_id,
-                                    res.rows_affected.max(0),
-                                    None,
-                                ),
-                            ))
-                        } else {
-                            let cols = res
-                                .columns
-                                .iter()
-                                .enumerate()
-                                .map(|(idx, c)| {
-                                    if !c.label.is_empty() {
-                                        c.label.clone()
-                                    } else if !c.name.is_empty() {
-                                        c.name.clone()
-                                    } else {
-                                        format!("col_{idx}")
-                                    }
-                                })
-                                .collect();
-                            let rows = res
-                                .rows
-                                .iter()
-                                .map(|r| r.iter().map(sybase_cell_to_scalar).collect())
-                                .collect();
-                            Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_rows(
-                                req_id,
-                                res.rows_affected.max(0),
-                                cols,
-                                rows,
-                            )))
-                        }
-                    }
-                    Err(err) => Ok(encode_sybase_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Begin => {
-                if req.lease_generation == 0 {
-                    return Err("DBRPC Begin frame requires non-zero lease_generation".to_string());
-                }
-                let (begin_seq, previous) =
-                    match self.begin_pinned_slot(pool_id, req.lease_slot, req.lease_generation) {
-                        Ok(res) => res,
-                        Err(()) => return Ok(Self::encode_stale_generation_err(req_id)),
-                    };
-                let outcome: Result<PooledSybaseSession, SybaseError> = block_on_db(async move {
-                    let _ = Self::release_pinned_entry(previous).await;
-                    let mut pooled = pool.acquire().await?;
-                    if let Err(err) = pooled.session_mut().begin(None).await {
-                        pooled.release().await;
-                        return Err(err);
-                    }
-                    Ok(pooled)
-                });
-                match outcome {
-                    Ok(pooled) => {
-                        let cancel_state = pooled.cancel_state();
-                        let entry = Arc::new(AsyncMutex::new(Some((req.lease_generation, pooled))));
-                        let pool_alive = self.has_pool(pool_id);
-                        let stale = if pool_alive {
-                            self.install_pinned_entry(
-                                pool_id,
-                                req.lease_slot,
-                                req.lease_generation,
-                                begin_seq,
-                                cancel_state,
-                                Arc::clone(&entry),
-                            )
-                            .ok()
-                        } else {
-                            None
-                        };
-                        let installed = stale.is_some();
-                        let stale_entry = stale.flatten();
-                        let pool_still_alive = installed && self.has_pool(pool_id);
-                        let raced = if installed && !pool_still_alive {
-                            self.take_pinned_if_same(pool_id, req.lease_slot, &entry)
-                        } else {
-                            None
-                        };
-                        let reject_entry = if !installed { Some(entry) } else { None };
-                        if reject_entry.is_some() || raced.is_some() || stale_entry.is_some() {
-                            block_on_db(async move {
-                                let _ = Self::release_pinned_entry(reject_entry).await;
-                                let _ = Self::release_pinned_entry(raced).await;
-                                let _ = Self::release_pinned_entry(stale_entry).await;
-                            });
-                        }
-                        if !pool_alive || (installed && !pool_still_alive) {
-                            return Err(format!("unknown pool id {pool_id}"));
-                        }
-                        if !installed {
-                            return Ok(Self::encode_stale_generation_err(req_id));
-                        }
-                        Ok(encode_dbrpc_response_frame(
-                            &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                        ))
-                    }
-                    Err(err) => Ok(encode_sybase_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Commit => {
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let outcome = block_on_db(async move {
-                    self.run_pinned_action(
-                        target,
-                        PinnedActionSpec {
-                            op_name: "COMMIT",
-                            allow_missing_or_unleased: false,
-                            control: PinnedOpControl::Take,
-                            tx_op: PinnedTxOp::Commit,
-                        },
-                    )
-                    .await
-                });
-                match outcome {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    )),
-                    Err(err) => Ok(encode_sybase_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Rollback => {
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let outcome = if let Some(sp) = req.savepoint {
-                    if let Err(err) = validate_savepoint_name(&sp) {
-                        return Ok(encode_sybase_err(req_id, &err));
-                    }
-                    block_on_db(async move {
-                        self.run_pinned_action(
-                            target,
-                            PinnedActionSpec {
-                                op_name: "ROLLBACK TO SAVEPOINT",
-                                allow_missing_or_unleased: false,
-                                control: PinnedOpControl::Keep,
-                                tx_op: PinnedTxOp::RollbackToSavepoint(sp),
-                            },
-                        )
-                        .await
-                    })
-                } else {
-                    block_on_db(async move {
-                        self.run_pinned_action(
-                            target,
-                            PinnedActionSpec {
-                                op_name: "ROLLBACK",
-                                allow_missing_or_unleased: true,
-                                control: PinnedOpControl::Take,
-                                tx_op: PinnedTxOp::Rollback,
-                            },
-                        )
-                        .await
-                    })
-                };
-                match outcome {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    )),
-                    Err(err) => Ok(encode_sybase_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Savepoint => {
-                let sp = req
-                    .savepoint
-                    .ok_or_else(|| "DBRPC Savepoint frame missing savepoint name".to_string())?;
-                if let Err(err) = validate_savepoint_name(&sp) {
-                    return Ok(encode_sybase_err(req_id, &err));
-                }
-                let target = LeaseTarget {
-                    pool_id,
-                    slot: req.lease_slot,
-                    generation: req.lease_generation,
-                };
-                let outcome = block_on_db(async move {
-                    self.run_pinned_action(
-                        target,
-                        PinnedActionSpec {
-                            op_name: "SAVEPOINT",
-                            allow_missing_or_unleased: false,
-                            control: PinnedOpControl::Keep,
-                            tx_op: PinnedTxOp::Savepoint(sp),
-                        },
-                    )
-                    .await
-                });
-                match outcome {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    )),
-                    Err(err) => Ok(encode_sybase_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Cancel => {
-                if req.lease_generation > 0 {
-                    match self.lookup_pinned_cancel_state(
-                        pool_id,
-                        req.lease_slot,
-                        req.lease_generation,
-                    ) {
-                        Err(()) => return Ok(Self::encode_stale_generation_err(req_id)),
-                        Ok(Some(cancel)) => cancel.trigger(),
-                        Ok(None) => {}
-                    }
-                    pool.cancel_leased(req.lease_slot, req.lease_generation);
-                } else {
-                    pool.cancel_unleased();
-                }
-                Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                ))
-            }
-            DbRpcOp::Close => {
-                self.close_pool(pool_id);
-                Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                ))
-            }
-            other => Err(format!(
-                "unsupported DBRPC op {other:?} in Sybase broker pool"
-            )),
-        }
+        let dispatch = SybaseDbrpcDispatch {
+            backend: self,
+            pool_id,
+        };
+        dispatch_dbrpc_request(&dispatch, frame)
     }
 
     fn close_pool(&self, pool_id: u64) {
@@ -1217,6 +1353,8 @@ impl BrokerPoolBackend for SybaseBrokerBackend {
 mod tests {
     use super::*;
     use crate::errors::SybaseErrorKind;
+    use vertebra_core::dbrpc::DbRpcOp;
+    use vertebra_db::dbrpc_test_codec::decode_response;
 
     #[test]
     fn dialect_tag_is_16() {
@@ -1273,58 +1411,12 @@ mod tests {
         assert_eq!(err.kind, SybaseErrorKind::Interface);
     }
 
-    fn mp_write_u64(buf: &mut Vec<u8>, v: u64) {
-        if v <= 0x7f {
-            buf.push(v as u8);
-        } else if v <= u64::from(u8::MAX) {
-            buf.push(0xcc);
-            buf.push(v as u8);
-        } else if v <= u64::from(u16::MAX) {
-            buf.push(0xcd);
-            buf.extend_from_slice(&(v as u16).to_be_bytes());
-        } else if v <= u64::from(u32::MAX) {
-            buf.push(0xce);
-            buf.extend_from_slice(&(v as u32).to_be_bytes());
-        } else {
-            buf.push(0xcf);
-            buf.extend_from_slice(&v.to_be_bytes());
-        }
-    }
-
-    fn mp_write_opt_str(buf: &mut Vec<u8>, val: Option<&str>) {
-        match val {
-            None => buf.push(0xc0),
-            Some(s) => {
-                let b = s.as_bytes();
-                if b.len() <= 31 {
-                    buf.push(0xa0 | (b.len() as u8));
-                } else if b.len() <= usize::from(u8::MAX) {
-                    buf.push(0xd9);
-                    buf.push(b.len() as u8);
-                } else {
-                    buf.push(0xda);
-                    buf.extend_from_slice(&(b.len() as u16).to_be_bytes());
-                }
-                buf.extend_from_slice(b);
-            }
-        }
-    }
-
-    fn encode_dbrpc_req(op: DbRpcOp, request_id: u64, sql: Option<&str>) -> Vec<u8> {
-        use vertebra_core::dbrpc::{DBRPC_VERSION, DbRpcHeader};
-
-        let mut out = DbRpcHeader::new(op, request_id, 0, 0).encode().to_vec();
-        out.push(0x99);
-        mp_write_u64(&mut out, u64::from(DBRPC_VERSION));
-        mp_write_u64(&mut out, u64::from(op as u8));
-        mp_write_u64(&mut out, request_id);
-        mp_write_u64(&mut out, 0);
-        mp_write_u64(&mut out, 0);
-        mp_write_opt_str(&mut out, sql);
-        out.push(0x90);
-        mp_write_opt_str(&mut out, None);
-        mp_write_u64(&mut out, 0);
-        out
+    fn encode_dbrpc_req(
+        op: vertebra_core::dbrpc::DbRpcOp,
+        request_id: u64,
+        sql: Option<&str>,
+    ) -> Vec<u8> {
+        vertebra_db::dbrpc_test_codec::encode_request_frame(op, request_id, 0, 0, sql, None)
     }
 
     fn push_done(buf: &mut Vec<u8>, status: u16, count: i32) {
@@ -1549,8 +1641,8 @@ mod tests {
             .expect("join hold 2")
             .expect("exec hold 2");
         assert_eq!(attn_seen.load(Ordering::SeqCst), 2);
-        assert!(String::from_utf8_lossy(&c1).contains("SybaseError"));
-        assert!(String::from_utf8_lossy(&c2).contains("SybaseError"));
+        assert_eq!(decode_response(&c1).status, 1);
+        assert_eq!(decode_response(&c2).status, 1);
         assert_eq!(peak_conns.load(Ordering::SeqCst), 2);
 
         let close_frame = encode_dbrpc_req(DbRpcOp::Close, 6, None);
@@ -1565,6 +1657,7 @@ mod tests {
             encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_count(6, 0, None))
         );
 
+        backend.close_pool(pool_id);
         let after_close = backend
             .execute(
                 pool_id,
