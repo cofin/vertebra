@@ -5,11 +5,11 @@ chapter_id: ch04-agent-and-apex
 title: "Correlate named Ollama results"
 description: "Correlate named Ollama results and verify the public behavior offline."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch04-agent-and-apex:t03"]
+depends_on: ["t02"]
 read_set:
   - "src/py/vertebra/agent/providers/ollama.py::OllamaProvider"
   - "src/py/vertebra/agent/providers/ollama.py:31-60"
@@ -19,9 +19,10 @@ read_set:
   - "src/py/tests/unit/agent/providers/test_chat.py:448-468"
   - "src/py/tests/unit/agent/providers/test_chat.py:806-831"
 files: ["src/py/vertebra/agent/providers/ollama.py"]
-tests: ["src/py/tests/unit/agent/providers/test_chat.py"]
+tests:
+  - "src/py/tests/unit/agent/providers/test_ollama.py"
 estimated_loc: 78
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null

@@ -1,15 +1,17 @@
 # Limitations and support
 
-[Root specification](../spec.md) · Each chapter starts after the preceding chapter passes its checks and review. Planning describes the design. State tracks implementation.
+[Root specification](../spec.md) · Chapters `ch01` through `ch07` own disjoint subsystems and run concurrently across parallel APFS CoW worktree lanes. `ch08` consumes `ch07` realtime borrow contracts for stream bindings, and `ch09` reconciles all limitation records once before the unified release gate.
 
 | Chapter | Title | Depends on | Planning | State |
 | --- | --- | --- | --- | --- |
-| ch01-doc-sync | Correct public guides and limitation records | None | complete | planned |
-| ch02-drivers-and-runtime | Preserve driver data and isolate workspace TLS | ch01-doc-sync | complete | planned |
-| ch03-shm-broker | Upgrade the shared-memory broker and engine capsules | ch02-drivers-and-runtime | complete | planned |
-| ch04-agent-and-apex | Validate provider streams, workflows, A2UI, and APEX | ch03-shm-broker | complete | planned |
-| ch05-codegen-and-grpc | Align generated schemas and support gRPC-Web | ch04-agent-and-apex | complete | planned |
-| ch06-ts-sdk-core | Make client requests and realtime protocols safe to resume | ch05-codegen-and-grpc | complete | planned |
-| ch07-ts-framework-adapters | Isolate framework caches and verify the release | ch06-ts-sdk-core | complete | planned |
+| ch01-public-guides | Correct durable public guides and client skill | None | complete | planned |
+| ch02-drivers-and-runtime | Preserve driver data, Cargo hygiene, and workspace TLS | None | complete | planned |
+| ch03-shm-broker | Upgrade the shared-memory broker and engine capsules | None | complete | planned |
+| ch04-agent-and-apex | Validate provider streams, workflows, A2UI, and APEX | None | complete | planned |
+| ch05-codegen | Align generated schemas, Django collection, and procedure contracts | None | complete | planned |
+| ch06-grpc-transport | Serve native gRPC and gRPC-Web through one registry | None | complete | planned |
+| ch07-ts-sdk-core | Make client requests and realtime protocols safe to resume | None | complete | planned |
+| ch08-ts-framework-adapters | Isolate framework query caches and realtime bindings | ch07-ts-sdk-core | complete | planned |
+| ch09-limitation-records-and-release | Reconcile limitation records and verify release readiness | ch01-public-guides, ch02-drivers-and-runtime, ch03-shm-broker, ch04-agent-and-apex, ch05-codegen, ch06-grpc-transport, ch07-ts-sdk-core, ch08-ts-framework-adapters | complete | planned |
 
 Chapter paths follow `<chapter>/spec.md`. Each chapter owns its worksheets under `<chapter>/tasks/`.

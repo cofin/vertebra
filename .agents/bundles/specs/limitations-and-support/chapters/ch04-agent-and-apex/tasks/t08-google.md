@@ -5,11 +5,11 @@ chapter_id: ch04-agent-and-apex
 title: "Bound Google continuations and isolate history"
 description: "Bound Google continuations and isolate history and verify the public behavior offline."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch04-agent-and-apex:t02"]
+depends_on: ["t02"]
 read_set:
   - "src/py/vertebra/agent/providers/google.py::GoogleGenAIProvider"
   - "src/py/vertebra/agent/providers/google.py:43-111"
@@ -24,7 +24,7 @@ read_set:
 files: ["src/py/vertebra/agent/providers/google.py"]
 tests: ["src/py/tests/unit/agent/providers/test_google.py"]
 estimated_loc: 222
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -58,6 +58,8 @@ Bound Google continuations and isolate history through `GoogleGenAIProvider`.[^s
 ## Contracts & Edge Cases
 
 Add keyword-only `max_frame_bytes: int = 16_777_216`, `max_buffered_bytes: int = 1_048_576`, `timeout_s: float | None = None` and `max_hops: int = 16` to each constructor. Pass all four into ProviderTransport and pass its max_hops to stream_batches. Reject missing, empty or whitespace-only tool_call_id on tool messages with ValueError before request I/O. Rename the local deferred timeout to avoid shadowing timeout_s. Retain its polling deadline. Count the deferred POST and subsequent polls against max_hops excluding the existing single authentication refresh. Before the next excess request raise ValueError. Add keyword-only `safety_settings: Sequence[Mapping[str, str]] | None = None`. Copy category and threshold pairs, require nonblank strings and unique categories, and emit safetySettings only in generate_content. Reject non-null settings in interactions. Memoize per-message fragments with WireHistoryMemo.fragment keyed by API mode, model and replay scope. Merge into fresh containers. Resolve tool IDs before authentication.
+
+Include resolved `native_id` from replay `call_ids` in `WireHistoryMemo` variant key for tool messages (`google.py:591-597`).
 
 ## Test Matrix
 

@@ -5,11 +5,11 @@ chapter_id: ch03-shm-broker
 title: "Keep Arrow pages alive until the next fetch"
 description: "Keep Arrow pages alive until the next fetch for the shared-memory broker."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch03-shm-broker:t06"]
+depends_on: ["t06"]
 read_set:
   - "src/rs/vertebra-sqlite/src/broker.rs:624-668"
   - "src/rs/vertebra-sqlite/src/broker.rs:1023-1066"
@@ -18,7 +18,7 @@ read_set:
 files: ["src/rs/vertebra-sqlite/src/broker.rs"]
 tests: ["src/rs/vertebra-sqlite/tests/broker_pinning_tests.rs"]
 estimated_loc: 245
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null

@@ -5,11 +5,11 @@ chapter_id: ch03-shm-broker
 title: "Honor explicit attachment settings and pool limits"
 description: "Honor explicit attachment settings and pool limits for the shared-memory broker."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch03-shm-broker:t16"]
+depends_on: ["t16"]
 read_set:
   - "src/py/vertebra/extensions/broker/_config.py:25-60"
   - "src/py/vertebra/extensions/broker/transport.py:109-152"
@@ -17,7 +17,7 @@ read_set:
 files: ["src/py/vertebra/extensions/broker/_config.py","src/py/vertebra/extensions/broker/transport.py"]
 tests: ["src/py/tests/unit/extensions/broker/test_transport.py"]
 estimated_loc: 135
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null

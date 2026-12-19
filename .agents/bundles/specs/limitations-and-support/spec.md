@@ -3,24 +3,26 @@ type: Spec
 flow_id: limitations-and-support
 title: "Vertebra limitations and support"
 description: "Correct support claims and close gaps in database drivers, broker reliability, agent integrations, generated APIs, and client adapters."
-status: draft
+status: stable
 state: planned
 has_chapters: true
 chapters:
-  - ch01-doc-sync
+  - ch01-public-guides
   - ch02-drivers-and-runtime
   - ch03-shm-broker
   - ch04-agent-and-apex
-  - ch05-codegen-and-grpc
-  - ch06-ts-sdk-core
-  - ch07-ts-framework-adapters
-current_chapter: ch01-doc-sync
+  - ch05-codegen
+  - ch06-grpc-transport
+  - ch07-ts-sdk-core
+  - ch08-ts-framework-adapters
+  - ch09-limitation-records-and-release
+current_chapter: ch01-public-guides
 current_task: t01
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
 parent_prd: null
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 last_reviewed_commit: null
@@ -146,17 +148,17 @@ Each row covers the indicated chapter's worksheets starting at `t01`. The chapte
 
 | Requirement | Chapter task group | Observable acceptance |
 | --- | --- | --- |
-| R1 | `ch01-doc-sync` | Guides match registration and normalized key examples. Remaining platform exceptions are explicit. |
+| R1 | `ch01-public-guides` | Guides match registration and normalized key examples. Remaining platform exceptions are explicit. |
 | R2 | `ch02-drivers-and-runtime` | A second origin sees no identity or bearer. Two connections see the same named catalog and leave no file. Narrowing rejects lost digits. |
 | R3 | `ch03-shm-broker` | Cross-language fixtures agree byte for byte. Wrong versions never execute. Both result formats return all rows. Failed recovery leaves the success counter unchanged. |
 | R4 | `ch04-agent-and-apex` | Missing tool IDs and invalid steps fail before I/O. Partial usage stays unknown. Stale mutations fail and pooled sessions return clean. |
-| R5 | `ch05-codegen-and-grpc` | Generated clients compile. Web errors decode to one terminal status across split input. Native clients receive transport trailers. |
-| R6 | `ch06-ts-sdk-core` | Retrying a consumed body sends nothing further. Two events sharing an inherited ID arrive. One abort leaves another MCP caller active. |
-| R7 | `ch07-ts-framework-adapters` | Two SSR requests with equal keys stay isolated. All four adapters release subscriptions and timers on teardown. Published claims match passing checks. |
+| R5 | `ch05-codegen, ch06-grpc-transport` | Generated clients compile. Web errors decode to one terminal status across split input. Native clients receive transport trailers. |
+| R6 | `ch07-ts-sdk-core` | Retrying a consumed body sends nothing further. Two events sharing an inherited ID arrive. One abort leaves another MCP caller active. |
+| R7 | `ch08-ts-framework-adapters, ch09-limitation-records-and-release` | Two SSR requests with equal keys stay isolated. All four adapters release subscriptions and timers on teardown. Published claims match passing checks. |
 
 ## 5. Implementation Plan
 
-Run one chapter at a time in catalog order. Pair each behavior with its public regression test. Rebuild native modules with `make dev` before Python integration checks.
+Run independent chapters concurrently across parallel APFS CoW worktree lanes (`ch01`–`ch07` in parallel, `ch08` after `ch07` realtime core, and `ch09` after all lanes merge). Pair each behavior with its public regression test. Rebuild native modules with `make dev` before Python integration checks.
 
 - For R1 and R7, run strict OKF validation and `make docs`.
 - For R2 and R3, run `make rs-test` in an isolated environment and the Databricks, DuckDB, Sybase, Db2, Redis, and Valkey `make <engine>-test` targets. Run emulator checks separately and report skipped live coverage.
@@ -171,4 +173,4 @@ uv run --no-sync pytest -q --tb=short src/py/tests/unit/extensions/{broker,apex,
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Draft at `c6dca30`. All seven chapters await implementation. Start with documentation evidence. Release depends on the final combined checks and review of the remaining support boundaries.
+Approved at revision 2. Nine parallel-organized chapters await execution across Lanes 1–4, followed by unified closeout in `ch09`. Start with documentation evidence. Release depends on the final combined checks and review of the remaining support boundaries.

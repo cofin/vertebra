@@ -5,7 +5,7 @@ chapter_id: ch02-drivers-and-runtime
 title: "Decode nested DuckDB timestamps by child type"
 description: "Decode nested DuckDB timestamps by child type."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
@@ -14,7 +14,7 @@ read_set: ["src/rs/vertebra-duckdb/src/values.rs::duck_value_to_py","src/rs/vert
 files: ["src/rs/vertebra-duckdb/src/values.rs","src/rs/vertebra-duckdb/src/inner.rs","src/rs/vertebra-duckdb/src/cursor.rs"]
 tests: ["src/rs/vertebra-duckdb/src/values.rs"]
 estimated_loc: 180
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -42,6 +42,8 @@ Decode nested DuckDB timestamps by child type.[^duckdb-hints] Preserve unrelated
 ## Contracts & Edge Cases
 
 Replace Copy on ColumnHint with borrowed traversal. Add Nested(Arc<arrow_schema::DataType>). Add duck_value_to_py_with_hint(py, value, hint: &ColumnHint) with the existing result type. Keep the boolean entry point for scalar callers. Use borrowed hints in cell_to_py. Retain nested field types from point query schemas. Descend lists, fixed arrays, named struct fields and map keys and values independently. Mark only timezone-bearing timestamp leaves as UTC. Preserve nulls, UUID, JSON and naive timestamps.
+
+Extract one shared `column_hint_for_field` helper for both `inner.rs:2340-2360` and `exec.rs:183-202` and handle `LargeList`/`ListView`/`LargeListView` in `values.rs`.
 
 ## Test Matrix
 

@@ -5,11 +5,11 @@ chapter_id: ch04-agent-and-apex
 title: "Validate every A2UI resource target"
 description: "Validate every A2UI resource target and verify the public behavior offline."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch04-agent-and-apex:t10"]
+depends_on: ["t10"]
 read_set:
   - "src/py/vertebra/agent/mcp/registry/catalog.py::validate_ui_links_for"
   - "src/py/vertebra/agent/mcp/registry/catalog.py:248-278"
@@ -19,7 +19,7 @@ read_set:
 files: ["src/py/vertebra/agent/mcp/registry/catalog.py","src/py/vertebra/agent/mcp/validator.py"]
 tests: ["src/py/tests/unit/agent/ui/test_a2ui_extensions.py"]
 estimated_loc: 126
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null

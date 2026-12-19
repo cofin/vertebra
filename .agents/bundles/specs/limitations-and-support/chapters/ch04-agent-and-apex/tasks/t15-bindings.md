@@ -5,7 +5,7 @@ chapter_id: ch04-agent-and-apex
 title: "Require executable APEX page bindings"
 description: "Require executable APEX page bindings and verify the public behavior offline."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
@@ -17,9 +17,11 @@ read_set:
   - "src/py/vertebra/extensions/apex/gateway.py:246-324"
   - "src/py/tests/unit/extensions/apex/test_apex.py:317-353"
 files: ["src/py/vertebra/extensions/apex/gateway.py"]
-tests: ["src/py/tests/unit/extensions/apex/test_apex.py"]
+tests:
+  - "src/py/tests/unit/extensions/apex/test_apex_gateway.py"
+  - "src/py/tests/unit/extensions/apex/test_apex.py"
 estimated_loc: 142
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null

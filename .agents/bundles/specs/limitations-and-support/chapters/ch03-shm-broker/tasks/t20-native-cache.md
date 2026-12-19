@@ -5,7 +5,7 @@ chapter_id: ch03-shm-broker
 title: "Evict a dialect or an exact native plan"
 description: "Evict a dialect or an exact native plan for the shared-memory broker."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
@@ -17,7 +17,7 @@ read_set:
 files: ["src/rs/vertebra-core/src/broker/statement_cache.rs"]
 tests: ["src/rs/vertebra-core/src/broker/statement_cache.rs"]
 estimated_loc: 145
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -44,6 +44,8 @@ Evict a dialect or an exact native plan. Keep changes within the listed implemen
 ## Contracts & Edge Cases
 
 Add pub fn invalidate(&self, dialect_tag: u8, raw_sql: Option<&[u8]>) -> u32. Compute the existing dialect-aware hash when SQL is present. Match only live entries for that dialect and optional hash. Acquire the writer sequence, recheck identity, clear the entry without breaking probe chains and publish with release ordering. Count removals, not misses. Preserve invalidate_all.
+
+CRITICAL CORRECTION: `ShmStatementCache` is 4-way set-associative; advance `slot.seq` monotonically to next non-zero even value and clear `VALID_BIT = 1 << 9` in `dialect_and_clock` (NEVER reset `slot.seq = 0`, which causes seqlock ABA).
 
 ## Test Matrix
 

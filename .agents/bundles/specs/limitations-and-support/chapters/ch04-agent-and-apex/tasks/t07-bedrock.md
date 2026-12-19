@@ -5,11 +5,11 @@ chapter_id: ch04-agent-and-apex
 title: "Encode Bedrock errors and cache points"
 description: "Encode Bedrock errors and cache points and verify the public behavior offline."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch04-agent-and-apex:t02"]
+depends_on: ["t02"]
 read_set:
   - "src/py/vertebra/agent/providers/bedrock.py::BedrockProvider"
   - "src/py/vertebra/agent/providers/bedrock.py:95-136"
@@ -22,7 +22,7 @@ read_set:
 files: ["src/py/vertebra/agent/providers/bedrock.py"]
 tests: ["src/py/tests/unit/agent/providers/test_bedrock.py"]
 estimated_loc: 157
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -54,6 +54,8 @@ Encode Bedrock errors and cache points through `BedrockProvider`.[^seam] Change 
 ## Contracts & Edge Cases
 
 Add keyword-only `max_frame_bytes: int = 16_777_216`, `max_buffered_bytes: int = 1_048_576`, `timeout_s: float | None = None` and `max_hops: int = 16` to each constructor. Pass all four into ProviderTransport and pass its max_hops to stream_batches. Reject missing, empty or whitespace-only tool_call_id on tool messages with ValueError before request I/O. Emit toolResult.status error and a fixed text block `Tool failed` for failed results. Encode strings as text and structured successes as json. Retain toolUseId. Preserve ephemeral TextPart cache points after text and outside toolResult. Add keyword-only `cache_system: bool = False`. Append a default cachePoint only after a nonempty system block without a trailing cache point. Keep request signing unchanged.
+
+Forward `result.error or "Tool failed"` (matching Anthropic/Chat/Responses/Google while redaction stays in `AgentRuntime`).
 
 ## Test Matrix
 

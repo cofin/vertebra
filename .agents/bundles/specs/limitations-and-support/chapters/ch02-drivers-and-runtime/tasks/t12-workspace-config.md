@@ -5,7 +5,7 @@ chapter_id: ch02-drivers-and-runtime
 title: "Separate Databricks pools by TLS identity"
 description: "Separate Databricks pools by TLS identity."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
@@ -14,7 +14,7 @@ read_set: ["src/py/vertebra/db/adapters/databricks/config.py::DatabricksConfig",
 files: ["src/py/vertebra/db/adapters/databricks/config.py","src/py/vertebra/db/adapters/databricks/core.py"]
 tests: ["src/py/tests/unit/db/adapters/databricks/test_config.py"]
 estimated_loc: 175
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null

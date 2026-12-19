@@ -5,11 +5,11 @@ chapter_id: ch04-agent-and-apex
 title: "Keep local chat endpoints keyless"
 description: "Keep local chat endpoints keyless and verify the public behavior offline."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch04-agent-and-apex:t02"]
+depends_on: ["t02"]
 read_set:
   - "src/py/vertebra/agent/providers/chat.py::OpenAICompatibleProvider"
   - "src/py/vertebra/agent/providers/chat.py:47-87"
@@ -22,7 +22,7 @@ read_set:
 files: ["src/py/vertebra/agent/providers/chat.py"]
 tests: ["src/py/tests/unit/agent/providers/test_chat.py"]
 estimated_loc: 111
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null

@@ -5,11 +5,11 @@ chapter_id: ch04-agent-and-apex
 title: "Apply exact tool visibility through MCP"
 description: "Apply exact tool visibility through MCP and verify the public behavior offline."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch04-agent-and-apex:t09"]
+depends_on: ["t09"]
 read_set:
   - "src/py/vertebra/agent/mcp/registry/catalog.py::mcp_tool_visible_for"
   - "src/py/vertebra/agent/mcp/registry/catalog.py:93-104"
@@ -21,7 +21,7 @@ read_set:
 files: ["src/py/vertebra/agent/mcp/registry/catalog.py","src/py/vertebra/agent/mcp/service.py"]
 tests: ["src/py/tests/unit/agent/ui/test_a2ui_extensions.py"]
 estimated_loc: 102
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -52,6 +52,8 @@ Apply exact tool visibility through MCP through `mcp_tool_visible_for`.[^seam] C
 ## Contracts & Edge Cases
 
 Use is_reserved_a2ui_tool in has_a2ui_surface_for, mcp_tool_visible_for and MCPCore._prepare_a2ui_tool_call through the existing lazy UI import mechanism. Keep explicit metadata and audience rules independent. A custom prefix alone neither advertises the extension nor requires negotiation.
+
+Update `has_a2ui_surface_for` (`catalog.py:101`) to recognize scalar and flat A2UI extension forms via shared `extract_a2ui_resource_uris`.
 
 ## Test Matrix
 

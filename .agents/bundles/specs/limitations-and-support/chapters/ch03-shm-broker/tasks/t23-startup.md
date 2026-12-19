@@ -5,11 +5,11 @@ chapter_id: ch03-shm-broker
 title: "Fail host startup before advertising readiness"
 description: "Fail host startup before advertising readiness for the shared-memory broker."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch03-shm-broker:t21"]
+depends_on: ["t14"]
 read_set:
   - "src/py/vertebra/extensions/broker/host.py:51-82"
   - "src/py/vertebra/extensions/broker/host.py:160-183"
@@ -18,7 +18,7 @@ read_set:
 files: ["src/py/vertebra/extensions/broker/host.py"]
 tests: ["src/py/tests/unit/extensions/broker/test_shm_broker.py"]
 estimated_loc: 105
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -46,6 +46,8 @@ Fail host startup before advertising readiness. Keep changes within the listed i
 ## Contracts & Edge Cases
 
 Reject worker configuration without an injected transport instead of changing role. Raise BrokerAttachError when executor readiness wait returns false after 5.0 seconds. Signal stop and release partially started resources without waiting indefinitely. Keep started false, skip engine registration and socket binding on timeout and make stop idempotent.
+
+Stop `_executor` if `BrokerAttachServer.start()` fails after `_executor.start()`.
 
 ## Test Matrix
 

@@ -5,7 +5,7 @@ chapter_id: ch02-drivers-and-runtime
 title: "Reject lossy Sybase decimal conversion"
 description: "Reject lossy Sybase decimal conversion."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
@@ -14,7 +14,7 @@ read_set: ["src/rs/vertebra-sybase/src/arrow_export.rs::rescale_decimal"]
 files: ["src/rs/vertebra-sybase/src/arrow_export.rs"]
 tests: ["src/rs/vertebra-sybase/src/arrow_export.rs"]
 estimated_loc: 65
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null

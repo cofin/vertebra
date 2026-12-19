@@ -5,11 +5,11 @@ chapter_id: ch03-shm-broker
 title: "MySQL capsule transaction controls"
 description: "MySQL capsule transaction controls for the shared-memory broker."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch03-shm-broker:t02"]
+depends_on: ["t02"]
 read_set:
   - "src/rs/vertebra-mysql/src/lib.rs:615-646"
   - "src/rs/vertebra-mysql/src/lib.rs::MySQLBrokerBackend"
@@ -18,7 +18,7 @@ read_set:
 files: ["src/rs/vertebra-mysql/src/lib.rs"]
 tests: ["src/rs/vertebra-mysql/tests/broker_pinning_tests.rs"]
 estimated_loc: 150
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -46,6 +46,8 @@ MySQL capsule transaction controls. Keep changes within the listed implementatio
 ## Contracts & Edge Cases
 
 Decode v2 before pool work. Preserve SAVEPOINT=6. Move named rollback from op 5 to op 11. Reject names on full rollback. For 6, 10 and 11 require an active matching generation and an ASCII identifier matching [A-Za-z_][A-Za-z0-9_]*. Retain the pin. Use RELEASE SAVEPOINT and ROLLBACK TO SAVEPOINT. Reject non-null named_params with NotSupportedError before SQL. Return correlated errors with vendor SQLSTATE when available. CLOSE releases cursor resources only. Use close_pool for shutdown. Convert local frame builders to ten fields and response readers to twelve.
+
+Emit canonical PEP 249 `error_class` names + `sqlstate` (no vendor names like `PostgresError`/`DuckDBError`), use shared `validate_broker_savepoint_name`, and migrate `broker_pinning_tests.rs` to the shared `vertebra-db` contract harness. Delete redundant 3-line `validate_savepoint_name` wrapper at `vertebra-mysql/src/client.rs:1407`.
 
 ## Test Matrix
 

@@ -5,16 +5,17 @@ chapter_id: ch02-drivers-and-runtime
 title: "Distinguish transient Thrift failures"
 description: "Distinguish transient Thrift failures."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["t10"]
+depends_on: []
 read_set: ["src/rs/vertebra-databricks/src/errors.rs::databricks_error_to_py","src/rs/vertebra-databricks/src/thrift_client.rs::ThriftHttpClient"]
-files: ["src/rs/vertebra-databricks/src/errors.rs","src/rs/vertebra-databricks/src/thrift_client.rs"]
+files:
+  - "src/rs/vertebra-databricks/src/errors.rs"
 tests: ["src/rs/vertebra-databricks/src/errors.rs"]
 estimated_loc: 100
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null

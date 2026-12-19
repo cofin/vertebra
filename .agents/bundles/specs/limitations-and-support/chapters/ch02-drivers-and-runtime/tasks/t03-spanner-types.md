@@ -5,7 +5,7 @@ chapter_id: ch02-drivers-and-runtime
 title: "Reject unknown Spanner parameter types"
 description: "Reject unknown Spanner parameter types."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
@@ -14,7 +14,7 @@ read_set: ["src/rs/vertebra-spanner/src/codec.rs::parse_spanner_parameters_value
 files: ["src/rs/vertebra-spanner/src/codec.rs"]
 tests: ["src/rs/vertebra-spanner/src/codec.rs"]
 estimated_loc: 145
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -39,6 +39,8 @@ Reject unknown Spanner parameter types.[^spanner-types] Preserve unrelated drive
 ## Contracts & Edge Cases
 
 Return Result<Self, SpannerError> from SpannerTypeCode::from_type_str. Propagate InvalidArgument through scalar, typed, inferred array and mutation parsing. Preserve aliases and inference for untyped values. Treat objects with type and value as descriptors unless inside explicit JSON. Reject missing or invalid array element tags and empty or non-string explicit tags even on null values. Never echo payloads.
+
+Preserve existing `untyped_event_arr` (`[{"type": "click_event", "value": 42}]` -> `ARRAY<JSON>`) at `codec.rs:1798,1852-1865`; enforce strict unknown-type rejection on array-form explicit descriptors and `array_type`.
 
 ## Test Matrix
 

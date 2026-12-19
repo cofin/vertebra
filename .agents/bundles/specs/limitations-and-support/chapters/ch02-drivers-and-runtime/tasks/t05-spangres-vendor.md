@@ -5,16 +5,16 @@ chapter_id: ch02-drivers-and-runtime
 title: "Measure Spangres syntax support separately"
 description: "Measure Spangres syntax support separately."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: integration_acceptance
-depends_on: ["t04"]
-read_set: ["src/rs/vertebra-spanner/src/cursor.rs::classify_statement_uncached","src/py/tests/integration/db/test_gcp_cloud_db_live.py:410-445","src/py/tests/integration/db/test_gcp_cloud_db_live.py:1-35"]
-files: ["src/rs/vertebra-spanner/src/cursor.rs"]
+depends_on: []
+read_set: ["src/rs/vertebra-spanner/src/cursor.rs::classify_statement_uncached","src/py/tests/integration/db/test_gcp_cloud_db_live.py:410-441","src/py/tests/integration/db/test_gcp_cloud_db_live.py:1-35"]
+files: []
 tests: ["src/py/tests/integration/db/test_gcp_cloud_db_live.py"]
 estimated_loc: 65
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -35,7 +35,7 @@ Measure Spangres syntax support separately.[^spangres-vendor] Preserve unrelated
 ## Bounded Read Manifest
 
 - `src/rs/vertebra-spanner/src/cursor.rs::classify_statement_uncached`
-- `src/py/tests/integration/db/test_gcp_cloud_db_live.py:410-445`
+- `src/py/tests/integration/db/test_gcp_cloud_db_live.py:410-441`
 - `src/py/tests/integration/db/test_gcp_cloud_db_live.py:1-35`
 
 ## Contracts & Edge Cases

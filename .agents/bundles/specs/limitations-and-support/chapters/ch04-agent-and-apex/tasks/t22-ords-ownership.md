@@ -5,11 +5,11 @@ chapter_id: ch04-agent-and-apex
 title: "Close only owned ORDS clients"
 description: "Close only owned ORDS clients and verify the public behavior offline."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch04-agent-and-apex:t21"]
+depends_on: ["t21"]
 read_set:
   - "src/py/vertebra/extensions/apex/openapi.py::ApexOpenAPIGenerator"
   - "src/py/vertebra/extensions/apex/openapi.py:62-126"
@@ -18,9 +18,10 @@ read_set:
   - "src/py/vertebra/extensions/apex/openapi.py:412-422"
   - "src/py/tests/unit/extensions/apex/test_apex.py:825-890"
 files: ["src/py/vertebra/extensions/apex/openapi.py"]
-tests: ["src/py/tests/unit/extensions/apex/test_apex.py"]
+tests:
+  - "src/py/tests/unit/extensions/apex/test_apex_ords.py"
 estimated_loc: 135
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null

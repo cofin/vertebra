@@ -5,16 +5,16 @@ chapter_id: ch02-drivers-and-runtime
 title: "Prove download and redirect origin isolation"
 description: "Prove download and redirect origin isolation."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t12"]
 read_set: ["src/rs/vertebra-databricks/src/download.rs::PresignedDownloader","src/rs/vertebra-databricks/src/rest_client.rs:75-100","src/rs/vertebra-databricks/src/thrift_client.rs:92-115","src/py/tests/unit/db/adapters/databricks/test_driver.py:1-35"]
-files: ["src/rs/vertebra-databricks/src/download.rs"]
+files: []
 tests: ["src/py/tests/unit/db/adapters/databricks/test_driver.py"]
 estimated_loc: 235
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -50,7 +50,7 @@ Assert both workspace calls present the expected certificate and bearer. Verify 
 ## Verification
 
 ```sh
-make databricks-test
+gmake dev-ext EXT=databricks && gmake databricks-test
 uv run --no-sync ruff check src/py/tests/unit/db/adapters/databricks/test_driver.py
 ```
 

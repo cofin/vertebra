@@ -5,16 +5,19 @@ chapter_id: ch02-drivers-and-runtime
 title: "Expose Redis routing flags in Python"
 description: "Expose Redis routing flags in Python."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t15"]
 read_set: ["src/py/vertebra/db/adapters/redis/config.py::RedisConfig","src/py/vertebra/db/adapters/redis/core.py::build_redis_client_kwargs","src/py/tests/unit/db/adapters/redis_valkey/test_driver.py:1-35"]
-files: ["src/py/vertebra/db/adapters/redis/config.py","src/py/vertebra/db/adapters/redis/core.py"]
+files:
+  - "src/py/vertebra/db/adapters/redis/config.py"
+  - "src/py/vertebra/db/adapters/redis/core.py"
+  - "src/py/vertebra/db/driver/resp.py"
 tests: ["src/py/tests/unit/db/adapters/redis_valkey/test_driver.py"]
 estimated_loc: 80
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -41,6 +44,8 @@ Expose Redis routing flags in Python.[^redis-config] Preserve unrelated driver d
 ## Contracts & Edge Cases
 
 Add read_from_replicas: bool = False and enable_capa_redirect: bool = False to RedisConfig only. Forward both through build_redis_client_kwargs for sync and async clients. Do not reinterpret the redirect retry count.
+
+Include `read_from_replicas` and `enable_capa_redirect` in `RedisConfig.pool_key()` (`db/driver/resp.py:332-375`) to prevent silent native pool collisions.
 
 ## Test Matrix
 

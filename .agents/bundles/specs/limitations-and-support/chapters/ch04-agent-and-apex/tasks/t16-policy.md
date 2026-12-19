@@ -5,11 +5,11 @@ chapter_id: ch04-agent-and-apex
 title: "Enforce nonnegative limits and mutation approval"
 description: "Enforce nonnegative limits and mutation approval and verify the public behavior offline."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch04-agent-and-apex:t15"]
+depends_on: ["t15"]
 read_set:
   - "src/py/vertebra/extensions/apex/gateway.py::ApexPolicyEvaluator"
   - "src/py/vertebra/extensions/apex/gateway.py:82-145"
@@ -19,9 +19,10 @@ read_set:
   - "src/py/tests/unit/extensions/apex/test_apex.py:353-419"
   - "src/py/tests/unit/extensions/apex/test_apex.py:693-710"
 files: ["src/py/vertebra/extensions/apex/gateway.py"]
-tests: ["src/py/tests/unit/extensions/apex/test_apex.py"]
+tests:
+  - "src/py/tests/unit/extensions/apex/test_apex_gateway.py"
 estimated_loc: 116
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null

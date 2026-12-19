@@ -5,7 +5,7 @@ chapter_id: ch02-drivers-and-runtime
 title: "Limit client identity to workspace HTTP clients"
 description: "Limit client identity to workspace HTTP clients."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
@@ -14,7 +14,7 @@ read_set: ["src/rs/vertebra-databricks/src/client.rs::DatabricksClient","src/rs/
 files: ["src/rs/vertebra-databricks/src/client.rs","src/rs/vertebra-databricks/src/rest_client.rs","src/rs/vertebra-databricks/src/thrift_client.rs"]
 tests: ["src/rs/vertebra-databricks/src/client.rs"]
 estimated_loc: 235
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -42,6 +42,8 @@ Limit client identity to workspace HTTP clients.[^workspace-tls] Preserve unrela
 ## Contracts & Edge Cases
 
 Add crate-private WorkspaceTls with optional reqwest::Identity and strict: bool, without Debug. Parse paired nonempty PEM certificate chain and key with Identity::from_pem. Use a fixed configuration error on invalid material. Add new_with_tls to all three clients with existing arguments plus tls: WorkspaceTls. Keep new using compatible defaults. Validate the normalized scheme before I/O. Strict requires HTTPS with minimum TLS 1.3. Compatible keeps verified defaults. Apply identity only to api_http with redirects disabled on all warehouse and cluster branches. Never pass the builder or identity to PresignedDownloader or token acquisition.
+
+Validate `CERTIFICATE` and `PRIVATE KEY` PEM markers separately before `reqwest::Identity::from_pem` so swapped `(key, cert)` pairs fail loud.
 
 ## Test Matrix
 

@@ -5,11 +5,11 @@ chapter_id: ch03-shm-broker
 title: "Wake only eligible partition waiters"
 description: "Wake only eligible partition waiters for the shared-memory broker."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch03-shm-broker:t18"]
+depends_on: ["t18"]
 read_set:
   - "src/py/vertebra/extensions/broker/transport.py:1506-1650"
   - "src/py/vertebra/extensions/broker/transport.py:1119-1173"
@@ -17,7 +17,7 @@ read_set:
 files: ["src/py/vertebra/extensions/broker/transport.py"]
 tests: ["src/py/tests/unit/extensions/broker/test_transport.py"]
 estimated_loc: 105
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -44,6 +44,8 @@ Wake only eligible partition waiters. Keep changes within the listed implementat
 ## Contracts & Edge Cases
 
 For a known partition select its oldest live waiter, then an unpartitioned waiter. Never transfer a local wake to another partition. Remove cancelled futures without consuming a credit. Keep global native notifications separate from local credits.
+
+Also run `src/py/tests/unit/extensions/broker/test_lease_broker.py` in verification.
 
 ## Test Matrix
 

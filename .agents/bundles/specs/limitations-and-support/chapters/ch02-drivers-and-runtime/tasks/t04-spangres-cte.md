@@ -5,7 +5,7 @@ chapter_id: ch02-drivers-and-runtime
 title: "Classify statements after recursive CTE clauses"
 description: "Classify statements after recursive CTE clauses."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
@@ -14,7 +14,7 @@ read_set: ["src/rs/vertebra-spanner/src/cursor.rs::skip_cte_prefix"]
 files: ["src/rs/vertebra-spanner/src/cursor.rs"]
 tests: ["src/rs/vertebra-spanner/src/cursor.rs"]
 estimated_loc: 185
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null

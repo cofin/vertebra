@@ -5,11 +5,11 @@ chapter_id: ch04-agent-and-apex
 title: "Protect Anthropic request headers"
 description: "Protect Anthropic request headers and verify the public behavior offline."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch04-agent-and-apex:t02"]
+depends_on: ["t02"]
 read_set:
   - "src/py/vertebra/agent/providers/anthropic.py::AnthropicProvider"
   - "src/py/vertebra/agent/providers/anthropic.py:62-99"
@@ -20,9 +20,10 @@ read_set:
   - "src/py/tests/unit/agent/providers/test_responses.py:308-333"
   - "src/py/tests/unit/agent/providers/test_responses.py:398-415"
 files: ["src/py/vertebra/agent/providers/anthropic.py"]
-tests: ["src/py/tests/unit/agent/providers/test_responses.py"]
+tests:
+  - "src/py/tests/unit/agent/providers/test_anthropic.py"
 estimated_loc: 125
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null

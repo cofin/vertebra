@@ -91,12 +91,7 @@ vtb = "vertebra:main_cli"
 "databricks.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.databricks:AsyncDatabricksDialect"
 
 [project.optional-dependencies]
-arrow = [
-    "pyarrow>=18.0.0",
-]
-aws = [
-    "botocore>=1.35",
-]
+# Feature extras
 a2a = [
     "a2a-sdk[signing]>=1.3.1",
     "grpcio>=1.60",
@@ -104,20 +99,26 @@ a2a = [
 acp = [
     "websockets>=15.0",
 ]
-embeddings = [
-    "fastembed>=0.6.0",
+arrow = [
+    "pyarrow>=18.0.0",
 ]
-iap = [
-    "pyjwt[crypto]>=2.9.0",
+aws = [
+    "botocore>=1.35",
 ]
-passkeys = [
-    "webauthn>=3.0.1",
+brotli = [
+    "brotli>=1.1",
 ]
 cryptography = [
     "cryptography>=42.0",
 ]
 datafusion = [
     "datafusion>=40.0",
+]
+embeddings = [
+    "fastembed>=0.6.0",
+]
+iap = [
+    "pyjwt[crypto]>=2.10.1",
 ]
 numpy = [
     "numpy>=1.26",
@@ -128,32 +129,31 @@ oauth = [
 opentelemetry = [
     "opentelemetry-api>=1.28.0",
 ]
+passkeys = [
+    "webauthn>=3.0.1",
+]
 uuid-utils = [
     "uuid-utils>=0.9",
 ]
 wasmtime = [
     "wasmtime>=25.0",
 ]
-brotli = [
-    "brotli>=1.1",
-]
 zstandard = [
     "zstandard>=0.23",
+]
+
+# Companion native packages & server distribution
+bigquery = [
+    "vertebra-bigquery==0.12.0",
+]
+bundler = [
+    "vertebra-bundler==0.12.0",
 ]
 cli = [
     "vertebra-server==0.12.0",
     "pyyaml>=6.0",
     "rich>=13.0",
     "rich-click>=1.7",
-]
-server = [
-    "vertebra-server==0.12.0",
-]
-bigquery = [
-    "vertebra-bigquery==0.12.0",
-]
-bundler = [
-    "vertebra-bundler==0.12.0",
 ]
 databricks = [
     "vertebra-databricks==0.12.0",
@@ -182,6 +182,9 @@ postgres = [
 redis = [
     "vertebra-redis==0.12.0",
 ]
+server = [
+    "vertebra-server==0.12.0",
+]
 spanner = [
     "vertebra-spanner==0.12.0",
 ]
@@ -197,123 +200,164 @@ sybase = [
 valkey = [
     "vertebra-valkey==0.12.0",
 ]
+
+# Event-loop backends
+rloop = [
+    "rloop>=0.5.0; sys_platform != 'win32'",
+]
 uvloop = [
     "uvloop>=0.23.0; sys_platform != 'win32'",
 ]
 winloop = [
     "winloop>=0.8.1; sys_platform == 'win32'",
 ]
-rloop = [
-    "rloop>=0.5.0; sys_platform != 'win32'",
-]
 zuvloop = [
     "zuvloop>=0.0.17; python_version >= '3.14'",
 ]
 
 [dependency-groups]
-dev = [
-    { include-group = "test" },
-    { include-group = "lint" },
-    { include-group = "build" },
-    "pyyaml>=6.0",
-    "rich>=13.0",
-    "rich-click>=1.7",
-]
-doc = [
-    "mkdocstrings-python>=2.0.3",
-    "msgspec>=0.23.0",
-    "pymdown-extensions>=10.16",
-    "rich>=13.0",
-    "rich-click>=1.7",
-    "ruff>=0.4",
-    "zensical>=0.0.71",
-]
-test = [
-    "pytest",
+# Fine-grained test subgroups composed into `test`
+test-core = [
+    "pytest>=9.0",
     "pytest-cov>=5.0",
     "pytest-databases>=0.22.0",
     "pytest-xdist>=3.6.1",
-    "sqlspec>=0.76.2",
-    "aiosqlite>=0.20",
-    "opentelemetry-sdk>=1.28.0",
-    "python-multipart>=0.0.20",
-    "advanced-alchemy>=1.13.0b5",
-    "sqlalchemy>=2.1.0",
-    "alembic>=1.18.0",
-    "protobuf>=5.0",
-    "pyarrow>=18.0.0",
-    "pandas>=2.2",
-    "pydantic>=2.9.0",
-    "attrs>=24.0.0",
-    "litestar>=2.23.0",
-    "starlette>=0.40.0",
+    "pyyaml>=6.0",
+]
+test-frameworks = [
+    "django>=6.0",
     "fastapi>=0.115.0",
     "flask>=3.0.0",
     "flask-caching>=2.3.0",
-    "django>=6.0",
-    "litestar-queues>=0.16.0",
-    "litestar-security>=0.10.0",
+    "litestar>=2.23.0",
+    "python-multipart>=0.0.20",
+    "starlette>=0.40.0",
+    "uvicorn>=0.30",
+]
+test-litestar-plugins = [
+    "httpx2>=2.16",
+    "litestar-asyncapi>=0.2.0",
     "litestar-autowire>=0.2.0",
     "litestar-email>=0.4.0",
-    "httpx2>=2.16",
-    "litestar-mcp>=0.22.0",
-    "a2a-sdk[signing]>=1.3.1",
-    "grpcio>=1.60",
-    "webauthn>=3.0.1",
-    "cryptography>=42.0",
-    "websockets>=15.0",
-    "uvicorn>=0.30",
-    "litestar-vite>=0.35.0",
-    "litestar-asyncapi>=0.2.0",
     "litestar-htmx>=0.5.0",
+    "litestar-mcp>=0.22.0",
+    "litestar-queues>=0.16.0",
+    "litestar-security>=0.10.0",
+    "litestar-vite>=0.35.0",
+]
+test-db = [
+    "advanced-alchemy>=1.13.0b5",
+    "aiosqlite>=0.20",
+    "alembic>=1.18.0",
+    "sqlalchemy>=2.1.0",
+    "sqlspec>=0.76.2",
+]
+test-data = [
+    "attrs>=24.0.0",
+    "pandas>=2.2",
+    "pyarrow>=18.0.0",
+    "pydantic>=2.9.0",
+]
+test-protocols = [
+    "a2a-sdk[signing]>=1.3.1",
+    "cryptography>=42.0",
+    "grpcio>=1.60",
+    "grpcio-health-checking>=1.60",
+    "grpcio-reflection>=1.60",
+    "opentelemetry-sdk>=1.28.0",
+    "protobuf>=5.0",
+    "webauthn>=3.0.1",
+    "websockets>=15.0",
+]
+test-loops = [
     "uvloop>=0.23.0; sys_platform != 'win32'",
     "winloop>=0.8.1; sys_platform == 'win32'",
 ]
+test = [
+    { include-group = "test-core" },
+    { include-group = "test-frameworks" },
+    { include-group = "test-litestar-plugins" },
+    { include-group = "test-db" },
+    { include-group = "test-data" },
+    { include-group = "test-protocols" },
+    { include-group = "test-loops" },
+]
+
+# Opt-in heavy / non-free-threaded packages (excluded from 3.14t/3.15t `test`)
 polars = [
     "polars>=1.0.0",
 ]
+duckdb = [
+    "duckdb>=1.0",
+]
+
+# Tooling groups
 lint = [
-    "ruff",
-    "mypy",
-    "pyright==1.1.414",
     "django-stubs>=6.1.2",
+    "mypy>=1.15",
+    "pyright>=1.1.414",
+    "ruff>=0.15",
 ]
 build = [
     "bump-my-version>=0.31.1",
     "maturin>=1.5,<2",
 ]
-bench = [
-    "duckdb>=1.0; python_version < '3.14'",
-    "uvicorn[standard]>=0.30",
-    "httptools>=0.6",
-    "uvloop>=0.23.0; sys_platform != 'win32'",
-    "granian>=1.6",
-    "spikard>=0.12",
+doc = [
+    "mkdocstrings-python>=2.0.3",
+    "pymdown-extensions>=10.16",
+    "rich>=13.0",
+    "rich-click>=1.7",
+    "ruff>=0.15",
+    "zensical>=0.0.71",
 ]
-duckdb = [
-    "duckdb>=1.0; python_version < '3.14'",
+dev = [
+    { include-group = "test" },
+    { include-group = "lint" },
+    { include-group = "build" },
+    "rich>=13.0",
+    "rich-click>=1.7",
+]
+
+# Benchmark groups (composed via include-group)
+bench-servers = [
+    "granian>=1.6",
+    "httptools>=0.6",
+    "spikard>=0.12",
+    "uvicorn[standard]>=0.30",
+]
+bench = [
+    { include-group = "duckdb" },
+    { include-group = "bench-servers" },
+    { include-group = "test-loops" },
 ]
 postgres-bench = [
-    "asyncpg>=0.30; python_version < '3.14'",
-    "psycopg[binary,pool]>=3.2,<3.4; python_version < '3.14'",
+    "asyncpg>=0.30",
+    "psycopg[binary,pool]>=3.2",
+]
+bench-db-comparators = [
+    { include-group = "postgres-bench" },
+    "aiomysql>=0.2",
+    "aiosqlite>=0.20",
+    "oracledb>=2.5",
+    "pymssql>=2.3",
+    "pymysql>=1.1",
+    "redis[hiredis]>=5.2",
+]
+bench-storage-comparators = [
+    "aiobotocore>=2.15",
+    "azure-storage-blob>=12.23",
+    "boto3>=1.35",
+    "obstore>=0.5",
+]
+bench-web-comparators = [
+    { include-group = "test-frameworks" },
+    "blacksheep>=2.0",
+    "django-bolt>=0.1",
 ]
 bench-comparators = [
-    "pymysql>=1.1",
-    "aiomysql>=0.2; python_version < '3.14'",
-    "aiosqlite>=0.20",
-    "oracledb>=2.5; python_version < '3.14'",
-    "pymssql>=2.3; python_version < '3.14'",
-    "redis[hiredis]>=5.2; python_version < '3.14'",
-    "boto3>=1.35",
-    "aiobotocore>=2.15; python_version < '3.14'",
-    "obstore>=0.5; python_version < '3.14'",
-    "azure-storage-blob>=12.23",
-    "django-bolt>=0.1; python_version < '3.14'",
-    "litestar>=2.14",
-    "fastapi>=0.115",
-    "django>=5.1",
-    "flask>=3.1",
-    "blacksheep>=2.0; python_version < '3.14'",
+    { include-group = "bench-db-comparators" },
+    { include-group = "bench-storage-comparators" },
+    { include-group = "bench-web-comparators" },
 ]
 
 [tool.uv.sources]
@@ -554,8 +598,6 @@ module = [
     "google.rpc.*",
     "grpc",
     "grpc.*",
-    "django_spanner",
-    "django_spanner.*",
     "spikard",
     "spikard.*",
 ]

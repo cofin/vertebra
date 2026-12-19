@@ -5,7 +5,7 @@ chapter_id: ch02-drivers-and-runtime
 title: "Preserve UTC across DuckDB cursor fetches"
 description: "Preserve UTC across DuckDB cursor fetches."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
@@ -14,7 +14,7 @@ read_set: ["src/rs/vertebra-duckdb/src/exec.rs::collect_rows","src/rs/vertebra-d
 files: ["src/rs/vertebra-duckdb/src/exec.rs"]
 tests: ["src/py/tests/unit/db/adapters/duckdb/test_cursor.py"]
 estimated_loc: 95
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -49,7 +49,7 @@ Read mixed TIMESTAMP and TIMESTAMPTZ children with fetchone, fetchmany and fetch
 ## Verification
 
 ```sh
-make duckdb-test
+gmake dev-ext EXT=duckdb && gmake duckdb-test
 uv run --no-sync ruff check src/py/tests/unit/db/adapters/duckdb/test_cursor.py
 ```
 

@@ -5,11 +5,11 @@ chapter_id: ch04-agent-and-apex
 title: "Stop continuations and account for every hop"
 description: "Stop continuations and account for every hop and verify the public behavior offline."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch04-agent-and-apex:t01"]
+depends_on: ["t01"]
 read_set:
   - "src/py/vertebra/agent/providers/_http.py::stream_batches"
   - "src/py/vertebra/agent/providers/_http.py:130-232"
@@ -17,7 +17,7 @@ read_set:
 files: ["src/py/vertebra/agent/providers/_http.py"]
 tests: ["src/py/tests/unit/agent/providers/test_http.py"]
 estimated_loc: 161
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -44,6 +44,8 @@ Stop continuations and account for every hop through `stream_batches`.[^seam] Ch
 ## Contracts & Edge Cases
 
 Add keyword-only `max_hops: int = 16` to stream_batches. Count the first request as one. Reject invalid limits or a further token at the limit with ValueError. Close each opened stream once on replacement, failure, early exit or cancellation. Withhold tool calls until terminal success. Missing usage on any hop makes usage None. Sum cache writes and cost independently only when every hop supplies the field. Preserve zero, final model and finish reason, merged replay and one raw_started marker.
+
+Replace `O(N)` `deltas.insert(0, ...)` (`_http.py:157`) with `[first, *rest]`.
 
 ## Test Matrix
 

@@ -5,11 +5,11 @@ chapter_id: ch03-shm-broker
 title: "Expose selective eviction through the native binding"
 description: "Expose selective eviction through the native binding for the shared-memory broker."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch03-shm-broker:t20","ch03-shm-broker:t14"]
+depends_on: ["t20"]
 read_set:
   - "src/rs/vertebra-py/src/broker/cache.rs:205-245"
   - "src/py/vertebra/_vertebra.pyi:1505-1532"
@@ -18,7 +18,7 @@ read_set:
 files: ["src/rs/vertebra-py/src/broker/cache.rs","src/py/vertebra/_vertebra.pyi"]
 tests: ["src/py/tests/unit/extensions/broker/test_shm_broker.py"]
 estimated_loc: 85
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -56,7 +56,7 @@ Insert identical SQL for two tags through the binding. Assert exact removal coun
 Run the focused checks from the repository root.
 
 ```sh
-make dev
+gmake dev-ext EXT=core
 uv run --no-sync pytest -q --tb=short src/py/tests/unit/extensions/broker/test_shm_broker.py
 uv run --no-sync ruff check src/py/vertebra/_vertebra.pyi
 ```

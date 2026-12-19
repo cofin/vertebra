@@ -5,11 +5,11 @@ chapter_id: ch04-agent-and-apex
 title: "Separate Responses instructions from input"
 description: "Separate Responses instructions from input and verify the public behavior offline."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch04-agent-and-apex:t05"]
+depends_on: ["t02"]
 read_set:
   - "src/py/vertebra/agent/providers/responses.py::OpenAIProvider"
   - "src/py/vertebra/agent/providers/responses.py:54-87"
@@ -23,7 +23,7 @@ read_set:
 files: ["src/py/vertebra/agent/providers/responses.py"]
 tests: ["src/py/tests/unit/agent/providers/test_responses.py"]
 estimated_loc: 143
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null

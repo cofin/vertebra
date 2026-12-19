@@ -4,16 +4,16 @@ parent_flow: limitations-and-support
 chapter_id: ch02-drivers-and-runtime
 title: "Preserve driver data and isolate workspace TLS"
 description: "Keep database values and diagnostics intact, isolate connection policy and move callback inspection out of dispatch."
-status: draft
+status: stable
 state: planned
 planning_status: complete
-depends_on_chapters: [ch01-doc-sync]
+depends_on_chapters: []
 replan_trigger: null
 current_task: t01
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 last_reviewed_commit: null
@@ -129,3 +129,5 @@ All worksheets are pending. Record live Spangres outcomes separately. Start the 
 - [ ] [t18: Verify PostgreSQL trust against final targets](tasks/t18-postgres-trust.md)
 - [ ] [t19: Check native SQLSpec isolation before first import](tasks/t19-sqlspec-import.md)
 - [ ] [t20: Bind response callback shape before exception dispatch](tasks/t20-exception-arity.md)
+- [ ] [t21: Fix MongoDB/Databricks data consistency and trim unused Cargo deps](tasks/t21-driver-consistency-and-cargo.md)
+- [ ] [t22: Support explicit session attribute clearing in vertebra-oracle](tasks/t22-oracle-session-clear.md)

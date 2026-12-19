@@ -5,11 +5,11 @@ chapter_id: ch03-shm-broker
 title: "Page native row results without replaying SQL"
 description: "Page native row results without replaying SQL for the shared-memory broker."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch03-shm-broker:t04"]
+depends_on: ["t04"]
 read_set:
   - "src/rs/vertebra-postgres/src/lib.rs:815-980"
   - "src/rs/vertebra-db/src/broker_capsule.rs::DbRpcEncodedResponse"
@@ -17,7 +17,7 @@ read_set:
 files: ["src/rs/vertebra-postgres/src/lib.rs"]
 tests: ["src/rs/vertebra-postgres/tests/broker_pinning_tests.rs"]
 estimated_loc: 235
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null

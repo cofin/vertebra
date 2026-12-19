@@ -5,21 +5,23 @@ chapter_id: ch03-shm-broker
 title: "Validate native request arrays and encode complete responses"
 description: "Validate native request arrays and encode complete responses for the shared-memory broker."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch03-shm-broker:t01"]
+depends_on: ["t01"]
 read_set:
   - "src/rs/vertebra-db/src/broker_capsule.rs:613-717"
   - "src/rs/vertebra-db/src/broker_capsule.rs:875-1021"
   - "src/rs/vertebra-db/src/dbrpc_test_codec.rs:48-81"
   - "src/rs/vertebra-db/src/dbrpc_test_codec.rs:283-348"
-  - "src/rs/vertebra-db/tests/broker_engine_capsule_tests.rs:154-198"
-files: ["src/rs/vertebra-db/src/broker_capsule.rs","src/rs/vertebra-db/src/dbrpc_test_codec.rs"]
+  - "src/rs/vertebra-db/tests/broker_engine_capsule_tests.rs:140-198"
+files:
+  - "src/rs/vertebra-db/src/broker_capsule.rs"
+  - "src/rs/vertebra-py/src/broker/registry.rs"
 tests: ["src/rs/vertebra-db/tests/broker_engine_capsule_tests.rs"]
 estimated_loc: 230
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -43,11 +45,13 @@ Validate native request arrays and encode complete responses. Keep changes withi
 - `src/rs/vertebra-db/src/broker_capsule.rs:875-1021`
 - `src/rs/vertebra-db/src/dbrpc_test_codec.rs:48-81`
 - `src/rs/vertebra-db/src/dbrpc_test_codec.rs:283-348`
-- `src/rs/vertebra-db/tests/broker_engine_capsule_tests.rs:154-198`
+- `src/rs/vertebra-db/tests/broker_engine_capsule_tests.rs:140-198`
 
 ## Contracts & Edge Cases
 
 Require exactly ten fields and no trailing bytes. Compare all five header fields before calling any backend, including through ForeignEngineCapsule::execute. Keep the capsule ABI version independent from the wire version. Append named_params: Option<std::collections::BTreeMap<String, DbRpcScalar>> after chunk_rows. Preserve nil versus empty while decoding params. Reject both non-nil, duplicate or non-string keys, and lengths exceeding remaining bytes. Append version: u16, has_more: bool, sqlstate: Option<String> after error_message in every response constructor with defaults 2, false, None. Emit twelve fields. Use nil for missing or malformed SQLSTATE outside [A-Z0-9]{5}. Update test encoders and all readers including row helpers. Keep the capsule function table unchanged.
+
+Add zero-allocation `validate_dbrpc_request_frame(&[u8])` for FFI entry, shared `validate_broker_savepoint_name` (`[A-Za-z_][A-Za-z0-9_]*`, no trim, bounded length, encoded error frames), shared DBRPC dispatch helper & `encode_stale_generation_err`, fixed `[Option<Arc<ForeignEngineCapsule>>; 32]` + `Arc<str>` + single-copy `PyBytes` in `vertebra-py/src/broker/registry.rs`, and a generic `BrokerBackend` contract test harness in `vertebra-db` replacing the 8 copy-pasted `broker_pinning_tests.rs` files.
 
 ## Test Matrix
 

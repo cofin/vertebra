@@ -4,16 +4,16 @@ parent_flow: limitations-and-support
 chapter_id: ch03-shm-broker
 title: "Upgrade the shared-memory broker and engine capsules"
 description: "Return complete results and preserve transaction, lease and partition boundaries across DBRPC v2."
-status: draft
+status: stable
 state: planned
 planning_status: complete
-depends_on_chapters: [ch02-drivers-and-runtime]
+depends_on_chapters: []
 replan_trigger: null
 current_task: t01
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 last_reviewed_commit: null

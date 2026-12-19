@@ -5,11 +5,11 @@ chapter_id: ch03-shm-broker
 title: "Isolate partition snapshots and verify broker interoperability"
 description: "Isolate partition snapshots and verify broker interoperability for the shared-memory broker."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: integration_acceptance
-depends_on: ["ch03-shm-broker:t22","ch03-shm-broker:t24"]
+depends_on: ["t22", "t24"]
 read_set:
   - "src/py/vertebra/extensions/broker/plugin.py:67-124"
   - "src/py/vertebra/extensions/broker/plugin.py:201-223"
@@ -19,7 +19,7 @@ read_set:
 files: ["src/py/vertebra/extensions/broker/plugin.py"]
 tests: ["src/py/tests/unit/extensions/broker/test_shm_broker.py"]
 estimated_loc: 150
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -50,6 +50,8 @@ Isolate partition snapshots and verify broker interoperability. Keep changes wit
 
 Share the partition projection between snapshot_metrics and the zpages provider. For a selected partition use only matching PoolMetrics. Zero unavailable global-only counters and all inactive counters. Preserve pool identity and configured capacity. Keep global reporting for unscoped plugins. Exercise real SQLite registration and v2 streaming after the coordinated rebuild.
 
+Update unpartitioned metric test at `test_transport.py:155-182`, legacy `DuckDBError` at `test_shm_broker.py:395`, and run `src/py/tests/integration/extensions/test_multiprocess_pool_sharing.py`.
+
 ## Test Matrix
 
 Compare active and inactive partitions with nonzero global activity in both outputs. Check a named SQLite query, transaction rollback and multi-region stream through the registry. Reject mismatched frames without side effects.
@@ -59,7 +61,7 @@ Compare active and inactive partitions with nonzero global activity in both outp
 Run the focused checks from the repository root.
 
 ```sh
-make dev
+for ext in core postgres mysql sqlite duckdb mssql oracle db2 sybase; do gmake dev-ext EXT=$ext; done
 uv run --no-sync pytest -q --tb=short src/py/tests/unit/extensions/broker/
 uv run --no-sync ruff check src/py/vertebra/extensions/broker/ src/py/tests/unit/extensions/broker/
 ```

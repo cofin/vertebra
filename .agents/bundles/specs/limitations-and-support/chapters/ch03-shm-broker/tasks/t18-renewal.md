@@ -5,11 +5,11 @@ chapter_id: ch03-shm-broker
 title: "Renew only active lease generations"
 description: "Renew only active lease generations for the shared-memory broker."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch03-shm-broker:t17"]
+depends_on: ["t17"]
 read_set:
   - "src/py/vertebra/extensions/broker/_lease.py:73-186"
   - "src/py/vertebra/extensions/broker/transport.py:661-730"
@@ -19,7 +19,7 @@ read_set:
 files: ["src/py/vertebra/extensions/broker/_lease.py","src/py/vertebra/extensions/broker/transport.py"]
 tests: ["src/py/tests/unit/extensions/broker/test_lease_broker.py"]
 estimated_loc: 135
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -48,6 +48,8 @@ Renew only active lease generations. Keep changes within the listed implementati
 ## Contracts & Edge Cases
 
 Expose renew() -> None and async renew() -> None on connection leases. Under the transport lock verify the active object and call native heartbeat with original index and generation. Raise LeaseQuarantinedError for quarantine and RuntimeError for released, detached or stale leases. Parse release IDs as two unsigned decimal components within u32 and u64. Raise ValueError on malformed IDs and return false for already released valid IDs.
+
+Translate `BrokerError::LeaseNotFound` (`KeyError`) to `RuntimeError` and parse release IDs with `isascii() and isdigit()`.
 
 ## Test Matrix
 

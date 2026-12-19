@@ -5,16 +5,16 @@ chapter_id: ch02-drivers-and-runtime
 title: "Check native SQLSpec isolation before first import"
 description: "Check native SQLSpec isolation before first import."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
 read_set: ["src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin","src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py:1505-1555","src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py:1-35"]
-files: ["src/py/vertebra/extensions/sqlspec/native.py"]
+files: []
 tests: ["src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py"]
 estimated_loc: 100
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null

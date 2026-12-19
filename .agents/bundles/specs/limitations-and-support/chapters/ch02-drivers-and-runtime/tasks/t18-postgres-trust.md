@@ -5,16 +5,17 @@ chapter_id: ch02-drivers-and-runtime
 title: "Verify PostgreSQL trust against final targets"
 description: "Verify PostgreSQL trust against final targets."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
 read_set: ["src/py/vertebra/db/adapters/postgres/options.py::_resolve_tls_options","src/py/tests/unit/db/adapters/postgres/test_config_cloud_auth.py:1-35"]
-files: ["src/py/vertebra/db/adapters/postgres/options.py"]
+files:
+  - "src/py/vertebra/db/dbapi/_sync.py"
 tests: ["src/py/tests/unit/db/adapters/postgres/test_config_cloud_auth.py"]
 estimated_loc: 65
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -40,6 +41,8 @@ Verify PostgreSQL trust against final targets.[^postgres-trust] Preserve unrelat
 ## Contracts & Edge Cases
 
 Retain resolution in _resolve_tls_options after target selection. Do not store the derived bundle on PostgreSQLConfig. Preserve explicit, DSN, config and environment precedence before the remote AWS fallback. Change the resolver only if a final-target case fails.
+
+`postgres/options.py` already resolves AWS RDS CA lazily; unify PEP 249 DB-API `ca_pem`/`ssl_ca` (`str | bytes`) across engines in `db/dbapi/_sync.py` and add `aclose()` parity across async DB drivers.
 
 ## Test Matrix
 

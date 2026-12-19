@@ -5,11 +5,11 @@ chapter_id: ch03-shm-broker
 title: "Oracle capsule transaction controls"
 description: "Oracle capsule transaction controls for the shared-memory broker."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch03-shm-broker:t02"]
+depends_on: ["t02"]
 read_set:
   - "src/rs/vertebra-oracle/src/lib.rs:874-905"
   - "src/rs/vertebra-oracle/src/lib.rs::OracleBrokerBackend"
@@ -18,7 +18,7 @@ read_set:
 files: ["src/rs/vertebra-oracle/src/lib.rs"]
 tests: ["src/rs/vertebra-oracle/tests/broker_pinning_tests.rs"]
 estimated_loc: 150
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -46,6 +46,8 @@ Oracle capsule transaction controls. Keep changes within the listed implementati
 ## Contracts & Edge Cases
 
 Decode v2 before pool work. Preserve SAVEPOINT=6. Move named rollback from op 5 to op 11. Reject names on full rollback. For 6, 10 and 11 require an active matching generation and an ASCII identifier matching [A-Za-z_][A-Za-z0-9_]*. Retain the pin. Use SAVEPOINT and ROLLBACK TO name. Return NotSupportedError for release. Reject non-null named_params with NotSupportedError before SQL. Return correlated errors with vendor SQLSTATE when available. CLOSE releases cursor resources only. Use close_pool for shutdown. Convert local frame builders to ten fields and response readers to twelve.
+
+Emit canonical PEP 249 `error_class` names + `sqlstate` (no vendor names like `PostgresError`/`DuckDBError`), use shared `validate_broker_savepoint_name`, and migrate `broker_pinning_tests.rs` to the shared `vertebra-db` contract harness.
 
 ## Test Matrix
 

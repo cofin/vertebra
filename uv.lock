@@ -68,7 +68,7 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
     { name = "aioitertools" },
-    { name = "botocore", version = "1.43.117", source = { registry = "https://pypi.org/simple" } },
+    { name = "botocore" },
     { name = "jmespath" },
     { name = "multidict" },
     { name = "python-dateutil" },
@@ -99,7 +99,7 @@ dependencies = [
     { name = "frozenlist" },
     { name = "multidict" },
     { name = "propcache" },
-    { name = "typing-extensions", marker = "python_full_version != '3.13.*'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
     { name = "yarl" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/6c/4c/bdccd81e9ee225b69c60e7766c9a5b05364f118f4d383713b89a682d772d/aiohttp-3.14.5.tar.gz", hash = "sha256:5558a7f5a05af9ecf744af91e5baefc436f93c9333e656c27ec253f9a6bbe178", size = 8078052, upload-time = "2026-10-11T01:05:12.408Z" }
@@ -271,7 +271,7 @@ version = "1.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "frozenlist" },
-    { name = "typing-extensions", marker = "python_full_version != '3.13.*'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/61/62/06741b579156360248d1ec624842ad0edf697050bbaf7c3e46394e106ad1/aiosignal-1.4.0.tar.gz", hash = "sha256:f47eecd9468083c2029cc99945502cb7708b082c232f9aca65da147157b251c7", size = 25007, upload-time = "2025-07-03T22:54:43.528Z" }
 wheels = [
@@ -558,16 +558,8 @@ wheels = [
 name = "boto3"
 version = "1.43.117"
 source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "python_full_version == '3.13.*' and sys_platform == 'win32'",
-    "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
-    "python_full_version == '3.13.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version < '3.13' and sys_platform == 'win32'",
-    "python_full_version < '3.13' and sys_platform == 'emscripten'",
-    "python_full_version < '3.13' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-]
 dependencies = [
-    { name = "botocore", version = "1.43.117", source = { registry = "https://pypi.org/simple" } },
+    { name = "botocore" },
     { name = "jmespath" },
     { name = "s3transfer" },
 ]
@@ -577,45 +569,9 @@ wheels = [
 ]
 
 [[package]]
-name = "boto3"
-version = "1.44.23"
-source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
-    "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
-    "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
-    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy' and sys_platform == 'emscripten'",
-    "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-]
-dependencies = [
-    { name = "botocore", version = "1.44.23", source = { registry = "https://pypi.org/simple" } },
-    { name = "jmespath" },
-    { name = "s3transfer" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/3a/94/f7e2a3f9fa00a4e25d2e7be96ae13748c354713e88646a3d53295d009742/boto3-1.44.23.tar.gz", hash = "sha256:9f0b1f57a34c8d134fd2ad8913c143c9e9ba472cbe32259ae0a19b0fe67b003e", size = 113882, upload-time = "2026-12-10T20:18:23.209Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/17/22/3ae62a38bd9a4399f3e52ad131548c0c5bf2f93ea1525aa2d5cce0529630/boto3-1.44.23-py3-none-any.whl", hash = "sha256:f26832f5e8cc798122c6933390256bf08c741e3b28ec58054dad1947b0d2364f", size = 140848, upload-time = "2026-12-10T20:18:21.659Z" },
-]
-
-[[package]]
 name = "botocore"
 version = "1.43.117"
 source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "python_full_version == '3.13.*' and sys_platform == 'win32'",
-    "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
-    "python_full_version == '3.13.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version < '3.13' and sys_platform == 'win32'",
-    "python_full_version < '3.13' and sys_platform == 'emscripten'",
-    "python_full_version < '3.13' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-]
 dependencies = [
     { name = "jmespath" },
     { name = "python-dateutil" },
@@ -624,34 +580,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/6e/a0/d0a5c44ad6a01f195681ddcb4ce203f06c712811daf1d15f8f8785e8a9f8/botocore-1.43.117.tar.gz", hash = "sha256:71993702832cc37c2495048b9945f2929d306fccb3fb767e9964e437e637fa6c", size = 16366888, upload-time = "2026-10-21T19:29:59.274Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/10/94/050e35c9febf6dd2fce4a76be587ae4a323964865700467d9d7b082f7133/botocore-1.43.117-py3-none-any.whl", hash = "sha256:5920ef9b3002e1361846549078549d9154a6e0004c22853c01ce7b279d05d495", size = 16061765, upload-time = "2026-10-21T19:29:56.001Z" },
-]
-
-[[package]]
-name = "botocore"
-version = "1.44.23"
-source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
-    "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
-    "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
-    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy' and sys_platform == 'emscripten'",
-    "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-]
-dependencies = [
-    { name = "jmespath" },
-    { name = "python-dateutil" },
-    { name = "urllib3" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/7a/a0/ae8430c1282830e1e8dc23f34f56b15325389fec8ee0e975b44513c1b576/botocore-1.44.23.tar.gz", hash = "sha256:839b05f77d46b7c2fda003c7274ae55bc3751516ad6213b707abf1687c3a6f4b", size = 17889125, upload-time = "2026-12-10T20:18:18.268Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/60/8a/c4f06447ec238413a350937f96ad88bd00f2b820a70a0e5a98f7a6f9f7b5/botocore-1.44.23-py3-none-any.whl", hash = "sha256:881ae605df66fd9e45da8c8147ca20807a553bdf253da7432321db5c51b4bac8", size = 17595107, upload-time = "2026-12-10T20:18:14.812Z" },
 ]
 
 [[package]]
@@ -1864,6 +1792,32 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/1f/59/b1fc861c67638b6f1f0978c40359b3aaf9998f3d923c72aaae642744b5da/grpcio-1.86.0-cp315-cp315-musllinux_1_2_x86_64.whl", hash = "sha256:c3b041af9830f9433eeca3bba534e2001a17be64b5d48786773be2818c99c174", size = 8346311, upload-time = "2026-11-30T12:20:39.543Z" },
     { url = "https://files.pythonhosted.org/packages/5f/b0/51fddfd415638084e45044deb4a39cf7d940eb449e5e8399df477978399c/grpcio-1.86.0-cp315-cp315-win32.whl", hash = "sha256:127090b9b9eda3884aa909f52956f0db271156465ee1df8050c77e1356cca20e", size = 4632842, upload-time = "2026-11-30T12:20:42.242Z" },
     { url = "https://files.pythonhosted.org/packages/7a/57/70fddcb506eec8f4169ee7179d0bdc35a19cd675e01c224d0b1b6891d148/grpcio-1.86.0-cp315-cp315-win_amd64.whl", hash = "sha256:d822d38ac70742b5f1788b06529bdd243c1c172b8d3c05ab16f7b20e711e2f8e", size = 5516311, upload-time = "2026-11-30T12:20:44.224Z" },
+]
+
+[[package]]
+name = "grpcio-health-checking"
+version = "1.86.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "grpcio" },
+    { name = "protobuf" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/59/8c/1cf76443faeecb47a2a8f1bd38656f5dfd8476e89f1b8b6e165f6d370c24/grpcio_health_checking-1.86.0.tar.gz", hash = "sha256:3a302544348587b4901ab1e3488e055b4ba140aa9759535aeb02fc31c3ea983e", size = 17994, upload-time = "2026-11-30T12:24:53.764Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/93/d8/0fc2665e3fe238fb8486a75cbcccb76021176cc0ecc4c5e444da176977a0/grpcio_health_checking-1.86.0-py3-none-any.whl", hash = "sha256:a5e2f515b27046c99089bf58c2b324c8fc61061212e0cd9259018dcf7cf088c5", size = 20012, upload-time = "2026-11-30T12:23:33.916Z" },
+]
+
+[[package]]
+name = "grpcio-reflection"
+version = "1.86.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "grpcio" },
+    { name = "protobuf" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/a9/d7/b4ce8774a3b44082be727a08bcbecf0895aef9eea97721d2a99e56fc19cf/grpcio_reflection-1.86.0.tar.gz", hash = "sha256:aa88def5a822544ce85bc2112a10e1629fe8a0b6d98b2acf9831501a013fac8d", size = 19287, upload-time = "2026-11-30T12:24:58.495Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/de/35/3e73012368b5056e5efbffbeff6c47e7609ac7ff0c5ce050ea7ea2abda1a/grpcio_reflection-1.86.0-py3-none-any.whl", hash = "sha256:013da399ad17309b0684192ad24ce10f3910e8d0a837bd268ca6a94dd0aa3656", size = 22986, upload-time = "2026-11-30T12:24:44.995Z" },
 ]
 
 [[package]]
@@ -3283,7 +3237,7 @@ name = "obstore"
 version = "0.12.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "typing-extensions", marker = "python_full_version != '3.13.*'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/76/c5/9fbb70a0914f4cd5ee7f0fd3e39e0812c29cdb4b4a8120ac7870f379e8a0/obstore-0.12.1.tar.gz", hash = "sha256:80549c9ea5478fd5d5bd75a3c9178841c7108a76d8139db05407a25a55a6a476", size = 138207, upload-time = "2026-10-27T22:51:02.613Z" }
 wheels = [
@@ -3818,7 +3772,7 @@ name = "psycopg"
 version = "3.3.10"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "typing-extensions", marker = "python_full_version != '3.13.*'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
     { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/ec/4b/efb6c1e76188dac8eae5cf0f097eac7fc0af28691225bb673e3a19804a30/psycopg-3.3.10.tar.gz", hash = "sha256:29583a16c32c3472839df753e4297ce1b02511b3b0204d7f8e90c53de6a1d972", size = 179912, upload-time = "2026-12-08T10:27:06.183Z" }
@@ -4627,8 +4581,7 @@ name = "s3transfer"
 version = "0.19.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "botocore", version = "1.43.117", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
-    { name = "botocore", version = "1.44.23", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
+    { name = "botocore" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/49/c5/0a5ce655109cb96b8dfad36908a4e108d15f5dc2eff8fbc3146c4312e704/s3transfer-0.19.3.tar.gz", hash = "sha256:8326acc3d056d7f7b8a37110c7d2aea41f67e83f6ae79cd3b5fbcca34c726406", size = 166087, upload-time = "2026-10-19T19:19:49.751Z" }
 wheels = [
@@ -5144,8 +5097,7 @@ arrow = [
     { name = "pyarrow" },
 ]
 aws = [
-    { name = "botocore", version = "1.43.117", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
-    { name = "botocore", version = "1.44.23", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
+    { name = "botocore" },
 ]
 bigquery = [
     { name = "vertebra-bigquery" },
@@ -5255,31 +5207,71 @@ zuvloop = [
 
 [package.dev-dependencies]
 bench = [
-    { name = "duckdb", marker = "python_full_version < '3.14'" },
+    { name = "duckdb" },
     { name = "granian" },
     { name = "httptools" },
     { name = "spikard" },
     { name = "uvicorn", extra = ["standard"] },
     { name = "uvloop", marker = "sys_platform != 'win32'" },
+    { name = "winloop", marker = "sys_platform == 'win32'" },
 ]
 bench-comparators = [
-    { name = "aiobotocore", marker = "python_full_version < '3.14'" },
-    { name = "aiomysql", marker = "python_full_version < '3.14'" },
+    { name = "aiobotocore" },
+    { name = "aiomysql" },
     { name = "aiosqlite" },
+    { name = "asyncpg" },
     { name = "azure-storage-blob" },
-    { name = "blacksheep", marker = "python_full_version < '3.14'" },
-    { name = "boto3", version = "1.43.117", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
-    { name = "boto3", version = "1.44.23", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
+    { name = "blacksheep" },
+    { name = "boto3" },
     { name = "django" },
-    { name = "django-bolt", marker = "python_full_version < '3.14'" },
+    { name = "django-bolt" },
     { name = "fastapi" },
     { name = "flask" },
+    { name = "flask-caching" },
     { name = "litestar" },
-    { name = "obstore", marker = "python_full_version < '3.14'" },
-    { name = "oracledb", marker = "python_full_version < '3.14'" },
-    { name = "pymssql", marker = "python_full_version < '3.14'" },
+    { name = "obstore" },
+    { name = "oracledb" },
+    { name = "psycopg", extra = ["binary", "pool"] },
+    { name = "pymssql" },
     { name = "pymysql" },
-    { name = "redis", extra = ["hiredis"], marker = "python_full_version < '3.14'" },
+    { name = "python-multipart" },
+    { name = "redis", extra = ["hiredis"] },
+    { name = "starlette" },
+    { name = "uvicorn" },
+]
+bench-db-comparators = [
+    { name = "aiomysql" },
+    { name = "aiosqlite" },
+    { name = "asyncpg" },
+    { name = "oracledb" },
+    { name = "psycopg", extra = ["binary", "pool"] },
+    { name = "pymssql" },
+    { name = "pymysql" },
+    { name = "redis", extra = ["hiredis"] },
+]
+bench-servers = [
+    { name = "granian" },
+    { name = "httptools" },
+    { name = "spikard" },
+    { name = "uvicorn", extra = ["standard"] },
+]
+bench-storage-comparators = [
+    { name = "aiobotocore" },
+    { name = "azure-storage-blob" },
+    { name = "boto3" },
+    { name = "obstore" },
+]
+bench-web-comparators = [
+    { name = "blacksheep" },
+    { name = "django" },
+    { name = "django-bolt" },
+    { name = "fastapi" },
+    { name = "flask" },
+    { name = "flask-caching" },
+    { name = "litestar" },
+    { name = "python-multipart" },
+    { name = "starlette" },
+    { name = "uvicorn" },
 ]
 build = [
     { name = "bump-my-version" },
@@ -5299,6 +5291,8 @@ dev = [
     { name = "flask" },
     { name = "flask-caching" },
     { name = "grpcio" },
+    { name = "grpcio-health-checking" },
+    { name = "grpcio-reflection" },
     { name = "httpx2" },
     { name = "litestar" },
     { name = "litestar-asyncapi" },
@@ -5337,7 +5331,6 @@ dev = [
 ]
 doc = [
     { name = "mkdocstrings-python" },
-    { name = "msgspec" },
     { name = "pymdown-extensions" },
     { name = "rich" },
     { name = "rich-click" },
@@ -5345,7 +5338,7 @@ doc = [
     { name = "zensical" },
 ]
 duckdb = [
-    { name = "duckdb", marker = "python_full_version < '3.14'" },
+    { name = "duckdb" },
 ]
 lint = [
     { name = "django-stubs" },
@@ -5357,8 +5350,8 @@ polars = [
     { name = "polars" },
 ]
 postgres-bench = [
-    { name = "asyncpg", marker = "python_full_version < '3.14'" },
-    { name = "psycopg", extra = ["binary", "pool"], marker = "python_full_version < '3.14'" },
+    { name = "asyncpg" },
+    { name = "psycopg", extra = ["binary", "pool"] },
 ]
 test = [
     { name = "a2a-sdk", extra = ["signing"] },
@@ -5372,6 +5365,8 @@ test = [
     { name = "flask" },
     { name = "flask-caching" },
     { name = "grpcio" },
+    { name = "grpcio-health-checking" },
+    { name = "grpcio-reflection" },
     { name = "httpx2" },
     { name = "litestar" },
     { name = "litestar-asyncapi" },
@@ -5392,6 +5387,7 @@ test = [
     { name = "pytest-databases" },
     { name = "pytest-xdist" },
     { name = "python-multipart" },
+    { name = "pyyaml" },
     { name = "sqlalchemy" },
     { name = "sqlspec" },
     { name = "starlette" },
@@ -5400,6 +5396,62 @@ test = [
     { name = "webauthn" },
     { name = "websockets" },
     { name = "winloop", marker = "sys_platform == 'win32'" },
+]
+test-core = [
+    { name = "pytest" },
+    { name = "pytest-cov" },
+    { name = "pytest-databases" },
+    { name = "pytest-xdist" },
+    { name = "pyyaml" },
+]
+test-data = [
+    { name = "attrs" },
+    { name = "pandas" },
+    { name = "pyarrow" },
+    { name = "pydantic" },
+]
+test-db = [
+    { name = "advanced-alchemy" },
+    { name = "aiosqlite" },
+    { name = "alembic" },
+    { name = "sqlalchemy" },
+    { name = "sqlspec" },
+]
+test-frameworks = [
+    { name = "django" },
+    { name = "fastapi" },
+    { name = "flask" },
+    { name = "flask-caching" },
+    { name = "litestar" },
+    { name = "python-multipart" },
+    { name = "starlette" },
+    { name = "uvicorn" },
+]
+test-litestar-plugins = [
+    { name = "httpx2" },
+    { name = "litestar-asyncapi" },
+    { name = "litestar-autowire" },
+    { name = "litestar-email" },
+    { name = "litestar-htmx" },
+    { name = "litestar-mcp" },
+    { name = "litestar-queues" },
+    { name = "litestar-security" },
+    { name = "litestar-vite" },
+]
+test-loops = [
+    { name = "uvloop", marker = "sys_platform != 'win32'" },
+    { name = "winloop", marker = "sys_platform == 'win32'" },
+]
+test-protocols = [
+    { name = "a2a-sdk", extra = ["signing"] },
+    { name = "cryptography" },
+    { name = "grpcio" },
+    { name = "grpcio-health-checking" },
+    { name = "grpcio-reflection" },
+    { name = "opentelemetry-sdk" },
+    { name = "protobuf" },
+    { name = "webauthn" },
+    { name = "websockets" },
 ]
 
 [package.metadata]
@@ -5415,7 +5467,7 @@ requires-dist = [
     { name = "numpy", marker = "extra == 'numpy'", specifier = ">=1.26" },
     { name = "opentelemetry-api", marker = "extra == 'opentelemetry'", specifier = ">=1.28.0" },
     { name = "pyarrow", marker = "extra == 'arrow'", specifier = ">=18.0.0" },
-    { name = "pyjwt", extras = ["crypto"], marker = "extra == 'iap'", specifier = ">=2.9.0" },
+    { name = "pyjwt", extras = ["crypto"], marker = "extra == 'iap'", specifier = ">=2.10.1" },
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'oauth'", specifier = ">=2.10.1" },
     { name = "pyyaml", marker = "extra == 'cli'", specifier = ">=6.0" },
     { name = "rich", marker = "extra == 'cli'", specifier = ">=13.0" },
@@ -5448,34 +5500,75 @@ requires-dist = [
     { name = "zstandard", marker = "extra == 'zstandard'", specifier = ">=0.23" },
     { name = "zuvloop", marker = "python_full_version >= '3.14' and extra == 'zuvloop'", specifier = ">=0.0.17" },
 ]
-provides-extras = ["arrow", "aws", "a2a", "acp", "embeddings", "iap", "passkeys", "cryptography", "datafusion", "numpy", "oauth", "opentelemetry", "uuid-utils", "wasmtime", "brotli", "zstandard", "cli", "server", "bigquery", "bundler", "databricks", "db2", "duckdb", "mongodb", "mssql", "mysql", "oracle", "postgres", "redis", "spanner", "sqlite", "storage", "sybase", "valkey", "uvloop", "winloop", "rloop", "zuvloop"]
+provides-extras = ["a2a", "acp", "arrow", "aws", "brotli", "cryptography", "datafusion", "embeddings", "iap", "numpy", "oauth", "opentelemetry", "passkeys", "uuid-utils", "wasmtime", "zstandard", "bigquery", "bundler", "cli", "databricks", "db2", "duckdb", "mongodb", "mssql", "mysql", "oracle", "postgres", "redis", "server", "spanner", "sqlite", "storage", "sybase", "valkey", "rloop", "uvloop", "winloop", "zuvloop"]
 
 [package.metadata.requires-dev]
 bench = [
-    { name = "duckdb", marker = "python_full_version < '3.14'", specifier = ">=1.0" },
+    { name = "duckdb", specifier = ">=1.0" },
     { name = "granian", specifier = ">=1.6" },
     { name = "httptools", specifier = ">=0.6" },
     { name = "spikard", specifier = ">=0.12" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },
     { name = "uvloop", marker = "sys_platform != 'win32'", specifier = ">=0.23.0" },
+    { name = "winloop", marker = "sys_platform == 'win32'", specifier = ">=0.8.1" },
 ]
 bench-comparators = [
-    { name = "aiobotocore", marker = "python_full_version < '3.14'", specifier = ">=2.15" },
-    { name = "aiomysql", marker = "python_full_version < '3.14'", specifier = ">=0.2" },
+    { name = "aiobotocore", specifier = ">=2.15" },
+    { name = "aiomysql", specifier = ">=0.2" },
     { name = "aiosqlite", specifier = ">=0.20" },
+    { name = "asyncpg", specifier = ">=0.30" },
     { name = "azure-storage-blob", specifier = ">=12.23" },
-    { name = "blacksheep", marker = "python_full_version < '3.14'", specifier = ">=2.0" },
+    { name = "blacksheep", specifier = ">=2.0" },
     { name = "boto3", specifier = ">=1.35" },
-    { name = "django", specifier = ">=5.1" },
-    { name = "django-bolt", marker = "python_full_version < '3.14'", specifier = ">=0.1" },
-    { name = "fastapi", specifier = ">=0.115" },
-    { name = "flask", specifier = ">=3.1" },
-    { name = "litestar", specifier = ">=2.14" },
-    { name = "obstore", marker = "python_full_version < '3.14'", specifier = ">=0.5" },
-    { name = "oracledb", marker = "python_full_version < '3.14'", specifier = ">=2.5" },
-    { name = "pymssql", marker = "python_full_version < '3.14'", specifier = ">=2.3" },
+    { name = "django", specifier = ">=6.0" },
+    { name = "django-bolt", specifier = ">=0.1" },
+    { name = "fastapi", specifier = ">=0.115.0" },
+    { name = "flask", specifier = ">=3.0.0" },
+    { name = "flask-caching", specifier = ">=2.3.0" },
+    { name = "litestar", specifier = ">=2.23.0" },
+    { name = "obstore", specifier = ">=0.5" },
+    { name = "oracledb", specifier = ">=2.5" },
+    { name = "psycopg", extras = ["binary", "pool"], specifier = ">=3.2" },
+    { name = "pymssql", specifier = ">=2.3" },
     { name = "pymysql", specifier = ">=1.1" },
-    { name = "redis", extras = ["hiredis"], marker = "python_full_version < '3.14'", specifier = ">=5.2" },
+    { name = "python-multipart", specifier = ">=0.0.20" },
+    { name = "redis", extras = ["hiredis"], specifier = ">=5.2" },
+    { name = "starlette", specifier = ">=0.40.0" },
+    { name = "uvicorn", specifier = ">=0.30" },
+]
+bench-db-comparators = [
+    { name = "aiomysql", specifier = ">=0.2" },
+    { name = "aiosqlite", specifier = ">=0.20" },
+    { name = "asyncpg", specifier = ">=0.30" },
+    { name = "oracledb", specifier = ">=2.5" },
+    { name = "psycopg", extras = ["binary", "pool"], specifier = ">=3.2" },
+    { name = "pymssql", specifier = ">=2.3" },
+    { name = "pymysql", specifier = ">=1.1" },
+    { name = "redis", extras = ["hiredis"], specifier = ">=5.2" },
+]
+bench-servers = [
+    { name = "granian", specifier = ">=1.6" },
+    { name = "httptools", specifier = ">=0.6" },
+    { name = "spikard", specifier = ">=0.12" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },
+]
+bench-storage-comparators = [
+    { name = "aiobotocore", specifier = ">=2.15" },
+    { name = "azure-storage-blob", specifier = ">=12.23" },
+    { name = "boto3", specifier = ">=1.35" },
+    { name = "obstore", specifier = ">=0.5" },
+]
+bench-web-comparators = [
+    { name = "blacksheep", specifier = ">=2.0" },
+    { name = "django", specifier = ">=6.0" },
+    { name = "django-bolt", specifier = ">=0.1" },
+    { name = "fastapi", specifier = ">=0.115.0" },
+    { name = "flask", specifier = ">=3.0.0" },
+    { name = "flask-caching", specifier = ">=2.3.0" },
+    { name = "litestar", specifier = ">=2.23.0" },
+    { name = "python-multipart", specifier = ">=0.0.20" },
+    { name = "starlette", specifier = ">=0.40.0" },
+    { name = "uvicorn", specifier = ">=0.30" },
 ]
 build = [
     { name = "bump-my-version", specifier = ">=0.31.1" },
@@ -5495,6 +5588,8 @@ dev = [
     { name = "flask", specifier = ">=3.0.0" },
     { name = "flask-caching", specifier = ">=2.3.0" },
     { name = "grpcio", specifier = ">=1.60" },
+    { name = "grpcio-health-checking", specifier = ">=1.60" },
+    { name = "grpcio-reflection", specifier = ">=1.60" },
     { name = "httpx2", specifier = ">=2.16" },
     { name = "litestar", specifier = ">=2.23.0" },
     { name = "litestar-asyncapi", specifier = ">=0.2.0" },
@@ -5506,14 +5601,14 @@ dev = [
     { name = "litestar-security", specifier = ">=0.10.0" },
     { name = "litestar-vite", specifier = ">=0.35.0" },
     { name = "maturin", specifier = ">=1.5,<2" },
-    { name = "mypy" },
+    { name = "mypy", specifier = ">=1.15" },
     { name = "opentelemetry-sdk", specifier = ">=1.28.0" },
     { name = "pandas", specifier = ">=2.2" },
     { name = "protobuf", specifier = ">=5.0" },
     { name = "pyarrow", specifier = ">=18.0.0" },
     { name = "pydantic", specifier = ">=2.9.0" },
-    { name = "pyright", specifier = "==1.1.414" },
-    { name = "pytest" },
+    { name = "pyright", specifier = ">=1.1.414" },
+    { name = "pytest", specifier = ">=9.0" },
     { name = "pytest-cov", specifier = ">=5.0" },
     { name = "pytest-databases", specifier = ">=0.22.0" },
     { name = "pytest-xdist", specifier = ">=3.6.1" },
@@ -5521,7 +5616,7 @@ dev = [
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "rich", specifier = ">=13.0" },
     { name = "rich-click", specifier = ">=1.7" },
-    { name = "ruff" },
+    { name = "ruff", specifier = ">=0.15" },
     { name = "sqlalchemy", specifier = ">=2.1.0" },
     { name = "sqlspec", specifier = ">=0.76.2" },
     { name = "starlette", specifier = ">=0.40.0" },
@@ -5533,24 +5628,23 @@ dev = [
 ]
 doc = [
     { name = "mkdocstrings-python", specifier = ">=2.0.3" },
-    { name = "msgspec", specifier = ">=0.23.0" },
     { name = "pymdown-extensions", specifier = ">=10.16" },
     { name = "rich", specifier = ">=13.0" },
     { name = "rich-click", specifier = ">=1.7" },
-    { name = "ruff", specifier = ">=0.4" },
+    { name = "ruff", specifier = ">=0.15" },
     { name = "zensical", specifier = ">=0.0.71" },
 ]
-duckdb = [{ name = "duckdb", marker = "python_full_version < '3.14'", specifier = ">=1.0" }]
+duckdb = [{ name = "duckdb", specifier = ">=1.0" }]
 lint = [
     { name = "django-stubs", specifier = ">=6.1.2" },
-    { name = "mypy" },
-    { name = "pyright", specifier = "==1.1.414" },
-    { name = "ruff" },
+    { name = "mypy", specifier = ">=1.15" },
+    { name = "pyright", specifier = ">=1.1.414" },
+    { name = "ruff", specifier = ">=0.15" },
 ]
 polars = [{ name = "polars", specifier = ">=1.0.0" }]
 postgres-bench = [
-    { name = "asyncpg", marker = "python_full_version < '3.14'", specifier = ">=0.30" },
-    { name = "psycopg", extras = ["binary", "pool"], marker = "python_full_version < '3.14'", specifier = ">=3.2,<3.4" },
+    { name = "asyncpg", specifier = ">=0.30" },
+    { name = "psycopg", extras = ["binary", "pool"], specifier = ">=3.2" },
 ]
 test = [
     { name = "a2a-sdk", extras = ["signing"], specifier = ">=1.3.1" },
@@ -5564,6 +5658,8 @@ test = [
     { name = "flask", specifier = ">=3.0.0" },
     { name = "flask-caching", specifier = ">=2.3.0" },
     { name = "grpcio", specifier = ">=1.60" },
+    { name = "grpcio-health-checking", specifier = ">=1.60" },
+    { name = "grpcio-reflection", specifier = ">=1.60" },
     { name = "httpx2", specifier = ">=2.16" },
     { name = "litestar", specifier = ">=2.23.0" },
     { name = "litestar-asyncapi", specifier = ">=0.2.0" },
@@ -5579,11 +5675,12 @@ test = [
     { name = "protobuf", specifier = ">=5.0" },
     { name = "pyarrow", specifier = ">=18.0.0" },
     { name = "pydantic", specifier = ">=2.9.0" },
-    { name = "pytest" },
+    { name = "pytest", specifier = ">=9.0" },
     { name = "pytest-cov", specifier = ">=5.0" },
     { name = "pytest-databases", specifier = ">=0.22.0" },
     { name = "pytest-xdist", specifier = ">=3.6.1" },
     { name = "python-multipart", specifier = ">=0.0.20" },
+    { name = "pyyaml", specifier = ">=6.0" },
     { name = "sqlalchemy", specifier = ">=2.1.0" },
     { name = "sqlspec", specifier = ">=0.76.2" },
     { name = "starlette", specifier = ">=0.40.0" },
@@ -5592,6 +5689,62 @@ test = [
     { name = "webauthn", specifier = ">=3.0.1" },
     { name = "websockets", specifier = ">=15.0" },
     { name = "winloop", marker = "sys_platform == 'win32'", specifier = ">=0.8.1" },
+]
+test-core = [
+    { name = "pytest", specifier = ">=9.0" },
+    { name = "pytest-cov", specifier = ">=5.0" },
+    { name = "pytest-databases", specifier = ">=0.22.0" },
+    { name = "pytest-xdist", specifier = ">=3.6.1" },
+    { name = "pyyaml", specifier = ">=6.0" },
+]
+test-data = [
+    { name = "attrs", specifier = ">=24.0.0" },
+    { name = "pandas", specifier = ">=2.2" },
+    { name = "pyarrow", specifier = ">=18.0.0" },
+    { name = "pydantic", specifier = ">=2.9.0" },
+]
+test-db = [
+    { name = "advanced-alchemy", specifier = ">=1.13.0b5" },
+    { name = "aiosqlite", specifier = ">=0.20" },
+    { name = "alembic", specifier = ">=1.18.0" },
+    { name = "sqlalchemy", specifier = ">=2.1.0" },
+    { name = "sqlspec", specifier = ">=0.76.2" },
+]
+test-frameworks = [
+    { name = "django", specifier = ">=6.0" },
+    { name = "fastapi", specifier = ">=0.115.0" },
+    { name = "flask", specifier = ">=3.0.0" },
+    { name = "flask-caching", specifier = ">=2.3.0" },
+    { name = "litestar", specifier = ">=2.23.0" },
+    { name = "python-multipart", specifier = ">=0.0.20" },
+    { name = "starlette", specifier = ">=0.40.0" },
+    { name = "uvicorn", specifier = ">=0.30" },
+]
+test-litestar-plugins = [
+    { name = "httpx2", specifier = ">=2.16" },
+    { name = "litestar-asyncapi", specifier = ">=0.2.0" },
+    { name = "litestar-autowire", specifier = ">=0.2.0" },
+    { name = "litestar-email", specifier = ">=0.4.0" },
+    { name = "litestar-htmx", specifier = ">=0.5.0" },
+    { name = "litestar-mcp", specifier = ">=0.22.0" },
+    { name = "litestar-queues", specifier = ">=0.16.0" },
+    { name = "litestar-security", specifier = ">=0.10.0" },
+    { name = "litestar-vite", specifier = ">=0.35.0" },
+]
+test-loops = [
+    { name = "uvloop", marker = "sys_platform != 'win32'", specifier = ">=0.23.0" },
+    { name = "winloop", marker = "sys_platform == 'win32'", specifier = ">=0.8.1" },
+]
+test-protocols = [
+    { name = "a2a-sdk", extras = ["signing"], specifier = ">=1.3.1" },
+    { name = "cryptography", specifier = ">=42.0" },
+    { name = "grpcio", specifier = ">=1.60" },
+    { name = "grpcio-health-checking", specifier = ">=1.60" },
+    { name = "grpcio-reflection", specifier = ">=1.60" },
+    { name = "opentelemetry-sdk", specifier = ">=1.28.0" },
+    { name = "protobuf", specifier = ">=5.0" },
+    { name = "webauthn", specifier = ">=3.0.1" },
+    { name = "websockets", specifier = ">=15.0" },
 ]
 
 [[package]]

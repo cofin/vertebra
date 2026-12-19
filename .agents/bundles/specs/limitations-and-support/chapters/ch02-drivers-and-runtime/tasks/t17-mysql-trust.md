@@ -5,7 +5,7 @@ chapter_id: ch02-drivers-and-runtime
 title: "Resolve MySQL trust after host selection"
 description: "Resolve MySQL trust after host selection."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
@@ -14,7 +14,7 @@ read_set: ["src/py/vertebra/db/adapters/mysql/config.py::MySQLConfig","src/py/ve
 files: ["src/py/vertebra/db/adapters/mysql/config.py","src/py/vertebra/db/adapters/mysql/core.py"]
 tests: ["src/py/tests/unit/db/adapters/mysql/test_config.py"]
 estimated_loc: 125
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null

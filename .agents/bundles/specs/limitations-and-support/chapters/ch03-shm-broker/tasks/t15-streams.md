@@ -5,11 +5,11 @@ chapter_id: ch03-shm-broker
 title: "Consume every row and Arrow response in order"
 description: "Consume every row and Arrow response in order."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch03-shm-broker:t14"]
+depends_on: ["t14"]
 read_set:
   - "src/py/vertebra/extensions/broker/_stream.py:36-165"
   - "src/py/vertebra/extensions/broker/_stream.py:179-225"
@@ -18,9 +18,10 @@ read_set:
   - "src/py/tests/unit/extensions/broker/test_transport.py:944-992"
   - "src/py/tests/unit/extensions/broker/test_transport.py:1179-1215"
 files: ["src/py/vertebra/extensions/broker/_stream.py"]
-tests: ["src/py/tests/unit/extensions/broker/test_transport.py"]
+tests:
+  - "src/py/tests/unit/extensions/broker/test_stream.py"
 estimated_loc: 205
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -50,6 +51,8 @@ Consume every row and Arrow response in order. Keep changes within the listed im
 ## Contracts & Edge Cases
 
 Preserve mapping keys. Use one stream request ID across EXECUTE, FETCH_CHUNK, CANCEL and CLOSE. Use checked_response for native control replies and correlation for encoded sources. Only has_more=false ends a framed stream after yielding that frame. Iterator exhaustion ends raw string sources. Reject premature EOF after true with DataError. Close once on exhaustion after the final consumer advances, explicit close or context exit. Cancel once, invoke on_cancel even on dispatch failure, quarantine on failure and surface the first error after cleanup. Offload blocking calls on the async path. Cancelling an await does not stop the worker. Retain lease and result ownership until the worker finishes or the backend confirms no more results can arrive. Release any late Arrow region before reuse. Quarantine the lease if cleanup cannot be confirmed. Propagate cancellation after cleanup.
+
+Place new stream tests in `test_stream.py` (decoupled from `test_transport.py`). Lock `chunk_source` correlation onto the first frame's `request_id` and always quarantine on `cancel()`.
 
 ## Test Matrix
 

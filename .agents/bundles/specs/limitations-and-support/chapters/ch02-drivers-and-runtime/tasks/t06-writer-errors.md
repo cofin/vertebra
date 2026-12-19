@@ -5,7 +5,7 @@ chapter_id: ch02-drivers-and-runtime
 title: "Report every rejected BigQuery stream"
 description: "Report every rejected BigQuery stream."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
@@ -14,7 +14,7 @@ read_set: ["src/rs/vertebra-bigquery/src/client.rs::map_commit_error"]
 files: ["src/rs/vertebra-bigquery/src/client.rs"]
 tests: ["src/rs/vertebra-bigquery/src/client.rs"]
 estimated_loc: 90
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -39,6 +39,8 @@ Report every rejected BigQuery stream.[^writer-errors] Preserve unrelated driver
 ## Contracts & Edge Cases
 
 Keep AppendVerification and the empty transaction message. Join all entity and error message pairs with newlines in service order under the existing rejection prefix. Preserve duplicates and independent RowErrors index, code and message fields. Keep RPC errors typed and do not retry commits.
+
+Also attach `WriteRetryableErrors` on `Committed`/`Pending`/`Buffered` write modes (`client.rs:801-840`) and fail loud on invalid `TIMESTAMP` / untyped numbers (`codec.rs:1262-1299`).
 
 ## Test Matrix
 

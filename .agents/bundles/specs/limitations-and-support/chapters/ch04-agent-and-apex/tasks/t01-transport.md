@@ -5,7 +5,7 @@ chapter_id: ch04-agent-and-apex
 title: "Limit native provider requests"
 description: "Limit native provider requests and verify the public behavior offline."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
@@ -17,7 +17,7 @@ read_set:
 files: ["src/py/vertebra/agent/providers/_http.py"]
 tests: ["src/py/tests/unit/agent/providers/test_http.py"]
 estimated_loc: 132
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
@@ -44,6 +44,8 @@ Limit native provider requests through `ProviderTransport`.[^seam] Change only t
 ## Contracts & Edge Cases
 
 Add keyword-only `max_frame_bytes: int = 16_777_216`, `max_buffered_bytes: int = 1_048_576`, `timeout_s: float | None = None` and `max_hops: int = 16` to each constructor. Apply these options to ProviderTransport after client. Validate positive integer byte and hop limits excluding bool, and finite positive timeouts or None. Raise ValueError before creating a client. Store max_hops for callers. Forward the other three by name in open to provider_stream. Default request_json to the configured timeout unless overridden. Keep injected clients open.
+
+Preserve response body/detail in `ProviderHttpError` (`_http.py:117`), delete zero-production-caller retry helpers (`_http.py:49-63`), and add `__aenter__`/`__aexit__` support across providers.
 
 ## Test Matrix
 

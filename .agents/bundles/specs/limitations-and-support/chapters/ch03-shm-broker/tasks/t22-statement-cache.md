@@ -5,18 +5,18 @@ chapter_id: ch03-shm-broker
 title: "Keep unrelated compiled statements warm"
 description: "Keep unrelated compiled statements warm for the shared-memory broker."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch03-shm-broker:t19","ch03-shm-broker:t21"]
+depends_on: ["t19", "t21"]
 read_set:
   - "src/py/vertebra/extensions/broker/transport.py:316-354"
   - "src/py/tests/unit/extensions/broker/test_transport.py:1145-1176"
 files: ["src/py/vertebra/extensions/broker/transport.py"]
 tests: ["src/py/tests/unit/extensions/broker/test_transport.py"]
 estimated_loc: 90
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null

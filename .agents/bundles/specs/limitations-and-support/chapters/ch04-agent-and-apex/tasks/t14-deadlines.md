@@ -5,11 +5,11 @@ chapter_id: ch04-agent-and-apex
 title: "Apply step deadlines and sanitize workflow failures"
 description: "Apply step deadlines and sanitize workflow failures and verify the public behavior offline."
 worksheet_format: compact
-status: draft
+status: stable
 state: pending
 priority: high
 verification_strategy: regression_tdd
-depends_on: ["ch04-agent-and-apex:t13"]
+depends_on: ["t13"]
 read_set:
   - "src/py/vertebra/agent/workflow/plan.py::WorkflowPlanStep"
   - "src/py/vertebra/agent/workflow/plan.py:113-122"
@@ -23,7 +23,7 @@ read_set:
 files: ["src/py/vertebra/agent/workflow/plan.py"]
 tests: ["src/py/tests/unit/agent/workflow/test_workflow.py"]
 estimated_loc: 143
-plan_revision: 1
+plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
