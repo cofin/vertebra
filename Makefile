@@ -175,6 +175,7 @@ dev:                                                ## Install native extensions
 	@rm -f "$(CARGO_TARGET_DIR)/release/vertebra-server"
 	@(cd src/rs && $(if $(PYO3_PYTHON),PYO3_PYTHON="$$(realpath "$(PYO3_PYTHON)")",) cargo build --workspace $(WORKSPACE_EXCLUDES))
 	@uv run --no-sync maturin develop --uv
+	@uv run --no-sync maturin develop --uv -m src/rs/vertebra-http/Cargo.toml
 	@set -euo pipefail$(_NL)$(foreach ext,$(EXTENSIONS),uv run --no-sync maturin develop --uv -m src/rs/vertebra-$(ext)/Cargo.toml$(if $(DEV_EXT_FLAGS_$(ext)), $(DEV_EXT_FLAGS_$(ext)))$(_NL))
 
 # =============================================================================
@@ -185,6 +186,7 @@ build: ts-build                                     ## Build optimized release b
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@(cd src/rs && $(if $(PYO3_PYTHON),PYO3_PYTHON="$(PYO3_PYTHON)",) cargo build --workspace $(WORKSPACE_EXCLUDES) --release --features vertebra-http/python,vertebra-http/tls,vertebra-http/compression,vertebra-http/http3)
 	@uv run --no-sync maturin develop --uv -r
+	@uv run --no-sync maturin develop --uv -r -m src/rs/vertebra-http/Cargo.toml
 	@set -euo pipefail$(_NL)$(foreach ext,$(EXTENSIONS),uv run --no-sync maturin develop --uv -r -m src/rs/vertebra-$(ext)/Cargo.toml$(_NL))
 	@uv build
 	@echo "${OK} Build complete"
@@ -243,12 +245,15 @@ stubtest:                                           ## Check native extension .p
 	@uv run --no-sync python -m mypy.stubtest $(STUBTEST_MODULES)
 
 .PHONY: dev-ext
-dev-ext:                                            ## Build one native extension in debug mode (EXT=<bundler|storage|mysql|...>)
+dev-ext:                                            ## Build one native extension in debug mode (EXT=<core|server|bundler|storage|mysql|...>)
 ifeq ($(strip $(EXT)),)
-	@echo "EXT is required: core $(EXTENSIONS)" >&2; exit 2
+	@echo "EXT is required: core server $(EXTENSIONS)" >&2; exit 2
 else ifeq ($(strip $(EXT)),core)
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@uv run --no-sync maturin develop --uv
+else ifeq ($(strip $(EXT)),server)
+	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
+	@uv run --no-sync maturin develop --uv -m src/rs/vertebra-http/Cargo.toml
 else
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@uv run --no-sync maturin develop --uv -m src/rs/vertebra-$(strip $(EXT))/Cargo.toml$(if $(DEV_EXT_FLAGS_$(strip $(EXT))), $(DEV_EXT_FLAGS_$(strip $(EXT))))
