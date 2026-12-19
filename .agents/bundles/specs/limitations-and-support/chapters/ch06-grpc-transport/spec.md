@@ -5,17 +5,17 @@ chapter_id: ch06-grpc-transport
 title: "Serve native gRPC and gRPC-Web through one registry"
 description: "Separate Web and native gRPC ingress, support streaming Base64 and JSON codecs, fix pre-yield native disconnect cancellation, and add optional health and reflection."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
-current_task: t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
 plan_revision: 2
 plan_commit: "c6dca30"
-state_revision: 1
+state_revision: 2
 last_reviewed_commit: null
 created_at: 2026-12-19T02:06:31Z
 tags: [grpc, http, compatibility]
@@ -58,16 +58,16 @@ Supply live transport test evidence to `ch09-limitation-records-and-release`.
 
 ## 5. Implementation Plan
 
-- [ ] t01 — Bound incremental message decoding (tasks/t01-limits.md)
-- [ ] t02 — Keep Web bodies out of native decoding (tasks/t02-ingress.md)
-- [ ] t03 — Fix native GrpcResponseStream pre-yield disconnect, Option<usize> limits, and route parity (tasks/t03-native-stream.md)
-- [ ] t04 — Preserve repeated and binary metadata in GrpcContext (tasks/t04-metadata-ctx.md)
-- [ ] t05 — Separate Web envelopes from codecs (tasks/t05-web-wire.md)
-- [ ] t06 — Dispatch typed JSON, enforce limits, and terminate every Web call once (tasks/t06-web-dispatch.md)
-- [ ] t07 — Run interceptors inside deadlines and strip mount prefixes (tasks/t07-interceptors.md)
-- [ ] t08 — Enable optional health and reflection services (tasks/t08-discovery.md)
-- [ ] t09 — Cancel ASGI producers before the first yield (tasks/t09-asgi-disconnect.md)
-- [ ] t10 — Exercise mounted services across transports (tasks/t10-wire-check.md)
+- [x] [616c5600] t01 — Bound incremental message decoding (tasks/t01-limits.md)
+- [x] [616c5600] t02 — Keep Web bodies out of native decoding (tasks/t02-ingress.md)
+- [x] [616c5600] t03 — Fix native GrpcResponseStream pre-yield disconnect, Option<usize> limits, and route parity (tasks/t03-native-stream.md)
+- [x] [616c5600] t04 — Preserve repeated and binary metadata in GrpcContext (tasks/t04-metadata-ctx.md)
+- [x] [616c5600] t05 — Separate Web envelopes from codecs (tasks/t05-web-wire.md)
+- [x] [616c5600] t06 — Dispatch typed JSON, enforce limits, and terminate every Web call once (tasks/t06-web-dispatch.md)
+- [x] [616c5600] t07 — Run interceptors inside deadlines and strip mount prefixes (tasks/t07-interceptors.md)
+- [x] [616c5600] t08 — Enable optional health and reflection services (tasks/t08-discovery.md)
+- [x] [616c5600] t09 — Cancel ASGI producers before the first yield (tasks/t09-asgi-disconnect.md)
+- [x] [616c5600] t10 — Exercise mounted services across transports (tasks/t10-wire-check.md)
 
 ```sh
 cargo test --quiet --manifest-path src/rs/Cargo.toml -p vertebra-http --test it grpc_wire
@@ -77,4 +77,4 @@ uv run --no-sync pytest -q --tb=short src/py/tests/unit/extensions/grpc src/py/t
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All 10 tasks are pending and run in 6 waves inside Lane 2.
+All 10 tasks are completed (`616c5600`) and verified across Rust wire/dispatcher tests (51/51 + 7/7) and Python unit + live embedded/SHM integration tests (180/180).

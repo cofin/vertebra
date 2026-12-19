@@ -6,7 +6,7 @@ title: "Bound incremental message decoding"
 description: "Bound incremental message decoding."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -17,10 +17,10 @@ tests:
 estimated_loc: 175
 plan_revision: 2
 plan_commit: "c6dca30"
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "616c5600"
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/utils/grpc.py::decode_lpm_frames"
@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/utils/grpc.py src/py/vertebra/extens
 
 ## Acceptance Criteria
 
-- [ ] Split headers and payloads at every byte and concatenate empty and nonempty frames.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Split headers and payloads at every byte and concatenate empty and nonempty frames.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

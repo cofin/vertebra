@@ -5,15 +5,15 @@ chapter_id: ch06-grpc-transport
 title: "Fix native GrpcResponseStream pre-yield disconnect, Option<usize> limits, and route parity"
 description: "Update vertebra-py GrpcResponseStream for Option<usize> max_message_bytes and STATE_OPEN disconnect detection, and align framework/routing/grpc.py with GrpcServiceRegistry."
 status: stable
-state: pending
+state: completed
 priority: 1
 depends_on: []
 worksheet_format: compact
 verification_strategy: regression_tdd
 plan_revision: 2
 plan_commit: "c6dca30"
-state_revision: 1
-commit: null
+state_revision: 2
+commit: "616c5600"
 claimed_by: null
 claimed_at: null
 estimated_loc: 185
@@ -58,4 +58,4 @@ uv run --no-sync pytest -q --tb=short src/py/tests/unit/extensions/grpc/test_grp
 
 ## Acceptance Criteria
 
-- [ ] Real `GrpcResponseStream` supports `max_message_bytes=None` and cancels producers before the first yield on peer disconnect.
+- [x] Real `GrpcResponseStream` supports `max_message_bytes=None` and cancels producers before the first yield on peer disconnect.
