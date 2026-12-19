@@ -54,9 +54,9 @@ OKF citations to deleted test files are synced in `limitations-and-support:ch09`
 
 ## 5. Implementation Plan
 
-- [ ] [t01 Delete doc, redundant tool/meta, and benchmark tooling tests](tasks/t01-delete-docs-tools-bench-tests.md)
-- [ ] [t02 Delete AST, import-boundary, MRO/slots, and scattered export tests](tasks/t02-delete-ast-structure-tests.md)
-- [ ] [t03 Prune typed-param TypeError, private-helper, and trivial-default tests](tasks/t03-prune-negative-and-tiny-tests.md)
+- [x] [b47d4f0a] [t01 Delete doc, redundant tool/meta, and benchmark tooling tests](tasks/t01-delete-docs-tools-bench-tests.md)
+- [x] [b47d4f0a] [t02 Delete AST, import-boundary, MRO/slots, and scattered export tests](tasks/t02-delete-ast-structure-tests.md)
+- [x] [b47d4f0a] [t03 Prune typed-param TypeError, private-helper, and trivial-default tests](tasks/t03-prune-negative-and-tiny-tests.md)
 - [ ] [t04 Consolidate queue backend and test client monoliths](tasks/t04-consolidate-queue-and-client-tests.md)
 - [ ] [t05 Consolidate SQLSpec adapter and DB-API/dialect/driver test matrices](tasks/t05-consolidate-sqlspec-and-db-tests.md)
 - [ ] [t06 Consolidate Rust PostgreSQL, GCP auth, and Spanner wire test builders](tasks/t06-consolidate-rust-wire-tests.md)

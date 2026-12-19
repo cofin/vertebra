@@ -5,7 +5,7 @@ chapter_id: ch02-test-suite-debloat
 title: "Prune typed-param TypeError, private-helper, and trivial-default tests"
 description: "Delete ~150 cast('Any', ...) typed-param TypeError checks, C-type setattr checks, direct private-_helper tests, trivial default fragments, and fold tiny <120 LOC files."
 status: stable
-state: pending
+state: completed
 priority: 1
 depends_on: ["t02"]
 worksheet_format: compact
@@ -13,7 +13,7 @@ verification_strategy: regression_tdd
 plan_revision: 1
 plan_commit: "c6dca30"
 state_revision: 1
-commit: null
+commit: b47d4f0a
 claimed_by: null
 claimed_at: null
 estimated_loc: 220
