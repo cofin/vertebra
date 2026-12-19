@@ -43,7 +43,7 @@ pub fn mp_write_opt_str(buf: &mut Vec<u8>, val: Option<&str>) {
     }
 }
 
-/// Encode a 23-byte-prefixed DBRPC request frame with positional `u64` parameters.
+/// Encode a 23-byte-prefixed DBRPC v2 request frame with positional `u64` parameters.
 #[must_use]
 pub fn encode_request_frame_with_params(
     op: DbRpcOp,
@@ -54,26 +54,105 @@ pub fn encode_request_frame_with_params(
     params: &[u64],
     savepoint: Option<&str>,
 ) -> Vec<u8> {
+    encode_request_frame_with_chunk_rows(
+        op,
+        request_id,
+        lease_slot,
+        lease_generation,
+        sql,
+        if params.is_empty() {
+            None
+        } else {
+            Some(params)
+        },
+        savepoint,
+        0,
+    )
+}
+
+/// Encode a 23-byte-prefixed DBRPC v2 request frame with optional positional `u64` parameters and `chunk_rows`.
+#[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors DBRPC v2 positional wire fields"
+)]
+pub fn encode_request_frame_with_chunk_rows(
+    op: DbRpcOp,
+    request_id: u64,
+    lease_slot: u32,
+    lease_generation: u64,
+    sql: Option<&str>,
+    params: Option<&[u64]>,
+    savepoint: Option<&str>,
+    chunk_rows: u64,
+) -> Vec<u8> {
     let mut out = DbRpcHeader::new(op, request_id, lease_slot, lease_generation)
         .encode()
         .to_vec();
-    out.push(0x99);
+    out.push(0x9a);
     mp_write_u64(&mut out, u64::from(DBRPC_VERSION));
     mp_write_u64(&mut out, u64::from(op as u8));
     mp_write_u64(&mut out, request_id);
     mp_write_u64(&mut out, u64::from(lease_slot));
     mp_write_u64(&mut out, lease_generation);
     mp_write_opt_str(&mut out, sql);
-    assert!(
-        params.len() <= 15,
-        "test helper supports up to 15 positional params"
-    );
-    out.push(0x90 | (params.len() as u8));
-    for p in params {
-        mp_write_u64(&mut out, *p);
+    match params {
+        None => out.push(0xc0),
+        Some(slice) => {
+            assert!(
+                slice.len() <= 15,
+                "test helper supports up to 15 positional params"
+            );
+            out.push(0x90 | (slice.len() as u8));
+            for p in slice {
+                mp_write_u64(&mut out, *p);
+            }
+        }
     }
     mp_write_opt_str(&mut out, savepoint);
-    mp_write_u64(&mut out, 0);
+    mp_write_u64(&mut out, chunk_rows);
+    out.push(0xc0);
+    out
+}
+
+/// Encode a 23-byte-prefixed DBRPC v2 request frame with named `u64` parameters (`params = nil`).
+#[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors DBRPC v2 positional wire fields"
+)]
+pub fn encode_request_frame_with_named_params(
+    op: DbRpcOp,
+    request_id: u64,
+    lease_slot: u32,
+    lease_generation: u64,
+    sql: Option<&str>,
+    named_params: &[(&str, u64)],
+    savepoint: Option<&str>,
+    chunk_rows: u64,
+) -> Vec<u8> {
+    let mut out = DbRpcHeader::new(op, request_id, lease_slot, lease_generation)
+        .encode()
+        .to_vec();
+    out.push(0x9a);
+    mp_write_u64(&mut out, u64::from(DBRPC_VERSION));
+    mp_write_u64(&mut out, u64::from(op as u8));
+    mp_write_u64(&mut out, request_id);
+    mp_write_u64(&mut out, u64::from(lease_slot));
+    mp_write_u64(&mut out, lease_generation);
+    mp_write_opt_str(&mut out, sql);
+    out.push(0xc0);
+    mp_write_opt_str(&mut out, savepoint);
+    mp_write_u64(&mut out, chunk_rows);
+    assert!(
+        named_params.len() <= 15,
+        "test helper supports up to 15 named params"
+    );
+    out.push(0x80 | (named_params.len() as u8));
+    for (k, v) in named_params {
+        mp_write_opt_str(&mut out, Some(k));
+        mp_write_u64(&mut out, *v);
+    }
     out
 }
 
@@ -278,46 +357,79 @@ pub fn decode_mp_opt_str(src: &[u8], pos: &mut usize) -> Option<String> {
     }
 }
 
-/// Decoded summary of a 9-element DBRPC MessagePack response frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecodedResponse {
-    pub status: u64,
-    pub arrow_shm: Option<String>,
-    pub err_msg: Option<String>,
+/// Decode a MessagePack boolean at `*pos`, advancing `*pos`.
+pub fn decode_mp_bool(src: &[u8], pos: &mut usize) -> bool {
+    let tag = src[*pos];
+    *pos += 1;
+    match tag {
+        0xc2 => false,
+        0xc3 => true,
+        other => panic!("unexpected bool msgpack tag 0x{other:02x}"),
+    }
 }
 
-/// Decode status, optional Arrow SHM segment name, and optional error message from a response frame.
+/// Decoded summary of a 12-element DBRPC v2 MessagePack response frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedResponse {
+    pub request_id: u64,
+    pub status: u64,
+    pub rowcount: i64,
+    pub arrow_shm: Option<String>,
+    pub err_class: Option<String>,
+    pub err_msg: Option<String>,
+    pub version: u16,
+    pub has_more: bool,
+    pub sqlstate: Option<String>,
+}
+
+/// Decode status, metadata, optional Arrow SHM segment name, and error fields from a v2 response frame.
 #[must_use]
 pub fn decode_response(frame: &[u8]) -> DecodedResponse {
-    assert_eq!(frame[0], 0x99);
+    assert_eq!(
+        frame[0], 0x9c,
+        "expected 12-element DBRPC v2 response array"
+    );
     let mut pos = 1;
-    let _req_id = decode_mp_u64(frame, &mut pos);
+    let request_id = decode_mp_u64(frame, &mut pos);
     let status = decode_mp_u64(frame, &mut pos);
-    skip_mp_val(frame, &mut pos);
+    let rowcount = decode_mp_i64(frame, &mut pos);
     skip_mp_val(frame, &mut pos);
     skip_mp_val(frame, &mut pos);
     let arrow_shm = decode_mp_opt_str(frame, &mut pos);
     skip_mp_val(frame, &mut pos);
-    let _err_cls = decode_mp_opt_str(frame, &mut pos);
+    let err_class = decode_mp_opt_str(frame, &mut pos);
     let err_msg = decode_mp_opt_str(frame, &mut pos);
+    let version = u16::try_from(decode_mp_u64(frame, &mut pos)).expect("u16 version");
+    let has_more = decode_mp_bool(frame, &mut pos);
+    let sqlstate = decode_mp_opt_str(frame, &mut pos);
+    assert_eq!(pos, frame.len(), "trailing bytes after DBRPC v2 response");
     DecodedResponse {
+        request_id,
         status,
+        rowcount,
         arrow_shm,
+        err_class,
         err_msg,
+        version,
+        has_more,
+        sqlstate,
     }
 }
 
-/// Decode `(status, err_msg)` from a DBRPC response frame.
+/// Decode `(status, err_msg)` from a DBRPC v2 response frame.
 #[must_use]
 pub fn decode_response_status(frame: &[u8]) -> (u64, Option<String>) {
     let resp = decode_response(frame);
     (resp.status, resp.err_msg)
 }
 
-/// Decode a compact inline single-`i64`-column result set from a DBRPC response frame.
+/// Decode a compact inline single-`i64`-column result set from a DBRPC v2 response frame.
 #[must_use]
 pub fn decode_single_int_rows(frame: &[u8]) -> Vec<i64> {
-    assert_eq!(frame[0], 0x99);
+    assert_eq!(
+        frame[0], 0x9c,
+        "expected 12-element DBRPC v2 response array"
+    );
     let mut pos = 1;
     let _req_id = decode_mp_u64(frame, &mut pos);
     let status = decode_mp_u64(frame, &mut pos);
@@ -343,6 +455,140 @@ pub fn decode_single_int_rows(frame: &[u8]) -> Vec<i64> {
         out.push(decode_mp_i64(frame, &mut pos));
     }
     out
+}
+
+/// Configuration for the shared [`assert_broker_v2_wire_contract`] test harness.
+#[cfg(feature = "broker")]
+#[derive(Debug, Clone, Copy)]
+pub struct BrokerContractOptions {
+    pub supports_named_params: bool,
+    pub supports_savepoints: bool,
+    pub probe_sql: &'static str,
+}
+
+#[cfg(feature = "broker")]
+impl Default for BrokerContractOptions {
+    fn default() -> Self {
+        Self {
+            supports_named_params: false,
+            supports_savepoints: true,
+            probe_sql: "SELECT 1",
+        }
+    }
+}
+
+/// Shared DBRPC v2 contract assertions runnable against any [`crate::BrokerPoolBackend`].
+#[cfg(feature = "broker")]
+pub fn assert_broker_v2_wire_contract<B: crate::BrokerPoolBackend>(
+    backend: &B,
+    pool_id: u64,
+    opts: &BrokerContractOptions,
+) {
+    // 1. Legacy v1 header rejected before touching pool.
+    let mut v1_frame =
+        encode_request_frame(DbRpcOp::Execute, 9001, 0, 1, Some(opts.probe_sql), None);
+    v1_frame[0..2].copy_from_slice(&1u16.to_le_bytes());
+    assert!(
+        backend.execute(pool_id, &v1_frame).is_err(),
+        "v1 frame must be rejected before pool dispatch"
+    );
+
+    // 2. Trailing bytes rejected before touching pool.
+    let mut trailing =
+        encode_request_frame(DbRpcOp::Execute, 9002, 0, 1, Some(opts.probe_sql), None);
+    trailing.push(0x00);
+    assert!(
+        backend.execute(pool_id, &trailing).is_err(),
+        "trailing bytes must be rejected before pool dispatch"
+    );
+
+    // 3. Mismatched lease_slot between header and body rejected before touching pool.
+    let mut mismatched =
+        encode_request_frame(DbRpcOp::Execute, 9003, 0, 1, Some(opts.probe_sql), None);
+    mismatched[11..15].copy_from_slice(&7u32.to_le_bytes());
+    assert!(
+        backend.execute(pool_id, &mismatched).is_err(),
+        "mismatched header lease_slot must be rejected"
+    );
+
+    // 4. ROLLBACK (op 5) rejects savepoint names.
+    let rb_named = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Rollback, 9004, 0, 1, None, Some("sp_bad")),
+        )
+        .expect("rollback with savepoint returns encoded error frame");
+    let rb_resp = decode_response(&rb_named);
+    assert_eq!(rb_resp.status, 1);
+    assert_eq!(rb_resp.version, DBRPC_VERSION);
+    assert_eq!(rb_resp.request_id, 9004);
+    assert_eq!(rb_resp.err_class.as_deref(), Some("ProgrammingError"));
+
+    // 5. Malformed savepoint names rejected on SAVEPOINT / RELEASE_SAVEPOINT / ROLLBACK_TO_SAVEPOINT.
+    if opts.supports_savepoints {
+        for (idx, op) in [
+            DbRpcOp::Savepoint,
+            DbRpcOp::ReleaseSavepoint,
+            DbRpcOp::RollbackToSavepoint,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (bad_idx, bad_name) in ["", " sp1", "sp1 ", "1bad", "sp;DROP TABLE x"]
+                .into_iter()
+                .enumerate()
+            {
+                let req_id = 9100 + (idx as u64) * 10 + bad_idx as u64;
+                let raw = backend
+                    .execute(
+                        pool_id,
+                        &encode_request_frame(op, req_id, 0, 1, None, Some(bad_name)),
+                    )
+                    .expect("malformed savepoint returns encoded error frame");
+                let resp = decode_response(&raw);
+                assert_eq!(resp.status, 1);
+                assert_eq!(resp.version, DBRPC_VERSION);
+                assert_eq!(resp.request_id, req_id);
+                assert_eq!(resp.err_class.as_deref(), Some("ProgrammingError"));
+            }
+        }
+    }
+
+    // 6. Named params rejected with NotSupportedError when unsupported.
+    if !opts.supports_named_params {
+        let raw = backend
+            .execute(
+                pool_id,
+                &encode_request_frame_with_named_params(
+                    DbRpcOp::Execute,
+                    9200,
+                    0,
+                    1,
+                    Some(opts.probe_sql),
+                    &[("a", 1)],
+                    None,
+                    0,
+                ),
+            )
+            .expect("unsupported named_params returns encoded error frame");
+        let resp = decode_response(&raw);
+        assert_eq!(resp.status, 1);
+        assert_eq!(resp.version, DBRPC_VERSION);
+        assert_eq!(resp.request_id, 9200);
+        assert_eq!(resp.err_class.as_deref(), Some("NotSupportedError"));
+    }
+
+    // 7. CLOSE (op 9) releases cursor resources without closing the pool.
+    let close_raw = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Close, 9300, 0, 1, None, None),
+        )
+        .expect("cursor close");
+    let close_resp = decode_response(&close_raw);
+    assert_eq!(close_resp.status, 0);
+    assert_eq!(close_resp.version, DBRPC_VERSION);
+    assert_eq!(close_resp.request_id, 9300);
 }
 
 #[cfg(test)]

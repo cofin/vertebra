@@ -23,6 +23,7 @@ from vertebra._vertebra import (
     BrokerEngineRegistry,
     LeaseBroker,
     PartitionStats,
+    StatementCache,
 )
 from vertebra.db.arrow import read_arrow_shm
 from vertebra.extensions.broker import (
@@ -134,6 +135,33 @@ def test_shm_broker_colocated_statement_cache_single_region_and_fd() -> None:
             fd_attached.close()
         primary.unlink()
         primary.close()
+
+
+def test_statement_cache_selective_invalidate_binding() -> None:
+    """Verify StatementCache.invalidate evicts exact SQL or a single dialect without disturbing other tags."""
+    cache = StatementCache(capacity=16)
+    sql_a = b"SELECT id FROM users WHERE id = :id"
+    sql_b = b"SELECT email FROM users WHERE id = :id"
+
+    assert cache.insert(1, sql_a, 1, b"SELECT id FROM users WHERE id = $1", b"\x91\xa2id")
+    assert cache.insert(1, sql_b, 1, b"SELECT email FROM users WHERE id = $1", b"\x91\xa2id")
+    assert cache.insert(2, sql_a, 1, b"SELECT id FROM users WHERE id = ?", b"\x91\xa2id")
+    assert cache.insert(2, sql_b, 1, b"SELECT email FROM users WHERE id = ?", b"\x91\xa2id")
+
+    assert cache.invalidate(1, sql_a) == 1
+    assert cache.invalidate(1, sql_a) == 0
+    assert cache.lookup(1, sql_a) is None
+    assert cache.lookup(1, sql_b) is not None
+    assert cache.lookup(2, sql_a) is not None
+    assert cache.lookup(2, sql_b) is not None
+
+    assert cache.invalidate(2) == 2
+    assert cache.invalidate(2) == 0
+    assert cache.lookup(2, sql_a) is None
+    assert cache.lookup(2, sql_b) is None
+    remaining = cache.lookup(1, sql_b)
+    assert remaining is not None
+    assert remaining.compiled_sql == b"SELECT email FROM users WHERE id = $1"
 
 
 def test_shm_broker_active_leases_for_worker_and_reclaim() -> None:

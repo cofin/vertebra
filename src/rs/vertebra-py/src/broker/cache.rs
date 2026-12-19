@@ -233,6 +233,11 @@ impl StatementCache {
         StatementCacheStats::from(self.cache.stats())
     }
 
+    #[pyo3(signature = (dialect_tag, raw_sql=None))]
+    pub fn invalidate(&self, dialect_tag: u8, raw_sql: Option<&[u8]>) -> u32 {
+        self.cache.invalidate(dialect_tag, raw_sql)
+    }
+
     pub fn invalidate_all(&self) {
         self.cache.invalidate_all();
     }

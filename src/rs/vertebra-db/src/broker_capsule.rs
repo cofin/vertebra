@@ -1,7 +1,7 @@
 //! Cross-`cdylib` C-ABI capsule contract, DBRPC MsgPack framing, and SQL placeholder normalizer.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 #[cfg(feature = "pyo3")]
 use pyo3::types::PyCapsule;
-use vertebra_core::dbrpc::{DBRPC_HEADER_SIZE, DbRpcHeader, DbRpcOp};
+use vertebra_core::dbrpc::{DBRPC_HEADER_SIZE, DBRPC_VERSION, DbRpcHeader, DbRpcOp};
 
 use crate::wire_encode::{
     write_mp_array_hdr, write_mp_bin, write_mp_f64, write_mp_i64, write_mp_str, write_mp_u64,
@@ -359,7 +359,7 @@ unsafe extern "C" fn collect_bytes_cb(out_ctx: *mut c_void, ptr: *const u8, len:
 /// Refcounted host handle wrapping an imported foreign [`BrokerEngineCapsule`] vtable.
 pub struct ForeignEngineCapsule {
     dialect_tag: u16,
-    dialect_name: String,
+    dialect_name: Arc<str>,
     ctx: *const c_void,
     clone_ctx_fn: unsafe extern "C" fn(*const c_void) -> *const c_void,
     drop_ctx_fn: unsafe extern "C" fn(*const c_void),
@@ -401,7 +401,7 @@ impl Clone for ForeignEngineCapsule {
         let cloned_ctx = unsafe { (self.clone_ctx_fn)(self.ctx) };
         Self {
             dialect_tag: self.dialect_tag,
-            dialect_name: self.dialect_name.clone(),
+            dialect_name: Arc::clone(&self.dialect_name),
             ctx: cloned_ctx,
             clone_ctx_fn: self.clone_ctx_fn,
             drop_ctx_fn: self.drop_ctx_fn,
@@ -456,11 +456,11 @@ impl ForeignEngineCapsule {
             // SAFETY: `name_ptr..name_ptr+name_len` holds UTF-8 bytes describing the engine dialect.
             unsafe { std::slice::from_raw_parts(raw.name_ptr, raw.name_len) }
         };
-        let dialect_name = String::from_utf8_lossy(name_bytes).into_owned();
+        let dialect_name: Arc<str> = Arc::from(String::from_utf8_lossy(name_bytes).as_ref());
         let label = if dialect_name.is_empty() {
             format!("dialect_tag={}", raw.dialect_tag)
         } else {
-            dialect_name.clone()
+            dialect_name.to_string()
         };
         if raw.ctx.is_null() {
             return Err(format!(
@@ -559,24 +559,66 @@ impl ForeignEngineCapsule {
         })
     }
 
-    /// Execute a DBRPC request frame against `pool_id` via `execute_fn`.
-    pub fn execute(&self, pool_id: u64, frame: &[u8]) -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
-        // SAFETY: `frame` and `out` remain valid across this synchronous FFI call.
+    /// Validate `frame`, execute via `execute_fn`, and pass the raw response slice directly to `on_bytes`.
+    ///
+    /// Avoids intermediate `Vec<u8>` copies when the caller copies directly into its target buffer.
+    pub fn execute_with<R, F, E>(
+        &self,
+        pool_id: u64,
+        frame: &[u8],
+        on_bytes: F,
+        extract_err: E,
+    ) -> Result<R, String>
+    where
+        F: FnOnce(&[u8]) -> R,
+        E: FnOnce(R) -> String,
+    {
+        struct VisitState<R, F> {
+            on_bytes: Option<F>,
+            result: Option<R>,
+        }
+
+        unsafe extern "C" fn visit_trampoline<R, F: FnOnce(&[u8]) -> R>(
+            out_ctx: *mut c_void,
+            ptr: *const u8,
+            len: usize,
+        ) {
+            if out_ctx.is_null() {
+                return;
+            }
+            // SAFETY: Caller passes `&mut VisitState<R, F>` as `out_ctx` for this synchronous call.
+            let state = unsafe { &mut *out_ctx.cast::<VisitState<R, F>>() };
+            // SAFETY: `ptr..ptr + len` is valid for this synchronous visitor invocation.
+            let slice = unsafe { slice_from_raw(ptr, len) };
+            if let Some(cb) = state.on_bytes.take() {
+                state.result = Some(cb(slice));
+            }
+        }
+
+        validate_dbrpc_request_frame(frame)?;
+
+        let mut state = VisitState {
+            on_bytes: Some(on_bytes),
+            result: None,
+        };
+        // SAFETY: `frame` and `state` remain valid across this synchronous FFI call.
         let rc = unsafe {
             (self.execute_fn)(
                 self.ctx,
                 pool_id,
                 frame.as_ptr(),
                 frame.len(),
-                (&mut out as *mut Vec<u8>).cast::<c_void>(),
-                collect_bytes_cb,
+                (&mut state as *mut VisitState<R, F>).cast::<c_void>(),
+                visit_trampoline::<R, F>,
             )
         };
         if rc == 0 {
-            return Ok(out);
+            return Ok(match state.result {
+                Some(val) => val,
+                None => (state.on_bytes.expect("on_bytes callback unused"))(&[]),
+            });
         }
-        let msg = String::from_utf8_lossy(&out).into_owned();
+        let msg = state.result.map(extract_err).unwrap_or_default();
         Err(if msg.is_empty() {
             format!(
                 "engine '{}' execute failed with code {rc}",
@@ -584,6 +626,13 @@ impl ForeignEngineCapsule {
             )
         } else {
             msg
+        })
+    }
+
+    /// Execute a DBRPC request frame against `pool_id` via `execute_fn`.
+    pub fn execute(&self, pool_id: u64, frame: &[u8]) -> Result<Vec<u8>, String> {
+        self.execute_with(pool_id, frame, <[u8]>::to_vec, |err_bytes| {
+            String::from_utf8_lossy(&err_bytes).into_owned()
         })
     }
 
@@ -608,6 +657,9 @@ pub enum DbRpcScalar {
     Bytes(Vec<u8>),
 }
 
+/// Maximum byte length allowed for a broker savepoint identifier.
+pub const MAX_BROKER_SAVEPOINT_NAME_LEN: usize = 128;
+
 /// Decoded 23-byte `DbRpcHeader` plus MessagePack `DbRpcRequest` payload.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DbRpcDecodedRequest {
@@ -620,6 +672,7 @@ pub struct DbRpcDecodedRequest {
     pub params: Vec<DbRpcScalar>,
     pub savepoint: Option<String>,
     pub chunk_rows: u64,
+    pub named_params: Option<BTreeMap<String, DbRpcScalar>>,
 }
 
 /// MessagePack-serializable `DbRpcResponse` payload matching `vertebra.extensions.broker.dbrpc.DbRpcResponse`.
@@ -634,6 +687,9 @@ pub struct DbRpcEncodedResponse {
     pub lastrowid: Option<u64>,
     pub error_class: Option<String>,
     pub error_message: Option<String>,
+    pub version: u16,
+    pub has_more: bool,
+    pub sqlstate: Option<String>,
 }
 
 impl DbRpcEncodedResponse {
@@ -650,6 +706,9 @@ impl DbRpcEncodedResponse {
             lastrowid,
             error_class: None,
             error_message: None,
+            version: DBRPC_VERSION,
+            has_more: false,
+            sqlstate: None,
         }
     }
 
@@ -671,6 +730,9 @@ impl DbRpcEncodedResponse {
             lastrowid: None,
             error_class: None,
             error_message: None,
+            version: DBRPC_VERSION,
+            has_more: false,
+            sqlstate: None,
         }
     }
 
@@ -692,6 +754,9 @@ impl DbRpcEncodedResponse {
             lastrowid: None,
             error_class: None,
             error_message: None,
+            version: DBRPC_VERSION,
+            has_more: false,
+            sqlstate: None,
         }
     }
 
@@ -712,8 +777,90 @@ impl DbRpcEncodedResponse {
             lastrowid: None,
             error_class: Some(error_class.into()),
             error_message: Some(error_message.into()),
+            version: DBRPC_VERSION,
+            has_more: false,
+            sqlstate: None,
         }
     }
+
+    /// Set the continuation flag (`has_more`) on this response.
+    #[must_use]
+    pub const fn with_has_more(mut self, has_more: bool) -> Self {
+        self.has_more = has_more;
+        self
+    }
+
+    /// Attach an optional 5-character SQLSTATE code (`[A-Z0-9]{5}`).
+    #[must_use]
+    pub fn with_sqlstate(mut self, sqlstate: Option<String>) -> Self {
+        self.sqlstate = sqlstate;
+        self
+    }
+}
+
+/// Return `true` when `code` matches the canonical 5-character `[A-Z0-9]{5}` SQLSTATE format.
+#[must_use]
+pub fn is_valid_sqlstate(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    bytes.len() == 5
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// Validate a broker savepoint identifier (`[A-Za-z_][A-Za-z0-9_]*`, no trimming, bounded length).
+///
+/// Returns an encoded `ProgrammingError` DBRPC v2 response frame on failure.
+pub fn validate_broker_savepoint_name(
+    request_id: u64,
+    savepoint: Option<&str>,
+) -> Result<&str, Vec<u8>> {
+    let Some(name) = savepoint else {
+        return Err(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+            request_id,
+            "ProgrammingError",
+            "savepoint name is required",
+        )));
+    };
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_BROKER_SAVEPOINT_NAME_LEN {
+        return Err(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+            request_id,
+            "ProgrammingError",
+            format!(
+                "invalid savepoint name: length must be 1..={MAX_BROKER_SAVEPOINT_NAME_LEN} bytes"
+            ),
+        )));
+    }
+    let valid_first = bytes[0].is_ascii_alphabetic() || bytes[0] == b'_';
+    let valid_rest = bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    if !valid_first || !valid_rest {
+        return Err(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+            request_id,
+            "ProgrammingError",
+            "invalid savepoint name: expected ASCII identifier matching [A-Za-z_][A-Za-z0-9_]*",
+        )));
+    }
+    Ok(name)
+}
+
+/// Encode a standardized stale lease generation error response frame.
+#[must_use]
+pub fn encode_stale_generation_err(
+    request_id: u64,
+    lease_slot: u32,
+    expected_generation: u64,
+    actual_generation: u64,
+) -> Vec<u8> {
+    encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+        request_id,
+        "OperationalError",
+        format!(
+            "stale lease generation for slot {lease_slot}: expected {expected_generation}, got {actual_generation}"
+        ),
+    ))
 }
 
 struct MsgPackReader<'a> {
@@ -724,6 +871,11 @@ struct MsgPackReader<'a> {
 impl<'a> MsgPackReader<'a> {
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
+    }
+
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
     }
 
     fn read_u8(&mut self) -> Result<u8, String> {
@@ -775,6 +927,114 @@ impl<'a> MsgPackReader<'a> {
                 .map(Some)
                 .map_err(|_| "msgpack array length exceeds usize".to_string()),
             other => Err(format!("expected msgpack array marker, got 0x{other:02x}")),
+        }
+    }
+
+    fn read_map_len(&mut self) -> Result<Option<usize>, String> {
+        let marker = self.read_u8()?;
+        match marker {
+            0xc0 => Ok(None),
+            0x80..=0x8f => Ok(Some(usize::from(marker & 0x0f))),
+            0xde => Ok(Some(usize::from(self.read_u16()?))),
+            0xdf => usize::try_from(self.read_u32()?)
+                .map(Some)
+                .map_err(|_| "msgpack map length exceeds usize".to_string()),
+            other => Err(format!("expected msgpack map marker, got 0x{other:02x}")),
+        }
+    }
+
+    fn read_str_slice(&mut self) -> Result<&'a str, String> {
+        let marker = self.read_u8()?;
+        let len = match marker {
+            0xa0..=0xbf => usize::from(marker & 0x1f),
+            0xd9 => usize::from(self.read_u8()?),
+            0xda => usize::from(self.read_u16()?),
+            0xdb => usize::try_from(self.read_u32()?)
+                .map_err(|_| "msgpack str length overflow".to_string())?,
+            other => {
+                return Err(format!("expected msgpack str marker, got 0x{other:02x}"));
+            }
+        };
+        std::str::from_utf8(self.read_exact(len)?)
+            .map_err(|e| format!("invalid UTF-8 in msgpack str: {e}"))
+    }
+
+    fn read_opt_str_slice(&mut self, field: &str) -> Result<Option<&'a str>, String> {
+        let marker = *self
+            .buf
+            .get(self.pos)
+            .ok_or_else(|| "truncated msgpack frame".to_string())?;
+        if marker == 0xc0 {
+            self.pos += 1;
+            return Ok(None);
+        }
+        self.read_str_slice()
+            .map(Some)
+            .map_err(|e| format!("expected str | None for {field}: {e}"))
+    }
+
+    fn skip_scalar(&mut self) -> Result<(), String> {
+        let marker = self.read_u8()?;
+        match marker {
+            0x00..=0x7f | 0xc0 | 0xc2 | 0xc3 | 0xe0..=0xff => Ok(()),
+            0xc4 => {
+                let len = usize::from(self.read_u8()?);
+                self.read_exact(len)?;
+                Ok(())
+            }
+            0xc5 => {
+                let len = usize::from(self.read_u16()?);
+                self.read_exact(len)?;
+                Ok(())
+            }
+            0xc6 => {
+                let len = usize::try_from(self.read_u32()?)
+                    .map_err(|_| "msgpack bin length overflow".to_string())?;
+                self.read_exact(len)?;
+                Ok(())
+            }
+            0xca | 0xce | 0xd2 => {
+                self.read_exact(4)?;
+                Ok(())
+            }
+            0xcb | 0xcf | 0xd3 => {
+                self.read_exact(8)?;
+                Ok(())
+            }
+            0xcc | 0xd0 => {
+                self.read_exact(1)?;
+                Ok(())
+            }
+            0xcd | 0xd1 => {
+                self.read_exact(2)?;
+                Ok(())
+            }
+            0xa0..=0xbf => {
+                let len = usize::from(marker & 0x1f);
+                std::str::from_utf8(self.read_exact(len)?)
+                    .map_err(|e| format!("invalid UTF-8 in msgpack str: {e}"))?;
+                Ok(())
+            }
+            0xd9 => {
+                let len = usize::from(self.read_u8()?);
+                std::str::from_utf8(self.read_exact(len)?)
+                    .map_err(|e| format!("invalid UTF-8 in msgpack str: {e}"))?;
+                Ok(())
+            }
+            0xda => {
+                let len = usize::from(self.read_u16()?);
+                std::str::from_utf8(self.read_exact(len)?)
+                    .map_err(|e| format!("invalid UTF-8 in msgpack str: {e}"))?;
+                Ok(())
+            }
+            0xdb => {
+                let len = usize::try_from(self.read_u32()?)
+                    .map_err(|_| "msgpack str length overflow".to_string())?;
+                std::str::from_utf8(self.read_exact(len)?)
+                    .map_err(|e| format!("invalid UTF-8 in msgpack str: {e}"))?;
+                Ok(())
+            }
+            other => Err(format!("unsupported msgpack scalar marker 0x{other:02x}")),
         }
     }
 
@@ -872,16 +1132,189 @@ impl<'a> MsgPackReader<'a> {
         }
     }
 
-    fn read_params(&mut self) -> Result<Vec<DbRpcScalar>, String> {
+    fn read_params(&mut self) -> Result<Option<Vec<DbRpcScalar>>, String> {
         let Some(len) = self.read_array_len()? else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
+        if len > self.remaining() {
+            return Err(format!(
+                "msgpack params length {len} exceeds remaining {} bytes",
+                self.remaining()
+            ));
+        }
         let mut params = Vec::with_capacity(len);
         for _ in 0..len {
             params.push(self.read_scalar()?);
         }
-        Ok(params)
+        Ok(Some(params))
     }
+
+    fn read_named_params(&mut self) -> Result<Option<BTreeMap<String, DbRpcScalar>>, String> {
+        let Some(len) = self.read_map_len()? else {
+            return Ok(None);
+        };
+        if len > self.remaining() / 2 {
+            return Err(format!(
+                "msgpack named_params length {len} exceeds remaining {} bytes",
+                self.remaining()
+            ));
+        }
+        let mut map = BTreeMap::new();
+        for _ in 0..len {
+            let key = self.read_str_slice()?;
+            let val = self.read_scalar()?;
+            if map.insert(key.to_owned(), val).is_some() {
+                return Err(format!("duplicate key in named_params: {key}"));
+            }
+        }
+        Ok(Some(map))
+    }
+
+    fn validate_u64_scalar(&mut self, field: &str) -> Result<u64, String> {
+        let marker = self.read_u8()?;
+        match marker {
+            0x00..=0x7f => Ok(u64::from(marker)),
+            0xcc => Ok(u64::from(self.read_u8()?)),
+            0xcd => Ok(u64::from(self.read_u16()?)),
+            0xce => Ok(u64::from(self.read_u32()?)),
+            0xcf => self.read_u64(),
+            0xd0 => {
+                let v = self.read_u8()? as i8;
+                u64::try_from(v)
+                    .map_err(|_| format!("expected non-negative int for {field}, got {v}"))
+            }
+            0xd1 => {
+                let v = self.read_u16()? as i16;
+                u64::try_from(v)
+                    .map_err(|_| format!("expected non-negative int for {field}, got {v}"))
+            }
+            0xd2 => {
+                let v = self.read_u32()? as i32;
+                u64::try_from(v)
+                    .map_err(|_| format!("expected non-negative int for {field}, got {v}"))
+            }
+            0xd3 => {
+                let v = self.read_u64()? as i64;
+                u64::try_from(v)
+                    .map_err(|_| format!("expected non-negative int for {field}, got {v}"))
+            }
+            other => Err(format!(
+                "expected non-negative int for {field}, got marker 0x{other:02x}"
+            )),
+        }
+    }
+}
+
+/// Zero-allocation validator for a 23-byte binary [`DbRpcHeader`] and 10-element DBRPC v2 request array.
+pub fn validate_dbrpc_request_frame(frame: &[u8]) -> Result<DbRpcHeader, String> {
+    if frame.len() < DBRPC_HEADER_SIZE {
+        return Err(format!(
+            "truncated dbrpc request frame: expected at least {DBRPC_HEADER_SIZE} bytes, got {}",
+            frame.len()
+        ));
+    }
+    let header = DbRpcHeader::decode(&frame[..DBRPC_HEADER_SIZE]).map_err(|e| e.to_string())?;
+    let mut reader = MsgPackReader::new(&frame[DBRPC_HEADER_SIZE..]);
+    let arr_len = reader
+        .read_array_len()?
+        .ok_or_else(|| "expected non-null DbRpcRequest msgpack array".to_string())?;
+    if arr_len != 10 {
+        return Err(format!(
+            "invalid DbRpcRequest array length: expected 10 fields, got {arr_len}"
+        ));
+    }
+
+    let version_u64 = reader.validate_u64_scalar("version")?;
+    let op_u64 = reader.validate_u64_scalar("op")?;
+    let request_id = reader.validate_u64_scalar("request_id")?;
+    let lease_slot_u64 = reader.validate_u64_scalar("lease_slot")?;
+    let lease_generation = reader.validate_u64_scalar("lease_generation")?;
+
+    let version =
+        u16::try_from(version_u64).map_err(|_| format!("invalid dbrpc version {version_u64}"))?;
+    let op_u8 = u8::try_from(op_u64).map_err(|_| format!("invalid dbrpc op {op_u64}"))?;
+    let op = DbRpcOp::from_u8(op_u8).map_err(|e| e.to_string())?;
+    let lease_slot = u32::try_from(lease_slot_u64)
+        .map_err(|_| format!("invalid lease_slot {lease_slot_u64}"))?;
+
+    if version != header.version
+        || op != header.op
+        || request_id != header.request_id
+        || lease_slot != header.lease_slot
+        || lease_generation != header.lease_generation
+    {
+        return Err("dbrpc header metadata does not match body payload".to_string());
+    }
+
+    let _ = reader.read_opt_str_slice("sql")?;
+
+    let has_params = match reader.read_array_len()? {
+        None => false,
+        Some(len) => {
+            if len > reader.remaining() {
+                return Err(format!(
+                    "msgpack params length {len} exceeds remaining {} bytes",
+                    reader.remaining()
+                ));
+            }
+            for _ in 0..len {
+                reader.skip_scalar()?;
+            }
+            true
+        }
+    };
+
+    let _ = reader.read_opt_str_slice("savepoint")?;
+    let _ = reader.validate_u64_scalar("chunk_rows")?;
+
+    let has_named_params = match reader.read_map_len()? {
+        None => false,
+        Some(len) => {
+            if len > reader.remaining() / 2 {
+                return Err(format!(
+                    "msgpack named_params length {len} exceeds remaining {} bytes",
+                    reader.remaining()
+                ));
+            }
+            let map_start = reader.pos;
+            let mut seen_stack: [&[u8]; 64] = [&[]; 64];
+            for idx in 0..len {
+                let key = reader.read_str_slice()?.as_bytes();
+                let stack_limit = idx.min(seen_stack.len());
+                if seen_stack[..stack_limit].contains(&key) {
+                    let key_str = std::str::from_utf8(key).unwrap_or("<key>");
+                    return Err(format!("duplicate key in named_params: {key_str}"));
+                }
+                if idx < seen_stack.len() {
+                    seen_stack[idx] = key;
+                } else {
+                    let mut scan = MsgPackReader::new(&reader.buf[map_start..]);
+                    for prev in 0..idx {
+                        let prev_key = scan.read_str_slice()?.as_bytes();
+                        if prev >= seen_stack.len() && prev_key == key {
+                            let key_str = std::str::from_utf8(key).unwrap_or("<key>");
+                            return Err(format!("duplicate key in named_params: {key_str}"));
+                        }
+                        scan.skip_scalar()?;
+                    }
+                }
+                reader.skip_scalar()?;
+            }
+            true
+        }
+    };
+
+    if has_params && has_named_params {
+        return Err("cannot specify both positional params and named_params".to_string());
+    }
+    if reader.remaining() != 0 {
+        return Err(format!(
+            "trailing bytes after DbRpcRequest payload: {} extra bytes",
+            reader.remaining()
+        ));
+    }
+
+    Ok(header)
 }
 
 fn write_mp_scalar(buf: &mut Vec<u8>, val: &DbRpcScalar) {
@@ -897,7 +1330,7 @@ fn write_mp_scalar(buf: &mut Vec<u8>, val: &DbRpcScalar) {
     }
 }
 
-/// Decode a 23-byte binary [`DbRpcHeader`] followed by a MessagePack `DbRpcRequest` array.
+/// Decode a 23-byte binary [`DbRpcHeader`] followed by a 10-element MessagePack `DbRpcRequest` array.
 pub fn decode_dbrpc_request_frame(frame: &[u8]) -> Result<DbRpcDecodedRequest, String> {
     if frame.len() < DBRPC_HEADER_SIZE {
         return Err(format!(
@@ -910,9 +1343,9 @@ pub fn decode_dbrpc_request_frame(frame: &[u8]) -> Result<DbRpcDecodedRequest, S
     let arr_len = reader
         .read_array_len()?
         .ok_or_else(|| "expected non-null DbRpcRequest msgpack array".to_string())?;
-    if arr_len < 5 {
+    if arr_len != 10 {
         return Err(format!(
-            "truncated DbRpcRequest array: expected at least 5 fields, got {arr_len}"
+            "invalid DbRpcRequest array length: expected 10 fields, got {arr_len}"
         ));
     }
     let version_u64 = reader.read_u64_scalar("version")?;
@@ -928,34 +1361,29 @@ pub fn decode_dbrpc_request_frame(frame: &[u8]) -> Result<DbRpcDecodedRequest, S
     let lease_slot = u32::try_from(lease_slot_u64)
         .map_err(|_| format!("invalid lease_slot {lease_slot_u64}"))?;
 
-    if version != header.version || op != header.op || request_id != header.request_id {
+    if version != header.version
+        || op != header.op
+        || request_id != header.request_id
+        || lease_slot != header.lease_slot
+        || lease_generation != header.lease_generation
+    {
         return Err("dbrpc header metadata does not match body payload".to_string());
     }
 
-    let sql = if arr_len > 5 {
-        reader.read_opt_string("sql")?
-    } else {
-        None
-    };
-    let params = if arr_len > 6 {
-        reader.read_params()?
-    } else {
-        Vec::new()
-    };
-    let savepoint = if arr_len > 7 {
-        reader.read_opt_string("savepoint")?
-    } else {
-        None
-    };
-    let chunk_rows = if arr_len > 8 {
-        reader.read_u64_scalar("chunk_rows")?
-    } else {
-        0
-    };
-    for idx in 9..arr_len {
-        let _ = reader
-            .read_scalar()
-            .map_err(|e| format!("field {idx}: {e}"))?;
+    let sql = reader.read_opt_string("sql")?;
+    let raw_params = reader.read_params()?;
+    let savepoint = reader.read_opt_string("savepoint")?;
+    let chunk_rows = reader.read_u64_scalar("chunk_rows")?;
+    let named_params = reader.read_named_params()?;
+
+    if raw_params.is_some() && named_params.is_some() {
+        return Err("cannot specify both positional params and named_params".to_string());
+    }
+    if reader.remaining() != 0 {
+        return Err(format!(
+            "trailing bytes after DbRpcRequest payload: {} extra bytes",
+            reader.remaining()
+        ));
     }
 
     Ok(DbRpcDecodedRequest {
@@ -965,17 +1393,98 @@ pub fn decode_dbrpc_request_frame(frame: &[u8]) -> Result<DbRpcDecodedRequest, S
         lease_slot,
         lease_generation,
         sql,
-        params,
+        params: raw_params.unwrap_or_default(),
         savepoint,
         chunk_rows,
+        named_params,
     })
 }
 
-/// Serialize a [`DbRpcEncodedResponse`] into a 9-element MessagePack array matching `msgspec`.
+/// Shared DBRPC v2 operation dispatch handler implemented by engine broker backends.
+pub trait BrokerDbrpcHandler {
+    /// Whether this engine supports `named_params` execution (default `false`).
+    fn supports_named_params(&self) -> bool {
+        false
+    }
+
+    fn handle_execute(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String>;
+    fn handle_execute_many(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String>;
+    fn handle_begin(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String>;
+    fn handle_commit(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String>;
+    fn handle_rollback(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String>;
+    fn handle_savepoint(&self, req: &DbRpcDecodedRequest, name: &str) -> Result<Vec<u8>, String>;
+    fn handle_release_savepoint(
+        &self,
+        req: &DbRpcDecodedRequest,
+        name: &str,
+    ) -> Result<Vec<u8>, String>;
+    fn handle_rollback_to_savepoint(
+        &self,
+        req: &DbRpcDecodedRequest,
+        name: &str,
+    ) -> Result<Vec<u8>, String>;
+    fn handle_fetch_chunk(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String>;
+    fn handle_cancel(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String>;
+    fn handle_close(&self, req: &DbRpcDecodedRequest) -> Result<Vec<u8>, String>;
+}
+
+/// Decode a DBRPC v2 request frame, enforce shared protocol invariants, and dispatch to `handler`.
+pub fn dispatch_dbrpc_request<H: BrokerDbrpcHandler>(
+    handler: &H,
+    frame: &[u8],
+) -> Result<Vec<u8>, String> {
+    let req = decode_dbrpc_request_frame(frame)?;
+    if !handler.supports_named_params() && req.named_params.is_some() {
+        return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+            req.request_id,
+            "NotSupportedError",
+            "named parameters are not supported by this broker engine",
+        )));
+    }
+    match req.op {
+        DbRpcOp::Execute => handler.handle_execute(&req),
+        DbRpcOp::ExecuteMany => handler.handle_execute_many(&req),
+        DbRpcOp::Begin => handler.handle_begin(&req),
+        DbRpcOp::Commit => handler.handle_commit(&req),
+        DbRpcOp::Rollback => {
+            if req.savepoint.is_some() {
+                return Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::error(
+                    req.request_id,
+                    "ProgrammingError",
+                    "ROLLBACK does not accept a savepoint name; use ROLLBACK_TO_SAVEPOINT",
+                )));
+            }
+            handler.handle_rollback(&req)
+        }
+        DbRpcOp::Savepoint => {
+            match validate_broker_savepoint_name(req.request_id, req.savepoint.as_deref()) {
+                Ok(name) => handler.handle_savepoint(&req, name),
+                Err(err_frame) => Ok(err_frame),
+            }
+        }
+        DbRpcOp::ReleaseSavepoint => {
+            match validate_broker_savepoint_name(req.request_id, req.savepoint.as_deref()) {
+                Ok(name) => handler.handle_release_savepoint(&req, name),
+                Err(err_frame) => Ok(err_frame),
+            }
+        }
+        DbRpcOp::RollbackToSavepoint => {
+            match validate_broker_savepoint_name(req.request_id, req.savepoint.as_deref()) {
+                Ok(name) => handler.handle_rollback_to_savepoint(&req, name),
+                Err(err_frame) => Ok(err_frame),
+            }
+        }
+        DbRpcOp::FetchChunk => handler.handle_fetch_chunk(&req),
+        DbRpcOp::Cancel => handler.handle_cancel(&req),
+        DbRpcOp::Close => handler.handle_close(&req),
+    }
+}
+
+/// Serialize a [`DbRpcEncodedResponse`] into a 12-element MessagePack array matching `msgspec`.
 #[must_use]
 pub fn encode_dbrpc_response_frame(resp: &DbRpcEncodedResponse) -> Vec<u8> {
     let mut buf = Vec::with_capacity(64);
-    write_mp_array_hdr(&mut buf, 9);
+    write_mp_array_hdr(&mut buf, 12);
     write_mp_u64(&mut buf, resp.request_id);
     write_mp_u64(&mut buf, u64::from(resp.status));
     write_mp_i64(&mut buf, resp.rowcount);
@@ -1014,6 +1523,12 @@ pub fn encode_dbrpc_response_frame(resp: &DbRpcEncodedResponse) -> Vec<u8> {
     }
     match resp.error_message.as_deref() {
         Some(msg) => write_mp_str(&mut buf, msg),
+        None => buf.push(0xc0),
+    }
+    write_mp_u64(&mut buf, u64::from(resp.version));
+    buf.push(if resp.has_more { 0xc3 } else { 0xc2 });
+    match resp.sqlstate.as_deref().filter(|s| is_valid_sqlstate(s)) {
+        Some(code) => write_mp_str(&mut buf, code),
         None => buf.push(0xc0),
     }
     buf

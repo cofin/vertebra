@@ -1,26 +1,28 @@
-use std::collections::BTreeMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyCapsule};
 use vertebra_db::{BROKER_ENGINE_CAPSULE_NAME, BrokerEngineCapsule, ForeignEngineCapsule};
 
-static ENGINE_REGISTRY: OnceLock<RwLock<BTreeMap<u16, ForeignEngineCapsule>>> = OnceLock::new();
+const MAX_DIALECT_TAG_SLOTS: usize = 32;
 
-fn engine_registry() -> &'static RwLock<BTreeMap<u16, ForeignEngineCapsule>> {
-    ENGINE_REGISTRY.get_or_init(|| RwLock::new(BTreeMap::new()))
-}
+static ENGINE_REGISTRY: RwLock<[Option<Arc<ForeignEngineCapsule>>; MAX_DIALECT_TAG_SLOTS]> =
+    RwLock::new([const { None }; MAX_DIALECT_TAG_SLOTS]);
 
-fn lookup_engine_handle(dialect_tag: u16) -> PyResult<ForeignEngineCapsule> {
-    let guard = engine_registry()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.get(&dialect_tag).cloned().ok_or_else(|| {
-        PyRuntimeError::new_err(format!(
-            "no broker engine registered for dialect_tag {dialect_tag}"
-        ))
-    })
+fn lookup_engine_handle(dialect_tag: u16) -> PyResult<Arc<ForeignEngineCapsule>> {
+    let idx = usize::from(dialect_tag);
+    if idx < MAX_DIALECT_TAG_SLOTS {
+        let guard = ENGINE_REGISTRY
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(handle) = guard[idx].as_ref() {
+            return Ok(Arc::clone(handle));
+        }
+    }
+    Err(PyRuntimeError::new_err(format!(
+        "no broker engine registered for dialect_tag {dialect_tag}"
+    )))
 }
 
 /// Process-wide registry of imported `BrokerEngineCapsule` vtables keyed by dialect tag.
@@ -49,11 +51,17 @@ impl BrokerEngineRegistry {
         let handle = unsafe { ForeignEngineCapsule::from_capsule_ptr(ptr) }
             .map_err(PyRuntimeError::new_err)?;
         let tag = handle.dialect_tag();
+        let idx = usize::from(tag);
+        if idx >= MAX_DIALECT_TAG_SLOTS {
+            return Err(PyRuntimeError::new_err(format!(
+                "dialect_tag {tag} exceeds maximum registry capacity ({MAX_DIALECT_TAG_SLOTS})"
+            )));
+        }
         let replaced = {
-            let mut guard = engine_registry()
+            let mut guard = ENGINE_REGISTRY
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.insert(tag, handle)
+            guard[idx].replace(Arc::new(handle))
         };
         drop(replaced);
         Ok(tag)
@@ -61,10 +69,14 @@ impl BrokerEngineRegistry {
 
     #[staticmethod]
     pub fn registered_tags() -> Vec<u16> {
-        let guard = engine_registry()
+        let guard = ENGINE_REGISTRY
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.keys().copied().collect()
+        guard
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| slot.as_ref().map(|_| idx as u16))
+            .collect()
     }
 
     #[staticmethod]
@@ -93,9 +105,20 @@ impl BrokerEngineRegistry {
     ) -> PyResult<Bound<'py, PyBytes>> {
         let handle = lookup_engine_handle(dialect_tag)?;
         let response = py
-            .detach(|| handle.execute(pool_id, frame))
+            .detach(|| {
+                handle.execute_with(
+                    pool_id,
+                    frame,
+                    |slice| Python::attach(|py| PyBytes::new(py, slice).unbind()),
+                    |err_bytes| {
+                        Python::attach(|py| {
+                            String::from_utf8_lossy(err_bytes.as_bytes(py)).into_owned()
+                        })
+                    },
+                )
+            })
             .map_err(PyRuntimeError::new_err)?;
-        Ok(PyBytes::new(py, &response))
+        Ok(response.into_bound(py))
     }
 
     #[staticmethod]
