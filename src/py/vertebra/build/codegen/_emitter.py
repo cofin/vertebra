@@ -2,7 +2,7 @@
 
 import math
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from vertebra.build.codegen._ir import (
@@ -210,7 +210,11 @@ class _BaseValidatorEmitter(SchemaEmitter):
             is_recursive = name in self._recursive_names
             has_defaults = recursive_defaults.get(name, False)
             if is_recursive:
-                body_lines.extend(self._emit_structural_aliases(name, obj, with_input=has_defaults))
+                body_lines.extend(
+                    self._emit_structural_aliases(
+                        name, obj, with_input=has_defaults, recursive_defaults=recursive_defaults
+                    )
+                )
                 body_lines.append("")
             self._current_decl = name
             try:
@@ -283,7 +287,11 @@ class _BaseValidatorEmitter(SchemaEmitter):
             is_recursive = declared_name in self._recursive_names
             has_defaults = recursive_defaults.get(declared_name, False)
             if is_recursive:
-                body_lines.extend(self._emit_structural_aliases(declared_name, obj, with_input=has_defaults))
+                body_lines.extend(
+                    self._emit_structural_aliases(
+                        declared_name, obj, with_input=has_defaults, recursive_defaults=recursive_defaults
+                    )
+                )
                 body_lines.append("")
             self._current_decl = declared_name
             try:
@@ -301,7 +309,11 @@ class _BaseValidatorEmitter(SchemaEmitter):
             is_recursive = schema_name in self._recursive_names
             has_defaults = recursive_defaults.get(schema_name, False)
             if is_recursive:
-                body_lines.extend(self._emit_structural_aliases(schema_name, node, with_input=has_defaults))
+                body_lines.extend(
+                    self._emit_structural_aliases(
+                        schema_name, node, with_input=has_defaults, recursive_defaults=recursive_defaults
+                    )
+                )
                 body_lines.append("")
             self._current_decl = schema_name
             try:
@@ -346,7 +358,18 @@ class _BaseValidatorEmitter(SchemaEmitter):
             result[name] = found
         return result
 
-    def _emit_structural_aliases(self, name: str, obj: ObjectType, *, with_input: bool) -> list[str]:
+    def _emit_input_type_ref(self, name: str) -> str:
+        """Return the TypeScript input type expression for a non-recursive declared schema with defaults."""
+        return name
+
+    def _emit_structural_aliases(
+        self,
+        name: str,
+        obj: ObjectType,
+        *,
+        with_input: bool,
+        recursive_defaults: Mapping[str, bool],
+    ) -> list[str]:
         """Emit explicit structural TypeScript type aliases for recursive object schemas."""
         lines: list[str] = []
         if with_input:
@@ -355,7 +378,8 @@ class _BaseValidatorEmitter(SchemaEmitter):
                 is_optional = field_name in obj.optional_fields or field_name in obj.defaults
                 opt_mark = "?" if is_optional else ""
                 key = field_name if field_name.isidentifier() else encode_json(field_name)
-                input_fields.append(f"  {key}{opt_mark}: {self._structural_ts(field_type, input_mode=True)};")
+                field_ts = self._structural_ts(field_type, input_mode=True, recursive_defaults=recursive_defaults)
+                input_fields.append(f"  {key}{opt_mark}: {field_ts};")
             if input_fields:
                 lines.append(f"export type {name}Input = {{\n" + "\n".join(input_fields) + "\n};")
             else:
@@ -366,29 +390,36 @@ class _BaseValidatorEmitter(SchemaEmitter):
             is_optional = field_name in obj.optional_fields and field_name not in obj.defaults
             opt_mark = "?" if is_optional else ""
             key = field_name if field_name.isidentifier() else encode_json(field_name)
-            output_fields.append(f"  {key}{opt_mark}: {self._structural_ts(field_type, input_mode=False)};")
+            field_ts = self._structural_ts(field_type, input_mode=False, recursive_defaults=recursive_defaults)
+            output_fields.append(f"  {key}{opt_mark}: {field_ts};")
         if output_fields:
             lines.append(f"export type {name} = {{\n" + "\n".join(output_fields) + "\n};")
         else:
             lines.append(f"export type {name} = Record<string, never>;")
         return lines
 
-    def _structural_ts(self, node: TypeNode, *, input_mode: bool) -> str:
+    def _structural_ts(
+        self,
+        node: TypeNode,
+        *,
+        input_mode: bool,
+        recursive_defaults: Mapping[str, bool],
+    ) -> str:
         """Render a TypeScript type expression for a structural alias, mapping recursive refs appropriately."""
         if isinstance(node, AnnotatedType):
-            return self._structural_ts(node.base, input_mode=input_mode)
+            return self._structural_ts(node.base, input_mode=input_mode, recursive_defaults=recursive_defaults)
         if isinstance(node, NamedTypeRef):
-            if input_mode and node.name in self._declared and self._recursive_has_defaults().get(node.name, False):
-                return f"{node.name}Input" if node.name in self._recursive_names else f"{node.name}"
+            if input_mode and node.name in self._declared and recursive_defaults.get(node.name, False):
+                if node.name in self._recursive_names:
+                    return f"{node.name}Input"
+                return self._emit_input_type_ref(node.name)
             return node.name
         if isinstance(node, ObjectType):
             if node.name and node.name in self._declared:
-                if (
-                    input_mode
-                    and node.name in self._recursive_names
-                    and self._recursive_has_defaults().get(node.name, False)
-                ):
-                    return f"{node.name}Input"
+                if input_mode and recursive_defaults.get(node.name, False):
+                    if node.name in self._recursive_names:
+                        return f"{node.name}Input"
+                    return self._emit_input_type_ref(node.name)
                 return node.name
             parts = ["{"]
             for field_name, field_type in node.fields.items():
@@ -399,22 +430,32 @@ class _BaseValidatorEmitter(SchemaEmitter):
                 )
                 opt_mark = "?" if is_opt else ""
                 key = field_name if field_name.isidentifier() else encode_json(field_name)
-                parts.append(f"{key}{opt_mark}: {self._structural_ts(field_type, input_mode=input_mode)};")
+                field_ts = self._structural_ts(field_type, input_mode=input_mode, recursive_defaults=recursive_defaults)
+                parts.append(f"{key}{opt_mark}: {field_ts};")
             parts.append("}")
             return " ".join(parts)
         if isinstance(node, ArrayType):
-            inner = self._structural_ts(node.item, input_mode=input_mode)
+            inner = self._structural_ts(node.item, input_mode=input_mode, recursive_defaults=recursive_defaults)
             return f"({inner})[]" if isinstance(node.item, UnionType) else f"{inner}[]"
         if isinstance(node, TupleType):
-            return f"[{', '.join(self._structural_ts(i, input_mode=input_mode) for i in node.items)}]"
+            rendered_items = (
+                self._structural_ts(i, input_mode=input_mode, recursive_defaults=recursive_defaults) for i in node.items
+            )
+            return f"[{', '.join(rendered_items)}]"
         if isinstance(node, UnionType):
-            return " | ".join(self._structural_ts(v, input_mode=input_mode) for v in node.variants)
+            return " | ".join(
+                self._structural_ts(v, input_mode=input_mode, recursive_defaults=recursive_defaults)
+                for v in node.variants
+            )
         if isinstance(node, GenericType):
             if node.name in {"Set", "ReadonlySet"} and node.params:
-                return f"Set<{self._structural_ts(node.params[0], input_mode=input_mode)}>"
+                inner = self._structural_ts(
+                    node.params[0], input_mode=input_mode, recursive_defaults=recursive_defaults
+                )
+                return f"Set<{inner}>"
             if node.name == "Record" and len(node.params) == 2:
-                k = self._structural_ts(node.params[0], input_mode=input_mode)
-                v = self._structural_ts(node.params[1], input_mode=input_mode)
+                k = self._structural_ts(node.params[0], input_mode=input_mode, recursive_defaults=recursive_defaults)
+                v = self._structural_ts(node.params[1], input_mode=input_mode, recursive_defaults=recursive_defaults)
                 return f"Record<{k}, {v}>"
             return node.to_typescript()
         return node.to_typescript()

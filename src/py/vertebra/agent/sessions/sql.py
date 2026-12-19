@@ -1,5 +1,6 @@
 """SQLSpec and SQLAlchemy async agent session store implementations."""
 
+import functools
 import inspect
 import logging
 import sqlite3
@@ -40,6 +41,7 @@ _SQL_USER_SESSION_ID = "__scope__:user"
 _logger = logging.getLogger(__name__)
 
 
+@functools.lru_cache(maxsize=1)
 def _sql_integrity_error_types() -> tuple[type[Exception], ...]:
     types: list[type[Exception]] = [sqlite3.IntegrityError]
     vertebra_mod = import_optional("vertebra._vertebra")
@@ -59,9 +61,6 @@ def _sql_integrity_error_types() -> tuple[type[Exception], ...]:
         if isinstance(cls, type) and issubclass(cls, Exception):
             types.append(cls)
     return tuple(dict.fromkeys(types))
-
-
-_SQL_INTEGRITY_ERRORS: tuple[type[Exception], ...] = _sql_integrity_error_types()
 
 
 class SQLSpecSessionStore:
@@ -244,7 +243,9 @@ class SQLSpecSessionStore:
                 }
                 try:
                     await self.driver.execute(insert_query, insert_params)
-                except _SQL_INTEGRITY_ERRORS as exc:
+                except Exception as exc:
+                    if not isinstance(exc, _sql_integrity_error_types()):
+                        raise
                     _logger.debug("SQLSpec session insert hit integrity conflict; checking concurrent row")
                     after_row = await self.driver.select_one_or_none(
                         select_query,

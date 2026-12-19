@@ -118,6 +118,20 @@ class BadEnumStruct(msgspec.Struct, frozen=True):
     status: BadStatusNoZero
 
 
+class ReorderedStatus(enum.IntEnum):
+    """Valid proto3 IntEnum declaring non-zero members before zero."""
+
+    REORDERED_READY = 1
+    REORDERED_UNSPECIFIED = 0
+    REORDERED_FAILED = 2
+
+
+class ReorderedEnumStruct(msgspec.Struct, frozen=True):
+    """Struct referencing an IntEnum whose zero member is not declared first."""
+
+    status: ReorderedStatus
+
+
 def test_grpc_proto_generator_complete_service_compiles_with_protoc(tmp_path: Path) -> None:
     """t21: Compile nested maps, colliding names, annotated tags, WKT imports, IntEnum, oneof, and streaming RPCs with protoc."""
     registry = GrpcServiceRegistry()
@@ -183,3 +197,16 @@ def test_grpc_proto_generator_rejects_invalid_tags_any_and_missing_enum_zero() -
 
     with pytest.raises(ValueError, match="zero"):
         gen.render_struct_message(BadEnumStruct)
+
+
+def test_grpc_proto_generator_places_zero_enum_member_first_for_protoc(tmp_path: Path) -> None:
+    """Proto3 enums emit their zero-valued member first even when Python IntEnum declares non-zero first."""
+    gen = ProtobufSchemaGenerator(package="reordered.v1")
+    proto_text = gen.render_struct_message(ReorderedEnumStruct)
+
+    zero_idx = proto_text.index("REORDERED_UNSPECIFIED = 0;")
+    ready_idx = proto_text.index("REORDERED_READY = 1;")
+    failed_idx = proto_text.index("REORDERED_FAILED = 2;")
+    assert zero_idx < ready_idx < failed_idx
+
+    _compile_with_protoc(tmp_path, proto_text, "reordered_enum.proto")

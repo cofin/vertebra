@@ -7,6 +7,7 @@ import textwrap
 from pathlib import Path
 
 import msgspec
+import pytest
 
 from vertebra.build.codegen.inertia import (
     extract_inertia_pages,
@@ -116,53 +117,54 @@ def test_inertia_shared_page_routes_ordering_hidden_exclusion_and_recursion(tmp_
     assert "readonly flash?:" not in ts_no_defaults
 
     tsc_bin = _find_tsc_bin()
-    if tsc_bin is not None:
-        props_file = tmp_path / "page-props.ts"
-        consumer_file = tmp_path / "consumer.ts"
-        props_file.write_text(ts_with_defaults, encoding="utf-8")
-        consumer_file.write_text(
-            textwrap.dedent(
-                """
-                import type { FolderNode, PageProps } from "./page-props";
+    if tsc_bin is None:
+        pytest.skip("Requires local tsc in src/ts/vertebra-client/node_modules")
+    props_file = tmp_path / "page-props.ts"
+    consumer_file = tmp_path / "consumer.ts"
+    props_file.write_text(ts_with_defaults, encoding="utf-8")
+    consumer_file.write_text(
+        textwrap.dedent(
+            """
+            import type { FolderNode, PageProps } from "./page-props";
 
-                const tree: FolderNode = { name: "root", children: [{ name: "child" }] };
-                const p1: PageProps<"Docs/Editor"> = {
-                  mode: "edit",
-                  tree,
-                  errors: {},
-                  locale: "en",
-                };
-                const p2: PageProps<"Docs/Editor"> = {
-                  mode: "submit",
-                  failed_field: "title",
-                  errors: {},
-                  locale: "en",
-                  tenant: null,
-                };
-                const p3: PageProps<"Docs/Editor"> = {
-                  content: "scalar",
-                  errors: {},
-                  locale: "en",
-                };
-                void [p1, p2, p3];
-                """
-            ),
-            encoding="utf-8",
-        )
-        proc = subprocess.run(
-            [
-                str(tsc_bin),
-                "--noEmit",
-                "--strict",
-                "--target",
-                "ES2022",
-                "--module",
-                "ESNext",
-                str(props_file),
-                str(consumer_file),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode == 0, f"tsc failed:\n{proc.stdout}\n{proc.stderr}"
+            const tree: FolderNode = { name: "root", children: [{ name: "child" }] };
+            const p1: PageProps<"Docs/Editor"> = {
+              mode: "edit",
+              tree,
+              errors: {},
+              locale: "en",
+            };
+            const p2: PageProps<"Docs/Editor"> = {
+              mode: "submit",
+              failed_field: "title",
+              errors: {},
+              locale: "en",
+              tenant: null,
+            };
+            const p3: PageProps<"Docs/Editor"> = {
+              content: "scalar",
+              errors: {},
+              locale: "en",
+            };
+            void [p1, p2, p3];
+            """
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            str(tsc_bin),
+            "--noEmit",
+            "--strict",
+            "--target",
+            "ES2022",
+            "--module",
+            "ESNext",
+            str(props_file),
+            str(consumer_file),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"tsc failed:\n{proc.stdout}\n{proc.stderr}"

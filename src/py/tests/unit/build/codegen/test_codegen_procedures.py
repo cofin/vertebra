@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Annotated
 
 import msgspec
+import pytest
 
 from vertebra.build.codegen.procedures import (
     HeaderParameter,
@@ -138,31 +139,37 @@ def test_procedure_async_gen_detection_and_ts_client_execution(tmp_path: Path) -
     registry = ProcedureRegistry()
     registry.clear()
 
-    @procedure(name="math.add")
-    def add(a: int, b: int = 1) -> int:
-        return a + b
+    try:
 
-    @procedure(name="events.tail")
-    async def tail(topic: str, limit: int | None = None) -> AsyncIterator[StreamChunk]:
-        yield StreamChunk(seq=1, text=f"{topic}:{limit}")
+        @procedure(name="math.add")
+        def add(a: int, b: int = 1) -> int:
+            return a + b
 
-    assert inspect.isasyncgenfunction(tail)
-    tail_info = registry.get("events.tail")
-    assert tail_info is not None
-    assert tail_info.is_async is True
-    assert tail_info.is_stream is True
+        @procedure(name="events.tail")
+        async def tail(topic: str, limit: int | None = None) -> AsyncIterator[StreamChunk]:
+            yield StreamChunk(seq=1, text=f"{topic}:{limit}")
 
-    ts_code = ProcedureClientGenerator(registry).generate_typescript_client()
-    assert "export interface ProcedureRpcClient" in ts_code
-    assert "export function createProcedureClient(" in ts_code
-    assert '"events.tail": (params: { topic: string; limit?: number | null }) => AsyncIterable<StreamChunk>;' in ts_code
-    assert '"math.add": (params: { a: number; b?: number }) => Promise<number>;' in ts_code
+        assert inspect.isasyncgenfunction(tail)
+        tail_info = registry.get("events.tail")
+        assert tail_info is not None
+        assert tail_info.is_async is True
+        assert tail_info.is_stream is True
 
-    client_file = tmp_path / "procedures.client.ts"
-    client_file.write_text(ts_code, encoding="utf-8")
+        ts_code = ProcedureClientGenerator(registry).generate_typescript_client()
+        assert "export interface ProcedureRpcClient" in ts_code
+        assert "export function createProcedureClient(" in ts_code
+        assert (
+            '"events.tail": (params: { topic: string; limit?: number | null }) => AsyncIterable<StreamChunk>;'
+            in ts_code
+        )
+        assert '"math.add": (params: { a: number; b?: number }) => Promise<number>;' in ts_code
 
-    tsc_bin = _find_tsc_bin()
-    if tsc_bin is not None:
+        client_file = tmp_path / "procedures.client.ts"
+        client_file.write_text(ts_code, encoding="utf-8")
+
+        tsc_bin = _find_tsc_bin()
+        if tsc_bin is None:
+            pytest.skip("Requires local tsc in src/ts/vertebra-client/node_modules")
         consumer = tmp_path / "consumer.ts"
         consumer.write_text(
             textwrap.dedent(
@@ -198,8 +205,9 @@ def test_procedure_async_gen_detection_and_ts_client_execution(tmp_path: Path) -
         )
         assert proc.returncode == 0, f"tsc failed:\n{proc.stdout}\n{proc.stderr}"
 
-    bun_bin = shutil.which("bun")
-    if bun_bin is not None:
+        bun_bin = shutil.which("bun")
+        if bun_bin is None:
+            pytest.skip("Requires bun executable")
         runtime = tmp_path / "runtime.ts"
         runtime.write_text(
             textwrap.dedent(
@@ -236,5 +244,5 @@ def test_procedure_async_gen_detection_and_ts_client_execution(tmp_path: Path) -
         )
         proc = subprocess.run([bun_bin, "run", str(runtime)], capture_output=True, text=True, check=False)
         assert proc.returncode == 0, f"bun failed:\n{proc.stdout}\n{proc.stderr}"
-
-    registry.clear()
+    finally:
+        registry.clear()

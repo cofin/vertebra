@@ -8,6 +8,7 @@ terminal `ProviderStreamSummary` into a usage delta and tool calls.
 import math
 from collections.abc import AsyncGenerator, Callable, Mapping
 from typing import TYPE_CHECKING, Any, Literal, Self
+from urllib.parse import urlsplit
 
 from vertebra._vertebra import (
     AsyncHttpClient,
@@ -32,6 +33,7 @@ __all__ = (
     "ProviderDialect",
     "ProviderHttpError",
     "ProviderTransport",
+    "normalized_origin",
     "require_tool_call_id",
     "stream_batches",
 )
@@ -71,6 +73,22 @@ def _validate_optional_timeout(timeout_s: object) -> float | None:
     ):
         raise ValueError("timeout_s must be a finite positive number or None")
     return float(timeout_s)
+
+
+def normalized_origin(url: str) -> tuple[str, str, int | None] | None:
+    """Return ``(scheme, host, port)`` with default HTTP/HTTPS ports normalized, or ``None`` if incomplete."""
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not scheme or not host:
+        return None
+    port = parsed.port
+    if port is None:
+        if scheme == "https":
+            port = 443
+        elif scheme == "http":
+            port = 80
+    return (scheme, host, port)
 
 
 def require_tool_call_id(tool_call_id: str | None) -> str:

@@ -270,90 +270,92 @@ def test_render_channels_ts_escaped_refs_recursion_allof_directions_and_paths(tm
     channels_file.write_text(ts_code, encoding="utf-8")
 
     tsc_bin = _find_tsc_bin()
-    if tsc_bin is not None:
-        consumer = tmp_path / "consumer.ts"
-        consumer.write_text(
-            textwrap.dedent(
-                """
-                import { type ChannelMessages, type Tree_Node_1, createTypedChannels } from "./channels";
+    if tsc_bin is None:
+        pytest.skip("Requires local tsc in src/ts/vertebra-client/node_modules")
+    consumer = tmp_path / "consumer.ts"
+    consumer.write_text(
+        textwrap.dedent(
+            """
+            import { type ChannelMessages, type Tree_Node_1, createTypedChannels } from "./channels";
 
-                const node: Tree_Node_1 = { name: "root", children: [{ name: "leaf", children: [] }] };
-                const msg: ChannelMessages["tree_feed"] = {
-                  receive: node,
-                  send: { id: 1, tag: "v1" },
-                };
-                const fileMsg: ChannelMessages["star_files"] = {
-                  receive: "chunk",
-                  send: undefined as never,
-                };
-                const client = createTypedChannels();
-                const u1: string = client.channelUrl("tree_feed", {
-                  tree_id: 7,
-                  branch: "main",
-                  leaf: "a",
-                  rest: "dir/sub file",
-                });
-                const u2: string = client.channelUrl("star_files", { filepath: "a/b c" });
-                void [msg, fileMsg, u1, u2];
-                """
-            ),
-            encoding="utf-8",
-        )
-        proc = subprocess.run(
-            [
-                str(tsc_bin),
-                "--noEmit",
-                "--strict",
-                "--target",
-                "ES2022",
-                "--module",
-                "ESNext",
-                str(channels_file),
-                str(consumer),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode == 0, f"tsc failed:\n{proc.stdout}\n{proc.stderr}"
+            const node: Tree_Node_1 = { name: "root", children: [{ name: "leaf", children: [] }] };
+            const msg: ChannelMessages["tree_feed"] = {
+              receive: node,
+              send: { id: 1, tag: "v1" },
+            };
+            const fileMsg: ChannelMessages["star_files"] = {
+              receive: "chunk",
+              send: undefined as never,
+            };
+            const client = createTypedChannels();
+            const u1: string = client.channelUrl("tree_feed", {
+              tree_id: 7,
+              branch: "main",
+              leaf: "a",
+              rest: "dir/sub file",
+            });
+            const u2: string = client.channelUrl("star_files", { filepath: "a/b c" });
+            void [msg, fileMsg, u1, u2];
+            """
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            str(tsc_bin),
+            "--noEmit",
+            "--strict",
+            "--target",
+            "ES2022",
+            "--module",
+            "ESNext",
+            str(channels_file),
+            str(consumer),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"tsc failed:\n{proc.stdout}\n{proc.stderr}"
 
     bun_bin = shutil.which("bun")
-    if bun_bin is not None:
-        runtime = tmp_path / "runtime.ts"
-        runtime.write_text(
-            textwrap.dedent(
-                """
-                import { createTypedChannels } from "./channels";
+    if bun_bin is None:
+        pytest.skip("Requires bun executable")
+    runtime = tmp_path / "runtime.ts"
+    runtime.write_text(
+        textwrap.dedent(
+            """
+            import { createTypedChannels } from "./channels";
 
-                function assertEqual(actual: string, expected: string): void {
-                  if (actual !== expected) {
-                    throw new Error(`Expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
-                  }
-                }
-                function assertThrows(fn: () => unknown): void {
-                  let threw = false;
-                  try { fn(); } catch { threw = true; }
-                  if (!threw) throw new Error("Expected throw");
-                }
+            function assertEqual(actual: string, expected: string): void {
+              if (actual !== expected) {
+                throw new Error(`Expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+              }
+            }
+            function assertThrows(fn: () => unknown): void {
+              let threw = false;
+              try { fn(); } catch { threw = true; }
+              if (!threw) throw new Error("Expected throw");
+            }
 
-                const client = createTypedChannels();
-                assertEqual(
-                  client.channelUrl("tree_feed", { tree_id: 7, branch: "main", leaf: "x y", rest: "dir/sub file" }),
-                  "wss://ws.example.com/ws/trees/7/main/x%20y/dir/sub%20file",
-                );
-                assertEqual(
-                  client.channelUrl("star_files", { filepath: "alpha/beta gamma" }),
-                  "/files/alpha/beta%20gamma",
-                );
-                assertThrows(() => client.channelUrl("star_files", { filepath: "" }));
-                assertThrows(() => client.channelUrl("star_files", { filepath: "a//b" }));
-                assertThrows(() => client.channelUrl("star_files", { filepath: "a/../b" }));
-                assertThrows(() => client.channelUrl("star_files", { filepath: "a/%2e%2e/b" }));
-                assertThrows(() => client.channelUrl("tree_feed", { tree_id: 7, branch: "a/b", leaf: "x", rest: "ok" }));
-                assertThrows(() => client.channelUrl("tree_feed", { tree_id: 7, branch: ".", leaf: "x", rest: "ok" }));
-                """
-            ),
-            encoding="utf-8",
-        )
-        proc = subprocess.run([bun_bin, "run", str(runtime)], capture_output=True, text=True, check=False)
-        assert proc.returncode == 0, f"bun failed:\n{proc.stdout}\n{proc.stderr}"
+            const client = createTypedChannels();
+            assertEqual(
+              client.channelUrl("tree_feed", { tree_id: 7, branch: "main", leaf: "x y", rest: "dir/sub file" }),
+              "wss://ws.example.com/ws/trees/7/main/x%20y/dir/sub%20file",
+            );
+            assertEqual(
+              client.channelUrl("star_files", { filepath: "alpha/beta gamma" }),
+              "/files/alpha/beta%20gamma",
+            );
+            assertThrows(() => client.channelUrl("star_files", { filepath: "" }));
+            assertThrows(() => client.channelUrl("star_files", { filepath: "a//b" }));
+            assertThrows(() => client.channelUrl("star_files", { filepath: "a/../b" }));
+            assertThrows(() => client.channelUrl("star_files", { filepath: "a/%2e%2e/b" }));
+            assertThrows(() => client.channelUrl("tree_feed", { tree_id: 7, branch: "a/b", leaf: "x", rest: "ok" }));
+            assertThrows(() => client.channelUrl("tree_feed", { tree_id: 7, branch: ".", leaf: "x", rest: "ok" }));
+            """
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.run([bun_bin, "run", str(runtime)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"bun failed:\n{proc.stdout}\n{proc.stderr}"

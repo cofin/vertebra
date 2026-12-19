@@ -1149,7 +1149,6 @@ class _AsyncAPITsContext:
         ref: str,
         *,
         local_root: Mapping[str, Any] | None = None,
-        active_refs: frozenset[str] = frozenset(),
     ) -> str:
         """Resolve a schema ``$ref`` and hoist named declarations to preserve recursive references."""
         tokens = _decode_json_pointer(ref)
@@ -1170,10 +1169,7 @@ class _AsyncAPITsContext:
         ts_name = allocate_safe_ts_identifier(raw_name, self._reserved_names)
         self._ref_to_ts_name[canonical_key] = ts_name
 
-        if canonical_key in active_refs:
-            return ts_name
-
-        body_ts = self.schema_to_ts(target, local_root=local_root, active_refs=active_refs | {canonical_key})
+        body_ts = self.schema_to_ts(target, local_root=local_root)
         if ts_name not in self._declared_names:
             self._declared_names.add(ts_name)
             self._declarations.append(f"export type {ts_name} = {body_ts};")
@@ -1184,12 +1180,11 @@ class _AsyncAPITsContext:
         schema: Mapping[str, Any],
         *,
         local_root: Mapping[str, Any] | None = None,
-        active_refs: frozenset[str] = frozenset(),
     ) -> str:
         """Render a JSON Schema mapping into a TypeScript type expression."""
         ref = schema.get("$ref")
         if isinstance(ref, str):
-            return self.render_named_ref(ref, local_root=local_root, active_refs=active_refs)
+            return self.render_named_ref(ref, local_root=local_root)
 
         all_of = schema.get("allOf")
         if isinstance(all_of, list) and all_of:
@@ -1197,13 +1192,13 @@ class _AsyncAPITsContext:
             for branch in all_of:
                 if not isinstance(branch, Mapping):
                     continue
-                rendered = self.schema_to_ts(branch, local_root=local_root, active_refs=active_refs)
+                rendered = self.schema_to_ts(branch, local_root=local_root)
                 if " | " in rendered and not (rendered.startswith("(") and rendered.endswith(")")):
                     rendered = f"({rendered})"
                 parts.append(rendered)
             rest = {k: v for k, v in schema.items() if k != "allOf"}
             if rest and ("properties" in rest or "additionalProperties" in rest or "type" in rest):
-                rest_ts = self.schema_to_ts(rest, local_root=local_root, active_refs=active_refs)
+                rest_ts = self.schema_to_ts(rest, local_root=local_root)
                 if rest_ts != "unknown":
                     parts.append(f"({rest_ts})" if " | " in rest_ts else rest_ts)
             return " & ".join(parts) if parts else "unknown"
@@ -1218,19 +1213,12 @@ class _AsyncAPITsContext:
         for union_key in ("anyOf", "oneOf"):
             variants = schema.get(union_key)
             if isinstance(variants, list) and variants:
-                parts = [
-                    self.schema_to_ts(v, local_root=local_root, active_refs=active_refs)
-                    for v in variants
-                    if isinstance(v, Mapping)
-                ]
+                parts = [self.schema_to_ts(v, local_root=local_root) for v in variants if isinstance(v, Mapping)]
                 return " | ".join(parts) if parts else "unknown"
 
         schema_type = schema.get("type")
         if isinstance(schema_type, list):
-            parts = [
-                self.schema_to_ts({**schema, "type": t}, local_root=local_root, active_refs=active_refs)
-                for t in schema_type
-            ]
+            parts = [self.schema_to_ts({**schema, "type": t}, local_root=local_root) for t in schema_type]
             return " | ".join(parts) if parts else "unknown"
 
         if schema_type == "string":
@@ -1245,17 +1233,11 @@ class _AsyncAPITsContext:
             prefix_items = schema.get("prefixItems")
             if isinstance(prefix_items, list):
                 items_ts = [
-                    self.schema_to_ts(item, local_root=local_root, active_refs=active_refs)
-                    for item in prefix_items
-                    if isinstance(item, Mapping)
+                    self.schema_to_ts(item, local_root=local_root) for item in prefix_items if isinstance(item, Mapping)
                 ]
                 return f"[{', '.join(items_ts)}]"
             items = schema.get("items")
-            item_ts = (
-                self.schema_to_ts(items, local_root=local_root, active_refs=active_refs)
-                if isinstance(items, Mapping)
-                else "unknown"
-            )
+            item_ts = self.schema_to_ts(items, local_root=local_root) if isinstance(items, Mapping) else "unknown"
             return f"({item_ts})[]" if " | " in item_ts or " & " in item_ts else f"{item_ts}[]"
         if schema_type == "object" or "properties" in schema:
             props = schema.get("properties")
@@ -1266,7 +1248,7 @@ class _AsyncAPITsContext:
                 for prop_name in sorted(props, key=str):
                     prop_schema = props[prop_name]
                     prop_ts = (
-                        self.schema_to_ts(prop_schema, local_root=local_root, active_refs=active_refs)
+                        self.schema_to_ts(prop_schema, local_root=local_root)
                         if isinstance(prop_schema, Mapping)
                         else "unknown"
                     )
@@ -1277,7 +1259,7 @@ class _AsyncAPITsContext:
                 return f"{{ {' '.join(fields)} }}"
             add_props = schema.get("additionalProperties")
             if isinstance(add_props, Mapping):
-                val_ts = self.schema_to_ts(add_props, local_root=local_root, active_refs=active_refs)
+                val_ts = self.schema_to_ts(add_props, local_root=local_root)
                 return f"Record<string, {val_ts}>"
             return "Record<string, unknown>"
         return "unknown"

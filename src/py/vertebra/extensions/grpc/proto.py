@@ -189,19 +189,20 @@ class ProtobufSchemaGenerator:
         enum_numbers: dict[str, dict[str, int]] = {}
         for enum_cls in discovered_enums:
             enum_name = type_names[enum_cls]
-            members_list: list[str] = []
+            zero_member: str | None = None
+            non_zero_members: list[str] = []
             numbers_map: dict[str, int] = {}
-            has_zero = False
             for member in enum_cls:
                 val = int(member.value)
-                if val == 0:
-                    has_zero = True
-                members_list.append(member.name)
                 numbers_map[member.name] = val
-            if not has_zero:
+                if val == 0 and zero_member is None:
+                    zero_member = member.name
+                else:
+                    non_zero_members.append(member.name)
+            if zero_member is None:
                 msg = f"Proto3 enum {enum_cls.__name__!r} must define a zero (0) value"
                 raise ValueError(msg)
-            enums[enum_name] = tuple(members_list)
+            enums[enum_name] = (zero_member, *non_zero_members)
             enum_numbers[enum_name] = numbers_map
 
         messages: dict[str, ProtoMessageSpec] = {}

@@ -188,3 +188,38 @@ def test_codegen_plugin_prevalidates_duplicates_and_signatures_atomically() -> N
     assert mcp_reg.list_tools() == []
     assert grpc_reg.methods == {}
     registry.clear()
+
+
+def test_codegen_plugin_rejects_non_async_generator_coroutine_for_grpc_streaming() -> None:
+    """Coroutine functions annotated as AsyncIterator are rejected atomically for gRPC streaming."""
+    registry = ProcedureRegistry()
+    registry.clear()
+
+    @procedure(name="valid_unary", mcp=True, grpc=True)
+    async def valid_unary(req: EchoRequest) -> EchoReply:
+        return EchoReply(echoed=req.text)
+
+    @procedure(name="coro_stream_invalid", mcp=True, grpc=True)
+    async def coro_stream_invalid(req: EchoRequest) -> AsyncIterator[EchoReply]:
+        async def _inner() -> AsyncIterator[EchoReply]:
+            yield EchoReply(echoed=req.text)
+
+        return _inner()
+
+    mcp_reg = ToolRegistry()
+    grpc_reg = GrpcServiceRegistry()
+    try:
+        with pytest.raises(ValueError, match="must be an async generator function"):
+            Vertebra(
+                plugins=[
+                    CodegenPlugin(
+                        procedures=(valid_unary, coro_stream_invalid),
+                        mcp_registry=mcp_reg,
+                        grpc_registry=grpc_reg,
+                    )
+                ]
+            )
+        assert mcp_reg.list_tools() == []
+        assert grpc_reg.methods == {}
+    finally:
+        registry.clear()

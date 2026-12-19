@@ -46,6 +46,9 @@ class ZodGenerator(_BaseValidatorEmitter):
     def _reference(self, name: str, *, recursive: bool) -> str:
         return f"z.lazy(() => {name}Schema)" if recursive else f"{name}Schema"
 
+    def _emit_input_type_ref(self, name: str) -> str:
+        return f"z.input<typeof {name}Schema>"
+
     def _recursive_type_annotation(self, name: str, *, has_defaults: bool) -> str:
         if has_defaults:
             return f": z.ZodType<{name}, {name}Input>"

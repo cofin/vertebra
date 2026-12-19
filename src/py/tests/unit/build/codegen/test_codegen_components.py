@@ -1,7 +1,6 @@
 """Tests for visible parameter resolution, Django URLResolver collection, and component disambiguation."""
 
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Annotated
 
 import msgspec
@@ -115,14 +114,11 @@ def test_route_collector_collects_django_url_resolver_tree() -> None:
             _ = request
             return "created"
 
-    item_cb = SimpleNamespace(view_class=_ItemView, __name__="item_view")
-
     def item_view_fn(request: object, slug: str) -> str:
         _ = request
         return slug
 
     item_view_fn.view_class = _ItemView  # type: ignore[attr-defined]
-    _ = item_cb
 
     resolver = _FakeURLResolver(
         "",

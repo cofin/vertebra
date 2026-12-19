@@ -1079,3 +1079,24 @@ async def test_sqlspec_session_store_propagates_non_integrity_errors() -> None:
     with pytest.raises(RuntimeError, match="transient connection failure"):
         await store.save("alice", "s1", [AgentMessage(role="user", content="hi")])
     assert select_calls == 1
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"minimum": 0, "maximum": 10},
+        {"exclusiveMinimum": 0},
+        {"exclusiveMaximum": 10},
+        {},
+    ],
+)
+def test_validate_json_schema_rejects_non_finite_floats_without_type(
+    bad_value: float,
+    schema: dict[str, Any],
+) -> None:
+    """validate_json_schema rejects NaN and infinities even when schema omits 'type'."""
+    from vertebra.agent.workflow._schema import validate_json_schema
+
+    with pytest.raises(ValueError, match="finite"):
+        validate_json_schema(bad_value, schema)

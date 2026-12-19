@@ -8,7 +8,6 @@ from contextlib import aclosing
 from copy import deepcopy
 from hashlib import sha256
 from typing import Any, Literal
-from urllib.parse import urlsplit
 
 import msgspec
 
@@ -22,6 +21,7 @@ from vertebra.agent.providers._http import (
     DEFAULT_MAX_FRAME_BYTES,
     DEFAULT_MAX_HOPS,
     ProviderTransport,
+    normalized_origin,
     require_tool_call_id,
     stream_batches,
 )
@@ -72,8 +72,8 @@ class OpenAICompatibleProvider(BatchStreamMixin):
             raise ValueError("Unknown Chat Completions provider profile")
         config = _PROFILES[profile]
         endpoint = (base_url or config.base_url).rstrip("/")
-        default_origin = _normalized_origin(config.base_url)
-        endpoint_origin = _normalized_origin(endpoint)
+        default_origin = normalized_origin(config.base_url)
+        endpoint_origin = normalized_origin(endpoint)
         self.model = model
         self.provider_name = profile
         self.url = endpoint if endpoint.endswith("/chat/completions") else f"{endpoint}/chat/completions"
@@ -399,25 +399,10 @@ _REQUEST_FIELDS = {"model", "messages", "stream", "n", "tools", "functions", "fu
 _OPENROUTER_ROUTING_FIELDS = ("models", "plugins", "preset", "provider", "route", "service_tier", "session_id")
 
 
-def _normalized_origin(url: str) -> tuple[str, str, int | None] | None:
-    parsed = urlsplit(url)
-    scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
-    if not scheme or not host:
-        return None
-    port = parsed.port
-    if port is None:
-        if scheme == "https":
-            port = 443
-        elif scheme == "http":
-            port = 80
-    return (scheme, host, port)
-
-
 _HOSTED_ORIGINS: frozenset[tuple[str, str, int | None]] = frozenset(
     origin
     for name, profile in _PROFILES.items()
-    if name != "vllm" and (origin := _normalized_origin(profile.base_url)) is not None
+    if name != "vllm" and (origin := normalized_origin(profile.base_url)) is not None
 )
 
 

@@ -7,7 +7,6 @@ import secrets
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import aclosing
 from typing import Any, Literal, Required, TypedDict
-from urllib.parse import urlsplit
 
 from vertebra._vertebra import AsyncHttpClient
 from vertebra.agent.agents import AgentMessage
@@ -19,6 +18,7 @@ from vertebra.agent.providers._http import (
     DEFAULT_MAX_FRAME_BYTES,
     DEFAULT_MAX_HOPS,
     ProviderTransport,
+    normalized_origin,
     require_tool_call_id,
     stream_batches,
 )
@@ -54,21 +54,6 @@ _ANTHROPIC_SERVICE_TIERS: dict[str, str] = {
     "standard": "standard_only",
     "priority": "auto",
 }
-
-
-def _normalized_anthropic_origin(url: str) -> tuple[str, str, int | None] | None:
-    parsed = urlsplit(url)
-    scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
-    if not scheme or not host:
-        return None
-    port = parsed.port
-    if port is None:
-        if scheme == "https":
-            port = 443
-        elif scheme == "http":
-            port = 80
-    return (scheme, host, port)
 
 
 def _validate_anthropic_beta(tokens: object) -> tuple[str, ...]:
@@ -175,9 +160,7 @@ class AnthropicProvider(BatchStreamMixin):
         )
         self.model = model
         base_url = base_url.rstrip("/")
-        self._is_default_endpoint = _normalized_anthropic_origin(base_url) == _normalized_anthropic_origin(
-            _ANTHROPIC_BASE_URL
-        )
+        self._is_default_endpoint = normalized_origin(base_url) == normalized_origin(_ANTHROPIC_BASE_URL)
         self.api_key = (
             api_key if api_key is not None else (os.getenv("ANTHROPIC_API_KEY") if self._is_default_endpoint else None)
         )

@@ -459,3 +459,96 @@ for (const [label, sample] of invalidCases) {
         check=False,
     )
     assert bun_res.returncode == 0, f"bun failed:\n{bun_res.stdout}\n{bun_res.stderr}"
+
+
+@pytest.mark.skipif(
+    shutil.which("bun") is None or not _LOCAL_TSC.is_file() or not _LOCAL_VALIBOT.is_dir(),
+    reason="Requires bun, local tsc, and installed valibot package in src/ts/vertebra-client/node_modules",
+)
+def test_valibot_1_recursive_parent_referencing_non_recursive_child_with_defaults_compiles(tmp_path: Path) -> None:
+    """Recursive Valibot 1 schema referencing a non-recursive child with defaults passes tsc --strict and parses."""
+    schema: dict[str, object] = {
+        "title": "RecursiveParent",
+        "type": "object",
+        "required": ["name", "leaf"],
+        "$defs": {
+            "ChildConfig": {
+                "type": "object",
+                "required": ["label"],
+                "properties": {
+                    "label": {"type": "string"},
+                    "active": {"type": "boolean", "default": False},
+                    "retries": {"type": "integer", "default": 2},
+                },
+            },
+        },
+        "properties": {
+            "name": {"type": "string"},
+            "leaf": {"$ref": "#/$defs/ChildConfig"},
+            "next": {"$ref": "#"},
+        },
+    }
+    generated = ValibotGenerator().emit_schema("RecursiveParent", schema)
+    assert "v.GenericSchema<RecursiveParentInput, RecursiveParent>" in generated
+    assert "leaf: v.InferInput<typeof ChildConfigSchema>;" in generated
+    assert "leaf: ChildConfig;" in generated
+
+    (tmp_path / "schemas.valibot.ts").write_text(generated, encoding="utf-8")
+    (tmp_path / "node_modules").symlink_to(_CLIENT_NODE_MODULES, target_is_directory=True)
+
+    consumer_ts = """\
+import * as v from 'valibot';
+import {
+  RecursiveParentSchema,
+  type RecursiveParent,
+  type RecursiveParentInput,
+} from './schemas.valibot.ts';
+
+const input: RecursiveParentInput = {
+  name: 'root',
+  leaf: { label: 'primary' },
+  next: {
+    name: 'child',
+    leaf: { label: 'secondary', retries: 5 },
+  },
+};
+const parsed: RecursiveParent = v.parse(RecursiveParentSchema, input);
+if (parsed.leaf.active !== false || parsed.leaf.retries !== 2) {
+  throw new Error('Expected child defaults on root');
+}
+if (!parsed.next || parsed.next.leaf.active !== false || parsed.next.leaf.retries !== 5) {
+  throw new Error('Expected child defaults on recursive descendant');
+}
+"""
+    (tmp_path / "verify.ts").write_text(consumer_ts, encoding="utf-8")
+    tsconfig = {
+        "compilerOptions": {
+            "target": "ES2022",
+            "module": "ESNext",
+            "moduleResolution": "Bundler",
+            "strict": True,
+            "noEmit": True,
+            "allowImportingTsExtensions": True,
+            "skipLibCheck": True,
+        },
+        "include": ["schemas.valibot.ts", "verify.ts"],
+    }
+    (tmp_path / "tsconfig.json").write_text(encode_json(tsconfig), encoding="utf-8")
+
+    tsc_res = subprocess.run(
+        [str(_LOCAL_TSC), "--project", str(tmp_path / "tsconfig.json")],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tsc_res.returncode == 0, f"tsc failed:\n{tsc_res.stdout}\n{tsc_res.stderr}"
+
+    bun_res = subprocess.run(
+        ["bun", "run", str(tmp_path / "verify.ts")],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bun_res.returncode == 0, f"bun failed:\n{bun_res.stdout}\n{bun_res.stderr}"

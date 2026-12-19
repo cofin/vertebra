@@ -35,6 +35,7 @@ from vertebra.framework.routing.router import Route, WebSocketRouteOptions, is_s
 from vertebra.framework.routing.websocket import WebSocket
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
+from vertebra.utils.module_loader import import_optional
 from vertebra.utils.text import slugify
 
 __all__ = (
@@ -846,8 +847,10 @@ def _resolve_django_patterns(app: Any) -> Sequence[Any]:
         return tuple(app.url_patterns)
     if hasattr(app, "urlpatterns"):
         return tuple(app.urlpatterns)
+    django_urls = import_optional("django.urls")
+    if django_urls is None:
+        return ()
     try:
-        django_urls = __import__("django.urls", fromlist=["get_resolver"])
         resolver = django_urls.get_resolver()
         return tuple(getattr(resolver, "url_patterns", ()))
     except (ImportError, AttributeError, RuntimeError):

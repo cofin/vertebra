@@ -314,6 +314,10 @@ def _validate_value_node(
             msg = f"Value at {path} expected JSON type {raw_type!r}, got {type(value).__name__}"
             raise ValueError(msg)
 
+    if isinstance(value, float) and not math.isfinite(value):
+        msg = f"Value at {path} must be a finite JSON number"
+        raise ValueError(msg)
+
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if "minimum" in schema and value < schema["minimum"]:
             msg = f"Value at {path} is less than minimum {schema['minimum']}"

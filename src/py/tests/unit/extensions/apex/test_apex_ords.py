@@ -427,3 +427,171 @@ async def test_ords_client_ownership_shared_lazy_transport_and_idempotent_aclose
     await synth.aclose()
     assert await dv_child.get_document(10) == {"external": True}
     assert len(external_stub.calls) == 1
+
+
+async def test_ords_body_methods_route_declared_query_params_to_query_string() -> None:
+    """POST/PUT/PATCH endpoints route declared OpenAPI query params into the query string and remaining args to body."""
+    transport = _CapturingTransport()
+    gen = ApexOpenAPIGenerator("https://ords.example.com/ords/hr")
+    discovered = gen.load_ords_openapi(
+        "hr",
+        {
+            "paths": {
+                "/orders/{id}": {
+                    "parameters": [
+                        {"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}},
+                    ],
+                    "post": {
+                        "operationId": "create_order_with_query",
+                        "parameters": [
+                            {"name": "dry_run", "in": "query", "required": False, "schema": {"type": "string"}},
+                            {"name": "region", "in": "query", "required": True, "schema": {"type": "string"}},
+                        ],
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "title": {"type": "string"},
+                                            "amount": {"type": "integer"},
+                                        },
+                                        "required": ["title"],
+                                    }
+                                }
+                            }
+                        },
+                    },
+                    "patch": {
+                        "operationId": "patch_order_with_query",
+                        "parameters": [
+                            {"name": "force", "in": "query", "schema": {"type": "string"}},
+                        ],
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {"status": {"type": "string"}},
+                                    }
+                                }
+                            }
+                        },
+                    },
+                }
+            }
+        },
+    )
+    by_id = {spec.operation_id: spec for spec in discovered}
+    assert by_id["create_order_with_query"].query_params == ("dry_run", "region")
+    assert by_id["patch_order_with_query"].query_params == ("force",)
+
+    synth = ORDSMCPSynthesizer(gen, transport=transport)
+    tools = {t.name: t for t in synth.build_tools()}
+
+    await tools["create_order_with_query"].invoke(
+        {"id": 42, "dry_run": "true", "region": "us-west", "title": "Widget", "amount": 5}
+    )
+    method, url, _, body = transport.calls[-1]
+    assert method == "POST"
+    assert url == "https://ords.example.com/ords/hr/orders/42?dry_run=true&region=us-west"
+    assert body is not None
+    assert decode_json(body) == {"title": "Widget", "amount": 5}
+
+    await tools["patch_order_with_query"].invoke({"id": 42, "force": "1", "status": "CLOSED"})
+    method, url, _, body = transport.calls[-1]
+    assert method == "PATCH"
+    assert url == "https://ords.example.com/ords/hr/orders/42?force=1"
+    assert body is not None
+    assert decode_json(body) == {"status": "CLOSED"}
+
+
+async def test_ords_openapi_ignores_cyclic_response_schemas_and_resolves_path_item_ref() -> None:
+    """load_ords_openapi skips cyclic response schemas under responses while supporting path-item $ref."""
+    doc: dict[str, Any] = {
+        "components": {
+            "schemas": {
+                "TreeResp": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "children": {
+                            "type": "array",
+                            "items": {"$ref": "#/components/schemas/TreeResp"},
+                        },
+                    },
+                },
+                "CreateTreeReq": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}},
+                    "required": ["name"],
+                },
+            },
+            "pathItems": {
+                "TreePath": {
+                    "parameters": [
+                        {"name": "root_id", "in": "path", "required": True, "schema": {"type": "string"}},
+                    ],
+                    "post": {
+                        "operationId": "create_tree_ref",
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/CreateTreeReq"},
+                                }
+                            }
+                        },
+                        "responses": {
+                            "200": {
+                                "description": "Recursive tree response",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {"$ref": "#/components/schemas/TreeResp"},
+                                    }
+                                },
+                            }
+                        },
+                    },
+                }
+            },
+        },
+        "paths": {
+            "/trees/{id}": {
+                "get": {
+                    "operationId": "get_tree",
+                    "parameters": [
+                        {"name": "id", "in": "path", "required": True, "schema": {"type": "string"}},
+                        {"name": "depth", "in": "query", "schema": {"type": "integer"}},
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Recursive tree response",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/TreeResp"},
+                                }
+                            },
+                        }
+                    },
+                }
+            },
+            "/tree-refs/{root_id}": {
+                "$ref": "#/components/pathItems/TreePath",
+            },
+        },
+    }
+    snapshot = copy.deepcopy(doc)
+    transport = _CapturingTransport()
+    gen = ApexOpenAPIGenerator("https://ords.example.com/ords/hr")
+    discovered = gen.load_ords_openapi("hr", doc)
+    assert doc == snapshot
+    assert {spec.operation_id for spec in discovered} == {"get_tree", "create_tree_ref"}
+
+    synth = ORDSMCPSynthesizer(gen, transport=transport)
+    tools = {t.name: t for t in synth.build_tools()}
+    await tools["create_tree_ref"].invoke({"root_id": "r1", "name": "Oak"})
+    method, url, _, body = transport.calls[-1]
+    assert method == "POST"
+    assert url == "https://ords.example.com/ords/hr/tree-refs/r1"
+    assert body is not None
+    assert decode_json(body) == {"name": "Oak"}

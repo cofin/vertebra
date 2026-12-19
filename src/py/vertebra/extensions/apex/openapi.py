@@ -229,6 +229,34 @@ def _resolve_node(
     return {key: _resolve_node(val, doc, seen=seen, depth=depth) for key, val in node.items()}
 
 
+def _resolve_top_level_ref(node: Any, doc: dict[str, Any]) -> Any:
+    current = node
+    seen: set[str] = set()
+    depth = 0
+    while isinstance(current, dict) and "$ref" in current:
+        ref = current["$ref"]
+        if not isinstance(ref, str):
+            msg = f"$ref must be a string, got {type(ref).__name__}"
+            raise ValueError(msg)
+        if ref in seen:
+            msg = f"Cyclic $ref detected: {ref!r}"
+            raise ValueError(msg)
+        if depth >= _MAX_REF_DEPTH:
+            msg = f"$ref nesting depth exceeds {_MAX_REF_DEPTH}: {ref!r}"
+            raise ValueError(msg)
+        seen.add(ref)
+        depth += 1
+        target = _resolve_json_pointer(doc, ref)
+        if len(current) == 1:
+            current = target
+            continue
+        if not isinstance(target, dict):
+            msg = f"$ref {ref!r} with sibling keywords must resolve to an object"
+            raise ValueError(msg)
+        current = {**target, **{key: val for key, val in current.items() if key != "$ref"}}
+    return current
+
+
 class ORDSTransportProtocol(Protocol):
     """Protocol for sending HTTP requests to an Oracle REST Data Services (ORDS) endpoint."""
 
@@ -253,6 +281,7 @@ class ORDSEndpointSpec(msgspec.Struct, frozen=True, kw_only=True):
     description: str = ""
     parameters: dict[str, Any] = msgspec.field(default_factory=dict)
     input_schema: dict[str, Any] = msgspec.field(default_factory=dict)
+    query_params: tuple[str, ...] = ()
 
 
 class DualityViewSpec(msgspec.Struct, frozen=True, kw_only=True):
@@ -425,6 +454,7 @@ class ORDSMCPSynthesizer:
         for ep in self.generator.endpoints:
             ep_method = ep.method.upper()
             openapi_param_names = set(_extract_path_param_names(ep.uri_template))
+            openapi_param_names.update(ep.query_params)
             raw_props = ep.input_schema.get("properties")
             if isinstance(raw_props, dict):
                 openapi_param_names.update(raw_props.keys())
@@ -433,6 +463,7 @@ class ORDSMCPSynthesizer:
                 endpoint: ORDSEndpointSpec,
                 method: str,
                 declared_names: frozenset[str],
+                declared_query_params: frozenset[str],
             ) -> Callable[..., Any]:
                 async def _endpoint_fn(
                     *,
@@ -454,7 +485,9 @@ class ORDSMCPSynthesizer:
                     for k, v in kwargs.items():
                         if k in used_path_params:
                             continue
-                        if method in _BODY_METHODS:
+                        if k in declared_query_params:
+                            query_params[k] = v
+                        elif method in _BODY_METHODS:
                             body_data[k] = v
                         else:
                             query_params[k] = v
@@ -479,7 +512,7 @@ class ORDSMCPSynthesizer:
                 Tool(
                     name=ep.operation_id,
                     description=ep.description or f"{ep_method} {ep.uri_template}",
-                    fn=_create_endpoint_fn(ep, ep_method, frozenset(openapi_param_names)),
+                    fn=_create_endpoint_fn(ep, ep_method, frozenset(openapi_param_names), frozenset(ep.query_params)),
                     input_schema=ep.input_schema or ep.parameters or {"type": "object", "properties": {}},
                     requires_confirmation=ep_method not in _READ_ONLY_METHODS,
                 )
@@ -624,7 +657,7 @@ class ApexOpenAPIGenerator:
             return discovered
 
         for path_template, raw_operations in paths.items():
-            operations = _resolve_node(raw_operations, openapi_doc)
+            operations = _resolve_top_level_ref(raw_operations, openapi_doc)
             if not isinstance(operations, dict):
                 continue
             raw_path_params = operations.get("parameters", [])
@@ -635,16 +668,17 @@ class ApexOpenAPIGenerator:
             for method_name, raw_op_data in operations.items():
                 if method_name == "parameters" or method_name.lower() not in _HTTP_OPERATION_KEYS:
                     continue
-                if not isinstance(raw_op_data, dict):
+                op_data = _resolve_top_level_ref(raw_op_data, openapi_doc)
+                if not isinstance(op_data, dict):
                     continue
                 op_id = str(
-                    raw_op_data.get(
+                    op_data.get(
                         "operationId",
                         f"{module_name}_{method_name.lower()}_{path_template.strip('/').replace('/', '_')}",
                     )
                 )
 
-                raw_op_params = raw_op_data.get("parameters", [])
+                raw_op_params = op_data.get("parameters", [])
                 if not isinstance(raw_op_params, list):
                     msg = f"Operation parameters for {op_id!r} must be a list"
                     raise ValueError(msg)
@@ -662,6 +696,7 @@ class ApexOpenAPIGenerator:
                 props: dict[str, Any] = {}
                 required_fields: list[str] = []
                 required_set: set[str] = set()
+                query_param_names: list[str] = []
 
                 for (p_in, p_name), param_obj in merged_params.items():
                     if p_name in props:
@@ -672,6 +707,8 @@ class ApexOpenAPIGenerator:
                         msg = f"Parameter schema for {p_name!r} in {op_id!r} must be an object"
                         raise ValueError(msg)
                     props[p_name] = param_schema
+                    if p_in == "query":
+                        query_param_names.append(p_name)
                     if (param_obj.get("required") or p_in == "path") and p_name not in required_set:
                         required_set.add(p_name)
                         required_fields.append(p_name)
@@ -684,8 +721,8 @@ class ApexOpenAPIGenerator:
                         required_fields.append(template_param)
 
                 resolved_req_body: dict[str, Any] = {}
-                if "requestBody" in raw_op_data and raw_op_data["requestBody"] is not None:
-                    rb = _resolve_node(raw_op_data["requestBody"], openapi_doc)
+                if "requestBody" in op_data and op_data["requestBody"] is not None:
+                    rb = _resolve_node(op_data["requestBody"], openapi_doc)
                     if not isinstance(rb, dict):
                         msg = f"requestBody for {op_id!r} must resolve to an object"
                         raise ValueError(msg)
@@ -727,9 +764,10 @@ class ApexOpenAPIGenerator:
                     uri_template=path_template,
                     method=method_name.upper(),
                     operation_id=op_id,
-                    description=str(raw_op_data.get("summary") or raw_op_data.get("description") or ""),
+                    description=str(op_data.get("summary") or op_data.get("description") or ""),
                     parameters=resolved_req_body,
                     input_schema=input_schema,
+                    query_params=tuple(query_param_names),
                 )
                 discovered.append(spec)
 

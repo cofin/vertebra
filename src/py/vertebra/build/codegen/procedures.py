@@ -4,7 +4,6 @@ import enum
 import functools
 import hashlib
 import inspect
-import json
 import threading
 import typing
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Coroutine, Mapping
@@ -61,7 +60,7 @@ from vertebra.build.codegen.markers import (
     URLEncodedBody,
 )
 from vertebra.build.codegen.typescript import TypeScriptGenerator
-from vertebra.utils.serializers import encode_json
+from vertebra.utils.serializers import encode_json, encode_json_sorted
 
 __all__ = (
     "Body",
@@ -184,8 +183,7 @@ class ProcedureRegistry:
         """Compute a deterministic 16-char SHA-256 fingerprint over sorted canonical JSON of registered contracts."""
         with self._lock:
             payload = [_canonical_procedure_dict(self._procedures[name]) for name in sorted(self._procedures)]
-            canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-            return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+            return hashlib.sha256(encode_json_sorted(payload)).hexdigest()[:16]
 
     def clear(self) -> None:
         """Clear all registered procedures."""
@@ -462,7 +460,7 @@ def _canonical_value(value: Any) -> Any:
         return {str(k): _canonical_value(value[k]) for k in sorted(value, key=str)}
     if isinstance(value, (set, frozenset)):
         items = [_canonical_value(v) for v in value]
-        return sorted(items, key=lambda x: json.dumps(x, sort_keys=True, separators=(",", ":")))
+        return sorted(items, key=encode_json_sorted)
     if isinstance(value, (list, tuple)):
         return [_canonical_value(v) for v in value]
     return repr(value)
@@ -494,7 +492,7 @@ def _canonical_type_node(node: TypeNode, seen: frozenset[str] = frozenset()) -> 
         }
     if isinstance(node, UnionType):
         variants = [_canonical_type_node(v, seen) for v in node.variants]
-        variants.sort(key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":")))
+        variants.sort(key=encode_json_sorted)
         return {"kind": "union", "variants": variants}
     if isinstance(node, NamedTypeRef):
         return {"kind": "ref", "name": node.name, "origin": node.origin}

@@ -1433,7 +1433,7 @@ def test_typescript_visible_params_method_aware_to_route_catchalls_and_repeated_
     node_modules = repo_root / "src" / "ts" / "vertebra-client" / "node_modules"
     local_tsc = node_modules / ".bin" / "tsc"
     if shutil.which("bun") is None or not local_tsc.is_file():
-        return
+        pytest.skip("Requires bun and local tsc in src/ts/vertebra-client/node_modules")
 
     (tmp_path / "routes.ts").write_text(routes_ts, encoding="utf-8")
     (tmp_path / "types.d.ts").write_text(types_dts, encoding="utf-8")

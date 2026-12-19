@@ -1,6 +1,5 @@
 """Codegen extension plugin for Vertebra and Litestar applications."""
 
-import asyncio
 import inspect
 import types
 import typing
@@ -44,6 +43,7 @@ from vertebra.build.config import (
 )
 from vertebra.extensions.grpc.registry import grpc_method
 from vertebra.framework.plugins import InitPlugin
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.serializers import format_json
 
 if TYPE_CHECKING:
@@ -619,7 +619,7 @@ def _adapt_procedure_for_grpc(info: ProcedureInfo) -> Callable[..., Any]:
         if not (isinstance(item_type, type) and is_struct_type(item_type)):
             msg = f"gRPC streaming procedure {info.name!r} must yield a msgspec.Struct type"
             raise ValueError(msg)
-        if not is_async_gen and not inspect.iscoroutinefunction(fn):
+        if not is_async_gen:
             msg = f"gRPC streaming procedure {info.name!r} must be an async generator function"
             raise ValueError(msg)
 
@@ -656,7 +656,7 @@ def _adapt_procedure_for_grpc(info: ProcedureInfo) -> Callable[..., Any]:
         return _async_unary_adapter
 
     async def _sync_unary_adapter(request: Any) -> Any:
-        return await asyncio.to_thread(fn, request)
+        return await run_sync(fn, request)
 
     _sync_unary_adapter.__name__ = fn.__name__
     _sync_unary_adapter.__qualname__ = fn.__qualname__
