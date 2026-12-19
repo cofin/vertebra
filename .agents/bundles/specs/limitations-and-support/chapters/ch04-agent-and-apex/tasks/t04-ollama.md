@@ -6,7 +6,7 @@ title: "Correlate named Ollama results"
 description: "Correlate named Ollama results and verify the public behavior offline."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t02"]
@@ -27,7 +27,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 20626e04
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/agent/providers/ollama.py::OllamaProvider"

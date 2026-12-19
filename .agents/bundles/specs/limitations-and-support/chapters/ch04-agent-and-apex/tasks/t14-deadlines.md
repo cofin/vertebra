@@ -6,7 +6,7 @@ title: "Apply step deadlines and sanitize workflow failures"
 description: "Apply step deadlines and sanitize workflow failures and verify the public behavior offline."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t13"]
@@ -28,7 +28,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 20626e04
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/agent/workflow/plan.py::WorkflowPlanStep"
