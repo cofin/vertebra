@@ -5,7 +5,7 @@ chapter_id: ch01-cli-and-packaging
 title: "Remove rich/pyyaml, decouple worker boot, and fix vertebra-server packaging"
 description: "Replace rich/rich-click with zero-dep ANSI helpers, make pyyaml optional, move worker helpers out of cli/, and make vertebra-server the headline install."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
@@ -57,14 +57,14 @@ Regenerate `docs/reference/cli.md` and update install guides in `t08`.
 
 ## 5. Implementation Plan
 
-- [ ] [t01 Build zero-dep ANSI console, aligned table helper, and banner](tasks/t01-ansi-theme.md)
-- [ ] [t02 Move logging to telemetry.logging_setup and drop RichHandler](tasks/t02-telemetry-logging.md)
-- [ ] [t03 Decouple worker/supervisor from cli and delete frozen Rich TUI](tasks/t03-supervisor-and-tui.md)
-- [ ] [t04 Convert testing fixtures to lazy pyyaml](tasks/t04-lazy-yaml.md)
-- [ ] [t05 Remove rich and rich-click from benchmark tools](tasks/t05-bench-tools.md)
-- [ ] [t06 Delete cli/config.py, migrate CLI table callers, vtb init, and root __getattr__ hint](tasks/t06-cli-cleanup.md)
-- [ ] [t07 Update packaging manifests, mirrored vertebra-server extras, and wheel verifiers](tasks/t07-packaging-and-deps.md)
-- [ ] [t08 Regenerate CLI reference and update install docs](tasks/t08-docs-and-cli-ref.md)
+- [x] [495990ae] [t01 Build zero-dep ANSI console, aligned table helper, and banner](tasks/t01-ansi-theme.md)
+- [x] [495990ae] [t02 Move logging to telemetry.logging_setup and drop RichHandler](tasks/t02-telemetry-logging.md)
+- [x] [495990ae] [t03 Decouple worker/supervisor from cli and delete frozen Rich TUI](tasks/t03-supervisor-and-tui.md)
+- [x] [495990ae] [t04 Convert testing fixtures to lazy pyyaml](tasks/t04-lazy-yaml.md)
+- [x] [495990ae] [t05 Remove rich and rich-click from benchmark tools](tasks/t05-bench-tools.md)
+- [x] [495990ae] [t06 Delete cli/config.py, migrate CLI table callers, vtb init, and root __getattr__ hint](tasks/t06-cli-cleanup.md)
+- [x] [495990ae] [t07 Update packaging manifests, mirrored vertebra-server extras, and wheel verifiers](tasks/t07-packaging-and-deps.md)
+- [x] [495990ae] [t08 Regenerate CLI reference and update install docs](tasks/t08-docs-and-cli-ref.md)
 
 ## 6. Current State & Remaining Plan Snapshot
 

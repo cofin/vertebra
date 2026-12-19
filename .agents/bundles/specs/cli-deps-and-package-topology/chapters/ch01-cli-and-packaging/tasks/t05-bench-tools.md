@@ -5,7 +5,7 @@ chapter_id: ch01-cli-and-packaging
 title: "Remove rich and rich-click from benchmark tools"
 description: "Migrate tools/benchmarks/{cli,reports}.py to plain Click and aligned text tables."
 status: stable
-state: pending
+state: completed
 priority: 1
 depends_on: []
 worksheet_format: compact
@@ -13,7 +13,7 @@ verification_strategy: regression_tdd
 plan_revision: 1
 plan_commit: "c6dca30"
 state_revision: 1
-commit: null
+commit: 495990ae
 claimed_by: null
 claimed_at: null
 estimated_loc: 120

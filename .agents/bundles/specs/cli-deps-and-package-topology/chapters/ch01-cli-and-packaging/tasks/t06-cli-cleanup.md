@@ -5,7 +5,7 @@ chapter_id: ch01-cli-and-packaging
 title: "Delete cli/config.py, migrate CLI table callers, vtb init, and root __getattr__ hint"
 description: "Delete cli/config.py, migrate doctor/convert/ai/inspect to aligned tables, scaffold vertebra-server in vtb init, and add actionable install hint in src/py/vertebra/__init__.py."
 status: stable
-state: pending
+state: completed
 priority: 1
 depends_on: ["t01", "t02", "t03"]
 worksheet_format: compact
@@ -13,7 +13,7 @@ verification_strategy: regression_tdd
 plan_revision: 1
 plan_commit: "c6dca30"
 state_revision: 1
-commit: null
+commit: 495990ae
 claimed_by: null
 claimed_at: null
 estimated_loc: 180

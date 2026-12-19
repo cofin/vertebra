@@ -5,7 +5,7 @@ chapter_id: ch01-cli-and-packaging
 title: "Regenerate CLI reference and update install docs"
 description: "Remove Rich-tag stripping from generate_cli_docs.py, regenerate docs/reference/cli.md, and update README/docs to headline vertebra-server."
 status: stable
-state: pending
+state: completed
 priority: 1
 depends_on: ["t07"]
 worksheet_format: compact
@@ -13,7 +13,7 @@ verification_strategy: regression_tdd
 plan_revision: 1
 plan_commit: "c6dca30"
 state_revision: 1
-commit: null
+commit: 495990ae
 claimed_by: null
 claimed_at: null
 estimated_loc: 150

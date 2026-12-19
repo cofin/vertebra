@@ -5,7 +5,7 @@ chapter_id: ch01-cli-and-packaging
 title: "Update packaging manifests, mirrored vertebra-server extras, and wheel verifiers"
 description: "Drop rich/rich-click/pyyaml from vertebra-server and dev/doc groups, move vtb console script and click>=8.1 onto vertebra-server, mirror the 16 non-server companion extras onto vertebra-server, and update wheel verifiers."
 status: stable
-state: pending
+state: completed
 priority: 1
 depends_on: ["t04", "t05", "t06"]
 worksheet_format: compact
@@ -13,7 +13,7 @@ verification_strategy: regression_tdd
 plan_revision: 1
 plan_commit: "c6dca30"
 state_revision: 1
-commit: null
+commit: 495990ae
 claimed_by: null
 claimed_at: null
 estimated_loc: 210

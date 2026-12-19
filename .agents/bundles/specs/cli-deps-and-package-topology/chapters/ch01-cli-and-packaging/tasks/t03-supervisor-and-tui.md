@@ -5,7 +5,7 @@ chapter_id: ch01-cli-and-packaging
 title: "Decouple worker/supervisor from cli and delete frozen Rich TUI"
 description: "Move worker integration into vertebra.supervisor.integration, delete broken cli/tui.py, stop wrapping plain mounts in Vertebra(), and fix cli/workers.py exit 78."
 status: stable
-state: pending
+state: completed
 priority: 1
 depends_on: []
 worksheet_format: compact
@@ -13,7 +13,7 @@ verification_strategy: regression_tdd
 plan_revision: 1
 plan_commit: "c6dca30"
 state_revision: 1
-commit: null
+commit: 495990ae
 claimed_by: null
 claimed_at: null
 estimated_loc: 230
