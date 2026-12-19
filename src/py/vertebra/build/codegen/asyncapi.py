@@ -4,28 +4,20 @@ import copy
 import inspect
 import re
 import typing
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping, Sequence
 from typing import Any
+from urllib.parse import unquote
 
+from vertebra.build.codegen._emitter import allocate_safe_ts_identifier
 from vertebra.build.codegen._extractor import TypeExtractor
 from vertebra.build.codegen._ir import (
     AnnotatedType,
-    ArrayType,
-    GenericType,
-    LiteralType,
-    NamedTypeRef,
-    ObjectType,
-    PrimitiveType,
-    RawType,
     StreamType,
-    TupleType,
     TypeNode,
-    UnionType,
     UnknownType,
 )
-from vertebra.build.codegen.metadata import ChannelKeyAllocator, RouteMetadata
+from vertebra.build.codegen.metadata import ChannelKeyAllocator, RouteMetadata, visible_parameters
 from vertebra.build.codegen.openapi import OpenAPIGenerator
-from vertebra.build.codegen.typescript import _extract_route_path_params
 from vertebra.utils.serializers import encode_json, format_json
 from vertebra.utils.text import slugify
 
@@ -75,14 +67,7 @@ class AsyncAPIGenerator:
             operations = {}
             doc["operations"] = operations
 
-        covered_addresses: set[str] = set()
-        for ch_val in channels.values():
-            if isinstance(ch_val, Mapping):
-                addr = ch_val.get("address")
-                if isinstance(addr, str) and addr:
-                    covered_addresses.add(_normalize_address_template(addr))
-
-        schema_gen = OpenAPIGenerator()
+        realtime_candidates: list[tuple[RouteMetadata, bool, TypeNode | None]] = []
         for route in routes:
             if not route.include_in_schema:
                 continue
@@ -90,48 +75,143 @@ class AsyncAPIGenerator:
             sse_item = _extract_sse_stream_item(route) if not is_ws else None
             if not is_ws and sse_item is None:
                 continue
+            realtime_candidates.append((route, is_ws, sse_item))
 
+        schema_gen = OpenAPIGenerator()
+        normalized_routes = schema_gen._collect_route_objects([r for r, _, _ in realtime_candidates])
+        normalized_candidates: list[tuple[RouteMetadata, bool, TypeNode | None]] = []
+        for idx, route in enumerate(normalized_routes):
+            _, is_ws, raw_sse_item = realtime_candidates[idx]
+            sse_item = _extract_sse_stream_item(route) if not is_ws else None
+            if sse_item is None:
+                sse_item = raw_sse_item
+            if sse_item is not None:
+                schema_gen._collect_objects(sse_item)
+            normalized_candidates.append((route, is_ws, sse_item))
+
+        if schema_gen.declared:
+            components_raw = doc.get("components")
+            if not isinstance(components_raw, dict):
+                components_raw = {}
+                doc["components"] = components_raw
+            schemas_raw = components_raw.get("schemas")
+            if not isinstance(schemas_raw, dict):
+                schemas_raw = {}
+                components_raw["schemas"] = schemas_raw
+            for schema_name in sorted(schema_gen.declared):
+                rendered = schema_gen._type_to_schema(schema_gen.declared[schema_name], in_component=True)
+                existing_schema = schemas_raw.get(schema_name)
+                if existing_schema is not None and existing_schema != rendered:
+                    msg = f"Incompatible duplicate AsyncAPI component schema {schema_name!r}"
+                    raise ValueError(msg)
+                schemas_raw[schema_name] = rendered
+
+        channel_by_identity, covered_ops = _index_existing_asyncapi(doc)
+
+        for route, is_ws, sse_item in normalized_candidates:
             normalized_addr = _normalize_address_template(route.path)
-            if normalized_addr in covered_addresses:
-                continue
-            covered_addresses.add(normalized_addr)
+            protocol = "ws" if is_ws else "http"
+            method = "WEBSOCKET" if is_ws else route.method.upper()
+            identity = (normalized_addr, method, protocol)
 
-            ch_key = route.channel_key or route.operation_id
-            while ch_key in channels:
-                ch_key = f"{ch_key}_route"
-
-            parameters = _build_route_parameters(route)
+            parameters = _build_route_parameters(route, schema_gen)
             if is_ws:
-                messages = _build_ws_messages(route, schema_gen)
+                messages, actions = _build_ws_messages_and_actions(route, schema_gen)
                 bindings: dict[str, Any] = {"ws": {}}
-                actions: tuple[str, ...] = ("receive", "send")
             else:
-                payload_schema = _type_node_to_inline_json_schema(sse_item, schema_gen) if sse_item is not None else {}
-                messages = {"send": {"payload": payload_schema or {"type": "object"}}}
-                bindings = {"http": {}}
+                payload_schema = (
+                    schema_gen._type_to_schema(sse_item)
+                    if sse_item is not None and not isinstance(sse_item, UnknownType)
+                    else {"type": "object"}
+                )
+                messages = {"send": {"payload": payload_schema}}
+                bindings = {"http": {}} if method == "GET" else {"http": {"method": method}}
                 actions = ("send",)
 
-            ch_entry: dict[str, Any] = {
-                "address": normalized_addr,
-                "description": "",
-                "bindings": bindings,
-                "messages": messages,
-            }
-            if parameters:
-                ch_entry["parameters"] = parameters
-            channels[ch_key] = ch_entry
+            new_actions: list[str] = []
+            for action in actions:
+                op_identity = (normalized_addr, method, protocol, action)
+                msg_key = action if action in messages else next(iter(messages), "default")
+                discovered_payload = messages[msg_key].get("payload") if msg_key in messages else None
+                if op_identity in covered_ops:
+                    existing_payload = covered_ops[op_identity][1]
+                    if not _payloads_compatible(existing_payload, discovered_payload, doc):
+                        msg = (
+                            f"Incompatible duplicate AsyncAPI operation for {method} {normalized_addr!r} "
+                            f"({protocol}, {action})"
+                        )
+                        raise ValueError(msg)
+                    continue
+                new_actions.append(action)
+
+            if not new_actions:
+                continue
+
+            existing_ch_key = channel_by_identity.get(identity)
+            if existing_ch_key is not None:
+                ch_key = existing_ch_key
+                ch_entry = channels[ch_key]
+                ch_msgs = ch_entry.setdefault("messages", {})
+                for action in new_actions:
+                    msg_key = action if action in messages else next(iter(messages), "default")
+                    if msg_key in ch_msgs and ch_msgs[msg_key] != messages[msg_key]:
+                        msg = (
+                            f"Incompatible duplicate AsyncAPI message {msg_key!r} on channel {ch_key!r} "
+                            f"for {method} {normalized_addr!r}"
+                        )
+                        raise ValueError(msg)
+                    ch_msgs[msg_key] = messages[msg_key]
+                if parameters:
+                    existing_params = ch_entry.setdefault("parameters", {})
+                    for param_name, param_spec in parameters.items():
+                        existing_params.setdefault(param_name, param_spec)
+            else:
+                base_key = route.channel_key or route.operation_id
+                ch_key = base_key
+                if ch_key in channels:
+                    method_suffix = f"{base_key}_{method.lower()}"
+                    if method_suffix not in channels:
+                        ch_key = method_suffix
+                    else:
+                        suffix = 2
+                        while f"{base_key}_{suffix}" in channels:
+                            suffix += 1
+                        ch_key = f"{base_key}_{suffix}"
+
+                ch_entry = {
+                    "address": normalized_addr,
+                    "description": "",
+                    "bindings": bindings,
+                    "messages": {
+                        (action if action in messages else next(iter(messages), "default")): messages[
+                            action if action in messages else next(iter(messages), "default")
+                        ]
+                        for action in new_actions
+                    },
+                }
+                if parameters:
+                    ch_entry["parameters"] = parameters
+                channels[ch_key] = ch_entry
+                channel_by_identity[identity] = ch_key
 
             escaped_ch = _escape_json_pointer_token(ch_key)
-            for action in actions:
+            for action in new_actions:
                 op_name = f"{action}_{ch_key}"
-                while op_name in operations:
-                    op_name = f"{op_name}_auto"
+                if op_name in operations:
+                    suffix = 2
+                    while f"{op_name}_{suffix}" in operations:
+                        suffix += 1
+                    op_name = f"{op_name}_{suffix}"
                 msg_key = action if action in messages else next(iter(messages), "default")
                 operations[op_name] = {
                     "action": action,
                     "channel": {"$ref": f"#/channels/{escaped_ch}"},
-                    "messages": [{"$ref": f"#/channels/{escaped_ch}/messages/{msg_key}"}],
+                    "messages": [{"$ref": f"#/channels/{escaped_ch}/messages/{_escape_json_pointer_token(msg_key)}"}],
                 }
+                covered_ops[(normalized_addr, method, protocol, action)] = (
+                    ch_key,
+                    messages[msg_key].get("payload") if msg_key in messages else None,
+                )
 
         return normalize_asyncapi_document(doc)
 
@@ -237,15 +317,29 @@ def render_channels_ts(asyncapi_schema: Mapping[str, Any]) -> str:
     channels_map: Mapping[str, Any] = raw_channels if isinstance(raw_channels, Mapping) else {}
     raw_operations = normalized.get("operations")
     operations_map: Mapping[str, Any] = raw_operations if isinstance(raw_operations, Mapping) else {}
-    components = normalized.get("components")
-    components_map: Mapping[str, Any] = components if isinstance(components, Mapping) else {}
 
     sorted_names = sorted(channels_map.keys())
+    ts_ctx = _AsyncAPITsContext(normalized)
+    resolved_messages: dict[str, tuple[str, str]] = {}
+    for ch_name in sorted_names:
+        ch = channels_map[ch_name] if isinstance(channels_map[ch_name], Mapping) else {}
+        resolved_messages[ch_name] = _resolve_channel_message_types(
+            ch_name,
+            ch,
+            operations=operations_map,
+            ctx=ts_ctx,
+        )
+
     lines: list[str] = [
         "// Auto-generated AsyncAPI typed channels",
         f"export const WS_SERVER_URL = {encode_json(ws_server_url)};",
         "",
     ]
+
+    if ts_ctx.declarations:
+        for decl in ts_ctx.declarations:
+            lines.append(decl)
+            lines.append("")
 
     if sorted_names:
         lines.append("export const channels = {")
@@ -278,13 +372,7 @@ def render_channels_ts(asyncapi_schema: Mapping[str, Any]) -> str:
     if sorted_names:
         lines.append("export interface ChannelMessages {")
         for ch_name in sorted_names:
-            ch = channels_map[ch_name] if isinstance(channels_map[ch_name], Mapping) else {}
-            recv_ts, send_ts = _resolve_channel_message_types(
-                ch_name,
-                ch,
-                operations=operations_map,
-                components=components_map,
-            )
+            recv_ts, send_ts = resolved_messages[ch_name]
             lines.append(f"  {encode_json(ch_name)}: {{ readonly receive: {recv_ts}; readonly send: {send_ts} }};")
         lines.append("}")
     else:
@@ -300,6 +388,7 @@ _ADDRESS_PARAM_RE = re.compile(
     r"\{(\*?)([A-Za-z_][A-Za-z0-9_]*)(?::([A-Za-z0-9_]+))?\}"
     r"|<([A-Za-z0-9_]+:)?([A-Za-z_][A-Za-z0-9_]*)>"
     r"|:([A-Za-z_][A-Za-z0-9_]*)(?=/|$)"
+    r"|\*([A-Za-z_][A-Za-z0-9_]*)(?=/|$)"
 )
 _WS_BINDING_ALIASES: frozenset[str] = frozenset({"ws", "wss", "websocket", "websockets"})
 _HTTP_BINDING_ALIASES: frozenset[str] = frozenset({"http", "https", "sse"})
@@ -316,7 +405,7 @@ _CHANNELS_RUNTIME_TEMPLATE: tuple[str, ...] = (
     "  ? [params?: ChannelParams[K], options?: ChannelUrlOptions]",
     "  : [params: ChannelParams[K], options?: ChannelUrlOptions];",
     "",
-    "const CHANNEL_PARAM_PATTERN = /\\{([A-Za-z_][A-Za-z0-9_]*)(?::[A-Za-z0-9_]+)?\\}/g;",
+    "const CHANNEL_PARAM_PATTERN = /\\{(\\*?)([A-Za-z_][A-Za-z0-9_]*)(?::([A-Za-z0-9_]+))?\\}|<([A-Za-z0-9_]+:)?([A-Za-z_][A-Za-z0-9_]*)>|:([A-Za-z_][A-Za-z0-9_]*)(?=\\/|$)|\\*([A-Za-z_][A-Za-z0-9_]*)(?=\\/|$)/g;",
     "",
     "function decodeChannelSegment(value: string): string {",
     "  try {",
@@ -330,29 +419,79 @@ _CHANNELS_RUNTIME_TEMPLATE: tuple[str, ...] = (
     "  template: string,",
     "  params?: Readonly<Record<string, string | number | boolean>>,",
     "): string {",
-    "  return template.replace(CHANNEL_PARAM_PATTERN, (_match: string, paramName: string): string => {",
-    "    if (!params || !Object.hasOwn(params, paramName)) {",
-    '      throw new Error(`Missing required channel parameter "${paramName}" for "${template}"`);',
-    "    }",
-    "    const rawValue = params[paramName];",
-    "    if (rawValue === undefined || rawValue === null) {",
-    '      throw new Error(`Missing required channel parameter "${paramName}" for "${template}"`);',
-    "    }",
-    "    const raw = String(rawValue);",
-    "    const decoded = decodeChannelSegment(raw);",
-    "    if (",
-    "      raw.length === 0 ||",
-    '      raw === "." ||',
-    '      raw === ".." ||',
-    '      decoded === "." ||',
-    '      decoded === ".." ||',
-    '      raw.includes("/") ||',
-    '      decoded.includes("/")',
-    "    ) {",
-    '      throw new Error(`Invalid channel parameter "${paramName}": "${raw}"`);',
-    "    }",
-    "    return encodeURIComponent(raw);",
-    "  });",
+    "  return template.replace(",
+    "    CHANNEL_PARAM_PATTERN,",
+    "    (",
+    "      match: string,",
+    "      star: string | undefined,",
+    "      curlyName: string | undefined,",
+    "      curlyType: string | undefined,",
+    "      angleType: string | undefined,",
+    "      angleName: string | undefined,",
+    "      colonName: string | undefined,",
+    "      bareStarName: string | undefined,",
+    "      offset: number,",
+    "      full: string,",
+    "    ): string => {",
+    '      if ((colonName || bareStarName) && offset > 0 && full[offset - 1] !== "/") {',
+    "        return match;",
+    "      }",
+    '      const paramName = curlyName ?? angleName ?? colonName ?? bareStarName ?? "";',
+    "      if (!params || !Object.hasOwn(params, paramName)) {",
+    '        throw new Error(`Missing required channel parameter "${paramName}" for "${template}"`);',
+    "      }",
+    "      const rawValue = params[paramName];",
+    "      if (rawValue === undefined || rawValue === null) {",
+    '        throw new Error(`Missing required channel parameter "${paramName}" for "${template}"`);',
+    "      }",
+    "      const raw = String(rawValue);",
+    '      const isCatchAll = star === "*" || Boolean(bareStarName) || curlyType === "path" || angleType === "path:";',
+    "      if (isCatchAll) {",
+    "        if (raw.length === 0) {",
+    '          throw new Error(`Invalid channel parameter "${paramName}": empty value is not allowed`);',
+    "        }",
+    "        const segments: string[] = [];",
+    '        for (const segment of raw.split("/")) {',
+    "          if (segment.length === 0) {",
+    '            throw new Error(`Invalid channel parameter "${paramName}": empty segment is not allowed`);',
+    "          }",
+    "          const decoded = decodeChannelSegment(segment);",
+    "          if (",
+    '            segment === "." ||',
+    '            segment === ".." ||',
+    '            decoded === "." ||',
+    '            decoded === ".." ||',
+    '            decoded.includes("/") ||',
+    '            segment.includes("\\\\") ||',
+    '            segment.includes("\\0") ||',
+    '            decoded.includes("\\\\") ||',
+    '            decoded.includes("\\0")',
+    "          ) {",
+    '            throw new Error(`Invalid channel parameter "${paramName}": "${raw}"`);',
+    "          }",
+    "          segments.push(encodeURIComponent(segment));",
+    "        }",
+    '        return segments.join("/");',
+    "      }",
+    "      const decoded = decodeChannelSegment(raw);",
+    "      if (",
+    "        raw.length === 0 ||",
+    '        raw === "." ||',
+    '        raw === ".." ||',
+    '        decoded === "." ||',
+    '        decoded === ".." ||',
+    '        raw.includes("/") ||',
+    '        decoded.includes("/") ||',
+    '        raw.includes("\\\\") ||',
+    '        raw.includes("\\0") ||',
+    '        decoded.includes("\\\\") ||',
+    '        decoded.includes("\\0")',
+    "      ) {",
+    '        throw new Error(`Invalid channel parameter "${paramName}": "${raw}"`);',
+    "      }",
+    "      return encodeURIComponent(raw);",
+    "    },",
+    "  );",
     "}",
     "",
     "function appendChannelQuery(",
@@ -582,6 +721,167 @@ def _extract_app_asyncapi_spec(app: Any) -> dict[str, Any] | None:
     return None
 
 
+def _index_existing_asyncapi(
+    doc: Mapping[str, Any],
+) -> tuple[dict[tuple[str, str, str], str], dict[tuple[str, str, str, str], tuple[str, Any]]]:
+    """Index existing AsyncAPI channels and operations by ``(address, method, protocol[, action])``."""
+    channels = doc.get("channels")
+    operations = doc.get("operations")
+    channel_by_identity: dict[tuple[str, str, str], str] = {}
+    covered_ops: dict[tuple[str, str, str, str], tuple[str, Any]] = {}
+    channel_identities: dict[str, tuple[str, str, str]] = {}
+
+    if not isinstance(channels, Mapping):
+        return channel_by_identity, covered_ops
+
+    for ch_key, ch_val in channels.items():
+        if not isinstance(ch_val, Mapping):
+            continue
+        addr = ch_val.get("address")
+        if not isinstance(addr, str) or not addr:
+            continue
+        norm_addr = _normalize_address_template(addr)
+        norm_bindings = _normalize_bindings(ch_val.get("bindings"), ch_val.get("protocol"))
+        proto = "ws" if "ws" in norm_bindings else ("http" if "http" in norm_bindings else "ws")
+        method = _channel_http_method(norm_bindings, proto)
+        identity = (norm_addr, method, proto)
+        channel_by_identity[identity] = str(ch_key)
+        channel_identities[str(ch_key)] = identity
+
+    ops_seen_for_channel: set[str] = set()
+    if isinstance(operations, Mapping):
+        for op in operations.values():
+            if not isinstance(op, Mapping):
+                continue
+            action = str(op.get("action", "")).strip().lower()
+            if action not in {"send", "receive"}:
+                continue
+            ch_ref_obj = op.get("channel")
+            if not isinstance(ch_ref_obj, Mapping):
+                continue
+            ch_ref = ch_ref_obj.get("$ref")
+            if not isinstance(ch_ref, str) or not ch_ref.startswith("#/channels/"):
+                continue
+            ch_key = _resolve_channel_key_from_ref(ch_ref, channels)
+            if ch_key is None or ch_key not in channel_identities:
+                continue
+            ops_seen_for_channel.add(ch_key)
+            identity = channel_identities[ch_key]
+            payload = _extract_operation_first_payload(op, doc, ch_key)
+            covered_ops[(*identity, action)] = (ch_key, payload)
+
+    for ch_key, identity in channel_identities.items():
+        if ch_key in ops_seen_for_channel:
+            continue
+        ch_val = channels.get(ch_key)
+        if not isinstance(ch_val, Mapping):
+            continue
+        msgs = ch_val.get("messages")
+        if not isinstance(msgs, Mapping):
+            continue
+        for action in ("receive", "send"):
+            if action in msgs:
+                msg_entry = msgs[action]
+                payload = msg_entry.get("payload") if isinstance(msg_entry, Mapping) else None
+                covered_ops.setdefault((*identity, action), (ch_key, payload))
+
+    return channel_by_identity, covered_ops
+
+
+def _channel_http_method(normalized_bindings: Mapping[str, Any], protocol: str) -> str:
+    """Resolve the canonical method name for an AsyncAPI channel."""
+    if protocol == "ws":
+        return "WEBSOCKET"
+    http_binding = normalized_bindings.get("http")
+    if isinstance(http_binding, Mapping):
+        raw_method = http_binding.get("method")
+        if isinstance(raw_method, str) and raw_method.strip():
+            return raw_method.strip().upper()
+    return "GET"
+
+
+def _resolve_channel_key_from_ref(ref: str, channels: Mapping[str, Any]) -> str | None:
+    """Resolve a ``#/channels/...`` pointer to an existing channel key."""
+    prefix = "#/channels/"
+    if not ref.startswith(prefix):
+        return None
+    rest = ref[len(prefix) :]
+    token = rest.partition("/")[0]
+    unescaped = _unescape_json_pointer_token(unquote(token))
+    if unescaped in channels:
+        return unescaped
+    for key in sorted(channels, key=len, reverse=True):
+        key_str = str(key)
+        if rest == key_str or rest.startswith(f"{key_str}/"):
+            return key_str
+    return None
+
+
+def _extract_operation_first_payload(op: Mapping[str, Any], doc: Mapping[str, Any], ch_key: str) -> Any:
+    """Extract the first message payload referenced by an AsyncAPI operation."""
+    op_msgs = op.get("messages")
+    if not isinstance(op_msgs, list) or not op_msgs:
+        return None
+    first = op_msgs[0]
+    if not isinstance(first, Mapping):
+        return None
+    ref = first.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/"):
+        target = _try_resolve_local_pointer(doc, ref)
+        if isinstance(target, Mapping):
+            return target.get("payload")
+    channels = doc.get("channels")
+    if isinstance(channels, Mapping) and isinstance(channels.get(ch_key), Mapping):
+        msgs = channels[ch_key].get("messages")
+        if isinstance(msgs, Mapping):
+            action = str(op.get("action", "")).strip().lower()
+            entry = msgs.get(action)
+            if isinstance(entry, Mapping):
+                return entry.get("payload")
+    return None
+
+
+def _resolve_schema_for_compat(schema: Any, doc: Mapping[str, Any], seen: frozenset[str] = frozenset()) -> Any:
+    """Resolve local ``$ref`` pointers in a JSON Schema for structural compatibility comparison."""
+    if not isinstance(schema, Mapping):
+        return schema
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/") and ref not in seen:
+        target = _try_resolve_local_pointer(doc, ref)
+        if isinstance(target, Mapping):
+            return _resolve_schema_for_compat(target, doc, seen | {ref})
+    return {k: _resolve_schema_for_compat(v, doc, seen) for k, v in schema.items()}
+
+
+def _payloads_compatible(existing: Any, discovered: Any, doc: Mapping[str, Any]) -> bool:
+    """Return True when two AsyncAPI payload schemas are compatible for deduplication."""
+    if existing is None or discovered is None:
+        return True
+    if existing == discovered:
+        return True
+    generic_schemas: tuple[dict[str, Any], ...] = ({}, {"type": "object"})
+    if existing in generic_schemas or discovered in generic_schemas:
+        return True
+    resolved_existing = _resolve_schema_for_compat(existing, doc)
+    resolved_discovered = _resolve_schema_for_compat(discovered, doc)
+    if resolved_existing == resolved_discovered:
+        return True
+    if (
+        isinstance(resolved_existing, Mapping)
+        and isinstance(resolved_discovered, Mapping)
+        and resolved_existing.get("type") == resolved_discovered.get("type") == "object"
+    ):
+        ex_props = resolved_existing.get("properties")
+        di_props = resolved_discovered.get("properties")
+        if isinstance(ex_props, Mapping) and isinstance(di_props, Mapping) and set(ex_props) == set(di_props):
+            return all(
+                _resolve_schema_for_compat(ex_props[k], doc).get("type")
+                == _resolve_schema_for_compat(di_props[k], doc).get("type")
+                for k in ex_props
+            )
+    return False
+
+
 def _extract_sse_stream_item(route: RouteMetadata) -> TypeNode | None:
     """Return the streamed item ``TypeNode`` when ``route`` represents an SSE streaming endpoint."""
     cursor = route.return_type
@@ -606,7 +906,14 @@ def _extract_sse_stream_item(route: RouteMetadata) -> TypeNode | None:
         ann_args = typing.get_args(raw_return)
         raw_return = ann_args[0] if ann_args else None
     origin = typing.get_origin(raw_return)
-    if origin in {AsyncIterator, typing.AsyncIterator}:
+    if origin in {
+        AsyncIterator,
+        AsyncIterable,
+        AsyncGenerator,
+        typing.AsyncIterator,
+        typing.AsyncIterable,
+        typing.AsyncGenerator,
+    }:
         args = typing.get_args(raw_return)
         item_ann = args[0] if args else Any
         return TypeExtractor().from_hint(item_ann)
@@ -614,92 +921,106 @@ def _extract_sse_stream_item(route: RouteMetadata) -> TypeNode | None:
 
 
 def _normalize_address_template(path: str) -> str:
-    """Normalize route path parameters into AsyncAPI ``{param}`` placeholder syntax."""
+    """Normalize route path parameters into AsyncAPI ``{param}`` or ``{*param}`` placeholder syntax."""
 
     def _replace(match: re.Match[str]) -> str:
+        star = match.group(1)
         curly_name = match.group(2)
+        curly_type = match.group(3)
+        angle_type = match.group(4)
+        angle_name = match.group(5)
         colon_name = match.group(6)
+        bare_star_name = match.group(7)
         if curly_name:
+            if star == "*" or curly_type == "path":
+                return f"{{*{curly_name}}}"
             return f"{{{curly_name}}}"
         if colon_name:
             if match.start() > 0 and path[match.start() - 1] != "/":
                 return match.group(0)
             return f"{{{colon_name}}}"
-        angle_name = match.group(5)
-        return f"{{{angle_name}}}"
+        if bare_star_name:
+            if match.start() > 0 and path[match.start() - 1] != "/":
+                return match.group(0)
+            return f"{{*{bare_star_name}}}"
+        if angle_name:
+            if angle_type == "path:":
+                return f"{{*{angle_name}}}"
+            return f"{{{angle_name}}}"
+        return match.group(0)
 
     return _ADDRESS_PARAM_RE.sub(_replace, path)
 
 
-def _build_route_parameters(route: RouteMetadata) -> dict[str, dict[str, Any]]:
-    """Build AsyncAPI channel parameter specs from path placeholders and route param annotations."""
+def _extract_channel_path_params(path: str) -> list[tuple[str, str]]:
+    """Extract ordered ``(name, ts_type)`` pairs from brace, typed, colon, angle, and star path placeholders."""
+    params: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for match in _ADDRESS_PARAM_RE.finditer(path):
+        curly_name = match.group(2)
+        curly_type = match.group(3)
+        angle_type = match.group(4)
+        angle_name = match.group(5)
+        colon_name = match.group(6)
+        bare_star_name = match.group(7)
+
+        if colon_name and match.start() > 0 and path[match.start() - 1] != "/":
+            continue
+        if bare_star_name and match.start() > 0 and path[match.start() - 1] != "/":
+            continue
+
+        name = curly_name or angle_name or colon_name or bare_star_name
+        if not name or name in seen:
+            continue
+        seen.add(name)
+
+        raw_type = (curly_type or (angle_type[:-1] if angle_type else "") or "").lower()
+        if raw_type in {"int", "integer", "float", "number", "decimal"}:
+            ts_type = "number"
+        elif raw_type in {"bool", "boolean"}:
+            ts_type = "boolean"
+        else:
+            ts_type = "string"
+        params.append((name, ts_type))
+    return params
+
+
+def _build_route_parameters(route: RouteMetadata, schema_gen: OpenAPIGenerator) -> dict[str, dict[str, Any]]:
+    """Build AsyncAPI channel parameter specs reusing ``visible_parameters`` and path placeholders."""
     params: dict[str, dict[str, Any]] = {}
-    for param_name, ts_type in _extract_route_path_params(route.path):
-        json_type = "number" if ts_type == "number" else ("boolean" if ts_type == "boolean" else "string")
-        route_param_node = route.params.get(param_name)
-        if isinstance(route_param_node, AnnotatedType):
-            route_param_node = route_param_node.base
-        if isinstance(route_param_node, PrimitiveType):
-            if route_param_node.kind == "number" and route_param_node.format == "integer":
-                json_type = "integer"
-            elif route_param_node.kind == "number":
-                json_type = "number"
-            elif route_param_node.kind == "boolean":
-                json_type = "boolean"
-            elif route_param_node.kind == "string":
-                json_type = "string"
+    visible_path_params = {res.external_name: res for res in visible_parameters(route) if res.location == "path"}
+
+    for param_name, ts_type in _extract_channel_path_params(route.path):
+        res = visible_path_params.get(param_name)
+        if res is not None:
+            schema = schema_gen._apply_constraints(schema_gen._type_to_schema(res.base_type), res.constraints)
+        else:
+            json_type = "number" if ts_type == "number" else ("boolean" if ts_type == "boolean" else "string")
+            schema = {"type": json_type}
         params[param_name] = {
             "description": f"Path parameter {param_name}",
-            "schema": {"type": json_type},
+            "schema": schema,
         }
     return params
 
 
-def _build_ws_messages(route: RouteMetadata, schema_gen: OpenAPIGenerator) -> dict[str, Any]:
-    """Build AsyncAPI channel messages from a WebSocket route's receive/send IR schemas."""
+def _build_ws_messages_and_actions(
+    route: RouteMetadata,
+    schema_gen: OpenAPIGenerator,
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Build AsyncAPI WebSocket messages and server-perspective actions without inventing absent directions."""
     messages: dict[str, Any] = {}
+    actions: list[str] = []
     if route.receive_schema is not None and not isinstance(route.receive_schema, UnknownType):
-        messages["receive"] = {"payload": _type_node_to_inline_json_schema(route.receive_schema, schema_gen)}
+        messages["receive"] = {"payload": schema_gen._type_to_schema(route.receive_schema)}
+        actions.append("receive")
     if route.send_schema is not None and not isinstance(route.send_schema, UnknownType):
-        messages["send"] = {"payload": _type_node_to_inline_json_schema(route.send_schema, schema_gen)}
+        messages["send"] = {"payload": schema_gen._type_to_schema(route.send_schema)}
+        actions.append("send")
     if not messages:
         messages["default"] = {"payload": {"type": "object"}}
-    return messages
-
-
-def _type_node_to_inline_json_schema(node: TypeNode, schema_gen: OpenAPIGenerator) -> dict[str, Any]:
-    """Convert a ``TypeNode`` to a self-contained inline JSON Schema dictionary."""
-    if isinstance(node, AnnotatedType):
-        return _type_node_to_inline_json_schema(node.base, schema_gen)
-    if isinstance(node, ObjectType):
-        properties: dict[str, Any] = {}
-        for field_name in sorted(node.fields):
-            properties[field_name] = _type_node_to_inline_json_schema(node.fields[field_name], schema_gen)
-        required = sorted(set(node.fields) - set(node.optional_fields))
-        doc: dict[str, Any] = {"type": "object", "properties": properties}
-        if required:
-            doc["required"] = required
-        return doc
-    if isinstance(node, ArrayType):
-        return {"type": "array", "items": _type_node_to_inline_json_schema(node.item, schema_gen)}
-    if isinstance(node, TupleType):
-        return {
-            "type": "array",
-            "prefixItems": [_type_node_to_inline_json_schema(item, schema_gen) for item in node.items],
-            "minItems": len(node.items),
-            "maxItems": len(node.items),
-        }
-    if isinstance(node, UnionType):
-        return {"anyOf": [_type_node_to_inline_json_schema(v, schema_gen) for v in node.variants]}
-    if isinstance(node, LiteralType):
-        return {"const": node.value}
-    if isinstance(node, GenericType) and node.name == "Record" and len(node.params) == 2:
-        return {"type": "object", "additionalProperties": _type_node_to_inline_json_schema(node.params[1], schema_gen)}
-    if isinstance(node, PrimitiveType):
-        return schema_gen._primitive_schema(node)
-    if isinstance(node, (NamedTypeRef, RawType, UnknownType)):
-        return {}
-    return {}
+        return messages, ("receive", "send")
+    return messages, tuple(actions)
 
 
 def _channel_protocol(channel: Mapping[str, Any]) -> str:
@@ -716,7 +1037,7 @@ def _channel_protocol(channel: Mapping[str, Any]) -> str:
 def _render_channel_params_type(channel: Mapping[str, Any]) -> str:
     """Render the TypeScript parameter object type for an AsyncAPI channel."""
     address = str(channel.get("address", ""))
-    path_params = _extract_route_path_params(address)
+    path_params = _extract_channel_path_params(address)
     raw_params = channel.get("parameters")
     params_meta: Mapping[str, Any] = raw_params if isinstance(raw_params, Mapping) else {}
 
@@ -753,30 +1074,247 @@ def _channel_param_ts_type(param_spec: Any, fallback: str) -> str:
     return fallback
 
 
+def _decode_json_pointer(ref: str) -> list[str]:
+    """Decode an RFC 6901 local JSON Pointer string into unescaped path tokens."""
+    if not ref.startswith("#/"):
+        msg = f"Unsupported external or non-local AsyncAPI $ref: {ref!r}"
+        raise ValueError(msg)
+    raw_tokens = ref[2:].split("/")
+    return [_unescape_json_pointer_token(unquote(tok)) for tok in raw_tokens]
+
+
+def _resolve_local_pointer(root: Mapping[str, Any], ref: str) -> Any:
+    """Resolve an RFC 6901 local JSON Pointer against ``root``, raising ``ValueError`` if missing or external."""
+    tokens = _decode_json_pointer(ref)
+    current: Any = root
+    for token in tokens:
+        if isinstance(current, Mapping) and token in current:
+            current = current[token]
+        elif isinstance(current, list) and token.isdigit() and int(token) < len(current):
+            current = current[int(token)]
+        else:
+            msg = f"Unresolved local AsyncAPI $ref: {ref!r}"
+            raise ValueError(msg)
+    return current
+
+
+def _try_resolve_local_pointer(root: Mapping[str, Any], ref: str) -> Any:
+    """Resolve an RFC 6901 local JSON Pointer against ``root``, returning ``None`` when absent."""
+    try:
+        return _resolve_local_pointer(root, ref)
+    except ValueError:
+        return None
+
+
+class _AsyncAPITsContext:
+    """Tracks resolved local JSON Pointers and named TypeScript declarations during ``channels.ts`` rendering."""
+
+    __slots__ = ("_declarations", "_declared_names", "_doc", "_ref_to_ts_name", "_reserved_names")
+
+    def __init__(self, doc: Mapping[str, Any]) -> None:
+        self._doc = doc
+        self._ref_to_ts_name: dict[str, str] = {}
+        self._declared_names: set[str] = set()
+        self._reserved_names: set[str] = {
+            "WS_SERVER_URL",
+            "channels",
+            "ChannelName",
+            "ChannelParams",
+            "ChannelMessages",
+            "ChannelUrlOptions",
+            "ChannelArgs",
+            "channelUrl",
+            "createTypedChannels",
+        }
+        self._declarations: list[str] = []
+
+    @property
+    def declarations(self) -> list[str]:
+        """Return emitted named TypeScript declarations in deterministic order."""
+        return self._declarations
+
+    def resolve_pointer(self, ref: str, *, local_root: Mapping[str, Any] | None = None) -> Any:
+        """Resolve a local JSON Pointer against ``local_root`` (for ``$defs``) or the document root."""
+        if not ref.startswith("#/"):
+            msg = f"Unsupported external or non-local AsyncAPI $ref: {ref!r}"
+            raise ValueError(msg)
+        if local_root is not None and ref.startswith(("#/$defs/", "#/definitions/")):
+            found = _try_resolve_local_pointer(local_root, ref)
+            if found is not None:
+                return found
+        return _resolve_local_pointer(self._doc, ref)
+
+    def render_named_ref(
+        self,
+        ref: str,
+        *,
+        local_root: Mapping[str, Any] | None = None,
+        active_refs: frozenset[str] = frozenset(),
+    ) -> str:
+        """Resolve a schema ``$ref`` and hoist named declarations to preserve recursive references."""
+        tokens = _decode_json_pointer(ref)
+        target = self.resolve_pointer(ref, local_root=local_root)
+        if not isinstance(target, Mapping):
+            msg = f"AsyncAPI $ref {ref!r} does not point to a schema object"
+            raise ValueError(msg)
+
+        canonical_key = (
+            f"local:{id(local_root)}:{ref}"
+            if local_root is not None and ref.startswith(("#/$defs/", "#/definitions/"))
+            else ref
+        )
+        if canonical_key in self._ref_to_ts_name:
+            return self._ref_to_ts_name[canonical_key]
+
+        raw_name = tokens[-1] if tokens else "Schema"
+        ts_name = allocate_safe_ts_identifier(raw_name, self._reserved_names)
+        self._ref_to_ts_name[canonical_key] = ts_name
+
+        if canonical_key in active_refs:
+            return ts_name
+
+        body_ts = self.schema_to_ts(target, local_root=local_root, active_refs=active_refs | {canonical_key})
+        if ts_name not in self._declared_names:
+            self._declared_names.add(ts_name)
+            self._declarations.append(f"export type {ts_name} = {body_ts};")
+        return ts_name
+
+    def schema_to_ts(
+        self,
+        schema: Mapping[str, Any],
+        *,
+        local_root: Mapping[str, Any] | None = None,
+        active_refs: frozenset[str] = frozenset(),
+    ) -> str:
+        """Render a JSON Schema mapping into a TypeScript type expression."""
+        ref = schema.get("$ref")
+        if isinstance(ref, str):
+            return self.render_named_ref(ref, local_root=local_root, active_refs=active_refs)
+
+        all_of = schema.get("allOf")
+        if isinstance(all_of, list) and all_of:
+            parts: list[str] = []
+            for branch in all_of:
+                if not isinstance(branch, Mapping):
+                    continue
+                rendered = self.schema_to_ts(branch, local_root=local_root, active_refs=active_refs)
+                if " | " in rendered and not (rendered.startswith("(") and rendered.endswith(")")):
+                    rendered = f"({rendered})"
+                parts.append(rendered)
+            rest = {k: v for k, v in schema.items() if k != "allOf"}
+            if rest and ("properties" in rest or "additionalProperties" in rest or "type" in rest):
+                rest_ts = self.schema_to_ts(rest, local_root=local_root, active_refs=active_refs)
+                if rest_ts != "unknown":
+                    parts.append(f"({rest_ts})" if " | " in rest_ts else rest_ts)
+            return " & ".join(parts) if parts else "unknown"
+
+        if "const" in schema:
+            return encode_json(schema["const"])
+
+        enum_values = schema.get("enum")
+        if isinstance(enum_values, list) and enum_values:
+            return " | ".join(encode_json(v) for v in enum_values)
+
+        for union_key in ("anyOf", "oneOf"):
+            variants = schema.get(union_key)
+            if isinstance(variants, list) and variants:
+                parts = [
+                    self.schema_to_ts(v, local_root=local_root, active_refs=active_refs)
+                    for v in variants
+                    if isinstance(v, Mapping)
+                ]
+                return " | ".join(parts) if parts else "unknown"
+
+        schema_type = schema.get("type")
+        if isinstance(schema_type, list):
+            parts = [
+                self.schema_to_ts({**schema, "type": t}, local_root=local_root, active_refs=active_refs)
+                for t in schema_type
+            ]
+            return " | ".join(parts) if parts else "unknown"
+
+        if schema_type == "string":
+            return "Uint8Array" if schema.get("format") == "binary" else "string"
+        if schema_type in {"integer", "number"}:
+            return "number"
+        if schema_type == "boolean":
+            return "boolean"
+        if schema_type == "null":
+            return "null"
+        if schema_type == "array":
+            prefix_items = schema.get("prefixItems")
+            if isinstance(prefix_items, list):
+                items_ts = [
+                    self.schema_to_ts(item, local_root=local_root, active_refs=active_refs)
+                    for item in prefix_items
+                    if isinstance(item, Mapping)
+                ]
+                return f"[{', '.join(items_ts)}]"
+            items = schema.get("items")
+            item_ts = (
+                self.schema_to_ts(items, local_root=local_root, active_refs=active_refs)
+                if isinstance(items, Mapping)
+                else "unknown"
+            )
+            return f"({item_ts})[]" if " | " in item_ts or " & " in item_ts else f"{item_ts}[]"
+        if schema_type == "object" or "properties" in schema:
+            props = schema.get("properties")
+            if isinstance(props, Mapping) and props:
+                raw_req = schema.get("required")
+                req_set = set(raw_req) if isinstance(raw_req, (list, tuple, set)) else set()
+                fields: list[str] = []
+                for prop_name in sorted(props, key=str):
+                    prop_schema = props[prop_name]
+                    prop_ts = (
+                        self.schema_to_ts(prop_schema, local_root=local_root, active_refs=active_refs)
+                        if isinstance(prop_schema, Mapping)
+                        else "unknown"
+                    )
+                    key_str = str(prop_name)
+                    key_repr = key_str if key_str.isidentifier() else encode_json(key_str)
+                    opt_mark = "" if key_str in req_set else "?"
+                    fields.append(f"readonly {key_repr}{opt_mark}: {prop_ts};")
+                return f"{{ {' '.join(fields)} }}"
+            add_props = schema.get("additionalProperties")
+            if isinstance(add_props, Mapping):
+                val_ts = self.schema_to_ts(add_props, local_root=local_root, active_refs=active_refs)
+                return f"Record<string, {val_ts}>"
+            return "Record<string, unknown>"
+        return "unknown"
+
+
 def _resolve_channel_message_types(
     ch_name: str,
     channel: Mapping[str, Any],
     *,
     operations: Mapping[str, Any],
-    components: Mapping[str, Any],
+    ctx: _AsyncAPITsContext,
 ) -> tuple[str, str]:
-    """Resolve ``(receive_ts, send_ts)`` TypeScript payload types for an AsyncAPI channel."""
+    """Resolve client-perspective ``(receive_ts, send_ts)`` TypeScript payload types for an AsyncAPI channel."""
     raw_messages = channel.get("messages")
     messages_map: Mapping[str, Any] = raw_messages if isinstance(raw_messages, Mapping) else {}
     protocol = _channel_protocol(channel)
 
-    op_receive_keys: list[str] = []
-    op_send_keys: list[str] = []
+    server_send_msgs: list[Any] = []
+    server_receive_msgs: list[Any] = []
+    has_channel_ops = False
     escaped_ch = _escape_json_pointer_token(ch_name)
     ch_ref = f"#/channels/{escaped_ch}"
-    msg_prefix = f"{ch_ref}/messages/"
 
     for op in operations.values():
         if not isinstance(op, Mapping):
             continue
         op_channel = op.get("channel")
-        if not isinstance(op_channel, Mapping) or op_channel.get("$ref") != ch_ref:
+        if not isinstance(op_channel, Mapping):
             continue
+        op_ch_ref = op_channel.get("$ref")
+        if not isinstance(op_ch_ref, str):
+            continue
+        if op_ch_ref != ch_ref:
+            tokens = _decode_json_pointer(op_ch_ref)
+            if len(tokens) != 2 or tokens[0] != "channels" or tokens[1] != ch_name:
+                continue
+        has_channel_ops = True
         action = str(op.get("action", "")).lower()
         op_msgs = op.get("messages")
         if not isinstance(op_msgs, list):
@@ -785,164 +1323,57 @@ def _resolve_channel_message_types(
             if not isinstance(item, Mapping):
                 continue
             ref = item.get("$ref")
-            if isinstance(ref, str) and ref.startswith(msg_prefix):
-                msg_key = _unescape_json_pointer_token(ref[len(msg_prefix) :])
-                if action == "receive" and msg_key not in op_receive_keys:
-                    op_receive_keys.append(msg_key)
-                elif action == "send" and msg_key not in op_send_keys:
-                    op_send_keys.append(msg_key)
+            resolved_msg = ctx.resolve_pointer(ref) if isinstance(ref, str) else item
+            if action == "send":
+                server_send_msgs.append(resolved_msg)
+            elif action == "receive":
+                server_receive_msgs.append(resolved_msg)
 
-    receive_ts = _render_direction_messages(
-        op_receive_keys,
-        messages_map,
-        fallback_key="receive",
-        components=components,
-        empty_type="never" if protocol == "http" else "unknown",
-    )
-    send_ts = _render_direction_messages(
-        op_send_keys,
-        messages_map,
-        fallback_key="send",
-        components=components,
-        empty_type="unknown",
-    )
-    return receive_ts, send_ts
+    if not has_channel_ops:
+        if "send" in messages_map:
+            server_send_msgs.append(messages_map["send"])
+        if "receive" in messages_map and protocol != "http":
+            server_receive_msgs.append(messages_map["receive"])
+        if not server_send_msgs and not server_receive_msgs and "default" in messages_map:
+            server_send_msgs.append(messages_map["default"])
+            if protocol != "http":
+                server_receive_msgs.append(messages_map["default"])
+
+    client_receive_ts = _render_message_list(server_send_msgs, ctx=ctx)
+    client_send_ts = _render_message_list(server_receive_msgs, ctx=ctx)
+    return client_receive_ts, client_send_ts
 
 
-def _render_direction_messages(
-    op_keys: Sequence[str],
-    messages_map: Mapping[str, Any],
-    *,
-    fallback_key: str,
-    components: Mapping[str, Any],
-    empty_type: str,
-) -> str:
-    """Render a union of TypeScript payload types for one direction on a channel."""
-    selected_keys: list[str] = [k for k in op_keys if k in messages_map]
-    if not selected_keys:
-        if fallback_key in messages_map:
-            selected_keys = [fallback_key]
-        elif empty_type != "never" and "default" in messages_map:
-            selected_keys = ["default"]
-    if not selected_keys:
-        return empty_type
-
+def _render_message_list(messages: Sequence[Any], *, ctx: _AsyncAPITsContext) -> str:
+    """Render a union of TypeScript payload types for one client direction, or ``never`` when absent."""
+    if not messages:
+        return "never"
     rendered: list[str] = []
-    for key in selected_keys:
-        ts_expr = _message_obj_to_ts(messages_map[key], components=components)
+    for msg_obj in messages:
+        ts_expr = _message_obj_to_ts(msg_obj, ctx=ctx)
         if ts_expr not in rendered:
             rendered.append(ts_expr)
-    return " | ".join(rendered) if rendered else empty_type
+    return " | ".join(rendered) if rendered else "never"
 
 
-def _message_obj_to_ts(message_obj: Any, *, components: Mapping[str, Any]) -> str:
-    """Convert an AsyncAPI message object (or component ref) into an inline TypeScript type."""
+def _message_obj_to_ts(message_obj: Any, *, ctx: _AsyncAPITsContext) -> str:
+    """Convert an AsyncAPI message object (or component ref) into a TypeScript type expression."""
     if not isinstance(message_obj, Mapping):
         return "unknown"
     resolved = message_obj
-    ref = message_obj.get("$ref")
-    if isinstance(ref, str) and ref.startswith("#/components/messages/"):
-        msg_name = ref.removeprefix("#/components/messages/")
-        comp_msgs = components.get("messages")
-        if isinstance(comp_msgs, Mapping) and isinstance(comp_msgs.get(msg_name), Mapping):
-            resolved = comp_msgs[msg_name]
+    seen: set[str] = set()
+    while isinstance(resolved.get("$ref"), str):
+        ref = resolved["$ref"]
+        if ref in seen:
+            msg = f"Cyclic AsyncAPI message $ref: {ref!r}"
+            raise ValueError(msg)
+        seen.add(ref)
+        target = ctx.resolve_pointer(ref)
+        if not isinstance(target, Mapping):
+            msg = f"AsyncAPI message $ref {ref!r} does not point to a message object"
+            raise ValueError(msg)
+        resolved = target
     payload = resolved.get("payload")
     if not isinstance(payload, Mapping) or not payload:
         return "unknown"
-    local_defs: dict[str, Any] = {}
-    comp_schemas = components.get("schemas")
-    if isinstance(comp_schemas, Mapping):
-        for k, v in comp_schemas.items():
-            if isinstance(v, Mapping):
-                local_defs[str(k)] = v
-    for defs_key in ("$defs", "definitions"):
-        raw_defs = payload.get(defs_key)
-        if isinstance(raw_defs, Mapping):
-            for k, v in raw_defs.items():
-                if isinstance(v, Mapping):
-                    local_defs[str(k)] = v
-    return _json_schema_to_inline_ts(payload, defs=local_defs, seen_refs=frozenset())
-
-
-def _json_schema_to_inline_ts(
-    schema: Mapping[str, Any],
-    *,
-    defs: Mapping[str, Mapping[str, Any]],
-    seen_refs: frozenset[str],
-) -> str:
-    """Render a JSON Schema mapping into a self-contained inline TypeScript type."""
-    ref = schema.get("$ref")
-    if isinstance(ref, str) and "/" in ref:
-        ref_name = ref.rsplit("/", 1)[-1]
-        if ref_name in defs and ref_name not in seen_refs:
-            return _json_schema_to_inline_ts(defs[ref_name], defs=defs, seen_refs=seen_refs | {ref_name})
-        return "unknown"
-
-    if "const" in schema:
-        return encode_json(schema["const"])
-
-    enum_values = schema.get("enum")
-    if isinstance(enum_values, list) and enum_values:
-        return " | ".join(encode_json(v) for v in enum_values)
-
-    for union_key in ("anyOf", "oneOf"):
-        variants = schema.get(union_key)
-        if isinstance(variants, list) and variants:
-            parts = [
-                _json_schema_to_inline_ts(v, defs=defs, seen_refs=seen_refs) for v in variants if isinstance(v, Mapping)
-            ]
-            return " | ".join(parts) if parts else "unknown"
-
-    schema_type = schema.get("type")
-    if isinstance(schema_type, list):
-        parts = [_json_schema_to_inline_ts({**schema, "type": t}, defs=defs, seen_refs=seen_refs) for t in schema_type]
-        return " | ".join(parts) if parts else "unknown"
-
-    if schema_type == "string":
-        return "Uint8Array" if schema.get("format") == "binary" else "string"
-    if schema_type in {"integer", "number"}:
-        return "number"
-    if schema_type == "boolean":
-        return "boolean"
-    if schema_type == "null":
-        return "null"
-    if schema_type == "array":
-        prefix_items = schema.get("prefixItems")
-        if isinstance(prefix_items, list):
-            items_ts = [
-                _json_schema_to_inline_ts(item, defs=defs, seen_refs=seen_refs)
-                for item in prefix_items
-                if isinstance(item, Mapping)
-            ]
-            return f"[{', '.join(items_ts)}]"
-        items = schema.get("items")
-        item_ts = (
-            _json_schema_to_inline_ts(items, defs=defs, seen_refs=seen_refs)
-            if isinstance(items, Mapping)
-            else "unknown"
-        )
-        return f"({item_ts})[]" if " | " in item_ts else f"{item_ts}[]"
-    if schema_type == "object" or "properties" in schema:
-        props = schema.get("properties")
-        if isinstance(props, Mapping) and props:
-            raw_req = schema.get("required")
-            req_set = set(raw_req) if isinstance(raw_req, (list, tuple, set)) else set()
-            fields: list[str] = []
-            for prop_name in sorted(props, key=str):
-                prop_schema = props[prop_name]
-                prop_ts = (
-                    _json_schema_to_inline_ts(prop_schema, defs=defs, seen_refs=seen_refs)
-                    if isinstance(prop_schema, Mapping)
-                    else "unknown"
-                )
-                key_str = str(prop_name)
-                key_repr = key_str if key_str.isidentifier() else encode_json(key_str)
-                opt_mark = "" if key_str in req_set else "?"
-                fields.append(f"readonly {key_repr}{opt_mark}: {prop_ts};")
-            return f"{{ {' '.join(fields)} }}"
-        add_props = schema.get("additionalProperties")
-        if isinstance(add_props, Mapping):
-            val_ts = _json_schema_to_inline_ts(add_props, defs=defs, seen_refs=seen_refs)
-            return f"Record<string, {val_ts}>"
-        return "Record<string, unknown>"
-    return "unknown"
+    return ctx.schema_to_ts(payload, local_root=payload)

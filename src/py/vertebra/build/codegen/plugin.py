@@ -1,11 +1,17 @@
 """Codegen extension plugin for Vertebra and Litestar applications."""
 
-from collections.abc import Mapping, Sequence
+import asyncio
+import inspect
+import types
+import typing
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import msgspec
+from msgspec.inspect import is_struct_type
 
+from vertebra.agent.core.schema import Tool
 from vertebra.build.codegen._manifest import ManifestGenerator
 from vertebra.build.codegen.asyncapi import AsyncAPIGenerator, render_channels_ts
 from vertebra.build.codegen.inertia import (
@@ -20,6 +26,7 @@ from vertebra.build.codegen.metadata import RouteMetadata, _filter_routes
 from vertebra.build.codegen.openapi import OpenAPIGenerator
 from vertebra.build.codegen.procedures import (
     ProcedureClientGenerator,
+    ProcedureInfo,
     ProcedureRegistry,
     get_procedure_registry,
 )
@@ -35,8 +42,13 @@ from vertebra.build.config import (
     validate_protobuf_service,
     validate_route_patterns,
 )
+from vertebra.extensions.grpc.registry import grpc_method
 from vertebra.framework.plugins import InitPlugin
 from vertebra.utils.serializers import format_json
+
+if TYPE_CHECKING:
+    from vertebra.agent.mcp.registry import ToolRegistry
+    from vertebra.extensions.grpc.registry import GrpcServiceRegistry
 
 __all__ = (
     "CODEGEN_STATE_KEY",
@@ -242,15 +254,22 @@ class CodegenConfig(msgspec.Struct, frozen=True, gc=False):
 class CodegenPlugin(InitPlugin):
     """Plugin orchestrating TypeScript, routes, manifest, Valibot, Zod, OpenAPI 3.1.0, Protobuf v3, and @procedure output."""
 
-    __slots__ = ("config", "registry")
+    __slots__ = ("config", "grpc_registry", "mcp_registry", "procedures", "registry")
 
     def __init__(
         self,
         config: CodegenConfig | None = None,
         registry: ProcedureRegistry | None = None,
+        *,
+        procedures: tuple[Callable[..., Any], ...] = (),
+        mcp_registry: "ToolRegistry | None" = None,
+        grpc_registry: "GrpcServiceRegistry | None" = None,
     ) -> None:
         self.config = config if config is not None else CodegenConfig()
         self.registry = registry if registry is not None else get_procedure_registry()
+        self.procedures: tuple[Callable[..., Any], ...] = tuple(procedures)
+        self.mcp_registry = mcp_registry
+        self.grpc_registry = grpc_registry
 
     def install_state(self, state_mapping: dict[str, Any]) -> CodegenConfig:
         """Register the CodegenConfig in application state."""
@@ -258,7 +277,8 @@ class CodegenPlugin(InitPlugin):
         return self.config
 
     def on_app_init(self, app_config: Any) -> Any:
-        """Configure Vertebra or Litestar AppConfig with codegen state."""
+        """Configure Vertebra or Litestar AppConfig with codegen state and bind explicitly supplied procedures."""
+        self._bind_procedures()
         target_state = getattr(app_config, "state", None)
         if isinstance(target_state, dict):
             self.install_state(target_state)
@@ -267,6 +287,75 @@ class CodegenPlugin(InitPlugin):
             self.install_state(holder)
             target_state.update(holder)
         return app_config
+
+    def _bind_procedures(self) -> None:
+        """Prevalidate and register explicitly supplied @procedure callables into app-owned MCP and gRPC registries."""
+        if not self.procedures:
+            return
+        if self.mcp_registry is not None and not callable(getattr(self.mcp_registry, "register_tool", None)):
+            msg = "mcp_registry must provide a callable register_tool method"
+            raise ValueError(msg)
+        if self.grpc_registry is not None and not callable(getattr(self.grpc_registry, "register", None)):
+            msg = "grpc_registry must provide a callable register method"
+            raise ValueError(msg)
+
+        infos: list[ProcedureInfo] = []
+        seen_names: set[str] = set()
+        for item in self.procedures:
+            info = getattr(item, "__procedure_info__", None)
+            if not isinstance(info, ProcedureInfo):
+                msg = f"Supplied procedure {item!r} is not decorated with @procedure"
+                raise ValueError(msg)
+            if info.name in seen_names:
+                msg = f"Duplicate procedure name {info.name!r} supplied to CodegenPlugin"
+                raise ValueError(msg)
+            seen_names.add(info.name)
+            infos.append(info)
+
+        prepared_mcp_tools: list[Any] = []
+        prepared_grpc_handlers: list[Callable[..., Any]] = []
+
+        if self.mcp_registry is not None:
+            existing_tools = self.mcp_registry.list_tools() if hasattr(self.mcp_registry, "list_tools") else []
+            existing_tool_names = {t.name for t in existing_tools}
+            for info in infos:
+                if not info.mcp_enabled:
+                    continue
+                if info.name in existing_tool_names:
+                    msg = f"MCP tool {info.name!r} is already registered in mcp_registry"
+                    raise ValueError(msg)
+                prepared_mcp_tools.append(
+                    Tool(
+                        info.func,
+                        name=info.name,
+                        description=info.mcp_description,
+                        annotations=info.mcp_hints,
+                    )
+                )
+
+        if self.grpc_registry is not None:
+            existing_methods = getattr(self.grpc_registry, "methods", {})
+            package = self.config.protobuf_package
+            service = self.config.protobuf_service
+            qualified_service = f"{package}.{service}" if package else service
+
+            for info in infos:
+                if not info.grpc_enabled:
+                    continue
+                full_path = f"/{qualified_service}/{info.name}"
+                if full_path in existing_methods:
+                    msg = f"gRPC method {full_path!r} is already registered in grpc_registry"
+                    raise ValueError(msg)
+                adapted = _adapt_procedure_for_grpc(info)
+                decorated = grpc_method(service=service, package=package, name=info.name)(adapted)
+                prepared_grpc_handlers.append(decorated)
+
+        if self.mcp_registry is not None:
+            for tool_obj in prepared_mcp_tools:
+                self.mcp_registry.register_tool(tool_obj)
+        if self.grpc_registry is not None:
+            for handler in prepared_grpc_handlers:
+                self.grpc_registry.register(handler)
 
     def emit_all(
         self,
@@ -461,3 +550,116 @@ def _looks_like_csrf_config(candidate: Any) -> bool:
     return isinstance(getattr(candidate, "cookie_name", None), str) and isinstance(
         getattr(candidate, "header_name", None), str
     )
+
+
+_STREAM_ORIGINS: frozenset[Any] = frozenset(
+    {
+        AsyncIterator,
+        AsyncIterable,
+        AsyncGenerator,
+        typing.AsyncIterator,
+        typing.AsyncIterable,
+        typing.AsyncGenerator,
+    }
+)
+
+
+def _unwrap_annotated_hint(hint: Any) -> Any:
+    cursor = hint
+    while typing.get_origin(cursor) is typing.Annotated:
+        args = typing.get_args(cursor)
+        cursor = args[0] if args else Any
+    return cursor
+
+
+def _adapt_procedure_for_grpc(info: ProcedureInfo) -> Callable[..., Any]:
+    """Validate and adapt a ``@procedure`` callable for ``@grpc_method`` registration."""
+    fn = info.func
+    sig = inspect.signature(fn)
+    params = [p for p in sig.parameters.values() if p.name != "self"]
+    if len(params) != 1 or params[0].kind in (
+        inspect.Parameter.VAR_POSITIONAL,
+        inspect.Parameter.VAR_KEYWORD,
+    ):
+        msg = (
+            f"gRPC procedure {info.name!r} must accept exactly one typed msgspec.Struct request parameter; "
+            f"got {len(params)} parameter(s)"
+        )
+        raise ValueError(msg)
+
+    try:
+        hints = typing.get_type_hints(fn, include_extras=True)
+    except (NameError, TypeError, AttributeError, ValueError, SyntaxError) as exc:
+        msg = f"Failed to resolve type hints for gRPC procedure {info.name!r}: {exc}"
+        raise ValueError(msg) from exc
+
+    param_name = params[0].name
+    raw_req = hints.get(param_name)
+    raw_ret = hints.get("return")
+    if raw_req is None or raw_ret is None:
+        msg = f"gRPC procedure {info.name!r} requires typed request and return annotations"
+        raise ValueError(msg)
+
+    req_type = _unwrap_annotated_hint(raw_req)
+    if typing.get_origin(req_type) in _STREAM_ORIGINS or not (isinstance(req_type, type) and is_struct_type(req_type)):
+        msg = f"gRPC procedure {info.name!r} request parameter {param_name!r} must be a msgspec.Struct type"
+        raise ValueError(msg)
+
+    ret_type = _unwrap_annotated_hint(raw_ret)
+    ret_origin = typing.get_origin(ret_type)
+    is_async_gen = inspect.isasyncgenfunction(fn)
+    is_sync_gen = inspect.isgeneratorfunction(fn)
+    if is_sync_gen:
+        msg = f"gRPC procedure {info.name!r} cannot be a synchronous generator; use an async generator for server streaming"
+        raise ValueError(msg)
+
+    if ret_origin in _STREAM_ORIGINS:
+        ret_args = typing.get_args(ret_type)
+        item_type = _unwrap_annotated_hint(ret_args[0]) if ret_args else None
+        if not (isinstance(item_type, type) and is_struct_type(item_type)):
+            msg = f"gRPC streaming procedure {info.name!r} must yield a msgspec.Struct type"
+            raise ValueError(msg)
+        if not is_async_gen and not inspect.iscoroutinefunction(fn):
+            msg = f"gRPC streaming procedure {info.name!r} must be an async generator function"
+            raise ValueError(msg)
+
+        async def _stream_adapter(request: Any) -> AsyncIterator[Any]:
+            async for item in fn(request):
+                yield item
+
+        _stream_adapter.__name__ = fn.__name__
+        _stream_adapter.__qualname__ = fn.__qualname__
+        _stream_adapter.__doc__ = fn.__doc__
+        _stream_adapter.__annotations__ = {
+            "request": req_type,
+            "return": types.GenericAlias(AsyncIterator, (item_type,)),
+        }
+        return _stream_adapter
+
+    if is_async_gen:
+        msg = f"gRPC async generator procedure {info.name!r} must annotate an AsyncIterator[Struct] return type"
+        raise ValueError(msg)
+
+    if not (isinstance(ret_type, type) and is_struct_type(ret_type)):
+        msg = f"gRPC unary procedure {info.name!r} must return a msgspec.Struct type"
+        raise ValueError(msg)
+
+    if inspect.iscoroutinefunction(fn):
+
+        async def _async_unary_adapter(request: Any) -> Any:
+            return await fn(request)
+
+        _async_unary_adapter.__name__ = fn.__name__
+        _async_unary_adapter.__qualname__ = fn.__qualname__
+        _async_unary_adapter.__doc__ = fn.__doc__
+        _async_unary_adapter.__annotations__ = {"request": req_type, "return": ret_type}
+        return _async_unary_adapter
+
+    async def _sync_unary_adapter(request: Any) -> Any:
+        return await asyncio.to_thread(fn, request)
+
+    _sync_unary_adapter.__name__ = fn.__name__
+    _sync_unary_adapter.__qualname__ = fn.__qualname__
+    _sync_unary_adapter.__doc__ = fn.__doc__
+    _sync_unary_adapter.__annotations__ = {"request": req_type, "return": ret_type}
+    return _sync_unary_adapter
