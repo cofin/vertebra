@@ -1,0 +1,69 @@
+---
+type: Task
+id: "t14"
+chapter_id: ch03-shm-broker
+title: "Preserve named parameters and typed database failures"
+description: "Preserve named parameters and typed database failures for the shared-memory broker."
+worksheet_format: compact
+status: draft
+state: pending
+priority: high
+verification_strategy: regression_tdd
+depends_on: ["ch03-shm-broker:t03","ch03-shm-broker:t11","ch03-shm-broker:t12","ch03-shm-broker:t13","ch03-shm-broker:t05","ch03-shm-broker:t07","ch03-shm-broker:t08","ch03-shm-broker:t09","ch03-shm-broker:t10"]
+read_set:
+  - "src/py/vertebra/extensions/broker/transport.py:761-798"
+  - "src/py/vertebra/extensions/broker/transport.py:1029-1052"
+  - "src/py/vertebra/extensions/broker/dbrpc.py::DBRPCResponse"
+  - "src/py/vertebra/_vertebra.pyi:2126-2172"
+  - "src/py/tests/unit/extensions/broker/test_transport.py:808-865"
+files: ["src/py/vertebra/extensions/broker/transport.py","src/py/vertebra/extensions/broker/dbrpc.py"]
+tests: ["src/py/tests/unit/extensions/broker/test_transport.py"]
+estimated_loc: 180
+plan_revision: 1
+plan_commit: "c6dca30"
+state_revision: 1
+claimed_by: null
+claimed_at: null
+commit: null
+sources:
+  - id: seam
+    resource: "repo:src/py/vertebra/extensions/broker/transport.py::_BaseBrokerTransport"
+    title: "Preserve named parameters and typed database failures"
+tags: [broker, databases]
+---
+# Preserve named parameters and typed database failures
+
+## Objective & Scope Boundary
+
+Preserve named parameters and typed database failures. Keep changes within the listed implementation and regression paths.[^seam]
+
+## Bounded Read Manifest
+
+- `src/py/vertebra/extensions/broker/transport.py:761-798`
+- `src/py/vertebra/extensions/broker/transport.py:1029-1052`
+- `src/py/vertebra/extensions/broker/dbrpc.py::DBRPCResponse`
+- `src/py/vertebra/_vertebra.pyi:2126-2172`
+- `src/py/tests/unit/extensions/broker/test_transport.py:808-865`
+
+## Contracts & Edge Cases
+
+Add internal keyword request_id: int | None = None to _execute_dbrpc_impl. Allocate only when absent. Copy dictionaries to named_params with nil params. Keep positional sequences ordered. Add checked_response(frame: bytes, request_id: int) -> DBRPCResponse to dbrpc.py. Use expected_request_id and turn malformed or unmatched frames into DataError before status handling. For nonzero status allow only native DataError, IntegrityError, OperationalError, ProgrammingError, InterfaceError, NotSupportedError, QueryCancelledError and SerializationFailure by name. Default to DatabaseError. Preserve sqlstate and sanitized message. Keep BrokerAttachError for attachment.
+
+## Test Matrix
+
+Exercise both public transports with reversed dictionary order and positional tuples. Assert named SQLite results and typed errors, unknown-class fallback, nullable SQLSTATE, mismatched ID and version despite success status.
+
+## Verification
+
+Run the focused checks from the repository root.
+
+```sh
+make dev
+uv run --no-sync pytest -q --tb=short src/py/tests/unit/extensions/broker/test_transport.py
+uv run --no-sync ruff check src/py/vertebra/extensions/broker/transport.py src/py/vertebra/extensions/broker/dbrpc.py src/py/tests/unit/extensions/broker/test_transport.py
+```
+
+## Acceptance Criteria
+
+- [ ] Exercise both public transports with reversed dictionary order and positional tuples.
+- [ ] The listed checks pass without skipping the changed behavior.
