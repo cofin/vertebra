@@ -61,5 +61,5 @@ uv run --no-sync ruff check src/py/vertebra/build/config.py src/py/vertebra/buil
 
 ## Acceptance Criteria
 
-- [ ] Compare emitted files, filtered paths, CSRF literals, document info and service names for both spellings.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Compare emitted files, filtered paths, CSRF literals, document info and service names for both spellings.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

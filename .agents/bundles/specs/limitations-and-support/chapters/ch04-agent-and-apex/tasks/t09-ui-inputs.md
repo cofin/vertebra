@@ -76,5 +76,5 @@ uv run --no-sync ruff check src/py/vertebra/agent/ui/a2ui.py src/py/tests/unit/a
 
 ## Acceptance Criteria
 
-- [ ] Typed payloads match equivalent mappings.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] Typed payloads match equivalent mappings.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

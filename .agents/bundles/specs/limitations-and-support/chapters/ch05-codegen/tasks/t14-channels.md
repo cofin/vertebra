@@ -59,5 +59,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/asyncapi.py src/py/tes
 
 ## Acceptance Criteria
 
-- [ ] Inspect two methods on one address, a plugin channel, a recursive constrained payload and one-way socket.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Inspect two methods on one address, a plugin channel, a recursive constrained payload and one-way socket.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

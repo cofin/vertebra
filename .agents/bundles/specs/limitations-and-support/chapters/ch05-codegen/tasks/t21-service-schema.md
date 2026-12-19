@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/grpc/proto.py src/py/test
 
 ## Acceptance Criteria
 
-- [ ] Compile nested maps, colliding names, annotated tags, streaming methods and imports.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Compile nested maps, colliding names, annotated tags, streaming methods and imports.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

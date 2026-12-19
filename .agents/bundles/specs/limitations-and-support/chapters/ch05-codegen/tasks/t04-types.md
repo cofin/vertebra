@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/_ir.py src/py/vertebra
 
 ## Acceptance Criteria
 
-- [ ] Inspect recursive renamed structs, equal class names in distinct modules and nullable fields.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Inspect recursive renamed structs, equal class names in distinct modules and nullable fields.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

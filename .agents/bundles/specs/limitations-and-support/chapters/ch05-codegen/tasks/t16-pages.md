@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/inertia.py src/py/test
 
 ## Acceptance Criteria
 
-- [ ] Compile props for two routes sharing a page and one recursive field.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Compile props for two routes sharing a page and one recursive field.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

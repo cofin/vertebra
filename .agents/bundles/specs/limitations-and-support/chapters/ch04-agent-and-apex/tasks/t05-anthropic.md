@@ -71,5 +71,5 @@ uv run --no-sync ruff check src/py/vertebra/agent/providers/anthropic.py src/py/
 
 ## Acceptance Criteria
 
-- [ ] Wire headers retain configured values after caller mutation.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] Wire headers retain configured values after caller mutation.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

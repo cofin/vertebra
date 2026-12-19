@@ -62,5 +62,5 @@ uv run --no-sync ruff check src/py/vertebra/agent/providers/_http.py src/py/test
 
 ## Acceptance Criteria
 
-- [ ] Two permitted responses never open a third stream.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] Two permitted responses never open a third stream.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

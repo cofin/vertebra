@@ -69,5 +69,5 @@ uv run --no-sync ruff check src/py/vertebra/agent/providers/ollama.py src/py/tes
 
 ## Acceptance Criteria
 
-- [ ] A named result without an ID fails.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] A named result without an ID fails.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

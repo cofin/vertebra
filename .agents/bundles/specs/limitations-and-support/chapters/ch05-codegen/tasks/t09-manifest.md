@@ -57,5 +57,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/_manifest.py src/py/te
 
 ## Acceptance Criteria
 
-- [ ] Assert aliases, locations, both message directions and component in parsed JSON.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Assert aliases, locations, both message directions and component in parsed JSON.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

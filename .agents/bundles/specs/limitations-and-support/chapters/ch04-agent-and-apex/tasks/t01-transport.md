@@ -62,5 +62,5 @@ uv run --no-sync ruff check src/py/vertebra/agent/providers/_http.py src/py/test
 
 ## Acceptance Criteria
 
-- [ ] An oversized line fails at the configured limit.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] An oversized line fails at the configured limit.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

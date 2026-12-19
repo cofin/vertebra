@@ -9,14 +9,14 @@ state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
-current_task: t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
 plan_revision: 2
 plan_commit: "c6dca30"
-state_revision: 1
-last_reviewed_commit: null
+state_revision: 2
+last_reviewed_commit: "b3da0c30"
 created_at: 2026-12-19T02:22:29Z
 tags: [agents, apex, compatibility]
 sources:
@@ -79,7 +79,7 @@ Raise `ValueError` before exceeding the hop limit. Missing usage makes the total
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Pass the focused test results to chapter 7 for `agent/providers-ui-and-workflow-limitations.md` and `extensions/codegen-grpc-apex-broker-limitations.md` under `.agents/bundles/knowledge/domains/`. Distinguish offline coverage from live provider and database checks.
+Pass the focused test results to chapter 9 for `agent/providers-ui-and-workflow-limitations.md` and `extensions/codegen-grpc-apex-broker-limitations.md` under `.agents/bundles/knowledge/domains/`. Distinguish offline coverage from live provider and database checks.
 
 ## 4. Requirement-to-Task Traceability Matrix
 
@@ -104,27 +104,4 @@ uv run --no-sync ruff check src/py/vertebra/agent src/py/vertebra/extensions/ape
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All tasks await chapter 3. Complete the checks and review before chapter 5.
-
-- [x] [20626e04] [t01: Limit native provider requests](tasks/t01-transport.md)
-- [x] [20626e04] [t02: Stop continuations and account for every hop](tasks/t02-continuations.md)
-- [x] [20626e04] [t03: Keep local chat endpoints keyless](tasks/t03-chat.md)
-- [x] [20626e04] [t04: Correlate named Ollama results](tasks/t04-ollama.md)
-- [x] [20626e04] [t05: Protect Anthropic request headers](tasks/t05-anthropic.md)
-- [x] [20626e04] [t06: Separate Responses instructions from input](tasks/t06-responses.md)
-- [x] [20626e04] [t07: Encode Bedrock errors and cache points](tasks/t07-bedrock.md)
-- [x] [20626e04] [t08: Bound Google continuations and isolate history](tasks/t08-google.md)
-- [x] [20626e04] [t09: Normalize typed A2UI payloads and exact names](tasks/t09-ui-inputs.md)
-- [x] [20626e04] [t10: Apply exact tool visibility through MCP](tasks/t10-ui-routing.md)
-- [x] [20626e04] [t11: Validate every A2UI resource target](tasks/t11-ui-links.md)
-- [x] [20626e04] [t12: Reset inherited surface settings](tasks/t12-templates.md)
-- [x] [20626e04] [t13: Validate static and bound workflow arguments](tasks/t13-step-schema.md)
-- [x] [20626e04] [t14: Apply step deadlines and sanitize workflow failures](tasks/t14-deadlines.md)
-- [x] [5fdab9df] [t15: Require executable APEX page bindings](tasks/t15-bindings.md)
-- [x] [5fdab9df] [t16: Enforce nonnegative limits and mutation approval](tasks/t16-policy.md)
-- [x] [5fdab9df] [t17: Reject stale offline updates before writes](tasks/t17-etags.md)
-- [x] [5fdab9df] [t18: Verify scoped APEX handoff claims](tasks/t18-claims.md)
-- [x] [5fdab9df] [t19: Remove session metadata before pool return](tasks/t19-pool-cleanup.md)
-- [x] [5fdab9df] [t20: Encode ORDS paths and propagate trace context](tasks/t20-ords-paths.md)
-- [x] [5fdab9df] [t21: Resolve local ORDS request schemas](tasks/t21-ords-schemas.md)
-- [x] [5fdab9df] [t22: Close only owned ORDS clients](tasks/t22-ords-ownership.md)
+All tasks are completed and reviewed at `b3da0c30`.

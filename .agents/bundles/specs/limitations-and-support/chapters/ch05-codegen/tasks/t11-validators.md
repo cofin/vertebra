@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/_emitter.py src/py/tes
 
 ## Acceptance Criteria
 
-- [ ] Compare HTTP and socket exports across generators.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Compare HTTP and socket exports across generators.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

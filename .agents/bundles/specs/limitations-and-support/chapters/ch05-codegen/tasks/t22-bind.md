@@ -63,5 +63,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/procedures.py src/py/v
 
 ## Acceptance Criteria
 
-- [ ] Enumerate and invoke allowed methods and tools on two independently configured apps.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Enumerate and invoke allowed methods and tools on two independently configured apps.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

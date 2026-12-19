@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/typescript.py src/py/t
 
 ## Acceptance Criteria
 
-- [ ] Compile generated modules under strict TypeScript.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Compile generated modules under strict TypeScript.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

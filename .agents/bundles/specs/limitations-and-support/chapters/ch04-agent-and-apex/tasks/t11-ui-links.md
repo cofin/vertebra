@@ -64,5 +64,5 @@ uv run --no-sync ruff check src/py/vertebra/agent/mcp/registry/catalog.py src/py
 
 ## Acceptance Criteria
 
-- [ ] A missing second target, wrong MIME or malformed member fails both paths.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] A missing second target, wrong MIME or malformed member fails both paths.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

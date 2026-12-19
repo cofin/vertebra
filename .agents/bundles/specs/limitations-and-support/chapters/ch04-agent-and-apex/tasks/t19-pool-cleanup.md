@@ -67,5 +67,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/apex/session.py src/py/te
 
 ## Acceptance Criteria
 
-- [ ] No metadata survives success, a body exception or cancellation.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] No metadata survives success, a body exception or cancellation.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/openapi.py src/py/test
 
 ## Acceptance Criteria
 
-- [ ] Parse output for optional bodies, converters, errors, aliases and colliding names.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Parse output for optional bodies, converters, errors, aliases and colliding names.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

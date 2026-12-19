@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/_json_schema.py src/py
 
 ## Acceptance Criteria
 
-- [ ] Check a closed recursive schema with empty defaults, escaped keys and repeated definitions.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Check a closed recursive schema with empty defaults, escaped keys and repeated definitions.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

@@ -70,5 +70,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/apex/bridge.py src/py/tes
 
 ## Acceptance Criteria
 
-- [ ] Two concurrent updates with the same registered version produce one write.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] Two concurrent updates with the same registered version produce one write.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

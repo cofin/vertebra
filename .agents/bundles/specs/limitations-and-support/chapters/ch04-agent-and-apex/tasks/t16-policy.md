@@ -69,5 +69,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/apex/gateway.py src/py/te
 
 ## Acceptance Criteria
 
-- [ ] No denied request acquires a connection or sends HTTP.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] No denied request acquires a connection or sends HTTP.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

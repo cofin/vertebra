@@ -67,5 +67,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/apex/openapi.py src/py/te
 
 ## Acceptance Criteria
 
-- [ ] One internal client closes exactly once.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] One internal client closes exactly once.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

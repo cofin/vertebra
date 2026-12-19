@@ -72,5 +72,5 @@ uv run --no-sync ruff check src/py/vertebra/agent/providers/responses.py src/py/
 
 ## Acceptance Criteria
 
-- [ ] Only the requested turn carries previous_response_id.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] Only the requested turn carries previous_response_id.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

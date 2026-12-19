@@ -59,5 +59,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/asyncapi.py src/py/tes
 
 ## Acceptance Criteria
 
-- [ ] Compile and execute channel helpers with escaped references and distinct directions.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Compile and execute channel helpers with escaped references and distinct directions.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

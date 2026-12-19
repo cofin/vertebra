@@ -61,5 +61,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/protobuf.py src/py/tes
 
 ## Acceptance Criteria
 
-- [ ] Parse emitted schema again and compare tags, key types, enums and stream flags.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Parse emitted schema again and compare tags, key types, enums and stream flags.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

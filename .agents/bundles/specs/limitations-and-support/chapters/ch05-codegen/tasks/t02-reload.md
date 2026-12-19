@@ -59,5 +59,5 @@ uv run --no-sync ruff check src/py/vertebra/build/_orchestrator.py src/py/verteb
 
 ## Acceptance Criteria
 
-- [ ] Compare initial and child output after changing only filters, service, title and output.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Compare initial and child output after changing only filters, service, title and output.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

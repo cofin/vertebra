@@ -56,5 +56,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/watch.py src/py/tests/
 
 ## Acceptance Criteria
 
-- [ ] Observe all categories in a mixed change list with repeated paths.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Observe all categories in a mixed change list with repeated paths.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

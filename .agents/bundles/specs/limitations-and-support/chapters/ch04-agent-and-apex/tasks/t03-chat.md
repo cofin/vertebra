@@ -70,5 +70,5 @@ uv run --no-sync ruff check src/py/vertebra/agent/providers/chat.py src/py/tests
 
 ## Acceptance Criteria
 
-- [ ] A local server receives no bearer even with a hosted key in the environment.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] A local server receives no bearer even with a hosted key in the environment.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/protobuf.py src/py/tes
 
 ## Acceptance Criteria
 
-- [ ] Parse nested messages, forward maps, non-contiguous tags, imports, oneof, enums and all four method shapes.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Parse nested messages, forward maps, non-contiguous tags, imports, oneof, enums and all four method shapes.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

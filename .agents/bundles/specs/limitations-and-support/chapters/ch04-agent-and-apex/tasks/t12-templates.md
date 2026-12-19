@@ -62,5 +62,5 @@ uv run --no-sync ruff check src/py/vertebra/agent/ui/builder.py src/py/tests/uni
 
 ## Acceptance Criteria
 
-- [ ] A reset emits the default catalog and omits sendDataModel.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] A reset emits the default catalog and omits sendDataModel.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

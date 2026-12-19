@@ -57,5 +57,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/_emitter.py src/py/ver
 
 ## Acceptance Criteria
 
-- [ ] Resolve two distinct recursive models with equal short names in both registration orders.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Resolve two distinct recursive models with equal short names in both registration orders.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

@@ -65,5 +65,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/apex/openapi.py src/py/te
 
 ## Acceptance Criteria
 
-- [ ] Missing tags send no checked writes and a 412 ends the call.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] Missing tags send no checked writes and a 412 ends the call.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

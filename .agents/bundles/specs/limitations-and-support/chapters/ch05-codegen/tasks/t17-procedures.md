@@ -61,5 +61,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/procedures.py src/py/t
 
 ## Acceptance Criteria
 
-- [ ] Vary each signature or flag and assert digest changes.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Vary each signature or flag and assert digest changes.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

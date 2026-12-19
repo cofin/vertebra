@@ -74,5 +74,5 @@ uv run --no-sync ruff check src/py/vertebra/agent/workflow/plan.py src/py/tests/
 
 ## Acceptance Criteria
 
-- [ ] Invalid bound output never reaches the consumer.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] Invalid bound output never reaches the consumer.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

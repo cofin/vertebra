@@ -70,5 +70,5 @@ uv run --no-sync ruff check src/py/vertebra/agent/mcp/registry/catalog.py src/py
 
 ## Acceptance Criteria
 
-- [ ] List and call a custom a2ui_report without negotiation.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] List and call a custom a2ui_report without negotiation.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

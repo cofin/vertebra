@@ -59,5 +59,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/valibot.py src/py/test
 
 ## Acceptance Criteria
 
-- [ ] Compile against Valibot 1 and parse recursive fixtures with false and zero defaults.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Compile against Valibot 1 and parse recursive fixtures with false and zero defaults.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

@@ -61,5 +61,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/metadata.py src/py/ver
 
 ## Acceptance Criteria
 
-- [ ] Compare collected HTTP and socket parameters for hidden injection, renamed headers, optional queries and path converters.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Compare collected HTTP and socket parameters for hidden injection, renamed headers, optional queries and path converters.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

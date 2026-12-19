@@ -72,5 +72,5 @@ uv run --no-sync ruff check src/py/vertebra/agent/workflow/plan.py src/py/tests/
 
 ## Acceptance Criteria
 
-- [ ] A private marker stays out of logs, checkpoints and live updates.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] A private marker stays out of logs, checkpoints and live updates.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

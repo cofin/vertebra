@@ -66,5 +66,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/apex/gateway.py src/py/te
 
 ## Acceptance Criteria
 
-- [ ] Partial registration leaves both registries empty.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] Partial registration leaves both registries empty.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

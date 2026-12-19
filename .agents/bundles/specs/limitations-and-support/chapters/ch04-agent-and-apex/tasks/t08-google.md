@@ -76,5 +76,5 @@ uv run --no-sync ruff check src/py/vertebra/agent/providers/google.py src/py/tes
 
 ## Acceptance Criteria
 
-- [ ] Both stream modes stop at the limit and combine two valid hops.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] Both stream modes stop at the limit and combine two valid hops.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

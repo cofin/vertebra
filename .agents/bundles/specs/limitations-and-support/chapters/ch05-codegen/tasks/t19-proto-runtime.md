@@ -61,5 +61,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/protobuf.py src/py/tes
 
 ## Acceptance Criteria
 
-- [ ] Decode recursive values and forward enum and message maps from supplied imports.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Decode recursive values and forward enum and message maps from supplied imports.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

@@ -63,5 +63,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/apex/session.py src/py/te
 
 ## Acceptance Criteria
 
-- [ ] Reject missing configured issuer, wrong audience, future nbf, exact expiry and malformed text without exposing credentials.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] Reject missing configured issuer, wrong audience, future nbf, exact expiry and malformed text without exposing credentials.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
