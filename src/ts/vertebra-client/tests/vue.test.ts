@@ -434,4 +434,26 @@ describe("Vue adapter", () => {
     expect(mocks.liveClient.closeCount).toBe(0);
     expect(mocks.acpClient.closeCount).toBe(0);
   });
+
+  it("avoids wasted fetch when refresh() runs after a synchronous input change before watcher flush", async () => {
+    const mockFetch = vi.mocked(fetch);
+    mockFetch.mockResolvedValueOnce(jsonResponse({ page: 1 })).mockResolvedValueOnce(jsonResponse({ page: 2 }));
+
+    const page = ref(1);
+    const scope = effectScope();
+    const query = scope.run(() => {
+      vueAdapter.provideClient({ baseURL: "http://api.test", retry: { maxAttempts: 0 } });
+      return vueAdapter.useQuery<{ page: number }, { page: number }>("GET", "/pages", () => ({ page: page.value }));
+    });
+    if (!query) throw new Error("expected query");
+    await vi.waitFor(() => expect(query.data.value).toEqual({ page: 1 }));
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    page.value = 2;
+    await query.refresh();
+    await nextTick();
+    expect(query.data.value).toEqual({ page: 2 });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    scope.stop();
+  });
 });

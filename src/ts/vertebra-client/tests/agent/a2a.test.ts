@@ -220,6 +220,29 @@ describe("A2AClient", () => {
     expect((v03Err as A2AClientError).code).toBe(-32001);
     expect((v03Err as A2AClientError).data).toEqual({ reason: "quota" });
     expect((v03Err as A2AClientError).message).not.toContain("sensitive detail");
+
+    const malformedStreamClient = new A2AClient({
+      endpoint: "https://agent.example.com/a2a",
+      transport: async () => eventStreamResponse([utf8("data: {secret-internal-token-leak\n\n")]).response,
+    });
+    const malformedErr = await malformedStreamClient
+      .streamMessage({ role: "user", content: "go" }, vi.fn())
+      .catch((e: unknown) => e);
+    expect(malformedErr).toBeInstanceOf(A2AClientError);
+    expect((malformedErr as A2AClientError).status).toBe(200);
+    expect((malformedErr as A2AClientError).message).toBe("Invalid A2A stream payload");
+    expect((malformedErr as A2AClientError).message).not.toContain("secret-internal-token-leak");
+
+    const emptyStreamClient = new A2AClient({
+      endpoint: "https://agent.example.com/a2a",
+      transport: async () => eventStreamResponse([utf8(": keepalive\n\n")]).response,
+    });
+    const emptyErr = await emptyStreamClient
+      .streamMessage({ role: "user", content: "go" }, vi.fn())
+      .catch((e: unknown) => e);
+    expect(emptyErr).toBeInstanceOf(A2AClientError);
+    expect((emptyErr as A2AClientError).status).toBe(200);
+    expect((emptyErr as A2AClientError).message).toBe("A2A stream ended without response events");
   });
 
   it("anchors AgentCard discovery to origin, forwards headers/token/manual redirects, and respects abort", async () => {

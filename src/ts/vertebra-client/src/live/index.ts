@@ -997,7 +997,6 @@ async function requestTicket(
       {
         signal,
         requireBearer: true,
-        retry: false,
         retryUnauthorized: options.retryUnauthorized ?? true,
       },
     );

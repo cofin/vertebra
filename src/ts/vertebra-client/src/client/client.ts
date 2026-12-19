@@ -332,7 +332,7 @@ class HttpClient {
     const bodyReplayable = !isNonReplayableBody(body);
     const canRetry = bodyReplayable && (options.retry ?? defaultReplayable);
     const canReplayUnauthorized =
-      bodyReplayable && (options.retryUnauthorized ?? (options.retry === false ? false : defaultReplayable));
+      bodyReplayable && (options.retry === false ? false : (options.retryUnauthorized ?? defaultReplayable));
 
     if (canRetry || canReplayUnauthorized) {
       body = snapshotReplayableBody(body);

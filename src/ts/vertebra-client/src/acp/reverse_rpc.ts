@@ -203,14 +203,14 @@ export class ACPReverseRpcDispatcher {
       return;
     }
 
-    const pending = this.host.takePending(requestKey(rawId));
-    if (!pending) {
-      return;
-    }
-
+    const key = requestKey(rawId);
     const gen = this.generation;
     const settle = () => {
       if (gen !== this.generation || this.host.isClosed()) {
+        return;
+      }
+      const pending = this.host.takePending(key);
+      if (!pending) {
         return;
       }
       if ("error" in frame && frame.error !== null && frame.error !== undefined) {

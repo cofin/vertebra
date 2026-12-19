@@ -250,6 +250,19 @@ export function injectQuery<TInput = unknown, TOutput = unknown>(
     return readPromise;
   };
 
+  const attachKeyListener = (key: string): void => {
+    if (destroyed || (activeKey === key && unsubscribeKey !== null)) return;
+    detachKeyListener();
+    activeKey = key;
+    unsubscribeKey = cache.onKeyChange(key, () => {
+      if (!isEnabled() || activeKey !== key) return;
+      void runRead(
+        untracked(() => input?.()),
+        key,
+      );
+    });
+  };
+
   const bindAndRead = (currentInput: TInput | undefined, enabled: boolean): void => {
     if (destroyed || !enabled) {
       detachKeyListener();
@@ -258,16 +271,10 @@ export function injectQuery<TInput = unknown, TOutput = unknown>(
       return;
     }
     const key = buildKey(currentInput);
-    if (activeKey !== key) {
-      detachKeyListener();
-      activeKey = key;
-      unsubscribeKey = cache.onKeyChange(key, () => {
-        if (!isEnabled() || activeKey !== key) return;
-        void runRead(
-          untracked(() => input?.()),
-          key,
-        );
-      });
+    const keyChanged = activeKey !== key || unsubscribeKey === null;
+    attachKeyListener(key);
+    if (!keyChanged && activeController !== null) {
+      return;
     }
     void runRead(currentInput, key);
   };
@@ -287,8 +294,8 @@ export function injectQuery<TInput = unknown, TOutput = unknown>(
     if (!isEnabled()) return;
     const currentInput = untracked(() => input?.());
     const key = buildKey(currentInput);
-    if (activeKey !== key) {
-      bindAndRead(currentInput, true);
+    if (activeKey !== key || unsubscribeKey === null) {
+      attachKeyListener(key);
     }
     cache.invalidateKey(key);
     if (activeReadPromise) {
@@ -389,21 +396,31 @@ export function injectMutation<TInput = unknown, TOutput = unknown>(
   };
 }
 
-function registerAngularRealtime(dispose: RealtimeDisposer): RealtimeDisposer {
+function registerAngularRealtime(bind: (onDispose: () => void) => RealtimeDisposer): RealtimeDisposer {
   const destroyRef = inject(DestroyRef, { optional: true });
   let unregisterDestroy: (() => void) | null = null;
   let stopped = false;
 
+  const unregister = (): void => {
+    const cleanup = unregisterDestroy;
+    unregisterDestroy = null;
+    cleanup?.();
+  };
+
+  let dispose: RealtimeDisposer = () => undefined;
   const stop: RealtimeDisposer = () => {
     if (stopped) return;
     stopped = true;
-    const unregister = unregisterDestroy;
-    unregisterDestroy = null;
-    unregister?.();
+    unregister();
     dispose();
   };
 
-  if (destroyRef) {
+  dispose = bind(() => {
+    stopped = true;
+    unregister();
+  });
+
+  if (destroyRef && !stopped) {
     unregisterDestroy = destroyRef.onDestroy(stop);
   }
   return stop;
@@ -415,7 +432,7 @@ export function injectSubscription<T = unknown>(
   handler: (data: T, frame: PubSubWireFrame<T>) => void,
   signal?: AbortSignal,
 ): RealtimeDisposer {
-  return registerAngularRealtime(bindSubscription<T>(client, topic, () => handler, signal));
+  return registerAngularRealtime((onDispose) => bindSubscription<T>(client, topic, () => handler, signal, onDispose));
 }
 
 export function injectSse<T = unknown>(
@@ -424,7 +441,7 @@ export function injectSse<T = unknown>(
   handler: SseEventHandler<T>,
   signal?: AbortSignal,
 ): RealtimeDisposer {
-  return registerAngularRealtime(bindSse<T>(client, event, () => handler, signal));
+  return registerAngularRealtime((onDispose) => bindSse<T>(client, event, () => handler, signal, onDispose));
 }
 
 export function injectLiveState<S extends Record<string, unknown>>(
@@ -432,11 +449,11 @@ export function injectLiveState<S extends Record<string, unknown>>(
   handler: (state: Readonly<S>) => void,
   signal?: AbortSignal,
 ): RealtimeDisposer {
-  return registerAngularRealtime(bindLiveState<S>(client, () => handler, signal));
+  return registerAngularRealtime((onDispose) => bindLiveState<S>(client, () => handler, signal, onDispose));
 }
 
 export function injectACP(client: ACPClient, handler: ACPUpdateHandler, signal?: AbortSignal): RealtimeDisposer {
-  return registerAngularRealtime(bindACP(client, () => handler, signal));
+  return registerAngularRealtime((onDispose) => bindACP(client, () => handler, signal, onDispose));
 }
 
 export {

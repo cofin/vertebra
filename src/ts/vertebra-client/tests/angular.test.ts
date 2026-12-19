@@ -73,6 +73,7 @@ const angularRuntime = vi.hoisted(() => {
   let destroyRef: MockDestroyRef = new MockDestroyRef();
   let envInjector: MockEnvironmentInjector | null = new MockEnvironmentInjector(destroyRef);
   let lastInjectOptions: Array<{ token: unknown; options?: Record<string, unknown> }> = [];
+  let inInjectionContext = true;
 
   return {
     InjectionToken: MockInjectionToken,
@@ -86,6 +87,10 @@ const angularRuntime = vi.hoisted(() => {
       destroyRef = new MockDestroyRef();
       envInjector = new MockEnvironmentInjector(destroyRef);
       lastInjectOptions = [];
+      inInjectionContext = true;
+    },
+    setInjectionContext(active: boolean) {
+      inInjectionContext = active;
     },
     setService(instance: unknown) {
       serviceInstance = instance;
@@ -121,6 +126,9 @@ const angularRuntime = vi.hoisted(() => {
     },
     decorated: null as { options: unknown; ctor: unknown } | null,
     inject<T>(token: unknown, options?: { optional?: boolean; self?: boolean }): T | null {
+      if (!inInjectionContext) {
+        throw new Error("NG0203: inject() must be called from an injection context");
+      }
       lastInjectOptions.push({ token, options });
       if (token === MockDestroyRef) {
         return destroyRef as unknown as T;
@@ -577,6 +585,7 @@ describe("Angular adapter", () => {
     const preStop = injectSse(sseClient, "tick", vi.fn(), preAborted.signal);
     expect(mocks.sseClient.listenerCount()).toBe(0);
     preStop();
+    expect(angularRuntime.getDestroyCallbackCount()).toBe(0);
 
     const wsEvents: Array<[unknown, unknown]> = [];
     const sseEvents: Array<[unknown, unknown]> = [];
@@ -618,9 +627,10 @@ describe("Angular adapter", () => {
     mocks.wsClient.emit("room:1", "late", frame);
     expect(wsEvents).toHaveLength(1);
 
-    // Abort stops SSE and cleans up listeners
+    // Abort stops SSE, cleans up listeners, and unregisters DestroyRef immediately without manual stopSse()
     synthAbort.abort();
     expect(synthAbort.activeListeners()).toBe(0);
+    expect(angularRuntime.getDestroyCallbackCount()).toBe(countBefore + 2);
     stopSse();
     expect(angularRuntime.getDestroyCallbackCount()).toBe(countBefore + 2);
     mocks.sseClient.emit("message", "late", "ng-id");
@@ -641,5 +651,56 @@ describe("Angular adapter", () => {
     expect(mocks.sseClient.closeCount).toBe(0);
     expect(mocks.liveClient.closeCount).toBe(0);
     expect(mocks.acpClient.closeCount).toBe(0);
+  });
+
+  it("leaks zero listeners when inject(DestroyRef) throws NG0203 and avoids double fetch on key-change refresh", async () => {
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("document", {});
+    const mocks = createRealtimeMocks();
+    const synthAbort = createSyntheticAbortController();
+    angularRuntime.setInjectionContext(false);
+
+    expect(() =>
+      injectSubscription(
+        mocks.wsClient as unknown as Parameters<typeof injectSubscription>[0],
+        "room:1",
+        vi.fn(),
+        synthAbort.signal,
+      ),
+    ).toThrow("NG0203");
+    expect(() =>
+      injectSse(mocks.sseClient as unknown as Parameters<typeof injectSse>[0], "tick", vi.fn(), synthAbort.signal),
+    ).toThrow("NG0203");
+    expect(() =>
+      injectLiveState(
+        mocks.liveClient as unknown as Parameters<typeof injectLiveState<{ count: number }>>[0],
+        vi.fn(),
+        synthAbort.signal,
+      ),
+    ).toThrow("NG0203");
+    expect(() =>
+      injectACP(mocks.acpClient as unknown as Parameters<typeof injectACP>[0], vi.fn(), synthAbort.signal),
+    ).toThrow("NG0203");
+
+    expect(mocks.wsClient.listenerCount()).toBe(0);
+    expect(mocks.sseClient.listenerCount()).toBe(0);
+    expect(mocks.liveClient.listenerCount()).toBe(0);
+    expect(mocks.acpClient.listenerCount()).toBe(0);
+    expect(synthAbort.activeListeners()).toBe(0);
+
+    angularRuntime.setInjectionContext(true);
+    const mockFetch = vi.mocked(fetch);
+    mockFetch.mockResolvedValueOnce(jsonResponse({ page: 1 })).mockResolvedValueOnce(jsonResponse({ page: 2 }));
+    angularRuntime.registerProvider(provideVertebra({ baseURL: "http://api.test", retry: { maxAttempts: 0 } }));
+
+    let page = 1;
+    const query = injectQuery<{ page: number }, { page: number }>("GET", "/pages", () => ({ page }));
+    await vi.waitFor(() => expect(query.data()).toEqual({ page: 1 }));
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    page = 2;
+    await query.refresh();
+    expect(query.data()).toEqual({ page: 2 });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 });

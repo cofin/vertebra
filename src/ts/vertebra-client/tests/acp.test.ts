@@ -346,6 +346,43 @@ describe("ACPClient", () => {
     client.close();
     expect(vi.getTimerCount()).toBe(0);
 
+    // Closing or disconnecting while a response waits on a slow session/update still settles the pending request
+    for (const mode of ["close", "disconnect", "abort"] as const) {
+      const slowWs = new FakeWebSocket("wss://agent.example.com/acp");
+      const slowGate = createDeferred<void>();
+      const slowClient = new ACPClient("wss://agent.example.com/acp", {
+        onUpdate: () => slowGate.promise,
+        webSocketFactory: () => {
+          queueMicrotask(() => slowWs.simulateOpen());
+          return slowWs;
+        },
+      });
+      const slowConn = slowClient.connect();
+      await vi.runAllTicks();
+      await slowConn;
+
+      const abortCtrl = new AbortController();
+      const pendingPrompt = slowClient.prompt("s", "queued", {
+        signal: mode === "abort" ? abortCtrl.signal : undefined,
+      });
+      const reqId = slowWs.lastSent().id;
+      slowWs.simulateMessage(updateFrame("s", "slow-chunk"));
+      slowWs.simulateMessage({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
+
+      if (mode === "close") {
+        slowClient.close();
+      } else if (mode === "disconnect") {
+        slowWs.simulateClose(1006, "dropped");
+      } else {
+        abortCtrl.abort();
+      }
+      await expect(pendingPrompt).rejects.toMatchObject({ name: "ACPClientError", code: ACP_REQUEST_CANCELLED });
+      slowGate.resolve();
+      await flushMicrotasks();
+      slowClient.close();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+
     // Also verify handleSocketClose clears reverseRpc timers
     const ws2 = new FakeWebSocket("wss://agent.example.com/acp");
     const c2 = new ACPClient("wss://agent.example.com/acp", {
@@ -645,6 +682,15 @@ describe("ACPClient", () => {
     const slowExpect = expect(slowP).rejects.toMatchObject({ code: ACP_REQUEST_CANCELLED });
     await vi.advanceTimersByTimeAsync(500);
     await slowExpect;
+
+    // Socket error immediately rejects pending outbound requests
+    const pendingOnError = client.newSession("/workspace");
+    ws.simulateError();
+    await expect(pendingOnError).rejects.toMatchObject({
+      name: "ACPClientError",
+      code: ACP_REQUEST_CANCELLED,
+      message: "ACP WebSocket error",
+    });
     client.close();
 
     // Reconnect + exhaustion
@@ -761,6 +807,180 @@ describe("ACPClient", () => {
     expect(updates).toEqual(["a", "b"]);
     client.close();
     expect(methods).toContain("DELETE");
+
+    // Non-HTTP wss:// target refuses auto fallback to HTTP
+    const refusedFetch = vi.fn<typeof fetch>();
+    const wsOnlyClient = new ACPClient("wss://agent.example.com/acp", {
+      transport: "auto",
+      fetch: refusedFetch,
+      webSocketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        queueMicrotask(() => ws.simulateClose(1006, "WS failed"));
+        return ws;
+      },
+    });
+    const wsOnlyConnect = wsOnlyClient.connect();
+    const wsOnlyExpect = expect(wsOnlyConnect).rejects.toBeInstanceOf(ACPClientError);
+    await vi.runAllTicks();
+    await wsOnlyExpect;
+    expect(wsOnlyClient.isClosed).toBe(true);
+    expect(refusedFetch).not.toHaveBeenCalled();
+
+    // HTTP SSE 200 OK with response.body === null retries on reconnect
+    let nullBodyGetAttempt = 0;
+    const nullBodyOnReconnect = vi.fn();
+    const nullBodyOnClose = vi.fn();
+    const nullBodyUpdates: string[] = [];
+    const nullBodyClient = new ACPClient("https://agent.example.com/acp", {
+      transport: "http",
+      autoReconnect: true,
+      maxReconnectAttempts: 3,
+      onReconnect: nullBodyOnReconnect,
+      onClose: nullBodyOnClose,
+      onUpdate: (u) => {
+        nullBodyUpdates.push(chunkText(u) ?? "");
+      },
+      fetch: async (_input, init) => {
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (method === "DELETE") return new Response(null, { status: 204 });
+        if (method === "POST") {
+          const rpc = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          return Response.json(
+            { jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: 1 } },
+            { headers: { "acp-session-id": "http-null-body" } },
+          );
+        }
+        nullBodyGetAttempt += 1;
+        if (nullBodyGetAttempt === 1) {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(ctrl) {
+                ctrl.close();
+              },
+            }),
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        if (nullBodyGetAttempt === 2) {
+          return new Response(null, { status: 200, headers: { "content-type": "text/event-stream" } });
+        }
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(ctrl) {
+              ctrl.enqueue(
+                encoder.encode(
+                  `id: evt-3\nevent: message\ndata: ${JSON.stringify(updateFrame("s1", "recovered"))}\n\n`,
+                ),
+              );
+              init?.signal?.addEventListener("abort", () => {
+                try {
+                  ctrl.close();
+                } catch {
+                  // Stream already closed.
+                }
+              });
+            },
+          }),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    await nullBodyClient.initialize();
+    await flushMicrotasks();
+    await vi.advanceTimersToNextTimerAsync();
+    await flushMicrotasks();
+    expect(nullBodyGetAttempt).toBe(2);
+    expect(nullBodyOnReconnect).not.toHaveBeenCalled();
+    await vi.advanceTimersToNextTimerAsync();
+    await flushMicrotasks();
+    expect(nullBodyGetAttempt).toBe(3);
+    expect(nullBodyOnReconnect).toHaveBeenCalledTimes(1);
+    expect(nullBodyOnClose).not.toHaveBeenCalled();
+    expect(nullBodyUpdates).toEqual(["recovered"]);
+    nullBodyClient.close();
+
+    // requestTimeoutMs enforces timeouts on HTTP notifications, reverse-RPC replies, and DELETE cleanup
+    const timeoutSignals: Array<{ kind: string; signal: AbortSignal }> = [];
+    let pushSseFrame: ((frame: Record<string, unknown>) => void) | undefined;
+    const timeoutClient = new ACPClient("https://agent.example.com/acp", {
+      transport: "http",
+      requestTimeoutMs: 250,
+      onPermissionRequest: () => ({ outcome: "cancelled" }),
+      fetch: (_input, init) => {
+        const method = (init?.method ?? "GET").toUpperCase();
+        const body = typeof init?.body === "string" ? init.body : "";
+        if (method === "POST" && body.includes('"initialize"')) {
+          return Promise.resolve(
+            Response.json(
+              { jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } },
+              { headers: { "acp-session-id": "sess-timeout" } },
+            ),
+          );
+        }
+        if (method === "GET") {
+          return Promise.resolve(
+            new Response(
+              new ReadableStream<Uint8Array>({
+                start(ctrl) {
+                  pushSseFrame = (frame) => {
+                    ctrl.enqueue(encoder.encode(`event: message\ndata: ${JSON.stringify(frame)}\n\n`));
+                  };
+                  init?.signal?.addEventListener("abort", () => {
+                    try {
+                      ctrl.close();
+                    } catch {
+                      // Stream already closed.
+                    }
+                  });
+                },
+              }),
+              { status: 200, headers: { "content-type": "text/event-stream" } },
+            ),
+          );
+        }
+        const kind = method === "DELETE" ? "DELETE" : body.includes('"result"') ? "reply" : "notification";
+        if (init?.signal) {
+          timeoutSignals.push({ kind, signal: init.signal });
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("Timed out", "AbortError")), {
+            once: true,
+          });
+        });
+      },
+    });
+    await timeoutClient.initialize();
+    await flushMicrotasks();
+
+    const cancelP = timeoutClient.cancel("s-1");
+    const cancelExpect = expect(cancelP).rejects.toThrow("Timed out");
+    expect(timeoutSignals.map((entry) => entry.kind)).toEqual(["notification"]);
+    expect(timeoutSignals[0]?.signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(250);
+    await cancelExpect;
+    expect(timeoutSignals[0]?.signal.aborted).toBe(true);
+
+    pushSseFrame?.({
+      jsonrpc: "2.0",
+      id: 901,
+      method: "session/request_permission",
+      params: {
+        sessionId: "s-1",
+        toolCall: { toolCallId: "tc-1", title: "edit", kind: "edit", status: "pending" },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      },
+    });
+    await flushMicrotasks(12);
+    expect(timeoutSignals.map((entry) => entry.kind)).toEqual(["notification", "reply"]);
+    expect(timeoutSignals[1]?.signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(timeoutSignals[1]?.signal.aborted).toBe(true);
+
+    timeoutClient.close();
+    expect(timeoutSignals.map((entry) => entry.kind)).toEqual(["notification", "reply", "DELETE"]);
+    expect(timeoutSignals[2]?.signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(timeoutSignals[2]?.signal.aborted).toBe(true);
 
     // Pre-aborted SSE open does not assign abort controller
     const transport = new ACPHttpTransport({

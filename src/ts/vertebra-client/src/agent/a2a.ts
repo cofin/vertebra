@@ -1,7 +1,7 @@
 import { assertNotAborted, isRequestCompatibleSignal, raceWithAbort } from "../internal/abort";
 import { readSseEvents } from "../internal/sse_events";
 import { TraceContext } from "../telemetry";
-import { consumeRpcSse, extractJsonRpcErrorObject, rpcIdentifier, rpcObject } from "./json";
+import { extractJsonRpcErrorObject, rpcIdentifier, rpcObject } from "./json";
 
 export class A2AClientError extends Error {
   readonly status?: number;
@@ -402,9 +402,15 @@ export class A2AClient {
       await this.responseResult(response, id);
       throw new A2AClientError("A2A streaming response requires text/event-stream", { status: response.status });
     }
-    await consumeRpcSse(
+    const dispatched = await readSseEvents(
       response,
-      (envelope, eventName) => {
+      (raw, eventName) => {
+        let envelope: unknown;
+        try {
+          envelope = JSON.parse(raw);
+        } catch {
+          throw new A2AClientError("Invalid A2A stream payload", { status: response.status });
+        }
         const result = a2aRpcResult(envelope, id, this.v03, response.status);
         if (eventName === "error") {
           throw new A2AClientError("A2A stream reported an error", { status: response.status });
@@ -413,8 +419,11 @@ export class A2AClient {
         onEvent(this.v03 ? envelope : result);
         return false;
       },
-      this.signal,
+      { signal: this.signal },
     );
+    if (dispatched === 0) {
+      throw new A2AClientError("A2A stream ended without response events", { status: response.status });
+    }
   }
 
   async sendMessage(message: A2AMessageInput, configuration: Record<string, unknown> = {}): Promise<unknown> {

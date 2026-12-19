@@ -493,4 +493,27 @@ describe("Svelte adapter", () => {
     expect(mocks.liveClient.closeCount).toBe(0);
     expect(mocks.acpClient.closeCount).toBe(0);
   });
+
+  it("does not re-attach a QueryCache key listener on input updates when store has zero subscribers", async () => {
+    const mockFetch = vi.mocked(fetch);
+    mockFetch.mockResolvedValueOnce(jsonResponse({ page: 1 })).mockResolvedValueOnce(jsonResponse({ page: 2 }));
+
+    const cache = svelteAdapter.createQueryCache();
+    svelteAdapter.setClient({ baseURL: "http://api.test", retry: { maxAttempts: 0 } }, cache);
+    const inputStore = writable({ page: 1 });
+    const query = svelteAdapter.createQuery<{ page: number }, { page: number }>("GET", "/items", inputStore);
+    const unsub = query.subscribe(() => undefined);
+    await vi.waitFor(() => expect(get(query.data)).toEqual({ page: 1 }));
+    unsub();
+
+    const onKeyChangeSpy = vi.spyOn(cache, "onKeyChange");
+    inputStore.set({ page: 2 });
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(2));
+    expect(onKeyChangeSpy).not.toHaveBeenCalled();
+
+    cache.invalidateKey(svelteAdapter.QueryCache.stableKey("GET", "/items", { page: 2 }));
+    await Promise.resolve();
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    query.destroy();
+  });
 });

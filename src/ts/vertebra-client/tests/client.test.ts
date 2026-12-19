@@ -1246,7 +1246,7 @@ describe("HttpClient replay safety and CSRF policy", () => {
 
   it("applies retry: false and retryUnauthorized: false vetoes to 401 refresh", async () => {
     const onUnauthorized = vi.fn().mockResolvedValue(true);
-    const mockFetch = vi.fn<typeof fetch>().mockResolvedValue(new Response("unauth", { status: 401 }));
+    const mockFetch = vi.fn<typeof fetch>().mockImplementation(async () => new Response("unauth", { status: 401 }));
     vi.stubGlobal("fetch", mockFetch);
     const client = new HttpClient({
       baseURL: "https://api.test",
@@ -1255,11 +1255,22 @@ describe("HttpClient replay safety and CSRF policy", () => {
       retry: { maxAttempts: 1, initialDelay: 0 },
     });
 
-    await expect(client.call("GET", "/secret", undefined, { retry: false })).rejects.toThrow();
+    await expect(client.call("GET", "/secret", undefined, { retry: false })).rejects.toMatchObject({ status: 401 });
     expect(onUnauthorized).not.toHaveBeenCalled();
 
-    await expect(client.call("GET", "/secret", undefined, { retryUnauthorized: false })).rejects.toThrow();
+    await expect(client.call("GET", "/secret", undefined, { retryUnauthorized: false })).rejects.toMatchObject({
+      status: 401,
+    });
     expect(onUnauthorized).not.toHaveBeenCalled();
+
+    await expect(
+      client.call("GET", "/secret", undefined, { retry: false, retryUnauthorized: true }),
+    ).rejects.toMatchObject({ status: 401 });
+    await expect(
+      client.call("POST", "/secret", { a: 1 }, { retry: false, retryUnauthorized: true }),
+    ).rejects.toMatchObject({ status: 401 });
+    expect(onUnauthorized).not.toHaveBeenCalled();
+    expect(mockFetch).toHaveBeenCalledTimes(4);
   });
 
   it("routes non-bearer attempts through csrfFetch when csrf is enabled and rotates tokens on keyed replays", async () => {

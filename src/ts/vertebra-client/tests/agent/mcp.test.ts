@@ -1392,7 +1392,7 @@ describe("WebMCP registration, confirmation loop, and origin rules", () => {
     }),
   );
 
-  it("bridges synthetic AbortSignal across manifest fetch and tool execution without leaks", async () => {
+  it("bridges synthetic AbortSignal across manifest fetch, disposal, and repeated tool calls without leaks", async () => {
     const manifestCtrl = createSyntheticAbortController();
     const pending = registerWebMCPTools({
       manifestUrl: "https://app.example.com/.well-known/webmcp.json",
@@ -1404,6 +1404,61 @@ describe("WebMCP registration, confirmation loop, and origin rules", () => {
     manifestCtrl.abort(new Error("manifest cancelled"));
     await expect(pending).rejects.toThrow("manifest cancelled");
     expect(manifestCtrl.activeListeners()).toBe(0);
+
+    const handleCtrl = createSyntheticAbortController();
+    const callSignals: Array<AbortSignal | null | undefined> = [];
+    const handle = await registerWebMCPTools({
+      manifestUrl: "https://app.example.com/.well-known/webmcp.json",
+      modelContext: null,
+      signal: handleCtrl.signal,
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.endsWith("webmcp.json")) {
+          return Response.json(toolManifest("ping"));
+        }
+        callSignals.push(init?.signal);
+        return rpcOk(JSON.parse(String(init?.body ?? "{}")).id, { pong: true });
+      },
+    });
+    expect(handleCtrl.activeListeners()).toBeGreaterThan(0);
+
+    const execCtrl = createSyntheticAbortController();
+    for (let i = 0; i < 3; i += 1) {
+      expect(await handle.tools[0]?.execute({ i }, { signal: execCtrl.signal })).toEqual({ pong: true });
+      expect(execCtrl.activeListeners()).toBe(0);
+    }
+    expect(callSignals).toHaveLength(3);
+    for (const sig of callSignals) expect(sig).toBeDefined();
+
+    handle.dispose();
+    expect(handleCtrl.activeListeners()).toBe(0);
+
+    const inFlightCtrl = createSyntheticAbortController();
+    const inFlightHandle = await registerWebMCPTools(toolManifest("slow"), {
+      modelContext: null,
+      fetchImpl: (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          const sig = init?.signal;
+          expect(sig).toBeDefined();
+          sig?.addEventListener("abort", () => reject(sig.reason), { once: true });
+        }),
+    });
+    const inFlightCall = inFlightHandle.tools[0]?.execute({}, { signal: inFlightCtrl.signal });
+    await vi.waitFor(() => expect(inFlightCtrl.activeListeners()).toBe(1));
+    inFlightCtrl.abort(new Error("call aborted"));
+    await expect(inFlightCall).rejects.toThrow("call aborted");
+    expect(inFlightCtrl.activeListeners()).toBe(0);
+    inFlightHandle.dispose();
+
+    const disposeAbortCtrl = createSyntheticAbortController();
+    const abortDisposedHandle = await registerWebMCPTools(toolManifest("aborted_handle"), {
+      modelContext: null,
+      signal: disposeAbortCtrl.signal,
+      fetchImpl: async (_input, init) => rpcOk(JSON.parse(String(init?.body ?? "{}")).id, { ok: true }),
+    });
+    disposeAbortCtrl.abort(new Error("handle disposed"));
+    expect(disposeAbortCtrl.activeListeners()).toBe(0);
+    await expect(abortDisposedHandle.tools[0]?.execute({})).rejects.toThrow("handle disposed");
   });
 });
 

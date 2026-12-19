@@ -307,11 +307,12 @@ export function createQuery<TInput = unknown, TOutput = unknown>(
     }
     const currentInput = resolveInput();
     const key = buildKey(currentInput);
-    if (hasStoreSubscribers || unsubscribeKey !== null) {
+    if (hasStoreSubscribers) {
       attachKeyListener(key);
     } else {
+      detachKeyListener();
       activeKey = key;
-      attachKeyListener(key);
+      lastObservedVersion = cache.versionOf(key);
     }
     void runRead(currentInput, key);
   };

@@ -176,6 +176,16 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
     return readPromise;
   };
 
+  const attachKeyListener = (key: string): void => {
+    if (disposed || (activeKey === key && unsubscribeKey !== null)) return;
+    detachKeyListener();
+    activeKey = key;
+    unsubscribeKey = cache.onKeyChange(key, () => {
+      if (!isEnabled() || activeKey !== key) return;
+      void runRead(toValue(input), key);
+    });
+  };
+
   const bindKey = (currentInput: TInput | undefined): void => {
     if (!isEnabled()) {
       detachKeyListener();
@@ -184,13 +194,10 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
       return;
     }
     const key = buildKey(currentInput);
-    if (activeKey !== key) {
-      detachKeyListener();
-      activeKey = key;
-      unsubscribeKey = cache.onKeyChange(key, () => {
-        if (!isEnabled() || activeKey !== key) return;
-        void runRead(toValue(input), key);
-      });
+    const keyChanged = activeKey !== key || unsubscribeKey === null;
+    attachKeyListener(key);
+    if (!keyChanged && activeController !== null) {
+      return;
     }
     void runRead(currentInput, key);
   };
@@ -213,8 +220,8 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
     if (!isEnabled()) return;
     const currentInput = toValue(input);
     const key = buildKey(currentInput);
-    if (activeKey !== key) {
-      bindKey(currentInput);
+    if (activeKey !== key || unsubscribeKey === null) {
+      attachKeyListener(key);
     }
     cache.invalidateKey(key);
     if (activeReadPromise) {

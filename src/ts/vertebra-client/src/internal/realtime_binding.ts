@@ -16,8 +16,10 @@ export function bindRealtime(
   attach: (isActive: () => boolean) => RealtimeDisposer,
   signal?: AbortSignal,
   afterAttach?: (isActive: () => boolean) => void,
+  onDispose?: () => void,
 ): RealtimeDisposer {
   if (!isBrowserEnvironment() || signal?.aborted) {
+    onDispose?.();
     return noopDisposer;
   }
 
@@ -34,6 +36,7 @@ export function bindRealtime(
     const stopSub = unsubscribe;
     unsubscribe = null;
     stopSub?.();
+    onDispose?.();
   };
 
   if (signal) {
@@ -60,6 +63,7 @@ export function bindSubscription<T>(
   topic: string,
   getHandler: () => (data: T, frame: PubSubWireFrame<T>) => void,
   signal?: AbortSignal,
+  onDispose?: () => void,
 ): RealtimeDisposer {
   return bindRealtime(
     (isActive) =>
@@ -73,6 +77,8 @@ export function bindSubscription<T>(
         { autoConnect: false, autoClose: false },
       ),
     signal,
+    undefined,
+    onDispose,
   );
 }
 
@@ -81,6 +87,7 @@ export function bindSse<T>(
   event: string,
   getHandler: () => SseEventHandler<T>,
   signal?: AbortSignal,
+  onDispose?: () => void,
 ): RealtimeDisposer {
   return bindRealtime(
     (isActive) =>
@@ -90,6 +97,8 @@ export function bindSse<T>(
         }
       }),
     signal,
+    undefined,
+    onDispose,
   );
 }
 
@@ -97,6 +106,7 @@ export function bindLiveState<S extends Record<string, unknown>>(
   client: LiveStateClient<S>,
   getHandler: () => (state: Readonly<S>) => void,
   signal?: AbortSignal,
+  onDispose?: () => void,
 ): RealtimeDisposer {
   return bindRealtime(
     (isActive) =>
@@ -111,10 +121,16 @@ export function bindLiveState<S extends Record<string, unknown>>(
         getHandler()(client.getSnapshot());
       }
     },
+    onDispose,
   );
 }
 
-export function bindACP(client: ACPClient, getHandler: () => ACPUpdateHandler, signal?: AbortSignal): RealtimeDisposer {
+export function bindACP(
+  client: ACPClient,
+  getHandler: () => ACPUpdateHandler,
+  signal?: AbortSignal,
+  onDispose?: () => void,
+): RealtimeDisposer {
   return bindRealtime(
     (isActive) =>
       client.onUpdate((update, sessionId) => {
@@ -124,5 +140,7 @@ export function bindACP(client: ACPClient, getHandler: () => ACPUpdateHandler, s
         return undefined;
       }),
     signal,
+    undefined,
+    onDispose,
   );
 }
