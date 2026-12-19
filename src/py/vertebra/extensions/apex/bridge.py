@@ -1,5 +1,6 @@
 """Vertebra + Oracle APEX reactive islands, offline HLC sync, and federated DataFusion queries."""
 
+import asyncio
 import html
 import re
 from collections import OrderedDict
@@ -175,7 +176,7 @@ class ApexOfflineSyncResult(msgspec.Struct, frozen=True, kw_only=True):
 class ApexOfflineSyncEngine:
     """Reconciles offline Oracle APEX mutations using Hybrid Logical Clocks and ETag checks."""
 
-    __slots__ = ("_clock", "_etags", "_item_watermarks", "_max_tracked_entries", "_row_handler")
+    __slots__ = ("_clock", "_etags", "_item_watermarks", "_lock", "_max_tracked_entries", "_row_handler")
 
     def __init__(
         self,
@@ -189,6 +190,7 @@ class ApexOfflineSyncEngine:
         self._clock = HybridLogicalClock()
         self._item_watermarks: OrderedDict[str, int] = OrderedDict()
         self._etags: OrderedDict[str, str] = OrderedDict()
+        self._lock = asyncio.Lock()
         self._max_tracked_entries = max_tracked_entries
         self._row_handler = row_handler
 
@@ -199,6 +201,12 @@ class ApexOfflineSyncEngine:
 
     def register_etag(self, resource_key: str, etag: str) -> None:
         """Record the current server ETag for a region row or 26ai Duality View document."""
+        if not resource_key or not resource_key.strip():
+            msg = "resource_key must not be blank"
+            raise ValueError(msg)
+        if not etag or not etag.strip():
+            msg = "etag must not be blank"
+            raise ValueError(msg)
         self._record_bounded(self._etags, resource_key, etag)
 
     def record_server_item_write(self, item_name: str, hlc_timestamp: int | None = None) -> int:
@@ -215,87 +223,95 @@ class ApexOfflineSyncEngine:
         pool: OraclePoolLike | None = None,
         live_state: LiveState | None = None,
     ) -> ApexOfflineSyncResult:
-        """Replay offline APEX mutations in HLC order, persists state to Oracle, and returns sync status."""
-        ordered = sorted(mutations, key=lambda m: m.hlc_timestamp)
-        applied: list[str] = []
-        conflicts: list[str] = []
-        updated_items = dict(context.page_items)
-        accepted_items: list[tuple[str, str | None]] = []
-        staged_watermarks: OrderedDict[str, int] = OrderedDict(self._item_watermarks)
-        staged_etags: OrderedDict[str, str] = OrderedDict(self._etags)
-        staged_live_updates: dict[str, str] = {}
+        """Replay offline APEX mutations in HLC order on this engine instance and persist accepted state."""
+        async with self._lock:
+            ordered = sorted(mutations, key=lambda m: m.hlc_timestamp)
+            applied: list[str] = []
+            conflicts: list[str] = []
+            updated_items = dict(context.page_items)
+            accepted_items: list[tuple[str, str | None]] = []
+            staged_watermarks: OrderedDict[str, int] = OrderedDict(self._item_watermarks)
+            staged_etags: OrderedDict[str, str] = OrderedDict(self._etags)
+            staged_live_updates: dict[str, str] = {}
 
-        for mutation in ordered:
-            self._clock.receive(mutation.hlc_timestamp)
-            resource_key = f"{mutation.region_id}:{mutation.item_name or mutation.mutation_id}"
-            if mutation.etag is not None:
+            for mutation in ordered:
+                self._clock.receive(mutation.hlc_timestamp)
+                resource_key = f"{mutation.region_id}:{mutation.item_name or mutation.mutation_id}"
                 expected_etag = staged_etags.get(resource_key)
-                if expected_etag is not None and expected_etag != mutation.etag:
+                supplied_etag = mutation.etag
+                if supplied_etag is not None and not supplied_etag.strip():
+                    conflicts.append(mutation.mutation_id)
+                    continue
+                if expected_etag is not None:
+                    if supplied_etag is None or supplied_etag != expected_etag:
+                        conflicts.append(mutation.mutation_id)
+                        continue
+                elif supplied_etag is not None or mutation.operation != "set_item":
                     conflicts.append(mutation.mutation_id)
                     continue
 
-            if mutation.operation == "set_item" and mutation.item_name is not None:
-                watermark = staged_watermarks.get(mutation.item_name)
-                if watermark is not None and mutation.hlc_timestamp <= watermark:
-                    conflicts.append(mutation.mutation_id)
-                    continue
-                self._record_bounded(staged_watermarks, mutation.item_name, mutation.hlc_timestamp)
-                if mutation.value is None:
-                    updated_items.pop(mutation.item_name, None)
-                    accepted_items.append((mutation.item_name, None))
-                    if live_state is not None:
-                        staged_live_updates[mutation.item_name.lower()] = ""
+                if mutation.operation == "set_item" and mutation.item_name is not None:
+                    watermark = staged_watermarks.get(mutation.item_name)
+                    if watermark is not None and mutation.hlc_timestamp <= watermark:
+                        conflicts.append(mutation.mutation_id)
+                        continue
+                    self._record_bounded(staged_watermarks, mutation.item_name, mutation.hlc_timestamp)
+                    if mutation.value is None:
+                        updated_items.pop(mutation.item_name, None)
+                        accepted_items.append((mutation.item_name, None))
+                        if live_state is not None:
+                            staged_live_updates[mutation.item_name.lower()] = ""
+                    else:
+                        str_val = _serialize_item_value(mutation.value)
+                        updated_items[mutation.item_name] = str_val
+                        accepted_items.append((mutation.item_name, str_val))
+                        if live_state is not None:
+                            staged_live_updates[mutation.item_name.lower()] = str_val
+                    applied.append(mutation.mutation_id)
                 else:
-                    str_val = _serialize_item_value(mutation.value)
-                    updated_items[mutation.item_name] = str_val
-                    accepted_items.append((mutation.item_name, str_val))
-                    if live_state is not None:
-                        staged_live_updates[mutation.item_name.lower()] = str_val
-                applied.append(mutation.mutation_id)
-            else:
-                if self._row_handler is None:
-                    conflicts.append(mutation.mutation_id)
-                    continue
-                ok = await self._row_handler(context, mutation)
-                if not ok:
-                    conflicts.append(mutation.mutation_id)
-                    continue
-                applied.append(mutation.mutation_id)
+                    if self._row_handler is None:
+                        conflicts.append(mutation.mutation_id)
+                        continue
+                    ok = await self._row_handler(context, mutation)
+                    if not ok:
+                        conflicts.append(mutation.mutation_id)
+                        continue
+                    applied.append(mutation.mutation_id)
 
-            if mutation.etag is not None or resource_key in staged_etags:
-                next_etag = f"hlc:{mutation.hlc_timestamp}:{mutation.mutation_id}"
-                self._record_bounded(staged_etags, resource_key, next_etag)
+                if expected_etag is not None:
+                    next_etag = f"hlc:{mutation.hlc_timestamp}:{mutation.mutation_id}"
+                    self._record_bounded(staged_etags, resource_key, next_etag)
 
-        new_context = msgspec.structs.replace(context, page_items=updated_items)
-        if pool is not None and accepted_items:
-            statements: list[str] = []
-            binds: dict[str, Any] = {}
-            for idx, (item_name, item_val) in enumerate(accepted_items):
-                k_bind = f"item_k_{idx}"
-                v_bind = f"item_v_{idx}"
-                statements.append(f"APEX_UTIL.SET_SESSION_STATE(:{k_bind}, :{v_bind});")
-                binds[k_bind] = item_name
-                binds[v_bind] = item_val
-            body = "\n    ".join(statements)
-            plsql = f"BEGIN\n    {body}\nEND;"
-            async with OracleSessionManager.acquire_scoped(
-                pool,
-                context,
-                module="VertebraAPEX",
-                action="apex.offline_sync",
-            ) as conn:
-                await conn.execute(plsql, binds)
-        self._item_watermarks = staged_watermarks
-        self._etags = staged_etags
-        if live_state is not None:
-            for attr_name, attr_value in staged_live_updates.items():
-                setattr(live_state, attr_name, attr_value)
-        return ApexOfflineSyncResult(
-            applied_ids=tuple(applied),
-            conflict_ids=tuple(conflicts),
-            server_hlc=self._clock.tick(),
-            updated_context=new_context,
-        )
+            new_context = msgspec.structs.replace(context, page_items=updated_items)
+            if pool is not None and accepted_items:
+                statements: list[str] = []
+                binds: dict[str, Any] = {}
+                for idx, (item_name, item_val) in enumerate(accepted_items):
+                    k_bind = f"item_k_{idx}"
+                    v_bind = f"item_v_{idx}"
+                    statements.append(f"APEX_UTIL.SET_SESSION_STATE(:{k_bind}, :{v_bind});")
+                    binds[k_bind] = item_name
+                    binds[v_bind] = item_val
+                body = "\n    ".join(statements)
+                plsql = f"BEGIN\n    {body}\nEND;"
+                async with OracleSessionManager.acquire_scoped(
+                    pool,
+                    context,
+                    module="VertebraAPEX",
+                    action="apex.offline_sync",
+                ) as conn:
+                    await conn.execute(plsql, binds)
+            self._item_watermarks = staged_watermarks
+            self._etags = staged_etags
+            if live_state is not None:
+                for attr_name, attr_value in staged_live_updates.items():
+                    setattr(live_state, attr_name, attr_value)
+            return ApexOfflineSyncResult(
+                applied_ids=tuple(applied),
+                conflict_ids=tuple(conflicts),
+                server_hlc=self._clock.tick(),
+                updated_context=new_context,
+            )
 
     def _record_bounded[T](self, mapping: OrderedDict[str, T], key: str, value: T) -> None:
         if key in mapping:

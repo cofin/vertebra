@@ -224,6 +224,7 @@ async def test_apex_offline_sync_engine_hlc_lww_and_etag_conflicts() -> None:
 
     engine = ApexOfflineSyncEngine(row_handler=handle_row)
     engine.register_etag("orders_ig:mut-etag-conflict", "etag-v2")
+    engine.register_etag("orders_ig:mut-row-ok", "etag-row-v1")
     engine.record_server_item_write("P12_STALE_ITEM", hlc_timestamp=5000)
 
     ctx = ApexSessionContext(
@@ -265,6 +266,7 @@ async def test_apex_offline_sync_engine_hlc_lww_and_etag_conflicts() -> None:
             operation="row_upsert",
             hlc_timestamp=8000,
             value={"orderId": 45001, "qty": 5},
+            etag="etag-row-v1",
         ),
     ]
     result = await engine.sync_batch(ctx, mutations, pool=pool, live_state=live)
@@ -332,7 +334,7 @@ async def test_apex_gateway_policy_page_tools_and_confirmation_gate() -> None:
         is_mutating=True,
         page_items=("P12_ORDER_ID",),
     )
-    registered_tool = gateway.register_page_tool(page_tool)
+    registered_tool = gateway.register_page_tool(page_tool, dry_run=True)
     assert registered_tool.name == "apex_p12_approve_order"
     assert len(gateway.build_agent_card().skills) == 1
 
@@ -484,7 +486,7 @@ def test_ords_openapi_and_duality_view_generator() -> None:
     assert len(tools) == 2
     assert len(skills) == 2
     assert tools[0].name == "get_employee"
-    assert "parameters" in tools[0].input_schema
+    assert "id" in tools[0].input_schema["properties"]
     assert tools[1].name == "duality_order_dv"
 
 

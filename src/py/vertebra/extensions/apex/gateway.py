@@ -1,5 +1,6 @@
 """Oracle APEX & ORDS MCP tool and A2A skill gateway with confirmation gates."""
 
+import math
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -55,11 +56,13 @@ class ApexPageToolSpec(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     def to_tool_spec(self, fn: Callable[..., Any] | None = None) -> Tool:
         """Build an executable ``Tool`` for this APEX page process."""
-        props = {item: {"type": "string"} for item in self.page_items}
+        props: dict[str, Any] = {item: {"type": "string"} for item in self.page_items}
+        if self.is_mutating:
+            props["confirmation_token"] = {"type": "string"}
         return Tool(
             name=f"apex_p{self.page_id}_{self.process_name.lower()}",
             description=self.description or f"APEX Page {self.page_id} process {self.process_name}",
-            fn=fn or _noop_page_tool_fn,
+            fn=fn or _dry_run_page_tool_fn,
             input_schema={
                 "type": "object",
                 "properties": props,
@@ -89,6 +92,11 @@ class ApexAccessPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     max_mutation_amount: float = 0.0
     allowed_targets: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        if not _is_valid_nonnegative_number(self.max_mutation_amount):
+            msg = f"max_mutation_amount must be a finite nonnegative number, got {self.max_mutation_amount!r}"
+            raise ValueError(msg)
+
 
 class ApexPolicyDecision(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Outcome of evaluating an APEX or ORDS tool invocation against ``ApexAccessPolicy``."""
@@ -104,7 +112,10 @@ class ApexPolicyEvaluator:
     __slots__ = ("confirmation_threshold",)
 
     def __init__(self, *, confirmation_threshold: float = 10000.0) -> None:
-        self.confirmation_threshold = confirmation_threshold
+        if not _is_valid_nonnegative_number(confirmation_threshold):
+            msg = f"confirmation_threshold must be a finite nonnegative number, got {confirmation_threshold!r}"
+            raise ValueError(msg)
+        self.confirmation_threshold = float(confirmation_threshold)
 
     def evaluate(
         self,
@@ -116,6 +127,12 @@ class ApexPolicyEvaluator:
         required_scheme: str | None = None,
     ) -> ApexPolicyDecision:
         """Evaluate access policy, authorization scheme, and confirmation thresholds."""
+        if not _is_valid_nonnegative_number(amount):
+            return ApexPolicyDecision(
+                allowed=False,
+                requires_confirmation=False,
+                reason=f"Invalid amount {amount!r}: must be a finite nonnegative number",
+            )
         if required_scheme is not None and required_scheme not in policy.authorization_schemes:
             return ApexPolicyDecision(
                 allowed=False,
@@ -130,7 +147,7 @@ class ApexPolicyEvaluator:
                 requires_confirmation=False,
                 reason=f"Target '{target_name}' is not permitted for app_id={policy.app_id}",
             )
-        if amount > 0.0 and policy.max_mutation_amount > 0.0 and amount > policy.max_mutation_amount:
+        if amount > policy.max_mutation_amount:
             return ApexPolicyDecision(
                 allowed=False,
                 requires_confirmation=False,
@@ -193,17 +210,25 @@ class ApexGateway:
 
     def register_skill(self, skill: AgentSkill, tool_spec: Any) -> None:
         """Register an APEX/ORDS capability as both an A2A skill and an MCP tool."""
-        self._skills.append(skill)
         if isinstance(tool_spec, Tool):
-            self._mcp_registry.register_tool(tool_spec)
+            tool = tool_spec
         elif hasattr(tool_spec, "name"):
+            adapter_fn = getattr(tool_spec, "fn", None)
+            if not callable(adapter_fn):
+                msg = f"Tool adapter for {tool_spec.name!r} must provide a callable fn"
+                raise ValueError(msg)
             tool = Tool(
                 name=tool_spec.name,
                 description=getattr(tool_spec, "description", ""),
-                fn=getattr(tool_spec, "fn", _noop_page_tool_fn),
+                fn=adapter_fn,
                 input_schema=getattr(tool_spec, "input_schema", {}),
+                requires_confirmation=bool(getattr(tool_spec, "requires_confirmation", False)),
             )
-            self._mcp_registry.register_tool(tool)
+        else:
+            msg = "tool_spec must be a Tool or expose a name and callable fn"
+            raise ValueError(msg)
+        self._mcp_registry.register_tool(tool)
+        self._skills.append(skill)
 
     def register_page_tool(
         self,
@@ -214,10 +239,28 @@ class ApexGateway:
         context: ApexSessionContext | None = None,
         amount: float = 0.0,
         required_scheme: str | None = None,
+        dry_run: bool = False,
     ) -> Tool:
         """Register an Oracle APEX page process as both an MCP tool and an A2A skill."""
-        fn: Callable[..., Any] | None = None
-        if policy is not None and pool is not None and context is not None:
+        bound_count = sum(1 for binding in (policy, pool, context) if binding is not None)
+        if dry_run:
+            if bound_count != 0:
+                msg = "dry_run=True cannot be combined with policy, pool, or context bindings"
+                raise ValueError(msg)
+            fn: Callable[..., Any] = _dry_run_page_tool_fn
+        else:
+            if policy is None or pool is None or context is None:
+                msg = "register_page_tool requires policy, pool, and context unless dry_run=True"
+                raise ValueError(msg)
+            if policy.app_id != page_tool.app_id:
+                msg = f"Policy app_id {policy.app_id} does not match page tool app_id {page_tool.app_id}"
+                raise ValueError(msg)
+            if context.app_id != page_tool.app_id:
+                msg = f"Context app_id {context.app_id} does not match page tool app_id {page_tool.app_id}"
+                raise ValueError(msg)
+            if context.page_id != page_tool.page_id:
+                msg = f"Context page_id {context.page_id} does not match page tool page_id {page_tool.page_id}"
+                raise ValueError(msg)
             bound_policy = policy
             bound_pool = pool
             bound_ctx = context
@@ -239,8 +282,8 @@ class ApexGateway:
 
         tool_spec = page_tool.to_tool_spec(fn=fn)
         skill_spec = page_tool.to_skill_spec()
-        self._page_tools[tool_spec.name] = page_tool
         self.register_skill(skill_spec, tool_spec)
+        self._page_tools[tool_spec.name] = page_tool
         return tool_spec
 
     def register_plsql_tool(
@@ -258,6 +301,7 @@ class ApexGateway:
     ) -> Tool:
         """Register an executable Tool calling execute_plsql_process under APEX access policy."""
         tool_name = package_procedure.lower().replace(".", "_")
+        resolved_schema = _with_confirmation_token_schema(input_schema, is_mutating=is_mutating)
 
         async def _plsql_tool_fn(confirmation_token: str | None = None, **binds: Any) -> dict[str, Any]:
             return await self.execute_plsql_process(
@@ -276,10 +320,16 @@ class ApexGateway:
             name=tool_name,
             description=description,
             fn=_plsql_tool_fn,
-            input_schema=input_schema,
+            input_schema=resolved_schema,
             requires_confirmation=is_mutating,
         )
-        self._mcp_registry.register_tool(tool)
+        skill = AgentSkill(
+            id=tool_name,
+            name=tool_name,
+            description=description,
+            tags=("apex",),
+        )
+        self.register_skill(skill, tool)
         return tool
 
     def register_ords_tool(
@@ -297,6 +347,7 @@ class ApexGateway:
     ) -> Tool:
         """Register an executable Tool calling execute_ords_rest under APEX access policy."""
         tool_name = service_alias.lower().replace("/", "_")
+        resolved_schema = _with_confirmation_token_schema(input_schema, is_mutating=is_mutating)
 
         async def _ords_tool_fn(confirmation_token: str | None = None, **payload: Any) -> dict[str, Any]:
             return await self.execute_ords_rest(
@@ -315,10 +366,16 @@ class ApexGateway:
             name=tool_name,
             description=description,
             fn=_ords_tool_fn,
-            input_schema=input_schema,
+            input_schema=resolved_schema,
             requires_confirmation=is_mutating,
         )
-        self._mcp_registry.register_tool(tool)
+        skill = AgentSkill(
+            id=tool_name,
+            name=tool_name,
+            description=description,
+            tags=("apex",),
+        )
+        self.register_skill(skill, tool)
         return tool
 
     def build_agent_card(self) -> AgentCard:
@@ -477,8 +534,7 @@ class ApexGateway:
         )
         status = int(resp.status)
         if status >= 400:
-            detail = bytes(resp.content).decode("utf-8", errors="replace")
-            raise RuntimeError(f"ORDS REST {target_url} returned HTTP {status}: {detail}")
+            raise RuntimeError(f"ORDS REST POST returned HTTP {status}")
         if not resp.content:
             return {}
         decoded = decode_json(resp.content)
@@ -489,8 +545,25 @@ _PLSQL_PROC_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]{0,63}(\.[A-Za-z][A-Za-z0-9
 _BIND_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]{0,63}$")
 
 
-def _noop_page_tool_fn(**kwargs: Any) -> dict[str, Any]:
-    return dict(kwargs)
+def _is_valid_nonnegative_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0.0
+
+
+def _with_confirmation_token_schema(input_schema: dict[str, Any], *, is_mutating: bool) -> dict[str, Any]:
+    schema = dict(input_schema)
+    if not is_mutating:
+        return schema
+    raw_props = schema.get("properties")
+    props = dict(raw_props) if isinstance(raw_props, dict) else {}
+    props.setdefault("confirmation_token", {"type": "string"})
+    schema["properties"] = props
+    if "required" in schema and isinstance(schema["required"], list):
+        schema["required"] = [field for field in schema["required"] if field != "confirmation_token"]
+    return schema
+
+
+def _dry_run_page_tool_fn(**_kwargs: Any) -> dict[str, Any]:
+    return {"status": "dry_run"}
 
 
 def _validate_plsql_identifier(procedure_name: str, binds: dict[str, Any]) -> None:
