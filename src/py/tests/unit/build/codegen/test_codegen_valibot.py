@@ -12,6 +12,7 @@ from typing import Annotated, Literal
 import msgspec
 import pytest
 
+from vertebra.build.codegen._ir import ObjectType, PrimitiveType
 from vertebra.build.codegen.markers import ParameterKwarg
 from vertebra.build.codegen.metadata import RouteCollector
 from vertebra.build.codegen.valibot import ValibotGenerator
@@ -97,7 +98,7 @@ def test_generated_valibot_uses_encoded_fields_and_initializes_children_first() 
     assert output.index("const ZCredentialDataSchema") < output.index("const CredentialEnvelopeSchema")
     assert "authResponse: ZCredentialDataSchema" in output
     assert "clientDataJSON: v.string()" in output
-    assert "userHandle: v.optional(v.union([v.string(), v.null()]))" in output
+    assert "userHandle: v.optional(v.union([v.string(), v.null()]), null)" in output
 
 
 def test_generate_valibot_named_schemas_and_empty_struct() -> None:
@@ -164,8 +165,8 @@ def test_generate_valibot_v1_formats_picklist_records_constraints_and_optional_p
     assert "ticket_id: v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(1000))" in output
     assert "threshold: v.pipe(v.number(), v.gtValue(0.0), v.ltValue(1.0))" in output
     assert r"code: v.pipe(v.string(), v.regex(/^[a-z]+\/\d{4}$/))" in output
-    assert "tag: v.optional(v.string())" in output
-    assert "verbose: v.optional(v.boolean())" in output
+    assert 'tag: v.optional(v.string(), "all")' in output
+    assert "verbose: v.optional(v.boolean(), false)" in output
     assert "v.pipe(v.pipe(" not in output
     assert "v.pipe(v.string())" not in output
 
@@ -263,13 +264,13 @@ if (parsedNaive.priority !== 'normal' || parsedNaive.audit.traceLabel !== null) 
 const omittedOptional = { ...payloads.naive };
 delete (omittedOptional as Record<string, unknown>).notes;
 const parsedOmitted: Ticket = v.parse(TicketSchema, omittedOptional);
-if (parsedOmitted.notes !== undefined) {
-  throw new Error('Expected omitted optional field to remain undefined');
+if (parsedOmitted.notes !== null) {
+  throw new Error('Expected omitted defaulted field to evaluate to null');
 }
 
 const minimalParams = v.parse(get_tickets_by_ticket_idParams, { ticket_id: 42 });
-if (minimalParams.ticket_id !== 42 || minimalParams.verbose !== undefined) {
-  throw new Error('Optional query parameter mismatch');
+if (minimalParams.ticket_id !== 42 || minimalParams.verbose !== false) {
+  throw new Error('Defaulted query parameter mismatch');
 }
 const fullParams = v.parse(get_tickets_by_ticket_idParams, {
   ticket_id: 42,
@@ -337,3 +338,124 @@ for (const [label, sample, schema] of invalidCases) {
         check=False,
     )
     assert bun_res.returncode == 0, f"bun runtime validation failed:\n{bun_res.stdout}\n{bun_res.stderr}"
+
+
+def test_valibot_rejects_invalid_default_before_emission() -> None:
+    """Invalid default literals raise ValueError before emitting Valibot code."""
+    bad = ObjectType(
+        fields={"flag": PrimitiveType("boolean")},
+        name="BadValibotDefaults",
+        optional_fields={"flag"},
+        defaults={"flag": "yes"},
+    )
+    with pytest.raises(ValueError, match="Invalid default"):
+        ValibotGenerator().emit_schema("BadValibotDefaults", bad)
+
+
+@pytest.mark.skipif(
+    shutil.which("bun") is None or not _LOCAL_TSC.is_file() or not _LOCAL_VALIBOT.is_dir(),
+    reason="Requires bun, local tsc, and installed valibot package in src/ts/vertebra-client/node_modules",
+)
+def test_valibot_1_recursive_strict_defaults_decimal_and_unique_items_compile_and_run(tmp_path: Path) -> None:
+    """Compile and execute Valibot 1 recursive schema with defaults, strictObject, decimals, and uniqueItems."""
+    schema: dict[str, object] = {
+        "title": "TreeNode",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["amount", "tags"],
+        "properties": {
+            "amount": {"type": "string", "format": "decimal"},
+            "active": {"type": "boolean", "default": False},
+            "retries": {"type": "integer", "default": 0},
+            "tags": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 3,
+                "uniqueItems": True,
+                "items": {
+                    "type": "object",
+                    "required": ["a", "b"],
+                    "properties": {"a": {"type": "integer"}, "b": {"type": "string"}},
+                },
+            },
+            "child": {"$ref": "#"},
+        },
+    }
+    generated = ValibotGenerator().emit_schema("TreeNode", schema)
+    assert "v.GenericSchema<TreeNodeInput, TreeNode>" in generated
+    assert "v.lazy(() => TreeNodeSchema)" in generated
+    assert "v.strictObject(" in generated
+    assert "v.optional(v.boolean(), false)" in generated
+    assert "v.optional(v.pipe(v.number(), v.integer()), 0)" in generated
+
+    (tmp_path / "schemas.valibot.ts").write_text(generated, encoding="utf-8")
+    (tmp_path / "node_modules").symlink_to(_CLIENT_NODE_MODULES, target_is_directory=True)
+
+    consumer_ts = """\
+import * as v from 'valibot';
+import { TreeNodeSchema, type TreeNode, type TreeNodeInput } from './schemas.valibot.ts';
+
+const input: TreeNodeInput = {
+  amount: '+42.0e-1',
+  tags: [{ a: 1, b: 'x' }, { b: 'y', a: 2 }],
+  child: {
+    amount: '.25',
+    tags: [{ a: 3, b: 'z' }],
+  },
+};
+const parsed: TreeNode = v.parse(TreeNodeSchema, input);
+if (parsed.active !== false || parsed.retries !== 0) {
+  throw new Error('Expected false and 0 defaults on undefined');
+}
+if (!parsed.child || parsed.child.active !== false || parsed.child.retries !== 0) {
+  throw new Error('Expected recursive defaults on child');
+}
+
+const invalidCases: Array<[string, unknown]> = [
+  ['reordered duplicate objects', { amount: '1.0', tags: [{ a: 1, b: 'x' }, { b: 'x', a: 1 }] }],
+  ['extra key on closed object', { amount: '1.0', tags: [{ a: 1, b: 'x' }], extra: 123 }],
+  ['invalid decimal', { amount: '1e', tags: [{ a: 1, b: 'x' }] }],
+  ['empty tags minItems', { amount: '1.0', tags: [] }],
+  ['too many tags maxItems', { amount: '1.0', tags: [{ a: 1, b: 'a' }, { a: 2, b: 'b' }, { a: 3, b: 'c' }, { a: 4, b: 'd' }] }],
+  ['null does not trigger default', { amount: '1.0', active: null, tags: [{ a: 1, b: 'x' }] }],
+];
+
+for (const [label, sample] of invalidCases) {
+  const res = v.safeParse(TreeNodeSchema, sample);
+  if (res.success) {
+    throw new Error(`Expected failure for ${label}`);
+  }
+}
+"""
+    (tmp_path / "verify.ts").write_text(consumer_ts, encoding="utf-8")
+    tsconfig = {
+        "compilerOptions": {
+            "target": "ES2022",
+            "module": "ESNext",
+            "moduleResolution": "Bundler",
+            "strict": True,
+            "noEmit": True,
+            "allowImportingTsExtensions": True,
+            "skipLibCheck": True,
+        },
+        "include": ["schemas.valibot.ts", "verify.ts"],
+    }
+    (tmp_path / "tsconfig.json").write_text(encode_json(tsconfig), encoding="utf-8")
+
+    tsc_res = subprocess.run(
+        [str(_LOCAL_TSC), "--project", str(tmp_path / "tsconfig.json")],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tsc_res.returncode == 0, f"tsc failed:\n{tsc_res.stdout}\n{tsc_res.stderr}"
+
+    bun_res = subprocess.run(
+        ["bun", "run", str(tmp_path / "verify.ts")],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bun_res.returncode == 0, f"bun failed:\n{bun_res.stdout}\n{bun_res.stderr}"

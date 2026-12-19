@@ -1,11 +1,12 @@
 """Route metadata collection for frontend codegen across HTTP and WebSocket routes."""
 
 import fnmatch
+import hashlib
 import inspect
 import re
 import types
 import typing
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -13,7 +14,20 @@ import msgspec
 
 from vertebra._vertebra import Request
 from vertebra.build.codegen._extractor import TypeExtractor
-from vertebra.build.codegen._ir import TypeNode, UnknownType
+from vertebra.build.codegen._ir import (
+    AnnotatedType,
+    ArrayType,
+    GenericType,
+    NamedTypeRef,
+    ObjectType,
+    PrimitiveType,
+    StreamType,
+    TupleType,
+    TypeNode,
+    UnionType,
+    UnknownType,
+)
+from vertebra.build.codegen._json_schema import ParameterResolution, resolve_parameter_node
 from vertebra.framework.app import State, Vertebra
 from vertebra.framework.di import DIRegistry, inspect_callable_bindings
 from vertebra.framework.exceptions import RouteNameCollisionError
@@ -27,7 +41,14 @@ __all__ = (
     "ChannelKeyAllocator",
     "RouteCollector",
     "RouteMetadata",
+    "normalize_components",
+    "visible_parameters",
 )
+
+
+class _RouteConflictError(RouteNameCollisionError, ValueError):
+    """Route name or path conflict error compatible with both RouteNameCollisionError and ValueError."""
+
 
 _FRAMEWORK_SEED_TYPES: tuple[type[Any], ...] = (
     Request,
@@ -148,14 +169,17 @@ class RouteCollector:
                 collected = self._collect_asgi_routes(app, allocator)
             elif cls_name == "Flask" or mod_name.startswith("flask"):
                 collected = self._collect_flask(app, allocator)
+            elif _is_django_url_source(app):
+                collected = self._collect_django(app, allocator)
             else:
                 collected = []
         deduped = self._deduplicate_collected(collected)
-        return _filter_routes(deduped, only_routes=only_routes, exclude_routes=exclude_routes)
+        filtered = _filter_routes(deduped, only_routes=only_routes, exclude_routes=exclude_routes)
+        return normalize_components(filtered)
 
     @staticmethod
     def _deduplicate_collected(routes: list[RouteMetadata]) -> list[RouteMetadata]:
-        """Collapse trailing-slash duplicates, reject explicit name collisions, and ensure unique operation IDs."""
+        """Collapse identical trailing-slash duplicates, reject conflicting handlers or explicit names, and assign unique IDs."""
         deduped: list[RouteMetadata] = []
         index_by_route: dict[tuple[str, str, str], int] = {}
         for route in routes:
@@ -164,19 +188,29 @@ class RouteCollector:
             if existing_idx is None:
                 index_by_route[key] = len(deduped)
                 deduped.append(route)
-            elif _is_trailing_slash_path(deduped[existing_idx].path) and not _is_trailing_slash_path(route.path):
-                deduped[existing_idx] = route
+            else:
+                existing = deduped[existing_idx]
+                if not _same_handler(existing.handler_fn, route.handler_fn):
+                    msg = (
+                        f"Conflicting routes for {route.method.upper()} {key[2]!r} "
+                        f"between handlers {existing.handler_name!r} ({existing.path!r}) "
+                        f"and {route.handler_name!r} ({route.path!r})"
+                    )
+                    raise _RouteConflictError(msg)
+                if _is_trailing_slash_path(existing.path) and not _is_trailing_slash_path(route.path):
+                    deduped[existing_idx] = route
 
         explicit_routes: dict[str, RouteMetadata] = {}
         for route in deduped:
             if route.explicit_name:
-                existing = explicit_routes.get(route.operation_id)
-                if existing is not None:
+                existing_explicit = explicit_routes.get(route.operation_id)
+                if existing_explicit is not None:
                     msg = (
                         f"Duplicate explicit route name {route.operation_id!r} "
-                        f"between {existing.method} {existing.path!r} and {route.method} {route.path!r}"
+                        f"between {existing_explicit.handler_name!r} ({existing_explicit.method} {existing_explicit.path!r}) "
+                        f"and {route.handler_name!r} ({route.method} {route.path!r})"
                     )
-                    raise RouteNameCollisionError(msg)
+                    raise _RouteConflictError(msg)
                 explicit_routes[route.operation_id] = route
 
         result: list[RouteMetadata] = []
@@ -199,7 +233,6 @@ class RouteCollector:
 
     def _collect_vertebra(self, app: Vertebra, allocator: ChannelKeyAllocator) -> list[RouteMetadata]:
         selected_routes: list[tuple[Route, bool, str | None]] = []
-        seen_paths: dict[tuple[str, str], int] = {}
         for route in (*app.routes, *app.websocket_routes):
             if _is_type_gen_disabled(route.opt):
                 continue
@@ -207,15 +240,7 @@ class RouteCollector:
             opt_name = _extract_opt_route_name(route.opt)
             if is_schema_hidden and not opt_name:
                 continue
-            key = (route.method.upper(), _normalize_route_path(route.path))
-            existing_idx = seen_paths.get(key)
-            if existing_idx is None:
-                seen_paths[key] = len(selected_routes)
-                selected_routes.append((route, not is_schema_hidden, opt_name))
-            elif _is_trailing_slash_path(selected_routes[existing_idx][0].path) and not _is_trailing_slash_path(
-                route.path
-            ):
-                selected_routes[existing_idx] = (route, not is_schema_hidden, opt_name)
+            selected_routes.append((route, not is_schema_hidden, opt_name))
         collected: list[RouteMetadata] = [
             self._from_route(
                 route,
@@ -357,6 +382,40 @@ class RouteCollector:
             collected.extend(self._from_generic_http_handler(m, str(rule.rule), view_fn) for m in methods)
         return collected
 
+    def _collect_django(self, app: Any, allocator: ChannelKeyAllocator) -> list[RouteMetadata]:
+        _ = allocator
+        collected: list[RouteMetadata] = []
+        patterns = _resolve_django_patterns(app)
+
+        def walk(items: Sequence[Any], prefix: str) -> None:
+            for item in items:
+                nested = getattr(item, "url_patterns", None)
+                pattern_obj = getattr(item, "pattern", None)
+                segment = _django_pattern_to_path_segment(pattern_obj)
+                combined = _join_django_path(prefix, segment)
+                if nested is not None:
+                    walk(nested, combined)
+                    continue
+                callback = getattr(item, "callback", None)
+                if callback is None:
+                    continue
+                methods = _django_callback_methods(callback)
+                raw_name = getattr(item, "name", None)
+                explicit_name = raw_name if isinstance(raw_name, str) and raw_name.strip() else None
+                for method in methods:
+                    route_name = explicit_name if (explicit_name and len(methods) == 1) else None
+                    collected.append(
+                        self._from_generic_http_handler(
+                            method,
+                            combined,
+                            callback,
+                            explicit_id=route_name,
+                        )
+                    )
+
+        walk(patterns, "")
+        return collected
+
     def _from_route(
         self,
         route: Route,
@@ -424,13 +483,15 @@ class RouteCollector:
         handler: Any,
         *,
         component: str | None = None,
+        explicit_id: str | None = None,
     ) -> RouteMetadata:
         params, return_type = self._extractor.extract(handler)
-        excluded_names = {"request", "req", "self", "cls", "_controller_self", "socket", "ws", "websocket"}
+        excluded_names: set[str] = {"request", "req", "self", "cls", "_controller_self", "socket", "ws", "websocket"}
+        excluded_names.update(self._injected_parameter_names(handler, di_registry=None, di_plugins=()))
         filtered_params = {k: v for k, v in params.items() if k not in excluded_names}
         handler_name = getattr(handler, "__name__", getattr(handler, "__qualname__", "handler"))
         return RouteMetadata(
-            operation_id=self._operation_id(method, path),
+            operation_id=explicit_id or self._operation_id(method, path),
             handler_fn=handler,
             source_file=self._safe_source_file(handler),
             params=filtered_params,
@@ -439,6 +500,7 @@ class RouteCollector:
             method=method.upper(),
             handler_name=handler_name,
             protocol="http",
+            explicit_name=bool(explicit_id),
             component=component,
         )
 
@@ -457,6 +519,14 @@ class RouteCollector:
         params, return_type = self._extractor.extract(handler)
         excluded_names = {"request", "req", "self", "cls", "_controller_self", "socket", "ws", "websocket"}
         excluded_names.update(injected_names)
+        excluded_names.update(
+            self._injected_parameter_names(
+                handler,
+                di_registry=None,
+                di_plugins=(),
+                extra_seed_types=(WebSocket, WebSocketConnectAuthorization),
+            )
+        )
         receives = options.receives if options is not None else None
         sends = options.sends if options is not None else None
         receive_schema: TypeNode | None = None
@@ -472,7 +542,11 @@ class RouteCollector:
         send_schema: TypeNode | None
         if sends is not None:
             send_schema = self._extractor.from_hint(sends)
-        elif isinstance(return_type, UnknownType) or is_servable_websocket_handler(handler):
+        elif (
+            isinstance(return_type, UnknownType)
+            or (isinstance(return_type, PrimitiveType) and return_type.kind == "null")
+            or is_servable_websocket_handler(handler)
+        ):
             send_schema = None
         else:
             send_schema = return_type
@@ -511,11 +585,22 @@ class RouteCollector:
                 if provider.is_seed and isinstance(key, type):
                     seed_types.add(key)
         seed_type_tuple = tuple(seed_types)
-        return frozenset(
-            binding.name
-            for binding in inspect_callable_bindings(handler, di_plugins=di_plugins)
-            if binding.marker is not None or _is_seed_type(binding.annotation, seed_type_tuple)
-        )
+        injected: set[str] = set()
+        for binding in inspect_callable_bindings(handler, di_plugins=di_plugins):
+            if (
+                binding.marker is not None
+                or _is_seed_type(binding.annotation, seed_type_tuple)
+                or _is_external_framework_seed(binding.annotation)
+            ):
+                injected.add(binding.name)
+        try:
+            signature = inspect.signature(handler)
+        except (TypeError, ValueError):
+            return frozenset(injected)
+        for param_name, param in signature.parameters.items():
+            if type(param.default).__name__ in {"Depends", "Dependency", "DependencyKwarg"}:
+                injected.add(param_name)
+        return frozenset(injected)
 
     @staticmethod
     def _safe_source_file(handler: Any) -> Path:
@@ -532,7 +617,7 @@ class RouteCollector:
             if not segment:
                 continue
             if segment.startswith("{") and segment.endswith("}"):
-                raw_name = segment[1:-1].split(":", 1)[0].strip()
+                raw_name = segment[1:-1].split(":", 1)[0].strip().lstrip("*")
                 cleaned = _sanitize_param_name(raw_name)
                 if cleaned:
                     parts.append(f"by_{cleaned}")
@@ -552,6 +637,280 @@ class RouteCollector:
 
 
 _NON_IDENT_RE = re.compile(r"[^A-Za-z0-9_]+")
+_BRACE_PARAM_RE = re.compile(r"\{(?:\*)?([^}:/]+)(?::[^}]+)?\}")
+_ANGLE_PARAM_RE = re.compile(r"<(?:[^:<>]+:)?([^<>]+)>")
+_COLON_PARAM_RE = re.compile(r"(?:^|/):([A-Za-z_][A-Za-z0-9_]*)")
+_DJANGO_REGEX_GROUP_RE = re.compile(r"\(\?P<([^>]+)>[^)]+\)")
+_EXTERNAL_SEED_TYPE_NAMES: frozenset[str] = frozenset(
+    {
+        "Request",
+        "WebSocket",
+        "State",
+        "Scope",
+        "HttpRequest",
+        "ASGIRequest",
+        "WSGIRequest",
+        "BackgroundTasks",
+        "Response",
+    }
+)
+
+
+def extract_path_param_names(path: str) -> set[str]:
+    """Return path parameter names across brace, typed, star, angle, and colon syntaxes."""
+    names: set[str] = set()
+    for match in _BRACE_PARAM_RE.finditer(path):
+        name = match.group(1).strip()
+        if name:
+            names.add(name)
+    for match in _ANGLE_PARAM_RE.finditer(path):
+        name = match.group(1).strip()
+        if name:
+            names.add(name)
+    for match in _COLON_PARAM_RE.finditer(path):
+        name = match.group(1).strip()
+        if name:
+            names.add(name)
+    return names
+
+
+def visible_parameters(route: RouteMetadata) -> tuple[ParameterResolution, ...]:
+    """Resolve visible public parameters for *route*, rejecting duplicate aliases per location."""
+    path_param_names = extract_path_param_names(route.path)
+    resolved: list[ParameterResolution] = []
+    seen_aliases: dict[tuple[str, str], str] = {}
+    for param_name, param_node in route.params.items():
+        res = resolve_parameter_node(param_name, param_node, path_param_names=path_param_names)
+        if not res.include_in_schema:
+            continue
+        alias_key = (res.location, res.external_name)
+        existing_param = seen_aliases.get(alias_key)
+        if existing_param is not None:
+            msg = (
+                f"Duplicate {res.location} parameter alias {res.external_name!r} "
+                f"on route {route.operation_id!r} ({existing_param!r} and {param_name!r})"
+            )
+            raise ValueError(msg)
+        seen_aliases[alias_key] = param_name
+        resolved.append(res)
+    return tuple(resolved)
+
+
+def normalize_components(routes: Iterable[RouteMetadata]) -> list[RouteMetadata]:
+    """Disambiguate conflicting named ObjectType origins on copied routes and nodes."""
+    route_list = list(routes)
+    objects_by_name: dict[str, list[ObjectType]] = {}
+
+    def collect(node: TypeNode) -> None:
+        if isinstance(node, ObjectType) and node.name:
+            objects_by_name.setdefault(node.name, []).append(node)
+        for child in node.iter_children():
+            collect(child)
+
+    for route in route_list:
+        for res in visible_parameters(route):
+            collect(res.base_type)
+        collect(route.return_type)
+        if route.receive_schema is not None:
+            collect(route.receive_schema)
+        if route.send_schema is not None:
+            collect(route.send_schema)
+
+    rename_map: dict[tuple[str, str], str] = {}
+    ambiguous_names: set[str] = set()
+    used_names: set[str] = set()
+
+    for name in sorted(objects_by_name):
+        candidates = objects_by_name[name]
+        by_origin: dict[str | None, list[ObjectType]] = {}
+        for obj in candidates:
+            by_origin.setdefault(obj.origin, []).append(obj)
+
+        for origin, objs in by_origin.items():
+            first = objs[0]
+            for other in objs[1:]:
+                if other != first:
+                    msg = f"Conflicting definitions for component {name!r} without distinct origins (origin={origin!r})"
+                    raise ValueError(msg)
+
+        distinct_defs: list[tuple[str | None, ObjectType]] = [(origin, objs[0]) for origin, objs in by_origin.items()]
+        if len(distinct_defs) == 1:
+            used_names.add(name)
+            continue
+
+        all_equal = all(obj == distinct_defs[0][1] for _, obj in distinct_defs[1:])
+        if all_equal:
+            used_names.add(name)
+            continue
+
+        if any(origin is None for origin, _ in distinct_defs):
+            msg = f"Ambiguous component {name!r} has conflicting definitions without distinct origins"
+            raise ValueError(msg)
+
+        ambiguous_names.add(name)
+        for origin, _ in distinct_defs:
+            assert origin is not None
+            digest = hashlib.sha256(origin.encode("utf-8")).hexdigest()[:8]
+            disambiguated = f"{name}_{digest}"
+            if disambiguated in used_names or disambiguated in rename_map.values():
+                msg = f"Disambiguated component name collision for {disambiguated!r} (origin={origin!r})"
+                raise ValueError(msg)
+            rename_map[(name, origin)] = disambiguated
+
+    if not rename_map:
+        return route_list
+
+    for disambiguated in rename_map.values():
+        if disambiguated in objects_by_name and disambiguated not in ambiguous_names:
+            msg = f"Disambiguated component name {disambiguated!r} collides with an existing component"
+            raise ValueError(msg)
+
+    def rewrite(node: TypeNode, enclosing_origins: dict[str, str]) -> TypeNode:
+        if isinstance(node, ObjectType):
+            next_enclosing = dict(enclosing_origins)
+            new_name = node.name
+            if node.name and node.origin is not None:
+                next_enclosing[node.name] = node.origin
+                if (node.name, node.origin) in rename_map:
+                    new_name = rename_map[(node.name, node.origin)]
+            new_fields = {k: rewrite(v, next_enclosing) for k, v in node.fields.items()}
+            return ObjectType(
+                fields=new_fields,
+                name=new_name,
+                optional_fields=set(node.optional_fields),
+                origin=node.origin,
+                defaults=dict(node.defaults),
+                closed=node.closed,
+            )
+        if isinstance(node, NamedTypeRef):
+            if node.name in ambiguous_names:
+                ref_origin = node.origin or enclosing_origins.get(node.name)
+                if ref_origin is None or (node.name, ref_origin) not in rename_map:
+                    msg = f"Ambiguous NamedTypeRef {node.name!r} cannot be disambiguated without an origin"
+                    raise ValueError(msg)
+                return NamedTypeRef(rename_map[(node.name, ref_origin)], origin=ref_origin)
+            return node
+        if isinstance(node, ArrayType):
+            return ArrayType(rewrite(node.item, enclosing_origins))
+        if isinstance(node, UnionType):
+            return UnionType(tuple(rewrite(v, enclosing_origins) for v in node.variants))
+        if isinstance(node, GenericType):
+            return GenericType(node.name, tuple(rewrite(p, enclosing_origins) for p in node.params))
+        if isinstance(node, TupleType):
+            return TupleType(tuple(rewrite(i, enclosing_origins) for i in node.items))
+        if isinstance(node, AnnotatedType):
+            return AnnotatedType(base=rewrite(node.base, enclosing_origins), metadata=node.metadata)
+        if isinstance(node, StreamType):
+            return StreamType(rewrite(node.item, enclosing_origins))
+        return node
+
+    normalized: list[RouteMetadata] = []
+    for route in route_list:
+        new_params = {k: rewrite(v, {}) for k, v in route.params.items()}
+        new_return = rewrite(route.return_type, {})
+        new_receive = rewrite(route.receive_schema, {}) if route.receive_schema is not None else None
+        new_send = rewrite(route.send_schema, {}) if route.send_schema is not None else None
+        normalized.append(
+            msgspec.structs.replace(
+                route,
+                params=new_params,
+                return_type=new_return,
+                receive_schema=new_receive,
+                send_schema=new_send,
+            )
+        )
+    return normalized
+
+
+def _same_handler(first: Any, second: Any) -> bool:
+    """Return True when two route handler callables refer to the same underlying function."""
+    if first is second:
+        return True
+    first_unwrapped = inspect.unwrap(first) if callable(first) else first
+    second_unwrapped = inspect.unwrap(second) if callable(second) else second
+    return first_unwrapped is second_unwrapped or first_unwrapped == second_unwrapped
+
+
+def _is_django_url_source(app: Any) -> bool:
+    """Return True when *app* is a Django URLResolver, urlconf module, or Django ASGI/WSGI handler."""
+    cls_name = type(app).__name__
+    mod_name = type(app).__module__
+    if cls_name == "URLResolver" or mod_name.startswith("django"):
+        return True
+    return hasattr(app, "url_patterns") or hasattr(app, "urlpatterns")
+
+
+def _resolve_django_patterns(app: Any) -> Sequence[Any]:
+    """Extract the top-level pattern sequence from a Django URLResolver, urlconf, or handler."""
+    if hasattr(app, "url_patterns"):
+        return tuple(app.url_patterns)
+    if hasattr(app, "urlpatterns"):
+        return tuple(app.urlpatterns)
+    try:
+        django_urls = __import__("django.urls", fromlist=["get_resolver"])
+        resolver = django_urls.get_resolver()
+        return tuple(getattr(resolver, "url_patterns", ()))
+    except (ImportError, AttributeError, RuntimeError):
+        return ()
+
+
+def _django_pattern_to_path_segment(pattern: Any) -> str:
+    """Convert a Django RoutePattern or RegexPattern into a normalized path segment."""
+    if pattern is None:
+        return ""
+    raw = getattr(pattern, "_route", None)
+    if isinstance(raw, str):
+        return raw
+    regex = getattr(pattern, "regex", None)
+    regex_str = getattr(regex, "pattern", None)
+    if isinstance(regex_str, str):
+        cleaned = regex_str.lstrip("^").rstrip("$")
+        return _DJANGO_REGEX_GROUP_RE.sub(r"{\1}", cleaned)
+    return str(pattern)
+
+
+def _join_django_path(prefix: str, segment: str) -> str:
+    """Join Django URL prefix and pattern segment into a leading-slash path."""
+    parts = [p for p in (prefix.strip("/"), segment.strip("/")) if p]
+    if not parts:
+        return "/"
+    trailing = "/" if segment.endswith("/") else ""
+    return "/" + "/".join(parts) + trailing
+
+
+def _django_callback_methods(callback: Any) -> list[str]:
+    """Infer supported HTTP methods for a Django function-based or class-based view."""
+    view_cls = getattr(callback, "view_class", None)
+    if view_cls is not None:
+        candidates = getattr(view_cls, "http_method_names", ("get", "post", "put", "patch", "delete"))
+        methods = [
+            str(name).upper()
+            for name in candidates
+            if str(name).lower() not in {"head", "options", "trace"} and hasattr(view_cls, str(name).lower())
+        ]
+        if methods:
+            return sorted(methods)
+    allowed = getattr(callback, "allowed_methods", None) or getattr(callback, "http_method_names", None)
+    if isinstance(allowed, (list, tuple, set, frozenset)):
+        methods = [str(m).upper() for m in allowed if str(m).upper() not in {"HEAD", "OPTIONS", "TRACE"}]
+        if methods:
+            return sorted(methods)
+    return ["GET"]
+
+
+def _is_external_framework_seed(annotation: Any) -> bool:
+    """Return True when *annotation* names a framework-injected request/socket/task seed type."""
+    candidate = annotation
+    origin = typing.get_origin(candidate)
+    if origin is typing.Union or origin is types.UnionType:
+        non_none = [arg for arg in typing.get_args(candidate) if arg is not type(None)]
+        if len(non_none) == 1:
+            candidate = non_none[0]
+    if inspect.isclass(candidate) and candidate.__name__ in _EXTERNAL_SEED_TYPE_NAMES:
+        mod = candidate.__module__
+        if mod.startswith(("starlette", "fastapi", "litestar", "django", "flask", "vertebra")):
+            return True
+    return False
 
 
 def _extract_opt_route_name(opt: Any) -> str | None:

@@ -30,6 +30,22 @@ DEFAULT_CODEGEN_TARGETS: tuple[str, ...] = ("zod",)
 _VALID_CODEGEN_TARGET_SET: frozenset[str] = frozenset(CODEGEN_SCHEMA_TARGETS)
 _VALID_ENTRY_TARGETS: frozenset[str] = frozenset({"browser", "service-worker", "worker"})
 _ROOT_ID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z][A-Za-z0-9:._-]*$")
+_PROTOBUF_PACKAGE_RE: re.Pattern[str] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_PROTOBUF_SERVICE_RE: re.Pattern[str] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+_CODEGEN_ENABLE_FIELDS: tuple[str, ...] = (
+    "codegen_enable_typescript",
+    "codegen_enable_routes",
+    "codegen_enable_manifest",
+    "codegen_enable_procedures",
+    "codegen_enable_inertia_types",
+    "codegen_enable_asyncapi",
+    "codegen_enable_channels",
+    "codegen_enable_zod",
+    "codegen_enable_valibot",
+    "codegen_enable_openapi",
+    "codegen_enable_protobuf",
+)
 
 
 def normalize_codegen_targets(raw: object) -> tuple[str, ...]:
@@ -175,8 +191,65 @@ class BuildConfig(msgspec.Struct, frozen=True, gc=False):
     html_template: str | None = None
     """Optional relative POSIX path to a custom HTML shell template."""
 
+    codegen_enable_typescript: bool | None = None
+    """Optional explicit override for TypeScript declaration emission."""
+
+    codegen_enable_routes: bool | None = None
+    """Optional explicit override for typed route helper emission."""
+
+    codegen_enable_manifest: bool | None = None
+    """Optional explicit override for route manifest emission."""
+
+    codegen_enable_procedures: bool | None = None
+    """Optional explicit override for procedure client emission."""
+
+    codegen_enable_inertia_types: bool | None = None
+    """Optional explicit override for Inertia type emission."""
+
+    codegen_enable_asyncapi: bool | None = None
+    """Optional explicit override for AsyncAPI document emission."""
+
+    codegen_enable_channels: bool | None = None
+    """Optional explicit override for AsyncAPI channel client emission."""
+
+    codegen_enable_zod: bool | None = None
+    """Optional explicit override for Zod validator emission."""
+
+    codegen_enable_valibot: bool | None = None
+    """Optional explicit override for Valibot validator emission."""
+
+    codegen_enable_openapi: bool | None = None
+    """Optional explicit override for OpenAPI specification emission."""
+
+    codegen_enable_protobuf: bool | None = None
+    """Optional explicit override for Protobuf schema emission."""
+
+    codegen_only_routes: tuple[str, ...] = ()
+    """Optional route filter patterns restricting emitted routes."""
+
+    codegen_exclude_routes: tuple[str, ...] = ()
+    """Optional route filter patterns excluding matching routes."""
+
+    codegen_openapi_title: str = "Vertebra API"
+    """Document title placed in generated OpenAPI and fallback AsyncAPI metadata."""
+
+    codegen_openapi_version: str = "1.0.0"
+    """Document version placed in generated OpenAPI and fallback AsyncAPI metadata."""
+
+    codegen_protobuf_package: str = "vertebra.v1"
+    """Protobuf package identifier used when Protobuf emission is enabled."""
+
+    codegen_protobuf_service: str = "VertebraService"
+    """Protobuf service identifier used when Protobuf emission is enabled."""
+
+    codegen_csrf_cookie_name: str = "vtb_csrf"
+    """Default CSRF cookie name emitted into ``routes.ts`` when app CSRF config is absent."""
+
+    codegen_csrf_header_name: str = "x-csrf-token"
+    """Default CSRF header name emitted into ``routes.ts`` when app CSRF config is absent."""
+
     def __post_init__(self) -> None:
-        """Normalize and validate frontend root, HTML shell metadata, and template path."""
+        """Normalize and validate frontend root, HTML shell metadata, template path, and codegen settings."""
         normalized_root = _normalize_relative_dir(self.frontend_root, field_name="frontend_root")
         msgspec.structs.force_setattr(self, "frontend_root", normalized_root)
 
@@ -192,6 +265,54 @@ class BuildConfig(msgspec.Struct, frozen=True, gc=False):
         if self.html_template is not None:
             normalized_template = _normalize_relative_posix(self.html_template, field_name="html_template")
             msgspec.structs.force_setattr(self, "html_template", normalized_template)
+
+        cleaned_codegen_output = validate_nonblank_str(self.codegen_output, field_name="codegen_output")
+        msgspec.structs.force_setattr(self, "codegen_output", cleaned_codegen_output)
+        msgspec.structs.force_setattr(
+            self,
+            "codegen_targets",
+            normalize_codegen_targets(self.codegen_targets),
+        )
+        msgspec.structs.force_setattr(
+            self,
+            "codegen_only_routes",
+            validate_route_patterns(self.codegen_only_routes, field_name="codegen_only_routes"),
+        )
+        msgspec.structs.force_setattr(
+            self,
+            "codegen_exclude_routes",
+            validate_route_patterns(self.codegen_exclude_routes, field_name="codegen_exclude_routes"),
+        )
+        msgspec.structs.force_setattr(
+            self,
+            "codegen_openapi_title",
+            validate_nonblank_str(self.codegen_openapi_title, field_name="codegen_openapi_title"),
+        )
+        msgspec.structs.force_setattr(
+            self,
+            "codegen_openapi_version",
+            validate_nonblank_str(self.codegen_openapi_version, field_name="codegen_openapi_version"),
+        )
+        msgspec.structs.force_setattr(
+            self,
+            "codegen_protobuf_package",
+            validate_protobuf_package(self.codegen_protobuf_package, field_name="codegen_protobuf_package"),
+        )
+        msgspec.structs.force_setattr(
+            self,
+            "codegen_protobuf_service",
+            validate_protobuf_service(self.codegen_protobuf_service, field_name="codegen_protobuf_service"),
+        )
+        msgspec.structs.force_setattr(
+            self,
+            "codegen_csrf_cookie_name",
+            validate_nonblank_str(self.codegen_csrf_cookie_name, field_name="codegen_csrf_cookie_name"),
+        )
+        msgspec.structs.force_setattr(
+            self,
+            "codegen_csrf_header_name",
+            validate_nonblank_str(self.codegen_csrf_header_name, field_name="codegen_csrf_header_name"),
+        )
 
     def resolve_frontend_root(self, project_dir: Path | str) -> Path:
         """Resolve the configured ``frontend_root`` directory within *project_dir*.
@@ -306,15 +427,78 @@ class BuildConfig(msgspec.Struct, frozen=True, gc=False):
         dev_port_raw = vertebra_cfg.get("dev-port") or vertebra_cfg.get("dev_port")
         dev_port: int | None = int(dev_port_raw) if dev_port_raw is not None else None
         codegen: bool = bool(vertebra_cfg.get("codegen", False))
-        codegen_output: str = str(
-            vertebra_cfg.get("codegen-output") or vertebra_cfg.get("codegen_output") or ".vertebra/generated"
+        codegen_output_val = _read_conflicting_string(
+            vertebra_cfg,
+            ("codegen_output", "codegen-output"),
+            field_name="codegen_output",
+            normalizer=lambda value: validate_nonblank_str(value, field_name="codegen_output"),
         )
-        if "codegen-targets" in vertebra_cfg:
-            codegen_targets = normalize_codegen_targets(vertebra_cfg["codegen-targets"])
-        elif "codegen_targets" in vertebra_cfg:
-            codegen_targets = normalize_codegen_targets(vertebra_cfg["codegen_targets"])
-        else:
-            codegen_targets = DEFAULT_CODEGEN_TARGETS
+        codegen_output = codegen_output_val if codegen_output_val is not None else ".vertebra/generated"
+        codegen_targets = _read_conflicting_targets(vertebra_cfg)
+        codegen_enables = {
+            field: _read_conflicting_bool(
+                vertebra_cfg,
+                (field, field.replace("_", "-")),
+                field_name=field,
+            )
+            for field in _CODEGEN_ENABLE_FIELDS
+        }
+        codegen_only_routes = _read_conflicting_route_patterns(
+            vertebra_cfg,
+            ("codegen_only_routes", "codegen-only-routes"),
+            field_name="codegen_only_routes",
+        )
+        codegen_exclude_routes = _read_conflicting_route_patterns(
+            vertebra_cfg,
+            ("codegen_exclude_routes", "codegen-exclude-routes"),
+            field_name="codegen_exclude_routes",
+        )
+        codegen_openapi_title_val = _read_conflicting_string(
+            vertebra_cfg,
+            ("codegen_openapi_title", "codegen-openapi-title"),
+            field_name="codegen_openapi_title",
+            normalizer=lambda value: validate_nonblank_str(value, field_name="codegen_openapi_title"),
+        )
+        codegen_openapi_title = codegen_openapi_title_val if codegen_openapi_title_val is not None else "Vertebra API"
+        codegen_openapi_version_val = _read_conflicting_string(
+            vertebra_cfg,
+            ("codegen_openapi_version", "codegen-openapi-version"),
+            field_name="codegen_openapi_version",
+            normalizer=lambda value: validate_nonblank_str(value, field_name="codegen_openapi_version"),
+        )
+        codegen_openapi_version = codegen_openapi_version_val if codegen_openapi_version_val is not None else "1.0.0"
+        codegen_protobuf_package_val = _read_conflicting_string(
+            vertebra_cfg,
+            ("codegen_protobuf_package", "codegen-protobuf-package"),
+            field_name="codegen_protobuf_package",
+            normalizer=lambda value: validate_protobuf_package(value, field_name="codegen_protobuf_package"),
+        )
+        codegen_protobuf_package = (
+            codegen_protobuf_package_val if codegen_protobuf_package_val is not None else "vertebra.v1"
+        )
+        codegen_protobuf_service_val = _read_conflicting_string(
+            vertebra_cfg,
+            ("codegen_protobuf_service", "codegen-protobuf-service"),
+            field_name="codegen_protobuf_service",
+            normalizer=lambda value: validate_protobuf_service(value, field_name="codegen_protobuf_service"),
+        )
+        codegen_protobuf_service = (
+            codegen_protobuf_service_val if codegen_protobuf_service_val is not None else "VertebraService"
+        )
+        codegen_csrf_cookie_val = _read_conflicting_string(
+            vertebra_cfg,
+            ("codegen_csrf_cookie_name", "codegen-csrf-cookie-name"),
+            field_name="codegen_csrf_cookie_name",
+            normalizer=lambda value: validate_nonblank_str(value, field_name="codegen_csrf_cookie_name"),
+        )
+        codegen_csrf_cookie_name = codegen_csrf_cookie_val if codegen_csrf_cookie_val is not None else "vtb_csrf"
+        codegen_csrf_header_val = _read_conflicting_string(
+            vertebra_cfg,
+            ("codegen_csrf_header_name", "codegen-csrf-header-name"),
+            field_name="codegen_csrf_header_name",
+            normalizer=lambda value: validate_nonblank_str(value, field_name="codegen_csrf_header_name"),
+        )
+        codegen_csrf_header_name = codegen_csrf_header_val if codegen_csrf_header_val is not None else "x-csrf-token"
         app_path: str = vertebra_cfg.get("app", "")
 
         js_section_raw: object = vertebra_cfg.get("js", {})
@@ -389,9 +573,124 @@ class BuildConfig(msgspec.Struct, frozen=True, gc=False):
             title=title,
             root_id=root_id,
             html_template=html_template,
+            codegen_enable_typescript=codegen_enables["codegen_enable_typescript"],
+            codegen_enable_routes=codegen_enables["codegen_enable_routes"],
+            codegen_enable_manifest=codegen_enables["codegen_enable_manifest"],
+            codegen_enable_procedures=codegen_enables["codegen_enable_procedures"],
+            codegen_enable_inertia_types=codegen_enables["codegen_enable_inertia_types"],
+            codegen_enable_asyncapi=codegen_enables["codegen_enable_asyncapi"],
+            codegen_enable_channels=codegen_enables["codegen_enable_channels"],
+            codegen_enable_zod=codegen_enables["codegen_enable_zod"],
+            codegen_enable_valibot=codegen_enables["codegen_enable_valibot"],
+            codegen_enable_openapi=codegen_enables["codegen_enable_openapi"],
+            codegen_enable_protobuf=codegen_enables["codegen_enable_protobuf"],
+            codegen_only_routes=codegen_only_routes,
+            codegen_exclude_routes=codegen_exclude_routes,
+            codegen_openapi_title=codegen_openapi_title,
+            codegen_openapi_version=codegen_openapi_version,
+            codegen_protobuf_package=codegen_protobuf_package,
+            codegen_protobuf_service=codegen_protobuf_service,
+            codegen_csrf_cookie_name=codegen_csrf_cookie_name,
+            codegen_csrf_header_name=codegen_csrf_header_name,
         )
         _ = config.resolved_entries
         return config
+
+
+def validate_nonblank_str(raw: object, *, field_name: str) -> str:
+    """Validate that *raw* is a non-blank string and return its stripped value."""
+    if not isinstance(raw, str) or not raw.strip():
+        msg = f"{field_name} must be a non-empty string"
+        raise ValueError(msg)
+    return raw.strip()
+
+
+def validate_route_patterns(raw: object, *, field_name: str) -> tuple[str, ...]:
+    """Validate a sequence of non-blank route filter strings and return a tuple."""
+    if isinstance(raw, (str, bytes, bytearray)) or not isinstance(raw, Sequence):
+        msg = f"{field_name} must be a list of non-empty strings"
+        raise ValueError(msg)
+    patterns: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            msg = f"{field_name} entries must be non-empty strings"
+            raise ValueError(msg)
+        patterns.append(item.strip())
+    return tuple(patterns)
+
+
+def validate_protobuf_package(raw: object, *, field_name: str) -> str:
+    """Validate a single-segment or dotted Protobuf package identifier."""
+    cleaned = validate_nonblank_str(raw, field_name=field_name)
+    if not _PROTOBUF_PACKAGE_RE.fullmatch(cleaned):
+        msg = f"{field_name} {raw!r} must be a valid Protobuf package identifier"
+        raise ValueError(msg)
+    return cleaned
+
+
+def validate_protobuf_service(raw: object, *, field_name: str) -> str:
+    """Validate a single Protobuf service identifier."""
+    cleaned = validate_nonblank_str(raw, field_name=field_name)
+    if not _PROTOBUF_SERVICE_RE.fullmatch(cleaned):
+        msg = f"{field_name} {raw!r} must be a valid Protobuf service identifier"
+        raise ValueError(msg)
+    return cleaned
+
+
+def _read_conflicting_targets(cfg: dict[str, Any]) -> tuple[str, ...]:
+    """Read ``codegen_targets`` across underscore and hyphenated spellings, rejecting conflicts."""
+    resolved: tuple[str, ...] = DEFAULT_CODEGEN_TARGETS
+    resolved_key: str | None = None
+    for key in ("codegen_targets", "codegen-targets"):
+        if key not in cfg:
+            continue
+        normalized = normalize_codegen_targets(cfg[key])
+        if resolved_key is not None and normalized != resolved:
+            msg = f"Conflicting values for codegen_targets: {resolved_key!r} and {key!r}"
+            raise ValueError(msg)
+        resolved = normalized
+        resolved_key = key
+    return resolved
+
+
+def _read_conflicting_bool(cfg: dict[str, Any], keys: tuple[str, ...], *, field_name: str) -> bool | None:
+    """Read an optional boolean option across alias TOML keys, rejecting non-booleans and conflicts."""
+    resolved: bool | None = None
+    resolved_key: str | None = None
+    for key in keys:
+        if key not in cfg:
+            continue
+        raw_value = cfg[key]
+        if not isinstance(raw_value, bool):
+            msg = f"{field_name} ({key!r}) must be true or false"
+            raise ValueError(msg)
+        if resolved is not None and raw_value != resolved:
+            msg = f"Conflicting values for {field_name}: {resolved_key!r} and {key!r}"
+            raise ValueError(msg)
+        resolved = raw_value
+        resolved_key = key
+    return resolved
+
+
+def _read_conflicting_route_patterns(
+    cfg: dict[str, Any],
+    keys: tuple[str, ...],
+    *,
+    field_name: str,
+) -> tuple[str, ...]:
+    """Read route pattern arrays across alias TOML keys, rejecting invalid arrays and conflicts."""
+    resolved: tuple[str, ...] | None = None
+    resolved_key: str | None = None
+    for key in keys:
+        if key not in cfg:
+            continue
+        normalized = validate_route_patterns(cfg[key], field_name=field_name)
+        if resolved is not None and normalized != resolved:
+            msg = f"Conflicting values for {field_name}: {resolved_key!r} and {key!r}"
+            raise ValueError(msg)
+        resolved = normalized
+        resolved_key = key
+    return resolved if resolved is not None else ()
 
 
 def _read_conflicting_string(

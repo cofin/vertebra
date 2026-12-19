@@ -26,7 +26,7 @@ from vertebra.build.import_map import ImportMapGenerator, load_client_subpaths
 from vertebra.build.npm import install_js_dependencies
 from vertebra.build.spa import export_static_spa
 from vertebra.utils.module_loader import ensure_module, import_app
-from vertebra.utils.serializers import format_json
+from vertebra.utils.serializers import encode_json, format_json
 
 __all__ = ("BuildOrchestrator",)
 
@@ -34,18 +34,65 @@ logger = logging.getLogger("vertebra.build")
 
 
 _CODEGEN_SUBPROCESS_SCRIPT = """
+import json
 import os
 import sys
 from pathlib import Path
 from vertebra.build import BuildConfig, BuildOrchestrator
 
-project, app, output, names = sys.argv[1:]
-targets = tuple(names.split(",")) if names else ()
-config = BuildConfig(codegen=True, app=app, codegen_output=output, codegen_targets=targets)
+payload = json.loads(sys.argv[1])
+project = Path(payload["project"])
+pyproject = project / "pyproject.toml"
+if pyproject.is_file():
+    config = BuildConfig.load(pyproject)
+else:
+    snapshot = dict(payload.get("snapshot") or {})
+    for tuple_key in ("codegen_targets", "codegen_only_routes", "codegen_exclude_routes"):
+        if tuple_key in snapshot and snapshot[tuple_key] is not None:
+            snapshot[tuple_key] = tuple(snapshot[tuple_key])
+    config = BuildConfig(codegen=True, **snapshot)
+app_path = payload.get("explicit_app") or config.app or payload.get("fallback_app") or None
+output_dir = Path(payload["output_dir"]) if payload.get("output_dir") else None
+raw_targets = payload.get("targets")
+targets = tuple(raw_targets) if raw_targets is not None else None
 sys.dont_write_bytecode = True
 sys.pycache_prefix = os.devnull
-BuildOrchestrator(Path(project), config).codegen_only()
+BuildOrchestrator(project, config, app_path=app_path).codegen_only(output_dir=output_dir, targets=targets)
 """
+
+_CODEGEN_SNAPSHOT_FIELDS: tuple[str, ...] = (
+    "app",
+    "codegen_output",
+    "codegen_targets",
+    "codegen_enable_typescript",
+    "codegen_enable_routes",
+    "codegen_enable_manifest",
+    "codegen_enable_procedures",
+    "codegen_enable_inertia_types",
+    "codegen_enable_asyncapi",
+    "codegen_enable_channels",
+    "codegen_enable_zod",
+    "codegen_enable_valibot",
+    "codegen_enable_openapi",
+    "codegen_enable_protobuf",
+    "codegen_only_routes",
+    "codegen_exclude_routes",
+    "codegen_openapi_title",
+    "codegen_openapi_version",
+    "codegen_protobuf_package",
+    "codegen_protobuf_service",
+    "codegen_csrf_cookie_name",
+    "codegen_csrf_header_name",
+)
+
+
+def _codegen_config_snapshot(config: BuildConfig) -> dict[str, Any]:
+    """Serialize BuildConfig codegen fields into a JSON-compatible dictionary."""
+    snapshot: dict[str, Any] = {}
+    for field in _CODEGEN_SNAPSHOT_FIELDS:
+        value = getattr(config, field)
+        snapshot[field] = list(value) if isinstance(value, tuple) else value
+    return snapshot
 
 
 class BuildOrchestrator:
@@ -62,6 +109,7 @@ class BuildOrchestrator:
     ) -> None:
         self.project_dir = project_dir.resolve()
         self.config = config or BuildConfig.load(self.project_dir)
+        self._explicit_app_path = app_path
         self._app_path = app_path or self.config.app
         self._hmr_base_url = hmr_base_url
         self._frontend_base = frontend_prefix.rstrip("/") + "/" if frontend_prefix is not None else None
@@ -159,19 +207,30 @@ class BuildOrchestrator:
             self._codegen_watcher.start()
             atexit.register(self.stop)
 
-    def _run_codegen_subprocess(self) -> bool:
+    def _run_codegen_subprocess(
+        self,
+        *,
+        output_dir: Path | None = None,
+        targets: Sequence[str] | None = None,
+    ) -> bool:
         """Reload the app from source even for same-size edits within one timestamp tick."""
         project = str(self.project_dir)
         env = os.environ.copy()
         env["PYTHONPATH"] = os.pathsep.join(filter(None, (project, env.get("PYTHONPATH"))))
+        payload: dict[str, Any] = {
+            "project": project,
+            "explicit_app": self._explicit_app_path,
+            "fallback_app": self._app_path or "",
+            "output_dir": str(output_dir) if output_dir is not None else None,
+            "targets": list(targets) if targets is not None else None,
+        }
+        if not (self.project_dir / "pyproject.toml").is_file():
+            payload["snapshot"] = _codegen_config_snapshot(self.config)
         command = [
             sys.executable,
             "-c",
             _CODEGEN_SUBPROCESS_SCRIPT,
-            project,
-            self._app_path or "",
-            str(self.project_dir / self.config.codegen_output),
-            ",".join(self.config.codegen_targets),
+            encode_json(payload),
         ]
         try:
             result = subprocess.run(
@@ -202,9 +261,15 @@ class BuildOrchestrator:
         targets: Sequence[str] | None = None,
     ) -> Path:
         """Run only type codegen and return the output directory."""
-        out = output_dir or (self.project_dir / self.config.codegen_output)
+        codegen_cfg = CodegenConfig.from_build(
+            self.config,
+            project_dir=self.project_dir,
+            output_dir=output_dir,
+            targets=targets,
+        )
+        out = codegen_cfg.output_dir
         out.mkdir(parents=True, exist_ok=True)
-        self._run_codegen(output_dir=out, targets=targets)
+        self._run_codegen(output_dir=output_dir, targets=targets)
         return out
 
     def export_litestar_artifacts(
@@ -438,7 +503,13 @@ class BuildOrchestrator:
             logger.warning("No app path configured for codegen")
             return
 
-        out = output_dir or (self.project_dir / self.config.codegen_output)
+        codegen_cfg = CodegenConfig.from_build(
+            self.config,
+            project_dir=self.project_dir,
+            output_dir=output_dir,
+            targets=targets,
+        )
+        out = codegen_cfg.output_dir
         out.mkdir(parents=True, exist_ok=True)
 
         logger.info("Running type codegen -> %s", out)
@@ -448,8 +519,7 @@ class BuildOrchestrator:
             collector = RouteCollector()
             routes = collector.collect(app)
 
-            resolved_targets = targets if targets is not None else self.config.codegen_targets
-            CodegenPlugin(CodegenConfig.from_targets(resolved_targets, output_dir=out)).emit_all(routes, app=app)
+            CodegenPlugin(codegen_cfg).emit_all(routes, app=app)
             self.export_litestar_artifacts(app, output_dir=out)
 
             logger.info("Codegen complete: %d routes", len(routes))

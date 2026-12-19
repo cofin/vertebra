@@ -939,3 +939,143 @@ def test_native_build_orchestrator_writes_manifest_and_maps_sdk_aliases(
     assert entry.is_entry is True
     assert entry.integrity is not None
     assert entry.integrity.startswith("sha256-")
+
+
+def test_codegen_reload_parity_explicit_overrides_and_invalid_config_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Initial and subprocess reload honor pyproject.toml edits, explicit overrides, and preserve output on invalid config."""
+    monkeypatch.syspath_prepend(str(tmp_path))
+    (tmp_path / "sample_app.py").write_text(
+        textwrap.dedent(
+            """\
+            from vertebra.framework.app import Vertebra
+
+            app = Vertebra()
+
+            @app.get("/api/orders")
+            def list_orders() -> list[str]:
+                return []
+
+            @app.get("/internal/debug")
+            def debug_info() -> str:
+                return "debug"
+            """
+        ),
+        encoding="utf-8",
+    )
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(
+        textwrap.dedent(
+            """\
+            [tool.vertebra]
+            codegen = true
+            app = "sample_app:app"
+            codegen_output = "gen_v1"
+            codegen_targets = ["openapi", "protobuf"]
+            codegen_only_routes = ["/api/*"]
+            codegen_openapi_title = "Orders V1"
+            codegen_protobuf_service = "OrdersV1"
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    orch = BuildOrchestrator(tmp_path)
+    out_v1 = orch.codegen_only()
+    assert out_v1 == tmp_path / "gen_v1"
+    openapi_v1 = decode_json((out_v1 / "openapi.json").read_text(encoding="utf-8"))
+    assert openapi_v1["info"]["title"] == "Orders V1"
+    assert list(openapi_v1["paths"]) == ["/api/orders"]
+    assert "service OrdersV1 {" in (out_v1 / "service.proto").read_text(encoding="utf-8")
+
+    override_out = tmp_path / "override_gen"
+    orch.codegen_only(output_dir=override_out, targets=("valibot",))
+    assert (override_out / "schemas.valibot.ts").is_file()
+    assert not (override_out / "openapi.json").exists()
+    assert "debug_info" not in (override_out / "schemas.valibot.ts").read_text(encoding="utf-8")
+
+    pyproject.write_text(
+        textwrap.dedent(
+            """\
+            [tool.vertebra]
+            codegen = true
+            app = "sample_app:app"
+            codegen_output = "gen_v2"
+            codegen_targets = ["openapi", "protobuf"]
+            codegen_only_routes = ["/api/*"]
+            codegen_openapi_title = "Orders V2"
+            codegen_protobuf_service = "OrdersV2"
+            """
+        ),
+        encoding="utf-8",
+    )
+    assert orch._run_codegen_subprocess() is True
+    out_v2 = tmp_path / "gen_v2"
+    openapi_v2 = decode_json((out_v2 / "openapi.json").read_text(encoding="utf-8"))
+    assert openapi_v2["info"]["title"] == "Orders V2"
+    assert list(openapi_v2["paths"]) == ["/api/orders"]
+    assert "service OrdersV2 {" in (out_v2 / "service.proto").read_text(encoding="utf-8")
+
+    before_invalid = (out_v2 / "openapi.json").read_text(encoding="utf-8")
+    pyproject.write_text(
+        textwrap.dedent(
+            """\
+            [tool.vertebra]
+            codegen = true
+            app = "sample_app:app"
+            codegen_output = "gen_v2"
+            codegen_openapi_title = "   "
+            """
+        ),
+        encoding="utf-8",
+    )
+    assert orch._run_codegen_subprocess() is False
+    assert (out_v2 / "openapi.json").read_text(encoding="utf-8") == before_invalid
+
+    pyproject.write_text(
+        textwrap.dedent(
+            """\
+            [tool.vertebra]
+            codegen = true
+            app = "sample_app:app"
+            codegen_output = "gen_v2"
+            codegen_targets = ["openapi"]
+            codegen_openapi_title = "Recovered V3"
+            """
+        ),
+        encoding="utf-8",
+    )
+    assert orch._run_codegen_subprocess() is True
+    openapi_v3 = decode_json((out_v2 / "openapi.json").read_text(encoding="utf-8"))
+    assert openapi_v3["info"]["title"] == "Recovered V3"
+
+
+def test_codegen_reload_without_pyproject_uses_serialized_snapshot(tmp_path: Path) -> None:
+    """Projects without pyproject.toml pass a serialized codegen snapshot to the reload child."""
+    (tmp_path / "snap_app.py").write_text(
+        textwrap.dedent(
+            """\
+            from vertebra.framework.app import Vertebra
+
+            app = Vertebra()
+
+            @app.get("/ping")
+            def ping() -> str:
+                return "pong"
+            """
+        ),
+        encoding="utf-8",
+    )
+    cfg = BuildConfig(
+        codegen=True,
+        app="snap_app:app",
+        codegen_output="snap_out",
+        codegen_targets=("openapi",),
+        codegen_openapi_title="Snapshot API",
+    )
+    orch = BuildOrchestrator(tmp_path, cfg)
+    assert orch._run_codegen_subprocess() is True
+    doc = decode_json((tmp_path / "snap_out" / "openapi.json").read_text(encoding="utf-8"))
+    assert doc["info"]["title"] == "Snapshot API"

@@ -27,7 +27,14 @@ from vertebra.build.codegen.protobuf import ProtobufGenerator
 from vertebra.build.codegen.typescript import TypeScriptGenerator, render_routes_ts
 from vertebra.build.codegen.valibot import ValibotGenerator
 from vertebra.build.codegen.zod import ZodGenerator
-from vertebra.build.config import BuildConfig, normalize_codegen_targets
+from vertebra.build.config import (
+    BuildConfig,
+    normalize_codegen_targets,
+    validate_nonblank_str,
+    validate_protobuf_package,
+    validate_protobuf_service,
+    validate_route_patterns,
+)
 from vertebra.framework.plugins import InitPlugin
 from vertebra.utils.serializers import format_json
 
@@ -84,6 +91,98 @@ class CodegenConfig(msgspec.Struct, frozen=True, gc=False):
     csrf_header_name: str = "x-csrf-token"
     """Default CSRF header name emitted into ``routes.ts`` when no ``CsrfConfig`` is attached to the app."""
 
+    def __post_init__(self) -> None:
+        """Validate document metadata, CSRF names, route filter patterns, and Protobuf identifiers."""
+        msgspec.structs.force_setattr(
+            self,
+            "openapi_title",
+            validate_nonblank_str(self.openapi_title, field_name="openapi_title"),
+        )
+        msgspec.structs.force_setattr(
+            self,
+            "openapi_version",
+            validate_nonblank_str(self.openapi_version, field_name="openapi_version"),
+        )
+        msgspec.structs.force_setattr(
+            self,
+            "protobuf_package",
+            validate_protobuf_package(self.protobuf_package, field_name="protobuf_package"),
+        )
+        msgspec.structs.force_setattr(
+            self,
+            "protobuf_service",
+            validate_protobuf_service(self.protobuf_service, field_name="protobuf_service"),
+        )
+        msgspec.structs.force_setattr(
+            self,
+            "csrf_cookie_name",
+            validate_nonblank_str(self.csrf_cookie_name, field_name="csrf_cookie_name"),
+        )
+        msgspec.structs.force_setattr(
+            self,
+            "csrf_header_name",
+            validate_nonblank_str(self.csrf_header_name, field_name="csrf_header_name"),
+        )
+        msgspec.structs.force_setattr(
+            self,
+            "only_routes",
+            validate_route_patterns(self.only_routes, field_name="only_routes"),
+        )
+        msgspec.structs.force_setattr(
+            self,
+            "exclude_routes",
+            validate_route_patterns(self.exclude_routes, field_name="exclude_routes"),
+        )
+
+    @classmethod
+    def from_build(
+        cls,
+        config: BuildConfig,
+        *,
+        project_dir: Path | str | None = None,
+        output_dir: Path | None = None,
+        targets: str | Sequence[str] | None = None,
+    ) -> "CodegenConfig":
+        """Build a CodegenConfig from a validated BuildConfig with optional output and schema target overrides."""
+        resolved_output = (
+            output_dir
+            if output_dir is not None
+            else (Path(project_dir) / config.codegen_output if project_dir is not None else Path(config.codegen_output))
+        )
+        explicit_targets = targets is not None
+        selected_targets: str | Sequence[str] = targets if targets is not None else config.codegen_targets
+        base = cls.from_targets(
+            selected_targets,
+            output_dir=resolved_output,
+            only_routes=config.codegen_only_routes,
+            exclude_routes=config.codegen_exclude_routes,
+            csrf_cookie_name=config.codegen_csrf_cookie_name,
+            csrf_header_name=config.codegen_csrf_header_name,
+            openapi_title=config.codegen_openapi_title,
+            openapi_version=config.codegen_openapi_version,
+            protobuf_package=config.codegen_protobuf_package,
+            protobuf_service=config.codegen_protobuf_service,
+        )
+        non_schema_toggles = (
+            ("enable_typescript", config.codegen_enable_typescript),
+            ("enable_routes", config.codegen_enable_routes),
+            ("enable_manifest", config.codegen_enable_manifest),
+            ("enable_procedures", config.codegen_enable_procedures),
+        )
+        overrides: dict[str, Any] = {field_name: value for field_name, value in non_schema_toggles if value is not None}
+        if not explicit_targets:
+            schema_toggles = (
+                ("enable_inertia_types", config.codegen_enable_inertia_types),
+                ("enable_asyncapi", config.codegen_enable_asyncapi),
+                ("enable_channels", config.codegen_enable_channels),
+                ("enable_zod", config.codegen_enable_zod),
+                ("enable_valibot", config.codegen_enable_valibot),
+                ("enable_openapi", config.codegen_enable_openapi),
+                ("enable_protobuf", config.codegen_enable_protobuf),
+            )
+            overrides.update({field_name: value for field_name, value in schema_toggles if value is not None})
+        return msgspec.structs.replace(base, **overrides) if overrides else base
+
     @classmethod
     def from_targets(
         cls,
@@ -137,10 +236,7 @@ class CodegenConfig(msgspec.Struct, frozen=True, gc=False):
         path = Path(pyproject_path)
         project_dir = path.parent if (path.is_file() or path.suffix == ".toml") else path
         build_cfg = BuildConfig.load(path)
-        return cls.from_targets(
-            build_cfg.codegen_targets,
-            output_dir=project_dir / build_cfg.codegen_output,
-        )
+        return cls.from_build(build_cfg, project_dir=project_dir)
 
 
 class CodegenPlugin(InitPlugin):
