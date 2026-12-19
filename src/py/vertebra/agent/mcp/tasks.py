@@ -17,7 +17,6 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
-import anyio
 import msgspec
 
 from vertebra.agent.core.awaitables import maybe_await
@@ -35,6 +34,7 @@ from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.cache import AsyncCacheStore
 from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.framework.queues.base import TaskDef, TaskLane
+from vertebra.utils.concurrency import fail_after, move_on_after
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -289,7 +289,7 @@ class MCPTaskStore:
         """Wait until a task reaches a terminal state or requires input."""
         validated_timeout = require_positive_finite(timeout_s, "timeout_s")
         delay = _FIRST_POLL_S
-        with anyio.fail_after(validated_timeout):
+        async with fail_after(validated_timeout):
             while True:
                 task = await self.get(task_id, owner_id)
                 if task.is_terminal or task.status == "input_required":
@@ -301,7 +301,7 @@ class MCPTaskStore:
         """Wait for the outstanding input round to clear, or fail if the task ends."""
         validated_timeout = require_positive_finite(timeout_s, "timeout_s")
         delay = _FIRST_POLL_S
-        with anyio.fail_after(validated_timeout):
+        async with fail_after(validated_timeout):
             while True:
                 task = await self.get(task_id, owner_id)
                 if task.is_terminal:
@@ -540,7 +540,7 @@ class MCPTaskStore:
                 a commit from another thread or loop cannot land between the check and the
                 registration. The wait also ends at the record's deadline.
         """
-        event = anyio.Event()
+        event = asyncio.Event()
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -560,7 +560,7 @@ class MCPTaskStore:
             callbacks = self._waiters.setdefault(task_id, set())
             callbacks.add(wake)
         try:
-            with anyio.move_on_after(timeout_s):
+            async with move_on_after(timeout_s):
                 await event.wait()
         finally:
             with self._lock:

@@ -4,14 +4,13 @@ import inspect
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, NotRequired, TypedDict
 
-from anyio import CancelScope
-
 from vertebra.extensions.sqlspec.driver import (
     _AdapterAsyncConnectionContext,
     _AdapterAsyncSessionContext,
     _AdapterSyncConnectionContext,
     _AdapterSyncSessionContext,
 )
+from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.bigquery import AsyncBigQueryDriver, SyncBigQueryDriver
@@ -202,20 +201,18 @@ class BigQueryAsyncConnectionContext(_AsyncConnectionBase):
         """Asynchronously reset active BigQuery session state; no-op on stateless REST connections."""
         reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
         if callable(reset_fn):
-            with CancelScope(shield=True):
-                res = reset_fn()
-                if inspect.isawaitable(res):
-                    await res
+            res = reset_fn()
+            if inspect.isawaitable(res):
+                await shield_cleanup(res)
             return
         session_id = getattr(conn, "session_id", None) or getattr(conn, "_session_id", None)
         if not session_id:
             return
         try:
             if getattr(conn, "_client", None) is not None and callable(getattr(conn, "execute", None)):
-                with CancelScope(shield=True):
-                    res = conn.execute("CALL BQ.ABORT_SESSION(@session_id)", {"session_id": str(session_id)})
-                    if inspect.isawaitable(res):
-                        await res
+                res = conn.execute("CALL BQ.ABORT_SESSION(@session_id)", {"session_id": str(session_id)})
+                if inspect.isawaitable(res):
+                    await shield_cleanup(res)
         finally:
             if hasattr(conn, "_session_id"):
                 conn._session_id = None

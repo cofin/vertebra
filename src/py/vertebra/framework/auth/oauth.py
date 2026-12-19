@@ -1,5 +1,6 @@
 """App-owned OAuth authorization transactions and OpenID Connect verification."""
 
+import asyncio
 import base64
 import hashlib
 import ipaddress
@@ -16,7 +17,6 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit
 
-import anyio
 import msgspec
 
 from vertebra._vertebra import AsyncHttpClient, HttpClientError
@@ -24,9 +24,9 @@ from vertebra.framework.di import Provider
 from vertebra.framework.expiring_store import ExpiringStore
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.security import JWKSConfig, JWKSVerifier, Principal
+from vertebra.utils.concurrency import AsyncLoopShardedResource
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json
-from vertebra.utils.sync_tools import AsyncLoopShardedResource
 from vertebra.utils.validation import contains_control_or_whitespace, validate_https_url, validate_strict_audiences
 
 if TYPE_CHECKING:
@@ -1265,7 +1265,7 @@ class OAuthClient[T]:
             if stale is not None:
                 return stale
             raise OAuthError
-        flight = state.flights[issuer] = anyio.Event()
+        flight = state.flights[issuer] = asyncio.Event()
         try:
             endpoints = await self._discover_endpoints(config)
         except OAuthError:
@@ -1785,7 +1785,7 @@ class _LoopState:
     __slots__ = ("flights", "verifiers")
 
     def __init__(self) -> None:
-        self.flights: dict[str, anyio.Event] = {}
+        self.flights: dict[str, asyncio.Event] = {}
         self.verifiers: dict[tuple[str, tuple[str, ...], str, tuple[str, ...], bool, int], JWKSVerifier] = {}
 
 

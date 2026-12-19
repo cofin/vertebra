@@ -2,9 +2,8 @@
 
 from typing import Any
 
-import anyio.lowlevel
-
 from vertebra.cache import AsyncCacheStore
+from vertebra.utils.concurrency import checkpoint
 
 __all__ = ("CountingCacheStore", "YieldingCacheStore")
 
@@ -13,27 +12,27 @@ class YieldingCacheStore(AsyncCacheStore):
     """Memory cache store that yields to the event loop before each call, as a remote backend does."""
 
     async def get(self, key: str) -> bytes | None:
-        await anyio.lowlevel.checkpoint()
+        await checkpoint()
         return await super().get(key)
 
     async def set(self, key: str, value: bytes, *, ttl: float | None = None) -> None:
-        await anyio.lowlevel.checkpoint()
+        await checkpoint()
         await super().set(key, value, ttl=ttl)
 
     async def add(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
-        await anyio.lowlevel.checkpoint()
+        await checkpoint()
         return await super().add(key, value, ttl=ttl)
 
     async def delete(self, key: str) -> bool:
-        await anyio.lowlevel.checkpoint()
+        await checkpoint()
         return await super().delete(key)
 
     async def touch(self, key: str, *, ttl: float | None = None) -> bool:
-        await anyio.lowlevel.checkpoint()
+        await checkpoint()
         return await super().touch(key, ttl=ttl)
 
     async def incr(self, key: str, delta: int = 1) -> int:
-        await anyio.lowlevel.checkpoint()
+        await checkpoint()
         return await super().incr(key, delta)
 
 

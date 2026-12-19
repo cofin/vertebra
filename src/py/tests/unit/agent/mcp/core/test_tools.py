@@ -1,11 +1,11 @@
 """Unit tests for MCPCore tool dispatch, guards, confirmation gates, MRTR, and output formatting."""
 
+import asyncio
 import dataclasses
 import datetime
 from collections.abc import AsyncGenerator, Generator, Mapping
 from typing import Annotated, Any
 
-import anyio
 import msgspec
 import pytest
 
@@ -74,7 +74,6 @@ from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.validation import FrozenDict
 
 
-@pytest.mark.anyio
 async def test_mcp_service_tools_list_and_call() -> None:
     """Verify tool registration, tools/list pagination, and tools/call invocation with structured output."""
     service = MCPCore()
@@ -130,7 +129,6 @@ async def test_mcp_service_tools_list_and_call() -> None:
         assert isinstance(hash(item), int)
 
 
-@pytest.mark.anyio
 async def test_mcp_tool_call_requires_approved_confirmation_token() -> None:
     """A confirmation-gated tool runs only with an approved ticket issued for that tool."""
     gate = AsyncConfirmationGate()
@@ -214,7 +212,6 @@ async def test_mcp_tool_call_requires_approved_confirmation_token() -> None:
     assert calls == ["w1"]
 
 
-@pytest.mark.anyio
 async def test_mcp_confirmation_rejects_approval_by_another_owner() -> None:
     """A failed approval by another owner changes no gate state and leaves the call blocked."""
     gate = AsyncConfirmationGate()
@@ -270,7 +267,6 @@ class _Report(msgspec.Struct):
     inner: _Inner
 
 
-@pytest.mark.anyio
 async def test_struct_tool_output_encodes_once_and_text_matches_structured() -> None:
     """A Struct result yields structured content equal to its builtins and text equal to its JSON."""
     result = _Report(count=2, inner=_Inner(when=datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.UTC), label="x"))
@@ -296,17 +292,16 @@ def _sync_pred_two_args(arguments: dict[str, Any], context: AgentContext | None)
 
 
 async def _async_pred_one_arg(arguments: dict[str, Any]) -> bool:
-    await anyio.sleep(0)
+    await asyncio.sleep(0)
     return not bool(arguments.get("dry_run", False))
 
 
 async def _async_pred_two_args(arguments: dict[str, Any], context: AgentContext | None) -> bool:
-    await anyio.sleep(0)
+    await asyncio.sleep(0)
     is_admin = context is not None and "admin" in context.identity.roles
     return not bool(arguments.get("dry_run", False)) and not is_admin
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("predicate", "arguments", "roles", "expected"),
     [
@@ -420,7 +415,6 @@ class _ArgumentApprovalGate(AsyncConfirmationGate):
         )
 
 
-@pytest.mark.anyio
 async def test_mcp_gate_approval_precedes_elicitation_and_marks_the_execution_context() -> None:
     """A gate approval runs the tool without an elicitation round, and every confirmed call carries the context marker."""
     markers: dict[str, Any] = {}
@@ -483,7 +477,6 @@ async def test_mcp_gate_approval_precedes_elicitation_and_marks_the_execution_co
     assert CONFIRMATION_CONTEXT_KEY not in alice.metadata
 
 
-@pytest.mark.anyio
 async def test_mcp_stateless_single_round_trip_mrtr_confirmation_and_dry_run_bypass() -> None:
     """Verify dry-runs skip confirmation and stateless elicitation executes on accept in one round trip."""
     executed: list[dict[str, Any]] = []
@@ -656,7 +649,6 @@ async def test_mcp_stateless_single_round_trip_mrtr_confirmation_and_dry_run_byp
     assert len(executed) == 2
 
 
-@pytest.mark.anyio
 async def test_mcp_confirmation_predicate_requires_bool_and_accept_requires_confirm_true(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -736,7 +728,6 @@ async def test_mcp_confirmation_predicate_requires_bool_and_accept_requires_conf
     await core.aclose()
 
 
-@pytest.mark.anyio
 async def test_mcp_tool_exception_is_redacted_and_output_schema_checked() -> None:
     """Unexpected tool exceptions return generic text, and object outputSchema validates dict output."""
     core = MCPCore()
@@ -766,7 +757,6 @@ async def test_mcp_tool_exception_is_redacted_and_output_schema_checked() -> Non
     await core.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("block_type", ["text", "image", "audio", "resource", "resource_link"])
 async def test_format_tool_output_skips_structured_content_for_raw_blocks_and_errors(block_type: str) -> None:
     """tools/call omits structuredContent for error results and raw MCP content-block dicts."""
@@ -803,7 +793,6 @@ async def test_format_tool_output_skips_structured_content_for_raw_blocks_and_er
     assert ok_output["structuredContent"] == {"status": "ok"}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("promoted", [False, True], ids=["sync", "promoted-task"])
 async def test_mcp_tool_guards_execute_once_with_token_bucket(promoted: bool) -> None:
     """A capacity-1 TokenBucketGuard is evaluated once per tools/call and rejects the second call with -32005."""
@@ -880,7 +869,6 @@ async def _rate_guard(ctx: AgentContext) -> None:
     raise RateLimitExceededError(msg)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("promoted", [False, True], ids=["sync", "promoted-task"])
 @pytest.mark.parametrize(
     ("guard_factory", "expected_code", "expected_reason"),
@@ -938,7 +926,6 @@ async def test_mcp_tool_guard_errors_map_to_typed_codes_before_confirmation_and_
     assert tasks_for_viewer == []
 
 
-@pytest.mark.anyio
 async def test_mcp_blob_precheck_rejects_oversized_base64() -> None:
     """Binary media payloads exceeding max_blob_bytes fail before base64 decoding."""
     core = MCPCore(config=MCPConfig(max_blob_bytes=4))
@@ -972,7 +959,6 @@ async def test_mcp_blob_precheck_rejects_oversized_base64() -> None:
     await core.aclose()
 
 
-@pytest.mark.anyio
 async def test_mcp_core_native_di_resolution_lifo_teardown_and_tasks() -> None:
     """MCPCore resolves request/handler/app DI bindings, runs LIFO teardown, rejects spoofing, and works in tasks."""
     events: list[str] = []
@@ -1083,7 +1069,6 @@ async def test_mcp_core_native_di_resolution_lifo_teardown_and_tasks() -> None:
     await core.aclose()
 
 
-@pytest.mark.anyio
 async def test_agent_plugin_native_mount_binds_app_di_registry() -> None:
     """AgentPlugin._mount_native_protocols binds app.dependency_registry and app.dependency_context to MCPCore."""
 
@@ -1109,7 +1094,6 @@ async def test_agent_plugin_native_mount_binds_app_di_registry() -> None:
     await plugin.mcp_service.aclose()
 
 
-@pytest.mark.anyio
 async def test_frozen_agent_context_meta_and_fork_preservation() -> None:
     """params._meta is deeply frozen onto execution and task contexts without mutating the caller context."""
     deep: dict[str, Any] = {"leaf": [1, 2]}
@@ -1175,7 +1159,6 @@ async def test_frozen_agent_context_meta_and_fork_preservation() -> None:
     await core.aclose()
 
 
-@pytest.mark.anyio
 async def test_imperative_confirm_tool_call_with_async_mrtr_store_and_task_promotion() -> None:
     """Imperative confirm_tool_call drives async MRTR confirmation and propagates confirmed_action to tasks."""
     cache = AsyncCacheStore("memory://")
@@ -1273,7 +1256,6 @@ async def test_imperative_confirm_tool_call_with_async_mrtr_store_and_task_promo
     await cache.aclose()
 
 
-@pytest.mark.anyio
 async def test_closure_local_di_type_dependency_stripped_from_schema_and_resolved() -> None:
     """Closure-local and function-local TypeDependency annotations are stripped from inputSchema and resolved via DI."""
 
@@ -1345,7 +1327,6 @@ async def test_closure_local_di_type_dependency_stripped_from_schema_and_resolve
         await core.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_instance", [False, True], ids=["unresolved-return", "callable-instance"])
 async def test_tool_preserves_resolvable_dependency_hints(use_instance: bool) -> None:
     """A forward reference to an injected parameter stays private and resolves at dispatch."""

@@ -85,7 +85,6 @@ def test_alchemy_rejects_traversal_in_keys_and_prefixes(tmp_path: Path, path: st
     assert store.list() == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async", "async-reader"])
 async def test_alchemy_file_upload_reads_bounded_chunks(tmp_path: Path, mode: str) -> None:
     """File-like uploads request bounded chunks and populate actual native metadata."""
@@ -117,7 +116,6 @@ async def test_alchemy_file_upload_reads_bounded_chunks(tmp_path: Path, mode: st
     assert await obj.get_content_async() == b"chunk1-chunk2"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("chunk_size", [0, -1])
 async def test_alchemy_invalid_chunk_size_preserves_source(tmp_path: Path, chunk_size: int) -> None:
     """Invalid sizes fail before consuming either upload source."""
@@ -132,7 +130,6 @@ async def test_alchemy_invalid_chunk_size_preserves_source(tmp_path: Path, chunk
     assert not backend.exists("invalid.bin")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("async_handle", [False, True])
 async def test_alchemy_explicit_registration_and_shared_handles(tmp_path: Path, async_handle: bool) -> None:
     """Explicit forms resolve real registry keys and share one native engine."""
@@ -165,7 +162,6 @@ async def test_alchemy_explicit_registration_and_shared_handles(tmp_path: Path, 
         registry.set_default_backend(default)
 
 
-@pytest.mark.anyio
 async def test_alchemy_stream_sources_and_failure_cleanup(tmp_path: Path) -> None:
     """Iterable sources stream to native storage and failures leave no partial objects."""
     backend = AlchemyObjectStoreBackend(fs=LocalConfig(root=tmp_path), prefix="uploads")
@@ -216,7 +212,6 @@ async def test_alchemy_stream_sources_and_failure_cleanup(tmp_path: Path) -> Non
     assert not await backend.exists_async("cancelled.bin")
 
 
-@pytest.mark.anyio
 async def test_alchemy_unconfigured_signing() -> None:
     """Unsupported native signing reports the capability and retains the upstream backend error contract."""
     backend = AlchemyObjectStoreBackend(fs=MemoryConfig())
@@ -227,7 +222,6 @@ async def test_alchemy_unconfigured_signing() -> None:
         await backend.sign_async(["one.bin"], for_upload=True)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("for_upload", [False, True], ids=["get", "put"])
 async def test_alchemy_signing_propagates_native_argument_errors(for_upload: bool) -> None:
     """Configured Advanced Alchemy signing surfaces the native expiry error unchanged."""
@@ -242,7 +236,6 @@ async def test_alchemy_signing_propagates_native_argument_errors(for_upload: boo
 
 @pytest.mark.parametrize("target", [GCSConfig(bucket="lakehouse"), "gs://lakehouse"], ids=["config", "uri"])
 @pytest.mark.parametrize("via_registry", [False, True], ids=["direct", "registered"])
-@pytest.mark.anyio
 async def test_alchemy_forwards_signing_and_token_cache(target: GCSConfig | str, via_registry: bool) -> None:
     """StorageConfig and URI targets build both stores with the forwarded SigningConfig and token cache."""
     signing = SigningConfig(provider="hmac", hmac_secret="alchemy-forward", endpoint="https://signed.example.com")
@@ -288,7 +281,6 @@ def test_alchemy_rejects_auth_options_with_prebuilt_store(async_handle: bool, au
         AlchemyObjectStoreBackend(fs=store, **auth_kwargs)
 
 
-@pytest.mark.anyio
 async def test_alchemy_storage_backend_file_object_and_session_tracker_rollback(tmp_path: Path) -> None:
     """ObjectStoreBackend integrates with Advanced Alchemy FileObject, StoredObject, and FileObjectSessionTracker."""
     store = SyncObjectStore(
@@ -397,7 +389,6 @@ async def test_alchemy_storage_backend_file_object_and_session_tracker_rollback(
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("mode", ["buffer", "file", "stream"])
 async def test_alchemy_save_object_integrity_options(tmp_path: Path, asynchronous: bool, mode: str) -> None:
@@ -450,7 +441,6 @@ async def test_alchemy_save_object_integrity_options(tmp_path: Path, asynchronou
     assert bytes(backend.sync_store.get(key)) == payload
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("mode", ["buffer", "file", "stream"])
 @pytest.mark.parametrize("use_multipart", [None, False])
@@ -542,7 +532,6 @@ def test_alchemy_plugin_storage_key_enforcement_for_registered_backend() -> None
         storages.unregister_backend("secondary")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("file_format", ["parquet", "arrow-ipc"])
 async def test_alchemy_save_arrow_streaming_and_checksum(

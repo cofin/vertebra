@@ -14,7 +14,6 @@ from collections.abc import Callable
 from threading import Lock, RLock
 from typing import TYPE_CHECKING
 
-import anyio
 import msgspec
 
 from vertebra.agent.a2a.models import A2ATaskUpdate, PushNotificationConfig
@@ -27,6 +26,7 @@ from vertebra.agent.core.validation import (
 )
 from vertebra.cache import SyncCacheStore
 from vertebra.cache.keys import resolve_relative_key_prefix
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.http_client import AsyncHttpClient, HttpClientError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -356,7 +356,7 @@ class PushNotificationDispatcher:
         if self._store is None:
             entry, named = self._delivery_configs(task_id, owner_id)
         else:
-            entry, named = await anyio.to_thread.run_sync(self._delivery_configs, task_id, owner_id)
+            entry, named = await run_sync(self._delivery_configs, task_id, owner_id)
         if entry is not None:
             if owner_id is None:
                 await self._deliver(entry, event, v1=False)
@@ -501,17 +501,25 @@ class PushNotificationDispatcher:
 
     async def _drain_shard(self, state: "_LoopDelivery", index: int) -> None:
         queue = state.shards[index]
-        while True:
+        current = asyncio.current_task()
+        try:
+            while True:
+                with self._delivery_lock:
+                    if not queue:
+                        return
+                    task_id, event, owner_id = queue.popleft()
+                try:
+                    await self.dispatch(task_id, event, owner_id=owner_id)
+                except Exception:
+                    _LOGGER.exception("A2A webhook delivery failed for task %s", task_id)
+                finally:
+                    with self._delivery_lock:
+                        if state.pending > 0:
+                            state.pending -= 1
+        finally:
             with self._delivery_lock:
-                if not queue:
+                if state.drainers[index] is current:
                     state.drainers[index] = None
-                    return
-                task_id, event, owner_id = queue.popleft()
-                state.pending -= 1
-            try:
-                await self.dispatch(task_id, event, owner_id=owner_id)
-            except Exception:
-                _LOGGER.exception("A2A webhook delivery failed for task %s", task_id)
 
     def _client(self) -> "AsyncHttpRequester":
         """Return the injected requester, or the one pooled client this dispatcher owns.
@@ -536,7 +544,7 @@ class PushNotificationDispatcher:
 
     async def _ensure_target(self, url: str) -> None:
         if self._cached_target(url) is None:
-            await anyio.to_thread.run_sync(self._resolve_target, url)
+            await run_sync(self._resolve_target, url)
 
     async def _deliver(self, config: PushNotificationConfig, event: A2ATaskUpdate, *, v1: bool) -> None:
         await self._ensure_target(config.url)

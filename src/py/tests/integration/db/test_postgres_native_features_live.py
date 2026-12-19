@@ -181,7 +181,6 @@ async def _wait_for_listener_ready(
                 await wait_task
 
 
-@pytest.mark.anyio
 async def test_live_async_listen_notify_delivery(pgvector_config: PostgreSQLConfig) -> None:
     """Verify asynchronous LISTEN/NOTIFY subscription, publish, and binary payload hydration."""
     channel = f"vtb_live_ch_{uuid.uuid4().hex[:8]}"
@@ -205,7 +204,6 @@ async def test_live_async_listen_notify_delivery(pgvector_config: PostgreSQLConf
 
 
 @pytest.mark.parametrize("pool_mode", ["transaction", "statement"])
-@pytest.mark.anyio
 async def test_live_pgbouncer_unnamed_statement_and_capability_guards(
     request: pytest.FixtureRequest,
     pool_mode: Literal["transaction", "statement"],
@@ -238,7 +236,6 @@ async def test_live_pgbouncer_unnamed_statement_and_capability_guards(
                     await driver.select_value("SELECT 1")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_live_postgres_wire_projection(request: pytest.FixtureRequest, mode: Literal["sync", "async"]) -> None:
     """Project JSONB and UUID values through the pool and a transaction-local table."""

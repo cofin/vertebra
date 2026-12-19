@@ -26,8 +26,6 @@ from vertebra.server.worker import _build_exception_context, _resolve_app_middle
 from vertebra.testing import AsyncTestClient
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
-pytestmark = pytest.mark.anyio
-
 
 def _runner(
     app: Vertebra,

@@ -1369,7 +1369,6 @@ def test_guard_di_parameter_errors_preserve_contextvars_and_exception_policy(
     ["raise-mapped-other", "reentrant-call", "coercion-failure"],
     ids=["raise-mapped-other", "reentrant-call", "coercion-failure"],
 )
-@pytest.mark.anyio
 async def test_secondary_exception_and_reentrant_handler_fallback_to_500_with_hooks(
     use_async: bool,
     failure_mode: str,

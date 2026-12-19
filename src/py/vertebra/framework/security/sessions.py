@@ -1,5 +1,6 @@
 """First-party authenticated session records, binding cookies, session stores, and SessionAuthMechanism."""
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -14,7 +15,6 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, runtime_checkable
 
-import anyio
 import msgspec
 
 from vertebra.framework.security.events import SecurityEvent, SecurityEventSink, emit_security_event
@@ -32,6 +32,7 @@ from vertebra.framework.security.principal import (
 )
 from vertebra.framework.security.surface import _find_cookie
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.module_loader import import_string
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.validation import FrozenDict
@@ -783,7 +784,7 @@ class KVSessionStore:
 
     @asynccontextmanager
     async def _acquire_local_account_lock(self, account_id: str) -> AsyncIterator[None]:
-        native_loop = anyio.lowlevel.current_token().native_token
+        native_loop = asyncio.get_running_loop()
         lock_key = (id(native_loop), account_id)
         with self._account_locks_guard:
             entry = self._account_locks.get(lock_key)
@@ -825,25 +826,28 @@ class KVSessionStore:
                 break
             if attempt + 1 < self._lease_max_attempts:
                 if delay > 0:
-                    await anyio.sleep(delay)
+                    await asyncio.sleep(delay)
                     delay = min(self._lease_backoff_max, delay * 2.0)
                 else:
-                    await anyio.sleep(0)
+                    await asyncio.sleep(0)
         if not claimed:
             msg = f"Timed out acquiring account session index lease for {account_id!r}"
             raise RuntimeError(msg)
+
+        async def _release_lease() -> None:
+            if isinstance(self._store, _CompareAndDeleteStoreProtocol):
+                await self._store.delete_if_equal(lease_key, token)
+            elif isinstance(self._store, _CompareAndDeleteMatchStoreProtocol):
+                await self._store.delete_if_match(lease_key, token)
+            elif isinstance(self._store, _CompareAndSwapStoreProtocol):
+                await self._store.cas(lease_key, token, None)
+            elif await self._store.get(lease_key) == token:
+                await self._store.delete(lease_key)
+
         try:
             yield
         finally:
-            with anyio.CancelScope(shield=True):
-                if isinstance(self._store, _CompareAndDeleteStoreProtocol):
-                    await self._store.delete_if_equal(lease_key, token)
-                elif isinstance(self._store, _CompareAndDeleteMatchStoreProtocol):
-                    await self._store.delete_if_match(lease_key, token)
-                elif isinstance(self._store, _CompareAndSwapStoreProtocol):
-                    await self._store.cas(lease_key, token, None)
-                elif await self._store.get(lease_key) == token:
-                    await self._store.delete(lease_key)
+            await shield_cleanup(_release_lease())
 
     async def _load_account_index(self, account_id: str) -> dict[str, float]:
         raw = await self._store.get(self._account_key(account_id))
@@ -1387,7 +1391,7 @@ class _AccountLockEntry:
     __slots__ = ("lock", "token", "waiters")
 
     def __init__(self, token: object) -> None:
-        self.lock = anyio.Lock()
+        self.lock = asyncio.Lock()
         self.token = token
         self.waiters = 0
 

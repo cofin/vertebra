@@ -33,7 +33,6 @@ from vertebra.db.driver.capabilities import (
 from vertebra.framework.queues.backends.oracle import OracleQueueBackend
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_queue_store_lifecycle(mode: Literal["sync", "async"]) -> None:
     """Verify sync and async OracleQueueStore protocol conformance, :param binds, claims, fencing, and DLQ."""
@@ -252,7 +251,6 @@ def test_sync_oracle_queue_store_extended_capabilities() -> None:
     assert list_params == {"status": "ready", "limit_val": 50}
 
 
-@pytest.mark.anyio
 async def test_async_oracle_queue_store_extended_capabilities_and_dlq_replay() -> None:
     """Verify AsyncOracleQueueStore extended capabilities, cross-queue listing, and DLQ pop narrowing."""
     drv = _FakeAsyncOracleDriver()
@@ -430,7 +428,6 @@ def test_sync_oracle_queue_store_fences_ack_nack_and_release_on_worker_id() -> N
     assert store.release("j1", attempt=2, worker_id="w-other") is False
 
 
-@pytest.mark.anyio
 async def test_async_oracle_queue_store_release_fences_on_worker_id() -> None:
     """Verify AsyncOracleQueueStore.release binds worker_id and reports a fenced release as False."""
     drv = _FakeAsyncOracleDriver()
@@ -620,7 +617,6 @@ def test_sync_oracle_queue_store_renew_claims_without_cancel_request_column() ->
     assert drv.executed[-1][0].endswith("RETURNING job_id INTO :out_job_id")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_queue_store_enables_cancel_requested_by_default_and_clears_flag(
     mode: Literal["sync", "async"],
@@ -678,7 +674,6 @@ async def test_oracle_queue_store_enables_cancel_requested_by_default_and_clears
     assert custom_drv.executed[-1][0].startswith("UPDATE billing.jobs SET stop_flag = 1")
 
 
-@pytest.mark.anyio
 async def test_async_oracle_queue_store_extra_columns_and_cancel_request() -> None:
     """Verify AsyncOracleQueueStore binds extra columns, flags cancel requests, and reports them on renewal."""
     drv = _FakeAsyncOracleDriver()
@@ -723,7 +718,6 @@ async def test_async_oracle_queue_store_extra_columns_and_cancel_request() -> No
     assert await store.renew_claims([], worker_id="ora-w1", lease_seconds=30.0) == QueueHeartbeatResult()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_queue_store_persists_and_decodes_metadata(mode: Literal["sync", "async"]) -> None:
     """Verify Oracle queue stores persist metadata CLOB, default NULL to {}, and overlay extra columns."""

@@ -203,7 +203,6 @@ def test_spanner_sync_sqlalchemy_emulator_roundtrip(live_spanner_service: Spanne
 
 
 @pytest.mark.driver_engine("spanner")
-@pytest.mark.anyio
 async def test_spanner_async_sqlalchemy_emulator_roundtrip(live_spanner_service: SpannerService) -> None:
     """Verify AsyncSpannerDialect DDL, CRUD, isolation levels, and reflection against the Spanner emulator."""
     table_name = f"vtb_sp_async_{uuid.uuid4().hex[:10]}"
@@ -348,7 +347,6 @@ def test_bigquery_sync_sqlalchemy_emulator_roundtrip(live_bigquery_service: BigQ
 
 
 @pytest.mark.driver_engine("bigquery")
-@pytest.mark.anyio
 async def test_bigquery_async_sqlalchemy_emulator_roundtrip(live_bigquery_service: BigQueryService) -> None:
     """Verify AsyncBigQueryDialect query, parameterized SQL, and DDL/DML against the BigQuery emulator."""
     table_name = f"vtb_bq_async_{uuid.uuid4().hex[:10]}"

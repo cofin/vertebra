@@ -1,7 +1,5 @@
 """Tests for ``request.app`` in handlers, middleware, exception handlers, and WebSocket routes under the test clients."""
 
-import pytest
-
 from vertebra import NextHandler, Vertebra, get
 from vertebra._vertebra import Request, Response
 from vertebra.framework.routing.websocket import WebSocket
@@ -81,7 +79,6 @@ def test_request_app_is_the_serving_app_under_sync_client() -> None:
     assert (root_ws, sub_ws) == ("root", "sub")
 
 
-@pytest.mark.anyio
 async def test_request_app_is_the_serving_app_under_async_client() -> None:
     root, _ = _build_apps()
     async with AsyncTestClient(root) as client:

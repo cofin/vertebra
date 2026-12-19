@@ -11,7 +11,6 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any, Literal
 
-import anyio
 import cbor2
 import msgspec
 import opentelemetry.metrics
@@ -29,6 +28,7 @@ from webauthn.helpers.structs import (
     UserVerificationRequirement,
 )
 
+from tests.async_helpers import wait_all_tasks_blocked
 from vertebra._vertebra import Request
 from vertebra.framework import Vertebra
 from vertebra.framework.app import _make_handler_id
@@ -49,6 +49,7 @@ from vertebra.framework.auth.passkeys import PasskeySignupResult as DirectPasske
 from vertebra.framework.di import TypeDependency
 from vertebra.framework.security import Principal
 from vertebra.server.dispatch.handlers import compile_handler_spec
+from vertebra.utils.concurrency import TaskGroup, run_sync, shield_cleanup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 RP_ID = "signin.example.test"
@@ -148,7 +149,6 @@ def _assertion(
     )
 
 
-@pytest.mark.anyio
 async def test_register_discoverable_passkey_and_verify_assertion_and_counter() -> None:
     """A valid authenticator registers and signs in once under its configured relying party."""
     first = MemoryPasskeyStore()
@@ -179,7 +179,6 @@ async def test_register_discoverable_passkey_and_verify_assertion_and_counter() 
         )
 
 
-@pytest.mark.anyio
 async def test_authentication_checks_binding_origin_user_verification_and_expiry() -> None:
     """Challenge ownership failures leave the owner able to use their grant."""
     time = 100.0
@@ -218,7 +217,6 @@ async def test_authentication_checks_binding_origin_user_verification_and_expiry
         await service.finish_authentication(expired.challenge_id, proof, binding="login", tenant_id="company")
 
 
-@pytest.mark.anyio
 async def test_single_use_android_assertion_with_synced_zero_counter() -> None:
     """A configured native caller uses a stable opaque account handle and consumes its grant once."""
     android_origin = "android:apk-key-hash:" + _b64(hashlib.sha256(b"certificate").digest())
@@ -253,7 +251,7 @@ async def test_single_use_android_assertion_with_synced_zero_counter() -> None:
         else:
             owners.append(principal.subject)
 
-    async with anyio.create_task_group() as tasks:
+    async with TaskGroup() as tasks:
         tasks.start_soon(verify)
         tasks.start_soon(verify)
     assert rejected and owners == ["account-42"]
@@ -261,7 +259,6 @@ async def test_single_use_android_assertion_with_synced_zero_counter() -> None:
     assert saved is not None and saved.sign_count == 0 and saved.revision == 1
 
 
-@pytest.mark.anyio
 async def test_challenge_capacity_evicts_expired_and_rejects_when_full() -> None:
     """A full challenge store refuses new ceremonies until outstanding grants expire."""
     time = 100.0
@@ -283,7 +280,6 @@ async def test_challenge_capacity_evicts_expired_and_rejects_when_full() -> None
     await service.begin_authentication(ORIGIN, binding="login")
 
 
-@pytest.mark.anyio
 async def test_options_match_webauthn_json_encoding() -> None:
     """Issued options carry the fields and encodings of the WebAuthn library's own JSON form."""
     config = PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,), challenge_ttl_seconds=120)
@@ -339,7 +335,6 @@ class _CountingPasskeyStore(MemoryPasskeyStore):
         self.closes += 1
 
 
-@pytest.mark.anyio
 async def test_passkey_plugin_wires_service_config_di_and_leaves_caller_store_open() -> None:
     """Handlers receive the plugin service and config, and a caller-supplied store survives app shutdown."""
     config = PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,))
@@ -382,7 +377,6 @@ def test_passkey_plugin_rejects_service_combined_with_store() -> None:
         PasskeyPlugin(service, MemoryPasskeyStore())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_async", [False, True])
 async def test_passkey_signup_lifecycle_and_handle_reuse(use_async: bool) -> None:
     """Passwordless signup creates an account, authenticates with it, and reuses the signup user handle."""
@@ -442,7 +436,6 @@ async def test_passkey_signup_lifecycle_and_handle_reuse(use_async: bool) -> Non
     assert second_device.public_key.user.id == started.public_key.user.id
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("origin", "binding", "user_name"),
     [
@@ -459,7 +452,6 @@ async def test_begin_signup_rejects_invalid_inputs(origin: str, binding: str, us
         await service.begin_signup(origin, binding=binding, user_name=user_name)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "failure_mode",
     ["invalid_attestation", "unverified_user", "wrong_origin", "cross_origin", "expired", "duplicate_credential"],
@@ -519,7 +511,6 @@ async def test_signup_rejects_invalid_proof_without_creating_account(failure_mod
         assert calls == 0
 
 
-@pytest.mark.anyio
 async def test_signup_challenge_is_single_use_under_concurrency() -> None:
     """Two concurrent finish_signup calls on one challenge let exactly one succeed."""
     service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), MemoryPasskeyStore())
@@ -551,7 +542,7 @@ async def test_signup_challenge_is_single_use_under_concurrency() -> None:
         else:
             succeeded.append(outcome)
 
-    async with anyio.create_task_group() as tasks:
+    async with TaskGroup() as tasks:
         tasks.start_soon(attempt)
         tasks.start_soon(attempt)
 
@@ -589,7 +580,6 @@ async def _lose_signup_credential_race(
         )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("async_discard", [False, True], ids=["sync-discard", "async-discard"])
 async def test_signup_rejects_concurrent_duplicate_credential_race(async_discard: bool) -> None:
     """A credential ID stored during create_account makes add_signup_credential reject the signup and discard it."""
@@ -612,7 +602,6 @@ async def test_signup_rejects_concurrent_duplicate_credential_race(async_discard
     assert stored is not None and stored.subject == PRINCIPAL.subject
 
 
-@pytest.mark.anyio
 async def test_signup_retry_after_lost_credential_race_reuses_subject() -> None:
     """A signup that lost a credential race leaves no handle binding, so a retry for the same subject succeeds."""
     service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), MemoryPasskeyStore())
@@ -635,7 +624,6 @@ async def test_signup_retry_after_lost_credential_race_reuses_subject() -> None:
     assert result.credential.user_handle == _bytes(retry_start.public_key.user.id)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("failure_stage", "expected_match", "expect_discard"),
     [
@@ -702,7 +690,6 @@ async def test_signup_discard_account_compensation_and_error_isolation(
         assert warnings[0].exc_info is not None
 
 
-@pytest.mark.anyio
 async def test_signup_cross_operation_and_ownership_guards() -> None:
     """Wrong ceremony type, binding, or tenant fails without consuming the real owner's challenge."""
     service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), MemoryPasskeyStore())
@@ -767,7 +754,6 @@ async def test_signup_cross_operation_and_ownership_guards() -> None:
     assert signup_result.principal == Principal(subject="bob-account", tenant_id="company")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("case", ["anonymous_principal", "mismatched_tenant", "callback_exception"])
 async def test_signup_callback_errors_and_invalid_principals_do_not_persist(case: str) -> None:
     """Failed or invalid account creation leaves no stored credential or bound user handle."""
@@ -808,7 +794,6 @@ async def test_signup_callback_errors_and_invalid_principals_do_not_persist(case
     assert await store.add_signup_credential(_stored_credential(b"unrelated-cred", "unrelated-subject", signup_handle))
 
 
-@pytest.mark.anyio
 async def test_memory_passkey_store_add_signup_credential_invariants() -> None:
     """add_signup_credential binds the handle with the credential and enforces handle ownership per tenant."""
     store = MemoryPasskeyStore()
@@ -847,8 +832,8 @@ class _GatedSignupStore(MemoryPasskeyStore):
 
     def __init__(self) -> None:
         super().__init__()
-        self.entered = anyio.Event()
-        self.release = anyio.Event()
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
 
     async def add_signup_credential(self, credential: PasskeyCredential) -> bool:
         self.entered.set()
@@ -865,8 +850,8 @@ class _GatedSignup:
         self.service = service
         self.key = ec.generate_private_key(ec.SECP256R1())
         self.created = Principal(subject="dana-1", tenant_id="other" if invalid_principal else "company")
-        self.discard_entered = anyio.Event()
-        self.discard_release = anyio.Event()
+        self.discard_entered = asyncio.Event()
+        self.discard_release = asyncio.Event()
         self.discarded: list[Principal] = []
 
     @classmethod
@@ -885,7 +870,7 @@ class _GatedSignup:
         return store
 
     @property
-    def entered(self) -> anyio.Event:
+    def entered(self) -> asyncio.Event:
         return self.discard_entered if self.invalid_principal else self.store.entered
 
     def release(self) -> None:
@@ -925,19 +910,18 @@ class _GatedSignup:
         assert authenticated == self.created
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("stage", ["persist", "discard"])
 @pytest.mark.parametrize("cancels", [1, 2])
 async def test_signup_survives_task_cancel(stage: str, cancels: int) -> None:
     """Task.cancel() after create_account waits for the store write or discard, then raises CancelledError."""
     signup = await _GatedSignup.begin(invalid_principal=stage == "discard")
     task = asyncio.create_task(signup.finish())
-    with anyio.fail_after(5):
+    async with asyncio.timeout(5):
         await signup.entered.wait()
         try:
             for _ in range(cancels):
                 task.cancel()
-                await anyio.wait_all_tasks_blocked()
+                await wait_all_tasks_blocked()
             assert not task.done()
         finally:
             signup.release()
@@ -946,10 +930,9 @@ async def test_signup_survives_task_cancel(stage: str, cancels: int) -> None:
     await signup.assert_completed()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("stage", ["persist", "discard"])
 async def test_signup_survives_scope_cancel(stage: str) -> None:
-    """Cancelling an anyio scope after create_account waits for the store write or discard."""
+    """Cancelling a task group after create_account waits for the store write or discard."""
     signup = await _GatedSignup.begin(invalid_principal=stage == "discard")
     finish_exited = False
 
@@ -961,15 +944,17 @@ async def test_signup_survives_scope_cancel(stage: str) -> None:
         finally:
             finish_exited = True
 
-    with anyio.fail_after(5):
-        async with anyio.create_task_group() as tasks:
+    async def _check_shielded() -> None:
+        await wait_all_tasks_blocked()
+        assert not finish_exited
+
+    async with asyncio.timeout(5):
+        async with TaskGroup() as tasks:
             tasks.start_soon(finish_ignoring_rejection)
             await signup.entered.wait()
-            tasks.cancel_scope.cancel()
+            tasks.cancel()
             try:
-                with anyio.CancelScope(shield=True):
-                    await anyio.wait_all_tasks_blocked()
-                    assert not finish_exited
+                await shield_cleanup(_check_shielded())
             finally:
                 signup.release()
     await signup.assert_completed()
@@ -979,23 +964,23 @@ def _drain_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]
     return [record for record in caplog.records if record.getMessage().startswith("Passkey signup save")]
 
 
-@pytest.mark.anyio
 async def test_app_shutdown_waits_for_in_flight_signup_save(caplog: pytest.LogCaptureFixture) -> None:
     """Application shutdown waits for a signup save that started before it and then stops tracking it."""
     signup = await _GatedSignup.begin(invalid_principal=False)
     app = Vertebra(plugins=[PasskeyPlugin(signup.service)])
     request = asyncio.create_task(signup.finish())
-    with caplog.at_level(logging.WARNING, logger="vertebra.framework.auth.passkeys"), anyio.fail_after(5):
-        await signup.entered.wait()
-        assert signup.service.pending_signup_count == 1
-        shutdown = asyncio.create_task(app.shutdown())
-        try:
-            await anyio.wait_all_tasks_blocked()
-            assert not shutdown.done()
-        finally:
-            signup.release()
-        await shutdown
-        result = await request
+    with caplog.at_level(logging.WARNING, logger="vertebra.framework.auth.passkeys"):
+        async with asyncio.timeout(5):
+            await signup.entered.wait()
+            assert signup.service.pending_signup_count == 1
+            shutdown = asyncio.create_task(app.shutdown())
+            try:
+                await wait_all_tasks_blocked()
+                assert not shutdown.done()
+            finally:
+                signup.release()
+            await shutdown
+            result = await request
 
     assert result.principal == signup.created
     assert signup.service.pending_signup_count == 0
@@ -1003,7 +988,6 @@ async def test_app_shutdown_waits_for_in_flight_signup_save(caplog: pytest.LogCa
     await signup.assert_completed()
 
 
-@pytest.mark.anyio
 async def test_app_shutdown_cancels_and_logs_signup_save_past_drain_timeout(caplog: pytest.LogCaptureFixture) -> None:
     """A signup save that outlasts the drain timeout is logged, cancelled, and compensated by discard_account."""
     signup = await _GatedSignup.begin(invalid_principal=False, drain_timeout=0.05)
@@ -1011,15 +995,17 @@ async def test_app_shutdown_cancels_and_logs_signup_save_past_drain_timeout(capl
     app = Vertebra(plugins=[PasskeyPlugin(signup.service)])
     request = asyncio.create_task(signup.finish())
     try:
-        with caplog.at_level(logging.WARNING, logger="vertebra.framework.auth.passkeys"), anyio.fail_after(5):
-            await signup.entered.wait()
-            await app.shutdown()
-            await anyio.wait_all_tasks_blocked()
-            assert request.done()
+        with caplog.at_level(logging.WARNING, logger="vertebra.framework.auth.passkeys"):
+            async with asyncio.timeout(5):
+                await signup.entered.wait()
+                await app.shutdown()
+                await wait_all_tasks_blocked()
+                assert request.done()
     finally:
         signup.release()
-    with anyio.fail_after(5), pytest.raises(asyncio.CancelledError):
-        await request
+    async with asyncio.timeout(5):
+        with pytest.raises(asyncio.CancelledError):
+            await request
 
     warnings = _drain_warnings(caplog)
     assert len(warnings) == 1
@@ -1029,15 +1015,15 @@ async def test_app_shutdown_cancels_and_logs_signup_save_past_drain_timeout(capl
     assert signup.service.pending_signup_count == 0
 
 
-@pytest.mark.anyio
 async def test_completed_signup_save_leaves_no_tracked_task(caplog: pytest.LogCaptureFixture) -> None:
     """A signup save that finished is no longer tracked, so draining has nothing to wait for or log."""
     signup = await _GatedSignup.begin(invalid_principal=False)
     signup.release()
-    with caplog.at_level(logging.WARNING, logger="vertebra.framework.auth.passkeys"), anyio.fail_after(5):
-        result = await signup.finish()
-        assert signup.service.pending_signup_count == 0
-        await signup.service.drain_signups()
+    with caplog.at_level(logging.WARNING, logger="vertebra.framework.auth.passkeys"):
+        async with asyncio.timeout(5):
+            result = await signup.finish()
+            assert signup.service.pending_signup_count == 0
+            await signup.service.drain_signups()
 
     assert result.credential.subject == "dana-1"
     assert _drain_warnings(caplog) == []
@@ -1058,7 +1044,6 @@ class _ThreadGatedSignupStore(MemoryPasskeyStore):
         return await super().add_signup_credential(credential)
 
 
-@pytest.mark.anyio
 async def test_drain_signups_waits_for_save_on_another_event_loop() -> None:
     """drain_signups awaits a signup save running on another loop thread, as with sharded server loops."""
     store = _ThreadGatedSignupStore()
@@ -1080,8 +1065,8 @@ async def test_drain_signups_waits_for_save_on_another_event_loop() -> None:
     thread.start()
     try:
         save = asyncio.run_coroutine_threadsafe(save_signup(), shard)
-        with anyio.fail_after(10):
-            assert await anyio.to_thread.run_sync(partial(store.entered.wait, 5))
+        async with asyncio.timeout(10):
+            assert await run_sync(partial(store.entered.wait, 5))
             assert service.pending_signup_count == 1
             drain = asyncio.create_task(service.drain_signups())
             try:
@@ -1096,11 +1081,10 @@ async def test_drain_signups_waits_for_save_on_another_event_loop() -> None:
     finally:
         store.release.set()
         shard.call_soon_threadsafe(shard.stop)
-        await anyio.to_thread.run_sync(partial(thread.join, 5))
+        await run_sync(partial(thread.join, 5))
         shard.close()
 
 
-@pytest.mark.anyio
 async def test_signup_telemetry_and_lazy_export(monkeypatch: pytest.MonkeyPatch) -> None:
     """Signup ceremonies emit OpenTelemetry counter data and PasskeySignupResult lazily re-exports from auth."""
     assert PasskeySignupResult is DirectPasskeySignupResult
@@ -1297,7 +1281,6 @@ def test_passkey_config_defaults_and_validation() -> None:
         )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("resident_key", ["required", "preferred", "discouraged"])
 @pytest.mark.parametrize("user_verification", ["required", "preferred", "discouraged"])
 @pytest.mark.parametrize("attestation", ["none", "indirect", "direct", "enterprise"])
@@ -1330,7 +1313,6 @@ async def test_passkey_policy_option_generation(
     assert auth.public_key.user_verification == user_verification
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("user_verification", ["required", "preferred", "discouraged"])
 async def test_user_verification_policy_enforcement(
     user_verification: Literal["required", "preferred", "discouraged"],
@@ -1364,7 +1346,6 @@ async def test_user_verification_policy_enforcement(
     assert principal == PRINCIPAL
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("attestation_policy", ["indirect", "direct", "enterprise"])
 async def test_non_none_attestation_rejects_none_format(
     attestation_policy: Literal["indirect", "direct", "enterprise"],
@@ -1403,7 +1384,6 @@ async def test_non_none_attestation_rejects_none_format(
     assert calls == 0
 
 
-@pytest.mark.anyio
 async def test_none_attestation_accepts_allowed_non_none_and_enforces_allowlist() -> None:
     """Policy attestation='none' ignores non-none statements unless excluded by allowed_attestation_formats."""
     key = ec.generate_private_key(ec.SECP256R1())
@@ -1444,7 +1424,6 @@ async def test_none_attestation_accepts_allowed_non_none_and_enforces_allowlist(
         )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("tamper_mode", ["valid", "bad_sig", "wrong_alg", "disallowed_self", "ecdaa"])
 async def test_packed_self_attestation(tamper_mode: str) -> None:
     """Packed self-attestation verifies signatures, COSE algorithm parity, and allow_self_attestation."""
@@ -1482,7 +1461,6 @@ async def test_packed_self_attestation(tamper_mode: str) -> None:
     assert saved.attestation_type == "self"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["valid", "tampered_sig", "untrusted_ca", "expired_cert", "bad_intermediate"])
 async def test_packed_x5c_attestation_and_root_chain(mode: str) -> None:
     """Packed x5c attestation validates signatures, certificate validity windows, and root chains."""
@@ -1556,7 +1534,6 @@ async def test_packed_x5c_attestation_and_root_chain(mode: str) -> None:
     assert result.credential.attestation_type == "basic"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["valid", "tampered_sig", "untrusted_ca", "extra_cert", "non_p256_cert"])
 async def test_fido_u2f_attestation(mode: str) -> None:
     """FIDO-U2F attestation checks single P-256 certificate, signature base, and root trust."""
@@ -1611,7 +1588,6 @@ async def test_fido_u2f_attestation(mode: str) -> None:
     assert saved.attestation_type == "basic"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["valid", "tampered_nonce", "missing_oid", "pubkey_mismatch", "untrusted_ca"])
 async def test_apple_anonymous_attestation(mode: str) -> None:
     """Apple attestation validates OID 1.2.840.113635.100.8.2 nonce, key equality, and root trust."""
@@ -1666,7 +1642,6 @@ async def test_apple_anonymous_attestation(mode: str) -> None:
     assert saved.attestation_type == "anonca"
 
 
-@pytest.mark.anyio
 async def test_allowed_attestation_formats_and_unsupported_format_rejection() -> None:
     """Registration rejects unsupported formats and formats omitted from allowed_attestation_formats."""
     now = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)

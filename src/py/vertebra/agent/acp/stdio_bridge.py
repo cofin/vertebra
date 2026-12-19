@@ -1,14 +1,12 @@
 """Standard I/O to WebSocket bridge for remote Agent Client Protocol (ACP) deployments."""
 
+import asyncio
 import logging
 import os
 import sys
 from collections.abc import AsyncIterable, Awaitable, Callable, Mapping
 from typing import Any, TextIO
 
-import anyio
-import anyio.abc
-import anyio.to_thread
 import msgspec
 
 from vertebra.agent.acp.client import WebSocketACPTransport
@@ -16,6 +14,7 @@ from vertebra.agent.acp.connection import ACPTransport
 from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.agent.mcp.stdio_bridge import BridgeTokenSource, OidcTokenSource, StaticTokenSource
+from vertebra.utils.concurrency import TaskGroup, move_on_after, run_async, run_sync, shield_cleanup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = (
@@ -56,8 +55,8 @@ def run_acp_stdio_bridge(
     else:
         resolved_source = StaticTokenSource(bearer_token or os.environ.get("VERTEBRA_ACP_TOKEN"))
 
-    return anyio.run(
-        lambda: run_acp_stdio_bridge_async(
+    return run_async(
+        run_acp_stdio_bridge_async(
             url=url,
             bearer_token=bearer_token,
             token_source=resolved_source,
@@ -135,10 +134,10 @@ async def _run_acp_bridge_async(
     )
     in_stream: TextIO | AsyncIterable[bytes] = stdin if stdin is not None else sys.stdin
     out_target: TextIO | Callable[[bytes], Awaitable[None]] = stdout if stdout is not None else sys.stdout
-    write_lock = anyio.Lock()
+    write_lock = asyncio.Lock()
     pending_ids: set[_RequestIdKey] = set()
     stdin_eof = False
-    drained_event = anyio.Event()
+    drained_event = asyncio.Event()
 
     async def emit_stdout(payload: bytes) -> None:
         text = payload.decode("utf-8", errors="replace").strip()
@@ -176,7 +175,7 @@ async def _run_acp_bridge_async(
                 pending_ids.discard(req_key)
             raise
 
-    async def pump_stdin(tg: anyio.abc.TaskGroup) -> None:
+    async def pump_stdin(tg: TaskGroup) -> None:
         nonlocal stdin_eof
         try:
             if isinstance(in_stream, AsyncIterable):
@@ -190,7 +189,7 @@ async def _run_acp_bridge_async(
                     await forward_line(line)
             else:
                 while True:
-                    raw_line, truncated = await anyio.to_thread.run_sync(
+                    raw_line, truncated = await run_sync(
                         _read_bounded_text_line,
                         in_stream,
                         max_message_bytes,
@@ -213,13 +212,13 @@ async def _run_acp_bridge_async(
             if callable(close_send):
                 await maybe_await(close_send())
             else:
-                if pending_ids and not tg.cancel_scope.cancel_called:
-                    with anyio.move_on_after(drain_timeout_s):
+                if pending_ids and not tg.cancel_called:
+                    async with move_on_after(drain_timeout_s):
                         await drained_event.wait()
                 await remote.aclose()
-                tg.cancel_scope.cancel()
+                tg.cancel()
 
-    async def pump_remote(tg: anyio.abc.TaskGroup) -> None:
+    async def pump_remote(tg: TaskGroup) -> None:
         try:
             async for frame in remote.receive():
                 await emit_stdout(frame)
@@ -229,18 +228,21 @@ async def _run_acp_bridge_async(
                     if stdin_eof and not pending_ids:
                         drained_event.set()
         finally:
-            tg.cancel_scope.cancel()
+            tg.cancel()
 
     try:
-        async with anyio.create_task_group() as tg:
+        async with TaskGroup() as tg:
             tg.start_soon(pump_remote, tg)
             tg.start_soon(pump_stdin, tg)
     finally:
-        with anyio.CancelScope(shield=True):
+
+        async def _close_remote() -> None:
             try:
                 await remote.aclose()
             except Exception:
                 logger.debug("ACP stdio bridge remote close raised during cleanup", exc_info=True)
+
+        await shield_cleanup(_close_remote())
     return 0
 
 

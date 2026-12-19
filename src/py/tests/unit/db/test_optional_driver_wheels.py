@@ -727,7 +727,7 @@ def _base_core_wheel_entries(
             "[vertebra.server.lifespan_hooks]\nlitestar = vertebra.extensions.litestar.plugin:enter_litestar_server_lifespan\n",
             "leaked server entry-point groups",
         ),
-        (None, ("pyyaml>=6.0",), None, True, None, "must require only anyio and msgspec"),
+        (None, ("pyyaml>=6.0",), None, True, None, "must require only msgspec"),
     ],
 )
 def test_verify_slim_core_wheel_accepts_lean_core_and_rejects_leaks(
@@ -744,7 +744,6 @@ def test_verify_slim_core_wheel_accepts_lean_core_and_rejects_leaks(
         b"Metadata-Version: 2.4\n"
         b"Name: vertebra-core\n"
         b"Version: 0.12.0\n"
-        b"Requires-Dist: anyio>=4.0\n"
         b"Requires-Dist: msgspec>=0.23.0\n"
         b"Requires-Dist: pyyaml>=6.0 ; extra == 'cli'\n"
     )
@@ -759,7 +758,6 @@ def test_verify_slim_core_wheel_accepts_lean_core_and_rejects_leaks(
         "Metadata-Version: 2.4\n"
         "Name: vertebra-core\n"
         "Version: 0.12.0\n"
-        "Requires-Dist: anyio>=4.0\n"
         "Requires-Dist: msgspec>=0.23.0\n" + "".join(f"Requires-Dist: {dep}\n" for dep in extra_requires)
     ).encode("utf-8")
     bad_entries = _base_core_wheel_entries(
@@ -958,13 +956,7 @@ def test_verify_server_wheel_accepts_disjoint_server_and_rejects_defects(
     expected_match: str,
 ) -> None:
     """verify_server_wheel accepts disjoint server archives and rejects overlap, missing files, or bad entry points."""
-    core_meta = (
-        b"Metadata-Version: 2.4\n"
-        b"Name: vertebra-core\n"
-        b"Version: 0.12.0\n"
-        b"Requires-Dist: anyio>=4.0\n"
-        b"Requires-Dist: msgspec>=0.23.0\n"
-    )
+    core_meta = b"Metadata-Version: 2.4\nName: vertebra-core\nVersion: 0.12.0\nRequires-Dist: msgspec>=0.23.0\n"
     core_whl = _write_wheel_archive(
         tmp_path / "vertebra_core-0.12.0-cp312-cp312-linux_x86_64.whl",
         _base_core_wheel_entries(metadata=core_meta),

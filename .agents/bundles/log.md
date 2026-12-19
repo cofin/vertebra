@@ -1,7 +1,14 @@
 # Bundle Activity Log
 
+## 2026-12-19
+
+- 2026-12-19 `archive`: native-asyncio-and-loops (Native AsyncIO Migration and Universal Event-Loop Auto-Detection) — 10 task(s) closed; removed from specs/
+- 2026-12-19 `review`: Completed independent conformance and quality reviews of `native-asyncio-and-loops` on branch `feat/native-asyncio-and-loops` (base `0f13ddb`); resolved TaskGroup outer cancellation and eager child failure edge cases, MemoryReceiveStream/MemorySendStream waiter cleanup and cancel-vs-send requeue, shield_cleanup same-tick completion and child task-id isolation, SyncPool StopIteration translation and free-threaded WeakKeyDictionary locking, PortalProvider startup error handling, CancelScope cross-thread locking and deadline cleanup, cold-start AnyIO worker-thread resolution in `extensions/web/threadpool.py`, HubStreamBroker `aclose()` flush race, and pytest scope-runner finalizer binding in `conftest.py`.
+
 ## 2026-12-18
 
+- 2026-12-18 `sync`: Closed 0 task(s), recorded 0 commit(s), freed 0 claim(s), updated 1 file(s).
+- 2026-12-18 `spec`: Created native-asyncio-and-loops (Native AsyncIO Migration and Universal Event-Loop Auto-Detection).
 - 2026-12-18 `review`: Completed post-merge review across PRs #556 through #575 on branch `fix/post-merge-review-556-575`; aligned domain names (`LLMClassifier`, `InteractionsAPITransport`, `GCPAgentIdentityAuthProvider`, `GCPHookError`, `SyncConfirmationGate`, `AsyncConfirmationGate`, `RouteName`, `WebSocketRouteName`), updated `release.yaml` and ABI wheel tagging for `vertebra-server`, resolved Windows SHM wakeup/SDDL and `SharedCache` lock recovery edge cases alongside DuckDB/Postgres/Oracle/MSSQL broker capsule parity, switched `GeminiEmbedder` to `application/grpc` with HTTP/2 trailer capture in `gcp_http2_request`, mirrored `src/py/tests/unit/agent/` subpackages, retired the shipped ADK research brief into `providers-ui-and-workflow-limitations.md`, and synced docs, changelogs, `AGENTS.md`, and OKF v0.3 knowledge citations.
 - 2026-12-18 `archive`: agent-runtime-overhaul (Native Agent Runtime, Decisions, Dynamic Workflows, and Bot Suite Overhaul) — 33 task(s) closed; removed from specs/
 - 2026-12-18 `sync`: Closed 0 task(s), recorded 0 commit(s), freed 0 claim(s), updated 7 file(s).

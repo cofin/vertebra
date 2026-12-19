@@ -8,7 +8,6 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
-import anyio
 import msgspec
 
 from vertebra.agent.core.awaitables import maybe_await
@@ -97,7 +96,7 @@ class BigQueryAgentAnalytics(BaseRuntimeHook):
         self.writer = writer
         validated_timeout = require_positive_finite(timeout_s, "BigQueryAgentAnalytics.timeout_s")
         self._buffer: deque[_QueuedAnalyticsRow] = deque(maxlen=self.max_buffer_size)
-        self._flush_lock: anyio.Lock = anyio.Lock()
+        self._flush_lock: asyncio.Lock = asyncio.Lock()
         self._transport: GcpJsonTransport = GcpJsonTransport(
             auth_provider=auth_provider,
             http_client=http_client,
@@ -244,7 +243,7 @@ class BigQueryAgentAnalytics(BaseRuntimeHook):
             return
         try:
             await self.flush()
-        except (asyncio.CancelledError, anyio.get_cancelled_exc_class()):
+        except asyncio.CancelledError:
             raise
         except Exception:
             _LOGGER.warning("BigQueryAgentAnalytics auto-flush failed; rows retained for retry", exc_info=True)

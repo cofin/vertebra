@@ -277,7 +277,6 @@ def test_memory_mysql_checkpoint_store_cas_and_monotonicity() -> None:
         MySQLCheckpoint(stream_key="   ", log_file="mysql-bin.000001", position=4, next_event_id=1)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("use_fallback", [False, True])
 async def test_mysql_change_stream_status_fallback_event_mapping_and_resume(
@@ -423,7 +422,6 @@ async def test_mysql_change_stream_status_fallback_event_mapping_and_resume(
         ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_change_stream_binlog_rotation_and_invalid_rotate_rejection(
     mode: Literal["sync", "async"],
@@ -510,7 +508,6 @@ async def test_mysql_change_stream_binlog_rotation_and_invalid_rotate_rejection(
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("fallback_status", [False, True])
 async def test_mysql_change_stream_raises_when_binary_logging_disabled(
@@ -533,7 +530,6 @@ async def test_mysql_change_stream_raises_when_binary_logging_disabled(
             await async_src.poll_once()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_change_stream_object_store_spill_and_stream_close(
     mode: Literal["sync", "async"],
@@ -586,7 +582,6 @@ async def test_mysql_change_stream_object_store_spill_and_stream_close(
     assert wire_ids == ["1"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_driver_open_change_stream_and_acknowledge(
     mode: Literal["sync", "async"],
@@ -637,7 +632,6 @@ async def test_mysql_driver_open_change_stream_and_acknowledge(
     ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_acknowledge_earlier_event_in_multievent_and_rotated_batches(
     mode: Literal["sync", "async"],
@@ -805,7 +799,6 @@ def test_mysql_cas_conflict_and_midbatch_error_leave_cursor_and_feed_clean() -> 
     assert bad_src.checkpoint is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_stream_crash_before_ack_preserves_at_least_once_checkpoint(
     mode: Literal["sync", "async"],

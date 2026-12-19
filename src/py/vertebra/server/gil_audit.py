@@ -8,7 +8,7 @@ from collections.abc import Iterable
 
 import msgspec
 
-from vertebra.utils.sync_tools import is_free_threaded
+from vertebra.utils.concurrency import is_free_threaded
 
 __all__ = (
     "GilAuditReport",

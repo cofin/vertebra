@@ -46,7 +46,6 @@ def test_zero_botocore_dependency() -> None:
     assert "botocore" not in sys.modules
 
 
-@pytest.mark.anyio
 async def test_ses_email_backend_open_close_lifecycle() -> None:
     """Verify open and close manage transport lifecycle."""
     cfg = SESEmailConfig(
@@ -123,7 +122,6 @@ def _backend(url: str, monkeypatch: pytest.MonkeyPatch, **options: Any) -> Any:
     return backend
 
 
-@pytest.mark.anyio
 async def test_ses_backend_sends_signed_body_over_native_transport(monkeypatch: pytest.MonkeyPatch) -> None:
     """The exact signed bytes reach the wire with a SigV4 authorization header."""
     async with WireServer(lambda _: WireResponse(status=200, chunks=(b"{}",))) as server:
@@ -138,7 +136,6 @@ async def test_ses_backend_sends_signed_body_over_native_transport(monkeypatch: 
     assert b'"FromEmailAddress"' in request.body
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("status", "headers", "error"),
     [
@@ -165,7 +162,6 @@ async def test_ses_backend_maps_429_403_and_500(
         assert raised.value.retry_after == 7
 
 
-@pytest.mark.anyio
 async def test_ses_native_transport_connection_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """A refused connection surfaces as EmailConnectionError."""
     exceptions = ensure_module("litestar_email.exceptions")
@@ -177,7 +173,6 @@ async def test_ses_native_transport_connection_failure(monkeypatch: pytest.Monke
         await backend.send_messages([_message()])
 
 
-@pytest.mark.anyio
 async def test_ses_backend_named_transport_passthrough(monkeypatch: pytest.MonkeyPatch) -> None:
     """A named upstream transport is passed to litestar-email's factory as a string."""
     transports = ensure_module("litestar_email.transports")

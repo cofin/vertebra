@@ -111,7 +111,6 @@ def test_hub_broker_reattach_reconfigures_topic_for_first_owner() -> None:
     ]
 
 
-@pytest.mark.anyio
 async def test_hub_broker_reap_timer_runs_while_callbacks_exist(monkeypatch: pytest.MonkeyPatch) -> None:
     """A loop timer reaps detach notices while any stream holds an ``on_detach`` callback."""
     from vertebra._vertebra import _sse_push_detached
@@ -217,7 +216,6 @@ def shared_relay_reset() -> Iterator[None]:
     reset_shared_relay()
 
 
-@pytest.mark.anyio
 async def test_shared_publish_appends_then_publishes_with_store_sequence(shared_relay_reset: Any) -> None:
     """In shared mode publish does no I/O; the writer appends, then publishes with the store's sequence."""
     from vertebra.agent.core.sse_hub import HubStreamBroker
@@ -237,7 +235,6 @@ async def test_shared_publish_appends_then_publishes_with_store_sequence(shared_
     assert len(next(iter(store.logs.values()))[1]) == 3
 
 
-@pytest.mark.anyio
 async def test_shared_publish_without_a_loop_waits_for_the_writer_in_order(shared_relay_reset: Any) -> None:
     """A shared-mode publish from a thread with no loop is buffered and applied in order with store sequences."""
     from vertebra.agent.core.sse_hub import HubStreamBroker
@@ -257,7 +254,6 @@ async def test_shared_publish_without_a_loop_waits_for_the_writer_in_order(share
     assert list(dict.fromkeys((f["id"], f["seq"]) for f in frames)) == [("early", 1), ("late", 2)]
 
 
-@pytest.mark.anyio
 async def test_shared_publish_from_another_loop_runs_on_the_owning_loop(shared_relay_reset: Any) -> None:
     """A shared-mode publish from another loop's thread is appended by the writer on the owning loop."""
     from vertebra.agent.core.sse_hub import HubStreamBroker
@@ -283,7 +279,6 @@ async def test_shared_publish_from_another_loop_runs_on_the_owning_loop(shared_r
     assert {(f["id"], f["seq"]) for f in frames} == {("foreign", 2)}
 
 
-@pytest.mark.anyio
 async def test_shared_relay_delivers_remote_events_with_the_same_sequence(shared_relay_reset: Any) -> None:
     """An event appended by another ingress reaches this hub through the relay with the store sequence."""
     from vertebra.agent.core.sse_hub import HubStreamBroker, _encode_entry, _LogEntry
@@ -306,7 +301,6 @@ async def test_shared_relay_delivers_remote_events_with_the_same_sequence(shared
     assert [(f["topic"], f["id"], f["seq"], f["data"]) for f in frames] == [("relay:s", "remote-1", 1, b"r")]
 
 
-@pytest.mark.anyio
 async def test_shared_attach_builds_prelude_and_resume_seq_from_the_log(shared_relay_reset: Any) -> None:
     """A shared attach replays the log after its cursor as prelude and resumes the hub above the log's sequence."""
     from vertebra.agent.core.sse_hub import HubStreamBroker, _encode_entry, _LogEntry
@@ -323,7 +317,6 @@ async def test_shared_attach_builds_prelude_and_resume_seq_from_the_log(shared_r
     assert marker.prelude == b"id: e2\ndata: v\n\nid: e3\ndata: v\n\n"
 
 
-@pytest.mark.anyio
 async def test_shared_attach_cursor_outside_log_yields_an_ended_exceeded_stream(shared_relay_reset: Any) -> None:
     """A cursor the shared log no longer holds returns a fresh topic whose prelude is the exceeded frame, ended at once."""
     from vertebra.agent.core.sse_hub import HubStreamBroker, _encode_entry, _LogEntry
@@ -341,7 +334,6 @@ async def test_shared_attach_cursor_outside_log_yields_an_ended_exceeded_stream(
     assert ("end", marker.topic) in ops
 
 
-@pytest.mark.anyio
 async def test_shared_publish_order_is_preserved_per_topic_under_batching(shared_relay_reset: Any) -> None:
     """Batched appends keep each topic's order while topics proceed side by side."""
     from vertebra.agent.core.sse_hub import HubStreamBroker
@@ -360,7 +352,6 @@ async def test_shared_publish_order_is_preserved_per_topic_under_batching(shared
         assert seqs == list(range(1, 51))
 
 
-@pytest.mark.anyio
 async def test_shared_append_failure_keeps_the_local_stream_live(shared_relay_reset: Any) -> None:
     """When the shared log fails, the event is still published to this hub with a local sequence."""
     from vertebra.agent.core.sse_hub import HubStreamBroker

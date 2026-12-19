@@ -5,7 +5,6 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from typing import Any, Literal, TypeGuard
 
-import anyio
 import msgspec
 
 from vertebra.agent.core.awaitables import maybe_await
@@ -13,6 +12,7 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.mcp.extensions import ExtensionBinding
+from vertebra.utils.concurrency import TaskGroup, fail_after
 
 __all__ = [
     "INTERCEPTORS_EXTENSION",
@@ -160,7 +160,7 @@ class InterceptorsBinding:
                 outcomes[item.name] = {"failure": err}
 
         if validators:
-            async with anyio.create_task_group() as group:
+            async with TaskGroup() as group:
                 for item in validators:
                     group.start_soon(validate, item)
         errors: list[dict[str, Any]] = []
@@ -209,7 +209,7 @@ class InterceptorsBinding:
     ) -> dict[str, Any]:
         target = envelope["payload"]["name"]
         try:
-            with anyio.fail_after(timeout_ms / 1000):
+            async with fail_after(timeout_ms / 1000):
                 result: Any = await maybe_await(item.invoke(envelope, context))
         except TimeoutError as exc:
             raise JSONRPCException(JSONRPCError(code=-32000, message="Interceptor timed out")) from exc

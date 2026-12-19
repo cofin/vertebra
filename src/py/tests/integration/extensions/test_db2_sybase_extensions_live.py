@@ -277,7 +277,6 @@ def sybase_config(request: pytest.FixtureRequest) -> SybaseConfig:
 
 
 @pytest.mark.driver_engine("db2")
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_db2_sqlalchemy_dialect_live(db2_config: DB2Config, asynchronous: bool) -> None:
     """Exercise Db2 sync and async SQLAlchemy DDL, identity/FINAL TABLE, reflection, and isolation levels."""
@@ -386,7 +385,6 @@ async def test_db2_sqlalchemy_dialect_live(db2_config: DB2Config, asynchronous: 
 
 
 @pytest.mark.driver_engine("db2")
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_db2_sqlspec_driver_arrow_and_data_dictionary_live(db2_config: DB2Config, asynchronous: bool) -> None:
     """Exercise Db2 SQLSpec sync and async queries, savepoints, Arrow export, and data dictionary."""
@@ -484,7 +482,6 @@ async def test_db2_sqlspec_driver_arrow_and_data_dictionary_live(db2_config: DB2
 
 
 @pytest.mark.driver_engine("db2")
-@pytest.mark.anyio
 async def test_db2_sqlspec_events_and_litestar_store_live(db2_config: DB2Config) -> None:
     """Exercise Db2 ``DB2EventQueueStore`` / ``SyncEventChannel`` and ``DB2LitestarStore`` roundtrips."""
     queue_table = "vtb_ext_db2_events"
@@ -538,7 +535,6 @@ async def test_db2_sqlspec_events_and_litestar_store_live(db2_config: DB2Config)
 
 
 @pytest.mark.driver_engine("sybase")
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_sybase_sqlalchemy_dialect_live(sybase_config: SybaseConfig, asynchronous: bool) -> None:
     """Exercise Sybase sync and async SQLAlchemy DDL, ``@@identity``, ``TOP``, reflection, and isolation levels."""
@@ -626,7 +622,6 @@ async def test_sybase_sqlalchemy_dialect_live(sybase_config: SybaseConfig, async
 
 
 @pytest.mark.driver_engine("sybase")
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_sybase_sqlspec_driver_savepoints_and_data_dictionary_live(
     sybase_config: SybaseConfig,
@@ -712,7 +707,6 @@ async def test_sybase_sqlspec_driver_savepoints_and_data_dictionary_live(
 
 
 @pytest.mark.driver_engine("sybase")
-@pytest.mark.anyio
 async def test_sybase_sqlspec_events_and_litestar_store_live(sybase_config: SybaseConfig) -> None:
     """Exercise Sybase ``SybaseEventQueueStore`` schema/publish and ``SybaseLitestarStore`` CRUD roundtrip.
 

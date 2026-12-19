@@ -14,7 +14,7 @@ from vertebra.extensions.broker import (
     SyncBrokerTransport,
     SyncConnectionLease,
 )
-from vertebra.utils.sync_tools import SyncPool
+from vertebra.utils.concurrency import SyncPool
 
 if TYPE_CHECKING:
     from collections.abc import Callable

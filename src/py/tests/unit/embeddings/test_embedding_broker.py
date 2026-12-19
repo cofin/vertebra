@@ -136,7 +136,6 @@ def test_gemma_embedder_accepts_allowed_precision(allowed: str) -> None:
     assert emb.precision == allowed
 
 
-@pytest.mark.anyio
 async def test_embedding_broker_token_budgeted_and_length_sorted_dynamic_batching() -> None:
     """Verify EmbeddingBroker coalesces requests under max_batch_tokens, splits outliers, and preserves order."""
     forward_batches: list[list[str]] = []
@@ -182,7 +181,6 @@ async def test_embedding_broker_token_budgeted_and_length_sorted_dynamic_batchin
         assert view.to_list()[0] == pytest.approx(expected_first, rel=1e-5)
 
 
-@pytest.mark.anyio
 async def test_embedding_broker_bulk_preemption_for_interactive_query() -> None:
     """Verify bulk submit_batch yields between chunks so an interactive submit_single completes first."""
     completion_order: list[str] = []
@@ -228,7 +226,6 @@ async def test_embedding_broker_bulk_preemption_for_interactive_query() -> None:
     assert completion_order[0] == "interactive"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("coalesce_ms", [5000.0, 1000.0])
 async def test_embedding_broker_concurrent_batches_and_close_wakes_waiters(coalesce_ms: float) -> None:
     """Concurrent batches synchronize via asyncio.Event barriers and close() wakes blocked waiters immediately."""
@@ -273,7 +270,6 @@ async def test_embedding_broker_concurrent_batches_and_close_wakes_waiters(coale
         await asyncio.wait_for(waiter_task, timeout=0.5)
 
 
-@pytest.mark.anyio
 async def test_gemma_and_static_embedders_end_to_end() -> None:
     """Verify GemmaEmbedder formats task-steered prompts and StaticEmbedder executes in pure Rust."""
     seen_prompts: list[str] = []
@@ -328,7 +324,6 @@ async def test_gemma_and_static_embedders_end_to_end() -> None:
     assert s_batch.dimensions == 4
 
 
-@pytest.mark.anyio
 async def test_subprocess_quarantine_shm_slab_exchange_and_fastembed_optional_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -383,7 +378,6 @@ async def test_subprocess_quarantine_shm_slab_exchange_and_fastembed_optional_gu
     )
 
 
-@pytest.mark.anyio
 async def test_sidecar_runs_configured_backend_factory() -> None:
     """The quarantined sidecar builds and runs the configured backend factory."""
     broker = EmbeddingBroker(
@@ -407,7 +401,6 @@ def test_embedding_broker_requires_backend() -> None:
         EmbeddingBroker(dimensions=4)
 
 
-@pytest.mark.anyio
 async def test_fast_embedder_runs_fastembed_backend_in_process(monkeypatch: pytest.MonkeyPatch) -> None:
     """FastEmbedder runs fastembed.TextEmbedding in-process with the configured options."""
     init_calls: list[dict[str, Any]] = []
@@ -452,7 +445,6 @@ def test_local_embedders_configure_fastembed_backend_factory(monkeypatch: pytest
     )
 
 
-@pytest.mark.anyio
 async def test_embedding_broker_max_pending_requests_and_thread_offload() -> None:
     """EmbeddingBroker enforces max_pending_requests and offloads local inference via asyncio.to_thread."""
     loop_tid = threading.get_ident()
@@ -530,7 +522,6 @@ def test_embedding_broker_multi_loop_thread_isolation() -> None:
     assert len(broker._loop_states) == 0
 
 
-@pytest.mark.anyio
 async def test_embedding_broker_sidecar_shm_cleanup_and_crash_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
     """Sidecar execution unlinks vtb-qvec-* shared-memory segments on success, errors, and EOF crash recovery."""
     generated_names = _record_broker_shm_names(monkeypatch)
@@ -711,7 +702,6 @@ def test_gemma_embedder_precision_validation_and_fastembed_forwarding(
     assert strict_kwargs == [{"model_name": "embeddinggemma-2-270m", "specific_model_path": None}]
 
 
-@pytest.mark.anyio
 async def test_embedding_broker_sidecar_cancellation_kills_stale_pipe_and_recovers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

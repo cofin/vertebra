@@ -24,8 +24,6 @@ from vertebra.server.mounts.middleware import MiddlewareMountRunner
 from vertebra.server.protocols.asgi.queues import DEFAULT_STREAM_HIGH_WATERMARK
 from vertebra.server.protocols.rsgi import RsgiAdapter
 
-pytestmark = pytest.mark.anyio
-
 type RsgiApp = Callable[[Any, Any], Any]
 type Frame = tuple[int, int, list[tuple[bytes, bytes]] | None, bytes]
 

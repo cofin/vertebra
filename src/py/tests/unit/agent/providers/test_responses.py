@@ -74,7 +74,6 @@ def _step_transcripts(messages: Sequence[AgentMessage], prior: int = 0) -> list[
     return [messages[:index] for index in range(prior, len(messages)) if messages[index].role == "assistant"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("auth", ["openai", "azure_key", "azure_token"])
 async def test_responses_replays_reasoning_and_native_tool_output(auth: str) -> None:
     """Both Responses endpoints replay encrypted reasoning and correlate tool outputs."""
@@ -184,7 +183,6 @@ async def test_responses_replays_reasoning_and_native_tool_output(auth: str) -> 
     assert [sample.response_model for sample in runtime.telemetry.genai_recorder.samples] == [resolved, resolved]
 
 
-@pytest.mark.anyio
 async def test_responses_failure_does_not_dispatch_completed_wire_item() -> None:
     """A completed function item cannot execute if the overall response is incomplete."""
     from vertebra.agent.providers.responses import OpenAIProvider
@@ -216,7 +214,6 @@ async def test_responses_failure_does_not_dispatch_completed_wire_item() -> None
     assert not executed
 
 
-@pytest.mark.anyio
 async def test_anthropic_keeps_signed_blocks_and_replays_tool_errors() -> None:
     """Messages groups tool outputs and retains provider-signed reasoning blocks verbatim."""
     from vertebra.agent.providers.anthropic import AnthropicProvider
@@ -339,7 +336,6 @@ async def test_anthropic_keeps_signed_blocks_and_replays_tool_errors() -> None:
     }
 
 
-@pytest.mark.anyio
 async def test_anthropic_joins_fragmented_blocks_once() -> None:
     """Fragmented text, thinking, and signature deltas replay as fully joined blocks."""
     from vertebra.agent.providers.anthropic import AnthropicProvider
@@ -413,7 +409,6 @@ async def test_anthropic_joins_fragmented_blocks_once() -> None:
     assert encode_json(requests[1]["messages"][1]["content"]) == encode_json(content)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("provider_name", ["openai", "azure", "anthropic"])
 async def test_custom_endpoint_uses_injected_auth_instead_of_environment_keys(
     provider_name: str,
@@ -455,7 +450,6 @@ async def test_custom_endpoint_uses_injected_auth_instead_of_environment_keys(
     assert len(requests) == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("has_visible_output", [False, True])
 async def test_anthropic_overload_retries_only_before_visible_output(has_visible_output: bool) -> None:
     """A provider-sent overload gets the same bounded retry as HTTP 529."""
@@ -494,7 +488,6 @@ async def test_anthropic_overload_retries_only_before_visible_output(has_visible
     assert result.text == "Ready"
 
 
-@pytest.mark.anyio
 async def test_responses_turn_close_closes_http_stream() -> None:
     """The wire is closed when a caller abandons a partial turn."""
     from vertebra.agent.providers.responses import OpenAIProvider
@@ -510,7 +503,6 @@ async def test_responses_turn_close_closes_http_stream() -> None:
         await served.server.wait_disconnect(1.0)
 
 
-@pytest.mark.anyio
 async def test_anthropic_history_reuse_keeps_merged_content_stable() -> None:
     """Reused fragments send the history a new provider builds and never grow a merged tool round."""
     from vertebra.agent.providers.anthropic import AnthropicProvider
@@ -583,7 +575,6 @@ async def test_anthropic_history_reuse_keeps_merged_content_stable() -> None:
     assert [block["tool_use_id"] for block in third[4]["content"]] == ["tool_three"]
 
 
-@pytest.mark.anyio
 async def test_responses_history_encodes_each_tool_output_once_per_turn(monkeypatch: pytest.MonkeyPatch) -> None:
     """Unchanged tool outputs and call arguments are serialized on their first step only."""
     from vertebra.agent.providers.responses import OpenAIProvider
@@ -650,7 +641,6 @@ async def test_responses_history_encodes_each_tool_output_once_per_turn(monkeypa
         assert request["input"] == payload["input"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("defaults", "request_options", "expected_present", "expected_absent"),
     [
@@ -740,7 +730,6 @@ async def test_anthropic_forwards_generation_defaults_and_overrides(
         assert key not in payload
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("provider_kind", ["openai", "azure"])
 @pytest.mark.parametrize(
     ("defaults", "request_options", "expected_present", "expected_absent"),
@@ -849,7 +838,6 @@ def test_provider_generation_defaults_reject_invalid_values(provider_kind: str, 
             OpenAIProvider("model", api_key="test-token-placeholder", **kwargs)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("provider_kind", ["anthropic", "openai"])
 async def test_provider_rejects_non_generation_options_context_metadata(provider_kind: str) -> None:
     """Providers fail loudly when agent.generation_options metadata is not a GenerationOptions."""
@@ -908,7 +896,6 @@ def _make_parity_provider(
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("provider_kind", "tier", "expected_wire_tier", "tool_choice"),
     [
@@ -1086,7 +1073,6 @@ async def test_anthropic_and_responses_options_service_tier_multimodal_and_529(
         ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("provider_kind", "bad_tier", "bad_mime"),
     [

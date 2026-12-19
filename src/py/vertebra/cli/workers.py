@@ -19,6 +19,7 @@ from vertebra.server.worker import Worker, WorkerStartupError
 from vertebra.server.worker.runtime import loop_telemetry_enabled
 from vertebra.telemetry.otel import EventLoopMetricSample, EventLoopRecorder
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import run_async
 from vertebra.utils.module_loader import import_app, import_optional
 
 __all__ = ("execute_worker_cli",)
@@ -55,7 +56,7 @@ def execute_worker_cli(
             return _run_with_worker_lifespan(
                 app,
                 app_path,
-                lambda: asyncio.run(WorkerRunner.run_oneshot(app, oneshot_job, payload=payload)),
+                lambda: run_async(WorkerRunner.run_oneshot(app, oneshot_job, payload=payload)),
             )
 
         lanes = WorkerRunner.parse_lanes(queues, concurrency, drain_timeout_s=drain_timeout_s)
@@ -149,7 +150,7 @@ def execute_worker_cli(
 
         def _run_serve() -> int:
             try:
-                return asyncio.run(_serve_workers())
+                return run_async(_serve_workers())
             except KeyboardInterrupt:
                 return 0
 

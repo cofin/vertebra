@@ -1177,7 +1177,6 @@ def test_async_pool_single_call_closed_raises_interface_error(method_name: str) 
         srv.stop()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_pool_wire_projection_and_validation(mode: Literal["sync", "async"]) -> None:
     """Return a single checkout after every projection, including a failed scalar fetch."""
@@ -1216,7 +1215,6 @@ async def test_pool_wire_projection_and_validation(mode: Literal["sync", "async"
         srv.stop()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("sql", "expected_discards"),

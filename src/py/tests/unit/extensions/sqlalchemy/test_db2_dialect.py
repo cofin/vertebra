@@ -901,7 +901,6 @@ def register_db2_dialects(monkeypatch: pytest.MonkeyPatch) -> None:
             )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_db2_engine_execution_ping_transactions_and_version(
     register_db2_dialects: None,
@@ -1122,7 +1121,6 @@ def test_db2_syscat_reflection(register_db2_dialects: None) -> None:
         engine.dispose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_db2_isolation_level_switching(
     register_db2_dialects: None,

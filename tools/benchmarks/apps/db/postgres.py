@@ -8,8 +8,6 @@ import weakref
 from collections.abc import AsyncGenerator, Mapping
 from typing import Any, Final, NoReturn
 
-from anyio import CancelScope
-
 from tools.benchmarks.apps._data_backend import (
     AsyncDbItem,
     DataBackendConfig,
@@ -50,6 +48,7 @@ from vertebra.db.adapters.postgres import (
     SyncPostgreSQLDriver,
 )
 from vertebra.db.driver import DatabaseError
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.module_loader import import_optional
 
 __all__ = (
@@ -301,16 +300,14 @@ class PostgresWorldDriver:
         finally:
             try:
                 if client is not None:
-                    with CancelScope(shield=True):
-                        await client.close()
+                    await shield_cleanup(client.close())
             finally:
                 if lease is not None:
-                    with CancelScope(shield=True):
-                        release_sync = getattr(lease, "release_sync", None)
-                        if callable(release_sync):
-                            release_sync()
-                        else:
-                            await lease.release()
+                    release_sync = getattr(lease, "release_sync", None)
+                    if callable(release_sync):
+                        release_sync()
+                    else:
+                        await shield_cleanup(lease.release())
 
     def fetch_world_sync(self, row_id: int) -> WorldRow:
         driver = self._ensure_sync_driver()
@@ -367,8 +364,8 @@ class PostgresWorldDriver:
                     await client.execute_dml(_PG_UPDATE_WORLD_DOLLAR_SQL, (new_value, row_id))
                 await client.commit()
             except BaseException:
-                with CancelScope(shield=True), contextlib.suppress(DatabaseError, RuntimeError):
-                    await client.rollback()
+                with contextlib.suppress(DatabaseError, RuntimeError):
+                    await shield_cleanup(client.rollback())
                 raise
         return [WorldRow(id=row_id, randomNumber=new_value) for row_id, new_value in updates]
 

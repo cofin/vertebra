@@ -53,7 +53,6 @@ _RFC3720_DIGITS = b"123456789"
 _RFC3720_DIGITS_CRC32C = "e3069283"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("digest_attr", ["sha256", "crc32c", "md5"])
 async def test_django_storage_forwards_content_digests(asynchronous: bool, digest_attr: str) -> None:
@@ -113,7 +112,6 @@ def test_django_storage_file_annotations_support_runtime_introspection(method: A
     assert get_type_hints(method)["return"] is File
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend", ["memory", "local"])
 @pytest.mark.parametrize("consumer", ["field", "async"])
 @pytest.mark.parametrize("name", ["pyproject.toml", "missing-from-cwd.txt"])
@@ -258,7 +256,6 @@ def test_django_storage_save_requires_name_for_buffer_payloads() -> None:
         storage.save(None, b"anonymous")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "payload", [b"anonymous", bytearray(b"anonymous"), "anonymous"], ids=["bytes", "bytearray", "str"]
 )
@@ -356,7 +353,6 @@ def test_django_storage_rejects_namespace_escape(tmp_path: Path, name: str, oper
         getattr(storage, operation)(*args)
 
 
-@pytest.mark.anyio
 async def test_django_storage_async_files_collisions_streams_and_urls(tmp_path: Path) -> None:
     """Async operations preserve native writes and return seekable Django handles."""
     storage = DjangoStorage(LocalConfig(root=tmp_path), location="uploads", base_url="/media/")
@@ -396,7 +392,6 @@ async def test_django_storage_async_files_collisions_streams_and_urls(tmp_path: 
         assert handle.read() == "héllo".encode()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("operation", ["aopen", "asave", "adelete", "aexists", "asize", "aurl"])
 async def test_django_storage_async_rejects_namespace_escape(operation: str) -> None:
     """Async file operations reject traversal without uploading or probing it."""
@@ -406,7 +401,6 @@ async def test_django_storage_async_rejects_namespace_escape(operation: str) -> 
         await getattr(storage, operation)(*args)
 
 
-@pytest.mark.anyio
 async def test_django_storage_signs_qualified_keys() -> None:
     """Configured native signing takes precedence and honors URL expiry."""
     store = SyncObjectStore(
@@ -445,7 +439,6 @@ else:
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.anyio
 async def test_django_storage_text_mode_and_querystring_auth_false() -> None:
     """DjangoStorage decodes UTF-8 in text mode 'r' and honors querystring_auth=False for CDN URLs."""
     store = SyncObjectStore(

@@ -488,7 +488,6 @@ def test_async_cursor_lazy_begin_and_lease_lifecycle() -> None:
     asyncio.run(_run())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mssql_driver_native_cursor_query_matrix(mode: Literal["sync", "async"]) -> None:
     """Verify sync and async MSSQL drivers route query methods, `cursor()`, `lazy_begin`, and closed checks natively."""
@@ -540,7 +539,6 @@ async def test_mssql_driver_native_cursor_query_matrix(mode: Literal["sync", "as
         server.close()
 
 
-@pytest.mark.anyio
 async def test_async_mssql_driver_cursor_resolves_initial_entra_token_without_connect() -> None:
     """`AsyncMSSQLDriver.cursor()` resolves the initial Entra token on first execute without prior `connect()`."""
     seen_tokens: list[str | None] = []
@@ -620,7 +618,6 @@ def test_mssql_native_clients_and_cursors_support_weakref() -> None:
     sync_client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mssql_cursor_nextset_advances_multi_result_sets(mode: Literal["sync", "async"]) -> None:
     """Verify `nextset()` steps through buffered `SELECT_MULTI` result sets and clears state when exhausted."""
@@ -660,7 +657,6 @@ async def test_mssql_cursor_nextset_advances_multi_result_sets(mode: Literal["sy
         server.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("raise_exc", [False, True])
 async def test_async_cursor_context_manager_closes_and_propagates_exceptions(raise_exc: bool) -> None:
     """Verify `AsyncMSSQLCursor` async context manager yields self, closes on exit, and propagates exceptions."""

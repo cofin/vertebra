@@ -234,7 +234,6 @@ def test_websocket_security_config_validation() -> None:
         WebSocketSecurityConfig(refresh_interval=timedelta(seconds=0))
 
 
-@pytest.mark.anyio
 async def test_connect_token_service_issue_consume_replay_and_bindings() -> None:
     """Connect tokens are single-use, redacted in repr, and bound to exact route, origin, and policy."""
     now = BASE_TIME
@@ -327,7 +326,6 @@ async def test_connect_token_service_issue_consume_replay_and_bindings() -> None
         )
 
 
-@pytest.mark.anyio
 async def test_connect_token_expiry_handshake_vs_credential_and_ttl_pruning() -> None:
     """Expired handshake deadlines and expired credentials both fail with 4401 and prune expired entries."""
     now = BASE_TIME
@@ -394,7 +392,6 @@ async def test_connect_token_expiry_handshake_vs_credential_and_ttl_pruning() ->
         )
 
 
-@pytest.mark.anyio
 async def test_connect_token_epoch_revocation_and_fail_closed_1013() -> None:
     """Epoch mismatch and revocation return 4401; store, epoch, or revocation failures fail closed with 1013."""
     now = BASE_TIME
@@ -520,7 +517,6 @@ async def test_connect_token_epoch_revocation_and_fail_closed_1013() -> None:
     assert store_err.close_code == 1013
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("param", ["access_token", "authorization", "bearer", "jwt", "token", "Access_Token"])
 async def test_extract_websocket_handshake_rejects_reusable_query_params(param: str) -> None:
     """Reusable credential query parameters are always rejected with 4401."""
@@ -539,7 +535,6 @@ async def test_extract_websocket_handshake_rejects_reusable_query_params(param: 
     assert result.close_code == 4401
 
 
-@pytest.mark.anyio
 async def test_extract_websocket_handshake_origin_query_and_subprotocol_fallback() -> None:
     """Handshake extraction validates Origin before consuming tokens and supports Sec-WebSocket-Protocol fallback."""
     store = MemoryWebSocketConnectTokenStore()
@@ -589,7 +584,6 @@ async def test_extract_websocket_handshake_origin_query_and_subprotocol_fallback
     assert len(store) == 0
 
 
-@pytest.mark.anyio
 async def test_asgi_ws_bridge_security_enforcement_close_codes_and_state() -> None:
     """AsgiWebSocketRegistry closes rejected handshakes with 4401/4403/1013 and attaches authorization on success."""
     now = BASE_TIME
@@ -715,7 +709,6 @@ async def test_asgi_ws_bridge_security_enforcement_close_codes_and_state() -> No
     assert rejections == []
 
 
-@pytest.mark.anyio
 async def test_livestate_ticket_mount_native_origin_and_security_epoch_close_codes() -> None:
     """LiveStateTicketMount admits custom allowed_native_origins and enforces optional epoch and close codes."""
     current_epoch = 1
@@ -811,7 +804,6 @@ async def test_livestate_ticket_mount_native_origin_and_security_epoch_close_cod
     assert sent_events == [{"type": "websocket.close", "code": 4403}]
 
 
-@pytest.mark.anyio
 async def test_livestate_ticket_post_and_socket_fail_closed_on_missing_stale_or_outage_epoch() -> None:
     """POST /ticket and WebSocket admission fail closed when current_security_epoch is configured."""
     current_epoch = 2
@@ -937,7 +929,6 @@ def _ws_scope(path: str, token: str) -> dict[str, Any]:
     }
 
 
-@pytest.mark.anyio
 async def test_livestate_asgi_two_viewers_projected_pubsub_no_double_projection_or_overwrite() -> None:
     """Two concurrent ASGI viewers receive distinct projected frames once with zero double-projection."""
     state = _ProjectedRoomState()
@@ -1119,7 +1110,6 @@ async def test_livestate_asgi_two_viewers_projected_pubsub_no_double_projection_
     assert room.active_viewer_channels == ()
 
 
-@pytest.mark.anyio
 async def test_livestate_asgi_one_arg_subscribe_contract_for_projected_rooms() -> None:
     """One-arg subscribe rejects projected rooms with publish_fn and projects raw frames once without publish_fn."""
     state = _ProjectedRoomState()
@@ -1243,7 +1233,6 @@ async def test_livestate_asgi_one_arg_subscribe_contract_for_projected_rooms() -
     assert unpub_room.active_viewer_channels == ()
 
 
-@pytest.mark.anyio
 async def test_livestate_asgi_visibility_group_downgrade_revokes_4403_and_preserves_public_bucket() -> None:
     """Visibility-group downgrade closes with 4403 and detaches only the originally attached staff bucket."""
     groups = {"alice": "staff", "bob": "public"}
@@ -1306,7 +1295,6 @@ async def test_livestate_asgi_visibility_group_downgrade_revokes_4403_and_preser
     assert room.active_viewer_channels == ()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("scenario", "expected_authorized", "expected_code"),
     [
@@ -1389,7 +1377,6 @@ async def test_websocket_security_config_verify_active_session(
     assert result.close_code == expected_code
 
 
-@pytest.mark.anyio
 async def test_websocket_security_config_verify_active_session_custom_auth_expiry() -> None:
     """Custom non-token authorization objects check expires_at when present."""
 

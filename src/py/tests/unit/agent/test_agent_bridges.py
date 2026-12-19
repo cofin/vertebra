@@ -165,7 +165,6 @@ def test_bridge_exports_present_in_bridges_and_agent_root() -> None:
         assert getattr(bridges_pkg, symbol) is getattr(agent_pkg, symbol)
 
 
-@pytest.mark.anyio
 async def test_agent_to_a2a_builds_card_deduplicates_skills_and_executes_turns() -> None:
     """agent_to_a2a projects Agent skills/tools into JSONRPC + HTTP+JSON interfaces and runs turns."""
 
@@ -241,7 +240,6 @@ async def test_agent_to_a2a_builds_card_deduplicates_skills_and_executes_turns()
         await service.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("enable_rest", [True, False])
 async def test_agent_to_a2a_enable_rest_toggle(enable_rest: bool) -> None:
     """agent_to_a2a includes HTTP+JSON in supported_interfaces only when enable_rest is True."""
@@ -269,7 +267,6 @@ async def test_agent_to_a2a_enable_rest_toggle(enable_rest: bool) -> None:
         await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_agent_to_a2a_agent_group_deduplication_and_context_builders() -> None:
     """agent_to_a2a deduplicates skills across AgentGroup members and supports sync/async context_builder."""
 
@@ -342,7 +339,6 @@ async def test_agent_to_a2a_agent_group_deduplication_and_context_builders() -> 
         await async_service.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("turn_status", "expected_state"),
     [
@@ -385,7 +381,6 @@ async def test_agent_to_a2a_maps_non_completed_turn_statuses(turn_status: Any, e
         await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_agent_to_mcp_registers_controllers_skills_and_deduplicated_tools() -> None:
     """agent_to_mcp registers SkillController/PromptController entries, SkillCatalog, and deduplicated tools."""
 
@@ -441,7 +436,6 @@ async def test_agent_to_mcp_registers_controllers_skills_and_deduplicated_tools(
         await core.aclose()
 
 
-@pytest.mark.anyio
 async def test_agent_to_mcp_uses_explicit_config_and_skill_catalog() -> None:
     """agent_to_mcp preserves explicit MCPConfig and populates a caller-provided SkillCatalog."""
     existing_catalog = SkillCatalog((Skill.build("base", "Base skill", body="Base"),))
@@ -458,7 +452,6 @@ async def test_agent_to_mcp_uses_explicit_config_and_skill_catalog() -> None:
         await core.aclose()
 
 
-@pytest.mark.anyio
 async def test_mcp_to_tools_filters_app_only_for_core_and_remote_clients() -> None:
     """mcp_to_tools filters SEP-1865 app-only tools unless include_app_only=True and unpacks remote results."""
     core = MCPCore()
@@ -548,7 +541,6 @@ async def test_mcp_to_tools_filters_app_only_for_core_and_remote_clients() -> No
     assert await with_app[-1].invoke({}) == "hidden"
 
 
-@pytest.mark.anyio
 async def test_discover_mcp_tools_paginates_client_and_connects_by_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -659,7 +651,6 @@ async def test_discover_mcp_tools_paginates_client_and_connects_by_url(
         await server_core.aclose()
 
 
-@pytest.mark.anyio
 async def test_discover_mcp_tools_stops_on_oscillating_cursors_page_cap_and_closes_owned_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -826,7 +817,6 @@ class _MultimodalStreamRuntime(AgentRuntime):
         yield AgentStreamFrame(turn_id=response.turn_id, event_type="done", agent_name=response.agent_name)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("target_kind", ["agent", "group", "multimodal"])
 async def test_agent_to_mcp_single_tool_mode_progress_and_multimodal(target_kind: str) -> None:
     """agent_to_mcp keeps catalog default, validates mode, and exposes tool mode with progress & multimodal blocks."""
@@ -914,7 +904,6 @@ async def test_agent_to_mcp_single_tool_mode_progress_and_multimodal(target_kind
         await core.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_existing_engine", [False, True])
 async def test_workflow_to_mcp_progress_request_input_pause_and_resume(use_existing_engine: bool) -> None:
     """workflow_to_mcp emits per-run progress, handles RequestInput pause/resume, multimodal outputs, and errors."""

@@ -330,7 +330,6 @@ def test_pluggable_cli_discovery_and_app_plugin_hooks(monkeypatch: pytest.Monkey
     assert "app-plugin-cmd" in group.commands
 
 
-@pytest.mark.anyio
 async def test_shm_session_broker_concurrency_and_lock_safety() -> None:
     """Verify SyncSessionBroker and AsyncSessionBroker lock safety, non-underflowing in_use, and O(1) cancelled waiter skip."""
     sync_broker = SyncSessionBroker(capacity=2)
@@ -378,7 +377,6 @@ async def test_shm_session_broker_concurrency_and_lock_safety() -> None:
     assert async_broker.in_use == 0
 
 
-@pytest.mark.anyio
 async def test_database_service_and_stored_object_delegation() -> None:
     """Verify ObjectStoreBackend async delegation and alchemy engine configuration."""
     mem_store = SyncObjectStore("memory://")
@@ -562,7 +560,6 @@ def test_filterset_and_relationship_filter() -> None:
         assert [author.slug for author in neg_rows] == ["ada"]
 
 
-@pytest.mark.anyio
 async def test_sqlalchemy_store_delete_expired() -> None:
     """Verify SQLAlchemyStore.delete_expired purges expired rows while preserving live and foreign-namespace rows."""
     sync_cfg = create_sync_alchemy_config(

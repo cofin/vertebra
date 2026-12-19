@@ -57,7 +57,6 @@ from vertebra.extensions.sqlspec.proxy import (
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 
 
-@pytest.mark.anyio
 async def test_proxy_async_driver_and_provider_reclaim_async_broker_leases() -> None:
     """Verify ProxyAsyncDriver and SQLSpecAsyncProvider await async lease releases on AsyncBrokerTransport."""
     cfg = await make_async_items_config(bind_key="single_slot_async")
@@ -94,7 +93,6 @@ async def test_proxy_async_driver_and_provider_reclaim_async_broker_leases() -> 
         (2, "beta"),
     ],
 )
-@pytest.mark.anyio
 async def test_provider_dispatches_sqlspec_sqlite_sequence_params(
     params: list[Any] | tuple[Any, ...],
 ) -> None:
@@ -170,7 +168,6 @@ async def test_provider_dispatches_sqlspec_sqlite_sequence_params(
         await async_cfg.close_pool()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_provider_stream_paging_and_lifecycle_cleanup(mode: Literal["sync", "async"]) -> None:
     """Verify sync and async stream_open, stream_fetch, stream_close, error paths, and release cleanup."""
@@ -524,7 +521,6 @@ def test_sync_provider_closes_active_streams_on_lifecycle_cleanup(cleanup_op: st
         ),
     ],
 )
-@pytest.mark.anyio
 async def test_provider_rejects_non_sqlspec_upstreams_with_type_error(
     provider_cls: type[SQLSpecSyncProvider] | type[SQLSpecAsyncProvider],
     make_bad_upstream: Any,
@@ -563,7 +559,6 @@ async def test_provider_rejects_non_sqlspec_upstreams_with_type_error(
                     await val.close_pool()
 
 
-@pytest.mark.anyio
 async def test_provider_accepts_sqlspec_configs_and_drivers_end_to_end() -> None:
     """Verify SQLSpecSyncProvider and SQLSpecAsyncProvider serve requests from sqlspec SQLite configs and drivers."""
     sqlspec_sync_cfg = SqliteConfig(connection_config={"database": ":memory:"})
@@ -583,7 +578,6 @@ async def test_provider_accepts_sqlspec_configs_and_drivers_end_to_end() -> None
         await async_provider.close()
 
 
-@pytest.mark.anyio
 async def test_providers_reject_non_protocol_brokers_at_construction() -> None:
     """Verify SQLSpecSyncProvider and SQLSpecAsyncProvider reject non-protocol brokers with TypeError."""
 
@@ -610,7 +604,6 @@ async def test_providers_reject_non_protocol_brokers_at_construction() -> None:
         await async_cfg.close_pool()
 
 
-@pytest.mark.anyio
 async def test_async_broker_lease_source_runs_coroutines_on_event_loop() -> None:
     """Verify AsyncBrokerLeaseSource acquire, release, and quarantine coroutines run on the event loop."""
     expected_loop = asyncio.get_running_loop()
@@ -695,7 +688,6 @@ async def test_async_broker_lease_source_runs_coroutines_on_event_loop() -> None
 
 
 @pytest.mark.parametrize("failure_mode", ["rollback_error", "exit_error", "quarantine_error"])
-@pytest.mark.anyio
 async def test_sqlspec_provider_quarantines_without_release_on_sync_and_async_failures(failure_mode: str) -> None:
     """Verify sync/async provider and proxy session release quarantines without release and preserves context."""
 
@@ -830,7 +822,6 @@ async def test_sqlspec_provider_quarantines_without_release_on_sync_and_async_fa
         await async_cfg.close_pool()
 
 
-@pytest.mark.anyio
 async def test_proxy_and_provider_post_failed_commit_transaction_release_and_rollback() -> None:
     """Verify failed commit inside sync/async transaction() releases active provider leases cleanly."""
     sqlite_cfg = StatementConfig(
@@ -900,7 +891,6 @@ async def test_proxy_and_provider_post_failed_commit_transaction_release_and_rol
         await async_upstream_cfg.close_pool()
 
 
-@pytest.mark.anyio
 async def test_cancelled_error_propagates_unwrapped_from_release_lease_and_provider() -> None:
     """Verify asyncio.CancelledError propagates unwrapped while still quarantining broker leases."""
 
@@ -974,7 +964,6 @@ async def test_cancelled_error_propagates_unwrapped_from_release_lease_and_provi
         await cancel_conn.close()
 
 
-@pytest.mark.anyio
 async def test_sqlspec_provider_idle_commit_cancelled_quarantine_and_stack_cancel() -> None:
     """Verify idle commit fails clearly, quarantine cancellation unwraps, and execute_stack rolls back on BaseException."""
     sync_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
@@ -1085,7 +1074,6 @@ async def test_sqlspec_provider_idle_commit_cancelled_quarantine_and_stack_cance
         await async_stack_proxy.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlspec_provider_unsupported_rpc_operation_message(mode: Literal["sync", "async"]) -> None:
     """Verify unsupported RPC operations report BrokerRPCRequest in the error message."""
@@ -1162,7 +1150,6 @@ def test_spill_estimate_stops_at_threshold_without_encoding(monkeypatch: pytest.
     assert not provider._should_spill_select([[cycle]])
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_provider_keeps_large_rows_inline_without_arrow(
     mode: Literal["sync", "async"],

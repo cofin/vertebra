@@ -26,7 +26,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-@pytest.mark.anyio
 async def test_async_dialect_sqlite_transaction_ownership() -> None:
     """SQLAlchemyAsyncConnection owns transactions through SQLAlchemy's async adapter."""
     driver = AsyncSQLiteDriver()
@@ -42,7 +41,6 @@ async def test_async_dialect_sqlite_transaction_ownership() -> None:
         await greenlet_spawn(adapted.close)
 
 
-@pytest.mark.anyio
 async def test_async_adapter_never_calls_cursor_aenter(monkeypatch: pytest.MonkeyPatch) -> None:
     """SQLAlchemyAsyncCursor executes statements without awaiting cursor.__aenter__."""
     orig_cursor = AsyncSQLiteDriver.cursor
@@ -72,7 +70,6 @@ async def test_async_adapter_never_calls_cursor_aenter(monkeypatch: pytest.Monke
         await engine.dispose()
 
 
-@pytest.mark.anyio
 async def test_async_adapter_transaction_opens_on_first_statement() -> None:
     """Driver reports in_transaction after the first statement and rollback discards uncommitted rows."""
     engine = create_async_engine("sqlite+vtb_async:///:memory:")
@@ -92,7 +89,6 @@ async def test_async_adapter_transaction_opens_on_first_statement() -> None:
         await engine.dispose()
 
 
-@pytest.mark.anyio
 async def test_async_adapter_autocommit_isolation_level_opens_no_transaction(tmp_path: "Path") -> None:
     """Autocommit mode leaves driver.in_transaction False and exposes writes immediately."""
     db_path = tmp_path / "autocommit.db"
@@ -114,7 +110,6 @@ async def test_async_adapter_autocommit_isolation_level_opens_no_transaction(tmp
         await engine_b.dispose()
 
 
-@pytest.mark.anyio
 async def test_async_adapter_setinputsizes_var_nextset_and_terminate() -> None:
     """Verify synchronous setinputsizes, var, nextset, executemany RETURNING, autocommit, and terminate."""
     seen_inputsizes: list[Any] = []
@@ -261,7 +256,6 @@ async def test_async_adapter_setinputsizes_var_nextset_and_terminate() -> None:
     assert raw_force.closed is True
 
 
-@pytest.mark.anyio
 async def test_async_adapter_async_creator_fn_and_error_hierarchy() -> None:
     """Verify async_creator_fn, create_async_engine(..., async_creator=...), and DBAPI metadata."""
     created_drivers: list[AsyncSQLiteDriver] = []
@@ -303,7 +297,6 @@ async def test_async_adapter_async_creator_fn_and_error_hierarchy() -> None:
         await async_engine.dispose()
 
 
-@pytest.mark.anyio
 async def test_asyncio_adapter_receives_native_async_cursor() -> None:
     """Verify SQLAlchemy asyncio adapter holds an exact AsyncSQLiteCursor and executes queries."""
     driver = AsyncSQLiteDriver()
@@ -331,7 +324,6 @@ async def test_asyncio_adapter_receives_native_async_cursor() -> None:
         "soft_close_drain",
     ],
 )
-@pytest.mark.anyio
 async def test_async_cursor_indexed_buffer_fetch_semantics(case: str) -> None:
     """Verify indexed list buffer semantics across live SQLite and fake async cursors."""
     if case == "sqlite_buffer":
@@ -499,7 +491,6 @@ async def test_async_cursor_indexed_buffer_fetch_semantics(case: str) -> None:
 
 
 @pytest.mark.parametrize("supports_aiter", [True, False])
-@pytest.mark.anyio
 async def test_async_streaming_cursor_preserves_server_side_streaming(
     supports_aiter: bool,
 ) -> None:
@@ -582,7 +573,6 @@ async def test_async_streaming_cursor_preserves_server_side_streaming(
     assert ss_cur._cursor is None
 
 
-@pytest.mark.anyio
 async def test_async_adapter_enabling_autocommit_commits_open_transaction() -> None:
     """Enabling autocommit on SQLAlchemyAsyncConnection or AsyncDBAPIConnection closes an open transaction."""
     driver_a = AsyncSQLiteDriver()

@@ -17,12 +17,18 @@ from collections.abc import AsyncIterator, Callable, Generator, Iterable, Sequen
 from itertools import islice
 from typing import TYPE_CHECKING, Final, Literal, Self
 
-import anyio
 import msgspec
-from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
 from vertebra.agent.core.validation import require_positive_int
 from vertebra.typing import VertebraError
+from vertebra.utils.concurrency import (
+    BrokenResourceError,
+    ClosedResourceError,
+    MemoryReceiveStream,
+    MemorySendStream,
+    WouldBlock,
+    create_memory_channel,
+)
 
 if TYPE_CHECKING:
     from vertebra.agent.core.sse_hub import StreamBody
@@ -246,7 +252,7 @@ class SseStreamBroker:
         self,
         session_id: str,
         last_event_id: str | None = None,
-    ) -> tuple[MemoryObjectReceiveStream[SseFrame], SseReplayBuffer]:
+    ) -> tuple[MemoryReceiveStream[SseFrame], SseReplayBuffer]:
         """Create or resume an SSE stream subscription for a session.
 
         The returned queue is a wake channel for live frames. A full queue
@@ -268,7 +274,7 @@ class SseStreamBroker:
         self,
         session_id: str,
         last_event_id: str = "",
-    ) -> Generator[tuple[MemoryObjectReceiveStream[SseFrame], SseReplay]]:
+    ) -> Generator[tuple[MemoryReceiveStream[SseFrame], SseReplay]]:
         """Take a replay snapshot and subscribe to subsequent frames until the caller leaves.
 
         The queue is a wake channel for live frames. A full queue skips the
@@ -623,9 +629,9 @@ class SseStreamBroker:
         """
         try:
             subscriber.send_stream.send_nowait(frame)
-        except anyio.WouldBlock:
+        except WouldBlock:
             return True
-        except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+        except (ClosedResourceError, BrokenResourceError):
             self._drop_subscriber(session_id, subscriber)
             return False
         return True
@@ -657,7 +663,7 @@ class SseStreamBroker:
         self,
         session_id: str,
         last_event_id: str | None = None,
-    ) -> tuple[MemoryObjectSendStream[SseFrame], MemoryObjectReceiveStream[SseFrame], SseReplayBuffer]:
+    ) -> tuple[MemorySendStream[SseFrame], MemoryReceiveStream[SseFrame], SseReplayBuffer]:
         with self._lock:
             replay_buf = self._buffers.get(session_id)
             if replay_buf is None:
@@ -665,13 +671,13 @@ class SseStreamBroker:
             missed_frames = replay_buf.replay_since(last_event_id) if last_event_id else []
             seen_seq = replay_buf.last_seq
 
-        send_stream, recv_stream = anyio.create_memory_object_stream[SseFrame](
-            max(_QUEUE_SLOTS, len(missed_frames) + _QUEUE_SLOTS)
-        )
+        send_stream: MemorySendStream[SseFrame]
+        recv_stream: MemoryReceiveStream[SseFrame]
+        send_stream, recv_stream = create_memory_channel(max(_QUEUE_SLOTS, len(missed_frames) + _QUEUE_SLOTS))
         subscriber = _QueueSubscriber(send_stream, _running_loop())
         while True:
             for frame in missed_frames:
-                with contextlib.suppress(anyio.WouldBlock):
+                with contextlib.suppress(WouldBlock):
                     send_stream.send_nowait(frame)
             with self._lock:
                 missed_frames = replay_buf.read_after(seen_seq) or []
@@ -685,8 +691,8 @@ class SseStreamBroker:
     def _unsubscribe(
         self,
         session_id: str,
-        send_stream: MemoryObjectSendStream[SseFrame],
-        recv_stream: MemoryObjectReceiveStream[SseFrame],
+        send_stream: MemorySendStream[SseFrame],
+        recv_stream: MemoryReceiveStream[SseFrame],
     ) -> None:
         with self._lock:
             subscribers = self._subscribers.get(session_id)
@@ -1198,7 +1204,7 @@ class _QueueSubscriber:
 
     __slots__ = ("loop", "send_stream")
 
-    def __init__(self, send_stream: MemoryObjectSendStream[SseFrame], loop: asyncio.AbstractEventLoop | None) -> None:
+    def __init__(self, send_stream: MemorySendStream[SseFrame], loop: asyncio.AbstractEventLoop | None) -> None:
         self.send_stream = send_stream
         self.loop = loop
 
@@ -1226,6 +1232,6 @@ async def _wait_event(event: asyncio.Event, timeout: float) -> bool:
     return not timed_out
 
 
-def _close_quietly(send_stream: MemoryObjectSendStream[SseFrame]) -> None:
+def _close_quietly(send_stream: MemorySendStream[SseFrame]) -> None:
     with contextlib.suppress(Exception):
         send_stream.close()

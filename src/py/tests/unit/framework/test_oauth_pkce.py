@@ -10,7 +10,6 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-import anyio
 import jwt
 import msgspec
 import pytest
@@ -18,6 +17,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 
+from tests.async_helpers import wait_all_tasks_blocked
 from vertebra._vertebra import HttpResponse, Request
 from vertebra.framework import Vertebra
 from vertebra.framework.app import _make_handler_id
@@ -41,12 +41,12 @@ from vertebra.framework.auth.oauth import (
 )
 from vertebra.framework.di import TypeDependency
 from vertebra.server.dispatch.handlers import compile_handler_spec
+from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Buffer, Sequence
 
-pytestmark = pytest.mark.anyio
 
 _ISSUER = "https://identity.example"
 _SLOW_ISSUER = "https://slow.example"
@@ -153,7 +153,7 @@ class _IssuerFixture:
         self.user_info: dict[str, Any] = {}
         self.documents: dict[str, dict[str, Any]] = {}
         self.discovery_status = 200
-        self.discovery_gates: dict[str, anyio.Event] = {}
+        self.discovery_gates: dict[str, asyncio.Event] = {}
         self.requests: list[str] = []
         self.token_headers: list[dict[str, str]] = []
         self.transport = _FixtureRequester(self)
@@ -483,16 +483,16 @@ async def test_discovery_rejects_unknown_or_downgraded_pkce(methods: Any) -> Non
 
 async def test_discovery_is_fetched_once_for_concurrent_begins() -> None:
     fixture = _IssuerFixture()
-    gate = fixture.discovery_gates["identity.example"] = anyio.Event()
+    gate = fixture.discovery_gates["identity.example"] = asyncio.Event()
     authorizations: list[str] = []
 
     async def begin(client: OAuthClient[str]) -> None:
         authorizations.append((await client.begin("test", _CONTEXT, redirect_uri=_REDIRECT)).authorization_url)
 
-    async with fixture.client(_issuer("discovery")) as client, anyio.create_task_group() as group:
+    async with fixture.client(_issuer("discovery")) as client, TaskGroup() as group:
         for _ in range(20):
             group.start_soon(begin, client)
-        await anyio.wait_all_tasks_blocked()
+        await wait_all_tasks_blocked()
         assert fixture.discovery_requests() == 1 and not authorizations
         gate.set()
     assert len(authorizations) == 20
@@ -503,7 +503,7 @@ async def test_discovery_is_fetched_once_for_concurrent_begins() -> None:
 async def test_slow_issuer_does_not_block_another_issuer() -> None:
     fixture = _IssuerFixture()
     fixture.documents["slow.example"] = dict(_provider_document(), issuer=_SLOW_ISSUER)
-    gate = fixture.discovery_gates["slow.example"] = anyio.Event()
+    gate = fixture.discovery_gates["slow.example"] = asyncio.Event()
     slow_redirect = "https://app.example/oauth/slow"
     slow = msgspec.structs.replace(_issuer("discovery"), issuer=_SLOW_ISSUER, redirect_uris=(slow_redirect,))
     finished: list[str] = []
@@ -513,11 +513,11 @@ async def test_slow_issuer_does_not_block_another_issuer() -> None:
         finished.append("slow")
 
     providers = {"slow": slow}
-    async with fixture.client(_issuer("discovery"), providers=providers) as client, anyio.create_task_group() as group:
+    async with fixture.client(_issuer("discovery"), providers=providers) as client, TaskGroup() as group:
         group.start_soon(begin_slow, client)
-        await anyio.wait_all_tasks_blocked()
+        await wait_all_tasks_blocked()
         assert fixture.discovery_requests(_SLOW_ISSUER) == 1
-        with anyio.fail_after(1):
+        async with asyncio.timeout(1):
             await client.begin("test", _CONTEXT, redirect_uri=_REDIRECT)
         finished.append("fast")
         gate.set()
@@ -582,12 +582,12 @@ async def test_stale_endpoints_are_served_while_refresh_is_in_flight() -> None:
         assert fixture.discovery_requests() == 1
         clock[0] += 1.0
         fixture.discovery["authorization_endpoint"] = f"{_ISSUER}/authorize-next"
-        gate = fixture.discovery_gates["identity.example"] = anyio.Event()
-        async with anyio.create_task_group() as group:
+        gate = fixture.discovery_gates["identity.example"] = asyncio.Event()
+        async with TaskGroup() as group:
             group.start_soon(begin, client)
-            await anyio.wait_all_tasks_blocked()
+            await wait_all_tasks_blocked()
             assert fixture.discovery_requests() == 2 and len(authorizations) == 2
-            with anyio.fail_after(1):
+            async with asyncio.timeout(1):
                 await begin(client)
             assert authorizations[2].startswith(f"{_ISSUER}/authorize?")
             gate.set()
@@ -622,12 +622,12 @@ async def test_stale_endpoints_survive_a_failed_refresh_until_the_stale_window_e
 
 async def test_cancelled_discovery_releases_waiters_and_allows_a_new_fetch() -> None:
     fixture = _IssuerFixture()
-    gate = fixture.discovery_gates["identity.example"] = anyio.Event()
+    gate = fixture.discovery_gates["identity.example"] = asyncio.Event()
     async with fixture.client(_issuer("discovery")) as client:
         refresher = asyncio.ensure_future(client.begin("test", _CONTEXT, redirect_uri=_REDIRECT))
-        await anyio.wait_all_tasks_blocked()
+        await wait_all_tasks_blocked()
         waiter = asyncio.ensure_future(client.begin("test", _CONTEXT, redirect_uri=_REDIRECT))
-        await anyio.wait_all_tasks_blocked()
+        await wait_all_tasks_blocked()
         assert fixture.discovery_requests() == 1
         refresher.cancel()
         with pytest.raises(OAuthError):
@@ -647,7 +647,7 @@ async def test_one_client_serves_every_event_loop() -> None:
         signed_in = asyncio.run_coroutine_threadsafe(fixture.sign_in(client), other)
         assert await asyncio.wrap_future(signed_in) == "app-session"
     assert await fixture.sign_in(client) == "app-session"
-    with anyio.fail_after(1):
+    async with asyncio.timeout(1):
         await client.aclose()
         await client.aclose()
     assert fixture.discovery_requests() == 1
@@ -815,7 +815,6 @@ async def test_oauth_plugin_rejects_incomplete_or_ambiguous_configuration(
         OAuthPlugin(client if use_client else {"test": _issuer()}, **extra)
 
 
-@pytest.mark.anyio
 async def test_memory_oauth_transaction_store_defaults_to_bounded_capacity() -> None:
     """MemoryOAuthTransactionStore defaults to max_entries=4096 and rejects inserts when full."""
     default_store = MemoryOAuthTransactionStore()

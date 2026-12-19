@@ -5,7 +5,6 @@ from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
-import anyio.to_thread
 from sqlspec.core import ArrowResult, ParameterStyle, StatementConfig, create_arrow_result
 from sqlspec.exceptions import DialectNotSupportedError
 
@@ -23,6 +22,7 @@ from vertebra.extensions.sqlspec.driver import (
     _DriverAsyncCursorContext,
     _DriverSyncCursorContext,
 )
+from vertebra.utils.concurrency import run_sync
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -466,7 +466,7 @@ class _DataFusionSyncCursorContext(AbstractContextManager[_DataFusionSyncCursor]
 
 
 class _DataFusionAsyncCursor:
-    """Adapter-local asynchronous cursor dispatching DataFusion execution via `anyio.to_thread`."""
+    """Adapter-local asynchronous cursor dispatching DataFusion execution off the event loop."""
 
     __slots__ = ("_sync_cursor",)
 
@@ -496,7 +496,7 @@ class _DataFusionAsyncCursor:
         params: Sequence[Any] | Mapping[str, Any] | None = None,
     ) -> Any:
         """Execute `sql` in a worker thread and return a `pyarrow.Table`."""
-        return await anyio.to_thread.run_sync(self._sync_cursor.execute_arrow, sql, params)
+        return await run_sync(self._sync_cursor.execute_arrow, sql, params)
 
     async def execute(
         self,
@@ -504,11 +504,11 @@ class _DataFusionAsyncCursor:
         params: Sequence[Any] | Mapping[str, Any] | None = None,
     ) -> None:
         """Execute `sql` in a worker thread and populate cursor result metadata."""
-        await anyio.to_thread.run_sync(self._sync_cursor.execute, sql, params)
+        await run_sync(self._sync_cursor.execute, sql, params)
 
     async def executemany(self, sql: str, seq_of_params: Sequence[Any]) -> None:
         """Execute `sql` across parameter batches in a worker thread."""
-        await anyio.to_thread.run_sync(self._sync_cursor.executemany, sql, seq_of_params)
+        await run_sync(self._sync_cursor.executemany, sql, seq_of_params)
 
     async def fetchone(self) -> tuple[Any, ...] | None:
         """Return the next materialized row from the wrapped sync cursor."""

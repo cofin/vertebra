@@ -15,7 +15,6 @@ import threading
 from collections.abc import AsyncIterable, Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
-import anyio
 import msgspec
 
 from vertebra._vertebra import Request
@@ -48,6 +47,7 @@ from vertebra.framework.di import Provider
 from vertebra.framework.plugins import InitPlugin, ReceiveRoutePlugin
 from vertebra.framework.routing.router import Route
 from vertebra.typing import MissingDependencyError
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -297,7 +297,7 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
         else:
             self.bot_router = self.config.bot_router
         self._bot_loop_tasks: list[asyncio.Task[None]] = []
-        self._bot_loop_stop_event: anyio.Event | None = None
+        self._bot_loop_stop_event: asyncio.Event | None = None
 
     async def start_bot_loops(self) -> None:
         """Start enabled chat bot dev loops when ``VERTEBRA_BOT_LOOPS`` is active."""
@@ -327,7 +327,7 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
         if self._bot_loop_tasks:
             return
 
-        stop_event = anyio.Event()
+        stop_event = asyncio.Event()
         self._bot_loop_stop_event = stop_event
         router = self.bot_router
         for adapter in runnable:
@@ -341,12 +341,15 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
         tasks = list(self._bot_loop_tasks)
         self._bot_loop_tasks.clear()
         if tasks:
-            with anyio.CancelScope(shield=True):
-                for task in tasks:
-                    task.cancel()
+            for task in tasks:
+                task.cancel()
+
+            async def _drain_tasks() -> None:
                 for task in tasks:
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
+
+            await shield_cleanup(_drain_tasks())
         self._bot_loop_stop_event = None
         for adapter in self.bots:
             await aclose_quietly(adapter)
@@ -737,7 +740,7 @@ def _make_bot_webhook_handler(
 async def _run_bot_loop_task(
     adapter: BotAdapter,
     router: BotRouter,
-    stop_event: anyio.Event,
+    stop_event: asyncio.Event,
 ) -> None:
     try:
         await adapter.run_dev_loop(router, stop_event=stop_event)

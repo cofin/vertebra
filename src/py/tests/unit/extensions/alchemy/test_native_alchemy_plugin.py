@@ -298,7 +298,6 @@ def test_plugin_protocols_multi_config_validation_and_base_adaptation() -> None:
         )
 
 
-@pytest.mark.anyio
 async def test_async_plugin_crud_autocommit_rollback_and_dual_di() -> None:
     """Verify AsyncTestClient CRUD, 2xx commit, 4xx/5xx/exception rollback, dual DI keys, and storage shutdown."""
     storage_key = "native_alchemy_test_store"
@@ -472,7 +471,6 @@ def test_sync_plugin_crud_commit_and_rollback_with_test_client() -> None:
         assert not any(bucket for bucket in plugin._active_sessions)
 
 
-@pytest.mark.anyio
 async def test_non_http_dicontext_session_lifecycle() -> None:
     """Verify non-HTTP DIContext('request') commits on clean exit, rolls back on error, and closes cleanly."""
     cfg = _make_async_sqlite_config()
@@ -514,7 +512,6 @@ async def test_non_http_dicontext_session_lifecycle() -> None:
         await app.shutdown()
 
 
-@pytest.mark.anyio
 async def test_rfc9457_repository_error_mapping_and_debug_sanitization() -> None:
     """Verify RFC 9457 status codes (404, 400, 409, configurable FK 422, 500 sanitized/debug)."""
     cfg_prod = _make_async_sqlite_config(foreign_key_error_status_code=422)
@@ -605,7 +602,6 @@ async def test_rfc9457_repository_error_mapping_and_debug_sanitization() -> None
             assert resp.json()["detail"] == expected_detail
 
 
-@pytest.mark.anyio
 async def test_service_providers_filterset_service_group_and_validation() -> None:
     """Verify FilterSet, ServiceGroup scoped filters, ReadService, QueryService, and option rejections."""
     with pytest.raises(ImproperConfigurationError, match="ServiceGroup"):
@@ -682,7 +678,6 @@ async def test_service_providers_filterset_service_group_and_validation() -> Non
         assert lib_resp.json() == {"authors": 1, "authors_total": 1, "books": 1, "books_total": 1}
 
 
-@pytest.mark.anyio
 async def test_openapi_emits_filter_params_pagination_refs_and_file_object() -> None:
     """Verify OpenAPISpecBuilder emits filter query params, Offset/CursorPagination refs, and FileObject schema."""
     cfg = _make_async_sqlite_config(pagination_cursor_secret="openapi-cursor-secret")
@@ -914,7 +909,6 @@ def test_plugin_factory_vertebra_host_env_pyproject_and_zero_copy_cursor_paginat
     assert len(seq_check) == 2
 
 
-@pytest.mark.anyio
 async def test_commit_modes_direct_submit_user_exc_handler_and_filter_variants() -> None:
     """Verify commit_mode overrides, direct-submit session finalization, user exception precedence, and extra filters."""
     cfg = _make_async_sqlite_config(

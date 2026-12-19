@@ -30,7 +30,6 @@ from vertebra.agent.mcp.client import MCPStreamableHttpClient
 from vertebra.agent.mcp.skills_binding import SkillsBinding
 
 
-@pytest.mark.anyio
 async def test_mcp_skills_catalog_and_integrity_error() -> None:
     """Verify progressive skill disclosure, directory reading, and SHA-256 integrity verification."""
     skill = Skill.build(
@@ -86,7 +85,6 @@ async def test_mcp_skills_catalog_and_integrity_error() -> None:
         await bad_catalog.read_file("skill://oracle-expert/references/cheatsheet.txt")
 
 
-@pytest.mark.anyio
 async def test_mcp_skills_read_file_and_client_methods() -> None:
     """MCPCore exposes SEP-2640 skills/read_file and MCPStreamableHttpClient supports read_skill_file and set_logging_level."""
     skill = Skill.build(
@@ -159,7 +157,6 @@ class _TenantAsyncSkillSource:
         return file.content_bytes
 
 
-@pytest.mark.anyio
 async def test_mcp_core_dynamic_async_skill_source_per_request_isolation_and_well_known() -> None:
     """Dynamic AsyncSkillSource serves per-tenant skills in session/stateless modes and is omitted from well-known."""
     source = _TenantAsyncSkillSource()

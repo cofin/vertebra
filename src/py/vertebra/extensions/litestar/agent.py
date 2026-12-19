@@ -5,8 +5,6 @@ import re
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable
 from typing import TYPE_CHECKING, Any, cast
 
-from anyio import CancelScope
-
 from vertebra.agent.bots.router import BotRouter
 from vertebra.agent.bots.types import BotAdapter
 from vertebra.agent.core.awaitables import aclose_quietly
@@ -22,6 +20,7 @@ from vertebra.extensions.litestar.mcp.plugin import (
     normalized_path,
     route_paths,
 )
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
@@ -472,8 +471,7 @@ def _mount_litestar_a2a(plugin: AgentPlugin, litestar: Any, app_config: Any) -> 
         body = cast("AsyncGenerator[bytes]", payload)
 
         async def close() -> None:
-            with CancelScope(shield=True):
-                await body.aclose()
+            await shield_cleanup(body.aclose())
 
         async def stream() -> AsyncIterator[bytes]:
             try:

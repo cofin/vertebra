@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Any, Final
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
-import anyio
 import msgspec
 
 from vertebra._vertebra import AWSAuroraDSQLDialer, AWSRDSDialer, aws_rds_root_ca_pem
@@ -50,6 +49,7 @@ from vertebra.db.cloud._common import (
     validate_dialer_port,
 )
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.serializers import decode_json
 
 __all__ = (
@@ -215,7 +215,7 @@ class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
             if inspect.isawaitable(raw):
                 raw = await raw
             return TokenSnapshot(token=_normalize_signed_token(raw), expires_at=now_ts + self.token_ttl_seconds)
-        return await anyio.to_thread.run_sync(self._mint_sigv4_snapshot, now_ts)
+        return await run_sync(self._mint_sigv4_snapshot, now_ts)
 
 
 class AWSRDSIAMTokenProvider(_BaseAWSSigV4TokenProvider, frozen=True, kw_only=True, dict=True):

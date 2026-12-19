@@ -168,7 +168,6 @@ def test_sync_copy_and_cancel() -> None:
     drv.close()
 
 
-@pytest.mark.anyio
 async def test_async_query_transaction_savepoints_and_pool_lifecycle() -> None:
     """Async driver executes parameterized queries, transactions, savepoints, and cleanup cleanly."""
     cluster = FakePostgresCluster()
@@ -201,7 +200,6 @@ async def test_async_query_transaction_savepoints_and_pool_lifecycle() -> None:
         await drv.execute("SELECT 1")
 
 
-@pytest.mark.anyio
 async def test_async_cancellation_shields_rollback_and_evicts_tainted_clients() -> None:
     """Cancelling an active async query or transaction shields cleanup and evicts tainted sessions."""
     cluster = FakePostgresCluster()
@@ -239,7 +237,6 @@ async def test_async_cancellation_shields_rollback_and_evicts_tainted_clients() 
     await drv.close()
 
 
-@pytest.mark.anyio
 async def test_async_tenant_scope_copy_and_close_rollback() -> None:
     """Async driver supports ``AsyncTenantConnectionScope``, binary COPY, and rollback-on-close."""
     cluster = FakePostgresCluster()
@@ -474,7 +471,6 @@ async def _enter_cm(mode: Literal["sync", "async"], cm: Any) -> AsyncIterator[An
             yield value
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cursor_query_matrix_and_error_classes(mode: Literal["sync", "async"]) -> None:
     """Sync and async drivers execute select, tuples, command, update rowcount, named params, execute_many, and errors."""
@@ -512,7 +508,6 @@ async def test_cursor_query_matrix_and_error_classes(mode: Literal["sync", "asyn
         await settle(mode, drv.select("SELECT 1 AS a"))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cursor_method_session_and_lazy_begin_contracts(mode: Literal["sync", "async"]) -> None:
     """``driver.cursor()`` selects pinned session or pool, leases unpinned cursors when configured, and rejects pooled lazy_begin."""
@@ -556,7 +551,6 @@ async def test_cursor_method_session_and_lazy_begin_contracts(mode: Literal["syn
         drv.cursor()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("scenario", ["no_broker", "transaction", "autocommit", "error", "refused"])
 async def test_broker_checkout_lease_counts(mode: Literal["sync", "async"], scenario: str) -> None:
@@ -611,7 +605,6 @@ async def test_broker_checkout_lease_counts(mode: Literal["sync", "async"], scen
         await settle(mode, drv.close())
 
 
-@pytest.mark.anyio
 async def test_async_broker_checkout_lease_cancel() -> None:
     """Cancelling an in-flight async broker checkout releases the acquired lease."""
     cluster = FakePostgresCluster()
@@ -639,7 +632,6 @@ async def test_async_broker_checkout_lease_cancel() -> None:
         await drv.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_pool_auth_rejection_retries_once(mode: Literal["sync", "async"]) -> None:
     """A 28P01 authentication rejection on the pool refreshes the token provider and retries once."""
@@ -657,7 +649,6 @@ async def test_pool_auth_rejection_retries_once(mode: Literal["sync", "async"]) 
         await settle(mode, drv.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_pool_auth_rejection_without_token_provider_propagates_once(mode: Literal["sync", "async"]) -> None:
     """A 28P01 authentication rejection without a token provider propagates after one attempt."""
@@ -672,7 +663,6 @@ async def test_pool_auth_rejection_without_token_provider_propagates_once(mode: 
         await settle(mode, drv.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_single_call_pool_route_counts_one_call_per_method(mode: Literal["sync", "async"]) -> None:
     """Each of the eight query methods makes one native pool call with no cursor or acquire."""
@@ -748,7 +738,6 @@ async def test_single_call_pool_route_counts_one_call_per_method(mode: Literal["
         await settle(mode, drv.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_single_call_pinned_transaction_and_tenant_routes(mode: Literal["sync", "async"]) -> None:
     """Pinned transaction and tenant scopes run statements directly on the pinned client with zero pool single-calls."""
@@ -865,7 +854,6 @@ async def test_single_call_pinned_transaction_and_tenant_routes(mode: Literal["s
         await settle(mode, drv.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_single_call_value_options_not_found_and_trace_comment(mode: Literal["sync", "async"]) -> None:
     """``select_value`` handles NotFoundError, value_type coercion, timeout/parameter_oids, and traceparent comments."""
@@ -899,7 +887,6 @@ async def test_single_call_value_options_not_found_and_trace_comment(mode: Liter
         await settle(mode, drv.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_single_call_closed_and_reopen_uses_pool_route(
     mode: Literal["sync", "async"],
@@ -943,7 +930,6 @@ async def test_single_call_closed_and_reopen_uses_pool_route(
         await settle(mode, drv.close())
 
 
-@pytest.mark.anyio
 async def test_async_concurrent_select_tasks() -> None:
     """Twenty concurrent tasks calling ``select`` on one async driver all succeed with their own rows."""
     cluster = FakePostgresCluster()
@@ -956,7 +942,6 @@ async def test_async_concurrent_select_tasks() -> None:
         await drv.close()
 
 
-@pytest.mark.anyio
 async def test_async_single_call_direct_route_skips_helper_coroutines_and_returns_native_awaitable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -996,7 +981,6 @@ async def test_async_single_call_direct_route_skips_helper_coroutines_and_return
         await drv.close()
 
 
-@pytest.mark.anyio
 async def test_async_single_call_cancel_on_leased_route_evicts_client_and_releases_lease() -> None:
     """Cancelling a statement on the leased route releases the broker lease and evicts the tainted client."""
     cluster = FakePostgresCluster()
@@ -1057,7 +1041,6 @@ def test_postgres_driver_base_shared_mro_properties_and_slots() -> None:
             cast("Any", drv).undeclared_attribute = 1
 
 
-@pytest.mark.anyio
 async def test_postgres_shared_open_direct_async_client_options_and_token_retry() -> None:
     """Both sync and async drivers share direct async client setup, options, and auth-rejection token retry."""
 
@@ -1107,7 +1090,6 @@ async def test_postgres_shared_open_direct_async_client_options_and_token_retry(
     assert sync_dialed == async_dialed
 
 
-@pytest.mark.anyio
 async def test_postgres_arrow_stream_direct_cursor_metadata_sync_and_async() -> None:
     """Sync and async Arrow batch streams read `columns` and `row_count` directly from native cursors."""
     cluster = FakePostgresCluster()
@@ -1137,7 +1119,6 @@ async def test_postgres_arrow_stream_direct_cursor_metadata_sync_and_async() -> 
         await async_drv.close()
 
 
-@pytest.mark.anyio
 async def test_postgres_in_transaction_without_client_attribute() -> None:
     """`in_transaction` tracks driver transaction state even when the underlying client lacks that attribute."""
 

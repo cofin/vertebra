@@ -217,7 +217,6 @@ def _extract_inertia_page_props(html_body: str) -> dict[str, Any]:
     return props
 
 
-@pytest.mark.anyio
 async def test_e2e_controllers_layered_auth_di_guards_authorization_and_step_up() -> None:
     """Exercise SecureController, PublicController, require_default, DI-in-Guards, authorization predicates, and StepUpService."""
     events: list[str] = []
@@ -551,7 +550,6 @@ async def test_e2e_controllers_layered_auth_di_guards_authorization_and_step_up(
         assert replay_delete.status_code == 403
 
 
-@pytest.mark.anyio
 async def test_e2e_policy_driven_csrf_browser_and_hybrid_api_flows() -> None:
     """Exercise public(issue_csrf_cookie=True), SessionAuthMechanism CSRF enforcement, and header-credential exemption."""
     kv_store = MemoryStore()
@@ -783,7 +781,6 @@ def test_e2e_inertia_csp_nonce_populated_without_di_and_ignores_spoofed_header()
         assert "spoofed-client-nonce" not in raw_res.text
 
 
-@pytest.mark.anyio
 async def test_e2e_local_auth_mfa_jwt_revocation_outage_and_api_key_restrictions() -> None:
     """Exercise register, email verification, local login, TOTP MFA, JWTAuthGuard revocation/503 outage, and scoped API keys."""
     account_store = MemoryAccountStore()
@@ -964,7 +961,6 @@ async def test_e2e_local_auth_mfa_jwt_revocation_outage_and_api_key_restrictions
         assert api_write_denied.status_code == 403
 
 
-@pytest.mark.anyio
 async def test_e2e_oauth_account_linking_final_method_and_websocket_connect_tokens_native_origin() -> None:
     """Exercise OAuth linking with AESGCMSecretProtector, FINAL_METHOD unlink guard, and native-origin WS connect tokens."""
     protector = AESGCMSecretProtector(SecretProtectorKey(key_version="v1", key=_AES_KEY_V1))
@@ -1198,7 +1194,6 @@ async def test_e2e_oauth_account_linking_final_method_and_websocket_connect_toke
     assert "ticket" in json.loads(sent[1]["body"])
 
 
-@pytest.mark.anyio
 async def test_e2e_dual_cookie_bearer_jwt_csrf_refresh_replay_and_cli_routes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1493,7 +1488,6 @@ async def test_e2e_dual_cookie_bearer_jwt_csrf_refresh_replay_and_cli_routes(
     assert by_path["/auth/logout"]["csrf"] == "required (header-exempt)"
 
 
-@pytest.mark.anyio
 async def test_e2e_builtin_token_endpoints_browser_native_logout_and_cli(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1669,7 +1663,6 @@ class _ToggleableEpochStore:
         return await self._inner.bump_epoch(subject)
 
 
-@pytest.mark.anyio
 async def test_e2e_security_epoch_store_enforces_epoch_and_fails_closed_on_outage() -> None:
     """Built-in bearer and jwt_cookie paths enforce SecurityConfig.epoch_store and fail closed with 503 on outage."""
     token_issuer = LocalAccessTokenIssuer(KeyRing(_JWT_SECRET_BYTES), issuer=_ISSUER, audience=_AUDIENCE)

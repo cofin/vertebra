@@ -1,11 +1,11 @@
 """Signed and isolated wire contracts for the stable MCP HTTP auth extensions."""
 
+import asyncio
 from collections import Counter
 from collections.abc import Buffer, Callable, Mapping, Sequence
 from typing import Any, Self
 from urllib.parse import parse_qs
 
-import anyio
 import jwt
 import msgspec
 import pytest
@@ -34,6 +34,7 @@ from vertebra.agent.mcp.models import MCPConfig, MCPHttpResponse
 from vertebra.agent.mcp.routes import MCPBindingsConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.framework.security import AuthenticatedPrincipal, JWKSConfig, JWKSVerifier
+from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
@@ -139,7 +140,6 @@ def server_metadata() -> OAuthServerMetadata:
     )
 
 
-@pytest.mark.anyio
 async def test_mcp_native_bearer_challenge_metadata_and_scope_step_up(caplog: pytest.LogCaptureFixture) -> None:
     signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     jwk = RSAAlgorithm.to_jwk(signing_key.public_key(), as_dict=True)
@@ -220,7 +220,6 @@ async def test_mcp_native_bearer_challenge_metadata_and_scope_step_up(caplog: py
     assert (await routes.request("POST", "/mcp", duplicate, body))[0] == 401
 
 
-@pytest.mark.anyio
 async def test_client_credentials_assertion_and_cache_use_pinned_endpoint() -> None:
     current = NOW
     transit: list[_Request] = []
@@ -286,7 +285,6 @@ async def test_client_credentials_assertion_and_cache_use_pinned_endpoint() -> N
         assert first != second
 
 
-@pytest.mark.anyio
 async def test_enterprise_exchange_isolates_issuer_credentials_and_subjects() -> None:
     current_subject = "alice"
     grant_changes: dict[str, Any] = {}
@@ -394,7 +392,6 @@ async def test_enterprise_exchange_isolates_issuer_credentials_and_subjects() ->
             await provider()
 
 
-@pytest.mark.anyio
 async def test_auth_metadata_redirect_and_credential_failures_are_redacted() -> None:
     expected = server_metadata()
     with pytest.raises(MCPAuthError, match="metadata"):
@@ -440,7 +437,6 @@ async def test_auth_metadata_redirect_and_credential_failures_are_redacted() -> 
         assert seen == [TOKEN_URL]
 
 
-@pytest.mark.anyio
 async def test_oauth_discovery_falls_back_to_oidc_and_rejects_wrong_or_redirected_issuers() -> None:
     visits: list[str] = []
     status = 200
@@ -486,7 +482,6 @@ async def test_oauth_discovery_falls_back_to_oidc_and_rejects_wrong_or_redirecte
         assert all(not url.startswith(IDP) for url in visits)
 
 
-@pytest.mark.anyio
 async def test_litestar_fallback_serves_the_same_oauth_challenge_and_metadata() -> None:
     plugin = AgentPlugin(
         AgentPluginConfig(
@@ -545,7 +540,6 @@ def bearer(token: str) -> dict[str, str]:
     return {"authorization": "Bearer " + token}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("cache_seconds", "token_seconds", "advance", "verifications"),
     [
@@ -575,7 +569,6 @@ async def test_authorize_reuses_a_verified_token_for_the_shorter_of_cache_and_to
         assert isinstance(second, MCPHttpResponse) and second.status == 401
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("claims", "status"),
     [
@@ -593,7 +586,6 @@ async def test_authorize_verifies_a_rejected_token_on_every_request(claims: dict
     assert calls == [token, token]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("drop_all", [False, True])
 async def test_invalidate_verification_forces_the_next_request_to_verify(drop_all: bool) -> None:
     calls: list[str] = []
@@ -607,7 +599,6 @@ async def test_invalidate_verification_forces_the_next_request_to_verify(drop_al
     assert calls == [alice, bob, alice, bob] if drop_all else [alice, bob, alice]
 
 
-@pytest.mark.anyio
 async def test_verification_cache_holds_1024_tokens_and_drops_the_oldest() -> None:
     calls: list[str] = []
     policy = counting_policy(Clock(), calls)
@@ -637,7 +628,7 @@ def counting_provider(
     clock: Clock,
 ) -> MCPTokenProvider:
     async def verify_access(token: str) -> AuthenticatedPrincipal:
-        await anyio.sleep(0)
+        await asyncio.sleep(0)
         return verify_signature(ACCESS_KEY, token)
 
     def verify_identity(token: str) -> AuthenticatedPrincipal:
@@ -701,7 +692,6 @@ def token_service(calls: Counter[str]) -> _Transport:
     return _Transport(respond)
 
 
-@pytest.mark.anyio
 async def test_enterprise_provider_verifies_identity_only_when_the_assertion_or_cache_changes() -> None:
     calls: Counter[str] = Counter()
     subject = "alice"
@@ -724,7 +714,6 @@ async def test_enterprise_provider_verifies_identity_only_when_the_assertion_or_
         assert calls == {"verify_identity": 3, IDP_URL: 3, TOKEN_URL: 3}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("enterprise", [False, True])
 async def test_concurrent_provider_calls_on_a_cold_cache_exchange_once(enterprise: bool) -> None:
     calls: Counter[str] = Counter()
@@ -740,7 +729,7 @@ async def test_concurrent_provider_calls_on_a_cold_cache_exchange_once(enterpris
             assertion=(lambda: signed(issuer=IDP, audience="sso-client", key=IDENTITY_KEY)) if enterprise else None,
             clock=Clock(),
         )
-        async with anyio.create_task_group() as group:
+        async with TaskGroup() as group:
             for _ in range(10):
                 group.start_soon(acquire, provider)
     assert len(tokens) == 10 and len(set(tokens)) == 1
@@ -748,7 +737,6 @@ async def test_concurrent_provider_calls_on_a_cold_cache_exchange_once(enterpris
     assert calls == ({"verify_identity": 1, IDP_URL: 1, TOKEN_URL: 1} if enterprise else {TOKEN_URL: 1})
 
 
-@pytest.mark.anyio
 async def test_oauth_requests_refuse_a_redirect_following_client() -> None:
     with pytest.raises(MCPAuthError, match="does not follow redirects"):
         await discover_mcp_oauth_metadata(

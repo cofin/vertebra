@@ -4,7 +4,6 @@ import logging
 from collections.abc import Hashable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
-import anyio
 import msgspec
 
 from vertebra.agent.core.context import AgentContext, ProgressReporter, current_agent_context
@@ -48,6 +47,7 @@ from vertebra.agent.mcp.models import (
 )
 from vertebra.agent.mcp.protocol import PROTOCOL_VERSION_META, SERVER_INFO_META
 from vertebra.agent.mcp.sessions import SessionLimitExceededError
+from vertebra.utils.concurrency import CancelScope, TaskGroup
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
@@ -68,7 +68,7 @@ class LifecycleHandlers(CoreBase):
 
     _middleware: "tuple[MCPMiddleware, ...]"
     _lifespan_state: Any
-    _inflight_requests: dict[_InflightRequestKey, list[tuple[anyio.CancelScope, AgentContext]]]
+    _inflight_requests: dict[_InflightRequestKey, list[tuple[CancelScope, AgentContext]]]
     _inflight_requests_lock: "threading.Lock"
 
     @property
@@ -312,7 +312,7 @@ class LifecycleHandlers(CoreBase):
         result: dict[str, Any] | None = None
         try:
             if inflight_key is not None:
-                with anyio.CancelScope() as cancel_scope:
+                async with CancelScope() as cancel_scope:
                     entry = (cancel_scope, context)
                     self._register_inflight_request(inflight_key, entry)
                     try:
@@ -464,7 +464,7 @@ class LifecycleHandlers(CoreBase):
     def _register_inflight_request(
         self,
         key: _InflightRequestKey,
-        entry: tuple[anyio.CancelScope, AgentContext],
+        entry: tuple[CancelScope, AgentContext],
     ) -> None:
         with self._inflight_requests_lock:
             self._inflight_requests.setdefault(key, []).append(entry)
@@ -472,7 +472,7 @@ class LifecycleHandlers(CoreBase):
     def _unregister_inflight_request(
         self,
         key: _InflightRequestKey,
-        entry: tuple[anyio.CancelScope, AgentContext],
+        entry: tuple[CancelScope, AgentContext],
     ) -> None:
         with self._inflight_requests_lock:
             entries = self._inflight_requests.get(key)
@@ -561,7 +561,7 @@ class LifecycleHandlers(CoreBase):
                     return
                 batch_results[index] = await self._dispatch_request(req, context, stateless=stateless, in_batch=True)
 
-            async with anyio.create_task_group() as tg:
+            async with TaskGroup() as tg:
                 for idx, entry in enumerate(parsed):
                     tg.start_soon(_process_entry, idx, entry)
 

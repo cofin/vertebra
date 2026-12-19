@@ -1,13 +1,10 @@
 """Multi-server MCP transport aggregating ``mcpServers`` configurations with fail-closed security policies."""
 
 import asyncio
-import contextlib
 import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import Any, Final, Self
-
-import anyio
 
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.agent.mcp.client import (
@@ -25,6 +22,7 @@ from vertebra.agent.mcp.client.models import sanitize_tools_list_result
 from vertebra.agent.mcp.models import MCP_LOG_LEVELS, MCP_SESSION_PROTOCOL_VERSION
 from vertebra.agent.mcp.transports.memory import InMemoryMCPTransport, is_in_memory_target
 from vertebra.agent.mcp.transports.stdio import StdioMCPTransport, StdioServerConfig
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.http_client import AsyncHttpClient
 
 __all__ = (
@@ -423,10 +421,7 @@ class MultiServerMCPTransport:
             for task in tasks:
                 if not task.done():
                     task.cancel()
-            with anyio.CancelScope(shield=True):
-                for task in tasks:
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await task
+            await shield_cleanup(asyncio.gather(*tasks, return_exceptions=True))
 
     async def aclose(self) -> None:
         """Close every child transport, ensuring all transports are released even if one fails."""

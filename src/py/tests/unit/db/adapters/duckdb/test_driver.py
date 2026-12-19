@@ -43,7 +43,6 @@ from vertebra.typing import (
 from vertebra.utils.serializers import decode_json, decode_msgpack
 
 
-@pytest.mark.anyio
 async def test_duckdb_lossless_column_metadata_on_empty_result_sets() -> None:
     """`execute_with_description` and cursors preserve column names even when `0` rows match."""
     sync_driver = SyncDuckDBDriver()
@@ -89,7 +88,6 @@ async def test_duckdb_lossless_column_metadata_on_empty_result_sets() -> None:
         await async_driver.close()
 
 
-@pytest.mark.anyio
 async def test_duckdb_arrow_c_stream_ipc_bytes_and_dynamic_secret_provider_rotation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -315,7 +313,6 @@ class _RecordingSecretProvider:
         return {"bearer_token": f"tok-gen-{self.generation}"}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("error_message", "expected_invalidation"),
     [
@@ -388,7 +385,6 @@ async def test_duckdb_driver_invalidates_only_401_and_403_errors_and_rotates_nex
         await async_driver.close()
 
 
-@pytest.mark.anyio
 async def test_duckdb_driver_refreshes_plain_callable_secret_without_generation_on_401() -> None:
     """Verify HTTP 401 triggers forced refresh even when the sole dynamic provider has no generation attribute."""
     sync_calls = 0
@@ -439,7 +435,6 @@ async def test_duckdb_driver_refreshes_plain_callable_secret_without_generation_
         await async_driver.close()
 
 
-@pytest.mark.anyio
 async def test_duckdb_driver_closes_client_when_initial_required_secret_refresh_fails() -> None:
     """Verify failed initial required=True secret refresh closes and clears _client across sync and async drivers."""
 
@@ -487,7 +482,6 @@ def test_duckdb_sync_driver_returns_native_cursor_and_drops_python_cursor() -> N
         sync_driver.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_driver_queries_bypass_broker_leases_and_plans(mode: Literal["sync", "async"]) -> None:
     """Queries through a broker-configured driver acquire no lease and register no statement plan."""
@@ -515,7 +509,6 @@ async def test_duckdb_driver_queries_bypass_broker_leases_and_plans(mode: Litera
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_driver_checks_dynamic_secrets_once_at_open(mode: Literal["sync", "async"]) -> None:
     """The dynamic secret provider runs at open and never on the query success path."""
@@ -534,7 +527,6 @@ async def test_duckdb_driver_checks_dynamic_secrets_once_at_open(mode: Literal["
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("action", "expected_error"),
@@ -573,7 +565,6 @@ async def test_duckdb_driver_other_errors_do_not_refresh_secrets(
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("provider_fails_on_refresh", "expected_calls", "expected_notes"),
@@ -695,7 +686,6 @@ def test_duckdb_sync_driver_rich_binds_and_execute_on_select() -> None:
         sync_driver.close()
 
 
-@pytest.mark.anyio
 async def test_duckdb_async_driver_returns_native_cursor_and_drops_removed_helpers() -> None:
     """`AsyncDuckDBDriver.cursor()` returns `AsyncDuckDBCursor`."""
     async_driver = AsyncDuckDBDriver()
@@ -720,7 +710,6 @@ class _SingleCallRow(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     name: str
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_driver_single_call_counts_and_schema_hydration(mode: Literal["sync", "async"]) -> None:
     """Every sync and async DuckDB query method invokes exactly one native single-call client method."""
@@ -858,7 +847,6 @@ async def test_duckdb_driver_single_call_counts_and_schema_hydration(mode: Liter
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     "method_name",
@@ -932,7 +920,6 @@ def test_duckdb_sync_driver_closed_raises_without_refreshing_secrets(method_name
     assert provider.invalidated == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "method_name",
     [
@@ -960,7 +947,6 @@ async def test_duckdb_async_driver_closed_raises_without_refreshing_secrets(meth
     assert provider.invalidated == []
 
 
-@pytest.mark.anyio
 async def test_duckdb_drivers_single_call_results_and_no_result_set_semantics() -> None:
     """Verify DDL, `execute_dml`, `execute` on select, `select_value`, `schema_type=dict`, and no-result statements."""
     sync_driver = SyncDuckDBDriver()
@@ -1007,7 +993,6 @@ async def test_duckdb_drivers_single_call_results_and_no_result_set_semantics() 
         await async_driver.close()
 
 
-@pytest.mark.anyio
 async def test_duckdb_async_driver_failed_startup_binds_closed_callables() -> None:
     """After a failed initial required secret refresh, every async single-call query raises `InterfaceError`."""
 
@@ -1030,7 +1015,6 @@ async def test_duckdb_async_driver_failed_startup_binds_closed_callables() -> No
         await driver.execute_dml("SELECT 1")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "source_kind",
     ["table", "record_batch", "reader", "stream_capsule", "array_capsule", "arrow_cursor"],
@@ -1090,7 +1074,6 @@ async def test_duckdb_load_from_arrow_accepts_c_data_interface_and_savepoint_rol
         await async_driver.close()
 
 
-@pytest.mark.anyio
 async def test_duckdb_bind_client_direct_plain_and_secret_wrapped_slots() -> None:
     """Plain drivers bind native client methods directly; dynamic-secret drivers bind closures; close binds `_raise_closed`."""
     sync_plain = SyncDuckDBDriver()
@@ -1210,7 +1193,6 @@ class _ArrowFaultAsyncClient(_FaultInjectingAsyncClient):
         return int(await self._inner.load_from_arrow(table, source, **kwargs))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "action",
     ["select_to_arrow", "stream_arrow_batches", "load_from_arrow"],
@@ -1389,7 +1371,6 @@ class _MockBroker:
         return self._statement_cache
 
 
-@pytest.mark.anyio
 async def test_duckdb_execute_many_reports_affected_rows() -> None:
     """Batch counts reflect matching rows for sync and async UPDATE and DELETE."""
     pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
@@ -1416,7 +1397,6 @@ async def test_duckdb_execute_many_reports_affected_rows() -> None:
         await async_driver.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_default_extensions_and_explicit_cache(mode: Literal["sync", "async"]) -> None:
     """An in-memory client starts with the network and parquet caches disabled."""
@@ -1450,7 +1430,6 @@ async def test_duckdb_default_extensions_and_explicit_cache(mode: Literal["sync"
         await settle(mode, client.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_native_wire_projection(mode: Literal["sync", "async"]) -> None:
     """JSON columns carry their logical type even when aliased beside identical VARCHAR values."""
@@ -1481,7 +1460,6 @@ async def test_duckdb_native_wire_projection(mode: Literal["sync", "async"]) -> 
         await settle(mode, client.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_native_raw_json_value(mode: Literal["sync", "async"]) -> None:
     """Single-value responses distinguish an absent row from SQL NULL and reject malformed JSON."""
@@ -1506,7 +1484,6 @@ async def test_duckdb_native_raw_json_value(mode: Literal["sync", "async"]) -> N
         await settle(mode, client.fetch_rows("invalid SQL", json_decode_mode=cast("Any", "bad")))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_native_struct_hydration(mode: Literal["sync", "async"]) -> None:
     """Struct hydration maps projections by name and respects defaults and keyword-only fields."""
@@ -1613,7 +1590,6 @@ def test_duckdb_driver_executes_on_duckdb_engine() -> None:
         driver.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_repeated_statements_return_identical_results(mode: Literal["sync", "async"]) -> None:
     """A reused handle binds fresh parameters for each insert and query."""
@@ -1631,7 +1607,6 @@ async def test_duckdb_repeated_statements_return_identical_results(mode: Literal
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     "statements",
@@ -1659,7 +1634,6 @@ async def test_duckdb_schema_changes_invalidate_cached_statements(
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("savepoint", [False, True])
 async def test_duckdb_rollback_invalidates_cached_statements(mode: Literal["sync", "async"], savepoint: bool) -> None:
@@ -1681,7 +1655,6 @@ async def test_duckdb_rollback_invalidates_cached_statements(mode: Literal["sync
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_arrow_load_invalidates_cached_statements(mode: Literal["sync", "async"]) -> None:
     """The next query sees a table created by the Arrow loader."""
@@ -1698,7 +1671,6 @@ async def test_duckdb_arrow_load_invalidates_cached_statements(mode: Literal["sy
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 async def test_async_duckdb_cancelled_query_interrupts_and_recovers() -> None:
     """A cancelled query releases the only connection for the next statement."""
     driver = AsyncDuckDBDriver(DuckDBConfig(pool_max_size=1))
@@ -1713,7 +1685,6 @@ async def test_async_duckdb_cancelled_query_interrupts_and_recovers() -> None:
         await driver.close()
 
 
-@pytest.mark.anyio
 async def test_async_duckdb_unawaited_call_does_not_block_later_queries() -> None:
     """Dropping a native awaitable interrupts its worker even without an asyncio task."""
     async with AsyncDuckDBClient(":memory:", max_connections=1) as client:
@@ -1722,7 +1693,6 @@ async def test_async_duckdb_unawaited_call_does_not_block_later_queries() -> Non
         assert await asyncio.wait_for(client.fetch_value("SELECT 1"), 10) == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_native_lazy_pool_startup_and_zero_background_threads(
     mode: Literal["sync", "async"],
@@ -1806,7 +1776,6 @@ class _TypedRow(msgspec.Struct):
     v: Any
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("sql", "expected", "expected_type", "expected_tz"),
@@ -1895,7 +1864,6 @@ async def test_duckdb_driver_timestamp_units_and_uuid_roundtrip(
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("http_code", [401, 403])
 @pytest.mark.parametrize("failures_before_success", [1, 2])
@@ -1983,7 +1951,6 @@ async def test_duckdb_driver_retries_once_after_401_or_403_secret_refresh(
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_driver_bound_point_select_hits_misses_and_types(mode: Literal["sync", "async"]) -> None:
     """Bound `select_one`, `select_one_or_none`, and `select_value` match hit/miss semantics across dict and typed rows."""
@@ -2040,7 +2007,6 @@ async def test_duckdb_driver_bound_point_select_hits_misses_and_types(mode: Lite
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("http_code", [401, 403])
 @pytest.mark.parametrize("include_point_methods", [True, False])
@@ -2156,7 +2122,6 @@ async def test_duckdb_driver_point_select_fallback_and_secret_retry(
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_select_one_decodes_json_with_schema_type(mode: Literal["sync", "async"]) -> None:
     """Point-select fast path (`select_one` / `select_one_or_none`) decodes JSON columns for `schema_type`."""

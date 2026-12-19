@@ -206,7 +206,6 @@ def test_transport_rejects_redirect_following_client_and_bad_timeout() -> None:
         ClassifierHttpTransport(timeout_s=0.0)
 
 
-@pytest.mark.anyio
 async def test_transport_does_not_follow_302_redirects() -> None:
     """ClassifierHttpTransport returns HTTP 302 directly without following Location."""
 
@@ -227,7 +226,6 @@ async def test_transport_does_not_follow_302_redirects() -> None:
     assert len(server.requests) == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("status_code", sorted(RETRYABLE_STATUS_CODES))
 async def test_transport_retries_transient_statuses(status_code: int) -> None:
     """ClassifierHttpTransport retries HTTP 429, 5xx, and 529 responses via RetryPolicy."""
@@ -267,7 +265,6 @@ async def test_transport_retries_transient_statuses(status_code: int) -> None:
     assert sleeps == [0.5]
 
 
-@pytest.mark.anyio
 async def test_transport_refreshes_once_on_unauthorized() -> None:
     """ClassifierHttpTransport calls on_unauthorized at most once on HTTP 401 and retries with new headers."""
     observed_auth: list[str | None] = []
@@ -302,7 +299,6 @@ async def test_transport_refreshes_once_on_unauthorized() -> None:
     ]
 
 
-@pytest.mark.anyio
 async def test_transport_aclose_respects_client_ownership() -> None:
     """aclose closes internally created clients and leaves caller-supplied clients open."""
     caller_client = AsyncHttpClient(follow_redirects=False)
@@ -319,7 +315,6 @@ async def test_transport_aclose_respects_client_ownership() -> None:
     assert owned_client.closed is True
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "error_factory",
     [
@@ -353,7 +348,6 @@ async def test_transport_fails_immediately_on_pool_or_address_errors(error_facto
     assert sleeps == []
 
 
-@pytest.mark.anyio
 async def test_transport_retries_connect_errors_before_raising_classifier_error() -> None:
     """ClassifierHttpTransport retries transient HttpConnectError up to max_attempts then raises ClassifierError."""
     attempts = 0
@@ -384,7 +378,6 @@ async def test_transport_retries_connect_errors_before_raising_classifier_error(
     assert sleeps == [0.05, 0.1]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("wrap_fence", [False, True])
 async def test_llm_classifier_parses_all_question_types_and_usage(wrap_fence: bool) -> None:
     """LLMClassifier parses Choice, Binary, and Score answers (including fenced JSON) and captures usage."""
@@ -459,7 +452,6 @@ async def test_llm_classifier_parses_all_question_types_and_usage(wrap_fence: bo
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("raw_output", "expected_code"),
     [

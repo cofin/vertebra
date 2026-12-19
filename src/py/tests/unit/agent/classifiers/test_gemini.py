@@ -116,7 +116,6 @@ def test_vertex_env_detection_mirrors_google_provider(monkeypatch: pytest.Monkey
     assert classifier.url == "https://aiplatform.eu.rep.googleapis.com/v1beta1/projects/env-proj/locations/eu/decisions"
 
 
-@pytest.mark.anyio
 async def test_developer_auth_header_and_custom_base_url_key_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     """Developer mode sends x-goog-api-key and refuses ambient keys for custom non-googleapis hosts."""
     monkeypatch.setenv("GOOGLE_API_KEY", "test-token-placeholder")
@@ -151,7 +150,6 @@ async def test_developer_auth_header_and_custom_base_url_key_guard(monkeypatch: 
     assert answer.probability == 0.9
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("quota_project_id", "priority", "expected_quota_project"),
     [
@@ -192,7 +190,6 @@ async def test_vertex_auth_headers_quota_project_and_priority(
     assert answer.probability == 0.75
 
 
-@pytest.mark.anyio
 async def test_ambient_adc_rejects_non_googleapis_base_url_without_request() -> None:
     """Ambient ADC without token_cache raises ClassifierError before sending any request outside googleapis.com."""
 
@@ -213,7 +210,6 @@ async def test_ambient_adc_rejects_non_googleapis_base_url_without_request() -> 
     assert len(server.requests) == 0
 
 
-@pytest.mark.anyio
 async def test_vertex_401_invalidates_token_and_retries_once() -> None:
     """HTTP 401 in Vertex mode invalidates the token generation once and retries with fresh headers."""
     cache = _FixtureTokenCache()
@@ -240,7 +236,6 @@ async def test_vertex_401_invalidates_token_and_retries_once() -> None:
     assert isinstance(response.answers["q"], BinaryAnswer)
 
 
-@pytest.mark.anyio
 async def test_redirect_302_is_not_followed() -> None:
     """Classifier does not follow HTTP 302 redirects and surfaces ClassifierError with status_code 302."""
 
@@ -262,7 +257,6 @@ async def test_redirect_302_is_not_followed() -> None:
     assert len(server.requests) == 1
 
 
-@pytest.mark.anyio
 async def test_wire_encoding_multimodal_inputs_and_decoded_answers() -> None:
     """Verify Binary/Choice/Score wire encoding, multimodal input parts, answer decoding, and GenAiUsage."""
     recorded_bodies: list[dict[str, Any]] = []
@@ -375,7 +369,6 @@ async def test_wire_encoding_multimodal_inputs_and_decoded_answers() -> None:
     )
 
 
-@pytest.mark.anyio
 async def test_mapping_input_encodes_via_json_and_validates_question_limit() -> None:
     """Mapping inputs encode via encode_json and question count > 1000 fails before network I/O."""
     recorded_inputs: list[Any] = []
@@ -400,7 +393,6 @@ async def test_mapping_input_encodes_via_json_and_validates_question_limit() -> 
     assert decode_json(recorded_inputs[0]) == {"tool": "bash", "safe": False}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("error_shape", "expected_code"),
     [
@@ -443,7 +435,6 @@ async def test_developer_http_400_refusal_codes_map_to_refusal_answer(
         assert answer.code == expected_code
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "feedback_payload",
     [
@@ -472,7 +463,6 @@ async def test_prompt_feedback_block_reason_maps_to_refusal_answer(feedback_payl
     assert answer.code in {"safety", "prohibited_content"}
 
 
-@pytest.mark.anyio
 async def test_per_question_refusal_in_answers_preserves_other_answers() -> None:
     """Per-question type=='refusal' yields RefusalAnswer without discarding valid sibling answers."""
 
@@ -501,7 +491,6 @@ async def test_per_question_refusal_in_answers_preserves_other_answers() -> None
     assert response.answers["flagged"] == RefusalAnswer(reason="Policy trigger", code="safety")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("status_code", sorted(RETRYABLE_STATUS_CODES))
 async def test_retries_transient_statuses_and_recovers(status_code: int) -> None:
     """GeminiDecisionsClassifier retries HTTP 429, 500, 502, 503, 504, and 529 responses."""
@@ -535,7 +524,6 @@ async def test_retries_transient_statuses_and_recovers(status_code: int) -> None
     assert response.answers["q"] == BinaryAnswer(probability=0.8)
 
 
-@pytest.mark.anyio
 async def test_non_refusal_http_400_raises_classifier_error() -> None:
     """Non-refusal HTTP 400 responses raise ClassifierError with status_code and provider='gemini'."""
 
@@ -558,7 +546,6 @@ async def test_non_refusal_http_400_raises_classifier_error() -> None:
     assert exc_info.value.provider == "gemini"
 
 
-@pytest.mark.anyio
 async def test_aclose_and_context_manager_respect_client_ownership() -> None:
     """aclose closes internally created clients and leaves caller-supplied clients open."""
     caller_client = AsyncHttpClient(follow_redirects=False, trust_env=False)

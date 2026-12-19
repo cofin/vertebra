@@ -13,7 +13,6 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from typing import Any, Literal
 from urllib.parse import quote, unquote, urlencode, urlsplit
 
-import anyio.to_thread
 import msgspec
 
 from vertebra.agent.core.guards import PermissionDeniedError
@@ -29,6 +28,7 @@ from vertebra.agent.core.validation import (
 from vertebra.agent.mcp.models import TextContent, ToolCallOutput
 from vertebra.agent.mcp.transforms import coerce_tags, matches_tag_filter
 from vertebra.typing import FrozenBaseStruct
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.validation import contains_control_or_whitespace
@@ -497,7 +497,7 @@ async def _resolve_host_ips(
         return [str(item) for item in raw]
 
     try:
-        addresses = await anyio.to_thread.run_sync(resolve_os_host_ips, host, port)
+        addresses = await run_sync(resolve_os_host_ips, host, port)
     except OSError as exc:
         msg = f"Outbound host {host!r} could not be resolved"
         raise OpenAPISecurityError(msg) from exc

@@ -14,7 +14,6 @@ from vertebra.framework.security import OidcInvokerGuard, PermissionDeniedError
 from vertebra.utils.serializers import encode_json_bytes
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("scenario", "expected_status"),
     [

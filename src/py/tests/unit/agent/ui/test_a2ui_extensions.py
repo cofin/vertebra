@@ -179,7 +179,6 @@ def test_a2ui_constants_and_peer_capability_validation() -> None:
     assert supports_a2ui_capability({}) is False
 
 
-@pytest.mark.anyio
 async def test_mcp_capability_negotiation_and_a2ui_resource_read() -> None:
     """MCP advertises org.a2ui/ui alongside SEP-1865 and serves a2ui:// application/a2ui+json resources."""
     core = MCPCore()
@@ -246,7 +245,6 @@ async def test_mcp_capability_negotiation_and_a2ui_resource_read() -> None:
     await bad_core.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("client_caps", "expect_sep", "expect_a2ui"),
     [
@@ -310,7 +308,6 @@ async def test_simultaneous_a2ui_and_sep1865_tool_meta_coexistence(
     await core.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("location", ["nested_meta", "direct_meta", "arguments"])
 async def test_renderer_data_model_extraction_without_breaking_schema_validation(location: str) -> None:
     """A2UI rendererDataModel is exposed on AgentContext and MCPContext without failing tool schema checks."""
@@ -360,7 +357,6 @@ async def test_renderer_data_model_extraction_without_breaking_schema_validation
     await core.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "tool_name",
     ["a2ui_action", "a2ui_error", "a2ui_call_function", "a2ui_function_response"],
@@ -433,7 +429,6 @@ async def test_reserved_a2ui_tools_require_accepted_capability_across_both_mcp_e
     await core.aclose()
 
 
-@pytest.mark.anyio
 async def test_a2a_agent_card_extension_and_a2ui_datapart_emission() -> None:
     """A2AService advertises A2UI v1.0 in AgentCard.capabilities.extensions and emits application/a2ui+json DataParts."""
     base_card = AgentCard(name="TravelAgent", description="Flight booking agent")

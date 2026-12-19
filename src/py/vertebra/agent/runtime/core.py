@@ -10,7 +10,6 @@ from copy import deepcopy
 from functools import partial
 from typing import Any, cast
 
-import anyio
 import msgspec
 
 from vertebra.agent import confirmation as _confirmation
@@ -77,6 +76,7 @@ from vertebra.agent.runtime._relay import (
 )
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.telemetry.genai import GenAiUsage
+from vertebra.utils.concurrency import TaskGroup, fail_after, shield_cleanup
 from vertebra.utils.serializers import encode_json
 
 __all__ = ("AgentRuntime",)
@@ -210,7 +210,9 @@ class AgentRuntime:
         finally:
             if not producer.done():
                 producer.cancel()
-            with anyio.CancelScope(shield=True):
+
+            async def _cleanup_producer() -> None:
+                nonlocal completed_called
                 if not producer.done():
                     with suppress(asyncio.CancelledError):
                         await producer
@@ -228,6 +230,8 @@ class AgentRuntime:
                         )
                         completed_called = True
                         await on_complete(cancelled_response)
+
+            await shield_cleanup(_cleanup_producer())
 
     async def _run_turn(
         self,
@@ -278,7 +282,7 @@ class AgentRuntime:
                         if state.pending is not None and state.pending.pending_agent != state.active_agent.name:
                             state.status = "error"
                             break
-                        if anyio.current_time() >= state.deadline:
+                        if asyncio.get_running_loop().time() >= state.deadline:
                             state.status = "budget_exceeded"
                             break
                         if isinstance(self.agent, AgentGroup):
@@ -354,7 +358,7 @@ class AgentRuntime:
             or f"sess-{secrets.token_hex(6)}"
         )
         budget = request.budget or self.default_budget
-        deadline = anyio.current_time() + budget.timeout_seconds
+        deadline = asyncio.get_running_loop().time() + budget.timeout_seconds
         active_agent = self._resolve_active_agent(request.agent_name)
         messages = list(request.effective_messages)
         prompt = request.effective_prompt
@@ -528,7 +532,9 @@ class AgentRuntime:
                             raise validation_error from None
                         _LOGGER.exception("Model provider step failed during turn %s", state.turn_id)
                         state.replay = None
-                        state.status = "budget_exceeded" if anyio.current_time() >= state.deadline else "error"
+                        state.status = (
+                            "budget_exceeded" if asyncio.get_running_loop().time() >= state.deadline else "error"
+                        )
                         break
             finally:
                 state.buffered_deltas = None
@@ -627,7 +633,7 @@ class AgentRuntime:
         state.seen_call_ids.update(call.id for call in effective_calls)
         await self._emit_tool_calls(state, effective_calls)
 
-        if anyio.current_time() >= state.deadline:
+        if asyncio.get_running_loop().time() >= state.deadline:
             state.status = "budget_exceeded"
             if state.pending is None:
                 state.messages.extend(tool_message(unexecuted_call(call)) for call in effective_calls)
@@ -837,11 +843,11 @@ class AgentRuntime:
                 if (
                     attempt.progress
                     or attempt_index + 1 >= self.retry_policy.max_attempts
-                    or anyio.current_time() + delay >= deadline
+                    or asyncio.get_running_loop().time() + delay >= deadline
                     or not self._is_retryable(exc)
                 ):
                     raise
-                await self._await_operation(partial(anyio.sleep, delay), deadline, context)
+                await self._await_operation(partial(asyncio.sleep, delay), deadline, context)
                 attempt_index += 1
             else:
                 return list(attempt.calls.values())
@@ -960,7 +966,7 @@ class AgentRuntime:
         usage = state.usage
         return (
             len(state.calls) + len(step_calls) > budget.max_tool_calls
-            or anyio.current_time() >= state.deadline
+            or asyncio.get_running_loop().time() >= state.deadline
             or (
                 usage is not None
                 and (
@@ -1012,7 +1018,7 @@ class AgentRuntime:
     async def _await_operation[T](
         operation: Callable[[], Awaitable[T]], deadline: float, context: AgentContext | None
     ) -> T:
-        with anyio.fail_after(max(0.0, deadline - anyio.current_time())):
+        async with fail_after(max(0.0, deadline - asyncio.get_running_loop().time())):
             if context is None:
                 return await operation()
             token = context.cancellation_token
@@ -1020,11 +1026,11 @@ class AgentRuntime:
                 raise TurnCancelled
             failure: Exception | None = None
             result: T | None = None
-            async with anyio.create_task_group() as group:
+            async with TaskGroup() as group:
 
                 async def watch_cancellation() -> None:
                     await token.wait_cancelled()
-                    group.cancel_scope.cancel()
+                    group.cancel()
 
                 group.start_soon(watch_cancellation)
                 try:
@@ -1033,7 +1039,7 @@ class AgentRuntime:
                     _LOGGER.debug("Agent runtime operation raised exception", exc_info=True)
                     failure = exc
                 finally:
-                    group.cancel_scope.cancel()
+                    group.cancel()
             if token.is_cancelled:
                 raise TurnCancelled
             if failure is not None:

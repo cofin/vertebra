@@ -6,8 +6,6 @@ import pytest
 
 from vertebra._vertebra import AsgiStreamChannel, EmptyAwaitable, ReadyAwaitable, encode_sse_message
 
-pytestmark = pytest.mark.anyio
-
 
 async def test_ready_messages_need_no_future() -> None:
     channel = AsgiStreamChannel()

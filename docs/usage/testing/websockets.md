@@ -208,7 +208,6 @@ def test_sync_websocket_session() -> None:
         assert denial.value.status_code == 404
 
 
-@pytest.mark.anyio
 async def test_async_websocket_session() -> None:
     app = Vertebra()
     app.mount("/ws", echo_ws_app, protocol="asgi")

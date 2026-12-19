@@ -276,7 +276,7 @@ sources:
 | Fresh lifetime | 300 s (`_DISCOVERY_FRESH_SECONDS`) |
 | Stale window after the fresh lifetime | 3600 s (`_DISCOVERY_STALE_SECONDS`) |
 | Failure backoff | 1 s, doubling to 60 s, cleared by a successful fetch |
-| Single flight | One fetch per issuer per event loop, tracked by an `anyio.Event` |
+| Single flight | One fetch per issuer per event loop, tracked by an `asyncio.Event` |
 | Cached read | One dictionary lookup with no lock and no await |
 | Loop ownership | In-flight fetches and `JWKSVerifier`s live in a `_LoopState` per loop through `AsyncLoopShardedResource`; every loop shares one `AsyncHttpRequester` |
 

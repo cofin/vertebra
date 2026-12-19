@@ -27,7 +27,6 @@ from vertebra.framework import Vertebra
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
-@pytest.mark.anyio
 async def test_mcp_server_decorators_return_original_callables_and_dispatch() -> None:
     """@mcp.tool, @mcp.resource, @mcp.prompt, and @mcp.completion preserve callables for direct unit calls."""
     mcp = MCPServer("inventory-mcp", version="1.3.0", instructions="Manage inventory.")
@@ -107,7 +106,6 @@ async def test_mcp_server_decorators_return_original_callables_and_dispatch() ->
     assert decode_json(comp_resp.body)["result"]["completion"]["values"] == ["detailed"]
 
 
-@pytest.mark.anyio
 async def test_prompt_signature_inference_excludes_contexts_and_coerces_strings() -> None:
     """@prompt, @mcp_prompt, and @mcp.prompt infer PromptArguments without injected contexts and coerce strings."""
     mcp = MCPServer("prompt-demo")
@@ -186,7 +184,6 @@ async def test_prompt_signature_inference_excludes_contexts_and_coerces_strings(
     assert "Status for edge" in ops_text
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("protocol", ["2026-07-28", "2025-11-25"])
 async def test_tool_icons_and_prompt_metadata_serialize_in_list_responses(protocol: str) -> None:
     """ToolSpec.icons and PromptEntry title/icons/meta serialize cleanly in tools/list and prompts/list."""
@@ -246,7 +243,6 @@ async def test_tool_icons_and_prompt_metadata_serialize_in_list_responses(protoc
     assert prompts_by_name["daily_summary"]["_meta"] == {"category": "ops"}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("sync_to_thread", [True, False])
 async def test_mcp_server_sync_to_thread_offloads_sync_handlers(sync_to_thread: bool) -> None:
     """MCPServer(sync_to_thread=True) offloads sync tool/resource/prompt handlers to worker threads."""
@@ -299,7 +295,6 @@ async def test_mcp_server_sync_to_thread_offloads_sync_handlers(sync_to_thread: 
     assert (pr_tid != loop_tid) is sync_to_thread
 
 
-@pytest.mark.anyio
 async def test_mcp_server_lifespan_stdio_asgi_and_native_app() -> None:
     """MCPServer supports async lifespan context, stdio run_async, standalone ASGI app, and AgentPlugin mount."""
     lifecycle_events: list[str] = []

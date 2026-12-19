@@ -238,7 +238,6 @@ def test_sync_oracle_change_stream_baseline_mapping_and_resume(
     assert source.replay_since(1) == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("op_code", "expected_op"),
     [
@@ -432,7 +431,6 @@ def test_oracle_change_stream_truncation_preserves_rows_beyond_max_row_scn() -> 
     assert src.checkpoint.next_event_id == 5
 
 
-@pytest.mark.anyio
 async def test_oracle_closed_driver_and_closed_source_fail_closed() -> None:
     """Closed drivers reject open_change_stream and closed sources reject poll_once."""
     cfg = OracleChangeConfig(table="ORDERS")
@@ -462,7 +460,6 @@ async def test_oracle_closed_driver_and_closed_source_fail_closed() -> None:
         OracleCheckpoint(table_key="ORDERS", scn=True, next_event_id=1)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_stream_crash_before_ack_preserves_at_least_once_checkpoint(mode: str) -> None:
     """Consumer exception during stream() must not commit the unconsumed batch checkpoint."""

@@ -259,7 +259,6 @@ def test_asgi_send_multi_chunk_body_concatenation() -> None:
     assert send.response.body == b"chunk1-chunk2"
 
 
-@pytest.mark.anyio
 async def test_asgi_send_body_before_start_raises() -> None:
     send = AsgiSend()
     with pytest.raises(AsgiProtocolError, match="before 'http.response.start'"):
@@ -603,7 +602,6 @@ def test_rust_empty_and_value_awaitables_complete_without_suspension() -> None:
     assert all(r == (None, {"ok": True}) for r in results)
 
 
-@pytest.mark.anyio
 async def test_native_awaitables_can_be_reused() -> None:
     payload = object()
     empty = EmptyAwaitable()
@@ -613,7 +611,6 @@ async def test_native_awaitables_can_be_reused() -> None:
         assert await ready is payload
 
 
-@pytest.mark.anyio
 async def test_asgi_protocol_unary_multi_chunk_and_disconnect() -> None:
     """Verify AsgiProtocol state machine across unary, multi-chunk, and disconnect events."""
     proto = AsgiProtocol(b"inbound-body", request_id=41)
@@ -647,7 +644,6 @@ async def test_asgi_protocol_unary_multi_chunk_and_disconnect() -> None:
     assert disc_msg == {"type": "http.disconnect"}
 
 
-@pytest.mark.anyio
 async def test_drive_asgi_batch_unary_zero_task_and_suspending_fallback() -> None:
     """Verify drive_asgi_batch executes unary handlers with zero tasks and resumes suspending coroutines."""
     init_transport()
@@ -776,7 +772,6 @@ def test_asgi_lifespan_startup_shutdown_state_and_unsupported_app() -> None:
         assert lifespan_ctx.supported is False
 
 
-@pytest.mark.anyio
 async def test_asgi_scope_and_protocol_body_bytes_and_raw_response() -> None:
     """Verify AsgiScope.body_bytes, AsgiProtocol.body_bytes/__call__/send_raw_response, and AsgiSend.send_raw_response."""
     scope = AsgiScope.from_parts(method="POST", path="/echo", body=b"raw-body")
@@ -816,7 +811,6 @@ async def test_asgi_scope_and_protocol_body_bytes_and_raw_response() -> None:
     assert send.response.headers == [("x-fast", "1")]
 
 
-@pytest.mark.anyio
 async def test_drive_native_batch_and_flattened_compile_handler_spec() -> None:
     """Verify flattened compile_handler_spec and drive_native_batch C-API PyIter_Send stepping."""
 
@@ -874,7 +868,6 @@ async def test_drive_native_batch_and_flattened_compile_handler_spec() -> None:
     assert completed_tags == ["fast", "slow"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("chunk_kind", "first_msg", "second_msg", "expected_first", "expected_second"),
     [
@@ -978,7 +971,6 @@ async def test_rust_asgi_protocol_flushes_progressive_chunks_before_gate_release
         _set_stream_sink(None)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("scenario", ["trailers", "mid_stream_error", "disconnect"])
 async def test_rust_asgi_protocol_trailers_error_and_disconnect(scenario: str) -> None:
     """Verify Rust AsgiProtocol defers FLAG_FINAL for trailers, emits FLAG_ERROR, and signals disconnect."""
@@ -1065,7 +1057,6 @@ async def test_rust_asgi_protocol_trailers_error_and_disconnect(scenario: str) -
         _set_stream_sink(None)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "scenario",
     ["multi_chunk", "empty_start_flush", "trailers", "unary_unchanged"],
@@ -1145,7 +1136,6 @@ async def test_python_asgi_send_stream_submitter_modes(scenario: str) -> None:
         assert send.response.body == b"unary"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("runner_kind", ["asgi_runner", "mount_runner"])
 @pytest.mark.parametrize("outcome", ["ok", "mid_stream_error", "disconnect"])
 async def test_python_asgi_execute_and_submit_streaming_and_errors(
@@ -1319,7 +1309,6 @@ def test_compiled_route_base_defaults_and_custom_exception_handlers() -> None:
     assert has_custom_exception_handlers({Exception: _custom_exception_handler}, ("starlette.",)) is True
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("method", "path", "request_id", "suspend", "exc_type", "exc_message"),
     [
@@ -1378,7 +1367,6 @@ async def test_drive_asgi_batch_exception_logs_exc_info_and_request_context(
     assert extra["request_id"] == request_id
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("suspend", [False, True], ids=["inline", "suspended"])
 async def test_drive_native_batch_exception_logs_exc_info_and_request_id(
     caplog: pytest.LogCaptureFixture, suspend: bool
@@ -1414,7 +1402,6 @@ async def test_drive_native_batch_exception_logs_exc_info_and_request_id(
     assert "path" not in extra
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("suspend_handler", "suspend_stream", "expected_protocol"),
     [
@@ -1478,7 +1465,6 @@ async def test_drive_native_batch_4tuple_stream_exception_logs_request_context(
     assert extra["request_id"] == request_id
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("suspend", [False, True], ids=["inline", "suspended"])
 @pytest.mark.parametrize(
     ("case_id", "path", "expected_status", "expected_detail", "expect_error_log"),
@@ -1562,7 +1548,6 @@ async def test_drive_native_batch_4tuple_delegates_default_errors_lazily(
         assert all_error_records == []
 
 
-@pytest.mark.anyio
 async def test_drive_native_batch_4tuple_drops_request_before_await() -> None:
     """Verify 4-tuple drive_native_batch releases Request before awaiting a suspended coroutine."""
     init_transport()
@@ -1589,7 +1574,6 @@ async def test_drive_native_batch_4tuple_drops_request_before_await() -> None:
     await asyncio.gather(*spawned)
 
 
-@pytest.mark.anyio
 async def test_drive_native_batch_reuses_cached_running_loop_lookup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1611,7 +1595,6 @@ async def test_drive_native_batch_reuses_cached_running_loop_lookup(
         assert drive_native_batch([(9602 + idx, ok_coro(), 200)], loop_obj=loop) == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("err_method", "err_path", "expected_detail"),
     [

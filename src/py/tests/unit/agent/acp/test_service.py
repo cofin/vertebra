@@ -1,5 +1,6 @@
 """Unit tests for ACPService lifecycle, streaming updates, permissions, modes, MCP policy, and client tools."""
 
+import asyncio
 import datetime
 import enum
 import os
@@ -10,7 +11,6 @@ from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any, cast
 
-import anyio
 import msgspec
 import pytest
 
@@ -44,6 +44,7 @@ from vertebra.agent.planning import PlanNode, PlanTree
 from vertebra.agent.runtime import AgentRuntime, ModelDelta
 from vertebra.agent.sessions import MemorySessionStore
 from vertebra.telemetry.genai import GenAiUsage
+from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
@@ -85,7 +86,6 @@ class _FakeFilesystem:
         self.files[path] = content
 
 
-@pytest.mark.anyio
 async def test_acp_service_initialize_session_lifecycle_and_streaming() -> None:
     """ACPService negotiates v1, streams thoughts/chunks/tools, and supports list, load, resume, fork, close."""
 
@@ -125,7 +125,7 @@ async def test_acp_service_initialize_session_lifecycle_and_streaming() -> None:
     client_t, server_t = create_memory_acp_pair()
     updates: list[ACPSessionUpdate] = []
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(service.serve_connection, server_t)
         async with ACPClient(client_t) as client:
             with pytest.raises(ACPProtocolError) as bad_ver:
@@ -188,7 +188,6 @@ async def test_acp_service_initialize_session_lifecycle_and_streaming() -> None:
             assert (await client.list_sessions())["sessions"] == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("decision", "expected_executed", "expected_stop"),
     [
@@ -228,7 +227,7 @@ async def test_acp_service_mid_turn_permission_gate(
         return ACPPermissionOutcome(outcome="selected", option_id=decision)
 
     client_t, server_t = create_memory_acp_pair()
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(service.serve_connection, server_t)
         async with ACPClient(client_t, permission_handler=handle_permission) as client:
             await client.initialize()
@@ -241,7 +240,6 @@ async def test_acp_service_mid_turn_permission_gate(
     assert bool(executed) is expected_executed
 
 
-@pytest.mark.anyio
 async def test_acp_service_client_fs_tools_and_fail_closed_mcp_policy() -> None:
     """ACPService synthesizes client fs tools when enabled and blocks disallowed/private mcpServers."""
     provider = _ScriptedProvider(
@@ -281,7 +279,7 @@ async def test_acp_service_client_fs_tools_and_fail_closed_mcp_policy() -> None:
         return ACPPermissionOutcome(outcome="selected", option_id="allow_once")
 
     client_t, server_t = create_memory_acp_pair()
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(service.serve_connection, server_t)
         async with ACPClient(client_t, permission_handler=approve_all, filesystem_handler=fake_fs) as client:
             await client.initialize()
@@ -322,7 +320,6 @@ def test_plan_tree_to_acp_entries_maps_statuses() -> None:
     ]
 
 
-@pytest.mark.anyio
 async def test_acp_service_isolates_anonymous_connections() -> None:
     """Two anonymous connections receive distinct ephemeral owners and cannot list, load, or close each other."""
     service = ACPService(
@@ -332,7 +329,7 @@ async def test_acp_service_isolates_anonymous_connections() -> None:
     client_a_t, server_a_t = create_memory_acp_pair()
     client_b_t, server_b_t = create_memory_acp_pair()
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(service.serve_connection, server_a_t)
         tg.start_soon(service.serve_connection, server_b_t)
         async with ACPClient(client_a_t) as client_a, ACPClient(client_b_t) as client_b:
@@ -355,7 +352,6 @@ async def test_acp_service_isolates_anonymous_connections() -> None:
             assert still_ok["stopReason"] == "end_turn"
 
 
-@pytest.mark.anyio
 async def test_acp_service_close_rejects_other_authenticated_owner() -> None:
     """session/close refuses to pop or close an active session belonging to another authenticated owner."""
     service = ACPService(
@@ -367,7 +363,7 @@ async def test_acp_service_close_rejects_other_authenticated_owner() -> None:
     alice_c, alice_s = create_memory_acp_pair()
     bob_c, bob_s = create_memory_acp_pair()
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(lambda: service.serve_connection(alice_s, context=alice_ctx))
         tg.start_soon(lambda: service.serve_connection(bob_s, context=bob_ctx))
         async with ACPClient(alice_c) as alice, ACPClient(bob_c) as bob:
@@ -384,7 +380,6 @@ async def test_acp_service_close_rejects_other_authenticated_owner() -> None:
             assert res["stopReason"] == "end_turn"
 
 
-@pytest.mark.anyio
 async def test_acp_service_session_cancel_scopes_permission_rpc_to_single_session() -> None:
     """Cancelling session A aborts only session A's pending permission RPC while session B completes."""
     executed: list[str] = []
@@ -422,15 +417,15 @@ async def test_acp_service_session_cancel_scopes_permission_rpc_to_single_sessio
     runtime = AgentRuntime(agent=Agent(name="ops", tools=(apply_change,)), model_provider=_PerPromptToolProvider())
     service = ACPService(runtime=runtime, config=ACPConfig(agent_name="ops"))
 
-    perm_a_seen = anyio.Event()
-    perm_b_seen = anyio.Event()
-    release_b = anyio.Event()
+    perm_a_seen = asyncio.Event()
+    perm_b_seen = asyncio.Event()
+    release_b = asyncio.Event()
     sid_holder: dict[str, str] = {}
 
     async def handle_permission(req: ACPPermissionRequest) -> ACPPermissionOutcome:
         if req.session_id == sid_holder["a"]:
             perm_a_seen.set()
-            await anyio.sleep(30)
+            await asyncio.sleep(30)
             return ACPPermissionOutcome(outcome="selected", option_id="allow_once")
         perm_b_seen.set()
         await release_b.wait()
@@ -439,7 +434,7 @@ async def test_acp_service_session_cancel_scopes_permission_rpc_to_single_sessio
     client_t, server_t = create_memory_acp_pair()
     results: dict[str, dict[str, Any]] = {}
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(service.serve_connection, server_t)
         async with ACPClient(client_t, permission_handler=handle_permission) as client:
             await client.initialize()
@@ -451,14 +446,14 @@ async def test_acp_service_session_cancel_scopes_permission_rpc_to_single_sessio
             async def run_prompt(key: str, sid: str, text: str) -> None:
                 results[key] = await client.prompt(sid, text)
 
-            async with anyio.create_task_group() as prompt_tg:
+            async with TaskGroup() as prompt_tg:
                 prompt_tg.start_soon(run_prompt, "a", sid_a, "task-a")
                 prompt_tg.start_soon(run_prompt, "b", sid_b, "task-b")
                 await perm_a_seen.wait()
                 await perm_b_seen.wait()
                 await client.cancel(sid_a)
                 while "a" not in results:
-                    await anyio.sleep(0.01)
+                    await asyncio.sleep(0.01)
                 assert results["a"]["stopReason"] == "cancelled"
                 assert "b" not in results
                 release_b.set()
@@ -467,11 +462,10 @@ async def test_acp_service_session_cancel_scopes_permission_rpc_to_single_sessio
     assert executed == ["task-b"]
 
 
-@pytest.mark.anyio
 async def test_acp_service_disconnect_mid_turn_cancels_prompt_promptly() -> None:
     """Closing the client transport mid-turn cancels the active server turn without waiting for timeout."""
-    turn_started = anyio.Event()
-    turn_cancelled = anyio.Event()
+    turn_started = asyncio.Event()
+    turn_cancelled = asyncio.Event()
 
     class _SlowProvider:
         async def stream_chat(
@@ -485,7 +479,7 @@ async def test_acp_service_disconnect_mid_turn_cancels_prompt_promptly() -> None
             _ = (messages, tools, system_instruction, context)
             turn_started.set()
             try:
-                await anyio.sleep(30)
+                await asyncio.sleep(30)
             except BaseException:
                 turn_cancelled.set()
                 raise
@@ -497,8 +491,8 @@ async def test_acp_service_disconnect_mid_turn_cancels_prompt_promptly() -> None
     )
     client_t, server_t = create_memory_acp_pair()
 
-    with anyio.fail_after(2.0):
-        async with anyio.create_task_group() as tg:
+    async with asyncio.timeout(2.0):
+        async with TaskGroup() as tg:
             tg.start_soon(service.serve_connection, server_t)
             client = ACPClient(client_t)
             await client.start()
@@ -519,11 +513,10 @@ async def test_acp_service_disconnect_mid_turn_cancels_prompt_promptly() -> None
     assert turn_cancelled.is_set()
 
 
-@pytest.mark.anyio
 async def test_acp_service_preserves_mid_turn_mode_and_config_updates() -> None:
     """session/set_mode and session/set_config_option updates applied mid-turn survive on_complete."""
-    mid_turn = anyio.Event()
-    resume_turn = anyio.Event()
+    mid_turn = asyncio.Event()
+    resume_turn = asyncio.Event()
 
     class _PausingProvider:
         async def stream_chat(
@@ -548,7 +541,7 @@ async def test_acp_service_preserves_mid_turn_mode_and_config_updates() -> None:
     )
     client_t, server_t = create_memory_acp_pair()
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(service.serve_connection, server_t)
         async with ACPClient(client_t) as client:
             await client.initialize()
@@ -558,7 +551,7 @@ async def test_acp_service_preserves_mid_turn_mode_and_config_updates() -> None:
             async def run_prompt() -> None:
                 prompt_done["res"] = await client.prompt(sid, "plan work")
 
-            async with anyio.create_task_group() as inner_tg:
+            async with TaskGroup() as inner_tg:
                 inner_tg.start_soon(run_prompt)
                 await mid_turn.wait()
                 await client.set_mode(sid, "builder")
@@ -571,7 +564,6 @@ async def test_acp_service_preserves_mid_turn_mode_and_config_updates() -> None:
             assert reloaded["configOptions"][0]["currentValue"] == "gemini-2.5-flash"
 
 
-@pytest.mark.anyio
 async def test_acp_service_omits_model_option_when_available_models_empty() -> None:
     """ACPService does not advertise agent names from runtime.model_providers as model config options."""
     provider = _ScriptedProvider(())
@@ -583,7 +575,7 @@ async def test_acp_service_omits_model_option_when_available_models_empty() -> N
     service = ACPService(runtime=runtime, config=ACPConfig(agent_name="no-models"))
     client_t, server_t = create_memory_acp_pair()
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(service.serve_connection, server_t)
         async with ACPClient(client_t) as client:
             await client.initialize()
@@ -591,7 +583,6 @@ async def test_acp_service_omits_model_option_when_available_models_empty() -> N
             assert "configOptions" not in session
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("hostname", "resolved_ip", "family"),
     [
@@ -627,7 +618,7 @@ async def test_acp_service_blocks_dns_rebinding_to_private_addresses(
     )
     client_t, server_t = create_memory_acp_pair()
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(service.serve_connection, server_t)
         async with ACPClient(client_t) as client:
             await client.initialize()
@@ -639,7 +630,6 @@ async def test_acp_service_blocks_dns_rebinding_to_private_addresses(
             assert err.value.code == -32602
 
 
-@pytest.mark.anyio
 async def test_memory_acp_session_index_enforces_per_owner_capacity() -> None:
     """MemoryACPSessionIndex isolates per-owner capacity so one owner cannot evict another owner's sessions."""
     index = MemoryACPSessionIndex(max_sessions=2)
@@ -661,7 +651,6 @@ async def test_memory_acp_session_index_enforces_per_owner_capacity() -> None:
     assert bob_ids == ["b4", "b3"]
 
 
-@pytest.mark.anyio
 async def test_kv_acp_session_index_prunes_expired_ids_on_list_and_put() -> None:
     """KVACPSessionIndex prunes missing/expired session IDs from the owner index on list_sessions and put."""
 
@@ -874,7 +863,6 @@ def _is_pid_running(pid: int) -> bool:
         "empty-env-name",
     ],
 )
-@pytest.mark.anyio
 async def test_acp_service_stdio_mcp_rejects_disallowed_or_invalid_config(
     tmp_path: Path,
     allow_stdio: bool,
@@ -892,7 +880,7 @@ async def test_acp_service_stdio_mcp_rejects_disallowed_or_invalid_config(
         config=ACPConfig(mcp_server_policy=ACPMCPServerPolicy(allow_stdio=allow_stdio)),
     )
     client_t, server_t = create_memory_acp_pair()
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(service.serve_connection, server_t)
         async with ACPClient(client_t) as client:
             await client.initialize()
@@ -937,7 +925,6 @@ async def test_acp_service_stdio_mcp_rejects_disallowed_or_invalid_config(
     ],
     ids=["session-close-flat-env", "disconnect-kv-env", "service-aclose-single-env"],
 )
-@pytest.mark.anyio
 async def test_acp_service_stdio_mcp_attaches_executes_and_terminates_subprocess(
     tmp_path: Path,
     teardown_mode: str,
@@ -967,8 +954,8 @@ async def test_acp_service_stdio_mcp_attaches_executes_and_terminates_subprocess
     updates: list[ACPSessionUpdate] = []
     child_pid: int | None = None
 
-    with anyio.fail_after(10.0):
-        async with anyio.create_task_group() as tg:
+    async with asyncio.timeout(10.0):
+        async with TaskGroup() as tg:
             tg.start_soon(service.serve_connection, server_t)
             async with ACPClient(client_t) as client:
                 await client.initialize()
@@ -1008,7 +995,6 @@ async def test_acp_service_stdio_mcp_attaches_executes_and_terminates_subprocess
     assert not _is_pid_running(child_pid)
 
 
-@pytest.mark.anyio
 async def test_acp_service_stdio_mcp_closes_prior_subprocesses_on_partial_failure(tmp_path: Path) -> None:
     """When attaching multiple stdio MCP servers fails partway, already-started subprocesses are terminated."""
     first_pid_file = tmp_path / "first.pid"
@@ -1031,8 +1017,9 @@ async def test_acp_service_stdio_mcp_closes_prior_subprocesses_on_partial_failur
         ),
     )
 
-    with anyio.fail_after(10.0), pytest.raises(MCPClientError):
-        await service._attach_mcp_servers(servers)
+    async with asyncio.timeout(10.0):
+        with pytest.raises(MCPClientError):
+            await service._attach_mcp_servers(servers)
 
     assert first_pid_file.exists()
     first_pid = int(first_pid_file.read_text(encoding="utf-8"))

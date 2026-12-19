@@ -269,7 +269,6 @@ def test_datafusion_enable_information_schema_live() -> None:
     assert any(row["table_name"] == "metrics" for row in rows)
 
 
-@pytest.mark.anyio
 async def test_datafusion_data_dictionary_metadata_offline() -> None:
     """Verify sync and async DataFusion data dictionary metadata without the optional `datafusion` package."""
     sync_driver = DataFusionSyncDriver(RecordingSyncConn())
@@ -297,7 +296,6 @@ async def test_datafusion_data_dictionary_metadata_offline() -> None:
 
 
 @_REQUIRES_DATAFUSION
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_data_dictionary_live(mode: str) -> None:
     """Verify sync and async DataFusion data dictionaries against a live in-process engine."""
@@ -358,7 +356,6 @@ async def test_datafusion_data_dictionary_live(mode: str) -> None:
 
 
 @_REQUIRES_DATAFUSION
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_driver_live_queries_ddl_dml_arrow_and_transactions(mode: str, tmp_path: Path) -> None:
     """Verify live DataFusion sync/async SQL execution, Arrow output, DDL/DML counts, and tx errors."""
@@ -444,7 +441,6 @@ async def test_datafusion_driver_live_queries_ddl_dml_arrow_and_transactions(mod
 
 
 @_REQUIRES_DATAFUSION
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("method_name", "args", "match"),
@@ -475,7 +471,6 @@ async def test_datafusion_driver_rejects_transactions_and_savepoints(
             await getattr(adriver, method_name)(*args)
 
 
-@pytest.mark.anyio
 async def test_datafusion_driver_delegates_to_recording_doubles() -> None:
     """Verify sync and async drivers delegate `.cursor()`, `select_to_arrow()`, and tx hooks on doubles."""
     sync_conn = RecordingSyncConn(rows=[{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}])
@@ -502,7 +497,6 @@ async def test_datafusion_driver_delegates_to_recording_doubles() -> None:
 
 
 @_REQUIRES_DATAFUSION
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_cursor_fetchone_fetchmany_and_fetchall(mode: str) -> None:
     """Verify sync and async DataFusion cursors track row index across fetchone, fetchmany, fetchall, and re-execute."""
@@ -562,7 +556,6 @@ def test_datafusion_derive_pool_url_preserves_new_url_query_params() -> None:
 
 
 @_REQUIRES_DATAFUSION
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_config_registers_files_arrow_and_object_stores(mode: str, tmp_path: Path) -> None:
     """Verify sync and async configs register local files, Arrow tables, and object stores on sessions."""

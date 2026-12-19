@@ -37,7 +37,6 @@ from vertebra.utils.http_client import HttpResponse
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
-@pytest.mark.anyio
 async def test_registry_unregister_enable_disable_tags_etag_and_list_changed() -> None:
     """Unregister, enable/disable, and tag filters update listings, reject calls, invalidate ETag, and notify."""
     server = MCPServer("lifecycle-srv")
@@ -144,7 +143,6 @@ async def test_registry_unregister_enable_disable_tags_etag_and_list_changed() -
     assert "notifications/prompts/list_changed" in joined
 
 
-@pytest.mark.anyio
 async def test_registry_tag_filters_restrict_listing_and_invocation() -> None:
     """Registry-level and query-level include_tags/exclude_tags filter listings and block excluded dispatch."""
     server = MCPServer("tagged-srv")
@@ -179,7 +177,6 @@ async def test_registry_tag_filters_restrict_listing_and_invocation() -> None:
     assert blocked_legacy["error"]["code"] == INVALID_PARAMS
 
 
-@pytest.mark.anyio
 async def test_tool_transform_rename_defaults_hidden_args_tags_and_result_transform() -> None:
     """ToolTransform renames tools, overrides descriptions, hides/defaults args, edits tags, and transforms results."""
     server = MCPServer("transform-srv")
@@ -267,7 +264,6 @@ def test_namespace_transform_uri_roundtrip(uri: str, namespace: str, expected: s
     assert NamespaceTransform.strip_namespace_uri(uri, "other") is None
 
 
-@pytest.mark.anyio
 async def test_namespace_transform_prefixes_all_families_and_rewrites_ui_links() -> None:
     """NamespaceTransform prefixes tools, prompts, resources, templates, and SEP-1865 ui:// links."""
     server = MCPServer("ui-srv")
@@ -307,7 +303,6 @@ async def test_namespace_transform_prefixes_all_families_and_rewrites_ui_links()
     assert [p["name"] for p in prompts] == ["billing.welcome"]
 
 
-@pytest.mark.anyio
 async def test_resources_as_tools_and_prompts_as_tools() -> None:
     """ResourcesAsTools and PromptsAsTools expose resources, templates, and prompts as callable MCP tools."""
     server = MCPServer("tool-only-compat")
@@ -385,7 +380,6 @@ async def test_resources_as_tools_and_prompts_as_tools() -> None:
     assert missing_prompt["error"]["code"] == INVALID_PARAMS
 
 
-@pytest.mark.anyio
 async def test_mcp_server_mount_namespaced_nested_tag_filtered_and_lifespans() -> None:
     """MCPServer.mount composes nested servers, namespaces completions/URIs, filters tags, and runs lifespans."""
     lifecycle: list[str] = []
@@ -479,7 +473,6 @@ async def test_mcp_server_mount_namespaced_nested_tag_filtered_and_lifespans() -
     assert lifecycle == ["start:root", "start:leaf", "stop:leaf", "stop:root"]
 
 
-@pytest.mark.anyio
 async def test_mcp_server_mount_as_proxy_runs_child_middleware_and_reflects_live_updates() -> None:
     """MCPServer.mount(..., as_proxy=True) forwards live calls through child middleware and sees dynamic updates."""
     observed: list[str] = []
@@ -526,7 +519,6 @@ async def test_mcp_server_mount_as_proxy_runs_child_middleware_and_reflects_live
     assert [t["name"] for t in second_list["result"]["tools"]] == ["sub_added_later", "sub_echo"]
 
 
-@pytest.mark.anyio
 async def test_mcp_server_as_proxy_forwards_server_core_client_and_url() -> None:
     """MCPServer.as_proxy forwards tools, resources, templates, and prompts across server, core, client, and URL targets."""
     upstream = MCPServer("upstream")
@@ -782,7 +774,6 @@ def test_openapi_infer_annotations(method: str, expected: ToolAnnotations) -> No
     assert infer_openapi_annotations(method) == expected
 
 
-@pytest.mark.anyio
 async def test_from_openapi_refs_params_body_annotations_and_filters() -> None:
     """MCPServer.from_openapi resolves cyclic $refs, maps path/query/header/body, infers hints, and filters ops."""
     recorded: list[tuple[str, str, dict[str, str], bytes | None]] = []
@@ -894,7 +885,6 @@ async def test_from_openapi_refs_params_body_annotations_and_filters() -> None:
         MCPServer.from_openapi({"swagger": "2.0", "paths": {}}, base_url="https://api.example.com")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("url", "allowed_hosts", "dns_ips"),
     [
@@ -936,7 +926,6 @@ async def test_openapi_ssrf_and_allowed_hosts_fail_closed(
     assert isinstance(exc_info.value, ValueError)
 
 
-@pytest.mark.anyio
 async def test_from_openapi_blocks_outbound_request_before_transport_and_honors_allow_private(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -983,7 +972,6 @@ async def test_from_openapi_blocks_outbound_request_before_transport_and_honors_
     assert called == ["http://127.0.0.1:8080/ping"]
 
 
-@pytest.mark.anyio
 async def test_proxy_mount_composition_openapi_include_filters_and_guarded_resource_tool() -> None:
     """Mounting an MCPProxyServer, OpenAPI include_operations/tag filters, and guarded ResourcesAsTools work cleanly."""
     remote = MCPServer("remote-origin")
@@ -1031,7 +1019,6 @@ async def test_proxy_mount_composition_openapi_include_filters_and_guarded_resou
     assert filtered_openapi.registry.get_tags("tool", "listPets") == frozenset({"pets", "read"})
 
 
-@pytest.mark.anyio
 async def test_openapi_reads_content_attribute_from_native_http_response() -> None:
     """from_openapi reads .content from HttpResponse-shaped objects when .body is absent."""
 
@@ -1068,7 +1055,6 @@ async def test_openapi_reads_content_attribute_from_native_http_response() -> No
     assert res["result"]["structuredContent"] == {"pet": "fido"}
 
 
-@pytest.mark.anyio
 async def test_client_proxy_enforces_include_and_exclude_tags_on_direct_call() -> None:
     """Remote client proxy populates upstream tag metadata on demand before direct tool execution."""
 

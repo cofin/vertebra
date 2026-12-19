@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import quote_plus, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
-import anyio
 import msgspec
 
 from vertebra._vertebra import AsyncHttpClient
@@ -577,7 +576,7 @@ class MCPTokenProvider:
         self._enterprise = enterprise
         self._ttl = max_cache_seconds
         self._clock = clock
-        self._locks: dict[asyncio.AbstractEventLoop, anyio.Lock] = {}
+        self._locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
         self._generation = 0
         self._cache: tuple[bytes, str, float] | None = None
 
@@ -614,13 +613,13 @@ class MCPTokenProvider:
                 return token
             return await self._issue(enterprise, assertion, key)
 
-    def _loop_lock(self) -> anyio.Lock:
+    def _loop_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
         lock = self._locks.get(loop)
         if lock is None:
             for stale in [known for known in list(self._locks) if known.is_closed()]:
                 self._locks.pop(stale, None)
-            lock = self._locks.setdefault(loop, anyio.Lock())
+            lock = self._locks.setdefault(loop, asyncio.Lock())
         return lock
 
     def _cached_token(self, key: bytes | None) -> str | None:

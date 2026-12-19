@@ -11,7 +11,6 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
-import anyio
 import msgspec
 
 from vertebra.agent.a2a.models import (
@@ -43,6 +42,7 @@ from vertebra.agent.core.context import (
 )
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.core.sse import SseFrame
+from vertebra.utils.concurrency import move_on_after
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_sorted
 
@@ -343,7 +343,7 @@ async def await_settlement(service: "A2AService", reservation: TaskReservation) 
         if store.settlement_notifications:
             await settled.wait()
         else:
-            with anyio.move_on_after(0.025):
+            async with move_on_after(0.025):
                 await settled.wait()
     finally:
         store.unwatch_settlement(task_id, notify)

@@ -4,7 +4,7 @@ import itertools
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self
 
-from anyio import CancelScope
+from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.sqlite.driver import AsyncSQLiteDriver, SyncSQLiteDriver
@@ -130,16 +130,14 @@ class AsyncSQLitePipeline(_SQLitePipelineBase["AsyncSQLiteDriver"]):
         """Flush remaining operations and commit on clean exit, or roll back pipeline scope on error."""
         if exc_type is not None or self._failed:
             self._ops.clear()
-            with CancelScope(shield=True):
-                await self._rollback_scope()
+            await shield_cleanup(self._rollback_scope())
             return
         if self._ops:
             try:
                 await self.results()
             except BaseException:
                 self._ops.clear()
-                with CancelScope(shield=True):
-                    await self._rollback_scope()
+                await shield_cleanup(self._rollback_scope())
                 raise
         await self._commit_scope()
 

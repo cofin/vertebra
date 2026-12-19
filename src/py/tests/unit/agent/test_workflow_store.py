@@ -1,5 +1,6 @@
 """Workflow checkpoint persistence, revisions, and owner isolation."""
 
+import asyncio
 import hashlib
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -8,7 +9,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import anyio
 import msgspec
 import pytest
 
@@ -35,6 +35,7 @@ from vertebra.agent.workflow_store import (
 )
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.db import OperationalError
+from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -76,13 +77,12 @@ async def race(
         state, outputs = writes[index]
         applied[index] = await stores[index].compare_and_swap("owner", "run", revision, state, outputs)
 
-    async with anyio.create_task_group() as group:
+    async with TaskGroup() as group:
         for index in range(len(writes)):
             group.start_soon(swap, index)
     return applied
 
 
-@pytest.mark.anyio
 @backends
 async def test_checkpoint_swap_is_revisioned_atomic_and_owner_scoped(tmp_path: Path, persistent: bool) -> None:
     async with open_stores(tmp_path, persistent) as (store, competing_store):
@@ -108,7 +108,6 @@ async def test_checkpoint_swap_is_revisioned_atomic_and_owner_scoped(tmp_path: P
         )
 
 
-@pytest.mark.anyio
 @backends
 async def test_lost_swap_writes_no_outputs(tmp_path: Path, persistent: bool) -> None:
     async with open_stores(tmp_path, persistent) as (store, competing_store):
@@ -130,7 +129,6 @@ async def test_lost_swap_writes_no_outputs(tmp_path: Path, persistent: bool) -> 
         assert await store.load("owner", "absent") is None
 
 
-@pytest.mark.anyio
 @backends
 async def test_swap_writes_only_named_outputs(tmp_path: Path, persistent: bool) -> None:
     async with open_stores(tmp_path, persistent) as (store, competing_store):
@@ -146,7 +144,6 @@ async def test_swap_writes_only_named_outputs(tmp_path: Path, persistent: bool) 
         assert loaded.outputs == {"a": b"null", "b": b"[2]"}
 
 
-@pytest.mark.anyio
 @backends
 async def test_swap_with_several_outputs_is_atomic(tmp_path: Path, persistent: bool) -> None:
     async with open_stores(tmp_path, persistent) as (store, competing_store):
@@ -160,7 +157,6 @@ async def test_swap_with_several_outputs_is_atomic(tmp_path: Path, persistent: b
         assert await store.load("other-owner", "run") == StoredCheckpoint(revision=1, state=b"other", outputs=outputs)
 
 
-@pytest.mark.anyio
 @backends
 async def test_plan_is_replaced_only_by_an_applied_write_that_names_one(tmp_path: Path, persistent: bool) -> None:
     async with open_stores(tmp_path, persistent) as (store, competing_store):
@@ -187,7 +183,6 @@ async def test_plan_is_replaced_only_by_an_applied_write_that_names_one(tmp_path
         )
 
 
-@pytest.mark.anyio
 async def test_sqlite_load_takes_no_write_lock(tmp_path: Path) -> None:
     path = tmp_path / "workflows.db"
     store = SQLiteWorkflowCheckpointStore(path, busy_timeout_ms=50)
@@ -200,7 +195,7 @@ async def test_sqlite_load_takes_no_write_lock(tmp_path: Path) -> None:
             "UPDATE workflow_runs SET revision = 9, state = ? WHERE owner_id = ? AND run_id = ?",
             (b"uncommitted", "owner", "run"),
         )
-        with anyio.fail_after(30):
+        async with asyncio.timeout(30):
             assert await store.load("owner", "run") == StoredCheckpoint(
                 revision=1, state=b"state", outputs={"step": b"1"}, plan=b"plan"
             )
@@ -214,7 +209,6 @@ async def test_sqlite_load_takes_no_write_lock(tmp_path: Path) -> None:
     await store.aclose()
 
 
-@pytest.mark.anyio
 async def test_sqlite_store_reuses_one_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     native = ensure_module("vertebra._sqlite")
     constructed: list[Any] = []
@@ -237,7 +231,6 @@ async def test_sqlite_store_reuses_one_client(tmp_path: Path, monkeypatch: pytes
     ]
 
 
-@pytest.mark.anyio
 async def test_sqlite_store_closes(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="MemoryWorkflowCheckpointStore"):
         SQLiteWorkflowCheckpointStore(":memory:")
@@ -259,7 +252,6 @@ async def test_sqlite_store_closes(tmp_path: Path) -> None:
     assert not (tmp_path / "unused.db").exists()
 
 
-@pytest.mark.anyio
 async def test_sqlite_store_initializes_schema_once_under_concurrency(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -268,8 +260,8 @@ async def test_sqlite_store_initializes_schema_once_under_concurrency(
     real_client = native.AsyncSQLiteClient(path=str(tmp_path / "concurrent.db"), wal_mode=True, busy_timeout_ms=250)
     script_calls = 0
     original_execute_script = real_client.execute_script
-    entered = anyio.Event()
-    release = anyio.Event()
+    entered = asyncio.Event()
+    release = asyncio.Event()
 
     async def counting_execute_script(sql: str) -> None:
         nonlocal script_calls
@@ -302,11 +294,11 @@ async def test_sqlite_store_initializes_schema_once_under_concurrency(
 
     async def controller() -> None:
         await entered.wait()
-        await anyio.sleep(0.01)
+        await asyncio.sleep(0.01)
         release.set()
 
     try:
-        async with anyio.create_task_group() as group:
+        async with TaskGroup() as group:
             for idx in range(4):
                 group.start_soon(call_load, idx)
                 group.start_soon(call_swap, idx)
@@ -329,7 +321,6 @@ async def test_sqlite_store_initializes_schema_once_under_concurrency(
         await verify_store.aclose()
 
 
-@pytest.mark.anyio
 async def test_sqlite_store_aclose_drains_inflight_operations(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -337,8 +328,8 @@ async def test_sqlite_store_aclose_drains_inflight_operations(
     native = ensure_module("vertebra._sqlite")
     real_client = native.AsyncSQLiteClient(path=str(tmp_path / "drain.db"), wal_mode=True, busy_timeout_ms=250)
     await real_client.execute_script(workflow_store._SCHEMA)
-    fetch_entered = anyio.Event()
-    fetch_release = anyio.Event()
+    fetch_entered = asyncio.Event()
+    fetch_release = asyncio.Event()
     closed = False
 
     async def slow_fetch_rows(sql: str, params: Any = ()) -> Any:
@@ -378,11 +369,11 @@ async def test_sqlite_store_aclose_drains_inflight_operations(
         await store.aclose()
         close_finished = True
 
-    async with anyio.create_task_group() as group:
+    async with TaskGroup() as group:
         group.start_soon(do_load)
         group.start_soon(do_close)
         await fetch_entered.wait()
-        await anyio.sleep(0.01)
+        await asyncio.sleep(0.01)
         assert not closed
         assert not close_finished
         with pytest.raises(RuntimeError, match="Workflow checkpoint store is closed"):
@@ -394,7 +385,6 @@ async def test_sqlite_store_aclose_drains_inflight_operations(
     assert close_finished is True
 
 
-@pytest.mark.anyio
 async def test_sqlite_store_migrates_legacy_table_without_metadata_columns(tmp_path: Path) -> None:
     path = tmp_path / "legacy.db"
     native = ensure_module("vertebra._sqlite")
@@ -447,7 +437,6 @@ async def test_sqlite_store_migrates_legacy_table_without_metadata_columns(tmp_p
         await store.aclose()
 
 
-@pytest.mark.anyio
 async def test_workflow_engine_resumes_migrated_legacy_sqlite_run(tmp_path: Path) -> None:
     """Verify WorkflowEngine.resume_plan preserves and completes a migrated legacy SQLite run."""
     path = tmp_path / "legacy-resume.db"
@@ -510,7 +499,6 @@ async def test_workflow_engine_resumes_migrated_legacy_sqlite_run(tmp_path: Path
         await store.aclose()
 
 
-@pytest.mark.anyio
 @backends
 async def test_checkpoint_list_runs_delete_and_prune_expired(tmp_path: Path, persistent: bool) -> None:
     now = [1_000.0]
@@ -582,7 +570,6 @@ def test_cache_lease_constants_and_reexport() -> None:
     assert _cache_index.claim_revision is cache_lease.claim_revision
 
 
-@pytest.mark.anyio
 async def test_cache_checkpoint_store_race_and_partial_updates() -> None:
     """Two clients racing insert then update over YieldingCacheStore elect one winner and preserve untouched fields."""
     shared = YieldingCacheStore("memory://", key_prefix="shared:")
@@ -604,7 +591,7 @@ async def test_cache_checkpoint_store_race_and_partial_updates() -> None:
                 b"initial-plan",
             )
 
-        async with anyio.create_task_group() as group:
+        async with TaskGroup() as group:
             group.start_soon(insert_at, 0, store_a, b"\x00init-a")
             group.start_soon(insert_at, 1, store_b, b"\x00init-b")
         assert sorted(insert_outcomes) == [False, True]
@@ -651,7 +638,6 @@ async def test_cache_checkpoint_store_race_and_partial_updates() -> None:
         await shared.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("store_prefix", "cp_prefix", "expected_relative"),
     [
@@ -694,7 +680,6 @@ async def test_cache_checkpoint_store_key_prefix_and_owner_isolation(
     await backend.aclose()
 
 
-@pytest.mark.anyio
 async def test_cache_checkpoint_store_ttl_refresh_and_backend_eviction() -> None:
     """Advancing fake backend clock past refreshed TTL evicts state, outputs, and plan together without affecting others."""
     now = [1_000.0]
@@ -724,7 +709,6 @@ async def test_cache_checkpoint_store_ttl_refresh_and_backend_eviction() -> None
         await backend.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("scenario", "record_ttl", "override_ttl", "advance_s", "expected_result"),
     [
@@ -791,7 +775,6 @@ async def test_cache_checkpoint_store_lease_bounds_and_delays(
         assert backend.set_calls == 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "payload",
     [
@@ -816,7 +799,6 @@ async def test_cache_checkpoint_store_rejects_corrupt_records(payload: bytes) ->
     await backend.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_ttl", [0.0, -1.0, float("nan"), float("inf"), True])
 async def test_cache_checkpoint_store_rejects_invalid_ttl(bad_ttl: float | bool) -> None:
     """Non-positive, non-finite, or boolean ttl_seconds values are rejected."""
@@ -837,7 +819,6 @@ def test_cache_checkpoint_store_rejects_invalid_key_prefix(bad_prefix: str) -> N
         CacheWorkflowCheckpointStore(AsyncCacheStore("memory://"), key_prefix=bad_prefix)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("url", "l1_url"),
     [
@@ -871,7 +852,6 @@ def test_cache_checkpoint_store_rejects_object_store_urls(tmp_path: Path) -> Non
         sync_file.close()
 
 
-@pytest.mark.anyio
 async def test_cache_checkpoint_store_ownership_aclose_and_from_sync(tmp_path: Path) -> None:
     """Verify aclose closes only owned clients and AsyncCacheStore.from_sync works for supported sync stores."""
     closed_calls = 0

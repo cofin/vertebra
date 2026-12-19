@@ -217,7 +217,6 @@ def test_mssql_change_config_rejects_invalid_identifiers_and_bounds(
         MSSQLChangeConfig(**kwargs)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mssql_change_stream_poll_operations_and_checkpoint_resume(
     mode: Literal["sync", "async"],
@@ -289,7 +288,6 @@ async def test_mssql_change_stream_poll_operations_and_checkpoint_resume(
     assert calls[6][1] == (13, 15)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mssql_change_stream_raises_when_change_tracking_disabled(
     mode: Literal["sync", "async"],
@@ -308,7 +306,6 @@ async def test_mssql_change_stream_raises_when_change_tracking_disabled(
             await async_src.poll_once()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mssql_change_stream_object_store_spill_and_stream_close(
     mode: Literal["sync", "async"],
@@ -386,7 +383,6 @@ def test_mssql_checkpoint_store_enforces_optimistic_cas() -> None:
         MSSQLCheckpoint(table_key="   ", sync_version=1, next_event_id=1)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mssql_driver_open_change_stream_integration(mode: Literal["sync", "async"]) -> None:
     """Verify ``SyncMSSQLDriver.open_change_stream`` and ``AsyncMSSQLDriver.open_change_stream``."""
@@ -435,7 +431,6 @@ def test_mssql_change_stream_caps_checkpoint_at_max_row_version_when_batch_full(
     assert cp == MSSQLCheckpoint(table_key="dbo.orders", sync_version=25, next_event_id=4, version=1)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("min_valid_row", "match"),
@@ -465,7 +460,6 @@ async def test_mssql_change_stream_fails_closed_on_retention_gap(
             await async_src.poll_once()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mssql_stream_crash_before_ack_preserves_at_least_once_checkpoint(
     mode: Literal["sync", "async"],

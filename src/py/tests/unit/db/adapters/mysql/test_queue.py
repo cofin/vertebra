@@ -129,7 +129,6 @@ _QUEUE_CANCEL_PROTOCOLS: dict[Literal["sync", "async"], type[Any]] = {
 }
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_queue_store_lifecycle(mode: Literal["sync", "async"]) -> None:
     """Verify Sync/AsyncMySQLQueueStore protocols, DDL, SKIP LOCKED claim, fencing, and DLQ."""
@@ -266,7 +265,6 @@ async def test_mysql_queue_store_lifecycle(mode: Literal["sync", "async"]) -> No
     assert drv.closed is True
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_queue_store_ddl_idempotency_and_validation(mode: Literal["sync", "async"]) -> None:
     """Verify duplicate-column/index DDL errors are ignored while unexpected DDL errors and bad identifiers fail."""
@@ -293,7 +291,6 @@ async def test_mysql_queue_store_ddl_idempotency_and_validation(mode: Literal["s
         await settle(mode, store.ensure_schema())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_queue_store_metadata_and_cancel_requests(mode: Literal["sync", "async"]) -> None:
     """Verify metadata round-trip, request_cancel, and renew_claims QueueHeartbeatResult semantics."""
@@ -397,7 +394,6 @@ async def test_mysql_queue_store_metadata_and_cancel_requests(mode: Literal["syn
     assert select_params == ("my-c1", "my-c2", "my-c3", "w-1")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_queue_store_leases_unique_keys_and_maintenance(mode: Literal["sync", "async"]) -> None:
     """Verify ON DUPLICATE KEY UPDATE leases/reservations, JOIN key lookup, reap_stale order, and bounded maintenance."""
@@ -552,7 +548,6 @@ async def test_mysql_queue_store_leases_unique_keys_and_maintenance(mode: Litera
 
 
 @pytest.mark.parametrize("bad_limit", [0, -1])
-@pytest.mark.anyio
 async def test_mysql_queue_store_rejects_non_positive_limits(bad_limit: int) -> None:
     """Sync and async MySQL queue stores raise ValueError for non-positive limits."""
     sync_store = SyncMySQLQueueStore(cast("Any", _FakeSyncMySQLDriver()))
@@ -581,7 +576,6 @@ async def test_mysql_queue_store_rejects_non_positive_limits(bad_limit: int) -> 
         await async_store.expire_overdue(now_ms=1000, limit=bad_limit)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_queue_store_cancel_task_and_reserve_identity_race_exhaustion(
     mode: Literal["sync", "async"],

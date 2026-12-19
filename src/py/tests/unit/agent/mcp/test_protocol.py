@@ -2,7 +2,6 @@
 
 from typing import Any
 
-import anyio
 import msgspec
 import pytest
 
@@ -38,10 +37,10 @@ from vertebra.agent.mcp.protocol import (
     compile_mcp_parameter_headers,
     stateless_request_meta,
 )
+from vertebra.utils.concurrency import EndOfStream
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
-@pytest.mark.anyio
 async def test_mcp_param_value_matches_malformed_json_and_failing_comparison() -> None:
     """_mcp_param_value_matches rejects malformed JSON via DecodeError and fails closed on raising __eq__."""
     with pytest.raises(msgspec.DecodeError):
@@ -89,7 +88,6 @@ async def test_mcp_param_value_matches_malformed_json_and_failing_comparison() -
     await core.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("headers", "payload", "expected_status", "expected_error_code"),
     [
@@ -266,7 +264,6 @@ async def test_mcp_http_param_header_validation(
         assert "result" in decoded
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("version", SUPPORTED_PROTOCOL_VERSIONS)
 async def test_mcp_protocol_version_negotiation_echoes_supported_versions(version: str) -> None:
     """All four supported protocol versions negotiate and echo MCP-Protocol-Version."""
@@ -295,7 +292,6 @@ async def test_mcp_protocol_version_negotiation_echoes_supported_versions(versio
         assert decoded["result"]["_meta"]["io.modelcontextprotocol/protocolVersion"] == version
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("surface", ["header", "meta"])
 async def test_mcp_unsupported_protocol_version_returns_supported_versions_data(surface: str) -> None:
     """Unsupported protocol version returns HTTP 400 and -32022 with supported version lists."""
@@ -320,7 +316,6 @@ async def test_mcp_unsupported_protocol_version_returns_supported_versions_data(
     assert err["data"]["requested"] == "1900-01-01"
 
 
-@pytest.mark.anyio
 async def test_mcp_header_and_meta_version_conflict_returns_header_mismatch() -> None:
     """Disagreeing MCP-Protocol-Version header and _meta version return HTTP 400 and -32020."""
     core = MCPCore()
@@ -343,7 +338,6 @@ async def test_mcp_header_and_meta_version_conflict_returns_header_mismatch() ->
     assert decode_json(resp.body)["error"]["code"] == HEADER_MISMATCH
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("version", [v for v in SUPPORTED_PROTOCOL_VERSIONS if v != "2025-03-26"])
 async def test_mcp_batch_arrays_rejected_outside_2025_03_26(version: str) -> None:
     """JSON-RPC batch arrays return HTTP 400 and -32600 on 2025-06-18, 2025-11-25, and 2026-07-28."""
@@ -360,7 +354,6 @@ async def test_mcp_batch_arrays_rejected_outside_2025_03_26(version: str) -> Non
     assert decode_json(resp.body)["error"]["code"] == INVALID_REQUEST
 
 
-@pytest.mark.anyio
 async def test_mcp_2025_03_26_batch_dispatch_and_delete_session_termination() -> None:
     """2025-03-26 supports batch arrays (rejecting initialize inside batches) and DELETE /mcp terminates sessions."""
     core = MCPCore()
@@ -422,7 +415,7 @@ async def test_mcp_2025_03_26_batch_dispatch_and_delete_session_termination() ->
     assert del_resp.status == 204
     assert await core.session_store.get(sid, "t1:alice") is None
 
-    with pytest.raises(anyio.EndOfStream):
+    with pytest.raises(EndOfStream):
         await recv_stream.receive()
 
     post_del = await core.handle(
@@ -439,7 +432,6 @@ async def test_mcp_2025_03_26_batch_dispatch_and_delete_session_termination() ->
     assert isinstance(SseFrame(data="ok"), SseFrame)
 
 
-@pytest.mark.anyio
 async def test_published_stateless_mcp_envelopes_require_headers_and_per_request_capabilities() -> None:
     """Exercise published wire fields without test helpers supplying any defaults."""
     core = MCPCore(MCPConfig(server_name="official", server_version="1.0"))
@@ -479,7 +471,6 @@ async def test_published_stateless_mcp_envelopes_require_headers_and_per_request
     assert response.status == 400 and decode_json(response.body)["error"]["code"] == INVALID_PARAMS
 
 
-@pytest.mark.anyio
 async def test_stateless_schema_mirrors_nested_typed_argument_headers() -> None:
     """Compare the published sentinel against exactly the announced argument path."""
     core = MCPCore()

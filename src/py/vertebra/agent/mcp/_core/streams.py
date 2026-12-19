@@ -7,8 +7,6 @@ import secrets
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
 
-import anyio
-
 from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext, ProgressReporter, bind_agent_context, reset_agent_context
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPCError, JSONRPCException
@@ -21,6 +19,7 @@ from vertebra.agent.mcp.models import (
     MCPHttpResponse,
     NegotiatedProtocol,
 )
+from vertebra.utils.concurrency import fail_after
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
@@ -220,6 +219,7 @@ class StreamHandlers(CoreBase):
         loop = asyncio.get_running_loop()
         upgrade_future: asyncio.Future[MCPHttpResponse] = loop.create_future()
         stream_id_holder: list[str] = []
+        run_task: asyncio.Task[Any] | None = None
         prior_sender = context.metadata.get("mcp_server_request_sender")
 
         async def _lazy_sse_sender(payload: bytes) -> None:
@@ -239,7 +239,9 @@ class StreamHandlers(CoreBase):
                     broker.close_session(stream_id)
                     raise
                 stream_id_holder.append(stream_id)
-                self._dispatch_runs[stream_id] = run_task
+                active_task = run_task if run_task is not None else asyncio.current_task()
+                if active_task is not None:
+                    self._dispatch_runs[stream_id] = active_task
                 sse_headers: dict[str, str] = {
                     "Content-Type": "text/event-stream",
                     "Cache-Control": "no-cache",
@@ -364,7 +366,7 @@ class StreamHandlers(CoreBase):
                 await maybe_await(sender(encoded))
             else:
                 self.stream_broker.publish(session_id, self._make_sse_frame(rpc_request))
-            with anyio.fail_after(effective_timeout):
+            async with fail_after(effective_timeout):
                 await pending.event.wait()
         except TimeoutError as exc:
             raise JSONRPCException(
@@ -393,7 +395,7 @@ class PendingServerRequest:
     def __init__(self, *, owner_id: str | None, loop: asyncio.AbstractEventLoop | None) -> None:
         self.owner_id = owner_id
         self.loop = loop
-        self.event = anyio.Event()
+        self.event = asyncio.Event()
         self.result: Any = None
         self.error: dict[str, Any] | None = None
 

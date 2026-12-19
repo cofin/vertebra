@@ -10,7 +10,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
-import anyio
 import pytest
 
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
@@ -43,13 +42,13 @@ from vertebra.framework.stores import (
 from vertebra.server.offload import OffloadPlan, StaticMountOffloadSpec
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.serializers import decode_msgpack
 
 if TYPE_CHECKING:
     from tests.unit.conftest import Resp3FakeServer
 
 
-@pytest.mark.anyio
 async def test_key_value_store_redis_invalidation_read_through_and_ttl_renewal(
     resp3_server: "Resp3FakeServer",
 ) -> None:
@@ -94,7 +93,6 @@ def test_base_native_kv_store_rejects_negative_max_l1_entries(
         store_cls(max_l1_entries=bad_limit)
 
 
-@pytest.mark.anyio
 async def test_base_native_kv_store_l1_lru_eviction_and_zero_disable() -> None:
     """BaseKeyValueStore bounds _l1_cache with LRU eviction, promotes hits, and disables L1 at 0."""
     store = BaseKeyValueStore(max_l1_entries=4)
@@ -140,7 +138,6 @@ class _RecordingDriver:
         self.closes += 1
 
 
-@pytest.mark.anyio
 async def test_stores_plugin_injected_store_writes_through_driver_and_closes_once_on_shutdown() -> None:
     """The DI-resolved store writes to its driver, and application shutdown closes that driver once."""
     driver = _RecordingDriver()
@@ -406,7 +403,6 @@ class _MinimalNonAtomicStore:
         return None
 
 
-@pytest.mark.anyio
 async def test_set_if_absent_memory_namespaced_and_driver_stores() -> None:
     """BaseKeyValueStore, MemoryStore, and NamespacedStore enforce atomic set_if_absent with TTL and L1 rules."""
     mem = MemoryStore()
@@ -416,13 +412,13 @@ async def test_set_if_absent_memory_namespaced_and_driver_stores() -> None:
     assert await mem.set_if_absent("claim", b"second", expires_in=timedelta(seconds=5)) is False
     assert await mem.get("claim") == b"first"
 
-    await anyio.sleep(0.06)
+    await asyncio.sleep(0.06)
     assert await mem.set_if_absent("claim", b"third", expires_in=timedelta(seconds=5)) is True
     assert await mem.get("claim") == b"third"
 
     results: list[bool] = []
     ready = 0
-    gate = anyio.Event()
+    gate = asyncio.Event()
 
     async def _contend(payload: bytes) -> None:
         nonlocal ready
@@ -432,7 +428,7 @@ async def test_set_if_absent_memory_namespaced_and_driver_stores() -> None:
         await gate.wait()
         results.append(await mem.set_if_absent("race-key", payload, expires_in=10))
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(_contend, b"a")
         tg.start_soon(_contend, b"b")
     assert sorted(results) == [False, True]
@@ -460,7 +456,6 @@ async def test_set_if_absent_memory_namespaced_and_driver_stores() -> None:
     ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "config_factory",
     [
@@ -478,7 +473,7 @@ async def test_sqlspec_store_set_if_absent_atomic_and_expiry(config_factory: Any
         assert await store.set_if_absent("k1", b"v2", expires_in=timedelta(seconds=30)) is False
         assert await store.get("k1") == b"v1"
 
-        await anyio.sleep(0.06)
+        await asyncio.sleep(0.06)
         assert await store.set_if_absent("k1", b"v3", expires_in=timedelta(seconds=30)) is True
         assert await store.get("k1") == b"v3"
 
@@ -670,7 +665,6 @@ def test_response_cache_config_validation_and_defaults() -> None:
         ResponseCacheConfig(store=" ")
 
 
-@pytest.mark.anyio
 async def test_cached_response_envelope_msgpack_roundtrip_in_memory_store() -> None:
     """_CachedResponseEnvelope encodes compactly through serializers and roundtrips via MemoryStore."""
     store = MemoryStore()
@@ -733,7 +727,6 @@ class _AsyncRecordingStore:
         return int(ttl.total_seconds()) if isinstance(ttl, timedelta) else ttl
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "sync-thread", "async"])
 async def test_response_cache_async_store_protocol_with_sync_threaded_and_async_routes(mode: str) -> None:
     """Custom KeyValueStoreProtocol stores route through the async cache wrapper for all handler kinds."""
@@ -820,7 +813,6 @@ def test_response_cache_async_store_protocol_via_sync_test_client(sync_to_thread
     assert len(custom_store.sets) == 1
 
 
-@pytest.mark.anyio
 async def test_response_cache_preserves_media_type_status_and_empty_204() -> None:
     """Cached responses preserve route content-type, custom status codes, msgpack bodies, and 204 empty payloads."""
     calls = {"text": 0, "msgpack": 0, "empty": 0}
@@ -906,7 +898,6 @@ class _TrackingCloseStore(_AsyncRecordingStore):
         return self.closed
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("share_via_plugin", [True, False], ids=["shared-plugin", "shared-stores-mapping"])
 async def test_shared_store_stays_open_until_last_app_shuts_down(share_via_plugin: bool) -> None:
     """A store shared across two Vertebra apps stays open after app1 shuts down and closes once when app2 stops."""
@@ -960,7 +951,6 @@ async def test_shared_store_stays_open_until_last_app_shuts_down(share_via_plugi
     assert tracking_store.aclose_calls == 1
 
 
-@pytest.mark.anyio
 async def test_single_app_repeated_startup_shutdown_reacquires_and_closes_cleanly() -> None:
     """Repeated startup/shutdown cycles on one app remain balanced and re-acquire stores cleanly."""
     tracking_store = _TrackingCloseStore()
@@ -984,7 +974,6 @@ async def test_single_app_repeated_startup_shutdown_reacquires_and_closes_cleanl
     assert tracking_store.aclose_calls == 2
 
 
-@pytest.mark.anyio
 async def test_stores_plugin_preserves_explicit_app_store_overrides_without_mutating_plugin() -> None:
     """StoresPlugin preserves explicit per-app store overrides without mutating its shared store mapping."""
     shared_store = _TrackingCloseStore()
@@ -1012,7 +1001,6 @@ async def test_stores_plugin_preserves_explicit_app_store_overrides_without_muta
     assert shared_store.aclose_calls == 1
 
 
-@pytest.mark.anyio
 async def test_shared_store_gc_of_unclosed_app_releases_claim_for_remaining_app() -> None:
     """Garbage-collecting an un-shut-down app releases its store claim so the last live app closes it."""
     tracking_store = _TrackingCloseStore()
@@ -1051,7 +1039,6 @@ def test_acquire_and_release_shared_stores_thread_safety_and_alias_dedup() -> No
     assert release_shared_stores(10_000, [shared]) == []
 
 
-@pytest.mark.anyio
 async def test_shared_store_survives_first_shutdown_when_second_app_uses_register_plugin() -> None:
     """Dynamically registering StoresPlugin via app.register acquires shared-store refcounts."""
     tracking_store = _TrackingCloseStore()

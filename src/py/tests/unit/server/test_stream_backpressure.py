@@ -60,7 +60,6 @@ def test_server_options_exposes_stream_queue_depth_option() -> None:
     assert "stream_queue_depth" in option_names
 
 
-@pytest.mark.anyio
 async def test_stream_async_iterable_waits_for_shm_credit_before_pulling_next_item(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -138,7 +137,6 @@ async def test_stream_async_iterable_waits_for_shm_credit_before_pulling_next_it
     assert submitted == [b"chunk-0", b"chunk-1", b"chunk-2", b"chunk-3", b"chunk-4"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("peer_closed", "expect_error_frame"),
     [
@@ -194,7 +192,6 @@ async def test_stream_async_iterable_cancel_closes_generator_and_respects_peer_c
     assert not has_final
 
 
-@pytest.mark.anyio
 async def test_cancelled_middleware_wrapped_stream_closes_async_generator() -> None:
     """Cancelling an in-flight middleware request before stream flush closes its underlying async generator."""
     entered_mw = asyncio.Event()

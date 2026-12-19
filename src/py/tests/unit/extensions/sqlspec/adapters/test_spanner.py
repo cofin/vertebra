@@ -302,7 +302,6 @@ def test_spanner_native_driver_stack_results_and_batch_dml(
         core.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("config_created", [False, True])
 @pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
 async def test_spanner_async_native_driver_stack_results_and_batch_dml(
@@ -456,7 +455,6 @@ class _StalenessAndThreadTrackingSpannerClient(StoreFakeSpannerClient):
         return super().update_ddl(statements)
 
 
-@pytest.mark.anyio
 async def test_spanner_sync_and_async_select_value_routes_through_active_snapshot() -> None:
     """ReadOnly snapshot sessions route select_value through _active_snapshot with the bound StalenessBound."""
     sync_client = _StalenessAndThreadTrackingSpannerClient()
@@ -499,7 +497,6 @@ async def test_spanner_sync_and_async_select_value_routes_through_active_snapsho
         await async_core.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("config_cls", "dialect"),
     [
@@ -578,7 +575,6 @@ async def test_spanner_async_config_native_execution_without_thread_pool(
         await async_core.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("config_cls", [SpannerAsyncConfig, SpangresAsyncConfig])
 @pytest.mark.parametrize("sync_kind", ["sync_driver", "spanner_connection"])
 async def test_spanner_async_rejects_sync_drivers(
@@ -615,7 +611,6 @@ async def test_spanner_async_rejects_sync_drivers(
         sync_core.close()
 
 
-@pytest.mark.anyio
 async def test_sqlspec_spanner_batch_write_rejects_max_commit_delay_ms() -> None:
     """SQLSpec sync and async Spanner drivers reject max_commit_delay_ms on batch_write."""
     sync_backing = ClosableFakeSpannerClient()
@@ -637,7 +632,6 @@ async def test_sqlspec_spanner_batch_write_rejects_max_commit_delay_ms() -> None
         await async_core.close()
 
 
-@pytest.mark.anyio
 async def test_spanner_provide_session_rw_transactions_autocommit_and_snapshot_precedence() -> None:
     """provide_session begins/commits/rolls back RW transactions, defaults transaction=False to autocommit, and prioritizes active_snapshot."""
     fake_client = ClosableFakeSpannerClient()
@@ -698,7 +692,6 @@ async def test_spanner_provide_session_rw_transactions_autocommit_and_snapshot_p
         await async_cfg.close()
 
 
-@pytest.mark.anyio
 async def test_spanner_farmhash_fingerprint_and_cached_core_close() -> None:
     """farmhash_fingerprint64 re-exports farm_fingerprint64, farm_fingerprint_shard delegates to it, and close() cleans cached cores."""
     assert farmhash_fingerprint64 is farm_fingerprint64
@@ -1588,7 +1581,6 @@ class _CountingSpannerConnection:
         return CountingAsyncCursor(sync_cursor) if self._asynchronous else sync_cursor
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("dml_method", ["execute", "execute_dml"])
 async def test_spanner_cached_bound_calls_respect_session(mode: Literal["sync", "async"], dml_method: str) -> None:
@@ -2087,7 +2079,6 @@ def test_spanner_cache_hit_not_registered_without_cursor() -> None:
         asyncio.run(_run())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("entry_mode", ["provide_session_kwarg", "driver_features", "driver_begin"])
 @pytest.mark.parametrize("outcome", ["commit", "rollback"])
 async def test_spanner_async_sqlspec_lazy_begin_lifecycle(

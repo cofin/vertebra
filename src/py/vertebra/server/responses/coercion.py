@@ -1,6 +1,5 @@
 """Convert handler results and apply response hooks before submission."""
 
-import asyncio
 import functools
 import inspect
 from collections.abc import AsyncIterable, Buffer, Callable, Coroutine
@@ -67,6 +66,7 @@ from vertebra.server.responses.streaming import (
 )
 from vertebra.server.routing.direct import serialize_fastpath_special_result
 from vertebra.storage.streaming import StreamingStorageResponse
+from vertebra.utils.concurrency import run_async
 from vertebra.utils.serializers import encode_json_bytes_with_encoders
 
 if TYPE_CHECKING:
@@ -370,7 +370,7 @@ def _coerce_response(
             st_status, st_byte_headers, st_body = stream_match
             str_headers = _to_str_header_pairs(st_byte_headers)
             if isinstance(st_body, AsyncIterable):
-                collected = asyncio.run(_collect_async_stream_bytes(st_body))
+                collected = run_async(_collect_async_stream_bytes(st_body))
             else:
                 collected = _collect_sync_stream_bytes(st_body)
             return Response(

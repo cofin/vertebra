@@ -17,8 +17,6 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Protocol, cast, runtime_checkable
 
-import anyio
-import anyio.to_thread
 import msgspec
 
 from vertebra.agent.core.context import AgentContext
@@ -27,6 +25,7 @@ from vertebra.agent.core.validation import require_positive_int
 from vertebra.agent.mcp.models import MCPIcon, ResourceEntry, coerce_mcp_icons
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.typing import ImproperConfigurationError, VertebraError
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import import_optional
 
 __all__ = [
@@ -414,7 +413,7 @@ class FilesystemSkillSource:
     async def list_skills(self, context: AgentContext | None = None) -> list[Skill]:
         """Asynchronously scan configured directories and return discovered skills."""
         del context
-        return await anyio.to_thread.run_sync(self.load_skills)
+        return await run_sync(self.load_skills)
 
     async def get_skill(self, context: AgentContext | None, name: str) -> Skill | None:
         """Asynchronously retrieve the first filesystem skill matching ``name``."""
@@ -430,7 +429,7 @@ class FilesystemSkillSource:
             return file.content_bytes
         if file.real_path is not None:
             path = Path(file.real_path).absolute()
-            return await anyio.to_thread.run_sync(_read_local_file, path, file.size_bytes)
+            return await run_sync(_read_local_file, path, file.size_bytes)
         raise FileNotFoundError(f"No storage found for file '{file.path}'")
 
     def _load_directory(self, skill_dir: Path, root: Path) -> Skill | None:
@@ -803,7 +802,7 @@ class SkillCatalog:
             content = descriptor.content_bytes
         elif descriptor.real_path is not None:
             path = Path(descriptor.real_path).absolute()
-            content = await anyio.to_thread.run_sync(_read_local_file, path, descriptor.size_bytes)
+            content = await run_sync(_read_local_file, path, descriptor.size_bytes)
         else:
             raise FileNotFoundError(f"No storage found for file '{descriptor.path}'")
         return self._verify_and_record(uri, descriptor, content)
@@ -824,7 +823,7 @@ class SkillCatalog:
             content = await source.read_file(context, skill, descriptor)
         elif descriptor.real_path is not None:
             path = Path(descriptor.real_path).absolute()
-            content = await anyio.to_thread.run_sync(_read_local_file, path, descriptor.size_bytes)
+            content = await run_sync(_read_local_file, path, descriptor.size_bytes)
         else:
             raise FileNotFoundError(f"No storage found for file '{descriptor.path}'")
         return self._verify_and_record(uri, descriptor, content)

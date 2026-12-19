@@ -29,8 +29,6 @@ from vertebra.utils.serializers import encode_msgpack_bytes
 ORIGIN = "tauri://localhost"
 ROOM_TOPIC = "\x00rt:/live:doc"
 
-pytestmark = pytest.mark.anyio
-
 
 class Document(LiveState):
     """A room with one typed field."""

@@ -1,11 +1,11 @@
 """Unit tests for native storage AgentArtifactService over AsyncObjectStore."""
 
+import asyncio
 import hashlib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
 
-import anyio
 import pytest
 
 from vertebra.agent.artifacts import (
@@ -28,6 +28,7 @@ from vertebra.storage import (
     StorageConfig,
 )
 from vertebra.typing import IntegrityError
+from vertebra.utils.concurrency import TaskGroup
 
 
 class _DelegatingSchemeStore:
@@ -111,7 +112,7 @@ class _BarrierStore:
         self.options = inner.options
         self._parties = parties
         self._arrived = 0
-        self._gate = anyio.Event()
+        self._gate = asyncio.Event()
         self._tripped = False
 
     async def put(self, path: str, data: Any, **kwargs: Any) -> Any:
@@ -168,7 +169,6 @@ class _BarrierStore:
         ("valid.txt", "   "),
     ],
 )
-@pytest.mark.anyio
 async def test_artifact_key_validation_rejects_traversal(key: str, session_id: str | None) -> None:
     """Invalid keys, path traversal segments, and missing session IDs raise ValueError."""
     service = AgentArtifactService.from_target("memory://")
@@ -204,7 +204,6 @@ def test_prefix_validation_rejects_traversal_and_separators(bad_prefix: str) -> 
 
 
 @pytest.mark.parametrize("backend_kind", ["memory", "file"])
-@pytest.mark.anyio
 async def test_save_load_versions_and_metadata_roundtrip(backend_kind: str, tmp_path: Path) -> None:
     """Saving and loading round-trips versions, content_type, metadata, and SHA-256 across backends."""
     target: StorageConfig = (
@@ -287,7 +286,6 @@ async def test_save_load_versions_and_metadata_roundtrip(backend_kind: str, tmp_
             )
 
 
-@pytest.mark.anyio
 async def test_namespace_isolation_and_user_prefix_sharing() -> None:
     """Owners, apps, and sessions stay isolated while user: artifacts share across sessions."""
     async with AgentArtifactService.from_target("memory://", prefix="") as service:
@@ -391,7 +389,6 @@ async def test_namespace_isolation_and_user_prefix_sharing() -> None:
         assert keys_user_only == ["user:profile.json"]
 
 
-@pytest.mark.anyio
 async def test_delete_artifact_single_version_and_prefix_safety() -> None:
     """Deleting versions keeps siblings, child keys, and monotonic reservation watermarks intact."""
     async with AgentArtifactService.from_target("memory://") as service:
@@ -456,7 +453,6 @@ async def test_delete_artifact_single_version_and_prefix_safety() -> None:
         assert recreated.version == 2
 
 
-@pytest.mark.anyio
 async def test_signed_url_delegates_to_presign_get_and_verifies() -> None:
     """get_signed_url delegates to AsyncObjectStore.presign_get and fails closed when absent."""
     store = AsyncObjectStore(
@@ -531,7 +527,6 @@ async def test_signed_url_delegates_to_presign_get_and_verifies() -> None:
         ),
     ],
 )
-@pytest.mark.anyio
 async def test_authenticated_url_scheme_formatting(
     scheme_case: str,
     public_base_url: str | None,
@@ -588,7 +583,6 @@ async def test_authenticated_url_scheme_formatting(
         await backing.aclose()
 
 
-@pytest.mark.anyio
 async def test_concurrent_save_barrier_assigns_distinct_versions() -> None:
     """Concurrent save_artifact calls racing at a barrier allocate distinct monotonic versions."""
     backing = AsyncObjectStore("memory://")
@@ -599,7 +593,7 @@ async def test_concurrent_save_barrier_assigns_distinct_versions() -> None:
         results.append(await service.save_artifact("race.txt", payload, app_name="app", owner="alice", session_id="s1"))
 
     async with AgentArtifactService(cast("AsyncObjectStore", store), owns_store=True) as service:
-        async with anyio.create_task_group() as tg:
+        async with TaskGroup() as tg:
             tg.start_soon(_write, b"writer-a")
             tg.start_soon(_write, b"writer-b")
 
@@ -627,7 +621,6 @@ async def test_concurrent_save_barrier_assigns_distinct_versions() -> None:
         assert loaded_b.metadata.sha256 == hashlib.sha256(loaded_b.data).hexdigest()
 
 
-@pytest.mark.anyio
 async def test_failed_metadata_publication_ignores_incomplete_version_and_cleans_payload() -> None:
     """Failures before metadata publication clean up the attempt's payload and leave versions invisible."""
     backing = AsyncObjectStore(
@@ -676,7 +669,6 @@ async def test_failed_metadata_publication_ignores_incomplete_version_and_cleans
         await healthy_service.aclose()
 
 
-@pytest.mark.anyio
 async def test_from_target_preserves_timeout_and_closes_only_owned_store() -> None:
     """from_target preserves timeout options and aclose closes only stores owned by the service."""
     external_store = AsyncObjectStore("memory://")
@@ -701,7 +693,6 @@ async def test_from_target_preserves_timeout_and_closes_only_owned_store() -> No
         await owned_service.store.exists("artifacts/any")
 
 
-@pytest.mark.anyio
 async def test_artifact_percent_encoded_urls_and_reserved_names(tmp_path: Path) -> None:
     """Percent-encoded scopes are re-encoded for HTTP/cloud URLs, kept raw for file://, and reserved names rejected."""
     backing = AsyncObjectStore("memory://")

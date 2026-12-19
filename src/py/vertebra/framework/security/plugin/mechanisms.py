@@ -5,7 +5,6 @@ import logging
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Final
 
-import anyio
 import msgspec
 
 from vertebra._vertebra import Request
@@ -33,6 +32,7 @@ from vertebra.framework.security.surface import (
     _matches_excluded_path,
 )
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:
@@ -203,7 +203,7 @@ async def run_mechanism_async(
         iap_entry = next((entry for entry in plugin._iap_sources if entry[0] == mech.name), None)
         if iap_entry is None or iap_entry[1] not in headers:
             return NoCredentials()
-        return await anyio.to_thread.run_sync(authenticate_iap_by_name, plugin, mech.name, headers, excluded, raw_path)
+        return await run_sync(authenticate_iap_by_name, plugin, mech.name, headers, excluded, raw_path)
     try:
         raw = mech.authenticate(request)
         if inspect.isawaitable(raw):
@@ -650,7 +650,7 @@ async def resolve_principal_async(
     subject) falls through to the next configured mechanism or Bearer verification.
     """
     if plugin._iap_sources and any(header_name in headers for _name, header_name, _src in plugin._iap_sources):
-        iap_principal = await anyio.to_thread.run_sync(resolve_iap_principal, plugin, headers, excluded, raw_path)
+        iap_principal = await run_sync(resolve_iap_principal, plugin, headers, excluded, raw_path)
         if iap_principal is not None:
             return iap_principal
 

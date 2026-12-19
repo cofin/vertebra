@@ -4,7 +4,6 @@ import shutil
 from pathlib import Path
 from typing import Any, Literal
 
-import anyio
 import click
 import msgspec
 from rich.table import Table
@@ -18,6 +17,7 @@ from vertebra.cli.ai import find_mcp_target, verify_bot_adapters
 from vertebra.cli.errors import EXIT_USER_ERROR
 from vertebra.cli.plugin_registry import app_options, resolve_command_env
 from vertebra.cli.theme import console
+from vertebra.utils.concurrency import run_async
 from vertebra.utils.config_tools import read_pyproject_section
 from vertebra.utils.serializers import format_json
 
@@ -426,7 +426,7 @@ def _collect_app_readiness_issues(app: Any) -> list[DoctorIssue]:
                 )
             )
         else:
-            statuses = anyio.run(_verify_bots_dry_run, services.bots, services.bot_router)
+            statuses = run_async(_verify_bots_dry_run(services.bots, services.bot_router))
             issues.extend(
                 DoctorIssue(
                     check=f"bots:{status.platform}",

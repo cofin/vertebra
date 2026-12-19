@@ -53,7 +53,6 @@ async def _close_store(mode: Literal["sync", "async"], store: Any) -> None:
         await store.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("target", ["memory", "file"])
 async def test_duckdb_queue_store_core_lifecycle(
@@ -190,7 +189,6 @@ async def test_duckdb_queue_store_core_lifecycle(
         await _close_store(mode, store)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("target", ["memory", "file"])
 async def test_duckdb_queue_store_cancel_renew_lease_and_identity(
@@ -308,7 +306,6 @@ async def test_duckdb_queue_store_cancel_renew_lease_and_identity(
         await _close_store(mode, store)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_queue_store_claim_conflict_retry_reserve_race_and_cancel_task(
     mode: Literal["sync", "async"],

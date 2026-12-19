@@ -32,7 +32,6 @@ from vertebra.agent.mcp.tasks import CacheMCPTaskStore
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
-@pytest.mark.anyio
 async def test_mcp_stateful_http_elicitation_and_input_required_post_sse() -> None:
     """Verify stateful 2025-11-25 HTTP POST upgrades to SSE for elicitation/create and accepts 202 client replies."""
     executed: list[str] = []
@@ -243,7 +242,6 @@ async def test_mcp_stateful_http_elicitation_and_input_required_post_sse() -> No
     await core.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("enable_get_sse", "headers", "expected_status"),
     [
@@ -283,7 +281,6 @@ async def test_mcp_get_sse_negotiation_matrix(
     assert resp.stream is None
 
 
-@pytest.mark.anyio
 async def test_mcp_get_sse_session_replay_keepalive_and_owner_limit() -> None:
     """Session GET /mcp streams events, replays after Last-Event-ID, emits keepalives, and bounds owner streams."""
     alice = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
@@ -356,7 +353,6 @@ def _replayed_methods(core: MCPCore, stream_id: str) -> list[str]:
     return [decode_json(frame.data).get("method") for frame in core.stream_broker.replay_after(stream_id, "")]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("cache_tasks", [False, True], ids=["memory-tasks", "cache-tasks"])
 async def test_list_changed_reaches_session_streams_only(cache_tasks: bool) -> None:
     """List-changed frames go to MCP session streams, never to other streams on the shared broker."""
@@ -382,7 +378,6 @@ def _tool_fn_named(name: str) -> Callable[..., Any]:
     return run
 
 
-@pytest.mark.anyio
 async def test_log_visits_open_streams_only_and_honors_levels(monkeypatch: pytest.MonkeyPatch) -> None:
     """``log`` reads levels for open streams only, skips quieter sessions, and serves anonymous streams."""
     core = MCPCore()
@@ -423,7 +418,6 @@ def test_event_ids_differ_between_core_instances() -> None:
     assert first.rsplit("-", 1)[0] != second.rsplit("-", 1)[0]
 
 
-@pytest.mark.anyio
 async def test_task_status_frame_carries_payload_bytes_framed_once() -> None:
     """A task status notification frames the encoded JSON payload without a text round trip."""
     core = MCPCore()

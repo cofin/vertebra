@@ -1,10 +1,10 @@
 """Native Google Chat bot adapter with JWKS Bearer verification, Card v2 HITL, and ADC replies."""
 
+import asyncio
 import re
 from collections.abc import Mapping
 from typing import Any, Final, Literal
 
-import anyio
 import msgspec
 
 from vertebra.agent.bots._http import header_value, json_webhook_response
@@ -352,7 +352,7 @@ class GoogleChatBotAdapter:
             return dict(decoded)
         return {"data": decoded}
 
-    async def run_dev_loop(self, router: BotRouter, *, stop_event: anyio.Event | None = None) -> None:
+    async def run_dev_loop(self, router: BotRouter, *, stop_event: asyncio.Event | None = None) -> None:
         """Raise ``NotImplementedError`` because Google Chat only supports HTTP webhooks."""
         _ = (router, stop_event)
         raise NotImplementedError(

@@ -440,7 +440,6 @@ def test_proxy_headers_trusted_vs_untrusted_and_hop_walk() -> None:
         assert malformed_body["host"] == "edge.example.com"
 
 
-@pytest.mark.anyio
 async def test_async_test_client_peer_override() -> None:
     """Verify AsyncTestClient propagates default and per-request client peer tuples into Request.client."""
 
@@ -798,7 +797,6 @@ def test_offload_plan_json_matches_rust_schema_and_avoids_double_execution(
     assert len(sink_records) == 1
 
 
-@pytest.mark.anyio
 async def test_worker_middleware_pipeline_and_dispatch_batch() -> None:
     """Verify Worker middleware pipeline and dispatch_batch run app and route middleware uniformly."""
 

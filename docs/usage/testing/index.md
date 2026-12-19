@@ -58,12 +58,13 @@ dependencies.
 
 ## Asynchronous Testing with AsyncTestClient
 
-Use `AsyncTestClient` (or `create_async_test_client`) inside `pytest` async
-tests with `anyio` so handlers, async DI providers, and lifespan hooks execute
-directly on your test event loop:
+Use `AsyncTestClient` (or `create_async_test_client`) inside `asyncio` tests
+so handlers, async DI providers, and lifespan hooks execute directly on your
+test event loop (in external `pytest` suites, run `async def` tests with an
+async runner such as `pytest-asyncio`, `unittest.IsolatedAsyncioTestCase`, or
+`vertebra.utils.concurrency.run_async`):
 
 ```python
-import pytest
 from vertebra import Vertebra, get
 from vertebra.testing import AsyncTestClient
 
@@ -73,7 +74,6 @@ async def get_item(item_id: int) -> dict[str, int]:
     return {"item_id": item_id}
 
 
-@pytest.mark.anyio
 async def test_async_client() -> None:
     app = Vertebra(route_handlers=[get_item])
     async with AsyncTestClient(app) as client:

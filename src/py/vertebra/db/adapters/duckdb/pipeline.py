@@ -4,7 +4,7 @@ import itertools
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self
 
-from anyio import CancelScope
+from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.duckdb.driver import AsyncDuckDBDriver, SyncDuckDBDriver
@@ -140,14 +140,13 @@ class AsyncDuckDBPipeline(_DuckDBPipelineBase["AsyncDuckDBDriver"]):
         """Flush remaining operations and commit on clean exit, or roll back under a shielded scope on error."""
         if exc_type is not None or self._failed:
             self._ops.clear()
-            with CancelScope(shield=True):
-                if self._savepoint is not None:
-                    sp_name = self._savepoint
-                    self._savepoint = None
-                    await self._driver.rollback_to_savepoint(sp_name)
-                elif self._opened_transaction:
-                    self._opened_transaction = False
-                    await self._driver.rollback()
+            if self._savepoint is not None:
+                sp_name = self._savepoint
+                self._savepoint = None
+                await shield_cleanup(self._driver.rollback_to_savepoint(sp_name))
+            elif self._opened_transaction:
+                self._opened_transaction = False
+                await shield_cleanup(self._driver.rollback())
             return
 
         try:
@@ -155,14 +154,13 @@ class AsyncDuckDBPipeline(_DuckDBPipelineBase["AsyncDuckDBDriver"]):
                 await self.results()
         except BaseException:
             self._ops.clear()
-            with CancelScope(shield=True):
-                if self._savepoint is not None:
-                    sp_name = self._savepoint
-                    self._savepoint = None
-                    await self._driver.rollback_to_savepoint(sp_name)
-                elif self._opened_transaction:
-                    self._opened_transaction = False
-                    await self._driver.rollback()
+            if self._savepoint is not None:
+                sp_name = self._savepoint
+                self._savepoint = None
+                await shield_cleanup(self._driver.rollback_to_savepoint(sp_name))
+            elif self._opened_transaction:
+                self._opened_transaction = False
+                await shield_cleanup(self._driver.rollback())
             raise
 
         if self._savepoint is not None:

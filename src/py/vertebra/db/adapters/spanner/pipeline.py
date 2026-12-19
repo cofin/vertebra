@@ -3,7 +3,7 @@
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self
 
-from anyio import CancelScope
+from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.spanner.driver import AsyncSpannerDriver, SyncSpannerDriver
@@ -159,8 +159,7 @@ class AsyncSpannerPipeline(_SpannerPipelineBase["AsyncSpannerDriver"]):
             self._ops.clear()
             if self._opened_transaction:
                 self._opened_transaction = False
-                with CancelScope(shield=True):
-                    await self._driver.rollback()
+                await shield_cleanup(self._driver.rollback())
             return
 
         try:
@@ -170,8 +169,7 @@ class AsyncSpannerPipeline(_SpannerPipelineBase["AsyncSpannerDriver"]):
             self._ops.clear()
             if self._opened_transaction:
                 self._opened_transaction = False
-                with CancelScope(shield=True):
-                    await self._driver.rollback()
+                await shield_cleanup(self._driver.rollback())
             raise
 
         if self._opened_transaction:
@@ -209,8 +207,7 @@ class AsyncSpannerPipeline(_SpannerPipelineBase["AsyncSpannerDriver"]):
             self._failed = True
             if self._opened_transaction:
                 self._opened_transaction = False
-                with CancelScope(shield=True):
-                    await self._driver.rollback()
+                await shield_cleanup(self._driver.rollback())
             raise
         return out
 

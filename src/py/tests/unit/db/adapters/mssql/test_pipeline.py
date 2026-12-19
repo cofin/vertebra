@@ -84,7 +84,6 @@ def test_sync_mssql_pipeline_commit_rollback_and_savepoint_nesting() -> None:
         server.close()
 
 
-@pytest.mark.anyio
 async def test_async_mssql_pipeline_commit_rollback_and_savepoint_nesting() -> None:
     """Verify `AsyncMSSQLPipeline` delayed commit, rollback on error/unflushed queue, and nested savepoints."""
     server = _LoopbackTdsServer()
@@ -190,7 +189,6 @@ def _assert_mssql_pipeline_wire_contract(server: _LoopbackTdsServer, scenario: P
         assert server.received_tx_requests == [5, 7]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("scenario", PIPELINE_EXIT_SCENARIOS)
 async def test_mssql_pipeline_exit_contract(

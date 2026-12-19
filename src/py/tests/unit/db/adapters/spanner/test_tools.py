@@ -201,7 +201,6 @@ class _AsyncSpannerToolClient:
         self.client.close()
 
 
-@pytest.mark.anyio
 async def test_governed_mcp_and_a2a_gcp_database_tools() -> None:
     """Verify governed BigQuery and Spanner MCP tools, cost ceilings, and ConfirmationGate enforcement."""
     gate = AsyncConfirmationGate()
@@ -392,14 +391,12 @@ def test_provider_rejects_non_trailing_semicolons(
         provider_cls().confirmation_reason(op_name, {"sql": sql})
 
 
-@pytest.mark.anyio
 async def test_spanner_query_rejects_multiple_statements(gcp_database_tools: dict[str, Any]) -> None:
     """spanner_query rejects a SELECT followed by a second statement."""
     with pytest.raises(PermissionDeniedError, match="Multi-statement SQL is not allowed"):
         await gcp_database_tools["spanner_query"].invoke({"sql": "SELECT 1; DELETE FROM orders WHERE id = 1"})
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "sql",
     ["GRANT SELECT ON TABLE orders TO ROLE analyst", "CALL cancel_query('12345')"],
@@ -413,7 +410,6 @@ async def test_spanner_query_requires_confirmation_for_privilege_and_procedure_c
         await gcp_database_tools["spanner_query"].invoke({"sql": sql})
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("engine", ["bigquery", "spanner"])
 @pytest.mark.parametrize("target_kind", ["alias", "config"])
 async def test_agent_tools_resolve_registry_at_invocation(
@@ -477,7 +473,6 @@ async def test_agent_tools_resolve_registry_at_invocation(
     assert resolutions == ["analytics" if target_kind == "alias" else config]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_agent_tools_dispatch_and_snapshot_scope(asynchronous: bool) -> None:
     """Sync calls leave the event loop and Spanner schema reads stay in bounded snapshots."""
@@ -519,7 +514,6 @@ async def test_agent_tools_dispatch_and_snapshot_scope(asynchronous: bool) -> No
     assert all((request[2] == threading.get_ident()) is asynchronous for request in bq_client.requests)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_spanner_schema_inspect_spangres_dialect_uses_positional_binds(asynchronous: bool) -> None:
     """Spanner schema inspection under dialect='spangres' filters table_schema='public' and binds $1."""
@@ -557,7 +551,6 @@ async def test_spanner_schema_inspect_spangres_dialect_uses_positional_binds(asy
     assert all_cols_q[1] is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_spanner_tools_confirm_ddl_and_dml(asynchronous: bool) -> None:
     """Confirmed Spanner operations change the wire-port database through the real adapter."""
@@ -593,7 +586,6 @@ async def test_spanner_tools_confirm_ddl_and_dml(asynchronous: bool) -> None:
     assert result["rows"] == [{"id": 1, "status": "PAID"}]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("engine", ["bigquery", "spanner"])
 async def test_provider_approved_read_cte_retains_native_query_routing(

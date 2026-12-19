@@ -29,7 +29,6 @@ from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, SyncDuckDBDriver
 from vertebra.utils.serializers import decode_json, decode_msgpack
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_driver_wire_and_structs(mode: Literal["sync", "async"]) -> None:
     """Each driver operation makes one native call and retains named or positional parameters."""
@@ -440,7 +439,6 @@ def test_duckdb_native_cursor_failed_statement_clears_result(
         assert cursor.execute("SELECT 3").fetchall() == [(3,)]
 
 
-@pytest.mark.anyio
 async def test_duckdb_async_native_cursor_fresh_attributes() -> None:
     """A fresh async cursor reports no result set and the PEP 249 defaults."""
     async with AsyncDuckDBClient(":memory:") as client:
@@ -453,7 +451,6 @@ async def test_duckdb_async_native_cursor_fresh_attributes() -> None:
         assert cursor.arraysize == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("sql", "expected_names", "expected_rowcount", "expected_rows"),
     [
@@ -487,7 +484,6 @@ async def test_duckdb_async_native_cursor_statement_outcomes(
         assert client.in_transaction is False
 
 
-@pytest.mark.anyio
 async def test_duckdb_async_native_cursor_fetch_walk() -> None:
     """`fetchone`, `fetchmany`, and `fetchall` consume the buffered rows in order."""
     async with AsyncDuckDBClient(":memory:") as client:
@@ -500,7 +496,6 @@ async def test_duckdb_async_native_cursor_fetch_walk() -> None:
         assert await cursor.fetchmany() == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("param_sets", "expected_rowcount", "expected_ids"),
     [
@@ -527,7 +522,6 @@ async def test_duckdb_async_native_cursor_executemany_counts_rows(
         assert await (await client.cursor().execute("SELECT id FROM anc_many ORDER BY id")).fetchall() == expected_ids
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("setup_sql", "action", "expected_message"),
     [
@@ -560,7 +554,6 @@ async def test_duckdb_async_native_cursor_state_errors_raise_at_call(
         assert cursor.arraysize == 1
 
 
-@pytest.mark.anyio
 async def test_duckdb_async_native_cursor_fetchmany_zero_returns_no_rows() -> None:
     """`fetchmany(0)` resolves to an empty list and leaves the buffered rows in place."""
     async with AsyncDuckDBClient(":memory:") as client:
@@ -570,7 +563,6 @@ async def test_duckdb_async_native_cursor_fetchmany_zero_returns_no_rows() -> No
         assert await cursor.fetchall() == [(1,)]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "action",
     ["execute", "executemany", "fetchone", "fetchmany", "fetchall"],
@@ -597,7 +589,6 @@ async def test_duckdb_async_native_cursor_closed_cursor_raises_interface_error(a
         assert await other.fetchall() == [(2,)]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("raise_exc", [False, True])
 async def test_duckdb_async_native_cursor_context_manager(raise_exc: bool) -> None:
     """`AsyncDuckDBCursor` supports `async with`, closes on exit, and re-raises exceptions."""
@@ -622,7 +613,6 @@ async def test_duckdb_async_native_cursor_context_manager(raise_exc: bool) -> No
         assert await cursor.__aexit__(None, None, None) is False
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("method", "sql", "params", "expected_error", "expected_sqlstate"),
     [
@@ -661,7 +651,6 @@ async def test_duckdb_async_native_cursor_failed_statement_clears_result(
         assert await cursor.fetchall() == [(3,)]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("method", "params"),
     [("execute", object()), ("executemany", 7)],
@@ -686,7 +675,6 @@ async def test_duckdb_async_native_cursor_bad_parameters_raise_at_call_and_clear
         assert await cursor.fetchall() == [(4,)]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("second", ["execute", "executemany"])
 async def test_duckdb_async_native_cursor_rejects_statement_while_one_is_in_flight(second: str) -> None:
     """A second statement call before the first is awaited raises `InterfaceError`; the first completes."""
@@ -704,7 +692,6 @@ async def test_duckdb_async_native_cursor_rejects_statement_while_one_is_in_flig
         assert await cursor.fetchall() == [(9,)]
 
 
-@pytest.mark.anyio
 async def test_duckdb_async_native_cursor_lazy_begin_opens_and_reopens_transactions() -> None:
     """A lazy-begin async cursor opens a transaction before a statement whenever none is active."""
     async with AsyncDuckDBClient(":memory:") as client:
@@ -733,7 +720,6 @@ async def test_duckdb_async_native_cursor_lazy_begin_opens_and_reopens_transacti
         assert await (await client.cursor().execute("SELECT id FROM anc_lazy")).fetchall() == [(2,)]
 
 
-@pytest.mark.anyio
 async def test_duckdb_async_native_cursor_default_cursor_autocommits() -> None:
     """A default async cursor opens no transaction, so its insert survives a later rollback."""
     async with AsyncDuckDBClient(":memory:") as client:
@@ -929,7 +915,6 @@ def test_duckdb_sync_single_call_closed_client_matches_cursor() -> None:
             call()
 
 
-@pytest.mark.anyio
 async def test_duckdb_async_single_call_results_match_sync() -> None:
     """All four async single-call methods return the same values as the sync client across reads, DDL, DML, and RETURNING."""
     with SyncDuckDBClient(":memory:") as sync_client:
@@ -981,7 +966,6 @@ async def test_duckdb_async_single_call_results_match_sync() -> None:
             assert async_client.in_transaction is False
 
 
-@pytest.mark.anyio
 async def test_duckdb_async_single_call_one_awaitable() -> None:
     """A single `fetch_rows` call returns one awaitable resolving directly to `(rows, names)`."""
     async with AsyncDuckDBClient(":memory:") as client:
@@ -989,7 +973,6 @@ async def test_duckdb_async_single_call_one_awaitable() -> None:
         assert await aw == ([(1,)], ("a",))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "method",
     ["fetch_rows", "fetch_dicts", "fetch_point_dict", "fetch_point_row", "fetch_value", "execute_dml"],
@@ -1001,7 +984,6 @@ async def test_duckdb_async_single_call_bind_error_raises_at_call(method: str) -
             getattr(client, method)("SELECT ?", 5)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "method",
     ["fetch_rows", "fetch_dicts", "fetch_point_dict", "fetch_point_row", "fetch_value", "execute_dml"],
@@ -1019,7 +1001,6 @@ async def test_duckdb_async_single_call_engine_error_raises_on_await(method: str
         assert single_exc.value.sqlstate == cursor_exc.value.sqlstate
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "sql",
     ["SELECT 1 WHERE false", "CREATE TABLE asc_nf (id INTEGER)"],
@@ -1033,7 +1014,6 @@ async def test_duckdb_async_single_call_fetch_value_not_found_raises_on_await(sq
             await aw
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("method", "args", "expected"),
     [
@@ -1066,7 +1046,6 @@ async def test_duckdb_async_cursor_ready_fetch_does_not_iterate_loop(
         assert ran == [1]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("method", "args", "expected"),
     [
@@ -1097,7 +1076,6 @@ async def test_duckdb_async_cursor_ready_awaitable_type_and_reawait(
         assert second is first
 
 
-@pytest.mark.anyio
 async def test_duckdb_clients_and_cursors_support_weakref() -> None:
     """Sync and async DuckDB native clients and cursors support `weakref.ref` and `WeakSet`."""
     refs: weakref.WeakSet[Any] = weakref.WeakSet()
@@ -1138,7 +1116,6 @@ def test_arrow_cursor_unified_close_and_release_clears_references() -> None:
     assert cursor._shm_cursor is None
 
 
-@pytest.mark.anyio
 async def test_duckdb_async_cursor_cancelled_execute_clears_result() -> None:
     """Cancelling a cursor statement clears the last result and permits immediate reuse."""
     async with AsyncDuckDBClient(":memory:", max_connections=1) as client:
@@ -1154,7 +1131,6 @@ async def test_duckdb_async_cursor_cancelled_execute_clears_result() -> None:
         assert await cursor.fetchall() == [(7,)]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("sql", "expected", "expected_type", "expected_tz"),
@@ -1269,7 +1245,6 @@ async def test_duckdb_native_timestamp_units_and_uuid_decoding(
         await settle(mode, client.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_native_null_timestamp_and_uuid_decode_to_none(mode: Literal["sync", "async"]) -> None:
     """NULL values in TIMESTAMP, TIMESTAMPTZ, and UUID columns decode to `None`."""
@@ -1291,7 +1266,6 @@ async def test_duckdb_native_null_timestamp_and_uuid_decode_to_none(mode: Litera
         await settle(mode, client.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_point_select_hit_miss_nulls_and_params(mode: Literal["sync", "async"], tmp_path: Any) -> None:
     """Point-select methods handle hits, 0-row misses, NULLs, bound parameters, NUL bytes, and read-only checks."""

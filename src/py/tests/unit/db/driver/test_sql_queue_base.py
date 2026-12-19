@@ -205,7 +205,6 @@ INSERT INTO locks VALUES ('cron','worker');
 """
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("style", ["qmark", "at", "colon"])
 async def test_shared_queue_operations(
@@ -338,7 +337,6 @@ def test_base_sql_store_without_metadata_column(monkeypatch: pytest.MonkeyPatch)
         assert plain.metadata == {}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("supports_returning", [False, True])
 @pytest.mark.parametrize("style", ["qmark", "at", "colon"])

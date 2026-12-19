@@ -12,8 +12,6 @@ from vertebra.agent.core.sse import SseFrame
 from vertebra.agent.core.sse_hub import HubStreamBroker, _encode_entry, _LogEntry
 from vertebra.cache import AsyncCacheStore
 
-pytestmark = pytest.mark.anyio
-
 
 @pytest.fixture(
     params=[

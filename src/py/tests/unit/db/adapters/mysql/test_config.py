@@ -112,7 +112,6 @@ def test_mysql_cloudsql_and_iam_connect_kwargs_wiring() -> None:
     assert async_drv.dialer is async_dialer
 
 
-@pytest.mark.anyio
 async def test_mysql_parse_dsn_params_async_avoids_sync_iam_resolution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -265,7 +264,6 @@ def test_mysql_config_token_provider_redaction_and_ssl_defaults() -> None:
     assert cfg.pool_key() != MySQLConfig(dsn=cfg.dsn, token_provider=other_provider).pool_key()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("explicit_scope", "expected_scope"),
     [

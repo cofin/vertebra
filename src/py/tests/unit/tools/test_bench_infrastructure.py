@@ -343,7 +343,6 @@ def test_ci_rust_test_jobs_provision_embedded_pyo3_python_dependencies(workflow:
     )
     run_cmd = str(step["run"])
     assert '"msgspec>=0.23.0"' in run_cmd
-    assert '"anyio>=4.0"' in run_cmd
     assert '"pydantic>=2.9.0"' in run_cmd
     assert '"attrs>=24.0.0"' in run_cmd
     assert '"sqlalchemy>=2.1.0"' in run_cmd

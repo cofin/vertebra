@@ -13,6 +13,7 @@ from vertebra.framework.queues import (
     TaskDef,
 )
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY
+from vertebra.utils.concurrency import run_async
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -168,6 +169,6 @@ class QueueBackend:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(coro)
+            return run_async(coro)
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(asyncio.run, coro).result()
+            return pool.submit(run_async, coro).result()

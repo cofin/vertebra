@@ -502,7 +502,6 @@ def test_before_send_mutation_chaining_and_request_id_preservation(caplog: pytes
     assert caplog.records[0].exc_info[0] is ValueError
 
 
-@pytest.mark.anyio
 async def test_handle_exception_async_and_apply_before_send_async(caplog: pytest.LogCaptureFixture) -> None:
     """Async exception handlers, after_exception hooks, and before_send hooks execute cleanly in order."""
     logger = logging.getLogger(f"{_TEST_LOGGER_NAME}.async_pipeline")
@@ -585,7 +584,6 @@ def test_secondary_failure_inside_exception_handler_sync(
     assert caplog.records[0].exc_info[0] is ZeroDivisionError
 
 
-@pytest.mark.anyio
 async def test_secondary_failure_inside_exception_handler_async(caplog: pytest.LogCaptureFixture) -> None:
     """Secondary failure inside an async exception handler logs exc_info once and still runs after_exception."""
     logger = logging.getLogger(f"{_TEST_LOGGER_NAME}.secondary.async")
@@ -631,7 +629,6 @@ def test_handle_exception_sync_runs_coroutine_without_event_loop() -> None:
     assert resp.request_id == 14
 
 
-@pytest.mark.anyio
 async def test_handle_exception_sync_closes_coroutine_when_loop_running(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -692,7 +689,6 @@ def test_worker_error_handler_receives_request_then_exception_and_classifies_as_
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-@pytest.mark.anyio
 async def test_type_error_inside_worker_error_handler_is_reported_without_a_second_call(
     use_async: bool,
     caplog: pytest.LogCaptureFixture,
@@ -790,7 +786,6 @@ def test_collapse_exception_group_unwraps_single_and_preserves_multi() -> None:
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-@pytest.mark.anyio
 async def test_after_exception_deduplicates_same_instance_across_layers(use_async: bool) -> None:
     """after_exception fires once per exception instance even across re-raises and single-exception groups."""
     req = _make_request(path="/dedup", request_id=99)
@@ -819,7 +814,6 @@ async def test_after_exception_deduplicates_same_instance_across_layers(use_asyn
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-@pytest.mark.anyio
 async def test_single_base_exception_group_reraises_non_exception(use_async: bool) -> None:
     """Unwrapping a single-leaf BaseExceptionGroup containing a non-Exception BaseException re-raises it."""
 
@@ -835,7 +829,6 @@ async def test_single_base_exception_group_reraises_non_exception(use_async: boo
             handle_exception_sync(fatal, req, ExceptionDispatchContext())
 
 
-@pytest.mark.anyio
 async def test_async_error_stub_logs_method_path_and_request_id(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

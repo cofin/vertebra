@@ -77,7 +77,6 @@ def resolve_gemini_decisions_live_config(
 
 @pytest.mark.live_cloud
 @pytest.mark.live_gcp
-@pytest.mark.anyio
 async def test_live_vertex_decisions_binary_classification() -> None:
     """Verify live Vertex AI Decisions endpoint classifies a synthetic binary probe."""
     if _clean_env(os.environ, _OPT_IN_ENV) != "1":
@@ -114,7 +113,6 @@ async def test_live_vertex_decisions_binary_classification() -> None:
 
 @pytest.mark.live_cloud
 @pytest.mark.live_gcp
-@pytest.mark.anyio
 async def test_live_gemini_developer_decisions_binary_classification() -> None:
     """Verify live Gemini Developer Decisions endpoint classifies a synthetic binary probe."""
     if _clean_env(os.environ, _OPT_IN_ENV) != "1":

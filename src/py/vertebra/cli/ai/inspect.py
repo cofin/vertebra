@@ -4,7 +4,6 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 from urllib.parse import urlparse
 
-import anyio
 import click
 from rich.table import Table
 
@@ -27,6 +26,7 @@ from vertebra.cli.ai._helpers import (
 )
 from vertebra.cli.plugin_registry import app_options, command_app_options_provided, resolve_command_env
 from vertebra.cli.theme import console
+from vertebra.utils.concurrency import run_async
 from vertebra.utils.http_client import AsyncHttpClient
 from vertebra.utils.serializers import format_json, to_json_builtins
 
@@ -157,7 +157,7 @@ def _inspect_remote(
     payload: dict[str, Any] = {}
     if "mcp" in targets:
         try:
-            payload["mcp"] = anyio.run(_inspect_mcp_target, url, bearer_token, timeout_s)
+            payload["mcp"] = run_async(_inspect_mcp_target(url, bearer_token, timeout_s))
         except (MCPClientError, ValueError, OSError) as exc:
             msg = f"MCP inspect failed: {exc}"
             raise click.ClickException(msg) from exc
@@ -195,7 +195,7 @@ def _inspect_local(
         if mcp_target is not None:
             core, _bindings = mcp_target
             try:
-                mcp_payload = anyio.run(_inspect_mcp_target, core, bearer_token, timeout_s)
+                mcp_payload = run_async(_inspect_mcp_target(core, bearer_token, timeout_s))
             except (MCPClientError, ValueError, OSError) as exc:
                 msg = f"MCP inspect failed: {exc}"
                 raise click.ClickException(msg) from exc

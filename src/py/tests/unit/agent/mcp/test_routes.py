@@ -1,11 +1,11 @@
 """Unit tests for MCP HTTP/ASGI/WSGI/framework route adapters, identity propagation, and streaming."""
 
+import asyncio
 import io
 from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 from types import SimpleNamespace
 from typing import Any, cast
 
-import anyio
 import pytest
 from django.conf import settings as django_settings
 from django.http import StreamingHttpResponse
@@ -56,11 +56,11 @@ from vertebra.extensions.starlette.mcp import mount_mcp_routes as mount_starlett
 from vertebra.framework import Vertebra
 from vertebra.framework.security import AuthenticatedPrincipal
 from vertebra.server.dispatch.handlers import compile_handler_spec
+from vertebra.utils.concurrency import TaskGroup, run_sync
 from vertebra.utils.module_loader import MissingDependencyError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("surface", ["asgi", "starlette"])
 @pytest.mark.parametrize(
     "identity_case,expected",
@@ -258,7 +258,6 @@ def test_mcp_flask_missing_refuses_fabricated_request(monkeypatch: pytest.Monkey
         WsgiMCPApp(MCPCore()).handle_flask_view()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("authenticated", [True, False])
 async def test_mcp_asgi_adapter_context_controls_guard(authenticated: bool) -> None:
     """Only authenticated ASGI scope roles authorize guarded tools."""
@@ -309,7 +308,6 @@ def test_django_mcp_mount_keeps_streams_off_the_ingress_hub(monkeypatch: pytest.
     assert not isinstance(app.core.stream_broker, HubStreamBroker)
 
 
-@pytest.mark.anyio
 async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> None:
     """ASGI, Starlette, WSGI, Flask, Django, native Vertebra, and Litestar stream chunks and close streams."""
     if not django_settings.configured:
@@ -353,9 +351,9 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
         return await original_handle(req)
 
     cast("Any", core).handle = _asgi_handle
-    disconnect_gate = anyio.Event()
+    disconnect_gate = asyncio.Event()
     sent_events: list[dict[str, Any]] = []
-    first_chunk_received = anyio.Event()
+    first_chunk_received = asyncio.Event()
     recv_calls = 0
 
     async def _asgi_receive() -> dict[str, Any]:
@@ -371,14 +369,14 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
         if event.get("type") == "http.response.body" and event.get("body"):
             first_chunk_received.set()
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(
             asgi_app,
             {"type": "http", "method": "GET", "path": "/mcp", "headers": [(b"accept", b"text/event-stream")]},
             _asgi_receive,
             _asgi_send,
         )
-        await anyio.sleep(0)
+        await asyncio.sleep(0)
         core.stream_broker.publish(sid, SseFrame(id="asgi-1", event="message", data="hello"))
         await first_chunk_received.wait()
         assert sent_events[0]["type"] == "http.response.start"
@@ -451,10 +449,10 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
         _start_resp,
     )
     core.stream_broker.publish(sid, SseFrame(id="wsgi-1", event="message", data="wsgi-chunk"))
-    chunk = await anyio.to_thread.run_sync(next, iter(wsgi_iter))
+    chunk = await run_sync(next, iter(wsgi_iter))
     assert b"wsgi-chunk" in chunk
     assert wsgi_meta["status"].startswith("200")
-    await anyio.to_thread.run_sync(cast("Any", wsgi_iter).close)
+    await run_sync(cast("Any", wsgi_iter).close)
     assert wsgi_closed[0] is True
 
     flask_stream, flask_closed = _open_session_stream()
@@ -482,9 +480,9 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
     flask_iter, flask_status, _ = flask_res
     assert flask_status == 200
     core.stream_broker.publish(sid, SseFrame(id="fl-1", event="message", data="flask-chunk"))
-    flask_chunk = await anyio.to_thread.run_sync(next, iter(flask_iter))
+    flask_chunk = await run_sync(next, iter(flask_iter))
     assert isinstance(flask_chunk, bytes) and b"flask-chunk" in flask_chunk
-    await anyio.to_thread.run_sync(cast("Any", flask_iter).close)
+    await run_sync(cast("Any", flask_iter).close)
     assert flask_closed[0] is True
 
     django_reg = ToolRegistry()
@@ -520,7 +518,7 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
     assert isinstance(dj_resp, StreamingHttpResponse)
     django_core.stream_broker.publish(dj_sid, SseFrame(id="dj-1", event="message", data="dj-chunk"))
     dj_iter = iter(cast("Iterable[bytes]", dj_resp.streaming_content))
-    dj_chunk = await anyio.to_thread.run_sync(lambda: next(dj_iter))
+    dj_chunk = await run_sync(lambda: next(dj_iter))
     assert b"dj-chunk" in dj_chunk
     dj_resp.close()
     assert django_stream_closed[0] is True
@@ -668,7 +666,6 @@ def _build_test_bindings() -> MCPBindingsConfig:
     return MCPBindingsConfig(server_card=card, authorization=policy)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("surface", ["asgi", "starlette", "wsgi", "flask"])
 async def test_asgi_and_wsgi_mcp_apps_enforce_bindings_config(surface: str) -> None:
     """AsgiMCPApp and WsgiMCPApp enforce MCPBindingsConfig bearer auth, duplicate headers, and metadata routes."""
@@ -790,19 +787,18 @@ async def test_asgi_and_wsgi_mcp_apps_enforce_bindings_config(surface: str) -> N
         assert decode_json(card_body)["name"] == "example.test/bound-mcp"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["stateful", "stateless"])
 async def test_http_post_notifications_cancelled_cancels_owned_inflight_request_only(mode: str) -> None:
     """HTTP POST notifications/cancelled cancels only the requesting caller/session's active request."""
     core = MCPCore()
-    started = anyio.Event()
+    started = asyncio.Event()
     observed: dict[str, Any] = {"cancelled": False, "token_cancelled": False, "reason": ""}
 
     @tool(name="slow_op")
     async def slow_op(context: AgentContext) -> str:
         started.set()
         try:
-            await anyio.sleep(10)
+            await asyncio.sleep(10)
         except BaseException:
             observed["cancelled"] = True
             observed["token_cancelled"] = context.cancellation_token.is_cancelled
@@ -857,7 +853,7 @@ async def test_http_post_notifications_cancelled_cancels_owned_inflight_request_
         )
         call_response.append(resp)
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(_run_slow_call)
         await started.wait()
 
@@ -885,7 +881,7 @@ async def test_http_post_notifications_cancelled_cancels_owned_inflight_request_
         )
         assert cross_caller_resp.status == 202
         assert cross_caller_resp.body == b""
-        await anyio.sleep(0)
+        await asyncio.sleep(0)
         assert observed["cancelled"] is False
 
         cancel_resp = await core.handle(

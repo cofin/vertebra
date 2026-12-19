@@ -18,8 +18,6 @@ from google.protobuf import empty_pb2
 from tests.integration.server.conftest import LiveServerHandle, launch_vertebra_server
 from vertebra.utils.serializers import decode_json
 
-pytestmark = pytest.mark.anyio
-
 _A2A_GRPC_APP_MODULE = textwrap.dedent(
     """\
     import asyncio
@@ -153,12 +151,6 @@ def live_a2a_grpc_server(
         _A2A_GRPC_APP_MODULE, str(request.param), tmp_path_factory, extra_env={"VERTEBRA_H2C": "1"}
     ) as handle:
         yield handle
-
-
-@pytest.fixture
-def anyio_backend() -> str:
-    """Run the grpc.aio client on asyncio."""
-    return "asyncio"
 
 
 @pytest.fixture

@@ -28,6 +28,7 @@ from vertebra._vertebra import (
 from vertebra.embeddings._base import Embedder, EmbeddingError, MultimodalPart
 from vertebra.embeddings._models import get_model_spec
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = (
@@ -580,9 +581,9 @@ class VertexEmbedder(_GoogleEmbedder):
                 chunk_rows[chunk_idx] = parsed_rows
 
         try:
-            async with asyncio.TaskGroup() as tg:
+            async with TaskGroup() as tg:
                 for chunk_idx, instances in enumerate(chunks):
-                    tg.create_task(_send_chunk(chunk_idx, instances))
+                    tg.start_soon(_send_chunk, chunk_idx, instances)
         except* Exception as eg:
             raise eg.exceptions[0] from eg
 
@@ -619,9 +620,9 @@ class VertexEmbedder(_GoogleEmbedder):
                 ordered_rows[item_idx] = self._validate_vector_row(values)
 
         try:
-            async with asyncio.TaskGroup() as tg:
+            async with TaskGroup() as tg:
                 for item_idx, parts in enumerate(item_parts):
-                    tg.create_task(_send_item(item_idx, parts))
+                    tg.start_soon(_send_item, item_idx, parts)
         except* Exception as eg:
             raise eg.exceptions[0] from eg
 

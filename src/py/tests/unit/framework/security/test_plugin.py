@@ -72,7 +72,6 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json_bytes
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("enable_csrf", "enable_rate_limit"),
     [
@@ -131,7 +130,6 @@ async def test_security_plugin_guards_csrf_and_rate_limit(
         assert "rate_limiter" not in app.state
 
 
-@pytest.mark.anyio
 async def test_security_plugin_custom_and_preserved_context_provider() -> None:
     """Verify SecurityPlugin supports custom security_context_provider and respects existing app dependencies."""
     custom_ctx = SecurityContext(principal=Principal(subject="svc-user", roles=frozenset({"admin"})))
@@ -159,7 +157,6 @@ async def test_security_plugin_custom_and_preserved_context_provider() -> None:
         assert await req_ctx.solve("security_context") is override_ctx
 
 
-@pytest.mark.anyio
 async def test_security_plugin_enforces_csrf_rate_limit_and_procedure_calls() -> None:
     """SecurityPlugin enforces CSRF and rate-limit guards on HTTP routes while letting non-HTTP procedures run."""
     cfg = SecurityConfig(
@@ -291,7 +288,6 @@ def test_security_plugin_jwt_auth_maps_claims_and_downgrades_on_excluded_path(
     assert spec.invoker(Request.from_parts("GET", path, b"", headers=headers)) == expected
 
 
-@pytest.mark.anyio
 async def test_security_plugin_jwks_and_non_shadowing_user_principal_provider() -> None:
     """SecurityPlugin verifies async JWKS tokens and composes a user-registered Principal provider."""
     rsa_priv, jwk_doc = _rsa_pair("sec-rsa-1")
@@ -366,7 +362,6 @@ def _subject_route(plugin: SecurityPlugin, path: str = "/whoami") -> Any:
         pytest.param(None, None, {}, id="no-audience-anywhere"),
     ],
 )
-@pytest.mark.anyio
 async def test_security_plugin_jwt_auth_accepts_token_for_the_expected_audience(
     config_audience: str | None, guard_audience: str | None, token_claims: dict[str, Any]
 ) -> None:
@@ -389,7 +384,6 @@ async def test_security_plugin_jwt_auth_accepts_token_for_the_expected_audience(
         pytest.param(None, None, {"aud": "billing-api"}, id="audience-carried-but-none-expected"),
     ],
 )
-@pytest.mark.anyio
 async def test_security_plugin_jwt_auth_rejects_token_for_another_audience(
     config_audience: str | None, guard_audience: str | None, token_claims: dict[str, Any]
 ) -> None:
@@ -468,7 +462,6 @@ def _jwks_and_hmac_plugin(
         pytest.param(_jwks_token_for_alice, id="es256-token-verified-by-jwks"),
     ],
 )
-@pytest.mark.anyio
 async def test_security_plugin_jwks_with_hmac_guard_accepts_tokens_from_either_source(build_token: Any) -> None:
     """With jwks and jwt_auth both configured, a token the JWKS verifier rejects is tried against the HMAC guard."""
     plugin, jwks_key = _jwks_and_hmac_plugin()
@@ -485,7 +478,6 @@ async def test_security_plugin_jwks_with_hmac_guard_accepts_tokens_from_either_s
         pytest.param(_jwks_token_for_another_audience, id="es256-token-for-another-audience"),
     ],
 )
-@pytest.mark.anyio
 async def test_security_plugin_jwks_with_hmac_guard_rejects_token_neither_source_verifies(build_token: Any) -> None:
     """A bearer token rejected by both the JWKS verifier and the HMAC guard gets a 401 with a Bearer challenge."""
     plugin, jwks_key = _jwks_and_hmac_plugin()
@@ -497,7 +489,6 @@ async def test_security_plugin_jwks_with_hmac_guard_rejects_token_neither_source
     assert exc_info.value.headers == {"WWW-Authenticate": "Bearer"}
 
 
-@pytest.mark.anyio
 async def test_security_plugin_jwks_rejection_stands_when_hmac_guard_reads_another_scheme() -> None:
     """A bearer token the JWKS verifier rejects stays a 401 when the HMAC guard only reads another scheme."""
     plugin, jwks_key = _jwks_and_hmac_plugin(hmac_scheme="Token")
@@ -509,7 +500,6 @@ async def test_security_plugin_jwks_rejection_stands_when_hmac_guard_reads_anoth
     assert exc_info.value.headers == {"WWW-Authenticate": "Bearer"}
 
 
-@pytest.mark.anyio
 async def test_security_plugin_jwks_with_hmac_guard_is_anonymous_for_bad_token_on_excluded_path() -> None:
     """On an excluded path a token neither source verifies downgrades the request to anonymous."""
     plugin, jwks_key = _jwks_and_hmac_plugin(exclude_paths=("/health",))
@@ -525,7 +515,6 @@ async def test_security_plugin_jwks_with_hmac_guard_is_anonymous_for_bad_token_o
         pytest.param({**_JWT_CLAIMS, "aud": ["reports-api", "orders-api"]}, id="audience-list-with-match"),
     ],
 )
-@pytest.mark.anyio
 async def test_security_plugin_applies_config_issuer_and_audience_to_caller_supplied_jwks_verifier(
     claims: dict[str, Any],
 ) -> None:
@@ -546,7 +535,6 @@ async def test_security_plugin_applies_config_issuer_and_audience_to_caller_supp
         pytest.param({"sub": "alice", "aud": "orders-api"}, id="missing-issuer"),
     ],
 )
-@pytest.mark.anyio
 async def test_security_plugin_rejects_jwks_token_outside_config_issuer_and_audience(claims: dict[str, Any]) -> None:
     """A validly signed JWKS token for another issuer or audience than SecurityConfig names gets a 401."""
     verifier, jwks_key = _es256_jwks_verifier(issuer=None, audience=None)
@@ -563,7 +551,6 @@ async def test_security_plugin_rejects_jwks_token_outside_config_issuer_and_audi
     ("plugin_owned", "expected_closes"),
     [pytest.param(True, 1, id="built-from-jwks-config"), pytest.param(False, 0, id="caller-supplied-verifier")],
 )
-@pytest.mark.anyio
 async def test_security_plugin_closes_only_the_jwks_verifier_it_built(
     plugin_owned: bool, expected_closes: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -698,7 +685,6 @@ def test_security_plugin_iap_rejects_invalid_assertion_and_configures_iap() -> N
     assert configured_exc.value.status_code == 401
 
 
-@pytest.mark.anyio
 async def test_security_plugin_async_context_verifies_iap_assertion_on_a_worker_thread() -> None:
     """With a JWKS verifier configured, the IAP source runs on a worker thread instead of the event loop thread."""
     source = _StubIapSource()
@@ -746,7 +732,6 @@ def _ec_pair(kid: str = "ec-1") -> tuple[Any, dict[str, Any]]:
     return private_key, jwk
 
 
-@pytest.mark.anyio
 async def test_multi_iap_and_no_credentials_fallthrough() -> None:
     """Multiple IAP mechanisms resolve by header and fall through on NoCredentials or empty optional subject."""
     ec_priv_a, ec_jwk_a = _ec_pair("iap-a")
@@ -940,7 +925,6 @@ def test_security_config_rejects_invalid_token_cookies(bad_token_cookies: Any) -
         SecurityConfig(token_cookies=bad_token_cookies)
 
 
-@pytest.mark.anyio
 async def test_security_plugin_token_cookies_properties_di_and_lazy_config_imports() -> None:
     """SecurityPlugin exposes token_cookies/mechanisms properties, registers DI, and avoids eager store imports."""
     token_cookies = TokenCookieConfig(
@@ -1039,7 +1023,6 @@ def _token_pair_service(
     return TokenPairService(issuer, refresh_service, cookie_config=cookie_config, revocation_store=revocation_store)
 
 
-@pytest.mark.anyio
 async def test_security_plugin_token_pairs_registers_providers_without_routes() -> None:
     """token_pairs alone registers the service, refresh service, and store in DI and state on every app, without routes."""
     service = _token_pair_service()
@@ -1344,7 +1327,6 @@ def test_cookie_jwt_sync_hmac_and_route_policies(
                 assert payload["slot"] == "cookie"
 
 
-@pytest.mark.anyio
 async def test_cookie_jwt_async_revocation_and_jwks() -> None:
     """Async cookie JWT verification enforces HMAC JTI revocation and verifies asymmetric JWKSVerifier cookies."""
     token_cookies = TokenCookieConfig(
@@ -1456,7 +1438,6 @@ async def test_cookie_jwt_async_revocation_and_jwks() -> None:
         assert res_unavailable.status_code == 503
 
 
-@pytest.mark.anyio
 async def test_cookie_jwt_direct_security_context_resolution_without_route_plan() -> None:
     """Direct sync and async SecurityContext providers authenticate access cookies without a compiled route plan."""
     token_cookies = TokenCookieConfig(

@@ -9,7 +9,6 @@ from vertebra.framework.security import MCPSurfaceMiddleware
 from vertebra.framework.security import surface as security_surface_mod
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("scope_type", "path", "include_oauth", "allowed"),
     [

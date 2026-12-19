@@ -1,13 +1,11 @@
 """Node execution, retries, dynamic child replay, nested workflows, and parallel fan-out workers."""
 
+import asyncio
 import logging
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, cast
-
-import anyio
-from anyio.streams.memory import MemoryObjectSendStream
 
 from vertebra.agent.core.validation import require_positive_int
 from vertebra.agent.workflow._schema import compile_response_schema
@@ -37,6 +35,7 @@ from vertebra.agent.workflow.graph import (
     Workflow,
     WorkflowContext,
 )
+from vertebra.utils.concurrency import CapacityLimiter, MemorySendStream, TaskGroup, checkpoint, fail_after
 from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
@@ -51,7 +50,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class _HeldToken:
-    def __init__(self, limiter: anyio.CapacityLimiter, *, held: bool = True) -> None:
+    def __init__(self, limiter: CapacityLimiter, *, held: bool = True) -> None:
         self.limiter = limiter
         self.held = held
 
@@ -61,20 +60,20 @@ class RunSession:
         self,
         engine: "WorkflowEngine",
         root_ctx: WorkflowContext,
-        limiters: Sequence[anyio.CapacityLimiter],
+        limiters: Sequence[CapacityLimiter],
         commit_fn: Callable[[WorkflowContext, tuple[str, ...]], Awaitable[None]],
         drive_graph_fn: Callable[..., Awaitable[None]],
         *,
-        commit_lock: anyio.Lock | None = None,
+        commit_lock: asyncio.Lock | None = None,
         visit_lock: "threading.Lock | None" = None,
         seen_interrupt_ids: set[str] | None = None,
     ) -> None:
         self.engine = engine
         self.root_ctx = root_ctx
-        self.limiters: tuple[anyio.CapacityLimiter, ...] = tuple(limiters)
+        self.limiters: tuple[CapacityLimiter, ...] = tuple(limiters)
         self.commit_fn = commit_fn
         self.drive_graph_fn = drive_graph_fn
-        self.commit_lock = commit_lock if commit_lock is not None else anyio.Lock()
+        self.commit_lock = commit_lock if commit_lock is not None else asyncio.Lock()
         self.visit_lock = visit_lock if visit_lock is not None else threading.Lock()
         self.seen_interrupt_ids: set[str] = (
             seen_interrupt_ids
@@ -84,7 +83,7 @@ class RunSession:
 
     def with_child_limiter(self, max_concurrency: int) -> "RunSession":
         """Create a scoped child session adding a nested workflow concurrency limiter."""
-        child_limiter = anyio.CapacityLimiter(require_positive_int(max_concurrency, "max_concurrency"))
+        child_limiter = CapacityLimiter(require_positive_int(max_concurrency, "max_concurrency"))
         return RunSession(
             self.engine,
             self.root_ctx,
@@ -430,7 +429,7 @@ class _AttemptScope:
 
 
 @asynccontextmanager
-async def _held_limiters(limiters: Sequence[anyio.CapacityLimiter]) -> AsyncIterator[list[_HeldToken]]:
+async def _held_limiters(limiters: Sequence[CapacityLimiter]) -> AsyncIterator[list[_HeldToken]]:
     held: list[_HeldToken] = []
     try:
         for limiter in limiters:
@@ -498,13 +497,12 @@ async def _run_node_attempt(
         if session.engine.telemetry is not None
         else nullcontext()
     )
-    timeout_cm = anyio.fail_after(node.timeout_seconds) if node.timeout_seconds is not None else nullcontext()
-
-    with span_cm, timeout_cm:
-        if isinstance(node, Workflow):
-            outcome = await scope.run_nested_workflow(node, local_ctx, node_input)
-        else:
-            outcome = await node.run(local_ctx, node_input)
+    async with fail_after(node.timeout_seconds):
+        with span_cm:
+            if isinstance(node, Workflow):
+                outcome = await scope.run_nested_workflow(node, local_ctx, node_input)
+            else:
+                outcome = await node.run(local_ctx, node_input)
 
     if isinstance(outcome, RequestInput):
         session.register_interrupt_id(outcome.interrupt_id)
@@ -573,7 +571,7 @@ async def _execute_node_with_retries(
     retry_cfg: RetryConfig | None = node.retry_config or workflow.retry_config
     max_attempts = retry_cfg.max_attempts if retry_cfg is not None else 1
 
-    limiters: list[anyio.CapacityLimiter] = [] if isinstance(node, Workflow) else list(session.limiters)
+    limiters: list[CapacityLimiter] = [] if isinstance(node, Workflow) else list(session.limiters)
 
     last_exc: Exception | None = None
     attempt_replay = dict(base_replay)
@@ -609,7 +607,7 @@ async def _execute_node_with_retries(
                     )
                 if delay > 0:
                     async with _release_temporarily(held_tokens):
-                        await anyio.sleep(delay)
+                        await asyncio.sleep(delay)
 
     assert last_exc is not None
     raise last_exc
@@ -642,11 +640,11 @@ async def _execute_parallel_worker(
     worker_errors: list[Exception] = []
 
     worker_limiter = (
-        anyio.CapacityLimiter(require_positive_int(node.max_parallel_workers, "max_parallel_workers"))
+        CapacityLimiter(require_positive_int(node.max_parallel_workers, "max_parallel_workers"))
         if node.max_parallel_workers is not None
         else None
     )
-    lock = anyio.Lock()
+    lock = asyncio.Lock()
     stop_spawning = False
 
     async def _run_item(idx: int, item: Any) -> None:
@@ -668,6 +666,7 @@ async def _execute_parallel_worker(
         async with _held_limiters(worker_limiters):
             if stop_spawning:
                 return
+            await checkpoint()
             try:
                 out, delta, replays, visits = await _execute_node_with_retries(
                     session,
@@ -704,7 +703,7 @@ async def _execute_parallel_worker(
             merged_replays.update(replays)
             merged_visits.update(visits)
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         for idx, item in enumerate(items):
             if stop_spawning:
                 break
@@ -749,7 +748,7 @@ async def node_worker(
     node: Node,
     ready_work: ReadyWork,
     path: Sequence[str],
-    send_stream: MemoryObjectSendStream[NodeCompletion],
+    send_stream: MemorySendStream[NodeCompletion],
 ) -> None:
     try:
         output, state_delta, replays, visits = await _execute_node_with_retries(

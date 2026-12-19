@@ -925,7 +925,6 @@ def register_sybase_dialects(monkeypatch: pytest.MonkeyPatch) -> None:
             )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_sybase_engine_execution_identity_ping_and_transactions(
     register_sybase_dialects: None,
@@ -1150,7 +1149,6 @@ def test_sybase_catalog_reflection(register_sybase_dialects: None) -> None:
         engine.dispose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_sybase_isolation_level_switching(
     register_sybase_dialects: None,

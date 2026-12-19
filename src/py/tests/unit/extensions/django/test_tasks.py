@@ -92,7 +92,6 @@ def test_django_tasks_backend_and_worker_command() -> None:
         default_backend._di_registry = previous_registry
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("provide_app_context", [False, True])
 async def test_django_task_backend_di_options_and_arun_next(provide_app_context: bool) -> None:
     """TaskBackend forwards di_registry and app_di_context options to QueueService and resolves task DI."""

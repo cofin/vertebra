@@ -1,11 +1,11 @@
 """Unit tests for Workflow DAG execution, LiveState deltas, and checkpoint resumption."""
 
+import asyncio
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
-import anyio
 import msgspec
 import pytest
 
@@ -30,10 +30,10 @@ from vertebra.agent import (
 )
 from vertebra.agent.workflow_store import MemoryWorkflowCheckpointStore, StoredCheckpoint
 from vertebra.framework.realtime.live import LiveStateRoom
+from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.serializers import encode_json_bytes
 
 
-@pytest.mark.anyio
 async def test_dynamic_workflow_waves_and_cycle_refusal() -> None:
     """Verify graph Workflow execution, unknown endpoint refusal, and unconditional cycle refusal."""
     with pytest.raises(ValueError, match="unconditional cycle"):
@@ -103,7 +103,6 @@ async def test_dynamic_workflow_waves_and_cycle_refusal() -> None:
     assert ctx.get_output("export") == "Exported: 200"
 
 
-@pytest.mark.anyio
 async def test_workflow_live_state_delta_broadcasting() -> None:
     """Verify real-time Hybrid Logical Clock StateDeltaFrame broadcasting to LiveStateRoom."""
     live_state = WorkflowLiveState()
@@ -130,7 +129,6 @@ def test_workflow_engine_store_ttl_default_and_explicit() -> None:
     assert explicit_engine.store_ttl_seconds == 120
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("terminal_status", ["completed", "failed", "cancelled"])
 async def test_workflow_engine_resume_skips_terminal_checkpoints(terminal_status: str) -> None:
     """Resuming a terminal WorkflowCheckpoint returns immediately without executing pending steps."""
@@ -170,7 +168,6 @@ def test_workflow_struct_gc_configuration(struct_type: type[msgspec.Struct], exp
     assert struct_type.__struct_config__.gc is expected_gc
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("output_factory", "expected"),
     [
@@ -232,7 +229,6 @@ async def test_workflow_plan_step_output_normalization_uses_json_builtins(
         assert source_output.nested["values"] == [1, 2]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("recovery_factory", "expected"),
     [
@@ -373,13 +369,12 @@ class _BrokenPruneStore(MemoryWorkflowCheckpointStore):
         raise OSError("prune unavailable")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["run", "resume_run"])
 async def test_workflow_engine_run_timeout_raises_for_imperative_runs(mode: str) -> None:
     """WorkflowEngine.run_timeout_seconds enforces an overall TimeoutError on run and resume_run."""
 
     async def slow_step(ctx: WorkflowContext) -> str:
-        await anyio.sleep(0.5)
+        await asyncio.sleep(0.5)
         return "done"
 
     wf = Workflow("slow_imperative", nodes=(FunctionNode(slow_step, name="slow"),))
@@ -398,13 +393,12 @@ async def test_workflow_engine_run_timeout_raises_for_imperative_runs(mode: str)
             await engine.resume_run(wf, checkpoint)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["run_plan", "resume_plan"])
 async def test_workflow_engine_run_timeout_raises_for_plan_runs(mode: str) -> None:
     """WorkflowEngine.run_timeout_seconds enforces TimeoutError on run_plan and resume_plan."""
 
     async def slow_action() -> str:
-        await anyio.sleep(0.5)
+        await asyncio.sleep(0.5)
         return "done"
 
     store = MemoryWorkflowCheckpointStore()
@@ -429,7 +423,6 @@ async def test_workflow_engine_run_timeout_raises_for_plan_runs(mode: str) -> No
         await engine.resume_plan("plan-resume-slow", actions=actions, store=store, context=context)
 
 
-@pytest.mark.anyio
 async def test_workflow_engine_max_concurrent_steps_bounds_wave_parallelism() -> None:
     """WorkflowEngine.max_concurrent_steps caps concurrent node execution across ready roots."""
     active = 0
@@ -439,7 +432,7 @@ async def test_workflow_engine_max_concurrent_steps_bounds_wave_parallelism() ->
         nonlocal active, peak_active
         active += 1
         peak_active = max(peak_active, active)
-        await anyio.sleep(0.02)
+        await asyncio.sleep(0.02)
         active -= 1
         return peak_active
 
@@ -453,7 +446,6 @@ async def test_workflow_engine_max_concurrent_steps_bounds_wave_parallelism() ->
     assert peak_active <= 2
 
 
-@pytest.mark.anyio
 async def test_workflow_engine_resume_run_rejects_mismatched_workflow_name() -> None:
     """WorkflowEngine.resume_run raises ValueError when checkpoint.workflow_name differs from workflow.name."""
     wf = Workflow("expected_workflow", nodes=(FunctionNode(lambda ctx: "ok", name="step1"),))
@@ -463,12 +455,11 @@ async def test_workflow_engine_resume_run_rejects_mismatched_workflow_name() -> 
         await WorkflowEngine().resume_run(wf, checkpoint)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("initial_state", ["active", "paused_approval"])
 async def test_cancel_plan_transitions_to_cancelled_and_clears_approvals(initial_state: str) -> None:
     """cancel_plan marks active or paused plans cancelled, clears approval reservations, and stays idempotent."""
-    entered = anyio.Event()
-    release = anyio.Event()
+    entered = asyncio.Event()
+    release = asyncio.Event()
 
     async def hold() -> str:
         entered.set()
@@ -508,7 +499,7 @@ async def test_cancel_plan_transitions_to_cancelled_and_clears_approvals(initial
                 await engine.run_plan(plan, actions=actions, store=store, context=context, run_id="run-active-cancel")
             )
 
-        async with anyio.create_task_group() as tg:
+        async with TaskGroup() as tg:
             tg.start_soon(execute)
             await entered.wait()
             cancelled = await engine.cancel_plan("run-active-cancel", store=store, context=context, reason="stopped")
@@ -527,7 +518,6 @@ async def test_cancel_plan_transitions_to_cancelled_and_clears_approvals(initial
     assert idempotent.status == "cancelled"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("terminal_status", ["completed", "failed", "cancelled"])
 async def test_revise_plan_rejects_terminal_plans(terminal_status: str) -> None:
     """revise_plan raises ValueError for completed, failed, and cancelled plans."""
@@ -558,7 +548,6 @@ async def test_revise_plan_rejects_terminal_plans(terminal_status: str) -> None:
         await engine.revise_plan(checkpoint.run_id, revised_plan, actions=actions, store=store, context=context)
 
 
-@pytest.mark.anyio
 async def test_cas_retry_exhaustion_raises_runtime_error() -> None:
     """Exhausting CAS retries in _PlanRun._commit and advance raises RuntimeError instead of looping forever."""
     store = _FailingCasStore()
@@ -579,7 +568,6 @@ async def test_cas_retry_exhaustion_raises_runtime_error() -> None:
     assert store.swap_attempts == 17
 
 
-@pytest.mark.anyio
 async def test_lost_cas_swap_preserves_approval_ticket_and_crash_recovery_handles_token() -> None:
     """Lost CAS swaps do not burn single-use tickets, and recovery handles recorded tokens idempotently."""
     calls: list[str] = []
@@ -672,7 +660,6 @@ async def test_lost_cas_swap_preserves_approval_ticket_and_crash_recovery_handle
     assert calls == ["first"]
 
 
-@pytest.mark.anyio
 async def test_store_ttl_prunes_expired_best_effort() -> None:
     """WorkflowEngine calls store.prune_expired best-effort using store_ttl_seconds."""
     store = _FailingCasStore(fail_updates_remaining=0)
@@ -697,7 +684,6 @@ async def test_store_ttl_prunes_expired_best_effort() -> None:
     assert store.recorded_ttls == [45, 45, 45]
 
 
-@pytest.mark.anyio
 async def test_store_ttl_evicts_expired_runs_with_injected_clock() -> None:
     """Advancing an injected clock past store_ttl_seconds evicts expired runs while keeping fresh runs."""
     now = 100.0
@@ -722,7 +708,6 @@ async def test_store_ttl_evicts_expired_runs_with_injected_clock() -> None:
     assert await store.load("acme:alice", "run-fresh") is not None
 
 
-@pytest.mark.anyio
 async def test_cancel_plan_retains_uncertain_reservations_and_prevents_approval_revival() -> None:
     """cancel_plan keeps uncertain reservations, clears approval_required, and prevents revival on resume."""
     dispatched: list[str] = []
@@ -843,7 +828,6 @@ def test_workflow_plan_checkpoint_from_stored_handles_documents_and_rejects_ambi
             WorkflowPlanCheckpoint.from_stored(stored)
 
 
-@pytest.mark.anyio
 async def test_live_notification_publishes_node_errors() -> None:
     """_PlanRun._notify populates WorkflowLiveState.node_errors from checkpoint.errors."""
 

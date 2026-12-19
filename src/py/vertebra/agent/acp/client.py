@@ -9,8 +9,6 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from pathlib import Path
 from typing import Any, Protocol, Self, cast, runtime_checkable
 
-import anyio
-import anyio.to_thread
 import msgspec
 
 from vertebra.agent.acp.connection import ACPConnection, ACPProtocolError, ACPTransport
@@ -27,6 +25,7 @@ from vertebra.agent.acp.models import (
 )
 from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.validation import require_positive_int
+from vertebra.utils.concurrency import run_sync, shield_cleanup
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import to_json_builtins
 
@@ -103,7 +102,7 @@ class WorkspaceFilesystemHandler:
     async def read_text_file(self, path: str, *, line: int | None = None, limit: int | None = None) -> str:
         """Read UTF-8 text from a file strictly inside ``root``."""
         target = self._resolve_jailed_path(path, must_exist=True)
-        text = await anyio.to_thread.run_sync(target.read_text, "utf-8")
+        text = await run_sync(target.read_text, "utf-8")
         if line is None and limit is None:
             return text
         lines = text.splitlines(keepends=True)
@@ -116,7 +115,7 @@ class WorkspaceFilesystemHandler:
         if not self.allow_write:
             raise ACPProtocolError(-32601, "WorkspaceFilesystemHandler is configured read-only")
         target = self._resolve_jailed_path(path, must_exist=False)
-        await anyio.to_thread.run_sync(self._write_text_sync, target, content)
+        await run_sync(self._write_text_sync, target, content)
 
     def _resolve_jailed_path(self, raw_path: str, *, must_exist: bool) -> Path:
         if not raw_path or "\x00" in raw_path:
@@ -248,22 +247,24 @@ class SubprocessACPTransport:
                 with contextlib.suppress(ProcessLookupError):
                     proc.terminate()
                 try:
-                    with anyio.CancelScope(shield=True), anyio.fail_after(self._shutdown_timeout_s):
-                        await proc.wait()
+                    await shield_cleanup(proc.wait(), timeout=self._shutdown_timeout_s)
                 except TimeoutError:
                     with contextlib.suppress(ProcessLookupError):
                         proc.kill()
-                    with anyio.CancelScope(shield=True), contextlib.suppress(OSError, ProcessLookupError):
-                        await proc.wait()
+                    with contextlib.suppress(OSError, ProcessLookupError):
+                        await shield_cleanup(proc.wait())
         if stderr_task is not None and not stderr_task.done():
             stderr_task.cancel()
-            with anyio.CancelScope(shield=True):
+
+            async def _drain_stderr_cleanup() -> None:
                 try:
                     await stderr_task
                 except asyncio.CancelledError:
                     pass
                 except OSError:
                     logger.debug("Subprocess stderr drain ended with OSError during close", exc_info=True)
+
+            await shield_cleanup(_drain_stderr_cleanup())
 
     def _is_closed(self) -> bool:
         return self._closed
@@ -365,11 +366,14 @@ class WebSocketACPTransport:
         self._disconnected = True
         ws, self._ws = self._ws, None
         if ws is not None:
-            with anyio.CancelScope(shield=True):
+
+            async def _close_ws() -> None:
                 try:
                     await ws.close()
                 except Exception:
                     logger.debug("ACP WebSocket close raised during cleanup", exc_info=True)
+
+            await shield_cleanup(_close_ws())
 
     def _is_closed(self) -> bool:
         return self._closed
@@ -494,13 +498,16 @@ class ACPClient:
         task, self._runner_task = self._runner_task, None
         if task is not None and not task.done():
             task.cancel()
-            with anyio.CancelScope(shield=True):
+
+            async def _drain_runner() -> None:
                 try:
                     await task
                 except asyncio.CancelledError:
                     pass
                 except Exception:
                     logger.debug("ACP client reader task ended with error during close", exc_info=True)
+
+            await shield_cleanup(_drain_runner())
 
     async def __aenter__(self) -> Self:
         await self.start()

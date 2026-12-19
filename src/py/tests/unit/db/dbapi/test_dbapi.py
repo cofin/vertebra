@@ -1,5 +1,6 @@
 """Unit tests for standalone PEP 249 interfaces in vertebra.db.dbapi."""
 
+import asyncio
 import datetime
 import functools
 import inspect
@@ -12,7 +13,6 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 import pytest
-from anyio import Event, create_task_group
 
 import vertebra._vertebra as native_module
 import vertebra._vertebra as vertebra_native
@@ -67,6 +67,7 @@ from vertebra.typing import (
     UnsupportedBackendError,
     VertebraError,
 )
+from vertebra.utils.concurrency import TaskGroup
 
 
 def test_dbapi_standalone_imports_without_sqlalchemy_or_extensions() -> None:
@@ -347,7 +348,6 @@ class _FakeRestDatabricksClient:
         return None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     "url",
@@ -379,7 +379,6 @@ async def test_dbapi_cloud_backends_allow_autocommit_false_and_toggle(
         await settle(mode, toggled_conn.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("dialect_name", ["bigquery", "databricks", "googlesql", "spangres"])
 @pytest.mark.parametrize("outcome", ["commit", "rollback"])
@@ -459,7 +458,6 @@ async def test_dbapi_cloud_begin_commit_rollback_lifecycle(
         await settle(mode, conn.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("dialect_name", ["bigquery", "databricks", "googlesql", "spangres"])
 @pytest.mark.parametrize("raise_error", [False, True], ids=["commit_on_exit", "rollback_on_error"])
@@ -512,7 +510,6 @@ async def test_dbapi_cloud_context_manager_commit_and_rollback(
         await settle(mode, conn.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("backend", ["databricks-rest", "spanner-readonly"])
 async def test_dbapi_cloud_unsupported_transaction_modes_raise_not_supported(
@@ -597,7 +594,6 @@ def test_dbapi_module_connect_and_invalid_url_errors() -> None:
         sync_mod.connect("unknown+vtb://host/db", share_pool=False)
 
 
-@pytest.mark.anyio
 async def test_async_dbapi_cursor_execution_close_and_invalid_url() -> None:
     """Verify AsyncDBAPIModule and native async cursor execute queries, fetch batches, close cleanly, and guard URLs."""
     async_mod = AsyncDBAPIModule(paramstyle="qmark")
@@ -626,7 +622,6 @@ async def test_async_dbapi_cursor_execution_close_and_invalid_url() -> None:
     assert async_conn.closed is True
 
 
-@pytest.mark.anyio
 async def test_dbapi_closed_state_errors_and_size_hints() -> None:
     """Verify PEP 249 closed cursor and connection errors for sync and async native cursors."""
     sync_conn = SyncDBAPIConnection(driver=SyncSQLiteDriver(), share_pool=False)
@@ -780,7 +775,6 @@ def test_sync_dbapi_sqlite_comment_prefixed_insert_captures_and_clears_lastrowid
         conn.close()
 
 
-@pytest.mark.anyio
 async def test_async_dbapi_non_sqlite_and_async_sqlite_driver_dml_lastrowid() -> None:
     """Verify AsyncSQLiteDriver.execute_dml captures lastrowid on INSERT and clears it on UPDATE."""
     sqlite_driver = AsyncSQLiteDriver()
@@ -800,7 +794,6 @@ async def test_async_dbapi_non_sqlite_and_async_sqlite_driver_dml_lastrowid() ->
         await sqlite_driver.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("url", "expected_path", "expect_none_pool_key"),
     [
@@ -857,7 +850,6 @@ async def test_sqlite_memory_url_variants_never_create_files(
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.anyio
 async def test_dbapi_sqlite_insert_returning_and_empty_autocommit_commit() -> None:
     """Verify INSERT ... RETURNING refreshes lastrowid and empty select/description autocommit commits cleanly."""
     sync_conn = SyncDBAPIConnection("sqlite+vtb:///:memory:", share_pool=False)
@@ -922,7 +914,6 @@ def test_sync_dbapi_sqlite_uses_native_driver_and_has_no_sqlite_conn() -> None:
         conn.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("url", "overrides", "expected_attrs"),
     [
@@ -1142,7 +1133,6 @@ def test_dbapi_oracle_connect_args_allow_enable_reset_relay() -> None:
     assert getattr(cfg, "enable_reset_relay", None) is False
 
 
-@pytest.mark.anyio
 async def test_dbapi_executemany_returning_and_negative_fetchmany() -> None:
     """Verify executemany accumulates RETURNING rows across batches and fetchmany(-1) preserves cursor state."""
     sync_conn = SyncDBAPIConnection(driver=SyncSQLiteDriver(), share_pool=False)
@@ -1334,7 +1324,6 @@ def test_sync_dbapi_native_cursor_autocommit_persists_without_commit(tmp_path: P
         conn.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_dbapi_native_cursor_dml_rowcount_lastrowid_and_description(mode: Literal["sync", "async"]) -> None:
     """Verify native SQLite cursor sets description, rowcount, and lastrowid for DML and RETURNING."""
@@ -1434,7 +1423,6 @@ def test_dbapi_native_engine_rejects_driver_without_cursor(mode: Literal["sync",
         conn_cls(driver=driver_cls(), share_pool=False)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("url", "expected_cls"),
     [
@@ -1461,7 +1449,6 @@ async def test_async_dbapi_native_engine_cursor_is_native_cursor(url: str, expec
         await conn.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "url",
     ["sqlite+vtb_async:///:memory:", "duckdb+vtb_async:///:memory:"],
@@ -1496,7 +1483,6 @@ async def test_async_dbapi_native_cursor_explicit_begin_rollback_and_commit(url:
         await conn.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "url",
     ["sqlite+vtb_async:///:memory:", "duckdb+vtb_async:///:memory:"],
@@ -1531,7 +1517,6 @@ async def test_async_dbapi_native_cursor_execute_without_begin_is_rolled_back(ur
         await conn.close()
 
 
-@pytest.mark.anyio
 async def test_async_dbapi_native_cursor_raises_dbapi_exception_classes() -> None:
     """Verify native async SQLite cursor raises native PEP 249 exception classes directly."""
     conn = AsyncDBAPIConnection("sqlite+vtb_async:///:memory:", share_pool=False)
@@ -1676,7 +1661,6 @@ class _RecordingPostgresSyncDriver:
         return None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("autocommit", [False, True], ids=["autocommit_off", "autocommit_on"])
 async def test_dbapi_cursor_callable_follows_autocommit(mode: Literal["sync", "async"], autocommit: bool) -> None:
@@ -1704,7 +1688,6 @@ async def test_dbapi_cursor_callable_follows_autocommit(mode: Literal["sync", "a
         await settle(mode, conn.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_dbapi_cursor_callable_rebuilt_on_autocommit_change(mode: Literal["sync", "async"]) -> None:
     """Verify toggling autocommit rebuilds the DB-API connection cursor callable."""
@@ -1732,7 +1715,6 @@ async def test_dbapi_cursor_callable_rebuilt_on_autocommit_change(mode: Literal[
         await settle(mode, conn.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("dialect_name", ["oracle", "mysql", "mssql", "sqlite", "duckdb"])
 async def test_dbapi_cursor_lazy_begin_by_engine(mode: Literal["sync", "async"], dialect_name: str) -> None:
@@ -1846,7 +1828,6 @@ def test_sync_dbapi_postgres_cursor_fails_loud_without_begin_method() -> None:
         conn.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_dbapi_postgres_autocommit_binds_driver_cursor(mode: Literal["sync", "async"]) -> None:
     """Verify PostgreSQL with autocommit enabled binds driver.cursor directly and passes lazy_begin=False."""
@@ -1862,7 +1843,6 @@ async def test_dbapi_postgres_autocommit_binds_driver_cursor(mode: Literal["sync
         await settle(mode, conn.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_dbapi_cursor_runs_no_dbapi_module_frame(mode: Literal["sync", "async"]) -> None:
     """Verify conn.cursor() on SQLite executes no Python frame from dbapi/_sync.py or dbapi/_async.py."""
@@ -1894,7 +1874,6 @@ async def test_dbapi_cursor_runs_no_dbapi_module_frame(mode: Literal["sync", "as
         await settle(mode, conn.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_dbapi_cursor_after_close_raises_interface_error(mode: Literal["sync", "async"]) -> None:
     """Verify cursor() raises InterfaceError after close(), even if autocommit is subsequently modified."""
@@ -1909,7 +1888,6 @@ async def test_dbapi_cursor_after_close_raises_interface_error(mode: Literal["sy
         conn.cursor()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_dbapi_lazy_begin_still_opens_transaction(mode: Literal["sync", "async"], tmp_path: Path) -> None:
     """Verify a bound partial lazy_begin cursor still opens a transaction undone by rollback()."""
@@ -1956,7 +1934,6 @@ class _RecordingPostgresAsyncDriver:
         return None
 
 
-@pytest.mark.anyio
 async def test_async_dbapi_postgres_cursor_decides_per_call() -> None:
     """Verify async PostgreSQL raises InterfaceError when unpinned instead of downgrading to autocommit."""
     unpinned_driver = _RecordingPostgresAsyncDriver(pinned=False)
@@ -1978,7 +1955,6 @@ async def test_async_dbapi_postgres_cursor_decides_per_call() -> None:
         await pinned_conn.close()
 
 
-@pytest.mark.anyio
 async def test_async_dbapi_postgres_cursor_follows_pinning_changes() -> None:
     """Verify async PostgreSQL cursor routing requires a pinned session when autocommit is off."""
     driver = _RecordingPostgresAsyncDriver(pinned=False)
@@ -2051,7 +2027,6 @@ class _PinnablePostgresAsyncDriver:
         self.in_transaction = False
 
 
-@pytest.mark.anyio
 async def test_async_dbapi_postgres_cursor_defers_begin_and_rolls_back_on_pin_failure() -> None:
     """Verify pooled async PostgreSQL connections pin a session via deferred begin() and roll back if pinning fails."""
     driver = _PinnablePostgresAsyncDriver(pin_on_begin=True)
@@ -2086,7 +2061,6 @@ async def test_async_dbapi_postgres_cursor_defers_begin_and_rolls_back_on_pin_fa
         await bad_conn.close()
 
 
-@pytest.mark.anyio
 async def test_async_dbapi_getattr_does_not_shadow_cursor() -> None:
     """Verify AsyncDBAPIConnection.__getattr__ does not shadow the stored cursor callable."""
     driver = AsyncSQLiteDriver()
@@ -2101,7 +2075,6 @@ async def test_async_dbapi_getattr_does_not_shadow_cursor() -> None:
         await conn.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_dbapi_close_ownership_of_supplied_driver(mode: str) -> None:
     """Verify closing a DBAPI connection closes a caller-supplied driver."""
@@ -2126,7 +2099,6 @@ async def test_dbapi_close_ownership_of_supplied_driver(mode: str) -> None:
     assert async_driver.closed is True
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("share_pool", [True, False], ids=["shared_pool", "private_pool"])
 async def test_dbapi_close_ownership_of_built_driver(
@@ -2202,7 +2174,6 @@ def test_dbapi_package_exception_names_are_native_classes(dbapi_name: str, nativ
     assert getattr(vertebra_dbapi, dbapi_name) is getattr(vertebra_native, native_name)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_dbapi_begin_skips_driver_begin_when_lazy_transaction_already_open(mode: str) -> None:
     """Sync and async DBAPI begin() syncs _in_transaction without nested begin() if driver.in_transaction is True."""
@@ -2287,7 +2258,6 @@ async def test_dbapi_begin_skips_driver_begin_when_lazy_transaction_already_open
         await async_conn.close()
 
 
-@pytest.mark.anyio
 async def test_deferred_begin_async_cursor_resets_stale_cursor_on_new_transaction() -> None:
     """Reusing a _DeferredBeginAsyncCursor after commit() closes the stale native cursor and opens a new one."""
 
@@ -2473,7 +2443,6 @@ def test_normalize_alchemy_url_preserves_effective_tls_through_config_parse() ->
     assert getattr(sybase_cfg, "tls_mode", None) == "verify-full"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_dbapi_connection_supports_weakref(mode: Literal["sync", "async"]) -> None:
     """SyncDBAPIConnection and AsyncDBAPIConnection remain slotted while supporting weakref.ref()."""
@@ -2491,7 +2460,6 @@ async def test_dbapi_connection_supports_weakref(mode: Literal["sync", "async"])
         await settle(mode, conn.close())
 
 
-@pytest.mark.anyio
 async def test_deferred_begin_async_cursor_autocommit_transition_resets_stale_cursor() -> None:
     """Transitioning autocommit=True while a transaction is open commits and resets any stale native cursor."""
 
@@ -2556,7 +2524,6 @@ async def test_deferred_begin_async_cursor_autocommit_transition_resets_stale_cu
         await conn.close()
 
 
-@pytest.mark.anyio
 async def test_deferred_begin_async_cursor_rollback_error_does_not_mask_factory_error() -> None:
     """When cursor factory fails after begin(), a secondary rollback failure does not mask the original error."""
 
@@ -2595,11 +2562,10 @@ async def test_deferred_begin_async_cursor_rollback_error_does_not_mask_factory_
         await conn.close()
 
 
-@pytest.mark.anyio
 async def test_deferred_begin_async_cursor_shields_rollback_on_cancellation() -> None:
     """Cancellation while awaiting cursor creation runs rollback under a shielded CancelScope."""
-    entered_factory = Event()
-    rollback_finished = Event()
+    entered_factory = asyncio.Event()
+    rollback_finished = asyncio.Event()
 
     class _SlowAsyncCursorDriver:
         dialect = "databricks"
@@ -2609,7 +2575,7 @@ async def test_deferred_begin_async_cursor_shields_rollback_on_cancellation() ->
 
         async def cursor(self, **_kwargs: Any) -> Any:
             entered_factory.set()
-            await Event().wait()
+            await asyncio.Event().wait()
 
         async def begin(self) -> None:
             self.in_transaction = True
@@ -2634,10 +2600,10 @@ async def test_deferred_begin_async_cursor_shields_rollback_on_cancellation() ->
         async def _worker() -> None:
             await cur.execute("SELECT 1")
 
-        async with create_task_group() as group:
+        async with TaskGroup() as group:
             group.start_soon(_worker)
             await entered_factory.wait()
-            group.cancel_scope.cancel()
+            group.cancel()
 
         assert rollback_finished.is_set()
         assert drv.in_transaction is False

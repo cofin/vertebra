@@ -134,7 +134,6 @@ def test_compile_postgres_numeric_transport_preserves_transformers_filters_and_u
         native.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_postgres_stack_and_rls_emit_numeric_dollar_binds(mode: Literal["sync", "async"]) -> None:
     """Sync and async SQLSpec pipeline stacks and tenant RLS setters execute with $N binds and unwrapped params."""
@@ -215,7 +214,6 @@ def test_sqlalchemy_postgres_dialects_compile_numeric_dollar(dialect_cls: type[A
     assert compiled.positiontup == ["id", "name"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_postgres_execute_many_and_stack_many_compile_numeric_filters_and_typed_params(
     asynchronous: bool,
@@ -383,7 +381,6 @@ async def test_postgres_execute_many_and_stack_many_compile_numeric_filters_and_
         native_sync.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("method_name", ["select_one", "select_one_or_none", "select_value"])
 async def test_postgres_select_one_family_forwards_statement_config(
@@ -448,7 +445,6 @@ async def test_postgres_select_one_family_forwards_statement_config(
         native_sync.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_postgres_autocommit_isolation_and_bind_casts(asynchronous: bool) -> None:
     """Verify PostgreSQL AUTOCOMMIT isolation, BindTyping.RENDER_CASTS, and Core DML compilation."""
@@ -689,7 +685,6 @@ async def test_postgres_autocommit_isolation_and_bind_casts(asynchronous: bool) 
         sync_engine.dispose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_postgres_server_version_and_is_disconnect(asynchronous: bool) -> None:
     """Verify PostgreSQL 57P01-57P03 and 08* disconnect detection and dynamic insert_executemany_returning."""
@@ -866,7 +861,6 @@ async def test_postgres_server_version_and_is_disconnect(asynchronous: bool) -> 
         sync_engine.dispose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_postgres_native_cursor_cache_hit_crud_typed_param_and_dbapi(asynchronous: bool) -> None:
     """Verify PostgreSQL SQLSpec cache hit performs one native execute, CRUD/many/TypedParameter/errors, and DB-API cursor."""
@@ -1062,7 +1056,6 @@ async def test_postgres_native_cursor_cache_hit_crud_typed_param_and_dbapi(async
         native_sync.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("code_value", [None, "abc"])
 async def test_postgres_repeated_named_colon_parameter_compiles_to_reused_numeric_placeholder(

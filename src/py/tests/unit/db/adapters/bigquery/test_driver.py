@@ -67,7 +67,6 @@ class MetricRow(FrozenBaseStruct, frozen=True, gc=False):
     """Metric score."""
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(("count", "expected"), [(3, 3), (-1, 0), (None, 0), (True, 0)])
 async def test_bigquery_execute_dml_preserves_job_metadata(
@@ -175,7 +174,6 @@ def test_bigquery_client_invalid_params_raise_typed_error() -> None:
     assert isinstance(excinfo.value, VertebraError)
 
 
-@pytest.mark.anyio
 async def test_bigquery_client_invalid_params_raise_typed_error_async() -> None:
     """Async BigQuery binding raises the same BigQueryError as the sync binding."""
     client = AsyncBigQueryClient(project_id="p1", rest_endpoint="http://127.0.0.1:9")
@@ -200,7 +198,6 @@ def test_storage_api_fallback_ignores_untyped_errors() -> None:
     assert BigQueryCore.is_storage_api_fallback_error(RuntimeError("status 403")) is False
 
 
-@pytest.mark.anyio
 async def test_bigquery_select_to_arrow_keeps_small_rest_fallback_in_memory_and_direct_object_store() -> None:
     """Verify 1-row REST fallback cursors remain in-memory by default and ObjectStore export/load works directly."""
     server = MockBigQueryRestServer()
@@ -252,7 +249,6 @@ async def test_bigquery_select_to_arrow_keeps_small_rest_fallback_in_memory_and_
         server.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
     ("table_name", "columns"),
@@ -286,7 +282,6 @@ async def test_bigquery_load_from_arrow_validates_identifiers_before_io(
         server.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
     "bad_uri",
@@ -342,7 +337,6 @@ def test_bigquery_select_one_forwards_maximum_bytes_billed() -> None:
     assert bq_pkg.ObjectRef is bq_object_tables_mod.ObjectRef
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("mode", "awaitable_close"),
     [
@@ -555,7 +549,6 @@ async def test_bigquery_driver_close_invokes_client_close_and_clears_state(
     assert events == expected
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("method_name", ["query", "dry_run", "read_table_arrow", "append_arrow"])
 async def test_bigquery_native_client_close_is_idempotent_and_rejects_operations(
@@ -581,7 +574,6 @@ async def test_bigquery_native_client_close_is_idempotent_and_rejects_operations
     assert "BigQuery client is closed" in str(excinfo.value)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("source_kind", ["table", "reader", "stream_capsule", "arrow_cursor"])
 async def test_bigquery_load_from_arrow_passes_c_data_interface_and_columns(source_kind: str) -> None:
     """Verify sync and async BigQuery load_from_arrow pass Arrow C Data Interface producers directly to append_arrow."""
@@ -819,7 +811,6 @@ def test_hydrate_query_rows_raises_on_invalid_schema_or_row() -> None:
     assert hydrated_camel == [_CamelRow(row_id=7, label="ok")]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_bigquery_driver_cursor_create_session_establishes_and_reuses_session(
     mode: Literal["sync", "async"],
@@ -868,7 +859,6 @@ async def test_bigquery_driver_cursor_create_session_establishes_and_reuses_sess
         server.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_bigquery_driver_cursor_omits_create_session_when_falsy(
     mode: Literal["sync", "async"],
@@ -934,7 +924,6 @@ async def test_bigquery_driver_cursor_omits_create_session_when_falsy(
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_bigquery_pipeline_exports_and_protocol_capabilities(mode: Literal["sync", "async"]) -> None:
     """BigQuery package exports pipeline classes and drivers satisfy pipeline capability protocols."""
@@ -964,7 +953,6 @@ async def test_bigquery_pipeline_exports_and_protocol_capabilities(mode: Literal
             await async_driver.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_bigquery_pipeline_ordered_results_empty_and_failure_clearing(
     mode: Literal["sync", "async"],
@@ -1064,7 +1052,6 @@ async def test_bigquery_pipeline_ordered_results_empty_and_failure_clearing(
         await settle(mode, fail_driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_bigquery_pipeline_transaction_commit_rollback_and_nesting(
     mode: Literal["sync", "async"],
@@ -1192,7 +1179,6 @@ async def test_bigquery_pipeline_transaction_commit_rollback_and_nesting(
         await settle(mode, fail_driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_bigquery_pipeline_sqlspec_execute_stack_compatibility(
     mode: Literal["sync", "async"],

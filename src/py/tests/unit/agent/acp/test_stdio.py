@@ -1,5 +1,6 @@
 """Unit tests for ACP stdio server, vtb run --stdio protocol detection, and vtb ai bridge."""
 
+import asyncio
 import importlib
 import io
 import os
@@ -9,7 +10,6 @@ from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
 
-import anyio
 import pytest
 from click.testing import CliRunner
 
@@ -28,6 +28,7 @@ from vertebra.agent.stdio import _PrefixedBinaryStream, is_acp_initialize_frame,
 from vertebra.cli import cli
 from vertebra.cli.ai.bridge import run_stdio_bridge
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import TaskGroup, run_async
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
@@ -62,7 +63,6 @@ def test_is_acp_initialize_frame_classification(frame: bytes, expected: bool) ->
     assert is_acp_initialize_frame(frame) is expected
 
 
-@pytest.mark.anyio
 async def test_run_acp_stdio_server_and_run_agent_stdio_dispatch() -> None:
     """run_agent_stdio selects ACP vs MCP from the first frame and returns JSON-RPC error on mismatch."""
     runtime = AgentRuntime(agent=Agent(name="stdio-agent"), model_provider=_EchoProvider())
@@ -117,7 +117,6 @@ async def test_run_acp_stdio_server_and_run_agent_stdio_dispatch() -> None:
         await run_agent_stdio(Vertebra(), stdin=acp_frames(), stdout=write_err)
 
 
-@pytest.mark.anyio
 async def test_run_acp_stdio_server_direct() -> None:
     """run_acp_stdio_server serves newline-delimited frames directly."""
     service = ACPService(
@@ -223,7 +222,7 @@ def test_vtb_ai_bridge_first_frame_selects_acp_or_mcp() -> None:
     acp_out = io.StringIO()
 
     async def _run_acp_pair() -> None:
-        async with anyio.create_task_group() as tg:
+        async with TaskGroup() as tg:
             tg.start_soon(acp_service.serve_connection, server_t)
             await run_acp_stdio_bridge_async(
                 url="wss://agent.example.com/acp",
@@ -232,7 +231,7 @@ def test_vtb_ai_bridge_first_frame_selects_acp_or_mcp() -> None:
                 transport=client_t,
             )
 
-    anyio.run(_run_acp_pair)
+    run_async(_run_acp_pair())
     decoded = decode_json(acp_out.getvalue().strip().encode("utf-8"))
     assert decoded["result"]["agentInfo"]["name"] == "bridge-acp"
 
@@ -247,10 +246,10 @@ def test_vtb_ai_send_acp_runs_prompt_over_subprocess_and_websocket(
     agent_script.write_text(
         "\n".join(
             [
-                "import anyio",
                 "from vertebra.agent.acp import ACPConfig, ACPService, run_acp_stdio_server",
                 "from vertebra.agent.agents import Agent",
                 "from vertebra.agent.runtime import AgentRuntime, ModelDelta",
+                "from vertebra.utils.concurrency import run_async",
                 "class Provider:",
                 "    async def stream_chat(self, *args, **kwargs):",
                 "        yield ModelDelta(event_type='delta', text='cli-reply')",
@@ -258,7 +257,7 @@ def test_vtb_ai_send_acp_runs_prompt_over_subprocess_and_websocket(
                 "    AgentRuntime(agent=Agent(name='sub'), model_provider=Provider()),",
                 "    config=ACPConfig(agent_name='sub'),",
                 ")",
-                "anyio.run(lambda: run_acp_stdio_server(svc))",
+                "run_async(run_acp_stdio_server(svc))",
             ]
         ),
         encoding="utf-8",
@@ -377,7 +376,6 @@ def test_vtb_ai_send_acp_rejects_conflicting_and_a2a_only_flags(
     assert expected_fragment in res.output
 
 
-@pytest.mark.anyio
 async def test_acp_stdio_bridge_drains_inflight_responses_without_close_send() -> None:
     """WebSocket-like transports lacking close_send drain pending request responses before closing."""
 
@@ -401,15 +399,15 @@ async def test_acp_stdio_bridge_drains_inflight_responses_without_close_send() -
     async def delayed_server() -> None:
         async for raw in server_t.receive():
             req = decode_json(raw)
-            await anyio.sleep(0.05)
+            await asyncio.sleep(0.05)
             await server_t.send(
                 encode_json_bytes({"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": 1}})
             )
             break
 
     out = io.StringIO()
-    with anyio.fail_after(2.0):
-        async with anyio.create_task_group() as tg:
+    async with asyncio.timeout(2.0):
+        async with TaskGroup() as tg:
             tg.start_soon(delayed_server)
             await run_acp_stdio_bridge_async(
                 url="wss://agent.example.com/acp",
@@ -456,7 +454,6 @@ def test_prefixed_binary_stream_readinto_prefers_read1() -> None:
     assert underlying.read_calls == 0
 
 
-@pytest.mark.anyio
 async def test_stdio_bounded_readline_rejects_oversized_frames(monkeypatch: pytest.MonkeyPatch) -> None:
     """StdioACPTransport, run_agent_stdio, and run_acp_stdio_bridge_async enforce bounded line reads."""
     valid_init = encode_json_bytes(
@@ -501,7 +498,7 @@ async def test_stdio_bounded_readline_rejects_oversized_frames(monkeypatch: pyte
     )
     bridge_out = io.StringIO()
     bridge_in = io.StringIO(raw_bytes.decode("utf-8"))
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(acp_service.serve_connection, server_t)
         await run_acp_stdio_bridge_async(
             url="wss://agent.example.com/acp",

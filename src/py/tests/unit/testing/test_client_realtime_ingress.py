@@ -102,7 +102,6 @@ def test_ingress_mode_ticket_socket_sync_exchange() -> None:
             assert StateDeltaFrame.decode(ws.receive_bytes()).opcode == StateOpcode.SYNC_RESPONSE
 
 
-@pytest.mark.anyio
 async def test_async_ingress_mode_ticket_socket_sync_exchange() -> None:
     """The async client opens the same ingress socket and exchanges a sync request."""
     app, _mount = _app(Policy())
@@ -211,7 +210,6 @@ def test_recheck_requires_ingress_mode() -> None:
         SyncTestClient(app, realtime_transport=transport)
 
 
-@pytest.mark.anyio
 async def test_async_recheck_requires_ingress_mode() -> None:
     """The async recheck needs ingress mode inside the client context."""
     app, _mount = _app(Policy())
@@ -263,7 +261,6 @@ def test_ingress_websocket_needs_entered_client() -> None:
         pass
 
 
-@pytest.mark.anyio
 async def test_async_ingress_websocket_needs_entered_client() -> None:
     """An async ingress-mode client opens no socket before its context is entered."""
     app, _mount = _app(Policy())
@@ -287,7 +284,6 @@ def test_ingress_mode_root_mount_keeps_asgi_path() -> None:
             assert StateDeltaFrame.decode(ws.receive_bytes()).opcode == StateOpcode.SYNC_RESPONSE
 
 
-@pytest.mark.anyio
 async def test_stalled_reader_lags_behind_room_and_closes_1013() -> None:
     """A test that stops reading fills the socket queue, falls behind the room, and gets the queued frames then 1013."""
     policy = Policy()
@@ -309,7 +305,6 @@ async def test_stalled_reader_lags_behind_room_and_closes_1013() -> None:
     assert received == payloads[: SOCKET_QUEUE_DEPTH + 1]
 
 
-@pytest.mark.anyio
 async def test_reading_socket_keeps_up_with_room() -> None:
     """A test that keeps reading receives every room publication in order without lagging."""
     policy = Policy()

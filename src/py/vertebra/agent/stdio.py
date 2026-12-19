@@ -6,13 +6,13 @@ import sys
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, cast
 
-import anyio.to_thread
 import msgspec
 
 from vertebra.agent.core.validation import require_positive_int
 from vertebra.agent.mcp.stdio import run_stdio_server
 from vertebra.agent.services import AgentServices
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -129,7 +129,7 @@ async def _iter_input_lines(stdin: AsyncIterable[bytes] | None, max_message_byte
             yield bytes(raw_line)
         return
     while True:
-        raw_line, truncated = await anyio.to_thread.run_sync(
+        raw_line, truncated = await run_sync(
             _read_bounded_binary_line,
             sys.stdin.buffer,
             max_message_bytes,
@@ -272,4 +272,4 @@ async def _default_stdout_writer(data: bytes) -> None:
         sys.stdout.buffer.write(b"\n")
         sys.stdout.buffer.flush()
 
-    await anyio.to_thread.run_sync(_write)
+    await run_sync(_write)

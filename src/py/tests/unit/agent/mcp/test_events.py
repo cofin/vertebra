@@ -6,7 +6,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-import anyio
 import pytest
 
 from tests.unit.agent._sse import generator_stream, python_stream
@@ -117,7 +116,7 @@ def _decode_sse_frame(raw: bytes) -> dict[str, Any]:
 
 
 async def _next_sse_json(stream: Any) -> dict[str, Any]:
-    with anyio.fail_after(2.0):
+    async with asyncio.timeout(2.0):
         while True:
             raw = await anext(stream)
             if raw.startswith(b":"):
@@ -131,7 +130,6 @@ def occurrence(event_id: str, *, old: bool = False) -> EventOccurrence:
     return EventOccurrence(event_id=event_id, timestamp=timestamp, data={"run": event_id})
 
 
-@pytest.mark.anyio
 async def test_discovery_poll_capability_and_source_authorization() -> None:
     """Verify events/list delivery advertisement, capability enforcement, and authorization."""
     core = MCPCore(MCPConfig())
@@ -194,7 +192,6 @@ async def test_discovery_poll_capability_and_source_authorization() -> None:
     await poll_only_core.aclose()
 
 
-@pytest.mark.anyio
 async def test_poll_replay_scoping_duplicate_events_and_retention_gap() -> None:
     """Verify poll cursor replay, deduplication, caller scoping, maxAgeMs, and revocation."""
     core = MCPCore(MCPConfig())
@@ -255,7 +252,6 @@ async def test_poll_replay_scoping_duplicate_events_and_retention_gap() -> None:
     await core.aclose()
 
 
-@pytest.mark.anyio
 async def test_events_validate_annotated_routing_headers_and_filter_delivery() -> None:
     """Verify x-mcp-header validation and matcher filtering on both poll and push streams."""
     core = MCPCore(MCPConfig())
@@ -311,7 +307,6 @@ def _scoped_core() -> MCPCore:
     return core
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("issued", "presented", "context", "accepted"),
     [
@@ -336,7 +331,6 @@ async def test_event_cursor_scope_is_sorted_json_of_tenant_principal_and_argumen
     await core.aclose()
 
 
-@pytest.mark.anyio
 async def test_binding_direct_async_iterator_live_push_replay_and_revocation() -> None:
     """EventsBinding.subscribe_events and stream_events push immediately, replay cleanly, and enforce auth."""
     source = MemoryEventSource(capacity=4, matches=lambda event, args, _: not args or event.data.get("k") == args["k"])
@@ -351,7 +345,7 @@ async def test_binding_direct_async_iterator_live_push_replay_and_revocation() -
         assert sub.truncated is False
         assert sub.cursor is not None
         source.publish(occurrence("one"))
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             first = await anext(sub)
         assert first.event_id == "one"
         assert first.name == NOTICE
@@ -373,7 +367,7 @@ async def test_binding_direct_async_iterator_live_push_replay_and_revocation() -
             list(executor.map(source.publish, [occurrence("four"), occurrence("four")]))
 
     pub_task = asyncio.create_task(_publish_concurrent())
-    with anyio.fail_after(2.0):
+    async with asyncio.timeout(2.0):
         async for note in stream_gen:
             received.append(note.event_id)
             if len(received) == 3:
@@ -387,7 +381,7 @@ async def test_binding_direct_async_iterator_live_push_replay_and_revocation() -
     source.publish(occurrence("six"))
     async with await binding.subscribe_events(NOTICE, ALICE, cursor=first.cursor, max_age_ms=60_000) as aged_sub:
         assert aged_sub.truncated is True
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             replayed = [await anext(aged_sub) for _ in range(3)]
         assert [item.event_id for item in replayed] == ["three", "four", "six"]
         assert replayed[0].truncated is True
@@ -401,7 +395,6 @@ async def test_binding_direct_async_iterator_live_push_replay_and_revocation() -
     assert len(source._subscribers) == 0
 
 
-@pytest.mark.anyio
 async def test_stateless_http_sse_events_stream_live_push_and_cursor_resume() -> None:
     """events/stream pushes published events immediately and replays missed events on cursor reconnect."""
     core = MCPCore(MCPConfig())
@@ -456,7 +449,6 @@ async def test_stateless_http_sse_events_stream_live_push_and_cursor_resume() ->
     await core.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("context", "params_override", "expected_code"),
     [
@@ -504,7 +496,6 @@ async def test_events_stream_and_subscribe_reject_invalid_cursors_and_unauthoriz
     await core.aclose()
 
 
-@pytest.mark.anyio
 async def test_events_subscribe_unsubscribe_listen_and_terminated_notification() -> None:
     """events/subscribe, events/unsubscribe, subscriptions/listen, and mid-stream revocation clean up cleanly."""
     core = MCPCore(MCPConfig())
@@ -582,7 +573,6 @@ async def test_events_subscribe_unsubscribe_listen_and_terminated_notification()
     assert len(source._subscribers) == 0
 
 
-@pytest.mark.anyio
 async def test_session_mode_events_subscribe_session_sse_and_mcp_client_end_to_end() -> None:
     """MCPClient receives live session SSE push events and reconnects with cursor over HTTP transport."""
     core = MCPCore(MCPConfig())
@@ -601,8 +591,8 @@ async def test_session_mode_events_subscribe_session_sse_and_mcp_client_end_to_e
         return response.status, response.headers, response.body
 
     received_session_events: list[dict[str, Any]] = []
-    got_live = anyio.Event()
-    got_terminated = anyio.Event()
+    got_live = asyncio.Event()
+    got_terminated = asyncio.Event()
 
     async def on_event(frame: dict[str, Any]) -> None:
         received_session_events.append(frame)
@@ -627,7 +617,7 @@ async def test_session_mode_events_subscribe_session_sse_and_mcp_client_end_to_e
         await cast("MCPStreamableHttpClient", session_client.transport).start_get_sse_listener()
 
         source.publish(occurrence("session-evt-1"))
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             await got_live.wait()
         assert received_session_events[0]["method"] == "notifications/events/event"
         assert received_session_events[0]["params"]["eventId"] == "session-evt-1"
@@ -636,7 +626,7 @@ async def test_session_mode_events_subscribe_session_sse_and_mcp_client_end_to_e
 
         unsub = await session_client.unsubscribe_events(sub_id)
         assert unsub["unsubscribed"] is True
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             await got_terminated.wait()
         assert received_session_events[-1]["method"] == "notifications/events/terminated"
         assert received_session_events[-1]["params"]["subscriptionId"] == sub_id
@@ -663,7 +653,7 @@ async def test_session_mode_events_subscribe_session_sse_and_mcp_client_end_to_e
         consumer = asyncio.create_task(_consume())
         await asyncio.sleep(0.01)
         source.publish(occurrence("stateless-live-3"))
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             await consumer
         assert streamed == ["session-missed-2", "stateless-live-3"]
 

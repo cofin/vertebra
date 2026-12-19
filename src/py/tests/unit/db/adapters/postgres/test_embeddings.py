@@ -136,7 +136,6 @@ class _PgEmbeddingRowPort:
         return list(self.rows)
 
 
-@pytest.mark.anyio
 async def test_postgres_sync_embedding_pushdown_binds_with_native_dollar_pool() -> None:
     """Embedding pushdown binds the model and documents through native $1/$2 SQL."""
     port = _NativeEmbeddingQueryPort(("embedding",), [([3.0, 4.0],)])
@@ -151,7 +150,6 @@ async def test_postgres_sync_embedding_pushdown_binds_with_native_dollar_pool() 
         driver.close()
 
 
-@pytest.mark.anyio
 async def test_postgres_sync_similarity_search_binds_with_native_dollar_pool() -> None:
     """Similarity search binds the query vector and limit through native $1/$2 SQL."""
     port = _NativeEmbeddingQueryPort(("id", "distance"), [(7, 0.25)])
@@ -166,7 +164,6 @@ async def test_postgres_sync_similarity_search_binds_with_native_dollar_pool() -
         driver.close()
 
 
-@pytest.mark.anyio
 async def test_postgres_pushdown_embed_batch() -> None:
     """PostgresEmbeddingPushdown exposes embed_batch delegating to embed_documents."""
     port = _PgEmbeddingRowPort([{"embedding": [3.0, 4.0]}, {"embedding": [0.0, 2.0]}])
@@ -175,7 +172,6 @@ async def test_postgres_pushdown_embed_batch() -> None:
     assert batch.to_list() == [[3.0, 4.0], [0.0, 2.0]]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_top_k", [0, -4])
 async def test_postgres_pushdown_rejects_non_positive_top_k(bad_top_k: int) -> None:
     """PostgresEmbeddingPushdown.similarity_search rejects non-positive top_k."""
@@ -184,7 +180,6 @@ async def test_postgres_pushdown_rejects_non_positive_top_k(bad_top_k: int) -> N
         await pushdown.similarity_search([1.0, 0.0], table="docs", top_k=bad_top_k)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_vec", [[True, False], [1.0], [1.0, 2.0, 3.0]])
 async def test_postgres_pushdown_rejects_invalid_vector_rows(bad_vec: list[Any]) -> None:
     """PostgresEmbeddingPushdown rejects boolean elements and dimension drift with DataError."""

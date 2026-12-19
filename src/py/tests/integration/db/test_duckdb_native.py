@@ -126,7 +126,6 @@ def oauth_server() -> Iterator[_LoopbackOAuthServer]:
 
 
 @pytest.mark.driver_engine("duckdb")
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_native_arrow_shm_batches_and_bulk_load(mode: str) -> None:
     """Verify embedded DuckDB ``select_to_arrow`` SHM handoff, ``stream_arrow_batches``, and ``load_from_arrow``."""
@@ -207,7 +206,6 @@ async def test_duckdb_native_arrow_shm_batches_and_bulk_load(mode: str) -> None:
 
 
 @pytest.mark.driver_engine("duckdb")
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_native_pipeline_rollback_and_savepoints(mode: str) -> None:
     """Verify DuckDB transactional ``pipeline()`` rollback on mid-batch error and nested savepoints."""
@@ -266,7 +264,6 @@ async def test_duckdb_native_pipeline_rollback_and_savepoints(mode: str) -> None
 
 
 @pytest.mark.driver_engine("duckdb")
-@pytest.mark.anyio
 @pytest.mark.parametrize(("mode", "status_code"), [("sync", 401), ("async", 403)])
 async def test_duckdb_loopback_gcs_bearer_secret_rotation_on_auth_rejection(
     oauth_server: _LoopbackOAuthServer,

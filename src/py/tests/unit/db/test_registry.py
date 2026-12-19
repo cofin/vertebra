@@ -158,7 +158,6 @@ def test_registry_parse_url_executes_zero_eager_driver_imports() -> None:
         reset_dependency_cache()
 
 
-@pytest.mark.anyio
 async def test_pool_key_memory_isolation_and_provide_driver_resolution(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -727,7 +726,6 @@ def test_sybase_adapter_scheme_dispatch_and_tls_defaults(
         reset_dependency_cache("vertebra._sybase")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("replica_mode", "expected_names"),
     [

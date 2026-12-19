@@ -1,10 +1,9 @@
 """Native listener fixture for the official MCP Streamable HTTP conformance suite."""
 
+import asyncio
 import base64
 import os
 from itertools import count
-
-import anyio
 
 from vertebra.agent.core.context import AgentContext, current_agent_context
 from vertebra.agent.core.schema import Tool, tool
@@ -101,7 +100,7 @@ async def test_tool_with_progress(context: AgentContext) -> str:
     """Emit progress within the original HTTP request stream."""
     for step in range(1, 6):
         await context.progress_reporter.report(step, total=5, message=f"Step {step}")
-        await anyio.sleep(0.01)
+        await asyncio.sleep(0.01)
     return "Progress complete"
 
 

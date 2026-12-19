@@ -1,8 +1,10 @@
 """Unit tests for pre-seeded ScopeState.body, dual v2/v3 direct HTTPRouteHandler dispatch, and Channels/Store swaps."""
 
 import asyncio
+import concurrent.futures
 import gc
 import inspect
+import threading
 import uuid
 import warnings
 import weakref
@@ -58,6 +60,7 @@ from vertebra.server.routing.compiled import (
     unregister_fastpath_provider,
 )
 from vertebra.server.routing.direct import attach_framework_fastpath, wrap_asgi_fastpath
+from vertebra.utils.concurrency import run_async
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.serializers import pydantic as _pydantic_mod
@@ -488,7 +491,6 @@ def _make_scope(
     return scope
 
 
-@pytest.mark.anyio
 async def test_preseed_scope_state_body_zero_receive_calls() -> None:
     """Verify preseed_litestar_scope_body allows await request.body() without calling receive()."""
 
@@ -530,7 +532,6 @@ async def test_preseed_scope_state_body_zero_receive_calls() -> None:
     assert scope["connection"] is not None
 
 
-@pytest.mark.anyio
 async def test_direct_dispatch_preserves_di_dto_guards_and_after_response() -> None:
     """Verify fused direct dispatch executes Litestar DI, MsgspecDTO, guards, and after_response hooks."""
     after_response_paths: list[str] = []
@@ -610,7 +611,6 @@ async def test_direct_dispatch_preserves_di_dto_guards_and_after_response() -> N
         )
 
 
-@pytest.mark.anyio
 async def test_direct_dispatch_file_pathsend_and_sse_ping_offload(tmp_path: Path) -> None:
     """Verify ASGIFileResponse emits http.response.pathsend and ASGIStreamingSSEResponse offloads _ping_interval."""
     sample_file = tmp_path / "report.txt"
@@ -721,7 +721,6 @@ async def test_direct_dispatch_file_pathsend_and_sse_ping_offload(tmp_path: Path
     assert b"tick-1" in sse_proto_resp.body and b"tick-2" in sse_proto_resp.body
 
 
-@pytest.mark.anyio
 async def test_swap_channels_backend_and_response_cache_store() -> None:
     """Verify MemoryChannelsBackend and MemoryStore are transparently swapped for Vertebra implementations."""
 
@@ -800,7 +799,6 @@ def test_litestar_plugin_keeps_memory_channels_and_response_cache_by_default() -
     assert type(app.stores.get("response_cache")) is LitestarMemoryStore
 
 
-@pytest.mark.anyio
 async def test_fastpath_bypass_dispatches_eligible_sync_and_async_routes_and_skips_ineligible() -> None:
     """Verify LitestarFastPathBypass.dispatch runs eligible sync/async routes directly and returns None for ineligible routes."""
 
@@ -877,7 +875,6 @@ async def test_fastpath_bypass_dispatches_eligible_sync_and_async_routes_and_ski
     assert await bypass.dispatch(ws_scope, forbidden_receive, noop_send) is None
 
 
-@pytest.mark.anyio
 async def test_fastpath_wrap_asgi_replays_body_on_fallback_and_handles_empty_sentinel() -> None:
     """Verify ScopeState.body starts as Empty and wrap_asgi replays drained receive() chunks to fallback_app."""
 
@@ -938,7 +935,6 @@ async def test_fastpath_wrap_asgi_replays_body_on_fallback_and_handles_empty_sen
     assert sent_events[0]["status"] == 400
 
 
-@pytest.mark.anyio
 async def test_fastpath_http_exception_serialization_disqualifiers_query_and_upload_cleanup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1040,7 +1036,6 @@ async def test_fastpath_http_exception_serialization_disqualifiers_query_and_upl
     assert closed_files == ["doc.pdf"]
 
 
-@pytest.mark.anyio
 async def test_v2_ownership_layers_hooks_metadata_and_unoffloaded_middleware_disqualifiers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1169,7 +1164,6 @@ async def test_v2_ownership_layers_hooks_metadata_and_unoffloaded_middleware_dis
     assert decode_json(bytes(mv_res[2])) == {"sku": "MV1", "quantity": 2}
 
 
-@pytest.mark.anyio
 async def test_litestar_fastpath_wrap_asgi_uses_send_raw_response_and_mount_prefix() -> None:
     """Verify DirectRouteDispatcher.wrap_asgi invokes send.send_raw_response directly and strips root_path."""
 
@@ -1211,7 +1205,6 @@ async def test_litestar_fastpath_wrap_asgi_uses_send_raw_response_and_mount_pref
     assert getattr(wrapped, "__vertebra_fastpath__", None) is bypass
 
 
-@pytest.mark.anyio
 async def test_fastpath_core_provider_registry_and_shared_primitives() -> None:
     """Verify RouteDispatchProvider registration, __vertebra_fastpath__ attachment, CompiledHandlerPlan, and step_coro_sync."""
     assert tuple(p.name for p in get_fastpath_providers()) == (
@@ -1312,7 +1305,6 @@ def test_litestar_compiled_route_inherits_compiled_route_base() -> None:
     assert issubclass(CompiledRoute, CompiledRouteBase)
 
 
-@pytest.mark.anyio
 async def test_litestar_fastpath_v3_jsonbody_head_sync_to_thread_and_store_exports(tmp_path: Path) -> None:
     """Verify typed Decoder cache, HEAD body stripping, sync_to_thread, v3 DI hook, Response exact check, and store namespace."""
     import contextlib
@@ -1586,7 +1578,6 @@ class _LitestarCustomSchemaBody:
         raise TypeError("expected mapping payload")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("body_type", "raw_body", "expected_status", "expected_payload", "uses_type_adapter"),
     [
@@ -1703,7 +1694,6 @@ async def test_litestar_direct_plan_pydantic_typeadapter_and_dataclass_dispatch(
 _FastpathModelT = TypeVar("_FastpathModelT")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("return_type", "handler_result", "expected_payload", "expects_type_adapter"),
     [
@@ -1767,7 +1757,6 @@ async def test_litestar_direct_plan_custom_core_schema_return_encoder(
     assert decode_json(bytes(resp_body)) == expected_payload
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("controller_kind", ["typing-generic", "pep695-multi-level", "basemodel-generic"])
 async def test_litestar_direct_plan_generic_controller_dispatch(controller_kind: str) -> None:
     """Verify generic Controller[ModelT] subclasses compile and execute on DirectRouteDispatcher and full Litestar app."""
@@ -1874,7 +1863,6 @@ async def test_litestar_direct_plan_generic_controller_dispatch(controller_kind:
             assert native_resp.json() == expected_json
 
 
-@pytest.mark.anyio
 async def test_litestar_direct_plan_binds_unbound_method_to_owner_instance() -> None:
     """Verify compile_direct_signature_plan binds unbound Controller methods to handler.owner and omits self."""
     pytest.importorskip("litestar")
@@ -2080,3 +2068,43 @@ def test_litestar_direct_plan_unresolved_typevar_and_custom_metadata_fallback(fa
     assert entry is not None
     compiled = compile_fastpath_routes(app, router_table=table)[entry.handler_id]
     assert compile_direct_signature_plan(entry, compiled) is None
+
+
+def test_litestar_direct_plan_honors_custom_asyncio_executor() -> None:
+    """Litestar direct fastpath honors litestar.concurrency.set_asyncio_executor for sync_to_thread handlers."""
+    litestar_concurrency = pytest.importorskip("litestar.concurrency")
+    get_asyncio_executor = litestar_concurrency.get_asyncio_executor
+    set_asyncio_executor = litestar_concurrency.set_asyncio_executor
+
+    thread_names: list[str] = []
+
+    @get("/custom-exec", sync_to_thread=True)
+    def custom_exec_route() -> dict[str, str]:
+        thread_names.append(threading.current_thread().name)
+        return {"thread": threading.current_thread().name}
+
+    app = Litestar(route_handlers=[custom_exec_route])
+    fp = DirectRouteDispatcher.from_app(app)
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    previous_executor = get_asyncio_executor()
+    custom_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="litestar-custom-exec")
+    set_asyncio_executor(custom_executor)
+    try:
+
+        async def _exercise() -> None:
+            res = await fp.dispatch(AsgiScope.from_parts(method="GET", path="/custom-exec"), noop_receive, noop_send)
+            assert res is not None
+            assert res[0] == 200
+            assert decode_json(bytes(res[2]))["thread"].startswith("litestar-custom-exec")
+
+        run_async(_exercise())
+        assert thread_names and thread_names[0].startswith("litestar-custom-exec")
+    finally:
+        set_asyncio_executor(previous_executor)
+        custom_executor.shutdown(wait=True)

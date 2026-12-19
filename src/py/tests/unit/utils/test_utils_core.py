@@ -377,15 +377,14 @@ def test_ensure_optional_data_modules(
 @pytest.mark.parametrize(
     "submodule_name",
     [
+        "concurrency",
         "config_tools",
         "correlation",
         "dispatch",
         "humanize",
         "module_loader",
-        "portal",
         "schema",
         "serializers",
-        "sync_tools",
         "text",
         "type_converters",
         "type_guards",

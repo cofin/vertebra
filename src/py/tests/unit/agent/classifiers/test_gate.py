@@ -73,7 +73,6 @@ class _StubClassifier:
         return self.outcome
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("action", "answer", "context", "expected_context", "expected_confidence"),
     [
@@ -133,7 +132,6 @@ async def test_classifier_tool_gate_valid_decisions_and_payload(
     assert question.labels() == ("allow", "confirm", "block")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("outcome", "expected_refused", "expected_confidence"),
     [
@@ -235,7 +233,6 @@ async def test_classifier_tool_gate_fails_closed_to_block(
     assert verdict == "block"
 
 
-@pytest.mark.anyio
 async def test_classifier_tool_gate_propagates_cancelled_error() -> None:
     """``asyncio.CancelledError`` propagates out of ``evaluate()`` without being converted to ``block``."""
     classifier = _StubClassifier(asyncio.CancelledError())

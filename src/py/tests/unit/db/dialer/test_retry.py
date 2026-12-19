@@ -13,7 +13,6 @@ from http.client import HTTPMessage
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 
-import anyio
 import pytest
 
 import vertebra.db.cloud as dialer_pkg
@@ -459,19 +458,18 @@ def test_sync_cloudsql_admin_http_retry_exhaustion_and_fail_fast(
     assert len(sleep_calls) == expected_sleeps
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("dialer_kind", ["cloudsql", "alloydb"])
 async def test_async_dialer_admin_http_retry_recovery_and_cancellation(
     dialer_kind: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify async dialers retry with anyio.sleep and propagate asyncio.CancelledError without retrying."""
+    """Verify async dialers retry with asyncio.sleep and propagate asyncio.CancelledError without retrying."""
     sleep_calls: list[float] = []
 
     async def fake_sleep(delay: float) -> None:
         sleep_calls.append(delay)
 
-    monkeypatch.setattr(anyio, "sleep", fake_sleep)
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
     attempts = 0
 
     async def flaky_http(_url: str, _payload: bytes, _headers: dict[str, str]) -> bytes:
@@ -543,7 +541,6 @@ async def test_async_dialer_admin_http_retry_recovery_and_cancellation(
     assert cancel_attempts == 1
 
 
-@pytest.mark.anyio
 async def test_dialer_connect_retries_and_closes_leaked_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify sync/async Cloud SQL and AlloyDB connect() retry transient disconnects and close sockets cleanly."""
     monkeypatch.setattr(time, "sleep", lambda _d: None)
@@ -551,7 +548,7 @@ async def test_dialer_connect_retries_and_closes_leaked_sockets(monkeypatch: pyt
     async def fake_async_sleep(_d: float) -> None:
         return None
 
-    monkeypatch.setattr(anyio, "sleep", fake_async_sleep)
+    monkeypatch.setattr(asyncio, "sleep", fake_async_sleep)
     closed_sockets: list[int] = []
     attempt_num = 0
 

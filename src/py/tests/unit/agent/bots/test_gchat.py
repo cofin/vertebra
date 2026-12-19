@@ -1,9 +1,9 @@
 """Unit tests for GoogleChatBotAdapter, Card v2 HITL builders, JWKS auth, and ADC replies."""
 
+import asyncio
 import time
 from typing import Any
 
-import anyio
 import jwt as pyjwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -149,7 +149,6 @@ def test_google_chat_bot_config_rejects_invalid_fields(kwargs: dict[str, Any], e
         GoogleChatBotConfig(**kwargs)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("case", "header_name", "token_factory", "expected_ok", "expected_status"),
     [
@@ -244,7 +243,6 @@ async def test_google_chat_bearer_jwt_verification_via_wire_jwks(
             assert decode_json(response.body) == {"text": config.welcome_message}
 
 
-@pytest.mark.anyio
 async def test_google_chat_inbound_added_message_app_command_and_ignored_events() -> None:
     """Inbound ADDED_TO_SPACE, MESSAGE, APP_COMMAND, and REMOVED_FROM_SPACE enforce owner and thread isolation."""
     async with WireServer(_jwks_handler) as server:
@@ -335,7 +333,6 @@ async def test_google_chat_inbound_added_message_app_command_and_ignored_events(
             await adapter.aclose()
 
 
-@pytest.mark.anyio
 async def test_google_chat_webhook_enforces_max_body_bytes() -> None:
     """Webhook rejects payloads larger than max_body_bytes with HTTP 413."""
     config = GoogleChatBotConfig(audience=_AUDIENCE, max_body_bytes=32, allow_loopback_http=True)
@@ -355,7 +352,6 @@ async def test_google_chat_webhook_enforces_max_body_bytes() -> None:
         await adapter.aclose()
 
 
-@pytest.mark.anyio
 async def test_google_chat_card_clicked_confirmation_owner_isolation_and_reject() -> None:
     """CARD_CLICKED enforces canonical owner isolation on Approve/Reject confirmation tickets."""
     async with WireServer(_jwks_handler) as server:
@@ -509,7 +505,6 @@ async def test_google_chat_card_clicked_confirmation_owner_isolation_and_reject(
             await adapter.aclose()
 
 
-@pytest.mark.anyio
 async def test_google_chat_card_clicked_resumes_workflow_with_form_inputs() -> None:
     """CARD_CLICKED extracts scalar and list common.formInputs and resumes workflows via BotRouter."""
     async with WireServer(_jwks_handler) as server:
@@ -632,7 +627,6 @@ def test_build_gchat_card_v2_and_message_widgets(
         assert msg["thread"] == {"name": bot_response.thread_id}
 
 
-@pytest.mark.anyio
 async def test_google_chat_send_response_ambient_adc_host_guard_and_wire_delivery() -> None:
     """Ambient ADC refuses non-googleapis URLs before HTTP calls, while injected cache sends Bearer and quota headers."""
     stub_requester = StubRequester(lambda *_args: HttpResponse(200, content=b"{}"))
@@ -693,7 +687,6 @@ async def test_google_chat_send_response_ambient_adc_host_guard_and_wire_deliver
             http_client.close()
 
 
-@pytest.mark.anyio
 async def test_google_chat_dev_loop_redirect_guard_and_owned_aclose() -> None:
     """Adapter enforces BotAdapter protocol, rejects redirect clients and run_dev_loop, and closes only owned resources."""
     with pytest.raises(ValueError, match="follow_redirects=False"):
@@ -712,7 +705,7 @@ async def test_google_chat_dev_loop_redirect_guard_and_owned_aclose() -> None:
     runtime = AgentRuntime(model_provider=DummyMockModel([]), default_agent=Agent(name="Helper"))
     router = BotRouter(runtime)
     with pytest.raises(NotImplementedError):
-        await owned_adapter.run_dev_loop(router, stop_event=anyio.Event())
+        await owned_adapter.run_dev_loop(router, stop_event=asyncio.Event())
 
     verifier_instance = owned_adapter._get_verifier()
     client_instance = owned_adapter._get_client()
@@ -742,7 +735,6 @@ async def test_google_chat_dev_loop_redirect_guard_and_owned_aclose() -> None:
     await injected_verifier.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "bad_space",
     [

@@ -201,7 +201,6 @@ def test_cockroachdb_live_opt_in_env_detection(env: dict[str, str], expected: bo
 
 @pytest.mark.driver_engine("cockroachdb")
 @pytest.mark.live_cockroachdb
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cockroachdb_crdb_version_and_parameterized_roundtrip(
     _cockroachdb_config: PostgreSQLConfig,
@@ -263,7 +262,6 @@ async def test_cockroachdb_crdb_version_and_parameterized_roundtrip(
 
 @pytest.mark.driver_engine("cockroachdb")
 @pytest.mark.live_cockroachdb
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cockroachdb_cluster_option_forwarding(
     _cockroachdb_config: PostgreSQLConfig,
@@ -288,7 +286,6 @@ async def test_cockroachdb_cluster_option_forwarding(
 
 @pytest.mark.driver_engine("cockroachdb")
 @pytest.mark.live_cockroachdb
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cockroachdb_savepoint_retry_and_reset_all_pooling(
     _cockroachdb_config: PostgreSQLConfig,

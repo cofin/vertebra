@@ -12,7 +12,6 @@ import threading
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-import anyio
 import msgspec
 
 from vertebra.agent.confirmation import AsyncConfirmationGate
@@ -97,6 +96,7 @@ from vertebra.agent.mcp.skills_binding import SkillsBinding
 from vertebra.agent.mcp.tasks import CacheMCPTaskStore, MCPTaskStore, TaskRecord
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.cache import AsyncCacheStore
+from vertebra.utils.concurrency import CancelScope
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -244,7 +244,7 @@ class MCPCore(
         self._inflight_requests_lock = threading.Lock()
         self._inflight_requests: dict[
             tuple[str | None, str | None, type[str] | type[int], str | int],
-            list[tuple[anyio.CancelScope, AgentContext]],
+            list[tuple[CancelScope, AgentContext]],
         ] = {}
         self._middleware: tuple[MCPMiddleware, ...] = tuple(middleware)
         self._lifespan_state: Any = None

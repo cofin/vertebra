@@ -126,7 +126,6 @@ def test_driver_is_non_sql_and_sets_dialect_tag(mode: Literal["sync", "async"]) 
     assert callable(_assert_cursor_overload_narrowing)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_raises_missing_dependency_when_wheel_absent(
     mode: Literal["sync", "async"],
@@ -143,7 +142,6 @@ async def test_driver_raises_missing_dependency_when_wheel_absent(
         reset_dependency_cache("vertebra._mongodb")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_lifecycle_close_and_context_manager(mode: Literal["sync", "async"]) -> None:
     """Driver construction requires no network, context exit closes idempotently, and closed calls raise InterfaceError."""
@@ -171,7 +169,6 @@ async def test_driver_lifecycle_close_and_context_manager(mode: Literal["sync", 
         await _call_driver(mode, driver.run_command({"ping": 1}))
 
 
-@pytest.mark.anyio
 async def test_async_driver_aclose_and_context_manager() -> None:
     """AsyncMongoDBDriver closes on async with exit, allows repeated aclose(), and rejects subsequent calls."""
     driver = AsyncMongoDBDriver(MongoDBConfig())
@@ -266,7 +263,6 @@ def test_driver_bson_helpers_threaded(
             reset_dependency_cache("vertebra._mongodb")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_rejects_malformed_raw_command(mode: Literal["sync", "async"]) -> None:
     """run_raw_command rejects truncated or malformed BSON frames with DataError without network I/O."""
@@ -275,7 +271,6 @@ async def test_driver_rejects_malformed_raw_command(mode: Literal["sync", "async
         await _call_driver(mode, driver.run_raw_command(b"\x01\x02"))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_query_empty_collection_raises(mode: Literal["sync", "async"]) -> None:
     """find, aggregate, find_arrow, and aggregate_arrow reject empty collection names with ImproperConfigurationError."""
@@ -290,7 +285,6 @@ async def test_driver_query_empty_collection_raises(mode: Literal["sync", "async
         await _call_driver(mode, driver.aggregate_arrow("", []))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_query_methods_closed_raise_interface_error(mode: Literal["sync", "async"]) -> None:
     """find, aggregate, find_arrow, and aggregate_arrow raise InterfaceError on closed drivers."""
@@ -310,7 +304,6 @@ async def test_driver_query_methods_closed_raise_interface_error(mode: Literal["
         await _call_driver(mode, driver.aggregate_arrow("items", []))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_arrow_bad_schema_raises(mode: Literal["sync", "async"]) -> None:
     """find_arrow and aggregate_arrow reject malformed schemas with ImproperConfigurationError."""
@@ -322,7 +315,6 @@ async def test_driver_arrow_bad_schema_raises(mode: Literal["sync", "async"]) ->
         await _call_driver(mode, driver.aggregate_arrow("c", [], schema=bad_schema))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_arrow_wraps_native_cursor(mode: Literal["sync", "async"]) -> None:
     """find_arrow and aggregate_arrow wrap native cursors into vertebra.db.arrow.ArrowCursor."""
@@ -500,7 +492,6 @@ def test_mongodb_pipeline_lazy_exports() -> None:
     assert pkg_mod.AsyncMongoDBPipeline is pipeline_mod.AsyncMongoDBPipeline
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_pipeline_ordered_execution_and_no_io_until_flush(mode: Literal["sync", "async"]) -> None:
     """Pipeline queues operations with zero I/O until results() or clean exit and returns ordered results."""
@@ -580,7 +571,6 @@ async def test_driver_pipeline_ordered_execution_and_no_io_until_flush(mode: Lit
     assert await _call_driver(mode, pipe.results()) == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_pipeline_clean_context_exit_flushes_once(mode: Literal["sync", "async"]) -> None:
     """Clean context exit executes remaining queued operations and ignores already-flushed queues."""
@@ -617,7 +607,6 @@ async def test_driver_pipeline_clean_context_exit_flushes_once(mode: Literal["sy
     assert len(client.events) == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_pipeline_rejects_closed_driver_and_invalid_inputs(mode: Literal["sync", "async"]) -> None:
     """Pipeline rejects closed drivers with InterfaceError and validates collection/raw commands eagerly."""
@@ -646,7 +635,6 @@ async def test_driver_pipeline_rejects_closed_driver_and_invalid_inputs(mode: Li
         await _call_driver(mode, pipe.results())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_driver_pipeline_error_mid_batch_discards_remaining_operations(mode: Literal["sync", "async"]) -> None:
     """Errors during results() or active context exit discard remaining operations without invoking them."""

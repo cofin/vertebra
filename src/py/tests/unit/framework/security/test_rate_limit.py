@@ -1,11 +1,11 @@
 """Unit tests for RateLimitGuard token buckets, eviction, and SecurityPlugin rate-limit enforcement."""
 
+import asyncio
 import time
 import uuid
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
-import anyio
 import pytest
 
 from tests.unit.framework.security._security_doubles import _status_route
@@ -184,7 +184,6 @@ def _shm_segment(prefix: str = "vtb-test-rl") -> "Generator[str]":
         handle.unlink()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "shm"])
 async def test_cache_rate_limit_store_shared_quotas_and_window_reset(backend_kind: str) -> None:
     """Two CacheRateLimitStore instances sharing a cache backend enforce combined quotas and reset on rollover."""
@@ -240,7 +239,6 @@ async def test_cache_rate_limit_store_shared_quotas_and_window_reset(backend_kin
             await store_b.aclose()
 
 
-@pytest.mark.anyio
 async def test_cache_rate_limit_store_applies_ttl_to_new_and_immortal_buckets() -> None:
     """CacheRateLimitStore assigns TTLs on new buckets and repairs buckets missing TTL."""
     now = 500.0
@@ -262,7 +260,6 @@ async def test_cache_rate_limit_store_applies_ttl_to_new_and_immortal_buckets() 
         await store.aclose()
 
 
-@pytest.mark.anyio
 async def test_cache_rate_limit_store_shm_expires_over_real_time() -> None:
     """SHM-backed CacheRateLimitStore buckets expire after window_seconds."""
     with _shm_segment() as segment:
@@ -270,13 +267,12 @@ async def test_cache_rate_limit_store_shm_expires_over_real_time() -> None:
         try:
             assert (await store.hit("client-exp", limit=1, window_seconds=0.05)).allowed is True
             assert (await store.hit("client-exp", limit=1, window_seconds=0.05)).allowed is False
-            await anyio.sleep(0.07)
+            await asyncio.sleep(0.07)
             assert (await store.hit("client-exp", limit=1, window_seconds=0.05)).allowed is True
         finally:
             await store.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "shm"])
 async def test_security_plugin_store_url_enforces_shared_quotas_and_cleans_up(backend_kind: str) -> None:
     """SecurityPlugin wires store_url into DI/state, shares SHM quotas across workers, and closes cleanly on shutdown."""
@@ -365,7 +361,6 @@ def test_resolve_rate_limit_store_and_validation() -> None:
         CacheRateLimitStore("bad://default")
 
 
-@pytest.mark.anyio
 async def test_cache_rate_limit_store_avoids_repeated_remaining_ttl_lookups(monkeypatch: pytest.MonkeyPatch) -> None:
     """Subsequent hits in the same window avoid repeated remaining_ttl cache round trips."""
     now = 900.0

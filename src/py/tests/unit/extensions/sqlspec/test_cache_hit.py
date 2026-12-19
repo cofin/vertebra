@@ -364,7 +364,6 @@ class _SingleCallAsyncNative(RecordingAsyncNativeDriver):
         return _SingleCallAsyncCursor(self)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_native_cache_hit_opens_no_cursor(mode: Literal["sync", "async"]) -> None:
     """A cached sync or async SQLSpec query calls the bound client directly without opening a cursor."""
@@ -560,7 +559,6 @@ _CACHE_HIT_MAPPED_ERRORS = [
 ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("adapter_classes", "base_hooks_unchanged", "registered", "with_client", "fetch_call", "dml_call"),
@@ -633,7 +631,6 @@ async def test_cache_hit_executor_registration_follows_hook_overrides(
             assert after_probe.all() == [{"a": 1}]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("adapter_classes", "with_client", "fetch_call", "dml_call"),
@@ -676,7 +673,6 @@ async def test_cache_hit_makes_one_driver_call(
     assert all(entry[0] != "cursor" for entry in native.calls)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("adapter_classes", "with_client", "fetch_call", "dml_call"),
@@ -702,7 +698,6 @@ async def test_cache_miss_runs_through_cursor(
     assert result.all() == [{"a": 1}]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("adapter_classes", "with_client", "fetch_call", "dml_call"),
@@ -779,7 +774,6 @@ async def test_cache_hit_result_matches_method_path(
         assert exec_result.last_inserted_id is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("adapter_classes", "with_client", "fetch_call"),
@@ -829,7 +823,6 @@ async def test_cache_hit_returning_clause_builds_row_result(
     assert exec_result.rows_affected == method_result.rows_affected
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("adapter_classes", "with_client", "fetch_call", "dml_call"),
@@ -885,7 +878,6 @@ async def test_cache_hit_errors_match_method_path(
         assert exec_info.value is exec_error
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(("exc_factory", "expected_cls"), _CACHE_HIT_MAPPED_ERRORS)
 async def test_cache_hit_error_classes_on_base_adapter(
@@ -906,7 +898,6 @@ async def test_cache_hit_error_classes_on_base_adapter(
     assert exc_info.value.__cause__ is native_error
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cache_hit_with_active_observability_uses_observed_path(mode: Literal["sync", "async"]) -> None:
     """Active statement observers route cached statements through the observed cursor path."""
@@ -927,7 +918,6 @@ async def test_cache_hit_with_active_observability_uses_observed_path(mode: Lite
     assert len(events) == 2
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("engine", ["sqlite", "duckdb"])
 async def test_cache_hit_on_real_embedded_engines(mode: Literal["sync", "async"], engine: str) -> None:
@@ -997,7 +987,6 @@ async def test_cache_hit_on_real_embedded_engines(mode: Literal["sync", "async"]
     assert type(exec_closed.value) is type(method_closed.value)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_base_execute_dml_runs_one_cursor_statement(mode: Literal["sync", "async"]) -> None:
     """Sync and async DatabaseDriver.execute_dml execute once on a cursor, normalize empty params, and close the cursor."""
@@ -1027,7 +1016,6 @@ async def test_base_execute_dml_runs_one_cursor_statement(mode: Literal["sync", 
     assert capturing.last_cursor.closed is True
 
 
-@pytest.mark.anyio
 async def test_thread_offload_execute_dml_delegates_to_sync_driver() -> None:
     """DelegatedAsyncDatabaseDriver.execute_dml runs the paired sync driver's execute_dml on a worker thread."""
     sync_native = RecordingSyncNativeDriver()
@@ -1061,7 +1049,6 @@ _WATCHED_CACHE_HIT_HOOKS = (
 )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("hook_name", _WATCHED_CACHE_HIT_HOOKS)
 @pytest.mark.parametrize(
@@ -1111,7 +1098,6 @@ async def test_subclass_overriding_watched_hook_declines_executor(
     assert override_calls == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_subclass_resolve_last_inserted_id_controls_cached_insert(mode: Literal["sync", "async"]) -> None:
     """Overriding resolve_last_inserted_id declines the executor and applies custom IDs on cached INSERT."""
@@ -1139,7 +1125,6 @@ async def test_subclass_resolve_last_inserted_id_controls_cached_insert(mode: Li
     assert cached_res.last_inserted_id == expected_id
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("raw_rowcount", "raw_lastrowid", "expected_rc", "expected_id"),
@@ -1203,7 +1188,6 @@ _RAW_SELECT_ADAPTER_BY_MODE: dict[Literal["sync", "async"], type[Any]] = {
 }
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("method_name", "expected"),
@@ -1244,7 +1228,6 @@ async def test_raw_select_executor_skips_sql_result_allocation(
     assert native.calls == [("execute_with_description", "SELECT 1 AS a", ())]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_raw_select_with_active_observability_declines_fast_path(mode: Literal["sync", "async"]) -> None:
     """Active statement observers decline _try_raw_select_hit and record observer events on every call."""
@@ -1265,7 +1248,6 @@ async def test_raw_select_with_active_observability_declines_fast_path(mode: Lit
     assert len(events) == 2
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_raw_select_declines_json_decode_mode_raw_and_execute_override(
     mode: Literal["sync", "async"],
@@ -1321,7 +1303,6 @@ async def test_raw_select_declines_json_decode_mode_raw_and_execute_override(
     assert "cursor" in [entry[0] for entry in sub_native.calls]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_raw_select_set_cached_statement_executor_none_uses_cursor_path(mode: Literal["sync", "async"]) -> None:
     """Calling set_cached_statement_executor(None) clears _raw_select_executor and uses the cursor path."""
@@ -1339,7 +1320,6 @@ async def test_raw_select_set_cached_statement_executor_none_uses_cursor_path(mo
     assert "execute_with_description" not in call_names
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("exc_factory", "expected_cls"),
@@ -1374,7 +1354,6 @@ async def test_raw_select_maps_native_errors_and_preserves_cause(
     assert exc_info.value.__cause__ is native_error
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_raw_select_closed_connection_raises_improper_configuration(mode: Literal["sync", "async"]) -> None:
     """Closed sessions raise ImproperConfigurationError inside _try_raw_select_hit."""
@@ -1388,7 +1367,6 @@ async def test_raw_select_closed_connection_raises_improper_configuration(mode: 
         await settle(mode, adapter.select_value("SELECT 1 AS a"))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("adapter_kind", ["sqlite-sync", "sqlite-async", "spanner-sync", "spanner-async"])
 async def test_statement_cache_holder_reused_and_released_after_close(
     adapter_kind: Literal["sqlite-sync", "sqlite-async", "spanner-sync", "spanner-async"],

@@ -31,7 +31,6 @@ from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.framework.routing.router import Route, Router
 
 
-@pytest.mark.anyio
 async def test_mcp_controllers_prompt_and_skill() -> None:
     """Verify PromptController instructions injection and SkillController tool/resource binding."""
 

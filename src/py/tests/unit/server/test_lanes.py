@@ -86,7 +86,6 @@ def test_parse_worker_lanes_matches_queues_and_concurrency() -> None:
     assert [lane.concurrency for lane in single_conc] == [4, 4]
 
 
-@pytest.mark.anyio
 async def test_multi_lane_worker_runner_isolates_lane_concurrency() -> None:
     """Verify WorkerRunner enforces independent per-lane concurrency semaphores and drains cleanly."""
     lanes = WorkerRunner.parse_lanes("default,etl", "3,1", drain_timeout_s=5.0)
@@ -129,7 +128,6 @@ async def test_multi_lane_worker_runner_isolates_lane_concurrency() -> None:
     assert len(completed) == 5
 
 
-@pytest.mark.anyio
 async def test_run_oneshot_job_executes_inside_app_lifespan() -> None:
     """Verify WorkerRunner.run_oneshot enters app lifespan, runs the named job, and returns exit code 0."""
     events: list[str] = []

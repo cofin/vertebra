@@ -17,6 +17,7 @@ from vertebra.framework.email import (
     EmailService,
     SMTPEmailTransport,
 )
+from vertebra.utils.concurrency import run_async
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
@@ -294,9 +295,9 @@ def _run_sync[T](coro: "Coroutine[Any, Any, T]") -> T:
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(coro)
+        return run_async(coro)
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+        return pool.submit(run_async, coro).result()
 
 
 def _configured_django_settings() -> Any | None:

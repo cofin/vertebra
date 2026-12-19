@@ -295,7 +295,6 @@ def test_spanner_alembic_impl_batches_ddl_in_exec_and_offline_sql() -> None:
     assert "COMMIT;" in offline_sql
 
 
-@pytest.mark.anyio
 async def test_gcp_alchemy_configs_use_broker_pool_and_stripped_dialects_module() -> None:
     """Verify BigQuery/Spanner configs wire SyncBrokerPool/AsyncBrokerPool and dialects expose PEP 249 interfaces."""
     assert SyncBigQueryDialect.import_dbapi().paramstyle == "named"
@@ -539,7 +538,6 @@ class _BrokenStrGCPError(Exception):
         raise RuntimeError("broken string conversion")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_bigquery_sqlalchemy21_compilation_and_execution(asynchronous: bool) -> None:
     """Verify BigQuery SQLAlchemy 2.1 compilation, identifier quoting, JSON serializers, and execution."""
@@ -653,7 +651,6 @@ def test_bigquery_broker_query_selects_broker_pool_or_null_pool(
         fake_broker.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("scheme_prefix", "asynchronous"),
     [
@@ -721,7 +718,6 @@ async def test_spanner_and_spangres_sqlalchemy21_execution_and_pool(
         sync_engine.dispose()
 
 
-@pytest.mark.anyio
 async def test_spangres_rejects_twophase_and_spanner_is_disconnect() -> None:
     """Verify Spangres rejects two-phase commit loudly without emitting PREPARE TRANSACTION."""
     assert SyncSpangresDialect.supports_twophase is False
@@ -1534,7 +1530,6 @@ def test_bigquery_information_schema_reflection() -> None:
         engine.dispose()
 
 
-@pytest.mark.anyio
 async def test_async_bigquery_information_schema_reflection() -> None:
     """Verify AsyncBigQueryDialect reflection works through AsyncEngine.run_sync."""
     async_driver = _AsyncProtocolFakeGCPDriver()
@@ -2137,7 +2132,6 @@ def test_spanner_information_schema_reflection() -> None:
         engine.dispose()
 
 
-@pytest.mark.anyio
 async def test_async_spanner_information_schema_reflection() -> None:
     """Verify AsyncSpannerDialect reflection works through AsyncEngine.run_sync."""
     async_driver = _AsyncProtocolFakeGCPDriver()

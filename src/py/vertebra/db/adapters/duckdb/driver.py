@@ -8,8 +8,6 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, 
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, Self
 
-from anyio import CancelScope
-
 from vertebra._vertebra import InterfaceError, NotFoundError, RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.duckdb.config import DuckDBConfig, DuckDBSecretConfig
 from vertebra.db.adapters.duckdb.core import DUCKDB_DIALECT_TAG, DuckDBCore
@@ -23,6 +21,7 @@ from vertebra.db.arrow import (
 from vertebra.db.driver import AsyncDatabaseDriver, SyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
@@ -935,8 +934,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
             try:
                 yield self
             except BaseException:
-                with CancelScope(shield=True):
-                    await self.rollback_to_savepoint(sp_name)
+                await shield_cleanup(self.rollback_to_savepoint(sp_name))
                 raise
             else:
                 await self.release_savepoint(sp_name)
@@ -946,8 +944,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         try:
             yield self
         except BaseException:
-            with CancelScope(shield=True):
-                await self.rollback()
+            await shield_cleanup(self.rollback())
             raise
         else:
             await self.commit()

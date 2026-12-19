@@ -42,7 +42,6 @@ def test_json_containers_keep_serializer_and_completion(native: bool, container:
     assert events == [(11, 201, encode_json_bytes(payload)), "done"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("hook", [False, True])
 async def test_async_json_container_encoders_and_hooks(hook: bool) -> None:
     class Item:
@@ -69,7 +68,6 @@ async def test_async_json_container_encoders_and_hooks(hook: bool) -> None:
         assert raw == [(5, 200, b'["item"]', responses._JSON_CONTENT_TYPE_COMPACT)]
 
 
-@pytest.mark.anyio
 async def test_async_custom_content_type_preserves_route_encoder() -> None:
     async def result() -> dict[str, int]:
         return {"n": 1}
@@ -96,7 +94,6 @@ def test_return_kind_memo_bounds_dynamic_types_and_preserves_subclasses() -> Non
     assert responses._classify_return_type(dict) == responses._RETURN_KIND_PLAIN_JSON
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("kind", "expected_status"),
     [
@@ -196,7 +193,6 @@ async def test_before_send_and_telemetry_propagate_headers_on_special_returns(
     assert spans[0].status_code == expected_status
 
 
-@pytest.mark.anyio
 async def test_sync_streaming_iterable_with_async_before_send_invokes_on_direct_error() -> None:
     """An exception inside a sync streaming iterable paired with an async before_send hook notifies on_direct_error."""
     events: list[tuple[str, Any]] = []

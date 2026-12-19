@@ -42,8 +42,6 @@ from vertebra.server.protocols.asgi.runner import AsgiRunner
 from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
 from vertebra.server.responses import streaming as streaming_mod
 
-pytestmark = pytest.mark.anyio
-
 type AsgiApp = Callable[..., Any]
 type Frame = tuple[int, int, list[tuple[bytes, bytes]] | None, bytes]
 

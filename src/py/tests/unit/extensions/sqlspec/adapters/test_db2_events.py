@@ -265,7 +265,6 @@ def test_db2_litestar_store_rejects_invalid_table_names(bad_name: str) -> None:
         DB2LitestarStore._ensure_table_name(bad_name)
 
 
-@pytest.mark.anyio
 async def test_db2_litestar_store_sync_and_async_operations() -> None:
     """Exercise DB2LitestarStore CRUD, expiry, and missing-table behavior across sync and async configs."""
     future = datetime.now(UTC) + timedelta(minutes=5)
@@ -300,7 +299,6 @@ async def test_db2_litestar_store_sync_and_async_operations() -> None:
     assert await missing_store.delete_expired() == 0
 
 
-@pytest.mark.anyio
 async def test_db2_reconcile_and_downgrade_sync_async_and_mismatch() -> None:
     """Verify db2_reconcile handles valid sync/async contexts and mismatched adapters."""
     assert db2_reconcile.down is db2_reconcile.downgrade

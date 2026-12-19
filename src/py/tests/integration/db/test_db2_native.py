@@ -99,7 +99,6 @@ def db2_tls_config() -> tuple[str, bytes]:
 
 
 @pytest.mark.driver_engine("db2")
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_db2_prepared_sql_and_savepoints(db2_config: DB2Config, mode: str) -> None:
     """Verify prepared ``SELECT``/``INSERT``/``VALUES`` with ``?`` and savepoint partial rollback."""
@@ -154,7 +153,6 @@ async def test_db2_prepared_sql_and_savepoints(db2_config: DB2Config, mode: str)
 
 
 @pytest.mark.driver_engine("db2")
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_db2_zero_row_arrow_and_large_stream_above_32_mib(db2_config: DB2Config, mode: str) -> None:
     """Verify zero-row Arrow schema preservation and streaming above 32 MiB via ``stream_arrow_batches``."""
@@ -218,7 +216,6 @@ async def test_db2_zero_row_arrow_and_large_stream_above_32_mib(db2_config: DB2C
 
 
 @pytest.mark.driver_engine("db2")
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_db2_progressive_blob_and_clob_streaming(db2_config: DB2Config, mode: str) -> None:
     """Verify multi-chunk progressive ``BLOB`` and ``CLOB`` reads reassemble exact payloads."""
@@ -286,7 +283,6 @@ async def test_db2_progressive_blob_and_clob_streaming(db2_config: DB2Config, mo
 
 
 @pytest.mark.driver_engine("db2")
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_db2_query_interrupt(db2_config: DB2Config, mode: str) -> None:
     """Verify DRDA ``cancel()`` interrupts a long query or skips when the server sent no interrupt token."""
@@ -368,7 +364,6 @@ def test_db2_tls_custom_ca_and_cancel_after_tls_handshake(
 
 
 @pytest.mark.driver_engine("db2")
-@pytest.mark.anyio
 async def test_db2_pool_concurrent_checkout_sync_and_async(db2_config: DB2Config) -> None:
     """Verify concurrent sync and async pool checkouts return exact values and leave ``borrowed_size == 0``."""
     with SyncDB2Pool(db2_config) as sync_pool:

@@ -3,8 +3,6 @@
 import asyncio
 from pathlib import Path
 
-import pytest
-
 from vertebra.build.codegen.watch import HmrEventRouter, classify_file
 from vertebra.utils.serializers import decode_json
 
@@ -121,7 +119,6 @@ def test_hmr_event_router_routing_routes_frontend_to_callback() -> None:
     assert updates == [["src/App.tsx", "src/style.css"]]
 
 
-@pytest.mark.anyio
 async def test_hmr_event_router_routing_config_triggers_full_reload() -> None:
     bridge = _RecordingBridge()
     updates: list[list[str]] = []
@@ -173,7 +170,6 @@ def test_hmr_event_router_routing_empty_changeset_is_noop() -> None:
     assert bridge.changed_files == []
 
 
-@pytest.mark.anyio
 async def test_hmr_event_router_broadcast_sends_to_clients() -> None:
     """Verify public HMR routing delivers JSON payloads to clients and prunes failing sockets."""
     router = HmrEventRouter()

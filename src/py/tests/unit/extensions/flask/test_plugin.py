@@ -272,7 +272,6 @@ def test_convert_werkzeug_rule_and_flask_fastpath(tmp_path: Any) -> None:
     assert any(t["name"] == "create_order" for t in mcp_payload["result"]["tools"])
 
 
-@pytest.mark.anyio
 async def test_flask_ecosystem_bridges() -> None:
     """Verify Flask CacheBackend (sync + async), Storage, Mail, Queue, and Security bridges."""
     app = _MockFlaskApp()
@@ -345,7 +344,6 @@ async def test_flask_ecosystem_bridges() -> None:
     channels.close()
 
 
-@pytest.mark.anyio
 async def test_flask_fastpath_async_views_wrap_asgi_and_wsgi_send_raw_response() -> None:
     """Verify Flask DirectRouteDispatcher skips async views on WSGI without double-execution, runs sync via send_raw_response, and runs async via wrap_asgi."""
     app = _MockFlaskApp()
@@ -481,7 +479,6 @@ def test_flask_fastpath_wsgi_uses_standard_http_status_lines() -> None:
     assert recorded_statuses == ["404 Not Found", "201 Created"]
 
 
-@pytest.mark.anyio
 async def test_flask_fastpath_dispatch_async_preserves_query_and_headers() -> None:
     """Flask ASGI fastpath forwards query string, headers, TLS scheme, and path params onto Request."""
     app = _MockFlaskApp()
@@ -678,7 +675,6 @@ def test_flask_compiled_route_attaches_fastpath() -> None:
     assert get_attached_fastpath(app) is plugin.fastpath
 
 
-@pytest.mark.anyio
 async def test_flask_channels_sync_notification_source_local_and_remote_fanin() -> None:
     """Flask ChannelsBackend pumps SyncNotificationSource into ChannelBus without dropping local messages."""
 
@@ -735,7 +731,6 @@ async def test_flask_channels_sync_notification_source_local_and_remote_fanin() 
         assert source.closed is True
 
 
-@pytest.mark.anyio
 async def test_flask_cache_backend_remote_client_sync_and_clear_prefix() -> None:
     """Flask CacheBackend routes sync get/set/delete/clear and aclear through remote_client."""
 
@@ -790,7 +785,6 @@ async def test_flask_cache_backend_remote_client_sync_and_clear_prefix() -> None
     assert remote.data == {"other_ns:keep": b'"untouched"'}
 
 
-@pytest.mark.anyio
 async def test_flask_queue_backend_delegates_to_durable_backend_without_lanes_attr() -> None:
     """Flask QueueBackend dequeue, adequeue, and run_next delegate to durable QueueService backends."""
 

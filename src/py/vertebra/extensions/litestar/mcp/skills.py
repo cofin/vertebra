@@ -5,8 +5,7 @@ import inspect
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
-import anyio
-
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -146,5 +145,5 @@ class ObjectStoreSkillSource:
     async def _read(get: "Callable[..., Any]", *args: Any) -> Any:
         if inspect.iscoroutinefunction(get):
             return await get(*args)
-        value = await anyio.to_thread.run_sync(get, *args)
+        value = await run_sync(get, *args)
         return await value if inspect.isawaitable(value) else value

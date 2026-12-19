@@ -23,7 +23,6 @@ from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.storage import SigningConfig, SyncObjectStore
 
 
-@pytest.mark.anyio
 async def test_async_bigquery_driver_arrow_object_store_and_object_tables(tmp_path: Path) -> None:
     """Verify AsyncBigQueryDriver, ArrowCursor, multicloud ObjectStore stage/load, and ObjectRef presigning."""
     server = MockBigQueryRestServer()
@@ -126,7 +125,6 @@ async def test_async_bigquery_driver_arrow_object_store_and_object_tables(tmp_pa
         server.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_bigquery_object_table_hydration_and_presigning(
     tmp_path: Path,

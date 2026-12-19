@@ -41,7 +41,6 @@ from vertebra.framework.security import AuthenticatedPrincipal
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
-@pytest.mark.anyio
 async def test_mcp_http_handler_conformance_and_negative_cases() -> None:
     """Verify MCPCore.handle and MCPHttpHandler headers validation, ETag 304 caching, and Origin validation."""
     core = MCPCore(config=MCPConfig(allowed_origins=("https://app.example.com",)))
@@ -165,7 +164,6 @@ _CALC_ADD_CALL = {
 }
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "payload",
     [
@@ -243,7 +241,6 @@ def _catalog_core(tool_count: int = 3) -> tuple[MCPCore, list[str]]:
     return core, registry.projected
 
 
-@pytest.mark.anyio
 async def test_stateless_tools_list_serves_cached_page_bytes_and_answers_304_first() -> None:
     """A warm tools/list returns identical bytes without projecting tools, and a matching ETag gets 304."""
     core, projected = _catalog_core()
@@ -266,7 +263,6 @@ async def test_stateless_tools_list_serves_cached_page_bytes_and_answers_304_fir
     assert star.status == 304
 
 
-@pytest.mark.anyio
 async def test_stateless_page_cache_rebuilds_after_registration_and_matches_uncached_body() -> None:
     """A registration invalidates the page, and the cached body equals a freshly built one."""
     core, _ = _catalog_core()
@@ -287,7 +283,6 @@ async def test_stateless_page_cache_rebuilds_after_registration_and_matches_unca
     assert decode_json(cached.body) == decode_json(rebuilt.body)
 
 
-@pytest.mark.anyio
 async def test_stateless_pages_share_bytes_across_owners_with_owner_scoped_etags() -> None:
     """Two authenticated owners get the same page body and different entity tags."""
     core, projected = _catalog_core()
@@ -302,7 +297,6 @@ async def test_stateless_pages_share_bytes_across_owners_with_owner_scoped_etags
     assert for_alice.headers["ETag"] != for_bob.headers["ETag"]
 
 
-@pytest.mark.anyio
 async def test_session_tool_call_skips_registry_etag_and_session_list_answers_304() -> None:
     """Session-mode tools/call reads no registry ETag; tools/list with a matching ETag gets 304."""
     recording = _RecordingDigestCache()
@@ -332,7 +326,6 @@ async def test_session_tool_call_skips_registry_etag_and_session_list_answers_30
     assert cached.status == 304
 
 
-@pytest.mark.anyio
 async def test_mcp_cors_origin_validation_duplicates_and_vary_header() -> None:
     """MCPCore and MCPAuthPolicy reject duplicate/CRLF Origin headers and emit Vary: Origin on reflection."""
     core = MCPCore(config=MCPConfig(allowed_origins=("https://app.example.com",)))
@@ -390,7 +383,6 @@ async def test_mcp_cors_origin_validation_duplicates_and_vary_header() -> None:
     await wildcard_core.aclose()
 
 
-@pytest.mark.anyio
 async def test_stateless_cache_tags_do_not_replay_another_callers_representation() -> None:
     """Reusing an application context does not carry an earlier request's MCP metadata."""
     core = MCPCore()
@@ -414,7 +406,6 @@ async def test_stateless_cache_tags_do_not_replay_another_callers_representation
     assert response.status == 200 and response.headers["ETag"] != received.headers["ETag"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("if_none_match", ["*", '""'])
 async def test_stateless_list_error_is_never_answered_not_modified(if_none_match: str) -> None:
     """A stateless list that fails returns its JSON-RPC error even for a wildcard or empty ``If-None-Match``."""
@@ -438,7 +429,6 @@ async def test_stateless_list_error_is_never_answered_not_modified(if_none_match
     await core.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("method", ["POST", "GET", "DELETE"])
 @pytest.mark.parametrize(
     ("allowed_hosts", "host", "expect_allowed"),

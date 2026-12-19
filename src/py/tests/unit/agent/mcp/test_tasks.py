@@ -7,9 +7,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
-import anyio
 import pytest
 
+from tests.async_helpers import sleep_forever
 from tests.unit.agent._cache_doubles import CountingCacheStore, YieldingCacheStore
 from tests.unit.agent._sse import python_stream
 from vertebra.agent.core.context import AgentContext, CallerIdentity
@@ -28,6 +28,7 @@ from vertebra.agent.mcp.tasks import (
     TaskStateError,
 )
 from vertebra.cache import AsyncCacheStore
+from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 ALICE = AgentContext(CallerIdentity(tenant_id="test", user_id="alice"))
@@ -70,7 +71,6 @@ async def request(
     return response.status, decode_json(response.body)
 
 
-@pytest.mark.anyio
 async def test_required_background_tasks_are_not_executed_for_an_unnegotiated_peer() -> None:
     """A synchronous fallback cannot execute work whose policy requires a durable task."""
     core = MCPCore(MCPConfig(task_promoter=lambda *_: "required"))
@@ -93,21 +93,20 @@ async def test_required_background_tasks_are_not_executed_for_an_unnegotiated_pe
         await core.aclose()
 
 
-@pytest.mark.anyio
 async def test_task_promotion_polling_and_cancel_wire_contract() -> None:
     """Install the optional binding, choose promotion on the server, and cancel owned work."""
     core = MCPCore(MCPConfig(task_promoter=lambda spec, args, _: bool(args.get("background"))))
     binding = TasksBinding(core.task_store, cancel_execution=core.cancel_task_execution)
     core.register_binding(binding.binding())
-    started = anyio.Event()
-    stopped = anyio.Event()
+    started = asyncio.Event()
+    stopped = asyncio.Event()
 
     @tool(name="work")
     async def work(background: bool, context: AgentContext) -> str:
         if background and context.metadata.get("mcp.task_id"):
             started.set()
             try:
-                await anyio.sleep_forever()
+                await sleep_forever()
             finally:
                 stopped.set()
         return "synchronous"
@@ -137,7 +136,7 @@ async def test_task_promotion_polling_and_cancel_wire_contract() -> None:
             "_meta",
         }
         task_id = created["taskId"]
-        with anyio.fail_after(1):
+        async with asyncio.timeout(1):
             await started.wait()
         _, response = await request(core, "tasks/get", {"taskId": task_id})
         assert response["result"]["resultType"] == "complete" and response["result"]["taskId"] == task_id
@@ -149,7 +148,7 @@ async def test_task_promotion_polling_and_cancel_wire_contract() -> None:
         for _ in range(2):
             _, response = await request(core, "tasks/cancel", {"taskId": task_id})
             assert response["result"].keys() == {"resultType", "_meta"}
-        with anyio.fail_after(1):
+        async with asyncio.timeout(1):
             await stopped.wait()
         _, response = await request(core, "tasks/get", {"taskId": task_id})
         assert response["result"]["status"] == "cancelled"
@@ -157,7 +156,6 @@ async def test_task_promotion_polling_and_cancel_wire_contract() -> None:
         await core.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("operation", ["tasks/list", "tasks/result"])
 async def test_unsupported_task_operations_return_method_not_found(operation: str) -> None:
     """Unsupported task operations return JSON-RPC method-not-found error -32601."""
@@ -180,7 +178,6 @@ def _task_workers(shared: bool) -> tuple[MCPTaskStore, MCPTaskStore]:
     return CacheMCPTaskStore(cache), CacheMCPTaskStore(cache)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("shared", [False, True], ids=["memory", "cache"])
 async def test_concurrent_cancel_and_complete_observe_one_terminal_winner(shared: bool) -> None:
     """Racing terminal transitions on two handles agree on one stored terminal record."""
@@ -194,7 +191,7 @@ async def test_concurrent_cancel_and_complete_observe_one_terminal_winner(shared
     async def complete() -> None:
         results.append(await second.complete(task.task_id, {"content": []}))
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(cancel)
         tg.start_soon(complete)
     stored = await first.get(task.task_id)
@@ -203,13 +200,12 @@ async def test_concurrent_cancel_and_complete_observe_one_terminal_winner(shared
     assert stored.revision == 1
 
 
-@pytest.mark.anyio
 async def test_midflight_input_accepts_partial_responses_and_keeps_request_ids_unique() -> None:
     """Resume one running tool after both named input requests are answered."""
     core = MCPCore(MCPConfig(task_promoter=lambda *_: True))
     core.register_binding(TasksBinding(core.task_store, cancel_execution=core.cancel_task_execution).binding())
-    waiting = anyio.Event()
-    resumed = anyio.Event()
+    waiting = asyncio.Event()
+    resumed = asyncio.Event()
     seen: dict[str, Any] = {}
 
     @tool(name="ask")
@@ -231,7 +227,7 @@ async def test_midflight_input_accepts_partial_responses_and_keeps_request_ids_u
         _, response = await request(core, "tools/call", {"name": "ask"})
         task_id = response["result"]["taskId"]
         params = {"taskId": task_id}
-        with anyio.fail_after(1):
+        async with asyncio.timeout(1):
             await waiting.wait()
         _, response = await request(core, "tasks/get", params)
         assert set(response["result"]["inputRequests"]) == {"upstream", "downstream"}
@@ -259,7 +255,7 @@ async def test_midflight_input_accepts_partial_responses_and_keeps_request_ids_u
         assert duplicate["result"]["resultType"] == "complete" and not resumed.is_set()
 
         await request(core, "tasks/update", {**params, "inputResponses": {"downstream": valid_input}})
-        with anyio.fail_after(1):
+        async with asyncio.timeout(1):
             await resumed.wait()
         assert seen == {"upstream": valid_input, "downstream": valid_input}
         stored = await core.task_store.wait_for_result(task_id, ALICE.identity.owner_key(), timeout_s=1)
@@ -270,7 +266,6 @@ async def test_midflight_input_accepts_partial_responses_and_keeps_request_ids_u
         await core.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("mode", "expected"), [("protocol", "failed"), ("application", "completed"), ("normal", "completed")]
 )
@@ -328,7 +323,6 @@ async def test_task_queue_preserves_identity_key_and_protocol_error_distinction(
         await core.aclose()
 
 
-@pytest.mark.anyio
 async def test_object_store_cache_cannot_advertise_stateless_tasks(tmp_path: Path) -> None:
     """An object-store cache keeps session tasks working but cannot back stateless Tasks."""
     store = CacheMCPTaskStore(cache_url=f"file://{tmp_path}")
@@ -346,7 +340,6 @@ async def test_object_store_cache_cannot_advertise_stateless_tasks(tmp_path: Pat
     await memory.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("session_tasks", [False, True])
 async def test_session_task_dialect_requires_an_explicit_configured_session(session_tasks: bool) -> None:
     """Keep session task responses isolated from the default stateless capability."""
@@ -389,7 +382,6 @@ async def test_session_task_dialect_requires_an_explicit_configured_session(sess
         await core.aclose()
 
 
-@pytest.mark.anyio
 async def test_polling_binding_does_not_subscribe_to_task_status() -> None:
     """A request for task notifications still requires the peer capability."""
     core = MCPCore()
@@ -432,7 +424,6 @@ async def test_polling_binding_does_not_subscribe_to_task_status() -> None:
         await core.aclose()
 
 
-@pytest.mark.anyio
 async def test_task_polling_intervals_and_ttl_apply_from_creation() -> None:
     """Return millisecond hints without extending retention when a task is read or updated."""
     clock = [100.0]
@@ -453,7 +444,6 @@ async def test_task_polling_intervals_and_ttl_apply_from_creation() -> None:
         await core.aclose()
 
 
-@pytest.mark.anyio
 async def test_memory_task_store_lists_one_owner_and_expires_from_the_heap() -> None:
     """Listing touches only the caller's tasks, newest first, and expiry removes due tasks once."""
     clock = [1000.0]
@@ -472,7 +462,6 @@ async def test_memory_task_store_lists_one_owner_and_expires_from_the_heap() -> 
     assert len(remaining) == 2500
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("shared", [False, True], ids=["memory", "cache"])
 async def test_task_store_cursor_pages_return_each_task_once_newest_first(shared: bool) -> None:
     """Paging over 120 tasks yields every task exactly once in reverse creation order."""
@@ -488,7 +477,6 @@ async def test_task_store_cursor_pages_return_each_task_once_newest_first(shared
     assert seen == [task.task_id for task in reversed(created)]
 
 
-@pytest.mark.anyio
 async def test_cache_task_workers_keep_concurrent_creates_and_input_responses() -> None:
     """Two workers on one cache list both tasks of one owner and keep both input responses."""
     first, second = _task_workers(True)
@@ -497,7 +485,7 @@ async def test_cache_task_workers_keep_concurrent_creates_and_input_responses() 
     async def create(store: MCPTaskStore) -> None:
         created.append(await store.create("pair", "owner"))
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(create, first)
         tg.start_soon(create, second)
     for store in (first, second):
@@ -510,7 +498,7 @@ async def test_cache_task_workers_keep_concurrent_creates_and_input_responses() 
     async def respond(store: MCPTaskStore, key: str) -> None:
         await store.submit_input_responses(task.task_id, "owner", {key: {"value": key}}, lambda _, value: value)
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(respond, first, "a")
         tg.start_soon(respond, second, "b")
     stored = await second.get(task.task_id, "owner")
@@ -518,7 +506,6 @@ async def test_cache_task_workers_keep_concurrent_creates_and_input_responses() 
     assert stored.inputs_received == {"a": {"value": "a"}, "b": {"value": "b"}}
 
 
-@pytest.mark.anyio
 async def test_cache_task_store_expires_by_record_lifetime() -> None:
     """A cache task past its TTL is gone for ``get`` and listing, and pruning has nothing to scan."""
     clock = [500.0]
@@ -532,7 +519,6 @@ async def test_cache_task_store_expires_by_record_lifetime() -> None:
     assert await store.prune_expired() == 0
 
 
-@pytest.mark.anyio
 async def test_cache_task_store_bounds_cache_calls_per_operation() -> None:
     """``create`` costs at most four cache calls and a transition exactly the four lease steps."""
     cache = CountingCacheStore("memory://", key_prefix="task-count-test:")
@@ -544,7 +530,6 @@ async def test_cache_task_store_bounds_cache_calls_per_operation() -> None:
     assert cache.calls == ["get", "add", "get", "set"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("shared", "remote", "bound_s"),
     [(False, False, 0.05), (True, False, 0.01), (True, True, 0.1 + 0.05)],
@@ -560,13 +545,13 @@ async def test_wait_for_result_wakes_on_completion(shared: bool, remote: bool, b
 
     async def wait() -> None:
         result = await first.wait_for_result(task.task_id, "owner", timeout_s=2)
-        finished.append(anyio.current_time())
+        finished.append(asyncio.get_running_loop().time())
         assert result.status == "completed"
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(wait)
-        await anyio.sleep(0.25)
-        completed_at = anyio.current_time()
+        await asyncio.sleep(0.25)
+        completed_at = asyncio.get_running_loop().time()
         await completer.complete(task.task_id, {"content": []})
     assert finished[0] - completed_at < bound_s
 
@@ -595,19 +580,17 @@ class _GapCommitStore(MCPTaskStore):
         return task
 
 
-@pytest.mark.anyio
 async def test_wait_for_result_sees_a_commit_from_another_thread_during_registration() -> None:
     """A commit from another thread while the waiter checks and registers wakes that waiter."""
     store = _GapCommitStore()
     task = await store.create("gap", "owner")
     store.target = task.task_id
-    with anyio.fail_after(1):
+    async with asyncio.timeout(1):
         result = await store.wait_for_result(task.task_id, "owner", timeout_s=0.5)
     assert store.fired
     assert result.status == "completed"
 
 
-@pytest.mark.anyio
 async def test_cache_backed_core_completes_a_promoted_tool_and_closes_its_store() -> None:
     """``MCPCore(cache_url=...)`` runs a promoted tool on the cache task store and closes it."""
     core = MCPCore(MCPConfig(cache_url="memory://", task_promoter=lambda *_: True))

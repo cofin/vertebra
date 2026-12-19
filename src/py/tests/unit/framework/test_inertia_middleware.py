@@ -599,7 +599,6 @@ def test_callable_props_resolved() -> None:
     assert page["props"]["timestamp"] == 1234567890
 
 
-@pytest.mark.anyio
 async def test_async_inertia_middleware_process() -> None:
     class _AsyncMockSSRClient:
         def __init__(self, *, fail: bool = False) -> None:
@@ -653,7 +652,6 @@ async def test_async_inertia_middleware_process() -> None:
     assert "<title>Async SSR Page</title>" not in fallback_res.body.decode("utf-8")
 
 
-@pytest.mark.anyio
 async def test_async_inertia_v3_protocol_props_headers_and_resets() -> None:
     """AsyncInertiaMiddleware resolves async callables/iterables, onceProps, reset headers, query strings, and shared_data."""
 
@@ -774,7 +772,6 @@ async def test_async_inertia_v3_protocol_props_headers_and_resets() -> None:
     assert "onceProps" not in except_page
 
 
-@pytest.mark.anyio
 async def test_inertia_plugin_negotiates_html_json_and_version_conflict_on_vertebra_routes() -> None:
     """InertiaPlugin automatically negotiates InertiaResponse returns from sync and async Vertebra route handlers."""
     plugin = InertiaPlugin(InertiaConfig(version="v2", shared_data={"app": "Vertebra"}))
@@ -982,7 +979,6 @@ def test_inertia_plugin_reused_on_second_app_follows_that_apps_ssr_plugin(second
     ("sync_to_thread", "handler_on_loop_thread"),
     [pytest.param(True, False, id="sync-to-thread"), pytest.param(False, True, id="inline")],
 )
-@pytest.mark.anyio
 async def test_inertia_plugin_keeps_sync_handler_thread_placement_under_async_ssr(
     sync_to_thread: bool, handler_on_loop_thread: bool
 ) -> None:
@@ -1164,7 +1160,6 @@ def test_inertia_sync_middleware_consults_ssr_circuit_breaker_and_fallback_to_cs
         strict_mw.process(_make_request(), InertiaResponse(component="Pages/Home"))
 
 
-@pytest.mark.anyio
 async def test_inertia_async_middleware_consults_ssr_circuit_breaker_and_fallback_to_csr() -> None:
     """AsyncInertiaMiddleware consults SSRCircuitBreaker and raises CircuitBreakerOpenError when fallback_to_csr=False."""
 
@@ -1211,7 +1206,6 @@ async def test_inertia_async_middleware_consults_ssr_circuit_breaker_and_fallbac
         await strict_mw.process(_make_request(), InertiaResponse(component="Pages/Home"))
 
 
-@pytest.mark.anyio
 async def test_inertia_async_middleware_cancelled_half_open_probe_does_not_wedge_breaker() -> None:
     """Cancelling an in-flight HALF_OPEN SSR render releases the probe slot instead of wedging the breaker."""
     now = [100.0]

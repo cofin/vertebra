@@ -8,8 +8,6 @@ from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 from wsgiref.simple_server import make_server
 
-import anyio
-import anyio.to_thread
 import msgspec
 
 from vertebra.agent.core.jsonrpc import callable_shape
@@ -45,6 +43,7 @@ from vertebra.agent.mcp.stdio import run_stdio_server
 from vertebra.agent.mcp.transforms import ComponentTransform, NamespaceTransform
 from vertebra.agent.services import AgentServices
 from vertebra.framework.app import Vertebra
+from vertebra.utils.concurrency import run_async, run_sync
 from vertebra.utils.module_loader import ensure_module, import_string
 
 if TYPE_CHECKING:
@@ -810,7 +809,7 @@ class MCPServer:
                 with make_server(host, port, wsgi_app) as httpd:
                     httpd.serve_forever()
 
-            await anyio.to_thread.run_sync(_serve_wsgi)
+            await run_sync(_serve_wsgi)
         return 0
 
     def run(
@@ -828,9 +827,8 @@ class MCPServer:
         if transport not in ("http", "stdio"):
             msg = f"Unsupported MCP transport {transport!r}; expected 'http' or 'stdio'"
             raise ValueError(msg)
-        return anyio.run(
-            functools.partial(
-                self.run_async,
+        return run_async(
+            self.run_async(
                 transport,
                 host=host,
                 port=port,
@@ -1166,7 +1164,7 @@ def _wrap_mounted_reader_lifespan(fn: Callable[..., Any], owner: MCPServer) -> C
         bound_ctx = _make_mounted_mcp_context(raw_ctx if isinstance(raw_ctx, AgentContext) else None, owner)
         kwargs[ctx_param] = bound_ctx
         if sync_flag and not _is_async_fn(fn):
-            return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
+            return await run_sync(functools.partial(fn, *args, **kwargs))
         res = fn(*args, **kwargs)
         if inspect.isawaitable(res):
             return await res

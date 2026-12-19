@@ -183,7 +183,6 @@ def test_render_page_shell_always_emits_escaped_data_page_once(template: str, ex
         assert "<title>SSR Title</title>" in html
 
 
-@pytest.mark.anyio
 async def test_ssr_plugin_registers_embedded_client_di_and_stops_on_shutdown(tmp_path: Path) -> None:
     """SSRPlugin registers SSRConfig and SSR clients in DI and stops owned clients during shutdown."""
     bundle_file = tmp_path / "ssr-plugin.js"
@@ -236,7 +235,6 @@ class _RecordingSSRClient(SyncSSRClient):
     ("plugin_built", "expected_stops"),
     [pytest.param(True, 1, id="client-built-from-config"), pytest.param(False, 0, id="caller-supplied-client")],
 )
-@pytest.mark.anyio
 async def test_ssr_plugin_stops_only_the_client_it_built(
     plugin_built: bool, expected_stops: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -303,7 +301,6 @@ def test_ssr_circuit_breaker_state_transitions_and_context_managers() -> None:
         SSRCircuitBreaker(reset_timeout=-1.0)
 
 
-@pytest.mark.anyio
 async def test_ssr_circuit_breaker_async_context_manager() -> None:
     """SSRCircuitBreaker async context manager records successes, trips on failures, and blocks when open."""
 
@@ -357,7 +354,6 @@ def test_ssr_circuit_breaker_concurrent_half_open_probe_allows_exactly_one_threa
     assert _state(breaker) is CircuitState.CLOSED
 
 
-@pytest.mark.anyio
 async def test_stdio_ipc_transport_correlation_stderr_ring_timeout_and_crash_restart(tmp_path: Path) -> None:
     """StdioIPCTransport correlates NDJSON responses, drains stderr into a 100-line deque, and caps restarts."""
     worker_script = tmp_path / "ndjson_worker.py"
@@ -435,7 +431,6 @@ async def test_stdio_ipc_transport_correlation_stderr_ring_timeout_and_crash_res
         await transport.close()
 
 
-@pytest.mark.anyio
 async def test_async_stdio_ssr_client_and_ssr_plugin_circuit_breaker_wiring(tmp_path: Path) -> None:
     """AsyncStdioSSRClient renders over stdio IPC and SSRPlugin registers SSRCircuitBreaker in state and DI."""
     worker_script = tmp_path / "stdio_ssr.py"
@@ -480,7 +475,6 @@ async def test_async_stdio_ssr_client_and_ssr_plugin_circuit_breaker_wiring(tmp_
     assert plugin.client.transport.is_running is False
 
 
-@pytest.mark.anyio
 async def test_async_stdio_ssr_client_maps_ipc_timeout_to_ssr_render_timeout() -> None:
     """AsyncStdioSSRClient translates IPCTimeoutError into SSRRenderTimeoutError."""
 
@@ -553,7 +547,6 @@ def test_ssr_client_factories_and_plugin_forward_timeout_ms() -> None:
         mock_sync.assert_called_once_with("/tmp/ssr.js", 2, timeout_ms=2750)
 
 
-@pytest.mark.anyio
 async def test_stdio_ipc_transport_large_payload_cancellation_cleanup_and_reader_recovery(tmp_path: Path) -> None:
     """StdioIPCTransport handles >128 KiB NDJSON lines, cleans _pending on cancel, and respawns after reader failure."""
     with pytest.raises(ValueError, match="max_line_bytes"):

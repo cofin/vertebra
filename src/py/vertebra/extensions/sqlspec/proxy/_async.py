@@ -48,9 +48,9 @@ from vertebra.extensions.sqlspec.proxy._common import (
 )
 from vertebra.extensions.sqlspec.proxy.streaming import _BrokerChunkAsyncRowSource
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import SyncPool
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
-from vertebra.utils.sync_tools import SyncPool
 
 if TYPE_CHECKING:
     from types import TracebackType

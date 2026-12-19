@@ -52,8 +52,8 @@ from vertebra.extensions.broker.errors import (
     BrokerSegmentInUseError,
     LeaseQuarantinedError,
 )
+from vertebra.utils.concurrency import SyncPool
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
-from vertebra.utils.sync_tools import SyncPool
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator

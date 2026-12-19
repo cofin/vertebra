@@ -390,7 +390,6 @@ def test_resolve_mssql_named_instance_live_config_sets_port_none(
 
 
 @pytest.mark.live_cloud
-@pytest.mark.anyio
 async def test_live_aws_rds_iam_select_one() -> None:
     """Dial a live AWS RDS PostgreSQL or MySQL endpoint with SigV4 IAM auth and run SELECT 1."""
     config = resolve_aws_rds_live_config()
@@ -408,7 +407,6 @@ async def test_live_aws_rds_iam_select_one() -> None:
 
 
 @pytest.mark.live_cloud
-@pytest.mark.anyio
 async def test_live_aws_dsql_iam_select_one() -> None:
     """Dial a live AWS Aurora DSQL endpoint with SigV4 IAM auth and run SELECT 1."""
     config = resolve_aws_dsql_live_config()
@@ -421,7 +419,6 @@ async def test_live_aws_dsql_iam_select_one() -> None:
 
 
 @pytest.mark.live_cloud
-@pytest.mark.anyio
 @pytest.mark.parametrize("engine", ["postgres", "mysql", "mssql"])
 async def test_live_azure_entra_and_mssql_fedauth_select_one(engine: str) -> None:
     """Dial a configured live Azure Entra PostgreSQL, MySQL, or MSSQL FEDAUTH endpoint and run SELECT 1."""
@@ -445,7 +442,6 @@ async def test_live_azure_entra_and_mssql_fedauth_select_one(engine: str) -> Non
 
 
 @pytest.mark.live_cloud
-@pytest.mark.anyio
 async def test_live_mssql_named_instance_browser_resolution_select_one() -> None:
     """Resolve a live SQL Server named instance via MC-SQLR UDP 1434 Browser and run SELECT 1."""
     config = resolve_mssql_named_instance_live_config()

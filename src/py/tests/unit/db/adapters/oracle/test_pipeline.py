@@ -35,7 +35,6 @@ from vertebra.db.driver.capabilities import (
 )
 
 
-@pytest.mark.anyio
 async def test_sync_and_async_pipeline_delayed_commit_on_clean_exit() -> None:
     """Verify SyncOraclePipeline and AsyncOraclePipeline hold transaction across results() and commit on exit."""
     row_res = _oracle.OracleQueryResult(
@@ -95,7 +94,6 @@ async def test_sync_and_async_pipeline_delayed_commit_on_clean_exit() -> None:
         assert async_events == ("BEGIN", "COMMIT")
 
 
-@pytest.mark.anyio
 async def test_pipeline_rolls_back_when_caller_raises_after_results() -> None:
     """Verify raising after pipe.results() or exiting with unexecuted ops rolls back the batch."""
     row_res = _oracle.OracleQueryResult(
@@ -139,7 +137,6 @@ async def test_pipeline_rolls_back_when_caller_raises_after_results() -> None:
         assert async_driver.transaction_events == ("BEGIN", "ROLLBACK")
 
 
-@pytest.mark.anyio
 async def test_pipeline_nested_inside_transaction_uses_oracle_savepoint_without_release() -> None:
     """Verify nested pipeline inside transaction() uses SAVEPOINT _vtb_pipe_<n> without RELEASE SAVEPOINT."""
     sync_stub = _StubSyncOracleClient()
@@ -192,7 +189,6 @@ async def test_pipeline_nested_inside_transaction_uses_oracle_savepoint_without_
         )
 
 
-@pytest.mark.anyio
 async def test_pipeline_mid_batch_error_marks_subsequent_skipped_and_rolls_back() -> None:
     """Verify mid-batch ORA-00001 failure marks later steps 'skipped', raises IntegrityError, and rolls back."""
     dup_err = IntegrityError("ORA-00001: unique constraint violated")
@@ -271,7 +267,6 @@ def _assert_oracle_pipeline_stub_contract(
         assert flushed_labels == {"inner_flushed"}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("scenario", PIPELINE_EXIT_SCENARIOS)
 async def test_oracle_pipeline_exit_contract(

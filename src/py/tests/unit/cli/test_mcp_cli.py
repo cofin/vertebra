@@ -1,5 +1,6 @@
 """Unit tests for vtb ai MCP inspection/call/install/bridge CLI, vtb schema --type mcp, vtb doctor, and JSON-RPC observability."""
 
+import asyncio
 import contextlib
 import importlib
 import io
@@ -12,11 +13,12 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 
-import anyio
-import anyio.to_thread
 import pytest
 from click.testing import CliRunner
 
+import vertebra.agent.mcp.stdio_bridge as stdio_bridge_mod
+import vertebra.utils.concurrency as concurrency_mod
+from tests.async_helpers import sleep_forever
 from vertebra._vertebra import AsyncGcpIdTokenCache, GcpIdTokenSnapshot
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.schema import Tool, ToolAnnotations, tool
@@ -204,17 +206,17 @@ def test_run_mcp_stdio_bridge_ignores_unsolicited_stateless_session_id() -> None
 
 def test_mcp_stdio_bridge_multiplexes_stateless_post_streams() -> None:
     """SSE notifications cross stdin before the outstanding POST finishes."""
-    progress = anyio.Event()
-    second_call = anyio.Event()
-    first_done = anyio.Event()
+    progress = asyncio.Event()
+    second_call = asyncio.Event()
+    first_done = asyncio.Event()
     frames: list[dict[str, Any]] = []
 
     async def stdin() -> AsyncIterator[bytes]:
         yield b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-        with anyio.fail_after(2):
+        async with asyncio.timeout(2):
             await progress.wait()
         yield b'{"jsonrpc":"2.0","id":2,"method":"prompts/list"}'
-        with anyio.fail_after(2):
+        async with asyncio.timeout(2):
             await first_done.wait()
 
     async def output(payload: bytes) -> None:
@@ -276,7 +278,6 @@ def test_run_mcp_stdio_bridge_max_message_bytes_enforcement() -> None:
     assert "-32600" in output
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("explicit", [False, True])
 async def test_mcp_stdio_context_session(explicit: bool) -> None:
     """A stdio session reuses one caller context for every dispatched frame."""
@@ -402,13 +403,12 @@ def test_vtb_run_stdio_litestar_delegation(monkeypatch: pytest.MonkeyPatch) -> N
     assert called == [fake_litestar_app]
 
 
-@pytest.mark.anyio
 async def test_run_stdio_server_incremental_pre_eof_and_cancellation() -> None:
     """Verify stdio streams replies before stdin EOF and cancels in-flight requests via notifications/cancelled."""
     service = MCPCore()
-    slow_started = anyio.Event()
-    release_stdin = anyio.Event()
-    first_replied = anyio.Event()
+    slow_started = asyncio.Event()
+    release_stdin = asyncio.Event()
+    first_replied = asyncio.Event()
     slow_finished = False
 
     @tool(name="fast_ping")
@@ -419,7 +419,7 @@ async def test_run_stdio_server_incremental_pre_eof_and_cancellation() -> None:
     async def slow_task() -> str:
         nonlocal slow_finished
         slow_started.set()
-        await anyio.sleep(5)
+        await asyncio.sleep(5)
         slow_finished = True
         return "completed"
 
@@ -457,12 +457,11 @@ async def test_run_stdio_server_incremental_pre_eof_and_cancellation() -> None:
     assert decoded_out[1]["error"]["code"] == -32600
 
 
-@pytest.mark.anyio
 async def test_run_stdio_server_session_notification_relay_and_eof_cleanup() -> None:
     """Verify stdio initialize relays session progress notifications to stdout and deletes session at EOF."""
     service = MCPCore()
-    init_done = anyio.Event()
-    notification_seen = anyio.Event()
+    init_done = asyncio.Event()
+    notification_seen = asyncio.Event()
     output: list[bytes] = []
 
     @tool(name="progress_job")
@@ -521,8 +520,8 @@ def test_bridge_dual_mode_session_sse_reconnect_and_eof_delete(stop_status: int)
     """Verify bridge omits MCP-Protocol-Version on initialize, relays GET SSE with Last-Event-ID, stops on 404/405, and DELETEs at EOF."""
     calls: list[tuple[str, dict[str, str], bytes]] = []
     get_count = 0
-    sse_relayed = anyio.Event()
-    stop_seen = anyio.Event()
+    sse_relayed = asyncio.Event()
+    stop_seen = asyncio.Event()
 
     class _FakeDualModeTransport:
         def request(
@@ -774,12 +773,12 @@ async def _drive_bridge(
     """Run the bridge over in-memory stdio and hold stdin open until ``expected`` frames arrive."""
     frames: list[dict[str, Any]] = []
     target = len(lines) if expected is None else expected
-    done = anyio.Event()
+    done = asyncio.Event()
 
     async def stdin() -> AsyncIterator[bytes]:
         for line in lines:
             yield line
-        with anyio.fail_after(30):
+        async with asyncio.timeout(30):
             await done.wait()
 
     async def stdout(raw: bytes) -> None:
@@ -805,7 +804,6 @@ def _progress_order(frames: Sequence[Mapping[str, Any]]) -> list[int]:
     return [frame["params"]["n"] for frame in frames if frame.get("method") == "notifications/progress"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "lines",
     [
@@ -867,7 +865,6 @@ async def test_bridge_decodes_each_input_line_once(monkeypatch: pytest.MonkeyPat
         assert sent[1][0]["Mcp-Name"] == "review"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("injected", [False, True])
 async def test_pooled_bridge_transport_reuses_connections(injected: bool) -> None:
     """Sequential requests through PooledBridgeTransport reuse pooled connections; only an owned client is closed."""
@@ -889,7 +886,6 @@ async def test_pooled_bridge_transport_reuses_connections(injected: bool) -> Non
                 client.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("delivery", ["whole", "three-byte-chunks", "pooled"])
 async def test_bridge_relays_sse_events_in_order(delivery: str) -> None:
     """Five SSE events reach stdout as five ordered lines however the transport chunks the bytes."""
@@ -928,18 +924,25 @@ async def test_bridge_relays_sse_events_in_order(delivery: str) -> None:
     assert frames[-1] == {"jsonrpc": "2.0", "id": 7, "result": {"tools": []}}
 
 
-@pytest.mark.anyio
 async def test_pooled_bridge_transport_reads_sse_without_thread_hops(monkeypatch: pytest.MonkeyPatch) -> None:
     """A 200-event SSE response is relayed with no worker-thread hop per line."""
     hops = 0
-    run_sync = anyio.to_thread.run_sync
+    orig_run_sync = concurrency_mod.run_sync
+    orig_to_thread = asyncio.to_thread
 
     async def counting_run_sync(*args: Any, **kwargs: Any) -> Any:
         nonlocal hops
         hops += 1
-        return await run_sync(*args, **kwargs)
+        return await orig_run_sync(*args, **kwargs)
 
-    monkeypatch.setattr(anyio.to_thread, "run_sync", counting_run_sync)
+    async def counting_to_thread(*args: Any, **kwargs: Any) -> Any:
+        nonlocal hops
+        hops += 1
+        return await orig_to_thread(*args, **kwargs)
+
+    monkeypatch.setattr(concurrency_mod, "run_sync", counting_run_sync)
+    monkeypatch.setattr(stdio_bridge_mod, "run_sync", counting_run_sync)
+    monkeypatch.setattr(asyncio, "to_thread", counting_to_thread)
     transport = PooledBridgeTransport()
     with _bridge_peer(events=200) as peer:
         try:
@@ -957,7 +960,6 @@ async def test_pooled_bridge_transport_reads_sse_without_thread_hops(monkeypatch
     assert hops < 5
 
 
-@pytest.mark.anyio
 async def test_pooled_bridge_transport_retries_401_with_a_fresh_token() -> None:
     """A 401 invalidates the token and the single retry carries the next one."""
     issued: list[str] = []
@@ -988,7 +990,6 @@ async def test_pooled_bridge_transport_retries_401_with_a_fresh_token() -> None:
     assert frames == [{"jsonrpc": "2.0", "id": 9, "result": {"method": "ping"}}]
 
 
-@pytest.mark.anyio
 async def test_bridge_selects_and_closes_the_pooled_transport() -> None:
     """Without a transport the bridge owns one native client and closes it on exit."""
     lines = [encode_json_bytes({"jsonrpc": "2.0", "id": n, "method": "ping"}) for n in range(1, 9)]
@@ -999,11 +1000,10 @@ async def test_bridge_selects_and_closes_the_pooled_transport() -> None:
     assert [frame["id"] for frame in frames] == list(range(1, 9))
 
 
-@pytest.mark.anyio
 async def test_bridge_cancelled_notification_closes_the_active_post_stream() -> None:
     """notifications/cancelled cancels the matching POST relay and closes its response stream."""
-    progress = anyio.Event()
-    closed = anyio.Event()
+    progress = asyncio.Event()
+    closed = asyncio.Event()
     frames: list[dict[str, Any]] = []
     sent: list[bytes] = []
 
@@ -1016,7 +1016,7 @@ async def test_bridge_cancelled_notification_closes_the_active_post_stream() -> 
 
         async def __anext__(self) -> bytes:
             if self.started:
-                await anyio.sleep_forever()
+                await sleep_forever()
             self.started = True
             return b'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"n":0}}\n\n'
 
@@ -1032,10 +1032,10 @@ async def test_bridge_cancelled_notification_closes_the_active_post_stream() -> 
 
     async def stdin() -> AsyncIterator[bytes]:
         yield b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-        with anyio.fail_after(30):
+        async with asyncio.timeout(30):
             await progress.wait()
         yield b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}'
-        with anyio.fail_after(30):
+        async with asyncio.timeout(30):
             await closed.wait()
 
     async def stdout(raw: bytes) -> None:
@@ -1065,11 +1065,11 @@ async def test_bridge_cancelled_notification_closes_the_active_post_stream() -> 
 def test_bridge_reports_a_post_stream_transport_failure_and_keeps_running(failure: Exception) -> None:
     """A read failure inside a POST SSE relay answers that request with an error and the bridge continues."""
     frames: list[dict[str, Any]] = []
-    failed = anyio.Event()
+    failed = asyncio.Event()
 
     async def stdin() -> AsyncIterator[bytes]:
         yield b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-        with anyio.fail_after(2):
+        async with asyncio.timeout(2):
             await failed.wait()
         yield b'{"jsonrpc":"2.0","id":2,"method":"prompts/list"}'
 

@@ -6,7 +6,6 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, Self
 
 import msgspec
-from anyio import CancelScope
 
 from vertebra._vertebra import (
     ArrowCursor as _RustArrowCursor,
@@ -39,6 +38,7 @@ from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
 from vertebra.db.staging import ObjectStoreStaging
 from vertebra.telemetry.db_propagation import SqlTracePropagator
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import quote_dialect_identifier, validate_identifier
 
@@ -1615,8 +1615,7 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
         try:
             await cur.execute(annotated_sql, parameters or ())
         except BaseException:
-            with CancelScope(shield=True):
-                await cur.close()
+            await shield_cleanup(cur.close())
             raise
         metadata = cur.query_metadata
         if metadata is not None:

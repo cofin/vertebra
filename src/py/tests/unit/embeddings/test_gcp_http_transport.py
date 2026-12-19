@@ -118,7 +118,6 @@ def test_gcp_http2_request_sync_roundtrip(
         assert req_body == body
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("method", "expected_method", "body"),
     [
@@ -186,7 +185,6 @@ def test_gcp_http2_request_sync_unreachable_raises_google_cloud_error() -> None:
     assert not isinstance(exc_info.value, GoogleCloudAuthError)
 
 
-@pytest.mark.anyio
 async def test_gcp_http2_request_async_unreachable_raises_google_cloud_error() -> None:
     """Verify async transport errors map to GoogleCloudError and not GoogleCloudAuthError."""
     url = _unused_loopback_url()
@@ -195,7 +193,6 @@ async def test_gcp_http2_request_async_unreachable_raises_google_cloud_error() -
     assert not isinstance(exc_info.value, GoogleCloudAuthError)
 
 
-@pytest.mark.anyio
 async def test_gcp_http2_post_bindings_remain_intact() -> None:
     """Verify existing gcp_http2_post_sync and gcp_http2_post_async remain functional."""
     with _ephemeral_http_server() as (base_url, recorded):

@@ -1,10 +1,10 @@
 """Unit tests for GoogleGenAIProvider across generateContent and Interactions APIs."""
 
+import asyncio
 import base64
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, cast
 
-import anyio
 import msgspec
 import pytest
 
@@ -25,6 +25,7 @@ from vertebra.agent.providers.google import _AsyncHopStream
 from vertebra.agent.providers.types import BinaryPart, FileUriPart, ModelCapabilities, ServiceTier, TextPart
 from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions
 from vertebra.telemetry.genai import GenAiUsage
+from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.serializers import decode_json, encode_json
 
 
@@ -65,7 +66,6 @@ class _FixtureTokenCache:
         self.invalidated.append(generation)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("vertexai", [False, True])
 async def test_google_generate_content_replays_signed_calls_and_reports_terminal_usage(vertexai: bool) -> None:
     model = "gemini-3.8-flash" if vertexai else "gemini-4-hydrogen"
@@ -170,7 +170,6 @@ async def test_google_generate_content_replays_signed_calls_and_reports_terminal
     ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("tool_fails", [False, True])
 async def test_google_interactions_replays_stateless_steps_with_fragmented_call_arguments(tool_fails: bool) -> None:
     thought = {"type": "thought", "signature": "/wA="}
@@ -241,7 +240,6 @@ def test_google_interactions_rejects_single_region_vertex_configuration() -> Non
         GoogleGenAIProvider(vertexai=True, project="fixture-project", location="us-central1", api_mode="interactions")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("api_mode", ["generate_content", "interactions"])
 @pytest.mark.parametrize(
     ("model", "thinking", "selected_model", "level"),
@@ -303,7 +301,6 @@ async def test_google_model_selection_and_authoritative_terminal_output(
     assert response.usage is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("api_mode", ["generate_content", "interactions"])
 async def test_google_continuation_joins_output_and_counts_each_hop_once(
     api_mode: Literal["generate_content", "interactions"],
@@ -361,7 +358,6 @@ async def test_google_continuation_joins_output_and_counts_each_hop_once(
     assert observed_usage == [GenAiUsage(input_tokens=11, output_tokens=8)]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("chunk_parts", "replayed_parts"),
     [
@@ -428,7 +424,6 @@ async def test_google_generate_content_coalesces_unsigned_text_parts(
     assert capture.requests[1]["contents"][1]["parts"] == replayed_parts
 
 
-@pytest.mark.anyio
 async def test_google_ignores_sdk_era_replay_state() -> None:
     def reply(request: WireRequest, payload: dict[str, Any], count: int) -> list[dict[str, Any]]:
         return [{"candidates": [{"content": {"parts": [{"text": "Ok."}]}, "finishReason": "STOP"}]}]
@@ -454,7 +449,6 @@ async def test_google_ignores_sdk_era_replay_state() -> None:
     assert capture.requests[0]["contents"][1] == {"role": "model", "parts": [{"text": "Hello."}]}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("initial_text", ["", "Start "])
 async def test_google_interactions_joins_fragmented_text_once(initial_text: str) -> None:
     fragments = [f"w{index} " for index in range(2000)]
@@ -489,7 +483,6 @@ async def test_google_interactions_joins_fragmented_text_once(initial_text: str)
     ]
 
 
-@pytest.mark.anyio
 async def test_google_owned_vertex_auth_and_suppresses_incomplete_calls() -> None:
     def reply(request: WireRequest, payload: dict[str, Any], count: int) -> list[dict[str, Any]]:
         assert request.header("authorization") == "Bearer fixture-access-token"
@@ -538,7 +531,6 @@ async def test_google_owned_vertex_auth_and_suppresses_incomplete_calls() -> Non
     assert observed[-1].usage == GenAiUsage(input_tokens=4, output_tokens=2)
 
 
-@pytest.mark.anyio
 async def test_google_unauthorized_invalidates_token_generation() -> None:
     cache = _FixtureTokenCache()
     async with WireServer(lambda _: WireResponse(status=401, chunks=(b"{}",))) as server:
@@ -588,7 +580,6 @@ class _RotatingTokenCache:
             self.generation += 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("double_401", [False, True], ids=["retry-succeeds", "double-401-raises"])
 async def test_google_retries_once_on_401_and_refreshes_next_hop_auth(double_401: bool) -> None:
     cache = _RotatingTokenCache(("test-token-placeholder-1", "test-token-placeholder-2", "test-token-placeholder-3"))
@@ -654,7 +645,6 @@ async def test_google_retries_once_on_401_and_refreshes_next_hop_auth(double_401
     assert "".join(event.text for event in events) == "part one part two"
 
 
-@pytest.mark.anyio
 async def test_google_401_after_started_stream_does_not_retry() -> None:
     cache = _RotatingTokenCache(("test-token-placeholder-1", "test-token-placeholder-2"))
     seen_auth: list[str | None] = []
@@ -697,7 +687,6 @@ async def test_google_401_after_started_stream_does_not_retry() -> None:
     assert cache.invalidated == [1]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("api_mode", ["generate_content", "interactions"])
 async def test_google_generation_options_override_defaults(
     api_mode: Literal["generate_content", "interactions"],
@@ -788,7 +777,6 @@ async def test_google_generation_options_override_defaults(
         assert capture.requests[2]["generation_config"]["max_output_tokens"] == 200
 
 
-@pytest.mark.anyio
 async def test_async_hop_stream_closes_opened_stream_if_closed_before_or_during_open() -> None:
     """_AsyncHopStream closes any late-opened stream when closed before or during _opener()."""
 
@@ -815,8 +803,8 @@ async def test_async_hop_stream_closes_opened_stream_if_closed_before_or_during_
         await pre_closed.next_batch()
     assert pre_closed_opener_calls == 0
 
-    opened_event = anyio.Event()
-    release_event = anyio.Event()
+    opened_event = asyncio.Event()
+    release_event = asyncio.Event()
     late_stream = _FakeStream()
 
     async def _slow_opener() -> Any:
@@ -833,7 +821,7 @@ async def test_async_hop_stream_closes_opened_stream_if_closed_before_or_during_
         except HttpClientError as exc:
             caught.append(exc)
 
-    async with anyio.create_task_group() as group:
+    async with TaskGroup() as group:
         group.start_soon(_consumer)
         await opened_event.wait()
         hop.close()
@@ -851,7 +839,6 @@ class _StructuredResult(msgspec.Struct):
     score: int
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("api_mode", ["generate_content", "interactions"])
 @pytest.mark.parametrize(
     ("tier", "expected_wire_tier", "vertexai"),
@@ -991,7 +978,6 @@ async def test_google_generation_options_and_service_tier_wire_payloads(
         assert sent_payload["service_tier"] == tier
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("terminal_status", "expect_error"),
     [
@@ -1013,7 +999,7 @@ async def test_google_interactions_deferred_polling_backoff_and_errors(
     async def fake_sleep(delay: float) -> None:
         sleeps.append(delay)
 
-    monkeypatch.setattr(anyio, "sleep", fake_sleep)
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
 
     with pytest.raises(ValueError, match="deferred_poll_initial_s"):
         GoogleGenAIProvider(api_key="test-token-placeholder", deferred_poll_initial_s=0.0)
@@ -1132,7 +1118,6 @@ async def test_google_interactions_deferred_polling_backoff_and_errors(
         assert calls == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("api_mode", ["generate_content", "interactions"])
 async def test_google_multimodal_content_parts_encoding(
     api_mode: Literal["generate_content", "interactions"],
@@ -1214,7 +1199,6 @@ async def test_google_multimodal_content_parts_encoding(
         ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     [

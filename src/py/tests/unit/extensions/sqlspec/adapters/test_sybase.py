@@ -447,7 +447,6 @@ def test_sybase_extract_error_number_from_errno_attribute() -> None:
     assert extract_sybase_error_number(paren_first) == 2627
 
 
-@pytest.mark.anyio
 async def test_sybase_data_dictionaries() -> None:
     """Verify sync and async Sybase data dictionaries expose dialect metadata and async catalog queries."""
     sync_dd = SybaseSyncDataDictionary()
@@ -530,7 +529,6 @@ def test_sybase_sync_connection_context_rollback_reset_and_error_propagation(wit
         pass
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("with_reset_hook", [False, True])
 async def test_sybase_async_connection_context_rollback_reset_and_error_propagation(with_reset_hook: bool) -> None:
     """Verify SybaseAsyncConnectionContext rolls back open transactions, resets sessions, and preserves primary errors."""
@@ -612,7 +610,6 @@ def test_sybase_sync_driver_queries_transactions_savepoints_and_errors() -> None
         failing_driver.execute("INSERT INTO users (id) VALUES (?)", 1)
 
 
-@pytest.mark.anyio
 async def test_sybase_async_driver_queries_transactions_savepoints_and_errors() -> None:
     """Verify SybaseAsyncDriver executes async queries, transactions, ASE savepoints, and exception mapping."""
     conn = RecordingAsyncConn(rows=[{"id": 1, "name": "alpha"}], columns=["id", "name"])
@@ -786,7 +783,6 @@ def test_sybase_config_init_derive_pool_tls_replicas_and_namespace(
         assert ns["SybaseAsyncSessionContext"] is SybaseAsyncSessionContext
 
 
-@pytest.mark.anyio
 async def test_sybase_config_provide_connection_and_session_lifecycle() -> None:
     """Verify provide_connection yields native driver for ping and provide_session cleans up on exit."""
     sync_conn = _SyncPingAndResetConn()
@@ -824,7 +820,6 @@ async def test_sybase_config_provide_connection_and_session_lifecycle() -> None:
     assert ("execute", "SET ROWCOUNT 0", None) in async_conn.calls
 
 
-@pytest.mark.anyio
 async def test_sybase_connection_context_connects_unconnected_driver_on_first_acquire() -> None:
     """Verify sync and async Sybase connection contexts call connect() once when _client is None."""
 

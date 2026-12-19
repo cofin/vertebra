@@ -13,11 +13,10 @@ from functools import partial
 from pathlib import Path
 from typing import BinaryIO, Literal, Protocol, Self, runtime_checkable
 
-import anyio
-import anyio.to_thread
 import msgspec
 
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
+from vertebra.utils.concurrency import run_sync, shield_cleanup
 
 __all__ = (
     "AgentEnvironment",
@@ -196,8 +195,7 @@ class LocalEnvironment:
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
-        with anyio.CancelScope(shield=True):
-            await self.aclose()
+        await shield_cleanup(self.aclose())
 
     async def read_file(self, path: str, *, max_bytes: int | None = None) -> bytes:
         """Read ``path`` as bytes off the event loop, enforcing ``max_bytes``."""
@@ -215,7 +213,7 @@ class LocalEnvironment:
                 raise ValueError(msg)
             return data
 
-        return await anyio.to_thread.run_sync(_read_sync)
+        return await run_sync(_read_sync)
 
     async def read_file_stream(self, path: str, *, chunk_size: int = 65536) -> AsyncIterator[bytes]:
         """Yield ``path`` contents in chunks of at most ``chunk_size`` bytes."""
@@ -228,16 +226,15 @@ class LocalEnvironment:
                 raise IsADirectoryError(msg)
             return target.open("rb")
 
-        fp = await anyio.to_thread.run_sync(_open_sync)
+        fp = await run_sync(_open_sync)
         try:
             while True:
-                chunk = await anyio.to_thread.run_sync(fp.read, validated_chunk_size)
+                chunk = await run_sync(fp.read, validated_chunk_size)
                 if not chunk:
                     break
                 yield chunk
         finally:
-            with anyio.CancelScope(shield=True):
-                await anyio.to_thread.run_sync(fp.close)
+            await shield_cleanup(run_sync(fp.close))
 
     async def write_file(self, path: str, data: bytes | str, *, create_parents: bool = True) -> int:
         """Write ``data`` to ``path`` after re-verifying containment and return byte count."""
@@ -256,7 +253,7 @@ class LocalEnvironment:
                 raise IsADirectoryError(msg)
             return resolved_target.write_bytes(payload)
 
-        return await anyio.to_thread.run_sync(_write_sync)
+        return await run_sync(_write_sync)
 
     async def list_files(self, path: str = "", *, recursive: bool = False) -> list[EnvironmentFileEntry]:
         """List workspace entries under ``path`` excluding symlinks escaping root."""
@@ -283,7 +280,7 @@ class LocalEnvironment:
             entries.sort(key=lambda item: item.path)
             return entries
 
-        return await anyio.to_thread.run_sync(_list_sync)
+        return await run_sync(_list_sync)
 
     async def exec(
         self,
@@ -323,7 +320,7 @@ class LocalEnvironment:
                 msg = f"Working directory is not a directory: {cwd}"
                 raise NotADirectoryError(msg)
 
-        await anyio.to_thread.run_sync(_validate_work_dir)
+        await run_sync(_validate_work_dir)
         merged_env = self._build_child_env(env)
         started = time.monotonic()
         proc = await asyncio.create_subprocess_exec(
@@ -347,17 +344,23 @@ class LocalEnvironment:
         except TimeoutError:
             timed_out = True
             _kill_process_tree(proc)
-            with anyio.CancelScope(shield=True):
+
+            async def _cleanup_timeout() -> None:
                 await proc.wait()
                 await _finish_pipe_tasks((stdout_task, stderr_task), timeout=_TIMEOUT_DRAIN_SECONDS)
+
+            await shield_cleanup(_cleanup_timeout())
         except asyncio.CancelledError:
             _kill_process_tree(proc)
-            with anyio.CancelScope(shield=True):
+
+            async def _cleanup_cancel() -> None:
                 await proc.wait()
                 for task in (stdout_task, stderr_task):
                     if not task.done():
                         task.cancel()
                 await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+
+            await shield_cleanup(_cleanup_cancel())
             raise
         duration_ms = (time.monotonic() - started) * 1000.0
         exit_code = -1 if timed_out else (proc.returncode if proc.returncode is not None else -1)
@@ -376,7 +379,7 @@ class LocalEnvironment:
             return
         self._released = True
         if self._owns_root:
-            await anyio.to_thread.run_sync(partial(shutil.rmtree, self._root, ignore_errors=True))
+            await run_sync(partial(shutil.rmtree, self._root, ignore_errors=True))
 
     async def aclose(self) -> None:
         """Close the environment and release any owned workspace resources."""

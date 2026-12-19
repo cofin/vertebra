@@ -5,13 +5,13 @@ import contextlib
 import inspect
 import threading
 import types
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import Callable
 from http.cookies import CookieError, SimpleCookie
 from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
 
-import anyio.to_thread
 import msgspec
 
+from vertebra.extensions.web.threadpool import run_asgi_sync, sync_contextmanager_in_threadpool
 from vertebra.server.routing.compiled import UNSET_DEFAULT, resolve_scalar_query_converter
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.type_guards import (
@@ -922,17 +922,13 @@ async def execute_dependant_plan(
                 raise RuntimeError(msg)
             sync_cm = contextlib.contextmanager(target_call)(**kwargs)
             if _resolve_sync_to_thread(target_call, sync_to_thread):
-                val = await exit_stack.enter_async_context(_sync_cm_in_threadpool(sync_cm))
+                val = await exit_stack.enter_async_context(sync_contextmanager_in_threadpool(sync_cm))
             else:
                 val = exit_stack.enter_context(sync_cm)
         elif target_is_async:
             val = await target_call(**kwargs)
         elif _resolve_sync_to_thread(target_call, sync_to_thread):
-
-            def _invoke_sync(fn: Callable[..., Any] = target_call, kw: dict[str, Any] = kwargs) -> Any:
-                return fn(**kw)
-
-            val = await anyio.to_thread.run_sync(_invoke_sync)
+            val = await run_asgi_sync(target_call, **kwargs)
         else:
             val = target_call(**kwargs)
 
@@ -1027,16 +1023,3 @@ def _resolve_sync_to_thread(target_call: Callable[..., Any], default: bool) -> b
     if explicit is not None:
         return bool(explicit)
     return default
-
-
-@contextlib.asynccontextmanager
-async def _sync_cm_in_threadpool(sync_cm: contextlib.AbstractContextManager[Any]) -> AsyncGenerator[Any]:
-    value = await anyio.to_thread.run_sync(sync_cm.__enter__)
-    try:
-        yield value
-    except BaseException as exc:
-        suppressed = await anyio.to_thread.run_sync(sync_cm.__exit__, type(exc), exc, exc.__traceback__)
-        if not suppressed:
-            raise
-    else:
-        await anyio.to_thread.run_sync(sync_cm.__exit__, None, None, None)

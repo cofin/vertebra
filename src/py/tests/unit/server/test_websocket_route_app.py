@@ -14,8 +14,6 @@ from vertebra.framework.exceptions import HTTPException, NotAuthorizedException,
 from vertebra.framework.routing.websocket import WebSocket
 from vertebra.server.dispatch.websocket import WebSocketRouteApp, WebSocketRouter
 
-pytestmark = pytest.mark.anyio
-
 
 class _Greeting:
     def __init__(self, text: str) -> None:

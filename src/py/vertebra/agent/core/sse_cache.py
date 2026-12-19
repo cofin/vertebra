@@ -351,20 +351,28 @@ class CacheSseStreamBroker(SseStreamBroker):
             resync=resync,
         )
         loop = _running_loop()
+        spawn_poller: _PollerState | None = None
         with self._lock:
             self._follower_sessions[id(follower)] = session_id
             if loop is not None and not self._closed:
-                self._ensure_poller_locked(session_id, loop)
+                spawn_poller = self._ensure_poller_locked(session_id, loop)
+        if spawn_poller is not None:
+            self._spawn_poller_task(session_id, spawn_poller)
         return follower
 
     def _bind_follower(self, follower: Follower) -> asyncio.Event:
         """Bind a follower to the running loop and start the session poller if not yet started."""
         event = super()._bind_follower(follower)
         loop = asyncio.get_running_loop()
+        spawn_poller: _PollerState | None = None
+        bound_session_id: str | None = None
         with self._lock:
             session_id = self._follower_sessions.get(id(follower))
             if session_id is not None and session_id in self._followers and not self._closed:
-                self._ensure_poller_locked(session_id, loop)
+                bound_session_id = session_id
+                spawn_poller = self._ensure_poller_locked(session_id, loop)
+        if spawn_poller is not None and bound_session_id is not None:
+            self._spawn_poller_task(bound_session_id, spawn_poller)
         return event
 
     def _detach_follower(self, session_id: str, follower: Follower, *, wake: bool = True) -> None:
@@ -522,9 +530,9 @@ class CacheSseStreamBroker(SseStreamBroker):
         if len(buffer_map) > limit:
             buffer_map.pop(next(iter(buffer_map)))
 
-    def _ensure_poller_locked(self, session_id: str, loop: asyncio.AbstractEventLoop) -> None:
+    def _ensure_poller_locked(self, session_id: str, loop: asyncio.AbstractEventLoop) -> "_PollerState | None":
         if self._closed or loop.is_closed():
-            return
+            return None
         existing = self._pollers.get(session_id)
         if (
             existing is not None
@@ -532,15 +540,25 @@ class CacheSseStreamBroker(SseStreamBroker):
             and not existing.loop.is_closed()
             and (existing.task is None or not existing.task.done())
         ):
-            return
+            return None
         stop_event = asyncio.Event()
         poller = _PollerState(loop, stop_event)
         self._pollers[session_id] = poller
         if loop is _running_loop():
-            poller.task = loop.create_task(self._poll_loop(session_id, poller))
-        else:
-            with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(self._start_poller_on_loop, session_id, poller)
+            return poller
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(self._start_poller_on_loop, session_id, poller)
+        return None
+
+    def _spawn_poller_task(self, session_id: str, poller: "_PollerState") -> None:
+        if poller.stop_event.is_set() or poller.loop.is_closed():
+            return
+        task = poller.loop.create_task(self._poll_loop(session_id, poller))
+        with self._lock:
+            if self._closed or self._pollers.get(session_id) is not poller:
+                task.cancel()
+                return
+            poller.task = task
 
     def _start_poller_on_loop(self, session_id: str, poller: "_PollerState") -> None:
         if poller.stop_event.is_set():
@@ -548,7 +566,7 @@ class CacheSseStreamBroker(SseStreamBroker):
         with self._lock:
             if self._closed or self._pollers.get(session_id) is not poller:
                 return
-            poller.task = poller.loop.create_task(self._poll_loop(session_id, poller))
+        self._spawn_poller_task(session_id, poller)
 
     def _snapshot_head(self, session_id: str) -> tuple[str, int] | None:
         if self._closed:

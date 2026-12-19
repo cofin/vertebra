@@ -45,17 +45,17 @@ from vertebra.server.routing.direct import (
 )
 from vertebra.server.worker import Worker
 from vertebra.storage import AsyncObjectStore
-from vertebra.utils.module_loader import import_optional
-from vertebra.utils.portal import PortalProvider
-from vertebra.utils.serializers import encode_json_bytes
-from vertebra.utils.serializers._json import JSONSerializer
-from vertebra.utils.sync_tools import (
+from vertebra.utils.concurrency import (
     CapacityLimiter,
+    PortalProvider,
     SyncLoopShardedResource,
     SyncPool,
     async_,
     run_,
 )
+from vertebra.utils.module_loader import import_optional
+from vertebra.utils.serializers import encode_json_bytes
+from vertebra.utils.serializers._json import JSONSerializer
 
 
 def _load_alchemy_storage_module() -> Any:
@@ -75,7 +75,6 @@ def _load_alchemy_storage_module() -> Any:
         return mod
 
 
-@pytest.mark.anyio
 async def test_storage_and_alchemy_native_async_roundtrip(tmp_path: Path) -> None:
     """AsyncObjectStore and the Advanced Alchemy ObjectStoreBackend round-trip file payloads through native async I/O."""
     alchemy_storage_mod = _load_alchemy_storage_module()
@@ -211,8 +210,9 @@ def test_asgi_event_loop_pool_sharded_mount_runners() -> None:
         pool.stop()
 
 
-def test_event_loop_pool_uses_uvloop_and_supports_inline_single_loop() -> None:
+def test_event_loop_pool_uses_uvloop_and_supports_inline_single_loop(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify EventLoopPool uses uvloop on POSIX when available and inline_single_loop avoids extra threads."""
+    monkeypatch.delenv("VERTEBRA_LOOP", raising=False)
     uvloop_mod = import_optional("uvloop")
     inline_pool = EventLoopPool(size=1, inline_single_loop=True)
     try:
@@ -268,7 +268,6 @@ def test_pep810_lazy_modules_declared_on_packages() -> None:
     assert "vertebra.framework.openapi" in fw_lazy
 
 
-@pytest.mark.anyio
 async def test_extract_scope_body_fast_enforces_max_body_size_and_maps_to_413() -> None:
     """Verify oversized streaming and prebuffered request bodies abort immediately with 413."""
     receive_calls = 0
@@ -317,7 +316,6 @@ async def test_extract_scope_body_fast_enforces_max_body_size_and_maps_to_413() 
     assert send.response.body == b"Payload Too Large"
 
 
-@pytest.mark.anyio
 async def test_wrap_asgi_fastpath_invokes_prebuffered_body_supplier_once() -> None:
     """Verify wrap_asgi_fastpath caches scope['_vertebra_body_bytes'] and calls body_bytes() at most once."""
     supplier_calls = 0
@@ -803,7 +801,6 @@ class _CustomBackgroundResponse(BackgroundResponse, frozen=True, kw_only=True):
     """User subclass of BackgroundResponse verifying subclass routing."""
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("case_name", "payload", "expect_special_probe"),
     [
@@ -877,7 +874,6 @@ async def test_drive_native_batch_struct_fastpath_and_direct_encoder(
         assert decoded == {"label": "not-background"}
 
 
-@pytest.mark.anyio
 async def test_drive_native_batch_propagates_encoder_type_error(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -898,7 +894,6 @@ async def test_drive_native_batch_propagates_encoder_type_error(
     assert records[0].exc_info[0] is TypeError
 
 
-@pytest.mark.anyio
 async def test_drive_native_batch_routes_inertia_struct_special_return(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -937,7 +932,6 @@ async def test_drive_native_batch_routes_inertia_struct_special_return(
     assert headers["content-type"] == "application/json"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("response_cls", "is_async_task"),
     [
@@ -1005,7 +999,6 @@ async def test_drive_native_batch_routes_background_response_and_subclass(
     assert headers["x-bg"] == "ok"
 
 
-@pytest.mark.anyio
 async def test_wrap_asgi_fastpath_replay_delegates_disconnect_and_respects_unlimited_body() -> None:
     """_replay_receive delegates to upstream receive() after buffered replay and skips 10 MiB cap when unlimited."""
     from types import SimpleNamespace
@@ -1091,7 +1084,6 @@ async def test_wrap_asgi_fastpath_replay_delegates_disconnect_and_respects_unlim
     assert seen_rsgi_paths == ["/api2/items", "/items"]
 
 
-@pytest.mark.anyio
 async def test_asgi_runner_uses_dispatch_async_and_starlette_state_and_shared_lifespan() -> None:
     """AsgiRunner handles Starlette State without .get(), prefers dispatch_async, and shares lifespan across threads."""
     import concurrent.futures

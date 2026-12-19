@@ -280,7 +280,7 @@ jobs:
           enable-cache: false
           save-cache: false
       - name: Provision Python runtime for embedded PyO3 tests
-        run: uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python "msgspec>=0.23.0" "anyio>=4.0" "pydantic>=2.9.0" "attrs>=24.0.0" "sqlalchemy>=2.1.0" "django>=6.0"
+        run: uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python "msgspec>=0.23.0" "pydantic>=2.9.0" "attrs>=24.0.0" "sqlalchemy>=2.1.0" "django>=6.0"
       - name: Test with macOS feature flags
         working-directory: src/rs
         run: |

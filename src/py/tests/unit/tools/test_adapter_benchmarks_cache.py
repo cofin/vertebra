@@ -83,7 +83,6 @@ def test_resolve_redis_py_driver_label_probes_optional_hiredis(
     assert resolve_redis_py_driver_label(is_async=is_async) == expected
 
 
-@pytest.mark.anyio
 async def test_capture_cache_report_strict_free_threading_raises_when_gil_enabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -101,7 +100,6 @@ async def test_capture_cache_report_strict_free_threading_raises_when_gil_enable
         await capture_cache_report("redis://127.0.0.1:6379/0", strict_free_threading=True)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     [

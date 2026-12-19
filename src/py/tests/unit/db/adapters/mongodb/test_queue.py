@@ -399,7 +399,6 @@ def _build_store(
     return store, driver, backend
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mongodb_queue_store_exports_schema_and_protocols(mode: Literal["sync", "async"]) -> None:
     """Verify lazy exports, protocol conformance, collection validation, and createIndexes setup."""
@@ -431,7 +430,6 @@ async def test_mongodb_queue_store_exports_schema_and_protocols(mode: Literal["s
     assert all(db == "queue_db" for db, _ in backend.commands)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mongodb_queue_store_claim_ordering_fencing_ack_and_metadata(
     mode: Literal["sync", "async"],
@@ -510,7 +508,6 @@ async def test_mongodb_queue_store_claim_ordering_fencing_ack_and_metadata(
     assert await settle(mode, store.get_entry_status("high-1")) == "completed"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mongodb_queue_store_nack_retry_expired_claim_release_and_dlq(
     mode: Literal["sync", "async"],
@@ -593,7 +590,6 @@ async def test_mongodb_queue_store_nack_retry_expired_claim_release_and_dlq(
     assert backend.collections["vertebra_queue_jobs"][0]["cancel_requested"] is False
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mongodb_queue_store_request_cancel_renew_claims_and_maintenance(
     mode: Literal["sync", "async"],
@@ -655,7 +651,6 @@ async def test_mongodb_queue_store_request_cancel_renew_claims_and_maintenance(
     assert await settle(mode, store.get_entry("j-sched")) is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("dup_as_write_error", [False, True], ids=["integrity_exc", "write_errors"])
 async def test_mongodb_queue_store_leases_and_reserve_identity(
@@ -731,7 +726,6 @@ async def test_mongodb_queue_store_leases_and_reserve_identity(
     assert driver.closed is True
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("error_reply", "expected_exc"),
@@ -813,7 +807,6 @@ async def test_mongodb_queue_store_raises_on_find_getmore_and_find_and_modify_er
         assert driver.closed is True
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mongodb_queue_store_acquire_lease_single_attempt_paths(mode: Literal["sync", "async"]) -> None:
     """Verify acquire_lease issues a single findAndModify plus optional insert without dead loop retries."""
@@ -836,7 +829,6 @@ async def test_mongodb_queue_store_acquire_lease_single_attempt_paths(mode: Lite
         await settle(mode, store.close() if mode == "sync" else store.aclose())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mongodb_queue_store_unlimited_find_kill_cursors_unique_key_takeover_and_cancel_task(
     mode: Literal["sync", "async"],

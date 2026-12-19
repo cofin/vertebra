@@ -92,7 +92,6 @@ class _DemoUser(msgspec.Struct, frozen=True):
     email: str
 
 
-@pytest.mark.anyio
 async def test_session_hkdf_and_fallback_secret_rotation() -> None:
     """ServerSideSessionConfig derives HKDF keys and rotates cookies signed by fallback_secrets."""
     store = MemoryStore()
@@ -186,7 +185,6 @@ async def _make_sqlspec_session_store(
     return store, sqlite_cfg.close_pool
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "store_factory",
     [
@@ -258,7 +256,6 @@ async def test_session_stores_crud_ownership_and_rebind(
             await cleanup()
 
 
-@pytest.mark.anyio
 async def test_session_auth_mechanism_login_rotate_epoch_binding_and_logout() -> None:
     """SessionAuthMechanism rotates session IDs on establish/rebind, checks binding & epoch, and revokes on logout."""
     kv_store = MemoryStore()
@@ -385,7 +382,6 @@ def test_rate_limit_key_extractors() -> None:
     assert "alice@example.com" not in key
 
 
-@pytest.mark.anyio
 async def test_shared_rate_limit_stores_and_fail_closed_vs_fail_open(tmp_path: Any) -> None:
     """Memory, KVRateLimitStore, Redis/Valkey Lua, and SQLSpec SQLite stores enforce limits and fail-closed/open modes."""
     now = [1000.0]
@@ -610,7 +606,6 @@ def test_read_request_context_uses_request_client_ip() -> None:
     assert spec.invoker(req) == {"ip": "198.51.100.42"}
 
 
-@pytest.mark.anyio
 async def test_csrf_public_cookie_issuance_and_header_credential_exemption_5_conditions() -> None:
     """Verify public(issue_csrf_cookie=True) and all 5 csrf_exempt_header_credentials runtime invariants."""
     with pytest.raises(ImproperConfigurationError, match="CsrfConfig"):
@@ -773,7 +768,6 @@ async def test_csrf_public_cookie_issuance_and_header_credential_exemption_5_con
             await mutate_spec.invoker(mixed_cookie_req)
 
 
-@pytest.mark.anyio
 async def test_jwt_and_jwks_revocation_identity_and_authorization_resolvers() -> None:
     """JWTAuthGuard and JWKSVerifier enforce jti presence, revocation 401, store outage 503, and resolvers."""
     revocation_store = MemoryAccessTokenRevocationStore()
@@ -984,7 +978,6 @@ def test_vtb_routes_security_cli_table_json_and_excluded_guards_warning(monkeypa
     assert env_result.exit_code == 0
 
 
-@pytest.mark.anyio
 async def test_auth_policy_enforces_required_without_sources_and_with_custom_provider() -> None:
     """Explicit required() and SecureController return 401 without auth sources and enforce custom context providers."""
 
@@ -1058,7 +1051,6 @@ async def test_auth_policy_enforces_required_without_sources_and_with_custom_pro
         assert async_calls == 2
 
 
-@pytest.mark.anyio
 async def test_security_plugin_before_session_plugin_resolves_cookies_for_csrf_exemption() -> None:
     """Registering SecurityPlugin before SessionPlugin still detects session, chunked, and binding cookies."""
     kv_store = MemoryStore()
@@ -1117,7 +1109,6 @@ async def test_security_plugin_before_session_plugin_resolves_cookies_for_csrf_e
         assert with_binding.status_code == 403
 
 
-@pytest.mark.anyio
 async def test_memory_rate_limit_mixed_windows_sql_dialect_validation_and_sync_client_fallback() -> None:
     """MemoryRateLimitStore preserves active mixed-window buckets, SQLSpec rejects unknown dialects, and sync RL uses client IP."""
     now = [1000.0]

@@ -13,7 +13,6 @@ from vertebra.framework.database import DatabasePlugin
 from vertebra.framework.di import DIContext, Provider
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("databases", "alias", "state_key", "expected_async_key", "expected_sync_key"),
     [
@@ -69,7 +68,6 @@ async def test_database_plugin_single_registration_and_di(
     assert plugin.registry._sync_drivers == {}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "databases",
     [
@@ -125,7 +123,6 @@ async def test_database_plugin_multi_alias_mapping(databases: dict[str, Any]) ->
     assert analytics_sync.closed is True
 
 
-@pytest.mark.anyio
 async def test_database_plugin_empty_initialization_and_shutdown() -> None:
     """Verify DatabasePlugin(None) initializes cleanly and shuts down with zero drivers opened."""
     plugin = DatabasePlugin(databases=None)
@@ -179,7 +176,6 @@ class _StubDriverConfig(BaseDatabaseConfig, frozen=True, gc=False):
         return self.sync_driver
 
 
-@pytest.mark.anyio
 async def test_database_plugin_lazy_shutdown_does_not_open_unaccessed_aliases() -> None:
     """Verify shutdown closes only opened aliases without instantiating unopened aliases."""
     unopened_calls: list[str] = []
@@ -205,7 +201,6 @@ async def test_database_plugin_lazy_shutdown_does_not_open_unaccessed_aliases() 
     assert plugin.aliases == ("default", "analytics")
 
 
-@pytest.mark.anyio
 async def test_database_registry_aclose_releases_lock_before_closing_drivers() -> None:
     """Verify DatabaseRegistry.aclose clears caches under lock and closes drivers outside the lock."""
     registry = DatabaseRegistry()
@@ -259,7 +254,6 @@ async def test_database_registry_aclose_releases_lock_before_closing_drivers() -
     assert registry._sync_drivers == {}
 
 
-@pytest.mark.anyio
 async def test_database_registry_aclose_closes_remaining_drivers_on_error() -> None:
     """Verify a failure closing one driver still closes remaining drivers before re-raising."""
     registry = DatabaseRegistry()
@@ -308,7 +302,6 @@ def test_database_plugin_rejects_invalid_url_scheme(bad_input: str | dict[str, s
         DatabasePlugin(bad_input)
 
 
-@pytest.mark.anyio
 async def test_database_plugin_preserves_existing_registry_and_dependency_overrides() -> None:
     """Verify custom registries and explicit user dependency overrides are preserved."""
     shared_registry = DatabaseRegistry()

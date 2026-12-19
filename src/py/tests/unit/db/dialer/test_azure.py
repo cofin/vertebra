@@ -223,7 +223,6 @@ def test_azure_entra_dialer_scope_selection_and_connection_kwargs(
         assert kwargs["database"] == "orders"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("exec_mode", ["sync", "async"])
 async def test_azure_entra_dialer_short_ttl_caching_and_retry_behavior(
     monkeypatch: pytest.MonkeyPatch,

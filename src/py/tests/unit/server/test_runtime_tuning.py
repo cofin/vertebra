@@ -41,7 +41,7 @@ from vertebra.server.loops import (
 from vertebra.server.platform import CgroupQuota
 from vertebra.server.protocols.detect import detect_interface, is_rsgi_app
 from vertebra.telemetry.otel import EventLoopMetricSample, EventLoopRecorder
-from vertebra.utils import loops as utils_loops_mod
+from vertebra.utils.concurrency import _loops as utils_loops_mod
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -386,9 +386,10 @@ def test_resolve_loop_backend_scopes_quarantine_to_candidate_modules(
     monkeypatch.delenv("VERTEBRA_LOOP", raising=False)
     monkeypatch.delenv("VERTEBRA_QUARANTINED_LOOPS", raising=False)
     monkeypatch.setattr("vertebra.server.loops.sys.platform", platform_name)
+    fake_mod = SimpleNamespace(new_event_loop=asyncio.new_event_loop)
     monkeypatch.setattr(
-        "vertebra.utils.loops.import_optional",
-        lambda name: object() if name in available_modules else None,
+        "vertebra.utils.concurrency._loops.import_optional",
+        lambda name: fake_mod if name in available_modules else None,
     )
 
     assert resolve_loop_backend(requested, quarantined_modules=quarantined) == expected
@@ -405,7 +406,7 @@ def test_create_event_loop_zuvloop(
         fake_zuvloop = SimpleNamespace(new_event_loop=lambda: sentinel_loop)
         monkeypatch.setattr("vertebra.server.loops.sys.platform", "linux")
         monkeypatch.setattr(
-            "vertebra.utils.loops.import_optional",
+            "vertebra.utils.concurrency._loops.import_optional",
             lambda name: fake_zuvloop if name == "zuvloop" else None,
         )
         assert create_event_loop(backend_arg) is sentinel_loop
@@ -553,7 +554,7 @@ def test_create_event_loop_attaches_eager_task_factory_across_backends(
     if backend_name not in {"asyncio", "uvloop"} or not use_real_uvloop:
         fake_mod = SimpleNamespace(new_event_loop=asyncio.new_event_loop)
         monkeypatch.setattr(
-            "vertebra.utils.loops.import_optional",
+            "vertebra.utils.concurrency._loops.import_optional",
             lambda name: fake_mod if name == backend_name else None,
         )
 
@@ -637,22 +638,21 @@ def test_create_event_loop_tolerates_unsupported_set_task_factory(
     """Verify create_event_loop suppresses AttributeError, NotImplementedError, and TypeError from set_task_factory."""
     monkeypatch.setattr("vertebra.server.loops.sys.platform", "linux")
 
-    if exc_type is AttributeError:
-        fake_loop: Any = SimpleNamespace()
-    else:
-
-        def _raise_on_set(_factory: Any) -> None:
+    class _UnsupportedFactoryLoop(asyncio.SelectorEventLoop):
+        def set_task_factory(self, _factory: Any) -> None:
             raise exc_type("task factory unsupported")
 
-        fake_loop = SimpleNamespace(set_task_factory=_raise_on_set)
-
+    fake_loop: asyncio.AbstractEventLoop = _UnsupportedFactoryLoop()
     fake_mod = SimpleNamespace(new_event_loop=lambda: fake_loop)
     monkeypatch.setattr(
-        "vertebra.utils.loops.import_optional",
+        "vertebra.utils.concurrency._loops.import_optional",
         lambda name: fake_mod if name == "zuvloop" else None,
     )
 
-    assert create_event_loop("zuvloop") is fake_loop
+    try:
+        assert create_event_loop("zuvloop") is fake_loop
+    finally:
+        fake_loop.close()
 
 
 @pytest.mark.parametrize("use_batch", [False, True], ids=["spawn", "spawn_batch"])

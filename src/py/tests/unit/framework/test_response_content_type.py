@@ -514,7 +514,6 @@ def test_create_exception_response_unrenderable_media_type_allowlist(
     assert [(k.decode(), v.decode()) for k, v in response.headers] == [("content-type", expected_content_type)]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("value", "media_type", "type_encoders", "expected_status", "expected_ct", "expected_body"),
     [
@@ -585,7 +584,6 @@ async def test_await_async_item_applies_explicit_content_type(
     assert bytes(response.body) == expected_body
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_raw", [True, False], ids=["raw-submit", "response-submit"])
 async def test_await_async_item_without_content_type_uses_ctx_type_encoders(use_raw: bool) -> None:
     """Without explicit ``content_type``, ``_await_async_item`` still encodes JSON using ``ctx.type_encoders``."""

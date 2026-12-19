@@ -11,7 +11,6 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-import anyio
 import msgspec
 import pytest
 
@@ -51,6 +50,7 @@ from vertebra.framework.security.websocket import (
     WebSocketSecurityConfig,
 )
 from vertebra.testing import AsyncTestClient
+from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
@@ -71,7 +71,6 @@ class _StaticProvider:
         yield ModelDelta(event_type="delta", text=f"handled:{last_user}")
 
 
-@pytest.mark.anyio
 async def test_workspace_filesystem_handler_jails_traversal_and_symlinks(tmp_path: Path) -> None:
     """WorkspaceFilesystemHandler permits files inside root and rejects traversal and symlink escapes."""
     ws_root = tmp_path / "workspace"
@@ -120,7 +119,6 @@ async def test_workspace_filesystem_handler_jails_traversal_and_symlinks(tmp_pat
     assert ro_err.value.code == -32601
 
 
-@pytest.mark.anyio
 async def test_acp_proxy_mount_injects_mcp_servers_and_intercepts_permissions() -> None:
     """ACPProxyMount forwards WebSocket ACP traffic, injects tenant mcpServers, and runs permission policy."""
     seen_new_params: list[dict[str, Any]] = []
@@ -162,7 +160,7 @@ async def test_acp_proxy_mount_injects_mcp_servers_and_intercepts_permissions() 
             return {"outcome": {"outcome": "selected", "optionId": "reject_once"}}
         return None
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         client_t, server_t = create_memory_acp_pair()
         tg.start_soon(run_fake_backend, server_t)
 
@@ -222,13 +220,12 @@ async def test_acp_proxy_mount_injects_mcp_servers_and_intercepts_permissions() 
     assert seen_permission_replies[0]["result"]["outcome"]["optionId"] == "reject_once"
 
 
-@pytest.mark.anyio
 async def test_acp_bridges_agent_to_acp_to_tools_and_a2a() -> None:
     """agent_to_acp, acp_to_tools, and acp_to_a2a interoperate cleanly over in-memory transport."""
     service = agent_to_acp(Agent(name="bridge-agent"), model_provider=_StaticProvider())
     client_t, server_t = create_memory_acp_pair()
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(service.serve_connection, server_t)
         async with ACPClient(client_t) as client:
             await client.initialize()
@@ -378,7 +375,6 @@ def test_agent_services_from_app_across_frameworks(framework: str) -> None:
     assert services.mcp.config.server_name == "flask-mcp"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("config", "headers", "expected_code"),
     [
@@ -437,13 +433,12 @@ async def test_acp_proxy_mount_rejects_unauthorized_handshakes(
     assert not factory_called
 
 
-@pytest.mark.anyio
 async def test_acp_bridges_close_ephemeral_and_evicted_sessions() -> None:
     """acp_to_tools closes ephemeral sessions and acp_to_a2a enforces LRU max_sessions eviction."""
     service = agent_to_acp(Agent(name="lru-agent"), model_provider=_StaticProvider())
     client_t, server_t = create_memory_acp_pair()
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(service.serve_connection, server_t)
         async with ACPClient(client_t) as client:
             await client.initialize()
@@ -477,7 +472,6 @@ async def test_acp_bridges_close_ephemeral_and_evicted_sessions() -> None:
             assert len((await client.list_sessions())["sessions"]) == 2
 
 
-@pytest.mark.anyio
 async def test_subprocess_acp_client_handles_large_frames_and_heavy_stderr(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -488,10 +482,11 @@ async def test_subprocess_acp_client_handles_large_frames_and_heavy_stderr(
     agent_script.write_text(
         "\n".join(
             [
-                "import sys, anyio",
+                "import sys",
                 "from vertebra.agent.acp import ACPConfig, ACPService, run_acp_stdio_server",
                 "from vertebra.agent.agents import Agent",
                 "from vertebra.agent.runtime import AgentRuntime, ModelDelta",
+                "from vertebra.utils.concurrency import run_async",
                 "class LargeProvider:",
                 "    async def stream_chat(self, *args, **kwargs):",
                 "        sys.stderr.write('E' * 262_144 + '\\n')",
@@ -501,7 +496,7 @@ async def test_subprocess_acp_client_handles_large_frames_and_heavy_stderr(
                 "    AgentRuntime(agent=Agent(name='big'), model_provider=LargeProvider()),",
                 "    config=ACPConfig(agent_name='big'),",
                 ")",
-                "anyio.run(lambda: run_acp_stdio_server(svc))",
+                "run_async(run_acp_stdio_server(svc))",
             ]
         ),
         encoding="utf-8",
@@ -542,7 +537,6 @@ async def test_subprocess_acp_client_handles_large_frames_and_heavy_stderr(
     assert len(captured_transport.stderr_output) > 0
 
 
-@pytest.mark.anyio
 async def test_acp_transports_reject_reopen_after_aclose(monkeypatch: pytest.MonkeyPatch) -> None:
     """SubprocessACPTransport and WebSocketACPTransport raise ACPTransportClosedError after aclose without respawning."""
     spawn_calls = 0

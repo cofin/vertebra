@@ -537,7 +537,6 @@ def test_sync_client_query_fetch_and_dml(loopback_server: LoopbackDatabricksServ
     assert client.closed is True
 
 
-@pytest.mark.anyio
 async def test_async_client_query_fetch_and_dml(loopback_server: LoopbackDatabricksServer) -> None:
     """Verify async query, fetch_rows, fetch_dicts, fetch_value, and execute_dml."""
     client = AsyncDatabricksClient(
@@ -611,7 +610,6 @@ def test_query_arrow_non_empty_zero_row_presigned_headers_and_shm_release(
         client.close()
 
 
-@pytest.mark.anyio
 async def test_async_query_arrow_and_zero_row_shm_release(
     loopback_server: LoopbackDatabricksServer,
 ) -> None:
@@ -676,7 +674,6 @@ def test_sync_cursor_execute_fetchall_and_description_7tuples(
         client.close()
 
 
-@pytest.mark.anyio
 async def test_async_cursor_execute_fetchall_and_description_7tuples(
     loopback_server: LoopbackDatabricksServer,
 ) -> None:
@@ -794,7 +791,6 @@ def test_failed_sqlstate_42p01_maps_to_programming_error_without_secret(
         client.close()
 
 
-@pytest.mark.anyio
 async def test_async_task_cancellation_invokes_server_cancel(
     loopback_server: LoopbackDatabricksServer,
 ) -> None:

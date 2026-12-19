@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any, Literal, Self
 from urllib.parse import parse_qs, urlsplit
 
-import anyio
 import msgspec
 import pytest
 from litestar.testing import AsyncTestClient
@@ -46,6 +45,7 @@ from vertebra.agent.mcp.service import MCPCore
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.framework import Vertebra
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import TaskGroup, run_sync
 from vertebra.utils.module_loader import MissingDependencyError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -227,7 +227,6 @@ def test_derive_pkce_challenge_rejects_malformed_verifier(bad_verifier: str) -> 
         derive_pkce_challenge(bad_verifier)
 
 
-@pytest.mark.anyio
 async def test_dcr_registration_metadata_and_redirect_allowlist() -> None:
     """OAuthProxy serves RFC 8414 metadata and enforces strict RFC 7591 redirect URI allowlists."""
     transport = _MockTransport(_upstream_token_handler())
@@ -277,7 +276,6 @@ async def test_dcr_registration_metadata_and_redirect_allowlist() -> None:
         assert conf_doc["client_secret"] not in repr(stored)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "bad_redirect",
     [
@@ -300,7 +298,6 @@ async def test_dcr_rejects_disallowed_redirect_uris(bad_redirect: str) -> None:
         assert resp.json()["error"] == "invalid_redirect_uri"
 
 
-@pytest.mark.anyio
 async def test_full_pkce_s256_authorize_callback_token_and_refresh_flow() -> None:
     """Complete OAuth 2.1 PKCE S256 flow exchanges codes, verifies tokens, and rotates refresh tokens."""
     clock = _Clock()
@@ -464,7 +461,6 @@ async def test_full_pkce_s256_authorize_callback_token_and_refresh_flow() -> Non
         assert replayed_refresh.json()["error"] == "invalid_grant"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("override_params", "expected_error"),
     [
@@ -500,7 +496,6 @@ async def test_authorize_rejects_invalid_pkce_and_redirect_parameters(
         assert resp.json()["error"] == expected_error
 
 
-@pytest.mark.anyio
 async def test_token_endpoint_rejects_wrong_pkce_verifier_and_burns_code() -> None:
     """Wrong PKCE code_verifier fails verification and invalidates the single-use proxy code."""
     proxy = OAuthProxy(_proxy_config(), client=_MockTransport(_upstream_token_handler()), clock=_Clock())
@@ -554,7 +549,6 @@ async def test_token_endpoint_rejects_wrong_pkce_verifier_and_burns_code() -> No
         assert retry_good.json()["error"] == "invalid_grant"
 
 
-@pytest.mark.anyio
 async def test_confidential_dcr_client_secret_verification_and_jwt_signing(monkeypatch: pytest.MonkeyPatch) -> None:
     """Confidential DCR clients verify secrets in constant time and lazy PyJWT signs proxy tokens."""
     clock = _Clock()
@@ -631,7 +625,6 @@ async def test_confidential_dcr_client_secret_verification_and_jwt_signing(monke
     assert "vertebra-core[oauth]" in missing_exc.value.hint
 
 
-@pytest.mark.anyio
 async def test_cimd_client_metadata_fetch_validation_and_caching() -> None:
     """CIMD resolves HTTPS client metadata, caches it, and rejects mismatched client_id documents."""
     cimd_url = "https://client.example/oauth/metadata.json"
@@ -680,7 +673,6 @@ async def test_cimd_client_metadata_fetch_validation_and_caching() -> None:
         await proxy.fetch_cimd("https://unlisted.example/oauth/client.json")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "ssrf_url",
     [
@@ -708,7 +700,6 @@ async def test_cimd_ssrf_guard_blocks_non_https_and_private_targets(ssrf_url: st
     assert transport.requests == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "resolved_ips",
     [
@@ -752,7 +743,6 @@ def test_oauth_proxy_config_enforces_https_and_localhost_opt_in() -> None:
         OAuthProxy(_proxy_config(), client=AsyncHttpClient(follow_redirects=True))
 
 
-@pytest.mark.anyio
 async def test_oidc_proxy_discovers_upstream_endpoints_and_rejects_issuer_mismatch() -> None:
     """OIDCProxy discovers OIDC 1.0 endpoints and strictly enforces exact issuer matching."""
     discovered_auth = "https://auth.idp.example/oauth2/authorize"
@@ -822,7 +812,6 @@ async def test_oidc_proxy_discovers_upstream_endpoints_and_rejects_issuer_mismat
         await bad_proxy.discover()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("ttl_seconds", "token_lifetime", "advance", "expected_calls"),
     [
@@ -893,7 +882,6 @@ async def test_introspection_verifier_sha256_ttl_cache_and_redaction(
     assert introspect_secret not in caplog.text
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("response_payload", "match_msg"),
     [
@@ -949,7 +937,6 @@ async def test_introspection_verifier_rejects_invalid_responses_without_caching(
     assert len(transport.requests) == 2
 
 
-@pytest.mark.anyio
 async def test_pkce_token_provider_exchange_refresh_state_check_and_redaction() -> None:
     """OAuthPKCETokenProvider exchanges codes with S256, checks state, refreshes, and redacts secrets."""
     clock = _Clock()
@@ -1029,7 +1016,6 @@ async def test_pkce_token_provider_exchange_refresh_state_check_and_redaction() 
     assert len(seen_forms) == 2
 
 
-@pytest.mark.anyio
 async def test_sep_835_per_tool_scope_step_up_via_proxy_and_asgi_mcp_app() -> None:
     """Per-tool scope requirements emit HTTP 403 WWW-Authenticate insufficient_scope step-up headers."""
     clock = _Clock()
@@ -1195,7 +1181,6 @@ async def test_sep_835_per_tool_scope_step_up_via_proxy_and_asgi_mcp_app() -> No
         assert ok_del.json()["result"]["content"][0]["text"] == "deleted-ok"
 
 
-@pytest.mark.anyio
 async def test_sep_835_bindings_tool_scopes_without_policy_and_wsgi_handler() -> None:
     """MCPBindingsConfig.tool_scopes emits HTTP 403 WWW-Authenticate across MCPHttpHandler and WsgiMCPApp."""
     core = MCPCore()
@@ -1226,7 +1211,7 @@ async def test_sep_835_bindings_tool_scopes_without_policy_and_wsgi_handler() ->
     assert decode_json(resp_200.body)["result"]["content"][0]["text"] == "purged"
 
     wsgi = WsgiMCPApp(core, bindings=MCPBindingsConfig(tool_scopes={"purge_cache": ("cache:purge",)}))
-    wsgi_403 = await anyio.to_thread.run_sync(wsgi.handle_http, "POST", "/mcp", req_headers, req_body, limited_ctx)
+    wsgi_403 = await run_sync(wsgi.handle_http, "POST", "/mcp", req_headers, req_body, limited_ctx)
     assert wsgi_403.status == 403
     assert wsgi_403.headers["WWW-Authenticate"] == 'Bearer error="insufficient_scope", scope="cache:purge"'
 
@@ -1279,7 +1264,6 @@ def test_oauth_proxy_module_does_not_eagerly_import_jwt() -> None:
     assert "jwt" not in oauth_proxy_mod.__dict__
 
 
-@pytest.mark.anyio
 async def test_pkce_token_provider_drives_oauth_proxy_end_to_end() -> None:
     """OAuthPKCETokenProvider completes interactive PKCE S256 against OAuthProxy via authorize_handler."""
     clock = _Clock()
@@ -1349,7 +1333,6 @@ async def test_pkce_token_provider_drives_oauth_proxy_end_to_end() -> None:
         assert proxy.verify_token(token).sub == "alice"
 
 
-@pytest.mark.anyio
 async def test_introspection_verifier_with_mcp_auth_policy_and_invalidation() -> None:
     """IntrospectionTokenVerifier integrates directly with MCPAuthPolicy and supports explicit invalidation."""
     clock = _Clock()
@@ -1406,7 +1389,6 @@ async def test_introspection_verifier_with_mcp_auth_policy_and_invalidation() ->
     assert isinstance(third, CallerIdentity) and calls["count"] == 2
 
 
-@pytest.mark.anyio
 async def test_proxy_rejects_disabled_dcr_duplicate_params_and_wrong_client_secret() -> None:
     """OAuthProxy rejects disabled DCR, duplicate OAuth parameters, and mismatched confidential credentials."""
     disabled_dcr = OAuthProxy(
@@ -1466,7 +1448,6 @@ async def test_proxy_rejects_disabled_dcr_duplicate_params_and_wrong_client_secr
         assert bad_secret.json()["error"] == "invalid_client"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("address", ["2002:7f00:1::", "2001:0:7f00:1::", "2001:0:808:808::80ff:fffe"])
 async def test_cimd_loopback_opt_in_excludes_tunnels(address: str) -> None:
     transport = _MockTransport(lambda req: _json_reply(200, {}))
@@ -1514,7 +1495,6 @@ def test_proxy_configs_validate_and_forward_cache_url(bad_url: str) -> None:
     assert forwarded.cache_url == "memory://"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("store_kind", ["sync", "async"])
 async def test_shared_store_dcr_authorize_exchange_verify_and_refresh_across_proxies(store_kind: str) -> None:
     """Two OAuthProxy instances sharing SyncCacheStore or AsyncCacheStore complete the full OAuth lifecycle."""
@@ -1630,7 +1610,6 @@ async def test_shared_store_dcr_authorize_exchange_verify_and_refresh_across_pro
         store.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("store_kind", ["sync", "async"])
 async def test_shared_store_concurrent_code_exchange_allows_single_winner(store_kind: str) -> None:
     """Concurrent authorization code exchange across two instances allows one winner and rejects replay."""
@@ -1678,7 +1657,7 @@ async def test_shared_store_concurrent_code_exchange_allows_single_winner(store_
         )
         results.append((resp.status, decode_json(resp.body)))
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(_exchange, proxy_a)
         tg.start_soon(_exchange, proxy_b)
 
@@ -1693,7 +1672,6 @@ async def test_shared_store_concurrent_code_exchange_allows_single_winner(store_
         store.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("store_kind", ["sync", "async"])
 async def test_shared_store_revoke_token_invalidates_access_and_refresh_across_proxies(store_kind: str) -> None:
     """revoke_token deletes opaque access and refresh tokens across all proxy instances."""
@@ -1766,7 +1744,6 @@ async def test_shared_store_revoke_token_invalidates_access_and_refresh_across_p
         store.close()
 
 
-@pytest.mark.anyio
 async def test_cache_url_owned_sync_store_prefixes_ttls_and_idempotent_aclose(tmp_path: Path) -> None:
     """cache_url constructs an owned SyncCacheStore supporting synchronous verify_token, prefixes, TTLs, and aclose."""
     db_path = tmp_path / "oauth_proxy.db"
@@ -1823,7 +1800,6 @@ async def test_cache_url_owned_sync_store_prefixes_ttls_and_idempotent_aclose(tm
         await proxy_b.aclose()
 
 
-@pytest.mark.anyio
 async def test_resolve_relative_key_prefix_avoids_double_prefix_and_oidc_forwards_store() -> None:
     """Shared stores avoid double key prefixing and OIDCProxy forwards cache_store and cache_key_prefix."""
     clock = _Clock()
@@ -1875,7 +1851,6 @@ def _client_secret_hash(secret: str) -> bytes:
     return hashlib.sha256(secret.encode("utf-8")).digest()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("auth_method", ["client_secret_basic", "client_secret_post"])
 @pytest.mark.parametrize("registration_mode", ["preregistered", "dcr"])
 async def test_client_credentials_issues_scoped_access_token_without_refresh_token(
@@ -1957,7 +1932,6 @@ async def test_client_credentials_issues_scoped_access_token_without_refresh_tok
         assert transport.requests == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("allowed_scopes", "default_scopes", "requested_scope", "expected_scopes"),
     [
@@ -2011,7 +1985,6 @@ async def test_client_credentials_scope_fallbacks(
             assert "scope" not in doc
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("case", "expected_status", "expected_error"),
     [
@@ -2104,7 +2077,6 @@ async def test_client_credentials_rejects_invalid_clients_grants_scopes_and_reso
         assert resp.json()["error"] == expected_error
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "payload",
     [
@@ -2140,7 +2112,6 @@ async def test_client_credentials_requires_redirect_uris_for_public_or_interacti
         )
 
 
-@pytest.mark.anyio
 async def test_oauth_proxy_aclose_closes_owned_native_client_only_and_offloads_sync_cache(
     tmp_path: Path,
 ) -> None:
@@ -2178,7 +2149,6 @@ async def test_oauth_proxy_aclose_closes_owned_native_client_only_and_offloads_s
     assert _is_closed(broken_cache_proxy._client) is True
 
 
-@pytest.mark.anyio
 async def test_oauth_proxy_consume_cached_record_clamps_subsecond_claim_ttl(
     tmp_path: Path,
 ) -> None:

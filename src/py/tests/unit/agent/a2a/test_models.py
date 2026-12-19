@@ -166,7 +166,6 @@ def test_agent_card_signature_bytes_are_stable() -> None:
     assert AgentCard(name="default-version").to_dict()["version"] == "1.0"
 
 
-@pytest.mark.anyio
 async def test_a2a_http_handler_agent_card_etag_304_and_rust_discovery() -> None:
     """Verify GET /.well-known/agent-card.json returns ETag, supports 304, and populates discovery cache."""
     card = _sample_card()
@@ -208,7 +207,6 @@ async def test_a2a_http_handler_agent_card_etag_304_and_rust_discovery() -> None
     assert document.etag == etag
 
 
-@pytest.mark.anyio
 async def test_a2a_agent_card_auto_interfaces_and_dynamic_request_url() -> None:
     """Verify AgentCard auto-populates JSONRPC 1.0 interface and resolves URL dynamically from request headers."""
     skill = AgentSkill(
@@ -275,7 +273,6 @@ async def test_a2a_agent_card_auto_interfaces_and_dynamic_request_url() -> None:
     assert decode_json(static_document.body)["supportedInterfaces"][0]["url"] == "https://static.agents.example.com/a2a"
 
 
-@pytest.mark.anyio
 async def test_a2a_skill_card_projects_from_toolspec_exposure() -> None:
     """A2AHttpHandler and AgentPlugin project AgentCard skills strictly from ToolSpec entries with 'a2a' in exposure."""
     registry = ToolRegistry()
@@ -349,7 +346,6 @@ def _signed_card_handler(registry: ToolRegistry | None = None) -> tuple[A2AHttpH
     return A2AHttpHandler(service, registry=registry, bindings=A2ABindingsConfig(card_signer=signer)), signer
 
 
-@pytest.mark.anyio
 async def test_card_is_built_once_per_origin() -> None:
     """Build and sign the public card once for repeated GETs from one origin."""
     handler, signer = _signed_card_handler()
@@ -358,7 +354,6 @@ async def test_card_is_built_once_per_origin() -> None:
     assert signer.calls == 1
 
 
-@pytest.mark.anyio
 async def test_matching_if_none_match_skips_the_build() -> None:
     """Answer a matching conditional GET with 304 from the memo."""
     handler, signer = _signed_card_handler()
@@ -372,7 +367,6 @@ async def test_matching_if_none_match_skips_the_build() -> None:
     assert signer.calls == 1
 
 
-@pytest.mark.anyio
 async def test_registry_change_refreshes_the_card() -> None:
     """Rebuild the card with a new body and ETag after an A2A tool is registered."""
     registry = ToolRegistry()
@@ -390,7 +384,6 @@ async def test_registry_change_refreshes_the_card() -> None:
     assert "late_skill" in [skill["id"] for skill in decode_json(second)["skills"]]
 
 
-@pytest.mark.anyio
 async def test_card_memo_is_bounded_by_origin(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep at most 64 origins, dropping the least recently used one."""
     service = A2AService(A2AConfig(agent_card=_sample_card()))

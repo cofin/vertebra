@@ -101,7 +101,6 @@ def test_spanner_sync_stores_kv_and_event_queue() -> None:
     assert eq_store.consume_sync("orders") == []
 
 
-@pytest.mark.anyio
 async def test_spanner_async_config_and_async_stores() -> None:
     """Verify SpannerAsyncConfig and async KV Store and EventQueue SQLSpec Spanner stores."""
     core_driver = AsyncSpannerDriver(
@@ -285,7 +284,6 @@ class _ReconcileFakeSpannerClient(StoreFakeSpannerClient):
         return super()._try_information_schema(sql, params_json)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
 @pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 async def test_spanner_reconcile_and_downgrade_litestar_events(

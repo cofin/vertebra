@@ -10,7 +10,6 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
-import anyio
 import msgspec
 
 from vertebra._vertebra import Request, Response, WsgiEnviron
@@ -39,8 +38,8 @@ from vertebra.agent.mcp.service import CACHEABLE_METHODS, PERMISSION_DENIED, MCP
 from vertebra.agent.mcp.webmcp import build_webmcp_manifest
 from vertebra.framework.routing.router import Route
 from vertebra.server.discovery import DiscoveryDocument
+from vertebra.utils.concurrency import Portal, PortalProvider, TaskGroup
 from vertebra.utils.module_loader import MissingDependencyError, import_optional
-from vertebra.utils.portal import Portal, PortalProvider
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.validation import FrozenDict, validate_https_url
 
@@ -675,7 +674,7 @@ class AsgiMCPApp:
     ) -> None:
         await send({"type": "http.response.start", "status": status, "headers": raw_headers})
         try:
-            async with anyio.create_task_group() as tg:
+            async with TaskGroup() as tg:
 
                 async def _watch_disconnect() -> None:
                     while True:
@@ -685,7 +684,7 @@ class AsgiMCPApp:
                             _logger.debug("MCP disconnect watcher exiting after receive exception", exc_info=True)
                             return
                         if isinstance(event, Mapping) and event.get("type") == "http.disconnect":
-                            tg.cancel_scope.cancel()
+                            tg.cancel()
                             return
                         if not isinstance(event, Mapping) or event.get("type") == "http.request":
                             return
@@ -696,7 +695,7 @@ class AsgiMCPApp:
                             await send({"type": "http.response.body", "body": chunk, "more_body": True})
                         await send({"type": "http.response.body", "body": b"", "more_body": False})
                     finally:
-                        tg.cancel_scope.cancel()
+                        tg.cancel()
 
                 tg.start_soon(_watch_disconnect)
                 tg.start_soon(_pump_stream)

@@ -466,7 +466,6 @@ def test_db2_sync_connection_context_rollback_reset_and_exceptions() -> None:
     assert any("sync reset failed" in note for note in getattr(exc_info.value, "__notes__", []))
 
 
-@pytest.mark.anyio
 async def test_db2_async_connection_context_rollback_reset_and_exceptions() -> None:
     """Verify async connection context rolls back, resets schema or hook, and preserves primary errors."""
     conn_default = RecordingAsyncConn()
@@ -564,7 +563,6 @@ def test_db2_sync_driver_queries_savepoints_transactions_and_raw_json() -> None:
     assert raw_resp.body == b'{"ok": true}'
 
 
-@pytest.mark.anyio
 async def test_db2_async_driver_queries_savepoints_transactions_and_raw_json() -> None:
     """Verify DB2AsyncDriver execution, transactions, savepoints, data_dictionary, and raw JSON projection."""
     conn = RecordingAsyncConn(rows=[{"id": 1, "name": "bob"}], columns=["id", "name"])
@@ -722,7 +720,6 @@ def test_db2_config_construction_derive_pool_replicas_and_sync_lifecycle() -> No
         assert session.select_one("SELECT 42 AS v") == {"v": 42}
 
 
-@pytest.mark.anyio
 async def test_db2_async_config_lifecycle_and_signature_namespace() -> None:
     """Verify DB2AsyncConfig provide_connection, provide_session, and signature namespace."""
     conn = RecordingAsyncConn(rows=[{"v": 99}], columns=["v"])

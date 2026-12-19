@@ -29,7 +29,7 @@ from vertebra.extensions.broker import (
 )
 from vertebra.extensions.sqlalchemy.async_adapter import AsyncSQLAlchemyDBAPI
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.sync_tools import SyncPool, run_
+from vertebra.utils.concurrency import SyncPool, run_
 from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:

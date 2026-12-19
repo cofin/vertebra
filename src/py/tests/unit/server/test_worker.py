@@ -1685,7 +1685,6 @@ def test_worker_setup_runtime_calls_init_transport_without_sizing_kwargs(monkeyp
 
 
 @pytest.mark.usefixtures("single_shard")
-@pytest.mark.anyio
 async def test_worker_setup_runtime_compiles_flattened_mounts_before_app_middleware_pipeline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

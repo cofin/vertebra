@@ -22,8 +22,6 @@ from vertebra.framework.security import Principal, SecurityContext
 from vertebra.testing._ingress import SOCKET_QUEUE_DEPTH, IngressRealtimeHarness
 from vertebra.testing._websocket import AsyncWebSocketTestSession, build_websocket_scope
 
-pytestmark = pytest.mark.anyio
-
 ORIGIN = "https://app.test"
 NOW = 1_700_000_000.0
 

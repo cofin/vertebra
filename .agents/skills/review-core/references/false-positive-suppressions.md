@@ -92,11 +92,11 @@ Consult this catalog before reporting any review finding. If a candidate finding
 
 ---
 
-### FP-TEST-12: Anyio test markers
+### FP-TEST-12: Native asyncio pytest hooks
 - **Applies to**: TEST-07
 - **Scope**: src/py/tests/conftest.py
-- **Do not flag**: Using `@pytest.mark.anyio` without configuring `pytest-asyncio`.
-- **Why**: Vertebra test suites run on AnyIO for multi-loop test compatibility; see [polyglot test matrix](../../../bundles/knowledge/testing/polyglot-test-matrix.md).
+- **Do not flag**: Unmarked `async def test_*` functions without `pytest-asyncio` or `anyio`.
+- **Why**: Vertebra test suites run async tests and fixtures through the built-in `asyncio.Runner(loop_factory=create_event_loop)` hooks in `src/py/tests/conftest.py`; see [polyglot test matrix](../../../bundles/knowledge/testing/polyglot-test-matrix.md).
 
 ---
 

@@ -30,7 +30,6 @@ def rpc(method: str, params: Mapping[str, object]) -> bytes:
     return encode_json_bytes({"jsonrpc": "2.0", "id": "req", "method": method, "params": dict(params)})
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("binding", ["JSONRPC", "HTTP+JSON"])
 @pytest.mark.parametrize(
     ("operation", "path"),
@@ -72,7 +71,6 @@ async def test_official_http_operations_keep_the_remote_trace(binding: str, oper
         await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_official_http_contract_and_caller_scope() -> None:
     """Round-trip between official JSON-RPC and REST with the same caller scope."""
     service = A2AService(A2AConfig(path="/rpc", agent_card_path="/card", agent_card=AgentCard(name="Example")))
@@ -127,7 +125,6 @@ async def test_official_http_contract_and_caller_scope() -> None:
         await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_v03_path_must_differ_from_the_jsonrpc_path() -> None:
     """Reject bindings that mount the 0.3 route on the A2A 1.0 JSON-RPC path."""
     service = A2AService(A2AConfig(path="/rpc"))
@@ -138,7 +135,6 @@ async def test_v03_path_must_differ_from_the_jsonrpc_path() -> None:
         await service.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("path", "message_id"), [("/a2a", "m1"), ("/rest/message:stream", "m2")])
 async def test_http_sse_wraps_results_and_validates_before_streaming(path: str, message_id: str) -> None:
     """Reject unsupported versions and extensions before opening the appropriate stream."""
@@ -230,7 +226,6 @@ class _NativeTestDispatcher:
         return response_status, decode_json(content)
 
 
-@pytest.mark.anyio
 async def test_native_plugin_dispatches_task_actions_with_trusted_identity() -> None:
     """Resolve both principals at registered native routes and reject an unrelated tenant."""
     mounted = _NativeTestDispatcher()
@@ -253,7 +248,6 @@ async def test_native_plugin_dispatches_task_actions_with_trusted_identity() -> 
         await service.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("verb", "path_template", "reason"),
     [
@@ -280,14 +274,11 @@ async def test_native_plugin_rejects_disabled_capability_rest_routes(
         await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_native_primed_stream_closes_if_client_disconnects_before_first_frame() -> None:
     """Release the subscription even if the HTTP response body is never iterated."""
-    import anyio
-
     from vertebra.agent.a2a import Artifact, Message, TaskStatus
 
-    gate = anyio.Event()
+    gate = asyncio.Event()
 
     async def execute(
         message: Message, context_id: str | None, task_id: str
@@ -318,7 +309,6 @@ async def test_native_primed_stream_closes_if_client_disconnects_before_first_fr
         await service.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("v03_only", [False, True])
 async def test_native_plugin_defaults_to_official_jsonrpc_with_explicit_v03_selection(v03_only: bool) -> None:
     """Expose the advertised JSON-RPC endpoint with either conventional URL spelling."""
@@ -354,7 +344,6 @@ async def test_native_plugin_defaults_to_official_jsonrpc_with_explicit_v03_sele
         await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_rpc_notifications_dispatch_without_a_response_and_content_type_errors_keep_the_id() -> None:
     """Honor the JSON-RPC notification rule and retain IDs on structured errors."""
     service = A2AService()
@@ -388,7 +377,6 @@ def test_discovery_signing_requires_a_configured_public_origin() -> None:
         A2AHttpHandler(A2AService(), bindings=A2ABindingsConfig(card_signer=lambda card: card))
 
 
-@pytest.mark.anyio
 async def test_fixed_origin_card_is_published_on_mount() -> None:
     """A card with a configured base URL is published with the route's body, ETag, and version header."""
     service = A2AService(
@@ -410,7 +398,6 @@ async def test_fixed_origin_card_is_published_on_mount() -> None:
         await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_dynamic_origin_card_is_not_published() -> None:
     """A card whose URLs follow request headers stays on the Python route."""
     service = A2AService(A2AConfig(path="/rpc", agent_card_path="/card", agent_card=AgentCard(name="X")))
@@ -531,7 +518,6 @@ _NOT_FOUND_PATHS = [
 ]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("tenant", ["", "/red"])
 async def test_rest_paths_resolve_to_operations(tenant: str) -> None:
     """Route every HTTP+JSON path, with and without a tenant, and leave other paths unresolved."""
@@ -555,7 +541,6 @@ async def test_rest_paths_resolve_to_operations(tenant: str) -> None:
         await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_native_endpoint_skips_the_public_normalizing_entry(monkeypatch: pytest.MonkeyPatch) -> None:
     """Serve a native request without `handle_request`, reading the header view once."""
     service = A2AService()
@@ -602,7 +587,6 @@ async def test_native_endpoint_skips_the_public_normalizing_entry(monkeypatch: p
         ("GET", "/rest/tasks/{task_segment}", {}, 404, None, None),
     ],
 )
-@pytest.mark.anyio
 async def test_rest_endpoint_reads_router_matched_path_params(
     method: str,
     template: str,
@@ -675,7 +659,6 @@ async def test_rest_endpoint_reads_router_matched_path_params(
         assert authorized_tenants == ([expected_tenant] if expected_tenant is not None else [])
 
 
-@pytest.mark.anyio
 async def test_v03_resubscribe_does_not_mutate_decoded_params(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pass Last-Event-ID to the stream through a copy, leaving the decoded request untouched."""
     from vertebra.agent.a2a import routes as routes_module
@@ -708,7 +691,6 @@ async def test_v03_resubscribe_does_not_mutate_decoded_params(monkeypatch: pytes
         await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_v03_body_is_decoded_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Decode a non-stream 0.3 request body once across the route and the service."""
     from vertebra.agent.a2a import routes as routes_module
@@ -829,7 +811,6 @@ async def _operation(
     return first["result"] if binding == "JSONRPC" else first
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("binding", ["JSONRPC", "HTTP+JSON"])
 async def test_canonical_requests_do_not_touch_protobuf(binding: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """Serve the ten task and push operations on canonical ProtoJSON without the protobuf path."""
@@ -907,7 +888,6 @@ async def test_canonical_requests_do_not_touch_protobuf(binding: str, monkeypatc
         await service.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("variant_field", [{"history_length": 1}, {"historyLength": "1"}])
 async def test_non_canonical_requests_match_canonical_results(variant_field: dict[str, Any]) -> None:
     """Accept snake_case keys, numeric enums, and string numbers with the canonical result."""
@@ -931,7 +911,6 @@ async def test_non_canonical_requests_match_canonical_results(variant_field: dic
         await service.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("body", "content_type", "code"),
     [
@@ -968,7 +947,6 @@ async def test_invalid_requests_keep_their_error_codes_and_data(
         await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_operation_runs_once_when_response_needs_protobuf_encoding() -> None:
     """Encode a nine-digit timestamp through protobuf without running the executor again."""
     calls = 0
@@ -989,7 +967,6 @@ async def test_operation_runs_once_when_response_needs_protobuf_encoding() -> No
         await service.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("binding", ["JSONRPC", "HTTP+JSON"])
 async def test_stream_frames_are_built_from_bytes(binding: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """Frame stream events from encoded bytes, with the text JSON encoder unavailable."""
@@ -1019,7 +996,6 @@ async def test_stream_frames_are_built_from_bytes(binding: str, monkeypatch: pyt
         await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_rpc_stream_frames_carry_the_request_id() -> None:
     """Put the JSON-RPC request id on every stream frame."""
     service = A2AService()
@@ -1035,7 +1011,6 @@ async def test_rpc_stream_frames_carry_the_request_id() -> None:
         await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_list_tasks_query_parameters_decode_directly(monkeypatch: pytest.MonkeyPatch) -> None:
     """Decode ListTasks query parameters into the params struct without protobuf."""
     service = A2AService()
@@ -1060,7 +1035,6 @@ async def test_list_tasks_query_parameters_decode_directly(monkeypatch: pytest.M
         await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_dynamic_origin_cards_differ_per_host() -> None:
     """Give each request origin interface URLs for its own host."""
     service = A2AService(A2AConfig(agent_card=AgentCard(name="Dynamic")))
@@ -1080,7 +1054,6 @@ async def test_dynamic_origin_cards_differ_per_host() -> None:
         await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_native_app_shutdown_closes_the_a2a_service() -> None:
     """Deliver queued webhooks, close the owned client, and release replay buffers on app shutdown."""
     from tests.unit._wire import WireResponse, WireServer
@@ -1103,7 +1076,6 @@ async def test_native_app_shutdown_closes_the_a2a_service() -> None:
     assert service.stream_broker.replay_after_checked(task.task_id, "evt-1") is None
 
 
-@pytest.mark.anyio
 async def test_native_mount_registers_one_shutdown_hook(monkeypatch: pytest.MonkeyPatch) -> None:
     """Reject a second mount on one app and still close the A2A service once on shutdown."""
 
@@ -1147,7 +1119,6 @@ def test_litestar_mount_dispatches_with_normalized_headers(monkeypatch: pytest.M
         assert response.json()["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("body", [b"{not json", b"", b"[1,"], ids=["garbled", "empty", "truncated"])
 async def test_malformed_rpc_body_returns_a_parse_error_response(body: bytes) -> None:
     """Answer a JSON-RPC body that is not JSON with a -32700 error and a null id."""
@@ -1178,7 +1149,6 @@ def _grpc_plugin(**bindings: Any) -> Any:
     )
 
 
-@pytest.mark.anyio
 async def test_grpc_ingress_mounts_service_routes() -> None:
     """``grpc_ingress`` mounts all eleven A2A gRPC methods as native ``POST`` routes."""
     plugin = _grpc_plugin(grpc_ingress=True)
@@ -1193,7 +1163,6 @@ async def test_grpc_ingress_mounts_service_routes() -> None:
         await app.shutdown()
 
 
-@pytest.mark.anyio
 async def test_grpc_ingress_off_registers_no_grpc_routes() -> None:
     """Without ``grpc_ingress`` no gRPC route exists and the route module is never imported."""
     import subprocess
@@ -1220,7 +1189,6 @@ async def test_grpc_ingress_off_registers_no_grpc_routes() -> None:
     assert result.stdout.strip().splitlines()[-1] == "False"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("bindings", "expected"),
     [
@@ -1257,7 +1225,6 @@ def test_litestar_mount_rejects_grpc_ingress() -> None:
         pass
 
 
-@pytest.mark.anyio
 async def test_grpc_require_auth_needs_identity_source() -> None:
     """``grpc_require_auth`` without an identity source fails at mount."""
     plugin = _grpc_plugin(grpc_ingress=True, grpc_require_auth=True)
@@ -1269,7 +1236,6 @@ async def test_grpc_require_auth_needs_identity_source() -> None:
         await app.shutdown()
 
 
-@pytest.mark.anyio
 async def test_v1_streams_attach_to_the_hub_with_snapshot_prelude_and_rpc_envelope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1325,7 +1291,6 @@ async def test_v1_streams_attach_to_the_hub_with_snapshot_prelude_and_rpc_envelo
         await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_v1_hub_streams_never_leak_topics_on_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     """A subscribe to a finished task opens no hub stream, and a failure after opening one closes it."""
     from vertebra._vertebra import _sse_capture, _sse_captured, init_transport
@@ -1363,7 +1328,6 @@ async def test_v1_hub_streams_never_leak_topics_on_errors(monkeypatch: pytest.Mo
         await service.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("grpc_ingress", [False, True], ids=["http-only", "with-grpc"])
 async def test_a2a_native_mount_via_vertebra_plugins_publishes_card_and_registers_single_shutdown(
     monkeypatch: pytest.MonkeyPatch,
@@ -1417,7 +1381,6 @@ async def test_a2a_native_mount_via_vertebra_plugins_publishes_card_and_register
     assert closes == [None]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("enable_rest", [True, False])
 async def test_a2a_enable_rest_toggle_controls_routes_and_card_interfaces(enable_rest: bool) -> None:
     """enable_rest=False omits HTTP+JSON routes and interfaces even when http_json_path is set."""

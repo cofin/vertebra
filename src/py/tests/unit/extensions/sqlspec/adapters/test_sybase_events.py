@@ -99,7 +99,6 @@ class _FakeAsyncIndexDriver:
         self.scripts.append(sql)
 
 
-@pytest.mark.anyio
 async def test_sybase_event_queue_store_ddl_drops_schema_target_and_companion_indexes() -> None:
     """Verify SybaseEventQueueStore emits ASE DDL, guarded drops, SchemaTarget, and companion indexes."""
     cfg = SybaseSyncConfig(
@@ -205,7 +204,6 @@ def test_sybase_event_queue_store_index_name_avoids_sanitization_collisions() ->
     assert store_a._index_name() != store_b._index_name()
 
 
-@pytest.mark.anyio
 async def test_sybase_litestar_store_ddl_companion_index_crud_and_missing_table() -> None:
     """Verify SybaseLitestarStore DDL, companion index metadata, CRUD SQL, and missing-table handling."""
     sync_conn = _ScriptAwareSyncConn(

@@ -1,5 +1,6 @@
 """Protocol-neutral Agent Client Protocol (ACP) server service wired to AgentRuntime."""
 
+import asyncio
 import contextlib
 import ipaddress
 import logging
@@ -10,8 +11,6 @@ from typing import Any, Literal, Protocol, cast, runtime_checkable
 from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
-import anyio
-import anyio.to_thread
 import msgspec
 
 from vertebra.agent.acp.connection import ACPConnection, ACPProtocolError, ACPTransport
@@ -63,6 +62,7 @@ from vertebra.agent.planning import PlanNodeStatus, PlanTree
 from vertebra.agent.runtime import AgentRuntime, AgentStreamFrame, TurnRequest, TurnResponse
 from vertebra.agent.sessions import AgentSessionStore, MemorySessionStore
 from vertebra.agent.telemetry import AgentTelemetryRecorder
+from vertebra.utils.concurrency import BrokenResourceError, ClosedResourceError, run_sync
 from vertebra.utils.http_client import AsyncHttpClient
 from vertebra.utils.serializers import to_json_builtins
 
@@ -125,7 +125,7 @@ class ACPService:
         self.auth_handler = auth_handler
         self._active_sessions: dict[str, _SessionState] = {}
         self._connection_states: WeakKeyDictionary[ACPConnection, _ConnectionState] = WeakKeyDictionary()
-        self._lock = anyio.Lock()
+        self._lock = asyncio.Lock()
 
     def build_connection(
         self,
@@ -1137,7 +1137,7 @@ class ACPService:
                             timeout_s=10.0,
                             scope_key=session_id,
                         )
-                    except (ACPProtocolError, OSError, anyio.BrokenResourceError, anyio.ClosedResourceError):
+                    except (ACPProtocolError, OSError, BrokenResourceError, ClosedResourceError):
                         logger.debug(
                             "Failed to release ACP client terminal %s for session %s",
                             terminal_id,
@@ -1545,7 +1545,7 @@ async def _validate_mcp_server_url(
                 raise ACPProtocolError(-32602, f"MCP server IP {host!r} is blocked by private-address policy")
             return
         try:
-            addr_infos = await anyio.to_thread.run_sync(socket.getaddrinfo, host, port)
+            addr_infos = await run_sync(socket.getaddrinfo, host, port)
         except OSError as exc:
             raise ACPProtocolError(-32602, f"MCP server host {host!r} could not be resolved") from exc
         if not addr_infos:

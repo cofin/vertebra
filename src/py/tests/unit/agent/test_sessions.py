@@ -1,5 +1,6 @@
 """Unit tests for AgentSessionStore backends, key encoding, buffered sessions, and lock management."""
 
+import asyncio
 import sqlite3
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
@@ -7,7 +8,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
-import anyio
 import pytest
 from sqlalchemy import text as sa_text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -33,10 +33,10 @@ from vertebra.framework.security import KVSessionStore as SecurityKVSessionStore
 from vertebra.framework.stores import KeyValueStore
 from vertebra.storage import AsyncObjectStore, MemoryConfig
 from vertebra.typing import UnsupportedBackendError
+from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.serializers import encode_json_bytes
 
 
-@pytest.mark.anyio
 async def test_all_five_session_stores() -> None:
     """Verify all 5 AgentSessionStore backends round-trip messages and isolate owners."""
     msgs = [
@@ -186,7 +186,6 @@ def test_sqlspec_session_store_rejects_invalid_table_name(bad_table: str) -> Non
         SQLSpecSessionStore(cast("Any", _DummyAsyncDriver()), table_name=bad_table)
 
 
-@pytest.mark.anyio
 async def test_sqlspec_session_store_lock_manager_serializes_and_evicts() -> None:
     """Verify _LockManager serializes concurrent tasks on the same session and evicts idle locks."""
     store = SQLSpecSessionStore(cast("Any", _DummyAsyncDriver()), table_name="valid_sessions")
@@ -199,13 +198,13 @@ async def test_sqlspec_session_store_lock_manager_serializes_and_evicts() -> Non
         async with store.lock("owner-1", "sess-1"):
             active += 1
             max_active = max(max_active, active)
-            await anyio.sleep(0.005)
+            await asyncio.sleep(0.005)
             active -= 1
             completed += 1
         async with store.lock("owner-2", f"sess-{idx}"):
-            await anyio.sleep(0)
+            await asyncio.sleep(0)
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         for i in range(6):
             tg.start_soon(worker, i)
 
@@ -230,7 +229,6 @@ def test_sqlspec_session_store_requires_driver_and_rejects_adk_store() -> None:
         cast("Any", SQLSpecSessionStore)(_DummyAsyncDriver(), adk_store=object())
 
 
-@pytest.mark.anyio
 async def test_object_store_session_store_missing_returns_none_and_errors_propagate() -> None:
     """ObjectStoreSessionStore maps FileNotFoundError to None and propagates other backend errors."""
 
@@ -380,7 +378,6 @@ def test_scoped_protocol_and_prefix_exports() -> None:
     assert isinstance(buffered, ScopedSessionStore)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "kv", "sqlspec", "alchemy", "object"])
 async def test_scoped_state_prefixes_and_temp_exclusion(backend_kind: str, tmp_path: Path) -> None:
     """Scoped prefixes isolate app, user, and session scopes while never persisting temp keys."""
@@ -415,7 +412,6 @@ async def test_scoped_state_prefixes_and_temp_exclusion(backend_kind: str, tmp_p
         assert await store.load_state("alice", "s1") == {"app:model": "gemini-4", "user:theme": "dark"}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "kv", "sqlspec", "alchemy", "object"])
 async def test_reserved_scope_identities_do_not_collide_with_ordinary_sessions(
     backend_kind: str,
@@ -444,7 +440,6 @@ async def test_reserved_scope_identities_do_not_collide_with_ordinary_sessions(
         assert await store.load_state("alice", "s1") == {"app:global": "intact", "user:flag": "yes"}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_owner", ["", "__scope__:app", "__scope__:user:alice"])
 async def test_sql_stores_reject_reserved_owners_before_writing(bad_owner: str) -> None:
     """SQLSpecSessionStore and AlchemySessionStore reject empty and __scope__: owners."""
@@ -501,7 +496,6 @@ async def test_sql_stores_reject_reserved_owners_before_writing(bad_owner: str) 
     assert calls == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "kv", "sqlspec", "alchemy", "object"])
 async def test_optimistic_revision_check_and_conflict(backend_kind: str, tmp_path: Path) -> None:
     """Revision increments monotonically, matching expected_revision writes, and stale writes conflict."""
@@ -535,7 +529,6 @@ async def test_optimistic_revision_check_and_conflict(backend_kind: str, tmp_pat
         assert [m.content for m in preserved] == ["turn-1", "turn-2"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["sqlspec", "alchemy", "object"])
 async def test_shared_store_barrier_race_yields_one_winner_and_one_conflict(
     backend_kind: str,
@@ -585,7 +578,7 @@ async def test_shared_store_barrier_race_yields_one_winner_and_one_conflict(
             return None
 
     try:
-        ready = anyio.Event()
+        ready = asyncio.Event()
         waiting = 0
         outcomes_create: list[str] = []
 
@@ -602,14 +595,14 @@ async def test_shared_store_barrier_race_yields_one_winner_and_one_conflict(
             else:
                 outcomes_create.append("ok")
 
-        async with anyio.create_task_group() as tg:
+        async with TaskGroup() as tg:
             tg.start_soon(race_create, store_a, "from-a")
             tg.start_soon(race_create, store_b, "from-b")
 
         assert sorted(outcomes_create) == ["conflict", "ok"]
         assert await store_a.get_revision("alice", "raced") == 1
 
-        ready_update = anyio.Event()
+        ready_update = asyncio.Event()
         waiting_update = 0
         outcomes_update: list[str] = []
 
@@ -626,7 +619,7 @@ async def test_shared_store_barrier_race_yields_one_winner_and_one_conflict(
             else:
                 outcomes_update.append("ok")
 
-        async with anyio.create_task_group() as tg:
+        async with TaskGroup() as tg:
             tg.start_soon(race_update, store_a, "update-a")
             tg.start_soon(race_update, store_b, "update-b")
 
@@ -658,7 +651,6 @@ def test_distributed_mode_rejects_backends_without_atomic_comparison() -> None:
         ObjectStoreSessionStore(cast("Any", _NoEtagObjectStore()), distributed=True)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "kv", "sqlspec", "alchemy", "object"])
 async def test_session_rewind_and_bounds_validation(backend_kind: str, tmp_path: Path) -> None:
     """rewind truncates history, preserves state, increments revision, and validates bounds."""
@@ -695,7 +687,6 @@ async def test_session_rewind_and_bounds_validation(backend_kind: str, tmp_path:
         assert await store.load_state("alice", "s1") == {"step": "kept"}
 
 
-@pytest.mark.anyio
 async def test_stale_buffered_flush_cannot_resurrect_rewound_history() -> None:
     """An external rewind bumps revision so a stale buffered flush fails and preserves rewound state."""
     backing = MemorySessionStore()
@@ -725,7 +716,6 @@ async def test_stale_buffered_flush_cannot_resurrect_rewound_history() -> None:
     assert [m.content for m in after] == ["m0"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("bad_value", [0, -1, True, False])
 async def test_buffered_session_store_rejects_invalid_numeric_config(bad_value: Any) -> None:
     """BufferedSessionStore validates max_attempts and flush_threshold with require_positive_int."""
@@ -736,7 +726,6 @@ async def test_buffered_session_store_rejects_invalid_numeric_config(bad_value: 
         BufferedSessionStore(backing, flush_threshold=bad_value)
 
 
-@pytest.mark.anyio
 async def test_buffered_session_store_batching_read_your_writes_and_flush() -> None:
     """BufferedSessionStore batches writes, serves read-your-writes, and flushes on flush() and aclose()."""
 
@@ -818,7 +807,6 @@ async def test_buffered_session_store_batching_read_your_writes_and_flush() -> N
     assert legacy.save_calls == 2
 
 
-@pytest.mark.anyio
 async def test_buffered_session_store_max_attempts_and_conflict_handling() -> None:
     """Default max_attempts=1 retains dirty buffers on error, max_attempts=2 retries, conflicts never retry."""
     flaky_once = _LegacyFourMethodStore(fail_times=1)
@@ -879,7 +867,6 @@ async def test_buffered_session_store_max_attempts_and_conflict_handling() -> No
     assert [m.content for m in still_buffered] == ["stale"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["kv", "sqlspec", "alchemy", "object"])
 async def test_legacy_json_array_payload_decodes_as_revision_one(backend_kind: str, tmp_path: Path) -> None:
     """Legacy JSON message arrays stored by prior versions decode as revision 1 across shared backends."""
@@ -935,11 +922,10 @@ async def test_legacy_json_array_payload_decodes_as_revision_one(backend_kind: s
         assert [m.content for m in upgraded] == ["legacy-hello", "upgraded"]
 
 
-@pytest.mark.anyio
 async def test_buffered_session_store_concurrent_flush_and_save_generation() -> None:
     """Concurrent flushes serialize per session and concurrent save() bumps generation so append flush does not slice."""
-    append_started = anyio.Event()
-    allow_append_finish = anyio.Event()
+    append_started = asyncio.Event()
+    allow_append_finish = asyncio.Event()
 
     class _SlowSaveStore(MemorySessionStore):
         def __init__(self) -> None:
@@ -974,7 +960,7 @@ async def test_buffered_session_store_concurrent_flush_and_save_generation() -> 
         await buffered.append_events("alice", "s1", [AgentMessage(role="assistant", content="after-rewrite")])
         allow_append_finish.set()
 
-    async with anyio.create_task_group() as tg:
+    async with TaskGroup() as tg:
         tg.start_soon(_run_flush)
         tg.start_soon(_run_flush)
         tg.start_soon(_concurrent_save_then_release)

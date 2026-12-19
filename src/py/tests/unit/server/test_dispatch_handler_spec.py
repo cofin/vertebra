@@ -1297,7 +1297,6 @@ def test_compiled_response_cache_hits_and_ttl_via_sync_test_client(
         assert expires_at is not None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("cache_setting", "use_custom_builder"),
@@ -1441,7 +1440,6 @@ class FileResponse:
         self.status_code = status_code
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "case",
     [
@@ -1598,7 +1596,6 @@ def test_compiled_response_cache_corrupt_bytes_fail_open_sync(corrupt_payload: b
     assert calls == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "corrupt_payload",
     [b"\xc1\xff\xfe", encode_msgpack_bytes([999]), encode_msgpack_bytes([50, [], b"bad-status"])],

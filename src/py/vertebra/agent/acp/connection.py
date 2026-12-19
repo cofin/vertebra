@@ -1,5 +1,6 @@
 """Bidirectional JSON-RPC 2.0 connection and transport protocol for Agent Client Protocol (ACP)."""
 
+import asyncio
 import contextlib
 import contextvars
 import logging
@@ -7,15 +8,24 @@ import math
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, Protocol, runtime_checkable
 
-import anyio
-import anyio.abc
-import anyio.streams.memory
 import msgspec
 
 from vertebra._vertebra import classify_jsonrpc_frame
 from vertebra.agent.acp.models import ACP_REQUEST_CANCELLED
 from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
+from vertebra.utils.concurrency import (
+    BrokenResourceError,
+    CancelScope,
+    ClosedResourceError,
+    EndOfStream,
+    MemoryReceiveStream,
+    MemorySendStream,
+    TaskGroup,
+    create_memory_channel,
+    fail_after,
+    shield_cleanup,
+)
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = (
@@ -40,7 +50,7 @@ logger = logging.getLogger(__name__)
 type RequestHandler = Callable[[str, dict[str, Any]], Awaitable[Any]]
 type NotificationHandler = Callable[[str, dict[str, Any]], Awaitable[None]]
 type DisconnectHandler = Callable[[], Awaitable[None] | None]
-type _NotificationItem = tuple[str, dict[str, Any]] | anyio.Event
+type _NotificationItem = tuple[str, dict[str, Any]] | asyncio.Event
 
 _ACTIVE_NOTIFICATION_CONN: "contextvars.ContextVar[ACPConnection | None]" = contextvars.ContextVar(
     "_active_acp_notification_conn",
@@ -83,12 +93,12 @@ class ACPTransport(Protocol):
 
 
 class InMemoryACPTransport:
-    """In-memory bidirectional ``ACPTransport`` backed by anyio memory object streams."""
+    """In-memory bidirectional ``ACPTransport`` backed by in-memory object channels."""
 
     def __init__(
         self,
-        send_stream: anyio.streams.memory.MemoryObjectSendStream[bytes],
-        receive_stream: anyio.streams.memory.MemoryObjectReceiveStream[bytes],
+        send_stream: MemorySendStream[bytes],
+        receive_stream: MemoryReceiveStream[bytes],
     ) -> None:
         self._send_stream = send_stream
         self._receive_stream = receive_stream
@@ -109,12 +119,12 @@ class InMemoryACPTransport:
             async with self._receive_stream:
                 async for item in self._receive_stream:
                     yield item
-        except (anyio.ClosedResourceError, anyio.EndOfStream):
+        except (ClosedResourceError, EndOfStream):
             return
 
     async def close_send(self) -> None:
         """Half-close only the outbound stream so pending inbound frames can drain."""
-        with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+        with contextlib.suppress(ClosedResourceError, BrokenResourceError):
             await self._send_stream.aclose()
 
     async def aclose(self) -> None:
@@ -122,16 +132,20 @@ class InMemoryACPTransport:
         if self._closed:
             return
         self._closed = True
-        with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+        with contextlib.suppress(ClosedResourceError, BrokenResourceError):
             await self._send_stream.aclose()
-        with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+        with contextlib.suppress(ClosedResourceError, BrokenResourceError):
             await self._receive_stream.aclose()
 
 
 def create_memory_acp_pair(max_buffer_size: int = 256) -> tuple[InMemoryACPTransport, InMemoryACPTransport]:
     """Create a connected pair of ``InMemoryACPTransport`` endpoints for testing or in-process wiring."""
-    a_to_b_send, a_to_b_recv = anyio.create_memory_object_stream[bytes](max_buffer_size)
-    b_to_a_send, b_to_a_recv = anyio.create_memory_object_stream[bytes](max_buffer_size)
+    a_to_b_send: MemorySendStream[bytes]
+    a_to_b_recv: MemoryReceiveStream[bytes]
+    b_to_a_send: MemorySendStream[bytes]
+    b_to_a_recv: MemoryReceiveStream[bytes]
+    a_to_b_send, a_to_b_recv = create_memory_channel(max_buffer_size)
+    b_to_a_send, b_to_a_recv = create_memory_channel(max_buffer_size)
     return (
         InMemoryACPTransport(a_to_b_send, b_to_a_recv),
         InMemoryACPTransport(b_to_a_send, a_to_b_recv),
@@ -160,12 +174,12 @@ class ACPConnection:
             default_request_timeout_s,
             "default_request_timeout_s",
         )
-        self._write_lock = anyio.Lock()
+        self._write_lock = asyncio.Lock()
         self._next_id = 0
         self._pending_outbound: dict[tuple[type[str] | type[int], str | int], _PendingOutbound] = {}
-        self._active_inbound: dict[tuple[type[str] | type[int], str | int], anyio.CancelScope] = {}
-        self._notif_send: anyio.streams.memory.MemoryObjectSendStream[_NotificationItem] | None = None
-        self._pending_barriers: set[anyio.Event] = set()
+        self._active_inbound: dict[tuple[type[str] | type[int], str | int], CancelScope] = {}
+        self._notif_send: MemorySendStream[_NotificationItem] | None = None
+        self._pending_barriers: set[asyncio.Event] = set()
         self._closed_inbound = False
         self._closed = False
 
@@ -210,7 +224,7 @@ class ACPConnection:
 
         try:
             await self._send_json(envelope)
-            with anyio.fail_after(effective_timeout):
+            async with fail_after(effective_timeout):
                 await waiter.event.wait()
                 if waiter.flush_event is not None and _ACTIVE_NOTIFICATION_CONN.get() is not self:
                     await waiter.flush_event.wait()
@@ -267,10 +281,12 @@ class ACPConnection:
 
     async def run(self, *, on_disconnect: DisconnectHandler | None = None) -> None:
         """Read incoming frames until transport EOF and dispatch requests, notifications, and responses."""
-        notif_send, notif_recv = anyio.create_memory_object_stream[_NotificationItem](math.inf)
+        notif_send: MemorySendStream[_NotificationItem]
+        notif_recv: MemoryReceiveStream[_NotificationItem]
+        notif_send, notif_recv = create_memory_channel(math.inf)
         self._notif_send = notif_send
         try:
-            async with anyio.create_task_group() as tg:
+            async with TaskGroup() as tg:
                 tg.start_soon(self._notification_worker, notif_recv)
                 try:
                     async for raw_frame in self._transport.receive():
@@ -281,22 +297,24 @@ class ACPConnection:
                 finally:
                     self._closed_inbound = True
                     self.cancel_all_outbound(reason="ACP transport closed")
-                    with anyio.CancelScope(shield=True):
+
+                    async def _on_disconnect_cleanup() -> None:
                         if on_disconnect is not None:
                             try:
                                 await maybe_await(on_disconnect())
                             except Exception:
                                 logger.debug("ACP on_disconnect callback raised during shutdown", exc_info=True)
-                        with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+                        with contextlib.suppress(ClosedResourceError, BrokenResourceError):
                             await notif_send.aclose()
+
+                    await shield_cleanup(_on_disconnect_cleanup())
         finally:
             self._notif_send = None
             self._closed = True
             self._closed_inbound = True
             self.cancel_all_outbound(reason="ACP transport closed")
             self._release_pending_barriers()
-            with anyio.CancelScope(shield=True):
-                await self._transport.aclose()
+            await shield_cleanup(self._transport.aclose())
 
     async def aclose(self) -> None:
         """Close the connection, cancel active inbound scopes, and fail pending outbound calls."""
@@ -309,11 +327,11 @@ class ACPConnection:
         self._release_pending_barriers()
         notif_send = self._notif_send
         if notif_send is not None:
-            with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+            with contextlib.suppress(ClosedResourceError, BrokenResourceError):
                 await notif_send.aclose()
         await self._transport.aclose()
 
-    async def _handle_frame(self, frame: bytes, tg: anyio.abc.TaskGroup) -> None:
+    async def _handle_frame(self, frame: bytes, tg: TaskGroup) -> None:
         if len(frame) > self._max_message_bytes:
             await self._send_error(None, -32600, f"Message exceeded max size of {self._max_message_bytes} bytes")
             return
@@ -364,7 +382,7 @@ class ACPConnection:
                 if self._notif_send is not None:
                     try:
                         self._notif_send.send_nowait((method, params))
-                    except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+                    except (ClosedResourceError, BrokenResourceError):
                         logger.debug("Dropped ACP notification %s on closed queue", method)
                 else:
                     await self._dispatch_notification(method, params)
@@ -388,13 +406,13 @@ class ACPConnection:
 
     async def _notification_worker(
         self,
-        recv: anyio.streams.memory.MemoryObjectReceiveStream[_NotificationItem],
+        recv: MemoryReceiveStream[_NotificationItem],
     ) -> None:
         token = _ACTIVE_NOTIFICATION_CONN.set(self)
         try:
             async with recv:
                 async for item in recv:
-                    if isinstance(item, anyio.Event):
+                    if isinstance(item, asyncio.Event):
                         self._pending_barriers.discard(item)
                         item.set()
                     else:
@@ -429,7 +447,7 @@ class ACPConnection:
             return
 
         result: Any = None
-        with anyio.CancelScope() as scope:
+        async with CancelScope() as scope:
             self._active_inbound[req_key] = scope
             try:
                 result = await self._on_request(method, params)
@@ -472,11 +490,11 @@ class ACPConnection:
         else:
             waiter.result = decoded.get("result")
         if self._on_notification is not None and self._notif_send is not None:
-            barrier = anyio.Event()
+            barrier = asyncio.Event()
             self._pending_barriers.add(barrier)
             try:
                 self._notif_send.send_nowait(barrier)
-            except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+            except (ClosedResourceError, BrokenResourceError):
                 self._pending_barriers.discard(barrier)
                 barrier.set()
             waiter.flush_event = barrier
@@ -487,7 +505,7 @@ class ACPConnection:
             return
         try:
             await self._send_json(payload)
-        except (anyio.BrokenResourceError, anyio.ClosedResourceError, OSError):
+        except (BrokenResourceError, ClosedResourceError, OSError):
             if not self._closed_inbound:
                 raise
             logger.debug("Skipping ACP reply on closed transport", exc_info=True)
@@ -497,7 +515,7 @@ class ACPConnection:
             return
         try:
             await self._send_error(req_id, code, message, data=data)
-        except (anyio.BrokenResourceError, anyio.ClosedResourceError, OSError):
+        except (BrokenResourceError, ClosedResourceError, OSError):
             if not self._closed_inbound:
                 raise
             logger.debug("Skipping ACP error reply on closed transport", exc_info=True)
@@ -520,8 +538,8 @@ class _PendingOutbound:
     __slots__ = ("error", "event", "flush_event", "result", "scope_key")
 
     def __init__(self, *, scope_key: str | None = None) -> None:
-        self.event = anyio.Event()
-        self.flush_event: anyio.Event | None = None
+        self.event = asyncio.Event()
+        self.flush_event: asyncio.Event | None = None
         self.result: Any = None
         self.error: ACPProtocolError | None = None
         self.scope_key = scope_key

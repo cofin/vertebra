@@ -68,7 +68,6 @@ from vertebra.typing import (
 )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("adapter", ["oracle", "postgres"])
 async def test_catalog_index_columns_decode_text_and_buffers(adapter: str) -> None:
     """Drivers may supply JSON-encoded columns, native arrays, or an unparsed catalog value."""
@@ -136,7 +135,6 @@ def test_core_adapter_data_dictionaries_bases_and_dialect_config(
         assert len(sync_dd.list_available_features()) > 0
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("schema", "expected_table", "expected_schema_bind"),
     [
@@ -220,7 +218,6 @@ async def test_oracle_get_json_duality_views_sync_and_async(
     assert await async_dd.get_json_duality_views(ora942_async, schema=schema) == []
 
 
-@pytest.mark.anyio
 async def test_postgres_and_oracle_data_dictionary_version_cache_and_bindings() -> None:
     """Postgres and Oracle data dictionaries cache driver versions cleanly across `__slots__`."""
     from vertebra.extensions.sqlspec.adapters.oracle.data_dictionary import (
@@ -381,7 +378,6 @@ async def test_postgres_and_oracle_data_dictionary_version_cache_and_bindings() 
     assert ora_async_drv.version_calls == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("adapter_name", "sync_name", "async_name", "version_row", "type_category", "expected_type", "expected_domain"),
     [
@@ -504,7 +500,6 @@ async def test_extended_data_dictionary_capabilities_and_optimal_types(
     assert await async_dd.get_optimal_type(async_drv, type_category) == expected_type
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("dialect", "expected_profile_dialect", "expected_schema", "expected_json_type", "supports_graphs"),
     [

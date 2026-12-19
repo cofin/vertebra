@@ -7,8 +7,6 @@ import threading
 from collections.abc import AsyncGenerator, Callable, Generator, MutableMapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, cast, get_args, get_origin
 
-import anyio.to_thread
-
 from vertebra._vertebra import Request, Response
 from vertebra.extensions.alchemy.config import (
     AlchemyConfig,
@@ -19,6 +17,7 @@ from vertebra.extensions.alchemy.exceptions import create_repository_exception_h
 from vertebra.framework.di import Dependency, Provider
 from vertebra.framework.plugins import CLIPlugin, FieldDefinition, InitPlugin, OpenAPISchemaPlugin
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import import_string
 from vertebra.utils.serializers import resolve_uuid_utils_type
 
@@ -235,7 +234,7 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
                         session,
                         should_commit=False,
                         logger=logger,
-                        run_sync=anyio.to_thread.run_sync,
+                        run_sync=run_sync,
                         close=True,
                     )
 

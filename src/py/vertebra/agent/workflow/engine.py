@@ -1,13 +1,12 @@
 """Event-driven graph WorkflowEngine with owner-scoped durable persistence and HITL resume."""
 
+import asyncio
 import math
 import threading
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import nullcontext
 from typing import Any, cast
 
-import anyio
 import msgspec
 
 from vertebra.agent.core.awaitables import maybe_await
@@ -35,6 +34,7 @@ from vertebra.agent.workflow.nodes import ClassifierNode, FunctionNode, JoinNode
 from vertebra.agent.workflow.scheduler import drive
 from vertebra.agent.workflow_store import MemoryWorkflowCheckpointStore, StoredCheckpoint, WorkflowCheckpointStore
 from vertebra.framework.realtime.live import LiveStateRoom
+from vertebra.utils.concurrency import TaskGroup, fail_after, shield_cleanup
 from vertebra.utils.serializers import decode_json, encode_json_bytes, to_json_builtins
 
 __all__ = ("WorkflowEngine",)
@@ -559,46 +559,40 @@ class WorkflowEngine(plan_module.WorkflowEngine):
                         notified_interrupts.add(intr_id)
                         await maybe_await(on_progress(intr.node_name, updated_ctx))
 
-        cancelled_exc = anyio.get_cancelled_exc_class()
-        timeout_cm = (
-            anyio.fail_after(self.run_timeout_seconds) if self.run_timeout_seconds is not None else nullcontext()
-        )
         try:
-            with timeout_cm:
+            async with fail_after(self.run_timeout_seconds):
                 token = ctx.agent_context.cancellation_token if ctx.agent_context is not None else None
                 if token is None:
                     await drive(self, workflow, ctx, commit=_commit_tick)
                 else:
                     token.raise_if_cancelled()
-                    async with anyio.create_task_group() as drive_tg:
+                    async with TaskGroup() as drive_tg:
 
                         async def _watch_token() -> None:
                             await token.wait_cancelled()
-                            drive_tg.cancel_scope.cancel()
+                            drive_tg.cancel()
 
                         drive_tg.start_soon(_watch_token)
                         try:
                             await drive(self, workflow, ctx, commit=_commit_tick)
                         finally:
-                            drive_tg.cancel_scope.cancel()
+                            drive_tg.cancel()
                     token.raise_if_cancelled()
         except TimeoutError:
-            with anyio.CancelScope(shield=True):
-                ctx.status = "failed"
-                ctx.ready = ()
-                ctx.node_errors["__workflow__"] = (
-                    f"Workflow run timed out after {self.run_timeout_seconds}s"
-                    if self.run_timeout_seconds is not None
-                    else "Workflow run timed out"
-                )
-                await _commit_tick(ctx, ())
+            ctx.status = "failed"
+            ctx.ready = ()
+            ctx.node_errors["__workflow__"] = (
+                f"Workflow run timed out after {self.run_timeout_seconds}s"
+                if self.run_timeout_seconds is not None
+                else "Workflow run timed out"
+            )
+            await shield_cleanup(_commit_tick(ctx, ()))
             raise
-        except cancelled_exc:
-            with anyio.CancelScope(shield=True):
-                ctx.status = "cancelled"
-                ctx.pending_interrupts.clear()
-                ctx.ready = ()
-                await _commit_tick(ctx, ())
+        except asyncio.CancelledError:
+            ctx.status = "cancelled"
+            ctx.pending_interrupts.clear()
+            ctx.ready = ()
+            await shield_cleanup(_commit_tick(ctx, ()))
             raise
 
         if ctx.status == "failed" and raise_on_error:

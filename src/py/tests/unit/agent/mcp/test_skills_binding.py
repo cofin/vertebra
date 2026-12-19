@@ -1,11 +1,11 @@
 """Pinned MCP Skills beta projections and resource integrity."""
 
+import asyncio
 import base64
 import hashlib
 from pathlib import Path
 from typing import Any, cast
 
-import anyio
 import pytest
 
 from tests.unit.agent._sse import python_stream
@@ -29,7 +29,6 @@ def _manifest_entry(uri: str, content: bytes) -> dict[str, Any]:
     return {"uri": uri, "digest": f"sha256:{hashlib.sha256(content).hexdigest()}", "size": len(content)}
 
 
-@pytest.mark.anyio
 async def test_pinned_pdf_fixture_lists_identical_entry_and_reads_raw_resources(tmp_path: Path) -> None:
     package = tmp_path / "pdf-processing"
     (package / "templates").mkdir(parents=True)
@@ -79,7 +78,6 @@ async def test_pinned_pdf_fixture_lists_identical_entry_and_reads_raw_resources(
     assert missing.value.error.code == INVALID_PARAMS
 
 
-@pytest.mark.anyio
 async def test_nested_skills_keep_uri_identity_raw_binary_and_verbatim_yaml(tmp_path: Path) -> None:
     team = tmp_path / "acme"
     outer = team / "diagnose"
@@ -135,7 +133,6 @@ async def test_nested_skills_keep_uri_identity_raw_binary_and_verbatim_yaml(tmp_
     assert (await binding.read_directory({"uri": f"{directory}/empty"}, context))["resources"] == []
 
 
-@pytest.mark.anyio
 async def test_scope_and_path_checks_cover_listing_manifest_and_file_reads(tmp_path: Path) -> None:
     directory = tmp_path / "inspect"
     directory.mkdir()
@@ -187,7 +184,6 @@ async def test_scope_and_path_checks_cover_listing_manifest_and_file_reads(tmp_p
         await binding.read_resource({"uri": root}, granted)
 
 
-@pytest.mark.anyio
 async def test_paginated_registered_skills_and_explicit_dynamic_resources() -> None:
     bulk = Skill.build(
         "bulk", "Carry examples", body="instructions", files={f"file-{i:02}.md": "item" for i in range(52)}
@@ -223,7 +219,6 @@ async def test_paginated_registered_skills_and_explicit_dynamic_resources() -> N
     assert (await disabled.get_skill({"uri": f"{directory}/SKILL.md"}, context))["skill"]["resources"]
 
 
-@pytest.mark.anyio
 async def test_registered_nested_files_contribute_to_enclosing_manifest() -> None:
     parent = Skill.build("outer", "Enclosing skill", body="instructions")
     child = Skill.build(
@@ -244,7 +239,6 @@ async def test_registered_nested_files_contribute_to_enclosing_manifest() -> Non
     ] == "payload"
 
 
-@pytest.mark.anyio
 async def test_invalid_yaml_and_incomplete_filesystem_packages_are_omitted(tmp_path: Path) -> None:
     invalid = tmp_path / "invalid"
     invalid.mkdir()
@@ -260,7 +254,6 @@ async def test_invalid_yaml_and_incomplete_filesystem_packages_are_omitted(tmp_p
     assert (await SkillsBinding(catalog).list_skills({}, AgentContext()))["skills"] == []
 
 
-@pytest.mark.anyio
 async def test_native_dispatch_gates_pinned_skills_and_preserves_slug_shape() -> None:
     def authorize(context: AgentContext, _uri: str) -> bool:
         return context.identity.user_id == "alice"
@@ -340,7 +333,6 @@ async def test_native_dispatch_gates_pinned_skills_and_preserves_slug_shape() ->
     ]
 
 
-@pytest.mark.anyio
 async def test_native_skill_notifications_recheck_visibility_at_delivery() -> None:
     allowed_users = {"alice"}
 
@@ -382,13 +374,13 @@ async def test_native_skill_notifications_recheck_visibility_at_delivery() -> No
             assert response.stream is not None
             stream = python_stream(response.stream)
             opened.append(stream)
-            with anyio.fail_after(1):
+            async with asyncio.timeout(1):
                 acknowledgment = await anext(stream)
             data = decode_json(next(line[6:] for line in acknowledgment.splitlines() if line.startswith(b"data: ")))
             assert data["params"]["notifications"].get("resourceSubscriptions", []) == available
 
         assert await core.notify_resource_updated(uri) == 1
-        with anyio.fail_after(1):
+        async with asyncio.timeout(1):
             update = await anext(opened[0])
         assert uri.encode() in update
         allowed_users.clear()
@@ -419,7 +411,6 @@ class _RecordingSource:
         return [Skill.build("alpha", "First", body="Body", files={"SKILL.md": document, "notes.md": self.notes})]
 
 
-@pytest.mark.anyio
 async def test_skill_index_parses_frontmatter_once_per_catalog_change(monkeypatch: pytest.MonkeyPatch) -> None:
     """Warm skills/list and skill:// reads reuse the index; a catalog change rebuilds it."""
     import vertebra.agent.mcp.skills_binding as binding_mod
@@ -454,7 +445,6 @@ async def test_skill_index_parses_frontmatter_once_per_catalog_change(monkeypatc
     assert _manifest_entry("skill://alpha/notes.md", b"changed notes") in resources
 
 
-@pytest.mark.anyio
 async def test_skill_index_copies_entries_returned_to_callers() -> None:
     """Mutating a returned manifest entry does not change the cached index."""
     binding = SkillsBinding(SkillCatalog((Skill.build("alpha", "First", body="instructions"),)))

@@ -1,10 +1,10 @@
 """Unit tests for MCPContext back-channel helpers and declarative MRTR Elicit annotations."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, cast
 
-import anyio
 import msgspec
 import pytest
 
@@ -23,6 +23,7 @@ from vertebra.agent.mcp import (
 from vertebra.agent.mcp.mrtr import MRTRManager
 from vertebra.agent.mcp.protocol import CLIENT_CAPABILITIES_META
 from vertebra.agent.mcp.sse_text import sse_events
+from vertebra.utils.concurrency import move_on_after
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 _FULL_CAPS: dict[str, Any] = {
@@ -53,7 +54,6 @@ class _DeployOptions(msgspec.Struct):
     dry_run: bool = False
 
 
-@pytest.mark.anyio
 async def test_mcp_context_injection_coexists_with_agent_context_across_surfaces() -> None:
     """MCPContext and AgentContext inject cleanly across tools, resources, templates, and prompts."""
 
@@ -120,7 +120,6 @@ async def test_mcp_context_injection_coexists_with_agent_context_across_surfaces
         assert decode_json(pr.body)["result"]["messages"][0]["content"]["text"] == "prompt:slo:alice:prod-eu"
 
 
-@pytest.mark.anyio
 async def test_mcp_context_logging_level_filtering_isolation_and_progress() -> None:
     """MCPContext debug/info/notice/warning/error obey session log levels, isolate callers, and emit progress."""
     mcp = MCPServer("log-progress", config=MCPConfig(default_log_level="info", sse_heartbeat_seconds=5.0))
@@ -224,7 +223,7 @@ async def test_mcp_context_logging_level_filtering_isolation_and_progress() -> N
         assert progress_frames[0]["progressToken"] == "prog-1"
 
         received_logs: list[dict[str, Any]] = []
-        with anyio.fail_after(2.0):
+        async with asyncio.timeout(2.0):
             while len(received_logs) < 2:
                 chunk = await anext(alice_stream)
                 for _, data in sse_events(chunk, flush_at_end=True):
@@ -236,7 +235,7 @@ async def test_mcp_context_logging_level_filtering_isolation_and_progress() -> N
         ]
 
         bob_leaked = False
-        with anyio.move_on_after(0.05):
+        async with move_on_after(0.05):
             await anext(bob_stream)
             bob_leaked = True
         assert bob_leaked is False
@@ -245,7 +244,6 @@ async def test_mcp_context_logging_level_filtering_isolation_and_progress() -> N
         await cast("Any", bob_stream).aclose()
 
 
-@pytest.mark.anyio
 async def test_mcp_context_read_resource_enforces_caller_identity_and_guards() -> None:
     """ctx.read_resource enforces caller identity and configured resource guards."""
     mcp = MCPServer("guarded-res")
@@ -272,7 +270,6 @@ async def test_mcp_context_read_resource_enforces_caller_identity_and_guards() -
     assert decode_json(allowed.body)["result"]["content"][0]["text"] == "vault-for:admin-1"
 
 
-@pytest.mark.anyio
 async def test_mcp_context_elicit_sample_roots_and_state_in_stateless_mrtr() -> None:
     """MCPContext helpers suspend and resume cleanly across multi-round 2026-07-28 MRTR calls."""
     mcp = MCPServer("mrtr-ctx", config=MCPConfig(continuation=MRTRManager()))
@@ -417,7 +414,6 @@ async def test_mcp_context_elicit_sample_roots_and_state_in_stateless_mrtr() -> 
     assert "error" in rejected
 
 
-@pytest.mark.anyio
 async def test_mcp_context_elicit_sample_roots_in_stateful_session() -> None:
     """In 2025-11-25 stateful sessions, MCPContext helpers dispatch directly over bidirectional server requests."""
     mcp = MCPServer("stateful-ctx")
@@ -532,7 +528,6 @@ async def test_mcp_context_elicit_sample_roots_in_stateful_session() -> None:
     }
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["stateless", "stateful"])
 async def test_declarative_elicit_annotations_across_protocol_eras(mode: str) -> None:
     """Annotated[T, Elicit(...)] triggers form and URL elicitation cleanly across stateless and stateful modes."""

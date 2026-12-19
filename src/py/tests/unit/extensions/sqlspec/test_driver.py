@@ -200,7 +200,6 @@ def test_base_drivers_inherit_template_dispatch_and_with_cursor_cache_contract()
     assert empty_res.num_rows == 0
 
 
-@pytest.mark.anyio
 async def test_base_async_driver_preserves_zero_row_columns_and_cursor_contract() -> None:
     """BaseAsyncDriver preserves zero-row ordered column names via native cursor description."""
     async_native = RecordingAsyncNativeDriver(rows=[], columns=["alpha", "beta"])
@@ -257,7 +256,6 @@ def test_non_mutating_statement_config_merge() -> None:
         (lambda: NativeOperationalError("statement timeout expired"), OperationalError),
     ],
 )
-@pytest.mark.anyio
 async def test_deferred_exception_handlers_map_native_and_gcp_errors(
     exc_factory: Any,
     expected_type: type[Exception],
@@ -274,7 +272,6 @@ async def test_deferred_exception_handlers_map_native_and_gcp_errors(
     assert isinstance(async_handler.pending_exception, expected_type)
 
 
-@pytest.mark.anyio
 async def test_shared_pool_refcounted_close_defers_until_final_release(tmp_path: Any) -> None:
     """Shared-pool adapter close() holds native driver open until final refcount release."""
     sync_native = RecordingSyncNativeDriver()
@@ -418,7 +415,6 @@ class _CustomBuildAsyncConfig(AsyncAdapterConfig[dict[str, Any], Any, Any, Sampl
         return merged
 
 
-@pytest.mark.anyio
 async def test_adapter_config_build_hook_derive_pool_session_rollback_and_async_pool() -> None:
     """Adapter configs invoke build_connection_config, derive dsn/url pools cleanly, roll back on error, and await provide_pool."""
     sync_cfg = _CustomBuildSyncConfig("sqlite:///custom.db", share_pool=False, pool_tag="primary")
@@ -628,7 +624,6 @@ class _ResetAsyncConfig(_CustomBuildAsyncConfig):
     _driver_cls: ClassVar[type[Any]] = _ResettableAsyncNative
 
 
-@pytest.mark.anyio
 async def test_concurrent_provide_session_distinct_drivers_exit_cleanup_and_arg_forwarding() -> None:
     """Simultaneous sessions yield distinct drivers, close streams, reset on release, mark closed, and forward args."""
     sync_cfg = _ResetSyncConfig(
@@ -713,7 +708,6 @@ async def test_concurrent_provide_session_distinct_drivers_exit_cleanup_and_arg_
     assert recorded[1][2]["isolation"] == "SERIALIZABLE"
 
 
-@pytest.mark.anyio
 async def test_select_to_storage_streams_chunks_sync_and_async(tmp_path: Path) -> None:
     """BaseSyncDriver and BaseAsyncDriver stream query results to storage via _select_for_storage."""
     rows = [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]
@@ -738,7 +732,6 @@ async def test_select_to_storage_streams_chunks_sync_and_async(tmp_path: Path) -
     assert async_job.telemetry.get("rows_processed") == 2
 
 
-@pytest.mark.anyio
 async def test_replicas_route_read_sessions_and_connections_sync_and_async() -> None:
     """SyncAdapterConfig and AsyncAdapterConfig configure replicas and route read sessions cleanly."""
     sync_cfg = _CustomBuildSyncConfig(
@@ -816,7 +809,6 @@ def test_normalize_last_inserted_id_matches_sqlspec_contract(
     assert BaseSyncDriver._normalize_last_inserted_id(raw_value) == expected
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("engine", ["sqlite", "duckdb"])
 async def test_native_with_cursor_yields_closed_on_exit_native_cursor(
@@ -837,7 +829,6 @@ async def test_native_with_cursor_yields_closed_on_exit_native_cursor(
         await settle(mode, native.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_native_dispatch_reads_description_rowcount_and_lastrowid(mode: Literal["sync", "async"]) -> None:
     """Native sync and async dispatch populate rows_affected, RETURNING data, and zero-row column_names."""
@@ -861,7 +852,6 @@ async def test_native_dispatch_reads_description_rowcount_and_lastrowid(mode: Li
         await settle(mode, native.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("engine", ["sqlite", "duckdb"])
 async def test_native_execute_many_reports_engine_rowcount(
@@ -892,7 +882,6 @@ async def test_native_execute_many_reports_engine_rowcount(
         await settle(mode, native.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_native_cursor_errors_map_to_sqlspec_exceptions(mode: Literal["sync", "async"]) -> None:
     """Native sync and async cursor errors map to sqlspec.exceptions preserving the native exception as __cause__."""
@@ -913,7 +902,6 @@ async def test_native_cursor_errors_map_to_sqlspec_exceptions(mode: Literal["syn
         await settle(mode, native.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_native_driver_reuses_one_exception_handler(mode: Literal["sync", "async"]) -> None:
     """Every BaseSyncDriver and BaseAsyncDriver reuses one exception handler clearing pending errors across calls."""
@@ -1128,7 +1116,6 @@ def test_sqlspec_adapter_configs_reject_invalid_connector_retry_features(
         config_cls(base_url, share_pool=False, driver_features=bad_features)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     "driver_classes",
@@ -1288,7 +1275,6 @@ for probe, expected_install, expected_pkg in probes:
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
-@pytest.mark.anyio
 async def test_adapter_config_create_connection_is_decoupled_from_provide_pool(tmp_path: Path) -> None:
     """`create_connection()` returns a fresh standalone driver without mutating `connection_instance` or `_SHARED_POOL_REFS`."""
     db_file = tmp_path / "decoupled.sqlite"
@@ -1317,7 +1303,6 @@ async def test_adapter_config_create_connection_is_decoupled_from_provide_pool(t
         await async_conn_b.close()
 
 
-@pytest.mark.anyio
 async def test_adapter_config_shared_pool_gc_finalizer_and_detach(tmp_path: Path) -> None:
     """GC finalizers release unclosed `share_pool=True` references and detach cleanly on explicit `close_pool()`."""
     sync_db = tmp_path / "gc_sync.sqlite"
@@ -1415,7 +1400,6 @@ def test_custom_adapter_config_connection_without_begin_returns_none() -> None:
         assert untyped_drv.rollback() is None
 
 
-@pytest.mark.anyio
 async def test_mysql_and_mssql_merged_cleanup_helpers_cover_rollback_fallback_reset_and_unopened() -> None:
     """Merged MySQL and MSSQL rollback/reset helpers preserve native rollback, SQL fallback, reset, and unopened skip."""
 
@@ -1588,7 +1572,6 @@ async def test_mysql_and_mssql_merged_cleanup_helpers_cover_rollback_fallback_re
     assert mssql_closed_async.executed == []
 
 
-@pytest.mark.anyio
 async def test_generic_connection_and_session_contexts_infer_concrete_types_without_boilerplate() -> None:
     """Generic context bases infer concrete driver types while subclasses define no pass-through init or enter."""
     context_subclasses: tuple[type[Any], ...] = (
@@ -1687,7 +1670,6 @@ async def test_generic_connection_and_session_contexts_infer_concrete_types_with
         assert isinstance(entered_async_mssql_session, MSSQLAsyncDriver)
 
 
-@pytest.mark.anyio
 async def test_sqlite_and_adapter_contexts_surface_rollback_reset_and_release_failures() -> None:
     """SQLite and base adapter contexts surface rollback, reset, and release failures with engine labels."""
 
@@ -1888,7 +1870,6 @@ _DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
         ),
     ],
 )
-@pytest.mark.anyio
 async def test_sqlspec_adapter_config_flags_and_async_driver_close(
     sync_cfg_cls: type[Any],
     async_cfg_cls: type[Any],
@@ -1904,7 +1885,6 @@ async def test_sqlspec_adapter_config_flags_and_async_driver_close(
     await async_drv.close()
 
 
-@pytest.mark.anyio
 async def test_sqlspec_adapters_and_async_drivers() -> None:
     """Verify DatabaseRegistry resolution and SQLite/DuckDB SQLSpec session round trips."""
     reg = DatabaseRegistry()
@@ -1934,7 +1914,6 @@ async def test_sqlspec_adapters_and_async_drivers() -> None:
     await duck_async.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("engine", ["oracle", "mssql"])
 async def test_enterprise_async_sqlspec_session_raises_missing_dependency(
     engine: Literal["oracle", "mssql"],
@@ -1957,7 +1936,6 @@ async def test_enterprise_async_sqlspec_session_raises_missing_dependency(
         reset_dependency_cache(module_name)
 
 
-@pytest.mark.anyio
 async def test_sqlspec_bases_reuse_one_exception_handler() -> None:
     """Verify BaseSyncDriver and BaseAsyncDriver reuse a single exception handler instance across calls."""
     pytest.importorskip("sqlspec")
@@ -1975,7 +1953,6 @@ async def test_sqlspec_bases_reuse_one_exception_handler() -> None:
         await async_native.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("override_style", [None, ParameterStyle.NUMERIC])
 async def test_base_drivers_resolve_direct_statement_config_and_folded_helpers(
@@ -2145,7 +2122,6 @@ class _Projection(msgspec.Struct, kw_only=True):
     label: str
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("mode", "engine"), EMBEDDED_NATIVE_DRIVERS)
 async def test_native_projections(mode: Literal["sync", "async"], engine: str) -> None:
     native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, engine]
@@ -2191,7 +2167,6 @@ async def test_native_projections(mode: Literal["sync", "async"], engine: str) -
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_projection_status_binds(mode: Literal["sync", "async"]) -> None:
     native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
@@ -2209,7 +2184,6 @@ async def test_projection_status_binds(mode: Literal["sync", "async"]) -> None:
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_projection_fallback(mode: Literal["sync", "async"]) -> None:
     native, adapter = (
@@ -2264,7 +2238,6 @@ def test_storage_pipeline_lifetime(driver_cls: Any, monkeypatch: pytest.MonkeyPa
     assert driver._storage_pipeline() is not first
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_released_session_cannot_project(mode: Literal["sync", "async"]) -> None:
     factory = SQLiteSyncConfig if mode == "sync" else SQLiteAsyncConfig
@@ -2289,7 +2262,6 @@ async def test_released_session_cannot_project(mode: Literal["sync", "async"]) -
         await settle(mode, config.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_observed_projection_keeps_json_and_text_distinct(mode: Literal["sync", "async"]) -> None:
     native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
@@ -2312,7 +2284,6 @@ async def test_observed_projection_keeps_json_and_text_distinct(mode: Literal["s
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("observed", [False, True])
 async def test_sqlite_json_numeric_affinity(mode: Literal["sync", "async"], observed: bool) -> None:
@@ -2339,7 +2310,6 @@ async def test_sqlite_json_numeric_affinity(mode: Literal["sync", "async"], obse
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_observed_duckdb_wire_matches_native_encoding(mode: Literal["sync", "async"]) -> None:
     """Statement observers see row counts without changing any DuckDB cell representation."""
@@ -2377,7 +2347,6 @@ async def test_observed_duckdb_wire_matches_native_encoding(mode: Literal["sync"
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("mode", "engine"), EMBEDDED_NATIVE_DRIVERS)
 @pytest.mark.parametrize("parse", [True, False])
 async def test_observed_json_rejects_nonfinite_numbers(
@@ -2401,7 +2370,6 @@ async def test_observed_json_rejects_nonfinite_numbers(
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("mode", "engine"), EMBEDDED_NATIVE_DRIVERS)
 async def test_observed_projection_keeps_statement_coercions(mode: Literal["sync", "async"], engine: str) -> None:
     class Wrapped:
@@ -2424,7 +2392,6 @@ async def test_observed_projection_keeps_statement_coercions(mode: Literal["sync
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("mode", "engine"), EMBEDDED_NATIVE_DRIVERS)
 @pytest.mark.parametrize("parse", [True, False])
 async def test_observed_wire_reports_write_count(mode: Literal["sync", "async"], engine: str, parse: bool) -> None:
@@ -2450,7 +2417,6 @@ async def test_observed_wire_reports_write_count(mode: Literal["sync", "async"],
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_observed_wire_respects_lazy_transactions(mode: Literal["sync", "async"]) -> None:
     """A projected write runs inside SQLSpec’s transaction and can be rolled back."""
@@ -2473,7 +2439,6 @@ async def test_observed_wire_respects_lazy_transactions(mode: Literal["sync", "a
     assert [event.operation for event in events] == ["DDL", "INSERT", "SELECT"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_observed_wire_respects_custom_results(mode: Literal["sync", "async"]) -> None:
     """A subclass can replace the selected data on every call."""
@@ -2495,7 +2460,6 @@ async def test_observed_wire_respects_custom_results(mode: Literal["sync", "asyn
         await settle(mode, custom.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(("mode", "engine"), EMBEDDED_NATIVE_DRIVERS)
 async def test_nested_integer_limits_in_msgpack_projection(mode: Literal["sync", "async"], engine: str) -> None:
     """Nested JSON integers must fit MessagePack without floating-point rounding."""

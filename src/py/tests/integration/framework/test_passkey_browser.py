@@ -53,7 +53,6 @@ async def _command(websocket: Any, identifier: int, method: str, **params: Any) 
             return cast("dict[str, Any]", message["result"])
 
 
-@pytest.mark.anyio
 async def test_browser_virtual_authenticator_signs_in(tmp_path: Path) -> None:
     """A real browser registers a resident credential and asserts it on secure localhost."""
     chrome = os.environ.get("VERTEBRA_CHROME_FOR_TESTING")

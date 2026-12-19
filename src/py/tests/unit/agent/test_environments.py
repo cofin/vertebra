@@ -19,8 +19,6 @@ from vertebra.agent.environments import (
     LocalEnvironment,
 )
 
-pytestmark = pytest.mark.anyio
-
 
 async def _collect_chunks(stream: AsyncIterator[bytes]) -> list[bytes]:
     return [chunk async for chunk in stream]

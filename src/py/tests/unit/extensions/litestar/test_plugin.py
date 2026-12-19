@@ -1,4 +1,4 @@
-"""Unit tests for VertebraPlugin, anyio-compatible AsgiRunner, and BuildOrchestrator ecosystem export."""
+"""Unit tests for VertebraPlugin, TaskGroup-compatible AsgiRunner, and BuildOrchestrator ecosystem export."""
 
 import asyncio
 import contextlib
@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from tests.unit.conftest import Resp3FakeServer
 
-import anyio
 import click
 import pytest
 from click.testing import CliRunner
@@ -52,6 +51,7 @@ from vertebra.server.responses import _schedule_coros
 from vertebra.server.routing.compiled import get_attached_fastpath
 from vertebra.storage import AsyncObjectStore, LocalConfig, MemoryConfig, StreamingStorageResponse
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import CancelScope, TaskGroup
 from vertebra.utils.serializers import decode_json, encode_msgpack_bytes
 
 
@@ -192,17 +192,17 @@ def test_asgi_runner_invokes_attached_vertebra_fastpath(monkeypatch: pytest.Monk
         runner.close()
 
 
-def test_asgi_runner_supports_anyio_task_group() -> None:
-    """Verify AsgiRunner executes handlers that spawn anyio.create_task_group() without RuntimeError."""
+def test_asgi_runner_supports_task_group() -> None:
+    """Verify AsgiRunner executes handlers that spawn TaskGroup without RuntimeError."""
     results_log: list[str] = []
 
     @get("/concurrent")
     async def concurrent_handler() -> dict[str, int]:
         async def child_worker(label: str) -> None:
-            await anyio.sleep(0)
+            await asyncio.sleep(0)
             results_log.append(label)
 
-        async with anyio.create_task_group() as tg:
+        async with TaskGroup() as tg:
             tg.start_soon(child_worker, "w1")
             tg.start_soon(child_worker, "w2")
         return {"count": len(results_log)}
@@ -220,14 +220,14 @@ def test_asgi_runner_supports_anyio_task_group() -> None:
 
 
 def test_drive_coro_promotes_yielded_coroutine_to_asyncio_task() -> None:
-    """Verify _drive_coro promotes a coroutine that yields into a real asyncio.Task for anyio compatibility."""
+    """Verify _drive_coro promotes a coroutine that yields into a real asyncio.Task for structured concurrency."""
     observed: dict[str, Any] = {"has_task": False}
     finished = threading.Event()
 
-    async def yielded_then_anyio() -> None:
+    async def yielded_then_task_group() -> None:
         try:
             await asyncio.sleep(0)
-            async with anyio.create_task_group() as tg:
+            async with TaskGroup() as tg:
                 observed["has_task"] = asyncio.current_task() is not None
                 _ = tg
         finally:
@@ -235,7 +235,7 @@ def test_drive_coro_promotes_yielded_coroutine_to_asyncio_task() -> None:
 
     pool = EventLoopPool(size=1)
     try:
-        _schedule_coros(pool, [yielded_then_anyio()])
+        _schedule_coros(pool, [yielded_then_task_group()])
         assert finished.wait(timeout=2.0)
     finally:
         pool.stop()
@@ -403,7 +403,6 @@ def test_channels_backend_accepts_engine_neutral_bus() -> None:
     assert plugin._backend.notification_source is None
 
 
-@pytest.mark.anyio
 async def test_channels_stream_disconnect_releases_queue() -> None:
     """Cancelled Litestar consumers release queues through the protected cleanup hook."""
 
@@ -432,7 +431,7 @@ async def test_channels_stream_disconnect_releases_queue() -> None:
     with pytest.raises(asyncio.CancelledError):
         await pending
     assert not backend.active
-    with anyio.CancelScope() as scope:
+    async with CancelScope() as scope:
         scope.cancel()
         await backend.unsubscribe(["orders"])
         await backend.on_shutdown()
@@ -616,7 +615,6 @@ def test_object_store_rejects_invalid_namespace(namespace: str) -> None:
         root.with_namespace(namespace)
 
 
-@pytest.mark.anyio
 async def test_object_store_crud_and_namespace_deletion() -> None:
     """Logical keys and descendant namespaces stay confined through multiple delete pages."""
     storage = AsyncObjectStore(MemoryConfig())
@@ -649,7 +647,6 @@ async def test_object_store_crud_and_namespace_deletion() -> None:
     assert await storage.list() == [await storage.head("unrelated")]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("key", "value", "expected"),
     [("", b"", b""), ("../child/ü", b"\xff\x00", b"\xff\x00"), ("text", "héllo", "héllo".encode())],
@@ -666,7 +663,6 @@ async def test_object_store_round_trips_logical_keys(key: str, value: bytes | st
     assert await child.get(key) is None
 
 
-@pytest.mark.anyio
 async def test_object_store_local_ttl_survives_reconstruction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Wall-clock expiry and renewals persist even when Local discards object attributes."""
     clock = [1000.0]
@@ -700,7 +696,6 @@ async def test_object_store_local_ttl_survives_reconstruction(tmp_path: Path, mo
     assert await cache.get("fraction") is None
 
 
-@pytest.mark.anyio
 async def test_object_store_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
     """Persistent metadata and the authoritative envelope are inspectable."""
     monkeypatch.setattr("vertebra.extensions.litestar.store.time.time", lambda: 1000.0)
@@ -713,7 +708,6 @@ async def test_object_store_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
     assert await storage.get(object_key) == b"VTBSTORE\x01" + encode_msgpack_bytes((1002000, b"payload"))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("ttl", [0, -1, timedelta(microseconds=-1)])
 async def test_object_store_immediate_expiry(tmp_path: Path, ttl: int | timedelta) -> None:
     """Each nonpositive duration immediately expires on the real Local backend."""
@@ -722,7 +716,6 @@ async def test_object_store_immediate_expiry(tmp_path: Path, ttl: int | timedelt
     assert await cache.get("immediate") is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "corrupt",
     [b"raw", b"VTBSTORE\x02", b"VTBSTORE\x01\xc1", b"VTBSTORE\x01" + encode_msgpack_bytes(("wrong", 1))],
@@ -737,7 +730,6 @@ async def test_object_store_invalid_envelopes(corrupt: bytes) -> None:
         await cache.get("ttl")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("path", ["/../secret", "/nested/../../secret", "/../publicity/secret"])
 @pytest.mark.parametrize("operation", ["info", "open"])
 async def test_static_object_store_rejects_traversal(path: str, operation: str) -> None:
@@ -750,7 +742,6 @@ async def test_static_object_store_rejects_traversal(path: str, operation: str) 
         await getattr(adapter, operation)(path)
 
 
-@pytest.mark.anyio
 async def test_static_object_store_reader_and_routes() -> None:
     """Litestar consumes the native async reader for GET/HEAD with a confined virtual root."""
     storage = AsyncObjectStore(MemoryConfig())
@@ -789,7 +780,6 @@ async def test_static_object_store_reader_and_routes() -> None:
         assert (await client.get("/assets/missing")).status_code == 404
 
 
-@pytest.mark.anyio
 async def test_static_object_store_explicit_range_handler() -> None:
     """A supported Litestar Stream bridges storage full, partial, and unsatisfiable responses."""
     storage = AsyncObjectStore(MemoryConfig())
@@ -831,7 +821,6 @@ async def test_static_object_store_explicit_range_handler() -> None:
         assert response.headers["content-range"] == f"bytes */{len(payload)}"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "local"])
 async def test_litestar_store_and_fs_adapter_preserve_percent_and_tilde_keys(
     tmp_path: Path,
@@ -878,7 +867,6 @@ def test_litestar_plugin_never_mutates_litestar_class_attribute() -> None:
     assert get_attached_fastpath(plain_app) is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("store_kind", ["valkey", "redis"])
 async def test_valkey_and_redis_store_operations_isolation_and_invalidation(
     resp3_server: "Resp3FakeServer",
@@ -929,7 +917,6 @@ async def test_valkey_and_redis_store_operations_isolation_and_invalidation(
         await store2.close()
 
 
-@pytest.mark.anyio
 async def test_swap_memory_channels_before_lifespan_regardless_of_plugin_order() -> None:
     """Registering ChannelsPlugin before VertebraPlugin swaps _backend in on_app_init and delivers messages."""
     channels_plugin = ChannelsPlugin(
@@ -985,7 +972,6 @@ def test_swap_memory_channels_policy(
         assert channels_plugin._backend is initial_backend
 
 
-@pytest.mark.anyio
 async def test_litestar_stores_subclass_base_store_without_deprecation_warnings() -> None:
     """MemoryStore, ResponseCacheStore, ValkeyStore, and RedisStore subclass Store directly with zero DeprecationWarnings."""
     for store_cls in (MemoryStore, ResponseCacheStore, ValkeyStore, RedisStore):
@@ -1090,7 +1076,6 @@ def test_core_litestar_modules_import_with_litestar_blocked(module_name: str) ->
     assert proc.returncode == 0, proc.stderr
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("tier", ["url", "l1_url"])
 async def test_response_cache_preserves_shared_tier_within_namespaces(tier: str) -> None:
     from uuid import uuid4

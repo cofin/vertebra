@@ -11,7 +11,6 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 from urllib.parse import urlencode, urlsplit
 
-import anyio
 import msgspec
 
 from vertebra.agent.mcp.auth import MCPAuthError
@@ -370,7 +369,7 @@ class OAuthPKCETokenProvider:
         self._clock = clock
         self._pending: dict[str, PKCEAuthorizationRequest] = {}
         self._token_set: OAuthTokenSet | None = None
-        self._locks: dict[asyncio.AbstractEventLoop, anyio.Lock] = {}
+        self._locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
 
     @property
     def client_id(self) -> str:
@@ -623,11 +622,11 @@ class OAuthPKCETokenProvider:
             scopes=scopes,
         )
 
-    def _loop_lock(self) -> anyio.Lock:
+    def _loop_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
         lock = self._locks.get(loop)
         if lock is None:
             for stale in [known for known in list(self._locks) if known.is_closed()]:
                 self._locks.pop(stale, None)
-            lock = self._locks.setdefault(loop, anyio.Lock())
+            lock = self._locks.setdefault(loop, asyncio.Lock())
         return lock

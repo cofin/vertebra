@@ -11,7 +11,6 @@ from vertebra.framework.autowire import AutowireConfig, AutowireLoader, Autowire
 from vertebra.framework.di import Provider
 
 
-@pytest.mark.anyio
 async def test_autowire_plugin_discovers_controllers_and_services(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

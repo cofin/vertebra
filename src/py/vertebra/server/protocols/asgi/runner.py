@@ -40,6 +40,7 @@ from vertebra.server.responses import submit_response as _native_submit_response
 from vertebra.server.routing.compiled import get_attached_fastpath
 from vertebra.server.routing.direct import PayloadTooLargeError, attach_framework_fastpath
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import create_event_loop
 
 __all__ = (
     "FLAG_FINAL",
@@ -217,7 +218,7 @@ class AsgiLifespan:
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         if self._loop is None or self._loop.is_closed():
-            self._loop = asyncio.new_event_loop()
+            self._loop = create_event_loop()
             self._owns_loop = True
         return self._loop
 

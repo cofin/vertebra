@@ -2,13 +2,13 @@
 
 from typing import Any
 
-import anyio
 import click
 import msgspec
 
 from vertebra.agent.mcp.client import CallToolResult, MCPClient, MCPClientError
 from vertebra.cli.ai._helpers import resolve_mcp_target
 from vertebra.cli.plugin_registry import app_options, command_app_options_provided, resolve_command_env
+from vertebra.utils.concurrency import run_async
 from vertebra.utils.serializers import decode_json, format_json
 
 __all__ = ("call",)
@@ -47,7 +47,7 @@ def call(
         target = service
 
     try:
-        result = anyio.run(_call_mcp_tool_target, target, tool_name, arguments, bearer_token, timeout_s)
+        result = run_async(_call_mcp_tool_target(target, tool_name, arguments, bearer_token, timeout_s))
     except (MCPClientError, ValueError, OSError) as exc:
         msg = f"MCP tool call failed: {exc}"
         raise click.ClickException(msg) from exc

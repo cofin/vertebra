@@ -98,7 +98,6 @@ def _isolate_global_registry() -> Iterator[None]:
             )(existing.fn)
 
 
-@pytest.mark.anyio
 async def test_task_decorator_forms_direct_call_and_thread_offload() -> None:
     """Verify bare, named, and configured @task decorators return callable Task instances with TaskDef parity."""
 
@@ -139,7 +138,6 @@ async def test_task_decorator_forms_direct_call_and_thread_offload() -> None:
     assert {"bare_async", "custom.multiply", "sync.inline"} <= set(registry)
 
 
-@pytest.mark.anyio
 async def test_cancellation_while_logging_start_releases_the_claim() -> None:
     """A worker interrupted before invocation leaves the task available for another attempt."""
     started = asyncio.Event()
@@ -172,7 +170,6 @@ async def test_cancellation_while_logging_start_releases_the_claim() -> None:
         await service.close()
 
 
-@pytest.mark.anyio
 async def test_worker_execution_offloads_default_sync_task_to_thread() -> None:
     """Verify QueueService runs default sync @task in a worker thread unless sync_to_thread=False."""
     service = QueueService(QueueConfig(backend_url="memory://"))
@@ -201,7 +198,6 @@ async def test_worker_execution_offloads_default_sync_task_to_thread() -> None:
     await service.close()
 
 
-@pytest.mark.anyio
 async def test_task_enqueue_aenqueue_enqueue_sync_using_and_wait() -> None:
     """Verify Task.enqueue, aenqueue, enqueue_sync, immutable using() clones, and TaskResult.wait()."""
     service = QueueService(QueueConfig(backend_url="memory://"))
@@ -294,7 +290,6 @@ def test_discover_tasks_and_load_task_modules(tmp_path: Path, monkeypatch: pytes
     assert [item.name for item in reloaded] == ["demo.daily_report"]
 
 
-@pytest.mark.anyio
 async def test_run_next_and_process_envelope_inject_di_with_generator_teardown() -> None:
     """Verify QueueService.run_next() and process_envelope() both inject DI providers and tear down generators."""
     events: list[str] = []
@@ -360,7 +355,6 @@ async def test_run_next_and_process_envelope_inject_di_with_generator_teardown()
     await service.close()
 
 
-@pytest.mark.anyio
 async def test_enqueue_rejects_di_parameter_overrides_while_direct_call_allows_them() -> None:
     """Verify enqueue and enqueue_sync reject caller-supplied DI parameters with TypeError."""
     service = QueueService(QueueConfig(backend_url="memory://"))
@@ -413,7 +407,6 @@ async def test_enqueue_rejects_di_parameter_overrides_while_direct_call_allows_t
     await service.close()
 
 
-@pytest.mark.anyio
 async def test_unique_by_arguments_excludes_di_and_respects_unique_until() -> None:
     """Verify unique_by='arguments' excludes DI params, validates JSON, and enforces terminal vs forever."""
     registry = DIRegistry({_AppConfig: Provider.value(_AppConfig("v1"), key=_AppConfig, scope="app")})
@@ -481,7 +474,6 @@ async def test_unique_by_arguments_excludes_di_and_respects_unique_until() -> No
     await service.close()
 
 
-@pytest.mark.anyio
 async def test_worker_runner_resolve_queue_service_auto_binds_app_di() -> None:
     """Verify WorkerRunner.resolve_queue_service automatically binds native Vertebra app DI onto QueueService."""
     qsvc = QueueService(QueueConfig(backend_url="memory://"))
@@ -507,7 +499,6 @@ async def test_worker_runner_resolve_queue_service_auto_binds_app_di() -> None:
     await app.shutdown()
 
 
-@pytest.mark.anyio
 async def test_sqlite_backend_registration_and_legacy_envelope_decode() -> None:
     """Verify sqlite backend registration via QueueConfig/QueueBackendSettings and 12-element envelope compatibility."""
     service = QueueService(QueueConfig(backend=QueueBackendSettings(kind="sqlite", dsn="sqlite:///:memory:")))
@@ -569,7 +560,6 @@ async def test_sqlite_backend_registration_and_legacy_envelope_decode() -> None:
     assert TaskRetryPolicy().max_retries == 3
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("cleanup", ["terminal", "sync_rollback", "async_rollback"])
 async def test_late_cleanup_preserves_the_current_identity_owner(cleanup: str) -> None:
     """A delayed cleanup from a previous attempt cannot evict a later owner."""
@@ -597,7 +587,6 @@ async def test_late_cleanup_preserves_the_current_identity_owner(cleanup: str) -
         await service.close()
 
 
-@pytest.mark.anyio
 async def test_cancellation_before_reservation_returns_releases_unqueued_identity() -> None:
     """A committed reservation must not prevent retry when its caller is cancelled."""
     reserved = asyncio.Event()
@@ -633,7 +622,6 @@ async def test_cancellation_before_reservation_returns_releases_unqueued_identit
         await service.close()
 
 
-@pytest.mark.anyio
 async def test_failed_sync_enqueue_releases_sqlite_reservation(monkeypatch: pytest.MonkeyPatch) -> None:
     """An insertion error cannot leave a permanent reservation for a missing job."""
     backend = SQLiteQueueBackend(dsn="sqlite:///:memory:")
@@ -661,7 +649,6 @@ async def test_failed_sync_enqueue_releases_sqlite_reservation(monkeypatch: pyte
         await service.close()
 
 
-@pytest.mark.anyio
 async def test_sql_service_persists_task_name_and_finds_reservations() -> None:
     """The SQL queue adapter binds the owner and task name required by the store."""
     store = StatefulAsyncQueueStore()
@@ -683,7 +670,6 @@ async def test_sql_service_persists_task_name_and_finds_reservations() -> None:
         await service.close()
 
 
-@pytest.mark.anyio
 async def test_enqueue_sync_reserves_sqlite_identity_and_emits_enqueued_event(tmp_path: Path) -> None:
     """Verify enqueue_sync invokes sync backend identity reservation and records the enqueued event."""
     db_file = tmp_path / "sync_identity.db"
@@ -712,7 +698,6 @@ async def test_enqueue_sync_reserves_sqlite_identity_and_emits_enqueued_event(tm
     await svc_b.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "config",
     [
@@ -750,7 +735,6 @@ async def test_run_next_retries_and_acks_with_fencing_across_backends(config: Qu
     await service.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "config",
     [

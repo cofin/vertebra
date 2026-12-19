@@ -1,11 +1,11 @@
 """HMAC JWT authentication guard, asymmetric JWKS verifier, and Bearer token parser."""
 
+import asyncio
 import math
 import threading
 import time
 from typing import TYPE_CHECKING, Any, TypeGuard
 
-import anyio
 import msgspec
 
 from vertebra import _vertebra
@@ -264,7 +264,7 @@ class JWKSVerifier:
         self._jwk_set: Any = None
         self._fetched_at: float | None = None
         self._last_refresh_attempt: float | None = None
-        self._async_lock = anyio.Lock()
+        self._async_lock = asyncio.Lock()
         self._sync_lock = threading.Lock()
 
     @property

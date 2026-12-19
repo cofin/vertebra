@@ -95,7 +95,6 @@ def pg_ablation_dsn(request: pytest.FixtureRequest) -> str:
     pytest.skip(f"Set {_DSN_ENV} or {_DOCKER_ENV}=1")
 
 
-@pytest.mark.anyio
 @pytest.mark.postgres_benchmark
 async def test_postgres_benchmark_live_suite() -> None:
     """Run live `tools.benchmarks.postgres` capture against PostgreSQL when explicitly enabled."""
@@ -126,7 +125,6 @@ async def test_postgres_benchmark_live_suite() -> None:
         assert ("point_select_1", "asyncpg") in recorded_pairs
 
 
-@pytest.mark.anyio
 @pytest.mark.driver_engine("postgres")
 @pytest.mark.parametrize(
     ("adapter", "flavor", "broker_mode", "required_modules"),

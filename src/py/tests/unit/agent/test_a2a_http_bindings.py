@@ -42,7 +42,6 @@ def test_a2a_config_rejects_invalid_tenant_header_token(invalid: str) -> None:
         A2AConfig(tenant_header=invalid)
 
 
-@pytest.mark.anyio
 async def test_a2a_tenant_header_fallback_precedence_and_fail_closed_auth() -> None:
     """Enforce path > payload > header precedence and fail-closed authorize_tenant across JSON-RPC and HTTP+JSON."""
     allowed_pairs = {("alice", "red"), ("alice", "green")}
@@ -144,7 +143,6 @@ async def test_a2a_tenant_header_fallback_precedence_and_fail_closed_auth() -> N
         await service.aclose()
 
 
-@pytest.mark.anyio
 async def test_a2a_tenant_header_disabled_when_none_and_supports_custom_header_name() -> None:
     """Setting tenant_header=None disables fallback completely; custom names match case-insensitively."""
     disabled_service = A2AService(A2AConfig(path="/rpc", tenant_header=None))
@@ -187,7 +185,6 @@ async def test_a2a_tenant_header_disabled_when_none_and_supports_custom_header_n
         await custom_service.aclose()
 
 
-@pytest.mark.anyio
 async def test_native_a2a_mount_applies_agent_card_route_opt_without_hardcoding_csrf() -> None:
     """A2AHttpHandler.mount applies agent_card_route_opt strictly on the Agent Card route."""
     default_service = A2AService(A2AConfig(agent_card=AgentCard(name="DefaultOpt")))

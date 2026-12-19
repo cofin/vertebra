@@ -33,7 +33,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_wire_rows_and_json_markers(mode: Literal["sync", "async"]) -> None:
     """Declared JSON and JSON expressions retain structure while plain TEXT retains its spelling."""
@@ -81,7 +80,6 @@ async def test_sqlite_wire_rows_and_json_markers(mode: Literal["sync", "async"])
         await settle(mode, client.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_raw_json_scalar_and_validation(mode: Literal["sync", "async"]) -> None:
     """A scalar response distinguishes SQL NULL, no rows, and invalid JSON."""
@@ -116,7 +114,6 @@ async def test_sqlite_raw_json_scalar_and_validation(mode: Literal["sync", "asyn
         await settle(mode, client.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_fetch_structs(mode: Literal["sync", "async"]) -> None:
     """The shared hydration plan supports permutations, keyword-only fields and default gaps."""
@@ -145,7 +142,6 @@ async def test_sqlite_fetch_structs(mode: Literal["sync", "async"]) -> None:
         await settle(mode, client.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_execute_returning_commits_affected_rows(mode: Literal["sync", "async"], tmp_path: "Path") -> None:
     """Complete RETURNING statements before committing and report their affected counts."""
@@ -171,7 +167,6 @@ async def test_execute_returning_commits_affected_rows(mode: Literal["sync", "as
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("commit_transaction", [False, True], ids=["rollback", "commit"])
 async def test_execute_returning_respects_transaction(
@@ -256,7 +251,6 @@ def test_sync_sqlite_driver_serializes_concurrent_multithreaded_operations(tmp_p
         driver.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_driver_queries_take_no_lease_or_statement_cache_entry(
     mode: Literal["sync", "async"],
@@ -291,7 +285,6 @@ async def test_sqlite_driver_queries_take_no_lease_or_statement_cache_entry(
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_driver_cursor_backed_query_results(mode: Literal["sync", "async"]) -> None:
     """Sync and async driver query methods report rows, columns, counts, and rowids from one native cursor call."""
@@ -342,7 +335,6 @@ async def test_sqlite_driver_cursor_backed_query_results(mode: Literal["sync", "
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_driver_cursor_returns_new_native_cursor(mode: Literal["sync", "async"]) -> None:
     """SQLite driver cursor() hands out a distinct native cursor per call and rejects a closed driver."""
@@ -365,7 +357,6 @@ async def test_sqlite_driver_cursor_returns_new_native_cursor(mode: Literal["syn
         await settle(mode, driver.execute_tuples("SELECT 1"))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_driver_cursor_lazy_begin_opens_transaction(mode: Literal["sync", "async"]) -> None:
     """A lazy-begin cursor from sync or async SQLite drivers opens a transaction the driver can roll back."""
@@ -390,7 +381,6 @@ async def test_sqlite_driver_cursor_lazy_begin_opens_transaction(mode: Literal["
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_execute_tuples_returning_autocommits_without_implicit_transaction(
     mode: Literal["sync", "async"],
@@ -430,7 +420,6 @@ async def test_execute_tuples_returning_autocommits_without_implicit_transaction
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("commit_transaction", [False, True], ids=["rollback", "commit"])
 async def test_execute_tuples_returning_respects_explicit_transaction(
@@ -471,7 +460,6 @@ class _ItemSchema(msgspec.Struct, frozen=True, gc=False):
     label: str
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_driver_single_call_dispatch_and_hydration(mode: Literal["sync", "async"]) -> None:
     """Each SQLite driver query method dispatches through one bound native client call."""
@@ -555,7 +543,6 @@ async def test_sqlite_driver_single_call_dispatch_and_hydration(mode: Literal["s
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_driver_value_type_not_found_and_lastrowid(mode: Literal["sync", "async"]) -> None:
     """SQLite drivers coerce select_value, raise NotFoundError on empty sets, and read lastrowid from the client."""
@@ -629,7 +616,6 @@ def test_sync_sqlite_driver_closed_query_methods_raise_interface_error(method_na
         getattr(driver, method_name)(sql)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("method_name", "sql"),
     [
@@ -652,7 +638,6 @@ async def test_async_sqlite_driver_closed_query_methods_raise_interface_error(me
         await coro
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "source_kind",
     ["table", "record_batch", "reader", "stream_capsule", "array_capsule", "arrow_cursor", "ipc_bytes"],
@@ -852,7 +837,6 @@ def test_sqlite_initialization_pragmas_and_no_broker_lease(tmp_path: "Path") -> 
     driver.close()
 
 
-@pytest.mark.anyio
 async def test_sqlite_plain_tuple_fetching_for_sqlalchemy_21() -> None:
     """Verify SQLite WAL configuration, explicit commit/rollback, and plain-tuple row fetching."""
     with pytest.raises(ValueError, match="Invalid synchronous mode"):
@@ -872,7 +856,6 @@ async def test_sqlite_plain_tuple_fetching_for_sqlalchemy_21() -> None:
     await driver.close()
 
 
-@pytest.mark.anyio
 async def test_async_sqlite_cancelled_query_interrupts_and_recovers() -> None:
     """A cancelled query releases the only connection for the next statement."""
     driver = AsyncSQLiteDriver()
@@ -891,7 +874,6 @@ async def test_async_sqlite_cancelled_query_interrupts_and_recovers() -> None:
         await driver.close()
 
 
-@pytest.mark.anyio
 async def test_async_sqlite_unawaited_call_does_not_block_later_queries() -> None:
     """Dropping a native awaitable interrupts its worker even without an asyncio task."""
     client = AsyncSQLiteClient(":memory:")
@@ -924,7 +906,6 @@ class _LegacyArrowClientDouble:
         return self._inner.select_to_arrow(sql, params)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_shared_in_memory_uri_shares_tables_across_drivers(
     mode: Literal["sync", "async"],
@@ -971,7 +952,6 @@ async def test_sqlite_shared_in_memory_uri_shares_tables_across_drivers(
         await settle(mode, primary.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("schema_kind", ["mapping", "pyarrow", "pairs"])
 async def test_sqlite_select_to_arrow_honors_schema_hints(
@@ -1106,7 +1086,6 @@ async def test_sqlite_select_to_arrow_honors_schema_hints(
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_driver_select_to_arrow_preserves_legacy_client_double(
     mode: Literal["sync", "async"],
@@ -1124,7 +1103,6 @@ async def test_sqlite_driver_select_to_arrow_preserves_legacy_client_double(
         await settle(mode, driver.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_mid_iteration_cancelled_fetch_leaves_driver_and_cursor_clean(
     mode: Literal["sync", "async"],

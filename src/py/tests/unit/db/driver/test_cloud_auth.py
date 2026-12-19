@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
-import anyio
 import pytest
 
 from vertebra._vertebra import (
@@ -140,7 +139,6 @@ def test_aws_rds_iam_token_provider_signing_and_scheme_stripping(
     assert qs["X-Amz-Signature"] == [expected_sig]
 
 
-@pytest.mark.anyio
 async def test_aws_iam_token_provider_caching_refresh_and_env_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -286,7 +284,6 @@ def test_aws_iam_token_provider_validation_errors(
         factory(**kwargs)
 
 
-@pytest.mark.anyio
 async def test_aws_iam_token_provider_missing_credentials_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -344,7 +341,6 @@ def test_azure_entra_token_provider_default_scope_injection(engine_scope: str) -
     assert seen_scopes == [engine_scope, explicit_scope]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("auth_mode", ["client_credentials", "imds", "custom_fetcher"])
 @pytest.mark.parametrize("exec_mode", ["sync", "async"])
 async def test_azure_entra_token_provider_modes_and_pre_expiry_refresh(
@@ -433,7 +429,7 @@ async def test_azure_entra_token_provider_modes_and_pre_expiry_refresh(
                 return {"access_token": tok, "expires_in": 600}
 
             async def _async_fetcher(scope: str) -> dict[str, Any]:
-                await anyio.sleep(0)
+                await asyncio.sleep(0)
                 return _sync_fetcher(scope)
 
             provider = AzureEntraTokenProvider(
@@ -542,7 +538,6 @@ def test_azure_entra_token_provider_missing_scope() -> None:
         unscoped.resolve_sync()
 
 
-@pytest.mark.anyio
 async def test_azure_entra_token_provider_missing_scope_async() -> None:
     """Verify unscoped Entra provider raises ImproperConfigurationError for async resolution."""
     unscoped = AzureEntraTokenProvider(fetcher=lambda scope: ("test-token-placeholder", 5000.0))
@@ -733,7 +728,6 @@ def test_aws_rds_and_dsql_ttl_bounds_and_ambient_region_fallback(
         assert "DBUser" not in qs
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("exec_mode", ["sync", "async"])
 @pytest.mark.parametrize("profile_name", ["default", "analytics"])
 async def test_aws_shared_credentials_and_config_profiles_and_precedence(
@@ -811,7 +805,6 @@ async def test_aws_shared_credentials_and_config_profiles_and_precedence(
     assert exp_qs["X-Amz-Credential"][0].startswith("AKIAEXPLICIT/")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("exec_mode", ["sync", "async"])
 @pytest.mark.parametrize("provider_kind", ["rds", "dsql"])
 async def test_aws_web_identity_sts_rotation_expiry_clamping_and_off_loop_async(
@@ -982,7 +975,6 @@ def test_aws_ecs_endpoint_allowlist_accepts_documented_hosts(allowed_endpoint: s
     assert provider.ecs_endpoint == allowed_endpoint.rstrip("/")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("uri_mode", ["relative", "full"])
 @pytest.mark.parametrize("exec_mode", ["sync", "async"])
 async def test_aws_ecs_and_imdsv2_credential_chains_and_clamping(
@@ -1151,7 +1143,6 @@ async def test_aws_ecs_and_imdsv2_credential_chains_and_clamping(
         srv_thread.join(timeout=2.0)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("auth_chain", ["workload_identity", "app_service_msi", "ambient_client_secret"])
 @pytest.mark.parametrize("exec_mode", ["sync", "async"])
 async def test_azure_entra_ambient_chains_rotation_and_off_loop_async(
@@ -1547,7 +1538,6 @@ def test_token_provider_shared_across_event_loops_completes_with_single_flight_p
     assert provider.resolve_sync() == expected[0]
 
 
-@pytest.mark.anyio
 async def test_token_provider_sync_refresh_does_not_stall_event_loop() -> None:
     """Verify an in-flight `resolve_sync` network fetch on a worker thread never blocks `resolve_async` on the loop."""
     sync_fetch_started = threading.Event()
@@ -1712,7 +1702,6 @@ def test_is_loopback_host_strips_zone_only_for_ipv6_literals(host: str, expected
     assert is_loopback_host(host) is expected
 
 
-@pytest.mark.anyio
 async def test_direct_tcp_iam_auth_for_postgres_and_mysql() -> None:
     """Verify direct TCP/TLS (:5432 and :3306) IAM token password resolution without Auth Proxy socket dialers."""
     pg_cfg = PostgreSQLConfig(
@@ -1781,7 +1770,6 @@ def _expected_sigv4_post_authorization(
     return f"AWS4-HMAC-SHA256 Credential={access_key_id}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("hops", [1, 2])
 @pytest.mark.parametrize("exec_mode", ["sync", "async"])
 @pytest.mark.parametrize("external_id", [None, "ext-partner-42"])
@@ -1988,7 +1976,6 @@ def test_aws_source_profile_cycle_depth_and_missing_profile_rejection(
         provider.resolve_sync()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("sso_mode", ["legacy", "sso_session"])
 @pytest.mark.parametrize("exec_mode", ["sync", "async"])
 @pytest.mark.parametrize("endpoint_via", ["param", "env"])
@@ -2184,7 +2171,6 @@ def test_aws_sso_cached_token_rejects_expired_missing_and_insecure_inputs(
     assert "test-token-placeholder" not in str(exc_info.value)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("provider_kind", ["rds", "dsql"])
 @pytest.mark.parametrize("exec_mode", ["sync", "async"])
 async def test_aws_credential_process_disabled_by_default_and_opt_in_execution(
@@ -2582,7 +2568,6 @@ def test_cloud_credential_chains_retry_transient_http_and_fail_fast_on_client_er
             assert len(requests_seen) == 1
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("exec_mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("expires_in", "refresh_margin_seconds", "cached_until_offset", "refresh_at_offset"),
@@ -2610,7 +2595,7 @@ async def test_azure_entra_short_ttl_caching_and_half_life_refresh(
         return {"access_token": f"test-token-placeholder-short-{fetch_count}", "expires_in": expires_in}
 
     async def _async_fetcher(scope: str) -> dict[str, Any]:
-        await anyio.sleep(0)
+        await asyncio.sleep(0)
         return _sync_fetcher(scope)
 
     provider = AzureEntraTokenProvider(

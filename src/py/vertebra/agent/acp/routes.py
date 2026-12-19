@@ -8,8 +8,6 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, cast
 
-import anyio
-import anyio.to_thread
 import msgspec
 
 from vertebra.agent.acp.connection import ACPConnection, ACPProtocolError
@@ -29,6 +27,7 @@ from vertebra.framework.security.websocket import (
     WebSocketSecurityConfig,
     extract_websocket_handshake,
 )
+from vertebra.utils.concurrency import TaskGroup, run_sync
 from vertebra.utils.serializers import decode_json, encode_json_bytes, to_json_builtins
 from vertebra.utils.validation import FrozenDict
 
@@ -154,7 +153,7 @@ class ACPMount:
         if not self._shared_closed:
             self._shared_closed = True
             if self._owned_cache_sse_broker is not None:
-                await anyio.to_thread.run_sync(self._owned_cache_sse_broker.close)
+                await run_sync(self._owned_cache_sse_broker.close)
             if self._http_session_store is not None:
                 await self._http_session_store.aclose()
         await self.service.aclose()
@@ -533,7 +532,7 @@ class ACPMount:
             }
         )
         try:
-            async with anyio.create_task_group() as tg:
+            async with TaskGroup() as tg:
 
                 async def _watch_disconnect() -> None:
                     while True:
@@ -544,7 +543,7 @@ class ACPMount:
                             return
                         event_type = event.get("type")
                         if event_type == "http.disconnect":
-                            tg.cancel_scope.cancel()
+                            tg.cancel()
                             return
                         if event_type == "http.request":
                             continue
@@ -556,7 +555,7 @@ class ACPMount:
                             await send({"type": "http.response.body", "body": chunk, "more_body": True})
                         await send({"type": "http.response.body", "body": b"", "more_body": False})
                     finally:
-                        tg.cancel_scope.cancel()
+                        tg.cancel()
 
                 tg.start_soon(_watch_disconnect)
                 tg.start_soon(_pump_stream)
@@ -806,7 +805,7 @@ class ACPMount:
         broker = self._owned_cache_sse_broker
         if broker is None or broker._store.scheme in ("memory", "shm"):
             return
-        await anyio.to_thread.run_sync(broker.flush)
+        await run_sync(broker.flush)
 
     async def _close_http_session(self, session: "_HttpACPSession", *, delete_shared: bool = True) -> None:
         session.transport._close_shared = delete_shared

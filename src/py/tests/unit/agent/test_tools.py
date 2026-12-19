@@ -42,7 +42,6 @@ class _TypedToolProvider:
         return result
 
 
-@pytest.mark.anyio
 async def test_provider_tools_resolve_schemas_and_validate_before_policy() -> None:
     """Original bound method schemas drive public validation and canonical defaults."""
     provider = _TypedToolProvider()
@@ -64,7 +63,6 @@ async def test_provider_tools_resolve_schemas_and_validate_before_policy() -> No
     assert provider.policy_calls == provider.calls
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("arguments", "pointer"),
     [
@@ -133,7 +131,6 @@ def test_provider_registration_rejects_unsupported_parameter_kinds(parameter_kin
         build_tools(Provider())
 
 
-@pytest.mark.anyio
 async def test_provider_tools_preserve_keyword_only_defaults() -> None:
     """Named keyword-only operation fields keep their defaults and validation."""
 
@@ -260,7 +257,6 @@ def test_agent_planning_and_workflow_fresh_interpreter_import_order(import_order
     assert res.returncode == 0, res.stderr
 
 
-@pytest.mark.anyio
 async def test_schema_builder_strips_native_di_annotations_and_rejects_spoofing() -> None:
     """Native DI markers and DI container types are stripped from inputSchema and rejected if spoofed."""
 

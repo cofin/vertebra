@@ -28,7 +28,6 @@ from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
-@pytest.mark.anyio
 async def test_mcp_service_resources_and_templates() -> None:
     """Verify static resources, URI templates, subscription, and change notification."""
     service = MCPCore()
@@ -67,7 +66,6 @@ async def test_mcp_service_resources_and_templates() -> None:
     assert tmpl_read["_meta"]["resultType"] == "resources/read"
 
 
-@pytest.mark.anyio
 async def test_mcp_service_prompts_list_and_get() -> None:
     """Verify prompt template registration, prompts/list, and prompts/get instantiation."""
     service = MCPCore()
@@ -93,7 +91,6 @@ async def test_mcp_service_prompts_list_and_get() -> None:
     assert "SELECT 1" in p_get["messages"][0]["content"]["text"]
 
 
-@pytest.mark.anyio
 async def test_prompt_map_is_built_once_per_catalog_generation(monkeypatch: pytest.MonkeyPatch) -> None:
     """prompts/get and prompts/list reuse one prompt map until a catalog changes."""
     catalog = SkillCatalog((Skill.build("helper", "Helps", body="Skill body"),), expose_as_prompts=True)
@@ -155,7 +152,6 @@ def _complete_value(value: str) -> list[str]:
     return [value]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("callback", "expected"),
     [
@@ -185,7 +181,6 @@ async def test_completion_uses_the_registered_call_shape(
     assert decode_json(response.body)["result"]["completion"]["values"] == expected
 
 
-@pytest.mark.anyio
 async def test_mcp_prompts_get_sanitizes_unexpected_exceptions() -> None:
     """Unexpected prompt getter exceptions are logged and surfaced as a generic error message."""
     core = MCPCore()

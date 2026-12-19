@@ -32,8 +32,6 @@ from vertebra.utils.http_client import (
 )
 from vertebra.utils.serializers import encode_json
 
-pytestmark = pytest.mark.anyio
-
 _SSE = (("Content-Type", "text/event-stream"),)
 
 

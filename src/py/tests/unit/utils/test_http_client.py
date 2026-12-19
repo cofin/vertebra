@@ -32,8 +32,6 @@ from vertebra.utils.http_client import (
     SyncHttpRequester,
 )
 
-pytestmark = pytest.mark.anyio
-
 
 def _echo(request: WireRequest) -> WireResponse:
     return WireResponse(

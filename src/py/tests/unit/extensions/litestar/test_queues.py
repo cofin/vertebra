@@ -475,7 +475,6 @@ def test_shm_queue_backend_adaptive_clamping_bounds() -> None:
     assert backend.max_wakeup_timeout == 1.0
 
 
-@pytest.mark.anyio
 async def test_shm_queue_backend_wait_for_wakeups_timeout() -> None:
     """Verify wait_for_wakeups returns False on timeout."""
     backend = SharedQueueBackend(min_wakeup_timeout=0.001, max_wakeup_timeout=0.005)
@@ -483,7 +482,6 @@ async def test_shm_queue_backend_wait_for_wakeups_timeout() -> None:
     assert result is False
 
 
-@pytest.mark.anyio
 async def test_shm_queue_backend_wait_for_wakeups_notification() -> None:
     """Verify wait_for_wakeups returns True when notified."""
     backend = SharedQueueBackend(min_wakeup_timeout=0.001, max_wakeup_timeout=1.0)
@@ -550,7 +548,6 @@ class _StubEventsStore:
     """Concrete events store class placeholder for SQLSpec config tests."""
 
 
-@pytest.mark.anyio
 async def test_shm_execution_backend_execute() -> None:
     """Verify SharedExecutionBackend executes records directly via the queue service."""
     backend = SharedExecutionBackend()
@@ -600,7 +597,6 @@ def test_create_store_queue_config() -> None:
     assert backend.terminal_ttl == timedelta(minutes=5)
 
 
-@pytest.mark.anyio
 async def test_store_queue_backend_lifecycle() -> None:
     """Verify enqueue, claim, complete, fail, and lifecycle methods on StoreQueueBackend."""
     store = InMemoryAsyncQueueStore()
@@ -640,7 +636,6 @@ async def test_store_queue_backend_lifecycle() -> None:
     assert store.closed is True
 
 
-@pytest.mark.anyio
 async def test_store_queue_backend_carries_enqueue_metadata_on_queue_entry() -> None:
     """Verify enqueue metadata reaches QueueEntry.metadata and store-returned values win on read."""
     store = InMemoryAsyncQueueStore()
@@ -667,7 +662,6 @@ class _QueueTestConfigService:
         self.app_name = app_name
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("use_external_app_context", [False, True])
 async def test_di_task_dependency_provider_resolution(use_external_app_context: bool) -> None:
     """Verify DITaskDependencyProvider resolves marked dependencies and request-scope seeds."""
@@ -722,7 +716,6 @@ async def test_di_task_dependency_provider_resolution(use_external_app_context: 
             assert resolved_deps["task_id"] == str(record.id)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("raise_in_body", [False, True])
 async def test_di_task_dependency_provider_generator_lifo_teardown(raise_in_body: bool) -> None:
     """Verify request- and handler-scoped generators unwind in LIFO order and owned app context closes on teardown."""
@@ -805,7 +798,6 @@ async def test_di_task_dependency_provider_generator_lifo_teardown(raise_in_body
     await provider.close()
 
 
-@pytest.mark.anyio
 async def test_di_task_dependency_provider_missing_and_default_dependency() -> None:
     """Verify MissingProviderError for required markers and graceful skip when a default exists."""
     registry = DIRegistry()
@@ -904,7 +896,6 @@ def test_shm_queue_backend_multiprocess_producer_exit_and_worker_execution() -> 
         SharedQueue.unlink(ring_name)
 
 
-@pytest.mark.anyio
 async def test_shm_queue_backend_multiprocess_concurrent_claims_no_double_claim() -> None:
     """Verify two spawned worker processes racing claim_many never double-claim a task."""
     ring_name = f"vertebra-race-claim-ring-{uuid4().hex}-{'r' * 24}"
@@ -937,7 +928,6 @@ async def test_shm_queue_backend_multiprocess_concurrent_claims_no_double_claim(
         SharedQueue.unlink(ring_name)
 
 
-@pytest.mark.anyio
 async def test_shm_queue_backend_full_base_contract_surface() -> None:
     """Exercise the complete BaseQueueBackend method surface on SharedQueueBackend."""
     ring_name = f"vertebra-full-surface-ring-{uuid4().hex}-{'s' * 20}"
@@ -1050,7 +1040,6 @@ async def test_shm_queue_backend_full_base_contract_surface() -> None:
         SharedQueue.unlink(ring_name)
 
 
-@pytest.mark.anyio
 async def test_framework_shm_queue_backend_cross_handle_persistence() -> None:
     """Verify framework SharedQueueBackend persists tasks, leases, and identities in SharedQueue."""
     ring_name = f"vertebra-fw-shm-{uuid4().hex}-{'f' * 20}"
@@ -1090,7 +1079,6 @@ async def _store_worker_record_task(label: str, amount: int) -> dict[str, Any]:
     return {"label": label, "amount": amount * 2}
 
 
-@pytest.mark.anyio
 async def test_store_queue_backend_enqueue_many_preserves_fields_and_empty_noop() -> None:
     """Verify enqueue_many([]) is a no-op and batch TaskRequest fields survive StoreQueueBackend round-trips."""
     store = InMemoryAsyncQueueStore()
@@ -1157,7 +1145,6 @@ async def test_store_queue_backend_enqueue_many_preserves_fields_and_empty_noop(
         assert loaded.metadata == req.metadata
 
 
-@pytest.mark.anyio
 async def test_store_queue_backend_real_worker_execution_across_queues() -> None:
     """Drive real litestar_queues.Worker execution over StoreQueueBackend across non-default queues."""
     store = InMemoryAsyncQueueStore()
@@ -1217,7 +1204,6 @@ async def test_store_queue_backend_real_worker_execution_across_queues() -> None
     assert running_external[0].queue == "billing"
 
 
-@pytest.mark.anyio
 async def test_store_queue_backend_worker_start_loop_and_cleanup() -> None:
     """Run Worker.start() loop against StoreQueueBackend with maintenance and forever reservations."""
     store = InMemoryAsyncQueueStore()
@@ -1288,7 +1274,6 @@ async def test_store_queue_backend_worker_start_loop_and_cleanup() -> None:
         ("worker-alpha", 1),
     ],
 )
-@pytest.mark.anyio
 async def test_store_queue_backend_worker_control_fencing_and_expiry(
     wrong_worker: str,
     wrong_retry: int,
@@ -1413,7 +1398,6 @@ class _ClaimOnlyQueueStore:
         return getattr(self._inner, name)
 
 
-@pytest.mark.anyio
 async def test_store_queue_backend_claim_task_fallback_releases_other_entries_without_burning_attempts() -> None:
     """Verify claim_task over a store without claim_job returns non-target entries with their attempt intact."""
     store = _ClaimOnlyQueueStore()
@@ -1489,7 +1473,6 @@ async def _di_exclusion_unique_task(
     }
 
 
-@pytest.mark.anyio
 async def test_di_task_dependency_provider_parameter_exclusion_and_execution() -> None:
     """Verify dependency_parameter_names excludes DI kwargs from enqueue/identity while injecting on run."""
     cfg = _QueueTestConfigService("VertebraQueues")
@@ -1577,7 +1560,6 @@ def _install_monotonic_shm_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("vertebra.extensions.litestar.queues.shm_backend._utc_now", _next_utc)
 
 
-@pytest.mark.anyio
 async def test_di_task_dependency_provider_rejects_positional_only_dependency() -> None:
     """Verify DITaskDependencyProvider rejects positional-only Dependency parameters and accepts regular ones."""
     cfg = _QueueTestConfigService("VertebraQueues")
@@ -1611,7 +1593,6 @@ async def test_di_task_dependency_provider_rejects_positional_only_dependency() 
     await provider.close()
 
 
-@pytest.mark.anyio
 async def test_store_queue_backend_list_tasks_filters_and_pagination(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify StoreQueueBackend.list_tasks filters by status, queue, task_name, key, and paginates newest first."""
     _install_monotonic_backend_clock(monkeypatch)
@@ -1701,7 +1682,6 @@ async def test_store_queue_backend_list_tasks_filters_and_pagination(monkeypatch
         await backend.list_tasks(status=cast("Any", "not-a-status"))
 
 
-@pytest.mark.anyio
 async def test_store_queue_backend_list_tasks_handles_over_1000_entries_in_single_bucket(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1754,7 +1734,6 @@ async def test_store_queue_backend_list_tasks_handles_over_1000_entries_in_singl
     assert capped_store.limits_seen == [1000, 2000]
 
 
-@pytest.mark.anyio
 async def test_shm_queue_backend_list_tasks_filters_and_pagination(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify SharedQueueBackend.list_tasks filters by status, queue, task_name, key, and paginates newest first."""
     _install_monotonic_shm_clock(monkeypatch)

@@ -1,6 +1,10 @@
-"""Tests for role-scoped shared-memory cleanup in tests.conftest."""
+"""Tests for role-scoped shared-memory cleanup and native asyncio fixtures in tests.conftest."""
 
+import asyncio
+from collections.abc import AsyncIterator
 from pathlib import Path
+
+import pytest
 
 from tests import conftest as tests_conftest
 
@@ -77,3 +81,37 @@ def test_sweep_missing_root_returns_zero(tmp_path: Path) -> None:
 def test_shm_name_is_recorded_for_cleanup(shm_name: str, _issued_shm_names: list[str]) -> None:
     """Requesting shm_name records the generated name in _issued_shm_names."""
     assert _issued_shm_names == [shm_name]
+
+
+@pytest.fixture
+async def _async_coro_loop() -> asyncio.AbstractEventLoop:
+    """Return the running loop inside an async coroutine fixture."""
+    await asyncio.sleep(0)
+    return asyncio.get_running_loop()
+
+
+@pytest.fixture
+async def _async_gen_loop(
+    _async_coro_loop: asyncio.AbstractEventLoop,
+) -> AsyncIterator[tuple[asyncio.AbstractEventLoop, list[str]]]:
+    """Yield the running loop and record LIFO teardown on the same loop."""
+    events: list[str] = ["setup"]
+    loop = asyncio.get_running_loop()
+    assert loop is _async_coro_loop
+    try:
+        yield loop, events
+    finally:
+        assert asyncio.get_running_loop() is loop
+        events.append("teardown")
+
+
+async def test_builtin_asyncio_runner_shares_loop_across_fixtures_and_test(
+    _async_coro_loop: asyncio.AbstractEventLoop,
+    _async_gen_loop: tuple[asyncio.AbstractEventLoop, list[str]],
+) -> None:
+    """Async coroutine fixtures, async generator fixtures, and async tests share one event loop."""
+    gen_loop, events = _async_gen_loop
+    current_loop = asyncio.get_running_loop()
+    assert current_loop is _async_coro_loop
+    assert current_loop is gen_loop
+    assert events == ["setup"]

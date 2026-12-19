@@ -11,7 +11,6 @@ from collections.abc import Callable, Coroutine, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Final, Literal, Self
 from urllib.parse import quote
 
-import anyio
 import msgspec
 
 from vertebra.agent.core.identity import IdentityRequest
@@ -78,7 +77,7 @@ async def enter_request_task() -> None:
 
     The native ingress steps each handler coroutine with ``PyIter_Send`` outside any task and
     in the shared ambient ``contextvars`` context. The yield moves the rest of the request into
-    a task for two reasons: ``anyio`` primitives (thread offload, task groups, timeouts) need a
+    a task for two reasons: concurrency primitives (thread offload, task groups, timeouts) need a
     current task, and ``bind_agent_context`` before the first suspension would set the
     caller's context in the ambient context, where the next stepped request would read it
     through ``AgentContext.current()``. Code already running in a task returns at once.
@@ -154,14 +153,14 @@ class CallerIdentity(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class CancellationToken:
-    """Cooperative cancellation token backed by an anyio Event.
+    """Cooperative cancellation token backed by an ``asyncio.Event``.
 
     The event is created by the first ``wait_cancelled`` call, so a request that never
     waits on cancellation does not pay for one.
     """
 
     def __init__(self) -> None:
-        self._event: anyio.Event | None = None
+        self._event: asyncio.Event | None = None
         self._cancelled = False
         self._reason: str = ""
 
@@ -184,10 +183,9 @@ class CancellationToken:
             event.set()
 
     def raise_if_cancelled(self) -> None:
-        """Raise an anyio cancellation exception if cancellation was requested."""
+        """Raise ``asyncio.CancelledError`` if cancellation was requested."""
         if self._cancelled:
-            cancelled_exc = anyio.get_cancelled_exc_class()
-            raise cancelled_exc()
+            raise asyncio.CancelledError
 
     def _read_cancelled(self) -> bool:
         return self._cancelled
@@ -202,7 +200,7 @@ class CancellationToken:
             return
         event = self._event
         if event is None:
-            event = self._event = anyio.Event()
+            event = self._event = asyncio.Event()
             if self._read_cancelled():
                 return
         await event.wait()

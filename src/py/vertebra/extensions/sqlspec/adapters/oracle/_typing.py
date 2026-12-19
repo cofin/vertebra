@@ -7,8 +7,6 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict, cast
 
-from anyio import CancelScope
-
 from vertebra.db.adapters.oracle import AsyncOraclePool, SyncOraclePool
 from vertebra.extensions.sqlspec.adapters.oracle.core import (
     OracleSessionContextConfig,
@@ -27,6 +25,7 @@ from vertebra.extensions.sqlspec.driver import (
     _record_exit_exception,
 )
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -449,17 +448,15 @@ class OracleAsyncConnectionContext(_AsyncConnectionBase):
         reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
         if reset_on_release and callable(reset_fn):
             try:
-                with CancelScope(shield=True):
-                    res = reset_fn()
-                    if inspect.isawaitable(res):
-                        await res
+                res = reset_fn()
+                if inspect.isawaitable(res):
+                    await shield_cleanup(res)
             except BaseException as exc:
                 _logger.debug("Oracle async session reset failed", exc_info=True)
                 primary_exc = _record_exit_exception(primary_exc, exc, "Oracle async session reset failed")
         for sql, params in sql_ops:
             try:
-                with CancelScope(shield=True):
-                    await OracleAsyncConnectionContext._exec_async(conn, sql, params)
+                await shield_cleanup(OracleAsyncConnectionContext._exec_async(conn, sql, params))
             except BaseException as exc:
                 _logger.debug("Oracle async release operation failed", exc_info=True)
                 primary_exc = _record_exit_exception(primary_exc, exc, "Oracle async release operation failed")

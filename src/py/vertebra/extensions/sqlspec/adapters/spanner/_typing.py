@@ -6,14 +6,13 @@ from collections.abc import Callable, Mapping, Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict, cast
 
-from anyio import CancelScope
-
 from vertebra.extensions.sqlspec.adapters.spanner.core import SpannerConnection
 from vertebra.extensions.sqlspec.driver import (
     _AdapterAsyncConnectionContext,
     _AdapterSyncConnectionContext,
     _record_exit_exception,
 )
+from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
     from sqlspec.core import StatementConfig
@@ -236,10 +235,9 @@ class SpannerAsyncConnectionContext(_AsyncConnectionBase):
         try:
             reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
             if callable(reset_fn):
-                with CancelScope(shield=True):
-                    res = reset_fn()
-                    if inspect.isawaitable(res):
-                        await res
+                res = reset_fn()
+                if inspect.isawaitable(res):
+                    await shield_cleanup(res)
         finally:
             if hasattr(conn, "_active_transaction"):
                 conn._active_transaction = None
@@ -626,8 +624,7 @@ class SpannerAsyncSessionContext:
                         _clear_driver_tx_state(driver)
                 elif exc_type is not None or primary_exc is not None or pooled_state or reset_on_release:
                     try:
-                        with CancelScope(shield=True):
-                            await driver.rollback()
+                        await shield_cleanup(driver.rollback())
                     except BaseException as rb_exc:
                         _logger.debug("Spanner async session rollback failed", exc_info=True)
                         primary_exc = _record_exit_exception(
@@ -640,8 +637,7 @@ class SpannerAsyncSessionContext:
             rel_tb = primary_exc.__traceback__ if primary_exc is not None else exc_tb
             if snap_ctx is not None:
                 try:
-                    with CancelScope(shield=True):
-                        await snap_ctx.__aexit__(rel_type, rel_val, rel_tb)
+                    await shield_cleanup(snap_ctx.__aexit__(rel_type, rel_val, rel_tb))
                 except BaseException as snap_exc:
                     _logger.debug("Spanner async snapshot close failed", exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, snap_exc, "Spanner async snapshot close failed")
@@ -704,10 +700,9 @@ async def _rollback_connection_async(conn: Any, *, force: bool = False) -> None:
         return
     rollback_fn = getattr(conn, "rollback", None)
     if callable(rollback_fn):
-        with CancelScope(shield=True):
-            res = rollback_fn()
-            if inspect.isawaitable(res):
-                await res
+        res = rollback_fn()
+        if inspect.isawaitable(res):
+            await shield_cleanup(res)
 
 
 def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:

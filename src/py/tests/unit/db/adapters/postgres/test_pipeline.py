@@ -555,7 +555,6 @@ async def _enter_cm(mode: Literal["sync", "async"], cm: Any) -> "AsyncIterator[A
             yield value
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_pipeline_pooled_and_transactional_scopes(mode: Literal["sync", "async"]) -> None:
     """Sync and async pipelines use one pooled lease when idle and reuse the pinned tx connection when active."""
@@ -684,7 +683,6 @@ async def _run_postgres_single_sync_scenario(
     assert await settle(mode, driver.select(sql.select)) == [{"id": 1, "label": "outer_kept"}]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("scenario", _POSTGRES_PIPELINE_EXIT_SCENARIOS)
 async def test_postgres_pipeline_exit_contract(

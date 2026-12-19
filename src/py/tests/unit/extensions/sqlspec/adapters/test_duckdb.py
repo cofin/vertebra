@@ -124,7 +124,6 @@ def test_duckdb_copy_ordering_arrow_divergence_savepoints_and_stores() -> None:
         assert namespace["DuckDBDriverFeatures"] is DuckDBDriverFeatures
 
 
-@pytest.mark.anyio
 async def test_duckdb_async_driver_dictionary() -> None:
     """Verify `DuckDBAsyncDriver` exposes `DuckDBAsyncDataDictionary` and executes savepoints."""
     conn = RecordingAsyncConn()
@@ -136,7 +135,6 @@ async def test_duckdb_async_driver_dictionary() -> None:
     assert isinstance(driver.data_dictionary, DuckDBAsyncDataDictionary)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_uuid_decimal_and_datetime_parameters_round_trip(mode: str) -> None:
     """Verify UUID, Decimal, and datetime parameters round-trip through DuckDB SQLSpec profile coercions."""
@@ -192,7 +190,6 @@ def test_duckdb_prepare_copy_to_query_orders_parameters(mode: str) -> None:
     assert params_no_param == (destination,)
 
 
-@pytest.mark.anyio
 async def test_duckdb_session_context_isolation_streams_and_mark_closed() -> None:
     """Verify sync/async DuckDB session contexts yield distinct drivers, close open streams, and mark closed."""
     sync_conn = RecordingSyncConn()
@@ -249,7 +246,6 @@ async def test_duckdb_session_context_isolation_streams_and_mark_closed() -> Non
         assert aconn_ref is async_conn
 
 
-@pytest.mark.anyio
 async def test_duckdb_reset_session_on_release_and_hooks() -> None:
     """Verify `reset_session_on_release=True` rolls back, resets settings, and runs extension/secret/create hooks."""
     sync_conn = RecordingSyncConn()
@@ -352,7 +348,6 @@ def test_duckdb_replicas_reject_same_file_loop(config_cls: type[Any], tmp_path: 
         )
 
 
-@pytest.mark.anyio
 async def test_duckdb_replicas_routing_and_derive_pool(tmp_path: Path) -> None:
     """Verify DuckDB `replicas=` routing, `read_only` preservation, and `derive_pool` specialization."""
     pri_file = tmp_path / "analytics_primary.duckdb"
@@ -432,7 +427,6 @@ async def test_duckdb_replicas_routing_and_derive_pool(tmp_path: Path) -> None:
     assert any(call[1] == "INSERT INTO events (id) VALUES (2)" for call in pri_async_conn.calls)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True])
 async def test_duckdb_reconcile_and_downgrade_live_stores(is_async_mode: bool) -> None:
     """Run live DuckDB `:memory:` reconcile -> companion indexes -> Litestar & Events CRUD -> downgrade."""
@@ -537,7 +531,6 @@ async def test_duckdb_reconcile_and_downgrade_live_stores(is_async_mode: bool) -
         sync_cfg.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True])
 async def test_duckdb_add_extension_migrations_runner_integration(tmp_path: Path, is_async_mode: bool) -> None:
     """Verify `add_extension_migrations` discovers and runs DuckDB reconcile/downgrade via MigrationCommands."""
@@ -651,7 +644,6 @@ def test_nested_msgspec_schema_and_builder_pushdown() -> None:
     assert hash_optimized_expression(outer_filter, "duckdb") != hash_optimized_expression(inner_filter, "duckdb")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 async def test_duckdb_connection_sql_reset_stages_surface_and_chain_errors(is_async_mode: bool) -> None:
     """DuckDB sync and async SQL reset stages run completely, surface cleanup errors, and attach notes on body failure."""
@@ -805,7 +797,6 @@ async def test_duckdb_connection_sql_reset_stages_surface_and_chain_errors(is_as
             pass
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_raw_select_executor_skips_sql_result_and_preserves_wire_formats(
     mode: Literal["sync", "async"],
@@ -914,7 +905,6 @@ async def test_duckdb_raw_select_executor_skips_sql_result_and_preserves_wire_fo
         await settle(mode, cfg.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_raw_select_executor_dynamic_secrets_and_subclass_overrides(
     mode: Literal["sync", "async"],

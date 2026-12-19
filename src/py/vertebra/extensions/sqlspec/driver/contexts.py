@@ -7,7 +7,7 @@ import weakref
 from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from anyio import CancelScope
+from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -524,8 +524,7 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
             rel_tb = primary_exc.__traceback__ if primary_exc is not None else exc_tb
             if self._tenant_lease is not None:
                 try:
-                    with CancelScope(shield=True):
-                        await self._tenant_lease.release(exc_type=rel_type, exc_val=rel_val, exc_tb=rel_tb)
+                    await shield_cleanup(self._tenant_lease.release(exc_type=rel_type, exc_val=rel_val, exc_tb=rel_tb))
                 except BaseException as rel_exc:
                     _logger.debug("%s async tenant lease release failed", self._engine_label, exc_info=True)
                     primary_exc = _record_exit_exception(
@@ -533,8 +532,10 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
                     )
             elif self._conn_ctx is not None:
                 try:
-                    with CancelScope(shield=True):
-                        suppressed = cast("bool | None", await self._conn_ctx.__aexit__(rel_type, rel_val, rel_tb))
+                    suppressed = cast(
+                        "bool | None",
+                        await shield_cleanup(self._conn_ctx.__aexit__(rel_type, rel_val, rel_tb)),
+                    )
                 except BaseException as ctx_exc:
                     _logger.debug("%s async connection release failed", self._engine_label, exc_info=True)
                     primary_exc = _record_exit_exception(
@@ -542,10 +543,9 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
                     )
             elif self._acquired_pool is not None and conn is not None:
                 try:
-                    with CancelScope(shield=True):
-                        rel_res = self._acquired_pool.release(conn)
-                        if inspect.isawaitable(rel_res):
-                            await rel_res
+                    rel_res = self._acquired_pool.release(conn)
+                    if inspect.isawaitable(rel_res):
+                        await shield_cleanup(rel_res)
                 except BaseException as pool_exc:
                     _logger.debug("%s async pool connection release failed", self._engine_label, exc_info=True)
                     primary_exc = _record_exit_exception(
@@ -603,19 +603,17 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
             return
         rollback_fn = getattr(conn, "rollback", None)
         if callable(rollback_fn):
-            with CancelScope(shield=True):
-                res = rollback_fn()
-                if inspect.isawaitable(res):
-                    await res
+            res = rollback_fn()
+            if inspect.isawaitable(res):
+                await shield_cleanup(res)
 
     async def _reset_conn(self, conn: Any) -> None:
         """Reset session state on `conn` under cancellation shielding."""
         reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
         if callable(reset_fn):
-            with CancelScope(shield=True):
-                res = reset_fn()
-                if inspect.isawaitable(res):
-                    await res
+            res = reset_fn()
+            if inspect.isawaitable(res):
+                await shield_cleanup(res)
 
     async def _cleanup_aenter_failure(self, exc: BaseException) -> None:
         """Release any partially acquired connection when `__aenter__` fails."""
@@ -631,10 +629,9 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
             close_fn = getattr(conn, "close", None)
             if callable(close_fn):
                 try:
-                    with CancelScope(shield=True):
-                        res = close_fn()
-                        if inspect.isawaitable(res):
-                            await res
+                    res = close_fn()
+                    if inspect.isawaitable(res):
+                        await shield_cleanup(res)
                 except BaseException as close_exc:
                     _logger.debug("%s async connection close failed", self._engine_label, exc_info=True)
                     if close_exc is not exc:
@@ -734,10 +731,9 @@ class _AdapterAsyncSessionContext[DriverT]:
                 and self._driver_in_transaction(driver)
             ):
                 try:
-                    with CancelScope(shield=True):
-                        res = driver.rollback()
-                        if inspect.isawaitable(res):
-                            await res
+                    res = driver.rollback()
+                    if inspect.isawaitable(res):
+                        await shield_cleanup(res)
                 except BaseException as rb_exc:
                     _logger.debug("%s async session rollback failed", self._engine_label, exc_info=True)
                     primary_exc = _record_exit_exception(
@@ -900,17 +896,15 @@ async def _rollback_connection_async(
         return
     rollback_fn = getattr(conn, "rollback", None)
     if callable(rollback_fn):
-        with CancelScope(shield=True):
-            res = rollback_fn()
-            if inspect.isawaitable(res):
-                await res
+        res = rollback_fn()
+        if inspect.isawaitable(res):
+            await shield_cleanup(res)
         return
     execute_fn = getattr(conn, "execute", None)
     if callable(execute_fn) and not _is_unopened_native_driver(conn, check_closed=check_closed):
-        with CancelScope(shield=True):
-            res = execute_fn(rollback_sql)
-            if inspect.isawaitable(res):
-                await res
+        res = execute_fn(rollback_sql)
+        if inspect.isawaitable(res):
+            await shield_cleanup(res)
 
 
 async def _reset_connection_async(
@@ -922,14 +916,12 @@ async def _reset_connection_async(
     """Reset session state asynchronously via driver reset hook or `statement` under cancellation shielding."""
     reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
     if callable(reset_fn):
-        with CancelScope(shield=True):
-            res = reset_fn()
-            if inspect.isawaitable(res):
-                await res
+        res = reset_fn()
+        if inspect.isawaitable(res):
+            await shield_cleanup(res)
         return
     execute_fn = getattr(conn, "execute", None)
     if callable(execute_fn) and not _is_unopened_native_driver(conn, check_closed=check_closed):
-        with CancelScope(shield=True):
-            res = execute_fn(statement)
-            if inspect.isawaitable(res):
-                await res
+        res = execute_fn(statement)
+        if inspect.isawaitable(res):
+            await shield_cleanup(res)

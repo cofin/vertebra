@@ -373,7 +373,6 @@ def test_serialize_fastpath_special_result_returns_zero_copy_arrow_memoryview() 
     assert serialize_fastpath_special_result(ImpostorArrowCursor()) is None
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("range_header", "status", "content_range", "expected"),
     [
@@ -418,7 +417,6 @@ async def test_storage_response_async_ranges(
     assert headers[b"etag"] == f'"{etag}"'.encode()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("range_header", "expected_status", "expected_body"),
     [(None, 200, b"0123456789"), ("bytes=2-5", 206, b"2345"), ("bytes=10-", 416, b"")],

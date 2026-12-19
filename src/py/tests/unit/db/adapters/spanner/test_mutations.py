@@ -20,7 +20,6 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json
 
 
-@pytest.mark.anyio
 async def test_spanner_batch_write_rejects_max_commit_delay_ms() -> None:
     """Sync and async Spanner driver batch_write methods no longer accept max_commit_delay_ms."""
     sync_driver = SyncSpannerDriver(SpannerConfig(), client=FakeSpannerClient())

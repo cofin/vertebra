@@ -214,7 +214,6 @@ def _make_async_config(
     )
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("catalog", "schema", "queue_table", "expected_ref", "expected_schema"),
     [
@@ -295,7 +294,6 @@ def test_databricks_litestar_store_decode_binary(raw_value: Any, expected: bytes
     assert store._coerce_bytes(raw_value) == expected
 
 
-@pytest.mark.anyio
 async def test_databricks_litestar_store_crud_and_expiry() -> None:
     """DatabricksLitestarStore executes Delta MERGE INTO, hex decoding, expiry checks, and missing-table handling."""
     future_iso = (datetime.now(UTC) + timedelta(minutes=10)).isoformat()

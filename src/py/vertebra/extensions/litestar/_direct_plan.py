@@ -1,5 +1,7 @@
 """Litestar direct signature plan compilation, body resolution, and execution."""
 
+import asyncio
+import contextvars
 import enum
 import functools
 import inspect
@@ -7,7 +9,6 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, cast, get_args, get_origin, get_type_hints
 from urllib.parse import parse_qsl
 
-import anyio.to_thread
 import msgspec
 
 from vertebra.extensions.litestar._handlers import (
@@ -36,6 +37,8 @@ from vertebra.server.routing.direct import (
     serialize_fastpath_special_result,
 )
 from vertebra.typing import Empty
+from vertebra.utils.concurrency import run_sync
+from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.serializers.pydantic import (
     get_pydantic_serializer,
@@ -319,7 +322,7 @@ async def execute_direct_signature_plan(
     if plan.is_async:
         out = await plan.fn(**kwargs)
     elif plan.sync_to_thread:
-        out = await anyio.to_thread.run_sync(functools.partial(plan.fn, **kwargs) if kwargs else plan.fn)
+        out = await _run_litestar_sync(plan.fn, kwargs)
     else:
         out = plan.fn(**kwargs)
         if inspect.isawaitable(out):
@@ -465,3 +468,18 @@ def _unwrap_direct_param_annotation(ann: Any, expected_marker_cls: str) -> tuple
     if not is_default:
         return False, None
     return True, args[0]
+
+
+async def _run_litestar_sync(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
+    """Execute a sync Litestar handler honoring ``litestar.concurrency.get_asyncio_executor()``."""
+    conc_mod = import_optional("litestar.concurrency")
+    get_executor = getattr(conc_mod, "get_asyncio_executor", None) if conc_mod is not None else None
+    executor = get_executor() if callable(get_executor) else None
+    bound = functools.partial(fn, **kwargs) if kwargs else fn
+    if executor is not None:
+        ctx = contextvars.copy_context()
+        return await asyncio.get_running_loop().run_in_executor(
+            cast("Any", executor),
+            functools.partial(ctx.run, bound),
+        )
+    return await run_sync(bound)

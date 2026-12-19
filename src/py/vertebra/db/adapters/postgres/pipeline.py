@@ -8,8 +8,6 @@ from decimal import Decimal
 from typing import Any, Literal, Protocol, Self, runtime_checkable
 from uuid import UUID
 
-from anyio import CancelScope
-
 from vertebra.db.adapters.postgres.types import (
     PgArray,
     PgBitString,
@@ -25,6 +23,7 @@ from vertebra.db.adapters.postgres.types import (
     PostgresValue,
 )
 from vertebra.db.driver import DataError, InterfaceError
+from vertebra.utils.concurrency import shield_cleanup
 
 __all__ = (
     "AsyncPostgresPipeline",
@@ -394,8 +393,7 @@ class AsyncPostgresPipeline(_PostgresPipelineBase[AsyncPostgresPipelineClientPro
                 if commit_ok:
                     await self._client.pipeline_finish(scope_id, True)
                 else:
-                    with CancelScope(shield=True):
-                        await self._client.pipeline_finish(scope_id, False)
+                    await shield_cleanup(self._client.pipeline_finish(scope_id, False))
             except Exception as err:
                 _logger.debug("Async pipeline_finish cleanup failed", exc_info=True)
                 if active_exc is not None:
@@ -407,8 +405,7 @@ class AsyncPostgresPipeline(_PostgresPipelineBase[AsyncPostgresPipelineClientPro
             if commit_ok:
                 await self._run_release_once()
             else:
-                with CancelScope(shield=True):
-                    await self._run_release_once()
+                await shield_cleanup(self._run_release_once())
         except Exception as err:
             _logger.debug("Async pipeline release cleanup failed", exc_info=True)
             if active_exc is not None:

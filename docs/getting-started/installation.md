@@ -4,7 +4,7 @@ Vertebra supports Python 3.12 through 3.15, including free-threaded builds, on L
 
 ## Install the Python Package
 
-`vertebra-core` installs the slim runtime and database base (`anyio>=4.0` and `msgspec>=0.23.0`). Install `vertebra-core[server]` to add `vertebra-server` (the HTTP server binary, web framework, and agent runtime), or `vertebra-core[cli]` to include the `vtb` CLI dependencies (`vertebra-server`, `pyyaml`, `rich`, and `rich-click`).
+`vertebra-core` installs the slim runtime and database base (`msgspec>=0.23.0`). Install `vertebra-core[server]` to add `vertebra-server` (the HTTP server binary, web framework, and agent runtime), or `vertebra-core[cli]` to include the `vtb` CLI dependencies (`vertebra-server`, `pyyaml`, `rich`, and `rich-click`).
 
 === "uv"
     ```bash
@@ -52,7 +52,7 @@ Prebuilt `vertebra-server` wheels include the `vertebra-server` binary. On Linux
 
 ## Optional Extras
 
-The base `vertebra-core` package depends only on `anyio` and `msgspec`. Add `server` or `cli` for the HTTP server, web framework, and CLI, and add extras for the drivers and tools Vertebra runs for you.
+The base `vertebra-core` package depends only on `msgspec` and uses Python's standard `asyncio` runtime with automatic event-loop detection (`uvloop`, `winloop`, `rloop`, or `zuvloop`). Add `server` or `cli` for the HTTP server, web framework, and CLI, and add extras for the drivers and tools Vertebra runs for you.
 
 ### Databases & Caches
 
@@ -69,7 +69,7 @@ The base `vertebra-core` package depends only on `anyio` and `msgspec`. Add `ser
 | `mongodb` | MongoDB driver |
 | `sybase` | SAP ASE (Sybase) driver |
 | `bigquery` | Google BigQuery driver |
-| `spanner` | Google Cloud Spanner driver |
+| `spanner` | Google Spanner driver |
 | `redis` | Redis RESP3 driver |
 | `valkey` | Valkey RESP3 driver |
 

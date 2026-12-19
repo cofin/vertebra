@@ -1089,7 +1089,6 @@ def test_engine_url_parsing_and_pool_key_contract(spec: EngineConformanceSpec) -
     assert DatabaseRegistry.pool_fingerprint(spec.sample_url) == key
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("spec", ENGINE_SPECS, ids=[s.engine for s in ENGINE_SPECS])
 async def test_engine_driver_resolution_and_provide_driver(
     spec: EngineConformanceSpec,
@@ -1144,7 +1143,6 @@ def test_sync_scalar_and_structured_types(
     _assert_scalar_case_value(type_case, actual)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("type_case", SCALAR_TYPE_CASES, ids=[c.name for c in SCALAR_TYPE_CASES])
 async def test_async_scalar_and_structured_types(
     async_sql_driver: tuple[EngineConformanceSpec, AsyncDatabaseDriver[Any]],
@@ -1238,7 +1236,6 @@ def test_sync_execution_contract(
         driver.select_value(amount_sql, (999,))
 
 
-@pytest.mark.anyio
 async def test_async_execution_contract(
     async_sql_driver: tuple[EngineConformanceSpec, AsyncDatabaseDriver[Any]],
 ) -> None:
@@ -1340,7 +1337,6 @@ def test_sync_transaction_commit_and_rollback(
     )
 
 
-@pytest.mark.anyio
 async def test_async_transaction_commit_and_rollback(
     async_sql_driver: tuple[EngineConformanceSpec, AsyncDatabaseDriver[Any]],
 ) -> None:
@@ -1397,7 +1393,6 @@ def test_sync_typed_database_errors(
     assert isinstance(bad_sql_exc.value, DatabaseError)
 
 
-@pytest.mark.anyio
 async def test_async_typed_database_errors(
     async_sql_driver: tuple[EngineConformanceSpec, AsyncDatabaseDriver[Any]],
 ) -> None:
@@ -1473,7 +1468,6 @@ def test_sync_arrow_data_plane_roundtrip(
     assert _batch_row_total(batches) == 3
 
 
-@pytest.mark.anyio
 async def test_async_arrow_data_plane_roundtrip(
     async_sql_driver: tuple[EngineConformanceSpec, AsyncDatabaseDriver[Any]],
 ) -> None:
@@ -1533,7 +1527,6 @@ def test_sync_cancel_idle_is_idempotent(
     assert driver.select_value(spec.probe_sql, value_type=int) == 1
 
 
-@pytest.mark.anyio
 async def test_async_cancel_idle_is_idempotent(
     async_sql_driver: tuple[EngineConformanceSpec, AsyncDatabaseDriver[Any]],
 ) -> None:
@@ -1563,7 +1556,6 @@ def test_sync_pipeline_capability(
     assert results[2] == [{"id": 1, "label": "piped_a"}, {"id": 2, "label": "piped_b"}]
 
 
-@pytest.mark.anyio
 async def test_async_pipeline_capability(
     async_sql_driver: tuple[EngineConformanceSpec, AsyncDatabaseDriver[Any]],
 ) -> None:
@@ -1681,7 +1673,6 @@ def test_datafusion_table_registration_and_arrow_execution(input_kind: str) -> N
             table_input.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("cache_spec", CACHE_ENGINE_SPECS, ids=[s.engine for s in CACHE_ENGINE_SPECS])
 async def test_cache_config_url_pool_key_and_provide_driver(cache_spec: CacheConformanceSpec) -> None:
     """`RedisConfig` and `ValkeyConfig` parse URLs, expose `pool_key`, and resolve drivers via `provide_driver`."""
@@ -1772,7 +1763,6 @@ def test_sync_cache_roundtrip_and_pipeline(
         driver.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("cache_spec", CACHE_ENGINE_SPECS, ids=[s.engine for s in CACHE_ENGINE_SPECS])
 async def test_async_cache_roundtrip_and_pipeline(
     cache_spec: CacheConformanceSpec,
@@ -1808,7 +1798,6 @@ async def test_async_cache_roundtrip_and_pipeline(
         await driver.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("url_attr", ["tcp_url", "srv_url"])
 @pytest.mark.parametrize("doc_spec", DOCUMENT_ENGINE_SPECS, ids=[s.engine for s in DOCUMENT_ENGINE_SPECS])
 async def test_document_config_url_pool_key_and_provide_driver(
@@ -2004,7 +1993,6 @@ def test_sync_document_roundtrip_and_arrow(
         driver.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("doc_spec", DOCUMENT_ENGINE_SPECS, ids=[s.engine for s in DOCUMENT_ENGINE_SPECS])
 async def test_async_document_roundtrip_and_arrow(
     doc_spec: DocumentConformanceSpec,
@@ -2110,7 +2098,6 @@ async def test_async_document_roundtrip_and_arrow(
         await driver.aclose()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("doc_spec", DOCUMENT_ENGINE_SPECS, ids=[s.engine for s in DOCUMENT_ENGINE_SPECS])
 async def test_close_with_open_cursor_returns_promptly(
@@ -2302,7 +2289,6 @@ def test_mssql_driver_raises_missing_dependency_when_wheel_absent(
         reset_dependency_cache("vertebra._mssql")
 
 
-@pytest.mark.anyio
 async def test_sybase_driver_raises_missing_dependency_when_wheel_absent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

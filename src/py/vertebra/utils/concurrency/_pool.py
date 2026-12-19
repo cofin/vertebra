@@ -7,14 +7,13 @@ import contextvars
 import functools
 import logging
 import os
-import sys
 import threading
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from vertebra.utils.loops import create_event_loop
-from vertebra.utils.portal import PortalProvider
+from vertebra.utils.concurrency._loops import create_event_loop, is_free_threaded
+from vertebra.utils.concurrency._portal import PortalProvider
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -27,8 +26,8 @@ __all__ = (
     "async_",
     "is_free_threaded",
     "run_",
+    "run_sync",
 )
-
 
 logger = logging.getLogger(__name__)
 
@@ -52,9 +51,6 @@ class SyncLoopShardedResource[T]:
     def get(self, loop: asyncio.AbstractEventLoop | None = None) -> T:
         """Return the resource bound to the current or specified event loop, creating it synchronously if needed."""
         target_loop = loop or asyncio.get_running_loop()
-        existing = self._by_loop.get(target_loop)
-        if existing is not None:
-            return existing
         with self._lock:
             existing = self._by_loop.get(target_loop)
             if existing is None:
@@ -87,7 +83,8 @@ class AsyncLoopShardedResource[T]:
     async def get(self, loop: asyncio.AbstractEventLoop | None = None) -> T:
         """Return the resource bound to the current or specified event loop, awaiting factory if needed."""
         target_loop = loop or asyncio.get_running_loop()
-        existing = self._by_loop.get(target_loop)
+        with self._lock:
+            existing = self._by_loop.get(target_loop)
         if existing is not None:
             return existing
         created = await self._async_factory()
@@ -110,12 +107,13 @@ class SyncPool:
     _default_instance: "ClassVar[SyncPool | None]" = None
     _default_lock: ClassVar[threading.Lock] = threading.Lock()
 
-    __slots__ = ("_executor", "_loop_queues", "_loop_queues_lock", "_max_workers", "_pid")
+    __slots__ = ("_executor", "_executor_lock", "_loop_queues", "_loop_queues_lock", "_max_workers", "_pid")
 
     def __init__(self, max_workers: int | None = None) -> None:
         cpu_count = os.cpu_count() or 4
         self._max_workers = max(1, max_workers if max_workers is not None else cpu_count * 2)
         self._executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._executor_lock = threading.Lock()
         self._pid: int | None = None
         self._loop_queues: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _AsyncCompletionQueue] = (
             weakref.WeakKeyDictionary()
@@ -168,16 +166,15 @@ class SyncPool:
 
     def shutdown(self, *, wait: bool = True) -> None:
         """Shut down the underlying thread pool executor."""
-        if self._executor is not None:
-            with contextlib.suppress(RuntimeError, OSError):
-                self._executor.shutdown(wait=wait)
+        with self._executor_lock:
+            executor = self._executor
             self._executor = None
             self._pid = None
+        if executor is not None:
+            with contextlib.suppress(RuntimeError, OSError):
+                executor.shutdown(wait=wait)
 
     def _get_loop_queue(self, loop: asyncio.AbstractEventLoop) -> "_AsyncCompletionQueue":
-        queue = self._loop_queues.get(loop)
-        if queue is not None:
-            return queue
         with self._loop_queues_lock:
             queue = self._loop_queues.get(loop)
             if queue is None:
@@ -187,21 +184,25 @@ class SyncPool:
 
     def _ensure_executor(self) -> concurrent.futures.ThreadPoolExecutor:
         current_pid = os.getpid()
-        if self._executor is None or self._pid != current_pid:
-            self._executor = concurrent.futures.ThreadPoolExecutor(
-                max_workers=self._max_workers,
-                thread_name_prefix="vertebra-ft-sync",
-            )
-            self._pid = current_pid
-        return self._executor
+        with self._executor_lock:
+            if self._executor is None or self._pid != current_pid:
+                self._executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=self._max_workers,
+                    thread_name_prefix="vertebra-ft-sync",
+                )
+                self._pid = current_pid
+            return self._executor
 
 
 class CapacityLimiter:
     """Limit the number of concurrent operations using a per-loop asyncio.Semaphore."""
 
+    __slots__ = ("_fallback_semaphore", "_lock", "_pid", "_semaphores_by_loop", "_total_tokens")
+
     def __init__(self, total_tokens: int) -> None:
         """Initialize the capacity limiter."""
         self._total_tokens = total_tokens
+        self._lock = threading.Lock()
         self._semaphores_by_loop: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
             weakref.WeakKeyDictionary()
         )
@@ -215,10 +216,11 @@ class CapacityLimiter:
 
     @total_tokens.setter
     def total_tokens(self, value: int) -> None:
-        self._total_tokens = value
-        self._semaphores_by_loop.clear()
-        self._fallback_semaphore = None
-        self._pid = None
+        with self._lock:
+            self._total_tokens = value
+            self._semaphores_by_loop.clear()
+            self._fallback_semaphore = None
+            self._pid = None
 
     async def acquire(self) -> None:
         """Acquire a token from the semaphore bound to the current event loop."""
@@ -242,39 +244,30 @@ class CapacityLimiter:
         _ = (exc_type, exc_val, exc_tb)
         self.release()
 
-    def __enter__(self) -> None:
-        """Enter synchronous context (no-op for async limiter)."""
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: "TracebackType | None",
-    ) -> None:
-        """Exit synchronous context."""
-        _ = (exc_type, exc_val, exc_tb)
-        self.release()
-
     @property
     def _semaphore(self) -> asyncio.Semaphore:
         current_pid = os.getpid()
-        if self._pid != current_pid:
-            self._semaphores_by_loop.clear()
-            self._fallback_semaphore = None
-            self._pid = current_pid
-
         try:
-            loop = asyncio.get_running_loop()
+            loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
         except RuntimeError:
-            if self._fallback_semaphore is None:
-                self._fallback_semaphore = asyncio.Semaphore(self._total_tokens)
-            return self._fallback_semaphore
+            loop = None
 
-        sem = self._semaphores_by_loop.get(loop)
-        if sem is None:
-            sem = asyncio.Semaphore(self._total_tokens)
-            self._semaphores_by_loop[loop] = sem
-        return sem
+        with self._lock:
+            if self._pid != current_pid:
+                self._semaphores_by_loop.clear()
+                self._fallback_semaphore = None
+                self._pid = current_pid
+
+            if loop is None:
+                if self._fallback_semaphore is None:
+                    self._fallback_semaphore = asyncio.Semaphore(self._total_tokens)
+                return self._fallback_semaphore
+
+            sem = self._semaphores_by_loop.get(loop)
+            if sem is None:
+                sem = asyncio.Semaphore(self._total_tokens)
+                self._semaphores_by_loop[loop] = sem
+            return sem
 
 
 def run_[**ParamSpecT, ReturnT](
@@ -293,12 +286,21 @@ def async_[**ParamSpecT, ReturnT](
     return _AsyncWrapper(function, limiter)
 
 
-def is_free_threaded() -> bool:
-    """Return True when running on a free-threaded Python interpreter with the GIL disabled."""
-    check = getattr(sys, "_is_gil_enabled", None)
-    if callable(check):
-        return not bool(check())
-    return False
+async def run_sync[*PosArgsT, ReturnT](
+    function: Callable[[*PosArgsT], ReturnT],
+    *args: *PosArgsT,
+    limiter: CapacityLimiter | None = None,
+    abandon_on_cancel: bool = True,
+) -> ReturnT:
+    """Execute a blocking callable off the event loop with optional concurrency limiting.
+
+    When ``abandon_on_cancel`` is ``False``, this waits for the in-flight worker thread
+    to finish before releasing ``limiter`` and propagating ``CancelledError``.
+    """
+    if limiter is not None:
+        async with limiter:
+            return await _dispatch_to_thread(function, args, abandon_on_cancel=abandon_on_cancel)
+    return await _dispatch_to_thread(function, args, abandon_on_cancel=abandon_on_cancel)
 
 
 class _AsyncCompletionQueue:
@@ -328,20 +330,39 @@ class _AsyncCompletionQueue:
 
     def drain(self) -> None:
         """Resolve all queued futures on the owning event loop thread."""
-        while True:
+        try:
+            while True:
+                with self._lock:
+                    if not self._items:
+                        self._wake_armed = False
+                        return
+                    batch = self._items
+                    self._items = []
+                for fut, value, exc in batch:
+                    if fut.done():
+                        continue
+                    if exc is not None:
+                        if isinstance(exc, StopIteration):
+                            translated = RuntimeError("StopIteration raised in SyncPool worker")
+                            translated.__cause__ = exc
+                            fut.set_exception(translated)
+                        else:
+                            fut.set_exception(exc)
+                    else:
+                        fut.set_result(value)
+        finally:
+            reschedule = False
             with self._lock:
-                if not self._items:
-                    self._wake_armed = False
-                    return
-                batch = self._items
-                self._items = []
-            for fut, value, exc in batch:
-                if fut.done():
-                    continue
-                if exc is not None:
-                    fut.set_exception(exc)
+                if self._items:
+                    self._wake_armed = True
+                    reschedule = True
                 else:
-                    fut.set_result(value)
+                    self._wake_armed = False
+            if reschedule:
+                loop = self._loop_ref()
+                if loop is not None and not loop.is_closed():
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(self.drain)
 
 
 class _RunWrapper[**ParamSpecT, ReturnT]:
@@ -374,10 +395,37 @@ class _AsyncWrapper[**ParamSpecT, ReturnT]:
     async def __call__(self, *args: ParamSpecT.args, **kwargs: ParamSpecT.kwargs) -> ReturnT:
         if self._limiter is not None:
             async with self._limiter:
-                return await self._dispatch(*args, **kwargs)
-        return await self._dispatch(*args, **kwargs)
+                return await _dispatch_to_thread(self._function, args, kwargs=kwargs, abandon_on_cancel=True)
+        return await _dispatch_to_thread(self._function, args, kwargs=kwargs, abandon_on_cancel=True)
 
-    async def _dispatch(self, *args: ParamSpecT.args, **kwargs: ParamSpecT.kwargs) -> ReturnT:
-        if is_free_threaded():
-            return await SyncPool.default().submit_async(self._function, *args, **kwargs)
-        return await asyncio.to_thread(self._function, *args, **kwargs)
+
+async def _dispatch_to_thread[ReturnT](
+    function: Callable[..., ReturnT],
+    args: tuple[Any, ...],
+    *,
+    kwargs: dict[str, Any] | None = None,
+    abandon_on_cancel: bool,
+) -> ReturnT:
+    call_kwargs = kwargs or {}
+    coro = (
+        SyncPool.default().submit_async(function, *args, **call_kwargs)
+        if is_free_threaded()
+        else asyncio.to_thread(function, *args, **call_kwargs)
+    )
+    if abandon_on_cancel:
+        return await coro
+    task: asyncio.Task[ReturnT] = asyncio.ensure_future(coro)
+    cancelled: asyncio.CancelledError | None = None
+    while True:
+        try:
+            result = await asyncio.shield(task)
+            break
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+            if task.done():
+                if not task.cancelled():
+                    task.exception()
+                raise
+    if cancelled is not None:
+        raise cancelled
+    return result

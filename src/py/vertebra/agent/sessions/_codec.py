@@ -1,10 +1,10 @@
 """Internal locking and envelope codec helpers shared by agent session stores."""
 
+import asyncio
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
-import anyio
 import msgspec
 
 from vertebra.agent.agents import AgentMessage
@@ -13,6 +13,7 @@ from vertebra.agent.sessions.protocol import (
     TEMP_STATE_PREFIX,
     USER_STATE_PREFIX,
 )
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = (
@@ -36,7 +37,7 @@ class LockManager:
 
     def __init__(self) -> None:
         self._entries: dict[tuple[str, str], _LockEntry] = {}
-        self._meta_lock = anyio.Lock()
+        self._meta_lock = asyncio.Lock()
 
     @asynccontextmanager
     async def acquire(self, owner: str, session_id: str) -> AsyncGenerator[None]:
@@ -52,11 +53,14 @@ class LockManager:
             async with entry.lock:
                 yield
         finally:
-            with anyio.CancelScope(shield=True):
+
+            async def _release() -> None:
                 async with self._meta_lock:
                     entry.waiters -= 1
                     if entry.waiters <= 0 and self._entries.get(key) is entry:
                         del self._entries[key]
+
+            await shield_cleanup(_release())
 
 
 def encode_envelope(
@@ -142,5 +146,5 @@ class _LockEntry:
     __slots__ = ("lock", "waiters")
 
     def __init__(self) -> None:
-        self.lock = anyio.Lock()
+        self.lock = asyncio.Lock()
         self.waiters = 0

@@ -94,7 +94,6 @@ def test_mysql_core_driver_dictionary_events_and_litestar() -> None:
     assert "DATETIME(6)" in ddl
 
 
-@pytest.mark.anyio
 async def test_mysql_async_driver_dispatch() -> None:
     """Verify `MySQLAsyncDriver` executes parameterized `?` queries asynchronously."""
     conn = RecordingAsyncConn(rows=[{"id": 9}], columns=["id"])
@@ -104,7 +103,6 @@ async def test_mysql_async_driver_dispatch() -> None:
     assert conn.calls[-1][2] == [9]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchronous: bool) -> None:
     """Verify MySQL SQLSpec cache hit performs one native execute, CRUD/many/JSON/errors, and DB-API cursor."""
@@ -339,7 +337,6 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(asynchron
         native_sync.close()
 
 
-@pytest.mark.anyio
 async def test_mysql_session_context_isolation_and_mark_closed() -> None:
     """Verify sync/async MySQL session contexts yield distinct drivers and mark them closed on exit."""
     sync_conn = RecordingSyncConn()
@@ -377,7 +374,6 @@ async def test_mysql_session_context_isolation_and_mark_closed() -> None:
         _ = ad2.connection.execute("SELECT 1")
 
 
-@pytest.mark.anyio
 async def test_mysql_reset_session_on_release_and_connection_hooks() -> None:
     """Verify `reset_session_on_release=True` rolls back uncommitted state, runs `RESET CONNECTION`, and invokes hooks."""
     sync_conn = RecordingSyncConn()
@@ -436,7 +432,6 @@ def test_mysql_replicas_reject_boolean_shorthand(config_cls: type[Any]) -> None:
         config_cls(url="mysql://user:pw@127.0.0.1:3306/appdb", replicas=True, share_pool=False)
 
 
-@pytest.mark.anyio
 async def test_mysql_replicas_routing_and_replica_session() -> None:
     """Verify MySQL `replicas=` routes reads to replicas and writes to primary for sync and async configs."""
     pri_sync_conn = RecordingSyncConn(rows=[{"src": "primary"}], columns=["src"])
@@ -484,7 +479,6 @@ async def test_mysql_replicas_routing_and_replica_session() -> None:
     assert any(call[1] == "INSERT INTO notes (id) VALUES (2)" for call in pri_async_conn.calls)
 
 
-@pytest.mark.anyio
 async def test_mysql_session_exit_closes_streams_when_rollback_raises_and_chains_notes() -> None:
     """Verify MySQL session exit closes streams even if rollback raises and chains notes via `add_note`."""
 
@@ -532,7 +526,6 @@ async def test_mysql_session_exit_closes_streams_when_rollback_raises_and_chains
         _ = a_drv.connection.execute("SELECT 1")
 
 
-@pytest.mark.anyio
 async def test_mysql_enter_failure_releases_lease_and_marks_driver_closed() -> None:
     """Verify connection/hook/prepare failures during `__enter__`/`__aenter__` release leases and close drivers."""
     events: list[str] = []
@@ -654,7 +647,6 @@ class _RecordingMySQLReconcileAsyncConn(RecordingAsyncConn):
         return [("8.4.3",)], ["version"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("is_async_mode", "index_already_present"),
     [

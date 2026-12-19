@@ -208,7 +208,6 @@ def test_lease_wait_defaults_to_thirty_seconds_without_an_acquire_timeout() -> N
     assert driver._lease_timeout_ms() == 30_000
 
 
-@pytest.mark.anyio
 async def test_pid_lease_helpers_return_none_without_a_broker() -> None:
     driver = _LeaseTestDriver(_LeaseTestConfig())
     assert driver._acquire_pid_lease() is None
@@ -301,7 +300,6 @@ class _Driver(CommonDriverMixin[Any]):
     __slots__ = ()
 
 
-@pytest.mark.anyio
 async def test_waiting_acquire_lets_the_lease_holder_release() -> None:
     """A task waiting for the only slot gets it once another task on the same loop releases it."""
     broker = LeaseBroker(pool_size=1, max_overflow=0)
@@ -321,7 +319,6 @@ async def test_waiting_acquire_lets_the_lease_holder_release() -> None:
     assert time.perf_counter() - started < 1.0
 
 
-@pytest.mark.anyio
 async def test_acquire_times_out_without_stalling_other_tasks() -> None:
     """With every slot held, the acquire raises ``PoolExhaustedError`` at its timeout while other tasks keep running."""
     broker = LeaseBroker(pool_size=1, max_overflow=0)
@@ -345,7 +342,6 @@ async def test_acquire_times_out_without_stalling_other_tasks() -> None:
     assert 0.15 < elapsed < 1.5
 
 
-@pytest.mark.anyio
 async def test_async_transport_and_custom_async_source_checkout_and_reject_sync() -> None:
     """Async transports and AsyncBrokerLeaseSource acquire asynchronously and reject synchronous acquire."""
     transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))

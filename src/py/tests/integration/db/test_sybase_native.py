@@ -43,7 +43,6 @@ def sybase_config(request: pytest.FixtureRequest) -> SybaseConfig:
     return fixture_cfg
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sybase_autocommit_ddl_and_transactions(
     sybase_config: SybaseConfig,
@@ -90,7 +89,6 @@ async def test_sybase_autocommit_ddl_and_transactions(
                 await driver.execute(_drop_if_exists_sql(table))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sybase_types_roundtrip_and_cached_dynamic_statements(
     sybase_config: SybaseConfig,
@@ -193,7 +191,6 @@ async def test_sybase_types_roundtrip_and_cached_dynamic_statements(
                 await driver.execute(_drop_if_exists_sql(table))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sybase_zero_row_arrow_connect_database_and_cursors(
     sybase_config: SybaseConfig,

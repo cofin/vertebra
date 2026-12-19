@@ -47,7 +47,6 @@ def _authorize_nothing() -> bool:
 _AUTHORIZER_CALLS: list[tuple[str, Any]] = []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("authorizer", "expected"),
     [
@@ -80,7 +79,6 @@ async def test_subscription_authorizer_uses_the_shape_stored_at_startup(
     assert [expected] == _AUTHORIZER_CALLS
 
 
-@pytest.mark.anyio
 async def test_stateless_subscription_acknowledges_requested_notifications_and_closes_with_result() -> None:
     """A native stateless listener acknowledges first, filters updates, and closes cleanly."""
     core = MCPCore()
@@ -131,7 +129,6 @@ async def test_stateless_subscription_acknowledges_requested_notifications_and_c
         await anext(stream)
 
 
-@pytest.mark.anyio
 async def test_subscriptions_listen_identical_error_for_missing_and_cross_owner_tasks_and_filter_cap() -> None:
     """subscriptions/listen returns identical 400/-32602 for missing and cross-owner taskIds and enforces caps."""
     core = MCPCore(config=MCPConfig(max_subscriptions_per_session=2))

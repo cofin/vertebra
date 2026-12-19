@@ -12,7 +12,6 @@ from collections.abc import Callable, Mapping
 from typing import Any, Literal
 from urllib.parse import parse_qs
 
-import anyio
 import msgspec
 
 from vertebra.agent.bots._http import header_value, json_webhook_response
@@ -27,6 +26,7 @@ from vertebra.agent.bots.types import (
 )
 from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
+from vertebra.utils.concurrency import CancelScope, TaskGroup, shield_cleanup
 from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
@@ -277,7 +277,7 @@ class SlackBotAdapter:
         self,
         router: BotRouter,
         *,
-        stop_event: anyio.Event | None = None,
+        stop_event: asyncio.Event | None = None,
     ) -> None:
         """Connect to Slack Socket Mode via ``apps.connections.open`` and dispatch frames."""
         app_token = self.config.app_token
@@ -315,22 +315,21 @@ class SlackBotAdapter:
 
     async def aclose(self) -> None:
         """Cancel tracked background event tasks and close owned HTTP resources."""
-        with anyio.CancelScope(shield=True):
-            tasks = tuple(self._background_tasks)
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            self._background_tasks.clear()
-            if self._client is not None and self._owns_client:
-                client, self._client = self._client, None
-                if isinstance(client, AsyncHttpClient):
-                    client.close()
-                else:
-                    close_fn = getattr(client, "close", None)
-                    if callable(close_fn):
-                        close_fn()
+        tasks = tuple(self._background_tasks)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await shield_cleanup(asyncio.gather(*tasks, return_exceptions=True))
+        self._background_tasks.clear()
+        if self._client is not None and self._owns_client:
+            client, self._client = self._client, None
+            if isinstance(client, AsyncHttpClient):
+                client.close()
+            else:
+                close_fn = getattr(client, "close", None)
+                if callable(close_fn):
+                    close_fn()
 
     def _ensure_client(self) -> AsyncHttpClient | AsyncHttpRequester:
         if self._client is None:
@@ -721,32 +720,32 @@ class SlackBotAdapter:
         ws: Any,
         router: BotRouter,
         *,
-        stop_event: anyio.Event | None = None,
+        stop_event: asyncio.Event | None = None,
     ) -> None:
         if stop_event is None:
             await self._drain_socket_frames(ws, router)
             return
         if stop_event.is_set():
             return
-        with anyio.CancelScope() as scope:
+        async with CancelScope() as scope:
 
             async def _watch_stop() -> None:
                 await stop_event.wait()
                 scope.cancel()
 
-            async with anyio.create_task_group() as tg:
+            async with TaskGroup() as tg:
                 tg.start_soon(_watch_stop)
                 try:
                     await self._drain_socket_frames(ws, router, stop_event=stop_event)
                 finally:
-                    tg.cancel_scope.cancel()
+                    tg.cancel()
 
     async def _drain_socket_frames(
         self,
         ws: Any,
         router: BotRouter,
         *,
-        stop_event: anyio.Event | None = None,
+        stop_event: asyncio.Event | None = None,
     ) -> None:
         async for raw_frame in ws:
             if stop_event is not None and stop_event.is_set():

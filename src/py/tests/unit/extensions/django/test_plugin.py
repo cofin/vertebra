@@ -88,6 +88,7 @@ from vertebra.framework.storage import AsyncStorageRegistry as NeutralAsyncStora
 from vertebra.framework.storage import SyncStorageRegistry as NeutralSyncStorageRegistry
 from vertebra.server.channels import ChannelBus
 from vertebra.storage import AsyncObjectStore, MemoryConfig, SyncObjectStore
+from vertebra.utils.concurrency import run_async
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -350,7 +351,6 @@ def test_vertebra_django_backends_accepted_by_plugin(backend: str) -> None:
     plugin._validate_settings(plugin_settings)
 
 
-@pytest.mark.anyio
 async def test_django_cache_storage_mail_channels_queues_security_and_templates() -> None:
     """Verify Django CacheBackend, Storage, EmailBackend, ChannelLayer, QueuesBackend, Security, and Templates."""
     cache = CacheBackend("vertebra://default", {"TIMEOUT": 120, "KEY_PREFIX": "dj"})
@@ -442,7 +442,6 @@ async def test_django_cache_storage_mail_channels_queues_security_and_templates(
         clear_vite_bridges()
 
 
-@pytest.mark.anyio
 async def test_django_fastpath_async_views_cached_msgspec_view_wrap_asgi_and_send_raw_response() -> None:
     """Verify Django DirectRouteDispatcher supports async def views, caches stateless StructuredView, and uses send_raw_response."""
 
@@ -730,7 +729,6 @@ def test_django_email_backend_base_class_open_close_and_zero_deprecation_warning
     live_backend.close()
 
 
-@pytest.mark.anyio
 async def test_django_adapters_delegate_to_neutral_framework_modules_and_security_middleware() -> None:
     """Verify Django adapters re-export neutral modules and enforce SecurityBridge middleware."""
     assert JWKSVerifier is NeutralJWKSVerifier
@@ -871,7 +869,6 @@ def test_django_security_bridge_rejects_issuer_or_audience_without_jwt_secret(br
         SecurityBridge(**bridge_kwargs)
 
 
-@pytest.mark.anyio
 async def test_django_fastpath_is_strictly_opt_in_and_returns_none_without_opt_in_routes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -906,7 +903,6 @@ async def test_django_fastpath_is_strictly_opt_in_and_returns_none_without_opt_i
     assert decode_json(bytes(resp.body)) == {"ok": "yes"}
 
 
-@pytest.mark.anyio
 async def test_django_fastpath_dispatch_async_preserves_headers_query_and_scheme() -> None:
     """ASGI fastpath populates headers, query string, TLS scheme, and path params on Request."""
     captured: dict[str, Any] = {}
@@ -1154,7 +1150,6 @@ def test_django_system_checks_warn_on_threads_and_unsafe_cors(monkeypatch: pytes
     assert {"vertebra.W001", "vertebra.W002"} <= ids
 
 
-@pytest.mark.anyio
 async def test_django_security_bridge_enforces_jwks_verifier() -> None:
     """SecurityBridge middleware enforces jwks_verifier when configured for both sync and async views."""
 
@@ -1247,14 +1242,14 @@ def test_django_email_backend_settings_tls_attachments_and_single_loop(
     multi.attach_alternative("BEGIN:VCALENDAR", "text/calendar")
 
     run_calls = 0
-    orig_run = asyncio.run
+    orig_run = run_async
 
-    def _counting_run(coro: Any) -> Any:
+    def _counting_run(coro: Any, *args: Any, **kwargs: Any) -> Any:
         nonlocal run_calls
         run_calls += 1
-        return orig_run(coro)
+        return orig_run(coro, *args, **kwargs)
 
-    monkeypatch.setattr("vertebra.extensions.django.mail.asyncio.run", _counting_run)
+    monkeypatch.setattr("vertebra.extensions.django.mail.run_async", _counting_run)
     sent = mem_backend.send_messages([multi, {"subject": "Second", "to": ["a@example.test"]}])
     assert sent == 2
     assert run_calls == 1
@@ -1266,7 +1261,6 @@ def test_django_email_backend_settings_tls_attachments_and_single_loop(
     assert any(a.content_type == "text/calendar" for a in captured.attachments)
 
 
-@pytest.mark.anyio
 async def test_django_channel_layer_capacity_binary_separator_subscribe_and_flush() -> None:
     """ChannelLayer raises ChannelFull, preserves bytes via msgpack, uses '!' names, avoids resubscribe, and flushes cleanly."""
     sub_calls = 0

@@ -1,5 +1,6 @@
 """Gemini Developer and Vertex AI streaming provider on the native HTTP stream."""
 
+import asyncio
 import base64
 import os
 import secrets
@@ -7,7 +8,6 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequen
 from contextlib import aclosing
 from typing import Any, Literal, cast
 
-import anyio
 import msgspec
 
 from vertebra._vertebra import (
@@ -31,6 +31,7 @@ from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.providers.types import BinaryPart, ModelCapabilities, ServiceTier, TextPart
 from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions, ModelDelta
 from vertebra.telemetry.genai import GenAiUsage
+from vertebra.utils.concurrency import fail_after
 from vertebra.utils.serializers import encode_json
 
 __all__ = ("GoogleGenAIProvider",)
@@ -302,7 +303,7 @@ class GoogleGenAIProvider(BatchStreamMixin):
         *,
         service_tier: ServiceTier | None,
     ) -> list[ModelDelta]:
-        with anyio.fail_after(self._deferred_poll_timeout_s):
+        async with fail_after(self._deferred_poll_timeout_s):
             interaction = await self._request_json_with_auth_retry(
                 "POST", url, payload=payload, service_tier=service_tier
             )
@@ -315,7 +316,7 @@ class GoogleGenAIProvider(BatchStreamMixin):
                 poll_url = f"{url.rstrip('/')}/{validated_id}"
                 delay = self._deferred_poll_initial_s
                 while status not in _DEFERRED_TERMINAL_STATUSES:
-                    await anyio.sleep(delay)
+                    await asyncio.sleep(delay)
                     delay = min(self._deferred_poll_max_s, delay * 2.0)
                     interaction = await self._request_json_with_auth_retry("GET", poll_url, service_tier=service_tier)
                     status = interaction.get("status")

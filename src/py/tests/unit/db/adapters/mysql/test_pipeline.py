@@ -50,7 +50,6 @@ def test_mysql_driver_and_pipeline_resolution_identity(
     assert getattr(mod, symbol_name) is getattr(exp_mod, symbol_name)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("scenario", PIPELINE_EXIT_SCENARIOS)
 async def test_mysql_pipeline_exit_contract(

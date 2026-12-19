@@ -261,7 +261,11 @@ _PLAIN_HEADER_VALUE = re.compile(r"[\t -~]*")
 _MAX_SAFE_INTEGER = (1 << 53) - 1
 _MAX_SCHEMA_DEPTH = 64
 _MAX_SCHEMA_VISITS = 10_000
-_HEADER_TYPES = {"string": str, "integer": int, "boolean": bool}
+_HEADER_TYPES: dict[str, type[str] | type[int] | type[bool]] = {
+    "string": str,
+    "integer": int,
+    "boolean": bool,
+}
 _UNREACHABLE_CHILDREN = (
     "items",
     "prefixItems",

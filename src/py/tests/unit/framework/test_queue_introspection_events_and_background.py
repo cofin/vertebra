@@ -63,7 +63,6 @@ from vertebra.framework.queues.base import (
 from vertebra.server.lanes import LaneConfig, WorkerRunner
 
 
-@pytest.mark.anyio
 async def test_task_execution_context_helpers_and_events_streaming() -> None:
     """Verify TaskExecutionContext helpers, strict mode outside tasks, list_events, stream_events, and SSE."""
     assert get_current_task_context() is None
@@ -136,7 +135,6 @@ async def test_task_execution_context_helpers_and_events_streaming() -> None:
     await service.close()
 
 
-@pytest.mark.anyio
 async def test_sqlite_list_events_stream_events_and_global_monotonic_sequences(tmp_path: Path) -> None:
     """Verify SQLiteQueueBackend persists, lists, streams, and assigns globally monotonic event sequences."""
     db_file = tmp_path / "events.db"
@@ -190,7 +188,6 @@ async def test_sqlite_list_events_stream_events_and_global_monotonic_sequences(t
     await svc_b.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "config",
     [
@@ -231,7 +228,6 @@ async def test_get_result_pending_vs_completed_none_across_backends(config: Queu
     await service.close()
 
 
-@pytest.mark.anyio
 async def test_non_retryable_and_job_cancelled_settlement_semantics() -> None:
     """Verify NonRetryableError routes straight to DLQ without retries and JobCancelledError marks cancelled."""
     service = QueueService(QueueConfig(backend_url="memory://"))
@@ -281,7 +277,6 @@ async def test_non_retryable_and_job_cancelled_settlement_semantics() -> None:
     await service.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "config",
     [
@@ -351,7 +346,6 @@ async def test_introspection_control_dlq_replay_and_purge_across_backends(config
     await service.close()
 
 
-@pytest.mark.anyio
 async def test_cancel_running_task_signals_local_context() -> None:
     """Verify cancel_task(..., include_running=True) signals and cancels an in-flight local task."""
     service = QueueService(QueueConfig(backend_url="memory://"))
@@ -384,7 +378,6 @@ async def test_cancel_running_task_signals_local_context() -> None:
     await service.close()
 
 
-@pytest.mark.anyio
 async def test_queued_background_task_and_background_response() -> None:
     """Verify QueuedBackgroundTask async/sync execution, Task.defer(), service.defer(), and BackgroundResponse."""
     service = QueueService(QueueConfig(backend_url="memory://"))
@@ -416,7 +409,6 @@ async def test_queued_background_task_and_background_response() -> None:
     await service.close()
 
 
-@pytest.mark.anyio
 async def test_cron_scheduler_aliases_question_mark_and_intervals() -> None:
     """Verify CronExpression aliases, '?' wildcard, ScheduleConfig, and interval/initial_delay/jitter ticks."""
     assert CronExpression.parse("@daily") == CronExpression.parse("0 0 * * *")
@@ -467,7 +459,6 @@ class _ClaimLossBackend(MemoryQueueBackend):
         return QueueHeartbeatResult(missed_job_ids=frozenset(task_ids))
 
 
-@pytest.mark.anyio
 async def test_worker_runner_periodic_purge_and_cancel_on_claim_loss() -> None:
     """Verify WorkerRunner purges terminal tasks periodically and cancels running tasks on heartbeat claim loss."""
     backend = _ClaimLossBackend()
@@ -518,7 +509,6 @@ async def test_worker_runner_periodic_purge_and_cancel_on_claim_loss() -> None:
     await service.close()
 
 
-@pytest.mark.anyio
 async def test_queue_plugin_lifecycle_binds_and_resets_default_service() -> None:
     """Verify QueuePlugin binds default QueueService on startup, exposes get_running_service, and resets on shutdown."""
     plugin = QueuePlugin(
@@ -655,7 +645,6 @@ class _LegacyReleaseMinimalBackend(_MinimalQueueBackend):
         return True
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "config",
     [
@@ -699,7 +688,6 @@ async def test_introspection_and_purge_dispatch_on_capable_backends(config: Queu
     await service.close()
 
 
-@pytest.mark.anyio
 async def test_minimal_queue_backend_fallbacks_and_claim_id_protocol() -> None:
     """Verify safe fallbacks on minimal QueueBackend stubs and _ClaimIdCapable worker_id resolution."""
     stub = _MinimalQueueBackend()
@@ -821,7 +809,6 @@ class _PartialCapabilityBackend(_MinimalQueueBackend):
         return self.reserved.pop(key, None) is not None
 
 
-@pytest.mark.anyio
 async def test_partial_capability_backend_dispatches_implemented_methods_and_falls_back() -> None:
     """Verify QueueService uses per-method capability protocols so partial backends work cleanly."""
     partial = _PartialCapabilityBackend()
@@ -1034,7 +1021,6 @@ def _build_backend_for_cancel_test(kind: str) -> MemoryQueueBackend | _SqlHarnes
     return _SqlHarnessBackend(_LegacyHeartbeatQueueStore())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "sql_renew", "sql_legacy"])
 async def test_queue_backend_heartbeat_and_request_cancel_contract(backend_kind: str) -> None:
     """Verify heartbeat() returns QueueHeartbeatResult and request_cancel flags active tasks."""
@@ -1081,7 +1067,6 @@ async def test_queue_backend_heartbeat_and_request_cancel_contract(backend_kind:
         await backend.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     (
         "claim_first",
@@ -1135,7 +1120,6 @@ async def test_sql_queue_backend_cancel_task_routing(
         await backend.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("backend_kind", ["memory", "sql_renew"])
 async def test_worker_runner_cancels_running_task_on_backend_request_cancel(backend_kind: str) -> None:
     """Verify WorkerRunner cancels a running task when heartbeat returns cancel_requested_job_ids."""
@@ -1177,7 +1161,6 @@ async def test_worker_runner_cancels_running_task_on_backend_request_cancel(back
         await service.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("settlement", ["ack", "release", "nack", "reclaim"])
 async def test_memory_queue_backend_clears_cancel_requested_on_settlement_and_reclaim(
     settlement: str,
@@ -1228,7 +1211,6 @@ async def test_memory_queue_backend_clears_cancel_requested_on_settlement_and_re
         await backend.close()
 
 
-@pytest.mark.anyio
 async def test_memory_queue_backend_cancel_task_include_running_marks_cancel_requested() -> None:
     """Verify MemoryQueueBackend.cancel_task(..., include_running=True) marks active tasks as cancel-requested."""
     backend = MemoryQueueBackend(QueueConfig(consumer_name="mem-worker"))

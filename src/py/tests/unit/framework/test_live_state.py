@@ -82,7 +82,6 @@ def test_live_state_mutation_and_lww_resolution() -> None:
     assert state.score == 99
 
 
-@pytest.mark.anyio
 async def test_live_state_room_action_call_and_broadcast() -> None:
     """Verify LiveStateRoom processes ACTION_CALL frames and broadcasts state deltas."""
     published: list[tuple[str, bytes]] = []
@@ -180,7 +179,6 @@ def test_state_delta_frame_decode_rejects_invalid_arity_and_types(payload: Any) 
         StateDeltaFrame.decode(encoded)
 
 
-@pytest.mark.anyio
 async def test_live_state_subclass_inherits_mro_annotations_and_actions() -> None:
     """Verify LiveState subclasses inherit base annotations, defaults, deltas, and @live_action methods."""
 
@@ -289,7 +287,6 @@ def _project_doc_delta(
     return frame
 
 
-@pytest.mark.anyio
 async def test_unprojected_room_preserves_single_channel_fast_path() -> None:
     """Verify unprojected LiveStateRoom allocates no viewer tracking and publishes once to room.channel."""
     published: list[tuple[str, bytes]] = []
@@ -335,7 +332,6 @@ def test_resolve_viewer_key_default_behavior(principal: Principal | None, expect
     assert room.viewer_channel(principal) == f"room:keys#{expected_key}"
 
 
-@pytest.mark.anyio
 async def test_snapshot_projection_for_sync_response_and_sync_request() -> None:
     """Verify encode_sync_response and SYNC_REQUEST project snapshots per principal."""
     state = SecretDocState(title="plan", secret_note="top-secret")
@@ -367,7 +363,6 @@ async def test_snapshot_projection_for_sync_response_and_sync_request() -> None:
     assert StateDeltaFrame.decode(guest_resp[0]).value == {"title": "plan"}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("opcode", "value", "expected_member_opcode", "expected_member_value"),
     [
@@ -454,7 +449,6 @@ async def test_delta_projection_across_all_four_opcodes(
     assert len(room.published_frames) == 2
 
 
-@pytest.mark.anyio
 async def test_action_call_projects_deltas_per_viewer_and_for_caller() -> None:
     """Verify ACTION_CALL broadcasts projected deltas to viewers and returns caller-projected deltas plus ACTION_RESULT."""
     published: list[tuple[str, bytes]] = []
@@ -522,7 +516,6 @@ async def test_action_call_projects_deltas_per_viewer_and_for_caller() -> None:
     assert StateDeltaFrame.decode(guest_out[0]).call_id == 10
 
 
-@pytest.mark.anyio
 async def test_visibility_group_refcounting_role_downgrade_and_concurrent_mutation() -> None:
     """Verify visibility-group deduplication, role-downgrade safe detach, and safe await-time attach/detach."""
     published: list[tuple[str, bytes]] = []
@@ -780,7 +773,6 @@ def test_resolve_viewer_key_disambiguates_tenants_and_grants(
     assert room.resolve_viewer_key(principal_a) == key_a
 
 
-@pytest.mark.anyio
 async def test_default_viewer_key_isolates_same_user_sessions_with_different_roles() -> None:
     """Verify two sessions for the same subject with different roles receive distinct projected deltas."""
     published: list[tuple[str, bytes]] = []
@@ -877,7 +869,6 @@ def broken_group_room() -> tuple[SecretDocState, LiveStateRoom, list[tuple[str, 
     return state, room, published
 
 
-@pytest.mark.anyio
 async def test_projected_publish_isolates_publish_and_projector_failures(
     broken_group_room: tuple[SecretDocState, LiveStateRoom, list[tuple[str, bytes]]],
     caplog: pytest.LogCaptureFixture,
@@ -920,7 +911,6 @@ async def test_projected_publish_isolates_publish_and_projector_failures(
     assert "doc:groups#broken" in caplog.text
 
 
-@pytest.mark.anyio
 async def test_projected_broadcast_reuses_canonical_bytes_for_unchanged_frames() -> None:
     """Verify every viewer group receives the canonical bytes object when the projector returns the frame."""
     published: list[tuple[str, bytes]] = []
@@ -949,7 +939,6 @@ async def test_projected_broadcast_reuses_canonical_bytes_for_unchanged_frames()
     assert StateDeltaFrame.decode(canonical).value == "v2"
 
 
-@pytest.mark.anyio
 async def test_projected_broadcast_encodes_shared_projected_object_once() -> None:
     """Verify groups that receive one projected frame object share a single encoding distinct from the canonical one."""
     published: list[tuple[str, bytes]] = []
@@ -992,7 +981,6 @@ async def test_projected_broadcast_encodes_shared_projected_object_once() -> Non
     assert StateDeltaFrame.decode(by_channel["doc:redact#ann"]).value == "***"
 
 
-@pytest.mark.anyio
 async def test_client_delta_reply_reuses_canonical_bytes_when_projection_is_identity() -> None:
     """Verify the caller's reply to a client delta is the canonical bytes object when its projection is unchanged."""
     published: list[tuple[str, bytes]] = []
@@ -1021,7 +1009,6 @@ async def test_client_delta_reply_reuses_canonical_bytes_when_projection_is_iden
     assert StateDeltaFrame.decode(by_channel["doc:reply#member"]).value == "***"
 
 
-@pytest.mark.anyio
 async def test_client_frame_logs_other_group_projector_failure_without_raising(
     broken_group_room: tuple[SecretDocState, LiveStateRoom, list[tuple[str, bytes]]],
     caplog: pytest.LogCaptureFixture,
@@ -1039,7 +1026,6 @@ async def test_client_frame_logs_other_group_projector_failure_without_raising(
     assert "doc:groups#broken" in caplog.text
 
 
-@pytest.mark.anyio
 async def test_client_action_logs_other_group_projector_failure_without_raising(
     broken_group_room: tuple[SecretDocState, LiveStateRoom, list[tuple[str, bytes]]],
     caplog: pytest.LogCaptureFixture,
@@ -1068,7 +1054,6 @@ async def test_client_action_logs_other_group_projector_failure_without_raising(
     assert "doc:groups#broken" in caplog.text
 
 
-@pytest.mark.anyio
 async def test_snapshot_projector_failure_sends_no_snapshot() -> None:
     """Verify a raising project_snapshot fails SYNC_REQUEST without sending the unprojected snapshot."""
 
@@ -1084,7 +1069,6 @@ async def test_snapshot_projector_failure_sends_no_snapshot() -> None:
         await room.handle_client_frame(sync_req, principal=_ADMIN)
 
 
-@pytest.mark.anyio
 async def test_projected_broadcast_delivers_each_group_its_own_temporary_projection() -> None:
     """Verify fresh per-group projected frames, including discarded temporaries, never reuse another group's bytes.
 
@@ -1133,7 +1117,6 @@ def _per_subject_projection(frame: StateDeltaFrame, principal: Principal | None)
     return _with_value(frame, f"{_subject_viewer_key(principal)}:{frame.value}")
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("projectors", "encodes_per_frame"),
     [
@@ -1191,7 +1174,6 @@ def _redact_ledger_in_place(frame: StateDeltaFrame, principal: Principal | None)
     return frame
 
 
-@pytest.mark.anyio
 async def test_projector_mutating_its_input_frame_is_withheld_from_every_group(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1250,7 +1232,6 @@ def _poison_entry_in_place(frame: StateDeltaFrame, principal: Principal | None) 
     return frame
 
 
-@pytest.mark.anyio
 async def test_unencodable_in_place_edit_withholds_only_its_own_frame(caplog: pytest.LogCaptureFixture) -> None:
     """Verify an in-place edit that cannot be encoded counts as an edit, withholding only that frame.
 
@@ -1304,7 +1285,6 @@ async def _broadcast_titles(room: LiveStateRoom, state: SecretDocState, count: i
     return frames
 
 
-@pytest.mark.anyio
 async def test_history_keeps_only_the_newest_frames_within_max_history_size() -> None:
     """Verify frames beyond max_history_size drop out oldest first while the sequence keeps counting."""
     state = SecretDocState(title="v1", secret_note="s1")
@@ -1317,7 +1297,6 @@ async def test_history_keeps_only_the_newest_frames_within_max_history_size() ->
     assert room.max_history_size == 3
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("principal", "expected"),
     [
@@ -1354,7 +1333,6 @@ async def test_replay_since_returns_only_the_missing_frames_inside_the_window(
     assert room.replay_since(room.history_sequence, principal=principal) == []
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("last_sequence", [0, 1, 99], ids=["from-start", "older-than-window", "ahead-of-room"])
 async def test_replay_since_outside_the_window_returns_a_projected_snapshot(last_sequence: int) -> None:
     """Verify a resume older than the retained window, or ahead of the room, gets a projected snapshot, never a gap."""
@@ -1377,7 +1355,6 @@ async def test_replay_since_outside_the_window_returns_a_projected_snapshot(last
     assert snapshot.value == {"title": "t4", "secret_note": "***"}
 
 
-@pytest.mark.anyio
 async def test_default_max_history_size_bounds_history() -> None:
     """Verify a room built without max_history_size still bounds its history and falls back to a snapshot."""
     state = SecretDocState(title="v1", secret_note="s1")
@@ -1415,7 +1392,6 @@ def test_projector_editing_list_withholds_caller_frame() -> None:
         room._encode_for_caller(frame, frame.encode(), None)
 
 
-@pytest.mark.anyio
 async def test_client_scalar_uses_one_canonical_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
     state = GameState()
     room = LiveStateRoom("scores", state, project_delta=lambda frame, _principal: frame)

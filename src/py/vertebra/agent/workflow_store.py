@@ -1,5 +1,6 @@
 """Owner-scoped persistence for revisioned workflow checkpoints."""
 
+import asyncio
 import hashlib
 import threading
 import time
@@ -7,7 +8,6 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
-import anyio
 import msgspec
 
 from vertebra.agent.core.cache_lease import CLAIM_LEASE_S, claim_revision
@@ -15,6 +15,7 @@ from vertebra.agent.core.validation import require_non_negative_finite, require_
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.cache.keys import parse_url_scheme, resolve_relative_key_prefix
 from vertebra.db import OperationalError
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -250,13 +251,13 @@ class SQLiteWorkflowCheckpointStore:
         self.busy_timeout_ms = require_positive_int(busy_timeout_ms, "busy_timeout_ms")
         self._clock = clock
         self._lock = threading.Lock()
-        self._init_lock = anyio.Lock()
-        self._close_lock = anyio.Lock()
+        self._init_lock = asyncio.Lock()
+        self._close_lock = asyncio.Lock()
         self._client: AsyncSQLiteClient | None = None
         self._schema_ready = False
         self._closed = False
         self._inflight = 0
-        self._drain_event: anyio.Event | None = None
+        self._drain_event: asyncio.Event | None = None
 
     async def load(self, owner_id: str, run_id: str) -> StoredCheckpoint | None:
         """Load the state, outputs, and plan of the owner's run from one read snapshot.
@@ -316,9 +317,7 @@ class SQLiteWorkflowCheckpointStore:
                 operations.extend(
                     (False, _OUTPUT, (owner_id, run_id, step_id, output)) for step_id, output in outputs.items()
                 )
-            results: list[Any] = []
-            with anyio.CancelScope(shield=True):
-                results = await client.execute_pipeline(operations)
+            results: list[Any] = await shield_cleanup(client.execute_pipeline(operations))
             return bool(results[0] == 1)
         finally:
             self._exit_operation()
@@ -333,9 +332,7 @@ class SQLiteWorkflowCheckpointStore:
                 (False, _DELETE_PLAN, (owner_id, run_id)),
                 (False, _DELETE_RUN, (owner_id, run_id)),
             ]
-            results: list[Any] = []
-            with anyio.CancelScope(shield=True):
-                results = await client.execute_pipeline(operations)
+            results: list[Any] = await shield_cleanup(client.execute_pipeline(operations))
             return bool(results[2] > 0)
         finally:
             self._exit_operation()
@@ -364,25 +361,22 @@ class SQLiteWorkflowCheckpointStore:
                 (False, _PRUNE_PLANS, (current_ms, cutoff_ms)),
                 (False, _PRUNE_RUNS, (current_ms, cutoff_ms)),
             ]
-            results: list[Any] = []
-            with anyio.CancelScope(shield=True):
-                results = await client.execute_pipeline(operations)
+            results: list[Any] = await shield_cleanup(client.execute_pipeline(operations))
             return int(results[2])
         finally:
             self._exit_operation()
 
     async def aclose(self) -> None:
         """Close the native client after draining in-flight operations; later operations raise `RuntimeError`."""
-        drain_event: anyio.Event | None = None
+        drain_event: asyncio.Event | None = None
         with self._lock:
             self._closed = True
             if self._inflight > 0:
                 if self._drain_event is None:
-                    self._drain_event = anyio.Event()
+                    self._drain_event = asyncio.Event()
                 drain_event = self._drain_event
         if drain_event is not None:
-            with anyio.CancelScope(shield=True):
-                await drain_event.wait()
+            await shield_cleanup(drain_event.wait())
         async with self._close_lock:
             with self._lock:
                 client, self._client = self._client, None

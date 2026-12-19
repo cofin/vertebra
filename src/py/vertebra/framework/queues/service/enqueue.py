@@ -24,6 +24,7 @@ from vertebra.framework.queues.service import identity
 from vertebra.framework.queues.task import extract_task_dependency_parameter_names
 from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import UnsupportedBackendError
+from vertebra.utils.concurrency import run_async
 from vertebra.utils.module_loader import import_string
 
 if TYPE_CHECKING:
@@ -281,9 +282,9 @@ def _run_enqueue_coro_sync(
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(_invoke())
+        return run_async(_invoke())
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, _invoke()).result()
+        return pool.submit(run_async, _invoke()).result()
 
 
 def _enqueue_via_store(backend: "QueueBackend", envelope: TaskEnvelope) -> TaskEnvelope:

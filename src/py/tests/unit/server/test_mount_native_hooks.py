@@ -11,8 +11,6 @@ import pytest
 from vertebra._vertebra import RsgiMountProtocol, WsgiFileWrapper, WsgiMountCapture
 from vertebra.server.protocols.wsgi.adapter import WsgiError
 
-pytestmark = pytest.mark.anyio
-
 
 async def test_wsgi_unary() -> None:
     capture = WsgiMountCapture()

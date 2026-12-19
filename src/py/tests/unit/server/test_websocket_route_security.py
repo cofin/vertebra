@@ -39,8 +39,6 @@ from vertebra.server.protocols.asgi.ws_bridge import (
 )
 from vertebra.typing import ImproperConfigurationError
 
-pytestmark = pytest.mark.anyio
-
 ORIGIN = "https://app.test"
 _SEEN: list[Any] = []
 

@@ -85,7 +85,6 @@ def test_pooled_mode_without_direct_dsn_rejects_event_streams() -> None:
         drv.open_replication(PostgresChangeConfig(slot="vtb_slot", publication="vtb_pub"))
 
 
-@pytest.mark.anyio
 async def test_async_notifications_dial_direct_and_close_on_driver_shutdown() -> None:
     """Notification source dials a dedicated direct connection and cleans up on driver close."""
     cluster = FakePostgresCluster()
@@ -124,7 +123,6 @@ async def test_async_notifications_dial_direct_and_close_on_driver_shutdown() ->
     assert pool.closed is True
 
 
-@pytest.mark.anyio
 async def test_async_replication_stream_checkpoints_and_closes_on_driver_shutdown() -> None:
     """Replication source fetches identity, streams WAL frames, saves CAS checkpoints, and closes on teardown."""
     cluster = FakePostgresCluster()
@@ -161,7 +159,6 @@ async def test_async_replication_stream_checkpoints_and_closes_on_driver_shutdow
     assert len(drv._events) == 0
 
 
-@pytest.mark.anyio
 async def test_sync_driver_supports_event_hooks_and_deterministic_close() -> None:
     """``SyncPostgreSQLDriver`` exposes dedicated async event hooks and closes tracked sessions cleanly."""
     cluster = FakePostgresCluster()
@@ -1771,7 +1768,6 @@ def test_postgres_notify_config_rejects_invalid_identifiers(field: str, invalid:
 @pytest.mark.parametrize("driver_type", [SyncPostgreSQLDriver, AsyncPostgreSQLDriver])
 @pytest.mark.parametrize("payload,expected", [("hello", "hello"), (b"\x00\xff", "b64:AP8=")])
 @pytest.mark.parametrize("with_feed", [False, True])
-@pytest.mark.anyio
 async def test_postgres_notify_publish(
     driver_type: type[SyncPostgreSQLDriver] | type[AsyncPostgreSQLDriver],
     payload: str | bytes,
@@ -1817,7 +1813,6 @@ async def test_postgres_notify_publish(
 
 @pytest.mark.parametrize("action", ["publish", "subscribe", "unsubscribe"])
 @pytest.mark.parametrize("channel", ["bad;sql", "bad.name", "", "a" * 64, "\u00e9" * 32])
-@pytest.mark.anyio
 async def test_postgres_notify_rejects_invalid_channels(action: str, channel: str) -> None:
     """Every notification entry point rejects invalid or >63-UTF-8-byte channels before driver I/O."""
     driver = MagicMock(spec=SyncPostgreSQLDriver)
@@ -1832,7 +1827,6 @@ async def test_postgres_notify_rejects_invalid_channels(action: str, channel: st
 
 
 @pytest.mark.parametrize("with_stream_support", [False, True])
-@pytest.mark.anyio
 async def test_postgres_notify_listen_native_and_unsupported_stream(with_stream_support: bool) -> None:
     """Drivers without _open_notification_listener raise NotSupportedError; native drivers stream frames."""
     if not with_stream_support:
@@ -1870,7 +1864,6 @@ async def test_postgres_notify_listen_native_and_unsupported_stream(with_stream_
     driver.close()
 
 
-@pytest.mark.anyio
 async def test_postgres_sync_notify_binds_with_native_dollar_pool() -> None:
     """NOTIFY publication keeps quotes and percent signs cleanly bound with $1/$2 placeholders."""
     cluster = FakePostgresCluster()
@@ -2309,7 +2302,6 @@ def test_sync_notification_source_subscribe_waits_for_listen_readiness(phase: st
         assert srv.wait_for_live_connections(0, timeout=2.0)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_notification_source_skips_redundant_subscribe_after_startup_reconciliation(
     is_async: bool,

@@ -1,10 +1,9 @@
 """Write-behind buffered session store wrapper with per-session flush serialization."""
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from typing import Any
-
-import anyio
 
 from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.validation import require_positive_int
@@ -43,7 +42,7 @@ class BufferedSessionStore:
         self._local_app_state: dict[str, Any] = {}
         self._local_user_state: dict[str, dict[str, Any]] = {}
         self._local_session_state: dict[tuple[str, str], dict[str, Any]] = {}
-        self._buffer_lock = anyio.Lock()
+        self._buffer_lock = asyncio.Lock()
         self._flush_locks = LockManager()
 
     def lock(self, owner: str, session_id: str) -> AbstractAsyncContextManager[None]:

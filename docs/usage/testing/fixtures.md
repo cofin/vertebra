@@ -13,7 +13,6 @@ Load test seed data from `.json`, `.jsonl`, `.yaml`, or `.yml` files with
 ```python
 from pathlib import Path
 import msgspec
-import pytest
 from vertebra.testing import (
     load_fixture,
     load_fixture_async,
@@ -38,7 +37,6 @@ def test_sync_fixtures(fixtures_dir: Path) -> None:
     assert len(accounts) == len(raw)
 
 
-@pytest.mark.anyio
 async def test_async_fixtures(fixtures_dir: Path) -> None:
     raw = await open_fixture_async(fixtures_dir, "accounts")
     accounts = await load_fixture_async(

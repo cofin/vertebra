@@ -13,7 +13,7 @@ from vertebra.framework.config import AppConfig
 from vertebra.framework.di import Provider
 from vertebra.framework.plugins import InitPlugin
 from vertebra.telemetry.otel import DbPoolMetricSample
-from vertebra.utils.sync_tools import SyncPool
+from vertebra.utils.concurrency import SyncPool
 
 if TYPE_CHECKING:
     from vertebra.extensions.broker.transport import BrokerMetrics, PoolMetrics

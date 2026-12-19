@@ -22,9 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
-import anyio
 import msgspec
-from anyio.lowlevel import RunVar
 
 import vertebra._vertebra as _native_vertebra
 from vertebra._vertebra import (
@@ -39,6 +37,7 @@ from vertebra._vertebra import (
     ProgrammingError,
 )
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError, MissingDependencyError
+from vertebra.utils.concurrency import SyncLoopShardedResource, run_sync
 
 if TYPE_CHECKING:
     from http.client import HTTPMessage
@@ -262,22 +261,18 @@ class _TokenCacheSlot:
         with self.state_lock:
             self.snapshot = None
 
-    def async_refresh_lock(self) -> anyio.Lock:
+    def async_refresh_lock(self) -> asyncio.Lock:
         """Return the refresh lock owned by the running event loop, creating it on first use."""
-        try:
-            loop_locks = _LOOP_REFRESH_LOCKS.get()
-        except LookupError:
-            loop_locks = weakref.WeakKeyDictionary()
-            _LOOP_REFRESH_LOCKS.set(loop_locks)
+        loop_locks = _LOOP_REFRESH_LOCKS.get()
         lock = loop_locks.get(self)
         if lock is None:
-            lock = anyio.Lock()
+            lock = asyncio.Lock()
             loop_locks[self] = lock
         return lock
 
 
-_LOOP_REFRESH_LOCKS: Final[RunVar[weakref.WeakKeyDictionary[_TokenCacheSlot, anyio.Lock]]] = RunVar(
-    "vertebra_db_token_refresh_locks"
+_LOOP_REFRESH_LOCKS: Final[SyncLoopShardedResource[weakref.WeakKeyDictionary[_TokenCacheSlot, asyncio.Lock]]] = (
+    SyncLoopShardedResource(weakref.WeakKeyDictionary)
 )
 
 
@@ -945,7 +940,7 @@ class _BaseGCPDialer:
                     },
                 )
             if retry_delay > 0.0:
-                await anyio.sleep(retry_delay)
+                await asyncio.sleep(retry_delay)
             attempt += 1
 
     def _execute_http_sync(
@@ -971,10 +966,10 @@ class _BaseGCPDialer:
     ) -> bytes:
         async def _send() -> bytes:
             if http_transport is None:
-                return await anyio.to_thread.run_sync(self._post_urllib, url, payload, headers)
+                return await run_sync(self._post_urllib, url, payload, headers)
             if inspect.iscoroutinefunction(http_transport):
                 return bytes(await http_transport(url, payload, headers))
-            res = await anyio.to_thread.run_sync(http_transport, url, payload, headers)
+            res = await run_sync(http_transport, url, payload, headers)
             awaited = await res if inspect.isawaitable(res) else res
             return bytes(awaited)
 
@@ -1017,7 +1012,7 @@ class _BaseGCPDialer:
         resolved_pub = public_key_pem
         resolved_priv = private_key_pem
         if resolved_pub is None or resolved_priv is None:
-            gen_pub, gen_priv = await anyio.to_thread.run_sync(self.generate_ephemeral_keypair)
+            gen_pub, gen_priv = await run_sync(self.generate_ephemeral_keypair)
             resolved_pub = resolved_pub or gen_pub
             resolved_priv = resolved_priv or gen_priv
         url, payload, headers = build_request(resolved_pub, resolved_token)

@@ -11,6 +11,7 @@ from typing import Any, cast
 from vertebra.framework.app import Vertebra
 from vertebra.server.loops import EventLoopPool
 from vertebra.server.protocols.asgi.runner import AsgiLifespan
+from vertebra.utils.concurrency import run_async
 
 __all__ = (
     "_enter_shared_lifespan",
@@ -148,7 +149,7 @@ def _enter_vertebra_lifespan(
         yield {}
     finally:
         if not owned_loop and threading.get_ident() != owner_thread:
-            asyncio.run(app.shutdown())
+            run_async(app.shutdown())
         else:
             _run_on_loop(app.shutdown(), loop)
 
@@ -156,7 +157,7 @@ def _enter_vertebra_lifespan(
 def _run_on_loop(coro: Coroutine[Any, Any, None], loop: asyncio.AbstractEventLoop) -> None:
     """Run ``coro`` to completion on ``loop`` from outside it, or on a new loop once ``loop`` is closed."""
     if loop.is_closed():
-        asyncio.run(coro)
+        run_async(coro)
     elif loop.is_running():
         asyncio.run_coroutine_threadsafe(coro, loop).result()
     else:

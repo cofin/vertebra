@@ -20,7 +20,6 @@ from vertebra.db.driver import DatabaseError
 from vertebra.typing import ToolPolicyError
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
     ("provider_cap", "caller_cap", "expected"),
@@ -83,7 +82,6 @@ async def test_bigquery_tool_provider_enforces_native_request_billing_caps(
         server.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("caller_cap", [0, -1])
 async def test_bigquery_tool_provider_rejects_non_positive_caller_caps(
@@ -111,7 +109,6 @@ async def test_bigquery_tool_provider_rejects_non_positive_caller_caps(
         server.close()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(("provider_cap", "native_cap"), [(0, 700), (1000, 0), (1000, -1)])
 async def test_bigquery_tool_provider_rejects_non_positive_configured_caps(
@@ -157,7 +154,6 @@ def gcp_database_tools() -> dict[str, Any]:
     return build_tools(BigQueryToolProvider(bq_driver, maximum_bytes_billed=1_000))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     "table_name",
     [
@@ -177,7 +173,6 @@ async def test_bigquery_object_table_inspect_rejects_invalid_table_name(
         await gcp_database_tools["bigquery_object_table_inspect"].invoke({"table_name": table_name})
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("table_name", "expected_quoted", "expected_uris"),
     [
@@ -221,7 +216,6 @@ async def test_bigquery_object_table_inspect_accepts_hyphenated_project_and_tabl
     assert f"CREATE EXTERNAL TABLE IF NOT EXISTS {expected_quoted}" in result["ddl"]
 
 
-@pytest.mark.anyio
 async def test_bigquery_object_table_inspect_rejects_invalid_connection_id(
     gcp_database_tools: dict[str, Any],
 ) -> None:
@@ -235,7 +229,6 @@ async def test_bigquery_object_table_inspect_rejects_invalid_connection_id(
         )
 
 
-@pytest.mark.anyio
 async def test_agent_tools_register_single_engine_without_default_config() -> None:
     """Single-engine tools register on a real MCP registry without resolving the other driver."""
     registry = ToolRegistry()
@@ -250,7 +243,6 @@ async def test_agent_tools_register_single_engine_without_default_config() -> No
     assert (await tools["bigquery_query"].invoke({"sql": "SELECT 1"}))["rows"] == [{"val": 1}]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_agent_tool_guards_and_driver_errors(asynchronous: bool) -> None:
     """Governance blocks wire execution and adapter failures reach the tool caller."""
@@ -283,7 +275,6 @@ async def test_agent_tool_guards_and_driver_errors(asynchronous: bool) -> None:
     assert [request[0] for request in client.requests] == ["query"]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
     "failure_factory",

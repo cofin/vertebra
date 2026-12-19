@@ -111,7 +111,6 @@ def test_local_store_rechecks_symlink_targets(tmp_path: Path) -> None:
     assert not (outside / "b").exists()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_put_multipart_streams_parts(asynchronous: bool) -> None:
     """Consume each part before a producer reuses its mutable buffer."""
@@ -131,7 +130,6 @@ async def test_put_multipart_streams_parts(asynchronous: bool) -> None:
     assert store.get("parts") == b"aaaabbbbcccc"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_put_multipart_empty_and_failed_iterables(asynchronous: bool) -> None:
     """Empty iterables publish empty objects and failed iterables preserve existing bytes."""
@@ -161,7 +159,6 @@ async def test_put_multipart_empty_and_failed_iterables(asynchronous: bool) -> N
     assert not store.exists("absent")
 
 
-@pytest.mark.anyio
 async def test_async_store_operations() -> None:
     """Verify asyncio-compatible put, get, get_range, head, list, delete on AsyncObjectStore."""
     store = AsyncObjectStore("memory://")
@@ -271,7 +268,6 @@ def test_object_store_open_reader(tmp_path: Path) -> None:
         assert f.read(4) == b"PAR1"
 
 
-@pytest.mark.anyio
 async def test_async_put_stream_and_get_stream_roundtrip(tmp_path: Path) -> None:
     """AsyncObjectStore streams multipart chunks and yields zero-copy StorageBuffer slices."""
     store = AsyncObjectStore(LocalConfig(root=tmp_path))
@@ -324,7 +320,6 @@ def test_sync_put_stream_and_get_stream_roundtrip(tmp_path: Path) -> None:
     assert b"".join(bytes(memoryview(buf)) for buf in buffers) == b"alpha-beta-gamma"
 
 
-@pytest.mark.anyio
 async def test_failed_put_stream_aborts_upload_without_committing(tmp_path: Path) -> None:
     """SyncObjectStore and AsyncObjectStore abort multipart uploads when chunk iterators raise."""
     sync_store = SyncObjectStore(LocalConfig(root=tmp_path / "sync"))
@@ -348,7 +343,6 @@ async def test_failed_put_stream_aborts_upload_without_committing(tmp_path: Path
     assert not await async_store.exists("exports/partial.bin")
 
 
-@pytest.mark.anyio
 async def test_conditional_put_and_metadata_roundtrip() -> None:
     """SyncObjectStore and AsyncObjectStore enforce conditional puts and round-trip metadata."""
     store = SyncObjectStore(MemoryConfig(namespace="cond-sync"))
@@ -398,7 +392,6 @@ async def test_conditional_put_and_metadata_roundtrip() -> None:
     assert not isinstance(async_prec_exc.value, PermissionError)
 
 
-@pytest.mark.anyio
 async def test_native_ffi_zero_copy_bytes_mutable_bytearray_copy_and_strided_rejection() -> None:
     """Native _storage wraps immutable bytes zero-copy, copies mutable bytearray synchronously, and rejects strided views."""
     sync_native = native_st.SyncObjectStore("memory://ffi-sync")
@@ -434,7 +427,6 @@ async def test_native_ffi_zero_copy_bytes_mutable_bytearray_copy_and_strided_rej
         async_native.put("async-strided.bin", memoryview(b"abcdef")[::2])
 
 
-@pytest.mark.anyio
 async def test_paginated_listing_delimiter_and_rename(tmp_path: Path) -> None:
     """SyncObjectStore and AsyncObjectStore support list_with_delimiter, list_page, and rename."""
     store = SyncObjectStore(LocalConfig(root=tmp_path))
@@ -479,7 +471,6 @@ async def test_paginated_listing_delimiter_and_rename(tmp_path: Path) -> None:
     assert await async_store.exists("logs/restored.log")
 
 
-@pytest.mark.anyio
 async def test_readable_file_streaming_iterators_and_zero_length_read() -> None:
     """SyncReadableFile and AsyncReadableFile stream chunks and short-circuit read(0) without RPCs."""
     sync_store = SyncObjectStore(MemoryConfig(namespace="readable-sync"))
@@ -582,7 +573,6 @@ def test_fail_closed_missing_storage_extension_raises_missing_dependency(
         reset_dependency_cache()
 
 
-@pytest.mark.anyio
 async def test_explicit_memory_config_and_to_async_share_rust_in_memory_backend() -> None:
     """A MemoryConfig store shares its native in-memory backend with handles derived through to_async and to_sync."""
     store = SyncObjectStore(MemoryConfig(namespace="t1"))
@@ -614,7 +604,6 @@ def test_storage_response_sync_local_ranges(tmp_path: Path, range_header: str | 
     assert dict(headers)[b"content-length"] == str(len(expected)).encode()
 
 
-@pytest.mark.anyio
 async def test_storage_response_empty_missing_and_invalid_chunks() -> None:
     """Empty ranges produce 416; missing objects and invalid chunk sizes fail explicitly."""
     store = AsyncObjectStore("memory://")
@@ -639,7 +628,6 @@ def test_parse_byte_range_rejects_invalid_byte_syntax(header: str) -> None:
     assert exc_info.value.total_size == 100
 
 
-@pytest.mark.anyio
 async def test_storage_response_async_native_owner_and_read_failure(tmp_path: Path) -> None:
     """Async full fastpath preserves the native buffer and propagates backend read failures."""
     store = AsyncObjectStore(LocalConfig(root=tmp_path))
@@ -660,7 +648,6 @@ async def test_storage_response_async_native_owner_and_read_failure(tmp_path: Pa
         await response.to_async_fastpath_tuple()
 
 
-@pytest.mark.anyio
 async def test_storage_response_explicit_async_range_without_metadata() -> None:
     """Existing direct descriptors resolve an open-ended range without a supplied size."""
     store = AsyncObjectStore("memory://")
@@ -669,7 +656,6 @@ async def test_storage_response_explicit_async_range_without_metadata() -> None:
     assert b"".join([bytes(chunk) async for chunk in response.aiter_chunks()]) == b"3456789"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("end", [5, None])
 async def test_direct_async_storage_range_fastpath_matches_sync(end: int | None) -> None:
     """Direct descriptors retain HTTP range metadata when async storage resolves the body."""
@@ -747,7 +733,6 @@ def test_storage_response_range_reads_only_requested_windows(
     assert storage_read_spy == {"get_range": [(10, 16), (10, 16)], "get_stream": []}
 
 
-@pytest.mark.anyio
 async def test_storage_response_async_iteration_over_sync_store_streams_ranges(
     storage_read_spy: dict[str, list[tuple[int, int | None]]],
 ) -> None:
@@ -759,7 +744,6 @@ async def test_storage_response_async_iteration_over_sync_store_streams_ranges(
     assert storage_read_spy == {"get_range": [(2, 7)], "get_stream": []}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_storage_response_multi_mib_range_reads_bounded_windows(
     asynchronous: bool, monkeypatch: pytest.MonkeyPatch
@@ -838,7 +822,6 @@ def test_storage_response_sync_direct_unsatisfiable_range_returns_416(
     assert storage_read_spy == {"get_range": [], "get_stream": []}
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("payload", "range_start", "range_end"),
     [(b"0123456789", 10, None), (b"0123456789", 99, 120), (b"0123456789", 6, 3), (b"", 0, None)],
@@ -864,7 +847,6 @@ async def test_storage_response_async_direct_unsatisfiable_range_returns_416(
     assert dict(headers)[b"content-length"] == b"0"
 
 
-@pytest.mark.anyio
 async def test_storage_response_async_direct_range_clamps_end_to_object_size() -> None:
     """Async iteration clamps an inclusive `range_end` past the object end to the object size."""
     store = AsyncObjectStore("memory://")
@@ -935,7 +917,6 @@ def test_storage_response_rejects_malformed_entity_tags(etag: str, in_headers: b
         response.to_fastpath_tuple()
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("url", "options", "expected_atomic"),
     [
@@ -1020,7 +1001,6 @@ def test_local_store_supports_atomic_rename_and_syncs_get_file(tmp_path: Path) -
     assert not list((tmp_path / "dl").glob("*.part"))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("scheme", ["memory", "file"])
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_get_range_expected_sha256_verification(
@@ -1055,7 +1035,6 @@ async def test_get_range_expected_sha256_verification(
         sync_store.get_range(key, offset, length, expected_sha256=wrong_sha256)
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("scheme", ["memory", "file"])
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("bad_sha256", ["A" * 64, "abcd", f"{'0' * 63}g", ""])

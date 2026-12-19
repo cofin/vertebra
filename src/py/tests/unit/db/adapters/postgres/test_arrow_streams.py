@@ -222,7 +222,6 @@ _CLIENT_CLASSES: dict[Literal["sync", "async"], type[Any]] = {
 }
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("sql", "params", "kwargs", "exc_types"),
@@ -272,7 +271,6 @@ async def test_arrow_select_invalid_options_send_zero_frames(
             await settle(mode, client.close())
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("sql", "params", "kwargs", "exc_types"),
@@ -2366,7 +2364,6 @@ _DRIVER_CLASSES: dict[Literal["sync", "async"], type[Any]] = {
 }
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_arrow_select_stream_and_load(mode: Literal["sync", "async"]) -> None:
     """Sync and async drivers expose inline/SHM ArrowCursor, bounded portal streams, and Arrow COPY loads."""
