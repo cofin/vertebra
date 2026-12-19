@@ -1092,69 +1092,94 @@ def _make_single_call_result(method_name: str) -> _oracle.OracleQueryResult:
     return _oracle.OracleQueryResult([_oracle.OracleColumn("A", "NUMBER")], [(1,)], rowcount=1)
 
 
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(("method_name", "sql", "expected_native", "expected_result"), _SYNC_SINGLE_CALL_CASES)
-def test_sync_oracle_driver_single_call_single_client(
+async def test_oracle_driver_single_call_single_client(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["sync", "async"],
     method_name: str,
     sql: str,
     expected_native: str,
     expected_result: Any,
 ) -> None:
-    """Verify each SyncOracleDriver query method makes one native single-call without cursor()."""
-    stub = _StubSyncOracleClient()
+    """Verify each sync/async OracleDriver query method makes one native single-call without cursor()."""
+    stub: Any = _StubSyncOracleClient() if mode == "sync" else _CountingAsyncOracleClient()
     stub.queued_results.append(_make_single_call_result(method_name))
-    driver = SyncOracleDriver(client=stub)
+    driver: Any = SyncOracleDriver(client=stub) if mode == "sync" else AsyncOracleDriver(client=stub)
 
-    result = getattr(driver, method_name)(sql)
+    if mode == "async":
+
+        async def _spy_checked(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("direct single-client route must not enter _single_call_checked")
+
+        monkeypatch.setattr(driver, "_single_call_checked", _spy_checked)
+
+    result = await settle(mode, getattr(driver, method_name)(sql))
 
     assert result == expected_result
     single_entries = [kind for kind, _ in stub.calls if kind in _SINGLE_CALL_NATIVE_METHODS]
     assert single_entries == [expected_native]
     assert stub.cursor_calls == []
-    driver.close()
+    if mode == "async":
+        assert stub.await_counter == [1]
+    await settle(mode, driver.close())
 
 
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(("method_name", "sql", "expected_native", "expected_result"), _SYNC_SINGLE_CALL_CASES)
-def test_sync_oracle_driver_single_call_pooled_direct_route(
+async def test_oracle_driver_single_call_pooled_direct_route(
     monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["sync", "async"],
     method_name: str,
     sql: str,
     expected_native: str,
     expected_result: Any,
 ) -> None:
-    """Verify pooled SyncOracleDriver without a broker dispatches directly to native pool single-call methods."""
-    raw_pool = _StubSyncOraclePool(min_size=0, max_size=2)
+    """Verify pooled sync/async OracleDriver without a broker dispatches directly to native pool single-call methods."""
+    raw_pool: Any = (
+        _StubSyncOraclePool(min_size=0, max_size=2)
+        if mode == "sync"
+        else _CountingAsyncOraclePool(min_size=0, max_size=2)
+    )
     raw_pool.single_call_results.append(_make_single_call_result(method_name))
-    pool = SyncOraclePool(native_pool=raw_pool)
-    driver = SyncOracleDriver(pool=pool)
-
-    python_acquires: list[str] = []
+    pool: Any = SyncOraclePool(native_pool=raw_pool) if mode == "sync" else AsyncOraclePool(native_pool=raw_pool)
+    driver: Any = SyncOracleDriver(pool=pool) if mode == "sync" else AsyncOracleDriver(pool=pool)
 
     def _forbid_acquire(*args: Any, **kwargs: Any) -> Any:
-        python_acquires.append("acquire")
         raise AssertionError("direct pool route must not acquire from Python")
 
     monkeypatch.setattr(pool, "acquire", _forbid_acquire)
     monkeypatch.setattr(pool, "acquire_from_pool", _forbid_acquire)
     monkeypatch.setattr(driver, "_acquire_pool_client", _forbid_acquire)
+    if mode == "async":
+        monkeypatch.setattr(driver, "_single_call_checked", _forbid_acquire)
 
-    result = getattr(driver, method_name)(sql)
+    result = await settle(mode, getattr(driver, method_name)(sql))
 
     assert result == expected_result
     assert [entry[0] for entry in raw_pool.single_calls] == [expected_native]
-    assert python_acquires == []
+    if mode == "async":
+        assert raw_pool.await_counter == [1]
     assert pool.borrowed_size == 0
-    driver.close()
-    pool.close()
+    await settle(mode, driver.close())
+    await settle(mode, pool.close())
 
 
-def test_sync_oracle_driver_single_call_pinned_transaction_route() -> None:
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_driver_single_call_pinned_transaction_route(mode: Literal["sync", "async"]) -> None:
     """Verify statements inside begin()/rollback() run on the pinned client without pool single-calls."""
-    raw_pool = _StubSyncOraclePool(min_size=0, max_size=2)
-    pool = SyncOraclePool(native_pool=raw_pool)
-    driver = SyncOracleDriver(pool=pool)
+    raw_pool: Any = (
+        _StubSyncOraclePool(min_size=0, max_size=2)
+        if mode == "sync"
+        else _CountingAsyncOraclePool(min_size=0, max_size=2)
+    )
+    if mode == "async":
+        raw_pool._idle.append(_CountingAsyncOracleClient())
+    pool: Any = SyncOraclePool(native_pool=raw_pool) if mode == "sync" else AsyncOraclePool(native_pool=raw_pool)
+    driver: Any = SyncOracleDriver(pool=pool) if mode == "sync" else AsyncOracleDriver(pool=pool)
 
-    driver.begin()
-    pinned = cast("_StubSyncOracleClient", driver.client)
+    await settle(mode, driver.begin())
+    pinned: Any = driver.client
     pinned.queued_results.extend(
         [
             _oracle.OracleQueryResult([_oracle.OracleColumn("A", "NUMBER")], [(1,)], rowcount=1),
@@ -1163,18 +1188,20 @@ def test_sync_oracle_driver_single_call_pinned_transaction_route() -> None:
         ]
     )
 
-    assert driver.select("SELECT 1 AS a FROM dual") == [{"a": 1}]
-    assert driver.execute("UPDATE items SET n = 1") == 2
-    assert driver.execute_dml("UPDATE items SET n = 2") == (3, "AAARowId")
-    driver.rollback()
+    assert await settle(mode, driver.select("SELECT 1 AS a FROM dual")) == [{"a": 1}]
+    assert await settle(mode, driver.execute("UPDATE items SET n = 1")) == 2
+    assert await settle(mode, driver.execute_dml("UPDATE items SET n = 2")) == (3, "AAARowId")
+    await settle(mode, driver.rollback())
 
     single_entries = [kind for kind, _ in pinned.calls if kind in _SINGLE_CALL_NATIVE_METHODS]
     assert single_entries == ["fetch_dicts", "execute_dml", "execute_dml"]
     assert pinned.cursor_calls == []
+    if mode == "async":
+        assert pinned.await_counter == [3]
     assert raw_pool.single_calls == []
     assert pool.borrowed_size == 0
-    driver.close()
-    pool.close()
+    await settle(mode, driver.close())
+    await settle(mode, pool.close())
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -1627,89 +1654,7 @@ class _CountingAsyncOraclePool(_StubAsyncOraclePool):
 
 
 @pytest.mark.parametrize(("method_name", "sql", "expected_native", "expected_result"), _SYNC_SINGLE_CALL_CASES)
-def test_async_oracle_driver_single_call_single_client(
-    monkeypatch: pytest.MonkeyPatch,
-    method_name: str,
-    sql: str,
-    expected_native: str,
-    expected_result: Any,
-) -> None:
-    """Verify each AsyncOracleDriver query method awaits one native single-call on a single client."""
-
-    async def _run() -> None:
-        stub = _CountingAsyncOracleClient()
-        stub.queued_results.append(_make_single_call_result(method_name))
-        driver = AsyncOracleDriver(client=stub)
-
-        checked_calls: list[str] = []
-
-        async def _spy_checked(*args: Any, **kwargs: Any) -> Any:
-            checked_calls.append("checked")
-            raise AssertionError("direct single-client route must not enter _single_call_checked")
-
-        monkeypatch.setattr(driver, "_single_call_checked", _spy_checked)
-
-        result = await getattr(driver, method_name)(sql)
-
-        assert result == expected_result
-        single_entries = [kind for kind, _ in stub.calls if kind in _SINGLE_CALL_NATIVE_METHODS]
-        assert single_entries == [expected_native]
-        assert stub.cursor_calls == []
-        assert stub.await_counter == [1]
-        assert checked_calls == []
-        await driver.close()
-
-    asyncio.run(_run())
-
-
-@pytest.mark.parametrize(("method_name", "sql", "expected_native", "expected_result"), _SYNC_SINGLE_CALL_CASES)
-def test_async_oracle_driver_single_call_pooled_direct_route(
-    monkeypatch: pytest.MonkeyPatch,
-    method_name: str,
-    sql: str,
-    expected_native: str,
-    expected_result: Any,
-) -> None:
-    """Verify pooled AsyncOracleDriver without a broker awaits one native pool single-call with no helper coroutine."""
-
-    async def _run() -> None:
-        raw_pool = _CountingAsyncOraclePool(min_size=0, max_size=2)
-        raw_pool.single_call_results.append(_make_single_call_result(method_name))
-        pool = AsyncOraclePool(native_pool=raw_pool)
-        driver = AsyncOracleDriver(pool=pool)
-
-        python_acquires: list[str] = []
-        checked_calls: list[str] = []
-
-        async def _forbid_acquire(*args: Any, **kwargs: Any) -> Any:
-            python_acquires.append("acquire")
-            raise AssertionError("direct pool route must not acquire from Python")
-
-        async def _spy_checked(*args: Any, **kwargs: Any) -> Any:
-            checked_calls.append("checked")
-            raise AssertionError("direct pool route must not enter _single_call_checked")
-
-        monkeypatch.setattr(pool, "acquire", _forbid_acquire)
-        monkeypatch.setattr(pool, "acquire_from_pool", _forbid_acquire)
-        monkeypatch.setattr(driver, "_acquire_pool_client", _forbid_acquire)
-        monkeypatch.setattr(driver, "_single_call_checked", _spy_checked)
-
-        result = await getattr(driver, method_name)(sql)
-
-        assert result == expected_result
-        assert [entry[0] for entry in raw_pool.single_calls] == [expected_native]
-        assert raw_pool.await_counter == [1]
-        assert python_acquires == []
-        assert checked_calls == []
-        assert pool.borrowed_size == 0
-        await driver.close()
-        await pool.close()
-
-    asyncio.run(_run())
-
-
-@pytest.mark.parametrize(("method_name", "sql", "expected_native", "expected_result"), _SYNC_SINGLE_CALL_CASES)
-def test_async_oracle_driver_single_call_pinned_each_method(
+async def test_async_oracle_driver_single_call_pinned_each_method(
     monkeypatch: pytest.MonkeyPatch,
     method_name: str,
     sql: str,
@@ -1717,79 +1662,34 @@ def test_async_oracle_driver_single_call_pinned_each_method(
     expected_result: Any,
 ) -> None:
     """Verify each AsyncOracleDriver query method awaits one native single-call on a pinned transaction client."""
+    raw_pool = _CountingAsyncOraclePool(min_size=0, max_size=2)
+    counting_client = _CountingAsyncOracleClient()
+    raw_pool._idle.append(counting_client)
+    pool = AsyncOraclePool(native_pool=raw_pool)
+    driver = AsyncOracleDriver(pool=pool)
 
-    async def _run() -> None:
-        raw_pool = _CountingAsyncOraclePool(min_size=0, max_size=2)
-        counting_client = _CountingAsyncOracleClient()
-        raw_pool._idle.append(counting_client)
-        pool = AsyncOraclePool(native_pool=raw_pool)
-        driver = AsyncOracleDriver(pool=pool)
+    await driver.begin()
+    assert cast("Any", driver.client) is counting_client
+    counting_client.queued_results.append(_make_single_call_result(method_name))
 
-        await driver.begin()
-        assert cast("Any", driver.client) is counting_client
-        counting_client.queued_results.append(_make_single_call_result(method_name))
+    async def _spy_checked(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("pinned direct route must not enter _single_call_checked")
 
-        checked_calls: list[str] = []
+    monkeypatch.setattr(driver, "_single_call_checked", _spy_checked)
 
-        async def _spy_checked(*args: Any, **kwargs: Any) -> Any:
-            checked_calls.append("checked")
-            raise AssertionError("pinned direct route must not enter _single_call_checked")
+    result = await getattr(driver, method_name)(sql)
+    await driver.rollback()
 
-        monkeypatch.setattr(driver, "_single_call_checked", _spy_checked)
-
-        result = await getattr(driver, method_name)(sql)
-        await driver.rollback()
-
-        assert result == expected_result
-        single_entries = [kind for kind, _ in counting_client.calls if kind in _SINGLE_CALL_NATIVE_METHODS]
-        assert single_entries == [expected_native]
-        assert counting_client.cursor_calls == []
-        assert counting_client.await_counter == [1]
-        assert raw_pool.single_calls == []
-        assert raw_pool.await_counter == [0]
-        assert checked_calls == []
-        assert pool.borrowed_size == 0
-        await driver.close()
-        await pool.close()
-
-    asyncio.run(_run())
-
-
-def test_async_oracle_driver_single_call_pinned_transaction_route() -> None:
-    """Verify statements inside begin()/rollback() run on the pinned client without pool single-calls."""
-
-    async def _run() -> None:
-        raw_pool = _CountingAsyncOraclePool(min_size=0, max_size=2)
-        counting_client = _CountingAsyncOracleClient()
-        raw_pool._idle.append(counting_client)
-        pool = AsyncOraclePool(native_pool=raw_pool)
-        driver = AsyncOracleDriver(pool=pool)
-
-        await driver.begin()
-        pinned = cast("_CountingAsyncOracleClient", driver.client)
-        pinned.queued_results.extend(
-            [
-                _oracle.OracleQueryResult([_oracle.OracleColumn("A", "NUMBER")], [(1,)], rowcount=1),
-                _oracle.OracleQueryResult([], [], rowcount=2),
-                _oracle.OracleQueryResult([], [], rowcount=3, lastrowid="AAARowId"),
-            ]
-        )
-
-        assert await driver.select("SELECT 1 AS a FROM dual") == [{"a": 1}]
-        assert await driver.execute("UPDATE items SET n = 1") == 2
-        assert await driver.execute_dml("UPDATE items SET n = 2") == (3, "AAARowId")
-        await driver.rollback()
-
-        single_entries = [kind for kind, _ in pinned.calls if kind in _SINGLE_CALL_NATIVE_METHODS]
-        assert single_entries == ["fetch_dicts", "execute_dml", "execute_dml"]
-        assert pinned.cursor_calls == []
-        assert pinned.await_counter == [3]
-        assert raw_pool.single_calls == []
-        assert pool.borrowed_size == 0
-        await driver.close()
-        await pool.close()
-
-    asyncio.run(_run())
+    assert result == expected_result
+    single_entries = [kind for kind, _ in counting_client.calls if kind in _SINGLE_CALL_NATIVE_METHODS]
+    assert single_entries == [expected_native]
+    assert counting_client.cursor_calls == []
+    assert counting_client.await_counter == [1]
+    assert raw_pool.single_calls == []
+    assert raw_pool.await_counter == [0]
+    assert pool.borrowed_size == 0
+    await driver.close()
+    await pool.close()
 
 
 def test_async_oracle_driver_typed_select_value_type_returning_and_out_binds_reset() -> None:
