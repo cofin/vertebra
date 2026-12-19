@@ -46,6 +46,6 @@ Root index for **Vertebra** — a Rust-backed Python and TypeScript web runtime 
 
 ## 3. Specifications, Research & Activity Log
 
-- **[`specs/`](specs/index.md)** — No active specifications. Completed work is archived in the knowledge chapters above.
+- **[`specs/`](specs/index.md)** — Active specifications: [Repo-Wide Performance, P0 Safety, and Non-Breaking Debloat (`repo-wide-performance-and-debloat`)](specs/repo-wide-performance-and-debloat/spec.md). Completed work is archived in the knowledge chapters above.
 - **[`research/`](research/index.md)** — Open technical research briefs: [Repo-Wide Performance, Correctness, and Non-Breaking Debloat Audit](research/repo-wide-performance-and-debloat_20261219.md), [SQLSpec Performance, Non-Breaking Debloat, and Polyglot Surface Audit](research/sqlspec-perf-debloat-and-polyglot-surfaces_20261219.md).
 - **[Bundle Activity Log](log.md)** — Chronological log of bundle initialization, syntheses, and archived flows.
