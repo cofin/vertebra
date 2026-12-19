@@ -20,7 +20,7 @@ from vertebra.agent.services import AgentServices
 from vertebra.agent.stdio import run_agent_stdio
 from vertebra.build import BuildConfig
 from vertebra.cli import workers as cli_workers_mod
-from vertebra.cli.ai._helpers import adapter_dev_loop_supported, flatten_exception_leaves, run_bot_dev_loops
+from vertebra.cli.ai import adapter_dev_loop_supported, flatten_exception_leaves, run_bot_dev_loops
 from vertebra.cli.banner import StartupSummary, inspect_app_summary, render_banner
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIError
 from vertebra.cli.launch import (

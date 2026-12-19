@@ -14,7 +14,7 @@ from vertebra.agent.services import AgentServices
 from vertebra.build.config import BuildConfig
 from vertebra.build.executor import LOCKFILE_PRIORITY, PackageManager
 from vertebra.build.tauri import TauriConfig, resolve_tauri_target
-from vertebra.cli.ai._helpers import find_mcp_target, verify_bot_adapters
+from vertebra.cli.ai import find_mcp_target, verify_bot_adapters
 from vertebra.cli.errors import EXIT_USER_ERROR
 from vertebra.cli.plugin_registry import app_options, resolve_command_env
 from vertebra.cli.theme import console

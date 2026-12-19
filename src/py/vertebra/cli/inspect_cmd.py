@@ -13,7 +13,7 @@ import msgspec
 
 import vertebra
 from vertebra.agent.core.schema import validate_tool_descriptions
-from vertebra.cli.ai._helpers import collect_mcp_tools
+from vertebra.cli.ai import collect_mcp_tools
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
 from vertebra.cli.plugin_registry import app_options
 from vertebra.framework.app import Vertebra

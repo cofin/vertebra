@@ -97,7 +97,8 @@ To keep CPU-heavy or blocking I/O work from stalling fast routes, Vertebra isola
 For background queue workers, configure `QueuePlugin` on your `Vertebra` app (or pass a `QueueService` target directly). Workers process configured `io`, `cpu`, and `agent` lanes until shutdown:
 
 ```bash
-vtb run app:app --worker-only --queues io,cpu,agent --concurrency 8 --host 0.0.0.0 --port 8080
+vtb run app:app --worker-only --queues io,cpu,agent --concurrency 8 \
+  --host 0.0.0.0 --port 8080
 ```
 
 With `--worker-only`, Vertebra skips the HTTP ingress server and serves health probes (`/healthz`, `/readyz`, `/startupz`) alongside the queue worker. If an app startup hook, ASGI lifespan, or RSGI init hook fails at startup, the worker exits with code 78 instead of serving broken mounts.

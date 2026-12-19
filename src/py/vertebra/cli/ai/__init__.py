@@ -2,6 +2,14 @@
 
 import click
 
+from vertebra.cli.ai._helpers import (
+    adapter_dev_loop_supported,
+    collect_mcp_tools,
+    find_mcp_target,
+    flatten_exception_leaves,
+    run_bot_dev_loops,
+    verify_bot_adapters,
+)
 from vertebra.cli.ai.bridge import bridge, run_stdio_bridge
 from vertebra.cli.ai.call import call
 from vertebra.cli.ai.export import export
@@ -22,18 +30,24 @@ from vertebra.cli.plugin_registry import VertebraGroup
 __all__ = (
     "ModelBundleManifest",
     "ModelFileEntry",
+    "adapter_dev_loop_supported",
     "ai",
     "bridge",
     "call",
+    "collect_mcp_tools",
     "export",
+    "find_mcp_target",
+    "flatten_exception_leaves",
     "inspect",
     "install",
     "list_models",
     "models",
     "pull_model",
+    "run_bot_dev_loops",
     "run_stdio_bridge",
     "send",
     "stage_model",
+    "verify_bot_adapters",
     "warm_model",
 )
 

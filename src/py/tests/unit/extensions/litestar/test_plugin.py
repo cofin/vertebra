@@ -336,11 +336,22 @@ def litestar_cli_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterato
     )
     litestar_group = litestar_cli_group
     original_run = litestar_group.commands.get("run")
+    orig_sys_path = list(sys.path)
+    saved_env = {
+        key: os.environ.get(key) for key in ("LITESTAR_APP", "LITESTAR_APP_DIR", "VERTEBRA_APP", "VERTEBRA_APP_DIR")
+    }
     try:
         yield captured
     finally:
         if original_run is not None:
             litestar_group.commands["run"] = original_run
+        sys.path[:] = orig_sys_path
+        sys.modules.pop("ls_cli_app", None)
+        for key, prev in saved_env.items():
+            if prev is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev
 
 
 def test_vertebra_plugin_overrides_litestar_cli_run_command(tmp_path: Path, litestar_cli_app: dict[str, Any]) -> None:

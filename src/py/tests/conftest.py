@@ -97,7 +97,15 @@ def shm_name(_issued_shm_names: list[str]) -> str:
     return name
 
 
-_ISOLATED_ENV_KEYS: Final[tuple[str, ...]] = ("VERTEBRA_SERVER_ACTIVE", "VERTEBRA_RUST_OFFLOAD")
+_ISOLATED_ENV_KEYS: Final[tuple[str, ...]] = (
+    "FLASK_APP",
+    "LITESTAR_APP",
+    "LITESTAR_APP_DIR",
+    "VERTEBRA_APP",
+    "VERTEBRA_APP_DIR",
+    "VERTEBRA_RUST_OFFLOAD",
+    "VERTEBRA_SERVER_ACTIVE",
+)
 
 
 @pytest.fixture(autouse=True)

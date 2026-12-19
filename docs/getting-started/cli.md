@@ -64,7 +64,8 @@ vtb js generate-types
 Run standalone queue and cron workers with HTTP health probes (`/healthz`, `/readyz`, `/startupz`) and no HTTP app ingress:
 
 ```bash
-vtb run app:app --worker-only --concurrency 16 --queues cpu,io,agent --host 0.0.0.0 --port 8080
+vtb run app:app --worker-only --concurrency 16 --queues cpu,io,agent \
+  --host 0.0.0.0 --port 8080
 ```
 
 Or execute a single registered job and exit:
