@@ -258,7 +258,8 @@ class ObjectStoreStaging:
             filename = path_obj.name if path_obj is not None else ""
             if not full_path or not filename:
                 raise ImproperConfigurationError(f"Invalid file:// staging URI {uri!r}: missing target file path")
-            parent_dir = str(Path(full_path).parent) or "/"
+            parent = Path(full_path).parent
+            parent_dir = "/" if str(parent) == "." else str(parent)
             return "file", parent_dir, filename
         if scheme in _REMOTE_SCHEMES:
             bucket = parsed.netloc.strip()

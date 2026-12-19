@@ -215,7 +215,7 @@ def install_prebuilt_wheels(
 ) -> list[Path]:
     """Install selected prebuilt wheels into the active venv and stage native binaries into ``src/py/vertebra``."""
     resolved_root = repo_root.resolve()
-    target_python = Path(python_bin if python_bin is not None else sys.executable).resolve()
+    target_python = Path(python_bin if python_bin is not None else sys.executable).absolute()
     wheel_paths = [_find_single_archive(wheel_dir, f"vertebra_{pkg}-*.whl") for pkg in packages]
 
     uv_bin = shutil.which("uv")

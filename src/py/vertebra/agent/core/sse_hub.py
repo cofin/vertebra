@@ -356,7 +356,7 @@ class HubStreamBroker(SseStreamBroker):
         if writer is None:
             return
         drained = self._drained
-        if self._outbox and drained is not None and not writer.done():
+        if drained is not None and not drained.is_set() and not writer.done():
             wait_drained = asyncio.create_task(drained.wait())
             try:
                 await asyncio.wait({wait_drained, writer}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
