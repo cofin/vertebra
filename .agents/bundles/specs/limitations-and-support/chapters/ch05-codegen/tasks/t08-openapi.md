@@ -6,7 +6,7 @@ title: "Publish complete operations and component schemas"
 description: "Publish complete operations and component schemas."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t01", "t06", "t07"]
@@ -20,7 +20,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 24f72351
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/build/codegen/openapi.py::OpenAPIGenerator"
