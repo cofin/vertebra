@@ -5,7 +5,7 @@ chapter_id: ch03-shm-broker
 title: "Upgrade the shared-memory broker and engine capsules"
 description: "Return complete results and preserve transaction, lease and partition boundaries across DBRPC v2."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
@@ -131,7 +131,7 @@ All work is pending. Chapter 4 starts after these checks and review.
 
 - [x] [d503bf43] t01 Reject incompatible native headers
 - [x] [d503bf43] t02 Validate native request arrays and encode complete responses
-- [ ] t03 Validate positional Python frames and correlate replies
+- [x] [e08ebde4] t03 Validate positional Python frames and correlate replies
 - [x] [f5f4aec0] t04 PostgreSQL capsule transaction controls
 - [x] [f5f4aec0] t05 MySQL capsule transaction controls
 - [x] [f5f4aec0] t06 SQLite capsule transaction controls
@@ -142,15 +142,15 @@ All work is pending. Chapter 4 starts after these checks and review.
 - [x] [f5f4aec0] t11 Sybase capsule transaction controls
 - [x] [f5f4aec0] t12 Page native row results without replaying SQL
 - [x] [f5f4aec0] t13 Keep Arrow pages alive until the next fetch
-- [ ] t14 Preserve named parameters and typed database failures
-- [ ] t15 Consume every row and Arrow response in order
-- [ ] t16 Align local and routed session lifecycles
-- [ ] t17 Honor explicit attachment settings and pool limits
-- [ ] t18 Renew only active lease generations
-- [ ] t19 Wake only eligible partition waiters
+- [x] [e08ebde4] t14 Preserve named parameters and typed database failures
+- [x] [e08ebde4] t15 Consume every row and Arrow response in order
+- [x] [e08ebde4] t16 Align local and routed session lifecycles
+- [x] [e08ebde4] t17 Honor explicit attachment settings and pool limits
+- [x] [e08ebde4] t18 Renew only active lease generations
+- [x] [e08ebde4] t19 Wake only eligible partition waiters
 - [x] [d503bf43] t20 Evict a dialect or an exact native plan
 - [x] [d503bf43] t21 Expose selective eviction through the native binding
-- [ ] t22 Keep unrelated compiled statements warm
-- [ ] t23 Fail host startup before advertising readiness
-- [ ] t24 Count only completed rollback and disposal actions
-- [ ] t25 Isolate partition snapshots and verify broker interoperability
+- [x] [e08ebde4] t22 Keep unrelated compiled statements warm
+- [x] [e08ebde4] t23 Fail host startup before advertising readiness
+- [x] [e08ebde4] t24 Count only completed rollback and disposal actions
+- [x] [e08ebde4] t25 Isolate partition snapshots and verify broker interoperability

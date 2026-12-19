@@ -6,7 +6,7 @@ title: "Isolate partition snapshots and verify broker interoperability"
 description: "Isolate partition snapshots and verify broker interoperability for the shared-memory broker."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: integration_acceptance
 depends_on: ["t22", "t24"]
@@ -24,7 +24,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e08ebde4
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/extensions/broker/plugin.py::BrokerPlugin"
