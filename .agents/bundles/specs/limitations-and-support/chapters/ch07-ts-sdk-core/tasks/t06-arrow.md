@@ -6,7 +6,7 @@ title: "Separate Arrow file magic from padding"
 description: "Separate Arrow file magic from padding through the TypeScript client API."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 53b0e2f2
 sources:
   - id: seam
     resource: "repo:src/ts/vertebra-client/src/arrow.ts::ArrowStreamClient"
@@ -60,5 +60,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Replace bare magic fixture with padded header. Test magic alone, each bad pad, wrong magic, offset views, negative lengths, every split point and identical buffered and streamed bytes.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Replace bare magic fixture with padded header. Test magic alone, each bad pad, wrong magic, offset views, negative lengths, every split point and identical buffered and streamed bytes.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

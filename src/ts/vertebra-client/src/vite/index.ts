@@ -119,24 +119,52 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
   const resolvedVirtualModuleId = `\0${virtualModuleName}`;
   let lastVersion = "";
   let hadLoadError = false;
-  let devServer: ViteDevServer | null = null;
-  let pollInterval: ReturnType<typeof setInterval> | null = null;
+  let generationCounter = 0;
+
+  interface PollSession {
+    readonly id: number;
+    readonly server: ViteDevServer;
+    readonly controller: AbortController;
+    interval: ReturnType<typeof setInterval> | null;
+    inFlight: boolean;
+    stopped: boolean;
+    onHttpClose?: () => void;
+  }
+
+  let activeSession: PollSession | null = null;
   const wrappedCloseServers = new WeakSet<ViteDevServer>();
 
-  const stopPolling = () => {
-    if (pollInterval !== null) {
-      clearInterval(pollInterval);
-      pollInterval = null;
+  const stopSession = (session: PollSession | null): void => {
+    if (!session || session.stopped) return;
+    session.stopped = true;
+    if (session.interval !== null) {
+      clearInterval(session.interval);
+      session.interval = null;
+    }
+    if (session.onHttpClose) {
+      session.server.httpServer?.off?.("close", session.onHttpClose);
+      session.onHttpClose = undefined;
+    }
+    session.controller.abort();
+    if (activeSession === session) {
+      activeSession = null;
     }
   };
 
-  const pollTypes = async () => {
-    if (!devServer) return;
+  const pollTypes = async (session: PollSession | null): Promise<void> => {
+    if (!session || session.stopped || session !== activeSession || session.inFlight) return;
+    session.inFlight = true;
     try {
-      const response = await fetch(`${cleanServerUrl}/__vertebra/types/version`);
-      if (!response.ok) return;
+      const response = await fetch(`${cleanServerUrl}/__vertebra/types/version`, {
+        signal: session.controller.signal,
+      });
+      if (session.stopped || session !== activeSession || session.controller.signal.aborted || !response.ok) {
+        return;
+      }
       const version = await response.text();
-      if (version === "") return;
+      if (session.stopped || session !== activeSession || session.controller.signal.aborted || version === "") {
+        return;
+      }
 
       const isRecovery = hadLoadError;
       const isVersionChange = lastVersion !== "" && version !== lastVersion;
@@ -146,14 +174,12 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
           console.log("[vertebra] Types updated, triggering HMR");
         }
 
-        // Invalidate virtual module
-        const mod = devServer.moduleGraph.getModuleById(resolvedVirtualModuleId);
+        const mod = session.server.moduleGraph.getModuleById(resolvedVirtualModuleId);
         if (mod) {
-          devServer.moduleGraph.invalidateModule(mod);
+          session.server.moduleGraph.invalidateModule(mod);
         }
 
-        // Broadcast update to client
-        devServer.ws.send({
+        session.server.ws.send({
           type: "custom",
           event: "vertebra:types-update",
           data: { version },
@@ -162,7 +188,9 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
       lastVersion = version;
       hadLoadError = false;
     } catch {
-      // Server might be down, ignore
+      // Server might be down or aborted, ignore
+    } finally {
+      session.inFlight = false;
     }
   };
 
@@ -197,32 +225,45 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
     },
 
     configureServer(server) {
-      devServer = server;
+      stopSession(activeSession);
       if (!hmr) return;
 
-      stopPolling();
-      pollInterval = setInterval(pollTypes, intervalMs);
-      server.httpServer?.once("close", stopPolling);
+      const session: PollSession = {
+        id: ++generationCounter,
+        server,
+        controller: new AbortController(),
+        interval: null,
+        inFlight: false,
+        stopped: false,
+      };
+      activeSession = session;
+      session.interval = setInterval(() => {
+        void pollTypes(session);
+      }, intervalMs);
+      const onHttpClose = (): void => {
+        stopSession(session);
+      };
+      session.onHttpClose = onHttpClose;
+      server.httpServer?.once("close", onHttpClose);
       if (typeof server.close === "function" && !wrappedCloseServers.has(server)) {
         wrappedCloseServers.add(server);
         const originalClose = server.close.bind(server);
-        server.close = async () => {
-          stopPolling();
-          await originalClose();
+        server.close = (...args: Parameters<ViteDevServer["close"]>): ReturnType<ViteDevServer["close"]> => {
+          if (activeSession?.server === server) {
+            stopSession(activeSession);
+          }
+          return originalClose(...args);
         };
       }
     },
 
     closeBundle() {
-      stopPolling();
+      stopSession(activeSession);
     },
 
     handleHotUpdate({ file }) {
-      if (file.endsWith(".py")) {
-        // Python file changed — trigger immediate type poll instead of
-        // waiting for the next 1s interval. The Python watcher will have
-        // regenerated types by the time this fires.
-        pollTypes();
+      if (file.endsWith(".py") && activeSession) {
+        void pollTypes(activeSession);
       }
     },
   };

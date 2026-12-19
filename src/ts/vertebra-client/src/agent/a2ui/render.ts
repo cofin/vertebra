@@ -46,35 +46,40 @@ function resolveChildIds(component: A2UIComponent): string[] {
   return ids;
 }
 
-const MAX_PROJECTED_NODES = 10_000;
+const MAX_PROJECTED_NODES = 4096;
+const MAX_PROJECTED_DEPTH = 64;
 
-interface ProjectionResult {
-  readonly node: A2UIRenderNode | null;
-  readonly hasCycle: boolean;
+interface ProjectionBudget {
+  visits: number;
+  exceeded: boolean;
 }
 
 function projectComponentNode(
   surface: A2UISurfaceState,
   componentId: string,
   ancestors: Set<string>,
-  memo: Map<string, A2UIRenderNode | null>,
-  budget: { remaining: number },
-): ProjectionResult {
+  depth: number,
+  budget: ProjectionBudget,
+): A2UIRenderNode | null {
+  if (budget.exceeded) {
+    return null;
+  }
   if (ancestors.has(componentId)) {
-    return { node: null, hasCycle: true };
+    return null;
   }
-  if (memo.has(componentId)) {
-    return { node: memo.get(componentId) ?? null, hasCycle: false };
+  if (depth > MAX_PROJECTED_DEPTH) {
+    budget.exceeded = true;
+    return null;
   }
-  if (budget.remaining <= 0) {
-    return { node: null, hasCycle: false };
+  budget.visits += 1;
+  if (budget.visits > MAX_PROJECTED_NODES) {
+    budget.exceeded = true;
+    return null;
   }
-  budget.remaining -= 1;
 
   const component = surface.components.get(componentId);
   if (!component) {
-    memo.set(componentId, null);
-    return { node: null, hasCycle: false };
+    return null;
   }
   ancestors.add(componentId);
 
@@ -89,30 +94,26 @@ function projectComponentNode(
     }
   }
 
-  let subtreeHasCycle = false;
   const children: A2UIRenderNode[] = [];
   for (const childId of resolveChildIds(component)) {
-    const childResult = projectComponentNode(surface, childId, ancestors, memo, budget);
-    if (childResult.hasCycle) {
-      subtreeHasCycle = true;
+    const childNode = projectComponentNode(surface, childId, ancestors, depth + 1, budget);
+    if (budget.exceeded) {
+      ancestors.delete(componentId);
+      return null;
     }
-    if (childResult.node) {
-      children.push(childResult.node);
+    if (childNode) {
+      children.push(childNode);
     }
   }
   ancestors.delete(componentId);
 
-  const node: A2UIRenderNode = {
+  return {
     id: component.id,
     component: component.component,
     catalogId: typeof component["@catalogId"] === "string" ? component["@catalogId"] : surface.catalogId,
     props,
     children,
   };
-  if (!subtreeHasCycle && budget.remaining > 0) {
-    memo.set(componentId, node);
-  }
-  return { node, hasCycle: subtreeHasCycle };
 }
 
 /**
@@ -121,9 +122,9 @@ function projectComponentNode(
  */
 export function projectA2UISurface(surface: A2UISurfaceState, rootId?: string): A2UIRenderNode | null {
   const targetRoot = rootId ?? surface.rootId;
-  return projectComponentNode(surface, targetRoot, new Set<string>(), new Map<string, A2UIRenderNode | null>(), {
-    remaining: MAX_PROJECTED_NODES,
-  }).node;
+  const budget: ProjectionBudget = { visits: 0, exceeded: false };
+  const node = projectComponentNode(surface, targetRoot, new Set<string>(), 1, budget);
+  return budget.exceeded ? null : node;
 }
 
 function sanitizeUrl(raw: unknown): string | null {

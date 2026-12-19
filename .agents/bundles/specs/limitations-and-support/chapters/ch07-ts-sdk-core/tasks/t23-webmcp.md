@@ -6,7 +6,7 @@ title: "Validate browser tools before registration"
 description: "Validate browser tools before registration through the TypeScript client API."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t03", "t14"]
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 08cea3cd
 sources:
   - id: seam
     resource: "repo:src/ts/vertebra-client/src/webmcp.ts::registerWebMCPTools"
@@ -61,5 +61,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Check duplicate names, invalid schema, relative endpoint and foreign target, no context, asynchronous unregister failure, replacement ownership and repeated disposal. Verify mode and trusted headers on captured requests.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Check duplicate names, invalid schema, relative endpoint and foreign target, no context, asynchronous unregister failure, replacement ownership and repeated disposal. Verify mode and trusted headers on captured requests.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

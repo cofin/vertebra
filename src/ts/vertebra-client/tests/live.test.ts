@@ -914,8 +914,8 @@ describe("LiveState ticket transport", () => {
 
     snapshot = { level: 9 };
     socket.receive(new ArrayBuffer(1));
-    expect(live.getSnapshot()).toEqual({ level: 9 });
-    expect(listener).toHaveBeenCalledTimes(2);
+    expect(live.getSnapshot()).toEqual({ score: 9 });
+    expect(listener).toHaveBeenCalledTimes(1);
     dispose();
   });
 
@@ -1099,7 +1099,7 @@ describe("LiveState ticket transport", () => {
     dispose();
   });
 
-  it("matches each snapshot to the oldest outstanding sync request", async () => {
+  it("coalesces sync marks per connection and preserves local writes after the outstanding mark", async () => {
     const initial: Record<string, unknown> = { score: 0, draft: "a" };
     const heartbeat = { heartbeatIntervalMs: 100, heartbeatTimeoutMs: 60_000 };
     const { live, socket, snapshot, dispose } = await openScoreRoom(initial, undefined, heartbeat);
@@ -1115,18 +1115,16 @@ describe("LiveState ticket transport", () => {
     expect(requests()).toBe(3);
 
     snapshot(socket, { score: 3, draft: "a" });
-    expect(live.getSnapshot()).toEqual({ score: 3, draft: "b" });
-    expect(requests()).toBe(4);
+    expect(live.getSnapshot()).toEqual({ score: 3, draft: "a" });
+    expect(requests()).toBe(3);
 
     snapshot(socket, { score: 4, draft: "c" });
-    expect(live.getSnapshot()).toEqual({ score: 4, draft: "c" });
-    snapshot(socket, { score: 5, draft: "d" });
-    expect(live.getSnapshot()).toEqual({ score: 5, draft: "d" });
-    expect(requests()).toBe(4);
+    expect(live.getSnapshot()).toEqual({ score: 3, draft: "a" });
+    expect(requests()).toBe(3);
     dispose();
   });
 
-  it("preserves locally modified kept fields and notifies once on replace=true SyncResponse", async () => {
+  it("preserves locally modified kept fields, requests follow-up sync, and rejects unsolicited duplicate snapshots", async () => {
     const initial: Record<string, unknown> = { score: 0, draft: "local-0", extra: "remove-me" };
     const { live, socket, snapshot, dispose } = await openScoreRoom(initial);
     const listener = vi.fn();
@@ -1145,8 +1143,8 @@ describe("LiveState ticket transport", () => {
     expect(listener).toHaveBeenCalledTimes(1);
 
     snapshot(socket, { score: 42 });
-    expect(live.getSnapshot()).toEqual({ score: 42 });
-    expect(listener).toHaveBeenCalledTimes(2);
+    expect(live.getSnapshot()).toEqual({ score: 42, draft: "local-1" });
+    expect(listener).toHaveBeenCalledTimes(1);
     dispose();
   });
 
@@ -1300,8 +1298,13 @@ describe("LiveState ticket transport", () => {
     expect(connectionEvents).toEqual([true, false]);
   });
 
-  it("skips __proto__, constructor, and prototype keys on inbound BatchPatch, SyncResponse, and ObjectReplace", () => {
-    const live = new LiveStateClient<{ count: number }>("ProtoGuard", { count: 1 });
+  it("atomically rejects __proto__, constructor, prototype, unknown fieldIds, and hash collisions without partial writes", () => {
+    const errors: unknown[] = [];
+    const live = new LiveStateClient<{ count: number }>(
+      "ProtoGuard",
+      { count: 1 },
+      { onError: (err) => errors.push(err) },
+    );
     const maliciousBatch = JSON.parse('{"__proto__":{"polluted":true},"constructor":"bad","count":2}') as Record<
       string,
       unknown
@@ -1314,20 +1317,21 @@ describe("LiveState ticket transport", () => {
         timestampNs: 100n,
         value: maliciousBatch,
       }),
-    ).toBe(true);
-    expect(live.getSnapshot()).toEqual({ count: 2 });
+    ).toBe(false);
+    expect(live.getSnapshot()).toEqual({ count: 1 });
     expect((live.getSnapshot() as Record<string, unknown>).polluted).toBeUndefined();
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
 
-    const maliciousOnly = JSON.parse('{"__proto__":{"polluted":true},"prototype":{}}') as Record<string, unknown>;
     expect(
       live.applyServerDelta({
-        opcode: StateOpcode.BatchPatch,
+        opcode: StateOpcode.FieldSet,
         stateId: live.stateId,
-        timestampNs: 200n,
-        value: maliciousOnly,
+        fieldId: 0xdeadbeef,
+        timestampNs: 500n,
+        value: "unknown",
       }),
     ).toBe(false);
+    expect(live.getSnapshot()).toEqual({ count: 1 });
 
     expect(
       live.applyServerDelta({
@@ -1335,9 +1339,8 @@ describe("LiveState ticket transport", () => {
         stateId: live.stateId,
         value: JSON.parse('{"__proto__":{"polluted":true},"count":3}') as Record<string, unknown>,
       }),
-    ).toBe(true);
-    expect(live.getSnapshot()).toEqual({ count: 3 });
-    expect((live.getSnapshot() as Record<string, unknown>).polluted).toBeUndefined();
+    ).toBe(false);
+    expect(live.getSnapshot()).toEqual({ count: 1 });
 
     expect(
       live.applyServerDelta({
@@ -1346,9 +1349,10 @@ describe("LiveState ticket transport", () => {
         timestampNs: 300n,
         value: JSON.parse('{"__proto__":{"polluted":true},"constructor":"bad","count":4}') as Record<string, unknown>,
       }),
-    ).toBe(true);
-    expect(live.getSnapshot()).toEqual({ count: 4 });
+    ).toBe(false);
+    expect(live.getSnapshot()).toEqual({ count: 1 });
     expect(Object.hasOwn(live.getSnapshot(), "constructor")).toBe(false);
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(errors.length).toBeGreaterThanOrEqual(4);
   });
 });

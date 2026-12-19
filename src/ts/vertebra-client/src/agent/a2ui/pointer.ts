@@ -178,37 +178,58 @@ function arrayIndex(segment: string, length: number, append: boolean): number | 
   if (append && segment === "-") return length;
   if (!ARRAY_INDEX_PATTERN.test(segment)) return undefined;
   const index = Number(segment);
-  return index <= length ? index : undefined;
+  const max = append ? length : length - 1;
+  return index <= max ? index : undefined;
+}
+
+export type PointerUpdateOutcome =
+  | { readonly ok: true; readonly dataModel: Record<string, unknown>; readonly changed: boolean }
+  | { readonly ok: false };
+
+type StepOutcome =
+  | { readonly kind: "step"; readonly step: Step; readonly next: unknown }
+  | { readonly kind: "noop" }
+  | { readonly kind: "invalid" };
+
+function resolvePointerStep(current: unknown, key: string, mode: Update, isLast: boolean): StepOutcome {
+  if (FORBIDDEN_PATH_KEYS.has(key)) return { kind: "invalid" };
+  if (Array.isArray(current)) {
+    const index = arrayIndex(key, current.length, mode !== "delete" && isLast);
+    if (index === undefined) return { kind: "invalid" };
+    return { kind: "step", step: { array: current, index }, next: current[index] };
+  }
+  if (rpcObject(current)) {
+    const present = Object.hasOwn(current, key);
+    if (!present && mode === "delete") return { kind: "noop" };
+    return { kind: "step", step: { object: current, key }, next: present ? current[key] : undefined };
+  }
+  if (current === undefined) {
+    return mode === "delete" ? { kind: "noop" } : { kind: "step", step: { object: {}, key }, next: undefined };
+  }
+  return { kind: "invalid" };
 }
 
 /** Validate the entire pointer before copying the path from the leaf up. */
-function updateAtPointer(
+export function applyPointerUpdate(
   root: Model,
   segments: readonly string[],
   value: unknown,
   mode: Update,
-): Record<string, unknown> {
+): PointerUpdateOutcome {
   const path: Step[] = [];
   let current: unknown = root;
-  for (const key of segments) {
-    if (FORBIDDEN_PATH_KEYS.has(key)) return root;
-    if (Array.isArray(current)) {
-      const append = mode !== "delete" && path.length === segments.length - 1;
-      const index = arrayIndex(key, current.length, append);
-      if (index === undefined || (mode === "delete" && index === current.length)) return root;
-      path.push({ array: current, index });
-      current = current[index];
-    } else {
-      const object = rpcObject(current) ? current : {};
-      const present = Object.hasOwn(object, key);
-      if (!present && mode === "delete") return root;
-      path.push({ object, key });
-      current = present ? object[key] : undefined;
-    }
+  for (let i = 0; i < segments.length; i += 1) {
+    const key = segments[i];
+    if (key === undefined) return { ok: false };
+    const outcome = resolvePointerStep(current, key, mode, i === segments.length - 1);
+    if (outcome.kind === "invalid") return { ok: false };
+    if (outcome.kind === "noop") return { ok: true, dataModel: root, changed: false };
+    path.push(outcome.step);
+    current = outcome.next;
   }
 
   const child = mode === "delete" ? undefined : mergeOrCloneValue(current, value, mode);
-  return copyPath(root, path, child, mode === "delete");
+  return { ok: true, dataModel: copyPath(root, path, child, mode === "delete"), changed: true };
 }
 
 function copyPath(root: Model, path: Step[], child: unknown, remove: boolean): Record<string, unknown> {
@@ -232,7 +253,8 @@ function copyPath(root: Model, path: Step[], child: unknown, remove: boolean): R
 
 /** Remove a member, preserving every unaffected branch and the original root on a miss. */
 export function deleteAtPointer(root: Model, segments: readonly string[]): Record<string, unknown> {
-  return updateAtPointer(root, segments, undefined, "delete");
+  const outcome = applyPointerUpdate(root, segments, undefined, "delete");
+  return outcome.ok ? outcome.dataModel : root;
 }
 
 /** Copy a valid path, preserving the original root when a segment cannot be written. */
@@ -242,5 +264,6 @@ export function upsertAtPointer(
   value: unknown,
   mode: "replace" | "merge",
 ): Record<string, unknown> {
-  return updateAtPointer(root, segments, value, mode);
+  const outcome = applyPointerUpdate(root, segments, value, mode);
+  return outcome.ok ? outcome.dataModel : root;
 }

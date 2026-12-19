@@ -6,7 +6,7 @@ title: "Preserve chat event metadata and cancellation"
 description: "Preserve chat event metadata and cancellation through the TypeScript client API."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t02", "t08"]
@@ -22,7 +22,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 08cea3cd
 sources:
   - id: seam
     resource: "repo:src/ts/vertebra-client/src/agent/stream.ts::AgentStreamClient"
@@ -61,5 +61,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Verify headers, split stream metadata, unary callbacks, timeout during read, caller abort and invalid response. Count one chat dispatch.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Verify headers, split stream metadata, unary callbacks, timeout during read, caller abort and invalid response. Count one chat dispatch.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

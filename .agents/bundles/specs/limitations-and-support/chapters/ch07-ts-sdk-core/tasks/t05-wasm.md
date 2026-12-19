@@ -6,7 +6,7 @@ title: "Copy results before releasing guest memory"
 description: "Copy results before releasing guest memory through the TypeScript client API."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 53b0e2f2
 sources:
   - id: seam
     resource: "repo:src/ts/vertebra-client/src/wasm.ts::WASMClient"
@@ -59,5 +59,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Simulate growth, traps, bad ranges, aliases, invalid JSON and free overwriting bytes. Verify stable MessagePack results, no implicit release and exact free counts.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Simulate growth, traps, bad ranges, aliases, invalid JSON and free overwriting bytes. Verify stable MessagePack results, no implicit release and exact free counts.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

@@ -6,7 +6,7 @@ title: "Refresh persistent session misses"
 description: "Refresh persistent session misses through the TypeScript client API."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 53b0e2f2
 sources:
   - id: seam
     resource: "repo:src/ts/vertebra-client/src/store/index.ts::SessionStore"
@@ -58,5 +58,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Read a missing key, write externally and read again. Repeat after delete and corrupt storage. Verify no storage access for temp keys and no subscriber calls.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Read a missing key, write externally and read again. Repeat after delete and corrupt storage. Verify no storage access for temp keys and no subscriber calls.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

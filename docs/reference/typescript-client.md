@@ -375,7 +375,7 @@ import {
 | Subpath | Exports | Description |
 | --- | --- | --- |
 | `@vertebra/client/vite` | `vitePlugin`, `VitePluginOptions`, `generateManifestTypes`, `ManifestRouteEntry`, `ManifestPayload` | Virtual routes, type generation, HMR polling, and manifest types. |
-| `@vertebra/client/react` | `ClientProvider`, `ClientContext`, `useClient`, `QueryCache`, `queryCache`, `QueryCacheContext`, `useQueryCache`, `useQuery`, `useMutation`, `useInvalidateQueries` | Context providers, query cache, and Suspense query and mutation hooks. |
+| `@vertebra/client/react` | `ClientProvider`, `ClientContext`, `useClient`, `QueryCache`, `createQueryCache`, `QueryCacheContext`, `useQueryCache`, `useQuery`, `useMutation`, `useInvalidateQueries`, `hydrate`, `dehydrate`, `useSubscription`, `useSse`, `useLiveState`, `useACP` | Context providers, scoped query cache, SSR transfer, Suspense query/mutation hooks, and realtime bindings. |
 | `@vertebra/client/vue` | `provideClient`, `useClient`, `useQuery`, `useMutation` | Vue 3 DI helpers and reactive query and mutation composables. |
 | `@vertebra/client/svelte` | `setClient`, `getClient`, `createQuery`, `createMutation` | Svelte context helpers and reactive query and mutation stores. |
 | `@vertebra/client/angular` | `VERTEBRA_CLIENT`, `provideVertebra`, `ClientService`, `injectQuery`, `injectMutation` | Injection token, provider, client service, and signal query and mutation helpers. |

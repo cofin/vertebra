@@ -6,7 +6,7 @@ title: "Validate and replace trace headers consistently"
 description: "Validate and replace trace headers consistently through the TypeScript client API."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 08cea3cd
 sources:
   - id: seam
     resource: "repo:src/ts/vertebra-client/src/telemetry.ts::TraceContext"
@@ -58,5 +58,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Test invalid lengths, extra fields, zero IDs and future version. Check mixed-case duplicate replacement, unchanged input, child span change and flags.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Test invalid lengths, extra fields, zero IDs and future version. Check mixed-case duplicate replacement, unchanged input, child span change and flags.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

@@ -6,7 +6,7 @@ title: "Bind workflow subscriptions to their room"
 description: "Bind workflow subscriptions to their room through the TypeScript client API."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t11"]
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 08cea3cd
 sources:
   - id: seam
     resource: "repo:src/ts/vertebra-client/src/agent/workflow.ts::WorkflowLiveSubscriber"
@@ -58,5 +58,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Observe distinct topics for two rooms. Dispose twice, detach then reattach and invoke stale detach. Verify unrelated existing transport survives.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Observe distinct topics for two rooms. Dispose twice, detach then reattach and invoke stale detach. Verify unrelated existing transport survives.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

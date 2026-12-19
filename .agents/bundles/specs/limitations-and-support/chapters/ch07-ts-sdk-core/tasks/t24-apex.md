@@ -6,7 +6,7 @@ title: "Expose APEX row mutations and conflicts"
 description: "Expose APEX row mutations and conflicts through the TypeScript client API."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -21,7 +21,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 08cea3cd
 sources:
   - id: seam
     resource: "repo:src/ts/vertebra-client/src/apex/index.ts::ApexRegion"
@@ -62,5 +62,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Capture upsert, delete and duality patch order, IDs and ETags. Verify conflict preserves suffix, concurrent edits survive, network failure removes nothing and retry reports accepted count.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Capture upsert, delete and duality patch order, IDs and ETags. Verify conflict preserves suffix, concurrent edits survive, network failure removes nothing and retry reports accepted count.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

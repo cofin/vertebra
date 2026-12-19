@@ -6,7 +6,7 @@ title: "Require a WebSocket base outside browsers"
 description: "Require a WebSocket base outside browsers through the TypeScript client API."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 53b0e2f2
 sources:
   - id: seam
     resource: "repo:src/ts/vertebra-client/src/router.ts::wsUrl"
@@ -59,5 +59,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Remove window and check missing-base rejection through both builders. Compare explicit HTTPS and WSS, browser HTTP, escaped parameters and port.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Remove window and check missing-base rejection through both builders. Compare explicit HTTPS and WSS, browser HTTP, escaped parameters and port.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

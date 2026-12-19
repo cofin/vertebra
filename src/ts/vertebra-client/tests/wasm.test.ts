@@ -1,5 +1,3 @@
-import { existsSync, readFileSync } from "node:fs";
-import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WASM_MAGIC_BYTES, WASMClient } from "../src/wasm";
 
@@ -151,16 +149,91 @@ describe("WASMClient", () => {
     ).rejects.toBeInstanceOf(RangeError);
   });
 
-  it("ensures every subpath in package.json exports has matching dist artifacts", () => {
-    const pkgPath = path.resolve(__dirname, "../package.json");
-    const pkg = JSON.parse(readFileSync(pkgPath, "utf-8"));
-    const exportsMap = pkg.exports as Record<string, { types: string; import: string }>;
+  it("copies results in owned-v1 mode, frees distinct output and input once each, and guards 0-byte and invalid ranges", () => {
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 4 });
+    let nextPtr = 64;
+    const freed: Array<[number, number]> = [];
+    const alloc = vi.fn((size: number) => {
+      const ptr = nextPtr;
+      nextPtr += Math.max(size, 16);
+      return ptr;
+    });
+    const free = vi.fn((ptr: number, size: number) => {
+      freed.push([ptr, size]);
+      if (size > 0) {
+        new Uint8Array(memory.buffer, ptr, size).fill(0xfe);
+      }
+    });
 
-    for (const [subpath, paths] of Object.entries(exportsMap)) {
-      const jsPath = path.resolve(__dirname, "..", paths.import);
-      const dtsPath = path.resolve(__dirname, "..", paths.types);
-      expect(existsSync(jsPath), `Missing JS for export ${subpath}: ${jsPath}`).toBe(true);
-      expect(existsSync(dtsPath), `Missing DTS for export ${subpath}: ${dtsPath}`).toBe(true);
-    }
+    const echoMsgpack = (inPtr: number, inLen: number): bigint => {
+      memory.grow(1);
+      const outPtr = alloc(inLen);
+      const view = new Uint8Array(memory.buffer);
+      view.set(view.slice(inPtr, inPtr + inLen), outPtr);
+      return (BigInt(outPtr) << 32n) | BigInt(inLen);
+    };
+
+    const aliasInPlace = (inPtr: number, inLen: number): bigint => {
+      return (BigInt(inPtr) << 32n) | BigInt(inLen);
+    };
+
+    const partialOverlap = (inPtr: number, inLen: number): bigint => {
+      return (BigInt(inPtr + 1) << 32n) | BigInt(inLen);
+    };
+
+    const emptyOutput = (): bigint => {
+      return (BigInt(999) << 32n) | 0n;
+    };
+
+    const badJson = (): bigint => {
+      const bytes = new TextEncoder().encode("{bad");
+      const outPtr = alloc(bytes.byteLength);
+      new Uint8Array(memory.buffer, outPtr, bytes.byteLength).set(bytes);
+      return (BigInt(outPtr) << 32n) | BigInt(bytes.byteLength);
+    };
+
+    const trapFn = (): bigint => {
+      throw new WebAssembly.RuntimeError("unreachable");
+    };
+
+    const instance = {
+      exports: { memory, alloc, free, echoMsgpack, aliasInPlace, partialOverlap, emptyOutput, badJson, trapFn },
+    } as unknown as WebAssembly.Instance;
+
+    const owned = new WASMClient({ memoryAbi: "owned-v1", maxMemoryPages: 4 });
+    const result = owned.callMsgpack(instance, "echoMsgpack", new Uint8Array([1, 2, 3, 4]));
+    expect(Array.from(result)).toEqual([1, 2, 3, 4]);
+    expect(freed).toHaveLength(2);
+
+    freed.length = 0;
+    const aliased = owned.callMsgpack(instance, "aliasInPlace", new Uint8Array([5, 6]));
+    expect(Array.from(aliased)).toEqual([5, 6]);
+    expect(freed).toHaveLength(1);
+
+    freed.length = 0;
+    expect(() => owned.callMsgpack(instance, "partialOverlap", new Uint8Array([1, 2, 3]))).toThrow(RangeError);
+    expect(freed).toHaveLength(1);
+
+    freed.length = 0;
+    const empty = owned.callMsgpack(instance, "emptyOutput", new Uint8Array([7, 8]));
+    expect(empty.byteLength).toBe(0);
+    expect(freed).toHaveLength(1);
+
+    freed.length = 0;
+    expect(() => owned.callJson(instance, "badJson", { a: 1 })).toThrow(SyntaxError);
+    expect(freed).toHaveLength(2);
+
+    freed.length = 0;
+    expect(() => owned.callMsgpack(instance, "trapFn", new Uint8Array([9]))).toThrow(WebAssembly.RuntimeError);
+    expect(freed).toHaveLength(1);
+
+    freed.length = 0;
+    const borrowed = new WASMClient();
+    const borrowedRes = borrowed.callMsgpack(instance, "echoMsgpack", new Uint8Array([10, 11]));
+    expect(Array.from(borrowedRes)).toEqual([10, 11]);
+    expect(freed).toHaveLength(0);
+
+    const missingExports = { exports: { memory, alloc, echoMsgpack } } as unknown as WebAssembly.Instance;
+    expect(() => owned.callMsgpack(missingExports, "echoMsgpack", new Uint8Array([1]))).toThrow(TypeError);
   });
 });

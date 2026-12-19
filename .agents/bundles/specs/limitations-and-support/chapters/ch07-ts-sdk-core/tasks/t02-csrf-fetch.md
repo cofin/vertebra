@@ -6,7 +6,7 @@ title: "Preserve fetch options across realms"
 description: "Preserve fetch options across realms through the TypeScript client API."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 53b0e2f2
 sources:
   - id: seam
     resource: "repo:src/ts/vertebra-client/src/csrf.ts::csrfFetch"
@@ -60,5 +60,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Compare native and injected fetch captures for foreign Request, URL, signal abort, body, overrides and used body. Abort a foreign signal after headers with a pending read. Require that read to reject and the forwarding listener to detach. Check allowed origin, similar hostname, different port and absent origin.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Compare native and injected fetch captures for foreign Request, URL, signal abort, body, overrides and used body. Abort a foreign signal after headers with a pending read. Require that read to reject and the forwarding listener to detach. Check allowed origin, similar hostname, different port and absent origin.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

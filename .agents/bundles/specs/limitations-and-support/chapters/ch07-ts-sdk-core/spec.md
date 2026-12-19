@@ -5,18 +5,18 @@ chapter_id: ch07-ts-sdk-core
 title: "Make client requests and realtime protocols safe to resume"
 description: "Prevent unintended replays, isolate cancellation and validate incoming client data before delivery."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
-current_task: t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
 plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: "e41538a8"
 created_at: 2026-12-19T02:11:54Z
 tags: [typescript, client, realtime]
 sources:
@@ -101,34 +101,34 @@ Update option comments with each contract. Give chapter 7 the test names and rem
 
 ## 5. Implementation Plan
 
-- [ ] t01 — Prevent unsafe HTTP replays (tasks/t01-retry.md)
-- [ ] t02 — Preserve fetch options across realms (tasks/t02-csrf-fetch.md)
-- [ ] t03 — Apply CSRF policy to HTTP attempts (tasks/t03-csrf-client.md)
-- [ ] t04 — Require a WebSocket base outside browsers (tasks/t04-router.md)
-- [ ] t05 — Copy results before releasing guest memory (tasks/t05-wasm.md)
-- [ ] t06 — Separate Arrow file magic from padding (tasks/t06-arrow.md)
-- [ ] t07 — Retain recently observed event keys (tasks/t07-keys.md)
-- [ ] t08 — Reject invalid fetch event streams (tasks/t08-event-parser.md)
-- [ ] t09 — Pause and resume EventSource subscriptions (tasks/t09-event-client.md)
-- [ ] t10 — Bound socket attempts and handle control frames (tasks/t10-socket.md)
-- [ ] t11 — Reject ambiguous live updates before changing state (tasks/t11-live.md)
-- [ ] t12 — Refresh persistent session misses (tasks/t12-store.md)
-- [ ] t13 — Isolate MCP negotiation from caller abort (tasks/t13-mcp-connect.md)
-- [ ] t14 — Constrain session fallback and forward call options (tasks/t14-mcp-session.md)
-- [ ] t15 — Preserve typed A2A failures (tasks/t15-a2a.md)
-- [ ] t16 — Preserve chat event metadata and cancellation (tasks/t16-agent-stream.md)
-- [ ] t17 — Bind workflow subscriptions to their room (tasks/t17-workflow.md)
-- [ ] t18 — Enforce negotiated ACP capabilities (tasks/t18-acp-version.md)
-- [ ] t19 — Bound ACP notification work (tasks/t19-acp-limits.md)
-- [ ] t20 — Validate A2UI updates atomically (tasks/t20-a2ui-validation.md)
-- [ ] t21 — Reject invalid model paths without partial writes (tasks/t21-a2ui-paths.md)
-- [ ] t22 — Limit projected A2UI trees (tasks/t22-a2ui-render.md)
-- [ ] t23 — Validate browser tools before registration (tasks/t23-webmcp.md)
-- [ ] t24 — Expose APEX row mutations and conflicts (tasks/t24-apex.md)
-- [ ] t25 — Validate and replace trace headers consistently (tasks/t25-trace.md)
-- [ ] t26 — Release stale hot reload connections (tasks/t26-hmr.md)
-- [ ] t27 — Keep HTMX headers and teardown scoped (tasks/t27-htmx.md)
-- [ ] t28 — Cancel stale manifest polls on shutdown (tasks/t28-vite.md)
+- [x] [53b0e2f2] t01 — Prevent unsafe HTTP replays (tasks/t01-retry.md)
+- [x] [53b0e2f2] t02 — Preserve fetch options across realms (tasks/t02-csrf-fetch.md)
+- [x] [53b0e2f2] t03 — Apply CSRF policy to HTTP attempts (tasks/t03-csrf-client.md)
+- [x] [53b0e2f2] t04 — Require a WebSocket base outside browsers (tasks/t04-router.md)
+- [x] [53b0e2f2] t05 — Copy results before releasing guest memory (tasks/t05-wasm.md)
+- [x] [53b0e2f2] t06 — Separate Arrow file magic from padding (tasks/t06-arrow.md)
+- [x] [53b0e2f2] t07 — Retain recently observed event keys (tasks/t07-keys.md)
+- [x] [53b0e2f2] t08 — Reject invalid fetch event streams (tasks/t08-event-parser.md)
+- [x] [53b0e2f2] t09 — Pause and resume EventSource subscriptions (tasks/t09-event-client.md)
+- [x] [53b0e2f2] t10 — Bound socket attempts and handle control frames (tasks/t10-socket.md)
+- [x] [53b0e2f2] t11 — Reject ambiguous live updates before changing state (tasks/t11-live.md)
+- [x] [53b0e2f2] t12 — Refresh persistent session misses (tasks/t12-store.md)
+- [x] [08cea3cd] t13 — Isolate MCP negotiation from caller abort (tasks/t13-mcp-connect.md)
+- [x] [08cea3cd] t14 — Constrain session fallback and forward call options (tasks/t14-mcp-session.md)
+- [x] [08cea3cd] t15 — Preserve typed A2A failures (tasks/t15-a2a.md)
+- [x] [08cea3cd] t16 — Preserve chat event metadata and cancellation (tasks/t16-agent-stream.md)
+- [x] [08cea3cd] t17 — Bind workflow subscriptions to their room (tasks/t17-workflow.md)
+- [x] [08cea3cd] t18 — Enforce negotiated ACP capabilities (tasks/t18-acp-version.md)
+- [x] [08cea3cd] t19 — Bound ACP notification work (tasks/t19-acp-limits.md)
+- [x] [08cea3cd] t20 — Validate A2UI updates atomically (tasks/t20-a2ui-validation.md)
+- [x] [08cea3cd] t21 — Reject invalid model paths without partial writes (tasks/t21-a2ui-paths.md)
+- [x] [08cea3cd] t22 — Limit projected A2UI trees (tasks/t22-a2ui-render.md)
+- [x] [08cea3cd] t23 — Validate browser tools before registration (tasks/t23-webmcp.md)
+- [x] [08cea3cd] t24 — Expose APEX row mutations and conflicts (tasks/t24-apex.md)
+- [x] [08cea3cd] t25 — Validate and replace trace headers consistently (tasks/t25-trace.md)
+- [x] [08cea3cd] t26 — Release stale hot reload connections (tasks/t26-hmr.md)
+- [x] [08cea3cd] t27 — Keep HTMX headers and teardown scoped (tasks/t27-htmx.md)
+- [x] [08cea3cd] t28 — Cancel stale manifest polls on shutdown (tasks/t28-vite.md)
 Follow worksheet dependencies. Tasks sharing the realtime suite run in order. Use fake clocks and deferred responses to control completion order. Run the focused checks in each worksheet, then verify the complete client and its exported types.
 
 ```sh
@@ -138,4 +138,4 @@ make lint-ts && make ts-test
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All worksheets are pending. Start after chapter 5 passes review. Pass the public behavior checks and build before the framework work begins. The root release checks still apply.
+All tasks are completed and reviewed at `e41538a8`.

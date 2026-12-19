@@ -6,7 +6,7 @@ title: "Retain recently observed event keys"
 description: "Retain recently observed event keys through the TypeScript client API."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -20,7 +20,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 53b0e2f2
 sources:
   - id: seam
     resource: "repo:src/ts/vertebra-client/src/internal/lru_set.ts::BoundedKeySet"
@@ -57,5 +57,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] At capacity two touch A after A and B, insert C and verify B expires. Repeat with duplicate add and assert false on duplicate.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] At capacity two touch A after A and B, insert C and verify B expires. Repeat with duplicate add and assert false on duplicate.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

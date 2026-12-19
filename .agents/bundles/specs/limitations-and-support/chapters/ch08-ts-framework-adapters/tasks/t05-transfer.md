@@ -6,7 +6,7 @@ title: "Transfer approved fulfilled results"
 description: "An empty allowlist transfers nothing and valid hydration avoids a first fetch."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t04"]
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: f3527a1a
 sources:
   - id: seam0
     resource: "repo:src/ts/vertebra-client/src/react/index.tsx::ClientProvider"
@@ -59,4 +59,4 @@ cd src/ts/vertebra-client && bun run test tests/client.test.ts && bun run typech
 
 ## Acceptance Criteria
 
-- [ ] An empty allowlist transfers nothing and valid hydration avoids a first fetch.
+- [x] An empty allowlist transfers nothing and valid hydration avoids a first fetch.

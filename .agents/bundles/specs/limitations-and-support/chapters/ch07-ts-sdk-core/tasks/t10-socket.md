@@ -6,7 +6,7 @@ title: "Bound socket attempts and handle control frames"
 description: "Bound socket attempts and handle control frames through the TypeScript client API."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t07"]
@@ -20,7 +20,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 53b0e2f2
 sources:
   - id: seam
     resource: "repo:src/ts/vertebra-client/src/websocket.ts::WebSocketClient"
@@ -62,5 +62,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Advance time past both deadlines and check one reconnect. Open just before expiry and close during connect. Interleave ack, error, malformed and event frames and assert callbacks, cursor and timer cleanup.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Advance time past both deadlines and check one reconnect. Open just before expiry and close during connect. Interleave ack, error, malformed and event frames and assert callbacks, cursor and timer cleanup.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

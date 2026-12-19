@@ -54,7 +54,7 @@ sources:
     resource: repo:src/ts/vertebra-client/src/acp/client.ts::dispatchSessionUpdate
     title: Notification ordering
   - id: cache-version
-    resource: repo:src/ts/vertebra-client/src/react/cache.ts::versionOf
+    resource: repo:src/ts/vertebra-client/src/internal/query_cache.ts::versionOf
     title: Per-key versions
   - id: src-vertebra-bundler-src-lib-rs
     resource: repo:src/rs/vertebra-bundler/src/lib.rs
@@ -111,8 +111,8 @@ sources:
     resource: repo:src/ts/vertebra-client/src/client/retry.ts
     title: "TypeScript client module (src/ts/vertebra-client/src/client/retry.ts)"
   - id: src-src-react-cache-ts
-    resource: repo:src/ts/vertebra-client/src/react/cache.ts
-    title: "TypeScript client module (src/ts/vertebra-client/src/react/cache.ts)"
+    resource: repo:src/ts/vertebra-client/src/internal/query_cache.ts
+    title: "TypeScript client module (src/ts/vertebra-client/src/internal/query_cache.ts)"
   - id: src-src-react-index-tsx
     resource: repo:src/ts/vertebra-client/src/react/index.tsx
     title: "TypeScript React adapter module (src/ts/vertebra-client/src/react/index.tsx)"
@@ -191,7 +191,7 @@ The frontend surface spans the [`_bundler`](../../../../../src/rs/vertebra-bundl
 | `HttpClient`, `ClientConfig`, `RetryConfig`, `RouteResponse` | `.` (`client/client.ts`, `client/types.ts`) | `call`/`callWithResponse` with `{key}` path interpolation, per-call `{ headers, timeout }`, internal `AbortController` timeout (default 30 s), retries (`maxAttempts` 3, `initialDelay` 1000 ms, statuses 408/429/500/502/503/504) honoring `Retry-After`, and `subscribe()` via `WebSocketClient` at `/__vertebra/ws`. |
 | `computeBackoffDelay` | `client/retry.ts` | Shared exponential delay with jitter (capped at 30 s). |
 | `ClientError`, `NetworkError`, `TimeoutError`, `ServerError`, `ValidationError`, `throwParsedError` | `.` (`client/errors.ts`) | Error hierarchy. |
-| `QueryCache`, `useQuery`, `useMutation` | `./react` ([`react/cache.ts`](../../../../../src/ts/vertebra-client/src/react/cache.ts), [`react/index.tsx`](../../../../../src/ts/vertebra-client/src/react/index.tsx)[^src-src-react-index-tsx]) | Render-epoch `QueryCache` backing React 19 `use()` hooks (`useQuery`, `useMutation`, `useInvalidateQueries`). `getOrCreate` returns the settled promise within the active epoch even when `staleTime: 0` until `invalidate()` advances `baseEpoch` or per-key `epochs` and triggers `useSyncExternalStore` re-renders. |
+| `QueryCache`, `createQueryCache`, `useQuery`, `useMutation` | `./react` ([`internal/query_cache.ts`](../../../../../src/ts/vertebra-client/src/internal/query_cache.ts), [`react/index.tsx`](../../../../../src/ts/vertebra-client/src/react/index.tsx)[^src-src-react-index-tsx]) | Scoped render-epoch `QueryCache` backing React 19 `use()` hooks (`useQuery`, `useMutation`, `useInvalidateQueries`) and shared across framework adapters. `getOrCreate` returns the settled promise within the active epoch even when `staleTime: 0` until `invalidate()` advances `baseEpoch` or per-key `epochs` and triggers `useSyncExternalStore` re-renders. |
 | `setClient`, `getClient`, `createQuery`, `createMutation` | `./svelte` ([`svelte/index.ts`](../../../../../src/ts/vertebra-client/src/svelte/index.ts)[^src-src-svelte-index-ts]) | `svelte/store` (`writable`, `derived`, `Readable`) query and mutation stores without Svelte 5 runes, safe for plain `.ts` compilation. |
 | `initHtmx` | `./htmx` ([`htmx/index.ts`](../../../../../src/ts/vertebra-client/src/htmx/index.ts)[^src-src-htmx-index-ts]) | Guards `htmx:configRequest` / `htmx:responseError` on non-null object `event.detail` and `detail.headers`, and skips setting `Content-Type: application/json` when `hasFormEncoding` detects `multipart/form-data` or `application/x-www-form-urlencoded` on headers, `detail.encoding`, `hx-encoding`/`enctype`, or ancestor `[hx-encoding], form[enctype]`. |
 | `vitePlugin` | `./vite` ([`vite/index.ts`](../../../../../src/ts/vertebra-client/src/vite/index.ts)[^src-src-vite-index-ts]) | Resolves `virtual:vertebra-types` by fetching `/__vertebra/manifest.json` (`routes` -> `{ method, path }`, `websocketRoutes` -> `{ method: "WS", path }`) and polls `/__vertebra/types/version` for HMR invalidation. |
@@ -247,7 +247,7 @@ Provenance sources: [^src-bundler-pyi], [^src-build-orchestrator-py], [^src-buil
 [^src-src-index-ts]: `src/ts/vertebra-client/src/index.ts` — TypeScript client module (src/ts/vertebra-client/src/index.ts).
 [^src-src-client-client-ts]: `src/ts/vertebra-client/src/client/client.ts` — TypeScript client module (src/ts/vertebra-client/src/client/client.ts).
 [^src-src-client-retry-ts]: `src/ts/vertebra-client/src/client/retry.ts` — TypeScript client module (src/ts/vertebra-client/src/client/retry.ts).
-[^src-src-react-cache-ts]: `src/ts/vertebra-client/src/react/cache.ts` — TypeScript client module (src/ts/vertebra-client/src/react/cache.ts).
+[^src-src-react-cache-ts]: `src/ts/vertebra-client/src/internal/query_cache.ts` — TypeScript client module (src/ts/vertebra-client/src/internal/query_cache.ts).
 [^src-src-react-index-tsx]: `src/ts/vertebra-client/src/react/index.tsx` — TypeScript React adapter module (src/ts/vertebra-client/src/react/index.tsx).
 [^src-src-svelte-index-ts]: `src/ts/vertebra-client/src/svelte/index.ts` — TypeScript Svelte store adapter module (src/ts/vertebra-client/src/svelte/index.ts).
 [^src-src-htmx-index-ts]: `src/ts/vertebra-client/src/htmx/index.ts` — TypeScript HTMX adapter module (src/ts/vertebra-client/src/htmx/index.ts).
@@ -262,4 +262,4 @@ Provenance sources: [^src-bundler-pyi], [^src-build-orchestrator-py], [^src-buil
 [^lazy-subscribe]: `src/ts/vertebra-client/src/client/client.ts::subscribe` — WebSocket subscription lifecycle.
 [^pointer-write]: `src/ts/vertebra-client/src/agent/a2ui/pointer.ts` — JSON Pointer updates.
 [^acp-dispatch]: `src/ts/vertebra-client/src/acp/client.ts::dispatchSessionUpdate` — Notification ordering.
-[^cache-version]: `src/ts/vertebra-client/src/react/cache.ts::versionOf` — Per-key versions.
+[^cache-version]: `src/ts/vertebra-client/src/internal/query_cache.ts::versionOf` — Per-key versions.

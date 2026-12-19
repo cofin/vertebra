@@ -58,6 +58,7 @@ export {
 } from "./acp";
 export {
   A2AClient,
+  A2AClientError,
   type A2AClientOptions,
   A2UI_A2A_EXTENSION,
   A2UI_BASIC_CATALOG_ID,
@@ -131,11 +132,13 @@ export {
   resolveA2UIBinding,
   resolveA2UIPointer,
   type ServiceTier,
+  type SseEventMeta,
   type WorkflowLiveStatePayload,
   WorkflowLiveSubscriber,
   type WorkflowResumeResult,
 } from "./agent/index";
 export {
+  ApexConflictError,
   type ApexGlobalNamespace,
   type ApexItemHandle,
   type ApexOfflineMutationEntry,
@@ -194,6 +197,7 @@ export {
   type RouteHelpers,
   type RouteParamsInput,
   type RouteParamValue,
+  type RouteQueryValue,
   type RouteRegistry,
   type RouteUrlOptions,
   routeUrl,
@@ -205,12 +209,13 @@ export {
   type SseEventHandler,
   type SseMessageMeta,
 } from "./sse";
-export { SessionStore, store } from "./store/index";
+export { createSessionStore, SessionStore, store } from "./store/index";
 export { TraceContext } from "./telemetry";
 export {
   WASM_MAGIC_BYTES,
   WASMClient,
   type WASMClientOptions,
+  type WasmMemoryAbi,
 } from "./wasm";
 export {
   type BrowserModelContext,
@@ -235,4 +240,5 @@ export {
   type WebSocketConnection,
   type WebSocketConnectOptions,
   type WebSocketConnector,
+  type WebSocketSubscribeOptions,
 } from "./websocket";

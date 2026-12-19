@@ -157,7 +157,7 @@ export { type PubSubWireFrame, WebSocketClient, type WebSocketClientOptions } fr
 | --- | --- | --- | --- |
 | `.` | `src/index.ts` | Everything above | yes |
 | `./csrf` | `src/csrf.ts` | `csrfFetch`, `createCsrfFetch`, `getCsrfToken`, `isTrustedOrigin`, `isSafeMethod`, `DEFAULT_CSRF_COOKIE_NAME` (`vtb_csrf`), `DEFAULT_CSRF_HEADER_NAME` (`x-csrf-token`) | yes |
-| `./react` | `src/react/index.tsx` | `ClientProvider`, `ClientContext`, `QueryCacheContext`, `useClient`, `useQueryCache`, `useQuery` (`staleTime: 0` epoch-stable via `QueryCache` + `useSyncExternalStore`), `useMutation`, `useInvalidateQueries`, `QueryCache`/`queryCache` | yes (`src/react/index.tsx`) |
+| `./react` | `src/react/index.tsx` | `ClientProvider`, `ClientContext`, `QueryCacheContext`, `useClient`, `useQueryCache`, `useQuery` (`staleTime: 0` epoch-stable via `QueryCache` + `useSyncExternalStore`), `useMutation`, `useInvalidateQueries`, `QueryCache`, `createQueryCache`, `hydrate`, `dehydrate`, `useSubscription`, `useSse`, `useLiveState`, `useACP` | yes (`src/react/index.tsx`) |
 | `./vue` | `src/vue/index.ts` | `provideClient`, `useClient`, `useQuery`, `useMutation` | yes |
 | `./svelte` | `src/svelte/index.ts` | `setClient`, `getClient`, `createQuery`/`createMutation` backed by `svelte/store` (`writable`, `derived`) without Svelte 5 runes | yes |
 | `./angular` | `src/angular/index.ts` | `@Injectable ClientService`, signal-based `injectQuery`/`injectMutation` | yes |

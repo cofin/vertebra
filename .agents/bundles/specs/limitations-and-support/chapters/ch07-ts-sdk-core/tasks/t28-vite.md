@@ -6,7 +6,7 @@ title: "Cancel stale manifest polls on shutdown"
 description: "Cancel stale manifest polls on shutdown through the TypeScript client API."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 08cea3cd
 sources:
   - id: seam
     resource: "repo:src/ts/vertebra-client/src/vite/index.ts::vitePlugin"
@@ -57,5 +57,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Use deferred responses and fake timers for slow polling, replacement, server without HTTP listener, close rejection and double shutdown. Assert no late invalidation, reload or timer.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Use deferred responses and fake timers for slow polling, replacement, server without HTTP listener, close rejection and double shutdown. Assert no late invalidation, reload or timer.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

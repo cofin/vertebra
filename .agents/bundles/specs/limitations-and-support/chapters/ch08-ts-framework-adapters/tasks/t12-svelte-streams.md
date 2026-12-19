@@ -6,7 +6,7 @@ title: "Bind Svelte realtime listeners"
 description: "All four helpers stop independently and leave caller transports usable."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t08"]
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: f3527a1a
 sources:
   - id: seam2
     resource: "repo:src/ts/vertebra-client/src/svelte/index.ts::setClient"
@@ -61,4 +61,4 @@ cd src/ts/vertebra-client && bun run test tests/svelte.test.ts && bun run typech
 
 ## Acceptance Criteria
 
-- [ ] All four helpers stop independently and leave caller transports usable.
+- [x] All four helpers stop independently and leave caller transports usable.

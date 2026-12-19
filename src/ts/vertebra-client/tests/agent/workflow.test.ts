@@ -255,6 +255,137 @@ describe("WorkflowLiveSubscriber", () => {
     expect(Object.hasOwn(state, "__proto__")).toBe(false);
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
+
+  it("rejects blank roomName and binds connectTransport to room topic with snake_case normalization and safe teardown (t17)", async () => {
+    expect(() => new WorkflowLiveSubscriber("")).toThrow(TypeError);
+    expect(() => new WorkflowLiveSubscriber("   ")).toThrow(TypeError);
+
+    const sockets: Array<{
+      url: string;
+      closed: number;
+      emitBinary: (bytes: Uint8Array) => void;
+    }> = [];
+
+    const connectSocket = async (url: string) => {
+      const ws = {
+        readyState: 1,
+        protocol: "",
+        binaryType: "arraybuffer" as BinaryType,
+        onopen: null as ((ev: Event) => void) | null,
+        onclose: null as ((ev: CloseEvent) => void) | null,
+        onerror: null as ((ev: Event) => void) | null,
+        onmessage: null as ((ev: MessageEvent) => void) | null,
+        send: vi.fn(),
+        close() {
+          record.closed += 1;
+          ws.readyState = 3;
+          ws.onclose?.({ code: 1000, reason: "" } as CloseEvent);
+        },
+      };
+      const record = {
+        url,
+        closed: 0,
+        emitBinary(bytes: Uint8Array) {
+          ws.onmessage?.({
+            data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+          } as MessageEvent);
+        },
+      };
+      sockets.push(record);
+      queueMicrotask(() => ws.onopen?.({} as Event));
+      return ws;
+    };
+
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const codec = {
+      encode: (delta: Parameters<WorkflowLiveSubscriber["applyDelta"]>[0]) =>
+        encoder.encode(JSON.stringify(delta, (_k, v) => (typeof v === "bigint" ? `${v}n` : v))),
+      decode: (frame: ArrayBuffer | ArrayBufferView) => {
+        const bytes =
+          frame instanceof ArrayBuffer
+            ? new Uint8Array(frame)
+            : new Uint8Array(frame.buffer, frame.byteOffset, frame.byteLength);
+        return JSON.parse(decoder.decode(bytes), (_k, v) =>
+          typeof v === "string" && /^\d+n$/.test(v) ? BigInt(v.slice(0, -1)) : v,
+        );
+      },
+    };
+
+    const connectSpy = vi.spyOn(LiveStateClient.prototype, "connectTransport");
+    try {
+      const roomA = new WorkflowLiveSubscriber("workflow:run_a");
+      const roomB = new WorkflowLiveSubscriber("workflow:run_b");
+
+      const detachA = roomA.connectTransport({ url: "wss://app.example.com/live", connectSocket, codec });
+      const detachB = roomB.connectTransport({ url: "wss://app.example.com/live", connectSocket, codec });
+      expect(() => roomA.connectTransport({ url: "wss://app.example.com/live", connectSocket, codec })).toThrow(
+        "already connected",
+      );
+      expect(connectSpy.mock.calls.map((c) => c[0].topic)).toEqual(["workflow:run_a", "workflow:run_b"]);
+
+      await vi.waitFor(() => expect(sockets).toHaveLength(2));
+      await new Promise((r) => setTimeout(r, 0));
+
+      // Server sends snake_case delta through transport -> normalized before LiveStateClient validation
+      sockets[0]?.emitBinary(
+        codec.encode({
+          opcode: StateOpcode.FieldSet,
+          stateId: fnv1aStateId("WorkflowLiveState"),
+          fieldId: fnv1aFieldId("run_id"),
+          timestampNs: 1000n,
+          value: "run_a_val",
+        }),
+      );
+      expect(roomA.getState().runId).toBe("run_a_val");
+
+      // Detach, reattach, and invoke stale detach — new attachment survives
+      detachA();
+      expect(sockets[0]?.closed).toBe(1);
+      const detachA2 = roomA.connectTransport({ url: "wss://app.example.com/live", connectSocket, codec });
+      await vi.waitFor(() => expect(sockets).toHaveLength(3));
+      await new Promise((r) => setTimeout(r, 0));
+      detachA();
+      expect(sockets[2]?.closed).toBe(0);
+      roomA.dispose();
+      roomA.dispose();
+      expect(sockets[2]?.closed).toBe(1);
+      detachA2();
+      expect(sockets[2]?.closed).toBe(1);
+      expect(() => roomA.connectTransport({ url: "wss://app.example.com/live", connectSocket, codec })).toThrow(
+        "disposed",
+      );
+
+      // Injected LiveStateClient's existing transport survives subscriber disposal
+      const sharedLive = new LiveStateClient<WorkflowLiveStatePayload>("WorkflowLiveState", {
+        runId: "",
+        workflowName: "",
+        status: "pending",
+        activeNodes: [],
+        completedNodes: [],
+        nodeOutputs: {},
+        activeRoutes: {},
+        pendingInterrupts: [],
+        nodeErrors: {},
+      });
+      const sharedDetach = sharedLive.connectTransport({
+        url: "wss://app.example.com/live",
+        topic: "external:topic",
+        connectSocket,
+        codec,
+      });
+      await vi.waitFor(() => expect(sockets).toHaveLength(4));
+      const borrowed = new WorkflowLiveSubscriber("workflow:borrowed", sharedLive);
+      borrowed.dispose();
+      expect(sockets[3]?.closed).toBe(0);
+      sharedDetach();
+
+      detachB();
+      roomB.dispose();
+    } finally {
+      connectSpy.mockRestore();
+    }
+  });
 });
 
 describe("routeUrl and wsUrl", () => {

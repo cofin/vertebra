@@ -1,50 +1,8 @@
-import { readSseEvents } from "../internal/sse_events";
+import { type CsrfFetchOptions, csrfFetch } from "../csrf";
+import { assertNotAborted, combineSignals, isRequestCompatibleSignal, raceWithAbort } from "../internal/abort";
+import { readSseEvents, type SseEventMeta } from "../internal/sse_events";
 
-async function consumeSseStream(
-  resp: Response,
-  onEvent: (event: unknown) => void,
-  signal?: AbortSignal,
-): Promise<void> {
-  if (!resp.body) return;
-  await readSseEvents(
-    resp,
-    (data) => {
-      let frame: unknown;
-      try {
-        frame = JSON.parse(data);
-      } catch {
-        frame = data;
-      }
-      onEvent(frame);
-      return undefined;
-    },
-    { signal, flushAtEnd: true },
-  );
-}
-
-async function readResponseErrorMessage(resp: Response): Promise<string> {
-  const text = (await resp.text().catch(() => "")).trim();
-  if (text.length > 0) {
-    try {
-      const parsed: unknown = JSON.parse(text);
-      if (typeof parsed === "object" && parsed !== null) {
-        const record = parsed as Record<string, unknown>;
-        for (const key of ["detail", "message", "error"] as const) {
-          const value = record[key];
-          if (typeof value === "string" && value.trim().length > 0) {
-            return value.trim();
-          }
-        }
-      } else if (typeof parsed === "string" && parsed.trim().length > 0) {
-        return parsed.trim();
-      }
-    } catch {
-      return text;
-    }
-    return text;
-  }
-  return resp.statusText;
-}
+export type { SseEventMeta } from "../internal/sse_events";
 
 export type ServiceTier = "standard" | "flex" | "priority" | "deferred";
 
@@ -318,66 +276,159 @@ function serializeChatRequest(request: AgentChatRequest): Record<string, unknown
 export interface AgentStreamClientOptions {
   baseUrl?: string;
   transport?: (req: Request) => Promise<Response>;
+  headers?: HeadersInit;
+  credentials?: RequestCredentials;
+  csrf?: boolean | CsrfFetchOptions;
+  timeoutMs?: number;
 }
 
 export class AgentStreamClient {
   readonly baseUrl: string;
   private readonly transport: (req: Request) => Promise<Response>;
+  private readonly configuredHeaders?: HeadersInit;
+  private readonly credentials?: RequestCredentials;
+  private readonly csrf?: boolean | CsrfFetchOptions;
+  private readonly timeoutMs?: number;
 
   constructor(options: AgentStreamClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
     this.transport = options.transport ?? ((req: Request) => fetch(req));
+    this.configuredHeaders = options.headers;
+    this.credentials = options.credentials;
+    this.csrf = options.csrf;
+    this.timeoutMs =
+      options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+        ? options.timeoutMs
+        : undefined;
+  }
+
+  private createRequestScope(callerSignal?: AbortSignal): {
+    readonly signal?: AbortSignal;
+    readonly cleanup: () => void;
+  } {
+    if (this.timeoutMs === undefined) {
+      return { signal: callerSignal, cleanup: () => undefined };
+    }
+    const timeoutController = new AbortController();
+    const timer = setTimeout(() => {
+      timeoutController.abort(new Error(`Agent request timed out after ${this.timeoutMs}ms`));
+    }, this.timeoutMs);
+    const { signal, cleanup: detachSignals } = combineSignals(timeoutController.signal, callerSignal);
+    return {
+      signal,
+      cleanup: () => {
+        clearTimeout(timer);
+        detachSignals?.();
+      },
+    };
+  }
+
+  private async dispatch(
+    path: string,
+    method: "GET" | "POST",
+    options: { accept: string; body?: unknown; signal?: AbortSignal },
+  ): Promise<Response> {
+    assertNotAborted(options.signal);
+    const headers = new Headers(this.configuredHeaders);
+    headers.set("accept", options.accept);
+    if (method === "POST") headers.set("content-type", "application/json");
+
+    const url = `${this.baseUrl}${path}`;
+    const isProtected =
+      this.configuredHeaders !== undefined ||
+      this.credentials !== undefined ||
+      (this.csrf !== undefined && this.csrf !== false);
+    const attachSignal = options.signal !== undefined && isRequestCompatibleSignal(options.signal);
+    const init: RequestInit = {
+      method,
+      headers,
+      ...(this.credentials !== undefined ? { credentials: this.credentials } : {}),
+      ...(isProtected ? { redirect: "manual" } : {}),
+      ...(method === "POST" ? { body: JSON.stringify(options.body) } : {}),
+      ...(attachSignal ? { signal: options.signal } : {}),
+    };
+
+    const run = (): Promise<Response> => {
+      if (this.csrf !== undefined && this.csrf !== false) {
+        const csrfOpts = typeof this.csrf === "object" ? this.csrf : {};
+        const fetchAdapter: typeof globalThis.fetch = (input, reqInit) => {
+          const req = input instanceof Request && reqInit === undefined ? input : new Request(input, reqInit);
+          return this.transport(req);
+        };
+        return csrfFetch(url, { ...csrfOpts, ...init, fetch: fetchAdapter });
+      }
+      return this.transport(new Request(url, init));
+    };
+
+    const pending = run();
+    return !attachSignal && options.signal !== undefined ? raceWithAbort(pending, options.signal) : pending;
   }
 
   private async requestJson(
     path: string,
     method: "GET" | "POST",
     body?: unknown,
-    signal?: AbortSignal,
+    callerSignal?: AbortSignal,
   ): Promise<unknown> {
-    const init: RequestInit =
-      method === "POST"
-        ? { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal }
-        : { method, signal };
-    const resp = await this.transport(new Request(`${this.baseUrl}${path}`, init));
-    if (!resp.ok) {
-      const detail = await readResponseErrorMessage(resp);
-      throw new Error(
-        detail ? `Agent request failed (${resp.status}): ${detail}` : `Agent request failed: ${resp.status}`,
-      );
+    const scope = this.createRequestScope(callerSignal);
+    try {
+      const resp = await this.dispatch(path, method, { accept: "application/json", body, signal: scope.signal });
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => undefined);
+        throw new Error(`Agent request failed: ${resp.status}`);
+      }
+      try {
+        return await raceWithAbort(resp.json(), scope.signal);
+      } catch (error) {
+        if (scope.signal?.aborted) throw error;
+        throw new Error("Invalid agent JSON response");
+      }
+    } finally {
+      scope.cleanup();
     }
-    return resp.json();
   }
 
   async streamChat<TFrame = AgentStreamFrame>(
     request: AgentChatRequest,
-    onFrame: (frame: TFrame) => void,
+    onFrame: (frame: TFrame, meta: SseEventMeta & { event: string }) => void,
     options?: { signal?: AbortSignal },
   ): Promise<void> {
-    const signal = options?.signal;
-    const req = new Request(`${this.baseUrl}/agent/chat`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
+    const scope = this.createRequestScope(options?.signal);
+    try {
+      const resp = await this.dispatch("/agent/chat", "POST", {
         accept: "text/event-stream",
-      },
-      body: JSON.stringify(serializeChatRequest(request)),
-      signal,
-    });
-
-    const resp = await this.transport(req);
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => undefined);
-      throw new Error(`Chat stream failed: ${resp.status}`);
-    }
-    if (resp.body) {
+        body: serializeChatRequest(request),
+        signal: scope.signal,
+      });
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => undefined);
+        throw new Error(`Chat stream failed: ${resp.status}`);
+      }
+      if (!resp.body) {
+        throw new Error("Chat stream response has no body");
+      }
       const contentType = resp.headers.get("content-type")?.toLowerCase() ?? "";
       if (!contentType.includes("text/event-stream")) {
         await resp.body.cancel().catch(() => undefined);
-        throw new Error(`Chat stream requires text/event-stream content-type (received ${contentType || "none"})`);
+        throw new Error("Chat stream requires text/event-stream content-type");
       }
+      await readSseEvents(
+        resp,
+        (data, eventName, meta) => {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(data);
+          } catch {
+            throw new Error("Invalid chat stream payload");
+          }
+          onFrame(parsed as TFrame, { ...meta, event: eventName || "message" });
+          return undefined;
+        },
+        { signal: scope.signal, flushAtEnd: true },
+      );
+    } finally {
+      scope.cleanup();
     }
-    await consumeSseStream(resp, (event) => onFrame(event as TFrame), signal);
   }
 
   async runTurn(request: AgentChatRequest, options?: { signal?: AbortSignal }): Promise<unknown> {

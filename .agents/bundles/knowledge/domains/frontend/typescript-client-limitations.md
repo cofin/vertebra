@@ -117,8 +117,8 @@ sources:
     resource: repo:src/ts/vertebra-client/src/react/index.tsx::useQuery
     title: "React 19 Suspense query, mutation, and ClientProvider hooks"
   - id: react-cache-ts
-    resource: repo:src/ts/vertebra-client/src/react/cache.ts::QueryCache
-    title: "Bounded QueryCache with LRU eviction, epoch stability, and prefix invalidation"
+    resource: repo:src/ts/vertebra-client/src/internal/query_cache.ts::QueryCache
+    title: "Bounded QueryCache with LRU eviction, epoch stability, and filter invalidation"
   - id: vue-ts
     resource: repo:src/ts/vertebra-client/src/vue/index.ts::provideClient
     title: "Vue 3 query/mutation composables with deep input watch and AbortSignal"
@@ -254,7 +254,7 @@ This chapter documents remaining defects, missing capabilities, intentional desi
 
 ### Framework Adapters
 
-- **React (`src/react/index.tsx`, `src/react/cache.ts`)**:
+- **React (`src/react/index.tsx`, `src/internal/query_cache.ts`)**:
   - `useQuery` omits `refetch`, `select`, `placeholderData`/`initialData`, polling, focus/reconnect refetch, and stale-while-revalidate (stale entries re-suspend) [^react-ts].
   - `QueryCache` defaults to `maxEntries = 500` LRU eviction and supports `retainError`, while `invalidate(pattern)` still uses `startsWith` on `"METHOD:path:JSON(input)"` (no path-only, glob, or regex matching) and the global `queryCache` singleton remains context default (SSR leak risk outside `ClientProvider`) [^react-cache-ts]. No realtime hooks (`useSubscription`, `useSse`, `useLiveState`, `useACP`) exist [^react-ts].
 - **Vue (`src/vue/index.ts`)**:
@@ -343,7 +343,7 @@ This audit covers source modules under `src/ts/vertebra-client/src/`, `package.j
 [^wasm-ts]: `src/ts/vertebra-client/src/wasm.ts`: Browser WebAssembly execution bridge and linear-memory call helpers.
 [^telemetry-ts]: `src/ts/vertebra-client/src/telemetry.ts`: W3C `traceparent` parser, random hex generator, and header injector.
 [^react-ts]: `src/ts/vertebra-client/src/react/index.tsx`: React 19 Suspense query, mutation, and `ClientProvider` hooks.
-[^react-cache-ts]: `src/ts/vertebra-client/src/react/cache.ts`: Bounded `QueryCache` with LRU eviction, epoch stability, and prefix invalidation.
+[^react-cache-ts]: `src/ts/vertebra-client/src/internal/query_cache.ts`: Bounded `QueryCache` with LRU eviction, epoch stability, and filter invalidation.
 [^vue-ts]: `src/ts/vertebra-client/src/vue/index.ts`: Vue 3 query/mutation composables with deep input watch and `AbortSignal`.
 [^svelte-ts]: `src/ts/vertebra-client/src/svelte/index.ts`: Svelte store-based query/mutation helpers with `Readable` reactivity and `AbortSignal`.
 [^angular-ts]: `src/ts/vertebra-client/src/angular/index.ts`: Angular `provideVertebra`, `ClientService`, and `injectQuery` signal effect helper.

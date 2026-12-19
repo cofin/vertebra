@@ -6,7 +6,7 @@ title: "Limit projected A2UI trees"
 description: "Limit projected A2UI trees through the TypeScript client API."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t21"]
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 08cea3cd
 sources:
   - id: seam
     resource: "repo:src/ts/vertebra-client/src/agent/a2ui/render.ts::projectA2UISurface"
@@ -58,5 +58,5 @@ bun run typecheck
 
 ## Acceptance Criteria
 
-- [ ] Render a cycle, diamond within the limit and branching graph exceeding it. Check depth boundary, escaped text and absence of structural props.
-- [ ] The focused suite and both TypeScript projects pass without skipped regression cases.
+- [x] Render a cycle, diamond within the limit and branching graph exceeding it. Check depth boundary, escaped text and absence of structural props.
+- [x] The focused suite and both TypeScript projects pass without skipped regression cases.

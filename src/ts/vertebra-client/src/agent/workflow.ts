@@ -1,4 +1,11 @@
-import { fnv1aFieldId, LiveStateClient, type StateDeltaMessage, StateOpcode } from "../live/index";
+import {
+  fnv1aFieldId,
+  LiveStateClient,
+  type LiveStateTransportCodec,
+  type LiveStateTransportOptions,
+  type StateDeltaMessage,
+  StateOpcode,
+} from "../live/index";
 
 export interface PendingInterruptPayload {
   interruptId: string;
@@ -127,8 +134,13 @@ export class WorkflowLiveSubscriber {
   private readonly liveClient: LiveStateClient<WorkflowLiveStatePayload>;
   private readonly listeners = new Set<(state: WorkflowLiveStatePayload) => void>();
   private unsubscribe?: () => void;
+  private detachTransport?: () => void;
+  private disposed = false;
 
   constructor(roomName: string, client?: LiveStateClient<WorkflowLiveStatePayload>) {
+    if (roomName.trim() === "") {
+      throw new TypeError("WorkflowLiveSubscriber roomName must not be blank");
+    }
     this.roomName = roomName;
     const initial: WorkflowLiveStatePayload = {
       runId: "",
@@ -150,14 +162,49 @@ export class WorkflowLiveSubscriber {
     });
   }
 
-  /** Release the `LiveStateClient` subscription and drop every listener. */
+  /** Attach a live-state transport bound to this subscriber's room topic. */
+  connectTransport(options: Omit<LiveStateTransportOptions, "topic">): () => void {
+    if (this.disposed) {
+      throw new Error("WorkflowLiveSubscriber has been disposed");
+    }
+    if (this.detachTransport !== undefined) {
+      throw new Error("WorkflowLiveSubscriber transport is already connected");
+    }
+    const codec: LiveStateTransportCodec = {
+      encode: (delta) => options.codec.encode(delta),
+      decode: (payload) => {
+        const decoded = options.codec.decode(payload);
+        return decoded === null ? null : normalizeWorkflowDelta(decoded);
+      },
+    };
+    const rawDetach = this.liveClient.connectTransport({
+      ...options,
+      topic: this.roomName,
+      codec,
+    });
+    const detach = (): void => {
+      if (this.detachTransport !== detach) return;
+      this.detachTransport = undefined;
+      rawDetach();
+    };
+    this.detachTransport = detach;
+    return detach;
+  }
+
+  /** Release owned transport, the `LiveStateClient` subscription, and every listener. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    const detach = this.detachTransport;
+    detach?.();
+    this.detachTransport = undefined;
     this.unsubscribe?.();
     this.unsubscribe = undefined;
     this.listeners.clear();
   }
 
   subscribe(listener: (state: WorkflowLiveStatePayload) => void): () => void {
+    if (this.disposed) return () => undefined;
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);

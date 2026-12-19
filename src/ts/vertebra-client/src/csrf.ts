@@ -31,6 +31,8 @@ export interface CsrfFetchOptions extends CsrfTokenOptions {
   readonly token?: string | null;
   /** Additional exact HTTP(S) origins permitted to receive the CSRF header. */
   readonly trustedOrigins?: readonly string[];
+  /** Explicit origin used for same-origin checks and relative URL resolution outside browsers. */
+  readonly currentOrigin?: string;
   /** HTTP methods treated as safe (case-insensitive). Defaults to {@link CSRF_SAFE_METHODS}. */
   readonly safeMethods?: ReadonlySet<string> | readonly string[];
   /** Custom `fetch` implementation. Defaults to `globalThis.fetch`. */
@@ -367,16 +369,39 @@ async function extractForeignRequestBody(input: Request, method: string): Promis
   return undefined;
 }
 
+function copyDefinedRequestFields(input: Request, target: RequestInit): void {
+  const source = input as unknown as Record<string, unknown>;
+  const fields = [
+    "credentials",
+    "mode",
+    "cache",
+    "redirect",
+    "referrer",
+    "referrerPolicy",
+    "integrity",
+    "keepalive",
+  ] as const;
+  for (const field of fields) {
+    if (target[field] === undefined && source[field] !== undefined) {
+      (target as Record<string, unknown>)[field] = source[field];
+    }
+  }
+}
+
 async function normalizeForeignRequest(
   input: Request,
   method: string,
   requestInit: RequestInit,
 ): Promise<{ readonly target: string; readonly init: RequestInit }> {
+  if (input.bodyUsed) {
+    throw new TypeError("Cannot fetch a Request whose body has already been used");
+  }
   const normalizedInit: RequestInit = {
     ...requestInit,
     method: requestInit.method ?? input.method,
     headers: requestInit.headers !== undefined ? copyHeaders(requestInit.headers) : copyHeaders(input.headers),
   };
+  copyDefinedRequestFields(input, normalizedInit);
   if (normalizedInit.signal === undefined && "signal" in input && input.signal !== undefined && input.signal !== null) {
     normalizedInit.signal = input.signal;
   }
@@ -389,15 +414,21 @@ async function normalizeForeignRequest(
   return { target: input.url, init: normalizedInit };
 }
 
-async function invokeNativeFetch(
+async function invokeFetch(
   fetchImpl: typeof globalThis.fetch,
+  isNativeFetch: boolean,
   input: RequestInfo | URL,
   method: string,
   requestInit: RequestInit,
   omitInitWhenUnmodified: boolean,
 ): Promise<Response> {
+  if (isRequestLike(input) && input.bodyUsed) {
+    throw new TypeError("Cannot fetch a Request whose body has already been used");
+  }
+
   const initialSignal = requestInit.signal;
   if (
+    isNativeFetch &&
     initialSignal !== undefined &&
     initialSignal !== null &&
     !isRequestCompatibleSignal(initialSignal) &&
@@ -419,7 +450,12 @@ async function invokeNativeFetch(
   }
 
   const activeSignal = forwardedInit.signal;
-  if (activeSignal !== undefined && activeSignal !== null && !isRequestCompatibleSignal(activeSignal)) {
+  if (
+    isNativeFetch &&
+    activeSignal !== undefined &&
+    activeSignal !== null &&
+    !isRequestCompatibleSignal(activeSignal)
+  ) {
     if (activeSignal.aborted) {
       throw abortReason(activeSignal);
     }
@@ -445,6 +481,7 @@ export async function csrfFetch(input: RequestInfo | URL, init?: CsrfRequestInit
     headerName = DEFAULT_CSRF_HEADER_NAME,
     token: explicitToken,
     trustedOrigins,
+    currentOrigin,
     safeMethods,
     fetch: customFetch,
     ...requestInit
@@ -457,7 +494,7 @@ export async function csrfFetch(input: RequestInfo | URL, init?: CsrfRequestInit
 
   const { target, method } = resolveRequestTargetAndMethod(input, requestInit.method);
   let injectedHeader = false;
-  if (!isSafeMethod(method, safeMethods) && isTrustedOrigin(target, trustedOrigins)) {
+  if (!isSafeMethod(method, safeMethods) && isTrustedOrigin(target, trustedOrigins, currentOrigin)) {
     const headers = resolveInitialHeaders(input, requestInit.headers);
     if (!headers.has(headerName)) {
       const resolvedToken =
@@ -470,11 +507,21 @@ export async function csrfFetch(input: RequestInfo | URL, init?: CsrfRequestInit
     }
   }
 
-  if (fetchImpl !== globalThis.fetch) {
-    return init === undefined && !injectedHeader ? fetchImpl(input) : fetchImpl(input, requestInit);
+  if (injectedHeader) {
+    const effectiveRedirect = requestInit.redirect ?? (isRequestLike(input) ? input.redirect : undefined);
+    if (effectiveRedirect !== "manual") {
+      requestInit.redirect = "error";
+    }
   }
 
-  return invokeNativeFetch(fetchImpl, input, method, requestInit, init === undefined && !injectedHeader);
+  return invokeFetch(
+    fetchImpl,
+    fetchImpl === globalThis.fetch,
+    input,
+    method,
+    requestInit,
+    init === undefined && !injectedHeader,
+  );
 }
 
 /**

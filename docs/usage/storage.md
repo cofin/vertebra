@@ -83,7 +83,7 @@ Backend addressing options:
 
 ## Object keys
 
-Keys are slash-delimited strings. Leading and trailing slashes and surrounding whitespace are trimmed. Everything else is stored as written—spaces, percent signs, and non-ASCII characters are not percent-encoded—so keys returned by listings match what you wrote. Keys with a `..` segment or empty `//` segment raise `ValueError`.
+Keys are slash-delimited strings. Normalization strips surrounding whitespace and leading slashes, collapses repeated `/` separators, and removes whole `.` segments (for example, `" /a//./b/ "` normalizes to `"a/b/"`, while `"a/.hidden"` remains unchanged and slash-only inputs normalize to `""`). The Python facade preserves a single trailing slash on a nonempty prefix for listing, whereas native write and object operations trim trailing slashes and reject empty paths. Any `..` parent traversal segment (including percent-encoded forms such as `%2e%2e`, `.%2e`, or `%2e.`) raises `ValueError` (`"a/../b"` is rejected). Ordinary percent signs, internal spaces, and Unicode characters are preserved without re-encoding; listings return normalized keys rather than unnormalized raw inputs.
 
 ## Stream bytes and update objects
 
