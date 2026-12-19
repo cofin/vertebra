@@ -40,6 +40,10 @@ allow_attributes_without_reason = "warn"
 redundant_clone = "warn"
 dbg_macro = "warn"
 todo = "warn"
+inefficient_to_string = "warn"
+implicit_clone = "warn"
+cloned_instead_of_copied = "warn"
+flat_map_option = "warn"
 
 [workspace.dependencies]
 arrow-array = { version = "=60.2.0", default-features = false }

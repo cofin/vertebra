@@ -61,7 +61,7 @@ class ActionMetadata(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=Tr
 
 type ResultClassifier = Callable[
     [Mapping[str, Any], AgentContext],
-    TrustAnnotation | None | Awaitable[TrustAnnotation | None],
+    TrustAnnotation | Awaitable[TrustAnnotation | None] | None,
 ]
 
 

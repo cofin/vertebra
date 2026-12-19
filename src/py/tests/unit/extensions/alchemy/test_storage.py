@@ -40,10 +40,12 @@ def test_alchemy_import_preserves_registry_api() -> None:
         [
             sys.executable,
             "-c",
-            "from advanced_alchemy.types.file_object import storages; "
-            "before = hasattr(storages, 'get'); "
-            "import vertebra.extensions.alchemy.storage; "
-            "assert hasattr(storages, 'get') == before",
+            (
+                "from advanced_alchemy.types.file_object import storages; "
+                "before = hasattr(storages, 'get'); "
+                "import vertebra.extensions.alchemy.storage; "
+                "assert hasattr(storages, 'get') == before"
+            ),
         ],
         capture_output=True,
         text=True,

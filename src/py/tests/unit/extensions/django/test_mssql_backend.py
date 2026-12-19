@@ -136,7 +136,7 @@ def _model_field(name: str) -> Any:
 
 
 def test_mssql_wrapper_config_and_entra_tls_mapping() -> None:
-    """Verify HOST\\INSTANCE, DSN, TLS/PEM, Cloud SQL, Entra, and share_pool option mapping."""
+    r"""Verify HOST\\INSTANCE, DSN, TLS/PEM, Cloud SQL, Entra, and share_pool option mapping."""
     instance_wrapper = _make_wrapper(
         {
             "HOST": r"db.internal\SQLEXPRESS",

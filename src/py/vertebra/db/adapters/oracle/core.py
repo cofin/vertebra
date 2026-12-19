@@ -479,7 +479,7 @@ class OracleCore:
 
     @staticmethod
     def decode_oson_payload(payload: bytes | bytearray | memoryview) -> bytes:
-        """Validate an Oracle 26ai `OSON` binary header (`\\xffJZ\\x01`) and return the underlying JSON bytes."""
+        r"""Validate an Oracle 26ai `OSON` binary header (`\\xffJZ\\x01`) and return the underlying JSON bytes."""
         raw = bytes(payload)
         if len(raw) < 8 or raw[:3] != OSON_MAGIC or raw[3] != 0x01:
             raise OracleCore._data_error("Invalid Oracle OSON magic/version header (expected \\xff\\x4a\\x5a\\x01)")

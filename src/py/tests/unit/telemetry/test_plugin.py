@@ -811,7 +811,7 @@ def test_telemetry_plugin_otel_raises_missing_dependency_when_absent(monkeypatch
     try:
         with pytest.raises(MissingDependencyError) as exc_info:
             TelemetryPlugin(emit_otel=True)
-        assert exc_info.value.install_package == "vertebra-core[opentelemetry]"
+        assert exc_info.value.install_package == "opentelemetry-api"
     finally:
         monkeypatch.undo()
         reset_dependency_cache()

@@ -329,7 +329,7 @@ def agent_to_a2a(
     task_store: A2ATaskStore | None = None,
     context_builder: Callable[
         [AgentContext | None, Message],
-        AgentContext | None | Awaitable[AgentContext | None],
+        AgentContext | Awaitable[AgentContext | None] | None,
     ]
     | None = None,
     tenant_header: str | None = "X-A2A-Tenant",

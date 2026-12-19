@@ -906,7 +906,7 @@ def _is_missing_getdel_error(exc: Exception) -> bool:
     if isinstance(exc, (AttributeError, NotImplementedError)):
         return True
     text = str(exc).lower()
-    return "unknown command" in text or "getdel" in text and "not supported" in text
+    return "unknown command" in text or ("getdel" in text and "not supported" in text)
 
 
 class _MemoryStore:
@@ -998,7 +998,7 @@ def _string_format(value: str, expected: str | None) -> bool:
                 return False
         case "date-time":
             try:
-                return datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is not None
+                return datetime.fromisoformat(value).tzinfo is not None
             except ValueError:
                 return False
         case _:

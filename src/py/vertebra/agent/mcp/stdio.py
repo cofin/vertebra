@@ -39,7 +39,7 @@ async def run_stdio_server(
     session_context = context if context is not None else AgentContext(session_id=f"stdio-{uuid.uuid4().hex}")
     write_fn = stdout if stdout is not None else _default_stdout_writer
     write_lock = asyncio.Lock()
-    active_scopes: dict[tuple[type[str] | type[int], str | int], CancelScope] = {}
+    active_scopes: dict[tuple[type[str | int], str | int], CancelScope] = {}
     relay_started = False
     relay_scope: CancelScope | None = None
     created_session_id: str | None = None

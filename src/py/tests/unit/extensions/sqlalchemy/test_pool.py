@@ -173,8 +173,8 @@ def test_async_dbapi_connection_rejects_unparsable_url() -> None:
 @pytest.mark.parametrize(
     "factory",
     [
-        lambda: SyncBrokerPool(),
-        lambda: AsyncBrokerPool(),
+        SyncBrokerPool,
+        AsyncBrokerPool,
         lambda: SyncBrokerPool(broker=SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))),
         lambda: broker_creator("sqlite+vtb:///:memory:", broker=None),
         lambda: broker_creator("", broker=SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))),
@@ -1002,9 +1002,9 @@ def test_broker_pool_rejects_non_conforming_broker_without_quarantine() -> None:
     bad_broker: Any = _AcquireReleaseOnlyBroker()
     pattern = r"SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"
     with pytest.raises(TypeError, match=pattern):
-        SyncBrokerPool(creator=lambda: object(), broker=bad_broker, pool_key="bad-sync")
+        SyncBrokerPool(creator=object, broker=bad_broker, pool_key="bad-sync")
     with pytest.raises(TypeError, match=pattern):
-        AsyncBrokerPool(creator=lambda: object(), broker=bad_broker, pool_key="bad-async")
+        AsyncBrokerPool(creator=object, broker=bad_broker, pool_key="bad-async")
     with pytest.raises(TypeError, match=pattern):
         SyncBrokerPool.bind_class(broker=bad_broker)
     with pytest.raises(TypeError, match=pattern):

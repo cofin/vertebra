@@ -44,7 +44,7 @@ from vertebra.db.dbapi import (
     TimeFromTicks,
     Timestamp,
     TimestampFromTicks,
-    Warning,
+    Warning,  # noqa: A004
     apply_dialect_metadata,
 )
 
@@ -61,7 +61,7 @@ _logger = logging.getLogger(__name__)
 class SQLAlchemyAsyncCursor(AsyncAdapt_dbapi_cursor):
     """SQLAlchemy asyncio cursor adapting native async cursors with synchronous ``setinputsizes``."""
 
-    __slots__ = ("_rows_list", "_row_idx")
+    __slots__ = ("_row_idx", "_rows_list")
 
     _awaitable_cursor_close: bool = True
     _rows_list: list[Any]

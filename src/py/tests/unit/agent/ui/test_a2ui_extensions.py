@@ -191,7 +191,7 @@ async def test_mcp_capability_negotiation_and_a2ui_resource_read() -> None:
             uri="a2ui://flights/card",
             name="flights_a2ui",
             mimeType="application/a2ui+json",
-            reader=lambda: surface.to_a2ui_json(),
+            reader=surface.to_a2ui_json,
         )
     )
     core.registry.register_resource(
@@ -199,7 +199,7 @@ async def test_mcp_capability_negotiation_and_a2ui_resource_read() -> None:
             uri="ui://flights/card",
             name="flights_sep",
             mimeType=UI_MIME_TYPE,
-            reader=lambda: surface.to_sep1865_html(),
+            reader=surface.to_sep1865_html,
         )
     )
     core.validate()

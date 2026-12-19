@@ -181,7 +181,7 @@ def test_vtb_run_stdio_rejects_incompatible_flags(
     needs_file: str | None,
     tmp_path: Path,
 ) -> None:
-    """vtb run --stdio rejects mutually exclusive server/worker/TLS flags with exit code 2."""
+    """Vtb run --stdio rejects mutually exclusive server/worker/TLS flags with exit code 2."""
     args = ["run", "demo:app", *bad_flags]
     if needs_file is not None:
         fixture_file = tmp_path / needs_file
@@ -240,26 +240,11 @@ def test_vtb_ai_send_acp_runs_prompt_over_subprocess_and_websocket(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """vtb ai send invokes ACPClient over --command subprocess and --url ws:// endpoints and outputs JSON."""
+    """Vtb ai send invokes ACPClient over --command subprocess and --url ws:// endpoints and outputs JSON."""
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[4]))
     agent_script = tmp_path / "acp_agent.py"
     agent_script.write_text(
-        "\n".join(
-            [
-                "from vertebra.agent.acp import ACPConfig, ACPService, run_acp_stdio_server",
-                "from vertebra.agent.agents import Agent",
-                "from vertebra.agent.runtime import AgentRuntime, ModelDelta",
-                "from vertebra.utils.concurrency import run_async",
-                "class Provider:",
-                "    async def stream_chat(self, *args, **kwargs):",
-                "        yield ModelDelta(event_type='delta', text='cli-reply')",
-                "svc = ACPService(",
-                "    AgentRuntime(agent=Agent(name='sub'), model_provider=Provider()),",
-                "    config=ACPConfig(agent_name='sub'),",
-                ")",
-                "run_async(run_acp_stdio_server(svc))",
-            ]
-        ),
+        "from vertebra.agent.acp import ACPConfig, ACPService, run_acp_stdio_server\nfrom vertebra.agent.agents import Agent\nfrom vertebra.agent.runtime import AgentRuntime, ModelDelta\nfrom vertebra.utils.concurrency import run_async\nclass Provider:\n    async def stream_chat(self, *args, **kwargs):\n        yield ModelDelta(event_type='delta', text='cli-reply')\nsvc = ACPService(\n    AgentRuntime(agent=Agent(name='sub'), model_provider=Provider()),\n    config=ACPConfig(agent_name='sub'),\n)\nrun_async(run_acp_stdio_server(svc))",
         encoding="utf-8",
     )
     runner = CliRunner()
@@ -369,7 +354,7 @@ def test_vtb_ai_send_acp_rejects_conflicting_and_a2a_only_flags(
     args: list[str],
     expected_fragment: str,
 ) -> None:
-    """vtb ai send rejects mutually exclusive target flags and A2A-only options on ACP targets."""
+    """Vtb ai send rejects mutually exclusive target flags and A2A-only options on ACP targets."""
     runner = CliRunner()
     res = runner.invoke(cli, args)
     assert res.exit_code == 2
@@ -517,30 +502,7 @@ def test_vtb_run_stdio_isolates_protocol_stdout_from_stray_prints(tmp_path: Path
     """Real vtb run APP --stdio redirects print() to stderr while keeping JSON-RPC framing clean on stdout."""
     app_file = tmp_path / "noisy_stdio_app.py"
     app_file.write_text(
-        "\n".join(
-            [
-                "from vertebra import Vertebra",
-                "from vertebra.agent.acp import ACPConfig",
-                "from vertebra.agent.agents import Agent",
-                "from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig",
-                "from vertebra.agent.runtime import AgentRuntime, ModelDelta",
-                "print('stray-import-print')",
-                "class NoisyProvider:",
-                "    async def stream_chat(self, *args, **kwargs):",
-                "        print('stray-turn-print')",
-                "        yield ModelDelta(event_type='delta', text='clean-reply')",
-                "app = Vertebra(",
-                "    plugins=[",
-                "        AgentPlugin(",
-                "            AgentPluginConfig(",
-                "                runtime=AgentRuntime(agent=Agent(name='noisy'), model_provider=NoisyProvider()),",
-                "                acp=ACPConfig(agent_name='noisy'),",
-                "            )",
-                "        )",
-                "    ]",
-                ")",
-            ]
-        ),
+        "from vertebra import Vertebra\nfrom vertebra.agent.acp import ACPConfig\nfrom vertebra.agent.agents import Agent\nfrom vertebra.agent.plugin import AgentPlugin, AgentPluginConfig\nfrom vertebra.agent.runtime import AgentRuntime, ModelDelta\nprint('stray-import-print')\nclass NoisyProvider:\n    async def stream_chat(self, *args, **kwargs):\n        print('stray-turn-print')\n        yield ModelDelta(event_type='delta', text='clean-reply')\napp = Vertebra(\n    plugins=[\n        AgentPlugin(\n            AgentPluginConfig(\n                runtime=AgentRuntime(agent=Agent(name='noisy'), model_provider=NoisyProvider()),\n                acp=ACPConfig(agent_name='noisy'),\n            )\n        )\n    ]\n)",
         encoding="utf-8",
     )
     env = dict(os.environ)

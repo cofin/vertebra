@@ -846,7 +846,7 @@ async def test_mongodb_reconnect_exponential_backoff_bounded_and_resets(
     doc1 = _make_change_doc("tok-1", "insert")
     doc2 = _make_change_doc("tok-2", "update")
     if mode == "sync":
-        monkeypatch.setattr("vertebra.db.adapters.mongodb.change_stream.time.sleep", lambda d: delays.append(d))
+        monkeypatch.setattr("vertebra.db.adapters.mongodb.change_stream.time.sleep", delays.append)
         driver = _FakeSyncAggregateDriver(
             [
                 OperationalError("e1"),

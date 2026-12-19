@@ -217,7 +217,7 @@ class _CacheSessionInterfaceMixin:
 
     def _resolve_secret(self, app: Any) -> bytes | None:
         raw = self._secret if self._secret is not None else getattr(app, "secret_key", None)
-        if raw is None or raw == "" or raw == b"":
+        if raw is None or raw in {"", b""}:
             return None
         return raw if isinstance(raw, bytes) else str(raw).encode("utf-8")
 

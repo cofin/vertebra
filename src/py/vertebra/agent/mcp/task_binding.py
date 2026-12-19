@@ -25,7 +25,7 @@ class TasksBinding:
         self,
         store: MCPTaskStore,
         *,
-        cancel_execution: Callable[[str, str | None], None | Awaitable[None]] | None = None,
+        cancel_execution: Callable[[str, str | None], Awaitable[None] | None] | None = None,
     ) -> None:
         if not store.config.enabled:
             raise ValueError("MCP Tasks requires an enabled task store")

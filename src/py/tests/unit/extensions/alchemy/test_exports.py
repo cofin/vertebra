@@ -443,7 +443,7 @@ class _CatalogAuthorFilterSet(FilterSet[_CatalogAuthor]):
 class _CatalogAuthorPatch(msgspec.Struct, kw_only=True):
     slug: str
     name: str
-    bio: str | None | msgspec.UnsetType = msgspec.UNSET
+    bio: str | msgspec.UnsetType | None = msgspec.UNSET
     rank: int = 0
 
 

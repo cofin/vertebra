@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING, Final
 
-from vertebra.extensions.sqlspec.adapters import __all__ as _ADAPTER_EXPORTS
+from vertebra.extensions.sqlspec.adapters import __all__ as _ADAPTER_EXPORTS  # noqa: N812
 from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:

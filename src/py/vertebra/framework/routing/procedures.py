@@ -1018,7 +1018,7 @@ async def _enforce_proc_guards(
                             call_args.append(await req_ctx.solve(arg.key))
                     else:
                         call_args.append(await req_ctx.solve(arg.key))
-                elif kind == "security_context" or kind == "principal":
+                elif kind in {"security_context", "principal"}:
                     if sec_ctx is None:
                         sec_ctx = await _resolve_proc_security_context(req_ctx)
                     if kind == "security_context":

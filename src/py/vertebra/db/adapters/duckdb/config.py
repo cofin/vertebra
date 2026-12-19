@@ -1,8 +1,8 @@
 """Configuration and secret structs for the embedded DuckDB analytical engine."""
 
 import math
-import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any, ClassVar, Self
 from urllib.parse import urlparse
 
@@ -297,7 +297,7 @@ class DuckDBConfig(BaseDatabaseConfig, frozen=True):
         resolved = self.resolved_path()
         if resolved == ":memory:":
             return None
-        return ("duckdb", os.path.abspath(resolved), bool(self.read_only))
+        return ("duckdb", str(Path(resolved).resolve()), bool(self.read_only))
 
     @staticmethod
     def _reject_nul(value: str, field_name: str) -> str:

@@ -1,8 +1,7 @@
 """SQL Server (TDS 7.4) configuration."""
 
 import hashlib
-from collections.abc import Awaitable, Callable
-from typing import Any, ClassVar, Final, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Self
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
 
 import msgspec
@@ -25,6 +24,9 @@ from vertebra.db.cloud._common import (
 from vertebra.db.cloud.gcp import CloudSQLConfig
 from vertebra.db.driver._common import BaseDatabaseConfig, build_dialer_driver
 from vertebra.typing import ImproperConfigurationError
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
 
 __all__ = ("MSSQLConfig",)
 
@@ -59,7 +61,7 @@ def _validate_port(port: object) -> None:
 
 
 def _split_host_instance(raw_host: str) -> tuple[str, str | None]:
-    """Split a `host\\instance` string into `(host, instance_name)` preserving instance casing."""
+    r"""Split a `host\\instance` string into `(host, instance_name)` preserving instance casing."""
     if "\\" not in raw_host:
         return (raw_host, None)
     host_part, inst_part = raw_host.split("\\", 1)

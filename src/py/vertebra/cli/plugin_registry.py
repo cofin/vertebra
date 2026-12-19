@@ -1373,9 +1373,13 @@ def _collect_flask_cli_commands(app: Any) -> dict[str, click.Command]:
     cli_group = getattr(app, "cli", None)
     raw_commands = getattr(cli_group, "commands", None)
     if isinstance(raw_commands, Mapping):
-        for name, cmd in raw_commands.items():
-            if isinstance(name, str) and isinstance(cmd, click.Command):
-                commands[name] = cmd
+        commands.update(
+            {
+                name: cmd
+                for name, cmd in raw_commands.items()
+                if isinstance(name, str) and isinstance(cmd, click.Command)
+            }
+        )
 
     blueprints = getattr(app, "blueprints", None)
     if isinstance(blueprints, Mapping):

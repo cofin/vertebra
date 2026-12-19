@@ -1,6 +1,5 @@
 """SAP ASE / Sybase execution context and synchronous/asynchronous SQLAlchemy 2.1 dialects."""
 
-from collections.abc import Callable
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
@@ -19,6 +18,8 @@ from vertebra.extensions.sqlalchemy.dialects.sybase.reflection import SybaseRefl
 from vertebra.extensions.sqlalchemy.dialects.sybase.types import SYBASE_ISCHEMA_NAMES
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from sqlalchemy.engine.interfaces import ExecutionContext, IsolationLevel
 
 __all__ = (

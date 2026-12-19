@@ -107,10 +107,9 @@ def main() -> None:
         handlers, mounts = resolve_worker_targets(app, native=native, interface=interface)
     except Exception as exc:
         configure_logging_from_env(preserve_user_handlers=True)
-        logger.error(
-            "Worker startup failed during import of %r: %s",
+        logger.exception(
+            "Worker startup failed during import of %r",
             app_path,
-            exc,
             exc_info=(type(exc), exc, exc.__traceback__),
         )
         sys.exit(EXIT_STARTUP_FAILURE)
@@ -131,7 +130,7 @@ def main() -> None:
             )
     except WorkerStartupError as exc:
         cause = exc.__cause__ if exc.__cause__ is not None else exc
-        logger.error(
+        logger.exception(
             "Worker startup failed (%s for %r): %s",
             exc.phase,
             exc.prefix,

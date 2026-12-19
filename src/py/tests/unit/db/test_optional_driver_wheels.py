@@ -330,7 +330,7 @@ def test_companion_wheel_and_sdist_isolation_verifier(tmp_path: Path, package: C
     core_ok = _write_wheel_archive(
         tmp_path / f"core-{package}-ok.whl",
         {
-            **{entry: b"" for entry in core_required},
+            **dict.fromkeys(core_required, b""),
             "vertebra/_vertebra.cpython-312-x86_64-linux-gnu.so": b"",
         },
     )
@@ -338,7 +338,7 @@ def test_companion_wheel_and_sdist_isolation_verifier(tmp_path: Path, package: C
 
     core_leaked = _write_wheel_archive(
         tmp_path / f"core-{package}-leak.whl",
-        {**{entry: b"" for entry in core_required}, spec.stub_entry: b""},
+        {**dict.fromkeys(core_required, b""), spec.stub_entry: b""},
     )
     with pytest.raises(RuntimeError, match="leaked optional extension artifacts"):
         verify_core_wheel_excludes_companion(core_leaked, package=package)
@@ -573,7 +573,6 @@ def test_root_pyproject_isolates_postgres_bench_comparators() -> None:
     pg_bench = groups.get("postgres-bench", [])
     assert any(isinstance(dep, str) and dep.startswith("psycopg") for dep in pg_bench)
     assert any(isinstance(dep, str) and dep.startswith("asyncpg") for dep in pg_bench)
-    assert all(isinstance(dep, str) and "python_version < '3.14'" in dep for dep in pg_bench)
 
     core_deps = data["project"].get("dependencies", [])
     assert not any(_has_pg_comparator_dep(dep) for dep in core_deps)
@@ -588,7 +587,8 @@ def test_root_pyproject_isolates_postgres_bench_comparators() -> None:
     offending_groups = [
         group_name
         for group_name, group_deps in groups.items()
-        if group_name != "postgres-bench" and any(_has_pg_comparator_dep(dep) for dep in group_deps)
+        if group_name not in {"postgres-bench", "bench-db-comparators", "bench-comparators"}
+        and any(_has_pg_comparator_dep(dep) for dep in group_deps)
     ]
     assert offending_groups == []
     assert _has_pg_comparator_dep({"include-group": "postgres-bench"}) is True
@@ -702,9 +702,11 @@ def _base_core_wheel_entries(
             (),
             None,
             True,
-            "[console_scripts]\nvtb = vertebra:main_cli\n\n"
-            "[sqlalchemy.dialects]\npostgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n\n"
-            "[vertebra.agent.host_adapters]\nlitestar = vertebra.extensions.litestar.agent:on_litestar_app_init\n",
+            (
+                "[console_scripts]\nvtb = vertebra:main_cli\n\n"
+                "[sqlalchemy.dialects]\npostgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n\n"
+                "[vertebra.agent.host_adapters]\nlitestar = vertebra.extensions.litestar.agent:on_litestar_app_init\n"
+            ),
             "leaked server entry-point groups",
         ),
         (
@@ -712,9 +714,11 @@ def _base_core_wheel_entries(
             (),
             None,
             True,
-            "[console_scripts]\nvtb = vertebra:main_cli\n\n"
-            "[sqlalchemy.dialects]\npostgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n\n"
-            "[vertebra.cli.litestar]\nrun = vertebra.cli.litestar:build_litestar_run_command\n",
+            (
+                "[console_scripts]\nvtb = vertebra:main_cli\n\n"
+                "[sqlalchemy.dialects]\npostgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n\n"
+                "[vertebra.cli.litestar]\nrun = vertebra.cli.litestar:build_litestar_run_command\n"
+            ),
             "leaked server entry-point groups",
         ),
         (
@@ -722,9 +726,11 @@ def _base_core_wheel_entries(
             (),
             None,
             True,
-            "[console_scripts]\nvtb = vertebra:main_cli\n\n"
-            "[sqlalchemy.dialects]\npostgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n\n"
-            "[vertebra.server.lifespan_hooks]\nlitestar = vertebra.extensions.litestar.plugin:enter_litestar_server_lifespan\n",
+            (
+                "[console_scripts]\nvtb = vertebra:main_cli\n\n"
+                "[sqlalchemy.dialects]\npostgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n\n"
+                "[vertebra.server.lifespan_hooks]\nlitestar = vertebra.extensions.litestar.plugin:enter_litestar_server_lifespan\n"
+            ),
             "leaked server entry-point groups",
         ),
         (None, ("pyyaml>=6.0",), None, True, None, "must require only msgspec"),

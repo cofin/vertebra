@@ -889,7 +889,7 @@ async def test_jwt_and_jwks_revocation_identity_and_authorization_resolvers() ->
 
 
 def test_vtb_routes_security_cli_table_json_and_excluded_guards_warning(monkeypatch: pytest.MonkeyPatch) -> None:
-    """vtb routes --security prints Path/Method/Policy/Auth/CSRF/Guards, --json, and excluded-with-guards warning."""
+    """Vtb routes --security prints Path/Method/Policy/Auth/CSRF/Guards, --json, and excluded-with-guards warning."""
     csrf_cfg = CsrfConfig(secret=_CSRF_SECRET, secure=False, allow_insecure=True)
     header_mech = AuthenticationMechanism(
         name="api_key",

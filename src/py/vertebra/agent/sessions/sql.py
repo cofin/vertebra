@@ -227,7 +227,7 @@ class SQLSpecSessionStore:
                     )
                     after_raw = after_row.get("messages") if after_row is not None else None
                     if after_raw is None:
-                        raise exc
+                        raise
                     if expected_revision is not None:
                         actual_rev = decode_envelope(after_raw)[1]
                         raise SessionRevisionConflictError(owner, session_id, expected_revision, actual_rev) from exc
@@ -496,7 +496,7 @@ class AlchemySessionStore:
                         after_row = after_res.fetchone()
                         after_raw = after_row[0] if after_row is not None else None
                         if after_raw is None:
-                            raise exc
+                            raise
                         if expected_revision is not None:
                             actual_rev = decode_envelope(after_raw)[1]
                             raise SessionRevisionConflictError(

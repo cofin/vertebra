@@ -821,7 +821,7 @@ async def test_query_methods_forward_encoded_parameters_and_cancel_semantics(
     assert arrow is fake.arrow_cursor
     await settle(mode, driver.cancel("stmt-99"))
 
-    call_map = {name: payload for name, payload in fake.calls}
+    call_map = dict(fake.calls)
     assert decode_json(call_map["execute_dml"]["parameters_json"]) == [{"name": "v", "type": "STRING", "value": "ok"}]
     assert decode_json(call_map["query"]["parameters_json"]) == [{"type": "BIGINT", "value": "1"}]
     assert decode_json(call_map["fetch_rows"]["parameters_json"]) == [{"type": "BIGINT", "value": "1"}]

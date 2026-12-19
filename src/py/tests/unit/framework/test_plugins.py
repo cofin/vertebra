@@ -938,7 +938,6 @@ def test_register_plugin_receive_route_collects_routes_from_mounted_base_vertebr
     @sub.websocket("/sub-ws")
     async def sub_ws(websocket: WebSocket) -> None:
         del websocket
-        return
 
     parent = _SubclassVertebra()
 

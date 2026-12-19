@@ -824,7 +824,7 @@ def test_db2_adapter_package_exports_stay_lazy() -> None:
     saved = {
         name: sys.modules.pop(name)
         for name in list(sys.modules)
-        if name == "vertebra._db2" or name == "vertebra.db.adapters.db2" or name.startswith("vertebra.db.adapters.db2.")
+        if name in {"vertebra._db2", "vertebra.db.adapters.db2"} or name.startswith("vertebra.db.adapters.db2.")
     }
     try:
         mod = importlib.import_module("vertebra.db.adapters.db2")
@@ -844,11 +844,7 @@ def test_db2_adapter_package_exports_stay_lazy() -> None:
         assert "vertebra._db2" not in sys.modules
     finally:
         for name in list(sys.modules):
-            if (
-                name == "vertebra._db2"
-                or name == "vertebra.db.adapters.db2"
-                or name.startswith("vertebra.db.adapters.db2.")
-            ):
+            if name in {"vertebra._db2", "vertebra.db.adapters.db2"} or name.startswith("vertebra.db.adapters.db2."):
                 sys.modules.pop(name, None)
         sys.modules.update(saved)
 

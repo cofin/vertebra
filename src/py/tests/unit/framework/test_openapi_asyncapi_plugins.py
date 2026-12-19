@@ -96,7 +96,7 @@ class LateDependencyInitPlugin(InitPlugin):
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
         """Append a late dependency provider and optional schema plugin."""
-        app_config.dependencies["ctx"] = lambda: RequestContext()
+        app_config.dependencies["ctx"] = RequestContext
         if self._add_schema_plugin:
             app_config.plugins.append(CustomSchemaPlugin())
         return app_config
@@ -200,11 +200,11 @@ def test_openapi_plugin_excludes_di_struct_from_request_body(mode: str) -> None:
     route_deps: dict[str | type[Any], Any] = {}
 
     if mode == "named_app_dep":
-        dependencies = {"ctx": lambda: RequestContext()}
+        dependencies = {"ctx": RequestContext}
     elif mode == "type_app_dep":
-        dependencies = {RequestContext: lambda: RequestContext()}
+        dependencies = {RequestContext: RequestContext}
     elif mode == "named_route_dep":
-        route_deps = {"ctx": lambda: RequestContext()}
+        route_deps = {"ctx": RequestContext}
     elif mode == "named_late_init_plugin_dep":
         plugins = [OpenAPIPlugin(OpenAPIConfig()), LateDependencyInitPlugin()]
 
@@ -919,24 +919,7 @@ class _StdlibRecord:
 
 def test_openapi_pydantic_zero_eager_import_in_fresh_interpreter() -> None:
     """Importing _openapi_pydantic and inspecting non-Pydantic types does not import pydantic."""
-    probe = "\n".join(
-        [
-            "import dataclasses",
-            "import sys",
-            "import msgspec",
-            "from vertebra.framework._openapi_pydantic import is_pydantic_schema_type",
-            "class S(msgspec.Struct):",
-            "    x: int",
-            "@dataclasses.dataclass",
-            "class D:",
-            "    x: int",
-            "assert not is_pydantic_schema_type(S)",
-            "assert not is_pydantic_schema_type(D)",
-            "assert not is_pydantic_schema_type(int)",
-            "assert not is_pydantic_schema_type(list[str])",
-            "assert 'pydantic' not in sys.modules",
-        ]
-    )
+    probe = "import dataclasses\nimport sys\nimport msgspec\nfrom vertebra.framework._openapi_pydantic import is_pydantic_schema_type\nclass S(msgspec.Struct):\n    x: int\n@dataclasses.dataclass\nclass D:\n    x: int\nassert not is_pydantic_schema_type(S)\nassert not is_pydantic_schema_type(D)\nassert not is_pydantic_schema_type(int)\nassert not is_pydantic_schema_type(list[str])\nassert 'pydantic' not in sys.modules"
     proc = subprocess.run(
         [sys.executable, "-c", probe],
         capture_output=True,

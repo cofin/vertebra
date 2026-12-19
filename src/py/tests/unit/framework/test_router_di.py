@@ -1128,7 +1128,7 @@ def test_router_query_decorator_layers_context_and_preserves_handler() -> None:
 
 
 def test_http_query_and_response_spec_lazy_exports_preserve_procedure_query() -> None:
-    """vertebra and vertebra.framework expose http_query and ResponseSpec without shadowing procedures.query."""
+    """Vertebra and vertebra.framework expose http_query and ResponseSpec without shadowing procedures.query."""
     assert "ResponseSpec" in vertebra.__all__
     assert "http_query" in vertebra.__all__
     assert "ResponseSpec" in vertebra.framework.__all__

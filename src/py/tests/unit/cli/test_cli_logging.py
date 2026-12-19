@@ -360,7 +360,7 @@ def test_rich_handler_renders_plain_vs_boxed_traceback_stream(
     )
     logger = logging.getLogger("vertebra.test.rich_traceback")
     try:
-        local_secret = "-".join(("trace", "marker", "42"))
+        local_secret = "trace-marker-42"
         _raise_value_error("boom")
     except ValueError:
         logger.exception("failed")
@@ -615,7 +615,7 @@ def test_configure_logging_from_env_renders_traceback_options(
     configure_logging_from_env(preserve_user_handlers=False)
     logger = logging.getLogger("vertebra.test.env_traceback")
     try:
-        local_secret = "-".join(("env", "trace", "marker", "99"))
+        local_secret = "env-trace-marker-99"
         _raise_value_error("env-boom")
     except ValueError:
         logger.exception("env-failed")
@@ -779,6 +779,7 @@ def test_vertebra_server_json_logs_on_failure(
     env.update(extra_env)
     result = subprocess.run(
         [server_bin],
+        check=False,
         env=env,
         capture_output=True,
         text=True,

@@ -1,7 +1,6 @@
 """Application inspection and shell CLI commands: ``vtb info``, ``vtb routes``, ``vtb schema``, and ``vtb shell``."""
 
 import code
-import contextlib
 import platform
 import sys
 from collections.abc import Iterable, Mapping, Sequence
@@ -35,6 +34,8 @@ from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import encode_json, format_json
 
 if TYPE_CHECKING:
+    import contextlib
+
     from vertebra.cli.plugin_registry import VertebraEnv
 
 __all__ = ("info", "routes", "schema", "shell")

@@ -177,11 +177,11 @@ def test_examples_define_standalone_structure() -> None:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "main"
         ]
         has_app = any(
-            isinstance(node, ast.Assign)
-            and any(isinstance(target, ast.Name) and target.id == "app" for target in node.targets)
-            or isinstance(node, ast.AnnAssign)
-            and isinstance(node.target, ast.Name)
-            and node.target.id == "app"
+            (
+                isinstance(node, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == "app" for target in node.targets)
+            )
+            or (isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "app")
             for node in tree.body
         )
         if has_app == bool(main_defs):

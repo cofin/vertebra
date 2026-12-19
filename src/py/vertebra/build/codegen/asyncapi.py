@@ -186,8 +186,7 @@ def normalize_asyncapi_document(document: Mapping[str, Any]) -> dict[str, Any]:
                 ch_dict["messages"] = {m: raw_msgs[m] for m in sorted(raw_msgs)}
             allocated_entries.append((new_key, ch_dict))
 
-        for new_key, ch_dict in sorted(allocated_entries, key=lambda item: item[0]):
-            normalized_channels[new_key] = ch_dict
+        normalized_channels.update(sorted(allocated_entries, key=lambda item: item[0]))
     doc["channels"] = normalized_channels
 
     raw_operations = doc.get("operations")

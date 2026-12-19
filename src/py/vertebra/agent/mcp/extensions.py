@@ -31,7 +31,7 @@ type ExtensionMethod = Callable[
 ]
 type ExtensionToolHook = Callable[
     [str, Mapping[str, Any], AgentContext],
-    Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None],
+    Mapping[str, Any] | Awaitable[Mapping[str, Any] | None] | None,
 ]
 type ExtensionPeerValidator = Callable[[Mapping[str, Any]], bool]
 type ExtensionToolProjector = Callable[[dict[str, Any], AgentContext], dict[str, Any]]
@@ -41,7 +41,7 @@ type ExtensionResultProjector = Callable[
 ]
 type ExtensionToolPrerequisite = Callable[
     [str, Mapping[str, Any], Mapping[str, Any], AgentContext, bool],
-    ExtensionToolStep | None | Awaitable[ExtensionToolStep | None],
+    ExtensionToolStep | Awaitable[ExtensionToolStep | None] | None,
 ]
 type ExtensionCatalogSelector = Callable[[Mapping[str, Any], AgentContext, bool], ExtensionCatalogScope | None]
 

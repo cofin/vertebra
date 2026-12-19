@@ -10,6 +10,7 @@ import uuid
 import weakref
 from collections import deque
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any, cast
 
 import msgspec
@@ -495,10 +496,9 @@ class EmbeddingBroker:
         for out_pos, orig_idx in enumerate(sub_indices):
             scattered_rows[orig_idx] = sub_outputs[out_pos]
 
-    async def _ensure_subprocess(self, state: "_BrokerLoopState") -> asyncio.subprocess.Process:
-        """Spawn the sidecar subprocess worker for ``state`` if not already running."""
-        if state.subprocess is not None and state.subprocess.returncode is None:
-            return state.subprocess
+    @staticmethod
+    def _build_sidecar_env() -> dict[str, str]:
+        """Build subprocess environment with deduplicated PYTHONPATH entries."""
         env = dict(os.environ)
         path_entries: list[str] = []
         seen: set[str] = set()
@@ -507,12 +507,20 @@ class EmbeddingBroker:
                 seen.add(raw_entry)
                 path_entries.append(raw_entry)
         for sys_entry in sys.path:
-            resolved = os.path.abspath(sys_entry) if sys_entry else os.getcwd()
-            if os.path.isdir(resolved) and resolved not in seen:
+            resolved_path = Path(sys_entry).resolve() if sys_entry else Path.cwd()
+            resolved = str(resolved_path)
+            if resolved_path.is_dir() and resolved not in seen:
                 seen.add(resolved)
                 path_entries.append(resolved)
         if path_entries:
             env["PYTHONPATH"] = os.pathsep.join(path_entries)
+        return env
+
+    async def _ensure_subprocess(self, state: "_BrokerLoopState") -> asyncio.subprocess.Process:
+        """Spawn the sidecar subprocess worker for ``state`` if not already running."""
+        if state.subprocess is not None and state.subprocess.returncode is None:
+            return state.subprocess
+        env = await asyncio.to_thread(self._build_sidecar_env)
         state.subprocess = await asyncio.create_subprocess_exec(
             sys.executable,
             "-c",

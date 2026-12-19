@@ -1,6 +1,6 @@
 # A2A Protocol & Bridges
 
-The optional `vertebra-core[a2a]` extra publishes the A2A 1.0.1 wire contract. Native HTTP streaming, the gRPC binding,
+Installing `a2a-sdk[signing]` enables the A2A 1.0.1 wire contract. Native HTTP streaming, the gRPC binding,
 and the internal task service share caller identity and task outcomes. Use `A2ABindingsConfig` to configure interfaces
 and discovery signing. See [A2A, WebMCP & Workflows](../../usage/a2a-and-workflows.md) for walkthroughs.
 

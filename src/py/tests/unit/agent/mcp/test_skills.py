@@ -150,7 +150,7 @@ async def test_mcp_list_changed_logging_and_progress_notifications() -> None:
 
     core = MCPCore(config=MCPConfig(default_log_level="warning"))
     core.registry.add_listener(lambda: zero_arg_calls.append("mutated"))
-    core.registry.add_listener(lambda kind: kind_calls.append(kind))
+    core.registry.add_listener(kind_calls.append)
 
     @tool(name="slow_tool")
     async def slow_tool(ctx: AgentContext) -> str:
@@ -170,7 +170,7 @@ async def test_mcp_list_changed_logging_and_progress_notifications() -> None:
 
     core.registry.register_tool(slow_tool)
     core.registry.register_resource(ResourceEntry(uri="doc://1", name="Doc1", reader=lambda: "text"))
-    core.registry.register_prompt(PromptEntry(name="p1", description="Prompt1", getter=lambda: []))
+    core.registry.register_prompt(PromptEntry(name="p1", description="Prompt1", getter=list))
 
     assert len(zero_arg_calls) == 3
     assert kind_calls == ["tools", "resources", "prompts"]
@@ -448,7 +448,7 @@ async def test_mcp_resource_subscription_limits_and_disabled_flag() -> None:
     assert decode_json(disc.body)["result"]["capabilities"]["resources"]["subscribe"] is False
 
 
-@pytest.mark.parametrize("method", ("resources/subscribe", "resources/unsubscribe"))
+@pytest.mark.parametrize("method", ["resources/subscribe", "resources/unsubscribe"])
 async def test_mcp_resource_subscriptions_disabled_rejects_methods(method: str) -> None:
     """Reject subscription methods with -32601 when resource_subscriptions=False."""
     disabled_core = MCPCore(config=MCPConfig(resource_subscriptions=False))
@@ -1633,7 +1633,7 @@ async def test_skill_from_content_async_source_shadowing_duplicates_and_integrit
         await tampered_catalog.aread_file(AgentContext(), "skill://shared/lazy.txt")
 
     notified: list[str] = []
-    shadow_catalog.add_listener(lambda kind: notified.append(kind))
+    shadow_catalog.add_listener(notified.append)
     prev_gen = shadow_catalog.generation
     shadow_catalog.notify_list_changed()
     assert shadow_catalog.generation == prev_gen + 1

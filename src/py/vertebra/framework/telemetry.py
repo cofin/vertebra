@@ -695,9 +695,9 @@ class _HttpOpenTelemetry:
     )
 
     def __init__(self, tracer_provider: Any | None, meter_provider: Any | None) -> None:
-        self._trace = ensure_module("opentelemetry.trace", package="opentelemetry-api", extra="opentelemetry")
-        self._metrics = ensure_module("opentelemetry.metrics", package="opentelemetry-api", extra="opentelemetry")
-        otel_context = ensure_module("opentelemetry.context", package="opentelemetry-api", extra="opentelemetry")
+        self._trace = ensure_module("opentelemetry.trace", package="opentelemetry-api")
+        self._metrics = ensure_module("opentelemetry.metrics", package="opentelemetry-api")
+        otel_context = ensure_module("opentelemetry.context", package="opentelemetry-api")
         self._context_cls = otel_context.Context
 
         self._tracer = self._trace.get_tracer("vertebra.http", tracer_provider=tracer_provider)

@@ -83,7 +83,7 @@ def path_ref(path: str) -> A2UIBinding:
 
 
 type BindableText = str | A2UIBinding
-type BindableValue = str | int | float | bool | None | A2UIBinding
+type BindableValue = str | int | float | bool | A2UIBinding | None
 
 
 class Text(msgspec.Struct, frozen=True, gc=False):

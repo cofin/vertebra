@@ -1,13 +1,13 @@
 """Security guard dependency inspection helpers."""
 
-from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
-from vertebra.framework.di import Provider
 from vertebra.framework.security.principal import Principal, SecurityContext
 
 if TYPE_CHECKING:
-    from vertebra.framework.di import DependencyKey
+    from collections.abc import Mapping
+
+    from vertebra.framework.di import DependencyKey, Provider
 
 __all__ = ("collect_guard_security_keys",)
 

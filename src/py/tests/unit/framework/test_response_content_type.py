@@ -414,7 +414,7 @@ def test_response_content_type_retains_cyclic_gc() -> None:
 @pytest.mark.parametrize("scope", ["route", "app"], ids=["route-encoders", "app-encoders"])
 def test_msgpack_route_honors_custom_type_encoders(is_async: bool, scope: str) -> None:
     """MsgPack routes honor route-level and app-level ``type_encoders`` via the thread-local pool."""
-    encoders: dict[Any, Callable[[Any], Any]] = {_CustomId: lambda v: str(v)}
+    encoders: dict[Any, Callable[[Any], Any]] = {_CustomId: str}
     payload = {"id": _CustomId("42"), "sub": _SubCustomId("99")}
 
     route_handler = vertebra.get(

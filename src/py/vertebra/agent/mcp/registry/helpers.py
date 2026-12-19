@@ -42,7 +42,7 @@ type MCPAppAudience = Literal["host", "model", "app"]
 
 _TEMPLATE_VARIABLE = re.compile(r"\{([a-zA-Z0-9_]+)\}")
 
-type _CompiledTemplate = tuple[re.Pattern[str], tuple[str, ...], ResourceTemplateEntry]
+type _CompiledTemplate = tuple[re.Pattern[str], tuple[str, ...], ResourceTemplateEntry]  # noqa: PYI047
 
 _MCP_APPS_REVISION = "2026-01-26"
 

@@ -4,7 +4,6 @@ import importlib
 import multiprocessing as mp
 import os
 import sys
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
 
@@ -457,7 +456,7 @@ def test_database_registry_url_schemes() -> None:
 
 
 @pytest.fixture
-def clean_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[pytest.MonkeyPatch]:
+def clean_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     """Clear the variables broker resolution reads, restoring them after the test."""
     for name in (
         "VERTEBRA_BROKER_SHM_FD",
@@ -467,7 +466,7 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[pytest.MonkeyPatch]:
         BROKER_NAME_ENV,
     ):
         monkeypatch.delenv(name, raising=False)
-    yield monkeypatch
+    return monkeypatch
 
 
 def test_first_process_creates_a_named_segment_and_exports_its_name(clean_env: pytest.MonkeyPatch) -> None:

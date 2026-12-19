@@ -10,6 +10,7 @@ from wsgiref.simple_server import make_server
 
 import msgspec
 
+from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.jsonrpc import callable_shape
 from vertebra.agent.core.schema import (
     ConfirmationPredicate,
@@ -48,7 +49,6 @@ from vertebra.utils.module_loader import ensure_module, import_string
 
 if TYPE_CHECKING:
     from vertebra.agent.confirmation import AsyncConfirmationGate
-    from vertebra.agent.core.context import AgentContext
     from vertebra.agent.mcp.client import MCPMode
     from vertebra.agent.mcp.middleware import MCPMiddleware
     from vertebra.agent.mcp.proxy import MCPProxyServer

@@ -229,8 +229,10 @@ class _BaseDuckDBQueueStore(_BaseSqlQueueStore):
 
     def _pop_dead_letter_sql(self, job_id: str) -> SqlStatement:
         return (
-            f"DELETE FROM {self._table_name} WHERE job_id = ? AND status = 'dead_letter' "
-            f"RETURNING {self._select_entry_columns()}",
+            (
+                f"DELETE FROM {self._table_name} WHERE job_id = ? AND status = 'dead_letter' "
+                f"RETURNING {self._select_entry_columns()}"
+            ),
             (job_id,),
         )
 

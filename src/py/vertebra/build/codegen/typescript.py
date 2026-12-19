@@ -52,10 +52,9 @@ class TypeScriptGenerator(SchemaEmitter):
 
     def _render_interface(self, name: str, obj: ObjectType) -> str:
         lines = [f"export interface {name} {{"]
-        for field_name, field_type in obj.fields.items():
+        for field_name, raw_field_type in obj.fields.items():
             optional = "?" if field_name in obj.optional_fields else ""
-            if isinstance(field_type, AnnotatedType):
-                field_type = field_type.base
+            field_type = raw_field_type.base if isinstance(raw_field_type, AnnotatedType) else raw_field_type
             key = field_name if field_name.isidentifier() else encode_json(field_name)
             lines.append(f"  {key}{optional}: {self._type_ref(field_type)};")
         lines.append("}")

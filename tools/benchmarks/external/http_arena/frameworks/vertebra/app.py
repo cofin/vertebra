@@ -494,7 +494,10 @@ def create_app(
         resolved_min = _parse_int_or_default(raw_min, 0)
         resolved_max = _parse_int_or_default(raw_max, 10_000)
         resolved_limit = _parse_int_or_default(limit, 50)
-        resolved_limit = 1 if resolved_limit < 1 else (50 if resolved_limit > 50 else resolved_limit)
+        if resolved_limit < 1:
+            resolved_limit = 1
+        elif resolved_limit > 50:
+            resolved_limit = 50
         if resolved_min > resolved_max:
             return Response(200, encode_json_bytes(AsyncDbResponse(items=[], count=0)), _JSON_HEADERS)
         if pg_store is not None:

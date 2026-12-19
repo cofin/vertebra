@@ -125,7 +125,7 @@ class MCPStreamableHttpClient:
         input_handlers: Mapping[str, _InputHandler] | None = None,
         max_input_rounds: int = 10,
         on_notification: _Observer | None = None,
-        token_provider: Callable[[], str | None | Awaitable[str | None]] | None = None,
+        token_provider: Callable[[], str | Awaitable[str | None] | None] | None = None,
         headers: Mapping[str, str] | None = None,
         sampling_handler: _InputHandler | None = None,
         elicitation_handler: _InputHandler | None = None,

@@ -72,7 +72,7 @@ __all__ = (
 )
 
 _logger = logging.getLogger(__name__)
-PKCE_METHOD_S256: Final[Literal["S256"]] = "S256"
+PKCE_METHOD_S256: Final = "S256"
 _METADATA_SERVER_PATH: Final[str] = "/.well-known/oauth-authorization-server"
 _METADATA_OIDC_PATH: Final[str] = "/.well-known/openid-configuration"
 _PKCE_VERIFIER_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
@@ -95,7 +95,7 @@ type _DnsResolver = Callable[[str], Sequence[str] | Awaitable[Sequence[str]]]
 type _SecretValue = str | Callable[[], str | Awaitable[str]]
 type _UpstreamAuthMethod = Literal["client_secret_basic", "client_secret_post"]
 type _ClientAuthMethod = Literal["none", "client_secret_basic", "client_secret_post"]
-type _AuthorizeHandler = Callable[[PKCEAuthorizationRequest], Awaitable[str | tuple[str, str | None]]]
+type _AuthorizeHandler = Callable[[PKCEAuthorizationRequest], Awaitable[str | tuple[str, str | None]]]  # noqa: PYI047
 
 
 def generate_pkce_verifier(length: int = 64) -> str:
@@ -481,7 +481,7 @@ class _RefreshTokenRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 def _load_pyjwt() -> Any:
     """Import PyJWT lazily through the optional ``oauth`` extra."""
-    return ensure_module("jwt", package="pyjwt", extra="oauth")
+    return ensure_module("jwt", package="pyjwt", install_package="pyjwt[crypto]")
 
 
 def _sha256_digest(value: str) -> bytes:

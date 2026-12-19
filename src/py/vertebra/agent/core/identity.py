@@ -245,7 +245,6 @@ class IapIdentitySource:
             "jwt",
             package="pyjwt",
             install_package="pyjwt[crypto]",
-            extra="iap",
         )
         duplicates = getattr(request.headers, "duplicates", ())
         if self.header_name in duplicates:

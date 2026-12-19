@@ -1006,11 +1006,11 @@ def test_replication_pre_dial_validations_and_no_loop() -> None:
 
 @pytest.mark.parametrize(
     ("pooler_mode", "expected_exc"),
-    (
+    [
         ("transaction", NotSupportedError),
         ("statement", NotSupportedError),
         ("auto", InterfaceError),
-    ),
+    ],
 )
 def test_replication_pooler_mode_rejected_before_dial(
     pooler_mode: str,
@@ -1223,7 +1223,7 @@ def test_replication_stream_records_toast_bytes_async_iter_and_acknowledge() -> 
 
 @pytest.mark.parametrize(
     "cancel_mode",
-    ("drainer_drop_first", "task_cancel_while_paused", "resume_after_next_created"),
+    ["drainer_drop_first", "task_cancel_while_paused", "resume_after_next_created"],
 )
 def test_replication_cancelled_next_and_overlap_fencing(cancel_mode: str) -> None:
     """Verify paused-drainer cancellation preserves ordered records and concurrent next() fails synchronously."""
@@ -1414,7 +1414,7 @@ def test_replication_error_propagates_as_operational_error() -> None:
         assert srv.wait_for_live_connections(0, timeout=2.0)
 
 
-@pytest.mark.parametrize("bad_ident", ("", "a" * 64, "bad\x00ident", "bad\nident"))
+@pytest.mark.parametrize("bad_ident", ["", "a" * 64, "bad\x00ident", "bad\nident"])
 def test_replication_ddl_rejects_invalid_identifiers_before_dial(bad_ident: str) -> None:
     """Reject invalid slot, plugin, publication, and qualified table identifiers before opening any TCP socket."""
     with _running_repl_server() as srv:
@@ -1448,7 +1448,7 @@ def test_replication_ddl_rejects_invalid_identifiers_before_dial(bad_ident: str)
 
 @pytest.mark.parametrize(
     "bad_table",
-    (
+    [
         "",
         ".items",
         "public.",
@@ -1459,7 +1459,7 @@ def test_replication_ddl_rejects_invalid_identifiers_before_dial(bad_ident: str)
         "a" * 64,
         f"{'a' * 64}.items",
         f"public.{'a' * 64}",
-    ),
+    ],
 )
 def test_create_publication_rejects_invalid_qualified_tables_before_dial(bad_table: str) -> None:
     """Reject empty, NUL, control, over-63-byte, and multi-dot qualified table names before dialing."""
@@ -1579,13 +1579,13 @@ def test_replication_ddl_pre_dial_option_and_pooler_validations() -> None:
 
 @pytest.mark.parametrize(
     ("temporary", "if_not_exists", "slot_exists", "plugin", "slot_plugin", "expect_create", "expect_exc"),
-    (
+    [
         (False, False, False, "pgoutput", "pgoutput", True, None),
         (True, False, False, "test_decoding", "test_decoding", True, None),
         (False, True, False, "pgoutput", "pgoutput", True, None),
         (True, True, True, "pgoutput", "pgoutput", False, None),
         (False, True, True, "pgoutput", "test_decoding", False, OperationalError),
-    ),
+    ],
 )
 def test_create_replication_slot_wire_lifecycle(
     temporary: bool,
@@ -1657,13 +1657,13 @@ def test_create_replication_slot_wire_lifecycle(
 
 @pytest.mark.parametrize(
     ("if_exists", "wait", "slot_exists", "active_seq", "expect_drop", "expect_exc"),
-    (
+    [
         (False, False, True, ["f"], True, None),
         (True, False, False, [], False, None),
         (True, False, True, ["f"], True, None),
         (True, False, True, ["t"], False, OperationalError),
         (True, True, True, ["t", "t", "f"], True, None),
-    ),
+    ],
 )
 def test_drop_replication_slot_wire_lifecycle(
     if_exists: bool,
@@ -1714,7 +1714,7 @@ def test_drop_replication_slot_wire_lifecycle(
 
 @pytest.mark.parametrize(
     ("tables", "all_tables", "if_not_exists", "pub_exists", "expected_sql"),
-    (
+    [
         (
             ["public.items", "events"],
             False,
@@ -1743,7 +1743,7 @@ def test_drop_replication_slot_wire_lifecycle(
             True,
             None,
         ),
-    ),
+    ],
 )
 def test_create_publication_wire_lifecycle(
     tables: list[str] | None,
@@ -1792,12 +1792,12 @@ def test_create_publication_wire_lifecycle(
 
 @pytest.mark.parametrize(
     ("if_exists", "cascade", "expected_sql"),
-    (
+    [
         (False, False, 'DROP PUBLICATION "vtb_pub"'),
         (True, False, 'DROP PUBLICATION IF EXISTS "vtb_pub"'),
         (False, True, 'DROP PUBLICATION "vtb_pub" CASCADE'),
         (True, True, 'DROP PUBLICATION IF EXISTS "vtb_pub" CASCADE'),
-    ),
+    ],
 )
 def test_drop_publication_wire_lifecycle(
     if_exists: bool,
@@ -1855,12 +1855,12 @@ def test_drop_publication_wire_lifecycle(
 
 @pytest.mark.parametrize(
     ("proto_version", "streaming", "expected_exc"),
-    (
+    [
         (True, False, TypeError),
         (0, False, ValueError),
         (3, False, ValueError),
         (1, True, InterfaceError),
-    ),
+    ],
 )
 def test_open_replication_rejects_invalid_v2_options_before_dial(
     proto_version: Any,

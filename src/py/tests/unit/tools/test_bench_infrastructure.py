@@ -48,7 +48,6 @@ def test_targets_vtb_shm_asgi_4w_workers_env() -> None:
 def test_targets_baseline_targets_defined() -> None:
     assert "granian-asgi" in BASELINE_TARGETS
     assert "uvicorn-httptools" in BASELINE_TARGETS
-    assert "spikard" in BASELINE_TARGETS
 
 
 def test_targets_no_port_collisions() -> None:

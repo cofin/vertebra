@@ -377,7 +377,6 @@ class BigQueryReflectionMixin:
     def _get_server_version_info(self, connection: Connection) -> None:
         """Return None because BigQuery does not expose a numeric server version."""
         _ = connection
-        return
 
     def _get_url_project_dataset(self, connection: Connection) -> tuple[str | None, str | None]:
         url = getattr(getattr(connection, "engine", None), "url", None)

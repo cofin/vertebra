@@ -290,6 +290,7 @@ def build_mount_runners(
     separate runner tree for each.
 
     Args:
+        worker: Active worker process instance.
         runtime: Worker runtime holding the mount tree, nested lifespan states, loop pool, and executor.
         parent: App whose mounts are built.
         parent_joined: Joined prefix where ``parent`` is served, ``""`` for the root.
@@ -391,6 +392,7 @@ def enter_mount_lifespans(
     paths is activated at each.
 
     Args:
+        worker: Active worker process instance.
         runtime: Worker runtime holding the mount tree, loop pool, and lifespan exit stack.
         parent_key: ``id()`` of the app whose children are entered.
         lifespan_states: Receives top-level states keyed by declared prefix, or ``None`` below

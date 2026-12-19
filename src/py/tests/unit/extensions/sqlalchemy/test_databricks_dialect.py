@@ -1436,7 +1436,7 @@ async def test_databricks_rest_autocommit_default_avoids_begin_error_while_thrif
         (lambda: _DatabricksProtocolError("forbidden", http_status=403), False, False),
         (lambda: _DatabricksProtocolError("syntax error", http_status=400, sqlstate="42601"), False, False),
         (lambda: _DatabricksProtocolError("connection dropped"), True, True),
-        (lambda: _BrokenStrDatabricksError(), False, False),
+        (_BrokenStrDatabricksError, False, False),
     ],
 )
 @pytest.mark.parametrize("dialect_cls", [SyncDatabricksDialect, AsyncDatabricksDialect])

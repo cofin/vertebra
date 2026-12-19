@@ -284,7 +284,7 @@ class _QueueSyncCursor:
                 raise NotSupportedError(msg)
             self._client.update_ddl([sql])
             return self
-        if params is None or params == () or params == [] or params == {}:
+        if params is None or params in ((), [], {}):
             params_json = None
         elif isinstance(params, str):
             params_json = params

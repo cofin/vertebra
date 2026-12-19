@@ -1,6 +1,5 @@
 """Application initialization plugin for Vertebra background task queues."""
 
-import contextvars
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -17,6 +16,8 @@ from vertebra.framework.queues.task import (
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
+    import contextvars
+
     from vertebra.framework.app import Vertebra
     from vertebra.framework.config import AppConfig
     from vertebra.framework.di import DIRegistry

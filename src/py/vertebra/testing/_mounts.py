@@ -1,5 +1,6 @@
 """Mounted sub-application compilation, prefix matching, lifespans, and protocol drivers for test clients."""
 
+import asyncio
 import contextlib
 import inspect
 import urllib.parse
@@ -377,7 +378,7 @@ async def dispatch_http_mount(
                 raise
             return _error_response_tuple()
         body_bytes = (
-            Path(asgi_response.file_path).read_bytes()
+            await asyncio.to_thread(Path(asgi_response.file_path).read_bytes)
             if asgi_response.file_path is not None
             else bytes(asgi_response.body)
         )
@@ -414,7 +415,7 @@ async def dispatch_http_mount(
             return _error_response_tuple()
         body_bytes = bytes(rsgi_response.body)
         if not body_bytes and protocol.file_path is not None:
-            file_bytes = Path(protocol.file_path).read_bytes()
+            file_bytes = await asyncio.to_thread(Path(protocol.file_path).read_bytes)
             if protocol.file_range is not None:
                 start, end = protocol.file_range
                 body_bytes = file_bytes[start:end]

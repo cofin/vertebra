@@ -341,7 +341,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
             return 0
         if isinstance(raw, bool) or not isinstance(raw, int):
             return 0
-        return raw if raw > 0 else 0
+        return max(0, raw)
 
     def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
         """Return `None` so cached `INSERT` paths stay aligned with broker `dispatch_execute`."""

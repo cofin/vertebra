@@ -82,7 +82,7 @@ def test_framework_channels_and_stores_do_not_import_litestar_extension() -> Non
 @pytest.mark.parametrize(
     ("module_name", "expected_dist", "loader_fn"),
     [
-        ("numpy", "vertebra-core[numpy]", ensure_numpy),
+        ("numpy", "numpy", ensure_numpy),
         ("pandas", "pandas", ensure_pandas),
     ],
 )
@@ -92,7 +92,7 @@ def test_optional_array_loaders_surface_install_hints(
     expected_dist: str,
     loader_fn: Any,
 ) -> None:
-    """ensure_numpy names the numpy extra, and ensure_pandas names pandas, which the app installs."""
+    """ensure_numpy and ensure_pandas name the third-party package the app installs."""
     monkeypatch.setitem(sys.modules, module_name, None)
     reset_dependency_cache(module_name)
     try:
@@ -108,8 +108,8 @@ def test_optional_array_loaders_surface_install_hints(
     ("attr_name", "module_name", "expected_dist"),
     [
         ("BaseModel", "pydantic", "pydantic"),
-        ("ndarray", "numpy", "vertebra-core[numpy]"),
-        ("Table", "pyarrow", "vertebra-core[arrow]"),
+        ("ndarray", "numpy", "numpy"),
+        ("Table", "pyarrow", "pyarrow"),
     ],
 )
 def test_typing_lazy_attributes_raise_with_install_hints(

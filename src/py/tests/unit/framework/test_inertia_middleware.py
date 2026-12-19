@@ -155,7 +155,7 @@ def test_prop_type_helpers_once_creates_once_prop() -> None:
 
 
 def test_prop_type_helpers_scroll_creates_scroll_prop() -> None:
-    prop = ScrollProp(lambda: [], page_name="page", current_page=2, next_page=3)
+    prop = ScrollProp(list, page_name="page", current_page=2, next_page=3)
     assert isinstance(prop, ScrollProp)
     assert prop.page_name == "page"
     assert prop.current_page == 2
@@ -1090,7 +1090,7 @@ def test_inertia_config_validation_redaction_and_type_gen() -> None:
         MergeProp(lambda: [1]),
         DeepMergeProp(lambda: {"a": 1}),
         OnceProp(lambda: "x"),
-        ScrollProp(lambda: []),
+        ScrollProp(list),
         OptionalProp(lambda: "opt"),
     ):
         with pytest.raises(ValueError, match="static_props"):

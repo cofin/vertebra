@@ -341,7 +341,7 @@ def handle_exception_sync(
                     effective_matched = prepared.selected_handler
             except Exception as secondary_exc:
                 method, path, request_id, trace_suffix = _extract_request_context(request)
-                logger.error(
+                logger.exception(
                     "Exception handler failed in %s %s -> 500 [request_id=%s%s]",
                     method,
                     path,
@@ -365,7 +365,7 @@ def handle_exception_sync(
         except Exception as finalize_exc:
             if not already_logged:
                 method, path, request_id, trace_suffix = _extract_request_context(request)
-                logger.error(
+                logger.exception(
                     "Exception response coercion failed in %s %s -> 500 [request_id=%s%s]",
                     method,
                     path,
@@ -440,7 +440,7 @@ async def handle_exception_async(
                     effective_matched = prepared.selected_handler
             except Exception as secondary_exc:
                 method, path, request_id, trace_suffix = _extract_request_context(request)
-                logger.error(
+                logger.exception(
                     "Exception handler failed in %s %s -> 500 [request_id=%s%s]",
                     method,
                     path,
@@ -464,7 +464,7 @@ async def handle_exception_async(
         except Exception as finalize_exc:
             if not already_logged:
                 method, path, request_id, trace_suffix = _extract_request_context(request)
-                logger.error(
+                logger.exception(
                     "Exception response coercion failed in %s %s -> 500 [request_id=%s%s]",
                     method,
                     path,

@@ -78,7 +78,7 @@ def ordinalize(value: int) -> str:
 
 def humanize_bytes(num_bytes: int | float, *, binary: bool = True, precision: int = 1) -> str:
     """Format a byte count using IEC binary (``KiB``, ``MiB``, ``GiB``) or SI decimal (``KB``, ``MB``, ``GB``) units."""
-    non_negative = max(0, int(round(num_bytes)))
+    non_negative = max(0, round(num_bytes))
     return _native_humanize_bytes(non_negative, binary=binary, precision=precision)
 
 

@@ -206,7 +206,7 @@ def _validate_fixture_name(fixture_name: str) -> Path:
         or ".." in posix_parts
         or ".." in rel_path.parts
         or ".." in win_path.parts
-        or rel_path == Path(".")
+        or rel_path == Path()
     ):
         msg = f"Fixture name {fixture_name!r} must be a relative path confined to the fixtures directory."
         raise FixtureError(msg)

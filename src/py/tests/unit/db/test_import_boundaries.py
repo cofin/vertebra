@@ -314,7 +314,7 @@ def test_generic_db_engine_purity() -> None:
 
 
 @pytest.mark.parametrize(
-    "source,registry",
+    ("source", "registry"),
     [
         ("from vertebra.db.adapters.postgres.driver import SyncPostgreSQLDriver", True),
         ("from vertebra.db.adapters.postgres.config import PostgreSQLConfig", False),

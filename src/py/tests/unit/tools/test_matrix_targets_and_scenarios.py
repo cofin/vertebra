@@ -48,15 +48,14 @@ ORIGINAL_TARGET_PORTS: dict[str, int] = {
     "granian-asgi": 8003,
     "granian-rsgi": 8006,
     "uvicorn-httptools": 8004,
-    "spikard": 8005,
 }
 
 
-def test_all_targets_have_unique_ports_and_preserve_original_seventeen() -> None:
-    """Verify zero port collisions across ALL_TARGETS and unchanged original 17 target ports."""
+def test_all_targets_have_unique_ports_and_preserve_original_sixteen() -> None:
+    """Verify zero port collisions across ALL_TARGETS and unchanged core target ports."""
     ports = [target.port for target in ALL_TARGETS.values()]
     assert len(ports) == len(set(ports))
-    assert len(ORIGINAL_TARGET_PORTS) == 17
+    assert len(ORIGINAL_TARGET_PORTS) == 16
     for name, expected_port in ORIGINAL_TARGET_PORTS.items():
         assert name in ALL_TARGETS
         assert ALL_TARGETS[name].port == expected_port
@@ -303,8 +302,6 @@ def test_target_category_groups_do_not_pollute_static_groups() -> None:
     assert static_groups.isdisjoint(matrix_groups)
 
     expected_frameworks = {
-        "django-bolt-data",
-        "spikard-data",
         "litestar-vtb-data",
         "litestar-granian-data",
         "litestar-uvicorn-data",
@@ -318,14 +315,8 @@ def test_target_category_groups_do_not_pollute_static_groups() -> None:
         "django-wsgi-granian-data",
         "flask-vtb-data",
         "flask-granian-data",
-        "blacksheep-vtb-data",
-        "blacksheep-granian-data",
-        "blacksheep-uvicorn-data",
     }
     assert set(FRAMEWORK_TARGETS) == expected_frameworks
-    assert ALL_TARGETS["django-bolt-data"].transport == "rust-actix"
-    assert "--processes" in ALL_TARGETS["django-bolt-data"].cmd
-    assert ALL_TARGETS["spikard-data"].transport == "rust-spikard"
     assert ALL_TARGETS["flask-vtb-data"].transport == "wsgi"
 
 

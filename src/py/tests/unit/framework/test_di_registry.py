@@ -196,7 +196,7 @@ def test_coerce_dependencies_mapping_sequence_and_errors() -> None:
 
 
 def test_register_variants_and_immutability_after_freeze() -> None:
-    """register supports key+callable, Provider, class shorthand, and rejects mutation after freeze."""
+    """Register supports key+callable, Provider, class shorthand, and rejects mutation after freeze."""
     reg = DIRegistry()
     p_repo = reg.register(Provider(_make_repo), scope="app")
     p_svc = reg.register(SampleService, scope="request")
@@ -228,12 +228,12 @@ def test_register_variants_and_immutability_after_freeze() -> None:
 
 
 @pytest.mark.parametrize(
-    ("bad_scopes",),
+    "bad_scopes",
     [
-        ((),),
-        (("app", "app"),),
-        (("app", ""),),
-        ("app",),
+        (),
+        ("app", "app"),
+        ("app", ""),
+        "app",
     ],
 )
 def test_invalid_scopes_rejected(bad_scopes: Any) -> None:
@@ -335,14 +335,14 @@ def test_captive_dependency_rejected(outer_scope: str, inner_scope: str) -> None
 
 
 @pytest.mark.parametrize(
-    ("annotation",),
+    "annotation",
     [
-        (FromHeader[str],),
-        (FromQuery[int],),
-        (FromCookie[str],),
-        (RequestBody[dict[str, Any]],),
-        (Annotated[str, HeaderParameter("X-Api-Key")],),
-        (Annotated[bytes, Body(media_type="application/octet-stream")],),
+        FromHeader[str],
+        FromQuery[int],
+        FromCookie[str],
+        RequestBody[dict[str, Any]],
+        Annotated[str, HeaderParameter("X-Api-Key")],
+        Annotated[bytes, Body(media_type="application/octet-stream")],
     ],
 )
 def test_app_scoped_provider_request_param_rejected_as_captive(annotation: Any) -> None:

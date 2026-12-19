@@ -124,7 +124,7 @@ class SyncSQLDriverProtocol(Protocol):
         ...
 
 
-class Warning(Exception):
+class Warning(Exception):  # noqa: A001
     """PEP 249 DBAPI warning exception."""
 
 
@@ -147,7 +147,7 @@ def Timestamp(
     second: int,
 ) -> datetime.datetime:
     """Construct a PEP 249 timestamp value."""
-    return datetime.datetime(year, month, day, hour, minute, second)
+    return datetime.datetime(year, month, day, hour, minute, second)  # noqa: DTZ001
 
 
 def DateFromTicks(ticks: float) -> datetime.date:
@@ -165,7 +165,7 @@ def TimeFromTicks(ticks: float) -> datetime.time:
 def TimestampFromTicks(ticks: float) -> datetime.datetime:
     """Construct a PEP 249 timestamp value from epoch seconds."""
     local = time.localtime(ticks)
-    return datetime.datetime(
+    return datetime.datetime(  # noqa: DTZ001
         local.tm_year,
         local.tm_mon,
         local.tm_mday,

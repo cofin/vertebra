@@ -306,7 +306,7 @@ class RpcEnvelope(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     jsonrpc: Literal["2.0"]
     method: str
-    id: str | int | None | UnsetType = UNSET
+    id: str | int | UnsetType | None = UNSET
     params: msgspec.Raw = msgspec.Raw(b"{}")
 
 
@@ -504,7 +504,7 @@ def wire_timestamp(value: str) -> str:
         raise WireShapeError("A2A timestamp is outside the direct RFC 3339 form")
     seconds, fraction, offset = match.groups()
     try:
-        if offset == "Z" or offset == "+00:00":
+        if offset in {"Z", "+00:00"}:
             if seconds[8:10] > "28" or seconds[:4] == "0000":
                 datetime.fromisoformat(seconds)
         else:

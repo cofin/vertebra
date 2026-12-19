@@ -737,7 +737,7 @@ async def test_engine_owner_isolation_ttl_expiry_and_simultaneous_replies(tmp_pa
 @pytest.mark.parametrize(
     ("bad_value_factory", "expected_exc"),
     [
-        (lambda: object(), TypeError),
+        (object, TypeError),
         (lambda: float("nan"), ValueError),
         (lambda: lambda: 1, TypeError),
         (lambda: CallerIdentity(user_id="secret"), TypeError),

@@ -161,7 +161,7 @@ def test_hkdf_sha256_rfc_5869_vectors() -> None:
     )
 
     okm_2 = hkdf_sha256(
-        bytes(range(0x00, 0x50)),
+        bytes(range(0x50)),
         salt=bytes(range(0x60, 0xB0)),
         info=bytes(range(0xB0, 0x100)),
         length=82,
@@ -276,7 +276,7 @@ def test_aes_gcm_secret_protector_roundtrip_rotation_and_aad_rejection(
         AESGCMSecretProtector(key_v1, retained_keys=(key_v1,))
 
     def _missing_cryptography(*_args: Any, **_kwargs: Any) -> Any:
-        raise MissingDependencyError("cryptography", extra="iap", install_package="cryptography")
+        raise MissingDependencyError("cryptography", install_package="cryptography")
 
     monkeypatch.setattr(crypto_mod, "ensure_module", _missing_cryptography)
     with pytest.raises(MissingDependencyError) as exc_info:

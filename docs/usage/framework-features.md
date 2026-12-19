@@ -69,7 +69,7 @@ Attach custom middleware via `Vertebra(middleware=[...])` or per-layer `middlewa
 Configure built-in HTTP policies directly on `Vertebra(...)`:
 
 - **`CORSConfig`**: Cross-origin preflight and response header negotiation (`allow_origins`, `allow_origin_regex`, `allow_methods`, `allow_headers`, `allow_credentials`, `expose_headers`, `max_age`).
-- **`CompressionConfig`**: Choose gzip, Brotli or zstd with `backend`. Set `minimum_size`, `exclude_content_types` and `exclude_paths` to skip responses. Python middleware uses the standard library for gzip. Install `vertebra-core[brotli]` for Brotli or `vertebra-core[zstandard]` for zstd on Python 3.12 and 3.13.
+- **`CompressionConfig`**: Choose gzip, Brotli or zstd with `backend`. Set `minimum_size`, `exclude_content_types` and `exclude_paths` to skip responses. Python middleware uses the standard library for gzip. Install `brotli` for Brotli or `zstandard` for zstd on Python 3.12 and 3.13 (Python 3.14+ uses stdlib `compression.zstd`).
 - **`ProxyHeadersConfig`**: Trusted reverse-proxy `X-Forwarded-For` / `X-Forwarded-Proto` / `X-Forwarded-Host` rewriting (`trusted_hosts`, `trusted_proxy_hops`, `strip_untrusted`) populating `Request.client`, `Request.scheme`, and `Request.host` (including HTTP/3 peer socket IPs).
 - **`AllowedHostsConfig`**: Host header validation with optional `www.` redirect (`allowed_hosts`, `exclude_paths`, `www_redirect`, `redirect_domains`).
 - **`RequestLoggingConfig`**: Structured JSON or text access logging with selectable `request_fields` and `response_fields`, case-insensitive redaction (`obfuscate_headers`, `obfuscate_cookies`, `obfuscate_body_fields`), precompiled `exclude_paths`, `x-request-id`, and W3C `trace_id` / `span_id` propagation.

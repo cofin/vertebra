@@ -33,30 +33,8 @@ def test_optional_dependency_gate_reports_each_malformed_literal(tmp_path: Path)
     mod_file = tmp_path / "pkg" / "mod.py"
     mod_file.parent.mkdir(parents=True, exist_ok=True)
     mod_file.write_text(
-        "\n".join(
-            [
-                'ensure_module("wasmtime", extra="wasm")',
-                'module_loader.ensure_module("numpy", package="numpy is required", extra="arrow")',
-                'MissingDependencyError("litestar-mcp", install_package="vertebra[mcp]", extra="mcp")',
-                'MissingDependencyError("x", extra="sqlspec")',
-                'ensure_module("y", extra=extra_name, install_package="psycopg[binary,pool]")',
-                'print("z", extra="wasm")',
-                'MissingDependencyError("pandas is required")',
-                'MissingDependencyError("redis", install_package="redis is required")',
-                'ensure_module("vertebra.agent.tools")',
-                'ensure_module("vertebra._bundler", package="vertebra-core[bundler]", extra="bundler")',
-                'MissingDependencyError("vertebra._storage", install_package="vertebra-core[storage]", extra="storage")',
-                'MissingDependencyError("vertebra._vertebra.ArrowCursor", install_package="vertebra-core")',
-                'ensure_module("pandas is required")',
-                'ensure_module("vtb[mcp]")',
-                'ensure_module("vertebra._bundler")',
-                'MissingDependencyError("vertebra._storage")',
-                'ensure_module(module_name="vertebra._bundler")',
-                'ensure_module("vertebra._bundler", package=None)',
-                'MissingDependencyError("vertebra._storage", install_package=None)',
-            ]
-        )
-        + "\n",
+        'ensure_module("wasmtime", extra="wasm")\nmodule_loader.ensure_module("numpy", package="numpy is required", extra="arrow")\nMissingDependencyError("litestar-mcp", install_package="vertebra[mcp]", extra="mcp")\nMissingDependencyError("x", extra="sqlspec")\nensure_module("y", extra=extra_name, install_package="psycopg[binary,pool]")\nprint("z", extra="wasm")\nMissingDependencyError("pandas is required")\nMissingDependencyError("redis", install_package="redis is required")\nensure_module("vertebra.agent.tools")\nensure_module("vertebra._bundler", package="vertebra-core[bundler]", extra="bundler")\nMissingDependencyError("vertebra._storage", install_package="vertebra-core[storage]", extra="storage")\nMissingDependencyError("vertebra._vertebra.ArrowCursor", install_package="vertebra-core")\nensure_module("pandas is required")\nensure_module("vtb[mcp]")\nensure_module("vertebra._bundler")\nMissingDependencyError("vertebra._storage")\nensure_module(module_name="vertebra._bundler")\nensure_module("vertebra._bundler", package=None)\nMissingDependencyError("vertebra._storage", install_package=None)'
+        "\n",
         encoding="utf-8",
     )
     violations = _optional_dependency_violations(
@@ -192,8 +170,8 @@ def _callee_name(func: ast.expr) -> str | None:
         ),
         (
             'extra_a = ["pkg-a>=1.0"]\n',
-            'import importlib\nimportlib.import_module("zstandard")\n',
-            "zstandard",
+            'import importlib\nimportlib.import_module("unmapped_custom_pkg")\n',
+            "unmapped_custom_pkg",
         ),
     ],
 )

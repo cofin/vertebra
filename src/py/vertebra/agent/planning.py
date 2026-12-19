@@ -88,7 +88,7 @@ class PlanTree:
                 self._nodes[parent.id] = msgspec.structs.replace(
                     parent,
                     status="running" if parent.status == "pending" else parent.status,
-                    children=parent.children + (node.id,),
+                    children=(*parent.children, node.id),
                 )
         return node
 

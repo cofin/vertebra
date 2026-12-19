@@ -8,12 +8,12 @@ from typing import Any
 import msgspec
 import pytest
 
-import vertebra._oracle as _oracle
 import vertebra.db.adapters.oracle.core as oracle_core_mod
 from tests.unit.db.adapters.oracle._doubles import (
     _StubAsyncOracleClient,
     _StubSyncOracleClient,
 )
+from vertebra import _oracle
 from vertebra._vertebra import VectorBatchView, VectorView
 from vertebra.db.adapters.oracle import (
     AsyncOracleDriver,

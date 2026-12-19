@@ -61,8 +61,7 @@ class _FakeTokenCache:
         self._invalidated_up_to = 0
 
     def invalidate(self, failed_generation: int) -> None:
-        if failed_generation >= self._invalidated_up_to:
-            self._invalidated_up_to = failed_generation
+        self._invalidated_up_to = max(failed_generation, self._invalidated_up_to)
 
     async def get_token(self, *, force_refresh: bool = False) -> GcpTokenSnapshot:
         if force_refresh or self._generation == 0 or self._generation <= self._invalidated_up_to:
@@ -724,8 +723,7 @@ class _FakeIdTokenCache:
 
     def invalidate(self, audience: str, failed_generation: int) -> None:
         self.invalidated.append((audience, failed_generation))
-        if failed_generation >= self._invalidated_up_to:
-            self._invalidated_up_to = failed_generation
+        self._invalidated_up_to = max(failed_generation, self._invalidated_up_to)
 
     async def get_token(self, audience: str, *, force_refresh: bool = False) -> GcpIdTokenSnapshot:
         self.calls.append((audience, force_refresh))

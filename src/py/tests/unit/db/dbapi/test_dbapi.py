@@ -491,17 +491,16 @@ async def test_dbapi_cloud_context_manager_commit_and_rollback(
                 with conn:
                     cur = conn.cursor()
                     cur.execute("INSERT INTO events VALUES (1)")
-        else:
-            if raise_error:
-                with pytest.raises(RuntimeError, match="boom"):
-                    async with conn:
-                        cur = conn.cursor()
-                        await cur.execute("INSERT INTO events VALUES (1)")
-                        raise RuntimeError("boom")
-            else:
+        elif raise_error:
+            with pytest.raises(RuntimeError, match="boom"):
                 async with conn:
                     cur = conn.cursor()
                     await cur.execute("INSERT INTO events VALUES (1)")
+                    raise RuntimeError("boom")
+        else:
+            async with conn:
+                cur = conn.cursor()
+                await cur.execute("INSERT INTO events VALUES (1)")
 
         expected_exit = "rollback" if raise_error else "commit"
         assert driver.calls[-1] == (expected_exit, None)
@@ -2011,14 +2010,14 @@ class _PinnablePostgresAsyncDriver:
             rowcount = 1
             closed = False
 
-            async def execute(_self, sql: str, params: Any = None) -> None:
+            async def execute(self_cursor: Any, sql: str, params: Any = None) -> None:  # noqa: N805
                 self.executed.append((sql, params))
 
-            async def fetchall(_self) -> list[tuple[int]]:
+            async def fetchall(self_cursor: Any) -> list[tuple[int]]:  # noqa: N805
                 return [(1,)]
 
-            async def close(_self) -> None:
-                _self.closed = True
+            async def close(self_cursor: Any) -> None:  # noqa: N805
+                self_cursor.closed = True
 
         return _Cursor()
 

@@ -513,7 +513,7 @@ async def test_copy_overwrite_false_raises_file_exists(asynchronous: bool) -> No
 async def test_glob_wildcards_literal_fast_path_and_missing(
     asynchronous: bool, pattern: str, expected: list[str]
 ) -> None:
-    """glob filters listed keys with fnmatch, uses head for literal keys, and returns [] when nothing matches."""
+    """Glob filters listed keys with fnmatch, uses head for literal keys, and returns [] when nothing matches."""
     store = _bulk_store(asynchronous)
     for key in ("runs/2026/part-00.parquet", "runs/2026/part-01.parquet", "runs/2026/notes.txt", "runs/20x.txt"):
         await _resolve(store.put(key, key.encode()))
@@ -525,7 +525,7 @@ async def test_glob_wildcards_literal_fast_path_and_missing(
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_glob_strips_store_uri_prefix(tmp_path: Path, asynchronous: bool) -> None:
-    """glob accepts patterns prefixed with the store URL and resolves them relative to the store root."""
+    """Glob accepts patterns prefixed with the store URL and resolves them relative to the store root."""
     config = LocalConfig(root=tmp_path / f"glob-root-{asynchronous}")
     store: Any = AsyncObjectStore(config) if asynchronous else SyncObjectStore(config)
     await _resolve(store.put("logs/a.json", b"{}"))
@@ -572,7 +572,7 @@ class _PlaceholderListingNative:
 async def test_glob_skips_trailing_slash_directory_placeholders(
     asynchronous: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """glob never returns keys ending in `/` even when the pattern matches them."""
+    """Glob never returns keys ending in `/` even when the pattern matches them."""
     base = SyncObjectStore(MemoryConfig())
     base.put("runs/2026/part-00.parquet", b"p")
     paired = base.to_async() if asynchronous else base
@@ -584,7 +584,7 @@ async def test_glob_skips_trailing_slash_directory_placeholders(
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_compose_concatenates_sources_and_rejects_empty(asynchronous: bool) -> None:
-    """compose writes the concatenation of its sources and rejects an empty source list before I/O."""
+    """Compose writes the concatenation of its sources and rejects an empty source list before I/O."""
     store = _bulk_store(asynchronous)
     for idx, payload in enumerate((b"alpha-", b"beta-", b"gamma")):
         await _resolve(store.put(f"p{idx + 1}", payload))

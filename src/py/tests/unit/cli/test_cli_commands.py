@@ -939,7 +939,7 @@ def test_execute_worker_cli_propagates_post_lifespan_oneshot_errors(
 def test_vtb_run_worker_only_rejects_conflicting_flags(
     conflicting_flag: list[str],
 ) -> None:
-    """vtb run --worker-only rejects --with-workers and --oneshot-job with exit code 2."""
+    """Vtb run --worker-only rejects --with-workers and --oneshot-job with exit code 2."""
     runner = CliRunner()
     res = runner.invoke(
         cli,
@@ -952,7 +952,7 @@ def test_vtb_run_worker_only_rejects_conflicting_flags(
 def test_vtb_run_worker_only_invokes_execute_worker_cli_without_server_spawn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """vtb run --worker-only dispatches to execute_worker_cli with run_until_stopped=True and health_probe."""
+    """Vtb run --worker-only dispatches to execute_worker_cli with run_until_stopped=True and health_probe."""
     recorded: dict[str, Any] = {}
 
     def fake_execute_worker_cli(
@@ -1044,7 +1044,7 @@ def test_vtb_run_worker_only_health_probe_and_concurrency_options(
     expected_concurrency: str,
     expected_probe: tuple[str, int],
 ) -> None:
-    """vtb run --worker-only takes its probe address from --health-host/--health-port and its lane default from --concurrency."""
+    """Vtb run --worker-only takes its probe address from --health-host/--health-port and its lane default from --concurrency."""
     recorded: dict[str, Any] = {}
 
     def fake_execute_worker_cli(app_path: str, **options: Any) -> int:
@@ -1064,7 +1064,7 @@ def test_vtb_run_worker_only_health_probe_and_concurrency_options(
 
 @pytest.mark.parametrize("health_flag", [["--health-port", "9191"], ["--health-host", "0.0.0.0"]])
 def test_vtb_run_rejects_health_probe_options_without_worker_only(health_flag: list[str]) -> None:
-    """vtb run rejects --health-host and --health-port unless --worker-only is set."""
+    """Vtb run rejects --health-host and --health-port unless --worker-only is set."""
     res = CliRunner().invoke(cli, ["run", "sample_app:app", "--no-banner", *health_flag])
 
     assert res.exit_code == 2
@@ -1072,7 +1072,7 @@ def test_vtb_run_rejects_health_probe_options_without_worker_only(health_flag: l
 
 
 def test_vtb_run_help_points_to_dev_for_reload() -> None:
-    """vtb run --help names vtb dev as the command that provides auto-reload."""
+    """Vtb run --help names vtb dev as the command that provides auto-reload."""
     res = CliRunner().invoke(cli, ["run", "--help"])
 
     assert res.exit_code == 0
@@ -1100,11 +1100,11 @@ def test_embedded_python_runtime_detection_guard_and_env_apply(
     monkeypatch.setattr("vertebra.supervisor._supervisor.sys.base_prefix", str(tmp_path / "pyhome"))
     monkeypatch.setattr(
         "vertebra.supervisor._supervisor.sysconfig.get_config_var",
-        lambda key: {
+        {
             "LIBDIR": str(tmp_path / "pyhome" / "lib"),
             "LDLIBRARY": "libpython3.12.so.1.0",
             "ENABLE_SHARED": 1,
-        }.get(key),
+        }.get,
     )
     detected = supervisor_mod.EmbeddedPythonRuntime.detect()
     assert detected.is_shared is True
@@ -1117,33 +1117,33 @@ def test_embedded_python_runtime_detection_guard_and_env_apply(
     monkeypatch.setattr("vertebra.supervisor._supervisor.sys.base_prefix", str(tmp_path / "standalone-home"))
     monkeypatch.setattr(
         "vertebra.supervisor._supervisor.sysconfig.get_config_var",
-        lambda key: {
+        {
             "LIBDIR": str(standalone_lib.parent),
             "LDLIBRARY": "libpython3.12.so",
             "ENABLE_SHARED": None,
-        }.get(key),
+        }.get,
     )
     assert supervisor_mod.EmbeddedPythonRuntime.detect().is_shared is True
 
     monkeypatch.setattr(
         "vertebra.supervisor._supervisor.sysconfig.get_config_var",
-        lambda key: {
+        {
             "LIBDIR": str(tmp_path / "missing-home" / "lib"),
             "LDLIBRARY": "libpython3.12.so",
             "ENABLE_SHARED": None,
-        }.get(key),
+        }.get,
     )
     assert supervisor_mod.EmbeddedPythonRuntime.detect().is_shared is False
 
     monkeypatch.setattr("vertebra.supervisor._supervisor.sys.platform", "darwin")
     monkeypatch.setattr(
         "vertebra.supervisor._supervisor.sysconfig.get_config_var",
-        lambda key: {
+        {
             "LIBDIR": "/Library/Frameworks/Python.framework/Versions/3.12/lib",
             "LDLIBRARY": "Python.framework/Versions/3.12/Python",
             "ENABLE_SHARED": 0,
             "PYTHONFRAMEWORK": "Python",
-        }.get(key),
+        }.get,
     )
     assert supervisor_mod.EmbeddedPythonRuntime.detect().is_shared is True
     monkeypatch.setattr("vertebra.supervisor._supervisor.sys.platform", "linux")
@@ -1578,32 +1578,8 @@ def test_import_app_resolve_app_env_and_mounts_handle_factories(
     mod_name = "vtb_factory_test_mod"
     mod_file = tmp_path / f"{mod_name}.py"
     mod_file.write_text(
-        "\n".join(
-            [
-                "from vertebra import Vertebra",
-                "calls = {'create': 0, 'defaults': 0, 'wsgi_factory': 0, 'inner_wsgi': 0}",
-                "direct_app = Vertebra()",
-                "def create_app():",
-                "    calls['create'] += 1",
-                "    return Vertebra()",
-                "def create_with_defaults(env='dev', *, debug=False):",
-                "    calls['defaults'] += 1",
-                "    return Vertebra()",
-                "async def asgi_app(scope, receive, send):",
-                "    raise AssertionError('asgi_app must not be invoked during import')",
-                "def wsgi_app(environ, start_response):",
-                "    raise AssertionError('wsgi_app must not be invoked during import')",
-                "def varargs_app(*args):",
-                "    raise AssertionError('varargs_app must not be invoked during import')",
-                "def create_wsgi_app():",
-                "    calls['wsgi_factory'] += 1",
-                "    def inner(environ, start_response):",
-                "        calls['inner_wsgi'] += 1",
-                "        return [b'ok']",
-                "    return inner",
-            ]
-        )
-        + "\n",
+        "from vertebra import Vertebra\ncalls = {'create': 0, 'defaults': 0, 'wsgi_factory': 0, 'inner_wsgi': 0}\ndirect_app = Vertebra()\ndef create_app():\n    calls['create'] += 1\n    return Vertebra()\ndef create_with_defaults(env='dev', *, debug=False):\n    calls['defaults'] += 1\n    return Vertebra()\nasync def asgi_app(scope, receive, send):\n    raise AssertionError('asgi_app must not be invoked during import')\ndef wsgi_app(environ, start_response):\n    raise AssertionError('wsgi_app must not be invoked during import')\ndef varargs_app(*args):\n    raise AssertionError('varargs_app must not be invoked during import')\ndef create_wsgi_app():\n    calls['wsgi_factory'] += 1\n    def inner(environ, start_response):\n        calls['inner_wsgi'] += 1\n        return [b'ok']\n    return inner"
+        "\n",
         encoding="utf-8",
     )
     monkeypatch.syspath_prepend(str(tmp_path))

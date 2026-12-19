@@ -323,7 +323,7 @@ def test_export_aistudio_app_rejects_invalid_runtime(tmp_path: Path) -> None:
 
 
 def test_vtb_ai_export_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """vtb ai export exports via CLI with default and explicit --target aistudio, --app, positional APP, --force, and --no-mocks."""
+    """Vtb ai export exports via CLI with default and explicit --target aistudio, --app, positional APP, --force, and --no-mocks."""
     app = _make_export_app()
     mod_name = "vertebra_test_aistudio_export_cli_mod"
     fake_mod = ModuleType(mod_name)

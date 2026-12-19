@@ -321,7 +321,7 @@ class ServerLaunchEnv(msgspec.Struct, frozen=True):
         env["VERTEBRA_PYTHON_APP"] = self.app_path
         env["VERTEBRA_PYTHON_BIN"] = sys.executable
 
-        cwd = os.getcwd()
+        cwd = str(Path.cwd())
         path_entries: list[str] = []
         if self.app_dir is not None:
             path_entries.append(str(self.app_dir.resolve()))

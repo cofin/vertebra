@@ -83,6 +83,7 @@ __all__ = (
 )
 
 _logger = logging.getLogger(__name__)
+_BACKGROUND_CLOSE_TASKS: set[asyncio.Task[Any]] = set()
 
 _FETCH_JSON_BYTES = attrgetter("fetch_json_bytes")
 _FETCH_MSGPACK_BYTES = attrgetter("fetch_msgpack_bytes")
@@ -171,12 +172,12 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
 
     @staticmethod
     def strip_jsonb_header(payload: "Buffer") -> memoryview:
-        """Strip the 1-byte PostgreSQL binary JSONB version prefix (``\\x01``) with zero copy."""
+        r"""Strip the 1-byte PostgreSQL binary JSONB version prefix (``\\x01``) with zero copy."""
         return PostgreSQLCore.strip_jsonb_header(payload)
 
     @staticmethod
     def encode_jsonb(value: Any) -> bytes:
-        """Encode a Python value with the 1-byte PostgreSQL ``\\x01`` JSONB version header."""
+        r"""Encode a Python value with the 1-byte PostgreSQL ``\\x01`` JSONB version header."""
         return PostgreSQLCore.encode_jsonb(value)
 
     @staticmethod
@@ -1099,7 +1100,9 @@ class SyncPostgreSQLDriver(
         except RuntimeError:
             run_async(self._events.close_all())
             return
-        loop.create_task(self._events.close_all())
+        task = loop.create_task(self._events.close_all())
+        _BACKGROUND_CLOSE_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_CLOSE_TASKS.discard)
 
     def _single_call(
         self,

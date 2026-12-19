@@ -1,6 +1,5 @@
 """SAP ASE / Sybase SQLAlchemy identifier preparer, type compiler, SQL compiler, and DDL compiler."""
 
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import exc
@@ -14,6 +13,8 @@ from sqlalchemy.sql.compiler import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from sqlalchemy.engine.interfaces import Dialect
     from sqlalchemy.sql.ddl import CreateIndex, DropIndex
     from sqlalchemy.sql.elements import BinaryExpression

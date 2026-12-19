@@ -4,30 +4,30 @@ Vertebra supports peer-to-peer Agent-to-Agent (A2A 1.0) discovery and streaming 
 
 ## Agent-to-Agent Protocol
 
-Install `vertebra-core[a2a]` to serve A2A 1.0.1. Requests use `A2A-Version: 1.0`. `AgentPlugin` publishes the Agent Card and mounts JSON-RPC and HTTP+JSON bindings onto `Vertebra`'s streaming response path.
+Install `a2a-sdk[signing]` to serve A2A 1.0.1. Requests use `A2A-Version: 1.0`. `AgentPlugin` publishes the Agent Card and mounts JSON-RPC and HTTP+JSON bindings onto `Vertebra`'s streaming response path.
 
 === "uv"
 
     ```bash
-    uv add "vertebra-core[a2a]"
+    uv add "a2a-sdk[signing]"
     ```
 
 === "pip"
 
     ```bash
-    pip install "vertebra-core[a2a]"
+    pip install "a2a-sdk[signing]"
     ```
 
 === "pdm"
 
     ```bash
-    pdm add "vertebra-core[a2a]"
+    pdm add "a2a-sdk[signing]"
     ```
 
 === "poetry"
 
     ```bash
-    poetry add "vertebra-core[a2a]"
+    poetry add "a2a-sdk[signing]"
     ```
 
 Configure the public origin used for discovery and register `AgentPlugin` on `Vertebra(plugins=[...])`:
@@ -506,7 +506,7 @@ Pass any of these adapters as the default `model_provider` or in the `model_prov
 | `OllamaProvider` | Native Ollama NDJSON chat with a configurable server endpoint and thinking setting. |
 | `BedrockProvider` | ConverseStream over REST with an AWS model or inference profile ID, signed with SigV4. |
 
-`BedrockProvider` resolves credentials per request, in this order: `api_key` or `AWS_BEARER_TOKEN_BEDROCK` (sent as a bearer token without a signature); a `credentials_provider` callable that returns `AWSCredentials`, sync or async; constructor `access_key_id`, `secret_access_key`, and `session_token`; the `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN` environment variables; then the botocore credential chain (profiles, SSO, web identity, container and instance roles) when `vertebra-core[aws]` is installed. Pass one explicit source at most. The region comes from `region`, `AWS_REGION`, or `AWS_DEFAULT_REGION`.
+`BedrockProvider` resolves credentials per request, in this order: `api_key` or `AWS_BEARER_TOKEN_BEDROCK` (sent as a bearer token without a signature); a `credentials_provider` callable that returns `AWSCredentials`, sync or async; constructor `access_key_id`, `secret_access_key`, and `session_token`; the `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN` environment variables; then the botocore credential chain (profiles, SSO, web identity, container and instance roles) when `botocore` is installed. Pass one explicit source at most. The region comes from `region`, `AWS_REGION`, or `AWS_DEFAULT_REGION`.
 
 Run the live smoke test with a model identifier and the endpoint's usual credentials. For example, set
 `VERTEBRA_LIVE_OPENAI_MODEL`, then run:

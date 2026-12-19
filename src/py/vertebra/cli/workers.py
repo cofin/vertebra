@@ -49,8 +49,8 @@ def execute_worker_cli(
     try:
         try:
             app = import_app(app_path)
-        except Exception as exc:
-            logger.error("Worker startup failed during import of %r: %s", app_path, exc, exc_info=True)
+        except Exception:
+            logger.exception("Worker startup failed during import of %r", app_path)
             return EXIT_STARTUP_FAILURE
         if oneshot_job:
             return _run_with_worker_lifespan(
@@ -238,15 +238,15 @@ def _run_with_worker_lifespan(app: Any, app_path: str, action: Callable[[], int]
                 return action()
             except (WorkerStartupError, ImproperConfigurationError) as exc:
                 cause = exc.__cause__ or exc
-                logger.error(
+                logger.exception(
                     "Worker startup failed for %r: %s",
                     app_path,
                     cause,
                     exc_info=(type(cause), cause, cause.__traceback__),
                 )
                 return EXIT_STARTUP_FAILURE
-    except Exception as exc:
+    except Exception:
         if lifespan_entered:
             raise
-        logger.error("Worker startup failed during lifespan startup for %r: %s", app_path, exc, exc_info=True)
+        logger.exception("Worker startup failed during lifespan startup for %r", app_path)
         return EXIT_STARTUP_FAILURE

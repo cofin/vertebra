@@ -294,7 +294,7 @@ class VertebraPlugin:
         if databases is None and isinstance(settings, dict):
             databases = settings.get("DATABASES")
         if isinstance(databases, dict):
-            for _alias, db_cfg in databases.items():
+            for db_cfg in databases.values():
                 if isinstance(db_cfg, dict):
                     raw_engine = db_cfg.get("ENGINE", "")
                     engine = str(raw_engine).strip().lower()

@@ -30,7 +30,7 @@ def test_application_normalizes_the_isolation_policy() -> None:
 
 @pytest.mark.parametrize(
     "settings",
-    (
+    [
         {"mode": "unknown"},
         {"frontend_prefix": "relative"},
         {"frontend_prefix": "/web/../api"},
@@ -39,7 +39,7 @@ def test_application_normalizes_the_isolation_policy() -> None:
         {"frontend_prefix": "/web", "worker_paths": ("/outside/worker.js",)},
         {"frontend_prefix": "/web", "shared_asset_prefixes": ("/web",)},
         {"frontend_prefix": "/web", "shared_asset_prefixes": ("/outside",)},
-    ),
+    ],
 )
 def test_application_rejects_invalid_isolation_scopes(settings: dict[str, Any]) -> None:
     """Reject unsupported modes, ambiguous paths, and out-of-scope configuration."""

@@ -762,7 +762,7 @@ class _LitestarConverter:
         for stmt in node.body:
             if isinstance(stmt, ast.AsyncFunctionDef):
                 return True
-            if isinstance(stmt, ast.FunctionDef) and stmt.name not in ("render",):
+            if isinstance(stmt, ast.FunctionDef) and stmt.name != "render":
                 return True
         return False
 

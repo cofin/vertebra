@@ -80,35 +80,15 @@ The base `vertebra-core` package depends only on `msgspec` and uses Python's sta
 | `storage` | Cloud and local object storage (S3, GCS, Azure, R2, OCI, HTTP, local, memory) |
 | `bundler` | Embedded JavaScript/TypeScript bundler and QuickJS SSR |
 
-### Data Tools
+### Data, AI, Auth, Telemetry & Event Loops
 
-| Extra | What it adds |
-| --- | --- |
-| `arrow` | PyArrow table materialization and Parquet helpers |
+Vertebra does not declare extras for third-party libraries or event loops your application installs directly. Add the package itself:
 
-### AI, Auth, Telemetry & Event Loops
+- Data and models: `pyarrow`, `numpy`, `datafusion`, `polars`, `pandas`, `pydantic`, `attrs`, `sqlspec`, `sqlalchemy`, `advanced-alchemy`, and `alembic`.
+- Web frameworks and plugins: `litestar`, `starlette`, `fastapi`, `flask`, `django`, and `litestar-*` plugins.
+- AI, auth, telemetry, and runtime utilities: `a2a-sdk[signing]`, `fastembed`, `websockets`, `pyjwt[crypto]`, `cryptography`, `webauthn`, `opentelemetry-api`, `wasmtime`, `botocore`, `brotli`, `zstandard`, `uuid-utils`, and event loops (`uvloop`, `winloop`, `rloop`, `zuvloop`).
 
-| Extra | What it adds |
-| --- | --- |
-| `embeddings` | Local ONNX and EmbeddingGemma models |
-| `iap` | Google Cloud IAP and OIDC JWT verification |
-| `opentelemetry` | OpenTelemetry event-loop and task metrics |
-| `uvloop` | `uvloop` event loop on Linux and macOS |
-| `winloop` | `winloop` event loop on Windows |
-| `rloop` | `rloop` event loop on Linux and macOS |
-| `zuvloop` | `zuvloop` event loop on Python 3.14+ |
-
-Database drivers export Arrow C Stream PyCapsules without requiring `pyarrow`. Install `[arrow]` only when you need `pyarrow.Table` objects or Parquet helpers.
-
-### Framework and Library Integrations
-
-Vertebra integrates with packages your application already installs, so they have no extras. Add the package itself:
-
-- Web frameworks: Litestar, Starlette, FastAPI, Flask, and Django.
-- Litestar plugins: `litestar-queues`, `litestar-security`, `litestar-autowire`, `litestar-email`, `litestar-mcp`, `litestar-vite`, `litestar-asyncapi`, and `litestar-htmx`.
-- Data and models: SQLSpec, SQLAlchemy with Advanced Alchemy and Alembic, Polars, pandas, Pydantic, and `attrs`.
-
-Using an integration without its package raises `MissingDependencyError` with the command that installs it, for example `uv add litestar-mcp`.
+Database drivers export Arrow C Stream PyCapsules without requiring `pyarrow`. Using any optional integration without its package raises `MissingDependencyError` with the exact install command, for example `uv add pyarrow` or `uv add litestar-mcp`.
 
 Install any extra with your package manager (shown with `postgres`):
 

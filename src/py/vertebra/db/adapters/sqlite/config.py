@@ -1,6 +1,5 @@
 """SQLite 3.45+ WAL configuration with memory-mapped I/O and SHM broker leasing."""
 
-import os
 from pathlib import Path
 from typing import Any, ClassVar, Self
 from urllib.parse import unquote, urlparse
@@ -113,5 +112,5 @@ class SQLiteConfig(BaseDatabaseConfig, frozen=True):
         raw_path = str(self.path or self.database or ":memory:")
         if self.is_in_memory and "cache=shared" not in raw_path:
             return None
-        norm_path = raw_path if self.is_in_memory else os.path.abspath(raw_path)
+        norm_path = raw_path if self.is_in_memory else str(Path(raw_path).resolve())
         return ("sqlite", norm_path, bool(self.wal_mode))

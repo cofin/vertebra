@@ -582,10 +582,8 @@ class EventLoopRecorder:
                 self._lag_min = lag
                 self._lag_max = lag
             else:
-                if lag < self._lag_min:
-                    self._lag_min = lag
-                if lag > self._lag_max:
-                    self._lag_max = lag
+                self._lag_min = min(self._lag_min, lag)
+                self._lag_max = max(self._lag_max, lag)
             self._lag_count += 1
             self._lag_sum += lag
             for idx, upper_bound in enumerate(self._bucket_bounds):

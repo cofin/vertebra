@@ -2,8 +2,8 @@
 type: Task
 id: "t04"
 chapter_id: ch01-cli-and-packaging
-title: "Convert testing fixtures to lazy pyyaml [yaml] extra"
-description: "Replace eager import yaml in vertebra.testing.fixtures with lazy ensure_module('yaml', package='pyyaml', extra='yaml')."
+title: "Convert testing fixtures to lazy pyyaml"
+description: "Replace eager import yaml in vertebra.testing.fixtures with lazy ensure_module('yaml', package='pyyaml')."
 status: stable
 state: pending
 priority: 1
@@ -29,11 +29,11 @@ tests:
   - "src/py/tests/unit/testing/test_fixtures.py"
   - "src/py/tests/unit/cli/test_cli_inspect.py"
 ---
-# Convert testing fixtures to lazy pyyaml [yaml] extra
+# Convert testing fixtures to lazy pyyaml
 
 ## Objective & Scope Boundary
 
-Remove the sole eager runtime `import yaml` in `src/py/vertebra/testing/fixtures.py` and standardize install hints on the `[yaml]` extra.
+Remove the sole eager runtime `import yaml` in `src/py/vertebra/testing/fixtures.py` and standardize install hints on `pyyaml` (no `[yaml]` extra).
 
 ## Bounded Read Manifest
 
@@ -43,7 +43,7 @@ Remove the sole eager runtime `import yaml` in `src/py/vertebra/testing/fixtures
 
 ## Contracts & Edge Cases
 
-Importing `vertebra.testing.fixtures` must succeed without `pyyaml` installed; calling `load_yaml_fixture` without `pyyaml` raises `MissingDependencyError` pointing to `[yaml]`.
+Importing `vertebra.testing.fixtures` must succeed without `pyyaml` installed; calling `load_yaml_fixture` without `pyyaml` raises `MissingDependencyError` pointing to `pyyaml`.
 
 ## Test Matrix
 

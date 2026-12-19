@@ -207,10 +207,9 @@ def error_message(exc: BaseException) -> str:
 
 
 def compute_state_delta(base_state: Mapping[str, Any], current_state: Mapping[str, Any]) -> StateDelta:
-    updated: dict[str, Any] = {}
-    for key, value in current_state.items():
-        if key not in base_state or base_state[key] is not value:
-            updated[key] = value
+    updated = {
+        key: value for key, value in current_state.items() if key not in base_state or base_state[key] is not value
+    }
     deleted = tuple(key for key in base_state if key not in current_state)
     return StateDelta(updated=updated, deleted=deleted)
 
@@ -332,13 +331,7 @@ def node_input_from_arrivals(
         (incoming_edges[int(idx_str)].source_name, arrivals[idx_str]) for idx_str in sorted(arrivals, key=int)
     ]
     if isinstance(node, JoinNode):
-        joined: dict[str, Any] = {}
-        for src_name, val in ordered_items:
-            joined[src_name] = val
-        return joined
+        return dict(ordered_items)
     if len(ordered_items) == 1:
         return ordered_items[0][1]
-    merged: dict[str, Any] = {}
-    for src_name, val in ordered_items:
-        merged[src_name] = val
-    return merged
+    return dict(ordered_items)

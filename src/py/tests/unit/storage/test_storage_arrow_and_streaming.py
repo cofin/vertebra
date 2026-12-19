@@ -1084,7 +1084,7 @@ def _recording_store(
 async def test_put_forwards_buffers_without_memoryview_wrapping(
     asynchronous: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """put and put_multipart hand caller buffers straight to native so bytes stay zero-copy."""
+    """Put and put_multipart hand caller buffers straight to native so bytes stay zero-copy."""
     store, base, native = _recording_store(asynchronous, monkeypatch)
     payload = b"immutable-payload"
     mutable = bytearray(b"mutable-payload")
@@ -1496,8 +1496,8 @@ async def test_async_writer_collected_open_emits_resource_warning() -> None:
     store = AsyncObjectStore(MemoryConfig(namespace="writer-unclosed"))
     wf = store.open_writer("leaked.bin", part_size=4)
     await wf.write(b"0123456789")
+    del wf
     with pytest.warns(ResourceWarning, match="leaked.bin"):
-        del wf
         gc.collect()
     assert not await store.exists("leaked.bin")
 

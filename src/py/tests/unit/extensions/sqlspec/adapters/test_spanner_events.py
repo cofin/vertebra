@@ -418,11 +418,13 @@ def test_spanner_add_extension_migrations_runner_discovery_and_errors(tmp_path: 
     client = _ReconcileFakeSpannerClient()
     client.update_ddl(
         [
-            "CREATE TABLE vtb_sessions ("
-            "shard_id INT64 NOT NULL, "
-            "session_id STRING(256) NOT NULL, "
-            "data BYTES(MAX) NOT NULL"
-            ") PRIMARY KEY (shard_id, session_id)"
+            (
+                "CREATE TABLE vtb_sessions ("
+                "shard_id INT64 NOT NULL, "
+                "session_id STRING(256) NOT NULL, "
+                "data BYTES(MAX) NOT NULL"
+                ") PRIMARY KEY (shard_id, session_id)"
+            )
         ]
     )
     core = SyncSpannerDriver(

@@ -230,7 +230,7 @@ def test_bare_parameter_emits_warning_and_keeps_import() -> None:
 
 
 def test_body_data_parameter_rewritten_only_for_unmarked_payloads() -> None:
-    """data parameters on @post/@put/@patch wrap non-excluded annotations in RequestBody and add import."""
+    """Data parameters on @post/@put/@patch wrap non-excluded annotations in RequestBody and add import."""
     source = (
         "from typing import Annotated\n"
         "from litestar import Request, State, get, patch, post, put\n"
@@ -806,24 +806,28 @@ def test_convert_litestar_testing_test_client_rewrites_to_sync_test_client(
     ("source", "expected_imports", "expected_call"),
     [
         (
-            "from litestar import Litestar, get\n"
-            "from litestar.config.response_cache import ResponseCacheConfig\n\n"
-            "@get('/items', cache=True)\n"
-            "async def items() -> dict[str, int]:\n"
-            "    return {'count': 1}\n\n"
-            "app = Litestar(\n"
-            "    route_handlers=[items],\n"
-            "    response_cache_config=ResponseCacheConfig(default_expiration=120, store='edge'),\n"
-            ")\n",
+            (
+                "from litestar import Litestar, get\n"
+                "from litestar.config.response_cache import ResponseCacheConfig\n\n"
+                "@get('/items', cache=True)\n"
+                "async def items() -> dict[str, int]:\n"
+                "    return {'count': 1}\n\n"
+                "app = Litestar(\n"
+                "    route_handlers=[items],\n"
+                "    response_cache_config=ResponseCacheConfig(default_expiration=120, store='edge'),\n"
+                ")\n"
+            ),
             ("from vertebra import Vertebra, get", "from vertebra import ResponseCacheConfig"),
             "response_cache_config=ResponseCacheConfig(default_expiration=120, store='edge')",
         ),
         (
-            "from litestar import Litestar, ResponseCacheConfig\n"
-            "from litestar.config.response_cache import default_cache_key_builder\n\n"
-            "app = Litestar(\n"
-            "    response_cache_config=ResponseCacheConfig(90, default_cache_key_builder, 'custom_cache'),\n"
-            ")\n",
+            (
+                "from litestar import Litestar, ResponseCacheConfig\n"
+                "from litestar.config.response_cache import default_cache_key_builder\n\n"
+                "app = Litestar(\n"
+                "    response_cache_config=ResponseCacheConfig(90, default_cache_key_builder, 'custom_cache'),\n"
+                ")\n"
+            ),
             ("from vertebra import ResponseCacheConfig, Vertebra", "from vertebra import default_cache_key_builder"),
             "ResponseCacheConfig(default_expiration=90, key_builder=default_cache_key_builder, store='custom_cache')",
         ),
@@ -884,26 +888,32 @@ def test_response_cache_config_converted_app_runs_with_sync_test_client() -> Non
             "middleware=[_vtb_hooks_middleware(before_request=before_fn, after_request=after_fn)]",
         ),
         (
-            "router = Router(path='/api', route_handlers=[ping], middleware=[existing_mw], before_request=before_fn)\n"
-            "app = Litestar(route_handlers=[router])\n",
+            (
+                "router = Router(path='/api', route_handlers=[ping], middleware=[existing_mw], before_request=before_fn)\n"
+                "app = Litestar(route_handlers=[router])\n"
+            ),
             "middleware=[existing_mw, _vtb_hooks_middleware(before_request=before_fn)]",
         ),
         (
-            "class PingController(Controller):\n"
-            "    path = '/ctrl'\n"
-            "    before_request = before_fn\n"
-            "    after_request = after_fn\n"
-            "    @get('/ping')\n"
-            "    def show(self) -> dict[str, str]:\n"
-            "        return {'ok': 'yes'}\n"
-            "app = Litestar(route_handlers=[PingController])\n",
+            (
+                "class PingController(Controller):\n"
+                "    path = '/ctrl'\n"
+                "    before_request = before_fn\n"
+                "    after_request = after_fn\n"
+                "    @get('/ping')\n"
+                "    def show(self) -> dict[str, str]:\n"
+                "        return {'ok': 'yes'}\n"
+                "app = Litestar(route_handlers=[PingController])\n"
+            ),
             "middleware = [_vtb_hooks_middleware(before_request=before_fn, after_request=after_fn)]",
         ),
         (
-            "@get('/direct', before_request=before_fn, after_request=after_fn)\n"
-            "async def direct() -> dict[str, str]:\n"
-            "    return {'ok': 'yes'}\n"
-            "app = Litestar(route_handlers=[direct])\n",
+            (
+                "@get('/direct', before_request=before_fn, after_request=after_fn)\n"
+                "async def direct() -> dict[str, str]:\n"
+                "    return {'ok': 'yes'}\n"
+                "app = Litestar(route_handlers=[direct])\n"
+            ),
             "middleware=[_vtb_hooks_middleware(before_request=before_fn, after_request=after_fn)]",
         ),
     ],
@@ -932,7 +942,7 @@ def test_request_lifecycle_hooks_translate_across_all_layers(
     assert expected_fragment in converted
     assert "Litestar(" not in converted
     assert all(d.code != "VTB206" for d in result.diagnostics)
-    assert all(d.severity in ("info",) for d in result.diagnostics)
+    assert all(d.severity == "info" for d in result.diagnostics)
     ast.parse(converted)
 
 

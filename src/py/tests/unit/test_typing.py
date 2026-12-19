@@ -178,7 +178,7 @@ def test_module_loader_caches_imported_modules_and_ensure_module(monkeypatch: py
 @pytest.mark.parametrize(
     ("pkg_name", "expected_install", "loader_fn"),
     [
-        ("numpy", "vertebra-core[numpy]", ensure_numpy),
+        ("numpy", "numpy", ensure_numpy),
         ("pandas", "pandas", ensure_pandas),
     ],
 )

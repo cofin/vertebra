@@ -1,6 +1,6 @@
 """Register the official A2A gRPC service against Vertebra's task lifecycle."""
 
-from collections.abc import Callable
+from typing import TYPE_CHECKING
 from urllib.parse import unquote
 
 import grpc
@@ -12,6 +12,9 @@ from vertebra.agent.a2a.grpc_routes import call_context, call_metadata, resolve_
 from vertebra.agent.a2a.sdk import A2ARequestHandler
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.identity import IdentitySource
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 __all__ = ("register_a2a_grpc",)
 

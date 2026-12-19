@@ -183,8 +183,8 @@ class ChangeFeed:
         if self._store is None:
             msg = "An ObjectStore must be configured on ChangeFeed to flush to Parquet"
             raise ValueError(msg)
-        pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
-        pq = ensure_module("pyarrow.parquet", package="pyarrow", extra="arrow")
+        pa = ensure_module("pyarrow", package="pyarrow")
+        pq = ensure_module("pyarrow.parquet", package="pyarrow")
         schema = pa.schema(
             [
                 ("event_id", pa.int64()),

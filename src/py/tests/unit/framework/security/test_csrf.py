@@ -513,8 +513,8 @@ def test_csrf_middleware_bind_session_enforces_binding(
             "sid-from-mapping",
             id="state-session-mapping",
         ),
-        pytest.param(lambda: {}, [("cookie", "vtb_session=sid-from-cookie")], "sid-from-cookie", id="session-cookie"),
-        pytest.param(lambda: {}, [], None, id="no-session"),
+        pytest.param(dict, [("cookie", "vtb_session=sid-from-cookie")], "sid-from-cookie", id="session-cookie"),
+        pytest.param(dict, [], None, id="no-session"),
     ],
 )
 def test_security_plugin_resolves_csrf_binding_sources(

@@ -16,7 +16,6 @@ import pytest
 from sqlspec import StatementStack
 from sqlspec.core.parameters import ParameterStyle
 
-import vertebra._oracle as _oracle
 from tests.unit.db._doubles import AsyncRecordingBroker, CountingAwaitable, RecordingBroker, settle
 from tests.unit.db.adapters.oracle._doubles import (
     _AsyncDriverDouble,
@@ -28,6 +27,7 @@ from tests.unit.db.adapters.oracle._doubles import (
     _StubSyncOraclePool,
     _SyncDriverDouble,
 )
+from vertebra import _oracle
 from vertebra.db.adapters.oracle import (
     OSON_MAGIC,
     AsyncOracleDriver,
@@ -702,10 +702,7 @@ def test_oracle_driver_defers_native_extension_import() -> None:
     saved = {
         name: sys.modules.pop(name)
         for name in list(sys.modules)
-        if name == "vertebra._oracle"
-        or name == "vertebra.db.adapters.oracle.driver"
-        or name == "vertebra.db.adapters.oracle.driver"
-        or name == "vertebra.db.adapters.oracle.driver"
+        if name in {"vertebra._oracle", "vertebra.db.adapters.oracle.driver"}
     }
     try:
         drv_mod = importlib.import_module("vertebra.db.adapters.oracle.driver")
@@ -2664,13 +2661,12 @@ async def test_oracle_session_callback_runs_before_query_set_session_attrs(
             pool = AsyncOraclePool(cfg, native_pool=raw_async)
             driver = AsyncOracleDriver(cfg, pool=pool)
             raw_pool = raw_async
+    elif mode == "sync":
+        client = _StubSyncOracleClient()
+        driver = SyncOracleDriver(cfg, client=client)
     else:
-        if mode == "sync":
-            client = _StubSyncOracleClient()
-            driver = SyncOracleDriver(cfg, client=client)
-        else:
-            client = _StubAsyncOracleClient()
-            driver = AsyncOracleDriver(cfg, client=client)
+        client = _StubAsyncOracleClient()
+        driver = AsyncOracleDriver(cfg, client=client)
 
     driver.set_session_attrs(module="query-mod", action="query-act")
     if not use_pool:

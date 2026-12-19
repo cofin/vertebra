@@ -329,7 +329,7 @@ async def test_executor_exception_settles_as_a_failed_task() -> None:
     assert calls == 1
 
 
-@pytest.mark.parametrize("replay_capacity", (1024, 8))
+@pytest.mark.parametrize("replay_capacity", [1024, 8])
 async def test_slow_stream_recovers_retained_artifacts_or_reports_a_gap(replay_capacity: int) -> None:
     """Consume a burst larger than the subscriber queue without losing the terminal status."""
     artifacts = tuple(Artifact(artifact_id=str(index), parts=(TextPart(text="output"),)) for index in range(140))

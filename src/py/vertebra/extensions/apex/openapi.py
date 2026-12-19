@@ -93,7 +93,7 @@ class _DefaultAsyncHttpORDSTransport:
             body=body,
             timeout_s=self._timeout_s,
         )
-        return (int(resp.status), {k: v for k, v in resp.headers}, bytes(resp.content))
+        return (int(resp.status), dict(resp.headers), bytes(resp.content))
 
     def close(self) -> None:
         """Close the internally created ``AsyncHttpClient`` if owned."""

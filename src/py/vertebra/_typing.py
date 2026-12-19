@@ -416,8 +416,8 @@ def __getattr__(name: str) -> Any:
         resolved_np: Any = Any
         if NUMPY_INSTALLED:
             with contextlib.suppress(ImportError):
-                from numpy import ndarray as _RealNumpyArray
+                from numpy import ndarray as real_numpy_array
 
-                resolved_np = _RealNumpyArray
+                resolved_np = real_numpy_array
         module_globals["NumpyArray"] = resolved_np
         return resolved_np

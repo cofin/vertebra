@@ -298,7 +298,7 @@ def test_worker_keeps_the_root_document_when_a_mounted_app_shadows_it(published:
     "build_root",
     [
         pytest.param(Vertebra, id="vertebra-root"),
-        pytest.param(lambda: Starlette(), id="starlette-root"),
+        pytest.param(Starlette, id="starlette-root"),
     ],
 )
 def test_worker_does_not_activate_unmounted_apps_globally(

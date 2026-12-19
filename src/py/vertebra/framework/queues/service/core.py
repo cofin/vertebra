@@ -1,6 +1,5 @@
 """Coordinate task registration, queue operations and worker lifetimes."""
 
-import asyncio
 import logging
 import threading
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -29,6 +28,8 @@ from vertebra.framework.queues.service import enqueue, execution, queries
 from vertebra.utils.module_loader import import_string
 
 if TYPE_CHECKING:
+    import asyncio
+
     from vertebra.framework.di import DIRegistry
     from vertebra.framework.queues.base import QueueBackend
     from vertebra.framework.queues.scheduler import CronScheduler

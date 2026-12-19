@@ -176,8 +176,8 @@ class ACPConnection:
         )
         self._write_lock = asyncio.Lock()
         self._next_id = 0
-        self._pending_outbound: dict[tuple[type[str] | type[int], str | int], _PendingOutbound] = {}
-        self._active_inbound: dict[tuple[type[str] | type[int], str | int], CancelScope] = {}
+        self._pending_outbound: dict[tuple[type[str | int], str | int], _PendingOutbound] = {}
+        self._active_inbound: dict[tuple[type[str | int], str | int], CancelScope] = {}
         self._notif_send: MemorySendStream[_NotificationItem] | None = None
         self._pending_barriers: set[asyncio.Event] = set()
         self._closed_inbound = False
@@ -213,7 +213,7 @@ class ACPConnection:
 
         self._next_id += 1
         req_id = self._next_id
-        key: tuple[type[str] | type[int], str | int] = (int, req_id)
+        key: tuple[type[str | int], str | int] = (int, req_id)
         waiter = _PendingOutbound(scope_key=scope_key)
         self._pending_outbound[key] = waiter
         effective_timeout = self._default_request_timeout_s if timeout_s is None else timeout_s

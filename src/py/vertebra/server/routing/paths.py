@@ -244,7 +244,8 @@ class RouterTable:
                     self._next_id = resolved_id + 1
                 self._index_entry(resolved_id, entry)
         elif routes is not None:
-            for entry in routes:
+            for raw_entry in routes:
+                entry = raw_entry
                 raw_id = getattr(entry, "handler_id", 0)
                 resolved_id = int(raw_id) if isinstance(raw_id, int) and raw_id > 0 and raw_id not in self.routes else 0
                 if resolved_id == 0:

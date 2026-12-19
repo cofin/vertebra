@@ -1,4 +1,4 @@
-"""Portable shared-memory helpers for unit tests.
+r"""Portable shared-memory helpers for unit tests.
 
 Linux exposes POSIX shared memory under ``/dev/shm``, macOS keeps it in a kernel namespace
 with a 31-byte name limit (``PSHMNAMLEN``), and Windows exposes named section objects under

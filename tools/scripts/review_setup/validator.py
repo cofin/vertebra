@@ -3,9 +3,9 @@
 import ast
 import os
 import re
-from collections.abc import Callable
 from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from tools.scripts.review_setup._agent_checks import (
     check_agents,
@@ -25,6 +25,9 @@ from tools.scripts.review_setup.manifest import (
     ValidationPolicy,
 )
 from tools.scripts.review_setup.markdown import MarkdownDocument
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _REPO_LINE_SUFFIX = re.compile(r":\d+(?:-\d+)?$")

@@ -18,7 +18,7 @@ if TYPE_CHECKING:
         bridges,
         classifiers,
         environments,
-        eval,
+        eval,  # noqa: A004
         gcp,
         hooks,
         live,

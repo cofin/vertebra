@@ -49,7 +49,7 @@ def extract_openapi_schema(
 
     paths: dict[str, dict[str, Any]] = {}
     for entry in compiler.entries:
-        if entry.name in {"vertebra_openapi_json"} or (entry.name and entry.name.startswith("vertebra_docs_")):
+        if entry.name == "vertebra_openapi_json" or (entry.name and entry.name.startswith("vertebra_docs_")):
             continue
         openapi_path = entry.matchit_path.replace("{*", "{")
         op_prefix = entry.name or getattr(entry.callback, "__name__", "view")

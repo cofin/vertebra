@@ -1715,10 +1715,12 @@ async def test_shm_l1_pending_queue_bounded_collapses_to_full_clear(mode: str) -
             assert await _call(store_a, "get", "warm") == b"v1"
 
             def _pump_batch(start: int, count: int) -> None:
-                list(map(lambda i: store_a._shm.set(f"ns-cap:k{i}", b"x"), range(start, start + count)))
+                for i in range(start, start + count):
+                    store_a._shm.set(f"ns-cap:k{i}", b"x")
                 store_a._sync_shm_invalidations()
 
-            list(map(lambda batch: _pump_batch(batch * 40, 40), range(105)))
+            for batch in range(105):
+                _pump_batch(batch * 40, 40)
 
             assert len(store_b._pending_shm_invalidations) == 1
             assert store_b._pending_shm_invalidations[0] == b""
@@ -1771,9 +1773,9 @@ async def test_shm_l1_empty_prefix_delete_and_ring_overflow_evict_sibling_l1(mod
             await _call(store_a, "set", "keep", b"stale")
             assert await _call(store_b, "get", "keep") == b"stale"
             store_b._pending_shm_invalidations.clear()
-            list(map(lambda i: store_a._shm.set(f"ns-ovf:flood:{i}", b"1"), range(80)))
+            [store_a._shm.set(f"ns-ovf:flood:{i}", b"1") for i in range(80)]
             assert store_a._shm.delete(b"ns-ovf:keep") is True
-            list(map(lambda i: store_a._shm.set(f"ns-ovf:flood2:{i}", b"1"), range(80)))
+            [store_a._shm.set(f"ns-ovf:flood2:{i}", b"1") for i in range(80)]
             assert await _call(store_b, "get", "keep") is None
         finally:
             if mode == "sync":

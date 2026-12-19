@@ -977,7 +977,7 @@ async def test_starlette_msgspec_response_static_mount_guards_and_cache_lru(
 
     head_res = await fp.dispatch(AsgiScope.from_parts(method="HEAD", path="/head"), empty_recv, cap_send)
     assert head_res is not None and head_res[2] == b""
-    assert dict((k.lower(), v) for k, v in head_res[1])[b"content-length"] == b"6"
+    assert {k.lower(): v for k, v in head_res[1]}[b"content-length"] == b"6"
 
     with pytest.raises(HTTPException):
         await fp.dispatch(AsgiScope.from_parts(method="GET", path="/err"), empty_recv, cap_send)
@@ -1024,7 +1024,7 @@ async def test_starlette_msgspec_response_static_mount_guards_and_cache_lru(
         path="/big",
         status=200,
     )
-    assert dict((k.lower(), v) for k, v in merged_hdrs)[b"vary"] == b"Origin, Accept-Encoding"
+    assert {k.lower(): v for k, v in merged_hdrs}[b"vary"] == b"Origin, Accept-Encoding"
 
     lru = CacheStore(max_entries=2)
     await lru.set("a", b"1")
@@ -1160,7 +1160,7 @@ async def test_starlette_plugin_reinit_app_compiles_new_routes_without_duplicate
 
 
 @pytest.mark.parametrize(
-    ("middleware_kind",),
+    "middleware_kind",
     [
         pytest.param("cors", id="added-offloaded-cors-middleware"),
         pytest.param("custom", id="added-custom-middleware"),

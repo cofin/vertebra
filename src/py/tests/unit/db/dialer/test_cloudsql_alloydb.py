@@ -339,7 +339,7 @@ def test_cloud_dialers_default_tls_cert_required_and_native_ephemeral_keypair(
     assert ctx.verify_mode == ssl.CERT_REQUIRED
 
     cert_pem_1, priv_pem_1 = dialer.generate_ephemeral_keypair()
-    cert_pem_2, priv_pem_2 = dialer.generate_ephemeral_keypair()
+    _cert_pem_2, priv_pem_2 = dialer.generate_ephemeral_keypair()
     assert "BEGIN CERTIFICATE" in cert_pem_1
     assert "BEGIN PRIVATE KEY" in priv_pem_1
     assert priv_pem_1 != priv_pem_2

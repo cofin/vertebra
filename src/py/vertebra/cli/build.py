@@ -92,7 +92,7 @@ _SCOPE_TARGETS: frozenset[str] = frozenset({"frontend", "static", "tauri", "back
 @click.option(
     "--project-dir",
     type=click.Path(exists=True, file_okay=False, path_type=Path),
-    default=Path("."),
+    default=Path(),
     help="Project directory containing pyproject.toml and any frontend workspace",
 )
 @click.option(

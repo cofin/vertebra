@@ -480,25 +480,7 @@ async def test_subprocess_acp_client_handles_large_frames_and_heavy_stderr(
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[4]))
     agent_script = tmp_path / "large_stderr_agent.py"
     agent_script.write_text(
-        "\n".join(
-            [
-                "import sys",
-                "from vertebra.agent.acp import ACPConfig, ACPService, run_acp_stdio_server",
-                "from vertebra.agent.agents import Agent",
-                "from vertebra.agent.runtime import AgentRuntime, ModelDelta",
-                "from vertebra.utils.concurrency import run_async",
-                "class LargeProvider:",
-                "    async def stream_chat(self, *args, **kwargs):",
-                "        sys.stderr.write('E' * 262_144 + '\\n')",
-                "        sys.stderr.flush()",
-                "        yield ModelDelta(event_type='delta', text='A' * 131_072)",
-                "svc = ACPService(",
-                "    AgentRuntime(agent=Agent(name='big'), model_provider=LargeProvider()),",
-                "    config=ACPConfig(agent_name='big'),",
-                ")",
-                "run_async(run_acp_stdio_server(svc))",
-            ]
-        ),
+        "import sys\nfrom vertebra.agent.acp import ACPConfig, ACPService, run_acp_stdio_server\nfrom vertebra.agent.agents import Agent\nfrom vertebra.agent.runtime import AgentRuntime, ModelDelta\nfrom vertebra.utils.concurrency import run_async\nclass LargeProvider:\n    async def stream_chat(self, *args, **kwargs):\n        sys.stderr.write('E' * 262_144 + '\\n')\n        sys.stderr.flush()\n        yield ModelDelta(event_type='delta', text='A' * 131_072)\nsvc = ACPService(\n    AgentRuntime(agent=Agent(name='big'), model_provider=LargeProvider()),\n    config=ACPConfig(agent_name='big'),\n)\nrun_async(run_acp_stdio_server(svc))",
         encoding="utf-8",
     )
 

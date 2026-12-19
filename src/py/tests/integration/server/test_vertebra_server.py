@@ -188,9 +188,7 @@ app.mount("/sub", sub)
 
 @pytest.mark.parametrize("topology", ["embedded", "shm"])
 def test_vertebra_server_runs_app_lifecycle_and_middleware(tmp_path: Path, topology: str) -> None:
-    """``vtb run`` starts the app and its nested mounts before serving, applies middleware and exception handlers,
-    and runs shutdown hooks when the process group gets SIGTERM.
-    """
+    """``vtb run`` starts apps, applies middleware/handlers, and drains on SIGTERM."""
     markers = tmp_path / "markers"
     markers.mkdir()
     with serve_vtb_run(

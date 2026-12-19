@@ -428,8 +428,7 @@ class FilesystemSkillSource:
         if file.content_bytes is not None:
             return file.content_bytes
         if file.real_path is not None:
-            path = Path(file.real_path).absolute()
-            return await run_sync(_read_local_file, path, file.size_bytes)
+            return await run_sync(_read_local_file, file.real_path, file.size_bytes)
         raise FileNotFoundError(f"No storage found for file '{file.path}'")
 
     def _load_directory(self, skill_dir: Path, root: Path) -> Skill | None:
@@ -801,8 +800,7 @@ class SkillCatalog:
         if descriptor.content_bytes is not None:
             content = descriptor.content_bytes
         elif descriptor.real_path is not None:
-            path = Path(descriptor.real_path).absolute()
-            content = await run_sync(_read_local_file, path, descriptor.size_bytes)
+            content = await run_sync(_read_local_file, descriptor.real_path, descriptor.size_bytes)
         else:
             raise FileNotFoundError(f"No storage found for file '{descriptor.path}'")
         return self._verify_and_record(uri, descriptor, content)
@@ -822,8 +820,7 @@ class SkillCatalog:
         elif source is not None:
             content = await source.read_file(context, skill, descriptor)
         elif descriptor.real_path is not None:
-            path = Path(descriptor.real_path).absolute()
-            content = await run_sync(_read_local_file, path, descriptor.size_bytes)
+            content = await run_sync(_read_local_file, descriptor.real_path, descriptor.size_bytes)
         else:
             raise FileNotFoundError(f"No storage found for file '{descriptor.path}'")
         return self._verify_and_record(uri, descriptor, content)
@@ -1203,8 +1200,9 @@ def _is_json_value(value: Any, budget: list[int], depth: int = 0) -> bool:
     return False
 
 
-def _read_local_file(path: Path, limit: int) -> bytes:
+def _read_local_file(raw_path: Path | str, limit: int) -> bytes:
     """Open a regular file below its lexical path without following symlinks."""
+    path = raw_path if isinstance(raw_path, Path) and raw_path.is_absolute() else Path(raw_path).absolute()
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
         if path.is_symlink() or not stat.S_ISREG(os.lstat(path).st_mode):

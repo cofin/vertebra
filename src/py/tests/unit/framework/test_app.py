@@ -1662,7 +1662,7 @@ def test_app_route_reverse_typed_converters_encoding_and_trailing_slash() -> Non
         Route(
             method="GET",
             path="/trailing/{item_id:int}/",
-            handler=lambda item_id: str(item_id),
+            handler=str,
             preserve_trailing_slash=True,
             name="trailing.item",
         )

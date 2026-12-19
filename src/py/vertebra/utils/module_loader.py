@@ -240,12 +240,12 @@ def ensure_module(
 
 def ensure_pyarrow() -> Any:
     """Ensure ``pyarrow`` is installed and return the imported module."""
-    return ensure_module("pyarrow", package="pyarrow", install_package="pyarrow", extra="arrow")
+    return ensure_module("pyarrow", package="pyarrow", install_package="pyarrow")
 
 
 def ensure_numpy() -> Any:
     """Ensure ``numpy`` is installed and return the imported module."""
-    return ensure_module("numpy", package="numpy", extra="numpy")
+    return ensure_module("numpy", package="numpy")
 
 
 def ensure_pandas() -> Any:

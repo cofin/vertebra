@@ -513,7 +513,7 @@ async def test_vendor_classifiers_reject_redirects_and_non_2xx_errors(vendor: st
 
 @pytest.mark.parametrize("vendor", ["openai", "typesafe"])
 async def test_vendor_classifiers_aclose_respects_client_ownership(vendor: str) -> None:
-    """aclose closes internally created clients and leaves caller-supplied clients open."""
+    """Aclose closes internally created clients and leaves caller-supplied clients open."""
     caller_client = AsyncHttpClient(follow_redirects=False, trust_env=False)
     borrowed: OpenAIDecisionsClassifier | TypesafeDecisionsClassifier
     owned: OpenAIDecisionsClassifier | TypesafeDecisionsClassifier

@@ -306,7 +306,6 @@ def test_sync_cache_region_protocol_and_value_framing() -> None:
     def _create_none() -> None:
         nonlocal calls
         calls += 1
-        return
 
     assert region.get_or_create("none_key", _create_none) is None
     assert region.get_or_create("none_key", _create_none) is None

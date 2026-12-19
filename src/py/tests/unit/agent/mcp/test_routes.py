@@ -63,7 +63,7 @@ from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 @pytest.mark.parametrize("surface", ["asgi", "starlette"])
 @pytest.mark.parametrize(
-    "identity_case,expected",
+    ("identity_case", "expected"),
     [
         ("user", "ana|None|None"),
         ("anonymous", "None|None|None"),

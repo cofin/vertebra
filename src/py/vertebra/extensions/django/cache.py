@@ -385,5 +385,5 @@ def _decode_value(raw: bytes, *, serializer: _SerializerKind = "msgpack") -> Any
         if serializer != "pickle":
             msg = "Refusing to deserialize pickled cache payload unless OPTIONS['SERIALIZER'] == 'pickle'"
             raise ValueError(msg)
-        return pickle.loads(raw[len(_PICKLE_PREFIX) :])
+        return pickle.loads(raw[len(_PICKLE_PREFIX) :])  # noqa: S301
     return int(raw.decode("ascii"))

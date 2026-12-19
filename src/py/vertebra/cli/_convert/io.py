@@ -85,7 +85,7 @@ def _write_text_atomic(path: Path, content: str, *, encoding: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding=encoding) as handle:
             handle.write(content)
-        os.replace(tmp_path, path)
+        tmp_path.replace(path)
     except BaseException:
         if tmp_path.exists():
             tmp_path.unlink()

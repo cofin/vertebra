@@ -230,9 +230,13 @@ class _PostgresConfigMixin(_AdapterLifecycleMixin):
         conn_overrides = overrides.get("connection_config_overrides")
         if isinstance(conn_overrides, Mapping):
             explicit_conn.update(conn_overrides)
-        for key, value in overrides.items():
-            if key not in self._ADAPTER_META_KEYS and key != "pool_config":
-                explicit_conn[key] = value
+        explicit_conn.update(
+            {
+                key: value
+                for key, value in overrides.items()
+                if key not in self._ADAPTER_META_KEYS and key != "pool_config"
+            }
+        )
         return explicit_conn
 
     def _merge_url_override_connection(self, explicit_conn: Mapping[str, Any]) -> dict[str, Any]:

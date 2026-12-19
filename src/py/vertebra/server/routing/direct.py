@@ -138,7 +138,7 @@ def wrap_asgi_fastpath(
     bypass: Any,
     fallback_app: Callable[..., Any],
     *,
-    max_body_size: int | None | EmptyType = Empty,
+    max_body_size: int | EmptyType | None = Empty,
 ) -> Callable[..., Any]:
     """Wrap an ASGI 3.0 callable with zero-closure C-API fastpath dispatch and replay fallback."""
     dispatch_fn = getattr(bypass, "dispatch_async", None) or bypass.dispatch

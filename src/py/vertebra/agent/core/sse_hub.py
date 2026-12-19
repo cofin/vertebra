@@ -128,6 +128,7 @@ class HubStreamBroker(SseStreamBroker):
         self.key_prefix = key_prefix
         self._outbox: deque[tuple[str, _LogEntry]] = deque()
         self._wake: asyncio.Event | None = None
+        self._drained: asyncio.Event | None = None
         self._writer: asyncio.Task[None] | None = None
         self._kick_handle: asyncio.Handle | None = None
         self._closed = False
@@ -354,9 +355,15 @@ class HubStreamBroker(SseStreamBroker):
             writer = self._writer
         if writer is None:
             return
-        deadline = asyncio.get_running_loop().time() + timeout
-        while self._outbox and asyncio.get_running_loop().time() < deadline and not writer.done():
-            await asyncio.sleep(0.01)
+        drained = self._drained
+        if self._outbox and drained is not None and not writer.done():
+            wait_drained = asyncio.create_task(drained.wait())
+            try:
+                await asyncio.wait({wait_drained, writer}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                wait_drained.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await wait_drained
         self.dropped += len(self._outbox)
         self._outbox.clear()
         writer.cancel()
@@ -440,6 +447,8 @@ class HubStreamBroker(SseStreamBroker):
     def _enqueue(self, topic: str, entry: "_LogEntry") -> bool:
         """Queue one log entry in call order and wake the writer on its owning loop."""
         self._outbox.append((topic, entry))
+        if self._drained is not None:
+            self._drained.clear()
         self._kick()
         return True
 
@@ -483,6 +492,9 @@ class HubStreamBroker(SseStreamBroker):
         writer = self._writer
         if writer is None or writer.done() or writer.get_loop() is not loop:
             self._wake = asyncio.Event()
+            self._drained = asyncio.Event()
+            if not self._outbox:
+                self._drained.set()
             self._writer = loop.create_task(self._write())
         _RELAY.ensure(store, self.key_prefix)
         wake = self._wake
@@ -493,9 +505,12 @@ class HubStreamBroker(SseStreamBroker):
         """Append queued entries to the shared log in order per topic, then apply them with the store sequence."""
         store = self.shared_store
         wake = self._wake
-        assert store is not None and wake is not None
+        assert store is not None
+        assert wake is not None
         while True:
             if not self._outbox:
+                if self._drained is not None:
+                    self._drained.set()
                 wake.clear()
                 await wake.wait()
                 continue

@@ -184,7 +184,7 @@ def test_dev_with_workers_preflight_rejects_app_without_queue_before_supervisor(
     monkeypatch: pytest.MonkeyPatch,
     dev_launch: dict[str, Any],
 ) -> None:
-    """vtb dev --with-workers fails with EXIT_CONFIG_ERROR before run_supervisor when no QueueService is configured."""
+    """Vtb dev --with-workers fails with EXIT_CONFIG_ERROR before run_supervisor when no QueueService is configured."""
     mod_name = "_vtb_test_dev_no_queue"
     mod = types.ModuleType(mod_name)
     mod.__dict__["app"] = Vertebra()
@@ -202,7 +202,7 @@ def test_dev_with_workers_preflight_accepts_di_registered_queue_service(
     monkeypatch: pytest.MonkeyPatch,
     dev_launch: dict[str, Any],
 ) -> None:
-    """vtb dev --with-workers proceeds to run_supervisor when QueueService is registered via DI."""
+    """Vtb dev --with-workers proceeds to run_supervisor when QueueService is registered via DI."""
     qs = QueueService(QueueConfig(backend_url="memory://"))
     mod_name = "_vtb_test_dev_di_queue"
     mod = types.ModuleType(mod_name)

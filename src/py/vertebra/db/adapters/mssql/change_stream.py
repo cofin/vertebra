@@ -459,8 +459,7 @@ class _BaseMSSQLChangeStreamSource[DriverT]:
                 raw_row_version = None
                 raw_op = None
             row_version = int(raw_row_version) if raw_row_version is not None else target_version
-            if row_version > max_row_version:
-                max_row_version = row_version
+            max_row_version = max(max_row_version, row_version)
             op_code = str(raw_op).strip().upper() if raw_op is not None else ""
             operation = _OPERATION_MAP.get(op_code, op_code or "CHANGE")
             payload: dict[str, Any] = {

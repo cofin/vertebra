@@ -58,7 +58,7 @@ async def test_mcp_core_discover_and_removed_2024_methods() -> None:
 
 @pytest.mark.parametrize(
     "removed_method",
-    ("initialize", "ping", "logging/setLevel", "resources/subscribe", "resources/unsubscribe"),
+    ["initialize", "ping", "logging/setLevel", "resources/subscribe", "resources/unsubscribe"],
 )
 async def test_mcp_core_rejects_removed_2024_methods(removed_method: str) -> None:
     """Verify server/discover 2026-07-28 mode rejects session-only methods with -32601."""

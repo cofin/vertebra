@@ -3,7 +3,7 @@ type: Task
 id: "t07"
 chapter_id: ch01-cli-and-packaging
 title: "Update packaging manifests, mirrored vertebra-server extras, and wheel verifiers"
-description: "Drop rich/rich-click/pyyaml from vertebra-server and dev/doc groups, add [yaml] extra, mirror extras onto vertebra-server, tighten stale bounds, and update wheel verifiers."
+description: "Drop rich/rich-click/pyyaml from vertebra-server and dev/doc groups, move vtb console script and click>=8.1 onto vertebra-server, mirror the 16 non-server companion extras onto vertebra-server, and update wheel verifiers."
 status: stable
 state: pending
 priority: 1
@@ -25,6 +25,8 @@ read_set:
 files:
   - "pyproject.toml"
   - "src/rs/vertebra-http/pyproject.toml"
+  - "src/py/vertebra/__init__.py"
+  - "Makefile"
   - "tools/scripts/_wheel_verify.py"
   - "tools/scripts/check_extras.py"
   - "tools/scripts/check_package_metadata.py"
@@ -46,7 +48,7 @@ Update `pyproject.toml`, `src/rs/vertebra-http/pyproject.toml`, wheel/extras ver
 
 ## Contracts & Edge Cases
 
-Drop `rich`, `rich-click`, `pyyaml` from `vertebra-server` runtime deps and `[dependency-groups].{dev,doc}` (keep `pyyaml>=6.0` in `[dependency-groups].test` for review/YAML tests); add `[yaml]` extra; remove redundant `vertebra-core[cli]`; mirror all companion/optional extras onto `vertebra-server` with matching `[[tool.bumpversion.files]]` entries; tighten stale bounds (`ruff`, `pyjwt`, `advanced-alchemy`, `pyarrow`, `cryptography`, `grpcio`, `wasmtime`).
+Drop `rich`, `rich-click`, `pyyaml` from `vertebra-server` runtime deps and `[dependency-groups].{dev,doc}` (keep `pyyaml>=6.0` in `[dependency-groups].test-core` for YAML tests); remove redundant `vertebra-core[cli]` and `[tool.pytest.ini_options].filterwarnings` entries for `rich_click`; move `[project.scripts] vtb = "vertebra.cli:cli"` and `"click>=8.1"` onto `src/rs/vertebra-http/pyproject.toml` (`vertebra-server`) and remove `[project.scripts] vtb` and `main_cli` stub from `vertebra-core`; mirror ONLY the 16 non-server companion extras onto `vertebra-server` with matching `[[tool.bumpversion.files]]` entries; update `Makefile` (`core-wheel-check` verifies `vtb` is absent in slim core venv), `tools/scripts/_wheel_verify.py` (`_CORE_ALLOWED_ENTRY_POINT_GROUPS` drops `console_scripts`, `_SERVER_REQUIRED_ENTRY_POINT_GROUPS` adds `console_scripts`, server requires `vertebra-core==<ver>` and `click`), and `src/py/tests/unit/db/test_optional_driver_wheels.py`.
 
 ## Test Matrix
 

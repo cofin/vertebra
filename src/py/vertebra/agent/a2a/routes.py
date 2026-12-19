@@ -23,7 +23,6 @@ import msgspec
 
 from vertebra._vertebra import Request
 from vertebra.agent.a2a import models, wire
-from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.models import AgentCard
 from vertebra.agent.a2a.service import HUB_WIRE, A2AService, HubWireRequest
 from vertebra.agent.core.awaitables import aclose_quietly
@@ -43,6 +42,7 @@ if TYPE_CHECKING:
     from starlette.datastructures import QueryParams
 
     from vertebra._vertebra import TopicSubscription
+    from vertebra.agent.a2a.config import A2AConfig
     from vertebra.agent.a2a.sdk import A2ABindingsConfig, A2ACall, A2AEventStream, A2ARequestHandler
     from vertebra.agent.core.identity import IdentitySource
     from vertebra.agent.core.sse_hub import StreamBody
@@ -229,7 +229,9 @@ class A2AHttpHandler:
         if (document := self.discovery_document()) is not None:
             app.publish_discovery_document(document)
         if bindings is not None and bindings.grpc_ingress and self.request_handler is not None:
-            grpc_routes = ensure_module("vertebra.agent.a2a.grpc_routes", package="a2a-sdk", extra="a2a")
+            grpc_routes = ensure_module(
+                "vertebra.agent.a2a.grpc_routes", package="a2a-sdk", install_package="a2a-sdk[signing]"
+            )
             grpc_routes.mount_a2a_grpc(
                 app, self.request_handler, identity_source=identity_source, require_auth=bindings.grpc_require_auth
             )
@@ -853,7 +855,7 @@ class A2AHttpHandler:
             if isinstance(error, errors.A2AError):
                 safe = error
             else:
-                _logger.exception("A2A stream failed")
+                _logger.error("A2A stream failed", exc_info=error)
                 safe = errors.InternalError()
             payload = (
                 sdk.responses.build_error_response(request_id, safe)
@@ -1007,14 +1009,18 @@ class A2AHttpHandler:
     def _load_http_sdk() -> "_HttpSdk":
         """Resolve the optional SDK once for official HTTP bindings."""
         return _HttpSdk(
-            adapter=ensure_module("vertebra.agent.a2a.sdk", package="a2a-sdk", extra="a2a"),
-            context=ensure_module("a2a.server.context", package="a2a-sdk", extra="a2a"),
-            proto=ensure_module("a2a.types.a2a_pb2", package="a2a-sdk", extra="a2a"),
-            errors=ensure_module("a2a.utils.errors", package="a2a-sdk", extra="a2a"),
-            responses=ensure_module("a2a.server.request_handlers.response_helpers", package="a2a-sdk", extra="a2a"),
-            rest_errors=ensure_module("a2a.utils.error_handlers", package="a2a-sdk", extra="a2a"),
-            proto_utils=ensure_module("a2a.utils.proto_utils", package="a2a-sdk", extra="a2a"),
-            json=ensure_module("google.protobuf.json_format", package="a2a-sdk", extra="a2a"),
+            adapter=ensure_module("vertebra.agent.a2a.sdk", package="a2a-sdk", install_package="a2a-sdk[signing]"),
+            context=ensure_module("a2a.server.context", package="a2a-sdk", install_package="a2a-sdk[signing]"),
+            proto=ensure_module("a2a.types.a2a_pb2", package="a2a-sdk", install_package="a2a-sdk[signing]"),
+            errors=ensure_module("a2a.utils.errors", package="a2a-sdk", install_package="a2a-sdk[signing]"),
+            responses=ensure_module(
+                "a2a.server.request_handlers.response_helpers", package="a2a-sdk", install_package="a2a-sdk[signing]"
+            ),
+            rest_errors=ensure_module(
+                "a2a.utils.error_handlers", package="a2a-sdk", install_package="a2a-sdk[signing]"
+            ),
+            proto_utils=ensure_module("a2a.utils.proto_utils", package="a2a-sdk", install_package="a2a-sdk[signing]"),
+            json=ensure_module("google.protobuf.json_format", package="a2a-sdk", install_package="a2a-sdk[signing]"),
         )
 
     @staticmethod
@@ -1091,8 +1097,8 @@ class A2AHttpHandler:
         if not if_none_match:
             return False
         normalized_current = current_etag.strip('"')
-        for token in if_none_match.split(","):
-            token = token.strip()
+        for raw_token in if_none_match.split(","):
+            token = raw_token.strip()
             if token == "*":
                 return True
             if token.removeprefix("W/").removeprefix("w/").strip('"') == normalized_current:

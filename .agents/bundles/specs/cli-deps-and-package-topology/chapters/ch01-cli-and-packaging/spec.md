@@ -60,7 +60,7 @@ Regenerate `docs/reference/cli.md` and update install guides in `t08`.
 - [ ] [t01 Build zero-dep ANSI console, aligned table helper, and banner](tasks/t01-ansi-theme.md)
 - [ ] [t02 Move logging to telemetry.logging_setup and drop RichHandler](tasks/t02-telemetry-logging.md)
 - [ ] [t03 Decouple worker/supervisor from cli and delete frozen Rich TUI](tasks/t03-supervisor-and-tui.md)
-- [ ] [t04 Convert testing fixtures to lazy pyyaml [yaml] extra](tasks/t04-lazy-yaml.md)
+- [ ] [t04 Convert testing fixtures to lazy pyyaml](tasks/t04-lazy-yaml.md)
 - [ ] [t05 Remove rich and rich-click from benchmark tools](tasks/t05-bench-tools.md)
 - [ ] [t06 Delete cli/config.py, migrate CLI table callers, vtb init, and root __getattr__ hint](tasks/t06-cli-cleanup.md)
 - [ ] [t07 Update packaging manifests, mirrored vertebra-server extras, and wheel verifiers](tasks/t07-packaging-and-deps.md)

@@ -488,7 +488,7 @@ async def test_plan_run_loads_once_and_writes_twice_per_step(owner: AgentContext
 async def test_plan_document_is_written_only_when_the_plan_changes(owner: AgentContext) -> None:
     base_plan, base_actions = linear_plan("documented", 5)
     gated_step = WorkflowPlanStep(id="s04", action="confirm_echo", depends_on=("s03",), arguments={"value": 4})
-    plan = WorkflowPlan(name="documented", steps=base_plan.steps[:-1] + (gated_step,))
+    plan = WorkflowPlan(name="documented", steps=(*base_plan.steps[:-1], gated_step))
     actions = {**base_actions, "confirm_echo": WorkflowAction(tool=Tool(lambda value: value), version="1")}
     gate = AsyncConfirmationGate()
     store = CountingStore()

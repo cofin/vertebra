@@ -1180,7 +1180,7 @@ def test_context_aware_guard_owns_a_live_request_scope(direct: bool, mode: str) 
         nonlocal called
         called = True
         if mode == "error":
-            raise NotFoundException()
+            raise NotFoundException
         return "ok"
 
     app = Vertebra(

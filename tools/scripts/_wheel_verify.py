@@ -533,8 +533,14 @@ def _install_wheel_no_deps(venv_python: Path, venv_purelib: Path, wheel_path: Pa
         )
         if proc.returncode == 0:
             return
+    dest_root = venv_purelib.resolve()
     with zipfile.ZipFile(wheel_path) as zf:
-        zf.extractall(venv_purelib)
+        for member in zf.infolist():
+            member_dest = (dest_root / member.filename).resolve()
+            if dest_root != member_dest and dest_root not in member_dest.parents:
+                msg = f"Wheel {wheel_path.name} contains unsafe member path: {member.filename!r}"
+                raise RuntimeError(msg)
+        zf.extractall(dest_root)  # noqa: S202
 
 
 def _run_isolated_python(venv_python: Path, cwd: Path, code: str) -> None:
@@ -574,8 +580,7 @@ def verify_standalone_extension_wheel(
     unexpected = [
         name
         for name in names
-        if name.startswith("vertebra/")
-        and not name.startswith(extension_prefix)
+        if (name.startswith("vertebra/") and not name.startswith(extension_prefix))
         or (forbid_python_files and name.endswith(".py"))
     ]
     if unexpected:

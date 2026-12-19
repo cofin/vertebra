@@ -163,8 +163,8 @@ def test_django_arrow_queryset_orm_bridge_and_db_backends() -> None:
         OrderRecord(id=2, sku="B-200", qty=25),
     ]
 
-    reloaded_Manager = ArrowManager()
-    loaded_rows = reloaded_Manager.from_arrow(table)
+    reloaded_manager = ArrowManager()
+    loaded_rows = reloaded_manager.from_arrow(table)
     assert loaded_rows == records
 
     single_struct = ORMBridge.to_struct(records[0], OrderRecord)

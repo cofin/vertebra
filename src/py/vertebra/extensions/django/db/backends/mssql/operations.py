@@ -269,7 +269,7 @@ class MSSQLOperations(BaseDatabaseOperations):
         return "%s"
 
     def prep_for_like_query(self, x: str) -> str:
-        """Prepare a literal value for use in a T-SQL ``LIKE ... ESCAPE '\\'`` pattern."""
+        r"""Prepare a literal value for use in a T-SQL ``LIKE ... ESCAPE '\\'`` pattern."""
         return str(x).replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_").replace("[", r"\[")
 
     def prep_for_iexact_query(self, x: str) -> str:

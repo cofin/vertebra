@@ -205,7 +205,7 @@ def schema_components(
 class _UUIDTypeCache:
     """Module-scoped cache for the optional uuid_utils.UUID class."""
 
-    uuid_utils_type: ClassVar[type[Any] | None | object] = _UNLOADED_UUID_TYPE
+    uuid_utils_type: ClassVar[type[Any] | object | None] = _UNLOADED_UUID_TYPE
 
 
 def _dump_msgspec_fields(value: Any) -> dict[str, Any]:

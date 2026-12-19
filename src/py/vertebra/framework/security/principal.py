@@ -953,8 +953,7 @@ class _AssurancePredicate(AuthorizationPredicate):
         return not (
             req.purpose is not None
             and not attr_purpose_match
-            and evidence.purpose != req.purpose
-            and evidence.acr != req.purpose
+            and req.purpose not in (evidence.purpose, evidence.acr)
             and f"purpose:{req.purpose}" not in evidence.methods
         )
 

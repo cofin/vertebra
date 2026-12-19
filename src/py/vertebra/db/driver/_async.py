@@ -108,7 +108,7 @@ class AsyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT
         try:
             await cur.execute(sql, parameters or ())
             rowcount = cur.rowcount
-            return (rowcount if rowcount > 0 else 0), cur.lastrowid
+            return (max(0, rowcount)), cur.lastrowid
         finally:
             await cur.close()
 

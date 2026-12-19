@@ -1,15 +1,13 @@
 """Framework baseline benchmark applications backed by the shared ``DataBackend``.
 
-Provides lazy-loaded factories for Django-Bolt, Spikard, Litestar, FastAPI,
-Django, and Flask exposing identical TechEmpower (``/json``, ``/db``,
-``/queries``, ``/updates``, ``/cached-queries``, ``/health``) and
-object-storage (``GET``/``PUT /object/{key}``) endpoints. Every optional
-framework dependency is resolved via ``import_optional`` inside its factory so
-importing this module never fails when comparator packages are absent.
+Provides lazy-loaded factories for Litestar, FastAPI, Django, and Flask
+exposing identical TechEmpower (``/json``, ``/db``, ``/queries``, ``/updates``,
+``/cached-queries``, ``/health``) and object-storage (``GET``/``PUT /object/{key}``)
+endpoints. Every optional framework dependency is resolved via ``import_optional``
+inside its factory so importing this module never fails when comparator packages
+are absent.
 """
 
-import inspect
-import os
 import sys
 import types
 from collections.abc import Callable
@@ -26,26 +24,19 @@ from vertebra.utils.serializers import encode_json_bytes
 
 __all__ = (
     "SUPPORTED_FRAMEWORK_BASELINES",
-    "build_django_bolt_command",
-    "create_blacksheep_app",
     "create_django_app",
-    "create_django_bolt_app",
     "create_django_wsgi_app",
     "create_fastapi_app",
     "create_flask_app",
     "create_litestar_app",
-    "create_spikard_data_app",
 )
 
 SUPPORTED_FRAMEWORK_BASELINES: Final[tuple[str, ...]] = (
-    "django_bolt",
-    "spikard",
     "litestar",
     "fastapi",
     "django",
     "django_wsgi",
     "flask",
-    "blacksheep",
 )
 
 _JSON_MEDIA_TYPE: Final[str] = "application/json"
@@ -53,7 +44,7 @@ _TEXT_MEDIA_TYPE: Final[str] = "text/plain"
 _BINARY_MEDIA_TYPE: Final[str] = "application/octet-stream"
 _DJANGO_URLCONF_NAME: Final[str] = "_vertebra_bench_django_urls"
 _DJANGO_WSGI_URLCONF_NAME: Final[str] = "_vertebra_bench_django_wsgi_urls"
-_DJANGO_BOLT_SETTINGS_KEY: Final[str] = "test-token-placeholder"
+_DJANGO_SETTINGS_KEY: Final[str] = "test-token-placeholder"
 
 type ResponseFactory = Callable[[bytes, int, str], Any]
 
@@ -126,50 +117,6 @@ class _DataEndpointBundle:
         """Persist an object synchronously and return a JSON response."""
         size = self._backend.put_object_sync(key, data)
         return self._make_response(encode_json_bytes({"key": key, "size": size}), 200, _JSON_MEDIA_TYPE)
-
-
-def build_django_bolt_command(host: str, port: int, workers: int) -> list[str]:
-    """Build the ``django-bolt`` ``runbolt`` command invocation."""
-    return [
-        sys.executable,
-        "-m",
-        "django",
-        "runbolt",
-        "--host",
-        host,
-        "--port",
-        str(port),
-        "--processes",
-        str(max(1, workers)),
-    ]
-
-
-def create_django_bolt_app(backend: DataBackend | None = None) -> Any:
-    """Create a ``django-bolt`` ``BoltAPI`` app backed by ``DataBackend``."""
-    django_bolt = _require_framework("django_bolt", "django-bolt", "bench-comparators")
-    _ensure_django_settings(installed_apps=["django_bolt"])
-    api = django_bolt.BoltAPI()
-    response_cls = getattr(django_bolt, "Response", None)
-
-    def _make_response(content: bytes, status_code: int, media_type: str) -> Any:
-        if response_cls is not None:
-            return response_cls(content, status_code=status_code, media_type=media_type)
-        return content
-
-    bundle = _DataEndpointBundle(_resolve_backend(backend), _make_response)
-    handlers = bundle.make_async_core()
-
-    async def put_object_endpoint(key: str, request: Any) -> Any:
-        raw_body: Any = getattr(request, "body", b"")
-        if callable(raw_body):
-            raw_body = raw_body()
-        if inspect.isawaitable(raw_body):
-            raw_body = await raw_body
-        data = raw_body if isinstance(raw_body, bytes) else bytes(raw_body)
-        return await bundle.put_payload_async(key, data)
-
-    _register_decorator_routes(api, handlers, put_object_endpoint)
-    return api
 
 
 def create_litestar_app(backend: DataBackend | None = None) -> Any:
@@ -321,65 +268,6 @@ def create_flask_app(backend: DataBackend | None = None) -> Any:
         "health_endpoint",
         lambda: response_cls(b"ok", status=200, mimetype=_TEXT_MEDIA_TYPE),
     )
-    return app
-
-
-def create_spikard_data_app(backend: DataBackend | None = None) -> Any:
-    """Create a Spikard application backed by ``DataBackend``."""
-    spikard_mod = _require_framework("spikard", "spikard", "bench")
-    response_cls = spikard_mod.Response
-    app = spikard_mod.App(
-        config=spikard_mod.ServerConfig(
-            host=os.environ.get("SPIKARD_HOST", "127.0.0.1"),
-            port=int(os.environ.get("SPIKARD_PORT", "8005")),
-            compression=None,
-            enable_request_id=False,
-            rate_limit=None,
-        )
-    )
-
-    def _spikard_response(content: bytes, status_code: int, media_type: str) -> Any:
-        text = content.decode("latin1") if media_type == _BINARY_MEDIA_TYPE else content.decode("utf-8")
-        return response_cls(content=text, status_code=status_code, headers={"content-type": media_type})
-
-    bundle = _DataEndpointBundle(_resolve_backend(backend), _spikard_response)
-    handlers = bundle.make_async_core()
-
-    async def put_object_endpoint(key: str, body: bytes = b"") -> Any:
-        return await bundle.put_payload_async(key, body)
-
-    _register_decorator_routes(app, handlers, put_object_endpoint)
-    return app
-
-
-def create_blacksheep_app(backend: DataBackend | None = None) -> Any:
-    """Create a BlackSheep ASGI application backed by ``DataBackend``."""
-    blacksheep_mod = _require_framework("blacksheep", "blacksheep", "bench-comparators")
-    router_cls = getattr(blacksheep_mod, "Router", None)
-    app = blacksheep_mod.Application(router=router_cls()) if router_cls is not None else blacksheep_mod.Application()
-    response_cls = blacksheep_mod.Response
-    content_cls = blacksheep_mod.Content
-    bundle = _DataEndpointBundle(
-        _resolve_backend(backend),
-        lambda content, status_code, media_type: response_cls(
-            status_code, content=content_cls(media_type.encode("ascii"), content)
-        ),
-    )
-    handlers = bundle.make_async_core()
-
-    async def put_object_endpoint(key: str, request: Any) -> Any:
-        body = await request.read() or b""
-        return await bundle.put_payload_async(key, body)
-
-    put_object_endpoint.__annotations__ = {"key": str, "request": blacksheep_mod.Request, "return": Any}
-    app.router.add_get("/json", handlers["json"])
-    app.router.add_get("/db", handlers["db"])
-    app.router.add_get("/queries", handlers["queries"])
-    app.router.add_get("/updates", handlers["updates"])
-    app.router.add_get("/cached-queries", handlers["cached"])
-    app.router.add_get("/object/{key}", handlers["get_object"])
-    app.router.add_put("/object/{key}", put_object_endpoint)
-    app.router.add_get("/health", handlers["health"])
     return app
 
 
@@ -544,7 +432,7 @@ def _ensure_django_settings(
     if not settings.configured:
         settings.configure(
             DEBUG=False,
-            SECRET_KEY=_DJANGO_BOLT_SETTINGS_KEY,
+            SECRET_KEY=_DJANGO_SETTINGS_KEY,
             ALLOWED_HOSTS=["*"],
             MIDDLEWARE=[],
             INSTALLED_APPS=installed_apps or [],
@@ -563,7 +451,6 @@ _LAZY_APP_FACTORIES: Final[dict[str, Any]] = {
     "django_app": create_django_app,
     "django_wsgi_app": create_django_wsgi_app,
     "flask_app": create_flask_app,
-    "blacksheep_app": create_blacksheep_app,
 }
 
 

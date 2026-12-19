@@ -4,11 +4,11 @@ from collections import deque
 
 import pytest
 
-import vertebra._oracle as _oracle
 from tests.unit.db.adapters.oracle._doubles import (
     _reserve_closed_local_port,
     _StubAsyncOracleClient,
 )
+from vertebra import _oracle
 from vertebra.db.adapters.oracle import (
     AsyncOracleDriver,
 )

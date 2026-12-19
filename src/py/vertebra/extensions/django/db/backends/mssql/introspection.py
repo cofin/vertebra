@@ -28,7 +28,7 @@ else:
     _introspection_mod = ensure_module("django.db.backends.base.introspection", package="django")
     BaseDatabaseIntrospection = _introspection_mod.BaseDatabaseIntrospection
     _BaseFieldInfo = _introspection_mod.FieldInfo
-    FieldInfo = namedtuple("FieldInfo", [*_BaseFieldInfo._fields, "is_identity"])
+    FieldInfo = namedtuple("FieldInfo", [*_BaseFieldInfo._fields, "is_identity"])  # noqa: PYI024
     TableInfo = _introspection_mod.TableInfo
 
 __all__ = ("MSSQLIntrospection",)

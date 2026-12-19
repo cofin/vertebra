@@ -197,7 +197,7 @@ def test_guard_receives_request_route_and_shared_header_param() -> None:
         seen["guard_tenant"] = x_tenant
         return True
 
-    @get("/tenants", guards=(lambda request, route: record_positional(request, route), header_guard))
+    @get("/tenants", guards=(record_positional, header_guard))
     def tenants(x_tenant: FromHeader[int]) -> dict[str, int]:
         return {"tenant": x_tenant}
 

@@ -186,14 +186,15 @@ class RouteCollector:
                 result.append(route)
                 continue
             candidate = route.operation_id
+            resolved_route = route
             if candidate in used_ids:
                 suffix = 2
                 while f"{route.operation_id}_{suffix}" in used_ids:
                     suffix += 1
                 candidate = f"{route.operation_id}_{suffix}"
-                route = msgspec.structs.replace(route, operation_id=candidate)
+                resolved_route = msgspec.structs.replace(route, operation_id=candidate)
             used_ids.add(candidate)
-            result.append(route)
+            result.append(resolved_route)
         return result
 
     def _collect_vertebra(self, app: Vertebra, allocator: ChannelKeyAllocator) -> list[RouteMetadata]:

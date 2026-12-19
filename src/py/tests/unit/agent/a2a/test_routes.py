@@ -1078,7 +1078,6 @@ async def test_native_app_shutdown_closes_the_a2a_service() -> None:
 
 async def test_native_mount_registers_one_shutdown_hook(monkeypatch: pytest.MonkeyPatch) -> None:
     """Reject a second mount on one app and still close the A2A service once on shutdown."""
-
     plugin = AgentPlugin(AgentPluginConfig(mcp=None, a2a=A2AConfig()))
     service = plugin.a2a_service
     assert service is not None
@@ -1334,7 +1333,6 @@ async def test_a2a_native_mount_via_vertebra_plugins_publishes_card_and_register
     grpc_ingress: bool,
 ) -> None:
     """Mounting AgentPlugin via Vertebra(plugins=...) mounts A2A routes, discovery card, and one shutdown hook."""
-
     plugin = AgentPlugin(
         AgentPluginConfig(
             mcp=None,

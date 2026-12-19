@@ -144,7 +144,7 @@ class FastEmbedder(Embedder):
         self._threads = threads
 
         if backend_fn is None:
-            ensure_module("fastembed", extra="embeddings")
+            ensure_module("fastembed", package="fastembed")
         self._broker = broker or EmbeddingBroker(
             backend_fn=backend_fn,
             dimensions=dimensions,
@@ -197,7 +197,7 @@ class FastEmbedder(Embedder):
 
         def _infer(texts: list[str], dims: int) -> list[list[float]]:
             if not loaded:
-                fe_mod = ensure_module("fastembed", extra="embeddings")
+                fe_mod = ensure_module("fastembed", package="fastembed")
                 call_kwargs = dict(init_kwargs)
                 if quantize_setting is not None:
                     accepts_quantize = False

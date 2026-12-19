@@ -162,7 +162,7 @@ async def resolve_existing_owner_async(service: "QueueService", key: str, envelo
 
 
 def rollback_reservation_sync(service: "QueueService", key: str, task_id: str) -> None:
-    """Release a failed enqueue’s reservation only if the task still owns it."""
+    """Release a failed enqueue's reservation only if the task still owns it."""
     try:
         reset = getattr(service._backend, "reset_identity_sync", None)
         if callable(reset):
@@ -185,7 +185,7 @@ def rollback_reservation_sync(service: "QueueService", key: str, task_id: str) -
 
 
 async def rollback_reservation_async(service: "QueueService", key: str, task_id: str) -> None:
-    """Release a failed enqueue’s reservation only if the task still owns it."""
+    """Release a failed enqueue's reservation only if the task still owns it."""
     await reset_backend_identity_async(service, key, task_id)
 
 
@@ -214,7 +214,7 @@ async def release_terminal_identity(
     *,
     envelope: TaskEnvelope | None = None,
 ) -> None:
-    """Release a completed task’s reservation unless its policy keeps the key forever."""
+    """Release a completed task's reservation unless its policy keeps the key forever."""
     with service._identity_lock:
         policy = service._unique_policies.pop(task_id, None)
         if policy is not None:

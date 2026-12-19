@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 
-import vertebra._oracle as _oracle
 from tests.unit.db._doubles import settle
 from tests.unit.db.adapters.oracle._doubles import (
     _reserve_closed_local_port,
@@ -17,6 +16,7 @@ from tests.unit.db.adapters.oracle._doubles import (
     _StubSyncOracleClient,
     _StubSyncOraclePool,
 )
+from vertebra import _oracle
 from vertebra.db.adapters.oracle import (
     AsyncOracleDriver,
     AsyncOraclePool,

@@ -3,7 +3,7 @@
 import csv
 import inspect
 import io
-import os
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlparse
 
@@ -254,10 +254,11 @@ class ObjectStoreStaging:
             raise ImproperConfigurationError("memory:// staging URIs require an explicit ObjectStore instance")
         if scheme == "file":
             full_path = f"{parsed.netloc}{parsed.path}" if parsed.netloc else parsed.path
-            filename = os.path.basename(full_path.rstrip("/")) if not full_path.endswith("/") else ""
+            path_obj = Path(full_path.rstrip("/")) if full_path and not full_path.endswith("/") else None
+            filename = path_obj.name if path_obj is not None else ""
             if not full_path or not filename:
                 raise ImproperConfigurationError(f"Invalid file:// staging URI {uri!r}: missing target file path")
-            parent_dir = os.path.dirname(full_path) or "/"
+            parent_dir = str(Path(full_path).parent) or "/"
             return "file", parent_dir, filename
         if scheme in _REMOTE_SCHEMES:
             bucket = parsed.netloc.strip()

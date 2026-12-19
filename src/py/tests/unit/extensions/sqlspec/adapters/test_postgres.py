@@ -655,7 +655,7 @@ def test_postgres_session_reset_statement_rejects_invalid_values(
     invalid_statement: Any,
 ) -> None:
     """Invalid session_reset_statement values raise ImproperConfigurationError during config init and derivation."""
-    config_cls: type[PostgresSyncConfig] | type[PostgresAsyncConfig] = (
+    config_cls: type[PostgresSyncConfig | PostgresAsyncConfig] = (
         PostgresAsyncConfig if is_async_mode else PostgresSyncConfig
     )
     with pytest.raises(ImproperConfigurationError, match="session_reset_statement"):

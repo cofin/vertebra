@@ -453,7 +453,7 @@ def test_seed_pg_native_sync_rolls_back_and_preserves_primary_error() -> None:
             events.append("begin")
 
         def execute(self, sql: str) -> None:
-            events.append(f"execute:{sql.split()[0]}")
+            events.append(f"execute:{sql.split(maxsplit=1)[0]}")
             if "INSERT" in sql:
                 msg = "seed insert failed"
                 raise ValueError(msg)

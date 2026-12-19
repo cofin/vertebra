@@ -387,7 +387,7 @@ def test_sql_incr_is_atomic_across_concurrent_threads(tmp_path: "Path") -> None:
 
 
 async def test_sql_like_escaping_prefix_deletion_and_namespace_isolation(tmp_path: "Path") -> None:
-    """``delete_prefix`` escapes ``%``, ``_``, and ``\\`` and ``clear`` isolates ``key_prefix`` namespaces."""
+    r"""``delete_prefix`` escapes ``%``, ``_``, and ``\\`` and ``clear`` isolates ``key_prefix`` namespaces."""
     assert _escape_sql_like(r"a\b%c_d") == r"a\\b\%c\_d"
 
     url = f"sqlite:///{tmp_path / 'ns.db'}"

@@ -26,7 +26,7 @@ from vertebra.utils.concurrency import TaskGroup
 
 
 @pytest.mark.parametrize(
-    "header,value",
+    ("header", "value"),
     [
         ("x-goog-authenticated-user-email", "accounts.google.com:ana@example.com"),
         ("x-vertebra-mtls-subject", "CN=svc"),
@@ -40,7 +40,7 @@ def test_agent_context_ignores_untrusted_identity_headers(header: str, value: st
 
 
 @pytest.mark.parametrize(
-    "peer,expected", [("10.0.0.5", "CN=svc"), ("203.0.113.9", None), (None, None), ("bad", None), ("::1", None)]
+    ("peer", "expected"), [("10.0.0.5", "CN=svc"), ("203.0.113.9", None), (None, None), ("bad", None), ("::1", None)]
 )
 def test_agent_context_identity_sources(peer: str | None, expected: str | None) -> None:
     """Only a peer inside the configured proxy network may assert a certificate."""

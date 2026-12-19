@@ -14,7 +14,6 @@ import msgspec
 from vertebra._vertebra import Request
 from vertebra.framework.app import discovery, offload, routing
 from vertebra.framework.app import plugins as app_plugins
-from vertebra.framework.app.offload import _RouteLayers
 from vertebra.framework.config import AppConfig, CrossOriginIsolationMode, CrossOriginIsolationPolicy
 from vertebra.framework.di import (
     DEFAULT_SCOPES,
@@ -58,6 +57,7 @@ from vertebra.typing import LifecycleHook
 from vertebra.utils.module_loader import import_module
 
 if TYPE_CHECKING:
+    from vertebra.framework.app.offload import _RouteLayers
     from vertebra.framework.middleware.config import (
         AllowedHostsConfig,
         CompressionConfig,

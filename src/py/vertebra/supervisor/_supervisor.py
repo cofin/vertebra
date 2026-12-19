@@ -140,7 +140,8 @@ class EmbeddedPythonRuntime(msgspec.Struct, frozen=True, gc=False):
         elif is_explicit_shared:
             is_shared = True
         else:
-            assert library_dir is not None and library_name is not None
+            assert library_dir is not None
+            assert library_name is not None
             is_shared = (Path(library_dir) / library_name).exists()
         return cls(
             python_home=python_home,

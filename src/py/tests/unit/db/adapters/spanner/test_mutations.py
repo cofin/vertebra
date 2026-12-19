@@ -127,7 +127,7 @@ def test_spanner_mutation_gc_collects_cyclic_payloads() -> None:
     """Verify Mutation and MutationGroup enable cyclic GC for nested container payloads."""
 
     class _CycleSentinel:
-        __slots__ = ("container", "__weakref__")
+        __slots__ = ("__weakref__", "container")
 
         def __init__(self, container: list[Any]) -> None:
             self.container = container

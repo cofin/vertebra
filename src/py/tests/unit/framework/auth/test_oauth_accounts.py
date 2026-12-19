@@ -212,7 +212,7 @@ async def test_endpoints_revocation_validation_and_oidc_discovery_extraction() -
         MemoryOAuthTransactionStore(),
         issue,
         client=stub,
-        clock=lambda: _NOW.timestamp(),
+        clock=_NOW.timestamp,
     ) as client:
         assert isinstance(client, OAuthTokenClient)
         revoked = await client.revoke_token("oidc", "tok-123", token_type_hint="refresh_token")
@@ -258,7 +258,7 @@ async def test_provider_token_set_repr_redaction_and_identity_tokens() -> None:
         MemoryOAuthTransactionStore(),
         issue,
         client=stub,
-        clock=lambda: _NOW.timestamp(),
+        clock=_NOW.timestamp,
     ) as client:
         start = await client.begin("oidc", _CONTEXT, redirect_uri=_REDIRECT)
         params = {k: v[0] for k, v in parse_qs(urlsplit(start.authorization_url).query).items()}
@@ -300,7 +300,7 @@ async def test_oauth_client_refresh_token_and_invalid_grant_and_revoke() -> None
         MemoryOAuthTransactionStore(),
         issue,
         client=stub,
-        clock=lambda: _NOW.timestamp(),
+        clock=_NOW.timestamp,
     ) as client:
         rotated = await client.refresh_token("oidc", "old-refresh", scopes=("openid", "profile"))
         assert rotated.access_token == "rotated-access-token"
@@ -507,7 +507,7 @@ async def test_service_unlink_final_method_guard_and_upstream_revocation() -> No
         MemoryOAuthTransactionStore(),
         issue,
         client=stub,
-        clock=lambda: _NOW.timestamp(),
+        clock=_NOW.timestamp,
     ) as client:
         store = MemoryOAuthAccountStore()
         protector = _protector()
@@ -573,7 +573,7 @@ async def test_service_single_flight_refresh_cas_invalid_grant_and_key_rotation(
         MemoryOAuthTransactionStore(),
         issue,
         client=stub,
-        clock=lambda: _NOW.timestamp(),
+        clock=_NOW.timestamp,
     ) as client:
         key_v1 = SecretProtectorKey(key_version="v1", key=b"\x11" * 32)
         key_v2 = SecretProtectorKey(key_version="v2", key=b"\x22" * 32)
@@ -657,7 +657,7 @@ async def test_service_revoke_success_and_retry_staging_plus_lazy_rotation() -> 
         MemoryOAuthTransactionStore(),
         issue,
         client=stub,
-        clock=lambda: _NOW.timestamp(),
+        clock=_NOW.timestamp,
     ) as client:
         key_v1 = SecretProtectorKey(key_version="v1", key=b"\x11" * 32)
         key_v2 = SecretProtectorKey(key_version="v2", key=b"\x22" * 32)
@@ -744,7 +744,7 @@ async def test_service_provision_unknown_false_and_cas_refresh_race_and_basic_au
         MemoryOAuthTransactionStore(),
         issue,
         client=stub,
-        clock=lambda: _NOW.timestamp(),
+        clock=_NOW.timestamp,
     ) as client:
         store = MemoryOAuthAccountStore(login_method_counts={"acct-1": 1})
         protector = _protector()
@@ -813,7 +813,7 @@ async def test_service_unlink_stages_retry_when_stored_tokens_cannot_be_decrypte
         MemoryOAuthTransactionStore(),
         issue,
         client=stub,
-        clock=lambda: _NOW.timestamp(),
+        clock=_NOW.timestamp,
     ) as client:
         key_v1 = SecretProtectorKey(key_version="v1", key=b"\x11" * 32)
         key_v2 = SecretProtectorKey(key_version="v2", key=b"\x22" * 32)

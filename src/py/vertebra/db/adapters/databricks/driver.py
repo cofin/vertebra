@@ -1349,7 +1349,7 @@ def _coerce_databricks_arrow_source(
         return rows, cols, table if columns is None else None
     if not isinstance(data, ArrowCursor) and not hasattr(data, "to_pylist") and not hasattr(data, "to_dicts"):
         if hasattr(data, "__arrow_c_stream__") or type(data).__name__ == "PyCapsule":
-            pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
+            pa = ensure_module("pyarrow", package="pyarrow")
             stream_source = ArrowStreamView(data) if type(data).__name__ == "PyCapsule" else data
             table = pa.RecordBatchReader.from_stream(stream_source).read_all()
             rows, cols = _table_to_rows_and_cols(table, columns)
@@ -1360,7 +1360,7 @@ def _coerce_databricks_arrow_source(
             and type(data[0]).__name__ == "PyCapsule"
             and type(data[1]).__name__ == "PyCapsule"
         ):
-            pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
+            pa = ensure_module("pyarrow", package="pyarrow")
             array_source = ArrowArrayView(data) if isinstance(data, tuple) else data
             table = pa.table(array_source)
             rows, cols = _table_to_rows_and_cols(table, columns)

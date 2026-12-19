@@ -25,7 +25,7 @@ __all__ = (
 
 type CacheExpiration = bool | int | Literal["forever"] | Callable[..., int | None]
 
-CACHE_FOREVER: Final[Literal["forever"]] = "forever"
+CACHE_FOREVER: Final = "forever"
 
 
 def _length_prefix(segment: str) -> str:

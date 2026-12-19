@@ -62,7 +62,6 @@ class _DeterministicDataFrame:
     def explain(self, verbose: bool = False, analyze: bool = False) -> None:
         """Mirror ``datafusion.DataFrame.explain`` returning None."""
         _ = (verbose, analyze)
-        return
 
 
 class _DeterministicSessionContext:

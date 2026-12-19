@@ -263,7 +263,7 @@ async def test_chat_stream_failure_never_dispatches_a_buffered_tool(failure: str
 
 
 @pytest.mark.parametrize(
-    "profile,endpoint",
+    ("profile", "endpoint"),
     [
         ("groq", "https://api.groq.com/openai/v1/chat/completions"),
         ("deepseek", "https://api.deepseek.com/chat/completions"),
@@ -302,7 +302,7 @@ async def test_compatible_profiles_use_provider_endpoint(profile: ChatProfile, e
 
 
 @pytest.mark.parametrize(
-    "profile,reasoning_deltas,history_field,replayed",
+    ("profile", "reasoning_deltas", "history_field", "replayed"),
     [
         ("deepseek", [{"reasoning_content": "th"}, {"reasoning_content": "ink"}], "reasoning_content", "think"),
         (

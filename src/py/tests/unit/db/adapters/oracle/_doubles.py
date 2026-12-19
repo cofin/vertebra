@@ -11,7 +11,7 @@ from typing import Any, Final
 
 import msgspec
 
-import vertebra._oracle as _oracle
+from vertebra import _oracle
 from vertebra.db.adapters.oracle.config import OracleDriverFeatures
 from vertebra.db.adapters.oracle.core import OracleCore
 from vertebra.db.arrow import ArrowCursor

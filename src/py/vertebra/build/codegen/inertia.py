@@ -208,20 +208,7 @@ def render_page_props_ts(
 
 def render_inertia_dts() -> str:
     """Render the ``@inertiajs/core`` module augmentation binding ``SharedProps`` and ``FlashMessages``."""
-    return "\n".join(
-        [
-            "// Auto-generated Inertia.js module augmentation",
-            'import type { FlashMessages, SharedProps } from "./page-props";',
-            "",
-            'declare module "@inertiajs/core" {',
-            "  interface InertiaConfig {",
-            "    sharedPageProps: SharedProps;",
-            "    flashDataType: FlashMessages;",
-            "  }",
-            "}",
-            "",
-        ]
-    )
+    return '// Auto-generated Inertia.js module augmentation\nimport type { FlashMessages, SharedProps } from "./page-props";\n\ndeclare module "@inertiajs/core" {\n  interface InertiaConfig {\n    sharedPageProps: SharedProps;\n    flashDataType: FlashMessages;\n  }\n}\n'
 
 
 def _discover_app_inertia_candidates(app: Any) -> list[tuple[str, str, Any, str | None, Any]]:

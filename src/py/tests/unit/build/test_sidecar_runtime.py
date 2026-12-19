@@ -308,8 +308,10 @@ def test_sidecar_stages_unchecked_hash_bytecode(tmp_path: Path, native_runtime: 
                 "-S",
                 "-B",
                 "-c",
-                f"import sys; sys.path.insert(0, {str(staged / 'site-packages')!r}); import fixture; "
-                "print(fixture.VALUE, fixture.__cached__)",
+                (
+                    f"import sys; sys.path.insert(0, {str(staged / 'site-packages')!r}); import fixture; "
+                    "print(fixture.VALUE, fixture.__cached__)"
+                ),
             ],
             env={**os.environ, "PATH": ""},
             check=True,
@@ -323,7 +325,10 @@ def test_sidecar_stages_unchecked_hash_bytecode(tmp_path: Path, native_runtime: 
 
     before = _staged_paths(staged)
     launched = subprocess.run(
-        [python, "-I", "-S", str(staged / "__main__.py")], env={**os.environ, "PATH": ""}, capture_output=True
+        [python, "-I", "-S", str(staged / "__main__.py")],
+        check=False,
+        env={**os.environ, "PATH": ""},
+        capture_output=True,
     )
     assert launched.returncode == 17, launched.stderr.decode()
     assert _staged_paths(staged) == before

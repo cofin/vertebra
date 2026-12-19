@@ -440,32 +440,20 @@ class PasskeyService:
 
     def __init__(self, config: PasskeyConfig, store: PasskeyStore, *, clock: Callable[[], float] = time.time) -> None:
         """Use the optional WebAuthn verifier and the caller's persistence backend."""
-        self._webauthn = ensure_module("webauthn", extra="passkeys", install_package="webauthn")
-        self._webauthn_types = ensure_module("webauthn.helpers.structs", extra="passkeys", install_package="webauthn")
+        self._webauthn = ensure_module("webauthn", install_package="webauthn")
+        self._webauthn_types = ensure_module("webauthn.helpers.structs", install_package="webauthn")
         self._invalid_proof: type[Exception] = ensure_module(
-            "webauthn.helpers.exceptions", extra="passkeys", install_package="webauthn"
+            "webauthn.helpers.exceptions", install_package="webauthn"
         ).WebAuthnException
-        self._cbor2 = ensure_module("cbor2", extra="passkeys", install_package="webauthn")
-        self._x509 = ensure_module("cryptography.x509", extra="passkeys", install_package="webauthn")
-        self._crypto_exceptions = ensure_module("cryptography.exceptions", extra="passkeys", install_package="webauthn")
-        self._hashes = ensure_module(
-            "cryptography.hazmat.primitives.hashes", extra="passkeys", install_package="webauthn"
-        )
-        self._serialization = ensure_module(
-            "cryptography.hazmat.primitives.serialization", extra="passkeys", install_package="webauthn"
-        )
-        self._ec = ensure_module(
-            "cryptography.hazmat.primitives.asymmetric.ec", extra="passkeys", install_package="webauthn"
-        )
-        self._ed25519 = ensure_module(
-            "cryptography.hazmat.primitives.asymmetric.ed25519", extra="passkeys", install_package="webauthn"
-        )
-        self._rsa = ensure_module(
-            "cryptography.hazmat.primitives.asymmetric.rsa", extra="passkeys", install_package="webauthn"
-        )
-        self._padding = ensure_module(
-            "cryptography.hazmat.primitives.asymmetric.padding", extra="passkeys", install_package="webauthn"
-        )
+        self._cbor2 = ensure_module("cbor2", install_package="webauthn")
+        self._x509 = ensure_module("cryptography.x509", install_package="webauthn")
+        self._crypto_exceptions = ensure_module("cryptography.exceptions", install_package="webauthn")
+        self._hashes = ensure_module("cryptography.hazmat.primitives.hashes", install_package="webauthn")
+        self._serialization = ensure_module("cryptography.hazmat.primitives.serialization", install_package="webauthn")
+        self._ec = ensure_module("cryptography.hazmat.primitives.asymmetric.ec", install_package="webauthn")
+        self._ed25519 = ensure_module("cryptography.hazmat.primitives.asymmetric.ed25519", install_package="webauthn")
+        self._rsa = ensure_module("cryptography.hazmat.primitives.asymmetric.rsa", install_package="webauthn")
+        self._padding = ensure_module("cryptography.hazmat.primitives.asymmetric.padding", install_package="webauthn")
         self._config = config
         self._store = store
         self._clock = clock

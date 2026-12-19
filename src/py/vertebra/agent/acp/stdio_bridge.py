@@ -24,7 +24,7 @@ __all__ = (
 
 logger = logging.getLogger(__name__)
 
-type _RequestIdKey = tuple[type[str] | type[int], str | int]
+type _RequestIdKey = tuple[type[str | int], str | int]
 
 
 def run_acp_stdio_bridge(

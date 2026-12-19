@@ -243,8 +243,7 @@ async def test_high_concurrency_async_storage_and_token_refresh_no_gil_blocking(
             await asyncio.sleep(interval)
             now = loop.time()
             lag = max(0.0, now - expected)
-            if lag > max_loop_lag_s:
-                max_loop_lag_s = lag
+            max_loop_lag_s = max(max_loop_lag_s, lag)
             expected = now + interval
 
     hb_task = asyncio.create_task(_heartbeat())

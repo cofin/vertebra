@@ -111,8 +111,10 @@ def _esc(value: str) -> str:
 def _svg_header(width: int, height: int, title: str, p: DiagramPalette) -> list[str]:
     """Return opening SVG markup, title, shared styles, and arrow markers."""
     return [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
-        f'width="{width}" height="{height}" role="img" aria-label="{_esc(title)}">',
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
+            f'width="{width}" height="{height}" role="img" aria-label="{_esc(title)}">'
+        ),
         f"  <title>{_esc(title)}</title>",
         "  <defs>",
         _arrow_marker("arrow-muted", p.arrow),
@@ -161,8 +163,10 @@ def _group_box(
     bg = fill or p.group_bg
     k_color = kicker_color or p.muted
     lines = [
-        f'  <rect x="{x}" y="{y}" width="{w}" height="{h}" rx="12" '
-        f'fill="{bg}" stroke="{stroke}" stroke-width="1.25" stroke-dasharray="5 4"/>',
+        (
+            f'  <rect x="{x}" y="{y}" width="{w}" height="{h}" rx="12" '
+            f'fill="{bg}" stroke="{stroke}" stroke-width="1.25" stroke-dasharray="5 4"/>'
+        ),
         f'  <text x="{x + 16}" y="{y + 22}" class="sans kicker" fill="{k_color}">{_esc(kicker)}</text>',
     ]
     if note:
@@ -197,8 +201,10 @@ def _card(
     t_cls = "sans title-lg" if large else "sans title"
     s_cls = "mono sub" if subtitle_mono else "sans sub"
     lines = [
-        f'  <rect x="{x}" y="{y}" width="{w}" height="{h}" rx="9" '
-        f'fill="{fill}" stroke="{stroke}" stroke-width="1.25"/>',
+        (
+            f'  <rect x="{x}" y="{y}" width="{w}" height="{h}" rx="9" '
+            f'fill="{fill}" stroke="{stroke}" stroke-width="1.25"/>'
+        ),
     ]
     if badge is not None:
         badge_text, badge_bg, badge_fg = badge
@@ -208,8 +214,10 @@ def _card(
         lines.extend(
             [
                 f'  <rect x="{bx}" y="{by}" width="{bw}" height="18" rx="9" fill="{badge_bg}"/>',
-                f'  <text x="{bx + bw / 2:.1f}" y="{by + 12.5:.1f}" text-anchor="middle" '
-                f'class="sans kicker" fill="{badge_fg}">{_esc(badge_text)}</text>',
+                (
+                    f'  <text x="{bx + bw / 2:.1f}" y="{by + 12.5:.1f}" text-anchor="middle" '
+                    f'class="sans kicker" fill="{badge_fg}">{_esc(badge_text)}</text>'
+                ),
             ]
         )
     if subtitle:
@@ -217,10 +225,14 @@ def _card(
         sy = y + h * (0.82 if badge is not None else 0.74)
         lines.extend(
             [
-                f'  <text x="{cx:.1f}" y="{ty:.1f}" text-anchor="middle" class="{t_cls}" '
-                f'fill="{t_color}">{_esc(title)}</text>',
-                f'  <text x="{cx:.1f}" y="{sy:.1f}" text-anchor="middle" class="{s_cls}" '
-                f'fill="{p.muted}">{_esc(subtitle)}</text>',
+                (
+                    f'  <text x="{cx:.1f}" y="{ty:.1f}" text-anchor="middle" class="{t_cls}" '
+                    f'fill="{t_color}">{_esc(title)}</text>'
+                ),
+                (
+                    f'  <text x="{cx:.1f}" y="{sy:.1f}" text-anchor="middle" class="{s_cls}" '
+                    f'fill="{p.muted}">{_esc(subtitle)}</text>'
+                ),
             ]
         )
     else:
@@ -262,10 +274,14 @@ def _pill(
     fill = bg or p.pill_bg
     fg = color or p.muted
     return [
-        f'  <rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h}" rx="10" '
-        f'fill="{fill}" stroke="{p.pill_border}" stroke-width="1"/>',
-        f'  <text x="{cx:.1f}" y="{cy + 3.8:.1f}" text-anchor="middle" '
-        f'class="sans label" fill="{fg}">{_esc(text)}</text>',
+        (
+            f'  <rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h}" rx="10" '
+            f'fill="{fill}" stroke="{p.pill_border}" stroke-width="1"/>'
+        ),
+        (
+            f'  <text x="{cx:.1f}" y="{cy + 3.8:.1f}" text-anchor="middle" '
+            f'class="sans label" fill="{fg}">{_esc(text)}</text>'
+        ),
     ]
 
 

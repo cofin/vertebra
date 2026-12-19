@@ -787,7 +787,7 @@ class Tool:
         if raw_exposure is not None:
             exposure_set: set[ToolExposure] = set()
             for item in raw_exposure:
-                if item == "mcp" or item == "webmcp" or item == "a2a":
+                if item in {"mcp", "webmcp", "a2a"}:
                     exposure_set.add(item)
             if resolved_webmcp:
                 exposure_set.add("webmcp")

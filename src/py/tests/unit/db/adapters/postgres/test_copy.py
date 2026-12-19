@@ -51,7 +51,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
 
 
-@pytest.mark.parametrize("shape", ("table", "record_batch", "reader", "c_stream", "arrow_cursor"))
+@pytest.mark.parametrize("shape", ["table", "record_batch", "reader", "c_stream", "arrow_cursor"])
 def test_load_arrow_sync_all_five_shapes_zero_row_materialization(
     shape: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -86,7 +86,7 @@ def test_load_arrow_sync_all_five_shapes_zero_row_materialization(
     assert "Q:COMMIT" in state.events
 
 
-@pytest.mark.parametrize("shape", ("table", "record_batch", "reader", "c_stream", "arrow_cursor", "async_batches"))
+@pytest.mark.parametrize("shape", ["table", "record_batch", "reader", "c_stream", "arrow_cursor", "async_batches"])
 def test_load_arrow_async_all_shapes_zero_row_materialization(
     shape: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -124,7 +124,7 @@ def test_load_arrow_async_all_shapes_zero_row_materialization(
     assert "Q:COMMIT" in state.events
 
 
-@pytest.mark.parametrize("shape", ("reader", "c_stream"))
+@pytest.mark.parametrize("shape", ["reader", "c_stream"])
 def test_load_arrow_second_batch_streaming_barrier_and_reader_close(shape: str) -> None:
     """Verify batch 1 arrives on TCP wire before batch 2 is pulled and readers close on completion."""
     schema, batches = _three_arrow_batches()
@@ -186,7 +186,7 @@ def test_load_arrow_second_batch_streaming_barrier_and_reader_close(shape: str) 
     assert PostgreSQLCore.decode_pgcopy_rows(async_state.completed_copies[0][1]) == _expected_six_binary_tuples()
 
 
-@pytest.mark.parametrize("is_async", (False, True))
+@pytest.mark.parametrize("is_async", [False, True])
 def test_load_arrow_empty_schema_columns_schema_name_and_ambient_transaction(is_async: bool) -> None:
     """Verify 0-row Table forwards columns + schema_name on dotted table and joins ambient transactions."""
     state = _CopyPeerState(
@@ -266,7 +266,7 @@ def test_load_arrow_empty_schema_columns_schema_name_and_ambient_transaction(is_
     assert state.events.count("Q:COMMIT") == 1
 
 
-@pytest.mark.parametrize("is_async", (False, True))
+@pytest.mark.parametrize("is_async", [False, True])
 def test_load_arrow_missing_pyarrow_c_stream_succeeds_and_ipc_chunker_fails_fast(
     is_async: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -330,7 +330,7 @@ def test_load_arrow_missing_pyarrow_c_stream_succeeds_and_ipc_chunker_fails_fast
 
 @pytest.mark.parametrize(
     "shape",
-    ("table", "record_batch", "reader", "c_stream", "capsule", "async_batches"),
+    ["table", "record_batch", "reader", "c_stream", "capsule", "async_batches"],
 )
 def test_load_arrow_c_data_interface_skips_pyarrow_ipc_serialization(
     shape: str,
@@ -406,7 +406,7 @@ def test_load_arrow_c_data_interface_skips_pyarrow_ipc_serialization(
         assert PostgreSQLCore.decode_pgcopy_rows(wire_bytes) == _expected_six_binary_tuples()
 
 
-@pytest.mark.parametrize("is_async", (False, True))
+@pytest.mark.parametrize("is_async", [False, True])
 def test_native_copy_arrow_ipc_rejects_malformed_oversize_and_accepts_buffers(is_async: bool) -> None:
     """Verify malformed and 17 MiB IPC raise DataError while memoryview/bytearray/pa.Buffer succeed."""
     schema, batches = _three_arrow_batches()
@@ -505,7 +505,7 @@ def test_native_copy_arrow_ipc_rejects_malformed_oversize_and_accepts_buffers(is
     assert len(PostgreSQLCore.decode_pgcopy_rows(state.completed_copies[0][1])) == 4
 
 
-@pytest.mark.parametrize("is_async", (False, True))
+@pytest.mark.parametrize("is_async", [False, True])
 def test_load_arrow_producer_exception_aborts_and_recovers_pool(is_async: bool) -> None:
     """Verify producer exception after batch 1 sends CopyFail + ROLLBACK and recovers max_size=1 pool."""
     schema, batches = _three_arrow_batches()
@@ -703,7 +703,7 @@ def test_native_copy_to_binary_rows_early_break_and_cancel_recover_pool() -> Non
     assert len(apeer.cancels) >= 1
 
 
-@pytest.mark.parametrize("stage", ("preflight", "start_copy_in"))
+@pytest.mark.parametrize("stage", ["preflight", "start_copy_in"])
 def test_native_copy_from_arrow_async_cancel_mid_preflight_and_mid_start_recovers_pool(stage: str) -> None:
     """Verify cancelling copy_from_arrow(..., schema_name='analytics') mid-preflight or mid-start recovers pool."""
     schema, batches = _three_arrow_batches()
@@ -766,7 +766,7 @@ def test_native_copy_from_arrow_async_cancel_mid_preflight_and_mid_start_recover
         assert not any(ev.startswith("Q:COPY ") for ev in peer.events)
 
 
-@pytest.mark.parametrize("is_async", (False, True))
+@pytest.mark.parametrize("is_async", [False, True])
 def test_native_copy_from_binary_write_rows_and_unhandled_exit_abort(is_async: bool) -> None:
     """Verify SyncPostgresCopyIn/AsyncPostgresCopyIn write(rows, oids), finish(), and abort on unhandled exit."""
     copy_sql = 'COPY "public"."items" ("id", "label") FROM STDIN (FORMAT binary)'
@@ -915,7 +915,7 @@ def test_native_copy_overlapping_and_post_close_raise_interface_error() -> None:
         asyncio.run(_exercise(port))
 
 
-@pytest.mark.parametrize("op_kind", ("finish", "write_arrow_ipc"))
+@pytest.mark.parametrize("op_kind", ["finish", "write_arrow_ipc"])
 def test_native_copy_async_cancel_finish_and_write_recovers_pool(op_kind: str) -> None:
     """Verify cancelling copy_in.finish() or write_arrow_ipc() recovers a max_size=1 pool without aclose."""
     schema, batches = _three_arrow_batches()
@@ -985,7 +985,7 @@ def test_native_copy_async_cancel_finish_and_write_recovers_pool(op_kind: str) -
 
 @pytest.mark.parametrize(
     "blocked_step",
-    ("write_arrow_ipc", "write_rows", "finish_copy_done", "finish_commit"),
+    ["write_arrow_ipc", "write_rows", "finish_copy_done", "finish_commit"],
 )
 def test_async_copy_from_unresponsive_cancel_retains_pool_slot_until_close(
     blocked_step: str,
@@ -1266,14 +1266,14 @@ def test_sync_copy_from_out_of_band_cancel_unresponsive_peer_bounds_and_retires(
 
 @pytest.mark.parametrize(
     "scenario",
-    (
+    [
         "copy_in_aclose",
         "copy_in_aexit",
         "copy_out_aclose",
         "unawaited_bad_ipc_bytes",
         "unawaited_bad_ipc_type",
         "unawaited_bad_write_rows",
-    ),
+    ],
 )
 def test_async_copy_cancelled_aclose_and_unawaited_bad_write_sync_with_client_close(
     scenario: str,
@@ -1381,10 +1381,10 @@ def test_async_copy_cancelled_aclose_and_unawaited_bad_write_sync_with_client_cl
         assert ("Q:ROLLBACK" in state.events) or (state.startup_connections == 2)
 
 
-@pytest.mark.parametrize("is_async", (False, True))
+@pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize(
     "buf_kind",
-    ("bytes", "bytearray", "writable_mv", "sliced_writable_mv", "readonly_mv", "writable_pa_buffer"),
+    ["bytes", "bytearray", "writable_mv", "sliced_writable_mv", "readonly_mv", "writable_pa_buffer"],
 )
 def test_copy_from_arrow_writable_and_readonly_buffers_roundtrip(
     is_async: bool,
@@ -1503,9 +1503,9 @@ def test_copy_from_arrow_writable_buffer_size_cap_and_strided_rejection(
     assert len(state.aborted_copies) == 1
 
 
-@pytest.mark.parametrize("is_async", (False, True))
-@pytest.mark.parametrize("tz_name", ("America/New_York", "+05:30"))
-@pytest.mark.parametrize("container_kind", ("list_large", "large_list_view"))
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("tz_name", ["America/New_York", "+05:30"])
+@pytest.mark.parametrize("container_kind", ["list_large", "large_list_view"])
 def test_load_arrow_pgcopy_numeric_temporal_u32_and_large_view_arrays_roundtrip(
     is_async: bool,
     tz_name: str,

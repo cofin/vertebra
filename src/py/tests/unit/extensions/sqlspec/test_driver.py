@@ -10,7 +10,7 @@ from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict, assert_type, cast
+from typing import Any, ClassVar, Literal, TypedDict, assert_type, cast
 
 import msgspec
 import pydantic
@@ -178,9 +178,6 @@ from vertebra.typing import (
     module_available,
     reset_dependency_cache,
 )
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def test_base_drivers_inherit_template_dispatch_and_with_cursor_cache_contract() -> None:
@@ -946,14 +943,12 @@ def test_map_native_database_exception_matches_cursor_error_classes(
     expected_type: type[Exception],
 ) -> None:
     """_map_native_database_exception maps DB-API native cursor errors and QueryCancelledError to SQLSpec types."""
-
     mapped = BaseSyncDriver._map_native_database_exception(exc_factory(dbapi))
     assert isinstance(mapped, expected_type)
 
 
 def test_sqlite_select_stream_yields_expected_chunks() -> None:
     """select_stream on SQLite with chunk_size=2 over five rows yields chunks of two, two, and one."""
-
     native = SyncSQLiteDriver(SQLiteConfig(path=":memory:"))
     adapter = SQLiteSyncDriver(native)
     try:

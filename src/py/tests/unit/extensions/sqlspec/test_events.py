@@ -166,7 +166,6 @@ def test_changefeed_event_backend_rejects_invalid_notify_ceiling(backend_cls: ty
 
 def test_changefeed_event_backend_rejects_mismatched_queue_store_mode(tmp_path: Path) -> None:
     """Passing an async store to sync backend or sync store to async backend fails fast."""
-
     sync_store = SQLiteEventQueueStore(SQLiteSyncConfig(connection_config={"database": str(tmp_path / "sync.db")}))
     async_store = SQLiteEventQueueStore(SQLiteAsyncConfig(connection_config={"database": str(tmp_path / "async.db")}))
 
@@ -178,7 +177,6 @@ def test_changefeed_event_backend_rejects_mismatched_queue_store_mode(tmp_path: 
 
 async def test_changefeed_spilled_wakeup_without_queue_store_raises() -> None:
     """Receiving a spilled wakeup envelope without a configured queue store raises ImproperConfigurationError."""
-
     wakeup_frame = b'{"event_id": "spilled-1", "channel": "orders", "wakeup": true, "spilled_to_queue": true}'
     sync_backend = ChangeFeedSyncEventsBackend(
         notify_source=_LoopbackSyncNotify([("orders", wakeup_frame)]),
@@ -310,7 +308,6 @@ async def test_changefeed_schema_reconciliation_and_publish_many_order(
 
 async def test_changefeed_table_queue_publish_many_preserves_order(tmp_path: Path) -> None:
     """Table-queue-only publish_many batches through native TableEventQueue in input order."""
-
     sync_cfg = SQLiteSyncConfig(connection_config={"database": str(tmp_path / "tbl_sync.db")})
     sync_backend = ChangeFeedSyncEventsBackend(queue_store=SQLiteEventQueueStore(sync_cfg))
     try:

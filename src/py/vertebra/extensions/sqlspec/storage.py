@@ -901,7 +901,7 @@ _REGISTRY_LOCK = threading.Lock()
 class ObjectStoreRegistry(StorageRegistry):
     """SQLSpec `StorageRegistry` resolving `memory://` and cloud URIs through `ObjectStoreBackend`."""
 
-    __slots__ = ("_fallback_registry", "_sync_pipeline", "_async_pipeline")
+    __slots__ = ("_async_pipeline", "_fallback_registry", "_sync_pipeline")
 
     def __init__(self, *, fallback_registry: StorageRegistry | None = None) -> None:
         super().__init__()

@@ -310,7 +310,7 @@ def _is_tracked_source_module(module: str) -> bool:
         return True
     if module == "advanced_alchemy.extensions.litestar" or module.startswith("advanced_alchemy.extensions.litestar."):
         return True
-    root = module.split(".")[0]
+    root = module.split(".", maxsplit=1)[0]
     return root in _ECOSYSTEM_PACKAGE_MAP
 
 
@@ -325,7 +325,7 @@ def _match_module_diagnostic(module: str) -> _DiagSpec | None:
 
 
 def _classify_import_symbol(module: str, name: str) -> tuple[_ImportRule | None, _DiagSpec | None]:
-    root = module.split(".")[0]
+    root = module.split(".", maxsplit=1)[0]
     if root in _ECOSYSTEM_PACKAGE_MAP:
         if module == "litestar_vite.inertia" or module.startswith("litestar_vite.inertia."):
             return _ImportRule(module="vertebra.framework.frontend.inertia"), None
@@ -396,7 +396,7 @@ def _classify_import_symbol(module: str, name: str) -> tuple[_ImportRule | None,
             suggestion="Use `vertebra.framework.queues` (`QueuePlugin`, `QueuedBackgroundTask`) or `asyncio.create_task`.",
         )
 
-    if name == "create_static_files_router" or name == "StaticFilesConfig":
+    if name in {"create_static_files_router", "StaticFilesConfig"}:
         return None, _DiagSpec(
             code="VTB204",
             severity="warning",

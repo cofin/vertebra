@@ -547,7 +547,7 @@ async def test_non_refusal_http_400_raises_classifier_error() -> None:
 
 
 async def test_aclose_and_context_manager_respect_client_ownership() -> None:
-    """aclose closes internally created clients and leaves caller-supplied clients open."""
+    """Aclose closes internally created clients and leaves caller-supplied clients open."""
     caller_client = AsyncHttpClient(follow_redirects=False, trust_env=False)
     borrowed = GeminiDecisionsClassifier(api_key="test-token-placeholder", client=caller_client)
     async with borrowed:

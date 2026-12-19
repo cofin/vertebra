@@ -370,7 +370,8 @@ def wrap_mount_runners(
     if not middlewares and not context.before_send:
         return mount_runners
     wrapped: list[tuple[str, Any, str]] = []
-    for prefix, runner, protocol in mount_runners:
+    for prefix, raw_runner, protocol in mount_runners:
+        runner = raw_runner
         if protocol in _WRAPPED_PROTOCOLS:
             inherit_before_send = getattr(runner, "_inherit_before_send", True)
             effective_context = context if inherit_before_send else msgspec.structs.replace(context, before_send=())

@@ -288,8 +288,8 @@ def test_wasm_plugin_host_execution_and_missing_dependency(monkeypatch: pytest.M
     with pytest.raises(MissingDependencyError, match="wasmtime") as wasm_exc:
         host.register_module(WASMModuleConfig(name="guest_missing", wasm_source=wasm_add_bytes))
     assert wasm_exc.value.package == "wasmtime"
-    assert wasm_exc.value.install_package == "vertebra-core[wasmtime]"
-    assert wasm_exc.value.hint == "Install it with: uv add vertebra-core[wasmtime]"
+    assert wasm_exc.value.install_package == "wasmtime"
+    assert wasm_exc.value.hint == "Install it with: uv add wasmtime"
 
     class _FakeStore:
         def __init__(self, _engine: Any) -> None:

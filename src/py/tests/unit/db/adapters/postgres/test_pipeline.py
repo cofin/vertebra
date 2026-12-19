@@ -694,7 +694,7 @@ async def test_postgres_pipeline_exit_contract(
     pool = _POOL_CLASSES[mode](cluster, max_size=1)
     driver = _DRIVER_CLASSES[mode](PostgreSQLConfig(), pool=pool)
     try:
-        if scenario == "auto_flush" or scenario == "caller_tx_rollback":
+        if scenario == "auto_flush" or scenario == "caller_tx_rollback":  # noqa: PLR1714
             if mode == "sync":
                 run_sync_pipeline_exit(driver, scenario, _POSTGRES_PIPELINE_SQL)
             else:
