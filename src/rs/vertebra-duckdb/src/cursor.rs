@@ -25,7 +25,9 @@ use vertebra_db::wire_encode::validate_json;
 use crate::DUCKDB_COMPLETION_DRAINER_ATTR;
 use crate::errors::DuckDBClientError;
 use crate::inner::{ColumnHint, DuckDBInner, StatementOutcome};
-use crate::values::{duck_value_to_py, extract_bound_params, extract_parameter_sets};
+use crate::values::{
+    duck_value_to_py, duck_value_to_py_with_hint, extract_bound_params, extract_parameter_sets,
+};
 
 /// Reason a cursor rejects a call because of its own state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,7 +157,7 @@ pub(crate) fn cell_to_py(
     value: &DuckValue,
 ) -> PyResult<Py<PyAny>> {
     static UUID_TYPE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-    match column_hints.get(idx).copied().unwrap_or(ColumnHint::Plain) {
+    match column_hints.get(idx).unwrap_or(&ColumnHint::Plain) {
         ColumnHint::Uuid => match value {
             DuckValue::Text(text) => {
                 let uuid_cls = UUID_TYPE.import(py, "uuid", "UUID")?;
@@ -169,8 +171,7 @@ pub(crate) fn cell_to_py(
             }
             _ => duck_value_to_py(py, value, false),
         },
-        ColumnHint::TimestampTz => duck_value_to_py(py, value, true),
-        ColumnHint::Plain | ColumnHint::Json => duck_value_to_py(py, value, false),
+        hint => duck_value_to_py_with_hint(py, value, hint),
     }
 }
 

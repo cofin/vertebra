@@ -1339,3 +1339,105 @@ async def test_duckdb_point_select_hit_miss_nulls_and_params(mode: Literal["sync
                 await settle(mode, getattr(ro_client, method)("INSERT INTO ro_items VALUES (1) RETURNING id"))
     finally:
         await settle(mode, ro_client.close())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_nested_timestamps_preserve_utc_across_fetches(mode: Literal["sync", "async"]) -> None:
+    """Mixed naive TIMESTAMP and aware TIMESTAMPTZ children keep exact UTC awareness across cursor and point fetches."""
+    client_cls: Any = SyncDuckDBClient if mode == "sync" else AsyncDuckDBClient
+    client = client_cls(":memory:")
+    sql = """
+        SELECT
+            id,
+            ts_list,
+            ts_arr,
+            ts_struct,
+            ts_map
+        FROM nested_ts_cases
+        ORDER BY id
+    """
+    try:
+        await settle(
+            mode,
+            client.execute(
+                """
+                CREATE TABLE nested_ts_cases (
+                    id INTEGER,
+                    ts_list TIMESTAMPTZ[],
+                    ts_arr TIMESTAMP[2],
+                    ts_struct STRUCT(aware TIMESTAMPTZ, naive TIMESTAMP),
+                    ts_map MAP(VARCHAR, TIMESTAMPTZ)
+                )
+                """
+            ),
+        )
+        await settle(
+            mode,
+            client.execute(
+                """
+                INSERT INTO nested_ts_cases VALUES
+                (1, NULL, NULL, NULL, NULL),
+                (
+                    2,
+                    [TIMESTAMPTZ '1969-12-31 23:59:58.500000+00', NULL, TIMESTAMPTZ '2025-01-02 03:04:05.123456+00'],
+                    [TIMESTAMP '2025-01-02 03:04:05.123456', TIMESTAMP '1969-12-31 23:59:58.500000'],
+                    {'aware': TIMESTAMPTZ '2025-01-02 03:04:05.123456+00', 'naive': TIMESTAMP '2025-01-02 03:04:05.123456'},
+                    MAP {'k': TIMESTAMPTZ '2025-01-02 03:04:05.123456+00'}
+                )
+                """
+            ),
+        )
+
+        expected_aware = datetime.datetime(2025, 1, 2, 3, 4, 5, 123456, tzinfo=datetime.UTC)
+        expected_pre_epoch_aware = datetime.datetime(1969, 12, 31, 23, 59, 58, 500000, tzinfo=datetime.UTC)
+        expected_naive = datetime.datetime(2025, 1, 2, 3, 4, 5, 123456)
+        expected_pre_epoch_naive = datetime.datetime(1969, 12, 31, 23, 59, 58, 500000)
+
+        def assert_second_row(row: tuple[Any, ...]) -> None:
+            row_id, ts_list, ts_arr, ts_struct, ts_map = row
+            assert row_id == 2
+            assert ts_list == [expected_pre_epoch_aware, None, expected_aware]
+            assert ts_list[0].tzinfo == datetime.UTC
+            assert ts_list[2].tzinfo == datetime.UTC
+            assert ts_arr == [expected_naive, expected_pre_epoch_naive]
+            assert ts_arr[0].tzinfo is None
+            assert ts_arr[1].tzinfo is None
+            assert ts_struct == {"aware": expected_aware, "naive": expected_naive}
+            assert ts_struct["aware"].tzinfo == datetime.UTC
+            assert ts_struct["naive"].tzinfo is None
+            assert ts_map == {"k": expected_aware}
+            assert ts_map["k"].tzinfo == datetime.UTC
+
+        cursor = client.cursor()
+        try:
+            await settle(mode, cursor.execute(sql))
+            first = await settle(mode, cursor.fetchone())
+            assert first == (1, None, None, None, None)
+            second = await settle(mode, cursor.fetchone())
+            assert second is not None
+            assert_second_row(second)
+            assert await settle(mode, cursor.fetchone()) is None
+
+            await settle(mode, cursor.execute(sql))
+            batch = await settle(mode, cursor.fetchmany(2))
+            assert batch[0] == (1, None, None, None, None)
+            assert_second_row(batch[1])
+
+            await settle(mode, cursor.execute(sql))
+            all_rows = await settle(mode, cursor.fetchall())
+            assert all_rows[0] == (1, None, None, None, None)
+            assert_second_row(all_rows[1])
+
+            await settle(mode, cursor.execute("SELECT ts_struct FROM nested_ts_cases WHERE id < 0"))
+            assert await settle(mode, cursor.fetchall()) == []
+        finally:
+            await settle(mode, cursor.close())
+
+        point_row, _ = await settle(
+            mode,
+            client.fetch_point_row("SELECT id, ts_list, ts_arr, ts_struct, ts_map FROM nested_ts_cases WHERE id = 2"),
+        )
+        assert point_row is not None
+        assert_second_row(point_row)
+    finally:
+        await settle(mode, client.close())

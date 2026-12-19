@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use base64::Engine as _;
 use pyo3::prelude::*;
 use url::Url;
 use vertebra_core::shm::ShmRegion;
@@ -65,6 +66,176 @@ pub struct ArrowShmOutcome {
     pub statement_id: Option<String>,
 }
 
+/// Crate-private TLS policy and optional mutual-TLS identity for Databricks workspace HTTP clients.
+///
+/// Intentionally omits [`std::fmt::Debug`] so private key material or identity internals are never formatted.
+pub(crate) struct WorkspaceTls {
+    identity: Option<reqwest::Identity>,
+    strict: bool,
+}
+
+fn validate_pem_blocks(
+    text: &str,
+    expected_match: impl Fn(&str) -> bool,
+    forbidden_match: impl Fn(&str) -> bool,
+) -> bool {
+    let mut found_expected = false;
+    let mut in_block = false;
+    let mut current_label = "";
+    let mut body = String::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !in_block {
+            if let Some(rest) = line.strip_prefix("-----BEGIN ")
+                && let Some(label) = rest.strip_suffix("-----")
+                && !label.is_empty()
+            {
+                if forbidden_match(label) {
+                    return false;
+                }
+                if expected_match(label) {
+                    in_block = true;
+                    current_label = label;
+                    body.clear();
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        } else if let Some(rest) = line.strip_prefix("-----END ")
+            && let Some(label) = rest.strip_suffix("-----")
+        {
+            if label != current_label {
+                return false;
+            }
+            let Ok(der) = base64::engine::general_purpose::STANDARD.decode(&body) else {
+                return false;
+            };
+            if der.len() < 4 || der[0] != 0x30 {
+                return false;
+            }
+            found_expected = true;
+            in_block = false;
+            current_label = "";
+            body.clear();
+        } else {
+            body.push_str(line);
+        }
+    }
+
+    found_expected && !in_block
+}
+
+const INVALID_TLS_IDENTITY_MSG: &str =
+    "invalid Databricks client TLS certificate or private key PEM";
+
+impl WorkspaceTls {
+    /// Construct the default compatible workspace TLS policy with no client identity.
+    #[must_use]
+    pub(crate) const fn compatible() -> Self {
+        Self {
+            identity: None,
+            strict: false,
+        }
+    }
+
+    /// Validate optional PEM client identity material and `tls_profile`.
+    pub(crate) fn from_options(
+        client_cert_pem: Option<&[u8]>,
+        client_key_pem: Option<&[u8]>,
+        tls_profile: &str,
+    ) -> Result<Self, DatabricksError> {
+        let strict = match tls_profile.trim() {
+            "compatible" => false,
+            "strict" => true,
+            _ => {
+                return Err(DatabricksError::InvalidArgument(
+                    "tls_profile must be 'compatible' or 'strict'".to_string(),
+                ));
+            }
+        };
+
+        let identity = match (client_cert_pem, client_key_pem) {
+            (None, None) => None,
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(DatabricksError::InvalidArgument(
+                    "client_cert_pem and client_key_pem must both be provided together".to_string(),
+                ));
+            }
+            (Some(cert_pem), Some(key_pem)) => {
+                if cert_pem.iter().all(u8::is_ascii_whitespace)
+                    || key_pem.iter().all(u8::is_ascii_whitespace)
+                {
+                    return Err(DatabricksError::InvalidArgument(
+                        INVALID_TLS_IDENTITY_MSG.to_string(),
+                    ));
+                }
+                let cert_str = std::str::from_utf8(cert_pem).map_err(|_| {
+                    DatabricksError::InvalidArgument(INVALID_TLS_IDENTITY_MSG.to_string())
+                })?;
+                let key_str = std::str::from_utf8(key_pem).map_err(|_| {
+                    DatabricksError::InvalidArgument(INVALID_TLS_IDENTITY_MSG.to_string())
+                })?;
+                if !validate_pem_blocks(
+                    cert_str,
+                    |label| label == "CERTIFICATE",
+                    |label| label.ends_with("PRIVATE KEY"),
+                ) || !validate_pem_blocks(
+                    key_str,
+                    |label| label.ends_with("PRIVATE KEY"),
+                    |label| label == "CERTIFICATE",
+                ) {
+                    return Err(DatabricksError::InvalidArgument(
+                        INVALID_TLS_IDENTITY_MSG.to_string(),
+                    ));
+                }
+                let mut combined = Vec::with_capacity(cert_pem.len() + 1 + key_pem.len());
+                combined.extend_from_slice(cert_pem);
+                combined.push(b'\n');
+                combined.extend_from_slice(key_pem);
+                let parsed = reqwest::Identity::from_pem(&combined).map_err(|_| {
+                    DatabricksError::InvalidArgument(INVALID_TLS_IDENTITY_MSG.to_string())
+                })?;
+                Some(parsed)
+            }
+        };
+
+        Ok(Self { identity, strict })
+    }
+
+    /// Reject cleartext HTTP when a client TLS identity or `strict` profile is configured.
+    pub(crate) fn validate_scheme(&self, url: &Url) -> Result<(), DatabricksError> {
+        if (self.identity.is_some() || self.strict) && url.scheme() != "https" {
+            return Err(DatabricksError::InvalidArgument(
+                "Databricks client TLS identity and strict tls_profile require an https:// workspace URL"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Apply workspace TLS policy and optional client identity to a workspace `reqwest::ClientBuilder`.
+    pub(crate) fn apply_to_workspace_builder(
+        self,
+        url: &Url,
+        mut builder: reqwest::ClientBuilder,
+    ) -> Result<reqwest::ClientBuilder, DatabricksError> {
+        self.validate_scheme(url)?;
+        if self.strict {
+            builder = builder.min_tls_version(reqwest::tls::Version::TLS_1_3);
+        }
+        if let Some(identity) = self.identity {
+            builder = builder.identity(identity);
+        }
+        Ok(builder)
+    }
+}
+
 enum Transport {
     Rest(RestStatementClient),
     Thrift(ThriftHttpClient),
@@ -125,8 +296,18 @@ impl DatabricksClient {
         config: DatabricksClientConfig,
         token_source: TokenSource,
     ) -> Result<Self, DatabricksError> {
+        Self::new_with_tls(config, token_source, WorkspaceTls::compatible())
+    }
+
+    /// Construct a [`DatabricksClient`] with an explicit workspace TLS policy and optional mTLS identity.
+    pub(crate) fn new_with_tls(
+        config: DatabricksClientConfig,
+        token_source: TokenSource,
+        tls: WorkspaceTls,
+    ) -> Result<Self, DatabricksError> {
         vertebra_db::install_rustls_provider();
         let base_url = normalize_base_url(&config.host)?;
+        tls.validate_scheme(&base_url)?;
         let target = parse_http_path(
             &config.http_path,
             config.warehouse_id.as_deref(),
@@ -142,7 +323,7 @@ impl DatabricksClient {
                 ProtocolMode::Auto | ProtocolMode::Rest,
             ) => {
                 let _ = format_wait_timeout(config.wait_timeout_secs)?;
-                let rest = RestStatementClient::new(
+                let rest = RestStatementClient::new_with_tls(
                     RestClientConfig {
                         base_url,
                         warehouse_id: warehouse_id.clone(),
@@ -155,6 +336,7 @@ impl DatabricksClient {
                         user_agent: config.user_agent,
                     },
                     token_source,
+                    tls,
                 )?;
                 (Transport::Rest(rest), http_path, Some(warehouse_id))
             }
@@ -170,7 +352,7 @@ impl DatabricksClient {
                         "invalid Databricks Thrift http_path `{http_path}`: {err}"
                     ))
                 })?;
-                let thrift = ThriftHttpClient::new(
+                let thrift = ThriftHttpClient::new_with_tls(
                     ThriftClientConfig {
                         endpoint_url,
                         default_catalog: config.catalog,
@@ -181,6 +363,7 @@ impl DatabricksClient {
                         user_agent: config.user_agent,
                     },
                     token_source,
+                    tls,
                 )?;
                 (Transport::Thrift(thrift), http_path, Some(warehouse_id))
             }
@@ -191,7 +374,7 @@ impl DatabricksClient {
                         "invalid Databricks Thrift http_path `{http_path}`: {err}"
                     ))
                 })?;
-                let thrift = ThriftHttpClient::new(
+                let thrift = ThriftHttpClient::new_with_tls(
                     ThriftClientConfig {
                         endpoint_url,
                         default_catalog: config.catalog,
@@ -202,6 +385,7 @@ impl DatabricksClient {
                         user_agent: config.user_agent,
                     },
                     token_source,
+                    tls,
                 )?;
                 (Transport::Thrift(thrift), http_path, None)
             }
@@ -695,5 +879,105 @@ mod tests {
         assert_eq!(first_calls.load(Ordering::SeqCst), 1);
         assert_eq!(second_calls.load(Ordering::SeqCst), 1);
         assert_eq!(third_calls.load(Ordering::SeqCst), 1);
+    }
+
+    const TEST_CLIENT_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBijCCATCgAwIBAgIUOZSID7EJ4YYxP+sl7pMytvEKtwgwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOVmVydGVicmFUZXN0Q0EwHhcNMjYxMTE2MDAwNjMzWhcNMzYx
+MTEzMDAwNjMzWjAYMRYwFAYDVQQDDA12YWxrZXktY2xpZW50MFkwEwYHKoZIzj0C
+AQYIKoZIzj0DAQcDQgAEEWAyo9G7sDShUCQCJNfPTbuL/OR5GK6nzKuUSnjxHo0U
+iixK62vyZS/UUuHUIma9r1Enp0/0Qou55w/ywyzyjKNXMFUwEwYDVR0lBAwwCgYI
+KwYBBQUHAwIwHQYDVR0OBBYEFKfZNLKoj2etsfKEyGgZrLgJ5Sb6MB8GA1UdIwQY
+MBaAFE/5PGb3XuMB525fAQpgPC55zINQMAoGCCqGSM49BAMCA0gAMEUCIQDUAxW2
+CSFh4v6M3n0IcAR56j6xLLucG0l402VcT7knowIgca1JzunLHdThxgR66IS7VAzF
+bBOwQDAiOlWHme1U1Mg=
+-----END CERTIFICATE-----";
+
+    const TEST_CLIENT_KEY_PEM: &str = "\
+-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEID8GDPODELUEH3eKIepeFdWmnHV4OqDuzPw+b2laafB2oAoGCCqGSM49
+AwEHoUQDQgAEEWAyo9G7sDShUCQCJNfPTbuL/OR5GK6nzKuUSnjxHo0UiixK62vy
+ZS/UUuHUIma9r1Enp0/0Qou55w/ywyzyjA==
+-----END EC PRIVATE KEY-----";
+
+    #[test]
+    fn workspace_tls_validates_pem_pairs_swapped_inputs_and_https_scheme() {
+        let cert = TEST_CLIENT_CERT_PEM.as_bytes();
+        let key = TEST_CLIENT_KEY_PEM.as_bytes();
+
+        assert!(WorkspaceTls::from_options(None, None, "compatible").is_ok());
+        assert!(WorkspaceTls::from_options(None, None, "strict").is_ok());
+        assert!(WorkspaceTls::from_options(Some(cert), Some(key), "compatible").is_ok());
+        assert!(WorkspaceTls::from_options(Some(cert), Some(key), "strict").is_ok());
+
+        for (c, k, profile) in [
+            (Some(cert), None, "compatible"),
+            (None, Some(key), "compatible"),
+            (Some(b"   ".as_slice()), Some(key), "compatible"),
+            (Some(cert), Some(b"   ".as_slice()), "compatible"),
+            (Some(key), Some(cert), "compatible"),
+            (Some(b"not a pem".as_slice()), Some(key), "compatible"),
+            (
+                Some(b"-----BEGIN CERTIFICATE-----\nbad\n-----END CERTIFICATE-----".as_slice()),
+                Some(b"-----BEGIN PRIVATE KEY-----\nbad\n-----END PRIVATE KEY-----".as_slice()),
+                "compatible",
+            ),
+            (None, None, "legacy"),
+            (None, None, ""),
+        ] {
+            let err = WorkspaceTls::from_options(c, k, profile)
+                .err()
+                .expect("invalid TLS options must fail");
+            assert!(matches!(err, DatabricksError::InvalidArgument(_)));
+            let msg = err.to_string();
+            assert!(!msg.contains("BEGIN CERTIFICATE"));
+            assert!(!msg.contains("PRIVATE KEY"));
+            assert!(!msg.contains("MHcCAQEE"));
+        }
+
+        let http_cfg = DatabricksClientConfig {
+            host: "http://127.0.0.1:9".into(),
+            http_path: "/sql/1.0/warehouses/wh-1".into(),
+            ..Default::default()
+        };
+        let strict_tls = WorkspaceTls::from_options(None, None, "strict").unwrap();
+        let strict_http_err =
+            DatabricksClient::new_with_tls(http_cfg.clone(), test_token(), strict_tls)
+                .err()
+                .expect("strict profile on http:// must fail");
+        assert!(matches!(
+            strict_http_err,
+            DatabricksError::InvalidArgument(_)
+        ));
+
+        let mtls = WorkspaceTls::from_options(Some(cert), Some(key), "compatible").unwrap();
+        let mtls_http_err = DatabricksClient::new_with_tls(http_cfg, test_token(), mtls)
+            .err()
+            .expect("mTLS identity on http:// must fail");
+        assert!(matches!(mtls_http_err, DatabricksError::InvalidArgument(_)));
+
+        for protocol in [ProtocolMode::Rest, ProtocolMode::Thrift] {
+            let tls = WorkspaceTls::from_options(Some(cert), Some(key), "strict").unwrap();
+            let client = DatabricksClient::new_with_tls(
+                DatabricksClientConfig {
+                    host: "https://adb-12345.azuredatabricks.net".into(),
+                    http_path: "/sql/1.0/warehouses/wh-1".into(),
+                    protocol,
+                    ..Default::default()
+                },
+                test_token(),
+                tls,
+            )
+            .expect("https mTLS strict client should build");
+            assert_eq!(
+                client.protocol_name(),
+                if protocol == ProtocolMode::Rest {
+                    "rest"
+                } else {
+                    "thrift"
+                }
+            );
+        }
     }
 }

@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
-use arrow_schema::{DataType, Schema};
-use duckdb::core::LogicalTypeId;
+use arrow_schema::{DataType, Field, Schema};
+use duckdb::core::{LogicalTypeHandle, LogicalTypeId};
 use duckdb::types::Value as DuckValue;
 use duckdb::{AccessMode, Config, Connection, InterruptHandle, Statement, params_from_iter};
 use vertebra_core::shm::ShmRegion;
@@ -60,12 +60,115 @@ impl BoundParams {
 }
 
 /// Per-column decoding hint derived from DuckDB logical types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ColumnHint {
     Plain,
     Json,
     Uuid,
     TimestampTz,
+    Nested(Arc<DataType>),
+}
+
+pub(crate) fn column_hint_for_field(field: &Field, logical_type: &LogicalTypeHandle) -> ColumnHint {
+    if matches!(
+        field.data_type(),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    ) && logical_type
+        .get_alias()
+        .is_some_and(|alias| alias.eq_ignore_ascii_case("JSON"))
+    {
+        return ColumnHint::Json;
+    }
+    match logical_type.id() {
+        LogicalTypeId::Uuid => ColumnHint::Uuid,
+        LogicalTypeId::TimestampTZ => ColumnHint::TimestampTz,
+        _ if matches!(
+            field.data_type(),
+            DataType::List(_)
+                | DataType::LargeList(_)
+                | DataType::FixedSizeList(_, _)
+                | DataType::ListView(_)
+                | DataType::LargeListView(_)
+                | DataType::Struct(_)
+                | DataType::Map(_, _)
+                | DataType::Union(_, _)
+        ) =>
+        {
+            ColumnHint::Nested(Arc::new(field.data_type().clone()))
+        }
+        _ => ColumnHint::Plain,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NamedMemoryEngineSettings {
+    read_only: bool,
+    custom_config: BTreeMap<String, String>,
+}
+
+struct NamedMemorySeed {
+    settings: NamedMemoryEngineSettings,
+    seed: Mutex<Connection>,
+}
+
+static NAMED_MEMORY_REGISTRY: OnceLock<Mutex<HashMap<String, Weak<NamedMemorySeed>>>> =
+    OnceLock::new();
+
+fn named_memory_registry() -> &'static Mutex<HashMap<String, Weak<NamedMemorySeed>>> {
+    NAMED_MEMORY_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn canonical_named_memory_settings(
+    read_only: bool,
+    custom_config: Option<&HashMap<String, String>>,
+) -> NamedMemoryEngineSettings {
+    let mut canonical = BTreeMap::new();
+    if let Some(cfg_map) = custom_config {
+        for (k, v) in cfg_map {
+            canonical.insert(k.trim().to_ascii_lowercase(), v.clone());
+        }
+    }
+    NamedMemoryEngineSettings {
+        read_only,
+        custom_config: canonical,
+    }
+}
+
+fn open_named_memory(
+    name: &str,
+    settings: NamedMemoryEngineSettings,
+    engine_config: Config,
+) -> Result<(Connection, Arc<NamedMemorySeed>), DuckDBClientError> {
+    let mut registry = named_memory_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    registry.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = registry.get(name).and_then(Weak::upgrade) {
+        if existing.settings != settings {
+            return Err(DuckDBClientError::InvalidInput(format!(
+                "Conflicting DuckDB engine settings for in-memory database ':memory:{name}'"
+            )));
+        }
+        let conn = existing
+            .seed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .try_clone()
+            .map_err(DuckDBClientError::from_duckdb)?;
+        return Ok((conn, existing));
+    }
+    let seed_conn = Connection::open_in_memory_with_flags(engine_config)
+        .map_err(DuckDBClientError::from_duckdb)?;
+    seed_conn.set_prepared_statement_cache_capacity(0);
+    let primary_conn = seed_conn
+        .try_clone()
+        .map_err(DuckDBClientError::from_duckdb)?;
+    let seed_arc = Arc::new(NamedMemorySeed {
+        settings,
+        seed: Mutex::new(seed_conn),
+    });
+    registry.insert(name.to_string(), Arc::downgrade(&seed_arc));
+    Ok((primary_conn, seed_arc))
 }
 
 /// Result row representation returned from worker threads before GIL re-acquisition.
@@ -449,6 +552,7 @@ pub struct DuckDBInner {
     writer: Arc<WorkerSlot>,
     readers: RwLock<Vec<Arc<WorkerSlot>>>,
     clone_seed: Mutex<Option<Connection>>,
+    named_memory_seed: Mutex<Option<Arc<NamedMemorySeed>>>,
     reader_cursor: AtomicUsize,
     pub(crate) in_transaction: AtomicBool,
     pub(crate) closed: AtomicBool,
@@ -673,12 +777,26 @@ impl DuckDBInner {
             }
         }
 
-        let mut primary_conn = if is_in_memory {
-            Connection::open_in_memory_with_flags(engine_config)
-                .map_err(DuckDBClientError::from_duckdb)?
+        let named_memory_name = normalized_db
+            .strip_prefix(":memory:")
+            .filter(|name| !name.is_empty());
+
+        let (mut primary_conn, named_memory_seed) = if let Some(name) = named_memory_name {
+            let settings = canonical_named_memory_settings(read_only, custom_config.as_ref());
+            let (conn, seed_arc) = open_named_memory(name, settings, engine_config)?;
+            (conn, Some(seed_arc))
+        } else if is_in_memory {
+            (
+                Connection::open_in_memory_with_flags(engine_config)
+                    .map_err(DuckDBClientError::from_duckdb)?,
+                None,
+            )
         } else {
-            Connection::open_with_flags(&normalized_db, engine_config)
-                .map_err(DuckDBClientError::from_duckdb)?
+            (
+                Connection::open_with_flags(&normalized_db, engine_config)
+                    .map_err(DuckDBClientError::from_duckdb)?,
+                None,
+            )
         };
 
         let clone_seed = if pool_size > 1 {
@@ -714,6 +832,7 @@ impl DuckDBInner {
             writer,
             readers: RwLock::new(Vec::new()),
             clone_seed: Mutex::new(clone_seed),
+            named_memory_seed: Mutex::new(named_memory_seed),
             reader_cursor: AtomicUsize::new(0),
             in_transaction: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -956,6 +1075,12 @@ impl DuckDBInner {
             for reader in drained {
                 reader.shutdown();
             }
+            let named_seed = self
+                .named_memory_seed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            drop(named_seed);
         }
     }
 
@@ -2338,21 +2463,7 @@ fn collect_point_row(
             }
             if need_hints {
                 let logical_type = stmt.column_logical_type(idx);
-                let hint = if matches!(
-                    field.data_type(),
-                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-                ) && logical_type
-                    .get_alias()
-                    .is_some_and(|alias| alias.eq_ignore_ascii_case("JSON"))
-                {
-                    ColumnHint::Json
-                } else {
-                    match logical_type.id() {
-                        LogicalTypeId::Uuid => ColumnHint::Uuid,
-                        LogicalTypeId::TimestampTZ => ColumnHint::TimestampTz,
-                        _ => ColumnHint::Plain,
-                    }
-                };
+                let hint = column_hint_for_field(field, &logical_type);
                 if hint != ColumnHint::Plain {
                     column_hints.resize(col_count, ColumnHint::Plain);
                     column_hints[idx] = hint;
@@ -3619,5 +3730,135 @@ mod tests {
             )
             .expect_err("mutating statement in read-only mode must fail");
         assert!(matches!(ro_err, DuckDBClientError::Programming(_)));
+    }
+
+    #[test]
+    fn test_named_memory_sharing_isolation_conflicts_and_last_close_reset() {
+        let open_named = |db: &str, read_only: bool, cfg: Option<HashMap<String, String>>| {
+            DuckDBInner::open(
+                db, read_only, 2, None, None, None, false, false, false, cfg, None, None,
+            )
+        };
+
+        let p1 = open_named(":memory:t07_shared", false, None).expect("first open");
+        let p2 = open_named(":memory:t07_shared", false, None).expect("second open");
+        let other = open_named(":memory:t07_other", false, None).expect("other named db");
+        let anon1 = open_named(":memory:", false, None).expect("anon 1");
+        let anon2 = open_named("", false, None).expect("anon 2");
+
+        run(&p1, "CREATE TABLE items (id INT)", BoundParams::Empty);
+        run(&p1, "INSERT INTO items VALUES (42)", BoundParams::Empty);
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let shared_res = p2
+            .query_sql(
+                "SELECT id FROM items".to_string(),
+                BoundParams::Empty,
+                &flag,
+            )
+            .expect("second handle sees committed rows");
+        assert_eq!(shared_res.rows, vec![vec![DuckValue::Int(42)]]);
+
+        assert!(
+            other
+                .query_sql(
+                    "SELECT id FROM items".to_string(),
+                    BoundParams::Empty,
+                    &flag
+                )
+                .is_err(),
+            "different named memory DB must be isolated"
+        );
+        run(&anon1, "CREATE TABLE priv (id INT)", BoundParams::Empty);
+        assert!(
+            anon2
+                .query_sql("SELECT id FROM priv".to_string(), BoundParams::Empty, &flag)
+                .is_err(),
+            "anonymous :memory: DBs must remain private"
+        );
+
+        let ro_conflict = open_named(":memory:t07_shared", true, None)
+            .expect_err("conflicting read_only flag must fail");
+        assert!(matches!(ro_conflict, DuckDBClientError::InvalidInput(_)));
+
+        let mut custom = HashMap::new();
+        custom.insert("max_expression_depth".to_string(), "500".to_string());
+        let cfg_conflict = open_named(":memory:t07_shared", false, Some(custom))
+            .expect_err("conflicting custom_config must fail");
+        assert!(matches!(cfg_conflict, DuckDBClientError::InvalidInput(_)));
+
+        let mut bad_cfg = HashMap::new();
+        bad_cfg.insert(
+            "nonexistent_duckdb_setting_xyz".to_string(),
+            "1".to_string(),
+        );
+        assert!(open_named(":memory:t07_failed_open", false, Some(bad_cfg)).is_err());
+        let after_fail =
+            open_named(":memory:t07_failed_open", false, None).expect("failed open not cached");
+        after_fail.close_all();
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut threads = Vec::new();
+        for idx in 0..4 {
+            let b = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                b.wait();
+                let h = DuckDBInner::open(
+                    ":memory:t07_concurrent",
+                    false,
+                    2,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("concurrent named open");
+                let _ = run(
+                    &h,
+                    &format!("CREATE TABLE IF NOT EXISTS c_{idx} (v INT)"),
+                    BoundParams::Empty,
+                );
+                h
+            }));
+        }
+        let handles: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        for h in handles {
+            h.close_all();
+        }
+
+        p1.close_all();
+        let still_alive = p2
+            .query_sql(
+                "SELECT id FROM items".to_string(),
+                BoundParams::Empty,
+                &flag,
+            )
+            .expect("closing one handle keeps shared memory alive");
+        assert_eq!(still_alive.rows, vec![vec![DuckValue::Int(42)]]);
+
+        p2.close_all();
+        drop(p1);
+        drop(p2);
+
+        let reopened = open_named(":memory:t07_shared", false, None).expect("reopen after reset");
+        assert!(
+            reopened
+                .query_sql(
+                    "SELECT id FROM items".to_string(),
+                    BoundParams::Empty,
+                    &flag
+                )
+                .is_err(),
+            "closing last handle must reset named memory DB"
+        );
+        reopened.close_all();
+        other.close_all();
+        anon1.close_all();
+        anon2.close_all();
     }
 }

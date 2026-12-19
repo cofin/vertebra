@@ -63,6 +63,8 @@ fn build_engine_from_args(
     sentinel_username: Option<String>,
     sentinel_password: Option<String>,
     shared_pubsub_socket: bool,
+    read_from_replicas: bool,
+    enable_capa_redirect: bool,
 ) -> PyResult<Arc<RespEngine>> {
     if sentinel_username.as_deref().is_some_and(|u| !u.is_empty())
         && sentinel_password.as_deref().is_none_or(str::is_empty)
@@ -82,6 +84,8 @@ fn build_engine_from_args(
         sentinel_username,
         sentinel_password,
         shared_pubsub_socket,
+        read_from_replicas,
+        enable_capa_redirect,
         ..Default::default()
     };
     let cfg = RespConfig::build_redis_with_options(
@@ -285,7 +289,9 @@ impl SyncRedisClient {
         tls_profile = "compatible",
         sentinel_username = None,
         sentinel_password = None,
-        shared_pubsub_socket = false
+        shared_pubsub_socket = false,
+        read_from_replicas = false,
+        enable_capa_redirect = false
     ))]
     pub fn new(
         py: Python<'_>,
@@ -310,6 +316,8 @@ impl SyncRedisClient {
         sentinel_username: Option<String>,
         sentinel_password: Option<String>,
         shared_pubsub_socket: bool,
+        read_from_replicas: bool,
+        enable_capa_redirect: bool,
     ) -> PyResult<Self> {
         let engine = build_engine_from_args(
             py,
@@ -334,6 +342,8 @@ impl SyncRedisClient {
             sentinel_username,
             sentinel_password,
             shared_pubsub_socket,
+            read_from_replicas,
+            enable_capa_redirect,
         )?;
         Ok(Self { engine })
     }
@@ -798,7 +808,9 @@ impl AsyncRedisClient {
         tls_profile = "compatible",
         sentinel_username = None,
         sentinel_password = None,
-        shared_pubsub_socket = false
+        shared_pubsub_socket = false,
+        read_from_replicas = false,
+        enable_capa_redirect = false
     ))]
     pub fn new(
         py: Python<'_>,
@@ -823,6 +835,8 @@ impl AsyncRedisClient {
         sentinel_username: Option<String>,
         sentinel_password: Option<String>,
         shared_pubsub_socket: bool,
+        read_from_replicas: bool,
+        enable_capa_redirect: bool,
     ) -> PyResult<Self> {
         let engine = build_engine_from_args(
             py,
@@ -847,6 +861,8 @@ impl AsyncRedisClient {
             sentinel_username,
             sentinel_password,
             shared_pubsub_socket,
+            read_from_replicas,
+            enable_capa_redirect,
         )?;
         Ok(Self { engine })
     }

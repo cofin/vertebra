@@ -159,6 +159,8 @@ fn classify_sqlstate<'a>(
         Some((&types.data, false))
     } else if code.starts_with("23") {
         Some((&types.integrity, false))
+    } else if code.starts_with("08") {
+        Some((&types.connection_failure, true))
     } else if code == "57014"
         || code.eq_ignore_ascii_case("HYT00")
         || code.eq_ignore_ascii_case("HYT01")
@@ -166,6 +168,23 @@ fn classify_sqlstate<'a>(
         Some((&types.operational, true))
     } else {
         None
+    }
+}
+
+fn classify_thrift_message<'a>(
+    types: &'a DbPyExceptionTypes,
+    message: &str,
+) -> (&'a Py<PyType>, bool) {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+    {
+        (&types.connection_failure, true)
+    } else if lower.contains("timeout") || lower.contains("timed out") {
+        (&types.operational, true)
+    } else {
+        (&types.database, false)
     }
 }
 
@@ -247,8 +266,15 @@ fn databricks_error_with(
             sqlstate,
             error_code,
         } => {
+            let has_sqlstate = sqlstate.as_deref().is_some_and(|s| !s.trim().is_empty());
             let (ty, is_transient) =
-                classify_sqlstate(types, sqlstate.as_deref()).unwrap_or((&types.database, false));
+                classify_sqlstate(types, sqlstate.as_deref()).unwrap_or_else(|| {
+                    if has_sqlstate {
+                        (&types.database, false)
+                    } else {
+                        classify_thrift_message(types, &message)
+                    }
+                });
             let sanitized = sanitize_secret_text(&message);
             let py_err = instantiate_db_exc(
                 py,
@@ -641,6 +667,168 @@ mod tests {
 
             let shm = databricks_error_to_py(py, DatabricksError::Shm("oom".into()));
             assert!(shm.is_instance(py, types.database.bind(py)));
+        });
+    }
+
+    #[test]
+    fn thrift_transient_classification_and_sqlstate_precedence() {
+        Python::initialize();
+        Python::attach(|py| {
+            let types = resolve_db_exceptions(py).expect("resolve exception types");
+
+            let class_08 = databricks_error_to_py(
+                py,
+                DatabricksError::Thrift {
+                    message: "socket dropped with Bearer tok_secret_08".into(),
+                    sqlstate: Some("08006".into()),
+                    error_code: Some(806),
+                },
+            );
+            assert!(class_08.is_instance(py, types.connection_failure.bind(py)));
+            let v08 = class_08.value(py);
+            assert!(
+                v08.getattr("is_transient")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap()
+            );
+            assert_eq!(
+                v08.getattr("sqlstate")
+                    .unwrap()
+                    .extract::<Option<String>>()
+                    .unwrap()
+                    .as_deref(),
+                Some("08006")
+            );
+            assert_eq!(
+                v08.getattr("vendor_code")
+                    .unwrap()
+                    .extract::<Option<i64>>()
+                    .unwrap(),
+                Some(806)
+            );
+            assert_eq!(
+                v08.getattr("error_code")
+                    .unwrap()
+                    .extract::<Option<i32>>()
+                    .unwrap(),
+                Some(806)
+            );
+            assert!(!v08.to_string().contains("tok_secret_08"));
+
+            for timeout_msg in [
+                "RPC Timeout waiting for Bearer secret_to",
+                "Operation TIMED OUT on gateway",
+            ] {
+                let err = databricks_error_to_py(
+                    py,
+                    DatabricksError::Thrift {
+                        message: timeout_msg.into(),
+                        sqlstate: None,
+                        error_code: Some(408),
+                    },
+                );
+                assert!(err.is_instance(py, types.operational.bind(py)));
+                let val = err.value(py);
+                assert!(
+                    val.getattr("is_transient")
+                        .unwrap()
+                        .extract::<bool>()
+                        .unwrap()
+                );
+                assert_eq!(
+                    val.getattr("vendor_code")
+                        .unwrap()
+                        .extract::<Option<i64>>()
+                        .unwrap(),
+                    Some(408)
+                );
+                assert!(!val.to_string().contains("secret_to"));
+            }
+
+            for conn_msg in [
+                "Connection Reset by peer",
+                "write failed: BROKEN PIPE",
+                "stream ended with Unexpected EOF",
+            ] {
+                let err = databricks_error_to_py(
+                    py,
+                    DatabricksError::Thrift {
+                        message: conn_msg.into(),
+                        sqlstate: None,
+                        error_code: Some(502),
+                    },
+                );
+                assert!(err.is_instance(py, types.connection_failure.bind(py)));
+                let val = err.value(py);
+                assert!(
+                    val.getattr("is_transient")
+                        .unwrap()
+                        .extract::<bool>()
+                        .unwrap()
+                );
+                assert_eq!(
+                    val.getattr("error_code")
+                        .unwrap()
+                        .extract::<Option<i32>>()
+                        .unwrap(),
+                    Some(502)
+                );
+            }
+
+            let syntax_beats_timeout = databricks_error_to_py(
+                py,
+                DatabricksError::Thrift {
+                    message: "syntax error near timeout keyword".into(),
+                    sqlstate: Some("42000".into()),
+                    error_code: Some(10),
+                },
+            );
+            assert!(syntax_beats_timeout.is_instance(py, types.programming.bind(py)));
+            assert!(
+                !syntax_beats_timeout
+                    .value(py)
+                    .getattr("is_transient")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap()
+            );
+
+            let unknown_state_blocks_text = databricks_error_to_py(
+                py,
+                DatabricksError::Thrift {
+                    message: "unexpected EOF inside custom error".into(),
+                    sqlstate: Some("99999".into()),
+                    error_code: None,
+                },
+            );
+            assert!(unknown_state_blocks_text.is_instance(py, types.database.bind(py)));
+            assert!(
+                !unknown_state_blocks_text
+                    .value(py)
+                    .getattr("is_transient")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap()
+            );
+
+            let unrelated = databricks_error_to_py(
+                py,
+                DatabricksError::Thrift {
+                    message: "internal planner failure".into(),
+                    sqlstate: None,
+                    error_code: None,
+                },
+            );
+            assert!(unrelated.is_instance(py, types.database.bind(py)));
+            assert!(
+                !unrelated
+                    .value(py)
+                    .getattr("is_transient")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap()
+            );
         });
     }
 }

@@ -10,6 +10,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::Instant;
 use url::Url;
 
+use crate::client::WorkspaceTls;
 use crate::codec::DatabricksQueryOptions;
 use crate::download::{PresignedDownloader, add_ca_pem};
 use crate::errors::{DatabricksError, sanitize_secret_text};
@@ -93,13 +94,24 @@ impl ThriftHttpClient {
         config: ThriftClientConfig,
         token_source: TokenSource,
     ) -> Result<Self, DatabricksError> {
+        Self::new_with_tls(config, token_source, WorkspaceTls::compatible())
+    }
+
+    /// Construct a Thrift-over-HTTP client with an explicit workspace TLS policy.
+    pub(crate) fn new_with_tls(
+        config: ThriftClientConfig,
+        token_source: TokenSource,
+        tls: WorkspaceTls,
+    ) -> Result<Self, DatabricksError> {
         vertebra_db::install_rustls_provider();
+        tls.validate_scheme(&config.endpoint_url)?;
         let is_cleartext = config.endpoint_url.scheme() == "http";
         let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
         if is_cleartext {
             builder = builder.no_proxy();
         }
         let builder = add_ca_pem(builder, config.ca_pem.as_deref())?;
+        let builder = tls.apply_to_workspace_builder(&config.endpoint_url, builder)?;
         let api_http = builder.build().map_err(|err| {
             DatabricksError::Http(format!(
                 "failed to build Databricks Thrift HTTP client: {err}"
