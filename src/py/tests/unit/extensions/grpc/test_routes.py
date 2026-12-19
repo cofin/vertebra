@@ -639,12 +639,14 @@ async def _invoke_asgi(
     }
     sent: list[dict[str, Any]] = []
     consumed = False
+    disconnect_wait = asyncio.Event()
 
     async def receive() -> dict[str, Any]:
         nonlocal consumed
         if not consumed:
             consumed = True
             return {"type": "http.request", "body": body, "more_body": False}
+        await disconnect_wait.wait()
         return {"type": "http.disconnect"}
 
     async def send(event: dict[str, Any]) -> None:
@@ -746,8 +748,8 @@ async def test_grpc_unary_route_maps_grpc_error_with_details(frame_capture: _Fra
     }
 
 
-async def test_grpc_unary_route_reports_unknown_for_unexpected_error(frame_capture: _FrameCapture) -> None:
-    """Unexpected exceptions end with status 2 and the exception type name only."""
+async def test_grpc_unary_route_reports_internal_for_unexpected_error(frame_capture: _FrameCapture) -> None:
+    """Unexpected exceptions end with status 13 and a redacted generic message."""
     from google.protobuf import wrappers_pb2
 
     from vertebra.extensions.grpc.routes import grpc_unary_route
@@ -757,7 +759,7 @@ async def test_grpc_unary_route_reports_unknown_for_unexpected_error(frame_captu
 
     route = grpc_unary_route("/echo.Echo/Say", wrappers_pb2.StringValue, boom)
     await route.handler(_grpc_request(_string_value("x")))
-    assert frame_capture.trailers == {b"grpc-status": b"2", b"grpc-message": b"KeyError"}
+    assert frame_capture.trailers == {b"grpc-status": b"13", b"grpc-message": b"internal%20server%20error"}
     assert b"secret" not in b"".join(frame[2] for frame in frame_capture.frames)
 
 

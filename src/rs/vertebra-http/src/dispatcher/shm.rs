@@ -939,6 +939,7 @@ impl ShmDispatcher {
     /// Sweep for expired entries across all shards, sending `504` outside shard locks.
     pub fn sweep_expired(&self, timeout: Duration) -> usize {
         self.streams.sweep_closed();
+        self.sweep_closed_pending();
         self.retry_closed_streams();
         self.retry_stream_credits();
         let mut total = 0;
@@ -962,6 +963,34 @@ impl ShmDispatcher {
             }
         }
         total
+    }
+
+    fn sweep_closed_pending(&self) {
+        for (shard_idx, shard) in self.correlation_shards.iter().enumerate() {
+            let closed = {
+                let mut slab = shard.lock().unwrap_or_else(PoisonError::into_inner);
+                slab.take_closed_with_worker(shard_idx as u8)
+            };
+            if closed.is_empty() {
+                continue;
+            }
+            self.decrement_active(closed.len());
+            let mut backlog = self
+                .closed_backlog
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (cid, worker_id) in closed {
+                self.decrement_worker_active(worker_id as usize, 1);
+                if let Some(state) = self.workers.get(worker_id as usize)
+                    && !state.ring_pair.push_closed_stream(cid.raw())
+                {
+                    if backlog.len() >= CLOSED_STREAM_PENDING_LIMIT {
+                        backlog.pop_front();
+                    }
+                    backlog.push_back((worker_id, cid.raw()));
+                }
+            }
+        }
     }
 
     /// Retry closed-stream notices that found their worker's ring full.

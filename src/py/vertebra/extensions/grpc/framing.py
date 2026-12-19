@@ -1,19 +1,25 @@
-"""gRPC Length-Prefixed Message (LPM) framing and status message percent-encoding."""
+"""gRPC Length-Prefixed Message framing, gRPC-Web wire helpers, and status percent-encoding."""
 
-from vertebra.utils.grpc import (
-    _DEFAULT_MAX_MESSAGE_BYTES as _DEFAULT_MAX_MESSAGE_BYTES,
+from vertebra.extensions.grpc.web_wire import (
+    WebTextDecoder,
+    parse_media_type,
+    web_trailers,
 )
 from vertebra.utils.grpc import (
-    _LPM_HEADER_STRUCT as _LPM_HEADER_STRUCT,
-)
-from vertebra.utils.grpc import (
+    DEFAULT_MAX_MESSAGE_BYTES,
+    LpmDecoder,
     decode_lpm_frames,
     encode_lpm_frame,
     percent_encode_grpc_message,
 )
 
 __all__ = (
+    "DEFAULT_MAX_MESSAGE_BYTES",
+    "LpmDecoder",
+    "WebTextDecoder",
     "decode_lpm_frames",
     "encode_lpm_frame",
+    "parse_media_type",
     "percent_encode_grpc_message",
+    "web_trailers",
 )

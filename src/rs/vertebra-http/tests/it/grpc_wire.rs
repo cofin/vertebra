@@ -7,8 +7,8 @@ use http_body_util::BodyExt;
 use vertebra_http::grpc::{
     FLAG_TRAILERS, GRPC_HEADER_LEN, GrpcFrame, GrpcStatus, GrpcWireFormat,
     build_grpc_response_with_trailers, build_grpc_trailers, build_grpc_trailers_only_response,
-    decode_grpc_frames, encode_grpc_frame, is_grpc_request, parse_grpc_timeout,
-    percent_decode_grpc_message, percent_encode_grpc_message,
+    decode_grpc_frames, encode_grpc_frame, is_grpc_request, is_native_grpc_content_type,
+    parse_grpc_timeout, percent_decode_grpc_message, percent_encode_grpc_message,
 };
 
 #[test]
@@ -59,6 +59,67 @@ fn test_is_grpc_request_and_wire_format_detection() {
         .body(())
         .unwrap();
     assert!(!is_grpc_request(&req_get));
+
+    for (ct, expected_format) in [
+        ("application/grpc", GrpcWireFormat::Proto),
+        ("application/grpc+proto", GrpcWireFormat::Proto),
+        ("application/grpc+json", GrpcWireFormat::Json),
+        ("application/grpc+msgpack", GrpcWireFormat::Msgpack),
+        (
+            "  APPLICATION/GRPC+JSON ; charset=utf-8 ",
+            GrpcWireFormat::Json,
+        ),
+        (
+            "Application/gRPC+MsgPack; version=1",
+            GrpcWireFormat::Msgpack,
+        ),
+        ("application/grpc ; charset=utf-8", GrpcWireFormat::Proto),
+    ] {
+        assert!(
+            is_native_grpc_content_type(ct),
+            "expected native gRPC media type for {ct}"
+        );
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/pkg.EchoService/Echo")
+            .header("content-type", ct)
+            .body(())
+            .unwrap();
+        assert!(is_grpc_request(&req), "expected POST gRPC for {ct}");
+        assert_eq!(GrpcWireFormat::from_headers(req.headers()), expected_format);
+    }
+
+    for ct in [
+        "application/grpc-web",
+        "application/grpc-web+proto",
+        "application/grpc-web+json",
+        "application/grpc-web+msgpack",
+        "application/grpc-web; charset=utf-8",
+        "application/grpc-web+proto; charset=utf-8",
+        "application/grpc-web-text",
+        "application/grpc-web-text+proto",
+        "application/grpc-web-text+json; charset=utf-8",
+        "APPLICATION/GRPC-WEB-TEXT+PROTO; charset=utf-8",
+        "application/grpc+",
+        "application/grpc+proto/extra",
+        "application/grpcfoo",
+        "application/grpc-other",
+        "application/json",
+        "text/plain",
+        "",
+    ] {
+        assert!(
+            !is_native_grpc_content_type(ct),
+            "expected non-native media type for {ct}"
+        );
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/pkg.EchoService/Echo")
+            .header("content-type", ct)
+            .body(())
+            .unwrap();
+        assert!(!is_grpc_request(&req), "expected non-native POST for {ct}");
+    }
 }
 
 #[test]

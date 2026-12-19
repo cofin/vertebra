@@ -11,14 +11,16 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Buffer, Callable
 from typing import cast
 
-from vertebra._vertebra import GrpcResponseStream, Request, grpc_timeout_seconds
+from vertebra._vertebra import GrpcResponseStream, Request
 from vertebra.framework.routing.router import Route
 from vertebra.utils.grpc import (
-    _DEFAULT_MAX_MESSAGE_BYTES,
-    _LPM_HEADER_STRUCT,
+    DEFAULT_MAX_MESSAGE_BYTES,
+    SUPPORTED_GRPC_ENCODINGS,
     GrpcError,
     GrpcStatus,
-    decode_lpm_frames,
+    LpmDecoder,
+    extract_grpc_encodings,
+    parse_grpc_timeout,
 )
 
 __all__ = ("GrpcStreamCall", "GrpcUnaryCall", "grpc_stream_route", "grpc_unary_route")
@@ -32,7 +34,7 @@ def grpc_unary_route[RequestT](
     request_type: type[RequestT],
     call: GrpcUnaryCall[RequestT],
     *,
-    max_message_bytes: int = _DEFAULT_MAX_MESSAGE_BYTES,
+    max_message_bytes: int | None = DEFAULT_MAX_MESSAGE_BYTES,
 ) -> Route:
     """Serve one unary gRPC method from a native route.
 
@@ -41,24 +43,24 @@ def grpc_unary_route[RequestT](
         request_type: Protobuf message class with ``FromString``.
         call: Coroutine that receives the decoded message and the request and returns the
             serialized response message.
-        max_message_bytes: Largest response message; larger replies end with status ``8``.
+        max_message_bytes: Largest request and response message in bytes, or ``None`` to
+            disable size limits; larger messages end with status ``8``.
 
     Returns:
         A ``POST`` route tagged ``grpc``.
+
+    Raises:
+        ValueError: ``max_message_bytes`` is not ``None`` and is nonpositive.
     """
+    validated_limit = _validate_max_message_bytes(max_message_bytes)
 
     async def endpoint(request: Request) -> GrpcResponseStream:
-        await _ensure_task()
-        stream = GrpcResponseStream(request.request_id, _CONTENT_TYPE, max_message_bytes)
-        timeout = request.headers.get("grpc-timeout")
-        timeout_seconds: float | None = None
-        if timeout is not None:
-            try:
-                timeout_seconds = grpc_timeout_seconds(timeout)
-            except ValueError:
-                stream.finish(GrpcStatus.INVALID_ARGUMENT, _INVALID_TIMEOUT)
-                return stream
-        message, decode_error = _decode(request, request_type, max_message_bytes)
+        stream = GrpcResponseStream(request.request_id, _CONTENT_TYPE, validated_limit)
+        timeout_seconds, timeout_error = _parse_request_timeout(request)
+        if timeout_error is not None:
+            stream.finish(timeout_error[0], timeout_error[1])
+            return stream
+        message, decode_error = _decode(request, request_type, validated_limit)
         if decode_error is not None or message is None:
             status, detail = decode_error or (GrpcStatus.INVALID_ARGUMENT, _UNDECODABLE)
             stream.finish(status, detail)
@@ -67,6 +69,7 @@ def grpc_unary_route[RequestT](
             if timeout_seconds is None:
                 payload = await call(message, request)
             else:
+                await _ensure_task()
                 scope = asyncio.timeout(timeout_seconds)
                 try:
                     async with scope:
@@ -82,9 +85,9 @@ def grpc_unary_route[RequestT](
         except asyncio.CancelledError:
             _end(stream, GrpcStatus.CANCELLED, _CANCELLED)
             raise
-        except Exception as error:
-            _logger.exception("gRPC handler for %s failed", path, exc_info=error)
-            _end(stream, GrpcStatus.UNKNOWN, type(error).__name__)
+        except Exception:
+            _logger.exception("gRPC handler for %s failed", path)
+            _end(stream, GrpcStatus.INTERNAL, _INTERNAL_ERROR)
             return stream
         try:
             stream.reply(payload)
@@ -102,7 +105,7 @@ def grpc_stream_route[RequestT](
     request_type: type[RequestT],
     call: GrpcStreamCall[RequestT],
     *,
-    max_message_bytes: int = _DEFAULT_MAX_MESSAGE_BYTES,
+    max_message_bytes: int | None = DEFAULT_MAX_MESSAGE_BYTES,
     close_poll_seconds: float = 1.0,
 ) -> Route:
     """Serve one server-streaming gRPC method from a native route.
@@ -112,39 +115,40 @@ def grpc_stream_route[RequestT](
         request_type: Protobuf message class with ``FromString``.
         call: Async iterator factory that receives the decoded message and the request and
             yields serialized response messages.
-        max_message_bytes: Largest response message; a larger one ends the call with
-            status ``8``.
+        max_message_bytes: Largest request and response message in bytes, or ``None`` to
+            disable size limits; larger messages end with status ``8``.
         close_poll_seconds: Interval between client-close checks while the stream is open.
 
     Returns:
         A ``POST`` route tagged ``grpc``.
+
+    Raises:
+        ValueError: ``max_message_bytes`` is not ``None`` and is nonpositive.
     """
+    validated_limit = _validate_max_message_bytes(max_message_bytes)
 
     async def endpoint(request: Request) -> GrpcResponseStream:
         task = await _ensure_task()
-        stream = GrpcResponseStream(request.request_id, _CONTENT_TYPE, max_message_bytes)
-        timeout = request.headers.get("grpc-timeout")
-        timeout_seconds: float | None = None
-        if timeout is not None:
-            try:
-                timeout_seconds = grpc_timeout_seconds(timeout)
-            except ValueError:
-                stream.finish(GrpcStatus.INVALID_ARGUMENT, _INVALID_TIMEOUT)
-                return stream
-        message, decode_error = _decode(request, request_type, max_message_bytes)
+        stream = GrpcResponseStream(request.request_id, _CONTENT_TYPE, validated_limit)
+        timeout_seconds, timeout_error = _parse_request_timeout(request)
+        if timeout_error is not None:
+            stream.finish(timeout_error[0], timeout_error[1])
+            return stream
+        message, decode_error = _decode(request, request_type, validated_limit)
         if decode_error is not None or message is None:
             status, detail = decode_error or (GrpcStatus.INVALID_ARGUMENT, _UNDECODABLE)
             stream.finish(status, detail)
             return stream
         watch = _CloseWatch(stream, task, close_poll_seconds)
+        watch.arm()
         try:
             if timeout_seconds is None:
-                status_out = await _pump(stream, call(message, request), watch)
+                status_out = await _pump(stream, call(message, request))
             else:
                 scope = asyncio.timeout(timeout_seconds)
                 try:
                     async with scope:
-                        status_out = await _pump(stream, call(message, request), watch)
+                        status_out = await _pump(stream, call(message, request))
                 except TimeoutError:
                     if not scope.expired():
                         raise
@@ -158,9 +162,9 @@ def grpc_stream_route[RequestT](
                 _end(stream, GrpcStatus.CANCELLED, _CANCELLED)
                 raise
             task.uncancel()
-        except Exception as error:
-            _logger.exception("gRPC handler for %s failed", path, exc_info=error)
-            _end(stream, GrpcStatus.UNKNOWN, type(error).__name__)
+        except Exception:
+            _logger.exception("gRPC handler for %s failed", path)
+            _end(stream, GrpcStatus.INTERNAL, _INTERNAL_ERROR)
         finally:
             watch.cancel()
         return stream
@@ -175,7 +179,7 @@ _UNDECODABLE = "request message could not be decoded"
 _INBOUND_OVERSIZE = "request message exceeds max_message_bytes"
 _OVERSIZE = "response message exceeds max_message_bytes"
 _DEADLINE = "deadline exceeded"
-_INVALID_TIMEOUT = "invalid grpc-timeout"
+_INTERNAL_ERROR = "internal server error"
 _CANCELLED = "call cancelled"
 _STATUS_MESSAGES = {GrpcStatus.DEADLINE_EXCEEDED: _DEADLINE, GrpcStatus.RESOURCE_EXHAUSTED: _OVERSIZE}
 
@@ -194,7 +198,7 @@ class _CloseWatch:
         self.peer_closed = False
 
     def arm(self) -> None:
-        """Start polling ``stream.closed`` after the first message went out."""
+        """Start polling ``stream.closed`` for peer disconnects."""
         if self._handle is None and not self.peer_closed:
             self._handle = self._loop.call_later(self._interval, self._check)
 
@@ -213,6 +217,23 @@ class _CloseWatch:
         self._handle = self._loop.call_later(self._interval, self._check)
 
 
+def _validate_max_message_bytes(max_message_bytes: int | None) -> int | None:
+    if max_message_bytes is not None and (isinstance(max_message_bytes, bool) or max_message_bytes <= 0):
+        msg = "max_message_bytes must be a positive integer or None"
+        raise ValueError(msg)
+    return None if max_message_bytes is None else int(max_message_bytes)
+
+
+def _parse_request_timeout(request: Request) -> tuple[float | None, tuple[GrpcStatus, str] | None]:
+    timeout = request.headers.get("grpc-timeout")
+    if timeout is None:
+        return None, None
+    try:
+        return parse_grpc_timeout(timeout), None
+    except GrpcError as exc:
+        return None, (exc.status, exc.details)
+
+
 def _end(stream: GrpcResponseStream, status: int, message: str = "", details: bytes | None = None) -> None:
     """Write trailers unless the call already ended."""
     if not stream.finished:
@@ -226,60 +247,36 @@ def _end_with_error(stream: GrpcResponseStream, error: GrpcError) -> None:
 def _decode[RequestT](
     request: Request,
     request_type: type[RequestT],
-    max_message_bytes: int,
+    max_message_bytes: int | None,
 ) -> tuple[RequestT | None, tuple[GrpcStatus, str] | None]:
     """Decode exactly one Length-Prefixed protobuf message, enforcing ``max_message_bytes``."""
     raw = request.body
     if not raw:
         return None, (GrpcStatus.INVALID_ARGUMENT, _UNDECODABLE)
-    if len(raw) >= 5 and raw[0] in (0, 1):
-        offset = 0
-        frame_count = 0
-        has_compressed = False
-        total = len(raw)
-        while offset + 5 <= total:
-            compressed, length = _LPM_HEADER_STRUCT.unpack_from(raw, offset)
-            if compressed not in (0, 1):
-                return None, (GrpcStatus.INVALID_ARGUMENT, _UNDECODABLE)
-            if length > max_message_bytes:
-                return None, (GrpcStatus.RESOURCE_EXHAUSTED, _INBOUND_OVERSIZE)
-            offset += 5
-            if offset + length > total:
-                return None, (GrpcStatus.INVALID_ARGUMENT, _UNDECODABLE)
-            if compressed == 1:
-                has_compressed = True
-            frame_count += 1
-            offset += length
-        if offset < total or frame_count != 1:
-            return None, (GrpcStatus.INVALID_ARGUMENT, _UNDECODABLE)
-        if has_compressed:
-            encoding = (request.headers.get("grpc-encoding") or "identity").strip().lower()
-            if encoding != "gzip":
-                return None, (GrpcStatus.UNIMPLEMENTED, f"unsupported grpc-encoding: {encoding}")
-            from_string = getattr(request_type, "FromString", None)
-            if not callable(from_string):
-                return None, (GrpcStatus.INVALID_ARGUMENT, _UNDECODABLE)
-            try:
-                frames = decode_lpm_frames(raw, max_message_bytes=max_message_bytes)
-                decoded = cast("RequestT", from_string(frames[0]))
-            except GrpcError as exc:
-                if exc.status is GrpcStatus.RESOURCE_EXHAUSTED:
-                    return None, (GrpcStatus.RESOURCE_EXHAUSTED, _INBOUND_OVERSIZE)
-                return None, (GrpcStatus.INVALID_ARGUMENT, _UNDECODABLE)
-            except Exception:
-                _logger.debug("Failed to decode compressed gRPC request frame", exc_info=True)
-                return None, (GrpcStatus.INVALID_ARGUMENT, _UNDECODABLE)
-            return decoded, None
-    elif len(raw) > max_message_bytes:
-        return None, (GrpcStatus.RESOURCE_EXHAUSTED, _INBOUND_OVERSIZE)
+    inbound_encoding, _ = extract_grpc_encodings(request.headers.items())
+    if inbound_encoding not in SUPPORTED_GRPC_ENCODINGS:
+        return None, (GrpcStatus.UNIMPLEMENTED, f"unsupported grpc-encoding: {inbound_encoding}")
+    decoder = LpmDecoder(max_message_bytes=max_message_bytes, inbound_encoding=inbound_encoding)
     try:
-        messages = request.decode_grpc_frames(request_type, "proto")
+        frames = decoder.feed(raw)
+        decoder.finish()
+    except GrpcError as exc:
+        if exc.status is GrpcStatus.RESOURCE_EXHAUSTED:
+            return None, (GrpcStatus.RESOURCE_EXHAUSTED, _INBOUND_OVERSIZE)
+        if exc.status is GrpcStatus.UNIMPLEMENTED:
+            return None, (GrpcStatus.UNIMPLEMENTED, exc.details)
+        return None, (GrpcStatus.INTERNAL, exc.details)
+    if len(frames) != 1:
+        return None, (GrpcStatus.INVALID_ARGUMENT, _UNDECODABLE)
+    from_string = getattr(request_type, "FromString", None)
+    if not callable(from_string):
+        return None, (GrpcStatus.INVALID_ARGUMENT, _UNDECODABLE)
+    try:
+        decoded = cast("RequestT", from_string(frames[0]))
     except Exception:
         _logger.debug("Failed to decode gRPC request frame", exc_info=True)
         return None, (GrpcStatus.INVALID_ARGUMENT, _UNDECODABLE)
-    if len(messages) != 1:
-        return None, (GrpcStatus.INVALID_ARGUMENT, _UNDECODABLE)
-    return messages[0], None
+    return decoded, None
 
 
 async def _ensure_task() -> asyncio.Task[object]:
@@ -294,7 +291,7 @@ async def _ensure_task() -> asyncio.Task[object]:
     return task
 
 
-async def _pump(stream: GrpcResponseStream, items: AsyncIterator[Buffer], watch: _CloseWatch) -> GrpcStatus | None:
+async def _pump(stream: GrpcResponseStream, items: AsyncIterator[Buffer]) -> GrpcStatus | None:
     """Send every item, returning the status to finish with, or ``None`` when the peer is gone."""
     try:
         async for item in items:
@@ -304,7 +301,6 @@ async def _pump(stream: GrpcResponseStream, items: AsyncIterator[Buffer], watch:
                 return GrpcStatus.RESOURCE_EXHAUSTED
             except ConnectionResetError:
                 return None
-            watch.arm()
         return GrpcStatus.OK
     finally:
         aclose = getattr(items, "aclose", None)

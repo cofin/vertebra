@@ -137,11 +137,51 @@ impl BridgeCorrelation {
             }));
             let weak = Arc::downgrade(self);
             bridge.set_stream_sink(Arc::new(move |frame| match weak.upgrade() {
-                Some(corr) => corr
-                    .streams
-                    .deliver_blocking(frame, |id, response| corr.complete(id, response)),
+                Some(corr) => corr.deliver_stream_frame(frame),
                 None => StreamDelivery::Closed,
             }));
+        }
+    }
+
+    fn deliver_stream_frame(
+        &self,
+        frame: vertebra_core::bridge::ResponseStreamFrame,
+    ) -> StreamDelivery {
+        let is_probe = !frame.is_first()
+            && !frame.is_terminal()
+            && !frame.is_error()
+            && !frame.has_trailers()
+            && !frame.is_sse_publish()
+            && !frame.is_sse_attach()
+            && frame.body.is_empty()
+            && frame.headers_raw.is_empty();
+        if is_probe && !self.streams.is_active(frame.request_id) {
+            return if self.probe_pending_open(frame.request_id) {
+                StreamDelivery::Accepted
+            } else {
+                StreamDelivery::Closed
+            };
+        }
+        self.streams
+            .deliver_blocking(frame, |id, response| self.complete(id, response))
+    }
+
+    fn probe_pending_open(&self, correlation_id: u64) -> bool {
+        let cid = CorrelationId::from_raw(correlation_id);
+        let shard_idx = cid.shard() & BRIDGE_SHARD_MASK;
+        let outcome = {
+            let mut slab = self.shards[shard_idx]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            slab.probe_pending(cid)
+        };
+        match outcome {
+            Some((true, _)) => true,
+            Some((false, _)) => {
+                self.active_requests.0.fetch_sub(1, Ordering::Release);
+                false
+            }
+            None => false,
         }
     }
 

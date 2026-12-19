@@ -68,13 +68,21 @@ fn encode_trailers(status: GrpcStatus, message: &str, details: Option<&[u8]>) ->
 pub struct GrpcResponseStream {
     request_id: u64,
     content_type_header: Vec<u8>,
-    max_message_bytes: usize,
+    max_message_bytes: Option<usize>,
     state: AtomicU8,
     messages_sent: AtomicU64,
     /// Held by the first submit until its headers frame is submitted, so a concurrent
     /// send or finish cannot submit a frame ahead of the headers.
     first_submit: Mutex<()>,
     headers_submitted: AtomicBool,
+}
+
+impl Drop for GrpcResponseStream {
+    fn drop(&mut self) {
+        if !matches!(*self.state.get_mut(), STATE_FINISHED | STATE_PEER_CLOSED) {
+            closed_streams::forget_stream(self.request_id);
+        }
+    }
 }
 
 impl GrpcResponseStream {
@@ -102,10 +110,11 @@ impl GrpcResponseStream {
             }
             _ => {}
         }
-        if len > self.max_message_bytes {
+        if let Some(limit) = self.max_message_bytes
+            && len > limit
+        {
             return Err(PyValueError::new_err(format!(
-                "gRPC message of {len} bytes exceeds max_message_bytes {}",
-                self.max_message_bytes
+                "gRPC message of {len} bytes exceeds max_message_bytes {limit}"
             )));
         }
         Ok(())
@@ -162,9 +171,6 @@ impl GrpcResponseStream {
             self.check_sendable(payload.len())?;
             return Err(PyRuntimeError::new_err("gRPC response stream is finished"));
         }
-        if first && !finish {
-            closed_streams::register_stream(self.request_id);
-        }
         let mut frame = bytes::BytesMut::new();
         encode_grpc_frame(payload, false, &mut frame);
         let trailers = if finish {
@@ -197,14 +203,14 @@ impl GrpcResponseStream {
         if first {
             self.headers_submitted.store(true, Ordering::Release);
         }
+        if finish {
+            closed_streams::forget_stream(self.request_id);
+        }
         if delivery? == StreamDelivery::Closed {
             self.mark_peer_closed();
             return Err(PyConnectionResetError::new_err("stream closed by peer"));
         }
         self.messages_sent.fetch_add(1, Ordering::Relaxed);
-        if finish {
-            closed_streams::forget_stream(self.request_id);
-        }
         Ok(())
     }
 }
@@ -212,15 +218,29 @@ impl GrpcResponseStream {
 #[pymethods]
 impl GrpcResponseStream {
     #[new]
-    #[pyo3(signature = (request_id, content_type="application/grpc+proto", max_message_bytes=4_194_304))]
-    fn new(request_id: u64, content_type: &str, max_message_bytes: usize) -> Self {
+    #[pyo3(signature = (request_id, content_type="application/grpc+proto", max_message_bytes=Some(4_194_304)))]
+    fn new(
+        request_id: u64,
+        content_type: &str,
+        max_message_bytes: Option<isize>,
+    ) -> PyResult<Self> {
+        let max_message_bytes = match max_message_bytes {
+            None => None,
+            Some(limit) if limit > 0 => Some(limit as usize),
+            Some(_) => {
+                return Err(PyValueError::new_err(
+                    "max_message_bytes must be a positive integer or None",
+                ));
+            }
+        };
         let mut content_type_header = Vec::with_capacity(16 + content_type.len());
         push_compact_pair(
             &mut content_type_header,
             b"content-type",
             content_type.as_bytes(),
         );
-        Self {
+        closed_streams::register_stream(request_id);
+        Ok(Self {
             request_id,
             content_type_header,
             max_message_bytes,
@@ -228,7 +248,7 @@ impl GrpcResponseStream {
             messages_sent: AtomicU64::new(0),
             first_submit: Mutex::new(()),
             headers_submitted: AtomicBool::new(false),
-        }
+        })
     }
 
     /// Frame and send one serialized message; the first call also sends response headers.
@@ -337,30 +357,35 @@ impl GrpcResponseStream {
         self.state.load(Ordering::Acquire) == STATE_FINISHED
     }
 
-    /// Whether the client closed the stream; checked only after response headers went out.
+    /// Whether the client closed the stream; checked in both open and streaming states.
     #[getter]
     fn closed(&self, py: Python<'_>) -> bool {
-        match self.state.load(Ordering::Acquire) {
+        let state = self.state.load(Ordering::Acquire);
+        match state {
             STATE_PEER_CLOSED => true,
-            STATE_HEADERS_SENT => {
+            STATE_OPEN | STATE_HEADERS_SENT => {
                 let request_id = self.request_id;
                 let closed = if shm_transport_initialized() {
                     closed_streams::stream_closed(request_id)
                 } else {
                     py.detach(|| closed_streams::stream_closed(request_id))
                 };
-                if closed
-                    && self
-                        .state
-                        .compare_exchange(
-                            STATE_HEADERS_SENT,
+                if closed {
+                    let mut current = state;
+                    while matches!(current, STATE_OPEN | STATE_HEADERS_SENT) {
+                        match self.state.compare_exchange(
+                            current,
                             STATE_PEER_CLOSED,
                             Ordering::AcqRel,
                             Ordering::Acquire,
-                        )
-                        .is_ok()
-                {
-                    closed_streams::forget_stream(request_id);
+                        ) {
+                            Ok(_) => {
+                                closed_streams::forget_stream(request_id);
+                                break;
+                            }
+                            Err(next) => current = next,
+                        }
+                    }
                 }
                 closed
             }
@@ -416,5 +441,20 @@ mod tests {
                 ("grpc-status-details-bin".into(), "CAU".into()),
             ]
         );
+    }
+
+    #[test]
+    fn max_message_bytes_allows_none_and_rejects_nonpositive() {
+        let unbounded = GrpcResponseStream::new(100, "application/grpc+proto", None)
+            .expect("None disables max_message_bytes");
+        assert!(unbounded.check_sendable(8 * 1024 * 1024).is_ok());
+
+        let bounded = GrpcResponseStream::new(101, "application/grpc+proto", Some(8))
+            .expect("positive cap accepted");
+        assert!(bounded.check_sendable(8).is_ok());
+        assert!(bounded.check_sendable(9).is_err());
+
+        assert!(GrpcResponseStream::new(102, "application/grpc+proto", Some(0)).is_err());
+        assert!(GrpcResponseStream::new(103, "application/grpc+proto", Some(-1)).is_err());
     }
 }
