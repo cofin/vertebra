@@ -1,4 +1,4 @@
-//! Synchronous physical PostgreSQL session client (`vertebra._postgres.SyncPostgresClient`).
+//! Synchronous physical PostgreSQL session client (`vertebra.db.adapters.postgres._native.SyncPostgresClient`).
 
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
@@ -907,12 +907,12 @@ pub(crate) fn ensure_copy_in_open(
     Ok(())
 }
 
-/// Physical synchronous native PostgreSQL client (`vertebra._postgres.SyncPostgresClient`).
+/// Physical synchronous native PostgreSQL client (`vertebra.db.adapters.postgres._native.SyncPostgresClient`).
 #[cfg_attr(
     not(Py_GIL_DISABLED),
     pyclass(
         name = "SyncPostgresClient",
-        module = "vertebra._postgres",
+        module = "vertebra.db.adapters.postgres._native",
         frozen,
         immutable_type,
         weakref,
@@ -923,7 +923,7 @@ pub(crate) fn ensure_copy_in_open(
     Py_GIL_DISABLED,
     pyclass(
         name = "SyncPostgresClient",
-        module = "vertebra._postgres",
+        module = "vertebra.db.adapters.postgres._native",
         frozen,
         immutable_type,
         weakref
@@ -943,7 +943,7 @@ impl SyncPostgresClient {
         }
     }
 
-    /// Register synchronous client, cursor, portal, Arrow stream, and COPY types on `vertebra._postgres`.
+    /// Register synchronous client, cursor, portal, Arrow stream, and COPY types on `vertebra.db.adapters.postgres._native`.
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<Self>()?;
         m.add_class::<crate::cursor::SyncPostgresCursor>()?;
@@ -955,10 +955,10 @@ impl SyncPostgresClient {
     }
 }
 
-/// Exclusive synchronous binary `COPY ... TO STDOUT` iterator (`vertebra._postgres.SyncPostgresCopyOut`).
+/// Exclusive synchronous binary `COPY ... TO STDOUT` iterator (`vertebra.db.adapters.postgres._native.SyncPostgresCopyOut`).
 #[pyclass(
     name = "SyncPostgresCopyOut",
-    module = "vertebra._postgres",
+    module = "vertebra.db.adapters.postgres._native",
     frozen,
     immutable_type
 )]
@@ -1044,10 +1044,10 @@ impl SyncPostgresCopyOut {
     }
 }
 
-/// Exclusive synchronous binary `COPY ... FROM STDIN` stream (`vertebra._postgres.SyncPostgresCopyIn`).
+/// Exclusive synchronous binary `COPY ... FROM STDIN` stream (`vertebra.db.adapters.postgres._native.SyncPostgresCopyIn`).
 #[pyclass(
     name = "SyncPostgresCopyIn",
-    module = "vertebra._postgres",
+    module = "vertebra.db.adapters.postgres._native",
     frozen,
     immutable_type
 )]
@@ -1212,10 +1212,10 @@ impl SyncPostgresCopyIn {
     }
 }
 
-/// Session-pinned synchronous PostgreSQL Protocol 3.0 portal (`vertebra._postgres.SyncPostgresPortal`).
+/// Session-pinned synchronous PostgreSQL Protocol 3.0 portal (`vertebra.db.adapters.postgres._native.SyncPostgresPortal`).
 #[pyclass(
     name = "SyncPostgresPortal",
-    module = "vertebra._postgres",
+    module = "vertebra.db.adapters.postgres._native",
     frozen,
     immutable_type
 )]
@@ -1287,10 +1287,10 @@ impl SyncPostgresPortal {
     }
 }
 
-/// Pinned synchronous `VTBARROW` shared-memory Arrow IPC batch iterator (`vertebra._postgres.SyncPostgresArrowStream`).
+/// Pinned synchronous `VTBARROW` shared-memory Arrow IPC batch iterator (`vertebra.db.adapters.postgres._native.SyncPostgresArrowStream`).
 #[pyclass(
     name = "SyncPostgresArrowStream",
-    module = "vertebra._postgres",
+    module = "vertebra.db.adapters.postgres._native",
     frozen,
     immutable_type
 )]

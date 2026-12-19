@@ -1,4 +1,4 @@
-"""Type stubs for the ``vertebra._databricks`` native extension module."""
+"""Type stubs for the ``vertebra.db.adapters.databricks._native`` native extension module."""
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Self, TypedDict, final, type_check_only

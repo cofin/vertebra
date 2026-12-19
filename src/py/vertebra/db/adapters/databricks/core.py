@@ -15,10 +15,10 @@ from vertebra.utils.type_converters import time_iso_convert
 if TYPE_CHECKING:
     from types import ModuleType
 
-    from vertebra._databricks import AsyncDatabricksClient, SyncDatabricksClient
+    from vertebra.db.adapters.databricks._native import AsyncDatabricksClient, SyncDatabricksClient
 
     class _DatabricksModule(Protocol):
-        """Typed view of the lazily imported ``vertebra._databricks`` native extension module."""
+        """Typed view of the lazily imported ``vertebra.db.adapters.databricks._native`` native extension module."""
 
         SyncDatabricksClient: type[SyncDatabricksClient]
         AsyncDatabricksClient: type[AsyncDatabricksClient]
@@ -32,11 +32,11 @@ class DatabricksCore:
 
     @staticmethod
     def load_native_module() -> "ModuleType":
-        """Lazily import ``vertebra._databricks`` or raise ``MissingDependencyError``."""
+        """Lazily import ``vertebra.db.adapters.databricks._native`` or raise ``MissingDependencyError``."""
         return cast(
             "ModuleType",
             ensure_module(
-                "vertebra._databricks",
+                "vertebra.db.adapters.databricks._native",
                 package="vertebra-core[databricks]",
                 extra="databricks",
             ),

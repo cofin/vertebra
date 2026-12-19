@@ -45,8 +45,8 @@ pub fn broker_engine_capsule(py: Python<'_>) -> PyResult<Bound<'_, PyCapsule>> {
     new_broker_engine_pycapsule(py, Arc::new(SybaseBrokerBackend::new_capsule_backend()))
 }
 
-/// Native Sybase (TDS 5.0) Python extension module (`vertebra._sybase`).
-#[pymodule(gil_used = false)]
+/// Native Sybase (TDS 5.0) Python extension module (`vertebra.db.adapters.sybase._native`).
+#[pymodule(name = "_native", gil_used = false)]
 pub fn _sybase(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;

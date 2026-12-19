@@ -23,7 +23,7 @@ use crate::py_raw_cursor::AsyncMongoDBRawCursor;
     not(Py_GIL_DISABLED),
     pyclass(
         name = "AsyncMongoDBClient",
-        module = "vertebra._mongodb",
+        module = "vertebra.db.adapters.mongodb._native",
         frozen,
         immutable_type,
         weakref,
@@ -34,7 +34,7 @@ use crate::py_raw_cursor::AsyncMongoDBRawCursor;
     Py_GIL_DISABLED,
     pyclass(
         name = "AsyncMongoDBClient",
-        module = "vertebra._mongodb",
+        module = "vertebra.db.adapters.mongodb._native",
         frozen,
         immutable_type,
         weakref
@@ -501,7 +501,7 @@ impl AsyncMongoDBClient {
     }
 }
 
-/// Register `AsyncMongoDBClient` on `vertebra._mongodb`.
+/// Register `AsyncMongoDBClient` on `vertebra.db.adapters.mongodb._native`.
 pub fn register_py_async_client(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AsyncMongoDBClient>()?;
     Ok(())

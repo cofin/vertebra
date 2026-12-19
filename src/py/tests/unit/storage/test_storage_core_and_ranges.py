@@ -11,8 +11,7 @@ from typing import Any, cast
 
 import pytest
 
-import vertebra._storage as native_st
-from vertebra._storage import StorageBuffer
+import vertebra.storage._native as native_st
 from vertebra.storage import (
     AsyncObjectStore,
     AsyncReadableFile,
@@ -28,6 +27,7 @@ from vertebra.storage import (
     SyncReadableFile,
     parse_byte_range,
 )
+from vertebra.storage._native import StorageBuffer
 from vertebra.typing import (
     ImproperConfigurationError,
     IntegrityError,
@@ -552,8 +552,8 @@ def test_fail_closed_missing_storage_extension_raises_missing_dependency(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Masking vertebra._storage causes SyncObjectStore and AsyncObjectStore to raise MissingDependencyError."""
-    monkeypatch.setitem(sys.modules, "vertebra._storage", None)
+    """Masking vertebra.storage._native causes SyncObjectStore and AsyncObjectStore to raise MissingDependencyError."""
+    monkeypatch.setitem(sys.modules, "vertebra.storage._native", None)
     reset_dependency_cache()
     try:
         with pytest.raises(MissingDependencyError) as exc_file:

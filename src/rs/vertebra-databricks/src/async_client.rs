@@ -32,7 +32,7 @@ fn spawn_cancel_active(client: Arc<DatabricksClient>) -> impl FnOnce() + Send + 
     name = "AsyncDatabricksClient",
     frozen,
     immutable_type,
-    module = "vertebra._databricks"
+    module = "vertebra.db.adapters.databricks._native"
 )]
 pub struct AsyncDatabricksClient {
     inner: Arc<DatabricksClient>,
@@ -515,7 +515,7 @@ impl AsyncDatabricksClient {
     }
 }
 
-/// Register `AsyncDatabricksClient` on `vertebra._databricks`.
+/// Register `AsyncDatabricksClient` on `vertebra.db.adapters.databricks._native`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AsyncDatabricksClient>()?;
     Ok(())

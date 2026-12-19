@@ -386,6 +386,7 @@ def test_build_ci_wheels_parsing_staging_and_server_profiles(tmp_path: Path) -> 
     fake_wheel = tmp_path / "vertebra_core-0.3.0-cp312-cp312-linux_x86_64.whl"
     with zipfile.ZipFile(fake_wheel, "w") as archive:
         archive.writestr("vertebra/_vertebra.cpython-312-x86_64-linux-gnu.so", b"FAKE_SO")
+        archive.writestr("vertebra/db/adapters/postgres/_native.cpython-312-x86_64-linux-gnu.so", b"FAKE_PG_SO")
         archive.writestr("vertebra/bin/vertebra-server", b"FAKE_BIN")
         archive.writestr("vertebra/__init__.py", b"__version__ = '0.3.0'\n")
     stage_dir = tmp_path / "pkg"
@@ -393,6 +394,7 @@ def test_build_ci_wheels_parsing_staging_and_server_profiles(tmp_path: Path) -> 
     assert sorted(p.relative_to(stage_dir).as_posix() for p in staged) == [
         "_vertebra.cpython-312-x86_64-linux-gnu.so",
         "bin/vertebra-server",
+        "db/adapters/postgres/_native.cpython-312-x86_64-linux-gnu.so",
     ]
     assert not (stage_dir / "__init__.py").exists()
 

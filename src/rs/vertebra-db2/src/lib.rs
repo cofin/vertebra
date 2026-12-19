@@ -1,5 +1,5 @@
 //! Native pure-Rust IBM Db2 LUW (DRDA) client, connection pool, PEP 249 cursors, Arrow IPC
-//! streaming, progressive LOB streaming, and SHM checkout broker for Vertebra (`vertebra._db2`).
+//! streaming, progressive LOB streaming, and SHM checkout broker for Vertebra (`vertebra.db.adapters.db2._native`).
 
 pub mod arrow_export;
 pub mod async_client;
@@ -34,7 +34,7 @@ use crate::broker::Db2BrokerBackend;
 use crate::sync_client::{SyncDB2ArrowStream, SyncDB2Client, SyncDB2LobReader};
 use crate::sync_pool::SyncDB2Pool;
 
-/// Indicates that `vertebra._db2` declares `gil_used = false` for free-threaded CPython.
+/// Indicates that `vertebra.db.adapters.db2._native` declares `gil_used = false` for free-threaded CPython.
 pub const GIL_USED: bool = false;
 
 /// Export the `vertebra.BrokerEngineCapsule` PyCapsule for IBM Db2 (`DIALECT_TAG_DB2 = 15`).
@@ -43,7 +43,7 @@ pub fn broker_engine_capsule(py: Python<'_>) -> PyResult<Bound<'_, PyCapsule>> {
     new_broker_engine_pycapsule(py, Arc::new(Db2BrokerBackend::new_capsule_backend()))
 }
 
-#[pymodule(gil_used = false)]
+#[pymodule(name = "_native", gil_used = false)]
 pub fn _db2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;
@@ -91,14 +91,14 @@ mod tests {
             for name in expected {
                 assert!(
                     module.hasattr(name).expect("hasattr"),
-                    "missing expected export `{name}` on vertebra._db2"
+                    "missing expected export `{name}` on vertebra.db.adapters.db2._native"
                 );
             }
             for key in module.dict().keys() {
                 let attr: String = key.extract().expect("attr name");
                 assert!(
                     !attr.contains("Db2"),
-                    "unexpected legacy Db2 export `{attr}` on vertebra._db2"
+                    "unexpected legacy Db2 export `{attr}` on vertebra.db.adapters.db2._native"
                 );
             }
 

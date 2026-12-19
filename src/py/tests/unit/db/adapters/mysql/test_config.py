@@ -8,9 +8,6 @@ import msgspec
 import pytest
 
 from tests.unit.db.adapters.mysql._doubles import _MySQLTlsLoopbackServer
-from vertebra._mysql import (
-    SyncMySQLClient,
-)
 from vertebra.db import (
     DatabaseError,
 )
@@ -20,6 +17,9 @@ from vertebra.db.adapters.mysql import (
     MySQLCore,
     SyncMySQLDriver,
     build_mysql_connect_kwargs,
+)
+from vertebra.db.adapters.mysql._native import (
+    SyncMySQLClient,
 )
 from vertebra.db.adapters.mysql.config import build_mysql_client_kwargs
 from vertebra.db.cloud import AZURE_MYSQL_SCOPE, AWSRDSIAMTokenProvider, AzureEntraTokenProvider, aws_rds_root_ca_pem

@@ -28,14 +28,6 @@ from tests.unit.db.adapters.postgres._doubles.wire import (
     row_desc,
     run_loopback_pg,
 )
-from vertebra._postgres import (
-    AsyncPostgresClient,
-    AsyncPostgresCursor,
-    AsyncPostgresPool,
-    SyncPostgresClient,
-    SyncPostgresCursor,
-    SyncPostgresPool,
-)
 from vertebra._vertebra import (
     DataError,
     IntegrityError,
@@ -48,6 +40,14 @@ from vertebra.db.adapters.postgres import (
     AsyncPostgreSQLDriver,
     PostgreSQLConfig,
     SyncPostgreSQLDriver,
+)
+from vertebra.db.adapters.postgres._native import (
+    AsyncPostgresClient,
+    AsyncPostgresCursor,
+    AsyncPostgresPool,
+    SyncPostgresClient,
+    SyncPostgresCursor,
+    SyncPostgresPool,
 )
 from vertebra.db.adapters.postgres.types import (
     PG_UNCHANGED_TOAST,

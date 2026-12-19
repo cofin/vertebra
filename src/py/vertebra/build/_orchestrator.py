@@ -1,6 +1,6 @@
 """Build orchestrator for Vertebra frontend integration.
 
-Defaults to the native bundler (Rolldown via vertebra._bundler) and
+Defaults to the native bundler (Rolldown via vertebra.build._native) and
 runs Vite when the native extension is unavailable.
 """
 
@@ -341,7 +341,7 @@ class BuildOrchestrator:
             self._run_vite(dev=dev)
 
     def _run_native(self, *, dev: bool) -> None:
-        bundler_mod = ensure_module("vertebra._bundler", package="vertebra-core[bundler]", extra="bundler")
+        bundler_mod = ensure_module("vertebra.build._native", package="vertebra-core[bundler]", extra="bundler")
         resolved_entries = self.config.resolved_entries
         if not resolved_entries:
             return

@@ -1,4 +1,4 @@
-//! Native Oracle AQ / TxEventQ notification listener and publisher (`vertebra._oracle`).
+//! Native Oracle AQ / TxEventQ notification listener and publisher (`vertebra.db.adapters.oracle._native`).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -56,7 +56,7 @@ pub fn is_idle_dequeue_timeout(err: &OracleError) -> bool {
 /// Immutable AQ / TxEventQ notification frame delivered by [`AsyncOracleListener`].
 #[pyclass(
     name = "OracleNotification",
-    module = "vertebra._oracle",
+    module = "vertebra.db.adapters.oracle._native",
     frozen,
     immutable_type
 )]
@@ -514,7 +514,7 @@ fn run_live_aq_worker(
 /// Dedicated AQ / TxEventQ listener owning an isolated worker thread and bounded 1024-frame ring buffer.
 #[pyclass(
     name = "AsyncOracleListener",
-    module = "vertebra._oracle",
+    module = "vertebra.db.adapters.oracle._native",
     frozen,
     immutable_type,
     weakref
@@ -698,7 +698,7 @@ impl Drop for AsyncOracleListener {
 /// Dedicated AQ / TxEventQ synchronous listener owning an isolated worker thread and bounded ring buffer.
 #[pyclass(
     name = "SyncOracleListener",
-    module = "vertebra._oracle",
+    module = "vertebra.db.adapters.oracle._native",
     frozen,
     immutable_type,
     weakref

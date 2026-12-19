@@ -197,7 +197,7 @@ class SyncEmbeddedSSRClient:
 
     def __init__(self, bundle_path: str, pool_size: int = 4, timeout_ms: int = 1000) -> None:
         if _bundler is None:
-            msg = "vertebra._bundler native extension is required for SyncEmbeddedSSRClient"
+            msg = "vertebra.build._native native extension is required for SyncEmbeddedSSRClient"
             raise ImportError(msg)
         self._pool = _bundler.SSRPool(bundle_path, pool_size, timeout_ms)
 
@@ -477,7 +477,7 @@ def create_sync_ssr_client(
         try:
             return SyncEmbeddedSSRClient(entry, pool_size, timeout_ms=timeout_ms)
         except ImportError:
-            logger.warning("Native SSR (vertebra._bundler) unavailable. Falling back to sidecar mode.")
+            logger.warning("Native SSR (vertebra.build._native) unavailable. Falling back to sidecar mode.")
             return SyncSidecarSSRClient(entry, sidecar_port)
         except Exception:
             logger.exception("Native SSR init failed, falling back to sidecar")
@@ -509,7 +509,7 @@ def create_async_ssr_client(
         try:
             return AsyncEmbeddedSSRClient(entry, pool_size, timeout_ms=timeout_ms)
         except ImportError:
-            logger.warning("Native SSR (vertebra._bundler) unavailable. Falling back to sidecar mode.")
+            logger.warning("Native SSR (vertebra.build._native) unavailable. Falling back to sidecar mode.")
             return AsyncSidecarSSRClient(entry, sidecar_port)
         except Exception:
             logger.exception("Native SSR init failed, falling back to sidecar")
@@ -823,4 +823,4 @@ class AsyncSidecarSSRClient(_BaseSidecarSSRClient):
         return await SyncPool.default().submit_async(self._render_sync, page)
 
 
-_bundler = import_optional("vertebra._bundler")
+_bundler = import_optional("vertebra.build._native")

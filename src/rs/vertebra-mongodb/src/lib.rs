@@ -1,4 +1,4 @@
-//! `vertebra-mongodb` — Pure-Rust MongoDB and wire-compatible document database extension (`vertebra._mongodb`).
+//! `vertebra-mongodb` — Pure-Rust MongoDB and wire-compatible document database extension (`vertebra.db.adapters.mongodb._native`).
 
 pub mod arrow_export;
 pub mod arrow_schema;
@@ -24,7 +24,7 @@ pub const FREE_THREADED: bool = cfg!(Py_GIL_DISABLED);
 pub const AWS_AUTH_COMPILED: bool = cfg!(feature = "aws-auth");
 pub const GSSAPI_AUTH_COMPILED: bool = cfg!(feature = "gssapi-auth");
 
-/// Sorted public exports exposed on `vertebra._mongodb.__all__`.
+/// Sorted public exports exposed on `vertebra.db.adapters.mongodb._native.__all__`.
 pub const MODULE_EXPORTS: &[&str] = &[
     "AWS_AUTH_COMPILED",
     "AsyncMongoDBClient",
@@ -74,7 +74,7 @@ fn populate_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-#[pymodule(gil_used = false)]
+#[pymodule(name = "_native", gil_used = false)]
 fn _mongodb(m: &Bound<'_, PyModule>) -> PyResult<()> {
     populate_module(m)
 }

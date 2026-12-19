@@ -1,4 +1,4 @@
-"""Compiled extension unit tests for ``vertebra._databricks`` over a REST v2.0 loopback."""
+"""Compiled extension unit tests for ``vertebra.db.adapters.databricks._native`` over a REST v2.0 loopback."""
 
 import asyncio
 import gc
@@ -18,7 +18,7 @@ from vertebra._vertebra import ArrowCursor, InterfaceError, ProgrammingError
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-_databricks = pytest.importorskip("vertebra._databricks")
+_databricks = pytest.importorskip("vertebra.db.adapters.databricks._native")
 
 SyncDatabricksClient = _databricks.SyncDatabricksClient
 AsyncDatabricksClient = _databricks.AsyncDatabricksClient

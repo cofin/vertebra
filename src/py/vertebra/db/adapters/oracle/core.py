@@ -578,9 +578,9 @@ class OracleCore:
 
     @staticmethod
     def require_native_module() -> Any:
-        """Import and return the native `vertebra._oracle` extension module."""
+        """Import and return the native `vertebra.db.adapters.oracle._native` extension module."""
         return ensure_module(
-            "vertebra._oracle",
+            "vertebra.db.adapters.oracle._native",
             package="vertebra-core[oracle]",
             install_package="vertebra-core[oracle]",
             extra="oracle",

@@ -16,8 +16,8 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-import vertebra._storage as native_storage_mod
 import vertebra._vertebra as core_mod
+import vertebra.storage._native as native_storage_mod
 from vertebra.storage import (
     AsyncObjectStore,
     AzureConfig,
@@ -342,7 +342,7 @@ def test_signing_invalid_keys_and_rfc3986_paths() -> None:
 
 
 def test_native_oci_par_and_gcs_iam_assembly_exports() -> None:
-    """Verify sign_oci_par_url, build_gcs_v4_canonical_request, and assemble_gcs_iam_v4_url on vertebra._storage."""
+    """Verify sign_oci_par_url, build_gcs_v4_canonical_request, and assemble_gcs_iam_v4_url on vertebra.storage._native."""
     par_url = native_storage_mod.sign_oci_par_url(
         "lakehouse",
         "mytenancy",
@@ -1019,7 +1019,7 @@ def test_verify_presigned_url_gcs_missing_key_raises_value_error() -> None:
     ],
 )
 def test_storage_exports_unprefixed_functions_without_py_aliases(fn_name: str) -> None:
-    """Verify vertebra._storage exports unprefixed signing/chunking functions with no py_* aliases."""
+    """Verify vertebra.storage._native exports unprefixed signing/chunking functions with no py_* aliases."""
     assert callable(getattr(native_storage_mod, fn_name))
     assert not hasattr(native_storage_mod, f"py_{fn_name}")
 

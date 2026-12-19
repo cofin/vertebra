@@ -280,7 +280,7 @@ class _SESEmailBackendImpl:
 
     def _sign_request(self, url: str, body: bytes) -> dict[str, str]:
         """Sign the request using native Rust SigV4 signer without botocore."""
-        storage_mod = ensure_module("vertebra._storage", package="vertebra-storage", extra="storage")
+        storage_mod = ensure_module("vertebra.storage._native", package="vertebra-storage", extra="storage")
         headers = storage_mod.sign_aws_sigv4_headers(
             "ses",
             self._config.region,

@@ -1,4 +1,4 @@
-//! `vertebra-databricks` crate and `vertebra._databricks` PyO3 extension module.
+//! `vertebra-databricks` crate and `vertebra.db.adapters.databricks._native` PyO3 extension module.
 
 pub mod arrow_ipc;
 pub mod arrow_rows;
@@ -27,7 +27,7 @@ pub(crate) const DATABRICKS_COMPLETION_DRAINER_ATTR: &str =
 
 pub use vertebra_db::py_broker::FREE_THREADED;
 
-#[pymodule(gil_used = false)]
+#[pymodule(name = "_native", gil_used = false)]
 pub fn _databricks(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;

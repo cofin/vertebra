@@ -19,8 +19,8 @@ _DOCKER_ENV = "VERTEBRA_CONFORMANCE_DOCKER"
 
 
 def _postgres_native() -> Any:
-    """Load the optional native ``vertebra._postgres`` extension lazily."""
-    return ensure_module("vertebra._postgres", package="vertebra-core[postgres]", extra="postgres")
+    """Load the optional native ``vertebra.db.adapters.postgres._native`` extension lazily."""
+    return ensure_module("vertebra.db.adapters.postgres._native", package="vertebra-core[postgres]", extra="postgres")
 
 
 @pytest.fixture

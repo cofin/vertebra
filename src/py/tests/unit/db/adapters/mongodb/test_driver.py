@@ -8,18 +8,18 @@ from typing import TYPE_CHECKING, Any, Literal, assert_type, cast
 
 import pytest
 
-from vertebra._mongodb import (
-    AsyncMongoDBCursor,
-    AsyncMongoDBRawCursor,
-    SyncMongoDBCursor,
-    SyncMongoDBRawCursor,
-)
 from vertebra._vertebra import DataError, InterfaceError
 from vertebra.db.adapters.mongodb import (
     AsyncMongoDBDriver,
     AsyncMongoDBPipeline,
     SyncMongoDBDriver,
     SyncMongoDBPipeline,
+)
+from vertebra.db.adapters.mongodb._native import (
+    AsyncMongoDBCursor,
+    AsyncMongoDBRawCursor,
+    SyncMongoDBCursor,
+    SyncMongoDBRawCursor,
 )
 from vertebra.db.adapters.mongodb.config import MongoDBConfig
 from vertebra.db.adapters.mongodb.driver import _MongoDBDriverBase
@@ -65,8 +65,8 @@ class _FakeInt64:
 
 
 def _build_stub_bson_module() -> types.ModuleType:
-    """Build a thread-safe in-memory stub mimicking vertebra._mongodb BSON helpers."""
-    mod = types.ModuleType("vertebra._mongodb")
+    """Build a thread-safe in-memory stub mimicking vertebra.db.adapters.mongodb._native BSON helpers."""
+    mod = types.ModuleType("vertebra.db.adapters.mongodb._native")
     calls: list[dict[str, Any]] = []
 
     def _encode_bson(doc: "Mapping[str, Any]") -> bytes:
@@ -130,15 +130,15 @@ async def test_driver_raises_missing_dependency_when_wheel_absent(
     mode: Literal["sync", "async"],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Missing vertebra._mongodb wheel raises MissingDependencyError naming vertebra-core[mongodb]."""
-    monkeypatch.setitem(sys.modules, "vertebra._mongodb", None)
-    reset_dependency_cache("vertebra._mongodb")
+    """Missing vertebra.db.adapters.mongodb._native wheel raises MissingDependencyError naming vertebra-core[mongodb]."""
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.mongodb._native", None)
+    reset_dependency_cache("vertebra.db.adapters.mongodb._native")
     driver = _make_driver(mode, MongoDBConfig())
     try:
         with pytest.raises(MissingDependencyError, match=r"vertebra-core\[mongodb\]"):
             await _call_driver(mode, driver.ping())
     finally:
-        reset_dependency_cache("vertebra._mongodb")
+        reset_dependency_cache("vertebra.db.adapters.mongodb._native")
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -191,7 +191,7 @@ def test_driver_bson_helpers_respect_config_flags(
 ) -> None:
     """BSON helpers forward preserve_int_types, preserve_binary, and uuid_representation from config."""
     try:
-        native_mod: Any = importlib.import_module("vertebra._mongodb")
+        native_mod: Any = importlib.import_module("vertebra.db.adapters.mongodb._native")
         int32_cls = native_mod.Int32
         int64_cls = native_mod.Int64
         stub_calls: list[dict[str, Any]] | None = None
@@ -200,8 +200,8 @@ def test_driver_bson_helpers_respect_config_flags(
         int32_cls = native_mod.Int32
         int64_cls = native_mod.Int64
         stub_calls = native_mod.decode_calls
-        monkeypatch.setitem(sys.modules, "vertebra._mongodb", native_mod)
-        reset_dependency_cache("vertebra._mongodb")
+        monkeypatch.setitem(sys.modules, "vertebra.db.adapters.mongodb._native", native_mod)
+        reset_dependency_cache("vertebra.db.adapters.mongodb._native")
 
     try:
         cfg = MongoDBConfig(
@@ -223,7 +223,7 @@ def test_driver_bson_helpers_respect_config_flags(
                 "uuid_representation": "unspecified",
             }
     finally:
-        reset_dependency_cache("vertebra._mongodb")
+        reset_dependency_cache("vertebra.db.adapters.mongodb._native")
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -234,11 +234,11 @@ def test_driver_bson_helpers_threaded(
     """Concurrent threads safely round-trip encode_bson, decode_bson, and bson_size."""
     injected = False
     try:
-        importlib.import_module("vertebra._mongodb")
+        importlib.import_module("vertebra.db.adapters.mongodb._native")
     except ImportError:
         stub_mod = _build_stub_bson_module()
-        monkeypatch.setitem(sys.modules, "vertebra._mongodb", stub_mod)
-        reset_dependency_cache("vertebra._mongodb")
+        monkeypatch.setitem(sys.modules, "vertebra.db.adapters.mongodb._native", stub_mod)
+        reset_dependency_cache("vertebra.db.adapters.mongodb._native")
         injected = True
 
     try:
@@ -259,7 +259,7 @@ def test_driver_bson_helpers_threaded(
         ]
     finally:
         if injected:
-            reset_dependency_cache("vertebra._mongodb")
+            reset_dependency_cache("vertebra.db.adapters.mongodb._native")
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])

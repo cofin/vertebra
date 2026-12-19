@@ -20,7 +20,12 @@ from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
-    from vertebra._sybase import AsyncSybaseClient, AsyncSybaseCursor, SyncSybaseClient, SyncSybaseCursor
+    from vertebra.db.adapters.sybase._native import (
+        AsyncSybaseClient,
+        AsyncSybaseCursor,
+        SyncSybaseClient,
+        SyncSybaseCursor,
+    )
     from vertebra.db.driver._common import DriverBroker
 
 __all__ = (
@@ -225,7 +230,7 @@ class _SybaseDriverBase[ClientT: _SybaseClientShape](CommonDriverMixin[SybaseCon
 
 
 class SyncSybaseDriver(_SybaseDriverBase["SyncSybaseClient"], SyncDatabaseDriver[SybaseConfig]):
-    """Synchronous SAP ASE / Sybase (TDS 5.0) driver backed by ``vertebra._sybase.SyncSybaseClient``."""
+    """Synchronous SAP ASE / Sybase (TDS 5.0) driver backed by ``vertebra.db.adapters.sybase._native.SyncSybaseClient``."""
 
     __slots__ = ("_client", "_in_transaction")
 
@@ -537,7 +542,7 @@ class SyncSybaseDriver(_SybaseDriverBase["SyncSybaseClient"], SyncDatabaseDriver
 
 
 class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDriver[SybaseConfig]):
-    """Asynchronous SAP ASE / Sybase (TDS 5.0) driver backed by ``vertebra._sybase.AsyncSybaseClient``."""
+    """Asynchronous SAP ASE / Sybase (TDS 5.0) driver backed by ``vertebra.db.adapters.sybase._native.AsyncSybaseClient``."""
 
     __slots__ = ("_client", "_in_transaction")
 

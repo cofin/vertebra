@@ -15,7 +15,7 @@ from sqlspec.data_dictionary import VersionInfo
 from sqlspec.exceptions import DialectNotSupportedError as SQLSpecDialectNotSupportedError
 from sqlspec.exceptions import MigrationError, UniqueViolationError
 
-import vertebra._oracle as _oracle_native
+import vertebra.db.adapters.oracle._native as _oracle_native
 from tests.unit.db.adapters.oracle._doubles import (
     _reserve_closed_local_port,
     _StubAsyncOracleClient,

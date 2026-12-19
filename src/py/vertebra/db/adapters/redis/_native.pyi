@@ -1,4 +1,4 @@
-"""Type stubs for the vertebra._redis native extension module."""
+"""Type stubs for the vertebra.db.adapters.redis._native native extension module."""
 
 from collections.abc import Awaitable
 from typing import Any, Final, final

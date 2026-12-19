@@ -32,7 +32,7 @@ pub use ssr::{SSRPool, SSRResult};
 pub use test_runner::{JsTestCaseResult, JsTestFileResult, JsTestReport, run_js_tests};
 
 /// Python module definition
-#[pymodule(gil_used = false)]
+#[pymodule(name = "_native", gil_used = false)]
 fn _bundler(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("FREE_THREADED", cfg!(Py_GIL_DISABLED))?;
     m.add("GIL_USED", false)?;

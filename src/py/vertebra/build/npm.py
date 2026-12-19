@@ -9,7 +9,7 @@ from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
-    from vertebra._bundler import NpmInstallResult
+    from vertebra.build._native import NpmInstallResult
 
 __all__ = (
     "collect_js_dependencies",
@@ -89,7 +89,7 @@ def install_js_dependencies(
         cache_dir: Optional content-addressed tarball cache directory override.
 
     Returns:
-        ``NpmInstallResult`` from ``vertebra._bundler.install_npm_packages``, or ``None`` on the
+        ``NpmInstallResult`` from ``vertebra.build._native.install_npm_packages``, or ``None`` on the
         zero-dependency fast path.
     """
     root = project_dir.resolve()
@@ -104,7 +104,7 @@ def install_js_dependencies(
         ImportMapGenerator.sync_wheel_client(vertebra_dir)
         return None
 
-    bundler_mod = ensure_module("vertebra._bundler", package="vertebra-core[bundler]", extra="bundler")
+    bundler_mod = ensure_module("vertebra.build._native", package="vertebra-core[bundler]", extra="bundler")
     npm_config = bundler_mod.NpmInstallConfig(
         project_dir=str(frontend_root),
         dependencies=deps,

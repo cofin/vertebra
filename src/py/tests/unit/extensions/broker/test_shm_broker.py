@@ -288,7 +288,7 @@ def test_broker_engine_discovery_skips_missing_and_fails_on_broken_module(
 
     monkeypatch.setattr(
         "vertebra.extensions.broker.engines.import_optional",
-        lambda name: None if name == "vertebra._oracle" else sys.modules.get(name),
+        lambda name: None if name == "vertebra.db.adapters.oracle._native" else sys.modules.get(name),
     )
     partial_tags = BrokerEngineDiscovery.register_installed()
     assert 4 not in partial_tags
@@ -297,7 +297,7 @@ def test_broker_engine_discovery_skips_missing_and_fails_on_broken_module(
     broken_mod = types.ModuleType("vertebra._fake_broken")
 
     def fake_loader(name: str) -> Any:
-        if name == "vertebra._oracle":
+        if name == "vertebra.db.adapters.oracle._native":
             return broken_mod
         return None
 
@@ -309,18 +309,18 @@ def test_broker_engine_discovery_skips_missing_and_fails_on_broken_module(
 @pytest.mark.parametrize(
     ("module_name", "tag", "raw_sql", "expected_sql", "expected_count", "invalid_dsn"),
     [
-        ("vertebra._postgres", 1, "SELECT :id", "SELECT $1", 1, "invalid://localhost/db"),
-        ("vertebra._mysql", 2, "SELECT :id", "SELECT ?", 1, "invalid://localhost/db"),
-        ("vertebra._oracle", 4, "SELECT :id", "SELECT :1", 1, "invalid://localhost/freepdb1"),
+        ("vertebra.db.adapters.postgres._native", 1, "SELECT :id", "SELECT $1", 1, "invalid://localhost/db"),
+        ("vertebra.db.adapters.mysql._native", 2, "SELECT :id", "SELECT ?", 1, "invalid://localhost/db"),
+        ("vertebra.db.adapters.oracle._native", 4, "SELECT :id", "SELECT :1", 1, "invalid://localhost/freepdb1"),
         (
-            "vertebra._mssql",
+            "vertebra.db.adapters.mssql._native",
             5,
             "SELECT $1 AND active = ?",
             "SELECT @P1 AND active = @P2",
             2,
             "invalid://localhost/master",
         ),
-        ("vertebra._duckdb", 6, "SELECT :id", "SELECT ?", 1, "invalid://localhost/db"),
+        ("vertebra.db.adapters.duckdb._native", 6, "SELECT :id", "SELECT ?", 1, "invalid://localhost/db"),
     ],
 )
 def test_engine_capsules_register_normalize_and_fail_loud(

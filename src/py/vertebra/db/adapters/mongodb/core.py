@@ -9,11 +9,11 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from vertebra._mongodb import AsyncMongoDBClient, SyncMongoDBClient
+    from vertebra.db.adapters.mongodb._native import AsyncMongoDBClient, SyncMongoDBClient
     from vertebra.db.adapters.mongodb.config import MongoDBConfig
 
     class _MongoDBModule(Protocol):
-        """Typed view of the lazily imported ``vertebra._mongodb`` native extension module."""
+        """Typed view of the lazily imported ``vertebra.db.adapters.mongodb._native`` native extension module."""
 
         SyncMongoDBClient: type[SyncMongoDBClient]
         AsyncMongoDBClient: type[AsyncMongoDBClient]
@@ -55,9 +55,9 @@ __all__ = (
 
 
 def load_native_mongodb() -> Any:
-    """Lazily import ``vertebra._mongodb`` or raise ``MissingDependencyError``."""
+    """Lazily import ``vertebra.db.adapters.mongodb._native`` or raise ``MissingDependencyError``."""
     return ensure_module(
-        "vertebra._mongodb",
+        "vertebra.db.adapters.mongodb._native",
         package="vertebra-core[mongodb]",
         extra="mongodb",
     )
@@ -176,7 +176,7 @@ def is_mongodb_auth_error(exc: BaseException) -> bool:
 
 
 def encode_bson(document: Mapping[str, Any]) -> bytes:
-    """Encode ``document`` to BSON bytes via ``vertebra._mongodb``."""
+    """Encode ``document`` to BSON bytes via ``vertebra.db.adapters.mongodb._native``."""
     native = cast("_MongoDBModule", load_native_mongodb())
     return native.encode_bson(document)
 
@@ -188,7 +188,7 @@ def decode_bson(
     preserve_binary: bool = False,
     uuid_representation: str = "standard",
 ) -> dict[str, Any]:
-    """Decode BSON ``data`` bytes into a Python dictionary via ``vertebra._mongodb``."""
+    """Decode BSON ``data`` bytes into a Python dictionary via ``vertebra.db.adapters.mongodb._native``."""
     native = cast("_MongoDBModule", load_native_mongodb())
     return native.decode_bson(
         data,
@@ -199,13 +199,13 @@ def decode_bson(
 
 
 def bson_size(document: Mapping[str, Any]) -> int:
-    """Return the exact BSON wire byte length of ``document`` via ``vertebra._mongodb``."""
+    """Return the exact BSON wire byte length of ``document`` via ``vertebra.db.adapters.mongodb._native``."""
     native = cast("_MongoDBModule", load_native_mongodb())
     return native.bson_size(document)
 
 
 def bson_type_name(value: Any) -> str:
-    """Return the MongoDB ``$type`` alias for ``value`` via ``vertebra._mongodb``."""
+    """Return the MongoDB ``$type`` alias for ``value`` via ``vertebra.db.adapters.mongodb._native``."""
     native = cast("_MongoDBModule", load_native_mongodb())
     return native.bson_type_name(value)
 

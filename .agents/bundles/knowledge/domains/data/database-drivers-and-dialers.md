@@ -115,7 +115,7 @@ sources:
     title: Python SyncAzureEntraDialer and AsyncAzureEntraDialer TLS and token dialers
   - id: src-vertebra-postgres-src-lib-rs
     resource: repo:src/rs/vertebra-postgres/src/lib.rs
-    title: Standalone vertebra._postgres free-threaded extension exports
+    title: Standalone vertebra.db.adapters.postgres._native free-threaded extension exports
   - id: src-postgres-driver-py
     resource: repo:src/py/vertebra/db/adapters/postgres/driver.py
     title: PostgreSQL SyncPostgreSQLDriver and AsyncPostgreSQLDriver drivers
@@ -124,7 +124,7 @@ sources:
     title: Native MySQL and MariaDB binary wire extension crate
   - id: src-vertebra-oracle-src-lib-rs
     resource: repo:src/rs/vertebra-oracle/src/lib.rs
-    title: Standalone vertebra._oracle gil_used=false PyO3 extension exports
+    title: Standalone vertebra.db.adapters.oracle._native gil_used=false PyO3 extension exports
   - id: src-oracle-driver-py
     resource: repo:src/py/vertebra/db/adapters/oracle/driver.py
     title: Python SyncOracleDriver and AsyncOracleDriver in driver.py
@@ -139,7 +139,7 @@ sources:
     title: Spanner StalenessBound, Mutation, and MutationGroup structs
   - id: src-mssql-driver-py
     resource: repo:src/py/vertebra/db/adapters/mssql/driver.py
-    title: Python SyncMSSQLDriver and AsyncMSSQLDriver over vertebra._mssql
+    title: Python SyncMSSQLDriver and AsyncMSSQLDriver over vertebra.db.adapters.mssql._native
   - id: src-vertebra-duckdb-src-client-rs
     resource: repo:src/rs/vertebra-duckdb/src/client.rs
     title: Native DuckDB 2.0 PyO3 client wrappers paired with inner.rs, exec.rs, values.rs, sql.rs, cursor.rs, and broker.rs
@@ -225,7 +225,7 @@ sources:
 <!-- truth: start -->
 - **Per-Adapter Layout (`src/py/vertebra/db/adapters/<engine>/`)**: All ten client/embedded adapters (`postgres`, `mysql`, `sqlite`, `oracle`, `mssql`, `duckdb`, `bigquery`, `spanner`, `redis`, `valkey`) define sync and async drivers in `driver.py`, alongside `config.py`, `core.py`, and engine-specific modules (`pipeline.py`, `object_tables.py`, `mutations.py`, `notify.py`). Embedded `datafusion` uses `DataFusionCore` (`mode="in_process"`), and `vertebra.db` lazily exports only engine-agnostic bases, dialers, `ArrowCursor`, `DatabaseRegistry`, CDC, and RLS primitives [^src-db-init-py] [^src-datafusion-core-py].
 - **Cursor Surface, Single-Call Methods & Shared Driver Mixins (`db/driver/`)**: Every SQL driver exposes `cursor()` returning the extension's PEP 249-shaped cursor. SQLite, DuckDB, PostgreSQL, and Oracle call `fetch_rows`, `fetch_dicts`, `fetch_value`, or `execute_dml` directly for query methods; MySQL, MSSQL, Spanner, and BigQuery run queries on the cursor. `CommonDriverMixin` (`_common.py`) attaches per-connection checkout broker leases for network pools (embedded SQLite and DuckDB take none). `db/driver/resp.py` delegates RESP3 CRC16/slot/redirect helpers to native `_valkey` or `_redis` extensions, `db/driver/resp_queue.py` holds RESP queue Lua scripts, and `db/cloud/_common.py`, `db/cloud/aws.py`, and `db/cloud/azure.py` implement token provider contracts, redirect-refusing HTTP validation, and AWS RDS, Aurora DSQL, and Azure Entra token providers [^src-db-driver-common-py] [^src-db-driver-resp-py] [^src-db-driver-resp-queue-scripts-py] [^src-db-driver-cloud-auth-py] [^src-db-driver-auth-http-py] [^src-db-driver-aws-auth-py] [^src-db-driver-entra-auth-py].
-- **Companion Wheels & Shared Rust Helpers**: Optional driver wheels (`vertebra._postgres`, `_mysql`, `_oracle`, `_mssql`, `_duckdb`, `_sqlite`, `_bigquery`, `_spanner`, `_redis`, `_valkey`) load through `ensure_module` (raising `MissingDependencyError` with `vertebra-core[<extra>]`). `vertebra-db` centralizes stream transport (`connection.rs`), per-extension completion drainers (`py_async.rs`), `ShmCapsule` `ArrowCursor` handoff (`arrow_shm.rs`), Arrow FFI/IPC decoding (`arrow_ffi.rs::decode_arrow_ipc_or_vtbarrow`), buffer extraction (`py_bytes.rs`), cursor guards and tuple builders (`py_cursor.rs`), civil date conversion (`civil.rs`), and SQL comment stripping (`sql_text.rs`), while `vertebra-resp::py_commands` shares RESP command bindings across `_redis` and `_valkey`; `postgres`, `mysql`, `redis`, and `valkey` reject `memory://` [^src-module-loader] [^src-vertebra-db-src-connection-rs] [^src-vertebra-db-src-py-async-rs] [^src-vertebra-db-src-arrow-ffi-rs] [^src-vertebra-db-src-py-bytes-rs] [^src-vertebra-db-src-py-cursor-rs] [^src-vertebra-resp-src-py-commands-rs].
+- **Companion Wheels & Shared Rust Helpers**: Optional driver wheels (`vertebra.db.adapters.postgres._native`, `_mysql`, `_oracle`, `_mssql`, `_duckdb`, `_sqlite`, `_bigquery`, `_spanner`, `_redis`, `_valkey`) load through `ensure_module` (raising `MissingDependencyError` with `vertebra-core[<extra>]`). `vertebra-db` centralizes stream transport (`connection.rs`), per-extension completion drainers (`py_async.rs`), `ShmCapsule` `ArrowCursor` handoff (`arrow_shm.rs`), Arrow FFI/IPC decoding (`arrow_ffi.rs::decode_arrow_ipc_or_vtbarrow`), buffer extraction (`py_bytes.rs`), cursor guards and tuple builders (`py_cursor.rs`), civil date conversion (`civil.rs`), and SQL comment stripping (`sql_text.rs`), while `vertebra-resp::py_commands` shares RESP command bindings across `_redis` and `_valkey`; `postgres`, `mysql`, `redis`, and `valkey` reject `memory://` [^src-module-loader] [^src-vertebra-db-src-connection-rs] [^src-vertebra-db-src-py-async-rs] [^src-vertebra-db-src-arrow-ffi-rs] [^src-vertebra-db-src-py-bytes-rs] [^src-vertebra-db-src-py-cursor-rs] [^src-vertebra-resp-src-py-commands-rs].
 - **Cloud Wire Extensions & Dialers**: `vertebra-postgres` handles CockroachDB (`--cluster=<id>`, `RESET ALL`, `SAVEPOINT cockroach_restart`) and AlloyDB (`v1beta`/`v1alpha` fallback, PSC DNS precedence, `MetadataExchangeResponse`). [`dialer.rs`](../../../../../src/rs/vertebra-db/src/dialer.rs)[^src-vertebra-db-src-dialer-rs] and `vertebra.db.cloud` bundle 114 AWS RDS Root CAs alongside Cloud SQL, AlloyDB, AWS RDS/Aurora DSQL, and Azure Entra dialers. CockroachDB has an opt-in container suite (`test_cockroachdb_live.py`, `vtb_cockroachdb_config`), while live cloud dialers and MSSQL `[MC-SQLR]` named instances have env-gated opt-in suites (`test_gcp_cloud_db_live.py`, `test_multicloud_and_named_instance_live.py`) and remain unverified against live cloud services in default CI [^src-tests-cockroachdb-live-py] [^src-tests-gcp-cloud-db-live-py] [^src-tests-multicloud-live-py].
 - `vertebra_db::RowWireEncoder` streams native rows into JSON or MessagePack. PostgreSQL projects UUIDs directly from their binary representation [^db-wire][^pg-uuid].
 - DuckDB uses `Connection::prepare_cached` for eligible statements. `statement_cache_size` defaults to 256 per connection and zero disables reuse. Plain `:memory:` connections start without loading `parquet` or `httpfs` [^duck-reuse][^duck-options].
@@ -306,15 +306,15 @@ CockroachDB (`--cluster=<id>`, `SAVEPOINT cockroach_restart`, `RESET ALL`) is co
 [^src-dialer-base-py]: `src/py/vertebra/db/cloud/_common.py` — Shared `_BaseGCPDialer`, `EphemeralCertBundle`, and `VALID_GCP_IP_TYPES` primitives.
 [^src-dialer-aws-py]: `src/py/vertebra/db/cloud/aws.py` — Python `SyncAWSRDSDialer`, `AsyncAWSRDSDialer`, `SyncAWSAuroraDSQLDialer`, and `AsyncAWSAuroraDSQLDialer`.
 [^src-dialer-azure-py]: `src/py/vertebra/db/cloud/azure.py` — Python `SyncAzureEntraDialer` and `AsyncAzureEntraDialer` TLS and token dialers.
-[^src-vertebra-postgres-src-lib-rs]: `src/rs/vertebra-postgres/src/lib.rs` — Standalone `vertebra._postgres` extension exports.
+[^src-vertebra-postgres-src-lib-rs]: `src/rs/vertebra-postgres/src/lib.rs` — Standalone `vertebra.db.adapters.postgres._native` extension exports.
 [^src-postgres-driver-py]: `src/py/vertebra/db/adapters/postgres/driver.py` — PostgreSQL `SyncPostgreSQLDriver` and `AsyncPostgreSQLDriver` drivers.
 [^src-vertebra-mysql-src-lib-rs]: `src/rs/vertebra-mysql/src/lib.rs` — Native MySQL and MariaDB binary wire extension crate.
-[^src-vertebra-oracle-src-lib-rs]: `src/rs/vertebra-oracle/src/lib.rs` — Standalone `vertebra._oracle` `gil_used=false` PyO3 extension exports.
+[^src-vertebra-oracle-src-lib-rs]: `src/rs/vertebra-oracle/src/lib.rs` — Standalone `vertebra.db.adapters.oracle._native` `gil_used=false` PyO3 extension exports.
 [^src-oracle-driver-py]: `src/py/vertebra/db/adapters/oracle/driver.py` — Python `SyncOracleDriver` and `AsyncOracleDriver` in `driver.py`.
 [^src-oracle-pipeline-py]: `src/py/vertebra/db/adapters/oracle/pipeline.py` — Delayed-commit `SyncOraclePipeline` and `AsyncOraclePipeline`.
 [^src-bigquery-object-tables-py]: `src/py/vertebra/db/adapters/bigquery/object_tables.py` — BigQuery `ObjectRef` and `ObjectTableConfig` domain helpers.
 [^src-spanner-mutations-py]: `src/py/vertebra/db/adapters/spanner/mutations.py` — Spanner `StalenessBound`, `Mutation`, and `MutationGroup` structs.
-[^src-mssql-driver-py]: `src/py/vertebra/db/adapters/mssql/driver.py` — Python `SyncMSSQLDriver` and `AsyncMSSQLDriver` over `vertebra._mssql`.
+[^src-mssql-driver-py]: `src/py/vertebra/db/adapters/mssql/driver.py` — Python `SyncMSSQLDriver` and `AsyncMSSQLDriver` over `vertebra.db.adapters.mssql._native`.
 [^src-vertebra-duckdb-src-client-rs]: `src/rs/vertebra-duckdb/src/client.rs` — Native DuckDB 2.0 PyO3 client wrappers paired with `inner.rs`, `exec.rs`, `values.rs`, `sql.rs`, `cursor.rs`, and `broker.rs`.
 [^src-duckdb-driver-py]: `src/py/vertebra/db/adapters/duckdb/driver.py` — `SyncDuckDBDriver` and `AsyncDuckDBDriver` native DuckDB 2.0 adapters.
 [^src-vertebra-sqlite-src-lib-rs]: `src/rs/vertebra-sqlite/src/lib.rs` — Native SQLite PyO3 client, WAL worker pool, and Arrow SHM bridge.

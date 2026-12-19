@@ -41,22 +41,22 @@ __all__ = (
 
 
 class RedisCore:
-    """Redis Cluster hash slots and redirection parsing backed by vertebra._redis."""
+    """Redis Cluster hash slots and redirection parsing backed by vertebra.db.adapters.redis._native."""
 
     @staticmethod
     def crc16_xmodem(data: bytes | bytearray | memoryview | str) -> int:
         """Compute CRC16-XMODEM (polynomial 0x1021, initial value 0x0000) for Redis Cluster."""
-        return _shared_crc16_xmodem(data, native_module="vertebra._redis")
+        return _shared_crc16_xmodem(data, native_module="vertebra.db.adapters.redis._native")
 
     @staticmethod
     def hash_slot(key: str | bytes) -> int:
         """Compute the Redis Cluster hash slot (0..16383) for a given key string or bytes."""
-        return _shared_hash_slot(key, native_module="vertebra._redis")
+        return _shared_hash_slot(key, native_module="vertebra.db.adapters.redis._native")
 
     @staticmethod
     def parse_cluster_redirect(error_message: str | bytes) -> ClusterRedirect | None:
         """Parse a Redis Cluster MOVED or ASK redirection error."""
-        return _shared_parse_cluster_redirect(error_message, native_module="vertebra._redis")
+        return _shared_parse_cluster_redirect(error_message, native_module="vertebra.db.adapters.redis._native")
 
 
 def is_redis_auth_rejection(exc: BaseException) -> bool:

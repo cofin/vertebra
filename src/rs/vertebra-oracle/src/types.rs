@@ -43,11 +43,16 @@ impl OracleError {
 /// Metadata describing a single column in an [`OracleQueryResult`].
 #[cfg_attr(
     not(Py_GIL_DISABLED),
-    pyclass(module = "vertebra._oracle", frozen, immutable_type, freelist = 128)
+    pyclass(
+        module = "vertebra.db.adapters.oracle._native",
+        frozen,
+        immutable_type,
+        freelist = 128
+    )
 )]
 #[cfg_attr(
     Py_GIL_DISABLED,
-    pyclass(module = "vertebra._oracle", frozen, immutable_type)
+    pyclass(module = "vertebra.db.adapters.oracle._native", frozen, immutable_type)
 )]
 #[derive(Clone, Debug)]
 pub struct OracleColumn {
@@ -149,7 +154,7 @@ impl OracleColumn {
 }
 
 /// Result container returned by `SyncOracleClient` and `AsyncOracleClient` query and execute calls.
-#[pyclass(module = "vertebra._oracle", frozen, immutable_type)]
+#[pyclass(module = "vertebra.db.adapters.oracle._native", frozen, immutable_type)]
 #[derive(Debug)]
 pub struct OracleQueryResult {
     pub columns: Vec<Py<OracleColumn>>,

@@ -16,13 +16,13 @@ from tests.unit.db.adapters.oracle._doubles import (
     _StubAsyncOracleClient,
     _StubSyncOracleClient,
 )
-from vertebra import _oracle
 from vertebra.db.adapters.oracle import (
     AsyncOracleDriver,
     AsyncOraclePipeline,
     SyncOracleDriver,
     SyncOraclePipeline,
 )
+from vertebra.db.adapters.oracle import _native as _oracle
 from vertebra.db.driver import (
     IntegrityError,
     InterfaceError,

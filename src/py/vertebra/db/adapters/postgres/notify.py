@@ -20,7 +20,7 @@ from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
-    from vertebra._postgres import AsyncPostgresListener, SyncPostgresListener
+    from vertebra.db.adapters.postgres._native import AsyncPostgresListener, SyncPostgresListener
     from vertebra.db.adapters.postgres.events import (
         AsyncPostgresNotificationDriver,
         SyncPostgresNotificationDriver,

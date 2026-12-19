@@ -9,7 +9,7 @@ import pytest
 import vertebra._vertebra as native_vertebra
 import vertebra.db as vertebra_db
 import vertebra.db.driver as vertebra_db_driver
-from vertebra._postgres import SyncPostgresClient
+from vertebra.db.adapters.postgres._native import SyncPostgresClient
 from vertebra.typing import ImproperConfigurationError, VertebraError
 
 _EXPECTED_DB_ERROR_DEFAULTS: tuple[tuple[str, str | None, int | None, bool], ...] = (

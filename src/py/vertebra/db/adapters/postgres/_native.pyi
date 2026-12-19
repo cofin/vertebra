@@ -1,4 +1,4 @@
-"""Type stubs for the vertebra._postgres native extension module."""
+"""Type stubs for the vertebra.db.adapters.postgres._native native extension module."""
 
 from collections.abc import Awaitable, Buffer, Callable, Mapping, Sequence
 from types import TracebackType

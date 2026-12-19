@@ -76,13 +76,13 @@ sources:
   title: Shipped DuckDB GCS OAuth2 bearer secret providers in vertebra.storage
 - id: pg-driver
   resource: repo:src/py/vertebra/db/adapters/postgres/driver.py::SyncPostgreSQLDriver
-  title: PostgreSQL SyncPostgreSQLDriver and AsyncPostgreSQLDriver in driver.py over vertebra._postgres
+  title: PostgreSQL SyncPostgreSQLDriver and AsyncPostgreSQLDriver in driver.py over vertebra.db.adapters.postgres._native
 - id: pg-queue
   resource: repo:src/py/vertebra/framework/queues/backends/postgres.py::PostgreSQLQueueBackend
   title: PostgreSQL queue backend native queue stores
 - id: pg-stub
-  resource: repo:src/py/vertebra/_postgres.pyi
-  title: Native vertebra._postgres client, pool, COPY, Arrow, and listener stubs
+  resource: repo:src/py/vertebra/db/adapters/postgres/_native.pyi
+  title: Native vertebra.db.adapters.postgres._native client, pool, COPY, Arrow, and listener stubs
 - id: duckdb-core
   resource: repo:src/py/vertebra/db/adapters/duckdb/core.py::DuckDBCore
   title: DuckDBCore parameter normalization for Arrow row ingestion
@@ -108,7 +108,7 @@ sources:
   resource: repo:src/py/vertebra/db/adapters/mssql/config.py::MSSQLConfig
   title: SQL Server AZURE_MSSQL_SCOPE normalization and set_aad_token reconnect override behavior
 - id: driver-stubs
-  resource: repo:src/py/vertebra/_bigquery.pyi::BigQueryQueryResult
+  resource: repo:src/py/vertebra/db/adapters/bigquery/_native.pyi::BigQueryQueryResult
   title: Native driver stub TypedDict shapes and type_check_only stubtest contract
 - id: crdb-alloydb
   resource: repo:src/rs/vertebra-postgres/src/session/connection_tx.rs::PostgresConnection.reset_for_pool_return
@@ -247,8 +247,8 @@ sources:
 # Database Driver Limitations
 
 <!-- truth: start -->
-- **Companion Wheel Loading & Layout**: All 14 optional database and cache wheels (`bigquery`, `databricks`, `db2`, `duckdb`, `mongodb`, `mssql`, `mysql`, `oracle`, `postgres`, `redis`, `spanner`, `sqlite`, `sybase`, `valkey`, alongside `storage` and `bundler` for 16 total companion distributions) load via `ensure_module` and raise `MissingDependencyError(install_package="vertebra-core[<extra>]")` when absent. Upstream PyPI `duckdb` has no free-threaded wheel and stays isolated in `[dependency-groups].bench` (`python_version < '3.14'`), while `vertebra._duckdb` builds for every supported Python ABI.
-- **PostgreSQL & Queue Stores**: PostgreSQL drivers run over `vertebra._postgres` (see [PostgreSQL Limitations](postgres-limitations.md)) [^pg-driver] [^pg-stub]. `PostgreSQLQueueBackend` and `OracleQueueBackend` probe their native extensions when no `store` or `driver` is passed, raising `ImproperConfigurationError` if no DSN is configured [^pg-queue]. `AsyncQueueStore` and `SyncQueueStore` (`db/driver/capabilities.py`) are `@runtime_checkable` protocols requiring the full reservation, heartbeat, and cleanup surface [^queue-store-protocol].
+- **Companion Wheel Loading & Layout**: All 14 optional database and cache wheels (`bigquery`, `databricks`, `db2`, `duckdb`, `mongodb`, `mssql`, `mysql`, `oracle`, `postgres`, `redis`, `spanner`, `sqlite`, `sybase`, `valkey`, alongside `storage` and `bundler` for 16 total companion distributions) load via `ensure_module` and raise `MissingDependencyError(install_package="vertebra-core[<extra>]")` when absent. Upstream PyPI `duckdb` has no free-threaded wheel and stays isolated in `[dependency-groups].bench` (`python_version < '3.14'`), while `vertebra.db.adapters.duckdb._native` builds for every supported Python ABI.
+- **PostgreSQL & Queue Stores**: PostgreSQL drivers run over `vertebra.db.adapters.postgres._native` (see [PostgreSQL Limitations](postgres-limitations.md)) [^pg-driver] [^pg-stub]. `PostgreSQLQueueBackend` and `OracleQueueBackend` probe their native extensions when no `store` or `driver` is passed, raising `ImproperConfigurationError` if no DSN is configured [^pg-queue]. `AsyncQueueStore` and `SyncQueueStore` (`db/driver/capabilities.py`) are `@runtime_checkable` protocols requiring the full reservation, heartbeat, and cleanup surface [^queue-store-protocol].
 - **Mandatory Native Codecs & Per-Engine Base Layout**: Adapter codecs and statement builders call `vertebra._vertebra` unconditionally without pure-Python fallbacks across `OracleCore` (TNS, TTC session attributes, 26ai `VECTOR`, `OSON`), `MSSQLCore.rewrite_placeholders`, `PostgreSQLCore.encode_jsonb` and `decode_pgcopy_rows`, `PostgreSQLConfig` / `MySQLConfig` Google Cloud IAM token resolution, and `DuckDBConfig.bootstrap_statements`; only `PostgreSQLCore.encode_pgcopy_rows` retains Python encoding for non-zero `flags` or header extension bytes [^oracle-core] [^mssql-core] [^pg-core]. Each SQL and analytical engine (`postgres`, `mysql`, `mssql`, `oracle`, `bigquery`, `spanner`, `duckdb`, `sqlite`) stores shared no-I/O members in `<engine>/driver.py` (`_<Engine>DriverBase(CommonDriverMixin[<Engine>Config])` with `__slots__ = ()`), inherited first by `Sync*` and `Async*` drivers in the same module; shared cross-engine helpers live in `src/py/vertebra/db/driver/` (`_common.py`, `_async.py`, `sql_queue.py`, `resp.py`, `resp_notify.py`), with Arrow capsule proxies in `src/py/vertebra/db/arrow.py` and embedding helpers in `db/adapters/bigquery/embeddings.py` and `db/adapters/spanner/embeddings.py`, keeping `src/py/vertebra/db/adapters/` strictly to the 15 engine packages [^driver-common] [^driver-async] [^db-arrow] [^bigquery-embeddings] [^spanner-embeddings] [^resp-driver-base] [^resp-notify-base] [^queue-rows].
 - **Django Backends & DB-API Transactions**: `VertebraPlugin` accepts all 8 self-contained Vertebra Django backends (`postgresql`, `mysql`, `sqlite3`, `oracle`, `duckdb`, `bigquery`, `spanner` GoogleSQL + Spangres, `mssql`) over `vertebra.db.dbapi` with zero third-party driver packages [^django-plugin]. `BigQueryConfig`, `SpannerConfig`, and `DatabricksConfig` support DB-API `autocommit=False` (`requires_statement_autocommit = False`). Live suites verify Django DuckDB (`:memory:` DuckDB 2.0.1, inline FK DDL, no `ON DELETE`, detach/reattach sequence reset, UTC-offset shift [^django-duckdb-ops]). Live containers also verify Django SQL Server on SQL Server 2022 [^django-mssql-live-tests] and BigQuery/Spanner SQLAlchemy and Django backends on local emulators [^gcp-emulators-live-tests].
 - **Opt-In Live Cloud & Container Paths**: Live Docker suites verify CockroachDB 25.x (`SET LOCAL allow_unsafe_internals = on` [^crdb-live-tests]), IBM Db2 12.1 SQLAlchemy/SQLSpec, and SAP ASE 16.0 native/SQLAlchemy/SQLSpec [^db2-sybase-ext-live-tests]. External cloud and host-specific paths stay wired into opt-in `VERTEBRA_LIVE_*` and `VERTEBRA_CONFORMANCE_DATABRICKS_*` suites [^gcp-live-tests] [^multicloud-live-tests] [^databricks-live-tests]. These include Cloud SQL (`:3307`), AlloyDB (`:5433`), AWS RDS/Aurora DSQL, Azure Entra `FEDAUTH`, MSSQL `[MC-SQLR]` named instances, hosted BigQuery/Spanner, Databricks SQL Warehouse/Thrift, and Windows named pipes.
@@ -338,9 +338,9 @@ DuckDB release medians on arm64 macOS use 50 warmups and 500 iterations per case
 - [PostgreSQL Native Driver Limitations](postgres-limitations.md)
 - [Database Drivers & Cloud Dialers](database-drivers-and-dialers.md)
 
-[^pg-driver]: `src/py/vertebra/db/adapters/postgres/driver.py::SyncPostgreSQLDriver` — Native PostgreSQL drivers over `vertebra._postgres`.
+[^pg-driver]: `src/py/vertebra/db/adapters/postgres/driver.py::SyncPostgreSQLDriver` — Native PostgreSQL drivers over `vertebra.db.adapters.postgres._native`.
 [^pg-queue]: `src/py/vertebra/framework/queues/backends/postgres.py::PostgreSQLQueueBackend` — PostgreSQL queue backend native queue stores.
-[^pg-stub]: `src/py/vertebra/_postgres.pyi` — Native `vertebra._postgres` client, pool, COPY, Arrow, and listener stubs.
+[^pg-stub]: `src/py/vertebra/db/adapters/postgres/_native.pyi` — Native `vertebra.db.adapters.postgres._native` client, pool, COPY, Arrow, and listener stubs.
 [^duckdb-core]: `src/py/vertebra/db/adapters/duckdb/core.py::DuckDBCore` — `DuckDBCore` parameter normalization for Arrow row ingestion.
 [^duckdb-secret]: `src/py/vertebra/db/adapters/duckdb/config.py::DuckDBSecretConfig` — Cloud-agnostic DuckDB `CREATE SECRET` declaration.
 [^gcs-secrets]: `src/py/vertebra/storage/_secrets.py::SyncGcsBearerSecretProvider` — Shipped DuckDB GCS OAuth2 bearer secret providers in `vertebra.storage`.
@@ -351,7 +351,7 @@ DuckDB release medians on arm64 macOS use 50 warmups and 500 iterations per case
 [^entra-auth]: `src/py/vertebra/db/cloud/azure.py::AzureEntraTokenProvider` — Azure Entra ID database token provider and PostgreSQL/MySQL/MSSQL/Redis/Valkey default scope wiring.
 [^gcp-wif]: `src/rs/vertebra-core/src/gcp_auth/source.rs::parse_external_account_json` — Google Cloud `external_account` workload identity federation parser and restrictions.
 [^mssql-entra]: `src/py/vertebra/db/adapters/mssql/config.py::MSSQLConfig` — SQL Server `AZURE_MSSQL_SCOPE` normalization and `set_aad_token` reconnect override behavior.
-[^driver-stubs]: `src/py/vertebra/_bigquery.pyi::BigQueryQueryResult` — Stub-only `@type_check_only` `TypedDict` shapes in `_bigquery.pyi` and `_spanner.pyi`.
+[^driver-stubs]: `src/py/vertebra/db/adapters/bigquery/_native.pyi::BigQueryQueryResult` — Stub-only `@type_check_only` `TypedDict` shapes in `_bigquery.pyi` and `_spanner.pyi`.
 [^crdb-alloydb]: `src/rs/vertebra-postgres/src/session/connection_tx.rs::PostgresConnection.reset_for_pool_return` — CockroachDB `RESET ALL` / `cockroach_restart` and AlloyDB `v1beta`/`v1alpha` fallback wire contracts.
 [^oracle-queue]: `src/py/vertebra/db/adapters/oracle/queue.py::AsyncOracleQueueStore` — Extended Oracle queue store methods, `JSON_VALUE` key lookups, and forever-safe `vertebra_queue_unique_keys` cleanup.
 [^spanner-queue]: `src/py/vertebra/db/adapters/spanner/queue.py::AsyncSpannerQueueStore` — Extended Spanner queue store methods across GoogleSQL and Spangres dialects with transactional `reserve_identity` and `cleanup_terminal`.

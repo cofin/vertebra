@@ -1,4 +1,4 @@
-//! Asynchronous PEP 249-shaped cursor (`vertebra._sybase.AsyncSybaseCursor`).
+//! Asynchronous PEP 249-shaped cursor (`vertebra.db.adapters.sybase._native.AsyncSybaseCursor`).
 
 use std::sync::Arc;
 
@@ -19,7 +19,7 @@ use crate::runtime::SYBASE_COMPLETION_DRAINER_ATTR;
 /// Asynchronous PEP 249-shaped cursor backed by a shared [`SybaseClient`] handle.
 #[pyclass(
     name = "AsyncSybaseCursor",
-    module = "vertebra._sybase",
+    module = "vertebra.db.adapters.sybase._native",
     frozen,
     immutable_type
 )]
@@ -202,7 +202,7 @@ impl AsyncSybaseCursor {
     }
 }
 
-/// Register `AsyncSybaseCursor` on `vertebra._sybase`.
+/// Register `AsyncSybaseCursor` on `vertebra.db.adapters.sybase._native`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AsyncSybaseCursor>()?;
     Ok(())

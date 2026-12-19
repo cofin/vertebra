@@ -272,7 +272,7 @@ def build_storage_config(
     Populates the provider config constructor fields (``bucket``/``container``,
     ``endpoint``, credentials, and emulator/HTTP flags for cloud backends, or
     ``root``/``namespace`` for local/memory backends) without importing
-    ``vertebra._storage`` at module import time.
+    ``vertebra.storage._native`` at module import time.
 
     Args:
         backend: Storage backend identifier (``rustfs``, ``floci_aws``, ``floci_s3``,

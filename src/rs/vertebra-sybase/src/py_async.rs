@@ -1,4 +1,4 @@
-//! PyO3 asynchronous Sybase client (`vertebra._sybase.AsyncSybaseClient`).
+//! PyO3 asynchronous Sybase client (`vertebra.db.adapters.sybase._native.AsyncSybaseClient`).
 
 use std::sync::Arc;
 
@@ -19,10 +19,10 @@ use crate::py_sync::{
 };
 use crate::runtime::{LeaseGuard, SYBASE_COMPLETION_DRAINER_ATTR};
 
-/// Asynchronous pure-Rust SAP ASE / Sybase (TDS 5.0) client (`vertebra._sybase.AsyncSybaseClient`).
+/// Asynchronous pure-Rust SAP ASE / Sybase (TDS 5.0) client (`vertebra.db.adapters.sybase._native.AsyncSybaseClient`).
 #[pyclass(
     name = "AsyncSybaseClient",
-    module = "vertebra._sybase",
+    module = "vertebra.db.adapters.sybase._native",
     frozen,
     immutable_type
 )]

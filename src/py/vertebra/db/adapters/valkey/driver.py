@@ -1,4 +1,4 @@
-"""Synchronous and asynchronous native Valkey drivers powered by vertebra._valkey."""
+"""Synchronous and asynchronous native Valkey drivers powered by vertebra.db.adapters.valkey._native."""
 
 import contextlib
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -26,7 +26,7 @@ from vertebra.utils.module_loader import ensure_module
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator, Sequence
 
-    from vertebra._valkey import (
+    from vertebra.db.adapters.valkey._native import (
         AsyncValkeyClient,
         AsyncValkeyListener,
         AsyncValkeyPipeline,
@@ -42,7 +42,7 @@ __all__ = (
 
 
 class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
-    """Synchronous native Valkey driver powered by vertebra._valkey."""
+    """Synchronous native Valkey driver powered by vertebra.db.adapters.valkey._native."""
 
     __slots__ = ()
 
@@ -283,7 +283,7 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
         resolved_password: str | None = None,
     ) -> "SyncValkeyClient":
         """Create a native SyncValkeyClient from ValkeyConfig."""
-        mod = ensure_module("vertebra._valkey", package="vertebra-core[valkey]", extra="valkey")
+        mod = ensure_module("vertebra.db.adapters.valkey._native", package="vertebra-core[valkey]", extra="valkey")
         effective_config = config
         if (provider := config.effective_database_token_provider) is not None:
             token = resolved_password if resolved_password is not None else str(provider.resolve_sync())
@@ -300,7 +300,7 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
 
 
 class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"]):
-    """Asynchronous native Valkey driver powered by vertebra._valkey."""
+    """Asynchronous native Valkey driver powered by vertebra.db.adapters.valkey._native."""
 
     __slots__ = ()
 
@@ -578,7 +578,7 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
         resolved_password: str | None = None,
     ) -> "AsyncValkeyClient":
         """Create a native AsyncValkeyClient from ValkeyConfig."""
-        mod = ensure_module("vertebra._valkey", package="vertebra-core[valkey]", extra="valkey")
+        mod = ensure_module("vertebra.db.adapters.valkey._native", package="vertebra-core[valkey]", extra="valkey")
         effective_config = config
         if config.effective_database_token_provider is not None:
             effective_config = config.with_resolved_token(resolved_password)

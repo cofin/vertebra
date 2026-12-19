@@ -6,7 +6,7 @@ import struct
 import threading
 from typing import TYPE_CHECKING, Any, Literal
 
-from vertebra._postgres import AsyncPostgresClient, SyncPostgresClient
+from vertebra.db.adapters.postgres._native import AsyncPostgresClient, SyncPostgresClient
 
 if TYPE_CHECKING:
     from collections.abc import Callable

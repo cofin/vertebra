@@ -215,6 +215,16 @@ def verify_server_wheel(server_wheel: Path, core_wheel: Path) -> None:
         msg = f"Server wheel {server_wheel.name} is missing the vertebra-server binary"
         raise RuntimeError(msg)
 
+    leaked_server_native = sorted(
+        name
+        for name in server_names
+        if name.startswith("vertebra/")
+        and (name.endswith(NATIVE_SUFFIXES) or name.endswith("/_native.pyi") or name == "vertebra/_vertebra.pyi")
+    )
+    if leaked_server_native:
+        msg = f"Server wheel {server_wheel.name} leaked native extension artifacts: {leaked_server_native}"
+        raise RuntimeError(msg)
+
     core_vtb = {name for name in core_names if name.startswith("vertebra/")}
     server_vtb = {name for name in server_names if name.startswith("vertebra/")}
     overlap = sorted(core_vtb & server_vtb)
@@ -326,8 +336,9 @@ def verify_core_wheel_excludes(
         for name in names
         if name == stub_entry
         or name.startswith(f"{binary_prefix}.")
+        or (name.startswith("vertebra/") and name.endswith("/_native.pyi"))
         or (
-            name.startswith("vertebra/_")
+            name.startswith("vertebra/")
             and name.endswith(NATIVE_SUFFIXES)
             and not name.startswith("vertebra/_vertebra.")
         )

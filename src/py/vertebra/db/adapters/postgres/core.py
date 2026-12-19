@@ -169,9 +169,9 @@ class PostgreSQLCore:
 
     @staticmethod
     def resolve_native_module() -> Any:
-        """Resolve the compiled ``vertebra._postgres`` extension or raise ``MissingDependencyError``."""
+        """Resolve the compiled ``vertebra.db.adapters.postgres._native`` extension or raise ``MissingDependencyError``."""
         return ensure_module(
-            "vertebra._postgres",
+            "vertebra.db.adapters.postgres._native",
             package="vertebra-core[postgres]",
             extra="postgres",
         )

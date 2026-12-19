@@ -19,7 +19,6 @@ from tests.unit.db._pipeline_contract import (
     run_async_pipeline_exit,
     run_sync_pipeline_exit,
 )
-from vertebra._sqlite import AsyncSQLiteClient, SyncSQLiteClient
 from vertebra._vertebra import (
     DatabaseError,
     IntegrityError,
@@ -35,6 +34,7 @@ from vertebra.db.adapters.sqlite import (
     SQLiteConfig,
     SyncSQLiteDriver,
 )
+from vertebra.db.adapters.sqlite._native import AsyncSQLiteClient, SyncSQLiteClient
 from vertebra.db.arrow import ArrowCursor
 
 

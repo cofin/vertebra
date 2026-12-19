@@ -353,7 +353,7 @@ impl CursorResultState for CursorState {
     name = "SyncDatabricksCursor",
     frozen,
     immutable_type,
-    module = "vertebra._databricks"
+    module = "vertebra.db.adapters.databricks._native"
 )]
 pub struct SyncDatabricksCursor {
     client: Arc<DatabricksClient>,
@@ -569,7 +569,7 @@ impl SyncDatabricksCursor {
     }
 }
 
-/// Register `SyncDatabricksCursor` on `vertebra._databricks`.
+/// Register `SyncDatabricksCursor` on `vertebra.db.adapters.databricks._native`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SyncDatabricksCursor>()?;
     Ok(())

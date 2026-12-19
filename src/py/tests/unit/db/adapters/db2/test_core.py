@@ -127,13 +127,13 @@ def test_build_rust_kwargs_forwards_password_when_no_token() -> None:
 def test_require_native_module_raises_missing_dependency_when_wheel_absent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Absent ``vertebra._db2`` raises ``MissingDependencyError`` naming ``vertebra-core[db2]``."""
-    monkeypatch.setitem(sys.modules, "vertebra._db2", None)
-    reset_dependency_cache("vertebra._db2")
+    """Absent ``vertebra.db.adapters.db2._native`` raises ``MissingDependencyError`` naming ``vertebra-core[db2]``."""
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.db2._native", None)
+    reset_dependency_cache("vertebra.db.adapters.db2._native")
     try:
         with pytest.raises(MissingDependencyError, match=r"vertebra-core\[db2\]") as exc_info:
             DB2Core.require_native_module()
         assert exc_info.value.package == "vertebra-core[db2]"
         assert exc_info.value.install_package == "vertebra-core[db2]"
     finally:
-        reset_dependency_cache("vertebra._db2")
+        reset_dependency_cache("vertebra.db.adapters.db2._native")

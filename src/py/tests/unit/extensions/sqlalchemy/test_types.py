@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.schema import CreateTable
 from sqlalchemy.types import UserDefinedType
 
-import vertebra._oracle as _oracle_native
+import vertebra.db.adapters.oracle._native as _oracle_native
 from tests.unit.db.adapters.oracle._doubles import _StubAsyncOracleClient, _StubSyncOracleClient
 from vertebra.db.adapters.oracle import (
     AsyncOracleDriver,

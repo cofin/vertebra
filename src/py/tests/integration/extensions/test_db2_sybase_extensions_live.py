@@ -230,7 +230,12 @@ def db2_config(request: pytest.FixtureRequest) -> DB2Config:
     """Resolve a live ``DB2Config`` from ``VERTEBRA_CONFORMANCE_DB2_DSN`` or ``vtb_db2_config``."""
     dsn = os.environ.get("VERTEBRA_CONFORMANCE_DB2_DSN", "").strip()
     if dsn:
-        ensure_module("vertebra._db2", package="vertebra-core[db2]", install_package="vertebra-core[db2]", extra="db2")
+        ensure_module(
+            "vertebra.db.adapters.db2._native",
+            package="vertebra-core[db2]",
+            install_package="vertebra-core[db2]",
+            extra="db2",
+        )
         register_sqlalchemy_dialects()
         return DB2Config.from_url(dsn)
     machine = platform.machine().lower()
@@ -245,7 +250,12 @@ def db2_config(request: pytest.FixtureRequest) -> DB2Config:
         if token.strip()
     }
     if os.environ.get("VERTEBRA_CONFORMANCE_DOCKER") == "1" or "db2" in selected_engines:
-        ensure_module("vertebra._db2", package="vertebra-core[db2]", install_package="vertebra-core[db2]", extra="db2")
+        ensure_module(
+            "vertebra.db.adapters.db2._native",
+            package="vertebra-core[db2]",
+            install_package="vertebra-core[db2]",
+            extra="db2",
+        )
         register_sqlalchemy_dialects()
         fixture_cfg = request.getfixturevalue("vtb_db2_config")
         assert isinstance(fixture_cfg, DB2Config)
@@ -267,7 +277,7 @@ def sybase_config(request: pytest.FixtureRequest) -> SybaseConfig:
         pytest.skip(
             "Sybase live extension suite requires VERTEBRA_CONFORMANCE_SYBASE_DSN or VERTEBRA_CONFORMANCE_DOCKER=1"
         )
-    ensure_module("vertebra._sybase", package="vertebra-core[sybase]", extra="sybase")
+    ensure_module("vertebra.db.adapters.sybase._native", package="vertebra-core[sybase]", extra="sybase")
     register_sqlalchemy_dialects()
     if dsn:
         return SybaseConfig.from_url(dsn)

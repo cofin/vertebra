@@ -449,10 +449,10 @@ async fn run_mssql_execute_many(
     client.execute_many(batches).await
 }
 
-/// Synchronous PEP 249 cursor backed by a shared [`MssqlClient`] handle (`vertebra._mssql.SyncMSSQLCursor`).
+/// Synchronous PEP 249 cursor backed by a shared [`MssqlClient`] handle (`vertebra.db.adapters.mssql._native.SyncMSSQLCursor`).
 #[pyclass(
     name = "SyncMSSQLCursor",
-    module = "vertebra._mssql",
+    module = "vertebra.db.adapters.mssql._native",
     frozen,
     immutable_type,
     weakref
@@ -603,10 +603,10 @@ impl SyncMSSQLCursor {
     }
 }
 
-/// Asynchronous PEP 249 cursor backed by a shared [`MssqlClient`] handle (`vertebra._mssql.AsyncMSSQLCursor`).
+/// Asynchronous PEP 249 cursor backed by a shared [`MssqlClient`] handle (`vertebra.db.adapters.mssql._native.AsyncMSSQLCursor`).
 #[pyclass(
     name = "AsyncMSSQLCursor",
-    module = "vertebra._mssql",
+    module = "vertebra.db.adapters.mssql._native",
     frozen,
     immutable_type,
     weakref
@@ -792,7 +792,7 @@ impl AsyncMSSQLCursor {
     }
 }
 
-/// Register `SyncMSSQLCursor` and `AsyncMSSQLCursor` on `vertebra._mssql`.
+/// Register `SyncMSSQLCursor` and `AsyncMSSQLCursor` on `vertebra.db.adapters.mssql._native`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SyncMSSQLCursor>()?;
     m.add_class::<AsyncMSSQLCursor>()?;

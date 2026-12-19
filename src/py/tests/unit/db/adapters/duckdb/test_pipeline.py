@@ -270,7 +270,7 @@ def test_duckdb_driver_and_pipeline_resolution_identity(
     assert getattr(mod, symbol_name) is getattr(exp_mod, symbol_name)
 
 
-_DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
+_DUCKDB_SKIP_REASON = "vertebra.db.adapters.duckdb._native native extension is not built"
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -280,7 +280,7 @@ async def test_duckdb_pipeline_exit_contract(
     scenario: PipelineExitScenario,
 ) -> None:
     """DuckDB pipelines honor flush, commit, discard, and caller transaction ownership."""
-    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
     sql = PipelineSql(
         create="CREATE TABLE pipeline_exit (id INTEGER PRIMARY KEY, label VARCHAR)",
         insert="INSERT INTO pipeline_exit VALUES (?, ?)",

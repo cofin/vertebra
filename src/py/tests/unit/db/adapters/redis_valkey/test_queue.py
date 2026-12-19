@@ -555,15 +555,15 @@ def test_valkey_queue_backend_scheme_validation_and_missing_dep(
     with pytest.raises(ImproperConfigurationError, match=expected_err):
         ValkeyQueueBackend(QueueConfig(backend_url=url))
 
-    monkeypatch.setitem(sys.modules, "vertebra._valkey", None)
-    reset_dependency_cache("vertebra._valkey")
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.valkey._native", None)
+    reset_dependency_cache("vertebra.db.adapters.valkey._native")
     try:
         with pytest.raises(MissingDependencyError) as exc_info:
             ValkeyQueueBackend(QueueConfig(backend_url="valkey://127.0.0.1:6379/0"))
         assert exc_info.value.package == "vertebra-core[valkey]"
     finally:
-        monkeypatch.delitem(sys.modules, "vertebra._valkey", raising=False)
-        reset_dependency_cache("vertebra._valkey")
+        monkeypatch.delitem(sys.modules, "vertebra.db.adapters.valkey._native", raising=False)
+        reset_dependency_cache("vertebra.db.adapters.valkey._native")
 
 
 _VALKEY_QUEUE_STORE_SPECS: dict[Literal["sync", "async"], tuple[type[Any], type[Any], type[Any], type[Any]]] = {

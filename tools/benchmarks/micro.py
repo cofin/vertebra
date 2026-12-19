@@ -690,7 +690,7 @@ def benchmark_arrow_storage_pipeline(
         return None
     pipeline_mod = import_optional("sqlspec.storage.pipeline")
     payload_mod = import_optional("sqlspec.storage._arrow_payload")
-    native_storage = import_optional("vertebra._storage")
+    native_storage = import_optional("vertebra.storage._native")
     if pipeline_mod is None or payload_mod is None or native_storage is None:
         return None
     sqlspec_storage = import_optional("vertebra.extensions.sqlspec.storage")

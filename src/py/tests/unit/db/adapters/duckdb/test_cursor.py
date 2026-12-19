@@ -18,7 +18,6 @@ import pytest
 import vertebra._vertebra as native_core_mod
 import vertebra.db.dbapi as dbapi_mod
 from tests.unit.db._doubles import CountingClient, settle
-from vertebra._duckdb import AsyncDuckDBClient, SyncDuckDBClient
 from vertebra.db import (
     ArrowCursor,
     DatabaseError,
@@ -26,6 +25,7 @@ from vertebra.db import (
     NotFoundError,
 )
 from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, SyncDuckDBDriver
+from vertebra.db.adapters.duckdb._native import AsyncDuckDBClient, SyncDuckDBClient
 from vertebra.utils.serializers import decode_json, decode_msgpack
 
 

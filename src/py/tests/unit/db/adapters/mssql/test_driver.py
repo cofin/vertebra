@@ -12,7 +12,7 @@ import msgspec
 import pyarrow as pa
 import pytest
 
-import vertebra._mssql as mssql_native
+import vertebra.db.adapters.mssql._native as mssql_native
 from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
 from tests.unit.db.adapters.mssql._doubles import _LoopbackTdsServer
 from vertebra._vertebra import (
@@ -48,7 +48,7 @@ class _MssqlItemRow(msgspec.Struct, frozen=True, gc=False):
 
 
 def test_mssql_native_module_metadata_and_placeholder_rewriter() -> None:
-    """Verify `vertebra._mssql` metadata attributes and `@P1` placeholder rewriting."""
+    """Verify `vertebra.db.adapters.mssql._native` metadata attributes and `@P1` placeholder rewriting."""
     assert mssql_native.GIL_USED is False
     assert isinstance(mssql_native.FREE_THREADED, bool)
 
@@ -91,16 +91,16 @@ def test_mssql_placeholder_rewriter_counts_existing_at_p_placeholders(
 def test_mssql_drivers_fail_loud_when_native_extension_blocked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify `SyncMSSQLDriver` and `AsyncMSSQLDriver` raise `MissingDependencyError` when `vertebra._mssql` is blocked."""
-    monkeypatch.setitem(sys.modules, "vertebra._mssql", None)
-    reset_dependency_cache("vertebra._mssql")
+    """Verify `SyncMSSQLDriver` and `AsyncMSSQLDriver` raise `MissingDependencyError` when `vertebra.db.adapters.mssql._native` is blocked."""
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.mssql._native", None)
+    reset_dependency_cache("vertebra.db.adapters.mssql._native")
     try:
         with pytest.raises(MissingDependencyError, match=r"vertebra-core\[mssql\]"):
             SyncMSSQLDriver()
         with pytest.raises(MissingDependencyError, match=r"vertebra-core\[mssql\]"):
             AsyncMSSQLDriver()
     finally:
-        reset_dependency_cache("vertebra._mssql")
+        reset_dependency_cache("vertebra.db.adapters.mssql._native")
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])

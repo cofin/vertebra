@@ -186,7 +186,7 @@ def stage_wheel_binaries(
                     relative = member.removeprefix("vertebra/")
                     if not relative:
                         continue
-                    is_native = "/" not in relative and relative.endswith(NATIVE_SUFFIXES)
+                    is_native = relative.endswith(NATIVE_SUFFIXES)
                     is_server_bin = relative in {"bin/vertebra-server", "bin/vertebra-server.exe"}
                     if is_native or is_server_bin:
                         destination = package_dir / relative

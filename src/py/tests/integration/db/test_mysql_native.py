@@ -46,7 +46,7 @@ def _close_arrow_batches(batches: Sequence[Any]) -> None:
 def mysql_family_config(request: pytest.FixtureRequest) -> tuple[str, MySQLConfig]:
     """Resolve a live ``MySQLConfig`` for ``mysql`` or ``mariadb`` from DSN env or ``pytest-databases``."""
     family = str(request.param)
-    ensure_module("vertebra._mysql", package="vertebra-core[mysql]", extra="mysql")
+    ensure_module("vertebra.db.adapters.mysql._native", package="vertebra-core[mysql]", extra="mysql")
     env_var = f"VERTEBRA_CONFORMANCE_{family.upper()}_DSN"
     dsn = os.environ.get(env_var, "").strip()
     if dsn:

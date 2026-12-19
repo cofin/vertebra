@@ -27,9 +27,11 @@ _LOGICAL_DSN_ENV = "VERTEBRA_CONFORMANCE_POSTGRES_LOGICAL_DSN"
 def _resolve_logical_postgres_config(request: pytest.FixtureRequest) -> PostgreSQLConfig:
     """Resolve a live ``wal_level=logical`` PostgreSQL config or skip cleanly offline."""
     try:
-        ensure_module("vertebra._postgres", package="vertebra-core[postgres]", extra="postgres")
+        ensure_module("vertebra.db.adapters.postgres._native", package="vertebra-core[postgres]", extra="postgres")
     except MissingDependencyError:
-        reason = "PostgreSQL replication acceptance tests require the vertebra._postgres native module"
+        reason = (
+            "PostgreSQL replication acceptance tests require the vertebra.db.adapters.postgres._native native module"
+        )
         if os.environ.get(_DOCKER_ENV) == "1":
             pytest.fail(reason, pytrace=False)
         pytest.skip(reason)

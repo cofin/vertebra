@@ -745,7 +745,7 @@ def _precompress(stage: Path) -> list[str]:
     Returns:
         Sorted relative paths of the written siblings.
     """
-    bundler = ensure_module("vertebra._bundler", package="vertebra-core[bundler]", extra="bundler")
+    bundler = ensure_module("vertebra.build._native", package="vertebra-core[bundler]", extra="bundler")
     excluded = {"manifest.json", _OWNERSHIP_FILE}
     paths = sorted(
         relative

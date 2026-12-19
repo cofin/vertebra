@@ -7,7 +7,7 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from vertebra._sybase import AsyncSybaseClient, SyncSybaseClient
+    from vertebra.db.adapters.sybase._native import AsyncSybaseClient, SyncSybaseClient
     from vertebra.db.adapters.sybase.config import SybaseConfig
 
 __all__ = (
@@ -22,9 +22,9 @@ class SybaseCore:
 
     @staticmethod
     def require_native_module() -> Any:
-        """Import and return ``vertebra._sybase``, raising ``MissingDependencyError`` when absent."""
+        """Import and return ``vertebra.db.adapters.sybase._native``, raising ``MissingDependencyError`` when absent."""
         return ensure_module(
-            "vertebra._sybase",
+            "vertebra.db.adapters.sybase._native",
             package="vertebra-core[sybase]",
             install_package="vertebra-core[sybase]",
             extra="sybase",

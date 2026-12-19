@@ -1,4 +1,4 @@
-"""Runtime tests for vertebra._mongodb module flags, exports, BSON wrappers, and codec functions."""
+"""Runtime tests for vertebra.db.adapters.mongodb._native module flags, exports, BSON wrappers, and codec functions."""
 
 import datetime
 import decimal
@@ -11,7 +11,7 @@ import pytest
 from vertebra._vertebra import DataError
 from vertebra.typing import ImproperConfigurationError
 
-_mongodb: Any = pytest.importorskip("vertebra._mongodb")
+_mongodb: Any = pytest.importorskip("vertebra.db.adapters.mongodb._native")
 
 
 def _nested_document(depth: int) -> dict[str, Any]:

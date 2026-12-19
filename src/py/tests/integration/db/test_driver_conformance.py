@@ -520,7 +520,7 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         sample_url="sqlite:////tmp/vtb_conformance_sample.sqlite3",
         placeholder_style="qmark",
         supports_pipeline=True,
-        native_extension_module="vertebra._sqlite",
+        native_extension_module="vertebra.db.adapters.sqlite._native",
     ),
     EngineConformanceSpec(
         engine="postgres",
@@ -531,7 +531,7 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         placeholder_style="dollar",
         types_ddl=_POSTGRES_TYPES_DDL,
         supports_pipeline=True,
-        native_extension_module="vertebra._postgres",
+        native_extension_module="vertebra.db.adapters.postgres._native",
         env_dsn_vars=("VERTEBRA_CONFORMANCE_POSTGRES_DSN",),
         container_fixture="vtb_postgres_config",
     ),
@@ -546,7 +546,7 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         items_ddl=_ORACLE_ITEMS_DDL,
         types_ddl=_ORACLE_TYPES_DDL,
         supports_pipeline=True,
-        native_extension_module="vertebra._oracle",
+        native_extension_module="vertebra.db.adapters.oracle._native",
         env_dsn_vars=("VERTEBRA_CONFORMANCE_ORACLE_DSN",),
         container_fixture="vtb_oracle_config",
     ),
@@ -560,7 +560,7 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         items_ddl=_MYSQL_ITEMS_DDL,
         types_ddl=_MYSQL_TYPES_DDL,
         supports_pipeline=True,
-        native_extension_module="vertebra._mysql",
+        native_extension_module="vertebra.db.adapters.mysql._native",
         env_dsn_vars=("VERTEBRA_CONFORMANCE_MYSQL_DSN",),
         container_fixture="vtb_mysql_config",
     ),
@@ -574,7 +574,7 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         items_ddl=_MYSQL_ITEMS_DDL,
         types_ddl=_MYSQL_TYPES_DDL,
         supports_pipeline=True,
-        native_extension_module="vertebra._mysql",
+        native_extension_module="vertebra.db.adapters.mysql._native",
         env_dsn_vars=("VERTEBRA_CONFORMANCE_MARIADB_DSN",),
         container_fixture="vtb_mariadb_config",
     ),
@@ -588,7 +588,7 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         items_ddl=_MSSQL_ITEMS_DDL,
         types_ddl=_MSSQL_TYPES_DDL,
         supports_pipeline=True,
-        native_extension_module="vertebra._mssql",
+        native_extension_module="vertebra.db.adapters.mssql._native",
         env_dsn_vars=("VERTEBRA_CONFORMANCE_MSSQL_DSN",),
         container_fixture="vtb_mssql_config",
     ),
@@ -603,7 +603,7 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         items_ddl=_DB2_ITEMS_DDL,
         types_ddl=_DB2_TYPES_DDL,
         supports_pipeline=False,
-        native_extension_module="vertebra._db2",
+        native_extension_module="vertebra.db.adapters.db2._native",
         env_dsn_vars=("VERTEBRA_CONFORMANCE_DB2_DSN",),
         container_fixture="vtb_db2_config",
     ),
@@ -617,7 +617,7 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         items_ddl=_SYBASE_ITEMS_DDL,
         types_ddl=_SYBASE_TYPES_DDL,
         supports_pipeline=False,
-        native_extension_module="vertebra._sybase",
+        native_extension_module="vertebra.db.adapters.sybase._native",
         env_dsn_vars=("VERTEBRA_CONFORMANCE_SYBASE_DSN",),
         container_fixture="vtb_sybase_config",
     ),
@@ -631,7 +631,7 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         items_ddl=_DUCKDB_ITEMS_DDL,
         types_ddl=_DUCKDB_TYPES_DDL,
         supports_pipeline=True,
-        native_extension_module="vertebra._duckdb",
+        native_extension_module="vertebra.db.adapters.duckdb._native",
     ),
     EngineConformanceSpec(
         engine="bigquery",
@@ -648,7 +648,7 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         ),
         constraint_error_types=(BigQueryError,),
         invalid_sql_error_types=(BigQueryError,),
-        native_extension_module="vertebra._bigquery",
+        native_extension_module="vertebra.db.adapters.bigquery._native",
         env_dsn_vars=("VERTEBRA_CONFORMANCE_BIGQUERY_DSN",),
     ),
     EngineConformanceSpec(
@@ -662,7 +662,7 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         types_ddl=_DATABRICKS_TYPES_DDL,
         constraint_error_types=(IntegrityError, DatabaseError),
         invalid_sql_error_types=(ProgrammingError, OperationalError),
-        native_extension_module="vertebra._databricks",
+        native_extension_module="vertebra.db.adapters.databricks._native",
         env_dsn_vars=("VERTEBRA_CONFORMANCE_DATABRICKS_DSN",),
     ),
     EngineConformanceSpec(
@@ -676,7 +676,7 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         types_ddl=_SPANNER_TYPES_DDL,
         constraint_error_types=(SpannerError,),
         invalid_sql_error_types=(SpannerError,),
-        native_extension_module="vertebra._spanner",
+        native_extension_module="vertebra.db.adapters.spanner._native",
         env_dsn_vars=("VERTEBRA_CONFORMANCE_SPANNER_DSN", "SPANNER_EMULATOR_HOST"),
     ),
 )
@@ -770,7 +770,7 @@ CACHE_ENGINE_SPECS: tuple[CacheConformanceSpec, ...] = (
         tcp_url="redis://127.0.0.1:6379/2",
         env_dsn_vars=("VERTEBRA_CONFORMANCE_REDIS_DSN",),
         container_fixture="vtb_redis_config",
-        native_extension_module="vertebra._redis",
+        native_extension_module="vertebra.db.adapters.redis._native",
     ),
     CacheConformanceSpec(
         engine="valkey",
@@ -780,7 +780,7 @@ CACHE_ENGINE_SPECS: tuple[CacheConformanceSpec, ...] = (
         tcp_url="valkey://127.0.0.1:6379/2",
         env_dsn_vars=("VERTEBRA_CONFORMANCE_VALKEY_DSN",),
         container_fixture="vtb_valkey_config",
-        native_extension_module="vertebra._valkey",
+        native_extension_module="vertebra.db.adapters.valkey._native",
     ),
 )
 
@@ -794,7 +794,7 @@ DOCUMENT_ENGINE_SPECS: tuple[DocumentConformanceSpec, ...] = (
         srv_url="mongodb+srv://cluster.example.net/vtb_conformance?retryWrites=false",
         env_dsn_vars=("VERTEBRA_CONFORMANCE_MONGODB_DSN",),
         container_fixture="vtb_mongodb_config",
-        native_extension_module="vertebra._mongodb",
+        native_extension_module="vertebra.db.adapters.mongodb._native",
     ),
 )
 
@@ -926,7 +926,7 @@ def _resolve_live_config(
         assert isinstance(fixture_cfg, BaseDatabaseConfig)
         return fixture_cfg
     if spec.engine == "mysql":
-        mysql_mod = ensure_module("vertebra._mysql", package="vertebra-core[mysql]", extra="mysql")
+        mysql_mod = ensure_module("vertebra.db.adapters.mysql._native", package="vertebra-core[mysql]", extra="mysql")
         loopback_server = mysql_mod.MySQLWireTestServer()
         request.addfinalizer(loopback_server.close)
         return MySQLConfig.from_url(loopback_server.dsn)
@@ -1898,7 +1898,7 @@ def test_sync_document_roundtrip_and_arrow(
 ) -> None:
     """Synchronous document drivers support commands, cursors, raw BSON, typed BSON, listing, and Arrow export."""
     cfg = _resolve_document_config(doc_spec, request)
-    native = ensure_module(doc_spec.native_extension_module or "vertebra._mongodb")
+    native = ensure_module(doc_spec.native_extension_module or "vertebra.db.adapters.mongodb._native")
     collection = f"vtb_conformance_sync_{uuid.uuid4().hex[:12]}"
     driver = doc_spec.sync_driver_cls(cfg)
     try:
@@ -2000,7 +2000,7 @@ async def test_async_document_roundtrip_and_arrow(
 ) -> None:
     """Asynchronous document drivers mirror commands, async iteration, typed BSON, listing, and Arrow export."""
     cfg = _resolve_document_config(doc_spec, request)
-    native = ensure_module(doc_spec.native_extension_module or "vertebra._mongodb")
+    native = ensure_module(doc_spec.native_extension_module or "vertebra.db.adapters.mongodb._native")
     collection = f"vtb_conformance_async_{uuid.uuid4().hex[:12]}"
     driver = doc_spec.async_driver_cls(cfg)
     try:
@@ -2277,68 +2277,68 @@ def test_resolve_live_config_checks_native_module_before_credentials(
 def test_mssql_driver_raises_missing_dependency_when_wheel_absent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify SyncMSSQLDriver and AsyncMSSQLDriver fail loud with MissingDependencyError when vertebra._mssql is absent."""
-    monkeypatch.setitem(sys.modules, "vertebra._mssql", None)
-    reset_dependency_cache("vertebra._mssql")
+    """Verify SyncMSSQLDriver and AsyncMSSQLDriver fail loud with MissingDependencyError when vertebra.db.adapters.mssql._native is absent."""
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.mssql._native", None)
+    reset_dependency_cache("vertebra.db.adapters.mssql._native")
     try:
         with pytest.raises(MissingDependencyError, match=r"vertebra-core\[mssql\]"):
             SyncMSSQLDriver()
         with pytest.raises(MissingDependencyError, match=r"vertebra-core\[mssql\]"):
             AsyncMSSQLDriver()
     finally:
-        reset_dependency_cache("vertebra._mssql")
+        reset_dependency_cache("vertebra.db.adapters.mssql._native")
 
 
 async def test_sybase_driver_raises_missing_dependency_when_wheel_absent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify SyncSybaseDriver and AsyncSybaseDriver fail loud with MissingDependencyError when vertebra._sybase is absent."""
-    monkeypatch.setitem(sys.modules, "vertebra._sybase", None)
-    reset_dependency_cache("vertebra._sybase")
+    """Verify SyncSybaseDriver and AsyncSybaseDriver fail loud with MissingDependencyError when vertebra.db.adapters.sybase._native is absent."""
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.sybase._native", None)
+    reset_dependency_cache("vertebra.db.adapters.sybase._native")
     try:
         with pytest.raises(MissingDependencyError, match=r"vertebra-core\[sybase\]"):
             SyncSybaseDriver().connect()
         with pytest.raises(MissingDependencyError, match=r"vertebra-core\[sybase\]"):
             await AsyncSybaseDriver().connect()
     finally:
-        reset_dependency_cache("vertebra._sybase")
+        reset_dependency_cache("vertebra.db.adapters.sybase._native")
 
 
 def test_redis_driver_raises_missing_dependency_when_wheel_absent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify SyncRedisDriver and AsyncRedisDriver fail loud with MissingDependencyError when vertebra._redis is absent."""
-    monkeypatch.setitem(sys.modules, "vertebra._redis", None)
-    reset_dependency_cache("vertebra._redis")
+    """Verify SyncRedisDriver and AsyncRedisDriver fail loud with MissingDependencyError when vertebra.db.adapters.redis._native is absent."""
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.redis._native", None)
+    reset_dependency_cache("vertebra.db.adapters.redis._native")
     try:
         with pytest.raises(MissingDependencyError, match=r"vertebra-core\[redis\]"):
             SyncRedisDriver()
         with pytest.raises(MissingDependencyError, match=r"vertebra-core\[redis\]"):
             AsyncRedisDriver()
     finally:
-        reset_dependency_cache("vertebra._redis")
+        reset_dependency_cache("vertebra.db.adapters.redis._native")
 
 
 def test_valkey_driver_raises_missing_dependency_when_wheel_absent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify SyncValkeyDriver and AsyncValkeyDriver fail loud with MissingDependencyError when vertebra._valkey is absent."""
-    monkeypatch.setitem(sys.modules, "vertebra._valkey", None)
-    reset_dependency_cache("vertebra._valkey")
+    """Verify SyncValkeyDriver and AsyncValkeyDriver fail loud with MissingDependencyError when vertebra.db.adapters.valkey._native is absent."""
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.valkey._native", None)
+    reset_dependency_cache("vertebra.db.adapters.valkey._native")
     try:
         with pytest.raises(MissingDependencyError, match=r"vertebra-core\[valkey\]"):
             SyncValkeyDriver()
         with pytest.raises(MissingDependencyError, match=r"vertebra-core\[valkey\]"):
             AsyncValkeyDriver()
     finally:
-        reset_dependency_cache("vertebra._valkey")
+        reset_dependency_cache("vertebra.db.adapters.valkey._native")
 
 
 def test_postgres_conformance_spec_and_version_matrix() -> None:
     """PostgreSQL conformance enables pipelines, native types DDL, and expands 14..19."""
     pg_spec = next(spec for spec in ENGINE_SPECS if spec.engine == "postgres")
     assert pg_spec.supports_pipeline is True
-    assert pg_spec.native_extension_module == "vertebra._postgres"
+    assert pg_spec.native_extension_module == "vertebra.db.adapters.postgres._native"
     assert "BYTEA" in pg_spec.types_ddl
     assert "NUMERIC(18, 4)" in pg_spec.types_ddl
     assert "TIMESTAMPTZ" in pg_spec.types_ddl

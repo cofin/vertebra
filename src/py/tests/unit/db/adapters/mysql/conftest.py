@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from tests.unit.db.adapters.mysql._doubles import _generate_mysql_tls_credentials
-from vertebra._mysql import MySQLWireTestServer
+from vertebra.db.adapters.mysql._native import MySQLWireTestServer
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

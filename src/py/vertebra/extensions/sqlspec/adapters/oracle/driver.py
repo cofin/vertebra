@@ -878,7 +878,7 @@ def _oracle_cache_hit_callables(
             return None
         return driver._cached_fetch_rows, driver._cached_run_dml
 
-    out_var = import_optional_attr("vertebra._oracle", "OracleOutBindVar", ())
+    out_var = import_optional_attr("vertebra.db.adapters.oracle._native", "OracleOutBindVar", ())
     tracks_out_binds = hasattr(connection, "_last_out_binds")
 
     def bind(native: Callable[..., Any], cursor: Callable[..., Any]) -> Callable[..., Any]:

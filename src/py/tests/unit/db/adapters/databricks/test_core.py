@@ -26,28 +26,28 @@ class _RecordingNativeClient:
 
 
 def _install_fake_native_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
-    """Register a synthetic ``vertebra._databricks`` module with recording client classes."""
-    fake_mod = types.ModuleType("vertebra._databricks")
+    """Register a synthetic ``vertebra.db.adapters.databricks._native`` module with recording client classes."""
+    fake_mod = types.ModuleType("vertebra.db.adapters.databricks._native")
     fake_mod.__dict__["SyncDatabricksClient"] = _RecordingNativeClient
     fake_mod.__dict__["AsyncDatabricksClient"] = _RecordingNativeClient
-    monkeypatch.setitem(sys.modules, "vertebra._databricks", fake_mod)
-    reset_dependency_cache("vertebra._databricks")
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.databricks._native", fake_mod)
+    reset_dependency_cache("vertebra.db.adapters.databricks._native")
     return fake_mod
 
 
 def test_load_native_module_raises_missing_dependency_when_absent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Missing ``vertebra._databricks`` raises MissingDependencyError naming ``vertebra-core[databricks]``."""
-    monkeypatch.setitem(sys.modules, "vertebra._databricks", None)
-    reset_dependency_cache("vertebra._databricks")
+    """Missing ``vertebra.db.adapters.databricks._native`` raises MissingDependencyError naming ``vertebra-core[databricks]``."""
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.databricks._native", None)
+    reset_dependency_cache("vertebra.db.adapters.databricks._native")
     try:
         with pytest.raises(MissingDependencyError, match=r"vertebra-core\[databricks\]") as exc_info:
             DatabricksCore.load_native_module()
         assert exc_info.value.package == "vertebra-core[databricks]"
         assert exc_info.value.hint == "Install it with: uv add vertebra-core[databricks]"
     finally:
-        reset_dependency_cache("vertebra._databricks")
+        reset_dependency_cache("vertebra.db.adapters.databricks._native")
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -88,7 +88,7 @@ def test_create_rust_client_passes_only_token_for_pat_config(
         assert client.kwargs["disposition"] == "inline"
         assert client.kwargs["user_agent"] == "vertebra-test/1.0"
     finally:
-        reset_dependency_cache("vertebra._databricks")
+        reset_dependency_cache("vertebra.db.adapters.databricks._native")
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -115,7 +115,7 @@ def test_create_rust_client_passes_only_token_provider_for_oauth_config(
         assert "token" not in client.kwargs
         assert callable(client.kwargs["token_provider"])
     finally:
-        reset_dependency_cache("vertebra._databricks")
+        reset_dependency_cache("vertebra.db.adapters.databricks._native")
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -149,7 +149,7 @@ def test_create_rust_client_passes_through_caller_token_provider_callback(
         assert cb(True) == "dapi-refreshed"
         assert seen_force == [False, True]
     finally:
-        reset_dependency_cache("vertebra._databricks")
+        reset_dependency_cache("vertebra.db.adapters.databricks._native")
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -179,7 +179,7 @@ def test_create_rust_client_passes_through_caller_token_provider_instance(
         assert "token" not in client.kwargs
         assert client.kwargs["token_provider"](False) == "dapi-from-provider"
     finally:
-        reset_dependency_cache("vertebra._databricks")
+        reset_dependency_cache("vertebra.db.adapters.databricks._native")
 
 
 def test_build_token_provider_extracts_dsn_token_fallback() -> None:

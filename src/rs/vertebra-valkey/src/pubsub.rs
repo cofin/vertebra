@@ -54,12 +54,17 @@ where
         immutable_type,
         weakref,
         freelist = 128,
-        module = "vertebra._valkey"
+        module = "vertebra.db.adapters.valkey._native"
     )
 )]
 #[cfg_attr(
     Py_GIL_DISABLED,
-    pyclass(frozen, immutable_type, weakref, module = "vertebra._valkey")
+    pyclass(
+        frozen,
+        immutable_type,
+        weakref,
+        module = "vertebra.db.adapters.valkey._native"
+    )
 )]
 pub struct SyncValkeyListener {
     core: Arc<RespListenerCore>,
@@ -202,12 +207,17 @@ impl Drop for SyncValkeyListener {
         immutable_type,
         weakref,
         freelist = 128,
-        module = "vertebra._valkey"
+        module = "vertebra.db.adapters.valkey._native"
     )
 )]
 #[cfg_attr(
     Py_GIL_DISABLED,
-    pyclass(frozen, immutable_type, weakref, module = "vertebra._valkey")
+    pyclass(
+        frozen,
+        immutable_type,
+        weakref,
+        module = "vertebra.db.adapters.valkey._native"
+    )
 )]
 pub struct AsyncValkeyListener {
     core: Arc<RespListenerCore>,

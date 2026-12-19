@@ -1,4 +1,4 @@
-//! Native DuckDB 2.0 client extension for Vertebra (`vertebra._duckdb`).
+//! Native DuckDB 2.0 client extension for Vertebra (`vertebra.db.adapters.duckdb._native`).
 //!
 //! Provides [`SyncDuckDBClient`] (executed on the calling thread with the GIL released) and
 //! [`AsyncDuckDBClient`] (bridged through [`AsyncCompletionQueue`] + [`Notifier`]
@@ -30,8 +30,8 @@ pub use crate::sql::{normalize_named_sql, validate_sql_identifier};
 
 pub(crate) const DUCKDB_COMPLETION_DRAINER_ATTR: &str = "_vertebra_duckdb_completion_drainer";
 
-/// Native `vertebra._duckdb` Python extension module.
-#[pymodule(gil_used = false)]
+/// Native `vertebra.db.adapters.duckdb._native` Python extension module.
+#[pymodule(name = "_native", gil_used = false)]
 pub fn _duckdb(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;

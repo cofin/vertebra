@@ -1,4 +1,4 @@
-//! PyO3 client bindings for `vertebra._mssql`.
+//! PyO3 client bindings for `vertebra.db.adapters.mssql._native`.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -268,10 +268,10 @@ fn stmt_cache_stats_to_py(py: Python<'_>, client: &MssqlClient) -> PyResult<Py<P
     Ok(dict.into_any().unbind())
 }
 
-/// Synchronous pure-Rust Microsoft SQL Server (TDS 7.4) client exposed to Python (`vertebra._mssql.SyncMSSQLClient`).
+/// Synchronous pure-Rust Microsoft SQL Server (TDS 7.4) client exposed to Python (`vertebra.db.adapters.mssql._native.SyncMSSQLClient`).
 #[pyclass(
     name = "SyncMSSQLClient",
-    module = "vertebra._mssql",
+    module = "vertebra.db.adapters.mssql._native",
     frozen,
     immutable_type,
     weakref
@@ -714,10 +714,10 @@ impl SyncMSSQLClient {
     }
 }
 
-/// Asynchronous pure-Rust Microsoft SQL Server (TDS 7.4) client exposed to Python (`vertebra._mssql.AsyncMSSQLClient`).
+/// Asynchronous pure-Rust Microsoft SQL Server (TDS 7.4) client exposed to Python (`vertebra.db.adapters.mssql._native.AsyncMSSQLClient`).
 #[pyclass(
     name = "AsyncMSSQLClient",
-    module = "vertebra._mssql",
+    module = "vertebra.db.adapters.mssql._native",
     frozen,
     immutable_type,
     weakref

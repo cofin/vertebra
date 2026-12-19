@@ -27,7 +27,6 @@ from tests.unit.db.adapters.oracle._doubles import (
     _StubSyncOraclePool,
     _SyncDriverDouble,
 )
-from vertebra import _oracle
 from vertebra.db.adapters.oracle import (
     OSON_MAGIC,
     AsyncOracleDriver,
@@ -40,6 +39,7 @@ from vertebra.db.adapters.oracle import (
     parse_tnsnames_ora,
     resolve_tns_alias,
 )
+from vertebra.db.adapters.oracle import _native as _oracle
 from vertebra.db.adapters.oracle.config import (
     OracleConfig,
     OracleDriverFeatures,
@@ -692,15 +692,15 @@ async def test_oracle_driver_savepoint_and_rollback_to_savepoint() -> None:
 
 
 def test_oracle_driver_defers_native_extension_import() -> None:
-    """Verify importing vertebra.db.adapters.oracle.driver does not eagerly import vertebra._oracle."""
+    """Verify importing vertebra.db.adapters.oracle.driver does not eagerly import vertebra.db.adapters.oracle._native."""
     saved = {
         name: sys.modules.pop(name)
         for name in list(sys.modules)
-        if name in {"vertebra._oracle", "vertebra.db.adapters.oracle.driver"}
+        if name in {"vertebra.db.adapters.oracle._native", "vertebra.db.adapters.oracle.driver"}
     }
     try:
         drv_mod = importlib.import_module("vertebra.db.adapters.oracle.driver")
-        assert "vertebra._oracle" not in sys.modules
+        assert "vertebra.db.adapters.oracle._native" not in sys.modules
         flag = drv_mod.ORACLESQL_NATIVE_TTC_PIPELINE_SUPPORTED
         assert isinstance(flag, bool)
     finally:

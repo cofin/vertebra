@@ -16,12 +16,12 @@ from tests.unit.db.adapters.postgres._doubles.wire import (
     read_exact,
     read_startup_map,
 )
-from vertebra._postgres import AsyncPostgresClient, SyncPostgresClient
 from vertebra.db.adapters.postgres import (
     AsyncPostgreSQLDriver,
     PostgreSQLConfig,
     SyncPostgreSQLDriver,
 )
+from vertebra.db.adapters.postgres._native import AsyncPostgresClient, SyncPostgresClient
 from vertebra.db.adapters.postgres.options import PostgresClientOptions, build_native_client_options
 from vertebra.db.cloud import (
     AZURE_POSTGRES_SCOPE,

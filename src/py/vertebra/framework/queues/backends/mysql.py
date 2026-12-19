@@ -86,7 +86,7 @@ class MySQLQueueBackend(_SqlQueueBackendBase):
             self._store = AsyncMySQLQueueStore(driver) if driver is not None else None
             self._sync_store = SyncMySQLQueueStore(sync_driver) if sync_driver is not None else None
         else:
-            ensure_module("vertebra._mysql", package="vertebra-core[mysql]", extra="mysql")
+            ensure_module("vertebra.db.adapters.mysql._native", package="vertebra-core[mysql]", extra="mysql")
             dsn = (self._mysql_config.dsn if self._mysql_config is not None else self._config.backend_url).strip()
             allowed_prefixes = (*tuple(f"{scheme}://" for scheme in MySQLConfig.url_schemes), "cloudsql://")
             lower_dsn = dsn.lower()

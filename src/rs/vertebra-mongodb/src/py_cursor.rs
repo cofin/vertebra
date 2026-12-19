@@ -18,7 +18,7 @@ use crate::bson_decode::{DecodeOptions, raw_bytes_to_py_dict};
 use crate::cursor::MongoCursorHandle;
 use crate::error::MongoError;
 
-/// Event-loop attribute name storing the `vertebra._mongodb` completion drainer.
+/// Event-loop attribute name storing the `vertebra.db.adapters.mongodb._native` completion drainer.
 pub const MONGODB_COMPLETION_DRAINER_ATTR: &str = "_vertebra_mongodb_completion_drainer";
 
 /// Validate `max_docs` so zero and negative counts raise `ImproperConfigurationError`.
@@ -87,7 +87,7 @@ fn decode_raw_docs_to_list(
     not(Py_GIL_DISABLED),
     pyclass(
         name = "SyncMongoDBCursor",
-        module = "vertebra._mongodb",
+        module = "vertebra.db.adapters.mongodb._native",
         frozen,
         immutable_type,
         weakref,
@@ -98,7 +98,7 @@ fn decode_raw_docs_to_list(
     Py_GIL_DISABLED,
     pyclass(
         name = "SyncMongoDBCursor",
-        module = "vertebra._mongodb",
+        module = "vertebra.db.adapters.mongodb._native",
         frozen,
         immutable_type,
         weakref
@@ -206,7 +206,7 @@ impl SyncMongoDBCursor {
     not(Py_GIL_DISABLED),
     pyclass(
         name = "AsyncMongoDBCursor",
-        module = "vertebra._mongodb",
+        module = "vertebra.db.adapters.mongodb._native",
         frozen,
         immutable_type,
         weakref,
@@ -217,7 +217,7 @@ impl SyncMongoDBCursor {
     Py_GIL_DISABLED,
     pyclass(
         name = "AsyncMongoDBCursor",
-        module = "vertebra._mongodb",
+        module = "vertebra.db.adapters.mongodb._native",
         frozen,
         immutable_type,
         weakref
@@ -358,7 +358,7 @@ impl AsyncMongoDBCursor {
     }
 }
 
-/// Register `SyncMongoDBCursor` and `AsyncMongoDBCursor` on `vertebra._mongodb`.
+/// Register `SyncMongoDBCursor` and `AsyncMongoDBCursor` on `vertebra.db.adapters.mongodb._native`.
 pub fn register_py_cursors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SyncMongoDBCursor>()?;
     m.add_class::<AsyncMongoDBCursor>()?;

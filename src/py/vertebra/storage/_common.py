@@ -30,9 +30,9 @@ from vertebra.storage.signing import _derive_signing_from_config, _ensure_native
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
-    from vertebra._storage import AsyncObjectStore as NativeAsyncObjectStore
-    from vertebra._storage import ObjectMeta as NativeObjectMeta
-    from vertebra._storage import SyncObjectStore as NativeSyncObjectStore
+    from vertebra.storage._native import AsyncObjectStore as NativeAsyncObjectStore
+    from vertebra.storage._native import ObjectMeta as NativeObjectMeta
+    from vertebra.storage._native import SyncObjectStore as NativeSyncObjectStore
     from vertebra.storage.signing import SigningConfig
 
 __all__ = ("_BaseObjectStore",)

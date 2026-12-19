@@ -44,23 +44,93 @@ _NON_DUCKDB_DEPENDENCY_GROUPS = tuple(
     if group_name not in {"duckdb", "bench"}
 )
 
-SIBLING_WHEEL_MANIFESTS: tuple[tuple[str, str, str], ...] = (
-    ("vertebra-duckdb", "src/rs/vertebra-duckdb/pyproject.toml", "_duckdb.pyi"),
-    ("vertebra-mongodb", "src/rs/vertebra-mongodb/pyproject.toml", "_mongodb.pyi"),
-    ("vertebra-mssql", "src/rs/vertebra-mssql/pyproject.toml", "_mssql.pyi"),
-    ("vertebra-mysql", "src/rs/vertebra-mysql/pyproject.toml", "_mysql.pyi"),
-    ("vertebra-oracle", "src/rs/vertebra-oracle/pyproject.toml", "_oracle.pyi"),
-    ("vertebra-postgres", "src/rs/vertebra-postgres/pyproject.toml", "_postgres.pyi"),
-    ("vertebra-sqlite", "src/rs/vertebra-sqlite/pyproject.toml", "_sqlite.pyi"),
-    ("vertebra-bigquery", "src/rs/vertebra-bigquery/pyproject.toml", "_bigquery.pyi"),
-    ("vertebra-databricks", "src/rs/vertebra-databricks/pyproject.toml", "_databricks.pyi"),
-    ("vertebra-db2", "src/rs/vertebra-db2/pyproject.toml", "_db2.pyi"),
-    ("vertebra-spanner", "src/rs/vertebra-spanner/pyproject.toml", "_spanner.pyi"),
-    ("vertebra-storage", "src/rs/vertebra-storage/pyproject.toml", "_storage.pyi"),
-    ("vertebra-sybase", "src/rs/vertebra-sybase/pyproject.toml", "_sybase.pyi"),
-    ("vertebra-bundler", "src/rs/vertebra-bundler/pyproject.toml", "_bundler.pyi"),
-    ("vertebra-redis", "src/rs/vertebra-redis/pyproject.toml", "_redis.pyi"),
-    ("vertebra-valkey", "src/rs/vertebra-valkey/pyproject.toml", "_valkey.pyi"),
+SIBLING_WHEEL_MANIFESTS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "vertebra-duckdb",
+        "src/rs/vertebra-duckdb/pyproject.toml",
+        "vertebra.db.adapters.duckdb._native",
+        "db/adapters/duckdb/_native.pyi",
+    ),
+    (
+        "vertebra-mongodb",
+        "src/rs/vertebra-mongodb/pyproject.toml",
+        "vertebra.db.adapters.mongodb._native",
+        "db/adapters/mongodb/_native.pyi",
+    ),
+    (
+        "vertebra-mssql",
+        "src/rs/vertebra-mssql/pyproject.toml",
+        "vertebra.db.adapters.mssql._native",
+        "db/adapters/mssql/_native.pyi",
+    ),
+    (
+        "vertebra-mysql",
+        "src/rs/vertebra-mysql/pyproject.toml",
+        "vertebra.db.adapters.mysql._native",
+        "db/adapters/mysql/_native.pyi",
+    ),
+    (
+        "vertebra-oracle",
+        "src/rs/vertebra-oracle/pyproject.toml",
+        "vertebra.db.adapters.oracle._native",
+        "db/adapters/oracle/_native.pyi",
+    ),
+    (
+        "vertebra-postgres",
+        "src/rs/vertebra-postgres/pyproject.toml",
+        "vertebra.db.adapters.postgres._native",
+        "db/adapters/postgres/_native.pyi",
+    ),
+    (
+        "vertebra-sqlite",
+        "src/rs/vertebra-sqlite/pyproject.toml",
+        "vertebra.db.adapters.sqlite._native",
+        "db/adapters/sqlite/_native.pyi",
+    ),
+    (
+        "vertebra-bigquery",
+        "src/rs/vertebra-bigquery/pyproject.toml",
+        "vertebra.db.adapters.bigquery._native",
+        "db/adapters/bigquery/_native.pyi",
+    ),
+    (
+        "vertebra-databricks",
+        "src/rs/vertebra-databricks/pyproject.toml",
+        "vertebra.db.adapters.databricks._native",
+        "db/adapters/databricks/_native.pyi",
+    ),
+    (
+        "vertebra-db2",
+        "src/rs/vertebra-db2/pyproject.toml",
+        "vertebra.db.adapters.db2._native",
+        "db/adapters/db2/_native.pyi",
+    ),
+    (
+        "vertebra-spanner",
+        "src/rs/vertebra-spanner/pyproject.toml",
+        "vertebra.db.adapters.spanner._native",
+        "db/adapters/spanner/_native.pyi",
+    ),
+    ("vertebra-storage", "src/rs/vertebra-storage/pyproject.toml", "vertebra.storage._native", "storage/_native.pyi"),
+    (
+        "vertebra-sybase",
+        "src/rs/vertebra-sybase/pyproject.toml",
+        "vertebra.db.adapters.sybase._native",
+        "db/adapters/sybase/_native.pyi",
+    ),
+    ("vertebra-bundler", "src/rs/vertebra-bundler/pyproject.toml", "vertebra.build._native", "build/_native.pyi"),
+    (
+        "vertebra-redis",
+        "src/rs/vertebra-redis/pyproject.toml",
+        "vertebra.db.adapters.redis._native",
+        "db/adapters/redis/_native.pyi",
+    ),
+    (
+        "vertebra-valkey",
+        "src/rs/vertebra-valkey/pyproject.toml",
+        "vertebra.db.adapters.valkey._native",
+        "db/adapters/valkey/_native.pyi",
+    ),
 )
 
 
@@ -94,67 +164,21 @@ def test_root_pyproject_dependency_group_omits_pypi_duckdb(group_name: str) -> N
 
 
 def test_vertebra_duckdb_wheel_pyproject_includes_only_duckdb_stub() -> None:
-    """`src/rs/vertebra-duckdb/pyproject.toml` ships only `vertebra._duckdb` and `_duckdb.pyi`."""
+    """`src/rs/vertebra-duckdb/pyproject.toml` ships only `vertebra.db.adapters.duckdb._native` and its stub."""
     data = tomllib.loads((_REPO_ROOT / "src/rs/vertebra-duckdb/pyproject.toml").read_text(encoding="utf-8"))
     assert data["project"]["name"] == "vertebra-duckdb"
     maturin_cfg = data["tool"]["maturin"]
-    assert maturin_cfg["module-name"] == "vertebra._duckdb"
+    assert maturin_cfg["module-name"] == "vertebra.db.adapters.duckdb._native"
     assert maturin_cfg["python-source"] == "../../py"
+    assert maturin_cfg["python-packages"] == []
+    assert maturin_cfg["include"] == [{"path": "vertebra/db/adapters/duckdb/_native.pyi", "format": ["sdist", "wheel"]}]
 
     excludes = maturin_cfg["exclude"]
     assert "**/py/vertebra/**/*.py" in excludes
-    assert "**/py/vertebra/_duckdb.pyi" not in excludes
     assert "**/py/vertebra/_vertebra.pyi" in excludes
-    assert "**/py/vertebra/_bigquery.pyi" in excludes
-    assert "**/py/vertebra/_bundler.pyi" in excludes
-    assert "**/py/vertebra/_mssql.pyi" in excludes
-    assert "**/py/vertebra/_mysql.pyi" in excludes
-    assert "**/py/vertebra/_spanner.pyi" in excludes
-    assert "**/py/vertebra/_storage.pyi" in excludes
-
-
-@pytest.mark.parametrize(
-    "sibling_crate",
-    [
-        "vertebra-bigquery",
-        "vertebra-bundler",
-        "vertebra-mssql",
-        "vertebra-mysql",
-        "vertebra-spanner",
-        "vertebra-sqlite",
-        "vertebra-storage",
-        "vertebra-sybase",
-    ],
-)
-def test_sibling_extension_wheels_exclude_duckdb_stub(sibling_crate: str) -> None:
-    """All sibling optional wheels exclude `**/py/vertebra/_duckdb.pyi` from their wheel payload."""
-    pyproject_path = _REPO_ROOT / "src/rs" / sibling_crate / "pyproject.toml"
-    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    excludes = data["tool"]["maturin"]["exclude"]
-    assert "**/py/vertebra/_duckdb.pyi" in excludes
-
-
-@pytest.mark.parametrize(
-    "sibling_crate",
-    [
-        "vertebra-bigquery",
-        "vertebra-bundler",
-        "vertebra-duckdb",
-        "vertebra-mssql",
-        "vertebra-mysql",
-        "vertebra-oracle",
-        "vertebra-postgres",
-        "vertebra-spanner",
-        "vertebra-storage",
-        "vertebra-sybase",
-    ],
-)
-def test_sibling_extension_wheels_exclude_sqlite_stub(sibling_crate: str) -> None:
-    """All sibling optional wheels exclude `**/py/vertebra/_sqlite.pyi` from their wheel payload."""
-    pyproject_path = _REPO_ROOT / "src/rs" / sibling_crate / "pyproject.toml"
-    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    excludes = data["tool"]["maturin"]["exclude"]
-    assert "**/py/vertebra/_sqlite.pyi" in excludes
+    assert "**/py/vertebra/build/**" in excludes
+    assert "**/py/vertebra/storage/**" in excludes
+    assert any("bigquery" in pat and "duckdb" not in pat for pat in excludes)
 
 
 @pytest.mark.parametrize(
@@ -167,62 +191,49 @@ def test_duckdb_drivers_raise_missing_dependency_error_when_wheel_absent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`SyncDuckDBDriver` and `AsyncDuckDBDriver` raise `MissingDependencyError` naming `vertebra-core[duckdb]`."""
-    monkeypatch.setitem(sys.modules, "vertebra._duckdb", None)
-    reset_dependency_cache("vertebra._duckdb")
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.duckdb._native", None)
+    reset_dependency_cache("vertebra.db.adapters.duckdb._native")
     try:
         with pytest.raises(MissingDependencyError, match=r"vertebra-core\[duckdb\]"):
             driver_cls(DuckDBConfig())
     finally:
-        reset_dependency_cache("vertebra._duckdb")
+        reset_dependency_cache("vertebra.db.adapters.duckdb._native")
 
 
 @pytest.mark.parametrize(
-    ("pkg_name", "rel_path", "own_stub"),
+    ("pkg_name", "rel_path", "expected_module", "own_stub"),
     SIBLING_WHEEL_MANIFESTS,
     ids=[item[0] for item in SIBLING_WHEEL_MANIFESTS],
 )
 def test_optional_wheel_pyproject_isolation_and_exclusions(
     pkg_name: str,
     rel_path: str,
+    expected_module: str,
     own_stub: str,
 ) -> None:
-    """Each native extension wheel manifest excludes `vertebra/__init__.py` and sibling `.pyi` stubs."""
+    """Each native extension wheel manifest isolates `python-packages = []`, excludes core files, and ships its stub."""
     manifest_path = _REPO_ROOT / rel_path
     data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
     assert data["project"]["name"] == pkg_name
     maturin_cfg = data["tool"]["maturin"]
     assert maturin_cfg["python-source"] == "../../py"
+    assert maturin_cfg["python-packages"] == []
+    assert maturin_cfg["module-name"] == expected_module
+    assert maturin_cfg["include"] == [{"path": f"vertebra/{own_stub}", "format": ["sdist", "wheel"]}]
     excludes = set(maturin_cfg.get("exclude", []))
-    assert f"**/py/vertebra/{own_stub}" not in excludes
     assert "**/py/vertebra/**/*.py" in excludes
     assert "**/py/vertebra/**/*.so" in excludes
+    assert "**/py/vertebra/**/*.pyd" in excludes
+    assert "**/py/vertebra/**/*.dylib" in excludes
+    assert "**/py/vertebra/py.typed" in excludes
     assert "**/py/vertebra/_vertebra.pyi" in excludes
-    sibling_stubs = {
-        "_databricks.pyi",
-        "_db2.pyi",
-        "_duckdb.pyi",
-        "_mongodb.pyi",
-        "_mssql.pyi",
-        "_mysql.pyi",
-        "_oracle.pyi",
-        "_postgres.pyi",
-        "_redis.pyi",
-        "_sqlite.pyi",
-        "_sybase.pyi",
-        "_valkey.pyi",
-        "_bigquery.pyi",
-        "_spanner.pyi",
-        "_storage.pyi",
-        "_bundler.pyi",
-    } - {own_stub}
-    assert all(f"**/py/vertebra/{stub}" in excludes for stub in sibling_stubs)
     stub_file = _REPO_ROOT / "src" / "py" / "vertebra" / own_stub
     assert stub_file.is_file()
 
 
 def test_vertebra_mysql_runtime_module_surface() -> None:
-    """`vertebra._mysql` exposes `SyncMySQLClient`, `AsyncMySQLClient`, `MySQLWireTestServer`, and `GIL_USED=False`."""
-    mysql_mod = pytest.importorskip("vertebra._mysql")
+    """`vertebra.db.adapters.mysql._native` exposes clients, `MySQLWireTestServer`, and `GIL_USED=False`."""
+    mysql_mod = pytest.importorskip("vertebra.db.adapters.mysql._native")
     assert getattr(mysql_mod, "GIL_USED", None) is False
     assert hasattr(mysql_mod, "SyncMySQLClient")
     assert hasattr(mysql_mod, "AsyncMySQLClient")
@@ -243,8 +254,8 @@ def test_databricks_drivers_raise_missing_dependency_error_when_wheel_absent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`SyncDatabricksDriver` and `AsyncDatabricksDriver` raise `MissingDependencyError` naming `vertebra-core[databricks]`."""
-    monkeypatch.setitem(sys.modules, "vertebra._databricks", None)
-    reset_dependency_cache("vertebra._databricks")
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.databricks._native", None)
+    reset_dependency_cache("vertebra.db.adapters.databricks._native")
     cfg = DatabricksConfig(
         host="example.cloud.databricks.com",
         http_path="/sql/1.0/warehouses/wh1",
@@ -259,12 +270,12 @@ def test_databricks_drivers_raise_missing_dependency_error_when_wheel_absent(
                 driver.connect()
         assert exc_info.value.install_package == "vertebra-core[databricks]"
     finally:
-        reset_dependency_cache("vertebra._databricks")
+        reset_dependency_cache("vertebra.db.adapters.databricks._native")
 
 
 def test_vertebra_databricks_runtime_module_surface() -> None:
-    """`vertebra._databricks` exposes sync/async clients and cursors with `GIL_USED=False`."""
-    databricks_mod = pytest.importorskip("vertebra._databricks")
+    """`vertebra.db.adapters.databricks._native` exposes sync/async clients and cursors with `GIL_USED=False`."""
+    databricks_mod = pytest.importorskip("vertebra.db.adapters.databricks._native")
     assert getattr(databricks_mod, "GIL_USED", None) is False
     assert hasattr(databricks_mod, "SyncDatabricksClient")
     assert hasattr(databricks_mod, "AsyncDatabricksClient")
@@ -286,8 +297,8 @@ def test_db2_drivers_raise_missing_dependency_error_when_wheel_absent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`SyncDB2Driver` and `AsyncDB2Driver` raise `MissingDependencyError` naming `vertebra-core[db2]`."""
-    monkeypatch.setitem(sys.modules, "vertebra._db2", None)
-    reset_dependency_cache("vertebra._db2")
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.db2._native", None)
+    reset_dependency_cache("vertebra.db.adapters.db2._native")
     cfg = DB2Config(host="127.0.0.1", port=50000, database="testdb", user="db2inst1")
     try:
         driver = driver_cls(cfg)
@@ -298,7 +309,7 @@ def test_db2_drivers_raise_missing_dependency_error_when_wheel_absent(
                 driver.connect()
         assert exc_info.value.install_package == "vertebra-core[db2]"
     finally:
-        reset_dependency_cache("vertebra._db2")
+        reset_dependency_cache("vertebra.db.adapters.db2._native")
 
 
 def _write_wheel_archive(path: Path, entries: dict[str, bytes]) -> Path:
@@ -356,7 +367,7 @@ def test_companion_wheel_and_sdist_isolation_verifier(tmp_path: Path, package: C
     with pytest.raises(RuntimeError, match="unexpected vertebra/ entries"):
         verify_companion_wheel_contents(leaked_py, package=package)
 
-    sibling_stub = "vertebra/_mysql.pyi"
+    sibling_stub = "vertebra/db/adapters/mysql/_native.pyi"
     leaked_stub = _write_wheel_archive(
         tmp_path / f"{package}-leaked-stub.whl",
         {spec.stub_entry: b"", binary_entry: b"\x7fELF", sibling_stub: b""},
@@ -509,9 +520,15 @@ def _has_pg_comparator_dep(dep: object) -> bool:
 @pytest.mark.parametrize(
     ("extra_entries", "expected_error"),
     [
-        ({"vertebra/_postgres.pyi": b""}, "leaked optional extension artifacts"),
-        ({"vertebra/_postgres.cpython-312-x86_64-linux-gnu.so": b""}, "leaked optional extension artifacts"),
-        ({"vertebra/_oracle.cpython-312-x86_64-linux-gnu.so": b""}, "leaked optional extension artifacts"),
+        ({"vertebra/db/adapters/postgres/_native.pyi": b""}, "leaked optional extension artifacts"),
+        (
+            {"vertebra/db/adapters/postgres/_native.cpython-312-x86_64-linux-gnu.so": b""},
+            "leaked optional extension artifacts",
+        ),
+        (
+            {"vertebra/db/adapters/oracle/_native.cpython-312-x86_64-linux-gnu.so": b""},
+            "leaked optional extension artifacts",
+        ),
     ],
 )
 def test_postgres_core_wheel_verifier_rejects_native_leaks(
@@ -519,7 +536,7 @@ def test_postgres_core_wheel_verifier_rejects_native_leaks(
     extra_entries: dict[str, bytes],
     expected_error: str,
 ) -> None:
-    """verify_core_wheel_excludes_companion fails when core ships `_postgres` or sibling binaries."""
+    """verify_core_wheel_excludes_companion fails when core ships postgres or sibling native binaries."""
     entries: dict[str, bytes] = {
         "vertebra/db/adapters/postgres/driver.py": b"",
         **extra_entries,
@@ -532,12 +549,12 @@ def test_postgres_core_wheel_verifier_rejects_native_leaks(
 @pytest.mark.parametrize(
     "sdist_entries",
     [
-        {"build.rs": b"", "src/lib.rs": b"", "vertebra/_postgres.pyi": b""},
+        {"build.rs": b"", "src/lib.rs": b"", "vertebra/db/adapters/postgres/_native.pyi": b""},
         {"Cargo.toml": b"", "build.rs": b"", "src/lib.rs": b""},
     ],
 )
 def test_postgres_sdist_verifier_rejects_missing_files(tmp_path: Path, sdist_entries: dict[str, bytes]) -> None:
-    """verify_companion_sdist_contents rejects sdists missing Cargo.toml or `_postgres.pyi`."""
+    """verify_companion_sdist_contents rejects sdists missing Cargo.toml or `_native.pyi`."""
     bad_sdist = _write_sdist_archive(
         tmp_path / "vertebra_postgres-bad.tar.gz", "vertebra_postgres-0.3.0", sdist_entries
     )
@@ -546,9 +563,9 @@ def test_postgres_sdist_verifier_rejects_missing_files(tmp_path: Path, sdist_ent
 
 
 def test_postgres_missing_dependency_fail_loud_probes_without_native_extension(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Sync connect, async connect, and PostgreSQLQueueBackend raise MissingDependencyError without `_postgres`."""
+    """Sync connect, async connect, and PostgreSQLQueueBackend raise MissingDependencyError without postgres `_native`."""
     reset_dependency_cache()
-    monkeypatch.setitem(sys.modules, "vertebra._postgres", None)
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.postgres._native", None)
     try:
         with pytest.raises(MissingDependencyError) as sync_exc:
             SyncPostgreSQLDriver().connect()

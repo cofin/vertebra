@@ -1,4 +1,4 @@
-"""Synchronous and asynchronous native Redis drivers powered by vertebra._redis."""
+"""Synchronous and asynchronous native Redis drivers powered by vertebra.db.adapters.redis._native."""
 
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -21,7 +21,7 @@ from vertebra.utils.module_loader import ensure_module
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from vertebra._redis import (
+    from vertebra.db.adapters.redis._native import (
         AsyncRedisClient,
         AsyncRedisListener,
         AsyncRedisPipeline,
@@ -37,7 +37,7 @@ __all__ = (
 
 
 class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
-    """Synchronous native Redis driver powered by vertebra._redis."""
+    """Synchronous native Redis driver powered by vertebra.db.adapters.redis._native."""
 
     __slots__ = ()
 
@@ -187,7 +187,7 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
         resolved_password: str | None = None,
     ) -> "SyncRedisClient":
         """Create a native SyncRedisClient from RedisConfig."""
-        mod = ensure_module("vertebra._redis", package="vertebra-core[redis]", extra="redis")
+        mod = ensure_module("vertebra.db.adapters.redis._native", package="vertebra-core[redis]", extra="redis")
         password = resolved_password
         if password is None and (provider := config.effective_database_token_provider) is not None:
             password = str(provider.resolve_sync())
@@ -201,7 +201,7 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
 
 
 class AsyncRedisDriver(_AsyncRESPDriverBase[RedisConfig, "AsyncRedisClient"]):
-    """Asynchronous native Redis driver powered by vertebra._redis."""
+    """Asynchronous native Redis driver powered by vertebra.db.adapters.redis._native."""
 
     __slots__ = ()
 
@@ -342,7 +342,7 @@ class AsyncRedisDriver(_AsyncRESPDriverBase[RedisConfig, "AsyncRedisClient"]):
         resolved_password: str | None = None,
     ) -> "AsyncRedisClient":
         """Create a native AsyncRedisClient from RedisConfig."""
-        mod = ensure_module("vertebra._redis", package="vertebra-core[redis]", extra="redis")
+        mod = ensure_module("vertebra.db.adapters.redis._native", package="vertebra-core[redis]", extra="redis")
         kwargs = build_redis_client_kwargs(config, resolved_password=resolved_password)
         return cast("AsyncRedisClient", mod.AsyncRedisClient(**kwargs))
 

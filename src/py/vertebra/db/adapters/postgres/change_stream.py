@@ -17,7 +17,7 @@ from vertebra.utils.serializers import encode_json
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
-    from vertebra._postgres import AsyncPostgresReplication
+    from vertebra.db.adapters.postgres._native import AsyncPostgresReplication
     from vertebra.db.adapters.postgres.events import PostgresReplicationDriver
 
 __all__ = (

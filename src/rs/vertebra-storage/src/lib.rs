@@ -1,4 +1,4 @@
-//! `vertebra-storage` crate and `vertebra._storage` PyO3 extension module.
+//! `vertebra-storage` crate and `vertebra.storage._native` PyO3 extension module.
 
 pub mod gcp_auth;
 pub mod oci;
@@ -350,7 +350,7 @@ fn extract_buffer_parts(py: Python<'_>, parts: &[Bound<'_, PyAny>]) -> PyResult<
 /// Zero-copy read-only Python buffer wrapping Rust `bytes::Bytes`.
 #[pyclass(
     name = "StorageBuffer",
-    module = "vertebra._storage",
+    module = "vertebra.storage._native",
     frozen,
     immutable_type,
     from_py_object
@@ -434,7 +434,7 @@ where
 
 #[pyclass(
     name = "ObjectMeta",
-    module = "vertebra._storage",
+    module = "vertebra.storage._native",
     frozen,
     immutable_type,
     from_py_object
@@ -528,7 +528,7 @@ struct SyncStreamState {
 
 #[pyclass(
     name = "SyncStreamReader",
-    module = "vertebra._storage",
+    module = "vertebra.storage._native",
     frozen,
     immutable_type
 )]
@@ -609,7 +609,7 @@ impl AsyncStreamState {
 
 #[pyclass(
     name = "AsyncStreamReader",
-    module = "vertebra._storage",
+    module = "vertebra.storage._native",
     frozen,
     immutable_type
 )]
@@ -678,7 +678,7 @@ impl PyAsyncStreamReader {
 
 #[pyclass(
     name = "SyncMultipartUpload",
-    module = "vertebra._storage",
+    module = "vertebra.storage._native",
     frozen,
     immutable_type
 )]
@@ -718,7 +718,7 @@ impl PySyncMultipartUpload {
 
 #[pyclass(
     name = "AsyncMultipartUpload",
-    module = "vertebra._storage",
+    module = "vertebra.storage._native",
     frozen,
     immutable_type
 )]
@@ -752,7 +752,7 @@ impl PyAsyncMultipartUpload {
 
 #[pyclass(
     name = "SyncObjectStore",
-    module = "vertebra._storage",
+    module = "vertebra.storage._native",
     frozen,
     immutable_type,
     weakref
@@ -1118,7 +1118,7 @@ impl PySyncObjectStore {
 
 #[pyclass(
     name = "AsyncObjectStore",
-    module = "vertebra._storage",
+    module = "vertebra.storage._native",
     frozen,
     immutable_type,
     weakref
@@ -1939,7 +1939,7 @@ fn assemble_gcs_iam_v4_url(
         .map_err(PyErr::from)
 }
 
-#[pymodule(gil_used = false)]
+#[pymodule(name = "_native", gil_used = false)]
 pub fn _storage(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("FREE_THREADED", cfg!(Py_GIL_DISABLED))?;
     m.add("GIL_USED", false)?;

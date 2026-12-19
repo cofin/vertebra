@@ -1,4 +1,4 @@
-//! Native Rust PostgreSQL Protocol 3.0 client and pool extension (`vertebra._postgres`).
+//! Native Rust PostgreSQL Protocol 3.0 client and pool extension (`vertebra.db.adapters.postgres._native`).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -103,7 +103,7 @@ pub use types::{CompositeField, TypeCatalog, TypeInfo, TypeKind};
 
 pub use vertebra_db::py_broker::FREE_THREADED;
 
-/// Whether the `vertebra._postgres` module requires the GIL on import (`false`).
+/// Whether the `vertebra.db.adapters.postgres._native` module requires the GIL on import (`false`).
 pub const GIL_USED: bool = false;
 
 /// Parse a PostgreSQL DSN for the shared DBRPC broker backend.
@@ -1481,7 +1481,7 @@ pub fn broker_engine_capsule(py: Python<'_>) -> PyResult<Bound<'_, PyCapsule>> {
     new_broker_engine_pycapsule(py, Arc::new(PostgresBrokerBackend::new()))
 }
 
-#[pymodule(gil_used = false)]
+#[pymodule(name = "_native", gil_used = false)]
 fn _postgres(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;

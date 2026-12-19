@@ -1,4 +1,4 @@
-//! Python exception mapping for `vertebra._bigquery`.
+//! Python exception mapping for `vertebra.db.adapters.bigquery._native`.
 //!
 //! Resolves `GoogleCloudAuthError`, `BigQueryError`, and `BigQueryRowError` via
 //! `vertebra_db::py_errors` so Python callers catch the exact shared exception hierarchy.

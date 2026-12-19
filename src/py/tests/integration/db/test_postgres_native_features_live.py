@@ -37,11 +37,11 @@ _PGBOUNCER_DSN_ENV = "VERTEBRA_CONFORMANCE_PGBOUNCER_DSN"
 
 
 def _ensure_postgres_extension_for_live() -> None:
-    """Require compiled vertebra._postgres, failing under Docker conformance and skipping locally."""
+    """Require compiled vertebra.db.adapters.postgres._native, failing under Docker conformance and skipping locally."""
     try:
-        ensure_module("vertebra._postgres", package="vertebra-core[postgres]", extra="postgres")
+        ensure_module("vertebra.db.adapters.postgres._native", package="vertebra-core[postgres]", extra="postgres")
     except MissingDependencyError:
-        reason = "PostgreSQL live feature tests require the vertebra._postgres native module"
+        reason = "PostgreSQL live feature tests require the vertebra.db.adapters.postgres._native native module"
         if os.environ.get(_DOCKER_ENV) == "1":
             pytest.fail(reason, pytrace=False)
         pytest.skip(reason)

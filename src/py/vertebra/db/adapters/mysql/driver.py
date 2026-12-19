@@ -35,7 +35,7 @@ from vertebra.db.driver._common import MYSQL_DIALECT_TAG, CommonDriverMixin
 from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
-    from vertebra._mysql import (
+    from vertebra.db.adapters.mysql._native import (
         AsyncMySQLClient,
         AsyncMySQLCursor,
         SyncMySQLClient,
@@ -171,7 +171,7 @@ class _MySQLDriverBase[ClientT: _MySQLClientShape](CommonDriverMixin[MySQLConfig
 
 
 class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[MySQLConfig]):
-    """Synchronous MySQL 8.4/9 and MariaDB driver backed by `vertebra._mysql.SyncMySQLClient`."""
+    """Synchronous MySQL 8.4/9 and MariaDB driver backed by `vertebra.db.adapters.mysql._native.SyncMySQLClient`."""
 
     _client: "SyncMySQLClient | None"
 
@@ -679,7 +679,7 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
 
 
 class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver[MySQLConfig]):
-    """Asynchronous MySQL 8.4/9 and MariaDB driver backed by `vertebra._mysql.AsyncMySQLClient`."""
+    """Asynchronous MySQL 8.4/9 and MariaDB driver backed by `vertebra.db.adapters.mysql._native.AsyncMySQLClient`."""
 
     _client: "AsyncMySQLClient | None"
 

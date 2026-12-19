@@ -15,9 +15,9 @@ from vertebra.storage.files import SyncReadableFile, SyncWritableFile
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
-    from vertebra._storage import StorageBuffer
-    from vertebra._storage import SyncObjectStore as NativeSyncObjectStore
     from vertebra.storage._async import AsyncObjectStore
+    from vertebra.storage._native import StorageBuffer
+    from vertebra.storage._native import SyncObjectStore as NativeSyncObjectStore
     from vertebra.storage.signing import SigningConfig
 
 __all__ = ("SyncObjectStore",)

@@ -6,8 +6,7 @@ from typing import Any, cast
 
 import pytest
 
-import vertebra._duckdb as native_duckdb_mod
-from vertebra._duckdb import AsyncDuckDBClient, SyncDuckDBClient
+import vertebra.db.adapters.duckdb._native as native_duckdb_mod
 from vertebra._vertebra import duckdb_bootstrap_statements
 from vertebra.db import (
     DatabaseError,
@@ -23,12 +22,13 @@ from vertebra.db.adapters.duckdb import (
     DuckDBSecretConfig,
     SyncDuckDBDriver,
 )
+from vertebra.db.adapters.duckdb._native import AsyncDuckDBClient, SyncDuckDBClient
 from vertebra.extensions.sqlspec.adapters.duckdb.core import build_connection_config
 from vertebra.storage import GCSConfig
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional
 
-native_duckdb = import_optional("vertebra._duckdb")
+native_duckdb = import_optional("vertebra.db.adapters.duckdb._native")
 
 
 @pytest.mark.parametrize(
@@ -267,7 +267,7 @@ def test_duckdb_credential_rejection_pattern_matrix(message: str, should_invalid
 
 
 def test_duckdb_database_error_export_and_temporary_secret_read_only(tmp_path: Path) -> None:
-    """`vertebra._duckdb` exports canonical `DatabaseError`, and `read_only=True` allows temporary secrets."""
+    """`vertebra.db.adapters.duckdb._native` exports canonical `DatabaseError`, and `read_only=True` allows temporary secrets."""
     assert native_duckdb_mod.DatabaseError is DatabaseError
     assert "DatabaseError" in native_duckdb_mod.__all__
 
@@ -483,9 +483,9 @@ def test_duckdb_secret_config_rejects_control_characters(token: str) -> None:
         ).to_create_secret_sql()
 
 
-@pytest.mark.skipif(native_duckdb is None, reason="vertebra._duckdb is not installed")
+@pytest.mark.skipif(native_duckdb is None, reason="vertebra.db.adapters.duckdb._native is not installed")
 def test_duckdb_secret_config_executes_against_duckdb() -> None:
-    """Rendered cloud-agnostic secrets execute cleanly against vertebra._duckdb."""
+    """Rendered cloud-agnostic secrets execute cleanly against vertebra.db.adapters.duckdb._native."""
     assert native_duckdb is not None
     client = native_duckdb.SyncDuckDBClient()
     try:

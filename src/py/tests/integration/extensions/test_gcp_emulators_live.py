@@ -105,7 +105,7 @@ def live_spanner_service(request: pytest.FixtureRequest) -> SpannerService:
             f"Spanner emulator tests require {_DOCKER_ENV}=1, {_LIVE_SPANNER_ENV}=1, "
             f"or spanner in {_CONFORMANCE_ENGINES_ENV}"
         )
-    _ensure_native_extension("vertebra._spanner", "spanner", "spanner")
+    _ensure_native_extension("vertebra.db.adapters.spanner._native", "spanner", "spanner")
     return cast("SpannerService", request.getfixturevalue("spanner_service"))
 
 
@@ -117,7 +117,7 @@ def live_bigquery_service(request: pytest.FixtureRequest) -> BigQueryService:
             f"BigQuery emulator tests require {_DOCKER_ENV}=1, {_LIVE_BIGQUERY_ENV}=1, "
             f"or bigquery in {_CONFORMANCE_ENGINES_ENV}"
         )
-    _ensure_native_extension("vertebra._bigquery", "bigquery", "bigquery")
+    _ensure_native_extension("vertebra.db.adapters.bigquery._native", "bigquery", "bigquery")
     return cast("BigQueryService", request.getfixturevalue("bigquery_service"))
 
 
@@ -479,7 +479,7 @@ def test_bigquery_live_roundtrip_and_reflection() -> None:
             "Live BigQuery integration test requires VERTEBRA_CONFORMANCE_BIGQUERY_DSN, "
             "BIGQUERY_EMULATOR_HOST, or VERTEBRA_LIVE_BIGQUERY=1 with VERTEBRA_BIGQUERY_PROJECT"
         )
-    _ensure_native_extension("vertebra._bigquery", "bigquery", "bigquery")
+    _ensure_native_extension("vertebra.db.adapters.bigquery._native", "bigquery", "bigquery")
     register_sqlalchemy_dialects()
     engine = create_engine(dsn)
     try:
@@ -501,7 +501,7 @@ def test_spanner_live_roundtrip_and_reflection() -> None:
             "Live Spanner integration test requires VERTEBRA_CONFORMANCE_SPANNER_DSN, "
             "SPANNER_EMULATOR_HOST, or VERTEBRA_LIVE_SPANNER=1 with project/instance/database env vars"
         )
-    _ensure_native_extension("vertebra._spanner", "spanner", "spanner")
+    _ensure_native_extension("vertebra.db.adapters.spanner._native", "spanner", "spanner")
     register_sqlalchemy_dialects()
     engine = create_engine(dsn)
     try:

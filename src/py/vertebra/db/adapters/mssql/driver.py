@@ -23,7 +23,7 @@ from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
-    from vertebra._mssql import AsyncMSSQLClient, AsyncMSSQLCursor, SyncMSSQLClient, SyncMSSQLCursor
+    from vertebra.db.adapters.mssql._native import AsyncMSSQLClient, AsyncMSSQLCursor, SyncMSSQLClient, SyncMSSQLCursor
     from vertebra.db.cloud.gcp import AsyncCloudSQLDialer, SyncCloudSQLDialer
     from vertebra.storage import SyncObjectStore
 
@@ -121,7 +121,7 @@ class _MSSQLDriverBase[ClientT: _MSSQLClientShape, DialerT](CommonDriverMixin[MS
 
 
 class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"], SyncDatabaseDriver[MSSQLConfig]):
-    """Synchronous SQL Server TDS 7.4 driver backed by `vertebra._mssql.SyncMSSQLClient`."""
+    """Synchronous SQL Server TDS 7.4 driver backed by `vertebra.db.adapters.mssql._native.SyncMSSQLClient`."""
 
     __slots__ = (
         "_client",
@@ -515,7 +515,7 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
 
 
 class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer"], AsyncDatabaseDriver[MSSQLConfig]):
-    """Asynchronous SQL Server TDS 7.4 driver backed by `vertebra._mssql.AsyncMSSQLClient`."""
+    """Asynchronous SQL Server TDS 7.4 driver backed by `vertebra.db.adapters.mssql._native.AsyncMSSQLClient`."""
 
     __slots__ = (
         "_client",

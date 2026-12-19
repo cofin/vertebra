@@ -16,13 +16,13 @@ from tests.unit.db.adapters.oracle._doubles import (
     _StubSyncOracleClient,
     _StubSyncOraclePool,
 )
-from vertebra import _oracle
 from vertebra.db.adapters.oracle import (
     AsyncOracleDriver,
     AsyncOraclePool,
     SyncOracleDriver,
     SyncOraclePool,
 )
+from vertebra.db.adapters.oracle import _native as _oracle
 from vertebra.db.adapters.oracle.config import (
     OracleConfig,
     OracleDriverFeatures,
@@ -300,7 +300,7 @@ async def test_async_cursor_creation_options_and_validation(vector_return_format
 def test_cursor_out_bind_var_and_surface() -> None:
     """Verify OracleOutBindVar constructor, attributes, getvalue/setvalue, and converter behavior."""
     var = _oracle.OracleOutBindVar("NUMBER", arraysize=0, outconverter=str)
-    assert type(var).__module__ == "vertebra._oracle"
+    assert type(var).__module__ == "vertebra.db.adapters.oracle._native"
     assert var.type_code == "NUMBER"
     assert var.size == 0
     assert var.arraysize == 1

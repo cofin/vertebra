@@ -12,14 +12,14 @@ from typing import Any
 
 import pytest
 
-from vertebra._postgres import (
+from vertebra._vertebra import InterfaceError, PoolExhaustedError
+from vertebra.db.adapters.postgres._native import (
     AsyncPostgresPool,
     AsyncPostgresPortal,
     SyncPostgresClient,
     SyncPostgresPool,
     SyncPostgresPortal,
 )
-from vertebra._vertebra import InterfaceError, PoolExhaustedError
 from vertebra.db.adapters.postgres.types import PostgresQueryResult
 
 

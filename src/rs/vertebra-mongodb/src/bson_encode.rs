@@ -844,7 +844,7 @@ pub fn bson_type_name(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<&'st
     Err(MongoError::data(format!("unsupported BSON value type: {type_name}")).to_py_err(py))
 }
 
-/// Register BSON encoding functions on `vertebra._mongodb`.
+/// Register BSON encoding functions on `vertebra.db.adapters.mongodb._native`.
 pub fn register_bson_encode(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(encode_bson, m)?)?;
     m.add_function(wrap_pyfunction!(bson_size, m)?)?;

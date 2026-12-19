@@ -13,10 +13,6 @@ import vertebra.db.adapters.bigquery as bq_pkg
 import vertebra.db.adapters.bigquery.object_tables as bq_object_tables_mod
 from tests.unit.db._doubles import settle
 from tests.unit.db.adapters.bigquery._doubles import AsyncBigQueryToolClient, BigQueryToolClient, MockBigQueryRestServer
-from vertebra._bigquery import (
-    AsyncBigQueryClient,
-    SyncBigQueryClient,
-)
 from vertebra._vertebra import (
     BigQueryError,
 )
@@ -31,6 +27,10 @@ from vertebra.db.adapters.bigquery import (
     BigQueryDryRunResult,
     SyncBigQueryDriver,
     SyncBigQueryPipeline,
+)
+from vertebra.db.adapters.bigquery._native import (
+    AsyncBigQueryClient,
+    SyncBigQueryClient,
 )
 from vertebra.db.driver.capabilities import (
     AsyncPipeline,

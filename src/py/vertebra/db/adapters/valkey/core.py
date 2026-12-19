@@ -204,12 +204,12 @@ class ValkeyCore:
     @staticmethod
     def crc16_xmodem(data: bytes | bytearray | memoryview | str) -> int:
         """Compute CRC16-XMODEM (polynomial 0x1021, initial value 0x0000) for Valkey Cluster."""
-        return _shared_crc16_xmodem(data, native_module="vertebra._valkey")
+        return _shared_crc16_xmodem(data, native_module="vertebra.db.adapters.valkey._native")
 
     @staticmethod
     def hash_slot(key: str | bytes) -> int:
         """Compute the Valkey Cluster hash slot (0..16383) for a given key string or bytes."""
-        return _shared_hash_slot(key, native_module="vertebra._valkey")
+        return _shared_hash_slot(key, native_module="vertebra.db.adapters.valkey._native")
 
     @staticmethod
     def encode_resp_command(*parts: str | bytes | int | float) -> bytes:
@@ -245,7 +245,7 @@ class ValkeyCore:
     @staticmethod
     def parse_cluster_redirect(error_message: str | bytes) -> ClusterRedirect | None:
         """Parse a Valkey Cluster MOVED or ASK redirection error."""
-        return _shared_parse_cluster_redirect(error_message, native_module="vertebra._valkey")
+        return _shared_parse_cluster_redirect(error_message, native_module="vertebra.db.adapters.valkey._native")
 
     @staticmethod
     def decode_part(part: str | bytes | int) -> str:

@@ -11,13 +11,13 @@ from typing import Any
 
 import pytest
 
-from vertebra._postgres import (
+from vertebra._vertebra import InterfaceError, OperationalError, QueryCancelledError
+from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig
+from vertebra.db.adapters.postgres._native import (
     AsyncPostgresClient,
     AsyncPostgresPool,
     SyncPostgresClient,
 )
-from vertebra._vertebra import InterfaceError, OperationalError, QueryCancelledError
-from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig
 from vertebra.db.adapters.postgres.types import PostgresPipelineOperation
 
 _CANCEL_REQUEST_CODE = 80_877_102

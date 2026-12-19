@@ -21,7 +21,6 @@ from django.db.models.fields.related_descriptors import ForwardManyToOneDescript
 from django.db.models.query_utils import DeferredAttribute
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, selectinload
 
-from vertebra._storage import StorageBuffer
 from vertebra._typing import LazyLoadError as InternalLazyLoadError
 from vertebra._typing import VertebraError
 from vertebra._vertebra import (
@@ -54,6 +53,7 @@ from vertebra.server.routing.direct import (
     serialize_fastpath_special_result,
 )
 from vertebra.storage import AsyncObjectStore, StreamingStorageResponse
+from vertebra.storage._native import StorageBuffer
 from vertebra.typing import LazyLoadError
 
 _COUNTER = itertools.count(1)

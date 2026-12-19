@@ -28,10 +28,10 @@ from vertebra.utils.text import split_qualified_identifier, validate_identifier
 from vertebra.utils.type_converters import time_iso_convert
 
 if TYPE_CHECKING:
-    from vertebra._bigquery import (
+    from vertebra.db.adapters.bigquery._native import (
         AsyncBigQueryClient as _RustAsyncBigQueryClient,
     )
-    from vertebra._bigquery import (
+    from vertebra.db.adapters.bigquery._native import (
         SyncBigQueryClient as _RustSyncBigQueryClient,
     )
 
@@ -53,7 +53,9 @@ class BigQueryCore:
     @classmethod
     def create_sync_rust_client(cls, config: BigQueryConfig) -> "_RustSyncBigQueryClient":
         """Instantiate the native Rust `SyncBigQueryClient` from `config`."""
-        bq_mod = ensure_module("vertebra._bigquery", package="vertebra-core[bigquery]", extra="bigquery")
+        bq_mod = ensure_module(
+            "vertebra.db.adapters.bigquery._native", package="vertebra-core[bigquery]", extra="bigquery"
+        )
         project_id = config.effective_project_id()
         dataset_id = config.effective_dataset_id()
         sanitized_labels = cls.sanitize_labels(config.labels, None)
@@ -80,7 +82,9 @@ class BigQueryCore:
     @classmethod
     def create_async_rust_client(cls, config: BigQueryConfig) -> "_RustAsyncBigQueryClient":
         """Instantiate the native Rust `AsyncBigQueryClient` from `config`."""
-        bq_mod = ensure_module("vertebra._bigquery", package="vertebra-core[bigquery]", extra="bigquery")
+        bq_mod = ensure_module(
+            "vertebra.db.adapters.bigquery._native", package="vertebra-core[bigquery]", extra="bigquery"
+        )
         project_id = config.effective_project_id()
         dataset_id = config.effective_dataset_id()
         sanitized_labels = cls.sanitize_labels(config.labels, None)

@@ -687,7 +687,7 @@ class SyncCacheStore(_BaseCacheStore):
                 capacity=self._capacity,
             )
         if scheme in _keys._VALKEY_SCHEMES:
-            ensure_module("vertebra._valkey", package="vertebra-core[valkey]", extra="valkey")
+            ensure_module("vertebra.db.adapters.valkey._native", package="vertebra-core[valkey]", extra="valkey")
             valkey_mod = import_optional("vertebra.db.adapters.valkey")
             if valkey_mod is None:
                 msg = "Failed to import vertebra.db.adapters.valkey"
@@ -700,7 +700,7 @@ class SyncCacheStore(_BaseCacheStore):
                 capacity=self._capacity,
             )
         if scheme in _keys._REDIS_SCHEMES:
-            ensure_module("vertebra._redis", package="vertebra-core[redis]", extra="redis")
+            ensure_module("vertebra.db.adapters.redis._native", package="vertebra-core[redis]", extra="redis")
             redis_mod = import_optional("vertebra.db.adapters.redis")
             if redis_mod is None:
                 msg = "Failed to import vertebra.db.adapters.redis"
@@ -713,7 +713,7 @@ class SyncCacheStore(_BaseCacheStore):
                 capacity=self._capacity,
             )
         if scheme in _keys._OBJECT_SCHEMES:
-            ensure_module("vertebra._storage", package="vertebra-core[storage]", extra="storage")
+            ensure_module("vertebra.storage._native", package="vertebra-core[storage]", extra="storage")
             storage_mod = import_optional("vertebra.storage")
             if storage_mod is None:
                 msg = "Failed to import vertebra.storage"

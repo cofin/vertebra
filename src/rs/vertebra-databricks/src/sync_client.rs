@@ -278,7 +278,7 @@ pub(crate) fn extract_dml_outcome(
     name = "SyncDatabricksClient",
     frozen,
     immutable_type,
-    module = "vertebra._databricks"
+    module = "vertebra.db.adapters.databricks._native"
 )]
 pub struct SyncDatabricksClient {
     inner: Arc<DatabricksClient>,
@@ -710,7 +710,7 @@ impl SyncDatabricksClient {
     }
 }
 
-/// Register `SyncDatabricksClient` on `vertebra._databricks`.
+/// Register `SyncDatabricksClient` on `vertebra.db.adapters.databricks._native`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SyncDatabricksClient>()?;
     Ok(())

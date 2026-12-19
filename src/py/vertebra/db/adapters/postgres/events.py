@@ -7,7 +7,11 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from vertebra._postgres import AsyncPostgresListener, AsyncPostgresReplication, SyncPostgresListener
+    from vertebra.db.adapters.postgres._native import (
+        AsyncPostgresListener,
+        AsyncPostgresReplication,
+        SyncPostgresListener,
+    )
     from vertebra.db.adapters.postgres.change_stream import PostgresChangeConfig
     from vertebra.db.adapters.postgres.config import PostgreSQLConfig
     from vertebra.db.adapters.postgres.types import PostgresReplicationIdentity

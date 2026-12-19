@@ -1,4 +1,4 @@
-//! PyO3 client and transaction bindings for `vertebra._spanner`.
+//! PyO3 client and transaction bindings for `vertebra.db.adapters.spanner._native`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -432,10 +432,10 @@ macro_rules! impl_spanner_rw_tx_pymethods {
     };
 }
 
-/// Synchronous pure-Rust Google Cloud Spanner v1 client exposed to Python (`vertebra._spanner.SyncSpannerClient`).
+/// Synchronous pure-Rust Google Cloud Spanner v1 client exposed to Python (`vertebra.db.adapters.spanner._native.SyncSpannerClient`).
 #[pyclass(
     name = "SyncSpannerClient",
-    module = "vertebra._spanner",
+    module = "vertebra.db.adapters.spanner._native",
     frozen,
     immutable_type,
     weakref
@@ -716,10 +716,10 @@ impl_spanner_client_pymethods!(
     }
 );
 
-/// Asynchronous pure-Rust Google Cloud Spanner v1 client exposed to Python (`vertebra._spanner.AsyncSpannerClient`).
+/// Asynchronous pure-Rust Google Cloud Spanner v1 client exposed to Python (`vertebra.db.adapters.spanner._native.AsyncSpannerClient`).
 #[pyclass(
     name = "AsyncSpannerClient",
-    module = "vertebra._spanner",
+    module = "vertebra.db.adapters.spanner._native",
     frozen,
     immutable_type,
     weakref
@@ -1099,7 +1099,7 @@ impl_spanner_client_pymethods!(
 /// Stateful synchronous interactive Cloud Spanner `ReadWrite` transaction handle.
 #[pyclass(
     name = "SyncSpannerReadWriteTransaction",
-    module = "vertebra._spanner",
+    module = "vertebra.db.adapters.spanner._native",
     frozen,
     immutable_type
 )]
@@ -1176,7 +1176,7 @@ impl_spanner_rw_tx_pymethods!(
 /// Stateful asynchronous interactive Cloud Spanner `ReadWrite` transaction handle.
 #[pyclass(
     name = "AsyncSpannerReadWriteTransaction",
-    module = "vertebra._spanner",
+    module = "vertebra.db.adapters.spanner._native",
     frozen,
     immutable_type
 )]

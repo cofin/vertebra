@@ -22,7 +22,7 @@ use crate::py_raw_cursor::SyncMongoDBRawCursor;
     not(Py_GIL_DISABLED),
     pyclass(
         name = "SyncMongoDBClient",
-        module = "vertebra._mongodb",
+        module = "vertebra.db.adapters.mongodb._native",
         frozen,
         immutable_type,
         weakref,
@@ -33,7 +33,7 @@ use crate::py_raw_cursor::SyncMongoDBRawCursor;
     Py_GIL_DISABLED,
     pyclass(
         name = "SyncMongoDBClient",
-        module = "vertebra._mongodb",
+        module = "vertebra.db.adapters.mongodb._native",
         frozen,
         immutable_type,
         weakref
@@ -452,7 +452,7 @@ impl SyncMongoDBClient {
     }
 }
 
-/// Register `SyncMongoDBClient` on `vertebra._mongodb`.
+/// Register `SyncMongoDBClient` on `vertebra.db.adapters.mongodb._native`.
 pub fn register_py_sync_client(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SyncMongoDBClient>()?;
     Ok(())

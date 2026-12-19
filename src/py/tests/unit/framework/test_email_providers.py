@@ -688,7 +688,7 @@ async def test_ses_transport_propagates_native_sigv4_error(
 async def test_ses_transport_uses_fallback_sigv4_when_native_signer_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SESEmailTransport uses _fallback_sigv4 only when vertebra._storage native signer is unavailable."""
+    """SESEmailTransport uses _fallback_sigv4 only when vertebra.storage._native native signer is unavailable."""
     config = EmailConfig(
         backend="ses",
         aws_region="us-west-2",

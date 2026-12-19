@@ -208,7 +208,7 @@ def test_native_default_build_keeps_bundle_entrypoint_and_validates_static_optio
         result = runner.invoke(build_cmd, ["--target", "static", "--asset-base-url", asset_base])
         assert result.exit_code != 0 and "asset base" in result.output.lower()
     assert not (tmp_path / "dist").exists()
-    pytest.importorskip("vertebra._bundler")
+    pytest.importorskip("vertebra.build._native")
     default_build = runner.invoke(build_cmd, [])
     assert default_build.exit_code == 0, default_build.output
     assert (tmp_path / "dist" / "main.js").is_file()
@@ -224,7 +224,7 @@ def _siblings(directory: Path) -> list[Path]:
 
 
 def test_native_precompress_writes_decodable_siblings(tmp_path: Path) -> None:
-    bundler = pytest.importorskip("vertebra._bundler")
+    bundler = pytest.importorskip("vertebra.build._native")
     source = b"export const value = 'vertebra';\n" * 512
     (tmp_path / "app.js").write_bytes(source)
     (tmp_path / "tiny.js").write_bytes(b"export {};\n")
@@ -249,7 +249,7 @@ def _large_entry_project(path: Path, config: str = 'entry = "src/main.ts"') -> N
 
 @pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
 def test_static_export_writes_precompressed_siblings_in_ownership_manifest(tmp_path: Path) -> None:
-    pytest.importorskip("vertebra._bundler")
+    pytest.importorskip("vertebra.build._native")
     _large_entry_project(tmp_path)
     output = export_static_spa(tmp_path, BuildConfig.load(tmp_path))
     entry = next(path for path in output.glob("main-*.js") if path.suffix == ".js")
@@ -265,7 +265,7 @@ def test_static_export_writes_precompressed_siblings_in_ownership_manifest(tmp_p
 
 @pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
 def test_static_export_honors_precompress_setting(tmp_path: Path) -> None:
-    pytest.importorskip("vertebra._bundler")
+    pytest.importorskip("vertebra.build._native")
     disabled = tmp_path / "disabled"
     disabled.mkdir()
     _large_entry_project(disabled, 'entry = "src/main.ts"\nprecompress = false')
@@ -289,7 +289,7 @@ def test_static_export_honors_precompress_setting(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
 def test_development_export_skips_minification_and_precompression(tmp_path: Path) -> None:
-    pytest.importorskip("vertebra._bundler")
+    pytest.importorskip("vertebra.build._native")
     _large_entry_project(tmp_path)
     config = BuildConfig.load(tmp_path)
 
@@ -696,7 +696,7 @@ def test_publish_rejects_symlink_output(tmp_path: Path, monkeypatch: pytest.Monk
 @pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
 def test_static_export_builds_service_worker_unhashed_without_hmr_or_script_tag(tmp_path: Path) -> None:
     """Browser + service-worker entries export cleanly without --entry, HMR, or HTML script tags."""
-    pytest.importorskip("vertebra._bundler")
+    pytest.importorskip("vertebra.build._native")
     _project(
         tmp_path,
         """\
@@ -1171,7 +1171,7 @@ def test_static_export_bundles_dedicated_worker_with_wasm_sdk_url_rewrite_sri_an
     tmp_path: Path,
 ) -> None:
     """Dedicated worker bundles as ESM with WASM, @vertebra/client, rewritten browser URL, SRI, and precompression."""
-    pytest.importorskip("vertebra._bundler")
+    pytest.importorskip("vertebra.build._native")
     _project(
         tmp_path,
         """\

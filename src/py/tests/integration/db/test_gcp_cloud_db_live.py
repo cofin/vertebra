@@ -429,7 +429,7 @@ async def test_live_cloud_sql_mtls_and_select_one(
         pytest.skip(f"Cloud SQL {engine} live test requires {_CLOUD_SQL_INSTANCE_ENV_VARS[engine]}")
 
     if isinstance(config, PostgreSQLConfig):
-        pytest.importorskip("vertebra._postgres")
+        pytest.importorskip("vertebra.db.adapters.postgres._native")
         if mode == "sync":
             with SyncPostgreSQLDriver(config) as pg_sync:
                 assert pg_sync.select_value("SELECT 1") == 1
@@ -437,7 +437,7 @@ async def test_live_cloud_sql_mtls_and_select_one(
             async with AsyncPostgreSQLDriver(config) as pg_async:
                 assert await pg_async.select_value("SELECT 1") == 1
     elif isinstance(config, MySQLConfig):
-        pytest.importorskip("vertebra._mysql")
+        pytest.importorskip("vertebra.db.adapters.mysql._native")
         if mode == "sync":
             with SyncMySQLDriver(config) as mysql_sync:
                 assert mysql_sync.select_value("SELECT 1") == 1
@@ -445,7 +445,7 @@ async def test_live_cloud_sql_mtls_and_select_one(
             async with AsyncMySQLDriver(config) as mysql_async:
                 assert await mysql_async.select_value("SELECT 1") == 1
     else:
-        pytest.importorskip("vertebra._mssql")
+        pytest.importorskip("vertebra.db.adapters.mssql._native")
         if mode == "sync":
             with SyncMSSQLDriver(config) as mssql_sync:
                 assert mssql_sync.select_value("SELECT 1") == 1
@@ -463,7 +463,7 @@ async def test_live_alloydb_metadata_exchange_and_select_one(mode: Literal["sync
     if config is None:
         pytest.skip("AlloyDB live test requires VERTEBRA_LIVE_ALLOYDB_INSTANCE_URI")
 
-    pytest.importorskip("vertebra._postgres")
+    pytest.importorskip("vertebra.db.adapters.postgres._native")
     dialer_config = config.to_cloud_dialer_config()
     assert isinstance(dialer_config, AlloyDBConfig)
     assert dialer_config.port == 5433
@@ -489,7 +489,7 @@ async def test_live_bigquery_and_spanner_driver_select_one(
         dsn = resolve_bigquery_live_dsn()
         if dsn is None:
             pytest.skip("BigQuery live test requires VERTEBRA_LIVE_BIGQUERY=1 and VERTEBRA_CONFORMANCE_BIGQUERY_DSN")
-        pytest.importorskip("vertebra._bigquery")
+        pytest.importorskip("vertebra.db.adapters.bigquery._native")
         bq_config = BigQueryConfig.from_dsn(dsn)
         if mode == "sync":
             with SyncBigQueryDriver(bq_config) as bq_sync:
@@ -505,7 +505,7 @@ async def test_live_bigquery_and_spanner_driver_select_one(
             "Spanner live test requires VERTEBRA_LIVE_SPANNER=1 and "
             "VERTEBRA_CONFORMANCE_SPANNER_DSN or SPANNER_EMULATOR_HOST"
         )
-    pytest.importorskip("vertebra._spanner")
+    pytest.importorskip("vertebra.db.adapters.spanner._native")
     spanner_config = SpannerConfig.from_dsn(dsn)
     if mode == "sync":
         with SyncSpannerDriver(spanner_config) as spanner_sync:
@@ -523,7 +523,7 @@ def test_live_spanner_lazy_begin_sync_emulator(finish_action: Literal["commit", 
     dsn = resolve_spanner_emulator_live_dsn()
     if dsn is None:
         pytest.skip("Spanner emulator lazy_begin test requires VERTEBRA_LIVE_SPANNER=1 and SPANNER_EMULATOR_HOST")
-    pytest.importorskip("vertebra._spanner")
+    pytest.importorskip("vertebra.db.adapters.spanner._native")
     config = SpannerConfig.from_dsn(dsn)
     with SyncSpannerDriver(config) as driver:
         driver.begin(lazy_begin=True)
@@ -555,7 +555,7 @@ async def test_live_spanner_lazy_begin_async_emulator(
     dsn = resolve_spanner_emulator_live_dsn()
     if dsn is None:
         pytest.skip("Spanner emulator lazy_begin test requires VERTEBRA_LIVE_SPANNER=1 and SPANNER_EMULATOR_HOST")
-    pytest.importorskip("vertebra._spanner")
+    pytest.importorskip("vertebra.db.adapters.spanner._native")
     config = SpannerConfig.from_dsn(dsn)
     async with AsyncSpannerDriver(config) as driver:
         await driver.begin(lazy_begin=True)
@@ -593,7 +593,7 @@ async def test_live_spangres_recursive_cte_syntax(
             "Spangres live syntax test requires VERTEBRA_LIVE_SPANNER=1 and an explicit "
             "VERTEBRA_CONFORMANCE_SPANGRES_DSN (or Spangres dialect in VERTEBRA_CONFORMANCE_SPANNER_DSN)"
         )
-    pytest.importorskip("vertebra._spanner")
+    pytest.importorskip("vertebra.db.adapters.spanner._native")
     config = SpannerConfig.from_dsn(dsn)
     try:
         if mode == "sync":

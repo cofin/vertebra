@@ -1,4 +1,4 @@
-//! Asynchronous physical PostgreSQL session client (`vertebra._postgres.AsyncPostgresClient`).
+//! Asynchronous physical PostgreSQL session client (`vertebra.db.adapters.postgres._native.AsyncPostgresClient`).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -48,7 +48,7 @@ use crate::sync_client::{
 
 const _: () = assert!(DEFAULT_NOTIFICATION_QUEUE_CAPACITY == 1024);
 
-/// Event-loop attribute name isolating the `vertebra._postgres` completion drainer from sibling extensions.
+/// Event-loop attribute name isolating the `vertebra.db.adapters.postgres._native` completion drainer from sibling extensions.
 pub const POSTGRES_COMPLETION_DRAINER_ATTR: &str = "_vertebra_postgres_completion_drainer";
 
 fn spawn_cancellable_op<'py, F, T, MapOk, MapErr>(
@@ -99,12 +99,12 @@ pub(crate) fn spawn_aenter_self<'py, T: pyo3::PyClass>(
     Bound::new(py, awaitable)
 }
 
-/// Physical asynchronous native PostgreSQL client (`vertebra._postgres.AsyncPostgresClient`).
+/// Physical asynchronous native PostgreSQL client (`vertebra.db.adapters.postgres._native.AsyncPostgresClient`).
 #[cfg_attr(
     not(Py_GIL_DISABLED),
     pyclass(
         name = "AsyncPostgresClient",
-        module = "vertebra._postgres",
+        module = "vertebra.db.adapters.postgres._native",
         frozen,
         immutable_type,
         weakref,
@@ -115,7 +115,7 @@ pub(crate) fn spawn_aenter_self<'py, T: pyo3::PyClass>(
     Py_GIL_DISABLED,
     pyclass(
         name = "AsyncPostgresClient",
-        module = "vertebra._postgres",
+        module = "vertebra.db.adapters.postgres._native",
         frozen,
         immutable_type,
         weakref
@@ -135,7 +135,7 @@ impl AsyncPostgresClient {
         }
     }
 
-    /// Register asynchronous client, cursor, portal, Arrow stream, COPY, and listener types on `vertebra._postgres`.
+    /// Register asynchronous client, cursor, portal, Arrow stream, COPY, and listener types on `vertebra.db.adapters.postgres._native`.
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<Self>()?;
         m.add_class::<crate::cursor::AsyncPostgresCursor>()?;
@@ -236,10 +236,10 @@ impl Drop for ActiveCopyStepGuard {
     }
 }
 
-/// Exclusive asynchronous binary `COPY ... TO STDOUT` iterator (`vertebra._postgres.AsyncPostgresCopyOut`).
+/// Exclusive asynchronous binary `COPY ... TO STDOUT` iterator (`vertebra.db.adapters.postgres._native.AsyncPostgresCopyOut`).
 #[pyclass(
     name = "AsyncPostgresCopyOut",
-    module = "vertebra._postgres",
+    module = "vertebra.db.adapters.postgres._native",
     frozen,
     immutable_type
 )]
@@ -406,10 +406,10 @@ impl AsyncPostgresCopyOut {
     }
 }
 
-/// Exclusive asynchronous binary `COPY ... FROM STDIN` stream (`vertebra._postgres.AsyncPostgresCopyIn`).
+/// Exclusive asynchronous binary `COPY ... FROM STDIN` stream (`vertebra.db.adapters.postgres._native.AsyncPostgresCopyIn`).
 #[pyclass(
     name = "AsyncPostgresCopyIn",
-    module = "vertebra._postgres",
+    module = "vertebra.db.adapters.postgres._native",
     frozen,
     immutable_type
 )]
@@ -784,10 +784,10 @@ impl AsyncPostgresCopyIn {
     }
 }
 
-/// Session-pinned asynchronous PostgreSQL Protocol 3.0 portal (`vertebra._postgres.AsyncPostgresPortal`).
+/// Session-pinned asynchronous PostgreSQL Protocol 3.0 portal (`vertebra.db.adapters.postgres._native.AsyncPostgresPortal`).
 #[pyclass(
     name = "AsyncPostgresPortal",
-    module = "vertebra._postgres",
+    module = "vertebra.db.adapters.postgres._native",
     frozen,
     immutable_type
 )]
@@ -872,10 +872,10 @@ impl AsyncPostgresPortal {
 }
 
 /// Cancellation-safe asynchronous `VTBARROW` shared-memory Arrow IPC portal batch iterator
-/// (`vertebra._postgres.AsyncPostgresArrowStream`).
+/// (`vertebra.db.adapters.postgres._native.AsyncPostgresArrowStream`).
 #[pyclass(
     name = "AsyncPostgresArrowStream",
-    module = "vertebra._postgres",
+    module = "vertebra.db.adapters.postgres._native",
     frozen,
     immutable_type
 )]
@@ -1404,10 +1404,10 @@ fn frame_to_py_tuple(py: Python<'_>, frame: &NotificationFrame) -> PyResult<Py<P
 }
 
 /// Dedicated non-pooled asynchronous PostgreSQL `LISTEN`/`NOTIFY` handle
-/// (`vertebra._postgres.AsyncPostgresListener`).
+/// (`vertebra.db.adapters.postgres._native.AsyncPostgresListener`).
 #[pyclass(
     name = "AsyncPostgresListener",
-    module = "vertebra._postgres",
+    module = "vertebra.db.adapters.postgres._native",
     frozen,
     immutable_type,
     weakref
@@ -1626,10 +1626,10 @@ impl AsyncPostgresListener {
 }
 
 /// Dedicated non-pooled synchronous PostgreSQL `LISTEN`/`NOTIFY` handle
-/// (`vertebra._postgres.SyncPostgresListener`).
+/// (`vertebra.db.adapters.postgres._native.SyncPostgresListener`).
 #[pyclass(
     name = "SyncPostgresListener",
-    module = "vertebra._postgres",
+    module = "vertebra.db.adapters.postgres._native",
     frozen,
     immutable_type,
     weakref

@@ -128,7 +128,7 @@ impl SybaseIsolationLevel {
     }
 }
 
-/// Validated connection configuration for a native `vertebra._sybase` client.
+/// Validated connection configuration for a native `vertebra.db.adapters.sybase._native` client.
 #[derive(Clone)]
 pub struct SybaseClientConfig {
     pub dsn: String,

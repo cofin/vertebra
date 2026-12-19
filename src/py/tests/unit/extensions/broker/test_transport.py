@@ -348,8 +348,8 @@ def test_broker_dialect_tags_cover_all_nine_sql_dialects(dialect: str) -> None:
 @pytest.mark.parametrize(
     ("module_name", "expected_tag", "dialects", "other_dialect"),
     [
-        ("vertebra._db2", 15, ("db2",), "sybase"),
-        ("vertebra._sybase", 16, ("sybase", "ase"), "db2"),
+        ("vertebra.db.adapters.db2._native", 15, ("db2",), "sybase"),
+        ("vertebra.db.adapters.sybase._native", 16, ("sybase", "ase"), "db2"),
     ],
 )
 def test_broker_engine_discovery_loads_db2_and_sybase_capsules(

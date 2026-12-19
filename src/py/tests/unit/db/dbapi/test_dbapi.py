@@ -21,11 +21,11 @@ import vertebra.db.dbapi as vertebra_dbapi
 import vertebra.db.dbapi._sync as dbapi_sync
 import vertebra.db.driver._common as driver_common
 from tests.unit.db._doubles import settle
-from vertebra._duckdb import AsyncDuckDBCursor, SyncDuckDBCursor
-from vertebra._sqlite import AsyncSQLiteCursor, SyncSQLiteCursor
 from vertebra.db.adapters.databricks import AsyncDatabricksDriver, DatabricksConfig, SyncDatabricksDriver
+from vertebra.db.adapters.duckdb._native import AsyncDuckDBCursor, SyncDuckDBCursor
 from vertebra.db.adapters.spanner import AsyncSpannerDriver, SpannerConfig, StalenessBound, SyncSpannerDriver
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
+from vertebra.db.adapters.sqlite._native import AsyncSQLiteCursor, SyncSQLiteCursor
 from vertebra.db.dbapi import (
     BINARY,
     DATETIME,
@@ -1230,8 +1230,8 @@ def test_dbapi_pep249_constructors_version_scope_and_oracle_var() -> None:
 
 
 def test_dbapi_oracle_module_exposes_native_out_bind_var() -> None:
-    """Verify sync and async Oracle DB-API modules expose vertebra._oracle.OracleOutBindVar as Var."""
-    oracle_ext = pytest.importorskip("vertebra._oracle")
+    """Verify sync and async Oracle DB-API modules expose vertebra.db.adapters.oracle._native.OracleOutBindVar as Var."""
+    oracle_ext = pytest.importorskip("vertebra.db.adapters.oracle._native")
     sync_oracle_mod = SyncDBAPIModule(dialect="oracle")
     async_oracle_mod = AsyncDBAPIModule(dialect="oracle")
     assert vars(sync_oracle_mod)["Var"] is oracle_ext.OracleOutBindVar

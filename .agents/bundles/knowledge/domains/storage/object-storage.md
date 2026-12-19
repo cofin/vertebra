@@ -54,7 +54,7 @@ sources:
   title: PyO3 GCP OIDC ID token cache bindings in vertebra._vertebra
 - id: storage-lib
   resource: repo:src/rs/vertebra-storage/src/lib.rs
-  title: PyO3 module bindings, buffer extraction, and error mapping for vertebra._storage
+  title: PyO3 module bindings, buffer extraction, and error mapping for vertebra.storage._native
 - id: storage-store
   resource: repo:src/rs/vertebra-storage/src/store/engine.rs
   title: ObjectStoreEngine, GCS compose, file transfers, and HTTP clients
@@ -71,8 +71,8 @@ sources:
   resource: repo:src/rs/vertebra-storage/src/signing.rs
   title: Multicloud URL and header signing with pooled IAM clients
 - id: storage-pyi
-  resource: repo:src/py/vertebra/_storage.pyi
-  title: Type stubs for vertebra._storage
+  resource: repo:src/py/vertebra/storage/_native.pyi
+  title: Type stubs for vertebra.storage._native
 - id: py-store
   resource: repo:src/py/vertebra/storage/_sync.py
   title: SyncObjectStore and AsyncObjectStore facades
@@ -135,7 +135,7 @@ sources:
 # Object Storage, Streaming & Presigning
 
 <!-- truth: start -->
-- **Rust Extension (`vertebra._storage`)**: Free-threaded (`gil_used = false`, `_storage.pyi`) bindings over `object_store 0.13`, streaming OCI REST, and multicloud signing. Sync calls detach the GIL; async calls return `TaskAwaitable` drained via per-loop `AsyncCompletionQueue` and `Notifier` (`loop.add_reader`) [^storage-lib] [^storage-pyi] [^core-notify].
+- **Rust Extension (`vertebra.storage._native`)**: Free-threaded (`gil_used = false`, `_storage.pyi`) bindings over `object_store 0.13`, streaming OCI REST, and multicloud signing. Sync calls detach the GIL; async calls return `TaskAwaitable` drained via per-loop `AsyncCompletionQueue` and `Notifier` (`loop.add_reader`) [^storage-lib] [^storage-pyi] [^core-notify].
 - **Shared GCP Token Authority**: `SyncGcpTokenCache` / `AsyncGcpTokenCache` (`gcp_auth.rs`) and audience-scoped `SyncGcpIdTokenCache` / `AsyncGcpIdTokenCache` (`gcp_identity.rs`) live in `vertebra._vertebra` (re-exported by `vertebra.storage`). GCS stores pass `token_cache._capsule()` (`vertebra.GcpTokenCacheCapsule`) into `_storage`, sharing one cache across data I/O, server-side `compose`, and keyless IAM `signBlob` (invalidating and retrying once on `401`) [^core-gcp-auth] [^core-gcp-identity] [^py-gcp-auth] [^py-gcp-identity] [^storage-gcp-auth].
 - **Fail-Closed Credentials & HTTP Pooling**: Blank/partial Azure Entra triples, malformed Azure SAS tokens, partial OCI Cavage credentials, and invalid explicit GCS credential options fail with `ImproperConfigurationError`. HTTP clients pool 64 idle connections/host (`object_store`, 10 s connect / 300 s total) or 32 (`reqwest` compose 10 s / 300 s; IAM `signBlob` 10 s / 30 s) [^storage-store] [^storage-signing] [^py-store] [^py-config].
 - **Paths, Buffers & Preconditions**: `extract_buffer_bytes` keeps `StorageBuffer`/`bytes` zero-copy and copies writable buffers before GIL release; keys collapse empty `/` and `.` segments and reject `..` (`ValueError`). `AlreadyExists` maps to `FileExistsError`, `Precondition` to `PreconditionError`, and checksum mismatch (`expected_sha256`) to `IntegrityError` [^py-typing] [^storage-lib] [^storage-store].
@@ -187,7 +187,7 @@ Rust engine, streaming, and signing tests live in [`tests/it/main.rs`](../../../
 [^storage-oci]: `src/rs/vertebra-storage/src/oci.rs` — Streaming OCI REST v2 `ObjectStore` and PAR support.
 [^storage-r2]: `src/rs/vertebra-storage/src/r2.rs` — Cloudflare R2 uniform multipart chunking.
 [^storage-signing]: `src/rs/vertebra-storage/src/signing.rs` — Multicloud URL and header signing with pooled IAM clients.
-[^storage-pyi]: `src/py/vertebra/_storage.pyi` — Type stubs for `vertebra._storage`.
+[^storage-pyi]: `src/py/vertebra/storage/_native.pyi` — Type stubs for `vertebra.storage._native`.
 [^py-store]: `src/py/vertebra/storage/_sync.py` — `SyncObjectStore` and `AsyncObjectStore` facades.
 [^py-signing]: `src/py/vertebra/storage/signing.py` — `SigningConfig` and `_ObjectStoreSigner` multicloud presigning bridge.
 [^py-config]: `src/py/vertebra/storage/config.py` — Provider storage config structs, `ObjectMeta`, `PutResult`, and `ArtifactReference`.

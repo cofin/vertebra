@@ -113,7 +113,7 @@ def compile_postgres_binds(
 ) -> CompiledPostgresBinds:
     """Compile SQL placeholders (`%s`, `%(name)s`, or `$N`) and normalize parameters.
 
-    Delegates placeholder scanning and parameter ordering to ``vertebra._postgres.compile_binds``
+    Delegates placeholder scanning and parameter ordering to ``vertebra.db.adapters.postgres._native.compile_binds``
     and normalizes the resulting parameter tuple into owned immutable values.
     """
     raw_sql: Any = sql
@@ -143,9 +143,9 @@ def _resolve_native_compile_binds() -> Callable[
     [str, Sequence[Any] | Mapping[str, Any] | None],
     tuple[str, tuple[Any, ...]],
 ]:
-    """Resolve and cache ``vertebra._postgres.compile_binds``."""
+    """Resolve and cache ``vertebra.db.adapters.postgres._native.compile_binds``."""
     native_mod: Any = ensure_module(
-        "vertebra._postgres",
+        "vertebra.db.adapters.postgres._native",
         package="vertebra-core[postgres]",
         extra="postgres",
     )

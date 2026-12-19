@@ -22,7 +22,7 @@ from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
-    from vertebra._oracle import (
+    from vertebra.db.adapters.oracle._native import (
         AsyncOracleListener,
         OracleNotification,
         SyncOracleListener,

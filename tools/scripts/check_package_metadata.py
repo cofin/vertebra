@@ -30,12 +30,24 @@ def find_metadata_problems(pyproject_path: Path) -> list[str]:
     Returns:
         Problem descriptions, empty when the package metadata is complete.
     """
-    project = tomllib.loads(pyproject_path.read_text(encoding="utf-8")).get("project", {})
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    build_requires = data.get("build-system", {}).get("requires", [])
+    project = data.get("project", {})
     problems: list[str] = []
+    if "maturin>=1.12,<2" not in build_requires:
+        problems.append("expected [build-system] requires to include 'maturin>=1.12,<2'")
     if not str(project.get("description", "")).strip():
         problems.append("missing [project] description")
-    if not project.get("classifiers"):
+    license_val = project.get("license")
+    if not isinstance(license_val, str) or not license_val.strip():
+        problems.append("expected PEP 639 SPDX string for [project] license")
+    if not project.get("authors"):
+        problems.append("missing [project] authors")
+    classifiers = project.get("classifiers")
+    if not classifiers:
         problems.append("missing [project] classifiers")
+    elif any(str(c).startswith("License ::") for c in classifiers):
+        problems.append("deprecated License classifier conflicts with PEP 639 [project] license")
 
     readme = project.get("readme")
     readme_file = readme.get("file") if isinstance(readme, dict) else readme

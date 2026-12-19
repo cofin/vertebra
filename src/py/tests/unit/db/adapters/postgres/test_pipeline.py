@@ -28,7 +28,6 @@ from tests.unit.db.adapters.postgres._doubles.wire import (
     read_startup,
     read_until_sync_or_query,
 )
-from vertebra._postgres import AsyncPostgresClient, SyncPostgresClient
 from vertebra._vertebra import (
     DataError,
     IntegrityError,
@@ -36,6 +35,7 @@ from vertebra._vertebra import (
     NotSupportedError,
 )
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
+from vertebra.db.adapters.postgres._native import AsyncPostgresClient, SyncPostgresClient
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 from vertebra.db.adapters.postgres.pipeline import (
     AsyncPostgresPipeline,

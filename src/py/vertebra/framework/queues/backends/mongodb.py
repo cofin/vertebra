@@ -61,7 +61,7 @@ class MongoDBQueueBackend(_SqlQueueBackendBase):
             self._store = AsyncMongoDBQueueStore(driver) if driver is not None else None
             self._sync_store = SyncMongoDBQueueStore(sync_driver) if sync_driver is not None else None
         else:
-            ensure_module("vertebra._mongodb", package="vertebra-core[mongodb]", extra="mongodb")
+            ensure_module("vertebra.db.adapters.mongodb._native", package="vertebra-core[mongodb]", extra="mongodb")
             dsn = (self._mongodb_config.url if self._mongodb_config is not None else self._config.backend_url).strip()
             if (
                 not dsn

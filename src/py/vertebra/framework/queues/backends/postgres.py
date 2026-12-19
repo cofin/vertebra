@@ -131,7 +131,7 @@ class PostgreSQLQueueBackend(_SqlQueueBackendBase):
                 else None
             )
         else:
-            ensure_module("vertebra._postgres", package="vertebra-core[postgres]", extra="postgres")
+            ensure_module("vertebra.db.adapters.postgres._native", package="vertebra-core[postgres]", extra="postgres")
             dsn = self._direct_dsn
             if not dsn or dsn in ("postgres://", "postgresql://"):
                 raise ImproperConfigurationError(

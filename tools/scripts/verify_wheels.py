@@ -118,9 +118,9 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
     "storage": CompanionWheelSpec(
         package="storage",
         crate_dir="src/rs/vertebra-storage",
-        module_name="vertebra._storage",
-        stub_entry="vertebra/_storage.pyi",
-        binary_prefix="vertebra/_storage",
+        module_name="vertebra.storage._native",
+        stub_entry="vertebra/storage/_native.pyi",
+        binary_prefix="vertebra/storage/_native",
         core_sentinel="vertebra/storage/_sync.py",
         install_target="vertebra-core[storage]",
         exports=("SyncObjectStore", "AsyncObjectStore", "FREE_THREADED", "GIL_USED"),
@@ -140,9 +140,9 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
     "bigquery": CompanionWheelSpec(
         package="bigquery",
         crate_dir="src/rs/vertebra-bigquery",
-        module_name="vertebra._bigquery",
-        stub_entry="vertebra/_bigquery.pyi",
-        binary_prefix="vertebra/_bigquery",
+        module_name="vertebra.db.adapters.bigquery._native",
+        stub_entry="vertebra/db/adapters/bigquery/_native.pyi",
+        binary_prefix="vertebra/db/adapters/bigquery/_native",
         core_sentinel="vertebra/db/adapters/bigquery/driver.py",
         install_target="vertebra-core[bigquery]",
         exports=("SyncBigQueryClient", "AsyncBigQueryClient", "FREE_THREADED", "GIL_USED"),
@@ -163,9 +163,9 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
     "databricks": CompanionWheelSpec(
         package="databricks",
         crate_dir="src/rs/vertebra-databricks",
-        module_name="vertebra._databricks",
-        stub_entry="vertebra/_databricks.pyi",
-        binary_prefix="vertebra/_databricks",
+        module_name="vertebra.db.adapters.databricks._native",
+        stub_entry="vertebra/db/adapters/databricks/_native.pyi",
+        binary_prefix="vertebra/db/adapters/databricks/_native",
         core_sentinel="vertebra/db/adapters/databricks/driver.py",
         install_target="vertebra-core[databricks]",
         exports=(
@@ -202,9 +202,9 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
     "db2": CompanionWheelSpec(
         package="db2",
         crate_dir="src/rs/vertebra-db2",
-        module_name="vertebra._db2",
-        stub_entry="vertebra/_db2.pyi",
-        binary_prefix="vertebra/_db2",
+        module_name="vertebra.db.adapters.db2._native",
+        stub_entry="vertebra/db/adapters/db2/_native.pyi",
+        binary_prefix="vertebra/db/adapters/db2/_native",
         core_sentinel="vertebra/db/adapters/db2/driver.py",
         install_target="vertebra-core[db2]",
         exports=(
@@ -264,9 +264,9 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
     "spanner": CompanionWheelSpec(
         package="spanner",
         crate_dir="src/rs/vertebra-spanner",
-        module_name="vertebra._spanner",
-        stub_entry="vertebra/_spanner.pyi",
-        binary_prefix="vertebra/_spanner",
+        module_name="vertebra.db.adapters.spanner._native",
+        stub_entry="vertebra/db/adapters/spanner/_native.pyi",
+        binary_prefix="vertebra/db/adapters/spanner/_native",
         core_sentinel="vertebra/db/adapters/spanner/driver.py",
         install_target="vertebra-core[spanner]",
         exports=("SyncSpannerClient", "AsyncSpannerClient", "FREE_THREADED", "GIL_USED"),
@@ -287,9 +287,9 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
     "bundler": CompanionWheelSpec(
         package="bundler",
         crate_dir="src/rs/vertebra-bundler",
-        module_name="vertebra._bundler",
-        stub_entry="vertebra/_bundler.pyi",
-        binary_prefix="vertebra/_bundler",
+        module_name="vertebra.build._native",
+        stub_entry="vertebra/build/_native.pyi",
+        binary_prefix="vertebra/build/_native",
         core_sentinel="vertebra/build/_orchestrator.py",
         install_target="vertebra-core[bundler]",
         exports=("Bundler", "BundleConfig", "FREE_THREADED", "GIL_USED", "minify_css"),
@@ -298,7 +298,7 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
         preinstall_probe=(
             "from vertebra.utils.module_loader import ensure_module\n"
             "try:\n"
-            "    ensure_module('vertebra._bundler', package='vertebra-core[bundler]', extra='bundler')\n"
+            "    ensure_module('vertebra.build._native', package='vertebra-core[bundler]', extra='bundler')\n"
             "except MissingDependencyError as exc:\n"
             "    assert exc.install_package == 'vertebra-core[bundler]', exc.install_package\n"
             "    assert 'vertebra-core[bundler]' in str(exc), str(exc)\n"
@@ -310,9 +310,9 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
     "oracle": CompanionWheelSpec(
         package="oracle",
         crate_dir="src/rs/vertebra-oracle",
-        module_name="vertebra._oracle",
-        stub_entry="vertebra/_oracle.pyi",
-        binary_prefix="vertebra/_oracle",
+        module_name="vertebra.db.adapters.oracle._native",
+        stub_entry="vertebra/db/adapters/oracle/_native.pyi",
+        binary_prefix="vertebra/db/adapters/oracle/_native",
         core_sentinel="vertebra/db/adapters/oracle/driver.py",
         install_target="vertebra-core[oracle]",
         exports=(
@@ -387,9 +387,9 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
     "postgres": CompanionWheelSpec(
         package="postgres",
         crate_dir="src/rs/vertebra-postgres",
-        module_name="vertebra._postgres",
-        stub_entry="vertebra/_postgres.pyi",
-        binary_prefix="vertebra/_postgres",
+        module_name="vertebra.db.adapters.postgres._native",
+        stub_entry="vertebra/db/adapters/postgres/_native.pyi",
+        binary_prefix="vertebra/db/adapters/postgres/_native",
         core_sentinel="vertebra/db/adapters/postgres/driver.py",
         install_target="vertebra-core[postgres]",
         exports=POSTGRES_EXPORTED_CLASSES,
@@ -493,56 +493,56 @@ STANDALONE_SPECS: dict[StandalonePackage, StandaloneWheelSpec] = {
         package="sqlite",
         crate_dir="src/rs/vertebra-sqlite",
         wheel_glob="vertebra_sqlite-*.whl",
-        extension_prefix="vertebra/_sqlite",
+        extension_prefix="vertebra/db/adapters/sqlite/_native",
         forbid_python_files=False,
     ),
     "duckdb": StandaloneWheelSpec(
         package="duckdb",
         crate_dir="src/rs/vertebra-duckdb",
         wheel_glob="vertebra_duckdb-*.whl",
-        extension_prefix="vertebra/_duckdb",
+        extension_prefix="vertebra/db/adapters/duckdb/_native",
         forbid_python_files=False,
     ),
     "mysql": StandaloneWheelSpec(
         package="mysql",
         crate_dir="src/rs/vertebra-mysql",
         wheel_glob="vertebra_mysql-*.whl",
-        extension_prefix="vertebra/_mysql",
+        extension_prefix="vertebra/db/adapters/mysql/_native",
         forbid_python_files=True,
     ),
     "mssql": StandaloneWheelSpec(
         package="mssql",
         crate_dir="src/rs/vertebra-mssql",
         wheel_glob="vertebra_mssql-*.whl",
-        extension_prefix="vertebra/_mssql",
+        extension_prefix="vertebra/db/adapters/mssql/_native",
         forbid_python_files=True,
     ),
     "redis": StandaloneWheelSpec(
         package="redis",
         crate_dir="src/rs/vertebra-redis",
         wheel_glob="vertebra_redis-*.whl",
-        extension_prefix="vertebra/_redis",
+        extension_prefix="vertebra/db/adapters/redis/_native",
         forbid_python_files=True,
     ),
     "valkey": StandaloneWheelSpec(
         package="valkey",
         crate_dir="src/rs/vertebra-valkey",
         wheel_glob="vertebra_valkey-*.whl",
-        extension_prefix="vertebra/_valkey",
+        extension_prefix="vertebra/db/adapters/valkey/_native",
         forbid_python_files=True,
     ),
     "mongodb": StandaloneWheelSpec(
         package="mongodb",
         crate_dir="src/rs/vertebra-mongodb",
         wheel_glob="vertebra_mongodb-*.whl",
-        extension_prefix="vertebra/_mongodb",
+        extension_prefix="vertebra/db/adapters/mongodb/_native",
         forbid_python_files=True,
     ),
     "sybase": StandaloneWheelSpec(
         package="sybase",
         crate_dir="src/rs/vertebra-sybase",
         wheel_glob="vertebra_sybase-*.whl",
-        extension_prefix="vertebra/_sybase",
+        extension_prefix="vertebra/db/adapters/sybase/_native",
         forbid_python_files=True,
     ),
 }

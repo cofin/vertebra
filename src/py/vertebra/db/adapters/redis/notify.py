@@ -18,7 +18,12 @@ from vertebra.utils.module_loader import ensure_module
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
 
-    from vertebra._redis import AsyncRedisClient, AsyncRedisListener, SyncRedisClient, SyncRedisListener
+    from vertebra.db.adapters.redis._native import (
+        AsyncRedisClient,
+        AsyncRedisListener,
+        SyncRedisClient,
+        SyncRedisListener,
+    )
     from vertebra.db.adapters.redis.driver import AsyncRedisDriver, SyncRedisDriver
     from vertebra.db.cdc import ChangeFeed
 
@@ -60,8 +65,8 @@ class SyncRedisNotificationSource(
 
     @classmethod
     def _ensure_native_module(cls) -> None:
-        """Ensure the native ``vertebra._redis`` extension is importable."""
-        ensure_module("vertebra._redis", package="vertebra-core[redis]", extra="redis")
+        """Ensure the native ``vertebra.db.adapters.redis._native`` extension is importable."""
+        ensure_module("vertebra.db.adapters.redis._native", package="vertebra-core[redis]", extra="redis")
 
     def _decode_listener_item(self, item: tuple[str, str, bytes, str | None]) -> NotificationEvent:
         """Decode a Redis listener tuple frame into a ``NotificationEvent``."""
@@ -179,8 +184,8 @@ class AsyncRedisNotificationSource(
 
     @classmethod
     def _ensure_native_module(cls) -> None:
-        """Ensure the native ``vertebra._redis`` extension is importable."""
-        ensure_module("vertebra._redis", package="vertebra-core[redis]", extra="redis")
+        """Ensure the native ``vertebra.db.adapters.redis._native`` extension is importable."""
+        ensure_module("vertebra.db.adapters.redis._native", package="vertebra-core[redis]", extra="redis")
 
     async def _dispatch_listener_op(
         self,

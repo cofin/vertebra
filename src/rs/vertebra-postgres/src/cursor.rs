@@ -859,10 +859,10 @@ async fn release_executemany_lease(
 }
 
 /// Synchronous PEP 249 cursor over a [`SessionHandle`] or [`PostgresPool`]
-/// (`vertebra._postgres.SyncPostgresCursor`).
+/// (`vertebra.db.adapters.postgres._native.SyncPostgresCursor`).
 #[pyclass(
     name = "SyncPostgresCursor",
-    module = "vertebra._postgres",
+    module = "vertebra.db.adapters.postgres._native",
     frozen,
     immutable_type,
     weakref
@@ -1497,7 +1497,7 @@ impl Drop for InFlightLoopOneshot {
 #[cfg(unix)]
 #[pyclass(
     name = "_PgLoopOneshot",
-    module = "vertebra._postgres",
+    module = "vertebra.db.adapters.postgres._native",
     frozen,
     immutable_type
 )]
@@ -1906,10 +1906,10 @@ impl Drop for ExecReleaseGuard {
 }
 
 /// Asynchronous PEP 249 cursor over a [`SessionHandle`] or [`PostgresPool`]
-/// (`vertebra._postgres.AsyncPostgresCursor`).
+/// (`vertebra.db.adapters.postgres._native.AsyncPostgresCursor`).
 #[pyclass(
     name = "AsyncPostgresCursor",
-    module = "vertebra._postgres",
+    module = "vertebra.db.adapters.postgres._native",
     frozen,
     immutable_type,
     weakref

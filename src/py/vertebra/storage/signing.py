@@ -138,11 +138,11 @@ _OCI_PAR_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^(https?://[^/]+)/p/([
 
 
 def _ensure_native_module() -> Any:
-    """Import and return the native `vertebra._storage` extension or raise MissingDependencyError."""
-    native_mod = import_optional("vertebra._storage")
+    """Import and return the native `vertebra.storage._native` extension or raise MissingDependencyError."""
+    native_mod = import_optional("vertebra.storage._native")
     if native_mod is None:
         raise MissingDependencyError(
-            "vertebra._storage",
+            "vertebra.storage._native",
             install_package="vertebra-core[storage]",
             extra="storage",
         )

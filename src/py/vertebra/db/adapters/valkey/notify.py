@@ -13,7 +13,7 @@ from vertebra.utils.module_loader import ensure_module
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from vertebra._valkey import (
+    from vertebra.db.adapters.valkey._native import (
         AsyncValkeyClient,
         AsyncValkeyListener,
         SyncValkeyClient,
@@ -60,8 +60,8 @@ class SyncValkeyNotificationSource(
 
     @classmethod
     def _ensure_native_module(cls) -> None:
-        """Ensure the native ``vertebra._valkey`` extension is importable."""
-        ensure_module("vertebra._valkey", package="vertebra-core[valkey]", extra="valkey")
+        """Ensure the native ``vertebra.db.adapters.valkey._native`` extension is importable."""
+        ensure_module("vertebra.db.adapters.valkey._native", package="vertebra-core[valkey]", extra="valkey")
 
     def _decode_listener_item(self, item: dict[str, Any]) -> "NotificationEvent":
         """Decode a Valkey listener message mapping into a ``NotificationEvent``."""
@@ -124,8 +124,8 @@ class AsyncValkeyNotificationSource(
 
     @classmethod
     def _ensure_native_module(cls) -> None:
-        """Ensure the native ``vertebra._valkey`` extension is importable."""
-        ensure_module("vertebra._valkey", package="vertebra-core[valkey]", extra="valkey")
+        """Ensure the native ``vertebra.db.adapters.valkey._native`` extension is importable."""
+        ensure_module("vertebra.db.adapters.valkey._native", package="vertebra-core[valkey]", extra="valkey")
 
     async def _dispatch_listener_op(
         self,

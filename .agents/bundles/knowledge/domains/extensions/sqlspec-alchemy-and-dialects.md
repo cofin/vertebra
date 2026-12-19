@@ -97,7 +97,7 @@ sources:
   title: Request-scoped cleanup and error handling
 - id: src-oracle-driver-py
   resource: repo:src/py/vertebra/db/adapters/oracle/driver.py::SyncOracleDriver
-  title: Oracle drivers over the standalone vertebra._oracle module
+  title: Oracle drivers over the standalone vertebra.db.adapters.oracle._native module
 - id: src-extensions-sqlspec-init-py
   resource: repo:src/py/vertebra/extensions/sqlspec/__init__.py
   title: Python implementation module (src/py/vertebra/extensions/sqlspec/__init__.py)
@@ -263,7 +263,7 @@ Use the native plugin for Vertebra applications. The Litestar integration uses t
 - **No-I/O Shared-Base Rule for Sync/Async Twins**: Sync and async twin pairs across adapter configs (`_<Engine>ConfigMixin` over `_AdapterLifecycleMixin`), providers (`_BaseSQLSpecProvider`), and drivers isolate pure no-I/O logic in a shared base while sync and async subclasses carry only I/O methods.
 - **Data Dictionaries, Events & Litestar Stores**: Nine adapters (`postgres`, `sqlite`, `mysql`, `oracle`, `mssql`, `duckdb`, `bigquery`, `spanner`, `db2`) subclass upstream sync/async dialect dictionaries, while `SybaseSyncDataDictionary` and `DatabricksSyncDataDictionary` subclass upstream sync bases and `SybaseAsyncDataDictionary`, `DatabricksAsyncDataDictionary`, and `DataFusionSyncDataDictionary`/`DataFusionAsyncDataDictionary` subclass `SyncDataDictionaryBase`/`AsyncDataDictionaryBase` directly (Oracle adds 26ai Duality View helpers; BigQuery adds `get_partitions`; Postgres and Oracle ship native event backends; deprecated SQLSpec ADK stores are removed). [`DataFusionSyncConfig` / `DataFusionAsyncConfig`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/datafusion/config.py)[^src-extensions-sqlspec-datafusion-config-py] and [`DataFusionSyncDriver` / `DataFusionAsyncDriver`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/datafusion/driver.py)[^src-extensions-sqlspec-datafusion-driver-py] run in-process with `dialect="datafusion"`, `"postgres"` SQLGlot AST parsing, `ParameterStyle.NUMERIC`, and `supports_transactions=False`.
 - **Lazy Exports & Single FarmHash Source**: All 14 SQLSpec `__init__.py` packages (`sqlspec/__init__.py`, `sqlspec/adapters/__init__.py`, and all 12 `sqlspec/adapters/<engine>/__init__.py`) bind `__getattr__` / `__dir__` via `lazy_exports` so optional engine and store symbols stay lazy while preserving root and engine exports [^src-extensions-sqlspec-init-py] [^src-extensions-sqlspec-adapters-py]. Spanner FarmHash lives solely in [`vertebra.db.adapters.spanner.farmhash`](../../../../../src/py/vertebra/db/adapters/spanner/farmhash.py)[^src-db-spanner-farmhash-py] (`farm_fingerprint64`) and is re-exported by [`sqlspec/adapters/spanner/core.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/spanner/core.py)[^src-extensions-sqlspec-spanner-core-py] as `farmhash_fingerprint64`.
-- **Tenant Predicates & Pooling**: `apply_tenant_predicate` raises `NotSupportedError` by default. Postgres compiles `set_config($1, $2, $3)` over `vertebra._postgres`, Oracle runs `OracleCore.build_session_context_sql` over `vertebra._oracle` [^src-oracle-driver-py], and BigQuery/Spanner reject tenant predicates in constructors. Shared pools resolve via `DatabaseRegistry.default()`; brokered Alchemy configs use `SyncBrokerPool` / `AsyncBrokerPool`, while direct `+vtb` URLs with `?shm_broker=true` default to `NullPool`.
+- **Tenant Predicates & Pooling**: `apply_tenant_predicate` raises `NotSupportedError` by default. Postgres compiles `set_config($1, $2, $3)` over `vertebra.db.adapters.postgres._native`, Oracle runs `OracleCore.build_session_context_sql` over `vertebra.db.adapters.oracle._native` [^src-oracle-driver-py], and BigQuery/Spanner reject tenant predicates in constructors. Shared pools resolve via `DatabaseRegistry.default()`; brokered Alchemy configs use `SyncBrokerPool` / `AsyncBrokerPool`, while direct `+vtb` URLs with `?shm_broker=true` default to `NullPool`.
 
 ### Native `SQLSpecPlugin`
 
@@ -345,7 +345,7 @@ Provenance sources: [^src-extensions-sqlspec-init-py], [^src-extensions-sqlspec-
 [^src-extensions-sqlalchemy-alembic-ops-py]: `src/py/vertebra/extensions/sqlalchemy/alembic/ops.py` — `MigrateOperation` view and vector index DDL operations.
 [^src-pyproject-toml]: `pyproject.toml` — Python package metadata, dependencies, and tool configuration.
 [^src-storage-arrow-codecs]: `src/py/vertebra/storage/arrow.py` — Bounded codecs, format options, and resource ownership.
-[^src-oracle-driver-py]: `src/py/vertebra/db/adapters/oracle/driver.py::SyncOracleDriver` — Oracle drivers over the standalone `vertebra._oracle` module.
+[^src-oracle-driver-py]: `src/py/vertebra/db/adapters/oracle/driver.py::SyncOracleDriver` — Oracle drivers over the standalone `vertebra.db.adapters.oracle._native` module.
 [^config-sql]: `src/py/vertebra/extensions/sqlspec/statement.py::native_statement_config` — Shared statement configuration.
 [^sql-projection]: `src/py/vertebra/extensions/sqlspec/proxy/_common.py::_Projection` — Broker result projection.
 [^sql-arrow]: `src/py/vertebra/extensions/sqlspec/provider/arrow.py` — Arrow IPC handoff.

@@ -16,15 +16,15 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 
-import vertebra._redis as native_redis
-import vertebra._valkey as native_valkey
 import vertebra.db.adapters.redis as redis_pkg
+import vertebra.db.adapters.redis._native as native_redis
 import vertebra.db.adapters.redis.core as redis_core_mod
 import vertebra.db.adapters.redis.driver as redis_async_mod
 import vertebra.db.adapters.redis.driver as redis_driver_barrel
 import vertebra.db.adapters.redis.driver as redis_sync_mod
 import vertebra.db.adapters.redis.notify as redis_notify_mod
 import vertebra.db.adapters.valkey as valkey_pkg
+import vertebra.db.adapters.valkey._native as native_valkey
 import vertebra.db.adapters.valkey.core as valkey_core_mod
 import vertebra.db.adapters.valkey.driver as valkey_async_mod
 import vertebra.db.adapters.valkey.driver as valkey_driver_mod
@@ -120,7 +120,7 @@ class _FakeAsyncRedisClient(_FakeRedisClient):
 
 
 class _FakeRedisModule:
-    """Fake native ``vertebra._redis`` module binding sync and async clients to per-test state."""
+    """Fake native ``vertebra.db.adapters.redis._native`` module binding sync and async clients to per-test state."""
 
     def __init__(
         self,
@@ -189,7 +189,7 @@ class _FakeAsyncValkeyClient:
 
 
 class _FakeValkeyModule:
-    """Fake native ``vertebra._valkey`` module binding sync and async clients to per-test state."""
+    """Fake native ``vertebra.db.adapters.valkey._native`` module binding sync and async clients to per-test state."""
 
     ValkeyClientConfig = _FakeValkeyClientConfig
 

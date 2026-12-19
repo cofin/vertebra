@@ -172,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
 
 def ensure_native_stub_module() -> None:
     """Install lightweight native extension placeholders in sys.modules when compiled extensions are absent."""
-    for mod_name in ("vertebra._vertebra", "vertebra._bundler"):
+    for mod_name in ("vertebra._vertebra", "vertebra.build._native"):
         if mod_name not in sys.modules and importlib.util.find_spec(mod_name) is None:
             stub_mod = types.ModuleType(mod_name)
             object.__setattr__(stub_mod, "__getattr__", _make_stub_getattr())

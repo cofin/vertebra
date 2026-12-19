@@ -42,11 +42,11 @@ def _cockroachdb_opted_in(environ: Mapping[str, str] | None = None) -> bool:
 
 
 def _ensure_postgres_extension_for_cockroachdb() -> None:
-    """Require compiled ``vertebra._postgres``, failing under Docker conformance and skipping locally."""
+    """Require compiled ``vertebra.db.adapters.postgres._native``, failing under Docker conformance and skipping locally."""
     try:
-        ensure_module("vertebra._postgres", package="vertebra-core[postgres]", extra="postgres")
+        ensure_module("vertebra.db.adapters.postgres._native", package="vertebra-core[postgres]", extra="postgres")
     except MissingDependencyError:
-        reason = "CockroachDB live tests require the vertebra._postgres native module"
+        reason = "CockroachDB live tests require the vertebra.db.adapters.postgres._native native module"
         if os.environ.get(_DOCKER_ENV, "").strip() == "1" or "cockroachdb" in _requested_conformance_engines():
             pytest.fail(reason, pytrace=False)
         pytest.skip(reason)

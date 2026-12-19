@@ -63,10 +63,18 @@ fn test_url_normalization() {
     );
 
     let err_valkey = normalize_redis_url("valkey://127.0.0.1:6379").unwrap_err();
-    assert!(err_valkey.message.contains("vertebra._valkey"));
+    assert!(
+        err_valkey
+            .message
+            .contains("vertebra.db.adapters.valkey._native")
+    );
 
     let err_valkeys = normalize_redis_url("valkeys://127.0.0.1:6379").unwrap_err();
-    assert!(err_valkeys.message.contains("vertebra._valkey"));
+    assert!(
+        err_valkeys
+            .message
+            .contains("vertebra.db.adapters.valkey._native")
+    );
 
     let err_mem = normalize_redis_url("memory://").unwrap_err();
     assert!(err_mem.message.contains("In-memory scheme"));

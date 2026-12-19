@@ -57,7 +57,11 @@ pub(crate) fn sort_regex_options(options: &str) -> String {
 }
 
 /// Immutable BSON binary payload with explicit subtype byte.
-#[pyclass(module = "vertebra._mongodb", frozen, immutable_type)]
+#[pyclass(
+    module = "vertebra.db.adapters.mongodb._native",
+    frozen,
+    immutable_type
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BsonBinary {
     data: Vec<u8>,
@@ -129,7 +133,11 @@ impl BsonBinary {
 }
 
 /// Immutable BSON replication timestamp `(time, increment)`.
-#[pyclass(module = "vertebra._mongodb", frozen, immutable_type)]
+#[pyclass(
+    module = "vertebra.db.adapters.mongodb._native",
+    frozen,
+    immutable_type
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BsonTimestamp {
     time: u32,
@@ -190,7 +198,11 @@ impl BsonTimestamp {
 }
 
 /// Immutable BSON regular expression with canonically sorted option flags.
-#[pyclass(module = "vertebra._mongodb", frozen, immutable_type)]
+#[pyclass(
+    module = "vertebra.db.adapters.mongodb._native",
+    frozen,
+    immutable_type
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BsonRegex {
     pattern: String,
@@ -266,7 +278,11 @@ impl BsonRegex {
 }
 
 /// Immutable BSON JavaScript code wrapper with optional validated raw BSON scope document bytes.
-#[pyclass(module = "vertebra._mongodb", frozen, immutable_type)]
+#[pyclass(
+    module = "vertebra.db.adapters.mongodb._native",
+    frozen,
+    immutable_type
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BsonJavaScript {
     code: String,
@@ -343,7 +359,11 @@ impl BsonJavaScript {
 }
 
 /// Immutable BSON symbol wrapper.
-#[pyclass(module = "vertebra._mongodb", frozen, immutable_type)]
+#[pyclass(
+    module = "vertebra.db.adapters.mongodb._native",
+    frozen,
+    immutable_type
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BsonSymbol {
     value: String,
@@ -390,7 +410,11 @@ impl BsonSymbol {
 }
 
 /// Immutable BSON MinKey sentinel wrapper.
-#[pyclass(module = "vertebra._mongodb", frozen, immutable_type)]
+#[pyclass(
+    module = "vertebra.db.adapters.mongodb._native",
+    frozen,
+    immutable_type
+)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MinKey;
 
@@ -420,7 +444,11 @@ impl MinKey {
 }
 
 /// Immutable BSON MaxKey sentinel wrapper.
-#[pyclass(module = "vertebra._mongodb", frozen, immutable_type)]
+#[pyclass(
+    module = "vertebra.db.adapters.mongodb._native",
+    frozen,
+    immutable_type
+)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MaxKey;
 
@@ -450,7 +478,11 @@ impl MaxKey {
 }
 
 /// Immutable BSON Undefined sentinel wrapper.
-#[pyclass(module = "vertebra._mongodb", frozen, immutable_type)]
+#[pyclass(
+    module = "vertebra.db.adapters.mongodb._native",
+    frozen,
+    immutable_type
+)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BsonUndefined;
 
@@ -479,7 +511,7 @@ impl BsonUndefined {
     }
 }
 
-/// Register the eight BSON marker and auxiliary wrapper classes on `vertebra._mongodb`.
+/// Register the eight BSON marker and auxiliary wrapper classes on `vertebra.db.adapters.mongodb._native`.
 pub fn register_bson_markers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BsonBinary>()?;
     m.add_class::<BsonTimestamp>()?;

@@ -1,4 +1,4 @@
-"""Type stubs for the vertebra._storage native extension module."""
+"""Type stubs for the vertebra.storage._native native extension module."""
 
 from collections.abc import Awaitable, Buffer, Sequence
 from typing import Any, final

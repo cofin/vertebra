@@ -8,10 +8,10 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.util.concurrency import greenlet_spawn
 
-from vertebra._sqlite import AsyncSQLiteCursor
 from vertebra.db.adapters.sqlite import (
     AsyncSQLiteDriver,
 )
+from vertebra.db.adapters.sqlite._native import AsyncSQLiteCursor
 from vertebra.db.dbapi import (
     AsyncDBAPIConnection,
 )

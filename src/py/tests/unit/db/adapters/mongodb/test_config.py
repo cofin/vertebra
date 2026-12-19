@@ -4,8 +4,8 @@ from typing import Any
 
 import pytest
 
-from vertebra._mongodb import SyncMongoDBClient
 from vertebra._vertebra import NotSupportedError
+from vertebra.db.adapters.mongodb._native import SyncMongoDBClient
 from vertebra.db.adapters.mongodb.config import (
     MongoDBConfig,
     is_documentdb_host,

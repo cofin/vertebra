@@ -1,4 +1,4 @@
-//! `vertebra-mysql` — Standalone PyO3 extension (`vertebra._mysql`) for MySQL 8.4/9 and MariaDB.
+//! `vertebra-mysql` — Standalone PyO3 extension (`vertebra.db.adapters.mysql._native`) for MySQL 8.4/9 and MariaDB.
 
 pub mod arrow_ipc;
 pub mod client;
@@ -994,7 +994,7 @@ pub fn broker_engine_capsule(py: Python<'_>) -> PyResult<Bound<'_, PyCapsule>> {
     new_broker_engine_pycapsule(py, Arc::new(MySQLBrokerBackend::new()))
 }
 
-#[pymodule(gil_used = false)]
+#[pymodule(name = "_native", gil_used = false)]
 fn _mysql(m: &Bound<'_, PyModule>) -> PyResult<()> {
     vertebra_db::install_rustls_provider();
     m.add_function(wrap_pyfunction!(broker_engine_capsule, m)?)?;

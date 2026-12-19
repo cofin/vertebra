@@ -129,7 +129,7 @@ def oauth_server() -> Iterator[_LoopbackOAuthServer]:
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_native_arrow_shm_batches_and_bulk_load(mode: str) -> None:
     """Verify embedded DuckDB ``select_to_arrow`` SHM handoff, ``stream_arrow_batches``, and ``load_from_arrow``."""
-    ensure_module("vertebra._duckdb", package="vertebra-core[duckdb]", extra="duckdb")
+    ensure_module("vertebra.db.adapters.duckdb._native", package="vertebra-core[duckdb]", extra="duckdb")
     target_rows = max(ARROW_SHM_THRESHOLD_ROWS, 512) + 32
     before_shm = _shm_arrow_segments()
 
@@ -209,7 +209,7 @@ async def test_duckdb_native_arrow_shm_batches_and_bulk_load(mode: str) -> None:
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_native_pipeline_rollback_and_savepoints(mode: str) -> None:
     """Verify DuckDB transactional ``pipeline()`` rollback on mid-batch error and nested savepoints."""
-    ensure_module("vertebra._duckdb", package="vertebra-core[duckdb]", extra="duckdb")
+    ensure_module("vertebra.db.adapters.duckdb._native", package="vertebra-core[duckdb]", extra="duckdb")
     if mode == "sync":
         with SyncDuckDBDriver(DuckDBConfig(database=":memory:")) as driver:
             driver.execute("CREATE TABLE vtb_duck_tx (id BIGINT PRIMARY KEY, label VARCHAR NOT NULL)")
@@ -272,7 +272,7 @@ async def test_duckdb_loopback_gcs_bearer_secret_rotation_on_auth_rejection(
     status_code: int,
 ) -> None:
     """Verify loopback OAuth2 bearer rotation across ``SyncGcsBearerSecretProvider`` and ``AsyncGcsBearerSecretProvider``."""
-    native_mod = ensure_module("vertebra._duckdb", package="vertebra-core[duckdb]", extra="duckdb")
+    native_mod = ensure_module("vertebra.db.adapters.duckdb._native", package="vertebra-core[duckdb]", extra="duckdb")
     adc_file = tmp_path / "authorized_user.json"
     adc_file.write_text(
         json.dumps(
@@ -388,7 +388,7 @@ def test_duckdb_live_httpfs_gcs_bearer_rotation(
     if not _HTTPFS_ENABLED:
         pytest.skip("Set VERTEBRA_CONFORMANCE_DUCKDB_HTTPFS=1 to run live DuckDB httpfs extension test")
 
-    ensure_module("vertebra._duckdb", package="vertebra-core[duckdb]", extra="duckdb")
+    ensure_module("vertebra.db.adapters.duckdb._native", package="vertebra-core[duckdb]", extra="duckdb")
     adc_file = tmp_path / "authorized_user_httpfs.json"
     adc_file.write_text(
         json.dumps(

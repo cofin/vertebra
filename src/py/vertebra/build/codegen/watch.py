@@ -108,7 +108,7 @@ class CodegenWatcher:
         self._native_watcher = None
 
     def _try_create_native_watcher(self) -> Any:
-        bundler_mod = import_optional("vertebra._bundler")
+        bundler_mod = import_optional("vertebra.build._native")
         if bundler_mod is None:
             return None
         debounce_ms = max(int(self.poll_interval * 1000), 20)

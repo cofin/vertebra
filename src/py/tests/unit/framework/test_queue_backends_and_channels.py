@@ -186,7 +186,7 @@ _STORE_BACKEND_SPECS: tuple[_StoreBackendSpec, ...] = (
         backend_cls=MySQLQueueBackend,
         async_store_cls=AsyncMySQLQueueStore,
         sync_store_cls=SyncMySQLQueueStore,
-        native_module="vertebra._mysql",
+        native_module="vertebra.db.adapters.mysql._native",
         extra_package="vertebra-core[mysql]",
         config_cls=MySQLConfig,
         config_kwarg="mysql_config",
@@ -213,7 +213,7 @@ _STORE_BACKEND_SPECS: tuple[_StoreBackendSpec, ...] = (
         backend_cls=MSSQLQueueBackend,
         async_store_cls=AsyncMSSQLQueueStore,
         sync_store_cls=SyncMSSQLQueueStore,
-        native_module="vertebra._mssql",
+        native_module="vertebra.db.adapters.mssql._native",
         extra_package="vertebra-core[mssql]",
         config_cls=MSSQLConfig,
         config_kwarg="mssql_config",
@@ -227,7 +227,7 @@ _STORE_BACKEND_SPECS: tuple[_StoreBackendSpec, ...] = (
         backend_cls=MongoDBQueueBackend,
         async_store_cls=AsyncMongoDBQueueStore,
         sync_store_cls=SyncMongoDBQueueStore,
-        native_module="vertebra._mongodb",
+        native_module="vertebra.db.adapters.mongodb._native",
         extra_package="vertebra-core[mongodb]",
         config_cls=MongoDBConfig,
         config_kwarg="mongodb_config",
@@ -269,7 +269,7 @@ _STORE_BACKEND_BARE_URL_CASES = [
     [
         pytest.param(
             OracleQueueBackend,
-            "vertebra._oracle",
+            "vertebra.db.adapters.oracle._native",
             "vertebra-core[oracle]",
             "oracle://localhost:1521/FREEPDB1",
             "oracle://localhost:1521/FREEPDB1",
@@ -281,7 +281,7 @@ _STORE_BACKEND_BARE_URL_CASES = [
         ),
         pytest.param(
             PostgreSQLQueueBackend,
-            "vertebra._postgres",
+            "vertebra.db.adapters.postgres._native",
             "vertebra-core[postgres]",
             "postgresql://localhost:5432/vtb",
             "postgres://localhost:5432/vtb",
@@ -419,14 +419,16 @@ def test_mysql_queue_backend_accepts_mysql_dialect_scheme_urls(
     url: str,
 ) -> None:
     """MySQLQueueBackend accepts explicit MySQL driver-prefixed DSNs."""
-    monkeypatch.setitem(sys.modules, "vertebra._mysql", types.ModuleType("vertebra._mysql"))
-    reset_dependency_cache("vertebra._mysql")
+    monkeypatch.setitem(
+        sys.modules, "vertebra.db.adapters.mysql._native", types.ModuleType("vertebra.db.adapters.mysql._native")
+    )
+    reset_dependency_cache("vertebra.db.adapters.mysql._native")
     try:
         backend = MySQLQueueBackend(QueueConfig(backend_url=url))
         assert isinstance(backend.store, AsyncMySQLQueueStore)
         assert isinstance(backend.sync_store, SyncMySQLQueueStore)
     finally:
-        reset_dependency_cache("vertebra._mysql")
+        reset_dependency_cache("vertebra.db.adapters.mysql._native")
 
 
 @pytest.mark.parametrize(("spec", "url"), _STORE_BACKEND_URL_CASES)
@@ -526,20 +528,20 @@ async def test_store_queue_backend_lifecycle_operations(spec: _StoreBackendSpec,
 def test_redis_queue_backend_requires_redis_and_host(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """RedisQueueBackend requires vertebra._redis and a valid URL, while ValkeyQueueBackend requires vertebra._valkey."""
-    monkeypatch.setitem(sys.modules, "vertebra._redis", None)
-    reset_dependency_cache("vertebra._redis")
+    """RedisQueueBackend requires vertebra.db.adapters.redis._native and a valid URL, while ValkeyQueueBackend requires vertebra.db.adapters.valkey._native."""
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.redis._native", None)
+    reset_dependency_cache("vertebra.db.adapters.redis._native")
     try:
         with pytest.raises(MissingDependencyError) as exc_info:
             RedisQueueBackend(QueueConfig(backend_url="redis://localhost:6379/0"))
         assert exc_info.value.package == "vertebra-core[redis]"
         assert exc_info.value.install_package == "vertebra-core[redis]"
     finally:
-        monkeypatch.delitem(sys.modules, "vertebra._redis", raising=False)
-        reset_dependency_cache("vertebra._redis")
+        monkeypatch.delitem(sys.modules, "vertebra.db.adapters.redis._native", raising=False)
+        reset_dependency_cache("vertebra.db.adapters.redis._native")
 
-    monkeypatch.setitem(sys.modules, "vertebra._valkey", None)
-    reset_dependency_cache("vertebra._valkey")
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.valkey._native", None)
+    reset_dependency_cache("vertebra.db.adapters.valkey._native")
     try:
         with pytest.raises(MissingDependencyError) as svc_exc:
             QueueService(QueueConfig(backend_url="valkey://localhost:6379/0"))
@@ -550,8 +552,8 @@ def test_redis_queue_backend_requires_redis_and_host(
         injected = ValkeyQueueBackend(client=fake)
         assert injected.client is fake
     finally:
-        monkeypatch.delitem(sys.modules, "vertebra._valkey", raising=False)
-        reset_dependency_cache("vertebra._valkey")
+        monkeypatch.delitem(sys.modules, "vertebra.db.adapters.valkey._native", raising=False)
+        reset_dependency_cache("vertebra.db.adapters.valkey._native")
 
     with pytest.raises(ImproperConfigurationError, match="has no host"):
         ValkeyQueueBackend(QueueConfig(backend_url="valkey:///0"))
@@ -2539,19 +2541,19 @@ async def test_duckdb_queue_backend_end_to_end_lifecycle(
 async def test_duckdb_queue_backend_settings_injection_and_native_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """DuckDBQueueBackend validates vertebra._duckdb, unpacks QueueBackendSettings, and preserves caller resources."""
+    """DuckDBQueueBackend validates vertebra.db.adapters.duckdb._native, unpacks QueueBackendSettings, and preserves caller resources."""
     with monkeypatch.context() as missing_ctx:
-        missing_ctx.setitem(sys.modules, "vertebra._duckdb", None)
-        reset_dependency_cache("vertebra._duckdb")
+        missing_ctx.setitem(sys.modules, "vertebra.db.adapters.duckdb._native", None)
+        reset_dependency_cache("vertebra.db.adapters.duckdb._native")
         try:
             with pytest.raises(MissingDependencyError) as exc_info:
                 DuckDBQueueBackend(QueueConfig(backend_url="duckdb:///:memory:"))
             assert exc_info.value.package == "vertebra-core[duckdb]"
             assert exc_info.value.install_package == "vertebra-core[duckdb]"
         finally:
-            reset_dependency_cache("vertebra._duckdb")
+            reset_dependency_cache("vertebra.db.adapters.duckdb._native")
 
-    reset_dependency_cache("vertebra._duckdb")
+    reset_dependency_cache("vertebra.db.adapters.duckdb._native")
     with pytest.raises(ImproperConfigurationError):
         DuckDBQueueBackend(QueueConfig(backend_url="postgres://localhost/db"))
 

@@ -740,10 +740,10 @@ fn prepare_pool_single_call(
     )
 }
 
-/// Bounded synchronous physical Oracle connection pool (`vertebra._oracle.SyncOraclePool`).
+/// Bounded synchronous physical Oracle connection pool (`vertebra.db.adapters.oracle._native.SyncOraclePool`).
 #[pyclass(
     name = "SyncOraclePool",
-    module = "vertebra._oracle",
+    module = "vertebra.db.adapters.oracle._native",
     frozen,
     immutable_type,
     weakref
@@ -1197,10 +1197,10 @@ impl Drop for AsyncPoolReleaseGuard {
     }
 }
 
-/// Bounded asynchronous physical Oracle connection pool (`vertebra._oracle.AsyncOraclePool`).
+/// Bounded asynchronous physical Oracle connection pool (`vertebra.db.adapters.oracle._native.AsyncOraclePool`).
 #[pyclass(
     name = "AsyncOraclePool",
-    module = "vertebra._oracle",
+    module = "vertebra.db.adapters.oracle._native",
     frozen,
     immutable_type,
     weakref

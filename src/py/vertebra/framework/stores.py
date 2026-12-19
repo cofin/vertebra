@@ -290,7 +290,7 @@ class BaseKeyValueStore:
 
 
 class ValkeyStore(BaseKeyValueStore):
-    """Litestar-compatible Store backed by native vertebra._valkey with RESP3 client-side caching."""
+    """Litestar-compatible Store backed by native vertebra.db.adapters.valkey._native with RESP3 client-side caching."""
 
     __slots__ = ()
 
@@ -338,7 +338,7 @@ class ValkeyStore(BaseKeyValueStore):
 
 
 class RedisStore(BaseKeyValueStore):
-    """Litestar-compatible Store backed by native vertebra._redis with RESP3 client-side caching."""
+    """Litestar-compatible Store backed by native vertebra.db.adapters.redis._native with RESP3 client-side caching."""
 
     __slots__ = ()
 

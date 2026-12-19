@@ -1051,7 +1051,7 @@ impl SpannerCursorCore {
 /// Synchronous PEP 249 cursor backed by a Cloud Spanner client or read-write transaction.
 #[pyclass(
     name = "SyncSpannerCursor",
-    module = "vertebra._spanner",
+    module = "vertebra.db.adapters.spanner._native",
     frozen,
     immutable_type,
     weakref
@@ -1221,7 +1221,7 @@ impl SyncSpannerCursor {
 /// Asynchronous PEP 249 cursor backed by a Cloud Spanner client or read-write transaction.
 #[pyclass(
     name = "AsyncSpannerCursor",
-    module = "vertebra._spanner",
+    module = "vertebra.db.adapters.spanner._native",
     frozen,
     immutable_type,
     weakref
@@ -1460,7 +1460,7 @@ impl AsyncSpannerCursor {
     }
 }
 
-/// Register Spanner cursor classes on `vertebra._spanner`.
+/// Register Spanner cursor classes on `vertebra.db.adapters.spanner._native`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SyncSpannerCursor>()?;
     m.add_class::<AsyncSpannerCursor>()?;

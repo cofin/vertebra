@@ -22,8 +22,8 @@ pip install "vertebra-server[bundler]"
 
 | Package install | Available modules | Capabilities |
 | --- | --- | --- |
-| `vertebra-bundler` (standalone) | `vertebra._bundler` | `Bundler`, `BundleConfig`, `BundleEntrySpec`, `BundleDevConfig`, `minify_css`, `precompress_assets`, `SourceWatcher`, `TypeDeclarationGenerator`, `SSRPool`, `run_js_tests`, `install_npm_packages`, `read_js_lockfile` |
-| `vertebra-server[bundler]` | `vertebra._bundler`, `vertebra.build`, `vtb` CLI | Adds `BuildOrchestrator`, `AssetManifest`, `vertebra.build.import_map.ImportMapGenerator`, TypeScript schema codegen, Inertia v3 SSR integration, `vtb build`, and `vtb js` |
+| `vertebra-bundler` (standalone) | `vertebra.build._native` | `Bundler`, `BundleConfig`, `BundleEntrySpec`, `BundleDevConfig`, `minify_css`, `precompress_assets`, `SourceWatcher`, `TypeDeclarationGenerator`, `SSRPool`, `run_js_tests`, `install_npm_packages`, `read_js_lockfile` |
+| `vertebra-server[bundler]` | `vertebra.build._native`, `vertebra.build`, `vtb` CLI | Adds `BuildOrchestrator`, `AssetManifest`, `vertebra.build.import_map.ImportMapGenerator`, TypeScript schema codegen, Inertia v3 SSR integration, `vtb build`, and `vtb js` |
 
 ## Features
 
@@ -36,10 +36,10 @@ pip install "vertebra-server[bundler]"
 
 ## Standalone Python Usage
 
-All symbols below ship inside `vertebra-bundler` (`vertebra._bundler`) with no web server installed.
+All symbols below ship inside `vertebra-bundler` (`vertebra.build._native`) with no web server installed.
 
 ```python
-from vertebra._bundler import (
+from vertebra.build._native import (
     BundleConfig,
     Bundler,
     SourceWatcher,

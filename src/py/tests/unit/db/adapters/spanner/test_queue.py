@@ -56,10 +56,10 @@ from vertebra.utils.uuids import uuid4
 async def test_spanner_queue_backend_requires_spanner_extension_and_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SpannerQueueBackend requires vertebra._spanner and a valid Spanner DSN, driver, or store."""
+    """SpannerQueueBackend requires vertebra.db.adapters.spanner._native and a valid Spanner DSN, driver, or store."""
     assert ExportedSpannerQueueBackend is SpannerQueueBackend
-    monkeypatch.setitem(sys.modules, "vertebra._spanner", None)
-    reset_dependency_cache("vertebra._spanner")
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.spanner._native", None)
+    reset_dependency_cache("vertebra.db.adapters.spanner._native")
     try:
         with pytest.raises(MissingDependencyError) as exc_info:
             SpannerQueueBackend(QueueConfig(backend_url="spanner://projects/p/instances/i/databases/d"))
@@ -71,8 +71,12 @@ async def test_spanner_queue_backend_requires_spanner_extension_and_store(
             QueueService(QueueConfig(backend_url="spangres://projects/p/instances/i/databases/d"))
         assert svc_exc.value.package == "vertebra-core[spanner]"
 
-        monkeypatch.setitem(sys.modules, "vertebra._spanner", types.ModuleType("vertebra._spanner"))
-        reset_dependency_cache("vertebra._spanner")
+        monkeypatch.setitem(
+            sys.modules,
+            "vertebra.db.adapters.spanner._native",
+            types.ModuleType("vertebra.db.adapters.spanner._native"),
+        )
+        reset_dependency_cache("vertebra.db.adapters.spanner._native")
         with pytest.raises(
             ImproperConfigurationError,
             match="requires a configured spanner:// or spangres:// DSN, driver, or store",
@@ -111,7 +115,7 @@ async def test_spanner_queue_backend_requires_spanner_extension_and_store(
         assert isinstance(settings_svc.backend, SpannerQueueBackend)
         assert settings_svc.backend.dialect == "spangres"
     finally:
-        reset_dependency_cache("vertebra._spanner")
+        reset_dependency_cache("vertebra.db.adapters.spanner._native")
 
 
 class _QueueRwTxHandle:

@@ -16,12 +16,11 @@ import pyarrow as pa
 import pyarrow.ipc as pa_ipc
 import pytest
 
-import vertebra._duckdb as native_duckdb_mod
 import vertebra._vertebra as native_core_mod
+import vertebra.db.adapters.duckdb._native as native_duckdb_mod
 import vertebra.db.adapters.duckdb.driver as duckdb_async_mod
 import vertebra.db.adapters.duckdb.driver as duckdb_base_mod
 from tests.unit.db._doubles import CountingClient, settle
-from vertebra._duckdb import AsyncDuckDBClient, SyncDuckDBClient
 from vertebra.db import (
     ArrowCursor,
     DatabaseError,
@@ -36,6 +35,7 @@ from vertebra.db.adapters.duckdb import (
     SyncDuckDBDriver,
     duckdb_bootstrap_statements,
 )
+from vertebra.db.adapters.duckdb._native import AsyncDuckDBClient, SyncDuckDBClient
 from vertebra.typing import (
     MissingDependencyError,
     reset_dependency_cache,
@@ -1286,7 +1286,7 @@ async def test_duckdb_secret_bound_arrow_rejection_refreshes_once_with_note_on_f
         await async_driver.close()
 
 
-_DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
+_DUCKDB_SKIP_REASON = "vertebra.db.adapters.duckdb._native native extension is not built"
 
 
 class _MockLeaseGrant:
@@ -1373,7 +1373,7 @@ class _MockBroker:
 
 async def test_duckdb_execute_many_reports_affected_rows() -> None:
     """Batch counts reflect matching rows for sync and async UPDATE and DELETE."""
-    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
     sync_driver = SyncDuckDBDriver()
     async_driver = AsyncDuckDBDriver()
     try:
@@ -1518,7 +1518,7 @@ async def test_duckdb_native_struct_hydration(mode: Literal["sync", "async"]) ->
 
 def test_duckdb_post_init_bootstrap_and_arrow_shm_streaming() -> None:
     """Verify DuckDB post-init SET statements (`parquet_metadata_cache`) and zero-copy Arrow SHM streaming."""
-    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
     cfg = DuckDBConfig(
         path=":memory:",
         memory_limit_mb=1024,
@@ -1549,8 +1549,8 @@ def test_duckdb_drivers_raise_missing_dependency_when_duckdb_absent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """SyncDuckDBDriver and AsyncDuckDBDriver raise MissingDependencyError naming vertebra-core[duckdb] when absent."""
-    monkeypatch.setitem(sys.modules, "vertebra._duckdb", None)
-    reset_dependency_cache("vertebra._duckdb")
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.duckdb._native", None)
+    reset_dependency_cache("vertebra.db.adapters.duckdb._native")
     try:
         with pytest.raises(MissingDependencyError) as exc_info:
             SyncDuckDBDriver()
@@ -1562,12 +1562,12 @@ def test_duckdb_drivers_raise_missing_dependency_when_duckdb_absent(
             AsyncDuckDBDriver(DuckDBConfig(path=":memory:"))
         assert async_exc.value.package == "vertebra-core[duckdb]"
     finally:
-        reset_dependency_cache("vertebra._duckdb")
+        reset_dependency_cache("vertebra.db.adapters.duckdb._native")
 
 
 def test_duckdb_driver_executes_on_duckdb_engine() -> None:
     """SyncDuckDBDriver executes DuckDB-specific SQL and honors explicit transaction commit/rollback."""
-    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
     driver = SyncDuckDBDriver()
     try:
         assert driver.select("SELECT list_value(1, 2, 3) AS xs") == [{"xs": [1, 2, 3]}]

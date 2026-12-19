@@ -2,8 +2,8 @@
 //!
 //! Delegates task execution and per-loop `AsyncCompletionQueue` draining to
 //! [`vertebra_core::py_async`] using the `"_vertebra_core_completion_drainer"` loop attribute so
-//! `vertebra._vertebra` coexists cleanly alongside standalone driver wheels (`vertebra._bigquery`,
-//! `vertebra._spanner`) and `vertebra._storage` on the same Python `asyncio` event loop.
+//! `vertebra._vertebra` coexists cleanly alongside standalone driver wheels (`vertebra.db.adapters.bigquery._native`,
+//! `vertebra.db.adapters.spanner._native`) and `vertebra.storage._native` on the same Python `asyncio` event loop.
 
 use std::future::Future;
 

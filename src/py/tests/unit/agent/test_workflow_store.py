@@ -187,7 +187,7 @@ async def test_sqlite_load_takes_no_write_lock(tmp_path: Path) -> None:
     path = tmp_path / "workflows.db"
     store = SQLiteWorkflowCheckpointStore(path, busy_timeout_ms=50)
     assert await store.compare_and_swap("owner", "run", None, b"state", {"step": b"1"}, b"plan")
-    native = ensure_module("vertebra._sqlite")
+    native = ensure_module("vertebra.db.adapters.sqlite._native")
     writer = native.AsyncSQLiteClient(path=str(path), wal_mode=True, busy_timeout_ms=50)
     await writer.begin("IMMEDIATE")
     try:
@@ -210,7 +210,7 @@ async def test_sqlite_load_takes_no_write_lock(tmp_path: Path) -> None:
 
 
 async def test_sqlite_store_reuses_one_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    native = ensure_module("vertebra._sqlite")
+    native = ensure_module("vertebra.db.adapters.sqlite._native")
     constructed: list[Any] = []
 
     def construct(**options: Any) -> Any:
@@ -256,7 +256,7 @@ async def test_sqlite_store_initializes_schema_once_under_concurrency(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    native = ensure_module("vertebra._sqlite")
+    native = ensure_module("vertebra.db.adapters.sqlite._native")
     real_client = native.AsyncSQLiteClient(path=str(tmp_path / "concurrent.db"), wal_mode=True, busy_timeout_ms=250)
     script_calls = 0
     original_execute_script = real_client.execute_script
@@ -325,7 +325,7 @@ async def test_sqlite_store_aclose_drains_inflight_operations(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    native = ensure_module("vertebra._sqlite")
+    native = ensure_module("vertebra.db.adapters.sqlite._native")
     real_client = native.AsyncSQLiteClient(path=str(tmp_path / "drain.db"), wal_mode=True, busy_timeout_ms=250)
     await real_client.execute_script(workflow_store._SCHEMA)
     fetch_entered = asyncio.Event()
@@ -387,7 +387,7 @@ async def test_sqlite_store_aclose_drains_inflight_operations(
 
 async def test_sqlite_store_migrates_legacy_table_without_metadata_columns(tmp_path: Path) -> None:
     path = tmp_path / "legacy.db"
-    native = ensure_module("vertebra._sqlite")
+    native = ensure_module("vertebra.db.adapters.sqlite._native")
     legacy = native.AsyncSQLiteClient(path=str(path), wal_mode=True, busy_timeout_ms=250)
     await legacy.execute_script(
         """
@@ -453,7 +453,7 @@ async def test_workflow_engine_resumes_migrated_legacy_sqlite_run(tmp_path: Path
     state_blob, _, plan_blob = checkpoint.to_stored()
     assert plan_blob is not None
 
-    native = ensure_module("vertebra._sqlite")
+    native = ensure_module("vertebra.db.adapters.sqlite._native")
     legacy = native.AsyncSQLiteClient(path=str(path), wal_mode=True, busy_timeout_ms=250)
     await legacy.execute_script(
         """

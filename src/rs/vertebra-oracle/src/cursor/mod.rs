@@ -437,7 +437,7 @@ impl OracleCursorCore {
     }
 }
 
-/// Register cursor classes on the `vertebra._oracle` Python module.
+/// Register cursor classes on the `vertebra.db.adapters.oracle._native` Python module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SyncOracleCursor>()?;
     m.add_class::<AsyncOracleCursor>()?;
