@@ -6,7 +6,7 @@ title: "Align client guidance with exports and event identity"
 description: "Align client guidance with exports and event identity against the current implementation."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: documentation_validation
 depends_on: []
@@ -28,7 +28,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 53b0e2f2
 sources:
   - id: client-record
     resource: "repo:src/ts/vertebra-client/src/sse.ts::SseClient"

@@ -6,7 +6,7 @@ title: "Explain key normalization and prefix behavior"
 description: "Explain key normalization and prefix behavior against the current implementation."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: documentation_validation
 depends_on: []
@@ -25,7 +25,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 53b0e2f2
 sources:
   - id: native-path
     resource: repo:src/rs/vertebra-storage/src/store/config.rs::validate_object_path

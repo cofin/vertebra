@@ -5,7 +5,7 @@ chapter_id: ch01-public-guides
 title: "Correct durable public guides and client skill"
 description: "Align installation, transaction, storage key, and TypeScript client skill guidance with shipped behavior."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
@@ -60,10 +60,10 @@ Run `gmake docs` and `flow okf validate --strict --json` after all three tasks c
 
 ## 5. Implementation Plan
 
-- [ ] [t01 Correct dialect, transaction, and Django guidance](tasks/t01-extension-guide.md)
-- [ ] [t02 Explain key normalization and prefix behavior](tasks/t02-storage-keys.md)
-- [ ] [t03 Align TypeScript client skill entrypoints](tasks/t03-client-skill.md)
+- [x] [53b0e2f2] [t01 Correct dialect, transaction, and Django guidance](tasks/t01-extension-guide.md)
+- [x] [53b0e2f2] [t02 Explain key normalization and prefix behavior](tasks/t02-storage-keys.md)
+- [x] [53b0e2f2] [t03 Align TypeScript client skill entrypoints](tasks/t03-client-skill.md)
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All 3 tasks are pending and run in parallel with zero overlap against code chapters.
+All 3 tasks are completed in commit `53b0e2f2`.

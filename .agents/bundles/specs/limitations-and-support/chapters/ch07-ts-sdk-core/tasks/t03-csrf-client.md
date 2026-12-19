@@ -6,7 +6,7 @@ title: "Apply CSRF policy to HTTP attempts"
 description: "Apply CSRF policy to HTTP attempts through the TypeScript client API."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t01", "t02"]
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 53b0e2f2
 sources:
   - id: seam
     resource: "repo:src/ts/vertebra-client/src/client/client.ts::HttpClient"
