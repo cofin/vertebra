@@ -6,7 +6,7 @@ title: "Invalidate matching queries only"
 description: "Only matching keys advance and each subscriber receives one notification."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t02"]
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: f3527a1a
 sources:
   - id: seam0
     resource: "repo:src/ts/vertebra-client/src/react/index.tsx::ClientProvider"

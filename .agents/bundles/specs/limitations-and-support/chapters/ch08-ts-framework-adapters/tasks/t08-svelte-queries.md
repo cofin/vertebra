@@ -6,7 +6,7 @@ title: "Scope Svelte queries to their owner"
 description: "Concurrent owners stay isolated and two local readers share a single refresh."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t05"]
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: f3527a1a
 sources:
   - id: seam2
     resource: "repo:src/ts/vertebra-client/src/svelte/index.ts::setClient"
