@@ -258,7 +258,9 @@ build = [
     "maturin>=1.5,<2",
 ]
 doc = [
+    "click>=8.1",
     "mkdocstrings-python>=2.0.3",
+    "msgspec>=0.23.0",
     "pymdown-extensions>=10.16",
     "ruff>=0.15",
     "zensical>=0.0.71",

@@ -5096,7 +5096,9 @@ dev = [
     { name = "zuvloop", marker = "python_full_version >= '3.14'" },
 ]
 doc = [
+    { name = "click" },
     { name = "mkdocstrings-python" },
+    { name = "msgspec" },
     { name = "pymdown-extensions" },
     { name = "ruff" },
     { name = "zensical" },
@@ -5374,7 +5376,9 @@ dev = [
     { name = "zuvloop", marker = "python_full_version >= '3.14'", specifier = ">=0.0.17" },
 ]
 doc = [
+    { name = "click", specifier = ">=8.1" },
     { name = "mkdocstrings-python", specifier = ">=2.0.3" },
+    { name = "msgspec", specifier = ">=0.23.0" },
     { name = "pymdown-extensions", specifier = ">=10.16" },
     { name = "ruff", specifier = ">=0.15" },
     { name = "zensical", specifier = ">=0.0.71" },
