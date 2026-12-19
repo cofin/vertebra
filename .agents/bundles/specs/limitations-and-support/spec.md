@@ -57,7 +57,7 @@ sources:
     resource: "repo:src/ts/vertebra-client/src/sse.ts::SseClient"
     title: "Event stream lifecycle"
   - id: cache
-    resource: "repo:src/ts/vertebra-client/src/react/cache.ts::QueryCache"
+    resource: "repo:src/ts/vertebra-client/src/internal/query_cache.ts::QueryCache"
     title: "Query ownership and invalidation"
 ---
 # Vertebra limitations and support
@@ -122,7 +122,7 @@ Move `QueryCache` to `internal/query_cache.ts` and create instances with `create
 
 ### Alternatives Considered
 
-Scores range from 1 to 5. Higher depth hides more policy. Higher locality means fewer places to edit. Counts refer to framework bindings around `repo:src/ts/vertebra-client/src/react/cache.ts::QueryCache`.[^cache]
+Scores range from 1 to 5. Higher depth hides more policy. Higher locality means fewer places to edit. Counts refer to framework bindings around `repo:src/ts/vertebra-client/src/internal/query_cache.ts::QueryCache`.[^cache]
 
 | Interface | Depth | Locality | Adapters | Decision |
 | --- | --- | --- | --- | --- |

@@ -99,3 +99,157 @@ export function createSyntheticAbortController(): {
     activeListeners: () => listeners,
   };
 }
+
+export function createRealtimeMocks() {
+  const wsListeners = new Map<string, Set<(data: unknown, frame: unknown) => void>>();
+  const wsSubscribeOptions: Array<unknown> = [];
+  let wsCloseCount = 0;
+  let wsConnectCount = 0;
+
+  const wsClient = {
+    subscribe<T>(
+      topic: string,
+      cb: (data: T, frame: unknown) => void,
+      options?: { autoConnect?: boolean; autoClose?: boolean },
+    ) {
+      wsSubscribeOptions.push(options);
+      let set = wsListeners.get(topic);
+      if (!set) {
+        set = new Set();
+        wsListeners.set(topic, set);
+      }
+      const wrapped = cb as (data: unknown, frame: unknown) => void;
+      set.add(wrapped);
+      return () => {
+        const cur = wsListeners.get(topic);
+        if (!cur) return;
+        cur.delete(wrapped);
+        if (cur.size === 0) wsListeners.delete(topic);
+      };
+    },
+    connect() {
+      wsConnectCount += 1;
+    },
+    close() {
+      wsCloseCount += 1;
+    },
+    emit(topic: string, data: unknown, frame: unknown) {
+      const set = wsListeners.get(topic);
+      if (!set) return;
+      for (const cb of [...set]) cb(data, frame);
+    },
+    listenerCount(topic?: string) {
+      if (topic !== undefined) return wsListeners.get(topic)?.size ?? 0;
+      let total = 0;
+      for (const s of wsListeners.values()) total += s.size;
+      return total;
+    },
+    get closeCount() {
+      return wsCloseCount;
+    },
+    get connectCount() {
+      return wsConnectCount;
+    },
+    subscribeOptions: wsSubscribeOptions,
+  };
+
+  const sseListeners = new Map<string, Set<(data: unknown, meta: { id: string | null; event: string }) => void>>();
+  let sseCloseCount = 0;
+  let sseConnectCount = 0;
+
+  const sseClient = {
+    on<T>(event: string, cb: (data: T, meta: { id: string | null; event: string }) => void) {
+      let set = sseListeners.get(event);
+      if (!set) {
+        set = new Set();
+        sseListeners.set(event, set);
+      }
+      const wrapped = cb as (data: unknown, meta: { id: string | null; event: string }) => void;
+      set.add(wrapped);
+      return () => {
+        const cur = sseListeners.get(event);
+        if (!cur) return;
+        cur.delete(wrapped);
+        if (cur.size === 0) sseListeners.delete(event);
+      };
+    },
+    connect() {
+      sseConnectCount += 1;
+    },
+    close() {
+      sseCloseCount += 1;
+    },
+    emit(event: string, data: unknown, id: string | null = null) {
+      const set = sseListeners.get(event);
+      if (!set) return;
+      for (const cb of [...set]) cb(data, { id, event });
+    },
+    listenerCount(event?: string) {
+      if (event !== undefined) return sseListeners.get(event)?.size ?? 0;
+      let total = 0;
+      for (const s of sseListeners.values()) total += s.size;
+      return total;
+    },
+    get closeCount() {
+      return sseCloseCount;
+    },
+    get connectCount() {
+      return sseConnectCount;
+    },
+  };
+
+  const liveListeners = new Set<(state: Readonly<{ count: number }>) => void>();
+  let liveState: Readonly<{ count: number }> = { count: 1 };
+  let liveCloseCount = 0;
+
+  const liveClient = {
+    getSnapshot() {
+      return liveState;
+    },
+    subscribe(cb: (state: Readonly<{ count: number }>) => void) {
+      liveListeners.add(cb);
+      return () => {
+        liveListeners.delete(cb);
+      };
+    },
+    emit(next: { count: number }) {
+      liveState = next;
+      for (const cb of [...liveListeners]) cb(liveState);
+    },
+    close() {
+      liveCloseCount += 1;
+    },
+    listenerCount() {
+      return liveListeners.size;
+    },
+    get closeCount() {
+      return liveCloseCount;
+    },
+  };
+
+  const acpListeners = new Set<(update: unknown, sessionId: string) => void>();
+  let acpCloseCount = 0;
+
+  const acpClient = {
+    onUpdate(cb: (update: unknown, sessionId: string) => void) {
+      acpListeners.add(cb);
+      return () => {
+        acpListeners.delete(cb);
+      };
+    },
+    emit(update: unknown, sessionId: string) {
+      for (const cb of [...acpListeners]) cb(update, sessionId);
+    },
+    close() {
+      acpCloseCount += 1;
+    },
+    listenerCount() {
+      return acpListeners.size;
+    },
+    get closeCount() {
+      return acpCloseCount;
+    },
+  };
+
+  return { wsClient, sseClient, liveClient, acpClient };
+}

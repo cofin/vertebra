@@ -10,33 +10,33 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import type { ACPClient } from "../acp/client";
+import type { ACPUpdateHandler } from "../acp/types";
 import { HttpClient } from "../client/client";
 import type { ClientCallOptions, ClientConfig } from "../client/types";
 import { toError } from "../internal/async_runner";
-import { type CacheEntry, type GetOrCreateOptions, QueryCache, type QueryCacheOptions, queryCache } from "./cache";
+import { pickCallOptions } from "../internal/call_options";
+import {
+  type CacheEntry,
+  createQueryCache,
+  type GetOrCreateOptions,
+  QueryCache,
+  type QueryCacheOptions,
+  type QueryFilter,
+} from "../internal/query_cache";
+import { dehydrate, hydrate } from "../internal/query_transfer";
+import { bindACP, bindLiveState, bindSse, bindSubscription, type RealtimeDisposer } from "../internal/realtime_binding";
+import type { LiveStateClient } from "../live/index";
+import type { SseClient, SseEventHandler } from "../sse";
+import type { PubSubWireFrame, WebSocketClient } from "../websocket";
 
 const noopUnsubscribe = (): void => undefined;
 
-function pickCallOptions(options?: ClientCallOptions, signalOverride?: AbortSignal): ClientCallOptions | undefined {
-  const result: ClientCallOptions = {};
-  if (signalOverride !== undefined) {
-    result.signal = signalOverride;
-  } else if (options?.signal !== undefined) {
-    result.signal = options.signal;
-  }
-  if (options?.headers !== undefined) result.headers = options.headers;
-  if (options?.timeout !== undefined) result.timeout = options.timeout;
-  if (options?.retry !== undefined) result.retry = options.retry;
-  if (options?.retryUnauthorized !== undefined) result.retryUnauthorized = options.retryUnauthorized;
-  if (options?.requireBearer !== undefined) result.requireBearer = options.requireBearer;
-  return Object.keys(result).length > 0 ? result : undefined;
-}
-
 export const ClientContext = createContext<HttpClient | null>(null);
-export const QueryCacheContext = createContext<QueryCache>(queryCache);
+export const QueryCacheContext = createContext<QueryCache | null>(null);
 
 export interface ClientProviderProps {
-  config: ClientConfig;
+  config: ClientConfig | HttpClient;
   cache?: QueryCache;
   children: React.ReactNode;
 }
@@ -47,36 +47,47 @@ export interface UseQueryOptions extends ClientCallOptions {
 }
 
 export interface UseMutationOptions<TOutput = unknown> extends ClientCallOptions {
-  invalidatePattern?: string | false;
+  invalidatePattern?: QueryFilter | false;
   onSuccess?: (data: TOutput) => void;
   onError?: (err: Error) => void;
 }
 
 export function ClientProvider({ config, cache, children }: ClientProviderProps) {
-  const configKey = QueryCache.stableKey("CLIENT", "", config);
+  const isExternalClient = config instanceof HttpClient;
+  const configObj = isExternalClient ? undefined : config;
+  const configKey = configObj ? QueryCache.stableKey("CLIENT", "", configObj) : "";
   const client = useMemo(
-    () => new HttpClient(config),
+    () => (isExternalClient ? config : new HttpClient(config)),
     [
+      isExternalClient,
+      isExternalClient ? config : null,
       configKey,
-      config.getAccessToken,
-      config.onUnauthorized,
-      config.wsOptions?.getAuthTicket,
-      config.wsOptions?.getAccessToken,
-      config.wsOptions?.connectSocket,
-      config.wsOptions?.onConnectionChange,
-      config.wsOptions?.onError,
-      config.wsOptions?.onClose,
-      config.wsOptions?.onReconnectExhausted,
-      config.wsOptions?.onBinaryMessage,
-      config.wsOptions?.binaryHeartbeat,
+      configObj?.getAccessToken,
+      configObj?.onUnauthorized,
+      typeof configObj?.csrf === "object" ? configObj.csrf.fetch : undefined,
+      configObj?.wsOptions?.getAuthTicket,
+      configObj?.wsOptions?.getAccessToken,
+      configObj?.wsOptions?.connectSocket,
+      configObj?.wsOptions?.onConnectionChange,
+      configObj?.wsOptions?.onError,
+      configObj?.wsOptions?.onClose,
+      configObj?.wsOptions?.onReconnectExhausted,
+      configObj?.wsOptions?.onBinaryMessage,
+      configObj?.wsOptions?.binaryHeartbeat,
     ],
   );
-  const activeCache = useMemo(() => cache ?? new QueryCache(), [cache]);
+  const ownedCache = useMemo(() => (cache ? null : createQueryCache()), [cache, client]);
+  const activeCache = cache ?? ownedCache ?? createQueryCache();
+
   useEffect(() => {
     return () => {
-      client.close?.();
+      ownedCache?.clear();
+      if (!isExternalClient) {
+        client.close?.();
+      }
     };
-  }, [client]);
+  }, [client, isExternalClient, ownedCache]);
+
   return (
     <ClientContext.Provider value={client}>
       <QueryCacheContext.Provider value={activeCache}>{children}</QueryCacheContext.Provider>
@@ -93,11 +104,15 @@ export function useClient(): HttpClient {
 }
 
 export function useQueryCache(): QueryCache {
-  return useContext(QueryCacheContext);
+  const cache = useContext(QueryCacheContext);
+  if (!cache) {
+    throw new Error("ClientProvider required");
+  }
+  return cache;
 }
 
 /**
- * React 19 compatible query hook with cache support.
+ * React 19 compatible query hook with scoped cache support.
  *
  * Uses Suspense-ready `use()` for data fetching. Cached results avoid
  * redundant fetches for the same key. In-flight requests are deduplicated.
@@ -120,13 +135,19 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
   const requireBearer = options?.requireBearer;
   const headersKey = headers ? QueryCache.stableKey("HEADERS", "", headers) : "";
 
-  const key = enabled ? QueryCache.stableKey(method, path, input) : "";
+  const key = enabled ? QueryCache.requestKey(method, path, input, { headers, requireBearer }) : "";
   const subscribe = useCallback(
     (onStoreChange: () => void) => (enabled ? cache.onKeyChange(key, onStoreChange) : noopUnsubscribe),
     [cache, enabled, key],
   );
   const getSnapshot = useCallback(() => (enabled ? cache.versionOf(key) : 0), [cache, enabled, key]);
   const version = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  const inputRef = useRef(input);
+  inputRef.current = input;
+  const callMetaRef = useRef({ headers, timeout, retry, retryUnauthorized, requireBearer, signal });
+  callMetaRef.current = { headers, timeout, retry, retryUnauthorized, requireBearer, signal };
+
   const queryFetch = useMemo(() => {
     if (!enabled) return null;
     const controller = new AbortController();
@@ -154,7 +175,7 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
       (fetchSignal) =>
         client.call<TInput, TOutput>(method, path, input, {
           ...callOptions,
-          signal: fetchSignal ?? controller.signal,
+          signal: fetchSignal,
         }),
       { signal: controller.signal, retainError: true },
     );
@@ -175,6 +196,7 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
     );
 
     const cleanup = () => {
+      if (cleanedUp) return;
       cleanedUp = true;
       removeAbortListener?.();
       if (!settled) {
@@ -206,8 +228,31 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
     };
   }, [queryFetch]);
 
+  const refresh = useCallback(async (): Promise<void> => {
+    if (!enabled || !key) return;
+    cache.invalidateKey(key);
+    const meta = callMetaRef.current;
+    const callOptions = pickCallOptions({
+      headers: meta.headers,
+      timeout: meta.timeout,
+      retry: meta.retry,
+      retryUnauthorized: meta.retryUnauthorized,
+      requireBearer: meta.requireBearer,
+    });
+    await cache.getOrCreate<TOutput>(
+      key,
+      staleTime,
+      (fetchSignal) =>
+        client.call<TInput, TOutput>(method, path, inputRef.current, {
+          ...callOptions,
+          signal: fetchSignal,
+        }),
+      { signal: meta.signal, retainError: true },
+    );
+  }, [cache, client, enabled, key, method, path, staleTime]);
+
   const data = queryFetch ? use(queryFetch.promise) : null;
-  return useMemo(() => ({ data }), [data]);
+  return useMemo(() => ({ data, refresh }), [data, refresh]);
 }
 
 /**
@@ -290,18 +335,122 @@ export function useMutation<TInput = unknown, TOutput = unknown>(
 
 /**
  * Hook to manually invalidate query cache entries.
- *
- * @param pattern Optional prefix pattern — only matching keys are invalidated.
- *                Omit to invalidate all entries.
  */
 export function useInvalidateQueries() {
   const cache = useQueryCache();
   return useCallback(
-    (pattern?: string) => {
-      cache.invalidate(pattern);
+    (filter?: QueryFilter) => {
+      cache.invalidate(filter);
     },
     [cache],
   );
 }
 
-export { type CacheEntry, type GetOrCreateOptions, QueryCache, type QueryCacheOptions, queryCache };
+export function useSubscription<T = unknown>(
+  client: WebSocketClient,
+  topic: string,
+  handler: (data: T, frame: PubSubWireFrame<T>) => void,
+  signal?: AbortSignal,
+): RealtimeDisposer {
+  const handlerRef = useRef(handler);
+  handlerRef.current = handler;
+  const disposeRef = useRef<RealtimeDisposer | null>(null);
+
+  useEffect(() => {
+    const dispose = bindSubscription<T>(client, topic, () => handlerRef.current, signal);
+    disposeRef.current = dispose;
+    return () => {
+      dispose();
+      if (disposeRef.current === dispose) {
+        disposeRef.current = null;
+      }
+    };
+  }, [client, topic, signal]);
+
+  return useCallback(() => {
+    disposeRef.current?.();
+  }, []);
+}
+
+export function useSse<T = unknown>(
+  client: SseClient,
+  event: string,
+  handler: SseEventHandler<T>,
+  signal?: AbortSignal,
+): RealtimeDisposer {
+  const handlerRef = useRef(handler);
+  handlerRef.current = handler;
+  const disposeRef = useRef<RealtimeDisposer | null>(null);
+
+  useEffect(() => {
+    const dispose = bindSse<T>(client, event, () => handlerRef.current, signal);
+    disposeRef.current = dispose;
+    return () => {
+      dispose();
+      if (disposeRef.current === dispose) {
+        disposeRef.current = null;
+      }
+    };
+  }, [client, event, signal]);
+
+  return useCallback(() => {
+    disposeRef.current?.();
+  }, []);
+}
+
+export function useLiveState<S extends Record<string, unknown>>(
+  client: LiveStateClient<S>,
+  handler: (state: Readonly<S>) => void,
+  signal?: AbortSignal,
+): RealtimeDisposer {
+  const handlerRef = useRef(handler);
+  handlerRef.current = handler;
+  const disposeRef = useRef<RealtimeDisposer | null>(null);
+
+  useEffect(() => {
+    const dispose = bindLiveState<S>(client, () => handlerRef.current, signal);
+    disposeRef.current = dispose;
+    return () => {
+      dispose();
+      if (disposeRef.current === dispose) {
+        disposeRef.current = null;
+      }
+    };
+  }, [client, signal]);
+
+  return useCallback(() => {
+    disposeRef.current?.();
+  }, []);
+}
+
+export function useACP(client: ACPClient, handler: ACPUpdateHandler, signal?: AbortSignal): RealtimeDisposer {
+  const handlerRef = useRef(handler);
+  handlerRef.current = handler;
+  const disposeRef = useRef<RealtimeDisposer | null>(null);
+
+  useEffect(() => {
+    const dispose = bindACP(client, () => handlerRef.current, signal);
+    disposeRef.current = dispose;
+    return () => {
+      dispose();
+      if (disposeRef.current === dispose) {
+        disposeRef.current = null;
+      }
+    };
+  }, [client, signal]);
+
+  return useCallback(() => {
+    disposeRef.current?.();
+  }, []);
+}
+
+export {
+  type CacheEntry,
+  createQueryCache,
+  dehydrate,
+  type GetOrCreateOptions,
+  hydrate,
+  QueryCache,
+  type QueryCacheOptions,
+  type QueryFilter,
+};

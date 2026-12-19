@@ -1,11 +1,28 @@
 import { getContext, onDestroy, setContext } from "svelte";
 import { derived, get, type Readable, writable } from "svelte/store";
+import type { ACPClient } from "../acp/client";
+import type { ACPUpdateHandler } from "../acp/types";
 import { HttpClient } from "../client/client";
 import type { ClientCallOptions, ClientConfig } from "../client/types";
 import { combineSignals } from "../internal/abort";
-import { createSequencedRunner, toError } from "../internal/async_runner";
+import { toError } from "../internal/async_runner";
+import { pickCallOptions } from "../internal/call_options";
+import {
+  type CacheEntry,
+  createQueryCache,
+  type GetOrCreateOptions,
+  QueryCache,
+  type QueryCacheOptions,
+  type QueryFilter,
+} from "../internal/query_cache";
+import { dehydrate, hydrate } from "../internal/query_transfer";
+import { bindACP, bindLiveState, bindSse, bindSubscription, type RealtimeDisposer } from "../internal/realtime_binding";
+import type { LiveStateClient } from "../live/index";
+import type { SseClient, SseEventHandler } from "../sse";
+import type { PubSubWireFrame, WebSocketClient } from "../websocket";
 
 const VERTEBRA_KEY = Symbol("vertebra");
+const VERTEBRA_CACHE_KEY = Symbol("vertebra-cache");
 
 export interface SvelteQueryState<TOutput> {
   data: TOutput | null;
@@ -15,6 +32,7 @@ export interface SvelteQueryState<TOutput> {
 
 export interface SvelteQueryOptions extends ClientCallOptions {
   enabled?: boolean | (() => boolean) | Readable<boolean>;
+  staleTime?: number;
 }
 
 export interface SvelteQueryResult<TOutput> extends Readable<SvelteQueryState<TOutput>> {
@@ -51,21 +69,6 @@ function isReadable<T>(value: unknown): value is Readable<T> {
     "subscribe" in value &&
     typeof (value as Readable<T>).subscribe === "function"
   );
-}
-
-function pickCallOptions(options?: ClientCallOptions, signalOverride?: AbortSignal): ClientCallOptions | undefined {
-  const result: ClientCallOptions = {};
-  if (signalOverride !== undefined) {
-    result.signal = signalOverride;
-  } else if (options?.signal !== undefined) {
-    result.signal = options.signal;
-  }
-  if (options?.headers !== undefined) result.headers = options.headers;
-  if (options?.timeout !== undefined) result.timeout = options.timeout;
-  if (options?.retry !== undefined) result.retry = options.retry;
-  if (options?.retryUnauthorized !== undefined) result.retryUnauthorized = options.retryUnauthorized;
-  if (options?.requireBearer !== undefined) result.requireBearer = options.requireBearer;
-  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 function selectField<TState, TValue>(source: Readable<TState>, selector: (state: TState) => TValue): Readable<TValue> {
@@ -109,9 +112,27 @@ function selectField<TState, TValue>(source: Readable<TState>, selector: (state:
   };
 }
 
-export function setClient(configOrClient: ClientConfig | HttpClient): HttpClient {
-  const client = configOrClient instanceof HttpClient ? configOrClient : new HttpClient(configOrClient);
+function registerDestroy(fn: () => void): void {
+  try {
+    onDestroy(fn);
+  } catch {
+    // Outside component initialization, callers invoke destroy/dispose manually.
+  }
+}
+
+export function setClient(configOrClient: ClientConfig | HttpClient, cache?: QueryCache): HttpClient {
+  const isExternalClient = configOrClient instanceof HttpClient;
+  const client = isExternalClient ? configOrClient : new HttpClient(configOrClient);
+  const ownedCache = cache ? null : createQueryCache();
+  const activeCache = cache ?? ownedCache ?? createQueryCache();
   setContext(VERTEBRA_KEY, client);
+  setContext(VERTEBRA_CACHE_KEY, activeCache);
+  registerDestroy(() => {
+    ownedCache?.clear();
+    if (!isExternalClient) {
+      client.close();
+    }
+  });
   return client;
 }
 
@@ -123,8 +144,16 @@ export function getClient(): HttpClient {
   return client;
 }
 
+export function getQueryCache(): QueryCache {
+  const cache = getContext<QueryCache>(VERTEBRA_CACHE_KEY);
+  if (!cache) {
+    throw new Error("getQueryCache must be used after setClient");
+  }
+  return cache;
+}
+
 /**
- * Svelte store-based query.
+ * Svelte store-based query backed by the scoped QueryCache.
  */
 export function createQuery<TInput = unknown, TOutput = unknown>(
   method: string,
@@ -133,19 +162,21 @@ export function createQuery<TInput = unknown, TOutput = unknown>(
   options: SvelteQueryOptions = {},
 ): SvelteQueryResult<TOutput> {
   const client = getClient();
-  const state = writable<SvelteQueryState<TOutput>>({
-    data: null,
-    loading: false,
-    error: null,
-  });
+  const cache = getQueryCache();
+  const staleTime = options.staleTime ?? 0;
 
   let latestInput: TInput | undefined;
   let latestEnabled = true;
   let initialized = false;
   let destroyed = false;
   let activeController: AbortController | null = null;
-  let lastController: AbortController | null = null;
-  const unsubscribers: Array<() => void> = [];
+  let activeKey: string | null = null;
+  let lastObservedVersion = -1;
+  let unsubscribeKey: (() => void) | null = null;
+  let activeReadPromise: Promise<void> | null = null;
+  let readSeq = 0;
+  let hasStoreSubscribers = false;
+  const inputUnsubscribers: Array<() => void> = [];
 
   const isEnabled = (): boolean => {
     if (destroyed) return false;
@@ -159,89 +190,190 @@ export function createQuery<TInput = unknown, TOutput = unknown>(
     return typeof input === "function" ? (input as () => TInput)() : input;
   };
 
-  const refresh = createSequencedRunner<TOutput>(
-    async () => {
-      activeController?.abort();
-      const controller = new AbortController();
-      activeController = controller;
-      lastController = controller;
-      const { signal, cleanup } = combineSignals(controller.signal, options.signal);
-      const callOptions = pickCallOptions(options, signal);
-      try {
-        return await client.call<TInput, TOutput>(method, path, resolveInput(), callOptions);
-      } finally {
+  const buildKey = (currentInput: TInput | undefined): string =>
+    QueryCache.requestKey(method, path, currentInput, {
+      headers: options.headers,
+      requireBearer: options.requireBearer,
+    });
+
+  const detachKeyListener = (): void => {
+    unsubscribeKey?.();
+    unsubscribeKey = null;
+  };
+
+  const abortActive = (): void => {
+    activeController?.abort();
+    activeController = null;
+  };
+
+  const state = writable<SvelteQueryState<TOutput>>(
+    {
+      data: null,
+      loading: false,
+      error: null,
+    },
+    () => {
+      hasStoreSubscribers = true;
+      if (initialized && !destroyed && isEnabled()) {
+        const currentInput = resolveInput();
+        const key = buildKey(currentInput);
+        attachKeyListener(key);
+        const currentVersion = cache.versionOf(key);
+        if (currentVersion !== lastObservedVersion) {
+          lastObservedVersion = currentVersion;
+          void runRead(currentInput, key);
+        }
+      }
+      return () => {
+        hasStoreSubscribers = false;
+        if (!destroyed) {
+          detachKeyListener();
+        }
+      };
+    },
+  );
+
+  const attachKeyListener = (key: string): void => {
+    if (destroyed) return;
+    if (activeKey === key && unsubscribeKey !== null) return;
+    detachKeyListener();
+    activeKey = key;
+    lastObservedVersion = cache.versionOf(key);
+    unsubscribeKey = cache.onKeyChange(key, () => {
+      if (destroyed || !isEnabled() || activeKey !== key) return;
+      lastObservedVersion = cache.versionOf(key);
+      void runRead(resolveInput(), key);
+    });
+  };
+
+  const runRead = (currentInput: TInput | undefined, key: string): Promise<void> => {
+    if (!isEnabled()) return Promise.resolve();
+    const cached = cache.get(key, staleTime);
+    if (cached !== undefined) {
+      readSeq += 1;
+      abortActive();
+      lastObservedVersion = cache.versionOf(key);
+      state.set({ data: cached.data as TOutput, loading: false, error: null });
+      return Promise.resolve();
+    }
+
+    abortActive();
+    const seq = ++readSeq;
+    const controller = new AbortController();
+    activeController = controller;
+    const { signal: consumerSignal, cleanup } = combineSignals(controller.signal, options.signal);
+    state.update((prev) => ({ ...prev, loading: true, error: null }));
+
+    const readPromise = cache
+      .getOrCreate<TOutput>(
+        key,
+        staleTime,
+        (fetchSignal) =>
+          client.call<TInput, TOutput>(method, path, currentInput, pickCallOptions(options, fetchSignal)),
+        { signal: consumerSignal },
+      )
+      .then((result) => {
+        if (destroyed || seq !== readSeq || controller.signal.aborted) return;
+        lastObservedVersion = cache.versionOf(key);
+        state.set({ data: result, loading: false, error: null });
+      })
+      .catch((err: unknown) => {
+        if (destroyed || seq !== readSeq || controller.signal.aborted) return;
+        state.update((prev) => ({ ...prev, loading: false, error: toError(err) }));
+      })
+      .finally(() => {
         cleanup?.();
         if (activeController === controller) {
           activeController = null;
         }
-      }
-    },
-    {
-      onStart: () => {
-        if (destroyed) return;
-        state.update((prev) => ({ ...prev, loading: true, error: null }));
-      },
-      onSuccess: (result) => {
-        if (destroyed) return;
-        state.set({ data: result, loading: false, error: null });
-      },
-      onError: (err) => {
-        if (destroyed || lastController?.signal.aborted) return;
-        state.update((prev) => ({ ...prev, loading: false, error: err }));
-      },
-      onFinish: () => {
-        if (destroyed) {
-          state.update((prev) => (prev.loading ? { ...prev, loading: false } : prev));
-        } else if (lastController?.signal.aborted) {
+        if (activeReadPromise === readPromise) {
+          activeReadPromise = null;
+        }
+        if (seq === readSeq && (destroyed || controller.signal.aborted)) {
           state.update((prev) => (prev.loading ? { ...prev, loading: false } : prev));
         }
-      },
-    },
-    isEnabled,
-  );
+      });
+
+    activeReadPromise = readPromise;
+    return readPromise;
+  };
+
+  const syncFromCurrent = (): void => {
+    if (!isEnabled()) {
+      detachKeyListener();
+      abortActive();
+      state.update((prev) => (prev.loading ? { ...prev, loading: false } : prev));
+      return;
+    }
+    const currentInput = resolveInput();
+    const key = buildKey(currentInput);
+    if (hasStoreSubscribers || unsubscribeKey !== null) {
+      attachKeyListener(key);
+    } else {
+      activeKey = key;
+      attachKeyListener(key);
+    }
+    void runRead(currentInput, key);
+  };
+
+  const refresh = async (): Promise<void> => {
+    if (!isEnabled()) return;
+    const currentInput = resolveInput();
+    const key = buildKey(currentInput);
+    if (activeKey !== key || unsubscribeKey === null) {
+      attachKeyListener(key);
+    }
+    cache.invalidateKey(key);
+    if (activeReadPromise) {
+      await activeReadPromise;
+    } else {
+      await runRead(currentInput, key);
+    }
+  };
 
   if (isReadable<TInput>(input)) {
-    unsubscribers.push(
+    inputUnsubscribers.push(
       input.subscribe((value) => {
         latestInput = value;
-        if (initialized && isEnabled()) {
-          void refresh();
+        if (initialized) {
+          syncFromCurrent();
         }
       }),
     );
   }
 
   if (isReadable<boolean>(options.enabled)) {
-    unsubscribers.push(
+    inputUnsubscribers.push(
       options.enabled.subscribe((value) => {
         latestEnabled = value;
-        if (initialized && isEnabled()) {
-          void refresh();
+        if (initialized) {
+          syncFromCurrent();
         }
       }),
     );
   }
 
   initialized = true;
-  void refresh();
+  if (isEnabled()) {
+    const initialInput = resolveInput();
+    const initialKey = buildKey(initialInput);
+    attachKeyListener(initialKey);
+    void runRead(initialInput, initialKey);
+  }
 
   const destroy = (): void => {
     if (destroyed) return;
     destroyed = true;
-    for (const unsub of unsubscribers) {
+    for (const unsub of inputUnsubscribers) {
       unsub();
     }
-    unsubscribers.length = 0;
-    activeController?.abort();
-    activeController = null;
+    inputUnsubscribers.length = 0;
+    detachKeyListener();
+    abortActive();
     state.update((prev) => (prev.loading ? { ...prev, loading: false } : prev));
   };
 
-  try {
-    onDestroy(destroy);
-  } catch {
-    // Outside component initialization, callers invoke destroy() manually.
-  }
+  registerDestroy(destroy);
 
   return {
     subscribe: state.subscribe,
@@ -268,26 +400,34 @@ export function createMutation<TInput = unknown, TOutput = unknown>(
     error: null,
   });
   let mutationSeq = 0;
+  let destroyed = false;
   const callOptions = pickCallOptions(options);
+
+  registerDestroy(() => {
+    destroyed = true;
+  });
 
   const reset = (): void => {
     mutationSeq += 1;
+    if (destroyed) return;
     state.set({ data: null, loading: false, error: null });
   };
 
   const mutate = async (input?: TInput): Promise<TOutput> => {
     const seq = ++mutationSeq;
-    state.update((prev) => ({ ...prev, loading: true, error: null }));
+    if (!destroyed) {
+      state.update((prev) => ({ ...prev, loading: true, error: null }));
+    }
     try {
       const result = await client.call<TInput, TOutput>(method, path, input, callOptions);
-      if (seq === mutationSeq) {
+      if (!destroyed && seq === mutationSeq) {
         state.set({ data: result, loading: false, error: null });
       }
       options.onSuccess?.(result);
       return result;
     } catch (err: unknown) {
       const normalized = toError(err);
-      if (seq === mutationSeq) {
+      if (!destroyed && seq === mutationSeq) {
         state.update((prev) => ({ ...prev, loading: false, error: normalized }));
       }
       options.onError?.(normalized);
@@ -304,3 +444,49 @@ export function createMutation<TInput = unknown, TOutput = unknown>(
     reset,
   };
 }
+
+function registerRealtimeDestroy(dispose: RealtimeDisposer): RealtimeDisposer {
+  registerDestroy(dispose);
+  return dispose;
+}
+
+export function createSubscription<T = unknown>(
+  client: WebSocketClient,
+  topic: string,
+  handler: (data: T, frame: PubSubWireFrame<T>) => void,
+  signal?: AbortSignal,
+): RealtimeDisposer {
+  return registerRealtimeDestroy(bindSubscription<T>(client, topic, () => handler, signal));
+}
+
+export function createSse<T = unknown>(
+  client: SseClient,
+  event: string,
+  handler: SseEventHandler<T>,
+  signal?: AbortSignal,
+): RealtimeDisposer {
+  return registerRealtimeDestroy(bindSse<T>(client, event, () => handler, signal));
+}
+
+export function createLiveState<S extends Record<string, unknown>>(
+  client: LiveStateClient<S>,
+  handler: (state: Readonly<S>) => void,
+  signal?: AbortSignal,
+): RealtimeDisposer {
+  return registerRealtimeDestroy(bindLiveState<S>(client, () => handler, signal));
+}
+
+export function createACP(client: ACPClient, handler: ACPUpdateHandler, signal?: AbortSignal): RealtimeDisposer {
+  return registerRealtimeDestroy(bindACP(client, () => handler, signal));
+}
+
+export {
+  type CacheEntry,
+  createQueryCache,
+  dehydrate,
+  type GetOrCreateOptions,
+  hydrate,
+  QueryCache,
+  type QueryCacheOptions,
+  type QueryFilter,
+};

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { effectScope, isReactive, nextTick, reactive, ref, watch } from "vue";
 import { HttpClient } from "../src/client/client";
 import { routeUrl } from "../src/router";
-import { createDeferred, jsonResponse, routes } from "./helpers";
+import { createDeferred, createRealtimeMocks, createSyntheticAbortController, jsonResponse, routes } from "./helpers";
 
 const vueContext = vi.hoisted(() => new Map<symbol, unknown>());
 
@@ -138,6 +138,7 @@ describe("Vue adapter", () => {
     scope.stop();
 
     for (const falsyPayload of [0, "", false] as const) {
+      vueAdapter.useQueryCache().invalidate("/status");
       mockFetch.mockReset();
       mockFetch.mockResolvedValueOnce(jsonResponse(falsyPayload));
       const enabled = ref(true);
@@ -259,5 +260,178 @@ describe("Vue adapter", () => {
     externalScope.run(() => vueAdapter.provideClient(externalClient));
     externalScope.stop();
     expect(closeExternalSpy).not.toHaveBeenCalled();
+  });
+
+  it("scopes Vue queries per owner, deduplicates shared refresh/cancellation, and supports SSR hydration (t07)", async () => {
+    expect(() => vueAdapter.useQueryCache()).toThrow("useQueryCache must be used after provideClient");
+
+    const mockFetch = vi.mocked(fetch);
+    const cacheA = vueAdapter.createQueryCache();
+    const cacheB = vueAdapter.createQueryCache();
+
+    // Owner A with two local readers sharing one refresh
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ owner: "A", v: 1 }))
+      .mockResolvedValueOnce(jsonResponse({ owner: "B", v: 1 }))
+      .mockResolvedValueOnce(jsonResponse({ owner: "A", v: 2 }));
+
+    const scopeA = effectScope();
+    const qA = scopeA.run(() => {
+      vueAdapter.provideClient({ baseURL: "http://owner-a.test", retry: { maxAttempts: 0 } }, cacheA);
+      const r1 = vueAdapter.useQuery<undefined, { owner: string; v: number }>("GET", "/items");
+      const r2 = vueAdapter.useQuery<undefined, { owner: string; v: number }>("GET", "/items");
+      return { r1, r2 };
+    });
+    if (!qA) throw new Error("expected qA");
+    await vi.waitFor(() => expect(qA.r1.data.value).toEqual({ owner: "A", v: 1 }));
+    await vi.waitFor(() => expect(qA.r2.data.value).toEqual({ owner: "A", v: 1 }));
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    // Owner B with equal key gets isolated response
+    const scopeB = effectScope();
+    const qB = scopeB.run(() => {
+      vueAdapter.provideClient({ baseURL: "http://owner-b.test", retry: { maxAttempts: 0 } }, cacheB);
+      return vueAdapter.useQuery<undefined, { owner: string; v: number }>("GET", "/items");
+    });
+    if (!qB) throw new Error("expected qB");
+    await vi.waitFor(() => expect(qB.data.value).toEqual({ owner: "B", v: 1 }));
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    // Refresh on r1 shares ONE replacement fetch across r1 and r2
+    await qA.r1.refresh();
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(qA.r1.data.value).toEqual({ owner: "A", v: 2 });
+    await vi.waitFor(() => expect(qA.r2.data.value).toEqual({ owner: "A", v: 2 }));
+    expect(qB.data.value).toEqual({ owner: "B", v: 1 });
+
+    // Stopping scopeA does NOT clear borrowed cacheA
+    scopeA.stop();
+    expect(cacheA.get(vueAdapter.QueryCache.stableKey("GET", "/items", undefined), 0)?.data).toEqual({
+      owner: "A",
+      v: 2,
+    });
+    scopeB.stop();
+
+    // Two readers cancelling one then both
+    mockFetch.mockReset();
+    const pending = createDeferred<Response>();
+    const signals: AbortSignal[] = [];
+    mockFetch.mockImplementationOnce((_u, init) => {
+      if (init?.signal) signals.push(init.signal);
+      return pending.promise;
+    });
+
+    const cancelCache = vueAdapter.createQueryCache();
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const cancelScope = effectScope();
+    cancelScope.run(() => {
+      vueAdapter.provideClient({ baseURL: "http://api.test", retry: { maxAttempts: 0 } }, cancelCache);
+      vueAdapter.useQuery("GET", "/shared", undefined, { signal: c1.signal });
+      vueAdapter.useQuery("GET", "/shared", undefined, { signal: c2.signal });
+    });
+    expect(signals).toHaveLength(1);
+    c1.abort();
+    expect(signals[0]?.aborted).toBe(false);
+    c2.abort();
+    expect(signals[0]?.aborted).toBe(true);
+    cancelScope.stop();
+
+    // Hydrated fresh owner avoids first fetch; version 2 rejected
+    mockFetch.mockReset();
+    const payload = vueAdapter.dehydrate(cacheA, ["/items"]);
+    const hydratedCache = vueAdapter.createQueryCache();
+    expect(() => vueAdapter.hydrate(hydratedCache, '{"version":2,"entries":[]}', ["/items"])).toThrow(TypeError);
+    vueAdapter.hydrate(hydratedCache, payload, ["/items"]);
+
+    const hydratedScope = effectScope();
+    const hydratedQ = hydratedScope.run(() => {
+      vueAdapter.provideClient({ baseURL: "http://owner-a.test", retry: { maxAttempts: 0 } }, hydratedCache);
+      return vueAdapter.useQuery<undefined, { owner: string; v: number }>("GET", "/items");
+    });
+    expect(hydratedQ?.data.value).toEqual({ owner: "A", v: 2 });
+    expect(mockFetch).not.toHaveBeenCalled();
+    hydratedScope.stop();
+  });
+
+  it("binds Vue realtime composables with SSR no-op, abort, and onScopeDispose cleanup (t11)", () => {
+    const mocks = createRealtimeMocks();
+    const wsClient = mocks.wsClient as unknown as Parameters<typeof vueAdapter.useSubscription>[0];
+    const sseClient = mocks.sseClient as unknown as Parameters<typeof vueAdapter.useSse>[0];
+    const liveClient = mocks.liveClient as unknown as Parameters<typeof vueAdapter.useLiveState<{ count: number }>>[0];
+    const acpClient = mocks.acpClient as unknown as Parameters<typeof vueAdapter.useACP>[0];
+
+    // SSR skips attaching
+    const ssrStop = vueAdapter.useSubscription(wsClient, "chat", vi.fn());
+    expect(mocks.wsClient.listenerCount()).toBe(0);
+    ssrStop();
+
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("document", {});
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    vueAdapter.useSse(sseClient, "tick", vi.fn(), preAborted.signal);
+    expect(mocks.sseClient.listenerCount()).toBe(0);
+
+    const wsEvents: Array<[unknown, unknown]> = [];
+    const sseEvents: Array<[unknown, unknown]> = [];
+    const liveEvents: Array<Readonly<{ count: number }>> = [];
+    const acpEvents: Array<[unknown, string]> = [];
+    const synthAbort = createSyntheticAbortController();
+
+    const scope = effectScope();
+    const stops = scope.run(() => ({
+      stopWs: vueAdapter.useSubscription(wsClient, "room:1", (d, f) => wsEvents.push([d, f])),
+      stopSse: vueAdapter.useSse(sseClient, "message", (d, m) => sseEvents.push([d, m]), synthAbort.signal),
+      stopLive: vueAdapter.useLiveState(liveClient, (s) => liveEvents.push(s)),
+      stopAcp: vueAdapter.useACP(acpClient, (u, id) => {
+        acpEvents.push([u, id]);
+      }),
+    }));
+    if (!stops) throw new Error("expected stops");
+
+    expect(mocks.wsClient.subscribeOptions[0]).toEqual({ autoConnect: false, autoClose: false });
+    expect(liveEvents).toEqual([{ count: 1 }]);
+
+    const frame = { type: "event", topic: "room:1", data: "vue-msg" };
+    mocks.wsClient.emit("room:1", "vue-msg", frame);
+    mocks.sseClient.emit("message", "a", "dup-id");
+    mocks.sseClient.emit("message", "b", "dup-id");
+    mocks.liveClient.emit({ count: 9 });
+    mocks.acpClient.emit({ sessionUpdate: "tool_call" }, "sess-vue");
+
+    expect(wsEvents).toEqual([["vue-msg", frame]]);
+    expect(sseEvents).toEqual([
+      ["a", { id: "dup-id", event: "message" }],
+      ["b", { id: "dup-id", event: "message" }],
+    ]);
+    expect(liveEvents).toEqual([{ count: 1 }, { count: 9 }]);
+    expect(acpEvents).toEqual([[{ sessionUpdate: "tool_call" }, "sess-vue"]]);
+
+    stops.stopWs();
+    stops.stopWs();
+    mocks.wsClient.emit("room:1", "late", frame);
+    expect(wsEvents).toHaveLength(1);
+
+    synthAbort.abort();
+    expect(synthAbort.activeListeners()).toBe(0);
+    mocks.sseClient.emit("message", "late", "dup-id");
+    expect(sseEvents).toHaveLength(2);
+
+    scope.stop();
+    scope.stop();
+    mocks.liveClient.emit({ count: 10 });
+    mocks.acpClient.emit({ sessionUpdate: "late" }, "sess-vue");
+    expect(liveEvents).toHaveLength(2);
+    expect(acpEvents).toHaveLength(1);
+    expect(mocks.wsClient.listenerCount()).toBe(0);
+    expect(mocks.sseClient.listenerCount()).toBe(0);
+    expect(mocks.liveClient.listenerCount()).toBe(0);
+    expect(mocks.acpClient.listenerCount()).toBe(0);
+    expect(mocks.wsClient.closeCount).toBe(0);
+    expect(mocks.sseClient.closeCount).toBe(0);
+    expect(mocks.liveClient.closeCount).toBe(0);
+    expect(mocks.acpClient.closeCount).toBe(0);
   });
 });

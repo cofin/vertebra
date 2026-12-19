@@ -2,7 +2,7 @@ import { derived, get, writable } from "svelte/store";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HttpClient } from "../src/client/client";
 import { routeUrl } from "../src/router";
-import { createDeferred, jsonResponse, routes } from "./helpers";
+import { createDeferred, createRealtimeMocks, createSyntheticAbortController, jsonResponse, routes } from "./helpers";
 
 const svelteRuntime = vi.hoisted(() => ({
   context: new Map<symbol, unknown>(),
@@ -332,5 +332,165 @@ describe("Svelte adapter", () => {
     expect(secondErr[0]).toBeInstanceOf(Error);
     expect(get(query.loading)).toBe(false);
     unsubErr2();
+  });
+
+  it("scopes Svelte queries, closes owned HttpClient, guards createMutation on destroy, preserves get() reads, and hydrates (t08)", async () => {
+    expect(() => svelteAdapter.getQueryCache()).toThrow("getQueryCache must be used after setClient");
+
+    const mockFetch = vi.mocked(fetch);
+
+    // Owned HttpClient closes on teardown, borrowed cache survives
+    const borrowedCache = svelteAdapter.createQueryCache();
+    borrowedCache.set(svelteAdapter.QueryCache.stableKey("GET", "/kept", undefined), { kept: true });
+    const ownedClient = svelteAdapter.setClient(
+      { baseURL: "http://owner-a.test", retry: { maxAttempts: 0 } },
+      borrowedCache,
+    );
+    const closeOwnedSpy = vi.spyOn(ownedClient, "close");
+
+    // createQuery + get() during in-flight fetch must NOT abort the fetch
+    const inFlight = createDeferred<Response>();
+    let inFlightSignal: AbortSignal | undefined;
+    mockFetch.mockImplementationOnce((_u, init) => {
+      inFlightSignal = init?.signal ?? undefined;
+      return inFlight.promise;
+    });
+    const qInFlight = svelteAdapter.createQuery<undefined, { ok: boolean }>("GET", "/inflight");
+    expect(get(qInFlight.loading)).toBe(true);
+    expect(get(qInFlight.data)).toBeNull();
+    expect(inFlightSignal?.aborted).toBe(false);
+    inFlight.resolve(jsonResponse({ ok: true }));
+    await vi.waitFor(() => expect(get(qInFlight.data)).toEqual({ ok: true }));
+
+    // Two local readers share one refresh
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ owner: "A", v: 1 }))
+      .mockResolvedValueOnce(jsonResponse({ owner: "A", v: 2 }));
+    const reader1 = svelteAdapter.createQuery<undefined, { owner: string; v: number }>("GET", "/items");
+    const reader2 = svelteAdapter.createQuery<undefined, { owner: string; v: number }>("GET", "/items");
+    const unsub1 = reader1.subscribe(() => undefined);
+    const unsub2 = reader2.subscribe(() => undefined);
+    await vi.waitFor(() => expect(get(reader1.data)).toEqual({ owner: "A", v: 1 }));
+    await vi.waitFor(() => expect(get(reader2.data)).toEqual({ owner: "A", v: 1 }));
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    await reader1.refresh();
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(get(reader1.data)).toEqual({ owner: "A", v: 2 });
+    await vi.waitFor(() => expect(get(reader2.data)).toEqual({ owner: "A", v: 2 }));
+    unsub1();
+    unsub2();
+
+    // createMutation destroyed guard skips state updates after destroy
+    const mutDeferred = createDeferred<Response>();
+    mockFetch.mockReturnValueOnce(mutDeferred.promise);
+    const mutation = svelteAdapter.createMutation<{ name: string }, { id: number }>("POST", "/items");
+    const mutPromise = mutation.mutate({ name: "late" });
+
+    // Trigger component destroy
+    for (const cb of [...svelteRuntime.destroyCallbacks]) cb();
+    expect(closeOwnedSpy).toHaveBeenCalledTimes(1);
+    expect(borrowedCache.get(svelteAdapter.QueryCache.stableKey("GET", "/kept", undefined), 0)?.data).toEqual({
+      kept: true,
+    });
+
+    mutDeferred.resolve(jsonResponse({ id: 99 }));
+    expect(await mutPromise).toEqual({ id: 99 });
+    expect(get(mutation.data)).toBeNull();
+
+    // Hydrated fresh owner avoids first fetch; version 2 rejected
+    svelteRuntime.reset();
+    mockFetch.mockReset();
+    const payload = svelteAdapter.dehydrate(borrowedCache, ["/items"]);
+    const hydratedCache = svelteAdapter.createQueryCache();
+    expect(() => svelteAdapter.hydrate(hydratedCache, '{"version":2,"entries":[]}', ["/items"])).toThrow(TypeError);
+    svelteAdapter.hydrate(hydratedCache, payload, ["/items"]);
+
+    svelteAdapter.setClient(
+      new HttpClient({ baseURL: "http://owner-b.test", retry: { maxAttempts: 0 } }),
+      hydratedCache,
+    );
+    const hydratedQ = svelteAdapter.createQuery<undefined, { owner: string; v: number }>("GET", "/items");
+    expect(get(hydratedQ.data)).toEqual({ owner: "A", v: 2 });
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("binds Svelte realtime helpers with SSR no-op, abort, and onDestroy cleanup (t12)", () => {
+    const mocks = createRealtimeMocks();
+    const wsClient = mocks.wsClient as unknown as Parameters<typeof svelteAdapter.createSubscription>[0];
+    const sseClient = mocks.sseClient as unknown as Parameters<typeof svelteAdapter.createSse>[0];
+    const liveClient = mocks.liveClient as unknown as Parameters<
+      typeof svelteAdapter.createLiveState<{ count: number }>
+    >[0];
+    const acpClient = mocks.acpClient as unknown as Parameters<typeof svelteAdapter.createACP>[0];
+
+    // SSR skips attaching
+    const ssrStop = svelteAdapter.createSubscription(wsClient, "chat", vi.fn());
+    expect(mocks.wsClient.listenerCount()).toBe(0);
+    ssrStop();
+
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("document", {});
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    svelteAdapter.createSse(sseClient, "tick", vi.fn(), preAborted.signal);
+    expect(mocks.sseClient.listenerCount()).toBe(0);
+
+    const wsEvents: Array<[unknown, unknown]> = [];
+    const sseEvents: Array<[unknown, unknown]> = [];
+    const liveEvents: Array<Readonly<{ count: number }>> = [];
+    const acpEvents: Array<[unknown, string]> = [];
+    const synthAbort = createSyntheticAbortController();
+
+    const stopWs = svelteAdapter.createSubscription(wsClient, "room:1", (d, f) => wsEvents.push([d, f]));
+    svelteAdapter.createSse(sseClient, "message", (d, m) => sseEvents.push([d, m]), synthAbort.signal);
+    svelteAdapter.createLiveState(liveClient, (s) => liveEvents.push(s));
+    svelteAdapter.createACP(acpClient, (u, id) => {
+      acpEvents.push([u, id]);
+    });
+
+    expect(mocks.wsClient.subscribeOptions[0]).toEqual({ autoConnect: false, autoClose: false });
+    expect(liveEvents).toEqual([{ count: 1 }]);
+
+    const frame = { type: "event", topic: "room:1", data: "svelte-msg" };
+    mocks.wsClient.emit("room:1", "svelte-msg", frame);
+    mocks.sseClient.emit("message", "s1", "same-id");
+    mocks.sseClient.emit("message", "s2", "same-id");
+    mocks.liveClient.emit({ count: 5 });
+    mocks.acpClient.emit({ sessionUpdate: "agent_thought_chunk" }, "sess-svelte");
+
+    expect(wsEvents).toEqual([["svelte-msg", frame]]);
+    expect(sseEvents).toEqual([
+      ["s1", { id: "same-id", event: "message" }],
+      ["s2", { id: "same-id", event: "message" }],
+    ]);
+    expect(liveEvents).toEqual([{ count: 1 }, { count: 5 }]);
+    expect(acpEvents).toEqual([[{ sessionUpdate: "agent_thought_chunk" }, "sess-svelte"]]);
+
+    stopWs();
+    stopWs();
+    mocks.wsClient.emit("room:1", "late", frame);
+    expect(wsEvents).toHaveLength(1);
+
+    synthAbort.abort();
+    expect(synthAbort.activeListeners()).toBe(0);
+    mocks.sseClient.emit("message", "late", "same-id");
+    expect(sseEvents).toHaveLength(2);
+
+    for (const cb of [...svelteRuntime.destroyCallbacks]) cb();
+    for (const cb of [...svelteRuntime.destroyCallbacks]) cb();
+    mocks.liveClient.emit({ count: 6 });
+    mocks.acpClient.emit({ sessionUpdate: "late" }, "sess-svelte");
+    expect(liveEvents).toHaveLength(2);
+    expect(acpEvents).toHaveLength(1);
+    expect(mocks.wsClient.listenerCount()).toBe(0);
+    expect(mocks.sseClient.listenerCount()).toBe(0);
+    expect(mocks.liveClient.listenerCount()).toBe(0);
+    expect(mocks.acpClient.listenerCount()).toBe(0);
+    expect(mocks.wsClient.closeCount).toBe(0);
+    expect(mocks.sseClient.closeCount).toBe(0);
+    expect(mocks.liveClient.closeCount).toBe(0);
+    expect(mocks.acpClient.closeCount).toBe(0);
   });
 });
