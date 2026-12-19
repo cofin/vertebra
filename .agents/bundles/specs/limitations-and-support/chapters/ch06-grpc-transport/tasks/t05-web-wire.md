@@ -6,7 +6,7 @@ title: "Separate Web envelopes from codecs"
 description: "Separate Web envelopes from codecs."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t01"]
@@ -17,10 +17,10 @@ tests:
 estimated_loc: 205
 plan_revision: 2
 plan_commit: "c6dca30"
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "616c5600"
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/extensions/grpc/registry.py::GrpcServiceRegistry"
@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/grpc/framing.py src/py/te
 
 ## Acceptance Criteria
 
-- [ ] Split concatenated padded groups at every position against independent byte fixtures.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Split concatenated padded groups at every position against independent byte fixtures.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

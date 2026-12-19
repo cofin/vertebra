@@ -6,7 +6,7 @@ title: "Cancel producers before the first yield"
 description: "Cancel producers before the first yield."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t07"]
@@ -18,10 +18,10 @@ tests:
 estimated_loc: 195
 plan_revision: 2
 plan_commit: "c6dca30"
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "616c5600"
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/framework/routing/grpc.py::grpc_stream_route"
@@ -62,5 +62,5 @@ uv run --no-sync ruff check src/py/vertebra/framework/routing/grpc.py src/py/ver
 
 ## Acceptance Criteria
 
-- [ ] Block before first yield with events and disconnect without producing an item.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Block before first yield with events and disconnect without producing an item.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

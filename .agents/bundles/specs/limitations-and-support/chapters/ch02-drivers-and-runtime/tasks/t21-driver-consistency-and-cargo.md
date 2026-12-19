@@ -5,7 +5,7 @@ chapter_id: ch02-drivers-and-runtime
 title: "Fix MongoDB/Databricks data consistency and trim unused Cargo deps"
 description: "Reject lossy MongoDB Int64->f64 and malformed Databricks decimals, preserve all MongoDB bulk errors, and remove 17 unused Cargo dependencies."
 status: stable
-state: pending
+state: completed
 priority: 1
 depends_on: []
 worksheet_format: compact
@@ -13,7 +13,7 @@ verification_strategy: regression_tdd
 plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
-commit: null
+commit: 2e5df178
 claimed_by: null
 claimed_at: null
 estimated_loc: 220
@@ -71,4 +71,4 @@ cargo check --manifest-path src/rs/Cargo.toml --workspace
 
 ## Acceptance Criteria
 
-- [ ] MongoDB rejects lossy `Int64 -> Float64` and preserves all bulk write errors; Databricks rejects malformed decimals; all 17 unused Cargo deps removed with green `cargo check --workspace`.
+- [x] MongoDB rejects lossy `Int64 -> Float64` and preserves all bulk write errors; Databricks rejects malformed decimals; all 17 unused Cargo deps removed with green `cargo check --workspace`.

@@ -6,7 +6,7 @@ title: "Share named DuckDB memory within the process"
 description: "Share named DuckDB memory within the process."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -21,7 +21,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 60b9a1b1
 sources:
   - id: duckdb-memory
     resource: "repo:src/rs/vertebra-duckdb/src/inner.rs::DuckDBInner"
@@ -59,5 +59,5 @@ uv run --no-sync ruff check src/py/tests/unit/db/adapters/duckdb/test_driver.py
 
 ## Acceptance Criteria
 
-- [ ] Open the same name twice in a temporary working directory and read committed rows across sessions without creating files.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Open the same name twice in a temporary working directory and read committed rows across sessions without creating files.
+- [x] Run the listed checks and identify any skipped live cases.

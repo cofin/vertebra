@@ -6,7 +6,7 @@ title: "Resolve MySQL trust after host selection"
 description: "Resolve MySQL trust after host selection."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: bcca37b7
 sources:
   - id: mysql-trust
     resource: "repo:src/py/vertebra/db/adapters/mysql/config.py::MySQLConfig"
@@ -55,5 +55,5 @@ uv run --no-sync ruff check src/py/vertebra/db/adapters/mysql/config.py src/py/v
 
 ## Acceptance Criteria
 
-- [ ] Replace remote with loopback and back and assert final kwargs rather than stored defaults.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Replace remote with loopback and back and assert final kwargs rather than stored defaults.
+- [x] Run the listed checks and identify any skipped live cases.

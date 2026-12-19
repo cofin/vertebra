@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use arrow_schema::DataType;
 use duckdb::types::{TimeUnit as DuckTimeUnit, Value as DuckValue};
 use pyo3::exceptions::PyOverflowError;
 use pyo3::prelude::*;
@@ -14,7 +15,7 @@ use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
 use vertebra_db::py_cursor::encode_json_param;
 
 use crate::errors::DuckDBClientError;
-use crate::inner::{ArrowResultPayload, BoundParams, BulkLoadSource, ShmArrowPayload};
+use crate::inner::{ArrowResultPayload, BoundParams, BulkLoadSource, ColumnHint, ShmArrowPayload};
 
 fn py_to_duck_value(obj: &Bound<'_, PyAny>) -> Result<DuckValue, DuckDBClientError> {
     if obj.is_none() {
@@ -350,6 +351,90 @@ pub(crate) fn extract_bulk_load_source(
         columns: inferred_cols,
         rows: rows_out,
     })
+}
+
+pub(crate) fn duck_value_to_py_with_hint(
+    py: Python<'_>,
+    val: &DuckValue,
+    hint: &ColumnHint,
+) -> PyResult<Py<PyAny>> {
+    match hint {
+        ColumnHint::TimestampTz => duck_value_to_py(py, val, true),
+        ColumnHint::Nested(data_type) => {
+            duck_value_to_py_with_type(py, val, Some(data_type.as_ref()))
+        }
+        ColumnHint::Plain | ColumnHint::Json | ColumnHint::Uuid => duck_value_to_py(py, val, false),
+    }
+}
+
+fn duck_value_to_py_with_type(
+    py: Python<'_>,
+    val: &DuckValue,
+    data_type: Option<&DataType>,
+) -> PyResult<Py<PyAny>> {
+    match val {
+        DuckValue::Timestamp(_, _) => {
+            let tz_aware = matches!(
+                data_type,
+                Some(DataType::Timestamp(_, Some(tz))) if !tz.is_empty()
+            );
+            duck_value_to_py(py, val, tz_aware)
+        }
+        DuckValue::List(items) | DuckValue::Array(items) => {
+            let item_type = match data_type {
+                Some(
+                    DataType::List(field)
+                    | DataType::LargeList(field)
+                    | DataType::FixedSizeList(field, _)
+                    | DataType::ListView(field)
+                    | DataType::LargeListView(field),
+                ) => Some(field.data_type()),
+                _ => None,
+            };
+            let py_list = PyList::empty(py);
+            for item in items {
+                py_list.append(duck_value_to_py_with_type(py, item, item_type)?)?;
+            }
+            Ok(py_list.into_any().unbind())
+        }
+        DuckValue::Struct(fields) => {
+            let struct_fields = match data_type {
+                Some(DataType::Struct(arrow_fields)) => Some(arrow_fields),
+                _ => None,
+            };
+            let py_dict = PyDict::new(py);
+            for (k, v) in fields.iter() {
+                let child_type = struct_fields.and_then(|sf| {
+                    sf.iter()
+                        .find(|field| field.name() == k)
+                        .map(|field| field.data_type())
+                });
+                py_dict.set_item(k, duck_value_to_py_with_type(py, v, child_type)?)?;
+            }
+            Ok(py_dict.into_any().unbind())
+        }
+        DuckValue::Map(entries) => {
+            let (key_type, val_type) = match data_type {
+                Some(DataType::Map(entry_field, _)) => match entry_field.data_type() {
+                    DataType::Struct(kv_fields) => (
+                        kv_fields.first().map(|field| field.data_type()),
+                        kv_fields.get(1).map(|field| field.data_type()),
+                    ),
+                    _ => (None, None),
+                },
+                _ => (None, None),
+            };
+            let py_dict = PyDict::new(py);
+            for (k, v) in entries.iter() {
+                let py_k = duck_value_to_py_with_type(py, k, key_type)?;
+                let py_v = duck_value_to_py_with_type(py, v, val_type)?;
+                py_dict.set_item(py_k, py_v)?;
+            }
+            Ok(py_dict.into_any().unbind())
+        }
+        DuckValue::Union(inner) => duck_value_to_py_with_type(py, inner, None),
+        _ => duck_value_to_py(py, val, false),
+    }
 }
 
 pub(crate) fn duck_value_to_py(
@@ -726,6 +811,114 @@ empty_proxy = types.MappingProxyType({})
                 }
                 other => panic!("expected InvalidInput for integer 5, got {other:?}"),
             }
+        });
+    }
+
+    #[test]
+    fn test_duck_value_to_py_with_hint_nested_timestamps() {
+        use std::sync::Arc;
+
+        use arrow_schema::{Field, Fields, TimeUnit as ArrowTimeUnit};
+        use duckdb::types::OrderedMap;
+
+        Python::attach(|py| {
+            let utc_ts_field = Arc::new(Field::new(
+                "item",
+                DataType::Timestamp(ArrowTimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ));
+            let naive_ts_field = Arc::new(Field::new(
+                "item",
+                DataType::Timestamp(ArrowTimeUnit::Microsecond, None),
+                true,
+            ));
+
+            let pre_epoch = DuckValue::Timestamp(DuckTimeUnit::Microsecond, -1_500_000);
+            let post_epoch = DuckValue::Timestamp(DuckTimeUnit::Microsecond, 1_000_000);
+
+            for list_dt in [
+                DataType::List(Arc::clone(&utc_ts_field)),
+                DataType::LargeList(Arc::clone(&utc_ts_field)),
+                DataType::FixedSizeList(Arc::clone(&utc_ts_field), 3),
+                DataType::ListView(Arc::clone(&utc_ts_field)),
+                DataType::LargeListView(Arc::clone(&utc_ts_field)),
+            ] {
+                let val =
+                    DuckValue::List(vec![pre_epoch.clone(), DuckValue::Null, post_epoch.clone()]);
+                let py_obj =
+                    duck_value_to_py_with_hint(py, &val, &ColumnHint::Nested(Arc::new(list_dt)))
+                        .expect("nested list decode");
+                let py_list = py_obj.bind(py).cast::<PyList>().unwrap();
+                assert_eq!(py_list.len(), 3);
+                let first = py_list.get_item(0).unwrap();
+                assert!(!first.getattr("tzinfo").unwrap().is_none());
+                assert_eq!(
+                    first.getattr("year").unwrap().extract::<i32>().unwrap(),
+                    1969
+                );
+                assert_eq!(
+                    first
+                        .getattr("microsecond")
+                        .unwrap()
+                        .extract::<i32>()
+                        .unwrap(),
+                    500_000
+                );
+                assert!(py_list.get_item(1).unwrap().is_none());
+                let third = py_list.get_item(2).unwrap();
+                assert!(!third.getattr("tzinfo").unwrap().is_none());
+            }
+
+            let struct_dt = DataType::Struct(Fields::from(vec![
+                Field::new(
+                    "aware",
+                    DataType::Timestamp(ArrowTimeUnit::Microsecond, Some("UTC".into())),
+                    true,
+                ),
+                Field::new(
+                    "naive",
+                    DataType::Timestamp(ArrowTimeUnit::Microsecond, None),
+                    true,
+                ),
+            ]));
+            let struct_val = DuckValue::Struct(OrderedMap::from(vec![
+                ("aware".to_string(), post_epoch.clone()),
+                ("naive".to_string(), post_epoch.clone()),
+            ]));
+            let py_struct = duck_value_to_py_with_hint(
+                py,
+                &struct_val,
+                &ColumnHint::Nested(Arc::new(struct_dt)),
+            )
+            .expect("nested struct decode");
+            let py_dict = py_struct.bind(py).cast::<PyDict>().unwrap();
+            let aware_dt = py_dict.get_item("aware").unwrap().unwrap();
+            let naive_dt = py_dict.get_item("naive").unwrap().unwrap();
+            assert!(!aware_dt.getattr("tzinfo").unwrap().is_none());
+            assert!(naive_dt.getattr("tzinfo").unwrap().is_none());
+
+            let map_entry = Arc::new(Field::new(
+                "entries",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("value", DataType::List(Arc::clone(&naive_ts_field)), true),
+                ])),
+                false,
+            ));
+            let map_val = DuckValue::Map(OrderedMap::from(vec![(
+                DuckValue::Text("k".to_string()),
+                DuckValue::List(vec![post_epoch]),
+            )]));
+            let py_map = duck_value_to_py_with_hint(
+                py,
+                &map_val,
+                &ColumnHint::Nested(Arc::new(DataType::Map(map_entry, false))),
+            )
+            .expect("nested map decode");
+            let map_dict = py_map.bind(py).cast::<PyDict>().unwrap();
+            let items = map_dict.get_item("k").unwrap().unwrap();
+            let first_naive = items.cast::<PyList>().unwrap().get_item(0).unwrap();
+            assert!(first_naive.getattr("tzinfo").unwrap().is_none());
         });
     }
 }

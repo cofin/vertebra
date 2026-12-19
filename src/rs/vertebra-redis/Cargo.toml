@@ -29,6 +29,7 @@ pyo3-build-config = { workspace = true }
 [dev-dependencies]
 pyo3 = { workspace = true, features = ["auto-initialize"] }
 tokio = { workspace = true, features = ["test-util"] }
+vertebra-resp = { path = "../vertebra-resp", features = ["pyo3", "test-support"] }
 
 [lints]
 workspace = true

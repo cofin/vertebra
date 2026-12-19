@@ -6,7 +6,7 @@ title: "Pass replica reads and redirect negotiation to RESP"
 description: "Pass replica reads and redirect negotiation to RESP."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 60b9a1b1
 sources:
   - id: redis-native
     resource: "repo:src/rs/vertebra-resp/src/config.rs::RedisBuildOptions"
@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/_redis.pyi
 
 ## Acceptance Criteria
 
-- [ ] Assert all four flag combinations reach RespConfig independently.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Assert all four flag combinations reach RespConfig independently.
+- [x] Run the listed checks and identify any skipped live cases.

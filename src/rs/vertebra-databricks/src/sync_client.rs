@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyTuple};
+use pyo3::types::{PyList, PyString, PyTuple};
 use vertebra_db::LeaseGuard;
 use vertebra_db::py_async::{construct_py_arrow_cursor, run_sync_with_completion_queue};
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
 
-use crate::client::{DatabricksClient, DatabricksClientConfig};
+use crate::client::{DatabricksClient, DatabricksClientConfig, WorkspaceTls};
 use crate::codec::{
     DatabricksQueryOptions, DatabricksQueryResult, ProtocolMode, ResultDisposition,
     parse_parameters_json,
@@ -35,6 +35,35 @@ pub(crate) struct ClientArgs<'py> {
     pub(crate) disposition: String,
     pub(crate) ca_pem: Option<&'py Bound<'py, PyAny>>,
     pub(crate) user_agent: Option<String>,
+    pub(crate) client_cert_pem: Option<&'py Bound<'py, PyAny>>,
+    pub(crate) client_key_pem: Option<&'py Bound<'py, PyAny>>,
+    pub(crate) tls_profile: String,
+}
+
+/// Extract an optional PEM value accepted as `bytes`, `str` (UTF-8), `bytearray`, or contiguous buffer.
+pub(crate) fn extract_optional_pem_bytes(
+    obj: Option<&Bound<'_, PyAny>>,
+    field_name: &str,
+) -> PyResult<Option<Vec<u8>>> {
+    let Some(val) = obj else {
+        return Ok(None);
+    };
+    if val.is_none() {
+        return Ok(None);
+    }
+    if let Ok(text) = val.cast::<PyString>() {
+        return Ok(Some(text.to_str()?.as_bytes().to_vec()));
+    }
+    if let Some(bytes) = copy_bytes_like(val) {
+        return Ok(Some(bytes));
+    }
+    if let Some(bytes) = copy_contiguous_buffer(val)? {
+        return Ok(Some(bytes));
+    }
+    Err(PyTypeError::new_err(format!(
+        "{field_name} must be bytes, str, or None, not '{}'",
+        val.get_type().name()?
+    )))
 }
 
 /// Extract an optional bytes-like object (`bytes`, `bytearray`, or C-contiguous buffer).
@@ -96,6 +125,9 @@ pub(crate) fn build_client(
     let disposition =
         ResultDisposition::parse(&args.disposition).map_err(|e| databricks_error_to_py(py, e))?;
     let ca_pem = extract_optional_bytes(args.ca_pem)?;
+    let client_cert_pem = extract_optional_pem_bytes(args.client_cert_pem, "client_cert_pem")?;
+    let client_key_pem = extract_optional_pem_bytes(args.client_key_pem, "client_key_pem")?;
+    let tls_profile = args.tls_profile;
     let default_cfg = DatabricksClientConfig::default();
     let user_agent = args
         .user_agent
@@ -117,7 +149,14 @@ pub(crate) fn build_client(
     };
 
     let client = py
-        .detach(|| DatabricksClient::new(cfg, token_source))
+        .detach(move || {
+            let tls = WorkspaceTls::from_options(
+                client_cert_pem.as_deref(),
+                client_key_pem.as_deref(),
+                &tls_profile,
+            )?;
+            DatabricksClient::new_with_tls(cfg, token_source, tls)
+        })
         .map_err(|e| databricks_error_to_py(py, e))?;
     Ok(Arc::new(client))
 }
@@ -262,7 +301,10 @@ impl SyncDatabricksClient {
         query_timeout_ms=None,
         disposition="external_links",
         ca_pem=None,
-        user_agent=None
+        user_agent=None,
+        client_cert_pem=None,
+        client_key_pem=None,
+        tls_profile="compatible"
     ))]
     #[allow(
         clippy::too_many_arguments,
@@ -283,6 +325,9 @@ impl SyncDatabricksClient {
         disposition: &str,
         ca_pem: Option<&Bound<'_, PyAny>>,
         user_agent: Option<String>,
+        client_cert_pem: Option<&Bound<'_, PyAny>>,
+        client_key_pem: Option<&Bound<'_, PyAny>>,
+        tls_profile: &str,
     ) -> PyResult<Self> {
         let inner = build_client(
             py,
@@ -300,6 +345,9 @@ impl SyncDatabricksClient {
                 disposition: disposition.to_string(),
                 ca_pem,
                 user_agent,
+                client_cert_pem,
+                client_key_pem,
+                tls_profile: tls_profile.to_string(),
             },
         )?;
         Ok(Self { inner })
@@ -694,6 +742,9 @@ mod tests {
             disposition: "external_links".to_string(),
             ca_pem: None,
             user_agent: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+            tls_profile: "compatible".to_string(),
         }
     }
 
@@ -798,6 +849,72 @@ mod tests {
                 .unwrap();
             assert_eq!(count_none, 0);
             assert!(extra_none.is_none());
+        });
+    }
+
+    #[test]
+    fn build_client_validates_workspace_tls_options_with_interface_error() {
+        use pyo3::types::{PyBytes, PyString};
+
+        Python::initialize();
+        Python::attach(|py| {
+            let types = resolve_db_exceptions(py).expect("db exceptions");
+
+            let mut default_ok = base_args();
+            default_ok.token = Some("static-tok".to_string());
+            assert!(build_client(py, default_ok).is_ok());
+
+            let mut bad_profile = base_args();
+            bad_profile.token = Some("static-tok".to_string());
+            bad_profile.tls_profile = "unknown".to_string();
+            let err = build_client(py, bad_profile)
+                .err()
+                .expect("unknown profile");
+            assert!(err.is_instance(py, types.interface.bind(py)));
+
+            let cert_str = PyString::new(
+                py,
+                "-----BEGIN CERTIFICATE-----\nSECRET_CERT_BODY\n-----END CERTIFICATE-----",
+            )
+            .into_any();
+            let mut unpaired = base_args();
+            unpaired.token = Some("static-tok".to_string());
+            unpaired.client_cert_pem = Some(&cert_str);
+            let unpaired_err = build_client(py, unpaired).err().expect("unpaired cert");
+            assert!(unpaired_err.is_instance(py, types.interface.bind(py)));
+            assert!(
+                !unpaired_err
+                    .value(py)
+                    .to_string()
+                    .contains("SECRET_CERT_BODY")
+            );
+
+            let bad_key = PyBytes::new(py, b"not-a-key-secret-value").into_any();
+            let mut malformed = base_args();
+            malformed.token = Some("static-tok".to_string());
+            malformed.client_cert_pem = Some(&cert_str);
+            malformed.client_key_pem = Some(&bad_key);
+            let malformed_err = build_client(py, malformed).err().expect("malformed pair");
+            assert!(malformed_err.is_instance(py, types.interface.bind(py)));
+            let msg = malformed_err.value(py).to_string();
+            assert!(!msg.contains("SECRET_CERT_BODY"));
+            assert!(!msg.contains("not-a-key-secret-value"));
+
+            let mut http_strict = base_args();
+            http_strict.host = "http://127.0.0.1:9".to_string();
+            http_strict.token = Some("static-tok".to_string());
+            http_strict.tls_profile = "strict".to_string();
+            let http_err = build_client(py, http_strict).err().expect("strict on http");
+            assert!(http_err.is_instance(py, types.interface.bind(py)));
+
+            let bad_type = 123_i64.into_pyobject(py).unwrap().into_any();
+            let mut wrong_ty = base_args();
+            wrong_ty.token = Some("static-tok".to_string());
+            wrong_ty.client_cert_pem = Some(&bad_type);
+            let ty_err = build_client(py, wrong_ty)
+                .err()
+                .expect("int cert must fail");
+            assert!(ty_err.is_instance_of::<PyTypeError>(py));
         });
     }
 }

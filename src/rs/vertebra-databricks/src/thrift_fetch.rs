@@ -88,7 +88,7 @@ fn resolve_arrow_schema_prefix(
     {
         return Ok(strip_trailing_eos(raw).to_vec());
     }
-    let arrow_schema = arrow_schema_from_columns(fallback_columns);
+    let arrow_schema = arrow_schema_from_columns(fallback_columns)?;
     let empty_ipc = encode_empty_schema_ipc(&arrow_schema)?;
     Ok(strip_trailing_eos(&empty_ipc).to_vec())
 }

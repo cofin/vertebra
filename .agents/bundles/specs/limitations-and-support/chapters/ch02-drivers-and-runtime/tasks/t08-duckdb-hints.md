@@ -6,7 +6,7 @@ title: "Decode nested DuckDB timestamps by child type"
 description: "Decode nested DuckDB timestamps by child type."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t07"]
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 60b9a1b1
 sources:
   - id: duckdb-hints
     resource: "repo:src/rs/vertebra-duckdb/src/values.rs::duck_value_to_py"
@@ -57,5 +57,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-duckdb
 
 ## Acceptance Criteria
 
-- [ ] Exercise point results with mixed naive and aware leaves and verify UTC offsets and pre-epoch instants.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Exercise point results with mixed naive and aware leaves and verify UTC offsets and pre-epoch instants.
+- [x] Run the listed checks and identify any skipped live cases.

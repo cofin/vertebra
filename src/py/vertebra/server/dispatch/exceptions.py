@@ -3,13 +3,15 @@
 import asyncio
 import contextlib
 import contextvars
+import functools
 import inspect
 import logging
 import sys
 import threading
+import types
 import weakref
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import msgspec
 
@@ -27,6 +29,7 @@ from vertebra.framework.exceptions import (
 )
 from vertebra.framework.params.markers import ParamValidationError, _parse_msgspec_error
 from vertebra.telemetry.otel import TraceContext
+from vertebra.utils._weak_cache import WeakIdentityCache
 from vertebra.utils.concurrency import run_async
 from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with_encoders
 
@@ -46,6 +49,7 @@ __all__ = (
     "has_async_direct_before_send",
     "log",
     "log_exception_event",
+    "prepare_response_coercer",
 )
 
 type ExceptionLogMode = Literal["none", "summary", "traceback"]
@@ -55,6 +59,8 @@ log = logging.getLogger("vertebra.server.exceptions")
 _LOG_TRACEBACK_ATTR: Final[str] = "__vertebra_log_traceback__"
 _NOTIFIED_LOCK: Final[threading.Lock] = threading.Lock()
 _NOTIFIED_EXCEPTIONS: weakref.WeakSet[BaseException] = weakref.WeakSet()
+_PREPARED_COERCERS: Final[WeakIdentityCache[bool, bool]] = WeakIdentityCache()
+_DIRECT_COERCER_CACHE: Final[WeakIdentityCache[bool, bool]] = WeakIdentityCache()
 _IN_EXCEPTION_DISPATCH: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_vertebra_in_exception_dispatch",
     default=False,
@@ -497,6 +503,32 @@ async def handle_exception_async(
         _IN_EXCEPTION_DISPATCH.reset(token)
 
 
+def prepare_response_coercer[F: Callable[..., Any]](callback: F) -> F:
+    """Validate and pre-bind a response coercion callback's calling convention at definition time.
+
+    The callback must bind two positional arguments ``(raw, request_id)`` and optionally accept
+    ``status_code`` as an explicit keyword argument or via ``**kwargs``. Unsupported signatures
+    raise ``TypeError`` immediately so hot-path exception dispatch performs no signature inspection.
+
+    Args:
+        callback: Response coercion callable to validate and register.
+
+    Returns:
+        The prepared callable ready for dispatch without runtime ``inspect.signature`` calls.
+
+    Raises:
+        TypeError: If ``callback`` is not callable or cannot bind ``(raw, request_id)`` with its
+            resolved ``status_code`` calling convention.
+    """
+    if isinstance(callback, _PreparedResponseCoercer):
+        return cast("F", callback)
+    passes_status = _inspect_prepared_coercer(callback)
+    target, is_bound = _coercer_cache_target(callback)
+    if _PREPARED_COERCERS.set(target, is_bound, passes_status):
+        return callback
+    return cast("F", _PreparedResponseCoercer(callback, passes_status))
+
+
 def _collapse_exception_group(exc: BaseException) -> BaseException:
     """Unwrap nested single-exception ``BaseExceptionGroup`` and ``ExceptionGroup`` wrappers."""
     current = exc
@@ -723,6 +755,104 @@ def _build_fallback_500(
     )
 
 
+class _PreparedResponseCoercer:
+    """Fallback wrapper carrying pre-bound calling convention for non-weakrefable prepared coercers."""
+
+    __slots__ = ("_callback", "passes_status")
+
+    def __init__(self, callback: Callable[..., Any], passes_status: bool) -> None:
+        self._callback = callback
+        self.passes_status = passes_status
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._callback(*args, **kwargs)
+
+
+def _coercer_cache_target(callback: Callable[..., Any]) -> tuple[Any, bool]:
+    """Return ``(cache_target, is_bound_method)`` using ``__func__`` for bound methods."""
+    if isinstance(callback, types.MethodType):
+        return callback.__func__, True
+    return callback, False
+
+
+def _inspect_prepared_coercer(callback: Any) -> bool:
+    """Validate a prepared coercer's signature and return whether it accepts ``status_code``."""
+    if not callable(callback):
+        msg = f"Response coercer must be callable, got {type(callback).__name__}"
+        raise TypeError(msg)
+    try:
+        sig = inspect.signature(callback)
+    except ValueError as exc:
+        msg = f"Response coercer {callback!r} has an unsupported signature"
+        raise TypeError(msg) from exc
+    params = sig.parameters
+    status_param = params.get("status_code")
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    passes_status = (
+        status_param is not None
+        and status_param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    ) or has_var_kw
+    if passes_status:
+        sig.bind(object(), 0, status_code=200)
+    else:
+        sig.bind(object(), 0)
+    return passes_status
+
+
+def _inspect_direct_coercer(callback: Callable[..., Any]) -> bool:
+    """Inspect a custom response coercer's signature to determine whether it accepts ``status_code``."""
+    params = inspect.signature(callback).parameters
+    status_param = params.get("status_code")
+    if status_param is not None and status_param.kind is not inspect.Parameter.POSITIONAL_ONLY:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _lookup_prepared_coercer(callback: Callable[..., Any]) -> bool | None:
+    """Return the pre-bound ``passes_status`` flag for a prepared coercer, or ``None``."""
+    if isinstance(callback, _PreparedResponseCoercer):
+        return callback.passes_status
+    target, is_bound = _coercer_cache_target(callback)
+    return _PREPARED_COERCERS.get(target, is_bound)
+
+
+def _lookup_prepared_partial(callback: functools.partial[Any]) -> bool | None:
+    """Recognize prepared partials and partials wrapping prepared coercers without retaining request state."""
+    direct = _lookup_prepared_coercer(callback)
+    if direct is not None:
+        return direct
+    current: Any = callback
+    while isinstance(current, functools.partial):
+        if current.args or "status_code" in current.keywords:
+            return None
+        current = current.func
+        matched = _lookup_prepared_coercer(current)
+        if matched is not None:
+            return matched
+    return None
+
+
+def _resolve_coercer_passes_status(coerce_response: Callable[..., Any]) -> bool:
+    """Return whether ``coerce_response`` should be invoked with ``status_code``."""
+    if isinstance(coerce_response, _PreparedResponseCoercer):
+        return coerce_response.passes_status
+    if isinstance(coerce_response, functools.partial):
+        prepared = _lookup_prepared_partial(coerce_response)
+        if prepared is not None:
+            return prepared
+    else:
+        prepared = _lookup_prepared_coercer(coerce_response)
+        if prepared is not None:
+            return prepared
+
+    target, is_bound = _coercer_cache_target(coerce_response)
+    return _DIRECT_COERCER_CACHE.get_or_compute(
+        target,
+        is_bound,
+        lambda: _inspect_direct_coercer(coerce_response),
+    )
+
+
 def _coerce_with_callback(
     raw: Any,
     request_id: int,
@@ -737,8 +867,7 @@ def _coerce_with_callback(
             raw.request_id = request_id
         return raw
     if coerce_response is not None:
-        params = inspect.signature(coerce_response).parameters
-        if "status_code" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        if _resolve_coercer_passes_status(coerce_response):
             coerced = coerce_response(raw, request_id, status_code=status_code)
         else:
             coerced = coerce_response(raw, request_id)

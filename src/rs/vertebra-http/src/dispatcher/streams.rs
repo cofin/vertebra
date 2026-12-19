@@ -411,6 +411,11 @@ impl ResponseStreamRegistry {
         self.inner.streams.len()
     }
 
+    /// Return `true` if `request_id` already owns an active progressive stream channel.
+    pub fn is_active(&self, request_id: u64) -> bool {
+        self.inner.streams.contains_key(&request_id)
+    }
+
     fn route_first(
         &self,
         frame: ResponseStreamFrame,

@@ -232,6 +232,186 @@ fn read_sql_word(sql: &str, start: usize) -> (&str, usize) {
     (&sql[start..i], i)
 }
 
+fn skip_sql_identifier(sql: &str, start: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    if start >= bytes.len() {
+        return None;
+    }
+    if matches!(bytes[start], b'"' | b'`') {
+        Some(skip_quoted_literal(bytes, start))
+    } else if bytes[start].is_ascii_alphabetic() || bytes[start] == b'_' {
+        let (_, end) = read_sql_word(sql, start);
+        (end > start).then_some(end)
+    } else {
+        None
+    }
+}
+
+fn skip_identifier_list(sql: &str, mut i: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    i = skip_sql_trivia(bytes, i);
+    i = skip_sql_identifier(sql, i)?;
+    loop {
+        let next = skip_sql_trivia(bytes, i);
+        if next < bytes.len() && bytes[next] == b',' {
+            let after_comma = skip_sql_trivia(bytes, next + 1);
+            i = skip_sql_identifier(sql, after_comma)?;
+        } else {
+            return Some(next);
+        }
+    }
+}
+
+fn skip_bracketed(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    let mut depth: usize = 1;
+    while i < bytes.len() && depth > 0 {
+        let next = skip_sql_trivia(bytes, i);
+        if next > i {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => i = skip_quoted_literal(bytes, i),
+            b'$' => {
+                if let Some(after) = skip_dollar_quoted(bytes, i) {
+                    i = after;
+                } else {
+                    i += 1;
+                }
+            }
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'(' => i = skip_parenthesized(bytes, i),
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+fn skip_cte_value_expr(sql: &str, mut i: usize, stop_keywords: &[&str]) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut consumed = false;
+    loop {
+        i = skip_sql_trivia(bytes, i);
+        if i >= bytes.len() {
+            return consumed.then_some(i);
+        }
+        let b = bytes[i];
+        if b == b',' || b == b';' {
+            return consumed.then_some(i);
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let (word, end) = read_sql_word(sql, i);
+            if stop_keywords.iter().any(|kw| word.eq_ignore_ascii_case(kw)) {
+                return consumed.then_some(i);
+            }
+            i = end;
+            consumed = true;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => {
+                i = skip_quoted_literal(bytes, i);
+                consumed = true;
+            }
+            b'$' => {
+                if let Some(after) = skip_dollar_quoted(bytes, i) {
+                    i = after;
+                } else {
+                    i += 1;
+                }
+                consumed = true;
+            }
+            b'(' => {
+                i = skip_parenthesized(bytes, i);
+                consumed = true;
+            }
+            b'[' => {
+                i = skip_bracketed(bytes, i);
+                consumed = true;
+            }
+            _ => {
+                i += 1;
+                consumed = true;
+            }
+        }
+    }
+}
+
+fn try_skip_cte_search_clause(sql: &str, start: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut i = skip_sql_trivia(bytes, start);
+    let (search_kw, after_search) = read_sql_word(sql, i);
+    if !search_kw.eq_ignore_ascii_case("SEARCH") {
+        return None;
+    }
+    i = skip_sql_trivia(bytes, after_search);
+    let (order_kw, after_order) = read_sql_word(sql, i);
+    if !order_kw.eq_ignore_ascii_case("DEPTH") && !order_kw.eq_ignore_ascii_case("BREADTH") {
+        return None;
+    }
+    i = skip_sql_trivia(bytes, after_order);
+    let (first_kw, after_first) = read_sql_word(sql, i);
+    if !first_kw.eq_ignore_ascii_case("FIRST") {
+        return None;
+    }
+    i = skip_sql_trivia(bytes, after_first);
+    let (by_kw, after_by) = read_sql_word(sql, i);
+    if !by_kw.eq_ignore_ascii_case("BY") {
+        return None;
+    }
+    i = skip_identifier_list(sql, after_by)?;
+    let (set_kw, after_set) = read_sql_word(sql, i);
+    if !set_kw.eq_ignore_ascii_case("SET") {
+        return None;
+    }
+    i = skip_sql_trivia(bytes, after_set);
+    skip_sql_identifier(sql, i)
+}
+
+fn try_skip_cte_cycle_clause(sql: &str, start: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut i = skip_sql_trivia(bytes, start);
+    let (cycle_kw, after_cycle) = read_sql_word(sql, i);
+    if !cycle_kw.eq_ignore_ascii_case("CYCLE") {
+        return None;
+    }
+    i = skip_identifier_list(sql, after_cycle)?;
+    let (set_kw, after_set) = read_sql_word(sql, i);
+    if !set_kw.eq_ignore_ascii_case("SET") {
+        return None;
+    }
+    i = skip_sql_trivia(bytes, after_set);
+    i = skip_sql_identifier(sql, i)?;
+    i = skip_sql_trivia(bytes, i);
+
+    let (next_kw, after_next) = read_sql_word(sql, i);
+    if next_kw.eq_ignore_ascii_case("TO") {
+        i = skip_cte_value_expr(sql, after_next, &["DEFAULT"])?;
+        i = skip_sql_trivia(bytes, i);
+        let (default_kw, after_default) = read_sql_word(sql, i);
+        if !default_kw.eq_ignore_ascii_case("DEFAULT") {
+            return None;
+        }
+        i = skip_cte_value_expr(sql, after_default, &["USING"])?;
+        i = skip_sql_trivia(bytes, i);
+    }
+
+    let (using_kw, after_using) = read_sql_word(sql, i);
+    if !using_kw.eq_ignore_ascii_case("USING") {
+        return None;
+    }
+    i = skip_sql_trivia(bytes, after_using);
+    skip_sql_identifier(sql, i)
+}
+
 fn skip_cte_prefix(sql: &str, mut i: usize) -> usize {
     let bytes = sql.as_bytes();
     i = skip_sql_trivia(bytes, i);
@@ -286,6 +466,12 @@ fn skip_cte_prefix(sql: &str, mut i: usize) -> usize {
         }
 
         i = skip_sql_trivia(bytes, i);
+        if let Some(after_search) = try_skip_cte_search_clause(sql, i) {
+            i = skip_sql_trivia(bytes, after_search);
+        }
+        if let Some(after_cycle) = try_skip_cte_cycle_clause(sql, i) {
+            i = skip_sql_trivia(bytes, after_cycle);
+        }
         if i < bytes.len() && bytes[i] == b',' {
             i += 1;
             continue;
@@ -1903,5 +2089,58 @@ mod tests {
         );
         assert_eq!(guard.commit_count(), 1);
         assert_eq!(guard.rollback_count(), 0);
+    }
+
+    #[test]
+    fn classify_statement_handles_recursive_cte_search_and_cycle_clauses() {
+        let search_insert = "WITH RECURSIVE tree(id, parent_id) AS (SELECT 1, NULL UNION ALL SELECT 2, 1) SEARCH DEPTH FIRST BY id, parent_id SET ordercol INSERT INTO dst SELECT id FROM tree";
+        assert_eq!(
+            classify_statement_uncached(search_insert),
+            StatementKind::Dml
+        );
+
+        let search_breadth_select = "WITH RECURSIVE tree(id) AS (SELECT 1) SEARCH BREADTH FIRST BY id SET seq SELECT * FROM tree";
+        assert_eq!(
+            classify_statement_uncached(search_breadth_select),
+            StatementKind::Query
+        );
+
+        let cycle_update = "WITH RECURSIVE g(id) AS (SELECT 1) CYCLE id SET is_cycle TO 'Y' DEFAULT 'N' USING path UPDATE dst SET seen = true WHERE id IN (SELECT id FROM g)";
+        assert_eq!(
+            classify_statement_uncached(cycle_update),
+            StatementKind::Dml
+        );
+
+        let cycle_short_delete = "WITH RECURSIVE g(id) AS (SELECT 1) CYCLE id SET is_cycle USING path DELETE FROM dst WHERE id IN (SELECT id FROM g)";
+        assert_eq!(
+            classify_statement_uncached(cycle_short_delete),
+            StatementKind::Dml
+        );
+
+        let both_and_second_cte = r#"
+            WITH RECURSIVE
+              t1(id) AS (SELECT 1)
+                /* comment */ SEARCH DEPTH FIRST BY "SET", "BY" SET "USING"
+                CYCLE "DEFAULT" SET "TO" TO ('1' || 'x') DEFAULT (CAST('0' AS TEXT)) USING "SELECT",
+              t2 AS (SELECT id FROM t1)
+            DELETE FROM target WHERE id IN (SELECT id FROM t2)
+        "#;
+        assert_eq!(
+            classify_statement_uncached(both_and_second_cte),
+            StatementKind::Dml
+        );
+
+        let incomplete_search = "WITH RECURSIVE t(id) AS (SELECT 1) SEARCH DEPTH FIRST BY id INSERT INTO dst VALUES (1)";
+        assert_eq!(
+            classify_statement_uncached(incomplete_search),
+            StatementKind::Query
+        );
+
+        let incomplete_cycle =
+            "WITH RECURSIVE t(id) AS (SELECT 1) CYCLE id SET is_cycle TO 'Y' DELETE FROM dst";
+        assert_eq!(
+            classify_statement_uncached(incomplete_cycle),
+            StatementKind::Query
+        );
     }
 }

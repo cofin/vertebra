@@ -6,7 +6,7 @@ title: "Distinguish transient Thrift failures"
 description: "Distinguish transient Thrift failures."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -20,7 +20,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 60b9a1b1
 sources:
   - id: thrift-errors
     resource: "repo:src/rs/vertebra-databricks/src/errors.rs::databricks_error_to_py"
@@ -54,5 +54,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-databricks
 
 ## Acceptance Criteria
 
-- [ ] Check type, transient flag, state, vendor code and redaction for timeouts and disconnects.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Check type, transient flag, state, vendor code and redaction for timeouts and disconnects.
+- [x] Run the listed checks and identify any skipped live cases.

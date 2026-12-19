@@ -6,7 +6,7 @@ title: "Exercise mounted services across transports"
 description: "Exercise mounted services across transports."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: integration_acceptance
 depends_on: ["t02", "t03", "t08", "t09"]
@@ -16,10 +16,10 @@ tests: ["src/py/tests/integration/server/test_a2a_grpc_ingress.py"]
 estimated_loc: 155
 plan_revision: 2
 plan_commit: "c6dca30"
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "616c5600"
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/extensions/grpc/plugin.py::GrpcPlugin"
@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/grpc/plugin.py src/py/tes
 
 ## Acceptance Criteria
 
-- [ ] Send split text JSON, binary proto, unknown mounted method, unsupported Web stream and unauthenticated requests.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Send split text JSON, binary proto, unknown mounted method, unsupported Web stream and unauthenticated requests.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

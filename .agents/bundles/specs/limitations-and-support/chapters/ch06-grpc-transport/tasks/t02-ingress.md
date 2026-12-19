@@ -6,7 +6,7 @@ title: "Keep Web bodies out of native decoding"
 description: "Keep Web bodies out of native decoding."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -16,10 +16,10 @@ tests: ["src/rs/vertebra-http/tests/it/grpc_wire.rs"]
 estimated_loc: 100
 plan_revision: 2
 plan_commit: "c6dca30"
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "616c5600"
 sources:
   - id: seam
     resource: "repo:src/rs/vertebra-http/src/grpc.rs::is_grpc_request"
@@ -56,5 +56,5 @@ cargo test --quiet --manifest-path src/rs/Cargo.toml -p vertebra-http --test it 
 
 ## Acceptance Criteria
 
-- [ ] Check native plain, JSON, proto and msgpack, both Web forms with parameters, GET and near misses.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Check native plain, JSON, proto and msgpack, both Web forms with parameters, GET and near misses.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

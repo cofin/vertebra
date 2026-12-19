@@ -6,7 +6,7 @@ title: "Bind response callback shape before exception dispatch"
 description: "Bind response callback shape before exception dispatch."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -27,7 +27,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: bcca37b7
 sources:
   - id: exception-arity
     resource: "repo:src/py/vertebra/server/dispatch/exceptions.py::_coerce_with_callback"
@@ -68,5 +68,5 @@ uv run --no-sync ruff check src/py/vertebra/server/dispatch/exceptions.py src/py
 
 ## Acceptance Criteria
 
-- [ ] Exercise sync and async dispatch with legacy, keyword, kwargs, bound and partial callbacks.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Exercise sync and async dispatch with legacy, keyword, kwargs, bound and partial callbacks.
+- [x] Run the listed checks and identify any skipped live cases.

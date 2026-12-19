@@ -6,7 +6,7 @@ title: "Preserve UTC across DuckDB cursor fetches"
 description: "Preserve UTC across DuckDB cursor fetches."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t08"]
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 60b9a1b1
 sources:
   - id: duckdb-fetch
     resource: "repo:src/rs/vertebra-duckdb/src/exec.rs::collect_rows"
@@ -55,5 +55,5 @@ uv run --no-sync ruff check src/py/tests/unit/db/adapters/duckdb/test_cursor.py
 
 ## Acceptance Criteria
 
-- [ ] Read mixed TIMESTAMP and TIMESTAMPTZ children with fetchone, fetchmany and fetchall.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Read mixed TIMESTAMP and TIMESTAMPTZ children with fetchone, fetchmany and fetchall.
+- [x] Run the listed checks and identify any skipped live cases.

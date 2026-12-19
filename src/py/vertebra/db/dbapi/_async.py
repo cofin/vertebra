@@ -176,6 +176,10 @@ class _DeferredBeginAsyncCursor:
                 if inspect.isawaitable(res):
                     await res
 
+    async def aclose(self) -> None:
+        """Close the cursor asynchronously (delegates to ``close()``)."""
+        await self.close()
+
     def __aiter__(self) -> Self:
         return self
 
@@ -353,6 +357,10 @@ class AsyncDBAPIConnection(_BaseDBAPIConnection[AsyncSQLDriverProtocol]):
                     await self._driver.close()
                 self.closed = True
                 self.cursor = self._closed_cursor
+
+    async def aclose(self) -> None:
+        """Close the asynchronous driver connection (delegates to ``close()``)."""
+        await self.close()
 
     def _bound_cursor(self) -> Callable[..., Any]:
         """Return the callable stored in ``cursor`` for the current autocommit and transaction state."""

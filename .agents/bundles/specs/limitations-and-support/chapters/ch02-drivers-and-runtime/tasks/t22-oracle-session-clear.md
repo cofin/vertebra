@@ -5,7 +5,7 @@ chapter_id: ch02-drivers-and-runtime
 title: "Support explicit session attribute clearing in vertebra-oracle"
 description: "Allow clearing staged Oracle TTC session attributes cleanly when returning pooled sessions."
 status: stable
-state: pending
+state: completed
 priority: 1
 depends_on: []
 worksheet_format: compact
@@ -13,7 +13,7 @@ verification_strategy: regression_tdd
 plan_revision: 2
 plan_commit: "c6dca30"
 state_revision: 1
-commit: null
+commit: 2e5df178
 claimed_by: null
 claimed_at: null
 estimated_loc: 65
@@ -53,4 +53,4 @@ gmake dev-ext EXT=oracle
 
 ## Acceptance Criteria
 
-- [ ] Clearing staged Oracle session attributes flushes empty resets cleanly.
+- [x] Clearing staged Oracle session attributes flushes empty resets cleanly.

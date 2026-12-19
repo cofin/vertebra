@@ -2411,3 +2411,118 @@ async def test_resp_drivers_sentinel_wrong_password_fails(
                 await settle(mode, driver.get("sentinel-wrong-pass"))
         finally:
             await settle(mode, driver.close())
+
+
+@pytest.mark.parametrize(
+    ("read_from_replicas", "enable_capa_redirect"),
+    [
+        (False, False),
+        (True, False),
+        (False, True),
+        (True, True),
+    ],
+    ids=["defaults", "replicas-only", "capa-only", "both"],
+)
+@pytest.mark.parametrize("config_shape", ["url", "cluster_nodes"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_redis_routing_flags_forward_to_sync_and_async_client_factories(
+    monkeypatch: pytest.MonkeyPatch,
+    read_from_replicas: bool,
+    enable_capa_redirect: bool,
+    config_shape: Literal["url", "cluster_nodes"],
+    mode: Literal["sync", "async"],
+) -> None:
+    """read_from_replicas and enable_capa_redirect reach both Redis client factories without altering max_redirections."""
+    fake_mod = _FakeRedisModule()
+    monkeypatch.setattr(redis_sync_mod, "ensure_module", lambda *_args, **_kwargs: fake_mod)
+
+    if config_shape == "url":
+        cfg = RedisConfig.from_url(
+            "redis://127.0.0.1:6379/0",
+            read_from_replicas=read_from_replicas,
+            enable_capa_redirect=enable_capa_redirect,
+            max_redirections=7,
+        )
+    else:
+        cfg = RedisConfig(
+            url="redis://127.0.0.1:7000/0",
+            topology="cluster",
+            cluster_nodes=(("127.0.0.1", 7000), ("127.0.0.1", 7001)),
+            read_from_replicas=read_from_replicas,
+            enable_capa_redirect=enable_capa_redirect,
+            max_redirections=0,
+        )
+
+    expected_retries = 7 if config_shape == "url" else 0
+    kwargs = redis_core_mod.build_redis_client_kwargs(cfg)
+    assert kwargs["read_from_replicas"] is read_from_replicas
+    assert kwargs["enable_capa_redirect"] is enable_capa_redirect
+    assert kwargs["max_redirections"] == expected_retries
+
+    driver: SyncRedisDriver | AsyncRedisDriver = SyncRedisDriver(cfg) if mode == "sync" else AsyncRedisDriver(cfg)
+    try:
+        assert len(fake_mod.constructed_clients) == 1
+        client_kwargs = fake_mod.constructed_clients[0].kwargs
+        assert client_kwargs["read_from_replicas"] is read_from_replicas
+        assert client_kwargs["enable_capa_redirect"] is enable_capa_redirect
+        assert client_kwargs["max_redirections"] == expected_retries
+    finally:
+        if mode == "async":
+            await cast("AsyncRedisDriver", driver).aclose()
+        else:
+            cast("SyncRedisDriver", driver).close()
+
+
+def test_redis_routing_flags_native_construction_pool_key_and_valkey_isolation() -> None:
+    """Native Redis clients accept routing flags, pool_key separates all combinations, and Valkey stays unchanged."""
+    default_cfg = RedisConfig(url="redis://127.0.0.1:6379/0")
+    assert default_cfg.read_from_replicas is False
+    assert default_cfg.enable_capa_redirect is False
+    assert default_cfg.pool_key() == ("redis", "redis://127.0.0.1:6379/0")
+
+    combos = [
+        RedisConfig(
+            url="redis://127.0.0.1:6379/0",
+            read_from_replicas=r,
+            enable_capa_redirect=c,
+        )
+        for r in (False, True)
+        for c in (False, True)
+    ]
+    keys = [cfg.pool_key() for cfg in combos]
+    assert len(set(keys)) == 4
+
+    cluster_combos = [
+        RedisConfig(
+            url="redis://127.0.0.1:7000/0",
+            topology="cluster",
+            cluster_nodes=(("127.0.0.1", 7000),),
+            read_from_replicas=r,
+            enable_capa_redirect=c,
+        )
+        for r in (False, True)
+        for c in (False, True)
+    ]
+    assert len({cfg.pool_key() for cfg in cluster_combos}) == 4
+
+    for cfg in combos:
+        kwargs = redis_core_mod.build_redis_client_kwargs(cfg)
+        sync_client = native_redis.SyncRedisClient(**kwargs)
+        async_client = native_redis.AsyncRedisClient(**kwargs)
+        try:
+            assert sync_client.closed is False
+            assert async_client.closed is False
+        finally:
+            sync_client.close()
+            async_client.close()
+
+    valkey_cfg = ValkeyConfig(url="valkey://127.0.0.1:6379/0", max_redirections=3)
+    assert not hasattr(valkey_cfg, "read_from_replicas")
+    assert not hasattr(valkey_cfg, "enable_capa_redirect")
+    assert valkey_cfg.pool_key() == ("valkey", "valkey://127.0.0.1:6379/0")
+    native_valkey_cfg = valkey_core_mod._build_valkey_client_config(native_valkey, valkey_cfg)
+    assert isinstance(native_valkey_cfg, native_valkey.ValkeyClientConfig)
+    with pytest.raises(TypeError):
+        ValkeyConfig(url="valkey://127.0.0.1:6379/0", **cast("Any", {"read_from_replicas": True}))
+    with pytest.raises(TypeError):
+        ValkeyConfig(url="valkey://127.0.0.1:6379/0", **cast("Any", {"enable_capa_redirect": True}))

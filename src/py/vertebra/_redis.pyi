@@ -101,6 +101,8 @@ class SyncRedisClient:
         sentinel_username: str | None = ...,
         sentinel_password: str | None = ...,
         shared_pubsub_socket: bool = ...,
+        read_from_replicas: bool = ...,
+        enable_capa_redirect: bool = ...,
     ) -> SyncRedisClient: ...
     @property
     def closed(self) -> bool: ...
@@ -215,6 +217,8 @@ class AsyncRedisClient:
         sentinel_username: str | None = ...,
         sentinel_password: str | None = ...,
         shared_pubsub_socket: bool = ...,
+        read_from_replicas: bool = ...,
+        enable_capa_redirect: bool = ...,
     ) -> AsyncRedisClient: ...
     @property
     def closed(self) -> bool: ...

@@ -31,13 +31,16 @@ pub enum GrpcWireFormat {
 impl GrpcWireFormat {
     /// Inspect a `content-type` string to determine the gRPC wire format.
     pub fn from_content_type(ct: &str) -> Self {
-        if ct.contains("+msgpack") {
-            Self::Msgpack
-        } else if ct.contains("+json") {
-            Self::Json
-        } else {
-            Self::Proto
+        let media_type = ct.split(';').next().unwrap_or("").trim();
+        if let Some((_, suffix)) = media_type.split_once('+') {
+            if suffix.eq_ignore_ascii_case("msgpack") {
+                return Self::Msgpack;
+            }
+            if suffix.eq_ignore_ascii_case("json") {
+                return Self::Json;
+            }
         }
+        Self::Proto
     }
 
     /// Inspect a request `HeaderMap` to determine the gRPC wire format.
@@ -58,14 +61,47 @@ impl GrpcWireFormat {
         }
     }
 }
-/// Return `true` if `req` is an HTTP `POST` request with `content-type` starting with `application/grpc`.
+/// Return `true` if `value` names a native gRPC media type (`application/grpc` or
+/// `application/grpc+<subtype>`), excluding `application/grpc-web` and
+/// `application/grpc-web-text` (ignoring parameters, case, and surrounding whitespace).
+pub fn is_native_grpc_content_type(value: &str) -> bool {
+    let media_type = value.split(';').next().unwrap_or("").trim();
+    let Some(rest) = media_type
+        .get(..16)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("application/grpc"))
+        .and_then(|_| media_type.get(16..))
+    else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    if rest
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("-web-text"))
+        || rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("-web"))
+    {
+        return false;
+    }
+    if let Some(suffix) = rest.strip_prefix('+') {
+        return !suffix.is_empty()
+            && !suffix
+                .bytes()
+                .any(|byte| byte.is_ascii_whitespace() || byte == b'/');
+    }
+    false
+}
+
+/// Return `true` if `req` is an HTTP `POST` request with a native gRPC `content-type`.
 pub fn is_grpc_request<B>(req: &Request<B>) -> bool {
     req.method() == Method::POST
         && req
             .headers()
             .get(http::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|ct| ct.starts_with("application/grpc"))
+            .is_some_and(is_native_grpc_content_type)
 }
 /// Build an HTTP/2 trailing `HeaderMap` containing `grpc-status` and optional
 /// percent-encoded `grpc-message`.

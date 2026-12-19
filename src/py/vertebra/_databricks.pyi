@@ -220,6 +220,9 @@ class SyncDatabricksClient:
         disposition: str = "external_links",
         ca_pem: bytes | None = None,
         user_agent: str | None = None,
+        client_cert_pem: bytes | str | None = None,
+        client_key_pem: bytes | str | None = None,
+        tls_profile: str = "compatible",
     ) -> Self:
         """Initialize a synchronous Databricks SQL client handle."""
     @property
@@ -344,6 +347,9 @@ class AsyncDatabricksClient:
         disposition: str = "external_links",
         ca_pem: bytes | None = None,
         user_agent: str | None = None,
+        client_cert_pem: bytes | str | None = None,
+        client_key_pem: bytes | str | None = None,
+        tls_profile: str = "compatible",
     ) -> Self:
         """Initialize an asynchronous Databricks SQL client handle."""
     @property

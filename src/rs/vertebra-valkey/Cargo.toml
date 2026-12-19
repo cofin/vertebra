@@ -31,6 +31,7 @@ rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 tokio-rustls = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth"] }
+vertebra-resp = { path = "../vertebra-resp", features = ["pyo3", "test-support"] }
 
 [lints]
 workspace = true

@@ -6,7 +6,7 @@ title: "Run interceptors inside deadlines"
 description: "Run interceptors inside deadlines."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t06"]
@@ -17,10 +17,10 @@ tests:
 estimated_loc: 145
 plan_revision: 2
 plan_commit: "c6dca30"
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "616c5600"
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/extensions/grpc/registry.py::GrpcServiceRegistry"
@@ -61,5 +61,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/grpc/registry.py src/py/v
 
 ## Acceptance Criteria
 
-- [ ] Record entry, items and cleanup with two interceptors.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Record entry, items and cleanup with two interceptors.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

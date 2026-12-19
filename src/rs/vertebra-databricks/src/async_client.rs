@@ -55,7 +55,10 @@ impl AsyncDatabricksClient {
         query_timeout_ms=None,
         disposition="external_links",
         ca_pem=None,
-        user_agent=None
+        user_agent=None,
+        client_cert_pem=None,
+        client_key_pem=None,
+        tls_profile="compatible"
     ))]
     #[allow(
         clippy::too_many_arguments,
@@ -76,6 +79,9 @@ impl AsyncDatabricksClient {
         disposition: &str,
         ca_pem: Option<&Bound<'_, PyAny>>,
         user_agent: Option<String>,
+        client_cert_pem: Option<&Bound<'_, PyAny>>,
+        client_key_pem: Option<&Bound<'_, PyAny>>,
+        tls_profile: &str,
     ) -> PyResult<Self> {
         let inner = build_client(
             py,
@@ -93,6 +99,9 @@ impl AsyncDatabricksClient {
                 disposition: disposition.to_string(),
                 ca_pem,
                 user_agent,
+                client_cert_pem,
+                client_key_pem,
+                tls_profile: tls_profile.to_string(),
             },
         )?;
         Ok(Self { inner })
@@ -547,6 +556,9 @@ mod tests {
                 "external_links",
                 None,
                 None,
+                None,
+                None,
+                "compatible",
             )
             .err()
             .expect("missing token must fail");
@@ -567,6 +579,9 @@ mod tests {
                 "external_links",
                 None,
                 None,
+                None,
+                None,
+                "compatible",
             )
             .expect("async client");
             assert_eq!(client.host(), "https://adb-12345.azuredatabricks.net");

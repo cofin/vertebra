@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import sqlite3
+import subprocess
 import sys
 import types
 from contextlib import asynccontextmanager, contextmanager
@@ -1528,6 +1529,106 @@ def test_plugin_boots_and_serves_with_litestar_blocked(
         assert "sqlspec" in cli_group.commands
 
     assert all(sys.modules[key] is None for key in blocked)
+
+
+_BLOCKED_FINDER_PREAMBLE = """
+import importlib
+import importlib.abc
+import sys
+
+_BLOCKED_PREFIXES = ("litestar", "sqlspec.extensions.litestar")
+attempts = []
+
+class _LitestarBlockingFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        for prefix in _BLOCKED_PREFIXES:
+            if fullname == prefix or fullname.startswith(prefix + "."):
+                attempts.append(fullname)
+                raise ImportError(f"Blocked optional import: {fullname}")
+        return None
+
+sys.meta_path.insert(0, _LitestarBlockingFinder())
+"""
+
+
+def _run_litestar_blocked_subprocess(body: str) -> subprocess.CompletedProcess[str]:
+    """Run ``body`` in a fresh Python interpreter with Litestar imports blocked before any import."""
+    return subprocess.run(
+        [sys.executable, "-c", _BLOCKED_FINDER_PREAMBLE + "\n" + body],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+def test_native_sqlspec_import_isolation_in_fresh_interpreter() -> None:
+    """Fresh-interpreter import and construction of SQLSpecPlugin and create_sqlspec_plugin make zero Litestar attempts."""
+    body = """
+from vertebra.extensions.sqlspec import (
+    SQLiteSyncConfig,
+    SQLSpecPlugin as PkgSQLSpecPlugin,
+    create_sqlspec_plugin as pkg_create_sqlspec_plugin,
+)
+from vertebra.extensions.sqlspec.native import SQLSpecPlugin
+from vertebra.extensions.sqlspec.plugin import create_sqlspec_plugin
+
+assert PkgSQLSpecPlugin is SQLSpecPlugin
+assert pkg_create_sqlspec_plugin is create_sqlspec_plugin
+
+plugin_direct = SQLSpecPlugin(SQLiteSyncConfig(path=":memory:", share_pool=False))
+plugin_factory = create_sqlspec_plugin(SQLiteSyncConfig(path=":memory:", share_pool=False))
+assert isinstance(plugin_direct, SQLSpecPlugin)
+assert isinstance(plugin_factory, SQLSpecPlugin)
+
+loaded_blocked = [
+    name
+    for name in sys.modules
+    if any(name == prefix or name.startswith(prefix + ".") for prefix in _BLOCKED_PREFIXES)
+]
+assert attempts == [], f"Unexpected blocked import attempts: {attempts!r}"
+assert loaded_blocked == [], f"Unexpected blocked modules in sys.modules: {loaded_blocked!r}"
+print("OK:attempts=0")
+"""
+    proc = _run_litestar_blocked_subprocess(body)
+    assert proc.returncode == 0, (
+        f"Subprocess failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    assert proc.stdout.strip().splitlines()[-1] == "OK:attempts=0", (
+        f"Unexpected output:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+
+
+def test_litestar_blocking_meta_path_finder_control_detects_blocked_imports() -> None:
+    """Control check proving the meta-path finder rejects and records blocked imports even when ImportError is caught."""
+    body = """
+targets = (
+    "litestar",
+    "litestar.app",
+    "sqlspec.extensions.litestar",
+    "sqlspec.extensions.litestar.store",
+)
+caught = []
+for name in targets:
+    try:
+        importlib.import_module(name)
+    except ImportError:
+        caught.append(name)
+
+assert caught == list(targets), f"Expected all targets to raise ImportError, got {caught!r}"
+for name in targets:
+    assert any(attempt == name or name.startswith(attempt + ".") for attempt in attempts), (
+        f"Expected finder to record {name!r}, got {attempts!r}"
+    )
+print("CONTROL_OK:" + ",".join(attempts))
+"""
+    proc = _run_litestar_blocked_subprocess(body)
+    assert proc.returncode == 0, (
+        f"Control subprocess failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    assert proc.stdout.strip().splitlines()[-1].startswith("CONTROL_OK:"), (
+        f"Unexpected control output:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
 
 
 def test_sqlspec_cli_group_mounts_upstream_commands_and_aliases() -> None:

@@ -2992,12 +2992,10 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "slab",
  "socket2",
  "sync_wrapper",
  "system-configuration",
  "tokio",
- "tower-layer",
  "tower-service",
  "tracing",
  "windows-registry",
@@ -6966,7 +6964,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -7572,8 +7569,6 @@ name = "vertebra-databricks"
 version = "0.12.0"
 dependencies = [
  "arrow-array",
- "arrow-buffer",
- "arrow-data",
  "arrow-ipc",
  "arrow-schema",
  "base64 0.22.1",
@@ -7642,7 +7637,6 @@ name = "vertebra-db2"
 version = "0.12.0"
 dependencies = [
  "arrow-array",
- "arrow-buffer",
  "arrow-ipc",
  "arrow-schema",
  "chrono",
@@ -7663,7 +7657,6 @@ name = "vertebra-duckdb"
 version = "0.12.0"
 dependencies = [
  "arrow-array",
- "arrow-buffer",
  "arrow-ipc",
  "arrow-schema",
  "duckdb",
@@ -7695,10 +7688,8 @@ dependencies = [
  "hyper-util",
  "jsonwebtoken",
  "libc",
- "matchit",
  "memchr",
  "mimalloc",
- "multer",
  "pprof",
  "pyo3",
  "pyo3-build-config",
@@ -7737,13 +7728,11 @@ dependencies = [
  "chrono",
  "futures-util",
  "mongodb",
- "parking_lot",
  "pyo3",
  "pyo3-build-config",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "url",
  "uuid",
  "vertebra-core",
  "vertebra-db",
@@ -7754,7 +7743,6 @@ name = "vertebra-mssql"
 version = "0.12.0"
 dependencies = [
  "arrow-array",
- "arrow-buffer",
  "arrow-ipc",
  "arrow-schema",
  "bytes",
@@ -7779,7 +7767,6 @@ name = "vertebra-mysql"
 version = "0.12.0"
 dependencies = [
  "arrow-array",
- "arrow-buffer",
  "arrow-ipc",
  "arrow-schema",
  "bytes",
@@ -7790,17 +7777,14 @@ dependencies = [
  "rsa",
  "rustls",
  "rustls-pemfile",
- "serde",
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
- "tokio-rustls",
  "url",
  "vertebra-core",
  "vertebra-db",
- "webpki-root-certs",
 ]
 
 [[package]]
@@ -7809,7 +7793,6 @@ version = "0.12.0"
 dependencies = [
  "aes",
  "arrow-array",
- "arrow-buffer",
  "arrow-ipc",
  "arrow-schema",
  "cbc",
@@ -7820,7 +7803,6 @@ dependencies = [
  "pbkdf2",
  "pyo3",
  "pyo3-build-config",
- "rustls",
  "rustls-pemfile",
  "serde_json",
  "sha1 0.11.0",
@@ -7971,7 +7953,6 @@ name = "vertebra-sqlite"
 version = "0.12.0"
 dependencies = [
  "arrow-array",
- "arrow-buffer",
  "arrow-ipc",
  "arrow-schema",
  "parking_lot",
@@ -8026,7 +8007,6 @@ name = "vertebra-sybase"
 version = "0.12.0"
 dependencies = [
  "arrow-array",
- "arrow-buffer",
  "arrow-ipc",
  "arrow-schema",
  "bytes",

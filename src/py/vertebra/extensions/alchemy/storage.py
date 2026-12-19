@@ -6,7 +6,7 @@ import inspect
 import os
 from collections.abc import AsyncIterable, AsyncIterator, Buffer, Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, cast
+from typing import TYPE_CHECKING, Final, Self, cast
 
 from vertebra.extensions.storage_common import normalize_storage_uri, resolve_object_store_pair
 from vertebra.storage import (
@@ -21,6 +21,7 @@ from vertebra.storage import (
 )
 from vertebra.storage.arrow import normalize_arrow_format, write_batches_async, write_batches_sync
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
+from vertebra.utils._weak_cache import WeakIdentityCache, callable_cache_target
 
 try:
     from advanced_alchemy.types.file_object import StorageBackend as AAStorageBackend
@@ -40,6 +41,29 @@ __all__ = (
     "ObjectStoreBackend",
     "register_storage_backend",
 )
+
+_READER_BOUNDED_CACHE: Final[WeakIdentityCache[str, bool]] = WeakIdentityCache()
+
+
+def _inspect_reader_accepts_size(reader: Callable[..., object]) -> bool:
+    """Inspect whether ``reader`` accepts one positional ``chunk_size`` argument."""
+    try:
+        inspect.signature(reader).bind(0)
+    except TypeError:
+        return False
+    except ValueError:
+        return True
+    return True
+
+
+def _reader_accepts_size(reader: Callable[..., object]) -> bool:
+    """Return whether ``reader`` accepts one positional ``chunk_size`` argument, caching by identity."""
+    target, tag = callable_cache_target(reader)
+    return _READER_BOUNDED_CACHE.get_or_compute(
+        target,
+        tag,
+        lambda: _inspect_reader_accepts_size(reader),
+    )
 
 
 class ObjectStoreBackend(AAStorageBackend):
@@ -608,13 +632,7 @@ class ObjectStoreBackend(AAStorageBackend):
             for chunk in cls._iter_sync_data(data, chunk_size):
                 yield chunk
         elif (reader := cls._get_reader(data)) is not None:
-            bounded = True
-            try:
-                inspect.signature(reader).bind(chunk_size)
-            except TypeError:
-                bounded = False
-            except ValueError:
-                pass
+            bounded = _reader_accepts_size(reader)
             while True:
                 result = reader(chunk_size) if bounded else reader()
                 raw_chunk = await result if inspect.isawaitable(result) else result

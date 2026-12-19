@@ -23,6 +23,12 @@ class RedisConfig(BaseRESPConfig, frozen=True, kw_only=True):
     sync_driver_name: ClassVar[str] = "SyncRedisDriver"
     async_driver_name: ClassVar[str] = "AsyncRedisDriver"
 
+    read_from_replicas: bool = False
+    """Route read-only Cluster commands to replicas when enabled."""
+
+    enable_capa_redirect: bool = False
+    """Negotiate ``CLIENT CAPA redirect`` during RESP handshake when enabled."""
+
     @property
     def uses_tls(self) -> bool:
         """Return True if the URL scheme uses TLS (`rediss://`)."""

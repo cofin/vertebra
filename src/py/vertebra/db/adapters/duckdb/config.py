@@ -293,10 +293,12 @@ class DuckDBConfig(BaseDatabaseConfig, frozen=True):
         return cls(**kwargs)
 
     def pool_key(self) -> tuple[Any, ...] | None:
-        """Return a deterministic shared-pool fingerprint, or `None` for `:memory:` DBs."""
-        resolved = self.resolved_path()
-        if resolved == ":memory:":
+        """Return a deterministic shared-pool fingerprint, or `None` for anonymous `:memory:` DBs."""
+        resolved = self.resolved_path().strip()
+        if not resolved or resolved == ":memory:" or resolved.lower() == "memory":
             return None
+        if resolved.startswith(":memory:"):
+            return ("duckdb", resolved, bool(self.read_only))
         return ("duckdb", str(Path(resolved).resolve()), bool(self.read_only))
 
     @staticmethod

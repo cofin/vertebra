@@ -6,7 +6,7 @@ title: "Expose matching native workspace TLS options"
 description: "Expose matching native workspace TLS options."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t10"]
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 60b9a1b1
 sources:
   - id: native-tls
     resource: "repo:src/rs/vertebra-databricks/src/sync_client.rs::build_client"
@@ -57,5 +57,5 @@ uv run --no-sync ruff check src/py/vertebra/_databricks.pyi
 
 ## Acceptance Criteria
 
-- [ ] Construct both native clients with defaults and invalid pairs without requests.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Construct both native clients with defaults and invalid pairs without requests.
+- [x] Run the listed checks and identify any skipped live cases.

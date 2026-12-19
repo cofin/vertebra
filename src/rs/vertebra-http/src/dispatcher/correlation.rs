@@ -148,6 +148,46 @@ impl InFlightRequests {
         self.take_completed_with_worker(id).map(|(reply, _)| reply)
     }
 
+    /// Check whether `id` is still pending before its first response frame.
+    ///
+    /// Returns `Some((true, worker_id))` when the caller is still waiting,
+    /// `Some((false, worker_id))` when the receiver dropped (and reclaims the slot),
+    /// or `None` when `id` is not present.
+    #[inline]
+    pub fn probe_pending(&mut self, id: CorrelationId) -> Option<(bool, u32)> {
+        let index = id.slot();
+        let expected_gen = id.generation();
+        if index >= self.capacity || self.generations[index] != expected_gen {
+            return None;
+        }
+        let worker_id = {
+            let entry = self.slots[index].as_ref()?;
+            if !entry.reply.is_closed() {
+                return Some((true, entry.worker_id));
+            }
+            entry.worker_id
+        };
+        let _ = self.slots[index].take();
+        self.free_list.push(index as u32);
+        Some((false, worker_id))
+    }
+
+    /// Reclaim pending entries whose reply receiver has already been dropped.
+    pub fn take_closed_with_worker(&mut self, shard: u8) -> Vec<(CorrelationId, u32)> {
+        let mut closed = Vec::new();
+        for index in 0..self.capacity {
+            let is_closed = self.slots[index]
+                .as_ref()
+                .is_some_and(|entry| entry.reply.is_closed());
+            if is_closed && let Some(entry) = self.slots[index].take() {
+                let cid = CorrelationId::encode(shard, index as u32, self.generations[index]);
+                self.free_list.push(index as u32);
+                closed.push((cid, entry.worker_id));
+            }
+        }
+        closed
+    }
+
     /// Complete a correlation by sending the response through the oneshot.
     pub fn complete(&mut self, id: CorrelationId, response: PendingResponse) -> bool {
         if let Some(reply) = self.take_completed(id) {
@@ -437,5 +477,33 @@ mod tests {
         let expired = slab.sweep_expired(Duration::ZERO);
         assert_eq!(expired, 1);
         assert_eq!(slab.in_flight(), 0);
+    }
+
+    #[test]
+    fn probe_pending_tracks_receiver_liveness_and_reclaims_closed() {
+        let mut slab = InFlightRequests::new(4);
+        let (tx, rx) = oneshot::channel();
+        let id = slab.insert(0, tx, 3).expect("insert");
+        assert_eq!(slab.probe_pending(id), Some((true, 3)));
+        assert_eq!(slab.in_flight(), 1);
+
+        drop(rx);
+        assert_eq!(slab.probe_pending(id), Some((false, 3)));
+        assert_eq!(slab.in_flight(), 0);
+        assert_eq!(slab.probe_pending(id), None);
+    }
+
+    #[test]
+    fn take_closed_with_worker_reclaims_only_dropped_receivers() {
+        let mut slab = InFlightRequests::new(4);
+        let (tx_open, _rx_open) = oneshot::channel();
+        let (tx_closed, rx_closed) = oneshot::channel();
+        let _id_open = slab.insert(2, tx_open, 1).expect("insert");
+        let id_closed = slab.insert(2, tx_closed, 4).expect("insert");
+        drop(rx_closed);
+
+        let closed = slab.take_closed_with_worker(2);
+        assert_eq!(closed, vec![(id_closed, 4)]);
+        assert_eq!(slab.in_flight(), 1);
     }
 }

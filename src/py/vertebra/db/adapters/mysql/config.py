@@ -61,11 +61,13 @@ class MySQLStatementConfig(FrozenBaseStruct, frozen=True, gc=False):
 class MySQLConfig(BaseDatabaseConfig, frozen=True):
     """Configuration for `SyncMySQLDriver` and `AsyncMySQLDriver`.
 
-    `ssl_mode` holds only what the caller set; `None` means unset. `canonical_ssl_mode` resolves the
-    effective mode: an explicit DSN ssl parameter, then the `ssl_mode` field, then a default. The default is
-    `verify-full` for `AWSRDSIAMTokenProvider` or `AzureEntraTokenProvider` on a remote host, `require` for
-    any other token provider or for loopback, unix-socket, and Cloud SQL targets, and `prefer` without a
-    token provider. Remote cloud IAM targets reject explicit `disable` and `prefer`.
+    `ssl_mode` and `ssl_ca` hold only what the caller set; `None` means unset. `canonical_ssl_mode`
+    resolves the effective mode: an explicit DSN ssl parameter, then the `ssl_mode` field, then a default.
+    The default is `verify-full` for `AWSRDSIAMTokenProvider` or `AzureEntraTokenProvider` on a remote host,
+    `require` for any other token provider or for loopback, unix-socket, and Cloud SQL targets, and `prefer`
+    without a token provider. `effective_ssl_ca` resolves explicit `ssl_ca`, then a DSN CA parameter, and
+    supplies the AWS RDS root CA bundle only for a remote `AWSRDSIAMTokenProvider` target with neither source.
+    Remote cloud IAM targets reject explicit `disable` and `prefer`.
     """
 
     dialect: ClassVar[str] = "mysql"
@@ -128,8 +130,8 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True):
         self._validate_pool()
         self._validate_cloud_sql()
         self._normalize_token_provider()
-        has_dsn_ssl_ca = self._resolve_dsn(trimmed_dsn)
-        self._validate_auth(has_dsn_ssl_ca=has_dsn_ssl_ca)
+        self._resolve_dsn(trimmed_dsn)
+        self._validate_auth()
 
     @property
     def effective_direct_dsn(self) -> str:
@@ -163,6 +165,23 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True):
         if self._is_remote_cloud_iam_target():
             return "verify-full"
         return "require"
+
+    @property
+    def effective_ssl_ca(self) -> str | None:
+        """Return the effective SSL CA path or inline PEM bundle for the current target.
+
+        Explicit ``ssl_ca`` takes precedence, followed by a DSN ``ssl_ca``, ``ssl-ca``, or ``sslca``
+        parameter. When neither is provided and ``token_provider`` is an ``AWSRDSIAMTokenProvider``
+        targeting a remote host, returns the bundled AWS RDS root CA PEM.
+        """
+        if self.ssl_ca is not None:
+            return self.ssl_ca
+        dsn_ssl_ca = self._dsn_ssl_ca()
+        if dsn_ssl_ca is not None:
+            return dsn_ssl_ca
+        if isinstance(self.token_provider, AWSRDSIAMTokenProvider) and self._is_remote_cloud_iam_target():
+            return aws_rds_root_ca_pem()
+        return None
 
     def __repr__(self) -> str:
         """Return a redacted representation that omits credentials and tokens."""
@@ -425,15 +444,15 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True):
                 self.token_provider.with_default_scope(AZURE_MYSQL_SCOPE),
             )
 
-    def _resolve_dsn(self, trimmed_dsn: str) -> bool:
-        """Validate DSN URI and query parameters, returning whether the DSN sets an SSL CA."""
+    def _resolve_dsn(self, trimmed_dsn: str) -> None:
+        """Validate DSN URI and query parameters."""
         if self._is_cloudsql_dsn(trimmed_dsn):
-            return self._resolve_cloud_sql_dsn(trimmed_dsn)
+            self._resolve_cloud_sql_dsn(trimmed_dsn)
+            return
         if "://" in trimmed_dsn:
-            return self._validate_url_dsn(trimmed_dsn)
-        return False
+            self._validate_url_dsn(trimmed_dsn)
 
-    def _resolve_cloud_sql_dsn(self, trimmed_dsn: str) -> bool:
+    def _resolve_cloud_sql_dsn(self, trimmed_dsn: str) -> None:
         """Resolve `cloudsql://` DSN instance and validate its query parameters."""
         parsed_cloudsql = self._parse_cloudsql_dsn(trimmed_dsn)
         if self.cloud_sql_instance is None:
@@ -459,9 +478,8 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True):
                 if raw_ssl_mode.strip().lower() not in _ALLOWED_SSL_MODES:
                     msg = f"Unsupported MySQL {ssl_param} '{raw_ssl_mode}'"
                     raise ImproperConfigurationError(msg)
-        return any(ca_key in query_params for ca_key in ("ssl_ca", "ssl-ca", "sslca"))
 
-    def _validate_url_dsn(self, trimmed_dsn: str) -> bool:
+    def _validate_url_dsn(self, trimmed_dsn: str) -> None:
         """Validate standard `scheme://` DSN port and SSL query parameters."""
         parsed = urlsplit(trimmed_dsn)
         try:
@@ -477,10 +495,9 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True):
             if ssl_param in query_params and query_params[ssl_param][0].strip().lower() not in _ALLOWED_SSL_MODES:
                 msg = f"Unsupported MySQL {ssl_param} '{query_params[ssl_param][0]}'"
                 raise ImproperConfigurationError(msg)
-        return any(ca_key in query_params for ca_key in ("ssl_ca", "ssl-ca", "sslca"))
 
-    def _validate_auth(self, *, has_dsn_ssl_ca: bool) -> None:
-        """Enforce TLS and default AWS RDS CA bundle for remote cloud IAM token providers."""
+    def _validate_auth(self) -> None:
+        """Enforce TLS for remote cloud IAM token providers."""
         if not self._is_remote_cloud_iam_target():
             return
 
@@ -494,9 +511,6 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True):
                     f"and cannot be used with ssl_mode='{explicit_mode}'"
                 )
                 raise ImproperConfigurationError(msg)
-
-        if isinstance(self.token_provider, AWSRDSIAMTokenProvider) and self.ssl_ca is None and not has_dsn_ssl_ca:
-            msgspec.structs.force_setattr(self, "ssl_ca", aws_rds_root_ca_pem())
 
     @staticmethod
     def _is_cloudsql_dsn(dsn: str) -> bool:
@@ -569,6 +583,14 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True):
                 if canonical is not None:
                     modes.append(canonical)
         return modes
+
+    def _dsn_ssl_ca(self) -> str | None:
+        """Return the first recognized DSN SSL CA value in `ssl_ca`, `ssl-ca`, `sslca` precedence order."""
+        query = self._dsn_query()
+        for ca_param in _DSN_SSL_CA_PARAMS:
+            if ca_param in query:
+                return query[ca_param][0]
+        return None
 
     def _is_remote_cloud_iam_target(self) -> bool:
         """Return True for an AWS RDS or Azure Entra token provider on a non-loopback TCP endpoint."""
@@ -657,8 +679,8 @@ def build_mysql_client_kwargs(
 ) -> dict[str, Any]:
     """Build native MySQL client kwargs, injecting a pre-resolved IAM `token` when present.
 
-    The effective SSL mode is pinned before the token provider is detached so the provider-driven default
-    reaches the native client unchanged.
+    The effective SSL mode and SSL CA are pinned before the token provider is detached so
+    provider-driven defaults reach the native client unchanged.
     """
     if config.token_provider is not None or token is not None or skip_iam_sync:
         connect_kwargs = MySQLCore.build_connect_kwargs(
@@ -667,6 +689,7 @@ def build_mysql_client_kwargs(
                 token_provider=None,
                 enable_iam_auth=False,
                 ssl_mode=config.canonical_ssl_mode,
+                ssl_ca=config.effective_ssl_ca,
             )
         )
         connect_kwargs["enable_iam_auth"] = bool(config.enable_iam_auth)
@@ -752,5 +775,6 @@ _CANONICAL_SSL_MODE_MAP: dict[str, str] = {
 }
 
 _DEFAULT_DSN = "mysql://localhost:3306/vertebra"
+_DSN_SSL_CA_PARAMS: tuple[str, ...] = ("ssl_ca", "ssl-ca", "sslca")
 _DSN_SSL_MODE_PARAMS: tuple[str, ...] = ("ssl_mode", "ssl-mode", "sslmode", "ssl")
 _PLAINTEXT_FALLBACK_SSL_MODES = frozenset({"disable", "prefer"})

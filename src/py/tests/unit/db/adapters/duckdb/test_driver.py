@@ -2165,3 +2165,58 @@ async def test_duckdb_select_one_decodes_json_with_schema_type(mode: Literal["sy
         assert opt_miss is None
     finally:
         await settle(mode, driver.close())
+
+
+def test_duckdb_named_memory_sharing_and_pool_key(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Named `:memory:<name>` shares state within a process without creating files and resets on last close."""
+    monkeypatch.chdir(tmp_path)
+
+    cfg = DuckDBConfig(path=":memory:shared_py")
+    assert cfg.pool_key() == ("duckdb", ":memory:shared_py", False)
+    assert DuckDBConfig(path=":memory:").pool_key() is None
+    assert DuckDBConfig(path="").pool_key() is None
+
+    c1 = SyncDuckDBClient(":memory:shared_py")
+    c2 = SyncDuckDBClient(":memory:shared_py")
+    other = SyncDuckDBClient(":memory:other_py")
+    anon1 = SyncDuckDBClient(":memory:")
+    anon2 = SyncDuckDBClient(":memory:")
+    try:
+        c1.execute("CREATE TABLE t_mem (id INTEGER, label VARCHAR)")
+        c1.execute("INSERT INTO t_mem VALUES (1, 'hello')")
+
+        assert c2.fetch_rows("SELECT id, label FROM t_mem")[0] == [(1, "hello")]
+        assert list(tmp_path.iterdir()) == []
+
+        with pytest.raises(DatabaseError):
+            other.fetch_rows("SELECT * FROM t_mem")
+
+        anon1.execute("CREATE TABLE priv_mem (id INTEGER)")
+        with pytest.raises(DatabaseError):
+            anon2.fetch_rows("SELECT * FROM priv_mem")
+
+        with pytest.raises(InterfaceError):
+            SyncDuckDBClient(":memory:shared_py", read_only=True)
+
+        c1.close()
+        assert c2.fetch_rows("SELECT id, label FROM t_mem")[0] == [(1, "hello")]
+    finally:
+        c1.close()
+        c2.close()
+        other.close()
+        anon1.close()
+        anon2.close()
+
+    with SyncDuckDBClient(":memory:shared_py") as reopened, pytest.raises(DatabaseError):
+        reopened.fetch_rows("SELECT * FROM t_mem")
+
+    file_path = tmp_path / "persistent.duckdb"
+    with SyncDuckDBClient(str(file_path)) as writer:
+        writer.execute("CREATE TABLE persisted (id INTEGER)")
+        writer.execute("INSERT INTO persisted VALUES (7)")
+    assert file_path.exists()
+    with SyncDuckDBClient(str(file_path)) as reader:
+        assert reader.fetch_rows("SELECT id FROM persisted")[0] == [(7,)]

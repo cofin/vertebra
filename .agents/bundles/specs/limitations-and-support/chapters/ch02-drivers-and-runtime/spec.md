@@ -5,18 +5,18 @@ chapter_id: ch02-drivers-and-runtime
 title: "Preserve driver data and isolate workspace TLS"
 description: "Keep database values and diagnostics intact, isolate connection policy and move callback inspection out of dispatch."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
-current_task: t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
 plan_revision: 2
 plan_commit: "c6dca30"
-state_revision: 1
-last_reviewed_commit: null
+state_revision: 3
+last_reviewed_commit: "a004684f"
 created_at: 2026-12-19T01:50:01Z
 tags: [databases, compatibility, runtime]
 sources:
@@ -96,6 +96,29 @@ Supply passing checks and remaining exceptions to chapter 7 for `knowledge/domai
 
 ## 5. Implementation Plan
 
+- [x] [2e5df178] [t01: Reject lossy Sybase decimal conversion](tasks/t01-sybase-scale.md)
+- [x] [2e5df178] [t02: Preserve Db2 precision in Arrow batches](tasks/t02-db2-decimal.md)
+- [x] [2e5df178] [t03: Reject unknown Spanner parameter types](tasks/t03-spanner-types.md)
+- [x] [2e5df178] [t04: Classify statements after recursive CTE clauses](tasks/t04-spangres-cte.md)
+- [x] [2e5df178] [t05: Measure Spangres syntax support separately](tasks/t05-spangres-vendor.md)
+- [x] [2e5df178] [t06: Report every rejected BigQuery stream](tasks/t06-writer-errors.md)
+- [x] [60b9a1b1] [t07: Share named DuckDB memory within the process](tasks/t07-duckdb-memory.md)
+- [x] [60b9a1b1] [t08: Decode nested DuckDB timestamps by child type](tasks/t08-duckdb-hints.md)
+- [x] [60b9a1b1] [t09: Preserve UTC across DuckDB cursor fetches](tasks/t09-duckdb-fetch.md)
+- [x] [60b9a1b1] [t10: Limit client identity to workspace HTTP clients](tasks/t10-workspace-tls.md)
+- [x] [60b9a1b1] [t11: Expose matching native workspace TLS options](tasks/t11-native-tls.md)
+- [x] [bcca37b7] [t12: Separate Databricks pools by TLS identity](tasks/t12-workspace-config.md)
+- [x] [bcca37b7] [t13: Prove download and redirect origin isolation](tasks/t13-origin-isolation.md)
+- [x] [60b9a1b1] [t14: Distinguish transient Thrift failures](tasks/t14-thrift-errors.md)
+- [x] [60b9a1b1] [t15: Pass replica reads and redirect negotiation to RESP](tasks/t15-redis-native.md)
+- [x] [bcca37b7] [t16: Expose Redis routing flags in Python](tasks/t16-redis-config.md)
+- [x] [bcca37b7] [t17: Resolve MySQL trust after host selection](tasks/t17-mysql-trust.md)
+- [x] [bcca37b7] [t18: Verify PostgreSQL trust against final targets](tasks/t18-postgres-trust.md)
+- [x] [bcca37b7] [t19: Check native SQLSpec isolation before first import](tasks/t19-sqlspec-import.md)
+- [x] [bcca37b7] [t20: Bind response callback shape before exception dispatch](tasks/t20-exception-arity.md)
+- [x] [2e5df178] [t21: Fix MongoDB/Databricks data consistency and trim unused Cargo deps](tasks/t21-driver-consistency-and-cargo.md)
+- [x] [2e5df178] [t22: Support explicit session attribute clearing in vertebra-oracle](tasks/t22-oracle-session-clear.md)
+
 Run independent worksheets in parallel. Follow `depends_on` for shared files. Rust tests in the same source module use its existing test section. Rebuild native extensions with `make dev` before Python integration checks. Run the worksheet commands and these combined checks from the repository root in an isolated test environment.
 
 ```sh
@@ -107,27 +130,4 @@ uv run --no-sync pytest -q --tb=short src/py/tests/unit/db/adapters/{postgres,my
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All worksheets are pending. Record live Spangres outcomes separately. Start the broker chapter only after these checks and review.
-
-- [ ] [t01: Reject lossy Sybase decimal conversion](tasks/t01-sybase-scale.md)
-- [ ] [t02: Preserve Db2 precision in Arrow batches](tasks/t02-db2-decimal.md)
-- [ ] [t03: Reject unknown Spanner parameter types](tasks/t03-spanner-types.md)
-- [ ] [t04: Classify statements after recursive CTE clauses](tasks/t04-spangres-cte.md)
-- [ ] [t05: Measure Spangres syntax support separately](tasks/t05-spangres-vendor.md)
-- [ ] [t06: Report every rejected BigQuery stream](tasks/t06-writer-errors.md)
-- [ ] [t07: Share named DuckDB memory within the process](tasks/t07-duckdb-memory.md)
-- [ ] [t08: Decode nested DuckDB timestamps by child type](tasks/t08-duckdb-hints.md)
-- [ ] [t09: Preserve UTC across DuckDB cursor fetches](tasks/t09-duckdb-fetch.md)
-- [ ] [t10: Limit client identity to workspace HTTP clients](tasks/t10-workspace-tls.md)
-- [ ] [t11: Expose matching native workspace TLS options](tasks/t11-native-tls.md)
-- [ ] [t12: Separate Databricks pools by TLS identity](tasks/t12-workspace-config.md)
-- [ ] [t13: Prove download and redirect origin isolation](tasks/t13-origin-isolation.md)
-- [ ] [t14: Distinguish transient Thrift failures](tasks/t14-thrift-errors.md)
-- [ ] [t15: Pass replica reads and redirect negotiation to RESP](tasks/t15-redis-native.md)
-- [ ] [t16: Expose Redis routing flags in Python](tasks/t16-redis-config.md)
-- [ ] [t17: Resolve MySQL trust after host selection](tasks/t17-mysql-trust.md)
-- [ ] [t18: Verify PostgreSQL trust against final targets](tasks/t18-postgres-trust.md)
-- [ ] [t19: Check native SQLSpec isolation before first import](tasks/t19-sqlspec-import.md)
-- [ ] [t20: Bind response callback shape before exception dispatch](tasks/t20-exception-arity.md)
-- [ ] [t21: Fix MongoDB/Databricks data consistency and trim unused Cargo deps](tasks/t21-driver-consistency-and-cargo.md)
-- [ ] [t22: Support explicit session attribute clearing in vertebra-oracle](tasks/t22-oracle-session-clear.md)
+All 22 tasks are completed as of `bcca37b7` (pending Lane 2 independent review).

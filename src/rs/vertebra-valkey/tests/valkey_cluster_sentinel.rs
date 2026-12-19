@@ -8,60 +8,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use _valkey::client::{PipelineDecoder, QueuedCommand, RespEngine};
 use _valkey::cluster::validate_cluster_keys_same_slot;
-use _valkey::codec::{RespValue, try_decode_frame};
 use _valkey::config::RespConfig;
 use _valkey::error::RespErrorKind;
 use _valkey::{TlsProfile, crc16_xmodem, valkey_hash_slot};
-use bytes::{BufMut, BytesMut};
+use bytes::BytesMut;
 use parking_lot::Mutex;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
-
-fn encode_bulk(s: &[u8]) -> Vec<u8> {
-    let mut out = format!("${}\r\n", s.len()).into_bytes();
-    out.extend_from_slice(s);
-    out.extend_from_slice(b"\r\n");
-    out
-}
-
-fn encode_array(items: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = format!("*{}\r\n", items.len()).into_bytes();
-    for item in items {
-        out.extend_from_slice(item);
-    }
-    out
-}
-
-fn encode_int(n: i64) -> Vec<u8> {
-    format!(":{n}\r\n").into_bytes()
-}
-
-fn cmd_parts(frame: RespValue) -> Vec<String> {
-    frame
-        .into_unattributed()
-        .as_slice()
-        .unwrap_or(&[])
-        .iter()
-        .map(|v| v.as_str().map_or_else(String::new, |s| s.into_owned()))
-        .collect()
-}
-
-async fn read_next_cmd<S: tokio::io::AsyncRead + Unpin>(
-    stream: &mut S,
-    buf: &mut BytesMut,
-) -> Option<Vec<String>> {
-    let mut tmp = [0u8; 4096];
-    loop {
-        if let Ok(Some(frame)) = try_decode_frame(buf) {
-            return Some(cmd_parts(frame));
-        }
-        let n = stream.read(&mut tmp).await.ok()?;
-        if n == 0 {
-            return None;
-        }
-        buf.put_slice(&tmp[..n]);
-    }
-}
+use vertebra_resp::test_support::{encode_array, encode_bulk, encode_int, read_next_cmd};
 
 fn build_cluster_shards_reply(p1_port: u16, r1_port: u16, p2_port: u16) -> Vec<u8> {
     let shard1 = encode_array(&[

@@ -9,13 +9,14 @@ import logging
 import signal
 import time
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 import msgspec
 
 from vertebra.framework.queues.base import QUEUE_SERVICE_STATE_KEY
 from vertebra.telemetry.otel import SpanData, SpanExporter, TraceContext
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils._weak_cache import WeakIdentityCache, callable_cache_target
 from vertebra.utils.lifecycle import LameDuckController
 from vertebra.utils.module_loader import ensure_module
 
@@ -52,7 +53,10 @@ __all__ = (
     "run_oneshot",
 )
 
+type _HeartbeatCallMode = Literal["task_ids", "envelope_with_worker", "envelope"]
+
 _HELD_LANE_KEY: contextvars.ContextVar[str | None] = contextvars.ContextVar("vertebra_held_lane_key", default=None)
+_HEARTBEAT_SIG_CACHE: Final[WeakIdentityCache[str, _HeartbeatCallMode]] = WeakIdentityCache()
 
 log = logging.getLogger(__name__)
 
@@ -920,6 +924,30 @@ parse_lane_concurrency = WorkerRunner.parse_lane_concurrency
 run_oneshot = WorkerRunner.run_oneshot
 
 
+def _inspect_heartbeat_mode(heartbeat_fn: "Callable[..., Any]") -> _HeartbeatCallMode:
+    """Inspect a backend heartbeat callable's calling convention."""
+    try:
+        sig = inspect.signature(heartbeat_fn)
+    except (TypeError, ValueError):
+        return "envelope"
+    params = list(sig.parameters.values())
+    if params and params[0].name == "task_ids":
+        return "task_ids"
+    if params and params[0].name == "envelope_or_ids" and "worker_id" in sig.parameters:
+        return "envelope_with_worker"
+    return "envelope"
+
+
+def _resolve_heartbeat_mode(heartbeat_fn: "Callable[..., Any]") -> _HeartbeatCallMode:
+    """Resolve and weakref-cache a backend heartbeat callable's calling convention."""
+    target, tag = callable_cache_target(heartbeat_fn)
+    return _HEARTBEAT_SIG_CACHE.get_or_compute(
+        target,
+        tag,
+        lambda: _inspect_heartbeat_mode(heartbeat_fn),
+    )
+
+
 def _invoke_backend_heartbeat(
     heartbeat_fn: "Callable[..., Any]",
     env: "TaskEnvelope",
@@ -927,14 +955,11 @@ def _invoke_backend_heartbeat(
     worker_id: str,
     lease_seconds: float,
 ) -> Any:
-    try:
-        sig = inspect.signature(heartbeat_fn)
-    except (TypeError, ValueError):
-        return heartbeat_fn(env, lease_seconds=lease_seconds)
-    params = list(sig.parameters.values())
-    if params and params[0].name == "task_ids":
+    """Invoke a queue backend heartbeat callback using its cached calling convention."""
+    mode = _resolve_heartbeat_mode(heartbeat_fn)
+    if mode == "task_ids":
         return heartbeat_fn([env.task_id], worker_id=worker_id, lease_seconds=lease_seconds)
-    if params and params[0].name == "envelope_or_ids" and "worker_id" in sig.parameters:
+    if mode == "envelope_with_worker":
         return heartbeat_fn(env, worker_id=worker_id, lease_seconds=lease_seconds)
     return heartbeat_fn(env, lease_seconds=lease_seconds)
 

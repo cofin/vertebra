@@ -6,7 +6,7 @@ title: "Limit client identity to workspace HTTP clients"
 description: "Limit client identity to workspace HTTP clients."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 60b9a1b1
 sources:
   - id: workspace-tls
     resource: "repo:src/rs/vertebra-databricks/src/client.rs::DatabricksClient"
@@ -57,5 +57,5 @@ cargo test -q --manifest-path src/rs/Cargo.toml -p vertebra-databricks
 
 ## Acceptance Criteria
 
-- [ ] Reject unpaired, malformed and plaintext identity inputs and strict HTTP.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Reject unpaired, malformed and plaintext identity inputs and strict HTTP.
+- [x] Run the listed checks and identify any skipped live cases.

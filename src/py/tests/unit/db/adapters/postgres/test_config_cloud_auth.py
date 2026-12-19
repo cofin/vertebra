@@ -6,6 +6,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+import msgspec
 import pytest
 
 from tests.unit.db.adapters.postgres._doubles.wire import (
@@ -707,3 +708,112 @@ def test_native_postgres_client_accepts_valid_tls_profile(client_cls: type[Any],
     """Native PostgreSQL clients accept `compatible` everywhere and `strict` with a TLS-only `sslmode` or connector."""
     client = client_cls(user="alice", database="app", host="db.internal", **kwargs)
     assert client is not None
+
+
+def test_postgres_aws_rds_trust_resolves_against_final_targets_without_storing_bundle(tmp_path: Path) -> None:
+    """Replacing remote targets with loopback or sockets drops derived RDS CA; reversing restores it without mutating config."""
+    rds_provider = _make_cloud_token_provider("aws_rds")
+    expected_rds_bytes = aws_rds_root_ca_pem().encode("utf-8")
+
+    remote_cfg = PostgreSQLConfig(
+        dsn="postgresql://iam_user@orders.c9akciq32.us-east-1.rds.amazonaws.com:5432/appdb",
+        token_provider=rds_provider,
+    )
+    assert remote_cfg.ca_pem is None
+    assert build_native_client_options(remote_cfg, env={}).ca_pem == expected_rds_bytes
+
+    loopback_replaced = msgspec.structs.replace(remote_cfg, dsn="postgresql://iam_user@127.0.0.1:5432/appdb")
+    assert loopback_replaced.ca_pem is None
+    assert build_native_client_options(loopback_replaced, env={}).ca_pem is None
+    assert build_native_client_options(remote_cfg, env={}, host="127.0.0.1").ca_pem is None
+    assert (
+        build_native_client_options(remote_cfg, env={}, dsn="postgresql://iam_user@localhost:5432/appdb").ca_pem is None
+    )
+
+    remote_restored = msgspec.structs.replace(
+        loopback_replaced,
+        dsn="postgresql://iam_user@orders.c9akciq32.us-east-1.rds.amazonaws.com:5432/appdb",
+    )
+    assert remote_restored.ca_pem is None
+    assert build_native_client_options(remote_restored, env={}).ca_pem == expected_rds_bytes
+    assert (
+        build_native_client_options(
+            loopback_replaced,
+            env={},
+            host="orders.c9akciq32.us-east-1.rds.amazonaws.com",
+        ).ca_pem
+        == expected_rds_bytes
+    )
+
+    socket_cfg = msgspec.structs.replace(remote_cfg, dsn="postgresql://iam_user@/appdb?host=/var/run/postgresql")
+    assert build_native_client_options(socket_cfg, env={}).ca_pem is None
+    assert build_native_client_options(remote_cfg, env={}, unix_socket="/var/run/postgresql").ca_pem is None
+
+    mixed_cfg = PostgreSQLConfig(
+        dsn="postgresql://iam_user@127.0.0.1:5432,orders.c9akciq32.us-east-1.rds.amazonaws.com:5432/appdb",
+        token_provider=rds_provider,
+    )
+    assert mixed_cfg.ca_pem is None
+    assert build_native_client_options(mixed_cfg, env={}).ca_pem == expected_rds_bytes
+    all_loopback = msgspec.structs.replace(mixed_cfg, dsn="postgresql://iam_user@127.0.0.1:5432,localhost:5432/appdb")
+    assert build_native_client_options(all_loopback, env={}).ca_pem is None
+
+    explicit_pem_cfg = PostgreSQLConfig(
+        dsn="postgresql://iam_user@orders.c9akciq32.us-east-1.rds.amazonaws.com:5432/appdb",
+        token_provider=rds_provider,
+        ca_pem=aws_rds_root_ca_pem(),
+    )
+    explicit_loopback = msgspec.structs.replace(explicit_pem_cfg, dsn="postgresql://iam_user@127.0.0.1:5432/appdb")
+    assert explicit_loopback.ca_pem == aws_rds_root_ca_pem()
+    assert build_native_client_options(explicit_loopback, env={}).ca_pem == expected_rds_bytes
+
+    env_pem = "-----BEGIN CERTIFICATE-----\nENVROOTCA=\n-----END CERTIFICATE-----\n"
+    dsn_pem = "-----BEGIN CERTIFICATE-----\nDSNROOTCA=\n-----END CERTIFICATE-----\n"
+    override_pem = "-----BEGIN CERTIFICATE-----\nOVERRIDECA=\n-----END CERTIFICATE-----\n"
+    env_ca_file = tmp_path / "env-ca.pem"
+    dsn_ca_file = tmp_path / "dsn-ca.pem"
+    env_ca_file.write_text(env_pem, encoding="utf-8")
+    dsn_ca_file.write_text(dsn_pem, encoding="utf-8")
+
+    assert build_native_client_options(remote_cfg, env={"PGSSLROOTCERT": str(env_ca_file)}).ca_pem == env_pem.encode(
+        "utf-8"
+    )
+    assert (
+        build_native_client_options(explicit_pem_cfg, env={"PGSSLROOTCERT": str(env_ca_file)}).ca_pem
+        == expected_rds_bytes
+    )
+    dsn_ca_cfg = PostgreSQLConfig(
+        dsn=f"postgresql://iam_user@orders.c9akciq32.us-east-1.rds.amazonaws.com:5432/appdb?sslrootcert={dsn_ca_file}",
+        token_provider=rds_provider,
+        ca_pem=aws_rds_root_ca_pem(),
+    )
+    assert build_native_client_options(dsn_ca_cfg, env={"PGSSLROOTCERT": str(env_ca_file)}).ca_pem == dsn_pem.encode(
+        "utf-8"
+    )
+    assert build_native_client_options(
+        dsn_ca_cfg, env={"PGSSLROOTCERT": str(env_ca_file)}, ca_pem=override_pem
+    ).ca_pem == override_pem.encode("utf-8")
+
+    class _StaticTokenProvider:
+        def resolve_sync(self, *, force_refresh: bool = False) -> str:
+            _ = force_refresh
+            return "static-token"
+
+        async def resolve_async(self, *, force_refresh: bool = False) -> str:
+            _ = force_refresh
+            return "static-token"
+
+        def invalidate(self) -> None:
+            return None
+
+    for non_aws_provider in (
+        _make_cloud_token_provider("azure_entra"),
+        _make_cloud_token_provider("aws_dsql"),
+        _StaticTokenProvider(),
+    ):
+        non_aws_cfg = PostgreSQLConfig(
+            dsn="postgresql://iam_user@orders.c9akciq32.us-east-1.rds.amazonaws.com:5432/appdb",
+            token_provider=non_aws_provider,
+        )
+        assert non_aws_cfg.ca_pem is None
+        assert build_native_client_options(non_aws_cfg, env={}).ca_pem is None

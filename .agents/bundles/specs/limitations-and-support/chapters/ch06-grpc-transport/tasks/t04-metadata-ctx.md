@@ -6,7 +6,7 @@ title: "Preserve repeated and binary metadata"
 description: "Preserve repeated and binary metadata."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -18,10 +18,10 @@ tests:
 estimated_loc: 210
 plan_revision: 2
 plan_commit: "c6dca30"
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "616c5600"
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/extensions/grpc/status.py::GrpcContext"
@@ -59,5 +59,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/grpc/status.py src/py/ver
 
 ## Acceptance Criteria
 
-- [ ] Observe ordered duplicates, binary values and custom headers on empty success and failure.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Observe ordered duplicates, binary values and custom headers on empty success and failure.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

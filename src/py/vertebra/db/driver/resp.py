@@ -332,6 +332,8 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
     def pool_key(self) -> tuple[Any, ...]:
         """Return the canonical shared-pool fingerprint tuple."""
         memorystore_id = getattr(self, "memorystore_instance_id", None) or ""
+        read_from_replicas = bool(getattr(self, "read_from_replicas", False))
+        enable_capa_redirect = bool(getattr(self, "enable_capa_redirect", False))
         default_tracking = self.dialect == "valkey"
         db_provider = self.effective_database_token_provider
         has_sentinel_creds = bool(self.sentinel_username) or self.sentinel_password is not None
@@ -349,6 +351,8 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
             and not self.effective_iam_enabled
             and not memorystore_id
             and not self.shared_pubsub_socket
+            and not read_from_replicas
+            and not enable_capa_redirect
             and db_provider is None
         ):
             return (self.dialect, self.url)
@@ -371,6 +375,8 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
             base_key = (*base_key, self.sentinel_username or "", self.sentinel_password is not None)
         if self.shared_pubsub_socket:
             base_key = (*base_key, self.shared_pubsub_socket)
+        if read_from_replicas or enable_capa_redirect:
+            base_key = (*base_key, ("redis_routing", read_from_replicas, enable_capa_redirect))
         if db_provider is None:
             return base_key
         try:
@@ -1037,6 +1043,15 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
     async def publish(self, channel: str, message: bytes | str) -> int:
         """Publish a message to channel."""
         return await self._run_with_client(lambda client: client.publish(channel, message))
+
+    async def close(self) -> None:
+        """Close connections and release client resources asynchronously."""
+        msg = f"{type(self).__name__} must implement close()"
+        raise NotImplementedError(msg)
+
+    async def aclose(self) -> None:
+        """Close connections and release client resources asynchronously (delegates to ``close()``)."""
+        await self.close()
 
     async def _apply_token(self, token: str) -> None:
         """Apply a refreshed bearer token via reconnect when supported or by rebuilding the client."""

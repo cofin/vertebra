@@ -2491,3 +2491,135 @@ async def test_deferred_begin_async_cursor_shields_rollback_on_cancellation() ->
         assert drv.in_transaction is False
     finally:
         await conn.close()
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_attr", "expected_is_bytes"),
+    [
+        ("postgresql://u:p@db.example:5432/app", "ca_pem", False),
+        ("mysql://u:p@db.example:3306/app", "ssl_ca", False),
+        ("mariadb://u:p@db.example:3306/app", "ssl_ca", False),
+        ("mssql://u:p@db.example:1433/app", "ca_pem", True),
+        ("bigquery://proj-1/ds_1", "ca_pem", True),
+        ("spanner://proj-1/inst-1/db-1", "ca_pem", True),
+        ("spangres://proj-1/inst-1/db-1", "ca_pem", True),
+        ("databricks://tok@adb-1.azuredatabricks.net?http_path=/sql/1.0/warehouses/wh1", "ca_pem", True),
+        ("db2://u:p@db.example:50000/app", "ca_pem", True),
+        ("sybase://u:p@db.example:5000/app", "ca_pem", True),
+    ],
+)
+@pytest.mark.parametrize("param_name", ["ca_pem", "ssl_ca"])
+@pytest.mark.parametrize("as_bytes", [False, True], ids=["str", "bytes"])
+def test_dbapi_unifies_ca_pem_and_ssl_ca_str_or_bytes_across_engines(
+    url: str,
+    expected_attr: str,
+    expected_is_bytes: bool,
+    param_name: str,
+    as_bytes: bool,
+) -> None:
+    """PEP 249 DB-API normalizes both ca_pem and ssl_ca (str or bytes) onto every TLS-capable engine config."""
+    pem_text = "-----BEGIN CERTIFICATE-----\nMIIB+TCCAWACCQD=\n-----END CERTIFICATE-----\n"
+    raw_value: str | bytes = pem_text.encode("utf-8") if as_bytes else pem_text
+    expected_value: str | bytes = pem_text.encode("utf-8") if expected_is_bytes else pem_text
+
+    _, cfg = dbapi_sync._resolve_dbapi_config(
+        url,
+        driver=None,
+        driver_broker=None,
+        connect_kwargs={param_name: raw_value},
+    )
+    assert cfg is not None
+    assert getattr(cfg, expected_attr) == expected_value
+
+    _, base_cfg = dbapi_sync._resolve_dbapi_config(
+        url,
+        driver=None,
+        driver_broker=None,
+        connect_kwargs={},
+    )
+    assert base_cfg is not None
+    _, replaced_cfg = dbapi_sync._resolve_dbapi_config(
+        base_cfg,
+        driver=None,
+        driver_broker=None,
+        connect_kwargs={param_name: raw_value},
+    )
+    assert replaced_cfg is not None
+    assert getattr(replaced_cfg, expected_attr) == expected_value
+
+
+def test_dbapi_ca_pem_ssl_ca_rejects_conflicts_and_invalid_values() -> None:
+    """Conflicting ca_pem+ssl_ca, invalid types, and bad UTF-8 bytes raise PEP 249 InterfaceError."""
+    pem_text = "-----BEGIN CERTIFICATE-----\nMIIB+TCCAWACCQD=\n-----END CERTIFICATE-----\n"
+    with pytest.raises(InterfaceError, match="Specify only one"):
+        dbapi_sync._resolve_dbapi_config(
+            "postgresql://u:p@db.example:5432/app",
+            driver=None,
+            driver_broker=None,
+            connect_kwargs={"ca_pem": pem_text, "ssl_ca": pem_text},
+        )
+    with pytest.raises(InterfaceError, match="Invalid UTF-8"):
+        dbapi_sync._resolve_dbapi_config(
+            "mysql://u:p@db.example:3306/app",
+            driver=None,
+            driver_broker=None,
+            connect_kwargs={"ca_pem": b"\xff\xfe"},
+        )
+    with pytest.raises(InterfaceError, match="must be str or bytes"):
+        dbapi_sync._resolve_dbapi_config(
+            "databricks://tok@adb-1.azuredatabricks.net?http_path=/sql/1.0/warehouses/wh1",
+            driver=None,
+            driver_broker=None,
+            connect_kwargs={"ssl_ca": 12345},
+        )
+
+
+async def test_async_db_drivers_and_dbapi_connection_expose_aclose_parity() -> None:
+    """Every async database driver and AsyncDBAPIConnection exposes an async aclose() delegating to close()."""
+    import inspect
+
+    from vertebra.db.adapters.bigquery.driver import AsyncBigQueryDriver
+    from vertebra.db.adapters.databricks.driver import AsyncDatabricksDriver
+    from vertebra.db.adapters.db2.driver import AsyncDB2Driver
+    from vertebra.db.adapters.duckdb.driver import AsyncDuckDBDriver
+    from vertebra.db.adapters.mongodb.driver import AsyncMongoDBDriver
+    from vertebra.db.adapters.mssql.driver import AsyncMSSQLDriver
+    from vertebra.db.adapters.mysql.driver import AsyncMySQLDriver
+    from vertebra.db.adapters.oracle.driver import AsyncOracleDriver
+    from vertebra.db.adapters.postgres.driver import AsyncPostgreSQLDriver
+    from vertebra.db.adapters.redis.driver import AsyncRedisDriver
+    from vertebra.db.adapters.spanner.driver import AsyncSpannerDriver
+    from vertebra.db.adapters.sqlite.driver import AsyncSQLiteDriver
+    from vertebra.db.adapters.sybase.driver import AsyncSybaseDriver
+    from vertebra.db.adapters.valkey.driver import AsyncValkeyDriver
+
+    async_driver_classes = (
+        AsyncBigQueryDriver,
+        AsyncDatabricksDriver,
+        AsyncDB2Driver,
+        AsyncDuckDBDriver,
+        AsyncMongoDBDriver,
+        AsyncMSSQLDriver,
+        AsyncMySQLDriver,
+        AsyncOracleDriver,
+        AsyncPostgreSQLDriver,
+        AsyncRedisDriver,
+        AsyncSpannerDriver,
+        AsyncSQLiteDriver,
+        AsyncSybaseDriver,
+        AsyncValkeyDriver,
+    )
+    for driver_cls in async_driver_classes:
+        aclose_fn = getattr(driver_cls, "aclose", None)
+        assert callable(aclose_fn), f"{driver_cls.__name__} missing aclose()"
+        assert inspect.iscoroutinefunction(aclose_fn), f"{driver_cls.__name__}.aclose must be async"
+
+    sqlite_driver = AsyncSQLiteDriver(SQLiteConfig(path=":memory:"))
+    await sqlite_driver.connect()
+    await sqlite_driver.aclose()
+    assert sqlite_driver.closed is True
+
+    conn = AsyncDBAPIConnection("sqlite+vtb_async:///:memory:", share_pool=False)
+    assert conn.closed is False
+    await conn.aclose()
+    assert conn.closed is True

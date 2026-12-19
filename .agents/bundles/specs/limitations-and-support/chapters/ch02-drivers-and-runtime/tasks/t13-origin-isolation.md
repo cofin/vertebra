@@ -6,7 +6,7 @@ title: "Prove download and redirect origin isolation"
 description: "Prove download and redirect origin isolation."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t12"]
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: bcca37b7
 sources:
   - id: origin-isolation
     resource: "repo:src/rs/vertebra-databricks/src/download.rs::PresignedDownloader"
@@ -56,5 +56,5 @@ uv run --no-sync ruff check src/py/tests/unit/db/adapters/databricks/test_driver
 
 ## Acceptance Criteria
 
-- [ ] Assert both workspace calls present the expected certificate and bearer.
-- [ ] Run the listed checks and identify any skipped live cases.
+- [x] Assert both workspace calls present the expected certificate and bearer.
+- [x] Run the listed checks and identify any skipped live cases.
