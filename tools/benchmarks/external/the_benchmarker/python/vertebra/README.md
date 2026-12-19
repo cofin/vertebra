@@ -19,7 +19,7 @@ make -f python/vertebra/.Makefile test
 
 ## Local Source Verification
 
-Run the standalone server locally from this directory (or verify via the offline contract suite in `src/py/tests/unit/tools/test_external_benchmark_submissions.py`):
+Run the standalone server locally from this directory (or typecheck all external benchmark submissions via `make bench-external-check`):
 
 ```bash
 VERTEBRA_ACCESS_LOG=0 uv run --no-sync vtb run server:app --host 0.0.0.0 --port 3000 --workers 1 --no-banner

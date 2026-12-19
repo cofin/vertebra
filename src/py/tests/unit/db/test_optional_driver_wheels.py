@@ -760,7 +760,7 @@ def test_verify_slim_core_wheel_accepts_lean_core_and_rejects_leaks(
         b"Name: vertebra-core\n"
         b"Version: 0.12.0\n"
         b"Requires-Dist: msgspec>=0.23.0\n"
-        b"Requires-Dist: pyyaml>=6.0 ; extra == 'cli'\n"
+        b"Requires-Dist: vertebra-postgres==0.12.0 ; extra == 'postgres'\n"
     )
     clean_entries = _base_core_wheel_entries(metadata=clean_meta)
     clean_core = _write_wheel_archive(

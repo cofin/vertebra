@@ -261,6 +261,7 @@ __all__ = (
     "handler_id",
     "head",
     "http_query",
+    "main_cli",
     "mutation",
     "options",
     "patch",

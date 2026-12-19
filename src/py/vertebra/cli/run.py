@@ -513,10 +513,10 @@ def run(
                 ) from e
     except CLIError:
         raise
-    except Exception as exc:
+    except Exception:
         if lifespan_entered:
             raise
-        logger.exception("Application startup failed: %s", exc)  # noqa: TRY401
+        logger.exception("Application startup failed")
         sys.exit(EXIT_STARTUP_FAILURE)
     sys.exit(exit_code)
 

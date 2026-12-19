@@ -103,9 +103,8 @@ def main() -> None:
     except Exception as exc:
         configure_logging_from_env(preserve_user_handlers=True)
         logger.exception(
-            "Worker startup failed during import of %r: %s",
+            "Worker startup failed during import of %r",
             app_path,
-            exc,  # noqa: TRY401
             exc_info=(type(exc), exc, exc.__traceback__),
         )
         sys.exit(EXIT_STARTUP_FAILURE)
