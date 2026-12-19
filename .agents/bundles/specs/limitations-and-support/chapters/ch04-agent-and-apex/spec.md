@@ -5,7 +5,7 @@ chapter_id: ch04-agent-and-apex
 title: "Validate provider streams, workflows, A2UI, and APEX"
 description: "Limit provider requests, validate tool inputs before dispatch, and isolate APEX mutations and pooled sessions."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
@@ -120,11 +120,11 @@ All tasks await chapter 3. Complete the checks and review before chapter 5.
 - [x] [20626e04] [t12: Reset inherited surface settings](tasks/t12-templates.md)
 - [x] [20626e04] [t13: Validate static and bound workflow arguments](tasks/t13-step-schema.md)
 - [x] [20626e04] [t14: Apply step deadlines and sanitize workflow failures](tasks/t14-deadlines.md)
-- [ ] [t15: Require executable APEX page bindings](tasks/t15-bindings.md)
-- [ ] [t16: Enforce nonnegative limits and mutation approval](tasks/t16-policy.md)
-- [ ] [t17: Reject stale offline updates before writes](tasks/t17-etags.md)
-- [ ] [t18: Verify scoped APEX handoff claims](tasks/t18-claims.md)
-- [ ] [t19: Remove session metadata before pool return](tasks/t19-pool-cleanup.md)
-- [ ] [t20: Encode ORDS paths and propagate trace context](tasks/t20-ords-paths.md)
-- [ ] [t21: Resolve local ORDS request schemas](tasks/t21-ords-schemas.md)
-- [ ] [t22: Close only owned ORDS clients](tasks/t22-ords-ownership.md)
+- [x] [5fdab9df] [t15: Require executable APEX page bindings](tasks/t15-bindings.md)
+- [x] [5fdab9df] [t16: Enforce nonnegative limits and mutation approval](tasks/t16-policy.md)
+- [x] [5fdab9df] [t17: Reject stale offline updates before writes](tasks/t17-etags.md)
+- [x] [5fdab9df] [t18: Verify scoped APEX handoff claims](tasks/t18-claims.md)
+- [x] [5fdab9df] [t19: Remove session metadata before pool return](tasks/t19-pool-cleanup.md)
+- [x] [5fdab9df] [t20: Encode ORDS paths and propagate trace context](tasks/t20-ords-paths.md)
+- [x] [5fdab9df] [t21: Resolve local ORDS request schemas](tasks/t21-ords-schemas.md)
+- [x] [5fdab9df] [t22: Close only owned ORDS clients](tasks/t22-ords-ownership.md)

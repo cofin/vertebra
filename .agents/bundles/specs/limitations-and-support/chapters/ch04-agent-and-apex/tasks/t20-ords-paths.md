@@ -6,7 +6,7 @@ title: "Encode ORDS paths and propagate trace context"
 description: "Encode ORDS paths and propagate trace context and verify the public behavior offline."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -24,7 +24,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 5fdab9df
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/extensions/apex/openapi.py::ORDSMCPSynthesizer"
