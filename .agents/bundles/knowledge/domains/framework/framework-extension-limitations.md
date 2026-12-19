@@ -16,6 +16,9 @@ generated:
   by: flow/0.30.1
   at: "2026-11-17T05:50:00Z"
 verified:
+  - by: agent:executor
+    at: "2026-12-19T18:35:00Z"
+    commit: 48cc1425
   - by: agent:bb-executor
     at: "2026-12-17T23:30:00Z"
     commit: cd553e2a
@@ -61,7 +64,7 @@ sources:
     title: SharedQueue POSIX shared-memory path hashing and bounds
   - id: pyproject-toml
     resource: repo:pyproject.toml
-    title: Optional host extra dependencies for framework extensions
+    title: Companion-only extras declaration in pyproject.toml (no host framework extras)
   - id: litestar-vite-plugin-py
     resource: repo:src/py/vertebra/extensions/litestar/vite/plugin.py
     title: Slotted BundlerVitePlugin(VitePlugin) exposing client_aliases
@@ -116,7 +119,7 @@ Current framework extension capabilities live in [Framework Extensions: Litestar
 [^starlette-plugin-py]: `src/py/vertebra/extensions/starlette/plugin.py` — Starlette `VertebraPlugin.init_app` idempotency guard.
 [^fastapi-plugin-py]: `src/py/vertebra/extensions/fastapi/plugin.py` — FastAPI `VertebraPlugin.init_app` idempotency guard.
 [^queue-ring-rs]: `src/rs/vertebra-py/src/queue_ring.rs` — `SharedQueue` POSIX shared-memory path hashing and capacity bounds.
-[^pyproject-toml]: `pyproject.toml` — Optional host extra dependencies for framework extensions.
+[^pyproject-toml]: `pyproject.toml` — Companion-only extras declaration (no host framework extras).
 [^litestar-vite-plugin-py]: `src/py/vertebra/extensions/litestar/vite/plugin.py` — Slotted `BundlerVitePlugin(VitePlugin)` exposing `client_aliases`.
 [^litestar-direct-plan-py]: `src/py/vertebra/extensions/litestar/_direct_plan.py` — Litestar direct signature plan body decoder and JSON encoding path.
 [^fastapi-fastpath-py]: `src/py/vertebra/extensions/fastapi/fastpath.py` — FastAPI direct route response serializer and TypeAdapter fallback.

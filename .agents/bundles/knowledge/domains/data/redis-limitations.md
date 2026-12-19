@@ -9,6 +9,9 @@ generated:
   at: "2026-11-16T01:40:00Z"
 verified:
   - by: agent:executor
+    at: "2026-12-19T18:45:00Z"
+    commit: "48cc1425"
+  - by: agent:executor
     at: "2026-12-17T01:45:00Z"
     commit: 5adf4c459
   - by: agent:flow-executor
@@ -36,6 +39,9 @@ sources:
   - id: redis-queue-py
     resource: repo:src/py/vertebra/framework/queues/backends/redis.py::RedisQueueBackend
     title: Redis Streams consumer groups and sorted-set delayed task scheduling
+  - id: redis-py-client-rs
+    resource: repo:src/rs/vertebra-redis/src/py_client.rs::SyncRedisClient
+    title: Native Redis PyO3 client forwarding read_from_replicas and enable_capa_redirect into RedisBuildOptions
 ---
 
 # Redis Native Driver Limitations
@@ -51,12 +57,13 @@ sources:
 - Google Cloud Memorystore IAM authentication: Cloud Memorystore instances require short-lived Google Cloud OAuth2 access tokens via `GcpTokenCacheCapsule` / `GcpTokenSnapshot`; instances without automatic token cache renewal disconnect when credentials expire [^redis-config-py].
 - Rejection of `memory://` URLs: `RedisConfig` accepts `redis://`, `rediss://`, and `unix://` schemes and rejects `memory://`, `valkey://`, and `valkeys://` with `ImproperConfigurationError` during driver initialization [^redis-config-py].
 - Redis Streams queue semantics: `RedisQueueBackend` relies on Redis `5.0+` consumer groups (`XREADGROUP`, `XACK`) and Redis `6.2+` stale-message recovery (`XAUTOCLAIM`); dead-letter promotion is bounded by `TaskRetryPolicy.max_retries` before relocation to the dead-letter stream [^redis-queue-py].
+- Opt-in Cluster replica routing & `CLIENT CAPA redirect`: `RedisConfig` and native `SyncRedisClient` / `AsyncRedisClient` expose `read_from_replicas: bool = False` and `enable_capa_redirect: bool = False` (forwarded through `RedisBuildOptions` and included in `BaseRESPConfig.pool_key()`); both remain disabled by default on Redis (unlike Valkey Cluster, which enables `enable_capa_redirect=True`) [^redis-config-py] [^resp-py] [^redis-py-client-rs].
 <!-- truth: end -->
 
 ## Operational Boundaries
 
 - **Pub/Sub Channel Isolation**: [`SyncRedisListener`](../../../../../src/rs/vertebra-redis/src/pubsub.rs)[^redis-pubsub-rs] and `AsyncRedisListener` maintain a separate persistent stream connection dedicated to SUBSCRIBE, PSUBSCRIBE, and SSUBSCRIBE frames; applications should not share notification listeners with high-frequency request/response pools.
-- **Cluster Shard Redirection**: [`RespEngine`](../../../../../src/rs/vertebra-resp/src/client.rs)[^redis-client-core-rs] automatically follows `MOVED` and `ASK` redirects up to the configured retry budget and updates the slot map surfaced through `slot_map()`; permanent node re-sharding requires updating the cluster slot map via topology refresh.
+- **Cluster Shard Redirection & Replica Routing**: [`RespEngine`](../../../../../src/rs/vertebra-resp/src/client.rs)[^redis-client-core-rs] automatically follows `MOVED` and `ASK` redirects up to the configured retry budget and updates the slot map surfaced through `slot_map()`; permanent node re-sharding requires updating the cluster slot map via topology refresh. `RedisConfig` keeps `read_from_replicas=False` and `enable_capa_redirect=False` by default and forwards explicit opt-in values into [`SyncRedisClient`](../../../../../src/rs/vertebra-redis/src/py_client.rs)[^redis-py-client-rs] / `AsyncRedisClient` via `RedisBuildOptions` without altering Valkey defaults.
 - **Script Caching Discipline**: Lua scripts execute via `EVALSHA` and fall back to `EVAL` upon encountering `NOSCRIPT`; ephemeral servers or flushed script caches incur a one-round-trip script upload penalty.
 
 [^redis-config-py]: `src/py/vertebra/db/adapters/redis/config.py::RedisConfig` — Redis URL validation, memory rejection, Azure Entra scope, and cluster/sentinel topologies.
@@ -65,3 +72,4 @@ sources:
 [^redis-client-core-rs]: `src/rs/vertebra-resp/src/client.rs::RespEngine` — Pure-Rust RESP3 client engine and EVALSHA-to-EVAL script fallback.
 [^redis-pubsub-rs]: `src/rs/vertebra-redis/src/pubsub.rs::AsyncRedisListener` — Dedicated socket pub/sub listener and multiplexed push streaming.
 [^redis-queue-py]: `src/py/vertebra/framework/queues/backends/redis.py::RedisQueueBackend` — Redis Streams consumer groups and sorted-set delayed task scheduling.
+[^redis-py-client-rs]: `src/rs/vertebra-redis/src/py_client.rs::SyncRedisClient` — Native Redis PyO3 client forwarding `read_from_replicas` and `enable_capa_redirect` into `RedisBuildOptions`.

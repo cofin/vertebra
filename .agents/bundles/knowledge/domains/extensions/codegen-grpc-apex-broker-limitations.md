@@ -1,7 +1,7 @@
 ---
 type: Concept
 title: Codegen, gRPC, APEX, and Broker Limitations
-description: Verified bugs, missing protocol options, intentional design choices, and external runtime constraints across vertebra.build.codegen, vertebra.extensions.grpc, vertebra.extensions.apex, and vertebra.extensions.broker.
+description: Residual support boundaries, intentional design choices, and external runtime constraints across vertebra.build.codegen, vertebra.extensions.grpc, vertebra.extensions.apex, and vertebra.extensions.broker.
 status: stable
 tags:
   - domains
@@ -15,6 +15,9 @@ generated:
   by: agent:executor
   at: "2026-12-15T14:50:00Z"
 verified:
+  - by: agent:executor
+    at: "2026-12-19T18:35:00Z"
+    commit: 48cc1425
   - by: agent:bb-executor
     at: "2026-12-17T06:00:00Z"
     commit: 5adf4c459
@@ -24,34 +27,34 @@ verified:
 sources:
   - id: codegen-asyncapi
     resource: repo:src/py/vertebra/build/codegen/asyncapi.py::AsyncAPIGenerator.generate
-    title: AsyncAPI 3.0.0 generator, binding normalization, and channels runtime template
+    title: AsyncAPI 3.0.0 generator, components.schemas, explicit directions, and channels runtime template
   - id: codegen-inertia
     resource: repo:src/py/vertebra/build/codegen/inertia.py::extract_inertia_pages
-    title: Inertia page extraction, inline prop rendering, and shared prop inference
+    title: Multi-route Inertia page extraction, hoisted named types, and shared prop inference
   - id: codegen-openapi
     resource: repo:src/py/vertebra/build/codegen/openapi.py::OpenAPIGenerator._apply_constraints
-    title: OpenAPI 3.1.0 generator and JSON Schema 2020-12 bounds emission
+    title: OpenAPI 3.1.0 generator, metadata extras, and JSON Schema 2020-12 bounds emission
   - id: codegen-emitter
     resource: repo:src/py/vertebra/build/codegen/_emitter.py::_BaseValidatorEmitter.generate
-    title: Shared validator emitter, object deduplication, and dependency ordering
+    title: Shared validator emitter, recursive ref hoisting, and dependency ordering
   - id: codegen-procedures
     resource: repo:src/py/vertebra/build/codegen/procedures.py::ProcedureRegistry
-    title: Thread-safe global procedure registry, version hashing, and TS interface generator
+    title: Thread-safe global procedure registry, contract version hashing, and TS runtime client generator
   - id: codegen-protobuf
     resource: repo:src/py/vertebra/build/codegen/protobuf.py::ProtobufParser.parse
-    title: Balanced-brace proto3 parser, IR conversion, and stub generator
+    title: Balanced-brace proto3 parser (imports, reserved, map, oneof, streams), IR conversion, and stub generator
   - id: codegen-zod
     resource: repo:src/py/vertebra/build/codegen/zod.py::ZodGenerator._apply_constraints
-    title: Zod schema emitter, regex escaping, and union rendering
+    title: Zod 4 schema emitter, decimal regex, defaults, constraints, and lazy recursive refs
   - id: codegen-valibot
     resource: repo:src/py/vertebra/build/codegen/valibot.py::ValibotGenerator._apply_constraints
-    title: Valibot schema emitter, format table, and regex escaping
+    title: Valibot 1 schema emitter, decimal regex, defaults, constraints, and lazy recursive refs
   - id: codegen-ts
     resource: repo:src/py/vertebra/build/codegen/typescript.py::_ROUTES_RUNTIME_PREAMBLE
-    title: TypeScript route generator, deduplication, and runtime matcher preamble
+    title: TypeScript route generator, visible parameters, conflict checks, and runtime matcher preamble
   - id: codegen-watch
     resource: repo:src/py/vertebra/build/codegen/watch.py::CodegenWatcher
-    title: Codegen file watcher and HmrEventRouter (re-exports HmrNotifier)
+    title: Codegen file watcher (.py, .pyi, pyproject.toml) and ordered HmrEventRouter
   - id: frontend-dev-hmr
     resource: repo:src/py/vertebra/framework/frontend/dev.py::HmrNotifier
     title: HmrNotifier HTTP signal sender (moved from build/codegen/watch.py)
@@ -60,239 +63,176 @@ sources:
     title: Python type hint extractor and IR fallback rules
   - id: codegen-json-schema
     resource: repo:src/py/vertebra/build/codegen/_json_schema.py::json_schema_to_type_node
-    title: JSON Schema to IR converter
+    title: JSON Schema to IR converter with local $ref, allOf, and strict keyword checks
   - id: codegen-metadata
     resource: repo:src/py/vertebra/build/codegen/metadata.py::RouteCollector.collect
-    title: Multi-framework route collector and DI parameter exclusion
+    title: Multi-framework route collector (including Django URLResolver) and DI parameter exclusion
   - id: codegen-manifest
     resource: repo:src/py/vertebra/build/codegen/_manifest.py::ManifestGenerator.generate
-    title: Codegen manifest generator
+    title: Codegen Manifest v2 generator
   - id: codegen-plugin
     resource: repo:src/py/vertebra/build/codegen/plugin.py::CodegenConfig.load
-    title: CodegenConfig loading and defaults
+    title: CodegenConfig loading from BuildConfig and explicit procedure binding
   - id: grpc-framing
     resource: repo:src/py/vertebra/utils/grpc.py::decode_lpm_frames
-    title: Pure gRPC LPM framing with gzip compression and status codec
+    title: Incremental LpmDecoder, 4 MiB default cap, chunked gzip inflation cap, and metadata/timeout codecs
   - id: grpc-status
     resource: repo:src/py/vertebra/extensions/grpc/status.py::GrpcContext
-    title: gRPC status codes, errors, context, and method specs
+    title: gRPC status codes, errors, repeated/-bin/initial/trailing metadata context, and GrpcInterceptor
+  - id: grpc-web-wire
+    resource: repo:src/py/vertebra/extensions/grpc/web_wire.py::WebTextDecoder
+    title: gRPC-Web media type parsing, streaming Base64 WebTextDecoder, and 0x80 trailer frame encoder
+  - id: grpc-discovery
+    resource: repo:src/py/vertebra/extensions/grpc/discovery.py::GrpcHealthService
+    title: Optional gRPC Health (v1) and Server Reflection (v1) services with synthetic Struct descriptors
   - id: grpc-plugin
     resource: repo:src/py/vertebra/extensions/grpc/plugin.py::GrpcPlugin.__init__
-    title: GrpcPlugin configuration and mutual-exclusion check
+    title: GrpcPlugin configuration, compression, interceptors, health/reflection wiring, and mutual-exclusion check
   - id: grpc-proto
     resource: repo:src/py/vertebra/extensions/grpc/proto.py::ProtobufSchemaGenerator._scalar_or_message_type
-    title: Protobuf schema generation from Python structs
+    title: ProtoSpec-backed proto3 schema generation with IntEnum, oneof, imports, and stable tags
   - id: grpc-registry
-    resource: repo:src/py/vertebra/extensions/grpc/registry.py::GrpcServiceRegistry._send_trailers
-    title: GrpcServiceRegistry ASGI dispatch, compression, deadlines, auth, and trailers
+    resource: repo:src/py/vertebra/extensions/grpc/registry.py::GrpcServiceRegistry.handle_asgi
+    title: GrpcServiceRegistry unified native gRPC and gRPC-Web ASGI dispatch, interceptors, metadata, and disconnect cancellation
   - id: grpc-routes
     resource: repo:src/py/vertebra/framework/routing/grpc.py::_CloseWatch
-    title: Native gRPC unary and server-streaming route helpers (re-exported by extensions/grpc/routes.py)
+    title: Native gRPC unary and server-streaming route helpers with max_message_bytes and pre-first-yield _CloseWatch
   - id: apex-bridge
     resource: repo:src/py/vertebra/extensions/apex/bridge.py::ApexOfflineSyncEngine.sync_batch
-    title: APEX island registry, offline sync engine, and DataFusion federation
+    title: APEX island registry, atomic tracked ETag/watermark offline sync, and DataFusion federation
   - id: apex-gateway
     resource: repo:src/py/vertebra/extensions/apex/gateway.py::ApexGateway.execute_plsql_process
-    title: APEX policy evaluator, PL/SQL process runner, and ORDS REST runner
+    title: APEX policy evaluator, complete/dry-run page bindings, PL/SQL process runner, and ORDS REST runner
   - id: apex-openapi
     resource: repo:src/py/vertebra/extensions/apex/openapi.py::DualityViewMCPHandler.put_document
-    title: Duality View handler, ORDS MCP synthesizer, and OpenAPI loader
+    title: Duality View handler, ORDS MCP synthesizer, shallow local $ref OpenAPI loader, and W3C trace propagation
   - id: apex-session
     resource: repo:src/py/vertebra/extensions/apex/session.py::OracleSessionManager.build_detach_plsql
-    title: APEX handoff auth and scoped Oracle session attach/detach
+    title: APEX handoff auth (iss/aud/nbf) and shielded Oracle session attach/detach cleanup
   - id: broker-config
     resource: repo:src/py/vertebra/extensions/broker/_config.py::BrokerConfig
-    title: BrokerConfig defaults, partition/segment validation, and missing transport options
+    title: BrokerConfig positive-bound validation, partition/segment bounds, and missing transport options
   - id: broker-errors
     resource: repo:src/py/vertebra/extensions/broker/errors.py::BrokerAttachError
     title: Broker exception hierarchy
   - id: broker-dbrpc
     resource: repo:src/py/vertebra/extensions/broker/dbrpc.py::decode_dbrpc_request
-    title: DBRPC v1 header layout, op enum, and request decoder
+    title: DBRPC v2 header layout (<HBQIQ), ops 1..=11, named params, and PEP 249 error/sqlstate decoding
   - id: broker-engines
     resource: repo:src/py/vertebra/extensions/broker/engines.py::BrokerEngineDiscovery.ENGINE_MODULES
-    title: Native broker engine discovery module list
+    title: Native broker engine discovery module list (8 capsules)
   - id: broker-lease
     resource: repo:src/py/vertebra/extensions/broker/_lease.py::SyncConnectionLease
-    title: Connection lease lifecycle and quarantine behavior
+    title: Connection lease lifecycle, renew() fencing, and quarantine behavior
   - id: broker-stream
     resource: repo:src/py/vertebra/extensions/broker/_stream.py::_BaseBrokerStream._mark_exhausted_if_terminal
-    title: Broker stream EOF heuristic, cancel handling, and DBRPCOp.CLOSE
+    title: Broker stream has_more pagination, cancel handling, and DBRPCOp.CLOSE
   - id: broker-host
     resource: repo:src/py/vertebra/extensions/broker/host.py::BrokerHost._recover_single_lease
-    title: BrokerHost single-thread executor, UDS attach, and lease recovery
+    title: BrokerHost single-thread executor, UDS attach, and g+1 lease recovery with unconditional disposal
   - id: broker-plugin
     resource: repo:src/py/vertebra/extensions/broker/plugin.py::BrokerPlugin.on_app_init
-    title: BrokerPlugin state keys, metrics, and shutdown hook
+    title: BrokerPlugin state keys, partition-scoped metrics, and shutdown hook
   - id: broker-transport
     resource: repo:src/py/vertebra/extensions/broker/transport.py::SyncBrokerTransport.close
-    title: Broker transport dialect tags, statement cache, close, and wake handling
+    title: Broker transport dialect tags, selective StatementCache invalidation, savepoints, and partition wake handling
 ---
 
 # Codegen, gRPC, APEX, and Broker Limitations
 
 <!-- truth: start -->
-- This chapter records verified limits across 34 Python modules in `src/py/vertebra/build/codegen/`, `src/py/vertebra/extensions/grpc/`, `src/py/vertebra/extensions/apex/`, and `src/py/vertebra/extensions/broker/`, plus the extracted `utils/grpc.py`, `framework/routing/grpc.py`, and `framework/frontend/dev.py` definitions (issue `#430`). Rust (`src/rs/**`), TypeScript (`src/ts/**`), and tests are outside this audit.
-- `OpenAPIGenerator` emits OpenAPI `3.1.0` with JSON Schema 2020-12 numeric bounds, omits `servers`, `security`, `tags`, and `webhooks`, and drops duplicate `(path, method)` pairs and colliding struct class names [^codegen-openapi] [^codegen-emitter].
-- `ZodGenerator` and `ValibotGenerator` omit `format="decimal"`, default values, array/object constraints (`minItems`, `maxItems`, `uniqueItems`, `additionalProperties`), and `lazy()` cyclic wrappers [^codegen-zod] [^codegen-valibot] [^codegen-emitter].
-- `ProcedureRegistry.get_version` hashes parameter names and TypeScript types only (ignoring `optional`, constraints, and RPC flags), and `CodegenConfig.load` reads only `codegen_targets` and `codegen_output` [^codegen-procedures] [^codegen-plugin].
-- `ProtobufParser.parse` parses balanced nested blocks while skipping `syntax`/`edition`/`import`/`option` statements, and `ProtobufGenerator` drops client streaming, emits no `enum` blocks, and maps non-integer numbers to `double` [^codegen-protobuf].
-- `decode_lpm_frames` requires complete buffers and defaults `max_message_bytes=None` (while gzip flag-`1` compression/decompression is wired and `GrpcServiceRegistry` and native gRPC routes cap frames at `4 MiB`) [^grpc-framing] [^grpc-registry].
-- `GrpcServiceRegistry` checks `POST`, Bearer JWT auth, method lookup, codec, and `grpc-encoding` before emitting `http.response.start`, enforces `grpc-timeout`, redacts `INTERNAL` errors, and emits `grpc-status-details-bin`, while still omitting Trailers-Only single-frame responses, custom metadata, `grpc-web`, and multi-value `GrpcContext.metadata` [^grpc-registry] [^grpc-status].
-- `grpc_unary_route` and `grpc_stream_route` support unary and server-streaming `POST` `application/grpc+proto` calls only (`_CloseWatch` polls `stream.closed` every `1.0s` after the first outbound frame) [^grpc-routes].
-- `ApexOfflineSyncEngine.sync_batch` bounds `_item_watermarks` and `_etags` in per-process memory (`max_tracked_entries=10_000`) and persists `set_item` mutations via Oracle PL/SQL, verified only against `FakeOraclePool` doubles [^apex-bridge].
-- `OracleSessionManager.acquire_scoped` preserves `roles` and `workspace_id` and falls back to `DBMS_SESSION.CLEAR_CONTEXT`, while skipping `conn.module`/`CLIENT_INFO` cleanup on exit and suppressing detach errors [^apex-session].
-- `ApexGateway.execute_ords_rest`, `DualityViewMCPHandler`, and `ORDSMCPSynthesizer` default to `AsyncHttpClient(follow_redirects=False)` (relying on caller `aclose()`), with ORDS paths verified only against local `WireServer`/`StubRequester` doubles [^apex-gateway] [^apex-openapi].
-- `BrokerEngineDiscovery.ENGINE_MODULES` lists 8 native modules (`_postgres`, `_mysql`, `_oracle`, `_mssql`, `_duckdb`, `_sqlite`, `_db2`, `_sybase`), while `_BaseBrokerTransport._DIALECT_TAGS` maps 15 dialect keys (`1..9`, `15`, `16`); neither includes `databricks`, `mongodb`, `redis`, or `valkey` [^broker-engines] [^broker-transport].
-- `DBRPCOp` omits `PREPARE`/`PING`/savepoint ops, `_BaseBrokerStream` blocks multi-batch `arrow_shm` via EOF heuristics, and `AsyncBrokerTransport.begin_transaction` omits the pinned-session rebind done by `SyncBrokerTransport` [^broker-dbrpc] [^broker-stream] [^broker-transport].
-- `BrokerPlugin` honors `config.state_key` and unlinks/closes transports on shutdown, while `snapshot_metrics` and `register_zpages` still fall back to global counters when a partition is inactive [^broker-plugin].
-- `BrokerConfig` omits TLS, secret rotation, backoff, and `<= 0` checks on `pool_size`/`ttl`/`timeout`, `BrokerHost` attaches over POSIX UDS only, and `begin_transaction`/`commit_transaction`/`rollback_transaction` skip DBRPC when `dialect_tag == 0` or `engine_pool_id is None` [^broker-config] [^broker-host] [^broker-transport].
+- This chapter records verified capabilities and residual limits across Python modules in `src/py/vertebra/build/codegen/`, `src/py/vertebra/extensions/grpc/`, `src/py/vertebra/extensions/apex/`, and `src/py/vertebra/extensions/broker/`, plus `utils/grpc.py`, `framework/routing/grpc.py`, and `framework/frontend/dev.py`. Rust (`src/rs/**`), TypeScript (`src/ts/**`), and test suites are audited in sibling chapters.
+- `build/codegen` loads full `CodegenConfig` output flags, route filters, OpenAPI/Protobuf metadata, and CSRF names from `BuildConfig` across initial builds and watch reloads (watching `.py`, `.pyi`, and `pyproject.toml`), collects Django (`URLResolver`) alongside Vertebra, Litestar, FastAPI/Starlette, and Flask with cross-framework DI exclusion and component disambiguation, emits Manifest `version: 2`, strict-compiling Zod 4 and Valibot 1 validators (with defaults, constraints, decimal regex, recursive `lazy()` refs, and `_emit_input_type_ref`), AsyncAPI `components.schemas` with explicit channel directions, multi-route Inertia pages, signature-versioned `@procedure` contracts with explicit MCP/gRPC binding on `CodegenPlugin`, and `protoc`-verified Protobuf (`imports`, `reserved`, `map`, `oneof`, `0`-first `IntEnum`, client/server streams) [^codegen-plugin] [^codegen-metadata] [^codegen-manifest] [^codegen-zod] [^codegen-valibot] [^codegen-asyncapi] [^codegen-inertia] [^codegen-procedures] [^codegen-protobuf] [^codegen-watch].
+- Residual `build/codegen` limits: `TypeExtractor` maps `NamedTuple`, `NewType`, `Final`, `ClassVar`, `Self`, and Pydantic models to `UnknownType`; `json_schema_to_type_node` rejects external `$ref` and conditional keywords (`if`/`then`/`else`/`not`/`dependent*`); `OpenAPIGenerator` defaults responses to `"200"` `"application/json"` unless overridden via `handler.__openapi__["responses"]`; validators map non-`Set`/non-`Record` generics, `RawType`, `StreamType`, and `UnknownType` to `unknown()`; `ProcedureRegistry` remains a global singleton without namespaces; `ProtobufParser` skips `syntax`/`edition`/`option`/`extensions`, and `ProtobufGenerator.generate` from `RouteMetadata` emits sequential tags and `NotImplementedError` Python stubs [^codegen-extractor] [^codegen-json-schema] [^codegen-openapi] [^codegen-emitter] [^codegen-procedures] [^codegen-protobuf].
+- `extensions/grpc` provides bounded incremental `LpmDecoder` (`4 MiB` default, `None` unbounded, 64 KiB chunked gzip cap), unified native gRPC and gRPC-Web (`application/grpc-web`, `application/grpc-web-text`, `+proto`/`+msgpack`/`+json` for `msgspec.Struct` and lazy `google.protobuf.json_format`), streaming `WebTextDecoder` quartets, single uncompressed `0x80` CRLF trailer frames, repeated/`-bin`/initial/trailing `GrpcContext` metadata, frozen-order async `GrpcInterceptor` chains inside deadlines, `mount_prefix`/`root_path` handling, optional `GrpcHealthService` (`health=True`) and `GrpcReflectionService` (`reflection=True`, including recursive structs), ASGI disconnect cancellation with lazy input-stream pulling (safe for server-speaks-first bidi), and native `grpc_unary_route`/`grpc_stream_route` with `max_message_bytes: int | None`, redacted `INTERNAL`, and pre-first-yield `_CloseWatch` [^grpc-framing] [^grpc-status] [^grpc-web-wire] [^grpc-discovery] [^grpc-plugin] [^grpc-registry] [^grpc-routes].
+- Residual `extensions/grpc` limits: ASGI dispatch omits the Trailers-Only single-frame optimization; gRPC-Web rejects client and bidi streaming with `UNIMPLEMENTED`; auth supports Bearer JWT via `JWKSVerifier` only (running before method lookup); compression supports `identity` and `gzip` only; `GrpcPlugin` omits TLS/ALPN and keepalive options; `GrpcReflectionService` maps non-scalar/struct fields to `TYPE_BYTES` and deduplicates synthetic structs by `__name__`; and native `grpc_unary_route`/`grpc_stream_route` remain unary and server-streaming `POST` `application/grpc+proto` only [^grpc-registry] [^grpc-plugin] [^grpc-discovery] [^grpc-routes].
+- `extensions/apex` enforces complete `(policy, pool, context)` bindings unless `dry_run=True`, finite nonnegative `max_mutation_amount` (including `0.0`), `confirmation_token`, A2A skill registration for PL/SQL and ORDS tools, atomic ETag/watermark staging in `ApexOfflineSyncEngine.sync_batch`, `iss`/`aud`/`nbf` validation in `ApexHandoffClaims`, shielded pooled Oracle session cleanup (`module`, `action`, `client_identifier`, `ecid`, `CLIENT_INFO`), per-segment ORDS path encoding, query params on `POST`/`PUT`/`PATCH`, shallow local `$ref` avoiding cyclic responses, W3C trace context propagation, and owned-only `aclose()` [^apex-bridge] [^apex-gateway] [^apex-openapi] [^apex-session].
+- Residual `extensions/apex` limits: offline sync stays per-process memory (`max_tracked_entries=10_000`) and PL/SQL, session attach/detach, and ORDS flows remain verified against local doubles (`FakeOraclePool`/`WireServer`/`StubRequester`) rather than live Oracle APEX/ORDS instances; `ApexSessionAuth` remains HMAC-SHA256 hex only with zero clock skew leeway; `DualityViewMCPHandler` remains `GET`/`PUT` only; `ORDSMCPSynthesizer` sends no auth or custom headers; `ApexFederatedQuery` executes only Arrow and local Parquet in DataFusion [^apex-bridge] [^apex-gateway] [^apex-openapi] [^apex-session].
+- `extensions/broker` enforces DBRPC v2 (`DBRPC_VERSION = 2`, 23-byte `<HBQIQ` header, ops `1..=11` including savepoints, mutually exclusive `params`/`named_params`, canonical PEP 249 `error_class` + `sqlstate`, explicit `has_more` paging for Postgres row pages and SQLite Arrow pages), lease `renew()` fencing, `g+1` crash recovery with unconditional disposal, partition-scoped `BrokerPlugin` metrics, selective `StatementCache.invalidate`, and positive-bound `BrokerConfig` validation across all 8 `ENGINE_MODULES` capsules (`_postgres`, `_mysql`, `_oracle`, `_mssql`, `_duckdb`, `_sqlite`, `_db2`, `_sybase`) [^broker-config] [^broker-dbrpc] [^broker-engines] [^broker-lease] [^broker-stream] [^broker-host] [^broker-plugin] [^broker-transport].
+- Residual `extensions/broker` limits: `DBRPCOp` omits `PREPARE`/`PING`/`RESET_SESSION`/`SET_AUTOCOMMIT`, isolation level, read-only flag, timeout, trace context, vendor error code, and column types; `_DIALECT_TAGS` still lists `bigquery`/`spanner`/`spangres` (`7..9`) for statement caching while neither list includes `databricks`, `mongodb`, `redis`, or `valkey`; `BrokerConfig` omits TLS, secret rotation, backoff, and idle eviction; `BrokerHost` attaches over POSIX UDS only; unrouted transactions (`dialect_tag=0, engine_pool_id=None`) skip DBRPC; and SHM channels remain poll-only [^broker-config] [^broker-dbrpc] [^broker-engines] [^broker-host] [^broker-transport].
 <!-- truth: end -->
 
-This chapter separates verified bugs and missing code gaps from intentional design choices and external runtime, protocol, or vendor constraints across four Python packages. It complements [gRPC Services & Wire Framing](grpc.md) and [Oracle APEX, ORDS & 26ai Duality View Integration](oracle-apex.md).
+This chapter separates verified residual boundaries and open gaps from intentional design choices and external runtime, protocol, or vendor constraints across four Python packages. It complements [gRPC Services & Wire Framing](grpc.md) and [Oracle APEX, ORDS & 26ai Duality View Integration](oracle-apex.md).
 
-## Verified Bugs and Missing Code Gaps
+## Residual Boundaries and Open Gaps
 
 ### `build/codegen`
 
 - **AsyncAPI (`asyncapi.py`)** [^codegen-asyncapi]:
-  - `AsyncAPIGenerator.generate` skips any route whose normalized `{param}` path matches `covered_addresses`, ignoring HTTP method and prior plugin channels.
-  - No `components.schemas` section is emitted: `_type_node_to_inline_json_schema` inlines all objects, maps `NamedTypeRef`, `RawType`, `UnknownType`, and non-`Record` generics to `{}`, and strips `AnnotatedType` constraints.
-  - `_extract_sse_stream_item` checks only `StreamType` and `AsyncIterator` return annotations (missing unwrapped `AsyncGenerator` and `AsyncIterable`) and emits only `action: "send"` with `bindings: {"http": {}}`.
-  - In `_CHANNELS_RUNTIME_TEMPLATE` (`channels.ts`), `CHANNEL_PARAM_PATTERN` matches only `{name}` and `{name:type}`, omitting `*`, `<type:name>`, and `:name` handled by `_ADDRESS_PARAM_RE`; it rejects empty, `.`, `..`, and `/` segments with no catch-all support.
-  - `_message_obj_to_ts` resolves only `#/components/messages/<name>` with no JSON Pointer unescaping or external references.
-  - `_json_schema_to_inline_ts` returns `"unknown"` for unresolved or cyclic `$ref` entries and ignores `allOf`, `not`, validation constraints, and every `format` value except `binary` (`Uint8Array`).
-  - `_resolve_channel_message_types` handles only `"receive"` and `"send"` actions (`http` receive defaults to `never`; send and `ws` receive default to `unknown`).
-  - `_normalize_bindings` turns non-dict binding values into `{}`, defaults absent bindings to `{"ws": {}}` unless `protocol` is HTTP or SSE, and `_channel_protocol` defaults any non-`http` binding to `"ws"`.
-  - `_format_server_ws_url` maps only `wss` and `https` to `wss://` and maps all other protocols to `ws://`.
-  - `_build_ws_messages` emits `default: {payload: {type: "object"}}` when both WebSocket schemas are absent or `UnknownType`.
+  - `AsyncAPIGenerator.generate` emits `components.schemas` via `OpenAPIGenerator`, indexes channels and operations by `(address, method, protocol, action)` (raising on incompatible duplicates), detects `StreamType`, `AsyncIterator`, `AsyncIterable`, and `AsyncGenerator` SSE returns, preserves non-`GET` HTTP method bindings, omits absent WebSocket directions (emitting `default` only when both schemas are absent), and `render_channels_ts` hoists named and recursive `$ref` declarations, resolves RFC 6901 local pointers and `allOf`, matches `{*name}`, `{name:type}`, `<type:name>`, `:name`, and `*name` catch-alls in `CHANNEL_PARAM_PATTERN`, and renders client-perspective `receive`/`send` (`never` when absent).
+  - Residual limits: external `$ref` is rejected (`ValueError`); `not`, validation constraints, and string formats other than `binary` (`Uint8Array`) are ignored in TypeScript channel rendering; `_format_server_ws_url` maps only `wss` and `https` to `wss://` and maps other schemes to `ws://`.
 - **Inertia (`inertia.py`)** [^codegen-inertia]:
-  - `extract_inertia_pages` and `_extract_pages_from_routes` keep one route per `component` using sort key `(0 if GET else 1, path, method)`, dropping other routes sharing the same component.
-  - `_render_inline_ts` collapses `NamedTypeRef` and `UnknownType` to `fallback_type` (`"unknown"` or `"any"`) and strips `AnnotatedType` wrappers, omitting named references, recursion, and constraints.
-  - `_type_node_to_props_type` erases `InertiaResponse` returns to `Record<string, unknown|any>` and wraps non-object, non-`Record`, non-null returns in `{ readonly content: <type> }`.
-  - `_extract_shared_props_from_app` types `extra_session_page_props` as optional `fallback_type`.
-  - `_infer_value_ts_type` infers from runtime values only: empty lists become `unknown[]`, empty dicts become `Record<string, unknown>`, and `int` and `float` both become `number`.
-  - `_discover_app_inertia_candidates` skips `HEAD`, `OPTIONS`, `WEBSOCKET`, and `WS`, and requires `opt['component']` or `opt['page']`.
+  - `extract_inertia_pages` and `_extract_pages_from_routes` retain every `(component, method, path)` triple (rendering union types in `PagePropsMap` and a `routes` list in `inertia-pages.json`) and hoist recursive named TypeScript declarations (`named_types`).
+  - Residual limits: `_type_node_to_props_type` erases `InertiaResponse` returns to `Record<string, unknown|any>` and wraps non-object, non-`Record`, non-null returns in `{ readonly content: <type> }`; `_extract_shared_props_from_app` types `extra_session_page_props` as optional `fallback_type`; `_infer_value_ts_type` infers empty lists as `unknown[]`, empty dicts as `Record<string, unknown>`, and `int`/`float` as `number`; `_discover_app_inertia_candidates` skips `HEAD`, `OPTIONS`, `WEBSOCKET`, and `WS` and requires `opt['component']` or `opt['page']`.
 - **OpenAPI and shared schema emitter (`openapi.py`, `_emitter.py`)** [^codegen-openapi] [^codegen-emitter]:
-  - `OpenAPIGenerator.generate` emits OpenAPI `3.1.0` with JSON Schema 2020-12 numeric bounds, omitting `servers`, `security`, `securitySchemes`, `tags`, and `webhooks`.
-  - `_build_operation` emits only status `"200"` with `"application/json"`, omits descriptions, error responses, and `deprecated`, and always sets `requestBody.required: true` when any body exists.
-  - `_PATH_PARAM_PATTERN` matches only `{name}` and `{name:type}` (missing `<type:name>` and `:name`), and duplicate normalized `(path, method)` pairs silently overwrite earlier entries.
-  - `_type_to_schema` emits `{}` for non-`Record` generics (including `Set`, omitting `uniqueItems`), `RawType`, `StreamType`, and `UnknownType`, and omits `additionalProperties: false` and struct defaults.
-  - `_primitive_schema` emits non-standard `{"type": "string", "format": "decimal"}` for `decimal.Decimal` (produced by `_extractor.py` [^codegen-extractor]).
-  - `SchemaEmitter._collect_objects` uses `setdefault(node.name, node)`, silently dropping distinct structs that share a class name.
-- **Procedures (`procedures.py`)** [^codegen-procedures]:
-  - `get_version` hashes only `name`, `param.name`, `param.type_node.to_typescript()`, and `return_type.to_typescript()` (16-char SHA-256 hex prefix), ignoring `optional`, constraints, `is_async`, `mcp_*`, and `grpc_enabled`.
-  - `ProcedureClientGenerator.generate_typescript_client` emits only `export interface ProcedureRpcClient` (no runtime stub, HTTP paths, or stream handling), sorts declared interfaces alphabetically instead of using `_dependency_order()`, and interpolates `param.name` raw without quoting non-identifiers.
-  - `mcp_enabled` and `grpc_enabled` are stored as metadata only.
+  - `OpenAPIGenerator.generate` emits OpenAPI `3.1.0` with JSON Schema 2020-12 bounds, optional document extras (`servers`, `security`, `tags`, `webhooks`, `components.securitySchemes`), handler `__openapi__` overrides (`description`, `deprecated`, `tags`, `security`, `responses`), `requestBody.required` driven by `res.required`, brace/angle/colon path parameter normalization, `Set` (`uniqueItems: true`), `StreamType` arrays, `additionalProperties: false` for closed objects, struct defaults, decimal regex `pattern` alongside `format: "decimal"`, component disambiguation via `_collect_route_objects`, and `ValueError` on duplicate `(path, method)` or `operationId`.
+  - Residual limits: `_build_operation` defaults responses to status `"200"` with `"application/json"` unless overridden via `handler.__openapi__["responses"]`; `_type_to_schema` emits `{}` for non-`Set`, non-`Record` generics, `RawType`, and `UnknownType`.
+- **Procedures (`procedures.py`, `plugin.py`)** [^codegen-procedures] [^codegen-plugin]:
+  - `ProcedureRegistry.get_version` hashes sorted canonical JSON of full procedure contracts (parameter names, aliases, locations, media types, constraints, defaults, optionality, canonical recursive IR, `is_async`, `stream_kind`, `mcp_*`, `grpc_enabled`). `ProcedureClientGenerator.generate_typescript_client` emits both `ProcedureRpcClient` and `createProcedureClient(call)` with quoted non-identifier parameter names and `AsyncIterable<T>` stream support. `CodegenPlugin` binds supplied procedures explicitly into caller-provided `mcp_registry` and `grpc_registry` instances without global auto-activation.
+  - Residual limits: `ProcedureRegistry` remains a global singleton without namespaces or scoped registries, and `ProcedureClientGenerator` emits declared interfaces alphabetically rather than in `_dependency_order()`.
 - **Protobuf (`protobuf.py`)** [^codegen-protobuf]:
-  - `ProtobufParser.parse` uses balanced `{ ... }` scanning for nested messages, nested enums (disambiguating colliding nested names as `Outer_Inner`), `oneof` (flattened as optional fields), RPC `{ option ...; }` bodies, and block options, raising `ValueError` on unbalanced braces; it still ignores `syntax`, `edition`, and `import`, skips `option`/`reserved`/`extensions` statements, and defaults missing `package` to `"vertebra.v1"`.
-  - Lossy mappings: `_scalar_or_ref_to_ir` falls back to `string` for unknown types; `_resolve_runtime_field_type` falls back to `Any`; `map<K, V>` forces key type `string`; `load_runtime_types` drops forward-referenced message and enum map values to `Any`; `ProtobufGenerator._node_to_proto_type` maps `format="integer"` to `int64` and other numbers to `double`, emits no `enum` blocks, and degrades multi-variant unions to `"string"`.
-  - Client streaming is dropped: `ProtobufParser.parse` stores `client_streaming` on `ProtoMethodSpec` without wrapping client streams in `RouteMetadata`; `ProtobufGenerator.generate` emits `stream ` only on responses; `generate_python_stubs` emits only `subscription` or `mutation` `NotImplementedError` stubs.
-  - `ProtobufGenerator.generate` skips duplicate pascalized `rpc_name` entries and passes empty `optional_fields` for synthetic messages; `_render_message` assigns sequential field tags by iteration order; `load_runtime_types` and `generate_python_stubs` move `optional`, `repeated`, and `map` fields after required fields.
-- **Zod, Valibot, and validator emitter (`zod.py`, `valibot.py`, `_emitter.py`)** [^codegen-zod] [^codegen-valibot] [^codegen-emitter]:
-  - Neither `_VALIBOT_FORMATS` nor `_ZOD_FORMATS` maps `format="decimal"`, so decimals fall back to plain `string()`.
-  - Neither `_VALIBOT_CONSTRAINTS` nor `_ZOD_CONSTRAINTS` emits `default` or array/object constraints (`minItems`, `maxItems`, `uniqueItems`, `additionalProperties`).
-  - `_BaseValidatorEmitter._dependency_order` emits no `z.lazy()` or `v.lazy()` for cyclic structs; `_node_to_expr` forces `Record` key type to `string` and maps non-`Set`, non-`Record` generics, `RawType`, `StreamType`, and `UnknownType` to `unknown()`.
-  - `_BaseValidatorEmitter.generate` omits `path_param_names` when calling `resolve_parameter_node` and ignores WebSocket `receive_schema` and `send_schema`; `emit_schema` ignores non-`ObjectType` `$defs` entries.
+  - `ProtobufParser.parse` and `ProtobufGenerator` support balanced nested blocks, `imports` resolution (including built-in `google/protobuf/empty.proto`, with cycle and missing-file detection), `reserved` tag and name statements, `map<K, V>` with valid proto3 key types, `oneof` blocks (enforced at runtime via `_OneofValidatedStruct`), `enum` with `enum_numbers`, client and server streaming across IR, generation, and stubs, two-pass forward/cyclic runtime ref resolution, and `ValueError` on unknown or unrepresentable types and duplicate RPC names.
+  - Residual limits: `ProtobufParser.parse` skips `syntax`, `edition`, `option`, and `extensions` statements and defaults missing `package` to `"vertebra.v1"`; `ProtobufGenerator.generate` from `RouteMetadata` emits `enums={}` (direct `ProtoSpec` and `ProtobufSchemaGenerator` emit enums) and assigns sequential field tags by iteration order without tag preservation; `load_runtime_types` and `generate_python_stubs` place `optional`, `repeated`, and `map` fields after required fields; `generate_python_stubs` emits `NotImplementedError` `subscription` and `mutation` stubs.
+- **Zod 4, Valibot 1, and validator emitter (`zod.py`, `valibot.py`, `_emitter.py`)** [^codegen-zod] [^codegen-valibot] [^codegen-emitter]:
+  - `ZodGenerator` (Zod 4: `z.int()`, `z.uuid()`, `z.iso.*`, `z.lazy()`, `z.strictObject`, `z.enum`, `z.input<typeof ...>`) and `ValibotGenerator` (Valibot 1: `v.pipe`, `v.lazy`, `v.strictObject`, `v.picklist`, `v.InferInput<typeof ...>`) emit decimal regex checks, validated defaults (thunked for lists and dicts), `minItems`/`maxItems`/`uniqueItems` (`__vtbUniqueItems`), `additionalProperties: false`, cyclic/recursive structural aliases with `_emit_input_type_ref`, `visible_parameters` with path parameter names, and WebSocket `Receive`/`Send` exports.
+  - Residual limits: `_node_to_expr` forces `Record` key types to `string` and maps non-`Set`, non-`Record` generics, `RawType`, `StreamType`, and `UnknownType` to `unknown()`; `emit_schema` registers only `ObjectType` `$defs` entries in `_declared`.
 - **TypeScript routes (`typescript.py`)** [^codegen-ts]:
-  - `TypeScriptGenerator._type_ref` strips `AnnotatedType` and ignores `PrimitiveType.format`.
-  - `_render_namespace_block` and `_render_websocket_block` emit raw `route.params` without calling `resolve_parameter_node`, skipping `include_in_schema=False` dependencies, `external_name` aliases, and optional default flags.
-  - `generate` emits untyped `routes: Record<string, { readonly method: string; readonly path: string }>`.
-  - In `_ROUTES_RUNTIME_PREAMBLE` (`routes.ts`), `toRoute` detects catch-alls only via `:path}` (missing `{*name}` and `<path:name>` handled by `interpolatePath` and `compileRouteMatcher`) and ignores HTTP method (using `GET` only as a tie-breaker); `appendQuery` accepts scalar query values only (no arrays).
-  - `_deduplicate_by_operation_id` and `_deduplicate_websocket_routes` silently drop colliding routes except when preferring non-trailing-slash paths.
+  - `TypeScriptGenerator` uses `visible_parameters` (honoring `include_in_schema`, `external_name`, and optional default flags) for HTTP and WebSocket blocks, disambiguates colliding components, and raises `_RouteConflictError` on conflicting route IDs or channel keys (collapsing only identical trailing-slash aliases). `_ROUTES_RUNTIME_PREAMBLE` detects catch-alls for `{*name}`, `:path}`, and `<path:name>`, accepts an optional `method` filter in `toRoute(url, method?)` and `isRoute`, and serializes array query values in `appendQuery`.
+  - Residual limits: `_type_ref` strips `AnnotatedType` and ignores `PrimitiveType.format`; `generate` declares `routes: Record<string, { readonly method: string; readonly path: string }>` in `types.d.ts`.
 - **Watch and HMR (`watch.py`, `framework/frontend/dev.py`)** [^codegen-watch] [^frontend-dev-hmr]:
-  - `CodegenWatcher` watches only `.py` and `.pyi` files, excluding `pyproject.toml`, `package.json`, `tsconfig.json`, and frontend files recognized by `classify_file`, and uses hardcoded `_IGNORED_PATH_PARTS` with no `.gitignore` support.
-  - `HmrNotifier` (now defined in `vertebra.framework.frontend.dev` and re-exported from `watch.py`) uses synchronous `urllib.request.urlopen` with hardcoded `/__vertebra/hmr/signal`, a `1s` timeout, no auth or TLS options, and logs HTTP/network failures only at DEBUG.
-  - Bug: `HmrEventRouter.route_event` returns immediately on any `config` file change (dropping co-batched `python` and `frontend` updates), silently drops broadcasts when `_loop is None`, and discards failing clients without closing their sockets.
+  - `CodegenWatcher` watches `.py`, `.pyi`, and `pyproject.toml`, and `HmrEventRouter.route_event` processes `config`, `python`, and `frontend` updates in order without dropping co-batched events, logs warnings when `_loop` is `None` or closed, and closes stale client sockets.
+  - Residual limits: `CodegenWatcher` excludes `package.json`, `tsconfig.json`, and frontend files and uses hardcoded `_IGNORED_PATH_PARTS` without `.gitignore` parsing; `HmrNotifier` uses synchronous `urllib.request.urlopen` against `/__vertebra/hmr/signal` with a `1s` timeout, no auth or TLS options, and DEBUG-level failure logging.
 - **Supporting codegen modules (`_extractor.py`, `_json_schema.py`, `metadata.py`, `_manifest.py`, `plugin.py`)**:
-  - `TypeExtractor.from_hint` returns `UnknownType()` for `frozenset`, `Mapping`, `Sequence`, `TypedDict`, `NamedTuple`, `NewType`, `Final`, `ClassVar`, `Self`, and Pydantic models; `TypeVar` drops bounds into `RawType(__name__)`; `enum.Enum` extracts `.value` only; `extract` falls back to raw `__annotations__` on resolution errors [^codegen-extractor].
-  - `json_schema_to_type_node` ignores `allOf`, `not`, `if`/`then`/`else`, `minItems`, `maxItems`, `uniqueItems`, `default`, non-dict `additionalProperties`, and formats outside `{binary, uuid, date-time, date, time, duration, decimal}` [^codegen-json-schema].
-  - `RouteCollector.collect` has no Django collector (only Vertebra, Litestar, FastAPI/Starlette, and Flask), skips `_INTERNAL_WS_HANDLER_NAMES`, and excludes DI parameters only for Vertebra routes [^codegen-metadata].
-  - `ManifestGenerator.generate` emits fixed `version: 1`, skips `include_in_schema` filtering, and omits WebSocket message schemas, `component`, and parameter locations [^codegen-manifest].
-  - `CodegenConfig.load` reads only `codegen_targets` and `codegen_output` from `pyproject.toml` (ignoring title, version, route filters, protobuf names, and CSRF names) [^codegen-plugin].
+  - `TypeExtractor.from_hint` supports `frozenset`, `Mapping`/`MutableMapping`, `Sequence`/`MutableSequence`, `TypedDict` (`Required`/`NotRequired`/`ReadOnly`/`__closed__`), `TypeVar` bounds/constraints, `msgspec.Struct` `encode_name`/`forbid_unknown_fields`/literal defaults, `dataclass` defaults, and `ParameterKwarg`/`BodyKwarg`/`Dependency` defaults; residual limits: `NamedTuple`, `NewType`, `Final`, `ClassVar`, `Self`, and Pydantic models map to `UnknownType()`, `enum.Enum` extracts `.value`, and `extract` falls back to raw `__annotations__` on resolution errors [^codegen-extractor].
+  - `json_schema_to_type_node` supports local `$ref` (RFC 6901 unescaping and cyclic `NamedTypeRef`), `allOf` object merging, `minItems`/`maxItems`/`uniqueItems`, `default`, and `additionalProperties: false` (`closed=True`), rejecting unsupported conditional keywords (`if`/`then`/`else`/`not`/`dependentSchemas`/`dependentRequired`) and external `$ref` with `ValueError`; residual limits: formats outside `{binary, uuid, date-time, date, time, duration, decimal}` are ignored [^codegen-json-schema].
+  - `RouteCollector.collect` covers Vertebra, Litestar, FastAPI/Starlette, Flask, and Django (`URLResolver`), excludes DI/framework seeds across frameworks, enforces alias/path/name conflict checks, and normalizes colliding component names; residual limit: `_INTERNAL_WS_HANDLER_NAMES` remain skipped [^codegen-metadata].
+  - `ManifestGenerator.generate` emits `version: 2`, filters `include_in_schema`, emits `parameters` (`location`, `name`, `required`), `component`, `channelKey`, `receiveSchema`, `sendSchema`, and `websocketRoutes`, and rejects duplicate operation or channel keys [^codegen-manifest].
+  - `CodegenConfig.load` delegates to `BuildConfig.load` and `CodegenConfig.from_build`, loading all output flags, targets, route filters, OpenAPI/Protobuf metadata, and CSRF names with validation across initial build and watch reload [^codegen-plugin].
 
 ### `extensions/grpc`
 
-- **Framing and status (`utils/grpc.py`, `framing.py`, `status.py`)** [^grpc-framing] [^grpc-status]:
-  - `decode_lpm_frames` supports gzip decompression for flag-`1` frames, requires complete buffers (no incremental state), and defaults `max_message_bytes=None` rather than applying `_DEFAULT_MAX_MESSAGE_BYTES` (`4 MiB`).
-  - `GrpcContext.metadata` is a single-value `dict[str, str]` (no multi-value or binary `*-bin` metadata), and `GrpcMethodSpec` carries no auth, timeout, compression, or retry fields.
-- **Plugin (`plugin.py`)** [^grpc-plugin]:
-  - `GrpcPlugin.__init__` exposes no TLS/ALPN, reflection, health service, keepalive, compression, or interceptor options.
+- **Framing, web wire, and status (`utils/grpc.py`, `web_wire.py`, `status.py`)** [^grpc-framing] [^grpc-web-wire] [^grpc-status]:
+  - `decode_lpm_frames` defaults `max_message_bytes` to `4 MiB` (`None` unbounded) and delegates to incremental `LpmDecoder` (`push`/`pop_frame`/`feed`/`finish`, enforcing pre- and post-decompression caps via 64 KiB chunked gzip inflation `_decompress_gzip_frame`). `WebTextDecoder` streams 4-byte Base64 quartets (rejecting incomplete trailing quartets on `finish()`), and `web_trailers` emits one uncompressed `0x80` CRLF trailer frame. `GrpcContext` stores `metadata_items` and exposes `get_all(name)` (preserving repeated keys and decoded `-bin` binary values) plus validated `add_initial_metadata` and `add_trailing_metadata`.
+  - Residual limits: `GrpcMethodSpec` carries no auth, timeout, compression, or retry fields, and compression supports `identity` and `gzip` only.
+- **Plugin and discovery (`plugin.py`, `discovery.py`)** [^grpc-plugin] [^grpc-discovery]:
+  - `GrpcPlugin.__init__` accepts `compression`, `interceptors`, `health=True` (`GrpcHealthService` `Check`/`Watch` with `NOT_SERVING` shutdown), and `reflection=True` (`GrpcReflectionService` `ServerReflectionInfo` with recursive `msgspec.Struct` synthetic descriptors).
+  - Residual limits: `GrpcPlugin.__init__` exposes no TLS/ALPN or keepalive options; `GrpcHealthService` requires optional `grpcio-health-checking`; `GrpcReflectionService` requires optional `grpcio-reflection` and `protobuf`, maps non-scalar/struct field types to `TYPE_BYTES`, and deduplicates synthetic structs by unqualified `__name__`.
 - **Schema generator (`proto.py`)** [^grpc-proto]:
-  - `ProtobufSchemaGenerator` emits no `enum`, `oneof`, `import`, `option`, or `google.protobuf.Empty`.
-  - Structs are deduplicated by unqualified `__name__`.
-  - `_scalar_or_message_type` maps only `int`, `float`, `str`, `UUID`, `bool`, `bytes`, `bytearray`, and `Struct`, silently falling back to `bytes` for `datetime`, `Decimal`, `Enum`, `Literal`, `tuple`, `Any`, and non-`Optional` unions.
-  - `_discover_nested_structs` skips `DictType.key_type`, `TupleType`, and `Annotated`.
-  - Field numbers are assigned sequentially with no stable tag preservation, and `render_struct_message` returns only the root message block without nested dependencies.
+  - `ProtobufSchemaGenerator` delegates to `ProtoSpec` and `ProtobufGenerator.generate_spec`, supporting `0`-first `IntEnum`, `oneof` unions, `google.protobuf.Empty` and `google.protobuf.Timestamp` imports, `Annotated[..., {'proto_tag': int}]` stable tags, `sort_fields`, qualified collision-free naming, `Decimal`/`UUID` as `string`, full dependency closure in `render_struct_message`, and `ValueError` on unrepresentable types (`Any`, non-`IntEnum`, illegal map keys, repeated/map in `oneof`).
+  - Residual limits: skips `option` statements and raises `ValueError` on `TupleType`.
 - **ASGI registry (`registry.py`)** [^grpc-registry]:
-  - `_build_context` parses `grpc-timeout` requiring pure digits before the unit suffix, and `handle_asgi` enforces `ctx.timeout_seconds` via `asyncio.timeout` (`DEADLINE_EXCEEDED`).
-  - `_resolve_codec` omits `grpc-web`, `grpc-web-text`, and `grpc+json`; inbound/outbound compression supports `"identity"` and `"gzip"` only.
-  - `handle_asgi` validates `POST`, auth, method lookup, codec, and `grpc-encoding` before emitting `http.response.start`, yet still sends HTTP `200` `http.response.start` + `http.response.trailers` for pre-dispatch rejections (no Trailers-Only single-frame responses) and sends no custom initial or trailing metadata.
-  - Unhandled exceptions emit redacted `GrpcStatus.INTERNAL` (`"internal server error"`).
-  - Auth supports Bearer JWT via `JWKSVerifier` only, runs before unknown-method checks, and returns `UNAUTHENTICATED` whenever `auth_required=True` without a verifier.
-  - `_build_context` overwrites duplicate metadata keys in `dict[str, str]`.
+  - `GrpcServiceRegistry.handle_asgi` dispatches native gRPC and gRPC-Web (`application/grpc-web`, `application/grpc-web-text`, `+proto`/`+msgpack`/`+json` for `msgspec.Struct` and lazy `google.protobuf.json_format`), executes frozen-order async `GrpcInterceptor` chains inside `asyncio.timeout_at` deadlines, resolves `mount_prefix`/`root_path`, cancels handlers on ASGI `http.disconnect` while keeping lazy input-stream pulling safe for server-speaks-first bidi streams, sends custom initial/trailing metadata via `_CallResponder`, and redacts unexpected exceptions to `GrpcStatus.INTERNAL`.
+  - Residual limits: pre-dispatch rejections still send HTTP `200` `http.response.start` followed by `http.response.trailers` (no Trailers-Only single-frame optimization on ASGI); gRPC-Web rejects client-streaming and bidi-streaming RPCs with `UNIMPLEMENTED`; auth supports Bearer JWT via `JWKSVerifier` only (running before unknown-method lookup); compression supports `identity` and `gzip` only.
 - **Native route helpers (`framework/routing/grpc.py`, `routes.py`)** [^grpc-routes]:
-  - Only `grpc_unary_route` and `grpc_stream_route` exist (now defined in `vertebra.framework.routing.grpc` and re-exported by `routes.py`; no client-streaming or bidi-streaming); both hardcode `POST` and `application/grpc+proto` with no msgpack, outbound compression, auth, or custom metadata options (inbound `_decode` enforces `max_message_bytes` and supports `gzip`).
-  - `_CloseWatch` polls `stream.closed` every `1.0s` and arms only after the first outbound message is sent.
+  - `grpc_unary_route` and `grpc_stream_route` enforce `max_message_bytes: int | None` (default `4 MiB`), redact unexpected exceptions to `GrpcStatus.INTERNAL`, enforce `grpc-timeout` and `grpc-encoding` via `LpmDecoder`, and arm `_CloseWatch` before `_pump` (pre-first-yield disconnect cancellation, configurable `close_poll_seconds=1.0`).
+  - Residual limits: only unary and server-streaming `POST` `application/grpc+proto` helpers exist (no client/bidi streaming, no msgpack/json, no outbound compression, auth, or custom metadata).
 
 ### `extensions/apex`
 
 - **Islands, offline sync, and federation (`bridge.py`)** [^apex-bridge]:
-  - `ApexIslandRegistry.render_island_html` overwrites duplicate `region_static_id` entries and embeds `session_id` and `app_user` into HTML `data-props`.
-  - `ApexOfflineSyncEngine.sync_batch` bounds `_item_watermarks` and `_etags` to `max_tracked_entries` (`10_000` default) in per-process memory with FIFO/LRU eviction, updates `_etags` after accepted mutations, enforces `hlc_timestamp <= watermark` rejection, rejects non-`set_item` mutations when `row_handler` is `None`, and persists `set_item` mutations via `APEX_UTIL.SET_SESSION_STATE` inside `acquire_scoped`; when `mutation.etag` is `None` and the `resource_key` is unregistered, no ETag check is applied, and PL/SQL execution is verified only against in-memory `FakeOraclePool` doubles rather than a live Oracle APEX instance.
-  - `ApexFederatedSource.format` allows `"parquet"`, `"vortex"`, `"arrow"`, `"postgres"`, and `"oracle"`, but `_is_local_datafusion_source` registers only `"arrow"` and local `"parquet"` (`file://` or no `://`). `vortex`, `postgres`, `oracle`, and remote parquet stay in `_logical_sources` only, and `build_federated_plan` returns empty `logical_plan`, `physical_plan`, and `plan` strings whenever any logical source exists.
+  - `ApexOfflineSyncEngine.sync_batch` validates non-blank ETags and keys, rejects unregistered `supplied_etag` values and unregistered non-`set_item` mutations, and stages `_item_watermarks`, `_etags`, and live updates atomically until PL/SQL persistence succeeds.
+  - Residual limits: state stays in per-process memory (`max_tracked_entries=10_000`) and PL/SQL execution is verified only against `FakeOraclePool` doubles rather than a live Oracle APEX instance; `ApexIslandRegistry.render_island_html` overwrites duplicate `region_static_id` entries and embeds `session_id` and `app_user` into HTML `data-props`; `ApexFederatedQuery` registers only `"arrow"` and local `"parquet"` in DataFusion (`vortex`, `postgres`, `oracle`, and remote parquet remain in `_logical_sources`, causing `build_federated_plan` to return empty plan strings whenever any logical source exists).
 - **Gateway (`gateway.py`)** [^apex-gateway]:
-  - `_PLSQL_PROC_RE` permits only 2 or 3 dot-separated segments of 1 to 64 characters (rejecting standalone procedures, DB links, and 128-byte Oracle identifiers); `_BIND_NAME_RE` caps bind names at 64 characters.
-  - `execute_plsql_process` truncates `action` to 64 characters and discards OUT parameters, cursors, and commit control.
-  - `execute_ords_rest` strips `bearer_token` and omits the `Authorization` header when empty; ORDS REST transport calls were verified against `StubRequester` and local `WireServer`, not a live Oracle ORDS endpoint.
-  - Without an injected `ords_transport`, `execute_ords_rest` sends `POST` via `AsyncHttpClient(follow_redirects=False)` (or injected `http_client`), raises `UnsupportedBackendError` for relative `service_alias` values when `ords_base_url` is `None` or empty, wraps non-dict JSON responses as `{"data": decoded}`, and relies on callers invoking `await gateway.aclose()` to close internally created `AsyncHttpClient` instances.
-  - `register_plsql_tool` and `register_ords_tool` skip A2A skill registration.
-  - `register_page_tool` silently binds `_noop_page_tool_fn` if any of `policy`, `pool`, or `context` is `None`.
-  - `register_skill` drops `requires_confirmation` for non-`Tool` inputs.
-  - `ApexPageToolSpec.to_tool_spec` types every item as required `"string"` and omits `confirmation_token`.
-  - `build_agent_card` emits one interface with no security or auth metadata.
-  - `ApexPolicyEvaluator` bypasses `max_mutation_amount` when set to `0.0` or when `amount <= 0.0`.
+  - `ApexGateway` requires complete `(policy, pool, context)` bindings matching `app_id`/`page_id` on `register_page_tool` unless `dry_run=True` (rejecting mixing `dry_run=True` with bindings), includes optional `confirmation_token` in `ApexPageToolSpec.to_tool_spec` when `is_mutating=True`, validates finite nonnegative amounts and enforces `amount > policy.max_mutation_amount` including `0.0`, preserves `requires_confirmation` in `register_skill`, registers A2A skills from `register_plsql_tool` and `register_ords_tool`, and closes only internally owned `_owned_http_client` instances in `aclose()`.
+  - Residual limits: `_PLSQL_PROC_RE` allows only 2–3 dot-separated segments of 1–64 chars (no standalone procedures, DB links, or 128-byte Oracle identifiers) and `_BIND_NAME_RE` caps bind names at 64 chars; `execute_plsql_process` truncates `action` to 64 chars and discards OUT parameters, cursors, and commit control; `ApexPageToolSpec` types every item as required `"string"`; `build_agent_card` emits one interface with no security or auth metadata; ORDS REST calls are verified against local `StubRequester`/`WireServer` doubles rather than a live Oracle ORDS endpoint.
 - **Duality Views and ORDS OpenAPI (`openapi.py`)** [^apex-openapi]:
-  - Without an injected `transport`, `DualityViewMCPHandler` and `ORDSMCPSynthesizer` lazily instantiate `AsyncHttpClient(follow_redirects=False)` via `_DefaultAsyncHttpORDSTransport` (which uses `trust_env=True` by default and relies on `await handler.aclose()` / `await synthesizer.aclose()` to close internally created clients); `ApexOpenAPIGenerator.to_mcp_tools()` / `to_mcp_resources()` construct `ORDSMCPSynthesizer` transiently without returning a handle to `aclose()` when no `transport` is passed.
-  - `DualityViewMCPHandler` implements only `GET` and `PUT` (no `POST`, `PATCH`, `DELETE`, or list/query), raises bare `RuntimeError` on HTTP status `>= 400`, skips `If-Match` when `etag` is falsy even with `etag_checked=True`, and interpolates `id` without URL-encoding.
-  - `_dv_fn` omits `context`, dropping W3C trace injection on MCP tool calls.
-  - `ORDSMCPSynthesizer.build_tools` sends no auth, custom, or trace headers, matches only `{param}` (not ORDS `:param`), skips URL-encoding of path params, omits empty JSON bodies, and never sets `requires_confirmation`; `build_resources` returns static metadata only.
-  - `ApexOpenAPIGenerator.load_ords_openapi` parses only `application/json` `requestBody` objects with top-level `properties`, ignoring `$ref`, `allOf`/`oneOf`/`anyOf`, responses, security, servers, and pagination links.
+  - `ApexOpenAPIGenerator` owns a lazy `_default_transport` with `aclose()` shared across `to_mcp_tools()` and `to_mcp_resources()`, and `_DefaultAsyncHttpORDSTransport` closes only owned clients; `DualityViewMCPHandler` percent-encodes `view_name` and `id` segments, enforces non-blank non-wildcard `etag` when `etag_checked=True`, and injects W3C trace context; `ORDSMCPSynthesizer.build_tools` supports `{param}` and `:param` templates with per-segment encoding, query parameters on `POST`/`PUT`/`PATCH`, empty `{}` bodies on body methods, `requires_confirmation` on mutating endpoints and duality views, and W3C trace context on both endpoint and `_dv_fn` tools; `load_ords_openapi` resolves shallow local `$ref` on path items and operations (avoiding cyclic responses) and deep local `$ref` + `allOf` merging on parameters and `requestBody`.
+  - Residual limits: `DualityViewMCPHandler` implements `GET` and `PUT` only (no `POST`, `PATCH`, `DELETE`, or list/query) and raises `RuntimeError` on HTTP status `>= 400`; `ORDSMCPSynthesizer` sends no auth or custom headers; `build_resources` returns static metadata only; `load_ords_openapi` ignores `oneOf`/`anyOf`, responses, security, servers, and pagination links; ORDS paths remain verified only against local doubles.
 - **Sessions and handoff auth (`session.py`)** [^apex-session]:
-  - `ApexSessionAuth.verify_handoff_token` accepts only HMAC-SHA256 hex signatures (no asymmetric keys, JWKS, `kid`, `iss`, `aud`, or `nbf`) and checks `claims.exp <= current_epoch` with zero clock skew leeway.
-  - `acquire_scoped` does not clear `conn.module` or `CLIENT_INFO` on exit and suppresses eviction or close errors on detach failure; `workspace_id` attachment (`APEX_UTIL.SET_SECURITY_GROUP_ID`) and default VPD clearing (`DBMS_SESSION.CLEAR_CONTEXT`) were verified against in-memory `FakeOraclePool` connections rather than a live Oracle database.
+  - `ApexHandoffClaims` and `ApexSessionAuth` validate non-empty secret, header, issuer, and audience values and enforce `iss`, `aud`, and `nbf`. `OracleSessionManager.build_detach_plsql` and `acquire_scoped` clear `CLIENT_INFO` (`DBMS_APPLICATION_INFO.SET_CLIENT_INFO(NULL)`), reset `module`, `action`, `client_identifier`, `ecid`, `econtext_id`, and `client_info`, shield cleanup from cancellation, evict or close dirty/failed connections, and surface cleanup errors.
+  - Residual limits: `ApexSessionAuth.verify_handoff_token` accepts HMAC-SHA256 hex signatures only (no asymmetric keys, JWKS, or `kid`) and enforces `exp`/`nbf` with zero clock skew leeway; `acquire_scoped` attach/detach PL/SQL execution is verified against `FakeOraclePool` doubles rather than a live Oracle database.
 
 ### `extensions/broker`
 
-- **Config and errors (`_config.py`, `errors.py`, `transport.py`)** [^broker-config] [^broker-errors] [^broker-transport]:
-  - `BrokerConfig` validates `max_partitions` (`1..4096`) and `max_tracked_segments` (`>= 1`), omits TLS, secret rotation, backoff, and idle-eviction options, and does not validate against `<= 0` values on `pool_size`, `max_overflow`, `lease_ttl_ms`, `acquire_timeout_ms`, or `statement_cache_capacity`.
-  - `errors.py` defines only 4 exception types; `_BaseBrokerTransport._execute_dbrpc_impl` maps every non-zero DBRPC status into `BrokerAttachError`, losing typed database exception classes.
-- **DBRPC framing (`dbrpc.py`)** [^broker-dbrpc]:
-  - `DBRPCOp` covers only `EXECUTE` through `CLOSE` (`1..9`), omitting `PREPARE`, `PING`, `RELEASE_SAVEPOINT`, `ROLLBACK_TO_SAVEPOINT`, `RESET_SESSION`, and `SET_AUTOCOMMIT`.
-  - `DBRPCRequest` carries positional `params: tuple[Any, ...] | None` only (no named binds, isolation level, read-only flag, timeout, or trace context); `DBRPCResponse` omits `sqlstate`, vendor error code, column types, and explicit `has_more` or `eof`.
-- **Engine discovery mismatch (`engines.py` vs `transport.py`)** [^broker-engines] [^broker-transport]:
-  - Cross-file discrepancy: `BrokerEngineDiscovery.ENGINE_MODULES` probes 8 modules (`_postgres`, `_mysql`, `_oracle`, `_mssql`, `_duckdb`, `_sqlite`, `_db2`, `_sybase`), whereas `_BaseBrokerTransport._DIALECT_TAGS` defines 15 dialect keys (`1..9`, `15`, `16`) including `bigquery` (`7`), `spanner` (`8`), and `spangres` (`9`). Neither lists `databricks`, `mongodb`, `redis`, or `valkey`.
-- **Leases and streams (`_lease.py`, `_stream.py`)** [^broker-lease] [^broker-stream]:
-  - `_BaseConnectionLease` has no `renew()` or `extend()` to refresh `ttl_ns`; `SyncBrokerLeaseSource` and `AsyncBrokerLeaseSource` expose only `acquire` and `quarantine` (no `release`, `dispose_quarantined`, or `reclaim_worker_leases`).
-  - `_mark_exhausted_if_terminal` treats `arrow_shm is not None`, `rows is None`, `chunk_size <= 0`, or `len(rows) < chunk_size` as terminal, blocking multi-batch `arrow_shm` streams.
-  - `_cancel_impl` swallows `CANCEL` and `on_cancel` errors, ignores response status, and always quarantines the lease.
-  - Dict `params` are flattened via `tuple(params.values())`, discarding parameter names; `str` chunks are wrapped as `arrow_shm` with `status=0`.
-- **Broker host (`host.py`)** [^broker-host]:
-  - `BrokerHost.start` waits `5.0s` for `_HostExecutor` startup without raising on timeout; `__init__` silently forces `role="owner"` when `transport is None`.
-  - `_recover_single_lease` tries `(slot, gen)` then `(slot, gen - 1)` without pruning unrecovered registrations, calls `dispose_fn` only when rollback raises (not after a normal rollback), and increments `_rolled_back_leases` even when no rollback hook or pool is bound.
-  - `_send_rollback` omits `error_class` and `error_message` on non-zero status.
-  - UDS attach has no TCP or TLS transport option.
-- **Plugin (`plugin.py`)** [^broker-plugin]:
-  - `BrokerPlugin.on_app_init` writes `f"{config.state_key}_plugin"` alongside `config.state_key` (only defaulting `db_broker` and `db_broker_plugin` when `state_key == "db_broker"`) and registers `_shutdown_transport` on `on_shutdown`, while `snapshot_metrics` and `register_zpages` still mix global counters (`primary_in_use`, `overflow_in_use`, `waiting_threads`, `total_timeouts`, `total_expired`, `statement_cache_*`) with partition counters, falling back to global values when inactive.
-- **Transport (`transport.py`)** [^broker-transport]:
-  - `LeaseBroker.from_env()` silently overrides `socket_path`, `shm_name`, and `role`.
-  - `_release_impl` returns `False` instead of raising on malformed `lease_id`.
-  - Statement cache eviction supports only `invalidate_all()` (no per-table, per-dialect, or TTL eviction).
-  - `_execute_dbrpc_impl` drops dict param keys via `tuple(params.values())`.
-  - `begin_transaction`, `commit_transaction`, and `rollback_transaction` silently skip DBRPC when `dialect_tag == 0` or `engine_pool_id is None`, and expose no savepoint, isolation-level, or read-only helpers.
-  - Bug: `AsyncBrokerTransport.begin_transaction` omits the pinned-session rebind performed by `SyncBrokerTransport.begin_transaction`.
-  - `_on_slot_freed` wakes a waiter from another partition when the freed partition and unpartitioned queues are empty.
-  - SHM channels are poll-only with no subscribe callback, wildcard filter, persistence, ack, or max-size/backpressure API.
+- **Config, DBRPC v2 framing, and errors (`_config.py`, `dbrpc.py`, `errors.py`)** [^broker-config] [^broker-dbrpc] [^broker-errors]:
+  - `BrokerConfig` enforces positive bounds on `pool_size`, `lease_ttl_ms`, `acquire_timeout_ms`, and `statement_cache_capacity`, non-negative `max_overflow`, and `1..4096` on `max_partitions` and `max_tracked_segments` (rejecting `bool`). DBRPC v2 (`DBRPC_VERSION = 2`, 23-byte `<HBQIQ` header, `DBRPCOp` `1..=11` including `RELEASE_SAVEPOINT` and `ROLLBACK_TO_SAVEPOINT`) carries mutually exclusive `params`/`named_params` and decodes 12-element responses (`has_more`, `sqlstate`, `error_class`, `error_message`) into typed PEP 249 `DatabaseError` subclasses via `checked_response`.
+  - Residual limits: `BrokerConfig` omits TLS, secret rotation, backoff, and idle-eviction options; `DBRPCOp` omits `PREPARE`, `PING`, `RESET_SESSION`, and `SET_AUTOCOMMIT`; `DBRPCRequest` omits isolation level, read-only flag, timeout, and trace context; `DBRPCResponse` omits vendor error code and column types.
+- **Engine discovery and dialect tags (`engines.py` vs `transport.py`)** [^broker-engines] [^broker-transport]:
+  - `_SUPPORTED_BROKER_DIALECT_TAGS = frozenset({1, 2, 3, 4, 5, 6, 15, 16})` aligns with the 8 `BrokerEngineDiscovery.ENGINE_MODULES` capsules (`_postgres`, `_mysql`, `_oracle`, `_mssql`, `_duckdb`, `_sqlite`, `_db2`, `_sybase`), rejecting unsupported tags with `NotSupportedError`.
+  - Residual limits: `_BaseBrokerTransport._DIALECT_TAGS` still lists `bigquery` (`7`), `spanner` (`8`), and `spangres` (`9`) for statement caching; neither list includes `databricks`, `mongodb`, `redis`, or `valkey`.
+- **Leases, streams, host, plugin, and transport (`_lease.py`, `_stream.py`, `host.py`, `plugin.py`, `transport.py`)** [^broker-lease] [^broker-stream] [^broker-host] [^broker-plugin] [^broker-transport]:
+  - `SyncConnectionLease.renew()` and `AsyncConnectionLease.renew()` extend leases with generation fencing; `_BaseBrokerStream._mark_exhausted_if_terminal` relies solely on `resp.has_more` (unblocking multi-batch Postgres row paging and SQLite Arrow paging), preserves `named_params`, validates premature EOF (`DataError`), checks `CANCEL`/`CLOSE` responses via `checked_response`, and raises `first_error` in `_cancel_impl`; `BrokerHost` rejects non-owner `transport=None`, raises `BrokerAttachError` on `5.0s` startup timeout, matches `(slot, gen)` or `(slot, gen - 1)` during `g+1` recovery while pruning stale keys and invoking `dispose_fn` unconditionally, and surfaces disposal/rollback errors; `BrokerPlugin._project_metrics` returns partition-scoped counters without leaking global-only counts; `LeaseBroker.from_env()` applies only when `role == "worker"` or `config is None`; `_release_impl` raises `ValueError` on malformed `lease_id`; `invalidate_statements(dialect=..., raw_sql=...)` provides selective invalidation via `StatementCache.invalidate`; `AsyncBrokerTransport.begin_transaction` matches sync pinned-session rebind, both transports expose savepoint helpers and reject half-specified transaction routes; `_on_slot_freed` wakes only the freed partition or unpartitioned (`None`) waiters.
+  - Residual limits: `SyncBrokerLeaseSource` and `AsyncBrokerLeaseSource` protocols declare only `acquire` and `quarantine`; `str` chunks in `chunk_source` wrap as `arrow_shm` with `status=0` and `has_more=False`; `BrokerHost` attaches over POSIX UDS only (no TCP/TLS); unrouted transactions (`dialect_tag=0, engine_pool_id=None`) skip DBRPC and no isolation-level or read-only helpers exist; SHM channels remain poll-only without subscribe callbacks, wildcards, persistence, acks, or backpressure.
 
 ## Intentional Design Choices
 
@@ -300,20 +240,20 @@ This chapter separates verified bugs and missing code gaps from intentional desi
   - `AsyncAPIGenerator.generate` targets AsyncAPI `3.0.0` with HTTP/WebSocket protocol bindings [^codegen-asyncapi].
   - `render_page_props_ts` always emits `readonly errors: Record<string, string>`, optional `csrf_token?: string`, and `readonly [key: string]: unknown`; `render_inertia_dts` augments `@inertiajs/core` with `sharedPageProps` and `flashDataType` [^codegen-inertia].
   - `OpenAPIGenerator.generate` excludes WebSocket routes (covered by AsyncAPI), and `generate_json` emits compact unindented JSON via `encode_json` [^codegen-openapi].
-  - `procedure` registers into a global singleton `ProcedureRegistry` and raises `ValueError` on duplicate names instead of supporting namespaces or scoped registries [^codegen-procedures].
-  - `format_typescript` only trims trailing whitespace and appends a final newline rather than bundling a full formatter; `interpolatePath` rejects empty, `.`, `..`, `/`, `\`, and `\0` segments to block path traversal [^codegen-ts].
+  - `procedure` registers into a global singleton `ProcedureRegistry` and raises `ValueError` on duplicate names; MCP and gRPC activation require explicit app registration via `CodegenPlugin` rather than global auto-activation [^codegen-procedures] [^codegen-plugin].
+  - `format_typescript` trims trailing whitespace and appends a final newline rather than bundling a full formatter; `interpolatePath` rejects empty, `.`, `..`, `/`, `\`, and `\0` segments to block path traversal [^codegen-ts].
   - `CodegenWatcher` enforces floors of `20 ms` native debounce and `25 ms` poll timeout, and joins on stop for `max(poll_interval * 2, 0.2)` [^codegen-watch].
 - **`extensions/grpc`**:
   - `GrpcError` substitutes `status.name` when `details` is empty [^grpc-status].
-  - `GrpcPlugin.__init__` raises `ValueError` when a caller-supplied `registry` is combined with `jwks`, `auth_required`, or non-default `max_message_bytes` to prevent conflicting ownership settings [^grpc-plugin].
-  - `GrpcServiceRegistry` restricts codecs to `application/grpc`, `application/grpc+proto`, and `application/grpc+msgpack`, defaults `max_message_bytes` to `4 MiB` (minimum `1`), and rejects request frame counts other than `1` on unary and server-streaming calls with `INVALID_ARGUMENT` [^grpc-registry].
+  - `GrpcPlugin.__init__` raises `ValueError` when a caller-supplied `registry` is combined with `jwks`, `auth_required`, non-default `max_message_bytes`, `compression=False`, or non-empty `interceptors` to prevent conflicting ownership settings [^grpc-plugin].
+  - `GrpcServiceRegistry` supports `application/grpc`, `application/grpc-web`, `application/grpc-web-text`, and `+proto`/`+msgpack`/`+json` subtypes, defaults `max_message_bytes` to `4 MiB` (`None` for unbounded), and rejects request frame counts other than `1` on unary and server-streaming calls with `INVALID_ARGUMENT` [^grpc-registry] [^grpc-web-wire].
   - `@grpc_method` requires 1 to 2 parameters (excluding `self`), explicit annotations, default `package="vertebra"`, and `msgspec.Struct` or `SerializeToString`/`FromString` types at decoration time [^grpc-registry].
 - **`extensions/apex`**:
   - `ApexPolicyEvaluator` denies all targets when `allowed_targets` is empty (deny-by-default) and defaults `confirmation_threshold` to `10000.0` [^apex-gateway].
-  - `execute_ords_rest` raises `UnsupportedBackendError` unless callers inject `ords_transport` [^apex-gateway].
+  - `execute_ords_rest` uses `AsyncHttpClient(follow_redirects=False)` against `ords_base_url` when no `ords_transport` is injected, raising `UnsupportedBackendError` only for relative `service_alias` values without `ords_base_url` or an injected transport [^apex-gateway].
 - **`extensions/broker`**:
   - `BrokerConfig` defaults to `pool_size=20`, `max_overflow=10`, `lease_ttl_ms=30_000`, `acquire_timeout_ms=5_000`, `statement_cache_capacity=512`, `role="owner"`, `state_key="db_broker"`, `metrics_state_key="db_broker_metrics"`, `max_partitions=64`, and `max_tracked_segments=None` [^broker-config].
-  - `DBRPC_VERSION = 1` fixes a 23-byte little-endian header (`<HBQIQ`: `u16 version`, `u8 op`, `u64 request_id`, `u32 lease_slot`, `u64 lease_generation`) [^broker-dbrpc].
+  - `DBRPC_VERSION = 2` fixes a 23-byte little-endian header (`<HBQIQ`: `u16 version`, `u8 op` `1..=11`, `u64 request_id`, `u32 lease_slot`, `u64 lease_generation`) with no mixed-version v1 fallback [^broker-dbrpc].
   - Quarantined leases raise `LeaseQuarantinedError` on explicit `release()` and are skipped silently on `__exit__` and `__aexit__` [^broker-lease].
   - `_BaseBrokerStream` defaults `chunk_size` to `1024` [^broker-stream].
   - `_HostExecutor` serializes pool open, rollback, and close calls on one daemon thread (`vtb-broker-host`) with `10.0s` default timeouts for `submit`, `stop`, and `on_worker_exit`; UDS attach requires non-empty `secret` and `shm_fd` [^broker-host].
@@ -323,50 +263,52 @@ This chapter separates verified bugs and missing code gaps from intentional desi
 
 - **Browser/SSR WebSocket fallback (`build/codegen`)**: `resolveWsUrl` in `typescript.py` and `channels.ts` in `asyncapi.py` fall back to `"ws://localhost"` when no browser origin is available (for example, under SSR) [^codegen-ts] [^codegen-asyncapi].
 - **Optional native file watcher (`build/codegen`)**: Native filesystem watching depends on the optional `vertebra._bundler` extension; when missing or when OS watcher setup raises `OSError` or `RuntimeError`, `CodegenWatcher` falls back silently to `st_mtime_ns` polling [^codegen-watch].
-- **gRPC specification bounds (`extensions/grpc`)**: `GrpcStatus` covers canonical codes `0..16`, and the `4 MiB` default message cap matches the standard gRPC message size default [^grpc-status] [^grpc-framing].
-- **Asyncio task requirement (`extensions/grpc`)**: `_ensure_task` in `routes.py` raises `RuntimeError` if called outside a running `asyncio.Task` even after one `sleep(0)` yield, because close-watch cancellation requires a task handle [^grpc-routes].
+- **gRPC specification bounds and optional discovery libraries (`extensions/grpc`)**: `GrpcStatus` covers canonical codes `0..16`, the `4 MiB` default message cap matches standard gRPC defaults, Protobuf JSON encoding requires `google.protobuf.json_format`, `GrpcHealthService` requires `grpcio-health-checking`, and `GrpcReflectionService` requires `grpcio-reflection` and `protobuf` [^grpc-status] [^grpc-framing] [^grpc-discovery].
+- **Asyncio task requirement (`extensions/grpc`)**: `_ensure_task` in `framework/routing/grpc.py` raises `RuntimeError` if called outside a running `asyncio.Task` even after one `sleep(0)` yield, because close-watch cancellation requires a task handle [^grpc-routes].
 - **Oracle identifier and end-to-end metric limits (`extensions/apex`)**: `_APEX_ITEM_RE` and `_SAFE_IDENT_RE` cap identifiers at 128 characters to match Oracle naming limits, and `OracleSessionManager.acquire_scoped` truncates `module` to `48`, `action` to `64`, `client_identifier` to `64`, and `ecid` to `64` characters to match Oracle session attribute limits [^apex-bridge] [^apex-session].
 - **Local DataFusion connector boundary (`extensions/apex`)**: Without external catalog connectors, DataFusion in `ApexFederatedQuery` executes only Arrow inputs and local Parquet files (`file://` or bare paths), leaving `vortex`, `postgres`, `oracle`, and remote Parquet URLs logical-only [^apex-bridge].
 - **POSIX UDS and fd-passing transport (`extensions/broker`)**: `BrokerHost` attaches over Unix domain sockets with `shm_fd` file-descriptor passing, limiting attachment to same-host POSIX processes [^broker-host].
-- **Sync-to-async native bridge (`extensions/broker`)**: `AsyncBrokerTransport` offloads `reclaim_worker_leases`, `get_pinned_session`, `unpin_session`, `execute_dbrpc`, `publish`, `drain_channel`, `drain_all_channels`, and transaction DBRPC calls to `SyncPool.default()` so synchronous native broker and SHM operations do not block the event loop [^broker-transport].
+- **Sync-to-async native bridge (`extensions/broker`)**: `AsyncBrokerTransport` offloads `reclaim_worker_leases`, `get_pinned_session`, `unpin_session`, `execute_dbrpc`, `publish`, `drain_channel`, `drain_all_channels`, and transaction/savepoint DBRPC calls to `SyncPool.default()` so synchronous native broker and SHM operations do not block the event loop [^broker-transport].
 - **Optional compiled engine extensions (`extensions/broker`)**: `BrokerEngineDiscovery.register_installed` loads compiled database extensions via `import_optional`, skipping any engine not installed in the runtime environment [^broker-engines].
 
 ## Scope Notes
 
-This audit covers only Python source modules under `src/py/vertebra/build/codegen/`, `src/py/vertebra/extensions/grpc/`, `src/py/vertebra/extensions/apex/`, and `src/py/vertebra/extensions/broker/`. Rust implementations (`src/rs/**`, including `LeaseBroker`, `BrokerAttachServer`, `BrokerEngineRegistry`, `GrpcResponseStream`, `grpc_timeout_seconds`, and `SourceWatcher`), TypeScript client consumers (`src/ts/**`), and test suites (`tests/**`) were not audited here.
+This audit covers only Python source modules under `src/py/vertebra/build/codegen/`, `src/py/vertebra/extensions/grpc/`, `src/py/vertebra/extensions/apex/`, and `src/py/vertebra/extensions/broker/`, plus the extracted helpers in `utils/grpc.py`, `framework/routing/grpc.py`, and `framework/frontend/dev.py`. Rust implementations (`src/rs/**`, including `LeaseBroker`, `BrokerAttachServer`, `BrokerEngineRegistry`, `GrpcResponseStream`, `grpc_timeout_seconds`, and `SourceWatcher`), TypeScript client consumers (`src/ts/**`), and test suites (`tests/**`) are documented in their respective chapters.
 
-[^codegen-asyncapi]: `src/py/vertebra/build/codegen/asyncapi.py::AsyncAPIGenerator.generate`: AsyncAPI 3.0.0 generator, binding normalization, and channels runtime template.
-[^codegen-inertia]: `src/py/vertebra/build/codegen/inertia.py::extract_inertia_pages`: Inertia page extraction, inline prop rendering, and shared prop inference.
-[^codegen-openapi]: `src/py/vertebra/build/codegen/openapi.py::OpenAPIGenerator._apply_constraints`: OpenAPI 3.1.0 generator and JSON Schema 2020-12 bounds emission.
-[^codegen-emitter]: `src/py/vertebra/build/codegen/_emitter.py::_BaseValidatorEmitter.generate`: Shared validator emitter, object deduplication, and dependency ordering.
-[^codegen-procedures]: `src/py/vertebra/build/codegen/procedures.py::ProcedureRegistry`: Thread-safe global procedure registry, version hashing, and TS interface generator.
-[^codegen-protobuf]: `src/py/vertebra/build/codegen/protobuf.py::ProtobufParser.parse`: Balanced-brace proto3 parser, IR conversion, and stub generator.
-[^codegen-zod]: `src/py/vertebra/build/codegen/zod.py::ZodGenerator._apply_constraints`: Zod schema emitter, regex escaping, and union rendering.
-[^codegen-valibot]: `src/py/vertebra/build/codegen/valibot.py::ValibotGenerator._apply_constraints`: Valibot schema emitter, format table, and regex escaping.
-[^codegen-ts]: `src/py/vertebra/build/codegen/typescript.py::_ROUTES_RUNTIME_PREAMBLE`: TypeScript route generator, deduplication, and runtime matcher preamble.
-[^codegen-watch]: `src/py/vertebra/build/codegen/watch.py::CodegenWatcher`: Codegen file watcher and `HmrEventRouter` (re-exports `HmrNotifier`).
+[^codegen-asyncapi]: `src/py/vertebra/build/codegen/asyncapi.py::AsyncAPIGenerator.generate`: AsyncAPI 3.0.0 generator, `components.schemas`, explicit directions, and channels runtime template.
+[^codegen-inertia]: `src/py/vertebra/build/codegen/inertia.py::extract_inertia_pages`: Multi-route Inertia page extraction, hoisted named types, and shared prop inference.
+[^codegen-openapi]: `src/py/vertebra/build/codegen/openapi.py::OpenAPIGenerator._apply_constraints`: OpenAPI 3.1.0 generator, metadata extras, and JSON Schema 2020-12 bounds emission.
+[^codegen-emitter]: `src/py/vertebra/build/codegen/_emitter.py::_BaseValidatorEmitter.generate`: Shared validator emitter, recursive ref hoisting, and dependency ordering.
+[^codegen-procedures]: `src/py/vertebra/build/codegen/procedures.py::ProcedureRegistry`: Thread-safe global procedure registry, contract version hashing, and TS runtime client generator.
+[^codegen-protobuf]: `src/py/vertebra/build/codegen/protobuf.py::ProtobufParser.parse`: Balanced-brace proto3 parser (`imports`, `reserved`, `map`, `oneof`, streams), IR conversion, and stub generator.
+[^codegen-zod]: `src/py/vertebra/build/codegen/zod.py::ZodGenerator._apply_constraints`: Zod 4 schema emitter, decimal regex, defaults, constraints, and lazy recursive refs.
+[^codegen-valibot]: `src/py/vertebra/build/codegen/valibot.py::ValibotGenerator._apply_constraints`: Valibot 1 schema emitter, decimal regex, defaults, constraints, and lazy recursive refs.
+[^codegen-ts]: `src/py/vertebra/build/codegen/typescript.py::_ROUTES_RUNTIME_PREAMBLE`: TypeScript route generator, visible parameters, conflict checks, and runtime matcher preamble.
+[^codegen-watch]: `src/py/vertebra/build/codegen/watch.py::CodegenWatcher`: Codegen file watcher (`.py`, `.pyi`, `pyproject.toml`) and ordered `HmrEventRouter`.
 [^frontend-dev-hmr]: `src/py/vertebra/framework/frontend/dev.py::HmrNotifier`: `HmrNotifier` HTTP signal sender.
 [^codegen-extractor]: `src/py/vertebra/build/codegen/_extractor.py::TypeExtractor.from_hint`: Python type hint extractor and IR fallback rules.
-[^codegen-json-schema]: `src/py/vertebra/build/codegen/_json_schema.py::json_schema_to_type_node`: JSON Schema to IR converter.
-[^codegen-metadata]: `src/py/vertebra/build/codegen/metadata.py::RouteCollector.collect`: Multi-framework route collector and DI parameter exclusion.
-[^codegen-manifest]: `src/py/vertebra/build/codegen/_manifest.py::ManifestGenerator.generate`: Codegen manifest generator.
-[^codegen-plugin]: `src/py/vertebra/build/codegen/plugin.py::CodegenConfig.load`: `CodegenConfig` loading and defaults.
-[^grpc-framing]: `src/py/vertebra/utils/grpc.py::decode_lpm_frames`: Pure gRPC LPM framing with gzip compression and status codec (re-exported by `extensions/grpc/framing.py` and `status.py`).
-[^grpc-status]: `src/py/vertebra/extensions/grpc/status.py::GrpcContext`: gRPC status codes, errors, context, and method specs.
-[^grpc-plugin]: `src/py/vertebra/extensions/grpc/plugin.py::GrpcPlugin.__init__`: `GrpcPlugin` configuration and mutual-exclusion check.
-[^grpc-proto]: `src/py/vertebra/extensions/grpc/proto.py::ProtobufSchemaGenerator._scalar_or_message_type`: Protobuf schema generation from Python structs.
-[^grpc-registry]: `src/py/vertebra/extensions/grpc/registry.py::GrpcServiceRegistry._send_trailers`: `GrpcServiceRegistry` ASGI dispatch, compression, deadlines, auth, and trailers.
-[^grpc-routes]: `src/py/vertebra/framework/routing/grpc.py::_CloseWatch`: Native gRPC unary and server-streaming route helpers (re-exported by `extensions/grpc/routes.py`).
-[^apex-bridge]: `src/py/vertebra/extensions/apex/bridge.py::ApexOfflineSyncEngine.sync_batch`: APEX island registry, offline sync engine, and DataFusion federation.
-[^apex-gateway]: `src/py/vertebra/extensions/apex/gateway.py::ApexGateway.execute_plsql_process`: APEX policy evaluator, PL/SQL process runner, and ORDS REST runner.
-[^apex-openapi]: `src/py/vertebra/extensions/apex/openapi.py::DualityViewMCPHandler.put_document`: Duality View handler, ORDS MCP synthesizer, and OpenAPI loader.
-[^apex-session]: `src/py/vertebra/extensions/apex/session.py::OracleSessionManager.build_detach_plsql`: APEX handoff auth and scoped Oracle session attach/detach.
-[^broker-config]: `src/py/vertebra/extensions/broker/_config.py::BrokerConfig`: `BrokerConfig` defaults, partition/segment validation, and missing transport options.
+[^codegen-json-schema]: `src/py/vertebra/build/codegen/_json_schema.py::json_schema_to_type_node`: JSON Schema to IR converter with local `$ref`, `allOf`, and strict keyword checks.
+[^codegen-metadata]: `src/py/vertebra/build/codegen/metadata.py::RouteCollector.collect`: Multi-framework route collector (including Django `URLResolver`) and DI parameter exclusion.
+[^codegen-manifest]: `src/py/vertebra/build/codegen/_manifest.py::ManifestGenerator.generate`: Codegen Manifest v2 generator.
+[^codegen-plugin]: `src/py/vertebra/build/codegen/plugin.py::CodegenConfig.load`: `CodegenConfig` loading from `BuildConfig` and explicit procedure binding.
+[^grpc-framing]: `src/py/vertebra/utils/grpc.py::decode_lpm_frames`: Incremental `LpmDecoder`, `4 MiB` default cap, chunked gzip inflation cap, and metadata/timeout codecs.
+[^grpc-status]: `src/py/vertebra/extensions/grpc/status.py::GrpcContext`: gRPC status codes, errors, repeated/`-bin`/initial/trailing metadata context, and `GrpcInterceptor`.
+[^grpc-web-wire]: `src/py/vertebra/extensions/grpc/web_wire.py::WebTextDecoder`: gRPC-Web media type parsing, streaming Base64 `WebTextDecoder`, and `0x80` trailer frame encoder.
+[^grpc-discovery]: `src/py/vertebra/extensions/grpc/discovery.py::GrpcHealthService`: Optional gRPC Health (v1) and Server Reflection (v1) services with synthetic `Struct` descriptors.
+[^grpc-plugin]: `src/py/vertebra/extensions/grpc/plugin.py::GrpcPlugin.__init__`: `GrpcPlugin` configuration, compression, interceptors, health/reflection wiring, and mutual-exclusion check.
+[^grpc-proto]: `src/py/vertebra/extensions/grpc/proto.py::ProtobufSchemaGenerator._scalar_or_message_type`: `ProtoSpec`-backed proto3 schema generation with `IntEnum`, `oneof`, imports, and stable tags.
+[^grpc-registry]: `src/py/vertebra/extensions/grpc/registry.py::GrpcServiceRegistry.handle_asgi`: `GrpcServiceRegistry` unified native gRPC and gRPC-Web ASGI dispatch, interceptors, metadata, and disconnect cancellation.
+[^grpc-routes]: `src/py/vertebra/framework/routing/grpc.py::_CloseWatch`: Native gRPC unary and server-streaming route helpers with `max_message_bytes` and pre-first-yield `_CloseWatch`.
+[^apex-bridge]: `src/py/vertebra/extensions/apex/bridge.py::ApexOfflineSyncEngine.sync_batch`: APEX island registry, atomic tracked ETag/watermark offline sync, and DataFusion federation.
+[^apex-gateway]: `src/py/vertebra/extensions/apex/gateway.py::ApexGateway.execute_plsql_process`: APEX policy evaluator, complete/dry-run page bindings, PL/SQL process runner, and ORDS REST runner.
+[^apex-openapi]: `src/py/vertebra/extensions/apex/openapi.py::DualityViewMCPHandler.put_document`: Duality View handler, ORDS MCP synthesizer, shallow local `$ref` OpenAPI loader, and W3C trace propagation.
+[^apex-session]: `src/py/vertebra/extensions/apex/session.py::OracleSessionManager.build_detach_plsql`: APEX handoff auth (`iss`/`aud`/`nbf`) and shielded Oracle session attach/detach cleanup.
+[^broker-config]: `src/py/vertebra/extensions/broker/_config.py::BrokerConfig`: `BrokerConfig` positive-bound validation, partition/segment bounds, and missing transport options.
 [^broker-errors]: `src/py/vertebra/extensions/broker/errors.py::BrokerAttachError`: Broker exception hierarchy.
-[^broker-dbrpc]: `src/py/vertebra/extensions/broker/dbrpc.py::decode_dbrpc_request`: DBRPC v1 header layout, op enum, and request decoder.
-[^broker-engines]: `src/py/vertebra/extensions/broker/engines.py::BrokerEngineDiscovery.ENGINE_MODULES`: Native broker engine discovery module list.
-[^broker-lease]: `src/py/vertebra/extensions/broker/_lease.py::SyncConnectionLease`: Connection lease lifecycle and quarantine behavior.
-[^broker-stream]: `src/py/vertebra/extensions/broker/_stream.py::_BaseBrokerStream._mark_exhausted_if_terminal`: Broker stream EOF heuristic, cancel handling, and `DBRPCOp.CLOSE`.
-[^broker-host]: `src/py/vertebra/extensions/broker/host.py::BrokerHost._recover_single_lease`: `BrokerHost` single-thread executor, UDS attach, and lease recovery.
-[^broker-plugin]: `src/py/vertebra/extensions/broker/plugin.py::BrokerPlugin.on_app_init`: `BrokerPlugin` state keys, metrics, and shutdown hook.
-[^broker-transport]: `src/py/vertebra/extensions/broker/transport.py::SyncBrokerTransport.close`: Broker transport dialect tags, statement cache, close, and wake handling.
+[^broker-dbrpc]: `src/py/vertebra/extensions/broker/dbrpc.py::decode_dbrpc_request`: DBRPC v2 header layout (`<HBQIQ`), ops `1..=11`, named params, and PEP 249 error/`sqlstate` decoding.
+[^broker-engines]: `src/py/vertebra/extensions/broker/engines.py::BrokerEngineDiscovery.ENGINE_MODULES`: Native broker engine discovery module list (8 capsules).
+[^broker-lease]: `src/py/vertebra/extensions/broker/_lease.py::SyncConnectionLease`: Connection lease lifecycle, `renew()` fencing, and quarantine behavior.
+[^broker-stream]: `src/py/vertebra/extensions/broker/_stream.py::_BaseBrokerStream._mark_exhausted_if_terminal`: Broker stream `has_more` pagination, cancel handling, and `DBRPCOp.CLOSE`.
+[^broker-host]: `src/py/vertebra/extensions/broker/host.py::BrokerHost._recover_single_lease`: `BrokerHost` single-thread executor, UDS attach, and `g+1` lease recovery with unconditional disposal.
+[^broker-plugin]: `src/py/vertebra/extensions/broker/plugin.py::BrokerPlugin.on_app_init`: `BrokerPlugin` state keys, partition-scoped metrics, and shutdown hook.
+[^broker-transport]: `src/py/vertebra/extensions/broker/transport.py::SyncBrokerTransport.close`: Broker transport dialect tags, selective `StatementCache` invalidation, savepoints, and partition wake handling.

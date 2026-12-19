@@ -4,6 +4,9 @@ title: Native Dispatch Guard and Exception Handling Limitations
 description: Open caveats in precompiled guard bindings, before_send coverage, and exception policy routing inside native request dispatch.
 status: stable
 verified:
+- by: agent:executor
+  at: "2026-12-19T18:35:00Z"
+  commit: 48cc1425
 - by: agent:bb-executor
   at: "2026-12-17T06:00:00Z"
   commit: 5adf4c459
@@ -59,13 +62,22 @@ sources:
 - id: vtb-middleware-builtin
   resource: repo:src/py/vertebra/framework/middleware/builtin.py
   title: Python Forwarded trust boundary, AllowedHostsMiddleware port matching, and RequestLoggingMiddleware
+- id: vtb-dispatch-exceptions
+  resource: repo:src/py/vertebra/server/dispatch/exceptions.py::prepare_response_coercer
+  title: Pre-bound response coercer validation and weak-identity arity caches
+- id: vtb-weak-cache
+  resource: repo:src/py/vertebra/utils/_weak_cache.py::WeakIdentityCache
+  title: Cycle-free re-entrant WeakIdentityCache and callable_cache_target
+- id: vtb-telemetry-logging-setup
+  resource: repo:src/py/vertebra/telemetry/logging_setup.py::configure_logging_from_env
+  title: Zero-dependency root logging setup (auto, plain, json, pretty)
 ---
 
 # Native Dispatch Guard and Exception Handling Limitations
 
 <!-- truth: start -->
 - `before_send` hooks run on every fully buffered result (including `Response`, `RawJsonResponse`, `RawMsgPackResponse`, `bytes`, `str`, JSON payloads, non-streaming `msgspec.Struct` responses, and `BackgroundResponse` wrapping a buffered payload); streaming, tuple, Arrow cursor, `StreamingStorageResponse`, and foreign response-object results keep their direct submission path with post-completion `before_send` notification (`on_complete` / `_notify_direct_submit_async`) rather than pre-submit response replacement [^vtb-dispatch] [^vtb-responses].
-- `Guard` instances resolve their `SecurityContext` through `_resolve_security_context_sync` and `_resolve_security_context_async`. The `security_ctx_di_key` and `principal_di_key` fields on `_GuardPlan` are compiled but not read per request [^vtb-guards].
+- `Guard` instances resolve their `SecurityContext` through `_resolve_security_context_sync` and `_resolve_security_context_async`; `_GuardPlan` stores `security_ctx_scope_index` and `principal_scope_index` without unused DI key fields [^vtb-guards] [^vtb-security-guards].
 - Callable guards bind their first two unmarked positional parameters to `request` and `route` only when unannotated or annotated as `Any` or `object`; an unrecognized type annotation at any position or a third unmarked parameter raises `DIRegistrationError` at compile time [^vtb-security-guards].
 - A guard typed `Principal` with no default rejects an unauthenticated request with 403.
 - A callable guard typed `SecurityContext` or `Principal` resolves the registered non-seed security provider through the request `DIContext`, so its route never uses the sync fast path. `SecurityPlugin` always registers a `"security_context"` provider, so this applies to every such guard in an app with that plugin.
@@ -73,7 +85,7 @@ sources:
 - A generator provider that swallows the handler exception hides it only from providers entered earlier in the same scope, which then see a clean exit. The request still fails with the original exception.
 - A worker `error_handler` is called once as `(request, exc)`. A handler written as `(exc, request)` receives its arguments in the wrong positions.
 - Guards that declare explicit parameter markers run after request parameter validation, so a request failing both returns 400.
-- The error path still calls `inspect.signature` once per error response inside `dispatch.exceptions._coerce_with_callback`. The success path has none.
+- Custom `coerce_response` callbacks can be pre-validated via `prepare_response_coercer` (stored in `_PREPARED_COERCERS`), and unprepared callbacks are inspected once and cached in `_DIRECT_COERCER_CACHE` through cycle-free `WeakIdentityCache` (`vertebra.utils._weak_cache`, also used to cache callback arity outside error and hot paths in queue runners, storage, and session object stores); only unweakrefable unprepared callables fall back to per-error `inspect.signature` [^vtb-dispatch-exceptions] [^vtb-weak-cache].
 - Routes with exception handlers, `after_exception`, `before_send`, `debug=True`, or a worker `error_handler` never use `drive_native_batch`. They go through `_await_async_item` with the real request [^vtb-responses].
 - Native dispatch passes handler coroutines directly to Rust. Static route metadata supplies the method and path on error.
 - Unmatched 404s use app-level exception handlers and hooks only when the caller passes `exception_context` to `dispatch_batch`.
@@ -118,7 +130,7 @@ sources:
 - `supervisor._worker.main` configures logging after the app import. Records that Vertebra or user code emit during import go through whatever the root logger has at that moment, so `INFO` records from that window are dropped unless the app configures logging itself.
 - When the app installs a root handler at import time, `VERTEBRA_LOG_LEVEL` and `VERTEBRA_LOG_FORMAT` are ignored in that worker, and the `starting, app=` line appears only if the app's own level allows `INFO`.
 - A `WorkerStartupError` raised by `Worker.run` is no longer logged inside `server/worker/runner.py`. A caller of `run_worker` other than `supervisor._worker.main` must log `__cause__` itself. The embedded Rust worker path logs it in `vertebra-http` `main.rs`.
-- The worker now imports `vertebra.cli.logging_setup`, which imports `rich`. The added worker import time is not measured.
+- The worker imports zero-dependency `vertebra.telemetry.logging_setup` (`auto`, `plain`, `json`, and `pretty` formats without `rich`), avoiding Rich import overhead at worker boot [^vtb-telemetry-logging-setup].
 - The tests call `main()` in-process with `import_app`, `resolve_worker_targets`, and `run_worker` replaced. A real forked SHM worker exiting `78` under the Rust supervisor is not exercised by this task.
 
 ## Rust `vertebra-server` tracing, embedded logging, and exit `78` (`vertebra-http/src/main.rs`)
@@ -128,7 +140,7 @@ sources:
 - `cargo clippy -p vertebra-http --features tls,http3,compression,gcp` fails: `vertebra-http` has no `gcp` feature. Package-scoped Clippy must use `--features tls,http3,compression`.
 - Exit `78` covers an app import or attribute failure, an embedded worker `WorkerStartupError`, and an SHM worker startup failure. Other embedded worker errors still exit `1` with the Rust `Error: ...` line. Errors raised while `spawn_python_workers` prepares the app (for example `init_transport`) also exit `1`.
 - `Topology::Embedded` with `workers > 1` runs `EmbeddedSupervisor`; whether the parent exits `78` when its children do is not changed or tested here.
-- `configure_embedded_python_logging` runs in the server process for both topologies, after the app import. Import-time `INFO` records go through whatever the root logger has then.
+- `configure_embedded_python_logging` imports `vertebra.telemetry.logging_setup` and calls `configure_logging_from_env(preserve_user_handlers=True)` in the server process for both topologies after the app import. Import-time `INFO` records go through whatever the root logger has then [^vtb-telemetry-logging-setup].
 - `emit_fatal_error` in `vertebra-http/src/main.rs` logs fatal startup errors through `tracing::error!`, so `VERTEBRA_LOG_FORMAT=json` formats them as JSON; only output emitted outside Rust `tracing` (such as pre-logging Python output or panics) writes non-JSON lines, and the JSON test checks only the `vertebra-server starting` record.
 - No test covers `preserve_user_handlers=True` keeping an app-installed root handler in the embedded path, the `err.print` fallbacks, or two free-threaded workers failing at once.
 
@@ -159,3 +171,6 @@ sources:
 [^vtb-security-guards]: `src/py/vertebra/framework/security/guards.py::_compile_callable_guard_plan` — Guard parameter annotation and positional binding compilation.
 [^vtb-cli-workers]: `src/py/vertebra/cli/workers.py::execute_worker_cli` — Worker CLI import, lifespan, and startup error handling.
 [^vtb-cli-banner]: `src/py/vertebra/cli/banner/renderer.py::inspect_app_summary` — Startup banner route count and plugin inspection.
+[^vtb-dispatch-exceptions]: `src/py/vertebra/server/dispatch/exceptions.py::prepare_response_coercer` — Pre-bound response coercer validation and weak-identity arity caches.
+[^vtb-weak-cache]: `src/py/vertebra/utils/_weak_cache.py::WeakIdentityCache` — Cycle-free re-entrant `WeakIdentityCache` and `callable_cache_target`.
+[^vtb-telemetry-logging-setup]: `src/py/vertebra/telemetry/logging_setup.py::configure_logging_from_env` — Zero-dependency root logging setup (`auto`, `plain`, `json`, `pretty`).

@@ -12,6 +12,9 @@ generated:
   by: flow/0.40.0
   at: "2026-12-12T01:02:03Z"
 verified:
+- by: agent:executor
+  at: "2026-12-19T18:35:00Z"
+  commit: 48cc1425
 - by: agent:bb-executor
   at: "2026-12-17T01:50:00Z"
   commit: 5adf4c459
@@ -54,7 +57,19 @@ sources:
   title: Rust RSGI HTTP progressive response_stream flush
 - id: bridge-http-rs
   resource: repo:src/rs/vertebra-http/src/dispatcher/bridge.rs::BridgeCorrelation
-  title: Embedded bridge correlation completion
+  title: Embedded bridge correlation completion and pre-first-frame stream probe
+- id: correlation-http-rs
+  resource: repo:src/rs/vertebra-http/src/dispatcher/correlation.rs::InFlightRequests
+  title: InFlightRequests pre-first-frame probe_pending and take_closed_with_worker reclamation
+- id: shm-http-rs
+  resource: repo:src/rs/vertebra-http/src/dispatcher/shm.rs::ShmDispatcher
+  title: ShmDispatcher periodic sweep_closed_pending reclamation and ClosedStreamRing notification
+- id: grpc-http-rs
+  resource: repo:src/rs/vertebra-http/src/grpc.rs::is_native_grpc_content_type
+  title: Native gRPC vs gRPC-Web media type classification
+- id: grpc-py-rs
+  resource: repo:src/rs/vertebra-py/src/grpc.rs::GrpcResponseStream
+  title: Native gRPC response stream pre-first-frame closed checks and max_message_bytes validation
 - id: ring-pair-rs
   resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs::RingPair
   title: Unified VRE2 SHM unary and streaming frames
@@ -164,7 +179,8 @@ sources:
 <!-- truth: start -->
 - Progressive ASGI, RSGI, and native `App` streaming flushes headers on the first non-final chunk; mid-stream application exceptions emit `STREAM_FLAG_ERROR` and terminate the body early because `FrameReceiver` yields `Result<Frame<Bytes>, Infallible>` and HTTP status/headers are already on the wire (`AsgiRunner.__call__` remains collecting by contract) [^asgi-protocol-rs] [^rsgi-http-rs] [^bridge-http-rs] [^ring-pair-rs].
 - Each SHM response stream enforces configurable bounded staging (`VERTEBRA_STREAM_QUEUE_DEPTH` / `--stream-queue-depth`, default `64`, minimum `1`) through `StreamPumpTable` and SHM credit grants (`StreamCreditRing` + `control_notifier`): slow clients pause only that stream's async generator or ASGI/RSGI send awaitable (`Condvar` wait outside `SHM_RESPONSE_LOCK` for sync producers) without stalling sibling requests on the same worker or returning `500` overflow errors [^shm-reader-rs] [^streams-http-rs].
-- Both `BatchBridge::submit_stream_frame` and SHM worker streams receive prompt client disconnect notifications (`ConnectionResetError` / `asyncio.Task.cancel()` / `notify_disconnect()`): dropping the HTTP/1.1, HTTP/2, or HTTP/3 (`quic_conn.closed()`) response body wakes `StreamPump` (`sender.closed()`) and `FrameReceiver` drop guards immediately to push `ClosedStreamRing` and wake the worker `vertebra-shm-ctrl` watcher thread via `control_notifier`, while periodic dispatcher sweeps remain a fallback [^streams-http-rs] [^shm-reader-rs] [^http3-rs].
+- Both `BatchBridge::submit_stream_frame` and SHM worker streams receive client disconnect notifications (`ConnectionResetError` / `asyncio.Task.cancel()` / `notify_disconnect()`) both before and after the first response frame: pre-first-frame liveness is detected immediately on probe in embedded `BridgeCorrelation::deliver_stream_frame` via `InFlightRequests::probe_pending` (`PendingProbe::{Open, Closed, Missing}`) and reclaimed on periodic sweeps in SHM `ShmDispatcher::sweep_closed_pending` (`InFlightRequests::take_closed_with_worker`) pushing `ClosedStreamRing` notices, while `GrpcResponseStream.closed` checks peer disconnect in both `STATE_OPEN` and `STATE_HEADERS_SENT` (and validates `max_message_bytes: int | None`). Post-first-frame drops on HTTP/1.1, HTTP/2, and HTTP/3 (`quic_conn.closed()`) wake `StreamPump` (`sender.closed()`) and `FrameReceiver` drop guards immediately to push `ClosedStreamRing` and wake the worker `vertebra-shm-ctrl` watcher thread via `control_notifier`, while periodic dispatcher sweeps remain a fallback [^bridge-http-rs] [^correlation-http-rs] [^shm-http-rs] [^grpc-py-rs] [^streams-http-rs] [^shm-reader-rs] [^http3-rs].
+- Rust ingress classifies native gRPC requests via `is_native_grpc_content_type` (`application/grpc` and `application/grpc+<subtype>`), excluding `application/grpc-web` and `application/grpc-web-text` so gRPC-Web traffic bypasses native gRPC timeout interception and reaches ASGI/Python dispatch unmodified [^grpc-http-rs].
 - ID generation in `vertebra-core` requires a functioning OS entropy source (`getrandom::fill`) and panics on failure rather than falling back to time-seeded PRNG state; Unix worker forks automatically advance `FORK_GENERATION` via `pthread_atfork` to reseed child entropy pools [^core-id-rs].
 - Packaged POSIX `vertebra-server` wheels use `$ORIGIN`/`@loader_path` relative rpaths and require a dynamically linked shared `libpython` runtime (`ENABLE_SHARED=1`, checked by `EmbeddedPythonRuntime.require_shared_library` unless `VERTEBRA_SERVER_BINARY` is set) [^supervisor-py].
 - `SharedQueueBackend` (`vertebra.framework.queues.backends.core` and `vertebra.extensions.litestar.queues.shm_backend`) persists tasks and CAS records across single-host Unix processes via Rust `SharedQueue` with futex and ulock wakeups (configurable `capacity` defaulting to `4096` and `slot_bytes` defaulting to `8192`, `256`-byte record keys, 22-byte `/vtbq_<16-hex>` POSIX `shm_open` names). Payloads exceeding `slot_bytes` spill out-of-line to one-shot POSIX SHM segments or `spill_dir` files (requiring `slot_bytes >= 64`); ring capacity stays fixed per segment (`OverflowError` when full). On Windows (`win32`), `SharedQueue` raises `NotImplementedError`, `QueueBackendSettings` defaults to `"memory"` (`_default_queue_backend_kind`), `init_transport(mode="shm")` raises `RuntimeError`, and `get_request_notify_fd()` returns `-1` (using `get_batch` polling). `ChannelBus` stays single-host in memory; cross-host queue wakeups and channels require Valkey, Redis, PostgreSQL (`NOTIFY` capped at `8,000` bytes with `ChangeFeed` spill envelopes), or Oracle (`TxEventQ` / `DBMS_AQ` with adaptive polling fallback) [^queue-base-py] [^shm-queue-py] [^queue-ring-rs] [^transport-py-rs] [^channel-bus-py] [^pg-notify-py] [^ora-notify-py].
@@ -177,7 +193,7 @@ sources:
 - Warm subprocess startup for `from vertebra import Vertebra, get` measures `174–178 ms` (down from `1,085.5 ms`, with `import vertebra` at `41.7 ms` and `import vertebra.framework` at `67.6 ms`), slightly above the `150 ms` target. Criterion `sse_hub` single-subscriber publish runs show `+4.9%` (`200B`) to `+9.4%` (`20KiB`) variance on shared development hardware. Free-threaded `pytest` verification against `.venv-ft` (Python `3.15t`) is not run locally when the `.venv-ft` extension build is stale and relies on the free-threaded CI matrix.
 - RSGI 1.6 `WebsocketProtocol.accept()` takes no subprotocol argument, so `RsgiWebSocketProtocol.accept()` (server and test client) never sends `Sec-WebSocket-Protocol`; RSGI mounts cannot negotiate a subprotocol offered by the client, and apps that need one must be mounted as ASGI [^rsgi-websocket-py].
 - Nested mount boundaries: mounted `Vertebra` and nested `ASGI`/`RSGI`/`WSGI` apps inherit parent `request.state`, run root `before_send` hooks child-to-root without double-running, forward streaming chunks progressively through `mount_stream_scope` and `submit_stream_frame`, wrap mounted native and ASGI/RSGI WebSocket targets with configured `websocket_middleware`, and merge mounted `Vertebra` sub-app routes (and resolvable lazy `Vertebra` mounts) into root OpenAPI schemas unless disabled via `include_in_schema=False`, `inherit_state=False`, `inherit_before_send=False`, or `inherit_websocket_middleware=False`. Remaining boundaries: foreign `ASGI`/`RSGI`/`WSGI` targets do not expose route metadata to OpenAPI, plain HTTP `middleware` stays separate from `websocket_middleware` unless explicitly configured, and `AsgiRunner.__call__` retains its buffered compatibility helper while `drive_asgi_mount` streams progressively [^vertebra-mount-py] [^server-worker-py] [^openapi-py].
-- Embedded and shared-memory workers publish updates to the ingress. A successful publication can take one polling interval to become visible. Withdrawing an ingress entry keeps worker fallback by default. [^app-discovery-py] [^discovery-publish-rs] [^discovery-cache-rs]
+- Embedded and shared-memory workers publish updates to the ingress (root discovery documents are answered ahead of mounts in `partition_batch`). A successful publication can take one polling interval to become visible. Withdrawing an ingress entry keeps worker fallback by default [^app-discovery-py] [^discovery-publish-rs] [^discovery-cache-rs] [^dispatch-partition-py].
 - Streamed results under Python middleware (`register_middleware_stream_response`) stay streamed when middleware returns either the sentinel `Response` object or a rebuilt empty-body `Response` preserving status or returning a `2xx` status other than `204`, merging updated headers and status onto the stream; returning a non-empty body or non-`2xx`/`204` response (or raising) abandons and closes the unconsumed stream (`_close_abandoned_stream`), and a dropped mount stream cancels the mounted app [^dispatch-mw-py] [^server-offload-py].
 - Trailers on an async body iterator or from an ASGI app reach every HTTP/2 and HTTP/3 client; cleartext HTTP/2 needs `VERTEBRA_H2C=1`, since `serve_plain` otherwise speaks HTTP/1.1 only. Over HTTP/1.1, hyper 1.13 sends them only when the request carries `TE: trailers` and the chunked response lists each field in a `Trailer` header; otherwise the response ends without them. Python compression middleware leaves streamed bodies uncompressed [^http3-rs] [^plain-server-rs] [^server-guide].
 - WebSocket root targets: two top-level mounts at `/` resolve silently to the last one, while an ASGI or RSGI app at `/` inside a mounted `Vertebra` app beside another `/` target stops the worker with `WorkerStartupError("/", "websocket")` [^server-worker-py].
@@ -193,7 +209,11 @@ Current server architecture and streaming transport details live in [ASGI, RSGI 
 
 [^asgi-protocol-rs]: `src/rs/vertebra-py/src/asgi/protocol.rs::AsgiProtocol` — Rust ASGI progressive stream flush and mid-stream `FLAG_ERROR` emission.
 [^rsgi-http-rs]: `src/rs/vertebra-py/src/rsgi/http.rs::RsgiHttpProtocol` — Rust RSGI HTTP progressive `response_stream` flush.
-[^bridge-http-rs]: `src/rs/vertebra-http/src/dispatcher/bridge.rs::BridgeCorrelation` — Embedded bridge correlation completion.
+[^bridge-http-rs]: `src/rs/vertebra-http/src/dispatcher/bridge.rs::BridgeCorrelation` — Embedded bridge correlation completion and pre-first-frame stream probe.
+[^correlation-http-rs]: `src/rs/vertebra-http/src/dispatcher/correlation.rs::InFlightRequests` — `InFlightRequests` pre-first-frame `probe_pending` and `take_closed_with_worker` reclamation.
+[^shm-http-rs]: `src/rs/vertebra-http/src/dispatcher/shm.rs::ShmDispatcher` — `ShmDispatcher` periodic `sweep_closed_pending` reclamation and `ClosedStreamRing` notification.
+[^grpc-http-rs]: `src/rs/vertebra-http/src/grpc.rs::is_native_grpc_content_type` — Native gRPC vs gRPC-Web media type classification.
+[^grpc-py-rs]: `src/rs/vertebra-py/src/grpc.rs::GrpcResponseStream` — Native gRPC response stream pre-first-frame `closed` checks and `max_message_bytes` validation.
 [^ring-pair-rs]: `src/rs/vertebra-core/src/transport/ring_pair.rs::RingPair` — Unified `VRE2` unary and streaming frames.
 [^shm-reader-rs]: `src/rs/vertebra-http/src/dispatcher/shm_reader.rs::drain_worker` — Per-worker reader `StreamPumpTable` isolation and shutdown cancellation.
 [^streams-http-rs]: `src/rs/vertebra-http/src/dispatcher/streams.rs::ResponseStreamRegistry` — `FrameReceiver` `Infallible` contract and `notify_disconnect`.

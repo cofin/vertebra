@@ -13,6 +13,9 @@ generated:
   by: flow/0.30.1
   at: "2026-11-15T00:45:00Z"
 verified:
+- by: agent:executor
+  at: "2026-12-19T18:45:00Z"
+  commit: "48cc1425"
 - by: agent:bb-executor
   at: "2026-12-18T17:50:00Z"
   commit: "86a84d91b"
@@ -71,12 +74,37 @@ sources:
 - id: dbapi-async
   resource: repo:src/py/vertebra/db/dbapi/_async.py::AsyncDBAPIConnection
   title: Standalone async DB-API connection and deferred-begin cursor routing
+- id: broker-dbrpc
+  resource: repo:src/py/vertebra/extensions/broker/dbrpc.py::DBRPCRequest
+  title: DBRPC v2 23-byte binary header, ops 1..=11, mutually exclusive params/named_params, and PEP 249 error decoding
+- id: core-dbrpc
+  resource: repo:src/rs/vertebra-core/src/dbrpc/mod.rs::DbRpcHeader
+  title: Rust DBRPC v2 header codec rejecting non-v2 versions and out-of-range op discriminants
+- id: py-broker-registry
+  resource: repo:src/rs/vertebra-py/src/broker/registry.rs::BrokerEngineRegistry
+  title: Zero-copy 32-slot ForeignEngineCapsule registry keyed by dialect tag
+- id: core-stmt-cache
+  resource: repo:src/rs/vertebra-core/src/broker/statement_cache.rs::ShmStatementCache
+  title: ShmStatementCache monotonic seq ABA fix and selective dialect/SQL invalidation
+- id: pg-broker
+  resource: repo:src/rs/vertebra-postgres/src/lib.rs::PostgresBrokerBackend
+  title: PostgreSQL DBRPC v2 row paging and savepoint backend
+- id: sqlite-broker
+  resource: repo:src/rs/vertebra-sqlite/src/broker.rs::SqliteBrokerBackend
+  title: SQLite DBRPC v2 Arrow paging, savepoints, and SQLite-only named_params backend
+- id: duckdb-broker
+  resource: repo:src/rs/vertebra-duckdb/src/broker.rs::DuckDBBrokerBackend
+  title: DuckDB DBRPC v2 pinned TxJournal savepoint replay backend
 ---
 
 # Shared-Memory Broker & Cross-Process Limitations
 
 <!-- truth: start -->
-- `BrokerEngineDiscovery` loads `broker_engine_capsule()` (`BrokerEngineCapsule`, ABI version `1`) from `vertebra._postgres`, `vertebra._mysql`, `vertebra._oracle`, `vertebra._mssql`, `vertebra._duckdb`, `vertebra._sqlite`, `vertebra._db2`, and `vertebra._sybase`; BigQuery, Spanner, MongoDB, Databricks, Redis, and Valkey export no `BrokerEngineCapsule` because their transports are multiplexed HTTP/2 gRPC, REST, or standalone native pools [^broker-engines] [^broker-capsule].
+- `BrokerEngineDiscovery` loads `broker_engine_capsule()` (`BrokerEngineCapsule`, ABI version `1`) from `vertebra._postgres`, `vertebra._mysql`, `vertebra._oracle`, `vertebra._mssql`, `vertebra._duckdb`, `vertebra._sqlite`, `vertebra._db2`, and `vertebra._sybase` into the fixed 32-slot zero-copy `BrokerEngineRegistry` (`[Option<Arc<ForeignEngineCapsule>>; 32]`); BigQuery, Spanner, MongoDB, Databricks, Redis, and Valkey export no `BrokerEngineCapsule` because their transports are multiplexed HTTP/2 gRPC, REST, or standalone native pools [^broker-engines] [^broker-capsule] [^py-broker-registry].
+- DBRPC v2 is a clean-break wire protocol (`<HBQIQ` 23-byte header, `DBRPC_VERSION = 2` only with no v1 fallback or mixed-version deployment support, ops `1..=11` including `RELEASE_SAVEPOINT = 10` and `ROLLBACK_TO_SAVEPOINT = 11`, mutually exclusive `params` and `named_params`, and 12-element responses carrying `version`, `has_more`, canonical PEP 249 `error_class`, and validated 5-character `sqlstate`); `SqliteBrokerBackend` is the sole capsule implementing `supports_named_params() == true`, while the remaining 7 engines reject `named_params` [^broker-dbrpc] [^core-dbrpc] [^sqlite-broker] [^broker-capsule].
+- Paged streaming (`FETCH_CHUNK` / `has_more`) supports row paging on `PostgresBrokerBackend` and Arrow SHM batch paging on `SqliteBrokerBackend`; DuckDB broker savepoints (`SAVEPOINT`, `RELEASE_SAVEPOINT`, `ROLLBACK_TO_SAVEPOINT`) run via `TxJournal` replay on pinned connections [^pg-broker] [^sqlite-broker] [^duckdb-broker].
+- `ShmStatementCache` prevents ABA races by never resetting `seq` to `0` (`publish_slot_seq` wraps `0 -> 2` alongside `VALID_BIT` gating) and supports selective `StatementCache.invalidate(dialect_tag, raw_sql)` / `invalidate_statements(dialect=..., raw_sql=...)` (dialect-scoped or exact-SQL eviction without SQL table parsing) [^core-stmt-cache] [^broker-transport].
+- `BrokerHost` enforces a `5.0`-second executor startup timeout (`_wait_ready`, raising `BrokerAttachError`), reconciles reclaimed leases across `g` and `g+1` generations (`_recover_single_lease` matching `lease.generation` and `lease.generation - 1`, incrementing `_rolled_back_leases` only on successful rollbacks and `_rollback_errors` on failure), and surfaces per-partition live counters via `SyncBrokerTransport.metrics()` -> `partition_stats()` (`PoolMetrics`) [^broker-host] [^broker-transport].
 - `AsyncBrokerTransport` exposes strictly asynchronous operations (`stream_dbrpc(...)` returns `AsyncBrokerStream` and blocking SHM calls offload through `SyncPool.default().submit_async(...)`) with no `*_sync` methods; `AsyncConnectionLease.release_sync()` calls `_transport._release_impl(self.lease_id)` synchronously for non-greenlet teardown and raises `LeaseQuarantinedError` on quarantined leases. Drivers, broker pools, and session brokers require typed broker protocol inputs (`LeaseBroker`, `*BrokerTransport`, or `*BrokerLeaseSource`) and reject non-conforming duck-typed brokers with `TypeError` [^broker-transport] [^broker-lease] [^broker-stream].
 - Multi-URL broker routing (`SyncBrokerTransport.register_pool_routes` / `resolve_route_bind_key` and `BrokerHost.open_multi_url_pool`) registers primary and named/indexed read-replica partitions (`<pool_name>:replica:<name>`), routing `role="primary"` to the primary partition and round-robining `role="read"` across registered replicas (or selecting `replica_name`, falling back to the primary partition when no replicas exist) [^broker-transport] [^broker-host].
 - Standalone `SyncDBAPIConnection` and `AsyncDBAPIConnection` support `autocommit=False` transactions across BigQuery, Spanner (`spanner`/`spangres`), and Databricks (`requires_statement_autocommit = False` on `BigQueryConfig`, `SpannerConfig`, and `DatabricksConfig`): `_BEGIN_ROUTED_DIALECTS` (`{"bigquery", "databricks"}`) routes via `begin()` / `_DeferredBeginAsyncCursor`, Spanner uses `lazy_begin=True` cursors, and PostgreSQL uses `_POOL_ROUTED_DIALECTS` session-pinned cursors; passing `driver=` transfers ownership so `close()` closes the supplied driver, while `share_pool=True` URL connections leave shared registry drivers open [^dbapi-sync] [^dbapi-async].
@@ -87,6 +115,13 @@ sources:
 - On Unix, authenticated UDS attachment fails closed with `AttachError::InsecurePermissions` (`BrokerAuthenticationError` / `BrokerAttachError`) unless the socket parent directory is a non-symlinked UID-matched mode `0700` directory and the socket itself is a non-symlinked UID-matched mode `0600` Unix socket; on Windows, Named Pipe attachment enforces an explicit SDDL owner (`O:{sid}`), a current-user-SID DACL, and constant-time secret verification [^core-attach].
 - `SharedCache` stores values up to `856` bytes inline and larger values up to `max_value_bytes` (default `64 KiB` on `shm://` stores) in a contiguous overflow arena (`arena_bytes` default `4 MiB`, ~`6 MiB` total footprint). Both the inline probe table and overflow arena perform TTL-first sweeps that reclaim expired entries (`expirations`) before evicting live entries (`evictions`), selecting live victims by CLOCK reference bit (`CLOCK_REF_BIT`), soonest expiry, and `alloc_seq` while advancing `clock_hand` and recovering dead-owner `arena_lock` ownership on process crash. Overflow reservations pack `(alloc_seq << 32) | byte_off` ABA tickets verified on read with `XxHash3_64` to reject lapped writes. Segment headers carry `SHM_CACHE_MAGIC` (`0x4342_5456`, ABI v2), and `CacheSlotSnapshot::Busy` retries with bounded backoff (`SHM_CACHE_MAX_BUSY_RETRIES = 64`) before returning `false` or `BrokerError::PoolExhausted` [^core-cache] [^core-broker].
 <!-- truth: end -->
+
+## Residual Protocol & Recovery Boundaries
+
+- **No Mixed-Version DBRPC Deployment**: [`DBRPCHeader`](../../../../../src/py/vertebra/extensions/broker/dbrpc.py)[^broker-dbrpc] and [`DbRpcHeader`](../../../../../src/rs/vertebra-core/src/dbrpc/mod.rs)[^core-dbrpc] enforce `DBRPC_VERSION == 2` (`23`-byte `<HBQIQ` header, 10-element request array, 12-element response array) and reject v1 frames with `ValueError` / `DbRpcError::UnsupportedVersion`; broker hosts and workers must run matching v2 builds.
+- **SQLite-Only DBRPC Named Binds**: Only [`SqliteBrokerBackend`](../../../../../src/rs/vertebra-sqlite/src/broker.rs)[^sqlite-broker] returns `supports_named_params() == true`; [`broker_capsule.rs`](../../../../../src/rs/vertebra-db/src/broker_capsule.rs)[^broker-capsule] rejects `named_params` for PostgreSQL, MySQL, Oracle, MSSQL, DuckDB, Db2, and Sybase, and `DBRPCRequest` rejects setting both `params` and `named_params`.
+- **Dialect-Scoped Statement Eviction Without SQL Parsing**: [`ShmStatementCache::invalidate`](../../../../../src/rs/vertebra-core/src/broker/statement_cache.rs)[^core-stmt-cache] and `SyncBrokerTransport.invalidate_statements` evict either all statements (`invalidate_all()`), all entries for one `dialect`, or one exact `(dialect, raw_sql)` entry; Vertebra does not parse SQL tables for automatic schema-triggered eviction.
+- **Recovery Accounting & Host Startup Timeout**: [`BrokerHost`](../../../../../src/py/vertebra/extensions/broker/host.py)[^broker-host] fails closed with `BrokerAttachError` if its executor thread does not signal ready within `5.0 s`, matches reclaimed lease sessions at `(slot, g)` or `(slot, g - 1)` for `g + 1` quarantine transitions, increments `_rolled_back_leases` only after a rollback succeeds, and records failed rollbacks in `_rollback_errors`.
 
 ## Related Context
 
@@ -108,3 +143,10 @@ sources:
 [^core-attach]: `src/rs/vertebra-core/src/broker_attach.rs::AttachError` — Unix UDS `SCM_RIGHTS` and Windows Named Pipe (`\\.\pipe\vtb-attach-*`) permission and secret authentication errors.
 [^dbapi-sync]: `src/py/vertebra/db/dbapi/_sync.py::SyncDBAPIConnection` — Standalone sync DB-API connection and dialect transaction routing.
 [^dbapi-async]: `src/py/vertebra/db/dbapi/_async.py::AsyncDBAPIConnection` — Standalone async DB-API connection and deferred-begin cursor routing.
+[^broker-dbrpc]: `src/py/vertebra/extensions/broker/dbrpc.py::DBRPCRequest` — DBRPC v2 23-byte `<HBQIQ` binary header, ops `1..=11`, mutually exclusive `params`/`named_params`, and PEP 249 error decoding.
+[^core-dbrpc]: `src/rs/vertebra-core/src/dbrpc/mod.rs::DbRpcHeader` — Rust DBRPC v2 header codec rejecting non-v2 versions and out-of-range op discriminants.
+[^py-broker-registry]: `src/rs/vertebra-py/src/broker/registry.rs::BrokerEngineRegistry` — Zero-copy 32-slot `[Option<Arc<ForeignEngineCapsule>>; 32]` registry keyed by dialect tag.
+[^core-stmt-cache]: `src/rs/vertebra-core/src/broker/statement_cache.rs::ShmStatementCache` — Monotonic `seq` ABA fix (`publish_slot_seq` wrapping `0 -> 2`) and selective dialect/SQL invalidation.
+[^pg-broker]: `src/rs/vertebra-postgres/src/lib.rs::PostgresBrokerBackend` — PostgreSQL DBRPC v2 row paging (`handle_fetch_chunk` / `has_more`) and savepoint ops.
+[^sqlite-broker]: `src/rs/vertebra-sqlite/src/broker.rs::SqliteBrokerBackend` — SQLite DBRPC v2 Arrow SHM batch paging (`handle_fetch_chunk` / `has_more`), savepoints, and SQLite-only `named_params`.
+[^duckdb-broker]: `src/rs/vertebra-duckdb/src/broker.rs::DuckDBBrokerBackend` — DuckDB DBRPC v2 pinned `TxJournal` savepoint replay backend.

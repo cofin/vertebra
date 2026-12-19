@@ -149,9 +149,6 @@ sources:
   - id: frontend-assets-py
     resource: repo:src/py/vertebra/framework/frontend/assets.py::_FALLBACK_CLIENT_SUBPATHS
     title: "Authoritative 19-entry @vertebra/client subpath export fallback table"
-  - id: skill-ts-client
-    resource: repo:.agents/skills/typescript-client/SKILL.md
-    title: "TypeScript client skill file referencing version 0.3.0"
   - id: doc-bundler-sdk
     resource: repo:.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md
     title: "Frontend domain guide aligned with all 19 @vertebra/client exports"
@@ -299,10 +296,6 @@ This chapter documents verified remaining support boundaries, intentional design
 - **Emerging WebMCP browser global (`src/webmcp.ts`)**: `WebMCP` depends on the non-standard `document.modelContext ?? navigator.modelContext` browser API, which is absent in most runtimes [^webmcp-ts].
 - **Browser WebAssembly API (`src/wasm.ts`)**: JavaScript `WebAssembly` provides no fuel or epoch preemption, no `memory.grow()` limit hook, and no WASI sandbox, unlike Python `WASMPluginHost` [^wasm-ts].
 
-## Documentation Drift Observed
-
-- `.agents/skills/typescript-client/SKILL.md` lists `v0.3.0` while `package.json` is `0.12.0` (`19` exports: `.` plus `18` subpaths, aligned with `_FALLBACK_CLIENT_SUBPATHS` in `src/py/vertebra/framework/frontend/assets.py` and `bundler-and-client-sdk.md`) [^skill-ts-client] [^pkg-json] [^frontend-assets-py] [^doc-bundler-sdk].
-
 ## Audit Scope
 
 This chapter covers source modules under `src/ts/vertebra-client/src/`, `package.json`, `tsup.config.ts`, and cross-checked Python and Rust contracts. Generated and vendored directories (`node_modules/` and `dist/`) are excluded.
@@ -349,5 +342,4 @@ This chapter covers source modules under `src/ts/vertebra-client/src/`, `package
 [^htmx-ts]: `src/ts/vertebra-client/src/htmx/index.ts`: HTMX 2 document event integration with standalone `HtmxConfig` and CSRF header helper.
 [^vite-ts]: `src/ts/vertebra-client/src/vite/index.ts`: Vite virtual manifest plugin with abortable polling, route maps, and `generateManifestTypes`.
 [^frontend-assets-py]: `src/py/vertebra/framework/frontend/assets.py`: Authoritative 19-entry `@vertebra/client` subpath export fallback table.
-[^skill-ts-client]: `.agents/skills/typescript-client/SKILL.md`: TypeScript client skill file referencing version `0.3.0`.
 [^doc-bundler-sdk]: `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`: Frontend domain guide aligned with all 19 `@vertebra/client` exports.
