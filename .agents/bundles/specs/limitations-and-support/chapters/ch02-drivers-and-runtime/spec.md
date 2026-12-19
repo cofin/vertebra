@@ -109,12 +109,12 @@ uv run --no-sync pytest -q --tb=short src/py/tests/unit/db/adapters/{postgres,my
 
 All worksheets are pending. Record live Spangres outcomes separately. Start the broker chapter only after these checks and review.
 
-- [ ] [t01: Reject lossy Sybase decimal conversion](tasks/t01-sybase-scale.md)
-- [ ] [t02: Preserve Db2 precision in Arrow batches](tasks/t02-db2-decimal.md)
-- [ ] [t03: Reject unknown Spanner parameter types](tasks/t03-spanner-types.md)
-- [ ] [t04: Classify statements after recursive CTE clauses](tasks/t04-spangres-cte.md)
-- [ ] [t05: Measure Spangres syntax support separately](tasks/t05-spangres-vendor.md)
-- [ ] [t06: Report every rejected BigQuery stream](tasks/t06-writer-errors.md)
+- [x] [2e5df178] [t01: Reject lossy Sybase decimal conversion](tasks/t01-sybase-scale.md)
+- [x] [2e5df178] [t02: Preserve Db2 precision in Arrow batches](tasks/t02-db2-decimal.md)
+- [x] [2e5df178] [t03: Reject unknown Spanner parameter types](tasks/t03-spanner-types.md)
+- [x] [2e5df178] [t04: Classify statements after recursive CTE clauses](tasks/t04-spangres-cte.md)
+- [x] [2e5df178] [t05: Measure Spangres syntax support separately](tasks/t05-spangres-vendor.md)
+- [x] [2e5df178] [t06: Report every rejected BigQuery stream](tasks/t06-writer-errors.md)
 - [ ] [t07: Share named DuckDB memory within the process](tasks/t07-duckdb-memory.md)
 - [ ] [t08: Decode nested DuckDB timestamps by child type](tasks/t08-duckdb-hints.md)
 - [ ] [t09: Preserve UTC across DuckDB cursor fetches](tasks/t09-duckdb-fetch.md)
@@ -129,5 +129,5 @@ All worksheets are pending. Record live Spangres outcomes separately. Start the 
 - [ ] [t18: Verify PostgreSQL trust against final targets](tasks/t18-postgres-trust.md)
 - [ ] [t19: Check native SQLSpec isolation before first import](tasks/t19-sqlspec-import.md)
 - [ ] [t20: Bind response callback shape before exception dispatch](tasks/t20-exception-arity.md)
-- [ ] [t21: Fix MongoDB/Databricks data consistency and trim unused Cargo deps](tasks/t21-driver-consistency-and-cargo.md)
-- [ ] [t22: Support explicit session attribute clearing in vertebra-oracle](tasks/t22-oracle-session-clear.md)
+- [x] [2e5df178] [t21: Fix MongoDB/Databricks data consistency and trim unused Cargo deps](tasks/t21-driver-consistency-and-cargo.md)
+- [x] [2e5df178] [t22: Support explicit session attribute clearing in vertebra-oracle](tasks/t22-oracle-session-clear.md)

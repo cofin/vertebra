@@ -6,7 +6,7 @@ title: "Reject lossy Sybase decimal conversion"
 description: "Reject lossy Sybase decimal conversion."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 2e5df178
 sources:
   - id: sybase-scale
     resource: "repo:src/rs/vertebra-sybase/src/arrow_export.rs::rescale_decimal"

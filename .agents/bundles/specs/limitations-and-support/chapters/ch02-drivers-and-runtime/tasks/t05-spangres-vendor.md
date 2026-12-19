@@ -6,7 +6,7 @@ title: "Measure Spangres syntax support separately"
 description: "Measure Spangres syntax support separately."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: integration_acceptance
 depends_on: []
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 2e5df178
 sources:
   - id: spangres-vendor
     resource: "repo:src/rs/vertebra-spanner/src/cursor.rs::classify_statement_uncached"

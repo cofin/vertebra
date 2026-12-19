@@ -6,7 +6,7 @@ title: "Reject unknown Spanner parameter types"
 description: "Reject unknown Spanner parameter types."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 2e5df178
 sources:
   - id: spanner-types
     resource: "repo:src/rs/vertebra-spanner/src/codec.rs::parse_spanner_parameters_value"
