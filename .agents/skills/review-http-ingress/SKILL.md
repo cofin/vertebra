@@ -1,6 +1,6 @@
 ---
 name: review-http-ingress
-description: Use when reviewing HTTP/1.1, HTTP/2, HTTP/3, or gRPC ingress pipelines, dispatchers, connection lifecycles, and realtime transports in vertebra-http.
+description: Use when reviewing HTTP/1.1, HTTP/2, HTTP/3, or gRPC ingress pipelines, dispatchers, connection lifecycles, and realtime transports in vertebra-http. Don't use for implementation edits (use http-ingress) or non-HTTP crates.
 ---
 
 <!-- truth: start -->

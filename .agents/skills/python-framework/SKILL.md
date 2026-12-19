@@ -1,6 +1,6 @@
 ---
 name: python-framework
-description: Use when implementing or refactoring Python framework routing, controllers, procedures, DI, server runners, Litestar/Starlette/FastAPI/Flask/Django extensions, msgspec schemas, or serializers under src/py/vertebra.
+description: Use when implementing or refactoring Python framework routing, controllers, procedures, DI, server runners, Litestar/Starlette/FastAPI/Flask/Django extensions, msgspec schemas, or serializers under src/py/vertebra. Don't use for Rust crates or reviews (use review-python-framework).
 ---
 
 <!-- truth: start -->

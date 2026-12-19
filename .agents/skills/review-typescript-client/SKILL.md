@@ -1,6 +1,6 @@
 ---
 name: review-typescript-client
-description: Use when reviewing TypeScript client SDK code, Biome linting, tsup builds, framework adapters, bundler integration, or Inertia/SSR/WebMCP interfaces.
+description: Use when reviewing TypeScript client SDK code, Biome linting, tsup builds, framework adapters, bundler integration, or Inertia/SSR/WebMCP interfaces. Don't use for implementation edits (use typescript-client) or backend code.
 ---
 
 <!-- truth: start -->

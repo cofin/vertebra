@@ -1,6 +1,6 @@
 ---
 name: review-tests
-description: Use when evaluating test strength, observable assertions, negative path coverage, concurrency barriers, or test suite hygiene across polyglot test suites.
+description: Use when evaluating test strength, observable assertions, negative path coverage, concurrency barriers, or test suite hygiene across polyglot test suites. Don't use for production code or OKF documentation reviews.
 ---
 
 <!-- truth: start -->

@@ -1,6 +1,6 @@
 ---
 name: review-python-framework
-description: Use when reviewing Python framework architecture, server runners, Litestar/Starlette/FastAPI/Flask/Django extensions, msgspec schemas, module layout, or serialization discipline.
+description: Use when reviewing Python framework architecture, server runners, Litestar/Starlette/FastAPI/Flask/Django extensions, msgspec schemas, module layout, or serialization discipline. Don't use for implementation edits (use python-framework) or Rust crates.
 ---
 
 <!-- truth: start -->

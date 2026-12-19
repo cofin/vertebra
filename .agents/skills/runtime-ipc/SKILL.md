@@ -1,6 +1,6 @@
 ---
 name: runtime-ipc
-description: Use when implementing or debugging Rust shared-memory rings, futex/ulock handshakes, atomic orderings, SHM supervision, Arrow IPC tables, or storage slabs across vertebra-core, vertebra-storage, and vertebra-db.
+description: Use when implementing or debugging Rust shared-memory rings, futex/ulock handshakes, atomic orderings, SHM supervision, Arrow IPC tables, or storage slabs across vertebra-core, vertebra-storage, and vertebra-db. Don't use for HTTP ingress or reviews (use review-runtime-ipc).
 ---
 
 <!-- truth: start -->

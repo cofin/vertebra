@@ -1,6 +1,6 @@
 ---
 name: review-runtime-ipc
-description: Use when reviewing Rust shared-memory rings, futex/ulock handshakes, atomic orderings, SHM lifecycle, or unsafe code across vertebra-core, vertebra-storage, and vertebra-db.
+description: Use when reviewing Rust shared-memory rings, futex/ulock handshakes, atomic orderings, SHM lifecycle, or unsafe code across vertebra-core, vertebra-storage, and vertebra-db. Don't use for implementation edits (use runtime-ipc) or HTTP ingress.
 ---
 
 <!-- truth: start -->
