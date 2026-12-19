@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, S
 from contextlib import AbstractContextManager, nullcontext, suppress
 from functools import partial
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, cast, get_args, get_origin, get_type_hints
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import msgspec
 
@@ -54,6 +54,7 @@ __all__ = [
     "ToolSpec",
     "coerce_icons",
     "execute_tool_calls",
+    "extract_a2ui_resource_uris",
     "extract_ui_resource_uris",
     "is_app_only_tool",
     "strip_docstring_sections",
@@ -264,6 +265,61 @@ def extract_ui_resource_uris(meta: Mapping[str, Any] | None) -> tuple[Any, ...]:
     if meta.get("ui/resourceUri") is not None:
         uris.append(meta["ui/resourceUri"])
     return tuple(uris)
+
+
+def _validate_a2ui_resource_uri(raw_uri: Any) -> str:
+    if not isinstance(raw_uri, str):
+        raise ValueError(f"Invalid A2UI resource URI: expected str, got {type(raw_uri).__name__}")
+    if not raw_uri.startswith("a2ui://") or raw_uri == "a2ui://":
+        raise ValueError(f"Invalid A2UI resource URI {raw_uri!r}; expected 'a2ui://...'")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw_uri):
+        raise ValueError(f"Invalid A2UI resource URI {raw_uri!r}; control characters and whitespace are not allowed")
+    try:
+        parsed = urlsplit(raw_uri)
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid A2UI resource URI {raw_uri!r}") from exc
+    if not parsed.netloc and not parsed.path.lstrip("/"):
+        raise ValueError(f"Invalid A2UI resource URI {raw_uri!r}; location must be non-empty")
+    return raw_uri
+
+
+def extract_a2ui_resource_uris(meta: Mapping[str, Any] | msgspec.Struct | None) -> tuple[str, ...]:
+    """Extract and validate ordered unique ``a2ui://`` resource URIs from tool metadata."""
+    if meta is None:
+        return ()
+    coerced: Any = msgspec.to_builtins(meta) if isinstance(meta, msgspec.Struct) else meta
+    if not isinstance(coerced, Mapping):
+        return ()
+
+    uris: list[str] = []
+    ext_payload = coerced.get("org.a2ui/ui")
+    if isinstance(ext_payload, msgspec.Struct):
+        ext_payload = msgspec.to_builtins(ext_payload)
+    if ext_payload is not None:
+        if isinstance(ext_payload, str):
+            uris.append(_validate_a2ui_resource_uri(ext_payload))
+        elif isinstance(ext_payload, Mapping):
+            uris.extend(
+                _validate_a2ui_resource_uri(ext_payload[key])
+                for key in ("resourceUri", "uri", "surfaceUri")
+                if ext_payload.get(key) is not None
+            )
+            if "resourceUris" in ext_payload and ext_payload["resourceUris"] is not None:
+                extra_uris = ext_payload["resourceUris"]
+                if not isinstance(extra_uris, (list, tuple)):
+                    raise ValueError("A2UI resourceUris must be a list of 'a2ui://...' URIs")
+                uris.extend(_validate_a2ui_resource_uri(item) for item in extra_uris)
+        else:
+            raise ValueError("Invalid org.a2ui/ui metadata payload")
+
+    uris.extend(
+        _validate_a2ui_resource_uri(coerced[flat_key])
+        for flat_key in ("org.a2ui/resourceUri", "a2ui/resourceUri")
+        if coerced.get(flat_key) is not None
+    )
+
+    return tuple(dict.fromkeys(uris))
 
 
 def is_app_only_tool(spec: ToolSpec) -> bool:

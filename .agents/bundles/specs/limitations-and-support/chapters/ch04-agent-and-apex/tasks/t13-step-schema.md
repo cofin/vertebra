@@ -6,7 +6,7 @@ title: "Validate static and bound workflow arguments"
 description: "Validate static and bound workflow arguments and verify the public behavior offline."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -30,7 +30,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 20626e04
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/agent/workflow/plan.py::WorkflowPlan"
@@ -74,5 +74,5 @@ uv run --no-sync ruff check src/py/vertebra/agent/workflow/plan.py src/py/tests/
 
 ## Acceptance Criteria
 
-- [ ] Invalid bound output never reaches the consumer.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] Invalid bound output never reaches the consumer.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

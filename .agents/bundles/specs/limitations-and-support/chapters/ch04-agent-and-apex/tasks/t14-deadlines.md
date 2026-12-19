@@ -6,7 +6,7 @@ title: "Apply step deadlines and sanitize workflow failures"
 description: "Apply step deadlines and sanitize workflow failures and verify the public behavior offline."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t13"]
@@ -28,7 +28,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 20626e04
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/agent/workflow/plan.py::WorkflowPlanStep"
@@ -72,5 +72,5 @@ uv run --no-sync ruff check src/py/vertebra/agent/workflow/plan.py src/py/tests/
 
 ## Acceptance Criteria
 
-- [ ] A private marker stays out of logs, checkpoints and live updates.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] A private marker stays out of logs, checkpoints and live updates.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

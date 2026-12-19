@@ -6,7 +6,7 @@ title: "Carry JSON Schema constraints into generated types"
 description: "Carry JSON Schema constraints into generated types."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t05"]
@@ -20,7 +20,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 24f72351
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/build/codegen/_json_schema.py::json_schema_to_type_node"
@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/_json_schema.py src/py
 
 ## Acceptance Criteria
 
-- [ ] Check a closed recursive schema with empty defaults, escaped keys and repeated definitions.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Check a closed recursive schema with empty defaults, escaped keys and repeated definitions.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

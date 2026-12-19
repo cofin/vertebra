@@ -6,7 +6,7 @@ title: "Reject stale offline updates before writes"
 description: "Reject stale offline updates before writes and verify the public behavior offline."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t15"]
@@ -27,7 +27,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 5fdab9df
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/extensions/apex/bridge.py::ApexOfflineSyncEngine"
@@ -70,5 +70,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/apex/bridge.py src/py/tes
 
 ## Acceptance Criteria
 
-- [ ] Two concurrent updates with the same registered version produce one write.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] Two concurrent updates with the same registered version produce one write.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

@@ -6,7 +6,7 @@ title: "Share validator inputs and recursion detection"
 description: "Share validator inputs and recursion detection."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t06"]
@@ -20,7 +20,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 24f72351
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/build/codegen/_emitter.py::_BaseValidatorEmitter"
@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/_emitter.py src/py/tes
 
 ## Acceptance Criteria
 
-- [ ] Compare HTTP and socket exports across generators.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Compare HTTP and socket exports across generators.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

@@ -17,7 +17,14 @@ from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
-from vertebra.agent.providers._http import ProviderTransport, stream_batches
+from vertebra.agent.providers._http import (
+    DEFAULT_MAX_BUFFERED_BYTES,
+    DEFAULT_MAX_FRAME_BYTES,
+    DEFAULT_MAX_HOPS,
+    ProviderTransport,
+    require_tool_call_id,
+    stream_batches,
+)
 from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.providers.chat import resolve_generation_options
 from vertebra.agent.providers.types import (
@@ -109,6 +116,11 @@ class BedrockProvider(BatchStreamMixin):
         credentials_provider: CredentialsProvider | None = None,
         client: AsyncHttpClient | None = None,
         replay_scope: str | None = None,
+        cache_system: bool = False,
+        max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+        max_buffered_bytes: int = DEFAULT_MAX_BUFFERED_BYTES,
+        timeout_s: float | None = None,
+        max_hops: int = DEFAULT_MAX_HOPS,
     ) -> None:
         explicit_keys = access_key_id is not None or secret_access_key is not None
         if sum((explicit_keys, api_key is not None, credentials_provider is not None)) > 1:
@@ -122,6 +134,7 @@ class BedrockProvider(BatchStreamMixin):
         self.region: str = resolved_region
         self.endpoint_url = endpoint_url
         self.max_tokens = max_tokens
+        self.cache_system = cache_system
         self._generation_defaults = GenerationOptions(
             temperature=temperature,
             max_tokens=max_tokens,
@@ -142,7 +155,13 @@ class BedrockProvider(BatchStreamMixin):
             else None
         )
         self._botocore_session: Any = None
-        self._transport = ProviderTransport(client)
+        self._transport = ProviderTransport(
+            client,
+            max_frame_bytes=max_frame_bytes,
+            max_buffered_bytes=max_buffered_bytes,
+            timeout_s=timeout_s,
+            max_hops=max_hops,
+        )
         self._history_memo = WireHistoryMemo()
 
     @property
@@ -214,7 +233,12 @@ class BedrockProvider(BatchStreamMixin):
             self.url, headers=headers, payload=payload, dialect="bedrock_eventstream", aws_sigv4=signer
         )
         async with aclosing(
-            stream_batches(stream, "Bedrock did not complete generation successfully", ModelDelta)
+            stream_batches(
+                stream,
+                "Bedrock did not complete generation successfully",
+                ModelDelta,
+                max_hops=self._transport.max_hops,
+            )
         ) as batches:
             async for batch in batches:
                 yield batch
@@ -230,8 +254,7 @@ class BedrockProvider(BatchStreamMixin):
     ) -> GenerationOptions:
         return resolve_generation_options(context, generation_options, self._generation_defaults)
 
-    @staticmethod
-    def _system_blocks(system_instruction: str, messages: Sequence[AgentMessage]) -> list[dict[str, Any]]:
+    def _system_blocks(self, system_instruction: str, messages: Sequence[AgentMessage]) -> list[dict[str, Any]]:
         blocks: list[dict[str, Any]] = []
         if system_instruction:
             blocks.append({"text": system_instruction})
@@ -245,6 +268,8 @@ class BedrockProvider(BatchStreamMixin):
                 for part in item.content:
                     if isinstance(part, TextPart):
                         blocks.extend(_encode_bedrock_part(part))
+        if self.cache_system and blocks and "cachePoint" not in blocks[-1]:
+            blocks.append({"cachePoint": {"type": "default"}})
         return blocks
 
     async def _auth(self) -> tuple[dict[str, str], AWSSigV4 | None]:
@@ -316,15 +341,23 @@ class BedrockProvider(BatchStreamMixin):
                     merged.extend(cached)
                     continue
                 content = list(cached)
-            elif role == "tool" and message.tool_call_id is not None:
+            elif role == "tool":
+                call_id = require_tool_call_id(message.tool_call_id)
                 role = "user"
                 result = message.tool_result
-                output = (
-                    {"error": result.error}
-                    if result is not None and result.is_error
-                    else (result.output if result is not None else message.text_content)
-                )
-                content = [{"toolResult": {"toolUseId": message.tool_call_id, "content": [{"json": output}]}}]
+                if result is not None and result.is_error:
+                    tool_result_block: dict[str, Any] = {
+                        "toolUseId": call_id,
+                        "status": "error",
+                        "content": [{"text": result.error or "Tool failed"}],
+                    }
+                else:
+                    output = result.output if result is not None else message.text_content
+                    result_content: list[dict[str, Any]] = (
+                        [{"text": output}] if isinstance(output, str) else [{"json": output}]
+                    )
+                    tool_result_block = {"toolUseId": call_id, "content": result_content}
+                content = [{"toolResult": tool_result_block}]
             else:
                 if role != "assistant":
                     role = "user"
@@ -408,8 +441,8 @@ def _encode_bedrock_part(part: ContentPart) -> list[dict[str, Any]]:
         blocks: list[dict[str, Any]] = []
         if part.text:
             blocks.append({"text": part.text})
-        if part.cache_control == "ephemeral":
-            blocks.append({"cachePoint": {"type": "default"}})
+            if part.cache_control == "ephemeral":
+                blocks.append({"cachePoint": {"type": "default"}})
         return blocks
     if isinstance(part, BinaryPart):
         mime = part.mime_type.partition(";")[0].strip().lower()

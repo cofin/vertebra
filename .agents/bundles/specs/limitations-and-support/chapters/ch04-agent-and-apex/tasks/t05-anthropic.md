@@ -6,7 +6,7 @@ title: "Protect Anthropic request headers"
 description: "Protect Anthropic request headers and verify the public behavior offline."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t02"]
@@ -28,7 +28,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 20626e04
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/agent/providers/anthropic.py::AnthropicProvider"
@@ -71,5 +71,5 @@ uv run --no-sync ruff check src/py/vertebra/agent/providers/anthropic.py src/py/
 
 ## Acceptance Criteria
 
-- [ ] Wire headers retain configured values after caller mutation.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] Wire headers retain configured values after caller mutation.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

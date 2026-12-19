@@ -6,7 +6,7 @@ title: "Register procedures only on the chosen application"
 description: "Register procedures only on the chosen application."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t01", "t17"]
@@ -20,7 +20,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 2a2990d2
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/build/codegen/procedures.py::ProcedureInfo"
@@ -63,5 +63,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/procedures.py src/py/v
 
 ## Acceptance Criteria
 
-- [ ] Enumerate and invoke allowed methods and tools on two independently configured apps.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Enumerate and invoke allowed methods and tools on two independently configured apps.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

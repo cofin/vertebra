@@ -6,7 +6,7 @@ title: "Describe visible routes and socket directions"
 description: "Describe visible routes and socket directions."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t06"]
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 24f72351
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/build/codegen/_manifest.py::ManifestGenerator"
@@ -57,5 +57,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/_manifest.py src/py/te
 
 ## Acceptance Criteria
 
-- [ ] Assert aliases, locations, both message directions and component in parsed JSON.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Assert aliases, locations, both message directions and component in parsed JSON.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

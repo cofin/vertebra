@@ -6,7 +6,7 @@ title: "Stop continuations and account for every hop"
 description: "Stop continuations and account for every hop and verify the public behavior offline."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t01"]
@@ -22,7 +22,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 20626e04
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/agent/providers/_http.py::stream_batches"
@@ -62,5 +62,5 @@ uv run --no-sync ruff check src/py/vertebra/agent/providers/_http.py src/py/test
 
 ## Acceptance Criteria
 
-- [ ] Two permitted responses never open a third stream.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] Two permitted responses never open a third stream.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

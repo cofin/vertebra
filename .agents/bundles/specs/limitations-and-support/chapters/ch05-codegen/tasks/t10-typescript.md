@@ -6,7 +6,7 @@ title: "Type routes and match links by method"
 description: "Type routes and match links by method."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t06"]
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 24f72351
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/build/codegen/typescript.py::TypeScriptGenerator"
@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/typescript.py src/py/t
 
 ## Acceptance Criteria
 
-- [ ] Compile generated modules under strict TypeScript.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Compile generated modules under strict TypeScript.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

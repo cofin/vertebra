@@ -6,7 +6,7 @@ title: "Keep distinct channel operations and schemas"
 description: "Keep distinct channel operations and schemas."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t08"]
@@ -20,7 +20,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 2a2990d2
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/build/codegen/asyncapi.py::AsyncAPIGenerator"
@@ -59,5 +59,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/asyncapi.py src/py/tes
 
 ## Acceptance Criteria
 
-- [ ] Inspect two methods on one address, a plugin channel, a recursive constrained payload and one-way socket.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Inspect two methods on one address, a plugin channel, a recursive constrained payload and one-way socket.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

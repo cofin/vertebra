@@ -571,3 +571,47 @@ def test_html_fallback_emits_button_flex_tabs_and_form_field_attributes() -> Non
     assert count_wire["min"] == 0
     assert count_wire["max"] == 10
     assert count_wire["pattern"] == "[0-9]+"
+
+
+def test_t12_surface_template_resets_inherited_settings_and_form_action_context() -> None:
+    """Surface.template overrides inherited catalog_id and send_data_model and Form supports action_context."""
+    custom_catalog = "https://custom.example/catalog/v1.json"
+    original = Surface(
+        id="orig_surface",
+        catalog_id=custom_catalog,
+        send_data_model=True,
+        root=Form(
+            id="intake_form",
+            action="submit_intake",
+            action_context={"tenant": "acme", "region": path_ref("/region")},
+            fields=(FormField(name="email", label="Email", field_type="email"),),
+        ),
+    )
+
+    inherited = Surface.template("a2ui://forms/inherited", original)
+    assert inherited.surface.catalog_id == custom_catalog
+    assert inherited.surface.send_data_model is True
+    assert inherited.fallback_uri == "ui://forms/inherited"
+
+    reset = Surface.template(
+        "a2ui://forms/reset",
+        original,
+        catalog_id=A2UI_DEFAULT_CATALOG_ID,
+        send_data_model=False,
+    )
+    create_msg = reset.surface.to_a2ui_messages()[0]["createSurface"]
+    assert create_msg["catalogId"] == A2UI_DEFAULT_CATALOG_ID
+    assert "sendDataModel" not in create_msg
+    assert original.catalog_id == custom_catalog
+    assert original.send_data_model is True
+
+    fresh = Surface.template("a2ui://forms/fresh", Text(id="hi", text="hello"))
+    assert fresh.surface.catalog_id == A2UI_DEFAULT_CATALOG_ID
+    assert fresh.surface.send_data_model is False
+
+    form_msgs = original.to_a2ui_messages()
+    form_wire = form_msgs[1]["updateComponents"]["components"][0]
+    assert form_wire["action"] == {
+        "name": "submit_intake",
+        "context": {"tenant": "acme", "region": {"@path": "/region"}},
+    }

@@ -6,7 +6,7 @@ title: "Round-trip field tags and streaming signatures"
 description: "Round-trip field tags and streaming signatures."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t19"]
@@ -20,7 +20,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 2a2990d2
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/build/codegen/protobuf.py::ProtobufGenerator"
@@ -61,5 +61,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/protobuf.py src/py/tes
 
 ## Acceptance Criteria
 
-- [ ] Parse emitted schema again and compare tags, key types, enums and stream flags.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Parse emitted schema again and compare tags, key types, enums and stream flags.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

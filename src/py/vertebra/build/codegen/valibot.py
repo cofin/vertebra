@@ -18,6 +18,8 @@ _VALIBOT_CONSTRAINTS: dict[str, str] = {
     "multiple_of": "multipleOf",
     "min_length": "minLength",
     "max_length": "maxLength",
+    "min_items": "minLength",
+    "max_items": "maxLength",
 }
 
 _VALIBOT_FORMATS: dict[tuple[str, str], str] = {
@@ -36,6 +38,10 @@ _VALIBOT_FORMATS: dict[tuple[str, str], str] = {
         "string",
         "duration",
     ): r"v.pipe(v.string(), v.regex(/^[+-]?P(?:\d+W|(?=\d|T)(?:\d+Y)?(?:\d+M)?(?:\d+D)?(?:T(?=\d)(?:\d+H)?(?:\d+M)?(?:\d+(?:\.\d+)?S)?)?)$/))",
+    (
+        "string",
+        "decimal",
+    ): r"v.pipe(v.string(), v.regex(/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/))",
 }
 """Valibot v1 validators for formatted scalars; aware and naive msgspec datetimes and times both validate."""
 
@@ -50,25 +56,55 @@ class ValibotGenerator(_BaseValidatorEmitter):
     _infer_type = "v.InferOutput"
     _uint8_expr = "v.instance(Uint8Array)"
 
-    def _emit_object_decl(self, name: str, obj: ObjectType) -> list[str]:
+    def _reference(self, name: str, *, recursive: bool) -> str:
+        return f"v.lazy(() => {name}Schema)" if recursive else f"{name}Schema"
+
+    def _emit_input_type_ref(self, name: str) -> str:
+        return f"v.InferInput<typeof {name}Schema>"
+
+    def _recursive_type_annotation(self, name: str, *, has_defaults: bool) -> str:
+        if has_defaults:
+            return f": v.GenericSchema<{name}Input, {name}>"
+        return f": v.GenericSchema<{name}>"
+
+    def _emit_object_decl(
+        self,
+        name: str,
+        obj: ObjectType,
+        *,
+        recursive: bool = False,
+        has_defaults: bool = False,
+    ) -> list[str]:
+        annotation = self._recursive_type_annotation(name, has_defaults=has_defaults) if recursive else ""
+        ctor = self._object_constructor(closed=obj.closed)
         fields: list[str] = []
         for field_name, field_type in obj.fields.items():
             res = resolve_parameter_node(field_name, field_type)
-            expr = self._node_to_expr(res.base_type, res.constraints)
-            if field_name in obj.optional_fields:
-                expr = f"v.optional({expr})"
+            expr = self._render_field_expr(
+                res.base_type,
+                res.constraints,
+                optional=field_name in obj.optional_fields,
+                default_present=field_name in obj.defaults,
+                default_value=obj.defaults.get(field_name),
+            )
             key = field_name if field_name.isidentifier() else encode_json(field_name)
             fields.append(f"  {key}: {expr},")
         if not fields:
-            return [f"export const {name}Schema = v.object({{}});"]
+            return [f"export const {name}Schema{annotation} = {ctor}({{}});"]
         inner = "\n".join(fields)
-        return [f"export const {name}Schema = v.object({{\n{inner}\n}});"]
+        return [f"export const {name}Schema{annotation} = {ctor}({{\n{inner}\n}});"]
 
     def _wrap_optional(self, expr: str) -> str:
         return f"v.optional({expr})"
 
-    def _render_record(self, value_expr: str) -> str:
-        return f"v.record(v.string(), {value_expr})"
+    def _wrap_default(self, expr: str, default: object) -> str:
+        encoded = encode_json(default)
+        if isinstance(default, (list, dict)):
+            return f"v.optional({expr}, () => ({encoded}))"
+        return f"v.optional({expr}, {encoded})"
+
+    def _render_record(self, key_expr: str, value_expr: str) -> str:
+        return f"v.record({key_expr}, {value_expr})"
 
     def _primitive_expr(self, node: PrimitiveType) -> str:
         return _VALIBOT_FORMATS.get((node.kind, node.format)) or super()._primitive_expr(node)
@@ -90,6 +126,9 @@ class ValibotGenerator(_BaseValidatorEmitter):
             elif key == "pattern":
                 escaped = re.sub(r"\\.|/", lambda m: r"\/" if m.group(0) == "/" else m.group(0), str(value))
                 actions.append(f"v.regex(/{escaped}/)")
+            elif key == "unique_items" and value is True:
+                self._needs_unique_helper = True
+                actions.append('v.check((items) => __vtbUniqueItems(items), "Array items must be unique")')
         if not actions:
             return base
         if base.startswith("v.pipe(") and base.endswith(")"):

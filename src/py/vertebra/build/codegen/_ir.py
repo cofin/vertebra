@@ -75,6 +75,9 @@ class ObjectType(TypeNode, frozen=True, tag="object"):
     fields: dict[str, TypeNode]
     name: "str | None" = None
     optional_fields: set[str] = msgspec.field(default_factory=set)
+    origin: "str | None" = None
+    defaults: dict[str, object] = msgspec.field(default_factory=dict)
+    closed: bool = False
 
     def to_typescript(self) -> str:
         """Render an inline TypeScript object type literal."""
@@ -175,6 +178,7 @@ class NamedTypeRef(TypeNode, frozen=True, cache_hash=True, tag="named_ref"):
     """Reference to a named TypeScript interface or type alias."""
 
     name: str
+    origin: "str | None" = None
 
     def to_typescript(self) -> str:
         """Return the referenced type identifier."""

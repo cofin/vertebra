@@ -6,7 +6,7 @@ title: "Retain Protobuf declarations"
 description: "Retain Protobuf declarations."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t04"]
@@ -20,7 +20,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 2a2990d2
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/build/codegen/protobuf.py::ProtobufParser"
@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/protobuf.py src/py/tes
 
 ## Acceptance Criteria
 
-- [ ] Parse nested messages, forward maps, non-contiguous tags, imports, oneof, enums and all four method shapes.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Parse nested messages, forward maps, non-contiguous tags, imports, oneof, enums and all four method shapes.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

@@ -6,7 +6,7 @@ title: "Verify scoped APEX handoff claims"
 description: "Verify scoped APEX handoff claims and verify the public behavior offline."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -24,7 +24,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 5fdab9df
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/extensions/apex/session.py::ApexSessionAuth"
@@ -63,5 +63,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/apex/session.py src/py/te
 
 ## Acceptance Criteria
 
-- [ ] Reject missing configured issuer, wrong audience, future nbf, exact expiry and malformed text without exposing credentials.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] Reject missing configured issuer, wrong audience, future nbf, exact expiry and malformed text without exposing credentials.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

@@ -8,6 +8,7 @@ import msgspec
 
 from vertebra.agent.core.schema import (
     ToolSpec,
+    extract_a2ui_resource_uris,
     extract_ui_resource_uris,
     validate_tool_descriptions,
 )
@@ -1153,20 +1154,20 @@ def _validate_ui_and_a2ui_links(
                     )
                 )
 
-        for raw_a2ui_uri in _extract_a2ui_resource_uris(meta):
-            if not isinstance(raw_a2ui_uri, str) or not raw_a2ui_uri.startswith("a2ui://") or raw_a2ui_uri == "a2ui://":
-                findings.append(
-                    MCPValidationFinding(
-                        code="a2ui.invalid_resource_uri",
-                        severity="error",
-                        subject=spec.name,
-                        message=(
-                            f"Tool {spec.name!r} specifies invalid A2UI resourceUri {raw_a2ui_uri!r}; "
-                            "expected 'a2ui://...'."
-                        ),
-                    )
+        try:
+            a2ui_uris = extract_a2ui_resource_uris(meta)
+        except ValueError as exc:
+            findings.append(
+                MCPValidationFinding(
+                    code="a2ui.invalid_resource_uri",
+                    severity="error",
+                    subject=spec.name,
+                    message=f"Tool {spec.name!r} specifies invalid A2UI resourceUri: {exc}",
                 )
-                continue
+            )
+            continue
+
+        for raw_a2ui_uri in a2ui_uris:
             target = _lookup_resource_or_template(registry, raw_a2ui_uri)
             if target is None:
                 findings.append(
@@ -1198,21 +1199,3 @@ def _lookup_resource_or_template(registry: Any, uri: str) -> Any | None:
         return target
     matched = registry.match_resource_template(uri)
     return matched[0] if matched is not None else None
-
-
-def _extract_a2ui_resource_uris(meta: Mapping[str, Any]) -> tuple[Any, ...]:
-    uris: list[Any] = []
-    ext_payload = meta.get(A2UI_MCP_EXTENSION)
-    if isinstance(ext_payload, str):
-        uris.append(ext_payload)
-    elif isinstance(ext_payload, Mapping):
-        uris.extend(
-            ext_payload[key] for key in ("resourceUri", "uri", "surfaceUri") if ext_payload.get(key) is not None
-        )
-        extra_uris = ext_payload.get("resourceUris")
-        if isinstance(extra_uris, Sequence) and not isinstance(extra_uris, (str, bytes)):
-            uris.extend(extra_uris)
-    uris.extend(
-        meta[flat_key] for flat_key in ("org.a2ui/resourceUri", "a2ui/resourceUri") if meta.get(flat_key) is not None
-    )
-    return tuple(uris)

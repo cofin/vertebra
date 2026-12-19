@@ -6,7 +6,7 @@ title: "Validate generated Valibot contracts"
 description: "Validate generated Valibot contracts."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t11"]
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 24f72351
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/build/codegen/valibot.py::ValibotGenerator"
@@ -59,5 +59,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/valibot.py src/py/test
 
 ## Acceptance Criteria
 
-- [ ] Compile against Valibot 1 and parse recursive fixtures with false and zero defaults.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Compile against Valibot 1 and parse recursive fixtures with false and zero defaults.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

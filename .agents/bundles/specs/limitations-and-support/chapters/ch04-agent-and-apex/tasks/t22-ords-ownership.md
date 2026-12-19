@@ -6,7 +6,7 @@ title: "Close only owned ORDS clients"
 description: "Close only owned ORDS clients and verify the public behavior offline."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t21"]
@@ -26,7 +26,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 5fdab9df
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/extensions/apex/openapi.py::ApexOpenAPIGenerator"
@@ -67,5 +67,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/apex/openapi.py src/py/te
 
 ## Acceptance Criteria
 
-- [ ] One internal client closes exactly once.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] One internal client closes exactly once.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

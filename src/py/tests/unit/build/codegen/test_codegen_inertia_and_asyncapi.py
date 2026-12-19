@@ -101,7 +101,9 @@ def test_extract_inertia_pages_precedence_filtering_and_fallback() -> None:
         return "skip"
 
     pages = extract_inertia_pages(app)
-    by_component = {p.component: p for p in pages}
+    by_component: dict[str, InertiaPageMetadata] = {}
+    for page in pages:
+        by_component.setdefault(page.component, page)
 
     assert list(by_component) == ["Dashboard", "EmptyPage", "Items/List", "RawPage"]
     assert by_component["Dashboard"].handler_name == "show_dashboard"
@@ -126,7 +128,7 @@ def test_extract_inertia_pages_precedence_filtering_and_fallback() -> None:
     assert any_pages[0].props_type == "Record<string, any>"
 
     filtered = extract_inertia_pages(app, exclude_routes=("*Empty*", "/raw"))
-    assert [p.component for p in filtered] == ["Dashboard", "Items/List"]
+    assert list(dict.fromkeys(p.component for p in filtered)) == ["Dashboard", "Items/List"]
 
 
 def test_generate_inertia_pages_json_resolves_plugin_shared_props() -> None:
@@ -311,7 +313,12 @@ def test_asyncapi_generator_merges_plugin_and_realtime_routes() -> None:
 
     sse_channel = next(ch for ch in doc["channels"].values() if ch["address"] == "/events/{topic}")
     assert sse_channel["bindings"] == {"http": {}}
-    assert "symbol" in sse_channel["messages"]["send"]["payload"]["properties"]
+    sse_payload = sse_channel["messages"]["send"]["payload"]
+    if "$ref" in sse_payload:
+        ref_name = sse_payload["$ref"].removeprefix("#/components/schemas/")
+        assert "symbol" in doc["components"]["schemas"][ref_name]["properties"]
+    else:
+        assert "symbol" in sse_payload["properties"]
 
 
 def test_generated_inertia_and_channels_ts_pass_strict_tsc_and_runtime(tmp_path: Path) -> None:
@@ -432,8 +439,8 @@ def test_generated_inertia_and_channels_ts_pass_strict_tsc_and_runtime(tmp_path:
             const isKnown: boolean = typed.hasChannel("ws_rooms_room_id");
             const paramsCheck: ChannelParams["ws_rooms_room_id"] = { room_id: 1 };
             const msgCheck: ChannelMessages["events_stream"] = {
-              receive: undefined as never,
-              send: { price: 12.5, symbol: "BTC" },
+              receive: { price: 12.5, symbol: "BTC" },
+              send: undefined as never,
             };
 
             // @ts-expect-error missing required room_id parameter

@@ -1254,3 +1254,177 @@ async def test_google_provider_validates_resource_segments_and_ambient_credentia
                     pass
     finally:
         client.close()
+
+
+async def test_t08_google_hop_bounds_safety_settings_memo_and_tool_ids() -> None:
+    """Bound Google continuations and deferred polls, validate safety_settings, memoize history with native_id."""
+    from vertebra.agent.agents import ProviderReplay
+    from vertebra.agent.core.schema import ToolResult
+    from vertebra.utils.serializers import decode_json
+
+    with pytest.raises(ValueError, match="interactions"):
+        GoogleGenAIProvider(
+            "gemini-2.5-pro",
+            api_key="k",
+            api_mode="interactions",
+            safety_settings=[{"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_LOW_AND_ABOVE"}],
+        )
+    with pytest.raises(ValueError, match="Duplicate"):
+        GoogleGenAIProvider(
+            "gemini-2.5-pro",
+            api_key="k",
+            safety_settings=[
+                {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_LOW_AND_ABOVE"},
+                {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+            ],
+        )
+
+    class _FakeResponse:
+        def __init__(self, status: int, content: bytes) -> None:
+            self.status = status
+            self.content = content
+
+    class _FakeSummary:
+        def __init__(self, *, token: str | None = None) -> None:
+            self.usage = (2, 1, 0, 0, None)
+            self.cost_usd = None
+            self.complete = True
+            self.finish_reason = "STOP"
+            self.response_model = "gemini-2.5-pro"
+            self.tool_calls: list[Any] = []
+            self.replay = None
+            self.continuation_token = token
+
+    class _FakeBatch:
+        def __init__(self, text: str, token: str | None = None) -> None:
+            self.deltas = [("delta", text)]
+            self.first = True
+            self.summary = _FakeSummary(token=token)
+
+    class _FakeStream:
+        def __init__(self, batch: _FakeBatch) -> None:
+            self._batch = batch
+            self.closed = False
+
+        async def next_batch(self) -> _FakeBatch:
+            return self._batch
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _CapturingClient:
+        def __init__(
+            self, streams: list[_FakeStream] | None = None, responses: list[_FakeResponse] | None = None
+        ) -> None:
+            self.streams = list(streams or [])
+            self.responses = list(responses or [])
+            self.stream_calls: list[dict[str, Any]] = []
+            self.req_calls: list[dict[str, Any]] = []
+
+        def provider_stream(self, url: str, **kwargs: Any) -> _FakeStream:
+            self.stream_calls.append({"url": url, **kwargs})
+            return self.streams.pop(0)
+
+        async def request(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+            self.req_calls.append({"method": method, "url": url, **kwargs})
+            return self.responses.pop(0)
+
+        def close(self) -> None:
+            pass
+
+    safety_input = [{"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_LOW_AND_ABOVE"}]
+    gc_client = _CapturingClient(
+        streams=[
+            _FakeStream(_FakeBatch("hop1", token="tok-2")),
+            _FakeStream(_FakeBatch("hop2")),
+            _FakeStream(_FakeBatch("second-turn")),
+        ]
+    )
+    provider = GoogleGenAIProvider(
+        "gemini-2.5-pro",
+        api_key="test-key",
+        client=gc_client,  # type: ignore[arg-type]
+        safety_settings=safety_input,
+        max_frame_bytes=4096,
+        max_buffered_bytes=8192,
+        timeout_s=7.0,
+        max_hops=2,
+    )
+    safety_input[0]["threshold"] = "MUTATED"
+
+    with pytest.raises(ValueError, match="tool_call_id"):
+        _ = [
+            b
+            async for b in provider.stream_chat_batches(
+                (AgentMessage(role="tool", tool_call_id=" ", content="x"),), (), ""
+            )
+        ]
+    assert gc_client.stream_calls == []
+
+    asst_replay_a = AgentMessage(
+        role="assistant",
+        content="",
+        provider_replay=ProviderReplay(
+            provider_key=provider.replay_key,
+            model=provider.model,
+            state={"parts": [{"functionCall": {"name": "lookup", "args": {}}}], "call_ids": {"c1": "native-A"}},
+        ),
+    )
+    asst_replay_b = AgentMessage(
+        role="assistant",
+        content="",
+        provider_replay=ProviderReplay(
+            provider_key=provider.replay_key,
+            model=provider.model,
+            state={"parts": [{"functionCall": {"name": "lookup", "args": {}}}], "call_ids": {"c1": "native-B"}},
+        ),
+    )
+    shared_tool_msg = AgentMessage(
+        role="tool",
+        tool_call_id="c1",
+        tool_result=ToolResult(call_id="c1", name="lookup", output={"ok": True}),
+    )
+    batches = [
+        b
+        async for b in provider.stream_chat_batches(
+            (AgentMessage(role="user", content="hi"), asst_replay_a, shared_tool_msg), (), ""
+        )
+    ]
+    assert [d.text for b in batches for d in b if d.event_type == "delta"] == ["hop1", "hop2"]
+    body_a = decode_json(gc_client.stream_calls[0]["body"])
+    assert body_a["safetySettings"] == [{"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_LOW_AND_ABOVE"}]
+    assert body_a["contents"][2]["parts"][0]["functionResponse"]["id"] == "native-A"
+    assert gc_client.stream_calls[0]["max_frame_bytes"] == 4096
+
+    _ = [
+        b
+        async for b in provider.stream_chat_batches(
+            (AgentMessage(role="user", content="hi"), asst_replay_b, shared_tool_msg), (), ""
+        )
+    ]
+    body_b = decode_json(gc_client.stream_calls[2]["body"])
+    assert body_b["contents"][2]["parts"][0]["functionResponse"]["id"] == "native-B"
+
+    deferred_client = _CapturingClient(
+        responses=[
+            _FakeResponse(200, b'{"id":"int-1","status":"in_progress"}'),
+            _FakeResponse(200, b'{"id":"int-1","status":"in_progress"}'),
+        ]
+    )
+    deferred_provider = GoogleGenAIProvider(
+        "gemini-2.5-pro",
+        api_key="test-key",
+        api_mode="interactions",
+        client=deferred_client,  # type: ignore[arg-type]
+        deferred_poll_initial_s=0.001,
+        deferred_poll_max_s=0.002,
+        max_hops=2,
+    )
+    with pytest.raises(ValueError, match="max_hops=2"):
+        _ = [
+            b
+            async for b in deferred_provider.stream_chat_batches(
+                (AgentMessage(role="user", content="hi"),), (), "", service_tier="deferred"
+            )
+        ]
+    assert len(deferred_client.req_calls) == 2

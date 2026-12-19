@@ -6,7 +6,7 @@ title: "Emit complete service schemas"
 description: "Emit complete service schemas."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t20"]
@@ -20,7 +20,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 2a2990d2
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/extensions/grpc/proto.py::ProtobufSchemaGenerator"
@@ -58,5 +58,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/grpc/proto.py src/py/test
 
 ## Acceptance Criteria
 
-- [ ] Compile nested maps, colliding names, annotated tags, streaming methods and imports.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Compile nested maps, colliding names, annotated tags, streaming methods and imports.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

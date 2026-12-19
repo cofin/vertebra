@@ -170,3 +170,69 @@ def test_collect_routes_uses_unknown_for_unannotated_values() -> None:
 
     assert route.params["count"] == PrimitiveType("number", format="integer")
     assert route.params["payload"].to_typescript() == "unknown"
+
+
+_FACTORY_RUNS: list[int] = []
+
+
+def _boom_factory() -> list[str]:
+    _FACTORY_RUNS.append(1)
+    return ["ran"]
+
+
+class _RenamedRecursive(msgspec.Struct, rename="camel", forbid_unknown_fields=True):
+    item_id: int = msgspec.field(name="itemID")
+    enabled: bool = False
+    retries: int = 0
+    note: str | None = None
+    items: list[str] = msgspec.field(default_factory=_boom_factory)
+    child: "_RenamedRecursive | None" = None
+
+
+def test_extractor_preserves_origin_wire_aliases_literal_defaults_and_skips_factories() -> None:
+    """TypeExtractor records origin, wire aliases, literal defaults (null/false/0), and never runs factories."""
+    from collections.abc import Mapping, Sequence
+    from typing import ClassVar, NotRequired, Required, TypedDict, TypeVar
+
+    from vertebra.build.codegen._ir import ArrayType, GenericType, NamedTypeRef
+
+    class _WithClassVar(msgspec.Struct):
+        tag: ClassVar[str] = "skip"
+        value: int = 0
+
+    class ConfigTD(TypedDict):
+        req_key: Required[str]
+        opt_key: NotRequired[int]
+
+    BoundedT = TypeVar("BoundedT", bound=int)
+
+    _FACTORY_RUNS.clear()
+    extractor = TypeExtractor()
+    node = extractor.from_hint(_RenamedRecursive)
+    assert _FACTORY_RUNS == []
+    assert isinstance(node, ObjectType)
+    assert node.closed is True
+    assert node.origin is not None and node.origin.endswith("_RenamedRecursive")
+    assert "itemID" in node.fields
+    assert node.defaults == {"enabled": False, "retries": 0, "note": None, "child": None}
+    assert node.optional_fields == {"enabled", "retries", "note", "items", "child"}
+    assert "items" not in node.defaults
+
+    child_union = node.fields["child"]
+    assert any(isinstance(v, NamedTypeRef) and v.origin == node.origin for v in child_union.iter_children())
+
+    cv_node = extractor.from_hint(_WithClassVar)
+    assert isinstance(cv_node, ObjectType)
+    assert "tag" not in cv_node.fields
+    assert cv_node.defaults == {"value": 0}
+
+    td_node = extractor.from_hint(ConfigTD)
+    assert isinstance(td_node, ObjectType)
+    assert td_node.optional_fields == {"opt_key"}
+    assert "req_key" not in td_node.optional_fields
+
+    assert isinstance(extractor.from_hint(Sequence[str]), ArrayType)
+    assert isinstance(extractor.from_hint(frozenset[int]), GenericType)
+    assert extractor.from_hint(frozenset[int]).to_typescript() == "Set<number>"
+    assert extractor.from_hint(Mapping[str, bool]).to_typescript() == "Record<string, boolean>"
+    assert extractor.from_hint(BoundedT) == PrimitiveType("number", format="integer")

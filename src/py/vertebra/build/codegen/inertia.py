@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 import msgspec
 
+from vertebra.build.codegen._emitter import allocate_safe_ts_identifier
 from vertebra.build.codegen._extractor import TypeExtractor
 from vertebra.build.codegen._ir import (
     AnnotatedType,
@@ -51,11 +52,15 @@ class InertiaPageMetadata(msgspec.Struct, frozen=True, gc=False):
     route_path: str
     """URL path template registered for the Inertia page handler."""
     props_type: str
-    """Inline TypeScript type expression representing the handler's page props payload."""
+    """TypeScript type expression representing the handler's page props payload."""
     handler_name: str
     """Python function or method name of the route handler."""
     wrap_with_content: bool = False
     """Whether non-object return values are wrapped under a ``content`` prop key."""
+    method: str = "GET"
+    """HTTP method registered for the Inertia page handler."""
+    named_types: tuple[tuple[str, str], ...] = ()
+    """Named recursive TypeScript type declarations referenced by ``props_type``."""
 
 
 def extract_inertia_pages(
@@ -76,10 +81,10 @@ def extract_inertia_pages(
         )
     extractor = TypeExtractor()
     candidates = _discover_app_inertia_candidates(app)
-    selected_by_component: dict[str, tuple[int, str, str, InertiaPageMetadata]] = {}
+    by_triple: dict[tuple[str, str, str], InertiaPageMetadata] = {}
 
-    for method, path, opt, explicit_name, handler in candidates:
-        if _is_type_gen_disabled(opt):
+    for method, path, opt, explicit_name, handler, include_in_schema in candidates:
+        if not include_in_schema or _is_type_gen_disabled(opt) or _is_schema_excluded(opt):
             continue
         component = _extract_opt_component(opt)
         if component is None:
@@ -90,26 +95,26 @@ def extract_inertia_pages(
         if exclude_routes and _matches_route_patterns((op_id, path, component), exclude_routes):
             continue
 
-        props_type, wrap_with_content = _extract_handler_props_type(
+        props_type, wrap_with_content, named_types = _extract_handler_props_type(
             handler,
             extractor=extractor,
             fallback_type=fallback_type,
         )
         handler_name = getattr(handler, "__name__", getattr(handler, "__qualname__", "handler"))
+        method_up = method.upper()
         metadata = InertiaPageMetadata(
             component=component,
             route_path=path,
             props_type=props_type,
             handler_name=handler_name,
             wrap_with_content=wrap_with_content,
+            method=method_up,
+            named_types=named_types,
         )
-        priority = 0 if method.upper() == "GET" else 1
-        sort_key = (priority, path, method.upper())
-        existing = selected_by_component.get(component)
-        if existing is None or sort_key < (existing[0], existing[1], existing[2]):
-            selected_by_component[component] = (priority, path, method.upper(), metadata)
+        triple = (component, method_up, path)
+        by_triple.setdefault(triple, metadata)
 
-    return [selected_by_component[name][3] for name in sorted(selected_by_component)]
+    return sorted(by_triple.values(), key=_page_sort_key)
 
 
 def generate_inertia_pages_json(
@@ -183,13 +188,28 @@ def render_page_props_ts(
     lines.append("}")
     lines.append("")
 
-    sorted_pages = sorted(pages, key=lambda p: p.component)
-    if sorted_pages:
+    named_decls: dict[str, str] = {}
+    for page in sorted(pages, key=_page_sort_key):
+        for type_name, type_body in page.named_types:
+            named_decls.setdefault(type_name, type_body)
+    if named_decls:
+        lines.extend(f"export type {type_name} = {named_decls[type_name]};" for type_name in sorted(named_decls))
+        lines.append("")
+
+    grouped_pages: dict[str, list[InertiaPageMetadata]] = {}
+    for page in sorted(pages, key=_page_sort_key):
+        grouped_pages.setdefault(page.component, []).append(page)
+
+    if grouped_pages:
         lines.append("export interface PagePropsMap {")
-        for page in sorted_pages:
-            key = encode_json(page.component)
-            rendered = f"{{ readonly content: {page.props_type} }}" if page.wrap_with_content else page.props_type
-            lines.append(f"  {key}: {rendered};")
+        for component in sorted(grouped_pages):
+            key = encode_json(component)
+            shapes: list[str] = []
+            for page in grouped_pages[component]:
+                rendered = f"{{ readonly content: {page.props_type} }}" if page.wrap_with_content else page.props_type
+                if rendered not in shapes:
+                    shapes.append(rendered)
+            lines.append(f"  {key}: {' | '.join(shapes)};")
         lines.append("}")
     else:
         lines.append("export interface PagePropsMap {}")
@@ -211,11 +231,22 @@ def render_inertia_dts() -> str:
     return '// Auto-generated Inertia.js module augmentation\nimport type { FlashMessages, SharedProps } from "./page-props";\n\ndeclare module "@inertiajs/core" {\n  interface InertiaConfig {\n    sharedPageProps: SharedProps;\n    flashDataType: FlashMessages;\n  }\n}\n'
 
 
-def _discover_app_inertia_candidates(app: Any) -> list[tuple[str, str, Any, str | None, Any]]:
-    """Collect ``(method, path, opt, explicit_name, handler)`` tuples from Vertebra or Litestar apps."""
+def _page_sort_key(page: InertiaPageMetadata) -> tuple[str, int, str, str]:
+    """Deterministic sort key: component, GET first, then route path, then HTTP method."""
+    method_up = page.method.upper()
+    return (page.component, 0 if method_up == "GET" else 1, page.route_path, method_up)
+
+
+def _is_schema_excluded(opt: Any) -> bool:
+    """Return True when route options explicitly exclude the route from schema/codegen."""
+    return isinstance(opt, Mapping) and bool(opt.get("exclude_from_schema"))
+
+
+def _discover_app_inertia_candidates(app: Any) -> list[tuple[str, str, Any, str | None, Any, bool]]:
+    """Collect ``(method, path, opt, explicit_name, handler, include_in_schema)`` tuples from Vertebra or Litestar apps."""
     if app is None:
         return []
-    candidates: list[tuple[str, str, Any, str | None, Any]] = []
+    candidates: list[tuple[str, str, Any, str | None, Any, bool]] = []
     routes = getattr(app, "routes", ()) or ()
     for route in routes:
         handler_map = getattr(route, "route_handler_map", None)
@@ -228,7 +259,8 @@ def _discover_app_inertia_candidates(app: Any) -> list[tuple[str, str, Any, str 
                 fn = getattr(handler_obj, "fn", handler_obj)
                 opt = getattr(handler_obj, "opt", None)
                 explicit_name = getattr(handler_obj, "name", None)
-                candidates.append((method_str, route_path, opt, explicit_name, fn))
+                include_in_schema = bool(getattr(handler_obj, "include_in_schema", True))
+                candidates.append((method_str, route_path, opt, explicit_name, fn, include_in_schema))
             continue
 
         method_raw = getattr(route, "method", None)
@@ -241,7 +273,8 @@ def _discover_app_inertia_candidates(app: Any) -> list[tuple[str, str, Any, str 
             continue
         opt = getattr(route, "opt", None)
         explicit_name = getattr(route, "name", None)
-        candidates.append((method_up, path, opt, explicit_name, handler))
+        include_in_schema = bool(getattr(route, "include_in_schema", True))
+        candidates.append((method_up, path, opt, explicit_name, handler, include_in_schema))
     return candidates
 
 
@@ -253,9 +286,9 @@ def _extract_pages_from_routes(
     fallback_type: Literal["unknown", "any"] = "unknown",
 ) -> list[InertiaPageMetadata]:
     """Derive InertiaPageMetadata entries from already-collected RouteMetadata."""
-    selected: dict[str, tuple[int, str, str, InertiaPageMetadata]] = {}
+    by_triple: dict[tuple[str, str, str], InertiaPageMetadata] = {}
     for route in routes:
-        if route.protocol != "http" or not route.component:
+        if route.protocol != "http" or not route.component or not route.include_in_schema:
             continue
         if only_routes and not _matches_route_patterns((route.operation_id, route.path, route.component), only_routes):
             continue
@@ -263,20 +296,23 @@ def _extract_pages_from_routes(
             (route.operation_id, route.path, route.component), exclude_routes
         ):
             continue
-        props_type, wrap_with_content = _type_node_to_props_type(route.return_type, fallback_type=fallback_type)
+        props_type, wrap_with_content, named_types = _type_node_to_props_type(
+            route.return_type,
+            fallback_type=fallback_type,
+        )
+        method_up = route.method.upper()
         metadata = InertiaPageMetadata(
             component=route.component,
             route_path=route.path,
             props_type=props_type,
             handler_name=route.handler_name,
             wrap_with_content=wrap_with_content,
+            method=method_up,
+            named_types=named_types,
         )
-        priority = 0 if route.method.upper() == "GET" else 1
-        sort_key = (priority, route.path, route.method.upper())
-        existing = selected.get(route.component)
-        if existing is None or sort_key < (existing[0], existing[1], existing[2]):
-            selected[route.component] = (priority, route.path, route.method.upper(), metadata)
-    return [selected[name][3] for name in sorted(selected)]
+        triple = (route.component, method_up, route.path)
+        by_triple.setdefault(triple, metadata)
+    return sorted(by_triple.values(), key=_page_sort_key)
 
 
 def _extract_handler_props_type(
@@ -284,40 +320,100 @@ def _extract_handler_props_type(
     *,
     extractor: TypeExtractor,
     fallback_type: Literal["unknown", "any"],
-) -> tuple[str, bool]:
-    """Extract ``(ts_props_type, wrap_with_content)`` from a route handler's return annotation."""
+) -> tuple[str, bool, tuple[tuple[str, str], ...]]:
+    """Extract ``(ts_props_type, wrap_with_content, named_types)`` from a route handler's return annotation."""
     _, return_node = extractor.extract(handler)
     return _type_node_to_props_type(return_node, fallback_type=fallback_type)
+
+
+def _collect_recursive_object_map(node: TypeNode) -> tuple[dict[str, ObjectType], set[str]]:
+    """Collect named ``ObjectType`` definitions and names referenced via ``NamedTypeRef``."""
+    objects: dict[str, ObjectType] = {}
+    ref_names: set[str] = set()
+
+    def _walk(cur: TypeNode) -> None:
+        if isinstance(cur, ObjectType) and cur.name:
+            objects.setdefault(cur.name, cur)
+        elif isinstance(cur, NamedTypeRef) and cur.name:
+            ref_names.add(cur.name)
+        for child in cur.iter_children():
+            _walk(child)
+
+    _walk(node)
+    return objects, ref_names
 
 
 def _type_node_to_props_type(
     node: TypeNode,
     *,
     fallback_type: Literal["unknown", "any"],
-) -> tuple[str, bool]:
-    """Convert a return ``TypeNode`` into ``(ts_type, wrap_with_content)``."""
+) -> tuple[str, bool, tuple[tuple[str, str], ...]]:
+    """Convert a return ``TypeNode`` into ``(ts_type, wrap_with_content, named_types)``."""
     unwrapped = _unwrap_annotated(node)
     if isinstance(unwrapped, UnknownType):
-        return f"Record<string, {fallback_type}>", False
+        return f"Record<string, {fallback_type}>", False, ()
     if isinstance(unwrapped, PrimitiveType) and unwrapped.kind == "null":
-        return "Record<string, never>", False
+        return "Record<string, never>", False, ()
+
+    objects, ref_names = _collect_recursive_object_map(unwrapped)
+    recursive_names = {name for name in ref_names if name in objects}
+    reserved: set[str] = {"FlashMessages", "User", "AuthData", "SharedProps", "PagePropsMap", "PageName", "PageProps"}
+    ts_name_map: dict[str, str] = {}
+    for name in sorted(recursive_names):
+        ts_name_map[name] = allocate_safe_ts_identifier(name, reserved)
+
+    named_decls: list[tuple[str, str]] = []
+    for orig_name in sorted(recursive_names):
+        ts_name = ts_name_map[orig_name]
+        body = _render_object_body(objects[orig_name], fallback_type=fallback_type, recursive_map=ts_name_map)
+        named_decls.append((ts_name, body))
+
     if isinstance(unwrapped, ObjectType):
         if unwrapped.name == InertiaResponse.__name__:
-            return f"Record<string, {fallback_type}>", False
-        return _render_inline_ts(unwrapped, fallback_type=fallback_type), False
+            return f"Record<string, {fallback_type}>", False, ()
+        rendered = _render_inline_ts(unwrapped, fallback_type=fallback_type, recursive_map=ts_name_map)
+        return rendered, False, tuple(named_decls)
     if isinstance(unwrapped, GenericType) and unwrapped.name == "Record":
-        return _render_inline_ts(unwrapped, fallback_type=fallback_type), False
-    return _render_inline_ts(unwrapped, fallback_type=fallback_type), True
+        rendered = _render_inline_ts(unwrapped, fallback_type=fallback_type, recursive_map=ts_name_map)
+        return rendered, False, tuple(named_decls)
+    rendered = _render_inline_ts(unwrapped, fallback_type=fallback_type, recursive_map=ts_name_map)
+    return rendered, True, tuple(named_decls)
 
 
-def _render_inline_ts(node: TypeNode, *, fallback_type: Literal["unknown", "any"]) -> str:
-    """Render a self-contained inline TypeScript type string with no unresolved named references."""
+def _render_object_body(
+    node: ObjectType,
+    *,
+    fallback_type: Literal["unknown", "any"],
+    recursive_map: Mapping[str, str],
+) -> str:
+    """Render the TypeScript object literal body of an ``ObjectType``."""
+    if not node.fields:
+        return "Record<string, never>"
+    parts = ["{"]
+    for field_name in sorted(node.fields):
+        field_type = node.fields[field_name]
+        optional = "?" if field_name in node.optional_fields else ""
+        key = field_name if field_name.isidentifier() else encode_json(field_name)
+        rendered_field = _render_inline_ts(field_type, fallback_type=fallback_type, recursive_map=recursive_map)
+        parts.append(f"readonly {key}{optional}: {rendered_field};")
+    parts.append("}")
+    return " ".join(parts)
+
+
+def _render_inline_ts(
+    node: TypeNode,
+    *,
+    fallback_type: Literal["unknown", "any"],
+    recursive_map: Mapping[str, str] | None = None,
+) -> str:
+    """Render a TypeScript type string preserving named recursive references."""
+    rec_map: Mapping[str, str] = recursive_map if recursive_map is not None else {}
     if isinstance(node, AnnotatedType):
-        return _render_inline_ts(node.base, fallback_type=fallback_type)
+        return _render_inline_ts(node.base, fallback_type=fallback_type, recursive_map=rec_map)
     if isinstance(node, UnknownType):
         return fallback_type
     if isinstance(node, NamedTypeRef):
-        return fallback_type
+        return rec_map.get(node.name, fallback_type)
     if isinstance(node, PrimitiveType):
         return node.kind
     if isinstance(node, LiteralType):
@@ -325,31 +421,30 @@ def _render_inline_ts(node: TypeNode, *, fallback_type: Literal["unknown", "any"
     if isinstance(node, RawType):
         return node.typescript
     if isinstance(node, ArrayType):
-        item_ts = _render_inline_ts(node.item, fallback_type=fallback_type)
+        item_ts = _render_inline_ts(node.item, fallback_type=fallback_type, recursive_map=rec_map)
         if " | " in item_ts:
             return f"({item_ts})[]"
         return f"{item_ts}[]"
     if isinstance(node, TupleType):
-        rendered = ", ".join(_render_inline_ts(item, fallback_type=fallback_type) for item in node.items)
+        rendered = ", ".join(
+            _render_inline_ts(item, fallback_type=fallback_type, recursive_map=rec_map) for item in node.items
+        )
         return f"[{rendered}]"
     if isinstance(node, UnionType):
-        return " | ".join(_render_inline_ts(variant, fallback_type=fallback_type) for variant in node.variants)
+        return " | ".join(
+            _render_inline_ts(variant, fallback_type=fallback_type, recursive_map=rec_map) for variant in node.variants
+        )
     if isinstance(node, GenericType):
-        rendered = ", ".join(_render_inline_ts(param, fallback_type=fallback_type) for param in node.params)
+        rendered = ", ".join(
+            _render_inline_ts(param, fallback_type=fallback_type, recursive_map=rec_map) for param in node.params
+        )
         return f"{node.name}<{rendered}>"
     if isinstance(node, StreamType):
-        return f"AsyncIterable<{_render_inline_ts(node.item, fallback_type=fallback_type)}>"
+        return f"AsyncIterable<{_render_inline_ts(node.item, fallback_type=fallback_type, recursive_map=rec_map)}>"
     if isinstance(node, ObjectType):
-        if not node.fields:
-            return "Record<string, never>"
-        parts = ["{"]
-        for field_name in sorted(node.fields):
-            field_type = node.fields[field_name]
-            optional = "?" if field_name in node.optional_fields else ""
-            key = field_name if field_name.isidentifier() else encode_json(field_name)
-            parts.append(f"readonly {key}{optional}: {_render_inline_ts(field_type, fallback_type=fallback_type)};")
-        parts.append("}")
-        return " ".join(parts)
+        if node.name and node.name in rec_map:
+            return rec_map[node.name]
+        return _render_object_body(node, fallback_type=fallback_type, recursive_map=rec_map)
     return fallback_type
 
 
@@ -429,16 +524,27 @@ def _build_inertia_pages_payload(
     shared_props: Mapping[str, tuple[str, bool]],
 ) -> dict[str, Any]:
     """Assemble the deterministic sorted JSON dictionary for ``inertia-pages.json``."""
-    sorted_pages = sorted(pages, key=lambda p: p.component)
+    sorted_pages = sorted(pages, key=_page_sort_key)
     pages_map: dict[str, dict[str, Any]] = {}
+    route_entries: list[dict[str, Any]] = []
     for page in sorted_pages:
-        pages_map[page.component] = {
+        entry: dict[str, Any] = {
             "component": page.component,
             "handler": page.handler_name,
+            "method": page.method.upper(),
             "propsType": page.props_type,
             "route": page.route_path,
             "wrapWithContent": page.wrap_with_content,
         }
+        route_entries.append(entry)
+        existing = pages_map.get(page.component)
+        if existing is None:
+            pages_map[page.component] = {
+                **entry,
+                "routes": [entry],
+            }
+        else:
+            existing["routes"].append(entry)
     shared_map: dict[str, dict[str, Any]] = {}
     for prop_name in sorted(shared_props):
         ts_type, is_optional = shared_props[prop_name]
@@ -448,6 +554,7 @@ def _build_inertia_pages_payload(
         }
     return {
         "pages": pages_map,
+        "routes": route_entries,
         "sharedProps": shared_map,
     }
 

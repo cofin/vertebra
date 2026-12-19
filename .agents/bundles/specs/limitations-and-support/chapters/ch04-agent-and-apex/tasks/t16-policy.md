@@ -6,7 +6,7 @@ title: "Enforce nonnegative limits and mutation approval"
 description: "Enforce nonnegative limits and mutation approval and verify the public behavior offline."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t15"]
@@ -27,7 +27,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 5fdab9df
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/extensions/apex/gateway.py::ApexPolicyEvaluator"
@@ -69,5 +69,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/apex/gateway.py src/py/te
 
 ## Acceptance Criteria
 
-- [ ] No denied request acquires a connection or sends HTTP.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] No denied request acquires a connection or sends HTTP.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

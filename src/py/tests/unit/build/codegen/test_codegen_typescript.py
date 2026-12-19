@@ -331,18 +331,12 @@ def test_manual_duplicate_trailing_slash_routes_emit_single_canonical_entry() ->
     def list_items() -> list[str]:
         return []
 
-    def list_items_slash() -> list[str]:
-        return []
-
-    def list_orders_slash() -> list[str]:
-        return []
-
     def list_orders() -> list[str]:
         return []
 
     app.add_route(Route(method="GET", path="/items", handler=list_items, preserve_trailing_slash=True))
-    app.add_route(Route(method="GET", path="/items/", handler=list_items_slash, preserve_trailing_slash=True))
-    app.add_route(Route(method="GET", path="/orders/", handler=list_orders_slash, preserve_trailing_slash=True))
+    app.add_route(Route(method="GET", path="/items/", handler=list_items, preserve_trailing_slash=True))
+    app.add_route(Route(method="GET", path="/orders/", handler=list_orders, preserve_trailing_slash=True))
     app.add_route(Route(method="GET", path="/orders", handler=list_orders, preserve_trailing_slash=True))
 
     routes = RouteCollector().collect(app)
@@ -1391,3 +1385,122 @@ def test_protobuf_transitive_forward_refs_and_cycles_in_ir_and_runtime(
     assert decoded_cycle.other is not None
     assert decoded_cycle.other.back is not None
     assert decoded_cycle.other.back.other is None
+
+
+def test_typescript_visible_params_method_aware_to_route_catchalls_and_repeated_query(tmp_path: Path) -> None:
+    """Strict TS compilation and runtime checks for toRoute(url, method), catch-alls, repeated queries, and binary types."""
+    import shutil
+    import subprocess
+    from typing import Annotated
+
+    from vertebra.build.codegen.markers import ParameterKwarg
+    from vertebra.utils.serializers import encode_json
+
+    app = Vertebra()
+
+    @app.get("/items/{item_id:int}")
+    def get_item(
+        item_id: int,
+        trace: Annotated[str, ParameterKwarg(param_type="header", name="X-Trace-Id")],
+        payload: bytes = b"",
+        hidden: Annotated[str, ParameterKwarg(include_in_schema=False)] = "secret",
+    ) -> bytes:
+        _ = (item_id, trace, hidden)
+        return payload
+
+    @app.post("/items/{item_id:int}")
+    def update_item(item_id: int) -> str:
+        return str(item_id)
+
+    @app.get("/files/{*rest}")
+    def get_star_file(rest: str) -> str:
+        return rest
+
+    @app.get("/docs/<path:doc_path>")
+    def get_angle_doc(doc_path: str) -> str:
+        return doc_path
+
+    routes = RouteCollector().collect(app)
+    types_dts = TypeScriptGenerator().generate(routes)
+    assert '"X-Trace-Id": string;' in types_dts
+    assert "payload?: Uint8Array;" in types_dts
+    assert "hidden" not in types_dts
+
+    routes_ts = render_routes_ts(routes)
+    assert "} as const;" in routes_ts
+
+    repo_root = Path(__file__).resolve().parents[6]
+    node_modules = repo_root / "src" / "ts" / "vertebra-client" / "node_modules"
+    local_tsc = node_modules / ".bin" / "tsc"
+    if shutil.which("bun") is None or not local_tsc.is_file():
+        pytest.skip("Requires bun and local tsc in src/ts/vertebra-client/node_modules")
+
+    (tmp_path / "routes.ts").write_text(routes_ts, encoding="utf-8")
+    (tmp_path / "types.d.ts").write_text(types_dts, encoding="utf-8")
+    consumer = """\
+import { route, toRoute, isRoute } from "./routes.ts";
+
+if (toRoute("/items/42") !== "get.items.by_item_id") {
+  throw new Error("Expected GET preference when method omitted");
+}
+if (toRoute("/items/42", "post") !== "post.items.by_item_id") {
+  throw new Error("Expected POST match when method provided");
+}
+if (toRoute("/items/42", "DELETE") !== null) {
+  throw new Error("Expected null for unmatched method");
+}
+if (!isRoute("/items/42", "post.*", "POST")) {
+  throw new Error("Expected isRoute method filter match");
+}
+const starUrl = route("get.files.by_rest", { rest: "a b/c/d.txt" }, { query: { tag: ["one", "two"], q: "ok" } });
+if (starUrl !== "/files/a%20b/c/d.txt?tag=one&tag=two&q=ok") {
+  throw new Error(`Unexpected star URL: ${starUrl}`);
+}
+if (toRoute("/files/a/b/c") !== "get.files.by_rest") {
+  throw new Error("Expected star catch-all match");
+}
+if (toRoute("/docs/guide/intro") !== "get.docs.by_doc_path") {
+  throw new Error("Expected angle catch-all match");
+}
+for (const bad of ["", ".", "..", "a//b", "a/../b"]) {
+  let threw = false;
+  try {
+    route("get.files.by_rest", { rest: bad });
+  } catch {
+    threw = true;
+  }
+  if (!threw) {
+    throw new Error(`Expected rejection for invalid catch-all segment ${JSON.stringify(bad)}`);
+  }
+}
+"""
+    (tmp_path / "verify.ts").write_text(consumer, encoding="utf-8")
+    tsconfig = {
+        "compilerOptions": {
+            "target": "ES2022",
+            "module": "ESNext",
+            "moduleResolution": "Bundler",
+            "strict": True,
+            "noEmit": True,
+            "allowImportingTsExtensions": True,
+            "skipLibCheck": True,
+        },
+        "include": ["routes.ts", "types.d.ts", "verify.ts"],
+    }
+    (tmp_path / "tsconfig.json").write_text(encode_json(tsconfig), encoding="utf-8")
+    tsc_res = subprocess.run(
+        [str(local_tsc), "--project", str(tmp_path / "tsconfig.json")],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tsc_res.returncode == 0, f"tsc failed:\n{tsc_res.stdout}\n{tsc_res.stderr}"
+    bun_res = subprocess.run(
+        ["bun", "run", str(tmp_path / "verify.ts")],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bun_res.returncode == 0, f"bun failed:\n{bun_res.stdout}\n{bun_res.stderr}"

@@ -4,8 +4,26 @@ import re
 from typing import TYPE_CHECKING
 
 from vertebra.build.codegen._emitter import SchemaEmitter, sanitize_ts_identifier
-from vertebra.build.codegen._ir import AnnotatedType, NamedTypeRef, ObjectType, TypeNode, UnknownType
-from vertebra.build.codegen.metadata import RouteMetadata, _is_trailing_slash_path
+from vertebra.build.codegen._ir import (
+    AnnotatedType,
+    ArrayType,
+    GenericType,
+    NamedTypeRef,
+    ObjectType,
+    StreamType,
+    TupleType,
+    TypeNode,
+    UnionType,
+    UnknownType,
+)
+from vertebra.build.codegen.metadata import (
+    RouteMetadata,
+    _is_trailing_slash_path,
+    _normalize_route_path,
+    _RouteConflictError,
+    _same_handler,
+    visible_parameters,
+)
 from vertebra.utils.serializers import encode_json
 
 if TYPE_CHECKING:
@@ -91,14 +109,27 @@ class TypeScriptGenerator(SchemaEmitter):
 
     def _render_namespace_block(self, node: "_NamespaceNode", blocks: list[str], *, indent: str) -> None:
         for name, route in node.routes.items():
-            params_obj = ObjectType(fields=dict(route.params))
-            signature = f"(params: {self._type_ref(params_obj)}) => Promise<{self._type_ref(route.return_type)}>"
+            params_ts = self._render_visible_params_type(route)
+            signature = f"(params: {params_ts}) => Promise<{self._type_ref(route.return_type)}>"
             blocks.append(f"{indent}export type {name} = {signature};")
 
         for namespace in sorted(node.children):
             blocks.append(f"{indent}export namespace {namespace} {{")
             self._render_namespace_block(node.children[namespace], blocks, indent=indent + "  ")
             blocks.append(f"{indent}}}")
+
+    def _render_visible_params_type(self, route: RouteMetadata) -> str:
+        """Render the TypeScript parameter object type from visible parameters."""
+        resolutions = visible_parameters(route)
+        if not resolutions:
+            return "{ }"
+        parts = ["{"]
+        for res in resolutions:
+            optional = "?" if not res.required else ""
+            key = res.external_name if res.external_name.isidentifier() else encode_json(res.external_name)
+            parts.append(f"{key}{optional}: {self._type_ref(res.base_type)};")
+        parts.append("}")
+        return " ".join(parts)
 
     def _render_websocket_block(self, ws_routes: list[RouteMetadata]) -> str:
         ws_sorted = sorted(ws_routes, key=lambda r: r.channel_key or r.operation_id)
@@ -112,8 +143,7 @@ class TypeScriptGenerator(SchemaEmitter):
         ]
         for r in ws_sorted:
             key = encode_json(r.channel_key or r.operation_id)
-            params_obj = ObjectType(fields=dict(r.params))
-            lines.append(f"  {key}: {self._type_ref(params_obj)};")
+            lines.append(f"  {key}: {self._render_visible_params_type(r)};")
         lines.extend(
             [
                 "}",
@@ -150,10 +180,31 @@ class TypeScriptGenerator(SchemaEmitter):
     def _type_ref(self, node: TypeNode) -> str:
         if isinstance(node, AnnotatedType):
             return self._type_ref(node.base)
-        if isinstance(node, ObjectType) and node.name:
-            return node.name
+        if isinstance(node, ObjectType):
+            if node.name:
+                return node.name
+            parts = ["{"]
+            for field_name, field_type in node.fields.items():
+                optional = "?" if field_name in node.optional_fields else ""
+                key = field_name if field_name.isidentifier() else encode_json(field_name)
+                parts.append(f"{key}{optional}: {self._type_ref(field_type)};")
+            parts.append("}")
+            return " ".join(parts)
         if isinstance(node, NamedTypeRef):
             return node.name
+        if isinstance(node, ArrayType):
+            inner = self._type_ref(node.item)
+            return f"({inner})[]" if isinstance(node.item, UnionType) else f"{inner}[]"
+        if isinstance(node, UnionType):
+            return " | ".join(self._type_ref(v) for v in node.variants)
+        if isinstance(node, GenericType):
+            rendered = ", ".join(self._type_ref(p) for p in node.params)
+            return f"{node.name}<{rendered}>"
+        if isinstance(node, TupleType):
+            rendered = ", ".join(self._type_ref(i) for i in node.items)
+            return f"[{rendered}]"
+        if isinstance(node, StreamType):
+            return f"AsyncIterable<{self._type_ref(node.item)}>"
         return node.to_typescript()
 
 
@@ -242,9 +293,12 @@ _BOOLEAN_PARAM_TYPES: frozenset[str] = frozenset({"bool", "boolean"})
 
 _ROUTES_RUNTIME_PREAMBLE: tuple[str, ...] = (
     "",
+    "export type QueryScalar = string | number | boolean;",
+    "export type QueryValue = QueryScalar | readonly QueryScalar[] | null | undefined;",
+    "",
     "export interface RouteOptions {",
     "  readonly baseUrl?: string;",
-    "  readonly query?: Readonly<Record<string, string | number | boolean | null | undefined>>;",
+    "  readonly query?: Readonly<Record<string, QueryValue>>;",
     "}",
     "",
     "type RouteArgs<K extends RouteName> = [RouteParams[K][keyof RouteParams[K]]] extends [never]",
@@ -339,7 +393,7 @@ _ROUTES_RUNTIME_PREAMBLE: tuple[str, ...] = (
     "",
     "function appendQuery(",
     "  url: string,",
-    "  query?: Readonly<Record<string, string | number | boolean | null | undefined>>,",
+    "  query?: Readonly<Record<string, QueryValue>>,",
     "): string {",
     "  if (!query) {",
     "    return url;",
@@ -347,7 +401,14 @@ _ROUTES_RUNTIME_PREAMBLE: tuple[str, ...] = (
     "  const pairs: string[] = [];",
     "  for (const [k, v] of Object.entries(query)) {",
     "    if (v === undefined || v === null) continue;",
-    "    pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);",
+    "    if (Array.isArray(v)) {",
+    "      for (const item of v) {",
+    "        if (item === undefined || item === null) continue;",
+    "        pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(item))}`);",
+    "      }",
+    "    } else {",
+    "      pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);",
+    "    }",
     "  }",
     '  return pairs.length > 0 ? `${url}?${pairs.join("&")}` : url;',
     "}",
@@ -434,13 +495,28 @@ _ROUTES_RUNTIME_PREAMBLE: tuple[str, ...] = (
     "  return Object.keys(routes) as unknown as RouteName[];",
     "}",
     "",
-    "export function toRoute(url: string): RouteName | null {",
+    "export function toRoute(url: string, method?: string): RouteName | null {",
     "  const pathname = normalizeUrlPathname(url);",
+    "  const targetMethod = method ? method.toUpperCase() : undefined;",
     "  const entries = Object.entries(",
     "    routes as Readonly<Record<string, { readonly method: string; readonly path: string }>>,",
-    "  );",
+    "  ).filter(([, entry]) => targetMethod === undefined || entry.method.toUpperCase() === targetMethod);",
+    "  const hasCatchAll = (routePath: string): boolean => {",
+    '    const matcher = new RegExp(PARAM_PATTERN.source, "g");',
+    "    let m = matcher.exec(routePath);",
+    "    while (m !== null) {",
+    "      const star = m[1];",
+    '      const curlyType = (m[3] ?? "").toLowerCase();',
+    '      const angleType = (m[4] ?? "").toLowerCase();',
+    '      if (star === "*" || curlyType === "path" || angleType === "path:") {',
+    "        return true;",
+    "      }",
+    "      m = matcher.exec(routePath);",
+    "    }",
+    "    return false;",
+    "  };",
     "  const rankPath = (routePath: string): readonly [number, number] => {",
-    '    const catchAll = /:path\\}$/.test(routePath) || routePath.includes(":path}") ? 1 : 0;',
+    "    const catchAll = hasCatchAll(routePath) ? 1 : 0;",
     "    const hasParam = new RegExp(PARAM_PATTERN.source).test(routePath) ? 1 : 0;",
     "    const staticSegments = routePath",
     '      .split("/")',
@@ -456,9 +532,12 @@ _ROUTES_RUNTIME_PREAMBLE: tuple[str, ...] = (
     "    if (aStatic !== bStatic) {",
     "      return aStatic - bStatic;",
     "    }",
-    '    const aGet = a.method === "GET" ? 0 : 1;',
-    '    const bGet = b.method === "GET" ? 0 : 1;',
-    "    return aGet - bGet;",
+    "    if (targetMethod === undefined) {",
+    '      const aGet = a.method.toUpperCase() === "GET" ? 0 : 1;',
+    '      const bGet = b.method.toUpperCase() === "GET" ? 0 : 1;',
+    "      return aGet - bGet;",
+    "    }",
+    "    return 0;",
     "  });",
     "  for (const [name, entry] of sorted) {",
     "    if (compileRouteMatcher(entry.path).test(pathname)) {",
@@ -468,8 +547,8 @@ _ROUTES_RUNTIME_PREAMBLE: tuple[str, ...] = (
     "  return null;",
     "}",
     "",
-    "export function isRoute(url: string, pattern: string): boolean {",
-    "  const matched = toRoute(url);",
+    "export function isRoute(url: string, pattern: string, method?: string): boolean {",
+    "  const matched = toRoute(url, method);",
     "  if (matched === null) {",
     "    return false;",
     "  }",
@@ -608,7 +687,7 @@ def _render_route_params_type(path: str) -> str:
 
 
 def _deduplicate_by_operation_id(routes: "Iterable[RouteMetadata]") -> list[RouteMetadata]:
-    """Deduplicate routes by ``operation_id``, preferring canonical non-trailing-slash paths."""
+    """Deduplicate identical trailing-slash aliases by ``operation_id`` and reject conflicting IDs."""
     deduped: list[RouteMetadata] = []
     index_by_op: dict[str, int] = {}
     for route in routes:
@@ -616,13 +695,27 @@ def _deduplicate_by_operation_id(routes: "Iterable[RouteMetadata]") -> list[Rout
         if existing_idx is None:
             index_by_op[route.operation_id] = len(deduped)
             deduped.append(route)
-        elif _is_trailing_slash_path(deduped[existing_idx].path) and not _is_trailing_slash_path(route.path):
+            continue
+        existing = deduped[existing_idx]
+        same_target = (
+            existing.protocol == route.protocol
+            and existing.method.upper() == route.method.upper()
+            and _normalize_route_path(existing.path) == _normalize_route_path(route.path)
+            and _same_handler(existing.handler_fn, route.handler_fn)
+        )
+        if not same_target:
+            msg = (
+                f"Conflicting route operation_id {route.operation_id!r} "
+                f"between {existing.method} {existing.path!r} and {route.method} {route.path!r}"
+            )
+            raise _RouteConflictError(msg)
+        if _is_trailing_slash_path(existing.path) and not _is_trailing_slash_path(route.path):
             deduped[existing_idx] = route
     return deduped
 
 
 def _deduplicate_websocket_routes(routes: "Iterable[RouteMetadata]") -> list[RouteMetadata]:
-    """Deduplicate WebSocket routes by ``channel_key`` or ``operation_id``, preferring canonical paths."""
+    """Deduplicate identical trailing-slash WebSocket aliases and reject conflicting channel keys."""
     deduped: list[RouteMetadata] = []
     index_by_key: dict[str, int] = {}
     for route in routes:
@@ -633,6 +726,14 @@ def _deduplicate_websocket_routes(routes: "Iterable[RouteMetadata]") -> list[Rou
         if existing_idx is None:
             index_by_key[ws_key] = len(deduped)
             deduped.append(route)
-        elif _is_trailing_slash_path(deduped[existing_idx].path) and not _is_trailing_slash_path(route.path):
+            continue
+        existing = deduped[existing_idx]
+        same_target = _normalize_route_path(existing.path) == _normalize_route_path(route.path) and _same_handler(
+            existing.handler_fn, route.handler_fn
+        )
+        if not same_target:
+            msg = f"Conflicting WebSocket channel key {ws_key!r} between {existing.path!r} and {route.path!r}"
+            raise _RouteConflictError(msg)
+        if _is_trailing_slash_path(existing.path) and not _is_trailing_slash_path(route.path):
             deduped[existing_idx] = route
     return deduped

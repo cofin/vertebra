@@ -6,7 +6,7 @@ title: "Disambiguate recursive component names"
 description: "Disambiguate recursive component names."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t05"]
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 24f72351
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/build/codegen/_emitter.py::SchemaEmitter"
@@ -57,5 +57,5 @@ uv run --no-sync ruff check src/py/vertebra/build/codegen/_emitter.py src/py/ver
 
 ## Acceptance Criteria
 
-- [ ] Resolve two distinct recursive models with equal short names in both registration orders.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Resolve two distinct recursive models with equal short names in both registration orders.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

@@ -6,7 +6,7 @@ title: "Remove session metadata before pool return"
 description: "Remove session metadata before pool return and verify the public behavior offline."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: ["t18"]
@@ -25,7 +25,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 5fdab9df
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/extensions/apex/session.py::OracleSessionManager"
@@ -67,5 +67,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/apex/session.py src/py/te
 
 ## Acceptance Criteria
 
-- [ ] No metadata survives success, a body exception or cancellation.
-- [ ] The remaining matrix cases pass without skips or external services. Both commands exit successfully.
+- [x] No metadata survives success, a body exception or cancellation.
+- [x] The remaining matrix cases pass without skips or external services. Both commands exit successfully.

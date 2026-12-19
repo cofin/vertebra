@@ -4,7 +4,13 @@ import re
 from collections.abc import Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
-from vertebra.agent.core.schema import SchemaDigestCache, Tool, ToolSpec, extract_ui_resource_uris
+from vertebra.agent.core.schema import (
+    SchemaDigestCache,
+    Tool,
+    ToolSpec,
+    extract_a2ui_resource_uris,
+    extract_ui_resource_uris,
+)
 from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.models import (
     A2UI_DEFAULT_CATALOG_ID,
@@ -90,6 +96,24 @@ def apps_binding_for(
     )
 
 
+def _is_reserved_a2ui_tool(name: str) -> bool:
+    if not name.startswith("a2ui_"):
+        return False
+    a2ui_mod = ensure_module("vertebra.agent.ui.a2ui")
+    return bool(a2ui_mod.is_reserved_a2ui_tool(name))
+
+
+def _has_a2ui_tool_meta(meta: Mapping[str, Any] | None) -> bool:
+    if not isinstance(meta, Mapping):
+        return False
+    if isinstance(meta.get(A2UI_MCP_EXTENSION), Mapping):
+        return True
+    try:
+        return bool(extract_a2ui_resource_uris(meta))
+    except ValueError:
+        return True
+
+
 def has_a2ui_surface_for(registry: "ToolRegistry") -> bool:
     """Return True when any effective A2UI resource, template, tool binding, or reserved tool exists."""
     catalog = resolve_effective_view(registry)
@@ -98,8 +122,7 @@ def has_a2ui_surface_for(registry: "ToolRegistry") -> bool:
     if any(uri_t.startswith(A2UI_URI_PREFIX) for uri_t in catalog.resource_templates):
         return True
     return any(
-        name.startswith("a2ui_") or isinstance((spec.meta or {}).get(A2UI_MCP_EXTENSION), Mapping)
-        for name, (spec, _) in catalog.tools.items()
+        _is_reserved_a2ui_tool(name) or _has_a2ui_tool_meta(spec.meta) for name, (spec, _) in catalog.tools.items()
     )
 
 
@@ -144,7 +167,7 @@ def mcp_tool_visible_for(
     ``a2ui_*`` tools are app-only and require an accepted ``org.a2ui/ui`` capability.
     Peer capabilities alone do not authorize tools.
     """
-    if spec.name.startswith("a2ui_"):
+    if _is_reserved_a2ui_tool(spec.name):
         if audience == "model":
             return False
         return a2ui_enabled
@@ -250,32 +273,30 @@ def validate_ui_links_for(registry: "ToolRegistry", *, allowed_mime_types: Seque
                 )
 
         a2ui_meta = (spec.meta or {}).get(A2UI_MCP_EXTENSION)
-        if isinstance(a2ui_meta, Mapping):
-            if "visibility" in a2ui_meta and _read_ui_visibility(a2ui_meta["visibility"]) is None:
-                msg = f"Tool {spec.name!r} specifies invalid A2UI visibility; expected model and/or app"
-                raise ImproperConfigurationError(msg)
-            raw_a2ui_uri = a2ui_meta.get("resourceUri")
-            if raw_a2ui_uri is not None:
-                if (
-                    not isinstance(raw_a2ui_uri, str)
-                    or not raw_a2ui_uri.startswith(A2UI_URI_PREFIX)
-                    or raw_a2ui_uri == A2UI_URI_PREFIX
-                ):
-                    raise ImproperConfigurationError(
-                        f"Tool {spec.name!r} specifies invalid A2UI resourceUri {raw_a2ui_uri!r}; expected 'a2ui://...'"
-                    )
-                a2ui_target: ResourceEntry | ResourceTemplateEntry | None = registry.get_resource(raw_a2ui_uri)
-                if a2ui_target is None:
-                    matched_a2ui = registry.match_resource_template(raw_a2ui_uri)
-                    a2ui_target = matched_a2ui[0] if matched_a2ui is not None else None
-                if a2ui_target is None:
-                    raise ImproperConfigurationError(
-                        f"Tool {spec.name!r} references missing A2UI resource {raw_a2ui_uri!r}"
-                    )
-                if _normalize_mime_type(a2ui_target.mimeType) != A2UI_MIME_TYPE:
-                    raise ImproperConfigurationError(
-                        f"A2UI resource {raw_a2ui_uri!r} referenced by tool {spec.name!r} has disallowed mimeType {a2ui_target.mimeType!r}; expected {A2UI_MIME_TYPE!r}"
-                    )
+        if (
+            isinstance(a2ui_meta, Mapping)
+            and "visibility" in a2ui_meta
+            and _read_ui_visibility(a2ui_meta["visibility"]) is None
+        ):
+            msg = f"Tool {spec.name!r} specifies invalid A2UI visibility; expected model and/or app"
+            raise ImproperConfigurationError(msg)
+        try:
+            a2ui_uris = extract_a2ui_resource_uris(spec.meta)
+        except ValueError as exc:
+            raise ImproperConfigurationError(f"Tool {spec.name!r} specifies invalid A2UI resourceUri: {exc}") from exc
+        for raw_a2ui_uri in a2ui_uris:
+            a2ui_target: ResourceEntry | ResourceTemplateEntry | None = registry.get_resource(raw_a2ui_uri)
+            if a2ui_target is None:
+                matched_a2ui = registry.match_resource_template(raw_a2ui_uri)
+                a2ui_target = matched_a2ui[0] if matched_a2ui is not None else None
+            if a2ui_target is None:
+                raise ImproperConfigurationError(
+                    f"Tool {spec.name!r} references missing A2UI resource {raw_a2ui_uri!r}"
+                )
+            if _normalize_mime_type(a2ui_target.mimeType) != A2UI_MIME_TYPE:
+                raise ImproperConfigurationError(
+                    f"A2UI resource {raw_a2ui_uri!r} referenced by tool {spec.name!r} has disallowed mimeType {a2ui_target.mimeType!r}; expected {A2UI_MIME_TYPE!r}"
+                )
 
 
 def resolve_effective_catalog(

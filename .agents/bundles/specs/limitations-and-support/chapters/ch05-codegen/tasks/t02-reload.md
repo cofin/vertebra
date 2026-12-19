@@ -6,7 +6,7 @@ title: "Apply the same options on reload"
 description: "Apply the same options on reload."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: ["t01"]
@@ -19,7 +19,7 @@ plan_commit: "c6dca30"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 24f72351
 sources:
   - id: seam
     resource: "repo:src/py/vertebra/build/_orchestrator.py::BuildOrchestrator"
@@ -59,5 +59,5 @@ uv run --no-sync ruff check src/py/vertebra/build/_orchestrator.py src/py/verteb
 
 ## Acceptance Criteria
 
-- [ ] Compare initial and child output after changing only filters, service, title and output.
-- [ ] All listed cases pass through the public interface. Report skipped dependencies separately.
+- [x] Compare initial and child output after changing only filters, service, title and output.
+- [x] All listed cases pass through the public interface. Report skipped dependencies separately.

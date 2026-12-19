@@ -14,7 +14,14 @@ from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
-from vertebra.agent.providers._http import ProviderTransport, stream_batches
+from vertebra.agent.providers._http import (
+    DEFAULT_MAX_BUFFERED_BYTES,
+    DEFAULT_MAX_FRAME_BYTES,
+    DEFAULT_MAX_HOPS,
+    ProviderTransport,
+    require_tool_call_id,
+    stream_batches,
+)
 from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.providers.chat import resolve_generation_options
 from vertebra.agent.providers.types import (
@@ -63,6 +70,10 @@ class OpenAIProvider(BatchStreamMixin):
         top_p: float | None = None,
         client: AsyncHttpClient | None = None,
         replay_scope: str | None = None,
+        max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+        max_buffered_bytes: int = DEFAULT_MAX_BUFFERED_BYTES,
+        timeout_s: float | None = None,
+        max_hops: int = DEFAULT_MAX_HOPS,
     ) -> None:
         self._generation_defaults = GenerationOptions(
             temperature=temperature,
@@ -81,7 +92,13 @@ class OpenAIProvider(BatchStreamMixin):
         self.url = f"{base_url}/responses"
         scope = replay_scope if replay_scope is not None else (secrets.token_hex(8) if client is not None else "")
         self.replay_key = f"{self.provider_name}:{self.url}:{scope}"
-        self._transport = ProviderTransport(client)
+        self._transport = ProviderTransport(
+            client,
+            max_frame_bytes=max_frame_bytes,
+            max_buffered_bytes=max_buffered_bytes,
+            timeout_s=timeout_s,
+            max_hops=max_hops,
+        )
         self._client_supplies_auth = client is not None
         self._history_memo = WireHistoryMemo()
 
@@ -107,12 +124,22 @@ class OpenAIProvider(BatchStreamMixin):
         context: AgentContext | None = None,
         generation_options: GenerationOptions | None = None,
         service_tier: ServiceTier | None = None,
+        previous_response_id: str | None = None,
     ) -> AsyncGenerator[Sequence[ModelDelta]]:
         """Stream every ready delta per wake and completed tool calls from one Responses request."""
         options = self._generation_options(context, generation_options)
         effective_tier = service_tier if service_tier is not None else options.service_tier
         if effective_tier is not None and effective_tier not in _RESPONSES_SERVICE_TIERS:
             raise ValueError(f"Unsupported Responses service tier: {effective_tier!r}")
+        if previous_response_id is not None:
+            raw_prev_id: Any = previous_response_id
+        elif context is not None and "previous_response_id" in context.metadata:
+            raw_prev_id = context.metadata["previous_response_id"]
+        else:
+            raw_prev_id = None
+        if raw_prev_id is not None and (not isinstance(raw_prev_id, str) or not raw_prev_id.strip()):
+            raise ValueError("previous_response_id must be a non-empty string")
+        instructions = self._collect_instructions(system_instruction, messages)
         payload: dict[str, Any] = {
             "model": self.model,
             "input": self._history(messages),
@@ -120,8 +147,10 @@ class OpenAIProvider(BatchStreamMixin):
             "store": False,
             "stream": True,
         }
-        if system_instruction:
-            payload["instructions"] = system_instruction
+        if instructions:
+            payload["instructions"] = instructions
+        if raw_prev_id is not None:
+            payload["previous_response_id"] = raw_prev_id
         if self.reasoning is not None:
             payload["reasoning"] = self.reasoning
         if options.max_tokens is not None:
@@ -163,7 +192,14 @@ class OpenAIProvider(BatchStreamMixin):
         stream = self._transport.open(
             self.url, headers=await self._auth_headers(), payload=payload, dialect="responses"
         )
-        async with aclosing(stream_batches(stream, "Responses did not complete successfully", ModelDelta)) as batches:
+        async with aclosing(
+            stream_batches(
+                stream,
+                "Responses did not complete successfully",
+                ModelDelta,
+                max_hops=self._transport.max_hops,
+            )
+        ) as batches:
             async for batch in batches:
                 yield batch
 
@@ -185,10 +221,34 @@ class OpenAIProvider(BatchStreamMixin):
             raise ValueError("OpenAI requires an API key")
         return {"Authorization": f"Bearer {self.api_key}"}
 
+    @staticmethod
+    def _collect_instructions(system_instruction: str, messages: Sequence[AgentMessage]) -> str:
+        parts: list[str] = []
+        if system_instruction:
+            parts.append(system_instruction)
+        for message in messages:
+            if message.role != "system":
+                continue
+            if isinstance(message.content, str):
+                if message.content:
+                    parts.append(message.content)
+            else:
+                text_chunks: list[str] = []
+                for part in message.content:
+                    if not isinstance(part, TextPart):
+                        raise ValueError("Responses system messages support only text content")
+                    if part.text:
+                        text_chunks.append(part.text)
+                if text_chunks:
+                    parts.append("".join(text_chunks))
+        return "\n\n".join(parts)
+
     def _history(self, messages: Sequence[AgentMessage]) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         fragment, variant, build = self._history_memo.fragment, self.model, self._input_items
         for message in messages:
+            if message.role == "system":
+                continue
             items.extend(fragment(message, variant, build))
         return items
 
@@ -207,13 +267,12 @@ class OpenAIProvider(BatchStreamMixin):
             output: list[dict[str, Any]] = replay.state["output"]
             return output
         if message.role == "tool":
-            if message.tool_call_id is None:
-                raise ValueError("Responses tool output requires a call ID")
+            call_id = require_tool_call_id(message.tool_call_id)
             result = message.tool_result
             text = message.text_content
             if result is not None:
                 text = encode_json({"error": result.error}) if result.is_error else encode_json(result.output)
-            return [{"type": "function_call_output", "call_id": message.tool_call_id, "output": text}]
+            return [{"type": "function_call_output", "call_id": call_id, "output": text}]
         if isinstance(message.content, str):
             items: list[dict[str, Any]] = (
                 [{"role": message.role, "content": message.content}] if message.content else []
@@ -256,6 +315,10 @@ class AzureOpenAIProvider(OpenAIProvider):
         top_p: float | None = None,
         client: AsyncHttpClient | None = None,
         replay_scope: str | None = None,
+        max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+        max_buffered_bytes: int = DEFAULT_MAX_BUFFERED_BYTES,
+        timeout_s: float | None = None,
+        max_hops: int = DEFAULT_MAX_HOPS,
     ) -> None:
         configured_endpoint = os.getenv("AZURE_OPENAI_ENDPOINT")
         endpoint = endpoint or configured_endpoint
@@ -286,6 +349,10 @@ class AzureOpenAIProvider(OpenAIProvider):
             top_p=top_p,
             client=client,
             replay_scope=replay_scope,
+            max_frame_bytes=max_frame_bytes,
+            max_buffered_bytes=max_buffered_bytes,
+            timeout_s=timeout_s,
+            max_hops=max_hops,
         )
         self.token_provider = token_provider
 
