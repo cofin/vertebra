@@ -67,10 +67,6 @@ _SUFFIX_FORMAT_MAP: Final[dict[str, Literal["parquet", "csv", "ndjson", "arrow"]
 }
 
 
-def _identity(value: Any) -> Any:
-    return value
-
-
 def driver_profile() -> DriverParameterProfile:
     """Create the Apache DataFusion `DriverParameterProfile` using `$1` over PostgreSQL AST parsing."""
     return DriverParameterProfile(
@@ -287,6 +283,10 @@ def map_datafusion_exception(exc: BaseException) -> Exception | None:
     if "cancelled" in lower:
         return _attach_cause(OperationCancelledError(msg), exc)
     return None
+
+
+def _identity(value: Any) -> Any:
+    return value
 
 
 def _attach_cause(mapped: SQLSpecError, original: BaseException) -> SQLSpecError:

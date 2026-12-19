@@ -13,6 +13,7 @@ import {
   type ACPTransportMode,
   type ACPWebSocketLike,
 } from "../src/acp";
+import { ACPHttpTransport } from "../src/acp/http_transport";
 import {
   appendQueryParameter,
   buildClientCapabilities,
@@ -321,13 +322,14 @@ describe("ACPClient", () => {
     const ws = new FakeWebSocket("wss://agent.example.com/acp");
     const globalOrder: string[] = [];
     const promptOrder: string[] = [];
+    const firstUpdateGate = createDeferred<void>();
 
     const client = new ACPClient("wss://agent.example.com/acp", {
       onUpdate: async (update, sessionId) => {
         if (update.sessionUpdate === "agent_message_chunk" && update.content && !Array.isArray(update.content)) {
           const text = update.content.text ?? "";
           if (text === "first ") {
-            await new Promise((resolve) => setTimeout(resolve, 15));
+            await firstUpdateGate.promise;
           }
           globalOrder.push(`${sessionId}:${text}`);
         }
@@ -409,6 +411,7 @@ describe("ACPClient", () => {
       },
     });
 
+    firstUpdateGate.resolve();
     const result = await promptPromise;
     expect(result.stopReason).toBe("end_turn");
     expect(result.usage?.totalTokens).toBe(20);
@@ -1920,5 +1923,211 @@ describe("ACPClient", () => {
     expect(wsClient.isConnected).toBe(true);
     expect(onReconnect).toHaveBeenCalledTimes(1);
     wsClient.close();
+  });
+
+  it("preserves receiver `this` for stateful class ACPFilesystemHandler and ACPTerminalHandler", async () => {
+    class StatefulFilesystemHandler implements ACPFilesystemHandler {
+      private readonly prefix = "fs:";
+      private readonly files = new Map<string, string>([["/tmp/a.txt", "hello"]]);
+
+      async readTextFile(params: { sessionId: string; path: string }) {
+        return { content: `${this.prefix}${this.files.get(params.path) ?? ""}` };
+      }
+
+      async writeTextFile(params: { sessionId: string; path: string; content: string }) {
+        this.files.set(params.path, params.content);
+      }
+    }
+
+    class StatefulTerminalHandler implements ACPTerminalHandler {
+      private readonly tag = "term";
+      private counter = 0;
+
+      async create(params: { sessionId: string; command: string }) {
+        this.counter += 1;
+        return { terminalId: `${this.tag}-${this.counter}:${params.command}` };
+      }
+
+      async output(params: { sessionId: string; terminalId: string }) {
+        return { output: `${this.tag}:${params.terminalId}`, truncated: false };
+      }
+
+      async waitForExit(_params: { sessionId: string; terminalId: string }) {
+        return { exitCode: this.counter > 0 ? 0 : 1, signal: null };
+      }
+
+      async kill(_params: { sessionId: string; terminalId: string }) {
+        this.counter += 10;
+      }
+
+      async release(_params: { sessionId: string; terminalId: string }) {
+        this.counter = 0;
+      }
+    }
+
+    const ws = new FakeWebSocket("wss://agent.example.com/acp");
+    const fsHandler = new StatefulFilesystemHandler();
+    const termHandler = new StatefulTerminalHandler();
+    const client = new ACPClient("wss://agent.example.com/acp", {
+      filesystemHandler: fsHandler,
+      terminalHandler: termHandler,
+      webSocketFactory: () => {
+        queueMicrotask(() => ws.simulateOpen());
+        return ws;
+      },
+    });
+    await client.connect();
+
+    ws.simulateMessage({ jsonrpc: "2.0", id: "r1", method: "fs/read_text_file", params: { path: "/tmp/a.txt" } });
+    await flushMicrotasks();
+    expect(ws.lastSent()).toEqual({ jsonrpc: "2.0", id: "r1", result: { content: "fs:hello" } });
+
+    ws.simulateMessage({
+      jsonrpc: "2.0",
+      id: "r2",
+      method: "fs/write_text_file",
+      params: { path: "/tmp/b.txt", content: "world" },
+    });
+    await flushMicrotasks();
+    expect(ws.lastSent()).toEqual({ jsonrpc: "2.0", id: "r2", result: {} });
+
+    ws.simulateMessage({ jsonrpc: "2.0", id: "r3", method: "fs/read_text_file", params: { path: "/tmp/b.txt" } });
+    await flushMicrotasks();
+    expect(ws.lastSent()).toEqual({ jsonrpc: "2.0", id: "r3", result: { content: "fs:world" } });
+
+    ws.simulateMessage({ jsonrpc: "2.0", id: "t1", method: "terminal/create", params: { command: "echo" } });
+    await flushMicrotasks();
+    expect(ws.lastSent()).toEqual({ jsonrpc: "2.0", id: "t1", result: { terminalId: "term-1:echo" } });
+
+    ws.simulateMessage({ jsonrpc: "2.0", id: "t2", method: "terminal/output", params: { terminalId: "term-1:echo" } });
+    await flushMicrotasks();
+    expect(ws.lastSent()).toEqual({
+      jsonrpc: "2.0",
+      id: "t2",
+      result: { output: "term:term-1:echo", truncated: false },
+    });
+
+    ws.simulateMessage({
+      jsonrpc: "2.0",
+      id: "t3",
+      method: "terminal/wait_for_exit",
+      params: { terminalId: "term-1:echo" },
+    });
+    await flushMicrotasks();
+    expect(ws.lastSent()).toEqual({ jsonrpc: "2.0", id: "t3", result: { exitCode: 0, signal: null } });
+
+    ws.simulateMessage({ jsonrpc: "2.0", id: "t4", method: "terminal/kill", params: { terminalId: "term-1:echo" } });
+    await flushMicrotasks();
+    expect(ws.lastSent()).toEqual({ jsonrpc: "2.0", id: "t4", result: {} });
+
+    ws.simulateMessage({ jsonrpc: "2.0", id: "t5", method: "terminal/release", params: { terminalId: "term-1:echo" } });
+    await flushMicrotasks();
+    expect(ws.lastSent()).toEqual({ jsonrpc: "2.0", id: "t5", result: {} });
+
+    client.close();
+  });
+
+  it("rejects in-flight WebSocket connect() immediately when close() is called and clears connect timer", async () => {
+    vi.useFakeTimers();
+    const ws = new FakeWebSocket("wss://agent.example.com/acp");
+    const client = new ACPClient("wss://agent.example.com/acp", {
+      connectTimeoutMs: 30_000,
+      webSocketFactory: () => ws,
+    });
+
+    const connectPromise = client.connect();
+    expect(vi.getTimerCount()).toBe(1);
+
+    client.close(1000, "Cancelled");
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(connectPromise).rejects.toMatchObject({
+      code: ACP_REQUEST_CANCELLED,
+      message: "ACP client closed",
+    });
+    expect(client.isClosed).toBe(true);
+  });
+
+  it("times out HTTP notifications, replies, and DELETE cleanup via requestTimeoutMs", async () => {
+    vi.useFakeTimers();
+    const signals: AbortSignal[] = [];
+    const client = new ACPClient("https://agent.example.com/acp", {
+      transport: "http",
+      requestTimeoutMs: 250,
+      fetch: (_input, init) => {
+        const body = typeof init?.body === "string" ? init.body : "";
+        if (init?.method === "POST" && body.includes('"initialize"')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }), {
+              status: 200,
+              headers: { "content-type": "application/json", "acp-session-id": "sess-timeout" },
+            }),
+          );
+        }
+        if (init?.method === "GET") {
+          return new Promise<Response>(() => undefined);
+        }
+        if (init?.signal) {
+          signals.push(init.signal);
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("Timed out", "AbortError")), {
+            once: true,
+          });
+        });
+      },
+    });
+
+    await client.initialize();
+
+    const cancelPromise = client.cancel("s-1");
+    const cancelRejection = expect(cancelPromise).rejects.toThrow("Timed out");
+    expect(signals).toHaveLength(1);
+    expect(signals[0]?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(250);
+    await cancelRejection;
+    expect(signals[0]?.aborted).toBe(true);
+
+    client.close();
+    expect(signals).toHaveLength(2);
+    expect(signals[1]?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(signals[1]?.aborted).toBe(true);
+  });
+
+  it("does not assign httpSseAbortController when openHttpSseConnection receives a pre-aborted signal", async () => {
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json", "acp-session-id": "sess-preaborted" },
+        }),
+    );
+    const transport = new ACPHttpTransport({
+      url: "https://agent.example.com/acp",
+      fetchImpl: fetchMock,
+      requestTimeoutMs: 5000,
+      isClosedOrManuallyClosed: () => false,
+      nextRequestId: () => 1,
+      setPending: () => undefined,
+      takePending: () => undefined,
+      processDecodedPayload: () => undefined,
+      waitForNotificationQueue: async () => undefined,
+      reportProtocolError: () => undefined,
+      onSseOpened: () => undefined,
+      onSseExit: () => undefined,
+    });
+
+    await transport.sendHttpNotification("notifications/init", {});
+    expect(transport.sessionId).toBe("sess-preaborted");
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(transport.openHttpSseConnection(preAborted.signal)).rejects.toMatchObject({
+      code: ACP_REQUEST_CANCELLED,
+    });
+    expect(
+      (transport as unknown as { httpSseAbortController: AbortController | null }).httpSseAbortController,
+    ).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

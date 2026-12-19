@@ -28,77 +28,6 @@ __all__ = (
 _VALID_TUNE_METRICS: tuple[str, ...] = ("f1", "precision", "recall")
 
 
-def _require_bool(value: Any, name: str) -> bool:
-    if type(value) is not bool:
-        msg = f"{name} must be a bool"
-        raise ValueError(msg)
-    return value
-
-
-def _require_non_empty_str(value: Any, name: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        msg = f"{name} must be a non-empty string"
-        raise ValueError(msg)
-    return value
-
-
-def _require_unit_float(value: Any, name: str) -> float:
-    numeric = require_non_negative_finite(value, name)
-    if numeric > 1.0:
-        msg = f"{name} must be within [0.0, 1.0]"
-        raise ValueError(msg)
-    return numeric
-
-
-def _require_non_empty_sequence(value: Any, name: str) -> None:
-    if isinstance(value, (str, bytes)) or not value:
-        msg = f"{name} must be a non-empty sequence"
-        raise ValueError(msg)
-
-
-def _validate_metric(metric: Any) -> None:
-    if not isinstance(metric, str) or metric not in _VALID_TUNE_METRICS:
-        msg = f"metric must be one of {_VALID_TUNE_METRICS}, got {metric!r}"
-        raise ValueError(msg)
-
-
-def _validate_trials_and_k(trials: Sequence[bool], k: int) -> tuple[int, int, int]:
-    k_int = require_positive_int(k, "k")
-    if isinstance(trials, (str, bytes)) or not trials:
-        msg = "trials must be a non-empty sequence of bools"
-        raise ValueError(msg)
-    passed = 0
-    for item in trials:
-        if _require_bool(item, "trial entry"):
-            passed += 1
-    total = len(trials)
-    if k_int > total:
-        msg = f"k ({k_int}) cannot exceed total trials ({total})"
-        raise ValueError(msg)
-    return total, passed, k_int
-
-
-def _find_subset_mismatch(
-    actual: Mapping[str, Any],
-    expected: Mapping[str, Any],
-    prefix: str = "",
-) -> str | None:
-    for key, expected_value in expected.items():
-        path = f"{prefix}.{key}" if prefix else str(key)
-        if key not in actual:
-            return f"missing subset key {path!r}"
-        actual_value = actual[key]
-        if isinstance(expected_value, Mapping):
-            if not isinstance(actual_value, Mapping):
-                return f"expected mapping for subset key {path!r}"
-            nested = _find_subset_mismatch(actual_value, expected_value, path)
-            if nested is not None:
-                return nested
-        elif actual_value != expected_value:
-            return f"subset key {path!r} expected {expected_value!r}, got {actual_value!r}"
-    return None
-
-
 class PassAtKResult(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Result summary for multi-trial ``pass@k`` or ``pass^k`` reliability evaluation."""
 
@@ -313,6 +242,119 @@ class ThresholdTuneResult(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Count of negative samples with probability ``< threshold``."""
 
 
+def tune_classifier_threshold(
+    samples: Sequence[ThresholdSample | tuple[float, bool]],
+    *,
+    metric: Literal["f1", "precision", "recall"] = "f1",
+    min_precision: float | None = None,
+    min_recall: float | None = None,
+    candidate_thresholds: Sequence[float] | None = None,
+) -> ThresholdTuneResult:
+    """Find the threshold optimizing ``metric`` subject to optional precision and recall floors."""
+    _validate_metric(metric)
+    _require_non_empty_sequence(samples, "samples")
+    min_prec_val = _require_unit_float(min_precision, "min_precision") if min_precision is not None else None
+    min_rec_val = _require_unit_float(min_recall, "min_recall") if min_recall is not None else None
+    normalized = [_normalize_sample(entry) for entry in samples]
+
+    if candidate_thresholds is not None:
+        _require_non_empty_sequence(candidate_thresholds, "candidate_thresholds")
+        thresholds = sorted(
+            {_require_unit_float(value, "candidate_thresholds entry") for value in candidate_thresholds}
+        )
+    else:
+        thresholds = sorted({0.0, 1.0, *(float(sample.probability) for sample in normalized)})
+
+    best: ThresholdTuneResult | None = None
+    best_rank: tuple[float, float, float] | None = None
+    for threshold in thresholds:
+        candidate = _score_threshold(normalized, threshold, metric)
+        if min_prec_val is not None and candidate.precision < min_prec_val:
+            continue
+        if min_rec_val is not None and candidate.recall < min_rec_val:
+            continue
+        rank = (candidate.score, candidate.f1, candidate.threshold)
+        if best_rank is None or rank > best_rank:
+            best = candidate
+            best_rank = rank
+
+    if best is None:
+        msg = "no candidate threshold satisfies min_precision and min_recall constraints"
+        raise ValueError(msg)
+    return best
+
+
+def _require_bool(value: Any, name: str) -> bool:
+    if type(value) is not bool:
+        msg = f"{name} must be a bool"
+        raise ValueError(msg)
+    return value
+
+
+def _require_non_empty_str(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        msg = f"{name} must be a non-empty string"
+        raise ValueError(msg)
+    return value
+
+
+def _require_unit_float(value: Any, name: str) -> float:
+    numeric = require_non_negative_finite(value, name)
+    if numeric > 1.0:
+        msg = f"{name} must be within [0.0, 1.0]"
+        raise ValueError(msg)
+    return numeric
+
+
+def _require_non_empty_sequence(value: Any, name: str) -> None:
+    if isinstance(value, (str, bytes)) or not value:
+        msg = f"{name} must be a non-empty sequence"
+        raise ValueError(msg)
+
+
+def _validate_metric(metric: Any) -> None:
+    if not isinstance(metric, str) or metric not in _VALID_TUNE_METRICS:
+        msg = f"metric must be one of {_VALID_TUNE_METRICS}, got {metric!r}"
+        raise ValueError(msg)
+
+
+def _validate_trials_and_k(trials: Sequence[bool], k: int) -> tuple[int, int, int]:
+    k_int = require_positive_int(k, "k")
+    if isinstance(trials, (str, bytes)) or not trials:
+        msg = "trials must be a non-empty sequence of bools"
+        raise ValueError(msg)
+    passed = 0
+    for item in trials:
+        if _require_bool(item, "trial entry"):
+            passed += 1
+    total = len(trials)
+    if k_int > total:
+        msg = f"k ({k_int}) cannot exceed total trials ({total})"
+        raise ValueError(msg)
+    return total, passed, k_int
+
+
+def _find_subset_mismatch(
+    actual: Mapping[str, Any],
+    expected: Mapping[str, Any],
+    prefix: str = "",
+) -> str | None:
+    for key, expected_value in expected.items():
+        path = f"{prefix}.{key}" if prefix else str(key)
+        if key not in actual:
+            return f"missing subset key {path!r}"
+        actual_value = actual[key]
+        if isinstance(expected_value, Mapping):
+            if not isinstance(actual_value, Mapping):
+                return f"expected mapping for subset key {path!r}"
+            nested = _find_subset_mismatch(actual_value, expected_value, path)
+            if nested is not None:
+                return nested
+        elif actual_value != expected_value:
+            return f"subset key {path!r} expected {expected_value!r}, got {actual_value!r}"
+    return None
+
+
 def _normalize_sample(entry: ThresholdSample | tuple[float, bool]) -> ThresholdSample:
     if isinstance(entry, ThresholdSample):
         return entry
@@ -359,45 +401,3 @@ def _score_threshold(
         false_negatives=fn,
         true_negatives=tn,
     )
-
-
-def tune_classifier_threshold(
-    samples: Sequence[ThresholdSample | tuple[float, bool]],
-    *,
-    metric: Literal["f1", "precision", "recall"] = "f1",
-    min_precision: float | None = None,
-    min_recall: float | None = None,
-    candidate_thresholds: Sequence[float] | None = None,
-) -> ThresholdTuneResult:
-    """Find the threshold optimizing ``metric`` subject to optional precision and recall floors."""
-    _validate_metric(metric)
-    _require_non_empty_sequence(samples, "samples")
-    min_prec_val = _require_unit_float(min_precision, "min_precision") if min_precision is not None else None
-    min_rec_val = _require_unit_float(min_recall, "min_recall") if min_recall is not None else None
-    normalized = [_normalize_sample(entry) for entry in samples]
-
-    if candidate_thresholds is not None:
-        _require_non_empty_sequence(candidate_thresholds, "candidate_thresholds")
-        thresholds = sorted(
-            {_require_unit_float(value, "candidate_thresholds entry") for value in candidate_thresholds}
-        )
-    else:
-        thresholds = sorted({0.0, 1.0, *(float(sample.probability) for sample in normalized)})
-
-    best: ThresholdTuneResult | None = None
-    best_rank: tuple[float, float, float] | None = None
-    for threshold in thresholds:
-        candidate = _score_threshold(normalized, threshold, metric)
-        if min_prec_val is not None and candidate.precision < min_prec_val:
-            continue
-        if min_rec_val is not None and candidate.recall < min_rec_val:
-            continue
-        rank = (candidate.score, candidate.f1, candidate.threshold)
-        if best_rank is None or rank > best_rank:
-            best = candidate
-            best_rank = rank
-
-    if best is None:
-        msg = "no candidate threshold satisfies min_precision and min_recall constraints"
-        raise ValueError(msg)
-    return best

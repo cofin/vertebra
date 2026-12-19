@@ -13,7 +13,7 @@ import msgspec
 import pytest
 
 from vertebra.agent.agents import Agent
-from vertebra.agent.confirmation import CacheConfirmationStore, ConfirmationGate
+from vertebra.agent.confirmation import AsyncConfirmationGate, CacheConfirmationStore
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.planning import (
@@ -183,7 +183,7 @@ async def test_reserved_side_effect_pauses_without_replay_and_can_be_reconciled(
     plan = WorkflowPlan(name="send", steps=(WorkflowPlanStep(id="send", action="submit", arguments={"order_id": "A"}),))
     path = tmp_path / "checkpoints.sqlite"
     store = SQLiteWorkflowCheckpointStore(path)
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     engine = WorkflowEngine()
     pending = await engine.run_plan(
         plan, actions=actions, store=store, context=owner, confirmation_gate=gate, run_id="send"
@@ -192,7 +192,7 @@ async def test_reserved_side_effect_pauses_without_replay_and_can_be_reconciled(
     assert not keys
     ticket = pending.reservations["send"].confirmation_token
     assert ticket is not None
-    assert gate.approve(ticket, owner_id="orders:alice")
+    assert await gate.approve(ticket, owner_id="orders:alice")
 
     peer_store = SQLiteWorkflowCheckpointStore(path)
     uncertain = await WorkflowEngine().resume_plan(
@@ -332,13 +332,13 @@ async def test_cancelled_approved_action_remains_uncertain(owner: AgentContext) 
     }
     plan = WorkflowPlan(name="send", steps=(WorkflowPlanStep(id="submit", action="submit"),))
     store = MemoryWorkflowCheckpointStore()
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     engine = WorkflowEngine()
     pending = await engine.run_plan(
         plan, actions=actions, store=store, context=owner, confirmation_gate=gate, run_id="cancel"
     )
     token = pending.reservations["submit"].confirmation_token
-    assert token is not None and gate.approve(token, owner_id="orders:alice")
+    assert token is not None and await gate.approve(token, owner_id="orders:alice")
 
     async def dispatch() -> None:
         with pytest.raises(anyio.get_cancelled_exc_class()):
@@ -457,13 +457,13 @@ async def test_other_gate_preserves_live_approval_in_shared_store(owner: AgentCo
     actions = {"submit": WorkflowAction(tool=Tool(submit), version="1")}
     plan = WorkflowPlan(name="send", steps=(WorkflowPlanStep(id="submit", action="submit"),))
     store = SQLiteWorkflowCheckpointStore(tmp_path / "shared.sqlite")
-    issuing_gate, other_gate = ConfirmationGate(), ConfirmationGate()
+    issuing_gate, other_gate = AsyncConfirmationGate(), AsyncConfirmationGate()
     engine = WorkflowEngine()
     checkpoint = await engine.run_plan(
         plan, actions=actions, store=store, context=owner, confirmation_gate=issuing_gate, run_id="send"
     )
     token = checkpoint.reservations["submit"].confirmation_token
-    assert token is not None and issuing_gate.approve(token, owner_id="orders:alice")
+    assert token is not None and await issuing_gate.approve(token, owner_id="orders:alice")
 
     other = await WorkflowEngine().resume_plan(
         "send", actions=actions, store=store, context=owner, confirmation_gate=other_gate
@@ -499,7 +499,7 @@ async def test_plan_document_is_written_only_when_the_plan_changes(owner: AgentC
     gated_step = WorkflowPlanStep(id="s04", action="confirm_echo", depends_on=("s03",), arguments={"value": 4})
     plan = WorkflowPlan(name="documented", steps=base_plan.steps[:-1] + (gated_step,))
     actions = {**base_actions, "confirm_echo": WorkflowAction(tool=Tool(lambda value: value), version="1")}
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     store = CountingStore()
     engine = WorkflowEngine()
     result = await engine.run_plan(
@@ -522,7 +522,7 @@ async def test_plan_document_is_written_only_when_the_plan_changes(owner: AgentC
     assert len(store.plans) == 2
     ticket = revised.reservations["s04"].confirmation_token
     assert ticket is not None
-    assert gate.approve(ticket, owner_id="orders:alice")
+    assert await gate.approve(ticket, owner_id="orders:alice")
     finished = await engine.resume_plan(
         "documented", actions=actions, store=store, context=owner, confirmation_gate=gate
     )
@@ -964,7 +964,7 @@ async def test_approval_step_does_not_block_ready_siblings(owner: AgentContext) 
     )
     store = CountingStore()
     result = await WorkflowEngine().run_plan(
-        plan, actions=actions, store=store, context=owner, confirmation_gate=ConfirmationGate(), run_id="mixed"
+        plan, actions=actions, store=store, context=owner, confirmation_gate=AsyncConfirmationGate(), run_id="mixed"
     )
     assert result.status == "approval_required"
     assert result.node_outputs == {"first": 1, "second": 3}
@@ -983,7 +983,7 @@ async def test_cancellation_marks_every_running_sibling(owner: AgentContext) -> 
 
     plan, actions = fan_out_plan("cancelled", 2, Tool(submit), side_effecting=True)
     store = MemoryWorkflowCheckpointStore()
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     engine = WorkflowEngine()
     pending = await engine.run_plan(
         plan, actions=actions, store=store, context=owner, confirmation_gate=gate, run_id="cancelled"
@@ -991,7 +991,7 @@ async def test_cancellation_marks_every_running_sibling(owner: AgentContext) -> 
     assert pending.status == "approval_required"
     for reservation in pending.reservations.values():
         assert reservation.confirmation_token is not None
-        assert gate.approve(reservation.confirmation_token, owner_id="orders:alice")
+        assert await gate.approve(reservation.confirmation_token, owner_id="orders:alice")
 
     async def dispatch() -> None:
         with pytest.raises(anyio.get_cancelled_exc_class()):
@@ -1121,8 +1121,8 @@ async def test_shared_cache_approval_across_engines_and_lost_swap(owner: AgentCo
         return f"done:{value}"
 
     shared_cache = SyncCacheStore("memory://")
-    gate_a = ConfirmationGate(store=CacheConfirmationStore(shared_cache))
-    gate_b = ConfirmationGate(store=CacheConfirmationStore(shared_cache))
+    gate_a = AsyncConfirmationGate(store=CacheConfirmationStore(shared_cache))
+    gate_b = AsyncConfirmationGate(store=CacheConfirmationStore(shared_cache))
     engine_a = WorkflowEngine()
     engine_b = WorkflowEngine()
     store = CountingStore()
@@ -1138,7 +1138,7 @@ async def test_shared_cache_approval_across_engines_and_lost_swap(owner: AgentCo
     assert paused.status == "approval_required"
     token = paused.reservations["step1"].confirmation_token
     assert token is not None
-    assert await gate_b.aapprove(token, owner_id="orders:alice")
+    assert await gate_b.approve(token, owner_id="orders:alice")
 
     store.lose_swap = 3
     completed = await engine_b.resume_plan(
@@ -1149,10 +1149,10 @@ async def test_shared_cache_approval_across_engines_and_lost_swap(owner: AgentCo
     assert calls == ["alpha"]
     assert store.loads >= 1
 
-    ticket = await gate_a.aget_ticket(token)
+    ticket = await gate_a.get_ticket(token)
     assert ticket is not None
     assert ticket.status == "consumed"
-    assert not await gate_a.aconsume_call_approval(
+    assert not await gate_a.consume_call_approval(
         token,
         tool_name="act",
         arguments={"value": "alpha"},
@@ -1167,9 +1167,9 @@ async def test_lost_swap_rejects_uncommitted_proposal_tickets(owner: AgentContex
     """When a round fails to commit its reservation, proposed confirmation tickets are rejected via areject."""
     issued_tokens: list[str] = []
 
-    class TrackingGate(ConfirmationGate):
-        async def arequest_confirmation(self, *args: Any, **kwargs: Any) -> Any:
-            ticket = await super().arequest_confirmation(*args, **kwargs)
+    class TrackingGate(AsyncConfirmationGate):
+        async def request_confirmation(self, *args: Any, **kwargs: Any) -> Any:
+            ticket = await super().request_confirmation(*args, **kwargs)
             issued_tokens.append(ticket.token)
             return ticket
 
@@ -1209,8 +1209,8 @@ async def test_lost_swap_rejects_uncommitted_proposal_tickets(owner: AgentContex
         )
 
     assert len(issued_tokens) == 17
-    first_ticket = await gate.aget_ticket(issued_tokens[0])
-    last_ticket = await gate.aget_ticket(issued_tokens[-1])
+    first_ticket = await gate.get_ticket(issued_tokens[0])
+    last_ticket = await gate.get_ticket(issued_tokens[-1])
     assert first_ticket is not None and first_ticket.status == "rejected"
     assert last_ticket is not None and last_ticket.status == "rejected"
 
@@ -1223,8 +1223,8 @@ async def test_lost_swap_rejects_uncommitted_proposal_tickets(owner: AgentContex
     )
     assert paused.status == "approval_required"
     assert len(issued_tokens) == 2
-    rejected_ticket = await retry_gate.aget_ticket(issued_tokens[0])
-    active_ticket = await retry_gate.aget_ticket(issued_tokens[1])
+    rejected_ticket = await retry_gate.get_ticket(issued_tokens[0])
+    active_ticket = await retry_gate.get_ticket(issued_tokens[1])
     assert rejected_ticket is not None and rejected_ticket.status == "rejected"
     assert active_ticket is not None and active_ticket.status == "pending"
     assert paused.reservations["step1"].confirmation_token == issued_tokens[1]

@@ -63,6 +63,7 @@ export {
   type AgentToolResultFrame,
   type AgentTransferFrame,
   type AgentUsage,
+  type AgentWorkflowProgressFrame,
   createLiveContextUpdateFrame,
   type GeminiLiveBridgeGoAwayEvent,
   type GeminiLiveContextUpdateEvent,

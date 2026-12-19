@@ -46,9 +46,15 @@ export function provideVertebra(configOrClient: ClientConfig | HttpClient): Valu
 
 export class ClientService {
   private client: HttpClient | null = null;
+  private ownsClient = false;
 
   init(configOrClient: ClientConfig | HttpClient) {
-    this.client = configOrClient instanceof HttpClient ? configOrClient : new HttpClient(configOrClient);
+    const nextClient = configOrClient instanceof HttpClient ? configOrClient : new HttpClient(configOrClient);
+    if (this.client && this.client !== nextClient && this.ownsClient) {
+      this.client.close();
+    }
+    this.client = nextClient;
+    this.ownsClient = !(configOrClient instanceof HttpClient);
   }
 
   getClient(): HttpClient {
@@ -165,14 +171,23 @@ export function injectMutation<TInput = unknown, TOutput = unknown>(
   options: AngularMutationOptions<TOutput> = {},
 ) {
   const client = resolveClient();
+  const destroyRef = inject(DestroyRef, { optional: true });
   const data = signal<TOutput | null>(null);
   const loading = signal(false);
   const error = signal<Error | null>(null);
   let mutationSeq = 0;
-  const callOptions = pickCallOptions(options);
+  let destroyed = false;
+  let activeController: AbortController | null = null;
+
+  destroyRef?.onDestroy(() => {
+    destroyed = true;
+    activeController?.abort();
+    activeController = null;
+  });
 
   const reset = (): void => {
     mutationSeq += 1;
+    if (destroyed) return;
     data.set(null);
     loading.set(false);
     error.set(null);
@@ -180,11 +195,17 @@ export function injectMutation<TInput = unknown, TOutput = unknown>(
 
   const mutate = async (input?: TInput): Promise<TOutput> => {
     const seq = ++mutationSeq;
-    loading.set(true);
-    error.set(null);
+    const controller = new AbortController();
+    activeController = controller;
+    const { signal: callSignal, cleanup } = combineSignals(controller.signal, options.signal);
+    const callOptions = pickCallOptions(options, callSignal);
+    if (!destroyed) {
+      loading.set(true);
+      error.set(null);
+    }
     try {
       const result = await client.call<TInput, TOutput>(method, path, input, callOptions);
-      if (seq === mutationSeq) {
+      if (!destroyed && seq === mutationSeq) {
         data.set(result);
         loading.set(false);
         error.set(null);
@@ -193,12 +214,17 @@ export function injectMutation<TInput = unknown, TOutput = unknown>(
       return result;
     } catch (err: unknown) {
       const normalized = toError(err);
-      if (seq === mutationSeq) {
+      if (!destroyed && seq === mutationSeq) {
         loading.set(false);
         error.set(normalized);
       }
       options.onError?.(normalized);
       throw err;
+    } finally {
+      cleanup?.();
+      if (activeController === controller) {
+        activeController = null;
+      }
     }
   };
 

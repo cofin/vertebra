@@ -3,8 +3,10 @@
 from vertebra.db.adapters.mysql import AsyncMySQLDriver, SyncMySQLDriver
 from vertebra.db.adapters.mysql.config import MySQLConfig
 from vertebra.db.adapters.mysql.queue import (
+    _ENTRY_SELECT_COLUMNS,
     AsyncMySQLQueueStore,
     SyncMySQLQueueStore,
+    _BaseMySQLQueueStore,
 )
 from vertebra.framework.queues.backends.sql import (
     _SqlQueueBackendBase,
@@ -24,54 +26,21 @@ __all__ = (
     "MySQLQueueBackend",
 )
 
-MYSQL_QUEUE_DDL = """
-CREATE TABLE IF NOT EXISTS vertebra_queue_jobs (
-    task_id VARCHAR(64) PRIMARY KEY,
-    task_name VARCHAR(256) NOT NULL,
-    lane VARCHAR(32) NOT NULL,
-    payload LONGTEXT NOT NULL,
-    attempt INT NOT NULL DEFAULT 1,
-    max_retries INT NOT NULL DEFAULT 3,
-    status VARCHAR(32) NOT NULL DEFAULT 'pending',
-    enqueued_at DOUBLE NOT NULL,
-    scheduled_at DOUBLE,
-    locked_until DOUBLE,
-    consumer_name VARCHAR(128),
-    receipt_handle VARCHAR(64),
-    idempotency_key VARCHAR(128) UNIQUE,
-    traceparent VARCHAR(128),
-    INDEX idx_vtb_queue_ready (lane, status, scheduled_at)
-) ENGINE=InnoDB;
+MYSQL_QUEUE_DDL = "\n".join(
+    stmt.strip() + ";"
+    for stmt in _BaseMySQLQueueStore._schema_statements("vertebra_queue_jobs")
+    if not stmt.lstrip().startswith("ALTER ")
+)
 
-CREATE TABLE IF NOT EXISTS vertebra_queue_dlq (
-    dlq_id VARCHAR(64) PRIMARY KEY,
-    task_id VARCHAR(64) NOT NULL,
-    task_name VARCHAR(256) NOT NULL,
-    lane VARCHAR(32) NOT NULL,
-    payload LONGTEXT NOT NULL,
-    error_type VARCHAR(128) NOT NULL,
-    error_message TEXT NOT NULL,
-    failed_at DOUBLE NOT NULL
-) ENGINE=InnoDB;
-
-CREATE TABLE IF NOT EXISTS vertebra_queue_leases (
-    lease_key VARCHAR(128) PRIMARY KEY,
-    owner_id VARCHAR(128) NOT NULL,
-    expires_at DOUBLE NOT NULL,
-    last_slot VARCHAR(64)
-) ENGINE=InnoDB;
-"""
-
-CLAIM_MYSQL_JOBS_SQL = """
-SELECT task_id, task_name, lane, payload, status, attempt, max_retries,
-       enqueued_at, scheduled_at, idempotency_key, traceparent
+CLAIM_MYSQL_JOBS_SQL = f"""
+SELECT {_ENTRY_SELECT_COLUMNS}
 FROM vertebra_queue_jobs
-WHERE lane IN (?)
+WHERE queue IN (?)
   AND (
-      (status = 'pending' AND (scheduled_at IS NULL OR scheduled_at <= ?))
-      OR (status = 'running' AND locked_until <= ?)
+      (status = 'ready' AND (scheduled_at_ms IS NULL OR scheduled_at_ms <= ?))
+      OR (status = 'claimed' AND lease_until_ms <= ? AND attempt < max_attempts)
   )
-ORDER BY COALESCE(scheduled_at, enqueued_at) ASC, enqueued_at ASC
+ORDER BY priority DESC, created_at_ms ASC
 LIMIT ?
 FOR UPDATE SKIP LOCKED
 """
@@ -80,7 +49,15 @@ FOR UPDATE SKIP LOCKED
 class MySQLQueueBackend(_SqlQueueBackendBase):
     """MySQL and MariaDB queue backend using FOR UPDATE SKIP LOCKED over native stores."""
 
-    __slots__ = ("_claim_id", "_config", "_mysql_config", "_store", "_sync_store")
+    __slots__ = (
+        "_claim_id",
+        "_config",
+        "_mysql_config",
+        "_owned_driver",
+        "_owned_sync_driver",
+        "_store",
+        "_sync_store",
+    )
 
     _async_store_label = "AsyncMySQLQueueStore"
     _sync_store_label = "SyncMySQLQueueStore"
@@ -100,6 +77,8 @@ class MySQLQueueBackend(_SqlQueueBackendBase):
         self._config = config or QueueConfig()
         self._claim_id = make_claim_id(self._config.consumer_name)
         self._mysql_config = mysql_config
+        self._owned_driver: AsyncMySQLDriver | None = None
+        self._owned_sync_driver: SyncMySQLDriver | None = None
         if store is not None or sync_store is not None:
             self._store: AsyncMySQLQueueStore | None = store
             self._sync_store: SyncMySQLQueueStore | None = sync_store
@@ -121,6 +100,8 @@ class MySQLQueueBackend(_SqlQueueBackendBase):
             resolved_cfg = self._mysql_config or MySQLConfig.from_url(dsn)
             async_drv = AsyncMySQLDriver(resolved_cfg)
             sync_drv = SyncMySQLDriver(resolved_cfg)
+            self._owned_driver = async_drv
+            self._owned_sync_driver = sync_drv
             self._store = AsyncMySQLQueueStore(async_drv)
             self._sync_store = SyncMySQLQueueStore(sync_drv)
 
@@ -138,3 +119,14 @@ class MySQLQueueBackend(_SqlQueueBackendBase):
     def sync_store(self) -> SyncMySQLQueueStore | None:
         """Active synchronous native MySQL queue store, or ``None`` if unset."""
         return self._sync_store
+
+    async def close(self) -> None:
+        """Close MySQL/MariaDB drivers owned by this backend, leaving caller-owned resources open."""
+        owned = self._owned_driver
+        owned_sync = self._owned_sync_driver
+        self._owned_driver = None
+        self._owned_sync_driver = None
+        if owned is not None:
+            await owned.close()
+        if owned_sync is not None:
+            owned_sync.close()

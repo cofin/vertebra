@@ -56,6 +56,10 @@ class _BigQueryDriverMixin:
         _declared_session_vars: dict[str, set[str]]
         _pending_tenant_id: Any
 
+    def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
+        """Return `None` so cached `INSERT` paths stay aligned with BigQuery `dispatch_execute`."""
+        return None
+
     def _session_mode_active(self) -> bool:
         """Return whether session-scoped execution is enabled or an active session ID exists."""
         return bool(self.driver_features.get("session_enabled")) or bool(getattr(self.connection, "session_id", None))
@@ -110,10 +114,6 @@ class _BigQueryDriverMixin:
         if session_id:
             self._declared_session_vars.setdefault(str(session_id), set()).add(key)
         self._pending_tenant_id = None
-
-    def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
-        """Return `None` so cached `INSERT` paths stay aligned with BigQuery `dispatch_execute`."""
-        return None
 
     @classmethod
     def _default_statement_config(cls) -> StatementConfig:
@@ -187,15 +187,6 @@ class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
         except BaseException:
             self._pending_tenant_id = None
             raise
-
-    def _apply_pending_tenant_sync(self, cursor: Any, connection: Any) -> None:
-        """Emit session-scoped ``DECLARE`` or ``SET`` for pending ``tenant_id`` on ``cursor``."""
-        assignment = self._build_tenant_assignment(connection)
-        if assignment is None:
-            return
-        key, sql, params = assignment
-        cursor.execute(sql, params)
-        self._finish_tenant_assignment(cursor, connection, key)
 
     @contextmanager
     def with_cursor(self, connection: Any) -> Generator[Any]:
@@ -522,6 +513,15 @@ class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
         msg = "BigQuery does not support SQL savepoints"
         raise NotImplementedError(msg)
 
+    def _apply_pending_tenant_sync(self, cursor: Any, connection: Any) -> None:
+        """Emit session-scoped ``DECLARE`` or ``SET`` for pending ``tenant_id`` on ``cursor``."""
+        assignment = self._build_tenant_assignment(connection)
+        if assignment is None:
+            return
+        key, sql, params = assignment
+        cursor.execute(sql, params)
+        self._finish_tenant_assignment(cursor, connection, key)
+
     def _cache_hit_owner(self) -> type[BaseSyncDriver]:
         """Return `BigQuerySyncDriver` because it overrides `with_cursor` and `resolve_last_inserted_id`."""
         return BigQuerySyncDriver
@@ -604,15 +604,6 @@ class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
         except BaseException:
             self._pending_tenant_id = None
             raise
-
-    async def _apply_pending_tenant_async(self, cursor: Any, connection: Any) -> None:
-        """Asynchronously emit session-scoped ``DECLARE`` or ``SET`` for pending ``tenant_id``."""
-        assignment = self._build_tenant_assignment(connection)
-        if assignment is None:
-            return
-        key, sql, params = assignment
-        await cursor.execute(sql, params)
-        self._finish_tenant_assignment(cursor, connection, key)
 
     @asynccontextmanager
     async def with_cursor(self, connection: Any) -> AsyncGenerator[Any]:
@@ -940,6 +931,15 @@ class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
         """Raise ``NotImplementedError`` because BigQuery sessions do not support savepoints."""
         msg = "BigQuery does not support SQL savepoints"
         raise NotImplementedError(msg)
+
+    async def _apply_pending_tenant_async(self, cursor: Any, connection: Any) -> None:
+        """Asynchronously emit session-scoped ``DECLARE`` or ``SET`` for pending ``tenant_id``."""
+        assignment = self._build_tenant_assignment(connection)
+        if assignment is None:
+            return
+        key, sql, params = assignment
+        await cursor.execute(sql, params)
+        self._finish_tenant_assignment(cursor, connection, key)
 
     def _cache_hit_owner(self) -> type[BaseAsyncDriver]:
         """Return `BigQueryAsyncDriver` because it overrides `with_cursor` and `resolve_last_inserted_id`."""

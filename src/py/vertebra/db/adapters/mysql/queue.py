@@ -42,12 +42,19 @@ class _BaseMySQLQueueStore(_BaseSqlQueueStore):
     def _select_entry_columns(self) -> str:
         return _ENTRY_SELECT_COLUMNS
 
-    def _ddl_statements(self) -> tuple[str, ...]:
-        _, bare_table = parse_table_identifier(self._table_name, "table_name")
+    @staticmethod
+    def _schema_statements(
+        table_name: str,
+        *,
+        lease_table_name: str = "vertebra_queue_leases",
+        unique_keys_table_name: str = "vertebra_queue_unique_keys",
+    ) -> tuple[str, ...]:
+        """Build MySQL and MariaDB DDL statements for jobs, leases, unique keys, and indexes."""
+        _, bare_table = parse_table_identifier(table_name, "table_name")
         index_prefix = f"idx_{bare_table}"
         return (
             f"""
-            CREATE TABLE IF NOT EXISTS {self._table_name} (
+            CREATE TABLE IF NOT EXISTS {table_name} (
                 job_id VARCHAR(64) PRIMARY KEY,
                 queue VARCHAR(128) NOT NULL,
                 task_name VARCHAR(256) NOT NULL,
@@ -72,27 +79,27 @@ class _BaseMySQLQueueStore(_BaseSqlQueueStore):
                 updated_at_ms BIGINT NOT NULL
             ) ENGINE=InnoDB
             """,
-            f"ALTER TABLE {self._table_name} ADD COLUMN priority INT NOT NULL DEFAULT 0",
-            f"ALTER TABLE {self._table_name} ADD COLUMN expires_at_ms BIGINT",
-            f"ALTER TABLE {self._table_name} ADD COLUMN completed_at_ms BIGINT",
-            f"ALTER TABLE {self._table_name} ADD COLUMN heartbeat_at_ms BIGINT",
-            f"ALTER TABLE {self._table_name} ADD COLUMN result LONGBLOB",
-            f"ALTER TABLE {self._table_name} ADD COLUMN error LONGTEXT",
-            f"ALTER TABLE {self._table_name} ADD COLUMN metadata JSON",
-            f"ALTER TABLE {self._table_name} ADD COLUMN cancel_requested TINYINT(1) NOT NULL DEFAULT 0",
-            f"CREATE INDEX {index_prefix}_claim ON {self._table_name} (queue, status, scheduled_at_ms, lease_until_ms)",
-            f"CREATE INDEX {index_prefix}_stale ON {self._table_name} (status, lease_until_ms)",
-            f"CREATE INDEX {index_prefix}_expires ON {self._table_name} (status, expires_at_ms)",
-            f"CREATE INDEX {index_prefix}_terminal ON {self._table_name} (status, completed_at_ms)",
+            f"ALTER TABLE {table_name} ADD COLUMN priority INT NOT NULL DEFAULT 0",
+            f"ALTER TABLE {table_name} ADD COLUMN expires_at_ms BIGINT",
+            f"ALTER TABLE {table_name} ADD COLUMN completed_at_ms BIGINT",
+            f"ALTER TABLE {table_name} ADD COLUMN heartbeat_at_ms BIGINT",
+            f"ALTER TABLE {table_name} ADD COLUMN result LONGBLOB",
+            f"ALTER TABLE {table_name} ADD COLUMN error LONGTEXT",
+            f"ALTER TABLE {table_name} ADD COLUMN metadata JSON",
+            f"ALTER TABLE {table_name} ADD COLUMN cancel_requested TINYINT(1) NOT NULL DEFAULT 0",
+            f"CREATE INDEX {index_prefix}_claim ON {table_name} (queue, status, scheduled_at_ms, lease_until_ms)",
+            f"CREATE INDEX {index_prefix}_stale ON {table_name} (status, lease_until_ms)",
+            f"CREATE INDEX {index_prefix}_expires ON {table_name} (status, expires_at_ms)",
+            f"CREATE INDEX {index_prefix}_terminal ON {table_name} (status, completed_at_ms)",
             f"""
-            CREATE TABLE IF NOT EXISTS {self._lease_table_name} (
+            CREATE TABLE IF NOT EXISTS {lease_table_name} (
                 lease_key VARCHAR(256) PRIMARY KEY,
                 owner_id VARCHAR(128) NOT NULL,
                 expires_at_ms BIGINT NOT NULL
             ) ENGINE=InnoDB
             """,
             f"""
-            CREATE TABLE IF NOT EXISTS {self._unique_keys_table_name} (
+            CREATE TABLE IF NOT EXISTS {unique_keys_table_name} (
                 unique_key VARCHAR(256) PRIMARY KEY,
                 expires_at_ms BIGINT,
                 job_id VARCHAR(64),
@@ -100,10 +107,17 @@ class _BaseMySQLQueueStore(_BaseSqlQueueStore):
                 created_at_ms BIGINT
             ) ENGINE=InnoDB
             """,
-            f"ALTER TABLE {self._unique_keys_table_name} MODIFY COLUMN expires_at_ms BIGINT NULL",
-            f"ALTER TABLE {self._unique_keys_table_name} ADD COLUMN job_id VARCHAR(64)",
-            f"ALTER TABLE {self._unique_keys_table_name} ADD COLUMN task_name VARCHAR(256)",
-            f"ALTER TABLE {self._unique_keys_table_name} ADD COLUMN created_at_ms BIGINT",
+            f"ALTER TABLE {unique_keys_table_name} MODIFY COLUMN expires_at_ms BIGINT NULL",
+            f"ALTER TABLE {unique_keys_table_name} ADD COLUMN job_id VARCHAR(64)",
+            f"ALTER TABLE {unique_keys_table_name} ADD COLUMN task_name VARCHAR(256)",
+            f"ALTER TABLE {unique_keys_table_name} ADD COLUMN created_at_ms BIGINT",
+        )
+
+    def _ddl_statements(self) -> tuple[str, ...]:
+        return self._schema_statements(
+            self._table_name,
+            lease_table_name=self._lease_table_name,
+            unique_keys_table_name=self._unique_keys_table_name,
         )
 
     def _enqueue_sql(self, entry: QueueEntry, job_id: str, now_ms: int) -> tuple[str, tuple[Any, ...]]:
@@ -409,7 +423,7 @@ class SyncMySQLQueueStore(_BaseMySQLQueueStore, BaseSyncSqlQueueStore, SyncQueue
         self, key: str, *, job_id: str, task_name: str, ttl_seconds: float | None = None
     ) -> QueueReservation | None:
         """Acquire a single-winner reservation, returning None when acquired or the existing owner."""
-        for _ in range(3):
+        for _ in range(_IDENTITY_MAX_RETRIES):
             now_ms = self._now_ms()
             expires_at_ms = now_ms + int(ttl_seconds * 1000) if ttl_seconds is not None else None
             if (
@@ -426,7 +440,11 @@ class SyncMySQLQueueStore(_BaseMySQLQueueStore, BaseSyncSqlQueueStore, SyncQueue
                     return existing
                 self._driver.execute(*self._update_identity_sql(key, job_id, task_name, expires_at_ms, now_ms))
                 return None
-        return self.get_reservation(key)
+        existing = self.get_reservation(key)
+        if existing is not None:
+            return existing
+        msg = f"Failed to resolve identity reservation for key {key!r} after {_IDENTITY_MAX_RETRIES} attempts"
+        raise RuntimeError(msg)
 
     def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
         """Reserve an idempotency key for ttl_seconds."""
@@ -556,7 +574,7 @@ class AsyncMySQLQueueStore(_BaseMySQLQueueStore, BaseAsyncSqlQueueStore, AsyncQu
         self, key: str, *, job_id: str, task_name: str, ttl_seconds: float | None = None
     ) -> QueueReservation | None:
         """Acquire a single-winner reservation, returning None when acquired or the existing owner."""
-        for _ in range(3):
+        for _ in range(_IDENTITY_MAX_RETRIES):
             now_ms = self._now_ms()
             expires_at_ms = now_ms + int(ttl_seconds * 1000) if ttl_seconds is not None else None
             if (
@@ -575,7 +593,11 @@ class AsyncMySQLQueueStore(_BaseMySQLQueueStore, BaseAsyncSqlQueueStore, AsyncQu
                     return existing
                 await self._driver.execute(*self._update_identity_sql(key, job_id, task_name, expires_at_ms, now_ms))
                 return None
-        return await self.get_reservation(key)
+        existing = await self.get_reservation(key)
+        if existing is not None:
+            return existing
+        msg = f"Failed to resolve identity reservation for key {key!r} after {_IDENTITY_MAX_RETRIES} attempts"
+        raise RuntimeError(msg)
 
     async def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
         """Reserve an idempotency key for ttl_seconds."""
@@ -626,6 +648,7 @@ _JOINED_ENTRY_SELECT_COLUMNS = (
 
 _IGNORED_DDL_ERRNOS = frozenset({1050, 1060, 1061})
 _IGNORED_DDL_FRAGMENTS = ("already exists", "Duplicate column name", "Duplicate key name")
+_IDENTITY_MAX_RETRIES = 16
 
 
 def _is_ignored_ddl_error(exc: Exception) -> bool:

@@ -91,8 +91,8 @@ export function generateManifestTypes(manifest: ManifestPayload, virtualModuleNa
     `declare module ${JSON.stringify(virtualModuleName)} {`,
     `  export const routes: ${formatRouteTypeMap(routes)};`,
     `  export const websocketRoutes: ${formatRouteTypeMap(websocketRoutes)};`,
-    "  export type VertebraRouteName = keyof typeof routes;",
-    "  export type VertebraWebSocketRouteName = keyof typeof websocketRoutes;",
+    "  export type RouteName = keyof typeof routes;",
+    "  export type WebSocketRouteName = keyof typeof websocketRoutes;",
     "}",
     "",
   ].join("\n");
@@ -120,6 +120,15 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
   let lastVersion = "";
   let hadLoadError = false;
   let devServer: ViteDevServer | null = null;
+  let pollInterval: ReturnType<typeof setInterval> | null = null;
+  const wrappedCloseServers = new WeakSet<ViteDevServer>();
+
+  const stopPolling = () => {
+    if (pollInterval !== null) {
+      clearInterval(pollInterval);
+      pollInterval = null;
+    }
+  };
 
   const pollTypes = async () => {
     if (!devServer) return;
@@ -191,8 +200,21 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
       devServer = server;
       if (!hmr) return;
 
-      const interval = setInterval(pollTypes, intervalMs);
-      server.httpServer?.once("close", () => clearInterval(interval));
+      stopPolling();
+      pollInterval = setInterval(pollTypes, intervalMs);
+      server.httpServer?.once("close", stopPolling);
+      if (typeof server.close === "function" && !wrappedCloseServers.has(server)) {
+        wrappedCloseServers.add(server);
+        const originalClose = server.close.bind(server);
+        server.close = async () => {
+          stopPolling();
+          await originalClose();
+        };
+      }
+    },
+
+    closeBundle() {
+      stopPolling();
     },
 
     handleHotUpdate({ file }) {

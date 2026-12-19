@@ -985,3 +985,29 @@ def test_mssql_insert_compiler_output_inserted_and_identity_insert() -> None:
     wrapper.cursor = lambda: multi_cursor
     assert explicit_compiler.execute_sql(returning_fields=[_SampleItem._meta.pk]) == [(99,)]
     assert len(multi_cursor.executed) == 1
+
+    bulk_objs: list[Any] = [_SampleItem(name="first", count=1), _SampleItem(name="second", count=2)]
+    bulk_query = InsertQuery(_SampleItem)
+    bulk_query.insert_values([_model_field("name"), _model_field("count")], bulk_objs)
+    bulk_compiler: Any = bulk_query.get_compiler(connection=wrapper)
+    bulk_compiler.returning_fields = [_SampleItem._meta.pk]
+    bulk_compiled = bulk_compiler.as_sql()
+    assert len(bulk_compiled) == 2
+    assert bulk_compiled == [
+        ("INSERT INTO [mssql_item] ([name], [count]) OUTPUT INSERTED.[id] VALUES (%s, %s)", ("first", 1)),
+        ("INSERT INTO [mssql_item] ([name], [count]) OUTPUT INSERTED.[id] VALUES (%s, %s)", ("second", 2)),
+    ]
+
+    bulk_empty_query = InsertQuery(_SampleItem)
+    bulk_empty_query.insert_values([], [_SampleItem(), _SampleItem()])
+    bulk_empty_compiler: Any = bulk_empty_query.get_compiler(connection=wrapper)
+    bulk_empty_compiler.returning_fields = [_SampleItem._meta.pk]
+    assert bulk_empty_compiler.as_sql() == [
+        ("INSERT INTO [mssql_item] OUTPUT INSERTED.[id] DEFAULT VALUES", ()),
+        ("INSERT INTO [mssql_item] OUTPUT INSERTED.[id] DEFAULT VALUES", ()),
+    ]
+
+    bulk_cursor = _RecordingCursor(result_sets=[[(101,)], [(102,)]])
+    wrapper.cursor = lambda: bulk_cursor
+    assert bulk_compiler.execute_sql(returning_fields=[_SampleItem._meta.pk]) == [(101,), (102,)]
+    assert len(bulk_cursor.executed) == 2

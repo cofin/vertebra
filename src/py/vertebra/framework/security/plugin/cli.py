@@ -1,18 +1,15 @@
-"""Security CLI registration and guard dependency inspection."""
+"""Security guard dependency inspection helpers."""
 
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from vertebra.framework.di import Provider
 from vertebra.framework.security.principal import Principal, SecurityContext
-from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    import click
-
     from vertebra.framework.di import DependencyKey
 
-__all__ = ("collect_guard_security_keys", "register_security_plugin_cli")
+__all__ = ("collect_guard_security_keys",)
 
 
 def collect_guard_security_keys(providers: "Mapping[DependencyKey, Provider]") -> "list[DependencyKey]":
@@ -23,9 +20,3 @@ def collect_guard_security_keys(providers: "Mapping[DependencyKey, Provider]") -
         if provider is not None and not provider.is_seed:
             return [key]
     return []
-
-
-def register_security_plugin_cli(cli: "click.Group") -> None:
-    """Register the ``vtb security`` command group on the root Click CLI."""
-    security_cli = ensure_module("vertebra.cli.security")
-    security_cli.register_security_cli(cli)

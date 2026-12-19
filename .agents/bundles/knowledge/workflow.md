@@ -14,6 +14,9 @@ generated:
   at: "2026-11-06T18:28:00Z"
 verified:
   - by: agent:bb-executor
+    at: "2026-12-18T17:50:00Z"
+    commit: "86a84d91b"
+  - by: agent:bb-executor
     at: "2026-12-16T00:19:00Z"
     commit: 00e80cd8
   - by: agent:flow-executor
@@ -140,10 +143,14 @@ make db2-test
 make mongodb-test
 # vertebra-sybase Rust tests, stubtest, and Python unit/conformance suites (make sybase-wheel-check)
 make sybase-test
-# Build relocatable vertebra-server + vertebra-core wheel and smoke test vtb run (plus make <pkg>-wheel-check via verify_wheels.py for all 16 companion crates)
+# Build slim vertebra-core wheel (includes framework-free sqlalchemy/sqlspec/alchemy/broker extensions, storage_common, and sqlalchemy.dialects)
 make core-wheel-check
-# Live database conformance suite (ENGINE=<duckdb|mysql|mariadb|mssql|oracle|redis|sqlite|valkey|mongodb|db2|sybase> [VERSION=<v>])
+# Build relocatable vertebra-server wheel and smoke test vtb run (plus make <pkg>-wheel-check via verify_wheels.py for all 16 companion crates)
+make server-wheel-check
+# Live database conformance suite (ENGINE=<duckdb|mysql|mariadb|mssql|oracle|redis|sqlite|valkey|mongodb|db2|sybase|cockroachdb|bigquery|spanner> [VERSION=<v>])
 make db-conformance
+# Opt-in live cloud and GCP integration tests (-m "live_cloud or live_gcp")
+make live-cloud-test
 # Criterion postgres_native test mode + comparator tests (make postgres-bench for live run)
 make postgres-bench-check
 # Per-entry mypy over tools/benchmarks/external/ and offline external driver and submission contract tests
@@ -200,16 +207,16 @@ Use native Python annotations. Quote individual forward references and types imp
 - **GNU Make 4.0 or Newer**: The `Makefile` runs each recipe in one shell (`.ONESHELL`). GNU Make 3.81, the macOS system `make`, ignores `.ONESHELL`, so multi-line recipes such as `rs-test`, `py-test`, `lint`, and `check` fail; the `Makefile` prints a warning on that version. On macOS, `brew install make` and run `gmake`.
 - **Rust to Python FFI Rebuild**: Use `uv run --no-sync` to preserve installed extras in an existing `.venv` or linked `git worktree`. After editing any `.rs` file in `vertebra-core`, `vertebra-db`, `vertebra-resp`, or any of the 17 extension crates, rebuild the touched extension (or run `make dev`) before running `pytest`, `pyright`, or `mypy.stubtest`.
 - **Wheel Isolation & Release Guards**: [`pyproject.toml`](../../../pyproject.toml)[^src-pyproject-toml] publishes `vertebra-core` (`module-name = "vertebra._vertebra"`), shipping `extensions/__init__.py`, `storage_common.py`, framework-free `sqlalchemy`/`sqlspec`/`alchemy`/`broker` modules, and `sqlalchemy.dialects` entry points while excluding server/host subpackages (`apex`, `django`, `fastapi`, `flask`, `grpc`, `litestar`, `starlette`, `web`) and the seven framework-coupled extension files (`alchemy/{native,providers,exceptions}.py`, `sqlspec/{native,store}.py`, `sqlalchemy/store.py`, `broker/plugin.py`), which stay in `vertebra-server` alongside server/CLI/agent entry points. Each of the 16 companion packages pins `vertebra-core==<version>`, includes only its own `.pyi` stub, and excludes `vertebra/*.py` files. Wheel/sdist layout, entry-point separation, and core+driver isolated venvs are enforced by `make core-wheel-check`, `make server-wheel-check`, and `make <name>-wheel-check` via `tools/scripts/verify_wheels.py` and `tools/scripts/check_package_metadata.py`, while [`src/py/tests/unit/test_import_boundaries.py`](../../../src/py/tests/unit/test_import_boundaries.py)[^test-import-boundaries] enforces static AST and subprocess core-wheel isolation (`test_core_shipped_extensions_do_not_import_server_layers`, `test_core_data_extensions_import_isolated_from_server_layers`). `.github/workflows/release.yaml` runs `validate_release_manifest` (failing if `[tool.uv.sources]` carries git pins or tags mismatch versions), checks artifacts with `twine check --strict`, builds sdists for core plus all 16 companions, and uploads to PyPI only on `release` events.
-- **TypeScript Bundle Sync**: `make ts-build` compiles all 18 `@vertebra/client` entrypoints ([`package.json`](../../../src/ts/vertebra-client/package.json)[^src-package-json]) and copies `dist/` into `src/py/vertebra/server/_js/bundle/`.
+- **TypeScript Bundle Sync**: `make ts-build` compiles all 19 `@vertebra/client` entrypoints ([`package.json`](../../../src/ts/vertebra-client/package.json)[^src-package-json]) and copies `dist/` into `src/py/vertebra/server/_js/bundle/`.
 - **Shared-Memory Cleanup**: `make rs-test` clears `/dev/shm/test-*` and `/dev/shm/*vertebra*`. Parallel agents must run targeted `cargo test -p <crate>` commands instead so concurrent SHM segments are not unlinked.
 - **Dependency Group Isolation**: Keep upstream `duckdb>=1.0; python_version < '3.14'` in `[dependency-groups].duckdb` and `bench`, HTTP benchmark tools in `bench`, PostgreSQL comparators in `postgres-bench`, and Zensical packages in `doc` ([`pyproject.toml`](../../../pyproject.toml)[^src-pyproject-toml]). `tools/scripts/check_extras.py` enforces optional-import parity with `[project.optional-dependencies]`.
 - **Docs, Secrets & Git Config**: Keep `navigation.indexes` disabled in `zensical.toml`; use `"mock-oauth-token"` in GCS/IAM tests (`git-secrets` blocks real OAuth2 prefixes); keep `extensions.worktreeConfig` and `core.hooksPath` unset in `.git/config`.
 
 ## GitHub Actions CI Tiers & Caching
 
-- **Single Native Build per Python Version**: `.github/workflows/ci.yml` builds wheels once in `build-native` via `tools/scripts/build_ci_wheels.py build` (`maturin build --strip --auditwheel skip --profile dev`) and shares them (`retention-days: 1`) across `test-python` (`-n auto --dist loadscope`), `verify-wheels`, and database conformance jobs (`uv sync --frozen --no-install-local`).
+- **Single Native Build per Python Version**: `.github/workflows/ci.yml` uses a two-stage canary funnel: `build-native-canary` builds Python `3.14` wheels first (`build_ci_wheels.py build --profile dev --with-server --sdists`) and runs `canary-python` (`unit`, `integration/{server,agent,framework,db,extensions,embeddings}`), then `build-native-matrix` builds `3.12` and `3.14t` wheels and runs `test-python-matrix`, `verify-wheels`, and database conformance jobs (`uv sync --frozen --no-install-local`).
 - **Reusable Actions & Profiles**: `.github/actions/setup-rust-build` configures fast linkers, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_INCREMENTAL=0`, optional remote `sccache`, and `Swatinem/rust-cache@v2` (`save-if` on `main`); `.github/actions/setup-python-env` handles Python setup. `src/rs/Cargo.toml` sets `[profile.release]` to full LTO, one codegen unit, optimization level 3 and `panic = "unwind"`.
-- **PR vs. Full Matrix**: Lightweight lint, TypeScript, docs, and cleanup jobs run on `ubuntu-slim`. Pull requests run a lean tier (`3.12`, `3.14t`, `3.15t`; PostgreSQL `14` and `18`; representative DB rows). Add label `full-ci` for the full Python/database/macOS matrix or `macos` for macOS Rust tests (`push` to `main` and nightly runs execute the full matrix). `.github/workflows/cache-cleanup.yml` prunes closed-PR caches.
+- **PR vs. Full Matrix**: Lightweight lint, TypeScript, docs, and cleanup jobs run on `ubuntu-slim`, while `lint-python` and `lint-rust` run on `ubuntu-latest`. Pull requests run `3.14` canary followed by `3.12` and `3.14t` with PostgreSQL `19` (`14` and `19` on `main` and `workflow_dispatch`) and representative DB rows. `.github/workflows/ci-full.yml` adds PostgreSQL `14`–`19`, the multi-version `db-conformance-full` matrix, `test-windows`, `test-rust-macos`, and opt-in `live-cloud-verification` (`full-ci`, `macos`, `windows`, or `workflow_dispatch`). `.github/workflows/cache-cleanup.yml` prunes closed-PR caches.
 
 ## Direct Markdown Continuity & Chapter-Batch Loop
 

@@ -1,6 +1,7 @@
 """Unit and live :memory: integration tests for the Vertebra Django DuckDB backend."""
 
 import datetime
+import functools
 import uuid
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -508,23 +509,12 @@ def test_duckdb_introspection_live_tables_columns_and_constraints() -> None:
 
 
 def test_duckdb_live_binary_like_escape_and_temporal_queries() -> None:
-    """Verify binary literal round-trip, LIKE ESCAPE handling, time_trunc_sql, TruncDate, and TruncTime."""
-
-    class DuckEvent(models.Model):
-        id = models.AutoField(primary_key=True)
-        label = models.CharField(max_length=120)
-        occurred_at = models.DateTimeField()
-        start_time = models.TimeField()
-
-        class Meta:
-            app_label = "vertebra_django_duckdb_temporal"
-            db_table = "duck_events"
-            managed = False
-
+    """Verify binary literal round-trip, time_trunc_sql, TruncDate, and TruncTime."""
+    duck_event = _duck_event_model()
     wrapper = _make_wrapper()
     try:
         with wrapper.schema_editor() as editor:
-            editor.create_model(DuckEvent)
+            editor.create_model(duck_event)
             dead_literal = editor.quote_value(b"\xde\xad")
             empty_literal = editor.quote_value(b"")
 
@@ -534,32 +524,17 @@ def test_duckdb_live_binary_like_escape_and_temporal_queries() -> None:
 
         ts_utc = datetime.datetime(2026, 4, 15, 23, 34, 56, tzinfo=datetime.UTC)
         start_t = datetime.time(14, 45, 30)
-        insert_query = InsertQuery(DuckEvent)
+        insert_query = InsertQuery(duck_event)
         insert_fields: list[Any] = [
-            DuckEvent._meta.get_field("label"),
-            DuckEvent._meta.get_field("occurred_at"),
-            DuckEvent._meta.get_field("start_time"),
+            duck_event._meta.get_field("label"),
+            duck_event._meta.get_field("occurred_at"),
+            duck_event._meta.get_field("start_time"),
         ]
         objs: list[models.Model] = [
-            DuckEvent(label="save 100% now", occurred_at=ts_utc, start_time=start_t),
-            DuckEvent(label="save 1000 now", occurred_at=ts_utc, start_time=start_t),
-            DuckEvent(label="code a_b", occurred_at=ts_utc, start_time=start_t),
-            DuckEvent(label="code axb", occurred_at=ts_utc, start_time=start_t),
+            duck_event(label="save 100% now", occurred_at=ts_utc, start_time=start_t),
         ]
         insert_query.insert_values(insert_fields, objs)
         insert_query.get_compiler(connection=wrapper).execute_sql()
-
-        for needle, expected_labels in [
-            ("100%", ["save 100% now"]),
-            ("a_b", ["code a_b"]),
-        ]:
-            like_query = Query(DuckEvent)
-            like_query.add_q(models.Q(label__contains=needle))
-            like_query.add_fields(["label"])
-            sql, params = like_query.get_compiler(connection=wrapper).as_sql()
-            with wrapper.cursor() as cursor:
-                cursor.execute(sql, params)
-                assert [row[0] for row in cursor.fetchall()] == expected_labels
 
         assert isinstance(wrapper.ops, DuckDBOperations)
         with wrapper.cursor() as cursor:
@@ -572,7 +547,7 @@ def test_duckdb_live_binary_like_escape_and_temporal_queries() -> None:
             assert cursor.fetchone() == (datetime.time(23, 0, 0),)
 
         tz_plus2 = datetime.timezone(datetime.timedelta(hours=2))
-        trunc_query = Query(DuckEvent)
+        trunc_query = Query(duck_event)
         trunc_query.add_annotation(TruncDate("occurred_at", tzinfo=datetime.UTC), "d_utc")
         trunc_query.add_annotation(TruncTime("occurred_at", tzinfo=datetime.UTC), "t_utc")
         trunc_query.add_annotation(TruncDate("occurred_at", tzinfo=tz_plus2), "d_plus2")
@@ -587,6 +562,49 @@ def test_duckdb_live_binary_like_escape_and_temporal_queries() -> None:
                 datetime.date(2026, 4, 16),
                 datetime.time(1, 34, 56),
             )
+    finally:
+        wrapper.close()
+
+
+@pytest.mark.parametrize(
+    ("needle", "expected_labels"),
+    [
+        ("100%", ["save 100% now"]),
+        ("a_b", ["code a_b"]),
+    ],
+)
+def test_duckdb_live_like_escape_contains(needle: str, expected_labels: list[str]) -> None:
+    """Verify LIKE ESCAPE handling isolates literal percent and underscore characters."""
+    duck_event = _duck_event_model()
+    wrapper = _make_wrapper()
+    try:
+        with wrapper.schema_editor() as editor:
+            editor.create_model(duck_event)
+
+        ts_utc = datetime.datetime(2026, 4, 15, 23, 34, 56, tzinfo=datetime.UTC)
+        start_t = datetime.time(14, 45, 30)
+        insert_query = InsertQuery(duck_event)
+        insert_fields: list[Any] = [
+            duck_event._meta.get_field("label"),
+            duck_event._meta.get_field("occurred_at"),
+            duck_event._meta.get_field("start_time"),
+        ]
+        objs: list[models.Model] = [
+            duck_event(label="save 100% now", occurred_at=ts_utc, start_time=start_t),
+            duck_event(label="save 1000 now", occurred_at=ts_utc, start_time=start_t),
+            duck_event(label="code a_b", occurred_at=ts_utc, start_time=start_t),
+            duck_event(label="code axb", occurred_at=ts_utc, start_time=start_t),
+        ]
+        insert_query.insert_values(insert_fields, objs)
+        insert_query.get_compiler(connection=wrapper).execute_sql()
+
+        like_query = Query(duck_event)
+        like_query.add_q(models.Q(label__contains=needle))
+        like_query.add_fields(["label"])
+        sql, params = like_query.get_compiler(connection=wrapper).as_sql()
+        with wrapper.cursor() as cursor:
+            cursor.execute(sql, params)
+            assert [row[0] for row in cursor.fetchall()] == expected_labels
     finally:
         wrapper.close()
 
@@ -631,3 +649,37 @@ def test_duckdb_schema_alter_db_index_and_add_auto_field() -> None:
             assert cursor.fetchall() == [("duck_alter_model_seq_num_seq",)]
     finally:
         wrapper.close()
+
+
+def test_duckdb_operations_convert_field_to_tz_uses_at_time_zone_for_iana() -> None:
+    """IANA timezone names must emit SQL AT TIME ZONE expressions instead of static current UTC offsets."""
+    wrapper = _make_wrapper()
+    try:
+        ops = DuckDBOperations(wrapper)
+        with override_settings(USE_TZ=True, TIME_ZONE="UTC"):
+            sql, params = ops._convert_field_to_tz("created_at", [], "America/New_York")
+            assert sql == "((created_at AT TIME ZONE %s) AT TIME ZONE %s)"
+            assert params == ("UTC", "America/New_York")
+
+        with override_settings(USE_TZ=True, TIME_ZONE="UTC"), pytest.raises(ValueError, match="Unknown timezone"):
+            ops._convert_field_to_tz("created_at", [], "Invalid/Zone_Name")
+    finally:
+        wrapper.close()
+
+
+@functools.cache
+def _duck_event_model() -> type[models.Model]:
+    """Build and cache the unmanaged DuckEvent model for DuckDB query tests."""
+
+    class DuckEvent(models.Model):
+        id = models.AutoField(primary_key=True)
+        label = models.CharField(max_length=120)
+        occurred_at = models.DateTimeField()
+        start_time = models.TimeField()
+
+        class Meta:
+            app_label = "vertebra_django_duckdb_temporal"
+            db_table = "duck_events"
+            managed = False
+
+    return DuckEvent

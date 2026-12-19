@@ -72,6 +72,13 @@ export interface GetOrCreateOptions {
   retainError?: boolean;
 }
 
+interface InFlightRequest {
+  readonly controller: AbortController;
+  readonly activeSignals: Set<AbortSignal>;
+  readonly cleanups: Array<() => void>;
+  unscopedSubscribers: number;
+}
+
 export class QueryCache {
   private entries = new Map<string, CacheEntry>();
   private epochs = new Map<string, number>();
@@ -81,6 +88,7 @@ export class QueryCache {
   private _globalInvalidateVersion = 0;
   private readonly keyVersions = new Map<string, number>();
   private readonly keyListeners = new Map<string, Set<() => void>>();
+  private readonly inFlight = new Map<Promise<unknown>, InFlightRequest>();
   private readonly maxEntries: number;
   private readonly retainError: boolean;
 
@@ -106,7 +114,11 @@ export class QueryCache {
     }
     listeners.add(listener);
     return () => {
-      if (listeners.delete(listener) && listeners.size === 0) this.keyListeners.delete(key);
+      if (listeners.delete(listener) && listeners.size === 0) {
+        this.keyListeners.delete(key);
+        this.trimMetadataMap(this.epochs);
+        this.trimMetadataMap(this.keyVersions);
+      }
     };
   }
 
@@ -165,12 +177,34 @@ export class QueryCache {
     }
 
     if (entry?.promise) {
+      const tracked = this.inFlight.get(entry.promise);
+      if (tracked) {
+        this.attachSubscriber(tracked, options?.signal, false);
+      }
       return entry.promise as Promise<TData>;
     }
 
-    const signal = options?.signal;
-    const promise = fetcher(signal)
+    const fetchController = new AbortController();
+    const tracked: InFlightRequest = {
+      controller: fetchController,
+      activeSignals: new Set<AbortSignal>(),
+      cleanups: [],
+      unscopedSubscribers: 0,
+    };
+    this.attachSubscriber(tracked, options?.signal, true);
+
+    const cleanupInFlight = (target: Promise<unknown>) => {
+      this.inFlight.delete(target);
+      for (const cleanup of tracked.cleanups) {
+        cleanup();
+      }
+      tracked.cleanups.length = 0;
+      tracked.activeSignals.clear();
+    };
+
+    const promise = fetcher(fetchController.signal)
       .then((data) => {
+        cleanupInFlight(promise);
         const current = this.entries.get(key);
         if (current?.promise === promise) {
           this.entries.delete(key);
@@ -188,10 +222,11 @@ export class QueryCache {
         return data;
       })
       .catch((err: unknown) => {
+        cleanupInFlight(promise);
         const current = this.entries.get(key);
         if (current?.promise === promise) {
           current.promise = undefined;
-          if (retainError && !signal?.aborted) {
+          if (retainError && !fetchController.signal.aborted) {
             current.settledPromise = undefined;
             current.settledError = promise;
             current.errorTimestamp = Date.now();
@@ -202,6 +237,8 @@ export class QueryCache {
         }
         throw err;
       });
+
+    this.inFlight.set(promise, tracked);
 
     if (retainError) {
       promise.catch(() => undefined);
@@ -262,6 +299,77 @@ export class QueryCache {
     }
     if (fallbackKey !== undefined) {
       this.entries.delete(fallbackKey);
+      this.epochs.delete(fallbackKey);
+      if (!this.keyListeners.has(fallbackKey)) {
+        this.keyVersions.delete(fallbackKey);
+      }
+    }
+  }
+
+  private attachSubscriber(tracked: InFlightRequest, signal: AbortSignal | undefined, isInitial: boolean): void {
+    if (!signal) {
+      tracked.unscopedSubscribers += 1;
+      return;
+    }
+    if (signal.aborted) {
+      if (isInitial) {
+        tracked.controller.abort(signal.reason);
+      }
+      return;
+    }
+    if (tracked.activeSignals.has(signal)) {
+      return;
+    }
+    tracked.activeSignals.add(signal);
+    const onAbort = () => {
+      if (!tracked.activeSignals.delete(signal)) {
+        return;
+      }
+      if (tracked.activeSignals.size === 0 && tracked.unscopedSubscribers === 0) {
+        tracked.controller.abort(signal.reason);
+      }
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    tracked.cleanups.push(() => {
+      signal.removeEventListener("abort", onAbort);
+    });
+  }
+
+  private setEpoch(key: string, epoch: number): void {
+    this.epochs.delete(key);
+    this.epochs.set(key, epoch);
+    this.trimMetadataMap(this.epochs, key);
+  }
+
+  private setKeyVersion(key: string, version: number): void {
+    this.keyVersions.delete(key);
+    this.keyVersions.set(key, version);
+    this.trimMetadataMap(this.keyVersions, key);
+  }
+
+  private trimMetadataMap(map: Map<string, number>, excludeKey?: string): void {
+    while (map.size > this.maxEntries) {
+      let target: string | undefined;
+      for (const candidate of map.keys()) {
+        if (candidate === excludeKey) continue;
+        if (!this.entries.has(candidate) && !this.keyListeners.has(candidate)) {
+          target = candidate;
+          break;
+        }
+      }
+      if (target === undefined) {
+        for (const candidate of map.keys()) {
+          if (candidate === excludeKey) continue;
+          if (!this.keyListeners.has(candidate)) {
+            target = candidate;
+            break;
+          }
+        }
+      }
+      if (target === undefined) {
+        break;
+      }
+      map.delete(target);
     }
   }
 
@@ -279,15 +387,17 @@ export class QueryCache {
     }
 
     const matching = new Set<string>();
-    for (const keys of [this.entries.keys(), this.epochs.keys(), this.keyListeners.keys()]) {
+    for (const keys of [this.entries.keys(), this.epochs.keys(), this.keyVersions.keys(), this.keyListeners.keys()]) {
       for (const key of keys) {
         if (key.startsWith(pattern)) matching.add(key);
       }
     }
     for (const key of matching) {
-      this.entries.delete(key);
-      this.epochs.set(key, (this.epochs.get(key) ?? 0) + 1);
-      this.keyVersions.set(key, this._version);
+      const hadEntry = this.entries.delete(key);
+      if (hadEntry || this.keyListeners.has(key) || this.epochs.has(key)) {
+        this.setEpoch(key, (this.epochs.get(key) ?? 0) + 1);
+      }
+      this.setKeyVersion(key, this._version);
     }
     this.notify(matching);
   }
@@ -300,7 +410,7 @@ export class QueryCache {
 
   private notifyKey(key: string): void {
     this._version += 1;
-    this.keyVersions.set(key, this._version);
+    this.setKeyVersion(key, this._version);
     this.notifyListeners(this.listeners);
     this.notifySubscribers(key);
   }

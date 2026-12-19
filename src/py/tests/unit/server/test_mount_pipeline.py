@@ -23,6 +23,7 @@ from vertebra._vertebra import (
     STREAM_FLAG_TRAILERS,
     Request,
     Response,
+    TopicSubscription,
 )
 from vertebra.framework.app import Vertebra
 from vertebra.framework.middleware import NextHandler
@@ -1315,3 +1316,109 @@ async def test_mounted_app_runner_streaming_preserves_telemetry_span_until_compl
     assert header_map["x-parent-mw"] == "1"
     assert "traceparent" in header_map
     assert spans[0].status_code == 200
+
+
+@pytest.mark.parametrize("empty_status", [200, 202])
+async def test_worker_middleware_empty_2xx_replacement_is_not_treated_as_stream_continuation(
+    monkeypatch: pytest.MonkeyPatch,
+    empty_status: int,
+) -> None:
+    """Middleware replacing a stream sentinel with an unrelated empty 2xx Response abandons the stream cleanly."""
+    closed = False
+    frames: list[tuple[int, int, int, Any, bytes]] = []
+    submitted: list[Response] = []
+    monkeypatch.setattr(
+        streaming_mod,
+        "submit_stream_frame",
+        lambda req_id, status, flags, headers, body: frames.append((req_id, status, flags, headers, body)),
+    )
+
+    class _TrackedStream:
+        def __aiter__(self) -> "_TrackedStream":
+            return self
+
+        async def __anext__(self) -> bytes:
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            nonlocal closed
+            closed = True
+
+    @get("/events")
+    async def events() -> Any:
+        return (200, [("content-type", "text/plain")], _TrackedStream())
+
+    app = Vertebra(route_handlers=[events])
+    compiled = compile_handler_table(app._handlers)
+    hid = next(iter(compiled))
+
+    async def replace_empty(request: Request, call_next: NextHandler) -> Response:
+        _ = await call_next(request)
+        return Response(empty_status, b"", [("x-replaced", "empty")], request.request_id)
+
+    pipeline = _compile_worker_middleware_pipeline([replace_empty], compiled, ExceptionDispatchContext(), None)
+    req = Request.from_parts("GET", "/events", handler_id=hid, request_id=915)
+    await _run_worker_middleware_request(pipeline, req, ExceptionDispatchContext(), submitted.append)
+
+    assert closed is True
+    assert frames == []
+    assert len(submitted) == 1
+    assert submitted[0].status == empty_status
+    assert bytes(submitted[0].body) == b""
+    assert (b"x-replaced", b"empty") in submitted[0].headers
+
+
+@pytest.mark.parametrize("async_hook", [False, True], ids=["sync-direct-hook", "async-direct-hook"])
+async def test_dispatch_stream_topic_subscription_applies_before_send_direct_header_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+    async_hook: bool,
+) -> None:
+    """TopicSubscription direct submits execute sync and async before_send direct header hooks."""
+    captured: list[tuple[int, TopicSubscription, int, Any]] = []
+    statuses: list[int] = []
+    monkeypatch.setattr(
+        streaming_mod,
+        "submit_topic_subscription",
+        lambda req_id, sub, status=200, headers=None: captured.append((req_id, sub, status, headers)),
+    )
+
+    class _AsyncTopicHeaderHook:
+        def __call__(self, response: Response, _request: Request) -> Response:
+            return response
+
+        async def on_direct_headers(self, response: Response, _request: Request) -> Response:
+            await asyncio.sleep(0)
+            response.append_header("x-topic-hook", "applied")
+            return response
+
+    class _SyncTopicHeaderHook:
+        def __call__(self, response: Response, _request: Request) -> Response:
+            return response
+
+        def on_direct_headers(self, response: Response, _request: Request) -> Response:
+            response.append_header("x-topic-hook", "applied")
+            return response
+
+    hook: Any = _AsyncTopicHeaderHook() if async_hook else _SyncTopicHeaderHook()
+    sub = TopicSubscription("updates")
+    req = Request.from_parts("GET", "/topic", request_id=444)
+    ctx = ExceptionDispatchContext(before_send=(hook,))
+    res = streaming_mod._dispatch_stream(
+        (201, [("x-initial", "yes")], sub),
+        444,
+        lambda _resp: None,
+        before_send_ctx=ctx,
+        request=req,
+        on_status=statuses.append,
+    )
+    if inspect.iscoroutine(res):
+        await res
+
+    assert statuses == [201]
+    assert len(captured) == 1
+    req_id, sent_sub, sent_status, sent_headers = captured[0]
+    assert req_id == 444
+    assert sent_sub is sub
+    assert sent_status == 201
+    assert (b"x-initial", b"yes") in sent_headers
+    assert (b"x-topic-hook", b"applied") in sent_headers

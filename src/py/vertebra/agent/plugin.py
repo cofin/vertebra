@@ -6,11 +6,16 @@ vertebra.framework.Vertebra and registered host-framework adapters with automati
 opt-attribute handler discovery.
 """
 
+import asyncio
+import contextlib
 import importlib.metadata
+import logging
+import os
 import threading
 from collections.abc import AsyncIterable, Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
+import anyio
 import msgspec
 
 from vertebra._vertebra import Request
@@ -19,7 +24,7 @@ from vertebra.agent.a2a.routes import A2AHttpHandler
 from vertebra.agent.a2a.service import A2AService
 from vertebra.agent.bots.router import BotRouter
 from vertebra.agent.bots.types import BotAdapter
-from vertebra.agent.confirmation import ConfirmationGate, ConfirmationTicketStore
+from vertebra.agent.confirmation import AsyncConfirmationGate, ConfirmationTicketStore
 from vertebra.agent.controller import AgentChatController
 from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext
@@ -42,6 +47,7 @@ from vertebra.framework.config import AppConfig
 from vertebra.framework.di import Provider
 from vertebra.framework.plugins import InitPlugin, ReceiveRoutePlugin
 from vertebra.framework.routing.router import Route
+from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -67,54 +73,13 @@ _HOST_ADAPTERS: dict[str, HostAdapter] = {}
 _HOST_ADAPTER_EPS_LOCK = threading.Lock()
 _HOST_ADAPTER_LOADED_GROUPS: set[str] = set()
 
+logger = logging.getLogger(__name__)
+
 
 def register_host_adapter(module_prefix: str, adapter: Callable[["AgentPlugin", Any], Any]) -> None:
     """Register or replace an ``AgentPlugin`` host adapter keyed by ``app_config`` module prefix."""
     with _HOST_ADAPTERS_LOCK:
         _HOST_ADAPTERS[module_prefix] = adapter
-
-
-def _ensure_host_adapters_loaded() -> None:
-    """Lazily load entry-point host adapters once per process."""
-    if _HOST_ADAPTER_GROUP in _HOST_ADAPTER_LOADED_GROUPS:
-        return
-    with _HOST_ADAPTER_EPS_LOCK:
-        if _HOST_ADAPTER_GROUP in _HOST_ADAPTER_LOADED_GROUPS:
-            return
-        try:
-            eps = importlib.metadata.entry_points(group=_HOST_ADAPTER_GROUP)
-        except ImportError:
-            _HOST_ADAPTER_LOADED_GROUPS.add(_HOST_ADAPTER_GROUP)
-            return
-        loaded: list[tuple[str, HostAdapter]] = []
-        for ep in eps:
-            try:
-                candidate = ep.load()
-            except ImportError:
-                continue
-            if callable(candidate):
-                loaded.append((ep.name, cast("HostAdapter", candidate)))
-        with _HOST_ADAPTERS_LOCK:
-            for prefix, adapter in loaded:
-                _HOST_ADAPTERS.setdefault(prefix, adapter)
-        _HOST_ADAPTER_LOADED_GROUPS.add(_HOST_ADAPTER_GROUP)
-
-
-def _match_host_adapter(mod_name: str) -> HostAdapter | None:
-    with _HOST_ADAPTERS_LOCK:
-        items = sorted(_HOST_ADAPTERS.items(), key=lambda entry: len(entry[0]), reverse=True)
-    for prefix, adapter in items:
-        if mod_name == prefix or mod_name.startswith(f"{prefix}."):
-            return adapter
-    return None
-
-
-def _resolve_host_adapter(mod_name: str) -> HostAdapter | None:
-    adapter = _match_host_adapter(mod_name)
-    if adapter is not None:
-        return adapter
-    _ensure_host_adapters_loaded()
-    return _match_host_adapter(mod_name)
 
 
 class AgentPluginConfig(msgspec.Struct, frozen=True, kw_only=True):
@@ -159,7 +124,7 @@ class AgentPluginConfig(msgspec.Struct, frozen=True, kw_only=True):
     workflow_engine: Any = None
     """Optional pre-built `WorkflowEngine` handling `/workflows/{run_id}/resume` requests."""
     confirmation_store: ConfirmationTicketStore | None = None
-    """Optional `ConfirmationTicketStore` wired into the default `ConfirmationGate`."""
+    """Optional `ConfirmationTicketStore` wired into the default `AsyncConfirmationGate`."""
     bots: Sequence[BotAdapter] = ()
     """Native Slack, Discord, and Google Chat bot adapters mounted as webhook routes."""
     bot_router: BotRouter | None = None
@@ -192,7 +157,7 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
         self.confirmation_store: ConfirmationTicketStore | None = self.config.confirmation_store
         if self.config.runtime is None:
             confirmation_gate = (
-                ConfirmationGate(store=self.confirmation_store) if self.confirmation_store is not None else None
+                AsyncConfirmationGate(store=self.confirmation_store) if self.confirmation_store is not None else None
             )
             self.runtime = AgentRuntime(
                 telemetry=recorder,
@@ -331,93 +296,64 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             )
         else:
             self.bot_router = self.config.bot_router
+        self._bot_loop_tasks: list[asyncio.Task[None]] = []
+        self._bot_loop_stop_event: anyio.Event | None = None
 
-    def _native_chat_routes(self) -> tuple[Route, ...]:
-        """Build native Route objects for the agent chat controller endpoints."""
-        prefix = self.config.agent_base_path.rstrip("/")
-        ctrl = self.chat_controller
-
-        async def _chat_endpoint(
-            request: Request,
-        ) -> tuple[int, dict[str, str], "bytes | AsyncIterable[bytes] | StreamBody"]:
-            headers = request.headers_dict()
-            context = AgentContext.current() or AgentContext.from_scope(
-                request.asgi_scope().copy(), identity_source=self.config.identity_source
-            )
-            return await ctrl.handle_request(request.method, request.path, headers, request.body or b"", context)
-
-        return tuple(
-            Route(method=method, path=f"{prefix}{path}", handler=_chat_endpoint)
-            for method, path in self._CHAT_ENDPOINT_SPECS
-        )
-
-    def _native_bot_routes(self) -> tuple[Route, ...]:
-        """Build native POST webhook Route objects for configured chat bot adapters."""
+    async def start_bot_loops(self) -> None:
+        """Start enabled chat bot dev loops when ``VERTEBRA_BOT_LOOPS`` is active."""
         if not self.bots or self.bot_router is None:
-            return ()
-        router = self.bot_router
-        return tuple(
-            Route(
-                method="POST",
-                path=adapter.webhook_path,
-                handler=_make_bot_webhook_handler(adapter, router),
-            )
-            for adapter in self.bots
+            return
+        raw_env = os.environ.get("VERTEBRA_BOT_LOOPS", "").strip()
+        if not raw_env or raw_env.lower() in {"0", "false", "no", "off"}:
+            return
+
+        normalized = raw_env.lower()
+        run_all = normalized in {"1", "true", "yes", "on", "all"}
+        requested_platforms = (
+            set() if run_all else {item.strip().lower() for item in raw_env.split(",") if item.strip()}
         )
+
+        runnable: list[BotAdapter] = []
+        for adapter in self.bots:
+            if not bool(getattr(adapter, "dev_loop_supported", False)):
+                continue
+            if run_all or adapter.platform in requested_platforms:
+                runnable.append(adapter)
+        if not runnable:
+            return
+
+        if self._bot_loop_tasks:
+            self._bot_loop_tasks = [task for task in self._bot_loop_tasks if not task.done()]
+        if self._bot_loop_tasks:
+            return
+
+        stop_event = anyio.Event()
+        self._bot_loop_stop_event = stop_event
+        router = self.bot_router
+        for adapter in runnable:
+            task = asyncio.create_task(_run_bot_loop_task(adapter, router, stop_event))
+            self._bot_loop_tasks.append(task)
 
     async def aclose(self) -> None:
-        """Close configured chat bot adapters and flush the shared bot router."""
+        """Close configured chat bot adapters, shared stores, live bridge, and bot router."""
+        if self._bot_loop_stop_event is not None:
+            self._bot_loop_stop_event.set()
+        tasks = list(self._bot_loop_tasks)
+        self._bot_loop_tasks.clear()
+        if tasks:
+            with anyio.CancelScope(shield=True):
+                for task in tasks:
+                    task.cancel()
+                for task in tasks:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+        self._bot_loop_stop_event = None
         for adapter in self.bots:
             await aclose_quietly(adapter)
         await aclose_quietly(self.bot_router)
-
-    def _mount_native_protocols(self, app: Vertebra) -> None:
-        """Mount native MCP and A2A protocol handlers and discovery documents onto ``app``."""
-        if self.mcp_service is not None:
-            self.mcp_service.bind_di(app.dependency_registry, app.dependency_context)
-            if not any(mounted is app for mounted in self._mcp_shutdown_apps):
-                self._mcp_shutdown_apps.append(app)
-                if self.mcp_server is not None and self.mcp_server.has_lifespan:
-                    if self.mcp_server.startup not in app._startup_hooks:
-                        app.on_startup(self.mcp_server.startup)
-                    if self.mcp_server.shutdown not in app._shutdown_hooks:
-                        app.on_shutdown(self.mcp_server.shutdown)
-                elif self.mcp_service.aclose not in app._shutdown_hooks:
-                    app.on_shutdown(self.mcp_service.aclose)
-        if self.mcp_http_handler is not None:
-            self.mcp_http_handler.mount(app, identity_source=self.config.identity_source)
-
-        if self.a2a_service is not None:
-            if self.a2a_http_handler is None:
-                self.a2a_http_handler = self._build_a2a_handler(self.a2a_service)
-            self.a2a_http_handler.mount(app, identity_source=self.config.identity_source)
-            if not any(mounted is app for mounted in self._a2a_shutdown_apps):
-                self._a2a_shutdown_apps.append(app)
-                if self.a2a_service.aclose not in app._shutdown_hooks:
-                    app.on_shutdown(self.a2a_service.aclose)
-
-        if (
-            self.acp_service is not None
-            and self.acp_mount is not None
-            and not any(mounted is app for mounted in self._acp_mounted_apps)
-        ):
-            self._acp_mounted_apps.append(app)
-            app.mount(self.acp_service.config.path, self.acp_mount, protocol="asgi")
-            if self.acp_service.aclose not in app._shutdown_hooks:
-                app.on_shutdown(self.acp_service.aclose)
-
-        if self.live_bridge is not None and not any(mounted is app for mounted in self._live_mounted_apps):
-            self._live_mounted_apps.append(app)
-            app.mount(self.live_bridge.config.path, self.live_bridge, protocol="asgi")
-
-        if not any(mounted is app for mounted in self._runtime_shutdown_apps):
-            self._runtime_shutdown_apps.append(app)
-            if self.chat_controller.aclose not in app._shutdown_hooks:
-                app.on_shutdown(self.chat_controller.aclose)
-            if self.runtime.aclose not in app._shutdown_hooks:
-                app.on_shutdown(self.runtime.aclose)
-            if self.aclose not in app._shutdown_hooks:
-                app.on_shutdown(self.aclose)
+        await aclose_quietly(self.live_bridge)
+        await aclose_quietly(self.confirmation_store)
+        await aclose_quietly(self.workflow_store)
 
     def mount_native(self, app: Vertebra) -> None:
         """Mount agent routes and discovery endpoints on native Vertebra app."""
@@ -559,6 +495,8 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                 app_config.on_shutdown.append(self.runtime.aclose)
             if self.aclose not in app_config.on_shutdown:
                 app_config.on_shutdown.append(self.aclose)
+            if self.bots and self.start_bot_loops not in app_config.on_startup:
+                app_config.on_startup.append(self.start_bot_loops)
 
             return app_config
 
@@ -605,9 +543,9 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             if self.mcp_service is not None:
                 self.mcp_service.validate()
 
+        startup = getattr(app_config, "on_startup", None)
         shutdown = getattr(app_config, "on_shutdown", None)
         if self.mcp_service is not None:
-            startup = getattr(app_config, "on_startup", None)
             if self.mcp_server is not None and self.mcp_server.has_lifespan:
                 if isinstance(startup, list) and self.mcp_server.startup not in startup:
                     startup.append(self.mcp_server.startup)
@@ -615,6 +553,8 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                     shutdown.append(self.mcp_server.shutdown)
             elif isinstance(shutdown, list) and self.mcp_service.aclose not in shutdown:
                 shutdown.append(self.mcp_service.aclose)
+        if self.bots and isinstance(startup, list) and self.start_bot_loops not in startup:
+            startup.append(self.start_bot_loops)
         if isinstance(shutdown, list):
             if self.chat_controller.aclose not in shutdown:
                 shutdown.append(self.chat_controller.aclose)
@@ -624,6 +564,89 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                 shutdown.append(self.aclose)
 
         return app_config
+
+    def _native_chat_routes(self) -> tuple[Route, ...]:
+        """Build native Route objects for the agent chat controller endpoints."""
+        prefix = self.config.agent_base_path.rstrip("/")
+        ctrl = self.chat_controller
+
+        async def _chat_endpoint(
+            request: Request,
+        ) -> tuple[int, dict[str, str], "bytes | AsyncIterable[bytes] | StreamBody"]:
+            headers = request.headers_dict()
+            context = AgentContext.current() or AgentContext.from_scope(
+                request.asgi_scope().copy(), identity_source=self.config.identity_source
+            )
+            return await ctrl.handle_request(request.method, request.path, headers, request.body or b"", context)
+
+        return tuple(
+            Route(method=method, path=f"{prefix}{path}", handler=_chat_endpoint)
+            for method, path in self._CHAT_ENDPOINT_SPECS
+        )
+
+    def _native_bot_routes(self) -> tuple[Route, ...]:
+        """Build native POST webhook Route objects for configured chat bot adapters."""
+        if not self.bots or self.bot_router is None:
+            return ()
+        router = self.bot_router
+        return tuple(
+            Route(
+                method="POST",
+                path=adapter.webhook_path,
+                handler=_make_bot_webhook_handler(adapter, router),
+            )
+            for adapter in self.bots
+        )
+
+    def _mount_native_protocols(self, app: Vertebra) -> None:
+        """Mount native MCP and A2A protocol handlers and discovery documents onto ``app``."""
+        if self.mcp_service is not None:
+            self.mcp_service.bind_di(app.dependency_registry, app.dependency_context)
+            if not any(mounted is app for mounted in self._mcp_shutdown_apps):
+                self._mcp_shutdown_apps.append(app)
+                if self.mcp_server is not None and self.mcp_server.has_lifespan:
+                    if self.mcp_server.startup not in app._startup_hooks:
+                        app.on_startup(self.mcp_server.startup)
+                    if self.mcp_server.shutdown not in app._shutdown_hooks:
+                        app.on_shutdown(self.mcp_server.shutdown)
+                elif self.mcp_service.aclose not in app._shutdown_hooks:
+                    app.on_shutdown(self.mcp_service.aclose)
+        if self.mcp_http_handler is not None:
+            self.mcp_http_handler.mount(app, identity_source=self.config.identity_source)
+
+        if self.a2a_service is not None:
+            if self.a2a_http_handler is None:
+                self.a2a_http_handler = self._build_a2a_handler(self.a2a_service)
+            self.a2a_http_handler.mount(app, identity_source=self.config.identity_source)
+            if not any(mounted is app for mounted in self._a2a_shutdown_apps):
+                self._a2a_shutdown_apps.append(app)
+                if self.a2a_service.aclose not in app._shutdown_hooks:
+                    app.on_shutdown(self.a2a_service.aclose)
+
+        if (
+            self.acp_service is not None
+            and self.acp_mount is not None
+            and not any(mounted is app for mounted in self._acp_mounted_apps)
+        ):
+            self._acp_mounted_apps.append(app)
+            app.mount(self.acp_service.config.path, self.acp_mount, protocol="asgi")
+            if self.acp_service.aclose not in app._shutdown_hooks:
+                app.on_shutdown(self.acp_service.aclose)
+
+        if self.live_bridge is not None and not any(mounted is app for mounted in self._live_mounted_apps):
+            self._live_mounted_apps.append(app)
+            app.mount(self.live_bridge.config.path, self.live_bridge, protocol="asgi")
+
+        if not any(mounted is app for mounted in self._runtime_shutdown_apps):
+            self._runtime_shutdown_apps.append(app)
+            if self.bots and self.start_bot_loops not in app._startup_hooks:
+                app.on_startup(self.start_bot_loops)
+            if self.chat_controller.aclose not in app._shutdown_hooks:
+                app.on_shutdown(self.chat_controller.aclose)
+            if self.runtime.aclose not in app._shutdown_hooks:
+                app.on_shutdown(self.runtime.aclose)
+            if self.aclose not in app._shutdown_hooks:
+                app.on_shutdown(self.aclose)
 
     def _discover_handlers(self, handlers: list[Any]) -> None:
         """Walk route handler hierarchy and register annotated tools, resources, and prompts."""
@@ -711,6 +734,23 @@ def _make_bot_webhook_handler(
     return _bot_endpoint
 
 
+async def _run_bot_loop_task(
+    adapter: BotAdapter,
+    router: BotRouter,
+    stop_event: anyio.Event,
+) -> None:
+    try:
+        await adapter.run_dev_loop(router, stop_event=stop_event)
+    except MissingDependencyError as exc:
+        logger.warning(
+            "Skipping bot dev loop for %s (%s): %s %s",
+            adapter.platform,
+            adapter.webhook_path,
+            exc,
+            exc.hint,
+        )
+
+
 def _advertise_confirmation_endpoint(config: MCPConfig, agent_base_path: str) -> MCPConfig:
     """Return ``config`` with its WebMCP manifest naming the agent confirmation route.
 
@@ -727,3 +767,46 @@ def _advertise_confirmation_endpoint(config: MCPConfig, agent_base_path: str) ->
         return config
     endpoint = f"{agent_base_path.rstrip('/')}/confirmations/{{token}}"
     return msgspec.structs.replace(config, webmcp=msgspec.structs.replace(webmcp, confirmation_endpoint=endpoint))
+
+
+def _ensure_host_adapters_loaded() -> None:
+    """Lazily load entry-point host adapters once per process."""
+    if _HOST_ADAPTER_GROUP in _HOST_ADAPTER_LOADED_GROUPS:
+        return
+    with _HOST_ADAPTER_EPS_LOCK:
+        if _HOST_ADAPTER_GROUP in _HOST_ADAPTER_LOADED_GROUPS:
+            return
+        try:
+            eps = importlib.metadata.entry_points(group=_HOST_ADAPTER_GROUP)
+        except ImportError:
+            _HOST_ADAPTER_LOADED_GROUPS.add(_HOST_ADAPTER_GROUP)
+            return
+        loaded: list[tuple[str, HostAdapter]] = []
+        for ep in eps:
+            try:
+                candidate = ep.load()
+            except ImportError:
+                continue
+            if callable(candidate):
+                loaded.append((ep.name, cast("HostAdapter", candidate)))
+        with _HOST_ADAPTERS_LOCK:
+            for prefix, adapter in loaded:
+                _HOST_ADAPTERS.setdefault(prefix, adapter)
+        _HOST_ADAPTER_LOADED_GROUPS.add(_HOST_ADAPTER_GROUP)
+
+
+def _match_host_adapter(mod_name: str) -> HostAdapter | None:
+    with _HOST_ADAPTERS_LOCK:
+        items = sorted(_HOST_ADAPTERS.items(), key=lambda entry: len(entry[0]), reverse=True)
+    for prefix, adapter in items:
+        if mod_name == prefix or mod_name.startswith(f"{prefix}."):
+            return adapter
+    return None
+
+
+def _resolve_host_adapter(mod_name: str) -> HostAdapter | None:
+    adapter = _match_host_adapter(mod_name)
+    if adapter is not None:
+        return adapter
+    _ensure_host_adapters_loaded()
+    return _match_host_adapter(mod_name)

@@ -2,8 +2,7 @@
 
 import os
 import time
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Final, Self, cast
+from typing import Any, Final, Self, cast
 
 import msgspec
 
@@ -13,7 +12,6 @@ from vertebra.db.adapters.duckdb.queue import (
     AsyncDuckDBQueueStore,
     SyncDuckDBQueueStore,
 )
-from vertebra.db.driver.capabilities import QueueHeartbeatResult
 from vertebra.framework.queues.backends.sql import (
     _SqlQueueBackendBase,
     envelope_to_queue_entry,
@@ -21,20 +19,14 @@ from vertebra.framework.queues.backends.sql import (
     unpack_queue_settings,
 )
 from vertebra.framework.queues.base import (
-    CronLease,
     DeadLetterEntry,
     QueueBackendSettings,
     QueueConfig,
     TaskEnvelope,
-    TaskRecord,
-    TaskResultRecord,
     make_claim_id,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
-
-if TYPE_CHECKING:
-    from vertebra.framework.queues.base import TaskLane
 
 __all__ = (
     "DUCKDB_QUEUE_DDL",
@@ -222,42 +214,6 @@ class DuckDBQueueBackend(_SqlQueueBackendBase):
             return msgspec.structs.replace(envelope, task_id=assigned_id)
         return envelope
 
-    async def dequeue(
-        self,
-        lanes: "Sequence[TaskLane]",
-        *,
-        batch_size: int = 1,
-        timeout_seconds: float = 0.0,
-    ) -> list[TaskEnvelope]:
-        """Atomically claim ready task envelopes across the specified lanes."""
-        await self._ensure_ready()
-        return await super().dequeue(lanes, batch_size=batch_size, timeout_seconds=timeout_seconds)
-
-    async def ack(self, envelope: TaskEnvelope) -> bool:
-        """Acknowledge a claimed task envelope with attempt and worker fencing."""
-        await self._ensure_ready()
-        return await super().ack(envelope)
-
-    async def heartbeat(
-        self,
-        envelope_or_ids: TaskEnvelope | Sequence[str],
-        *,
-        worker_id: str | None = None,
-        lease_seconds: float | None = None,
-    ) -> QueueHeartbeatResult:
-        """Extend visibility leases for active claimed tasks and report cancel requests."""
-        await self._ensure_ready()
-        return await super().heartbeat(
-            envelope_or_ids,
-            worker_id=worker_id,
-            lease_seconds=lease_seconds,
-        )
-
-    async def release(self, envelope: TaskEnvelope, *, delay_seconds: float | None = None) -> bool:
-        """Return a claimed task to ready status without incrementing attempt."""
-        await self._ensure_ready()
-        return await super().release(envelope, delay_seconds=delay_seconds)
-
     async def nack(
         self,
         envelope: TaskEnvelope,
@@ -308,137 +264,10 @@ class DuckDBQueueBackend(_SqlQueueBackendBase):
         effective_lease = lease_seconds if lease_seconds is not None else self._config.visibility_timeout_seconds
         return await store.reap_stale(lease_seconds=effective_lease)
 
-    async def get_task(self, task_id: str) -> TaskRecord | dict[str, Any] | None:
-        """Retrieve task metadata from the backing DuckDB queue store."""
-        await self._ensure_ready()
-        return await super().get_task(task_id)
-
-    async def list_tasks(
-        self,
-        status: str | None = None,
-        queue: str | None = None,
-        lane: str | None = None,
-        task_name: str | None = None,
-        key: str | None = None,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> tuple[list[Any], int]:
-        """List task records with filtering, pagination, and exact total count."""
-        await self._ensure_ready()
-        return await super().list_tasks(
-            status=status,
-            queue=queue,
-            lane=lane,
-            task_name=task_name,
-            key=key,
-            limit=limit,
-            offset=offset,
-        )
-
-    async def get_statistics(self, queue: str | None = None) -> dict[str, int]:
-        """Return aggregated per-status counts and DLQ count from the backing store."""
-        await self._ensure_ready()
-        return await super().get_statistics(queue=queue)
-
-    async def request_cancel(self, task_id: str) -> bool:
-        """Flag an active claimed task as cancel-requested in the backing store."""
-        await self._ensure_ready()
-        return await super().request_cancel(task_id)
-
-    async def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
-        """Cancel a queued task, or request cooperative cancellation for a running task."""
-        await self._ensure_ready()
-        return await super().cancel_task(task_id, include_running=include_running)
-
-    async def retry_task(self, task_id: str) -> TaskEnvelope | None:
-        """Re-enqueue a failed or dead-lettered task in the backing DuckDB store."""
-        await self._ensure_ready()
-        return await super().retry_task(task_id)
-
-    async def list_dlq(self, *, limit: int = 100) -> list[DeadLetterEntry]:
-        """Fetch dead-letter entries from the backing DuckDB queue store."""
-        await self._ensure_ready()
-        return await super().list_dlq(limit=limit)
-
-    async def replay_dlq(self, dlq_id: str) -> TaskEnvelope | None:
-        """Replay a dead-letter task by re-enqueuing it with reset attempt count."""
-        await self._ensure_ready()
-        return await super().replay_dlq(dlq_id)
-
-    async def purge_terminal(
-        self,
-        older_than_seconds: float | None = None,
-        limit: int | None = None,
-    ) -> int:
-        """Purge terminal task records older than ``older_than_seconds`` up to ``limit``."""
-        await self._ensure_ready()
-        return await super().purge_terminal(older_than_seconds=older_than_seconds, limit=limit)
-
-    async def acquire_lease(
-        self,
-        lease_key: str,
-        owner_id: str,
-        ttl_seconds: float,
-        *,
-        slot: str | None = None,
-    ) -> CronLease | None:
-        """Acquire or renew a cron leader lease in the backing DuckDB store."""
-        await self._ensure_ready()
-        return await super().acquire_lease(lease_key, owner_id, ttl_seconds, slot=slot)
-
-    async def renew_lease(
-        self,
-        lease_key: str,
-        owner_id: str,
-        ttl_seconds: float,
-        *,
-        slot: str | None = None,
-    ) -> CronLease | None:
-        """Renew lease matching active owner."""
-        await self._ensure_ready()
-        return await super().renew_lease(lease_key, owner_id, ttl_seconds, slot=slot)
-
     async def release_lease(self, lease_key: str, owner_id: str) -> bool:
         """Release a held cron leader lease matching ``owner_id``."""
         store = await self._ensure_ready()
         return await store.release_lease(lease_key, owner_id=owner_id)
-
-    async def astore_result(self, record: TaskResultRecord) -> None:
-        """Persist a task execution result in the backing DuckDB store when supported."""
-        await self._ensure_ready()
-        await super().astore_result(record)
-
-    async def aget_result(self, task_id: str) -> TaskResultRecord | None:
-        """Retrieve a durable ``TaskResultRecord`` from the backing store when supported."""
-        await self._ensure_ready()
-        return await super().aget_result(task_id)
-
-    async def reserve_identity(
-        self,
-        key: str,
-        task_id: str,
-        *,
-        task_name: str = "",
-        ttl_seconds: float | None = None,
-    ) -> bool:
-        """Reserve the task identity unless another job owns it."""
-        await self._ensure_ready()
-        return await super().reserve_identity(
-            key,
-            task_id,
-            task_name=task_name,
-            ttl_seconds=ttl_seconds,
-        )
-
-    async def has_identity(self, key: str) -> bool:
-        """Return whether a reservation is active in the backing store."""
-        await self._ensure_ready()
-        return await super().has_identity(key)
-
-    async def reset_identity(self, key: str, *, expected_task_id: str | None = None) -> bool:
-        """Release a reservation only if the requested owner still holds it."""
-        await self._ensure_ready()
-        return await super().reset_identity(key, expected_task_id=expected_task_id)
 
     async def close(self) -> None:
         """Close the DuckDB driver owned by this backend, leaving caller-owned resources open."""

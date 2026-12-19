@@ -7,7 +7,7 @@ for inter-agent communication, discovery, streaming, and task coordination.
 from typing import TYPE_CHECKING
 
 from vertebra.agent.a2a.config import A2AConfig
-from vertebra.agent.a2a.interactions import InteractionsApiTransport
+from vertebra.agent.a2a.interactions import InteractionsAPITransport
 from vertebra.agent.a2a.models import (
     TERMINAL_A2A_STATES,
     AgentCapabilities,
@@ -84,7 +84,7 @@ __all__ = (
     "FilePart",
     "FileUriPolicy",
     "FileUriPolicyError",
-    "InteractionsApiTransport",
+    "InteractionsAPITransport",
     "Message",
     "Part",
     "PushNotificationAuthenticationInfo",

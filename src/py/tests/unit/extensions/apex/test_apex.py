@@ -9,7 +9,8 @@ import pytest
 import vertebra.extensions.apex as apex_mod
 from tests.unit._wire import StubRequester, WireRequest, WireResponse, WireServer
 from vertebra._vertebra import AsyncHttpClient, HttpResponse
-from vertebra.agent.confirmation import ConfirmationGate as RuntimeConfirmationGate
+from vertebra.agent.confirmation import AsyncConfirmationGate as RuntimeAsyncConfirmationGate
+from vertebra.agent.confirmation import SyncConfirmationGate as RuntimeSyncConfirmationGate
 from vertebra.extensions.apex import (
     ApexAccessPolicy,
     ApexFederatedQuery,
@@ -24,15 +25,17 @@ from vertebra.extensions.apex import (
     ApexPageToolSpec,
     ApexSessionAuth,
     ApexSessionContext,
-    ConfirmationGate,
+    AsyncConfirmationGate,
     DualityViewMCPHandler,
     DualityViewSpec,
     OracleSessionManager,
     ORDSMCPSynthesizer,
     ORDSRestTransport,
+    SyncConfirmationGate,
 )
 from vertebra.extensions.apex import gateway as apex_gateway_mod
-from vertebra.extensions.apex.gateway import ConfirmationGate as GatewayConfirmationGate
+from vertebra.extensions.apex.gateway import AsyncConfirmationGate as GatewayAsyncConfirmationGate
+from vertebra.extensions.apex.gateway import SyncConfirmationGate as GatewaySyncConfirmationGate
 from vertebra.framework.realtime.live import LiveState
 from vertebra.typing import UnsupportedBackendError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -315,9 +318,9 @@ def test_apex_federated_query_plan_with_session_bindings() -> None:
 
 @pytest.mark.anyio
 async def test_apex_gateway_policy_page_tools_and_confirmation_gate() -> None:
-    """Verify ApexGateway exposes APEX page tools and enforces ApexAccessPolicy + ConfirmationGate."""
+    """Verify ApexGateway exposes APEX page tools and enforces ApexAccessPolicy + AsyncConfirmationGate."""
     pool = FakeOraclePool()
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     gateway = ApexGateway(
         agent_name="apex-order-agent",
         endpoint_url="https://agents.example.com/a2a",
@@ -364,7 +367,7 @@ async def test_apex_gateway_policy_page_tools_and_confirmation_gate() -> None:
     assert pending["status"] == "confirmation_required"
     assert len(pool.conn.executed) == 0
 
-    gateway.confirmation_gate.approve(
+    await gateway.confirmation_gate.approve(
         "tok-approve-45001",
         target="APEX_ORDER_PKG.APPROVE",
         payload={"p_order_id": 45001},
@@ -418,11 +421,13 @@ async def test_apex_gateway_policy_page_tools_and_confirmation_gate() -> None:
 
 
 def test_apex_confirmation_gate_unification_wildcard_and_owner_isolation() -> None:
-    """Verify APEX uses runtime ConfirmationGate with single-use target/wildcard and owner isolation."""
-    assert ConfirmationGate is RuntimeConfirmationGate
-    assert GatewayConfirmationGate is RuntimeConfirmationGate
+    """Verify APEX uses runtime confirmation gates with single-use target/wildcard and owner isolation."""
+    assert AsyncConfirmationGate is RuntimeAsyncConfirmationGate
+    assert GatewayAsyncConfirmationGate is RuntimeAsyncConfirmationGate
+    assert SyncConfirmationGate is RuntimeSyncConfirmationGate
+    assert GatewaySyncConfirmationGate is RuntimeSyncConfirmationGate
 
-    gate = ConfirmationGate()
+    gate = SyncConfirmationGate()
     assert gate.approve("tok-wild", target="*") is True
     assert gate.is_approved("tok-wild", target="ANY_PKG.PROC", payload={"x": 1}) is True
     assert gate.consume("tok-wild", target="ANY_PKG.PROC", payload={"x": 1}) is True

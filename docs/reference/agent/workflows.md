@@ -104,7 +104,7 @@
 
 ::: vertebra.agent.sessions.BufferedSessionStore
     options:
-      heading_level: 3
+      heading_level: 4
       members:
         - load
         - save

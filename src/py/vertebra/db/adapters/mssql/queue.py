@@ -57,6 +57,7 @@ _ENTRY_SELECT_COLUMNS = ", ".join(_ENTRY_COLUMNS)
 _INSERTED_ENTRY_COLUMNS = ", ".join(f"INSERTED.{col}" for col in _ENTRY_COLUMNS)
 _DELETED_ENTRY_COLUMNS = ", ".join(f"DELETED.{col}" for col in _ENTRY_COLUMNS)
 _JOINED_ENTRY_SELECT_COLUMNS = ", ".join(f"j.{col}" for col in _ENTRY_COLUMNS)
+_IDENTITY_MAX_RETRIES = 16
 
 
 class _BaseMSSQLQueueStore(_BaseSqlQueueStore):
@@ -482,10 +483,17 @@ class SyncMSSQLQueueStore(_BaseMSSQLQueueStore, BaseSyncSqlQueueStore):
         self, key: str, *, job_id: str, task_name: str, ttl_seconds: float | None = None
     ) -> QueueReservation | None:
         """Acquire a single-winner reservation, returning None when acquired or the existing owner."""
-        affected = self._driver.execute(
-            *self._reserve_identity_sql(key, job_id=job_id, task_name=task_name, ttl_seconds=ttl_seconds)
-        )
-        return None if affected > 0 else self.get_reservation(key)
+        for _ in range(_IDENTITY_MAX_RETRIES):
+            affected = self._driver.execute(
+                *self._reserve_identity_sql(key, job_id=job_id, task_name=task_name, ttl_seconds=ttl_seconds)
+            )
+            if affected > 0:
+                return None
+            existing = self.get_reservation(key)
+            if existing is not None:
+                return existing
+        msg = f"Failed to resolve identity reservation for key {key!r} after {_IDENTITY_MAX_RETRIES} attempts"
+        raise RuntimeError(msg)
 
     def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
         """Reserve an idempotency key for ttl_seconds."""
@@ -574,10 +582,17 @@ class AsyncMSSQLQueueStore(_BaseMSSQLQueueStore, BaseAsyncSqlQueueStore):
         self, key: str, *, job_id: str, task_name: str, ttl_seconds: float | None = None
     ) -> QueueReservation | None:
         """Acquire a single-winner reservation, returning None when acquired or the existing owner."""
-        affected = await self._driver.execute(
-            *self._reserve_identity_sql(key, job_id=job_id, task_name=task_name, ttl_seconds=ttl_seconds)
-        )
-        return None if affected > 0 else await self.get_reservation(key)
+        for _ in range(_IDENTITY_MAX_RETRIES):
+            affected = await self._driver.execute(
+                *self._reserve_identity_sql(key, job_id=job_id, task_name=task_name, ttl_seconds=ttl_seconds)
+            )
+            if affected > 0:
+                return None
+            existing = await self.get_reservation(key)
+            if existing is not None:
+                return existing
+        msg = f"Failed to resolve identity reservation for key {key!r} after {_IDENTITY_MAX_RETRIES} attempts"
+        raise RuntimeError(msg)
 
     async def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
         """Reserve an idempotency key for ttl_seconds."""

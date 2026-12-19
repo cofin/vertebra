@@ -2,7 +2,7 @@
 
 Provides CLI commands for managing JavaScript dependencies in
 pyproject.toml ``[tool.vertebra.js]`` (with ``[tool.vtb.js]`` fallback)
-and running frontend build, typecheck, test, and execution tools.
+and running frontend typecheck, test, codegen, and execution tools.
 """
 
 import logging
@@ -17,7 +17,6 @@ from vertebra.build import CODEGEN_SCHEMA_TARGETS, BuildConfig, BuildOrchestrato
 from vertebra.build.executor import build_exec_argv
 from vertebra.build.import_map import ImportMapGenerator
 from vertebra.build.npm import install_js_dependencies
-from vertebra.build.tauri import TauriConfig, export_tauri_spa
 from vertebra.build.testrunner import JsTestRunnerKind, JsTestSuiteOutcome, run_js_test_suite
 from vertebra.build.typecheck import DEFAULT_TSGO_VERSION, TypecheckConfig, run_typecheck
 from vertebra.cli.errors import CLIError
@@ -184,53 +183,6 @@ def install(
             console.success(f"Synced wheel-bundled @vertebra/client to {client_dir}")
     except Exception as exc:
         raise CLIError(f"Failed to resolve dependencies: {exc}") from exc
-
-
-@js.command()
-@click.option(
-    "--target",
-    type=click.Choice(("assets", "static", "tauri")),
-    default="assets",
-    help="Build assets, export a static SPA, or export a Tauri SPA.",
-)
-@click.option("--entry", help="Select a configured frontend entry for the static or Tauri SPA.")
-@click.option("--api-base-url", help="Set the static or Tauri SPA API endpoint.")
-@click.option("--asset-base-url", help="Set the static SPA asset base path (defaults to ./).")
-def build(target: str, entry: str | None, api_base_url: str | None, asset_base_url: str | None) -> None:
-    """Build frontend assets or export a static or Tauri SPA for production."""
-    project_dir = Path.cwd()
-    if target == "assets" and any(value is not None for value in (entry, api_base_url, asset_base_url)):
-        raise CLIError("--entry, --api-base-url, and --asset-base-url require --target static or --target tauri")
-    if target == "tauri" and asset_base_url is not None:
-        raise CLIError("--asset-base-url cannot be overridden with --target tauri (Tauri requires './')")
-
-    try:
-        if target == "tauri":
-            tauri_cfg = TauriConfig.load(project_dir) or TauriConfig()
-            with console.status("Exporting Tauri SPA…"):
-                plan = export_tauri_spa(
-                    project_dir,
-                    tauri_config=tauri_cfg,
-                    entry=entry,
-                    api_base_url=api_base_url,
-                )
-            console.success(f"Tauri SPA exported to {plan.frontend_dist}")
-            return
-
-        orchestrator = BuildOrchestrator(project_dir)
-        if target == "static":
-            with console.status("Exporting static SPA…"):
-                out = orchestrator.build_static(entry=entry, api_base_url=api_base_url, asset_base_url=asset_base_url)
-            console.success(f"Static SPA exported to {out}")
-            return
-        with console.status("Building frontend…"):
-            built = orchestrator.build()
-        if built:
-            console.success("Frontend build completed successfully")
-        else:
-            console.info("No frontend entry point configured — nothing to build")
-    except Exception as exc:
-        raise CLIError(f"Build failed: {exc}") from exc
 
 
 @js.command(name="generate-types")

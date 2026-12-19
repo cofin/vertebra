@@ -3,7 +3,7 @@
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from graphlib import CycleError, TopologicalSorter
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, Self, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, Self, cast, runtime_checkable
 
 import msgspec
 
@@ -46,13 +46,9 @@ PlanRunStatus = Literal[
 ]
 
 
-def _as_object(value: object) -> object:
-    return value
-
-
 def route_token(value: RouteKey) -> tuple[type[Any], RouteKey]:
     """Return a type-tagged route key token so ``bool`` ``True`` never collides with ``int`` ``1``."""
-    raw_value = _as_object(value)
+    raw_value = cast("object", value)
     if not isinstance(raw_value, (str, int)):
         msg = f"Route key must be str, int, or bool, got {type(value).__name__}"
         raise TypeError(msg)
@@ -82,11 +78,11 @@ class RetryConfig(msgspec.Struct, frozen=True, kw_only=True):
             ("RetryConfig.initial_delay", self.initial_delay),
             ("RetryConfig.max_delay", self.max_delay),
         ):
-            raw = _as_object(value)
+            raw = cast("object", value)
             if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw < 0:
                 msg = f"{field_name} must be a non-negative finite number"
                 raise ValueError(msg)
-        raw_mult = _as_object(self.backoff_multiplier)
+        raw_mult = cast("object", self.backoff_multiplier)
         if (
             isinstance(raw_mult, bool)
             or not isinstance(raw_mult, (int, float))
@@ -111,7 +107,7 @@ class RequestInput(msgspec.Struct, frozen=True, kw_only=True):
 
     def __post_init__(self) -> None:
         """Reject blank interrupt identifiers."""
-        raw_id = _as_object(self.interrupt_id)
+        raw_id = cast("object", self.interrupt_id)
         if not isinstance(raw_id, str) or not raw_id.strip():
             msg = "RequestInput.interrupt_id must not be empty"
             raise ValueError(msg)
@@ -133,11 +129,11 @@ class PendingInterrupt(msgspec.Struct, frozen=True, kw_only=True):
 
     def __post_init__(self) -> None:
         """Reject blank interrupt or node identifiers."""
-        raw_id = _as_object(self.interrupt_id)
+        raw_id = cast("object", self.interrupt_id)
         if not isinstance(raw_id, str) or not raw_id.strip():
             msg = "PendingInterrupt.interrupt_id must not be empty"
             raise ValueError(msg)
-        raw_node = _as_object(self.node_name)
+        raw_node = cast("object", self.node_name)
         if not isinstance(raw_node, str) or not raw_node.strip():
             msg = "PendingInterrupt.node_name must not be empty"
             raise ValueError(msg)
@@ -174,7 +170,7 @@ class RouteResult(msgspec.Struct, frozen=True, kw_only=True):
 
     def __post_init__(self) -> None:
         """Validate that ``route`` is a ``str``, ``int``, or ``bool``."""
-        raw_route = _as_object(self.route)
+        raw_route = cast("object", self.route)
         if not isinstance(raw_route, (str, int)):
             msg = f"RouteResult.route must be str, int, or bool, got {type(self.route).__name__}"
             raise TypeError(msg)
@@ -194,13 +190,6 @@ class Node(Protocol):
     async def run(self, ctx: "WorkflowContext", node_input: Any = None) -> Any:
         """Execute this node against ``ctx`` with upstream ``node_input``."""
         ...
-
-
-@runtime_checkable
-class _RoutedNode(Protocol):
-    """Internal structural check for nodes declaring expected outgoing routes."""
-
-    routes: Sequence[RouteKey] | None
 
 
 class Edge(msgspec.Struct, frozen=True, kw_only=True):
@@ -233,7 +222,7 @@ class Edge(msgspec.Struct, frozen=True, kw_only=True):
         """Normalize scalar route keys into 1-tuples and reject empty sequences."""
         if self.route is None:
             return None
-        raw_route = _as_object(self.route)
+        raw_route = cast("object", self.route)
         if isinstance(raw_route, (str, int)):
             return (raw_route,)
         if isinstance(raw_route, Sequence) and not isinstance(raw_route, (bytes, bytearray)):
@@ -444,7 +433,7 @@ class Workflow:
         input_schema: type[Any] | dict[str, Any] | None = None,
         max_node_visits: int = 50,
     ) -> None:
-        raw_name = _as_object(name)
+        raw_name = cast("object", name)
         if not isinstance(raw_name, str) or not raw_name.strip():
             msg = "Workflow name must not be empty"
             raise ValueError(msg)
@@ -468,7 +457,7 @@ class Workflow:
 
         self.edges: tuple[Edge, ...] = tuple(edges)
         for edge in self.edges:
-            if not isinstance(_as_object(edge), Edge):
+            if not isinstance(cast("object", edge), Edge):
                 msg = f"Workflow '{self.name}' edges entries must be Edge instances, got {type(edge).__name__}"
                 raise TypeError(msg)
             if not isinstance(edge.source, str):
@@ -554,11 +543,11 @@ class Workflow:
         return await ctx._workflow_runner(self, ctx, node_input)
 
     def _register_node(self, node: Node) -> None:
-        raw_node = _as_object(node)
+        raw_node = cast("object", node)
         if not isinstance(raw_node, Node):
             msg = f"Workflow '{self.name}' nodes must satisfy the Node protocol, got {type(node).__name__}"
             raise TypeError(msg)
-        raw_node_name = _as_object(node.name)
+        raw_node_name = cast("object", node.name)
         if not isinstance(raw_node_name, str) or not raw_node_name.strip():
             msg = f"Workflow '{self.name}' node name must not be empty"
             raise ValueError(msg)
@@ -581,7 +570,7 @@ class Workflow:
                 msg = f"Workflow '{self.name}' has no zero-indegree start nodes; specify start= explicitly"
                 raise ValueError(msg)
             return roots
-        raw_start = _as_object(start)
+        raw_start = cast("object", start)
         items: tuple[str | Node, ...]
         if isinstance(raw_start, (str, Node)):
             items = (raw_start,)
@@ -596,7 +585,7 @@ class Workflow:
 
         resolved: list[str] = []
         for item in items:
-            raw_item = _as_object(item)
+            raw_item = cast("object", item)
             if isinstance(raw_item, str):
                 if raw_item not in self.nodes:
                     msg = f"Workflow '{self.name}' start references unknown node '{raw_item}'"
@@ -617,17 +606,24 @@ class Workflow:
 
 
 def _endpoint_name(endpoint: str | Node, label: str) -> str:
-    raw = _as_object(endpoint)
+    raw = cast("object", endpoint)
     if isinstance(raw, str):
         if not raw.strip():
             msg = f"{label} node name must not be empty"
             raise ValueError(msg)
         return raw
     if isinstance(raw, Node):
-        raw_name = _as_object(raw.name)
+        raw_name = cast("object", raw.name)
         if not isinstance(raw_name, str) or not raw_name.strip():
             msg = f"{label} Node.name must not be empty"
             raise ValueError(msg)
         return raw.name
     msg = f"{label} must be a node name or Node instance, got {type(endpoint).__name__}"
     raise TypeError(msg)
+
+
+@runtime_checkable
+class _RoutedNode(Protocol):
+    """Internal structural check for nodes declaring expected outgoing routes."""
+
+    routes: Sequence[RouteKey] | None

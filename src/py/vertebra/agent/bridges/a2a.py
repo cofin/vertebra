@@ -4,11 +4,12 @@ This module provides A2AAgentBridge, mcp_service_to_a2a, and agent_to_a2a for ex
 an MCPCore, Agent, or AgentGroup as an A2A 1.0 AgentCard and executable A2AService.
 """
 
+import ipaddress
 import re
 import secrets
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any, Literal, cast
+from typing import Any, Literal, Self, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -33,7 +34,7 @@ from vertebra.agent.a2a.service import A2AService, serialize_struct
 from vertebra.agent.a2a.tasks import A2ATaskStore
 from vertebra.agent.a2a.wire import SendMessageParams, message_to_wire
 from vertebra.agent.agents import Agent, AgentGroup
-from vertebra.agent.core.awaitables import maybe_await
+from vertebra.agent.core.awaitables import aclose_quietly, maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.mcp.service import MCPCore
@@ -47,6 +48,7 @@ from vertebra.utils.validation import contains_control_or_whitespace
 
 __all__ = [
     "A2AAgentBridge",
+    "DiscoveredA2ATools",
     "a2a_to_tools",
     "agent_to_a2a",
     "mcp_service_to_a2a",
@@ -57,6 +59,33 @@ _A2A_VERSIONS: dict[str, re.Pattern[str]] = {
     "0.3": re.compile(r"0\.3(?:\.[0-9]+)?"),
 }
 _NON_SLUG_RE: re.Pattern[str] = re.compile(r"[^a-zA-Z0-9]+")
+_NUMERIC_HOST_RE: re.Pattern[str] = re.compile(r"(?:0[xX][0-9a-fA-F]+|[0-9]+)(?:\.(?:0[xX][0-9a-fA-F]+|[0-9]+)){0,3}")
+
+
+class DiscoveredA2ATools(list[Tool]):
+    """List of projected A2A tools with explicit cleanup for internally created HTTP clients."""
+
+    def __init__(
+        self,
+        tools: Iterable[Tool] = (),
+        *,
+        close_fn: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        super().__init__(tools)
+        self._close_fn = close_fn
+
+    async def aclose(self) -> None:
+        """Close the HTTP client created internally by ``a2a_to_tools``, if any."""
+        close_fn, self._close_fn = self._close_fn, None
+        if close_fn is not None:
+            await close_fn()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        _ = exc_info
+        await self.aclose()
 
 
 class A2AAgentBridge:
@@ -441,7 +470,8 @@ def a2a_to_tools(
     headers: Mapping[str, str] | None = None,
     name: str | None = None,
     description: str | None = None,
-) -> list[Tool]:
+    allow_private_endpoints: bool = False,
+) -> DiscoveredA2ATools:
     """Project a remote A2A ``AgentCard`` or endpoint URL into callable Vertebra ``Tool`` objects."""
     if dialect not in ("1.0", "0.3"):
         raise ValueError("Unknown A2A bridge dialect")
@@ -452,11 +482,11 @@ def a2a_to_tools(
     resolved_tenant = tenant
     tool_entries: list[tuple[str, str, str, str | None]] = []
 
-    raw_target = _as_object(target)
+    raw_target = cast("object", target)
     if isinstance(raw_target, str):
-        _validate_a2a_endpoint_url(raw_target)
+        _validate_a2a_endpoint_url(raw_target, allow_private_endpoints=allow_private_endpoints)
         if endpoint is not None:
-            _validate_a2a_endpoint_url(endpoint)
+            _validate_a2a_endpoint_url(endpoint, allow_private_endpoints=allow_private_endpoints)
         resolved_endpoint = endpoint or raw_target
         base_name = name or "a2a_agent"
         tool_name = f"{prefix}_{base_name}" if prefix else base_name
@@ -464,11 +494,11 @@ def a2a_to_tools(
         tool_entries.append((tool_name, name or base_name, tool_desc, None))
     elif isinstance(raw_target, AgentCard):
         if endpoint is not None:
-            _validate_a2a_endpoint_url(endpoint)
+            _validate_a2a_endpoint_url(endpoint, allow_private_endpoints=allow_private_endpoints)
         interface = _select_a2a_interface(raw_target, endpoint, dialect, tenant)
         resolved_endpoint = endpoint or (interface.url if interface is not None else None)
         if resolved_endpoint is not None:
-            _validate_a2a_endpoint_url(resolved_endpoint)
+            _validate_a2a_endpoint_url(resolved_endpoint, allow_private_endpoints=allow_private_endpoints)
         if interface is not None and not resolved_tenant and interface.tenant:
             resolved_tenant = interface.tenant
         if raw_target.skills:
@@ -501,6 +531,12 @@ def a2a_to_tools(
             owned_client = AsyncHttpClient(follow_redirects=False)
         return owned_client
 
+    async def _close_owned_client() -> None:
+        nonlocal owned_client
+        active, owned_client = owned_client, None
+        if active is not None:
+            await aclose_quietly(active)
+
     send_message_method = getattr(transport, "send_message", None) if transport is not None else None
     send_fn: Callable[[Message, AgentContext | None], Awaitable[Any]]
 
@@ -528,7 +564,11 @@ def a2a_to_tools(
 
             post = _callable_post
         else:
-            post = _http_json_transport(resolved_endpoint, _get_client)
+            post = _http_json_transport(
+                resolved_endpoint,
+                _get_client,
+                allow_private_endpoints=allow_private_endpoints,
+            )
 
         if dialect == "1.0":
 
@@ -558,17 +598,20 @@ def a2a_to_tools(
 
             send_fn = _send_v03
 
-    return [
-        _build_a2a_tool(
-            tool_name=entry_name,
-            title=entry_title,
-            description=entry_desc,
-            skill_id=skill_id,
-            policy=policy,
-            send_fn=send_fn,
-        )
-        for entry_name, entry_title, entry_desc, skill_id in tool_entries
-    ]
+    return DiscoveredA2ATools(
+        [
+            _build_a2a_tool(
+                tool_name=entry_name,
+                title=entry_title,
+                description=entry_desc,
+                skill_id=skill_id,
+                policy=policy,
+                send_fn=send_fn,
+            )
+            for entry_name, entry_title, entry_desc, skill_id in tool_entries
+        ],
+        close_fn=_close_owned_client,
+    )
 
 
 def _collect_agent_skills(agent: Agent | AgentGroup) -> tuple[AgentSkill, ...]:
@@ -659,11 +702,7 @@ def _turn_status_to_task_state(turn_status: str) -> TaskState:
     return "failed"
 
 
-def _as_object(value: object) -> object:
-    return value
-
-
-def _validate_a2a_endpoint_url(url: str) -> str:
+def _validate_a2a_endpoint_url(url: str, *, allow_private_endpoints: bool = False) -> str:
     if not url or contains_control_or_whitespace(url):
         raise ValueError("A2A endpoint URL must be non-empty and must not contain control or whitespace characters")
     try:
@@ -675,6 +714,20 @@ def _validate_a2a_endpoint_url(url: str) -> str:
         raise ValueError("An absolute http(s):// A2A endpoint URL is required")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ValueError("A2A endpoint URL must not contain userinfo credentials")
+    if not allow_private_endpoints:
+        host = parsed.hostname.rstrip(".").lower()
+        if (
+            host in {"localhost", "localhost.localdomain"}
+            or host.endswith((".localhost", ".local", ".internal"))
+            or _NUMERIC_HOST_RE.fullmatch(host) is not None
+        ):
+            raise ValueError("A2A endpoint URL must target a public hostname unless allow_private_endpoints=True")
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            raise ValueError("A2A endpoint URL must not use an IP literal unless allow_private_endpoints=True")
     return url
 
 
@@ -716,10 +769,12 @@ def _trace_headers_a2a(context: AgentContext | None, params: dict[str, Any] | No
 def _http_json_transport(
     url: str | None,
     get_client: Callable[[], AsyncHttpRequester],
+    *,
+    allow_private_endpoints: bool = False,
 ) -> Callable[[dict[str, Any], dict[str, str]], Awaitable[dict[str, Any]]]:
     if url is None:
         raise ValueError("An absolute HTTP JSON-RPC endpoint is required for the A2A bridge")
-    _validate_a2a_endpoint_url(url)
+    _validate_a2a_endpoint_url(url, allow_private_endpoints=allow_private_endpoints)
 
     async def _request(payload: dict[str, Any], req_headers: dict[str, str]) -> dict[str, Any]:
         response = await get_client().request(

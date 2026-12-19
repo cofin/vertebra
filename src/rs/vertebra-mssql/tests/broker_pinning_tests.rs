@@ -9,8 +9,9 @@ use _mssql::broker::MssqlBrokerBackend;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
-use vertebra_core::dbrpc::{DBRPC_VERSION, DbRpcHeader, DbRpcOp};
+use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_db::BrokerPoolBackend;
+use vertebra_db::dbrpc_test_codec::{decode_response_status, encode_request_frame};
 
 const PKT_SQL_BATCH: u8 = 0x01;
 const PKT_RPC: u8 = 0x03;
@@ -121,173 +122,6 @@ fn decode_utf16le_search_text(payload: &[u8]) -> String {
     } else {
         even
     }
-}
-
-fn mp_write_u64(buf: &mut Vec<u8>, v: u64) {
-    if v <= 0x7f {
-        buf.push(v as u8);
-    } else if v <= u64::from(u8::MAX) {
-        buf.push(0xcc);
-        buf.push(v as u8);
-    } else if v <= u64::from(u16::MAX) {
-        buf.push(0xcd);
-        buf.extend_from_slice(&(v as u16).to_be_bytes());
-    } else if v <= u64::from(u32::MAX) {
-        buf.push(0xce);
-        buf.extend_from_slice(&(v as u32).to_be_bytes());
-    } else {
-        buf.push(0xcf);
-        buf.extend_from_slice(&v.to_be_bytes());
-    }
-}
-
-fn mp_write_opt_str(buf: &mut Vec<u8>, val: Option<&str>) {
-    match val {
-        None => buf.push(0xc0),
-        Some(s) => {
-            let b = s.as_bytes();
-            if b.len() <= 31 {
-                buf.push(0xa0 | (b.len() as u8));
-            } else if b.len() <= usize::from(u8::MAX) {
-                buf.push(0xd9);
-                buf.push(b.len() as u8);
-            } else {
-                buf.push(0xda);
-                buf.extend_from_slice(&(b.len() as u16).to_be_bytes());
-            }
-            buf.extend_from_slice(b);
-        }
-    }
-}
-
-fn encode_request_frame(
-    op: DbRpcOp,
-    request_id: u64,
-    lease_slot: u32,
-    lease_generation: u64,
-    sql: Option<&str>,
-    savepoint: Option<&str>,
-) -> Vec<u8> {
-    let mut out = DbRpcHeader::new(op, request_id, lease_slot, lease_generation)
-        .encode()
-        .to_vec();
-    out.push(0x99);
-    mp_write_u64(&mut out, u64::from(DBRPC_VERSION));
-    mp_write_u64(&mut out, u64::from(op as u8));
-    mp_write_u64(&mut out, request_id);
-    mp_write_u64(&mut out, u64::from(lease_slot));
-    mp_write_u64(&mut out, lease_generation);
-    mp_write_opt_str(&mut out, sql);
-    out.push(0x90);
-    mp_write_opt_str(&mut out, savepoint);
-    mp_write_u64(&mut out, 0);
-    out
-}
-
-fn decode_mp_u64(src: &[u8], pos: &mut usize) -> u64 {
-    let tag = src[*pos];
-    *pos += 1;
-    match tag {
-        0x00..=0x7f => u64::from(tag),
-        0xcc => {
-            let v = src[*pos];
-            *pos += 1;
-            u64::from(v)
-        }
-        0xcd => {
-            let v = u16::from_be_bytes([src[*pos], src[*pos + 1]]);
-            *pos += 2;
-            u64::from(v)
-        }
-        0xce => {
-            let v = u32::from_be_bytes([src[*pos], src[*pos + 1], src[*pos + 2], src[*pos + 3]]);
-            *pos += 4;
-            u64::from(v)
-        }
-        0xcf => {
-            let v = u64::from_be_bytes(src[*pos..*pos + 8].try_into().unwrap());
-            *pos += 8;
-            v
-        }
-        other => panic!("unexpected u64 msgpack tag 0x{other:02x}"),
-    }
-}
-
-fn skip_mp_val(src: &[u8], pos: &mut usize) {
-    let tag = src[*pos];
-    *pos += 1;
-    match tag {
-        0x00..=0x7f | 0xc0 | 0xc2 | 0xc3 | 0xe0..=0xff => {}
-        0x80..=0x8f => {
-            for _ in 0..(tag & 0x0f) {
-                skip_mp_val(src, pos);
-                skip_mp_val(src, pos);
-            }
-        }
-        0x90..=0x9f => {
-            for _ in 0..(tag & 0x0f) {
-                skip_mp_val(src, pos);
-            }
-        }
-        0xa0..=0xbf => *pos += usize::from(tag & 0x1f),
-        0xcc | 0xd0 => *pos += 1,
-        0xcd | 0xd1 => *pos += 2,
-        0xce | 0xd2 => *pos += 4,
-        0xcf | 0xd3 => *pos += 8,
-        0xd9 => {
-            let len = usize::from(src[*pos]);
-            *pos += 1 + len;
-        }
-        0xda => {
-            let len = usize::from(u16::from_be_bytes([src[*pos], src[*pos + 1]]));
-            *pos += 2 + len;
-        }
-        other => panic!("unexpected msgpack tag 0x{other:02x}"),
-    }
-}
-
-fn decode_mp_opt_str(src: &[u8], pos: &mut usize) -> Option<String> {
-    let tag = src[*pos];
-    *pos += 1;
-    match tag {
-        0xc0 => None,
-        0xa0..=0xbf => {
-            let len = usize::from(tag & 0x1f);
-            let s = String::from_utf8(src[*pos..*pos + len].to_vec()).unwrap();
-            *pos += len;
-            Some(s)
-        }
-        0xd9 => {
-            let len = usize::from(src[*pos]);
-            *pos += 1;
-            let s = String::from_utf8(src[*pos..*pos + len].to_vec()).unwrap();
-            *pos += len;
-            Some(s)
-        }
-        0xda => {
-            let len = usize::from(u16::from_be_bytes([src[*pos], src[*pos + 1]]));
-            *pos += 2;
-            let s = String::from_utf8(src[*pos..*pos + len].to_vec()).unwrap();
-            *pos += len;
-            Some(s)
-        }
-        other => panic!("unexpected str msgpack tag 0x{other:02x}"),
-    }
-}
-
-fn decode_response_status(frame: &[u8]) -> (u64, Option<String>) {
-    assert_eq!(frame[0], 0x99);
-    let mut pos = 1;
-    let _req_id = decode_mp_u64(frame, &mut pos);
-    let status = decode_mp_u64(frame, &mut pos);
-    skip_mp_val(frame, &mut pos);
-    skip_mp_val(frame, &mut pos);
-    skip_mp_val(frame, &mut pos);
-    skip_mp_val(frame, &mut pos);
-    skip_mp_val(frame, &mut pos);
-    let _err_cls = decode_mp_opt_str(frame, &mut pos);
-    let err_msg = decode_mp_opt_str(frame, &mut pos);
-    (status, err_msg)
 }
 
 struct MockMssqlServer {
@@ -1303,6 +1137,116 @@ fn mssql_broker_cancel_isolates_per_slot_fences_stale_and_validates_savepoints()
         )
         .unwrap();
     assert_eq!(decode_response_status(&commit_sp), (0, None));
+
+    backend.close_pool(pool_id);
+}
+
+#[test]
+fn mssql_rollback_on_missing_slot_fences_delayed_begin_and_concurrent_slot_cancels_do_not_overwrite()
+ {
+    let srv = MockMssqlServer::start();
+    let backend = MssqlBrokerBackend::new_capsule_backend();
+    let dsn = format!(
+        "mssql://sa:Pass123!@127.0.0.1:{}/master?encrypt=false&trust_server_certificate=true",
+        srv.addr.port()
+    );
+    let pool_id = backend.open_pool(&dsn, 4).expect("open pool");
+
+    // Rollback on a missing slot records high_water_gen so delayed Begin(gen=1) is rejected.
+    let rb = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Rollback, 600, 8, 2, None, None),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&rb), (0, None));
+
+    let stale_begin = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Begin, 601, 8, 1, None, None),
+        )
+        .unwrap();
+    let (st, msg) = decode_response_status(&stale_begin);
+    assert_ne!(st, 0);
+    assert!(msg.unwrap_or_default().contains("stale lease generation"));
+
+    // Two concurrent unpinned Execute calls on the same (slot=3, gen=1) must BOTH retain cancel
+    // handles and BOTH receive TDS ATTENTION when Cancel(slot=3, gen=1) arrives.
+    let (res_a, res_b) = std::thread::scope(|scope| {
+        let be1 = &backend;
+        let h1 = scope.spawn(move || {
+            let resp = be1
+                .execute(
+                    pool_id,
+                    &encode_request_frame(
+                        DbRpcOp::Execute,
+                        610,
+                        3,
+                        1,
+                        Some("SELECT 1 /* SLOW_QUERY */"),
+                        None,
+                    ),
+                )
+                .unwrap();
+            decode_response_status(&resp)
+        });
+        let be2 = &backend;
+        let h2 = scope.spawn(move || {
+            let resp = be2
+                .execute(
+                    pool_id,
+                    &encode_request_frame(
+                        DbRpcOp::Execute,
+                        611,
+                        3,
+                        1,
+                        Some("SELECT 1 /* SLOW_QUERY */"),
+                        None,
+                    ),
+                )
+                .unwrap();
+            decode_response_status(&resp)
+        });
+
+        for _ in 0..200 {
+            if srv.slow_entered.load(Ordering::Acquire) >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            srv.slow_entered.load(Ordering::Acquire),
+            2,
+            "both concurrent unpinned queries must be in flight"
+        );
+
+        let cancel_resp = backend
+            .execute(
+                pool_id,
+                &encode_request_frame(DbRpcOp::Cancel, 612, 3, 1, None, None),
+            )
+            .unwrap();
+        assert_eq!(decode_response_status(&cancel_resp), (0, None));
+
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
+
+    assert_ne!(res_a.0, 0, "first concurrent query must be cancelled");
+    assert_ne!(res_b.0, 0, "second concurrent query must be cancelled");
+    {
+        let ev = srv.events.lock().unwrap();
+        let attn_cids: BTreeSet<usize> = ev
+            .iter()
+            .filter(|(_, s)| s == "ATTENTION")
+            .map(|(cid, _)| *cid)
+            .collect();
+        assert_eq!(
+            attn_cids.len(),
+            2,
+            "both concurrent unpinned connections on slot=3 must receive TDS ATTENTION"
+        );
+    }
 
     backend.close_pool(pool_id);
 }

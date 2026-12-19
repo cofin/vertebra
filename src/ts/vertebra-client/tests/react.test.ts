@@ -828,4 +828,88 @@ describe("React adapter", () => {
     expect(cache.get(key, 60_000)).toBeUndefined();
     await expect(cache.getOrCreate(key, 60_000, async () => ({ items: [2] }))).rejects.toThrow("revalidation failed");
   });
+
+  it("keeps shared in-flight QueryCache fetch alive when one subscriber unmounts and aborts only when all unmount", async () => {
+    const client = new (await import("../src/client/client")).HttpClient({
+      baseURL: "http://api.test",
+      retry: { maxAttempts: 0 },
+    });
+    const cache = new reactAdapter.QueryCache();
+    const ctx = reactAdapter.ClientContext as unknown as MockContext<typeof client | null>;
+    const cacheCtx = reactAdapter.QueryCacheContext as unknown as MockContext<reactAdapter.QueryCache>;
+
+    const deferred1 = createDeferred<Response>();
+    const deferred2 = createDeferred<Response>();
+    const signals: AbortSignal[] = [];
+    vi.mocked(fetch)
+      .mockImplementationOnce((_url, init) => {
+        if (init?.signal) signals.push(init.signal);
+        return deferred1.promise;
+      })
+      .mockImplementationOnce((_url, init) => {
+        if (init?.signal) signals.push(init.signal);
+        return deferred2.promise;
+      });
+
+    await withReactContext(ctx, client, async () => {
+      await withReactContext(cacheCtx, cache, async () => {
+        const subA = reactRuntime.createInstance();
+        const subB = reactRuntime.createInstance();
+
+        const renderA = subA.renderWithSuspense(() =>
+          reactAdapter.useQuery<undefined, { shared: boolean }>("GET", "/shared"),
+        );
+        const renderB = subB.renderWithSuspense(() =>
+          reactAdapter.useQuery<undefined, { shared: boolean }>("GET", "/shared"),
+        );
+
+        expect(signals).toHaveLength(1);
+        expect(signals[0]?.aborted).toBe(false);
+
+        subA.reset();
+        expect(signals[0]?.aborted).toBe(false);
+
+        deferred1.resolve(jsonResponse({ shared: true }));
+        const [resB] = await Promise.all([renderB, renderA.catch(() => undefined)]);
+        expect(resB.result.data).toEqual({ shared: true });
+        expect(signals[0]?.aborted).toBe(false);
+
+        cache.invalidate("GET:/shared");
+        const subC = reactRuntime.createInstance();
+        const subD = reactRuntime.createInstance();
+        const renderC = subC.renderWithSuspense(() =>
+          reactAdapter.useQuery<undefined, { shared: boolean }>("GET", "/shared"),
+        );
+        const renderD = subD.renderWithSuspense(() =>
+          reactAdapter.useQuery<undefined, { shared: boolean }>("GET", "/shared"),
+        );
+        expect(signals).toHaveLength(2);
+        expect(signals[1]?.aborted).toBe(false);
+
+        subC.reset();
+        expect(signals[1]?.aborted).toBe(false);
+        subD.reset();
+        expect(signals[1]?.aborted).toBe(true);
+        deferred2.reject(new DOMException("Aborted", "AbortError"));
+        await Promise.allSettled([renderC, renderD]);
+      });
+    });
+  });
+
+  it("bounds epochs and keyVersions metadata maps in QueryCache beyond maxEntries", () => {
+    const cache = new reactAdapter.QueryCache({ maxEntries: 3 });
+    for (let i = 0; i < 20; i++) {
+      const k = reactAdapter.QueryCache.stableKey("GET", `/item/${i}`, undefined);
+      cache.set(k, i);
+      cache.invalidate(`GET:/item/${i}`);
+    }
+    const internal = cache as unknown as {
+      entries: Map<string, unknown>;
+      epochs: Map<string, number>;
+      keyVersions: Map<string, number>;
+    };
+    expect(internal.entries.size).toBeLessThanOrEqual(3);
+    expect(internal.epochs.size).toBeLessThanOrEqual(3);
+    expect(internal.keyVersions.size).toBeLessThanOrEqual(3);
+  });
 });

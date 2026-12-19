@@ -86,55 +86,6 @@ _VALID_TXN_PRIORITIES: Final[frozenset[str]] = frozenset({"DEFAULT", "LOW", "MED
 _SESSIONLESS_TXID_MAX_BYTES: Final[int] = 64
 
 
-def _normalize_txn_priority(priority: Any) -> str:
-    """Validate and normalize an Oracle 26ai transaction priority name."""
-    if isinstance(priority, str):
-        upper = priority.strip().upper()
-    else:
-        name = getattr(priority, "name", None)
-        if not isinstance(name, str):
-            raise InterfaceError("Oracle transaction priority must be DEFAULT, LOW, MEDIUM, or HIGH")
-        upper = name.strip().upper()
-    if upper not in _VALID_TXN_PRIORITIES:
-        raise InterfaceError("Oracle transaction priority must be DEFAULT, LOW, MEDIUM, or HIGH")
-    return upper
-
-
-def _normalize_sessionless_txid(transaction_id: str | bytes | None, *, required: bool) -> bytes | None:
-    """Validate and encode a sessionless transaction identifier into 1..64 bytes."""
-    if transaction_id is None:
-        if required:
-            raise InterfaceError("Oracle sessionless transaction_id is required")
-        return None
-    resolved = transaction_id.encode("utf-8") if isinstance(transaction_id, str) else transaction_id
-    if not 1 <= len(resolved) <= _SESSIONLESS_TXID_MAX_BYTES:
-        raise InterfaceError("Oracle sessionless transaction_id must contain 1..64 bytes")
-    return resolved
-
-
-def _validate_sessionless_timeout(timeout: int, *, is_resume: bool) -> int:
-    """Validate a sessionless transaction timeout value."""
-    if isinstance(timeout, bool) or timeout < (0 if is_resume else 1):
-        raise InterfaceError("Oracle sessionless timeout must be a positive integer (nonnegative on resume)")
-    return timeout
-
-
-def _call_client_hook(client: Any, method_name: str, *args: Any, **kwargs: Any) -> Any:
-    """Invoke a sessionless or priority method on the underlying native or stub Oracle client."""
-    method = getattr(client, method_name, None)
-    if not callable(method):
-        raise InterfaceError(f"Underlying Oracle client does not support {method_name}()")
-    return method(*args, **kwargs)
-
-
-def _has_out_bind_vars(parameters: Sequence[Any] | Mapping[str, Any] | None) -> bool:
-    """Return True when `parameters` includes at least one `OracleOutBindVar` placeholder."""
-    if parameters is None or isinstance(parameters, (str, bytes, bytearray)):
-        return False
-    values = parameters.values() if isinstance(parameters, Mapping) else parameters
-    return any(callable(getattr(v, "setvalue", None)) and hasattr(v, "type_code") for v in values)
-
-
 class _OraclePoolShape(Protocol):
     """Minimal native Oracle pool attributes and telemetry methods inspected by `_OraclePoolBase`."""
 
@@ -803,17 +754,6 @@ class SyncOracleDriver(
             raise InterfaceError("An Oracle pipeline is already active on this driver")
         return SyncOraclePipeline(self)
 
-    def _ensure_non_pooled_session_callback(self) -> None:
-        if self._pool is not None or self.config.session_callback is None or self._session_callback_ran:
-            return
-        self._stage_config_session_attrs_for_callback()
-        SyncOraclePool.invoke_session_callback(
-            self.config.session_callback,
-            self._client,
-            self.config.drcp.connection_tag,
-        )
-        self._finish_non_pooled_session_callback()
-
     def connect(self) -> Self:
         """Establish or validate the underlying Oracle session."""
         if self._pool is None:
@@ -840,13 +780,6 @@ class SyncOracleDriver(
         """Verify liveness of the underlying Oracle session."""
         with self._checkout_client() as active_client:
             active_client.ping()
-
-    def _apply_pending_txn_priority(self, client: "NativeSyncOracleClient") -> None:
-        if self._pending_txn_priority is None:
-            return
-        priority = self._pending_txn_priority
-        object.__setattr__(self, "_pending_txn_priority", None)
-        _call_client_hook(client, "set_transaction_priority", priority)
 
     def set_transaction_priority(self, priority: Any) -> None:
         """Set Oracle 26ai `TXN_PRIORITY` (`DEFAULT`, `LOW`, `MEDIUM`, `HIGH`) on the active or next session."""
@@ -1582,6 +1515,24 @@ class SyncOracleDriver(
         source.subscribe(channels)
         yield from source.listen()
 
+    def _ensure_non_pooled_session_callback(self) -> None:
+        if self._pool is not None or self.config.session_callback is None or self._session_callback_ran:
+            return
+        self._stage_config_session_attrs_for_callback()
+        SyncOraclePool.invoke_session_callback(
+            self.config.session_callback,
+            self._client,
+            self.config.drcp.connection_tag,
+        )
+        self._finish_non_pooled_session_callback()
+
+    def _apply_pending_txn_priority(self, client: "NativeSyncOracleClient") -> None:
+        if self._pending_txn_priority is None:
+            return
+        priority = self._pending_txn_priority
+        object.__setattr__(self, "_pending_txn_priority", None)
+        _call_client_hook(client, "set_transaction_priority", priority)
+
     def _execute_query_with_out_binds(
         self,
         sql: str,
@@ -1949,17 +1900,6 @@ class AsyncOracleDriver(
             raise InterfaceError("An Oracle pipeline is already active on this driver")
         return AsyncOraclePipeline(self)
 
-    async def _ensure_non_pooled_session_callback(self) -> None:
-        if self._pool is not None or self.config.session_callback is None or self._session_callback_ran:
-            return
-        self._stage_config_session_attrs_for_callback()
-        await AsyncOraclePool.invoke_session_callback(
-            self.config.session_callback,
-            self._client,
-            self.config.drcp.connection_tag,
-        )
-        self._finish_non_pooled_session_callback()
-
     async def connect(self) -> Self:
         """Establish or validate the underlying asynchronous Oracle session."""
         if self._pool is None:
@@ -1986,13 +1926,6 @@ class AsyncOracleDriver(
         """Verify liveness of the underlying asynchronous Oracle session."""
         async with self._checkout_client() as active_client:
             await active_client.ping()
-
-    async def _apply_pending_txn_priority(self, client: "NativeAsyncOracleClient") -> None:
-        if self._pending_txn_priority is None:
-            return
-        priority = self._pending_txn_priority
-        object.__setattr__(self, "_pending_txn_priority", None)
-        await _call_client_hook(client, "set_transaction_priority", priority)
 
     async def set_transaction_priority(self, priority: Any) -> None:
         """Set Oracle 26ai `TXN_PRIORITY` (`DEFAULT`, `LOW`, `MEDIUM`, `HIGH`) asynchronously."""
@@ -2747,6 +2680,24 @@ class AsyncOracleDriver(
         finally:
             await source.close()
 
+    async def _ensure_non_pooled_session_callback(self) -> None:
+        if self._pool is not None or self.config.session_callback is None or self._session_callback_ran:
+            return
+        self._stage_config_session_attrs_for_callback()
+        await AsyncOraclePool.invoke_session_callback(
+            self.config.session_callback,
+            self._client,
+            self.config.drcp.connection_tag,
+        )
+        self._finish_non_pooled_session_callback()
+
+    async def _apply_pending_txn_priority(self, client: "NativeAsyncOracleClient") -> None:
+        if self._pending_txn_priority is None:
+            return
+        priority = self._pending_txn_priority
+        object.__setattr__(self, "_pending_txn_priority", None)
+        await _call_client_hook(client, "set_transaction_priority", priority)
+
     async def _execute_query_with_out_binds(
         self,
         sql: str,
@@ -2878,6 +2829,55 @@ class AsyncOracleDriver(
         finally:
             self._capture_piggyback(lease)
             await self._release_pool_client(lease, discard=discard)
+
+
+def _normalize_txn_priority(priority: Any) -> str:
+    """Validate and normalize an Oracle 26ai transaction priority name."""
+    if isinstance(priority, str):
+        upper = priority.strip().upper()
+    else:
+        name = getattr(priority, "name", None)
+        if not isinstance(name, str):
+            raise InterfaceError("Oracle transaction priority must be DEFAULT, LOW, MEDIUM, or HIGH")
+        upper = name.strip().upper()
+    if upper not in _VALID_TXN_PRIORITIES:
+        raise InterfaceError("Oracle transaction priority must be DEFAULT, LOW, MEDIUM, or HIGH")
+    return upper
+
+
+def _normalize_sessionless_txid(transaction_id: str | bytes | None, *, required: bool) -> bytes | None:
+    """Validate and encode a sessionless transaction identifier into 1..64 bytes."""
+    if transaction_id is None:
+        if required:
+            raise InterfaceError("Oracle sessionless transaction_id is required")
+        return None
+    resolved = transaction_id.encode("utf-8") if isinstance(transaction_id, str) else transaction_id
+    if not 1 <= len(resolved) <= _SESSIONLESS_TXID_MAX_BYTES:
+        raise InterfaceError("Oracle sessionless transaction_id must contain 1..64 bytes")
+    return resolved
+
+
+def _validate_sessionless_timeout(timeout: int, *, is_resume: bool) -> int:
+    """Validate a sessionless transaction timeout value."""
+    if isinstance(timeout, bool) or timeout < (0 if is_resume else 1):
+        raise InterfaceError("Oracle sessionless timeout must be a positive integer (nonnegative on resume)")
+    return timeout
+
+
+def _call_client_hook(client: Any, method_name: str, *args: Any, **kwargs: Any) -> Any:
+    """Invoke a sessionless or priority method on the underlying native or stub Oracle client."""
+    method = getattr(client, method_name, None)
+    if not callable(method):
+        raise InterfaceError(f"Underlying Oracle client does not support {method_name}()")
+    return method(*args, **kwargs)
+
+
+def _has_out_bind_vars(parameters: Sequence[Any] | Mapping[str, Any] | None) -> bool:
+    """Return True when `parameters` includes at least one `OracleOutBindVar` placeholder."""
+    if parameters is None or isinstance(parameters, (str, bytes, bytearray)):
+        return False
+    values = parameters.values() if isinstance(parameters, Mapping) else parameters
+    return any(callable(getattr(v, "setvalue", None)) and hasattr(v, "type_code") for v in values)
 
 
 def __getattr__(name: str) -> Any:

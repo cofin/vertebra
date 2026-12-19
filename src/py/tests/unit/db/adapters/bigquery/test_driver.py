@@ -1041,7 +1041,9 @@ async def test_bigquery_pipeline_ordered_results_empty_and_failure_clearing(
                 with pytest.raises(RuntimeError, match="BigQuery query failed"):
                     fail_pipe.results()
                 assert fail_pipe._failed is True
+                fail_pipe.execute("INSERT INTO should_skip VALUES (3)")
                 assert fail_pipe.results() == []
+                assert fail_pipe._ops == []
         else:
             async with fail_driver.pipeline() as fail_pipe:
                 fail_pipe.execute("DELETE FROM events WHERE id = 1")
@@ -1050,7 +1052,9 @@ async def test_bigquery_pipeline_ordered_results_empty_and_failure_clearing(
                 with pytest.raises(RuntimeError, match="BigQuery query failed"):
                     await fail_pipe.results()
                 assert fail_pipe._failed is True
+                fail_pipe.execute("INSERT INTO should_skip VALUES (3)")
                 assert await fail_pipe.results() == []
+                assert fail_pipe._ops == []
 
         assert [sql for _, sql, _ in tool_client.requests] == [
             "DELETE FROM events WHERE id = 1",

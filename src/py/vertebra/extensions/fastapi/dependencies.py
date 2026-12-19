@@ -796,7 +796,7 @@ def compile_dependant_plan(dependant: Any, *, path_param_names: set[str] | None 
                             has_unsupported = True
                             continue
         except (TypeError, ValueError):
-            pass
+            has_unsupported = True
 
         node = CompiledDependantNode(
             name=getattr(dep, "name", None),
@@ -941,6 +941,22 @@ async def execute_dependant_plan(
     return {param_name: cache[cache_key] for param_name, cache_key in plan.root_dep_params}
 
 
+def get_security_scopes_cls() -> Any:
+    """Resolve and cache ``fastapi.security.SecurityScopes`` via ``ensure_module``."""
+    global _CACHED_SECURITY_SCOPES_CLS
+    cached = _CACHED_SECURITY_SCOPES_CLS
+    if cached is not None:
+        return cached
+    with _SECURITY_SCOPES_CLS_LOCK:
+        cached = _CACHED_SECURITY_SCOPES_CLS
+        if cached is not None:
+            return cached
+        security_mod = ensure_module("fastapi.security", package="fastapi")
+        resolved = security_mod.SecurityScopes
+        _CACHED_SECURITY_SCOPES_CLS = resolved
+        return resolved
+
+
 def _field_param_is_unsupported(
     field: Any,
     *,
@@ -1004,22 +1020,6 @@ def _dependant_has_security(dep: Any) -> bool:
         or getattr(dep, "parent_oauth_scopes", None)
         or getattr(dep, "security_scopes_param_name", None)
     )
-
-
-def get_security_scopes_cls() -> Any:
-    """Resolve and cache ``fastapi.security.SecurityScopes`` via ``ensure_module``."""
-    global _CACHED_SECURITY_SCOPES_CLS
-    cached = _CACHED_SECURITY_SCOPES_CLS
-    if cached is not None:
-        return cached
-    with _SECURITY_SCOPES_CLS_LOCK:
-        cached = _CACHED_SECURITY_SCOPES_CLS
-        if cached is not None:
-            return cached
-        security_mod = ensure_module("fastapi.security", package="fastapi")
-        resolved = security_mod.SecurityScopes
-        _CACHED_SECURITY_SCOPES_CLS = resolved
-        return resolved
 
 
 def _resolve_sync_to_thread(target_call: Callable[..., Any], default: bool) -> bool:

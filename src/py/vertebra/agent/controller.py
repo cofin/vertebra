@@ -6,7 +6,6 @@ human-in-the-loop confirmation gates, and owner-isolated session histories.
 """
 
 import asyncio
-import inspect
 import logging
 import time
 import uuid
@@ -204,11 +203,6 @@ class AgentChatController(StreamHostMixin):
             )
         return broker
 
-    @property
-    def _replay_ttl_seconds(self) -> float | None:
-        broker = self.stream_broker
-        return broker.ttl_seconds if isinstance(broker, CacheSseStreamBroker | HubStreamBroker) else 3600.0
-
     async def chat(
         self,
         request: ChatRequest,
@@ -390,9 +384,9 @@ class AgentChatController(StreamHostMixin):
         context = context or AgentContext.current()
         owner = context.identity.owner_key() if context is not None else None
         if decision.decision == "approve":
-            success = await self.runtime.confirmation_gate.aapprove(token, owner_id=owner)
+            success = await self.runtime.confirmation_gate.approve(token, owner_id=owner)
         else:
-            success = await self.runtime.confirmation_gate.areject(token, reason=decision.reason or "", owner_id=owner)
+            success = await self.runtime.confirmation_gate.reject(token, reason=decision.reason or "", owner_id=owner)
 
         if not success:
             raise SessionNotFoundError(f"Confirmation ticket '{token}' not found or owner unauthorized")
@@ -608,6 +602,11 @@ class AgentChatController(StreamHostMixin):
                 return 204, {}, b""
 
         return 404, {"content-type": "application/json"}, b'{"error": "not_found"}'
+
+    @property
+    def _replay_ttl_seconds(self) -> float | None:
+        broker = self.stream_broker
+        return broker.ttl_seconds if isinstance(broker, CacheSseStreamBroker | HubStreamBroker) else 3600.0
 
     async def _load_turn(
         self,
@@ -846,16 +845,6 @@ async def _flush_session(
     if not callable(flush):
         return
     if session_id is not None:
-        params: Mapping[str, inspect.Parameter]
-        try:
-            params = inspect.signature(flush).parameters
-        except (TypeError, ValueError):
-            params = {}
-        has_var_kw = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
-        if ("session_id" in params and "owner" in params) or has_var_kw:
-            await maybe_await(flush(session_id, owner=owner))
-            return
-        if "session_id" in params:
-            await maybe_await(flush(session_id))
-            return
+        await maybe_await(flush(session_id, owner=owner))
+        return
     await maybe_await(flush())

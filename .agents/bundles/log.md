@@ -2,6 +2,7 @@
 
 ## 2026-12-18
 
+- 2026-12-18 `review`: Completed post-merge review across PRs #556 through #575 on branch `fix/post-merge-review-556-575`; aligned domain names (`LLMClassifier`, `InteractionsAPITransport`, `GCPAgentIdentityAuthProvider`, `GCPHookError`, `SyncConfirmationGate`, `AsyncConfirmationGate`, `RouteName`, `WebSocketRouteName`), updated `release.yaml` and ABI wheel tagging for `vertebra-server`, resolved Windows SHM wakeup/SDDL and `SharedCache` lock recovery edge cases alongside DuckDB/Postgres/Oracle/MSSQL broker capsule parity, switched `GeminiEmbedder` to `application/grpc` with HTTP/2 trailer capture in `gcp_http2_request`, mirrored `src/py/tests/unit/agent/` subpackages, retired the shipped ADK research brief into `providers-ui-and-workflow-limitations.md`, and synced docs, changelogs, `AGENTS.md`, and OKF v0.3 knowledge citations.
 - 2026-12-18 `archive`: agent-runtime-overhaul (Native Agent Runtime, Decisions, Dynamic Workflows, and Bot Suite Overhaul) — 33 task(s) closed; removed from specs/
 - 2026-12-18 `sync`: Closed 0 task(s), recorded 0 commit(s), freed 0 claim(s), updated 7 file(s).
 - 2026-12-18 `sync`: Closed 0 task(s), recorded 33 commit(s), freed 0 claim(s), updated 7 file(s).

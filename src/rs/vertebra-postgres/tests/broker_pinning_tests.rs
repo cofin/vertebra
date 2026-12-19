@@ -7,14 +7,16 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use _postgres::PostgresBrokerBackend;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
-use vertebra_core::dbrpc::{DBRPC_VERSION, DbRpcHeader, DbRpcOp};
+use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_db::BrokerPoolBackend;
+use vertebra_db::dbrpc_test_codec::{decode_response_status, encode_request_frame};
 
 use support::{
     frame_auth_ok, frame_backend_key_data, frame_parameter_status, frame_ready_for_query,
-    read_startup_packet, read_tagged_frontend_frame, write_frames,
+    read_tagged_frontend_frame, write_frames,
 };
 
 fn frame_command_complete(tag: &str) -> Vec<u8> {
@@ -47,176 +49,28 @@ fn frame_no_data() -> Vec<u8> {
     vec![b'n', 0, 0, 0, 4]
 }
 
-fn mp_write_u64(buf: &mut Vec<u8>, v: u64) {
-    if v <= 0x7f {
-        buf.push(v as u8);
-    } else if v <= u64::from(u8::MAX) {
-        buf.push(0xcc);
-        buf.push(v as u8);
-    } else if v <= u64::from(u16::MAX) {
-        buf.push(0xcd);
-        buf.extend_from_slice(&(v as u16).to_be_bytes());
-    } else if v <= u64::from(u32::MAX) {
-        buf.push(0xce);
-        buf.extend_from_slice(&(v as u32).to_be_bytes());
-    } else {
-        buf.push(0xcf);
-        buf.extend_from_slice(&v.to_be_bytes());
-    }
-}
-
-fn mp_write_opt_str(buf: &mut Vec<u8>, val: Option<&str>) {
-    match val {
-        None => buf.push(0xc0),
-        Some(s) => {
-            let b = s.as_bytes();
-            if b.len() <= 31 {
-                buf.push(0xa0 | (b.len() as u8));
-            } else if b.len() <= usize::from(u8::MAX) {
-                buf.push(0xd9);
-                buf.push(b.len() as u8);
-            } else {
-                buf.push(0xda);
-                buf.extend_from_slice(&(b.len() as u16).to_be_bytes());
-            }
-            buf.extend_from_slice(b);
-        }
-    }
-}
-
-fn encode_request_frame(
-    op: DbRpcOp,
-    request_id: u64,
-    lease_slot: u32,
-    lease_generation: u64,
-    sql: Option<&str>,
-    savepoint: Option<&str>,
-) -> Vec<u8> {
-    let mut out = DbRpcHeader::new(op, request_id, lease_slot, lease_generation)
-        .encode()
-        .to_vec();
-    out.push(0x99);
-    mp_write_u64(&mut out, u64::from(DBRPC_VERSION));
-    mp_write_u64(&mut out, u64::from(op as u8));
-    mp_write_u64(&mut out, request_id);
-    mp_write_u64(&mut out, u64::from(lease_slot));
-    mp_write_u64(&mut out, lease_generation);
-    mp_write_opt_str(&mut out, sql);
-    out.push(0x90);
-    mp_write_opt_str(&mut out, savepoint);
-    mp_write_u64(&mut out, 0);
+fn frame_error_response(code: &str, msg: &str) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.push(b'S');
+    payload.extend_from_slice(b"ERROR\0");
+    payload.push(b'C');
+    payload.extend_from_slice(code.as_bytes());
+    payload.push(0);
+    payload.push(b'M');
+    payload.extend_from_slice(msg.as_bytes());
+    payload.push(0);
+    payload.push(0);
+    let len = (4 + payload.len() as u32).to_be_bytes();
+    let mut out = vec![b'E'];
+    out.extend_from_slice(&len);
+    out.extend_from_slice(&payload);
     out
-}
-
-fn decode_mp_u64(src: &[u8], pos: &mut usize) -> u64 {
-    let tag = src[*pos];
-    *pos += 1;
-    match tag {
-        0x00..=0x7f => u64::from(tag),
-        0xcc => {
-            let v = src[*pos];
-            *pos += 1;
-            u64::from(v)
-        }
-        0xcd => {
-            let v = u16::from_be_bytes([src[*pos], src[*pos + 1]]);
-            *pos += 2;
-            u64::from(v)
-        }
-        0xce => {
-            let v = u32::from_be_bytes([src[*pos], src[*pos + 1], src[*pos + 2], src[*pos + 3]]);
-            *pos += 4;
-            u64::from(v)
-        }
-        0xcf => {
-            let v = u64::from_be_bytes(src[*pos..*pos + 8].try_into().unwrap());
-            *pos += 8;
-            v
-        }
-        other => panic!("unexpected u64 msgpack tag 0x{other:02x}"),
-    }
-}
-
-fn skip_mp_val(src: &[u8], pos: &mut usize) {
-    let tag = src[*pos];
-    *pos += 1;
-    match tag {
-        0x00..=0x7f | 0xc0 | 0xc2 | 0xc3 | 0xe0..=0xff => {}
-        0x80..=0x8f => {
-            for _ in 0..(tag & 0x0f) {
-                skip_mp_val(src, pos);
-                skip_mp_val(src, pos);
-            }
-        }
-        0x90..=0x9f => {
-            for _ in 0..(tag & 0x0f) {
-                skip_mp_val(src, pos);
-            }
-        }
-        0xa0..=0xbf => *pos += usize::from(tag & 0x1f),
-        0xcc | 0xd0 => *pos += 1,
-        0xcd | 0xd1 => *pos += 2,
-        0xce | 0xd2 => *pos += 4,
-        0xcf | 0xd3 => *pos += 8,
-        0xd9 => {
-            let len = usize::from(src[*pos]);
-            *pos += 1 + len;
-        }
-        0xda => {
-            let len = usize::from(u16::from_be_bytes([src[*pos], src[*pos + 1]]));
-            *pos += 2 + len;
-        }
-        other => panic!("unexpected msgpack tag 0x{other:02x}"),
-    }
-}
-
-fn decode_mp_opt_str(src: &[u8], pos: &mut usize) -> Option<String> {
-    let tag = src[*pos];
-    *pos += 1;
-    match tag {
-        0xc0 => None,
-        0xa0..=0xbf => {
-            let len = usize::from(tag & 0x1f);
-            let s = String::from_utf8(src[*pos..*pos + len].to_vec()).unwrap();
-            *pos += len;
-            Some(s)
-        }
-        0xd9 => {
-            let len = usize::from(src[*pos]);
-            *pos += 1;
-            let s = String::from_utf8(src[*pos..*pos + len].to_vec()).unwrap();
-            *pos += len;
-            Some(s)
-        }
-        0xda => {
-            let len = usize::from(u16::from_be_bytes([src[*pos], src[*pos + 1]]));
-            *pos += 2;
-            let s = String::from_utf8(src[*pos..*pos + len].to_vec()).unwrap();
-            *pos += len;
-            Some(s)
-        }
-        other => panic!("unexpected str msgpack tag 0x{other:02x}"),
-    }
-}
-
-fn decode_response_status(frame: &[u8]) -> (u64, Option<String>) {
-    assert_eq!(frame[0], 0x99);
-    let mut pos = 1;
-    let _req_id = decode_mp_u64(frame, &mut pos);
-    let status = decode_mp_u64(frame, &mut pos);
-    skip_mp_val(frame, &mut pos);
-    skip_mp_val(frame, &mut pos);
-    skip_mp_val(frame, &mut pos);
-    skip_mp_val(frame, &mut pos);
-    skip_mp_val(frame, &mut pos);
-    let _err_cls = decode_mp_opt_str(frame, &mut pos);
-    let err_msg = decode_mp_opt_str(frame, &mut pos);
-    (status, err_msg)
 }
 
 struct MockPgServer {
     addr: SocketAddr,
     events: Arc<Mutex<Vec<(usize, String)>>>,
+    sleep_entered: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     notify: Arc<Notify>,
     thread_handle: Option<thread::JoinHandle<()>>,
@@ -225,13 +79,20 @@ struct MockPgServer {
 impl MockPgServer {
     fn start() -> Self {
         let events = Arc::new(Mutex::new(Vec::new()));
+        let sleep_entered = Arc::new(AtomicUsize::new(0));
+        let cancel_waiters: Arc<Mutex<BTreeMap<i32, Arc<Notify>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
         let (tx, rx) = std::sync::mpsc::channel();
 
         let events_srv = Arc::clone(&events);
+        let sleep_entered_srv = Arc::clone(&sleep_entered);
+        let cancel_waiters_srv = Arc::clone(&cancel_waiters);
         let stop_srv = Arc::clone(&stop);
-        let notify_srv = Arc::clone(&notify);
+        let notify_srv = Arc::new(Notify::new());
+        let notify_stop = Arc::clone(&notify);
+        let _ = &notify_srv;
 
         let thread_handle = thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -249,10 +110,56 @@ impl MockPgServer {
                         accept_res = listener.accept() => {
                             let Ok((mut stream, _)) = accept_res else { break; };
                             let _ = stream.set_nodelay(true);
-                            let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                             let log = Arc::clone(&events_srv);
+                            let sleep_cnt = Arc::clone(&sleep_entered_srv);
+                            let waiters = Arc::clone(&cancel_waiters_srv);
+                            let next_id = Arc::clone(&next_conn_id);
                             tasks.push(tokio::spawn(async move {
-                                let _ = read_startup_packet(&mut stream).await;
+                                loop {
+                                    let mut len_buf = [0u8; 4];
+                                    if stream.read_exact(&mut len_buf).await.is_err() {
+                                        return;
+                                    }
+                                    let total_len = u32::from_be_bytes(len_buf) as usize;
+                                    if !(8..=65_536).contains(&total_len) {
+                                        return;
+                                    }
+                                    let mut startup = vec![0u8; total_len - 4];
+                                    if stream.read_exact(&mut startup).await.is_err() {
+                                        return;
+                                    }
+                                    let code = i32::from_be_bytes([
+                                        startup[0], startup[1], startup[2], startup[3],
+                                    ]);
+                                    if code == 80_877_103 {
+                                        if write_frames(&mut stream, &[vec![b'N']]).await.is_err() {
+                                            return;
+                                        }
+                                        continue;
+                                    }
+                                    if startup.len() >= 12 && code == 80_877_102 {
+                                        let pid = i32::from_be_bytes([
+                                            startup[4], startup[5], startup[6], startup[7],
+                                        ]);
+                                        let secret = i32::from_be_bytes([
+                                            startup[8], startup[9], startup[10], startup[11],
+                                        ]);
+                                        log.lock()
+                                            .unwrap()
+                                            .push((pid as usize, format!("CANCEL:{secret}")));
+                                        if let Some(w) = waiters.lock().unwrap().get(&pid).cloned() {
+                                            w.notify_waiters();
+                                        }
+                                        return;
+                                    }
+                                    break;
+                                }
+                                let conn_id = next_id.fetch_add(1, Ordering::Relaxed);
+                                let conn_notify = Arc::new(Notify::new());
+                                waiters
+                                    .lock()
+                                    .unwrap()
+                                    .insert(conn_id as i32, Arc::clone(&conn_notify));
                                 if write_frames(
                                     &mut stream,
                                     &[
@@ -268,6 +175,7 @@ impl MockPgServer {
                                 let mut stmts: BTreeMap<String, String> = BTreeMap::new();
                                 let mut portals: BTreeMap<String, String> = BTreeMap::new();
                                 let mut queued: Vec<Vec<u8>> = Vec::new();
+                                let mut pending_sleep = false;
                                 while let Ok((tag, payload)) = read_tagged_frontend_frame(&mut stream).await {
                                     match tag {
                                         b'Q' => {
@@ -323,12 +231,31 @@ impl MockPgServer {
                                                 .or_else(|| stmts.get(&portal).cloned())
                                                 .unwrap_or_else(|| "<unnamed>".to_string());
                                             log.lock().unwrap().push((conn_id, format!("E:{sql}")));
-                                            queued.push(frame_command_complete("INSERT 0 1"));
+                                            if sql.contains("SLEEP_CANCEL") {
+                                                pending_sleep = true;
+                                            } else {
+                                                queued.push(frame_command_complete("INSERT 0 1"));
+                                            }
                                         }
                                         b'C' => {
                                             queued.push(frame_close_complete());
                                         }
                                         b'S' => {
+                                            if pending_sleep {
+                                                pending_sleep = false;
+                                                let notified = conn_notify.notified();
+                                                tokio::pin!(notified);
+                                                sleep_cnt.fetch_add(1, Ordering::Release);
+                                                notified.await;
+                                                queued.clear();
+                                                if tx_status == b'T' {
+                                                    tx_status = b'E';
+                                                }
+                                                queued.push(frame_error_response(
+                                                    "57014",
+                                                    "canceling statement due to user request",
+                                                ));
+                                            }
                                             queued.push(frame_ready_for_query(tx_status));
                                             let to_send = std::mem::take(&mut queued);
                                             if write_frames(&mut stream, &to_send).await.is_err() {
@@ -341,7 +268,7 @@ impl MockPgServer {
                                 }
                             }));
                         }
-                        _ = notify_srv.notified() => break,
+                        _ = notify_stop.notified() => break,
                     }
                 }
                 for t in tasks {
@@ -353,6 +280,7 @@ impl MockPgServer {
         Self {
             addr,
             events,
+            sleep_entered,
             stop,
             notify,
             thread_handle: Some(thread_handle),
@@ -800,6 +728,258 @@ fn postgres_broker_begin_fencing_idle_errors_and_concurrent_slots() {
         )
         .unwrap();
     assert_eq!(decode_response_status(&commit_gen11), (0, None));
+
+    backend.close_pool(pool_id);
+}
+
+#[test]
+fn postgres_rollback_on_missing_slot_records_high_water_gen_fencing_delayed_begin() {
+    let srv = MockPgServer::start();
+    let backend = PostgresBrokerBackend::new();
+    let dsn = format!(
+        "postgres://postgres@127.0.0.1:{}/testdb?sslmode=disable",
+        srv.addr.port()
+    );
+    let pool_id = backend.open_pool(&dsn, 2).expect("open pool");
+
+    let rb = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Rollback, 1, 6, 2, None, None),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&rb), (0, None));
+
+    let stale_begin = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Begin, 2, 6, 1, None, None),
+        )
+        .unwrap();
+    let (st, msg) = decode_response_status(&stale_begin);
+    assert_ne!(st, 0);
+    assert!(msg.unwrap_or_default().contains("stale lease generation"));
+
+    backend.close_pool(pool_id);
+}
+
+#[test]
+fn postgres_broker_cancel_supports_pinned_generation_fencing_and_unpinned_isolation() {
+    use std::time::Duration;
+
+    let srv = MockPgServer::start();
+    let backend = PostgresBrokerBackend::new();
+    let dsn = format!(
+        "postgres://postgres@127.0.0.1:{}/testdb?sslmode=disable",
+        srv.addr.port()
+    );
+    let pool_id = backend.open_pool(&dsn, 4).expect("open pool");
+
+    // Pin slot=0 (gen=2) and slot=1 (gen=1).
+    assert_eq!(
+        decode_response_status(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Begin, 1, 0, 2, None, None),
+                )
+                .unwrap()
+        ),
+        (0, None)
+    );
+    assert_eq!(
+        decode_response_status(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Begin, 2, 1, 1, None, None),
+                )
+                .unwrap()
+        ),
+        (0, None)
+    );
+
+    // Stale generation Cancel on slot=0 (gen=1 < 2) must be rejected without sending CancelRequest.
+    let stale_cancel = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Cancel, 3, 0, 1, None, None),
+        )
+        .unwrap();
+    let (sc_st, sc_msg) = decode_response_status(&stale_cancel);
+    assert_ne!(sc_st, 0);
+    assert!(
+        sc_msg
+            .unwrap_or_default()
+            .contains("stale lease generation")
+    );
+    assert!(
+        !srv.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, ev)| ev.starts_with("CANCEL:")),
+        "stale Cancel must not transmit CancelRequest"
+    );
+
+    // Cancel an in-flight pinned query on slot=0 (gen=2) while slot=1 stays unaffected.
+    let pinned_outcome = std::thread::scope(|scope| {
+        let be = &backend;
+        let handle = scope.spawn(move || {
+            let resp = be
+                .execute(
+                    pool_id,
+                    &encode_request_frame(
+                        DbRpcOp::Execute,
+                        4,
+                        0,
+                        2,
+                        Some("SELECT /* SLEEP_CANCEL */ 1"),
+                        None,
+                    ),
+                )
+                .unwrap();
+            decode_response_status(&resp)
+        });
+
+        for _ in 0..200 {
+            if srv.sleep_entered.load(Ordering::Acquire) >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(srv.sleep_entered.load(Ordering::Acquire), 1);
+
+        let cancel_ok = backend
+            .execute(
+                pool_id,
+                &encode_request_frame(DbRpcOp::Cancel, 5, 0, 2, None, None),
+            )
+            .unwrap();
+        assert_eq!(decode_response_status(&cancel_ok), (0, None));
+
+        handle.join().unwrap()
+    });
+    assert_ne!(
+        pinned_outcome.0, 0,
+        "pinned Cancel must cancel slot=0's in-flight query"
+    );
+    assert!(
+        pinned_outcome
+            .1
+            .unwrap_or_default()
+            .contains("canceling statement")
+    );
+
+    // Roll back aborted slot=0 tx; sibling slot=1 remains healthy and commits.
+    assert_eq!(
+        decode_response_status(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Rollback, 6, 0, 2, None, None),
+                )
+                .unwrap()
+        ),
+        (0, None)
+    );
+    assert_eq!(
+        decode_response_status(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Commit, 7, 1, 1, None, None),
+                )
+                .unwrap()
+        ),
+        (0, None)
+    );
+
+    // Now pin slot=2 (gen=1) and run an unpinned (gen=0) blocking query; Cancel(gen=0) must cancel
+    // ONLY the unpinned query and leave pinned slot=2 completely untouched.
+    assert_eq!(
+        decode_response_status(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Begin, 10, 2, 1, None, None),
+                )
+                .unwrap()
+        ),
+        (0, None)
+    );
+    let cancel_count_before = srv
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, e)| e.starts_with("CANCEL:"))
+        .count();
+
+    let unpinned_outcome = std::thread::scope(|scope| {
+        let be = &backend;
+        let handle = scope.spawn(move || {
+            let resp = be
+                .execute(
+                    pool_id,
+                    &encode_request_frame(
+                        DbRpcOp::Execute,
+                        11,
+                        0,
+                        0,
+                        Some("SELECT /* SLEEP_CANCEL */ 2"),
+                        None,
+                    ),
+                )
+                .unwrap();
+            decode_response_status(&resp)
+        });
+
+        for _ in 0..200 {
+            if srv.sleep_entered.load(Ordering::Acquire) >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(srv.sleep_entered.load(Ordering::Acquire), 2);
+
+        let cancel_unpinned = backend
+            .execute(
+                pool_id,
+                &encode_request_frame(DbRpcOp::Cancel, 12, 0, 0, None, None),
+            )
+            .unwrap();
+        assert_eq!(decode_response_status(&cancel_unpinned), (0, None));
+
+        handle.join().unwrap()
+    });
+    assert_ne!(
+        unpinned_outcome.0, 0,
+        "gen=0 Cancel must cancel the unpinned query"
+    );
+    let cancel_count_after = srv
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, e)| e.starts_with("CANCEL:"))
+        .count();
+    assert_eq!(
+        cancel_count_after - cancel_count_before,
+        1,
+        "gen=0 Cancel must send CancelRequest only for the unpinned query, not pinned slot=2"
+    );
+    assert_eq!(
+        decode_response_status(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Commit, 13, 2, 1, None, None),
+                )
+                .unwrap()
+        ),
+        (0, None)
+    );
 
     backend.close_pool(pool_id);
 }

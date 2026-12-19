@@ -16,6 +16,9 @@ generated:
   at: "2026-12-10T22:36:00Z"
 verified:
   - by: agent:bb-executor
+    at: "2026-12-18T17:50:00Z"
+    commit: "86a84d91b"
+  - by: agent:bb-executor
     at: "2026-12-18T04:20:00Z"
     commit: 59bad1dcc
   - by: agent:flow-executor
@@ -60,7 +63,7 @@ sources:
     title: "Google AI Studio Build exporter"
   - id: aistudio-cli
     resource: repo:src/py/vertebra/cli/ai/export.py
-    title: "vtb ai export aistudio command"
+    title: "vtb ai export command"
   - id: gemini-live
     resource: repo:src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge
     title: "Gemini Live API ASGI WebSocket bridge"
@@ -75,7 +78,7 @@ sources:
 - A2UI v1.0 rides on MCP as the `org.a2ui/ui` extension (`application/a2ui+json` resources at `a2ui://` URIs) and on A2A as `https://a2ui.org/a2a-extension/a2ui/v1.0`; it coexists with SEP-1865 `ui://` MCP Apps and never overwrites `_meta.ui` [^a2ui-protocol] [^a2ui-models] [^a2ui-spec].
 - `Surface` and `SurfaceTemplate` (`vertebra.agent.ui`) are frozen `msgspec` trees that project to A2UI v1.0 messages and to a self-contained, escaped SEP-1865 HTML document; `MCPServer.tool(ui=...)` registers both resources and links the tool [^a2ui-builder] [^a2ui-server].
 - Every tool named `a2ui_*` is app-only: it is hidden from model audiences and callable only when the client accepted the `org.a2ui/ui` capability [^a2ui-registry] [^a2ui-service].
-- `export_aistudio_app` / `vtb ai export aistudio` writes a Google AI Studio Build project for `--runtime python` (Vertebra app) or `--runtime web` (Node 22, React, Vite, Tailwind v4), as a directory or `.zip`, listening on port 3000 with `GEMINI_API_KEY` held server-side [^aistudio-exporter] [^aistudio-cli].
+- `export_aistudio_app` / `vtb ai export` (`--target aistudio` default) writes a Google AI Studio Build project for `--runtime python` (Vertebra app) or `--runtime web` (Node 22, React, Vite, Tailwind v4), as a directory or `.zip`, listening on port 3000 with `GEMINI_API_KEY` held server-side [^aistudio-exporter] [^aistudio-cli].
 - The `--runtime web` `server.ts` relays `/api/acp` WebSocket upgrades to `VERTEBRA_URL` plus the source ACP path, forwarding the browser `Origin` unchanged and dropping `Cookie`, and streams `/api/mcp` and `/api/acp` HTTP requests with session headers; the frontend's WebMCP endpoint is `/api/mcp` [^aistudio-exporter].
 - `GeminiLiveBridge` is an ASGI WebSocket mount (default `/agent/live`) that owns the upstream `setup` frame, keeps API keys and Vertex AI credentials server-side, executes upstream `toolCall` frames concurrently with barge-in cancellation (`toolCallCancellation`), and supports `enable_live_context_updates` (`send_context_update`), `sessionResumptionUpdate`, and `goAway` [^gemini-live].
 <!-- truth: end -->
@@ -136,7 +139,7 @@ AI Studio Build runs the project behind a proxy that expects the app on `0.0.0.0
 - **Upstream and credentials**: the Gemini Developer API endpoint authenticates with `x-goog-api-key` from `api_key`, the `api_key_env` variable (`GEMINI_API_KEY`), or `GOOGLE_API_KEY`. With `vertexai=True`, the regional (or `global`) `aiplatform.googleapis.com` endpoint authenticates with an ADC bearer token from `AsyncGcpTokenCache`, adding `x-goog-user-project` when the token carries a quota project. Outbound sockets need the `vertebra-core[acp]` extra; tests inject `upstream_factory`.
 - **Admission**: a duplicate or disallowed `Host` closes with `4403`. With `ws_security`, the JWT handshake decides (its close codes on failure); otherwise a disallowed `Origin` closes with `4403` and `require_authentication` without an identity closes with `4401`. Plain HTTP requests get `426 Upgrade Required`.
 - **Relay & live context updates**: the bridge sends its own `setup` frame (including `sessionResumption` when `session_resumption_handle` or `context.metadata["live_resumption_handle"]` is set, model resource name, response modalities, system instruction, and `functionDeclarations` from the `AgentRuntime` agent, or the default member of an `AgentGroup`, merged with `ToolRegistry` tools) and drops any client `setup` frame. Frames above `max_message_bytes` close the socket with `1009`. When `enable_live_context_updates` is `True`, `GeminiLiveBridge.send_context_update` and `GeminiLiveSession.send_context_update` (plus optional `context_update_provider` callbacks after tool runs) send deduplicated `clientContent` and tool-declaration updates upstream. Upstream `sessionResumptionUpdate` frames refresh `GeminiLiveSession.resumption_handle` and `resumable`, and `goAway` frames update `go_away_time_left`.
-- **Background tool calls & barge-in cancellation**: upstream `toolCall` frames dispatch concurrently inside `anyio` task groups bounded by `max_concurrent_tool_calls`, answering each call with a `toolResponse` frame. Each call runs `Tool.authorize`, then, if `should_confirm` is true, creates a `ConfirmationGate` ticket owned by the caller. Without an `approval_handler` the response is an error carrying `confirmationRequired` and `confirmationToken`; a handler returning anything but `"approve"` rejects the ticket. Approved tickets are consumed once and bound to the tool name and arguments before `Tool.call` runs under a telemetry span. Upstream `toolCallCancellation` frames cancel matching in-flight tool scopes immediately on barge-in before their `toolResponse` is sent.
+- **Background tool calls & barge-in cancellation**: upstream `toolCall` frames dispatch concurrently inside `anyio` task groups bounded by `max_concurrent_tool_calls`, answering each call with a `toolResponse` frame. Each call runs `Tool.authorize`, then, if `should_confirm` is true, creates an `AsyncConfirmationGate` ticket owned by the caller. Without an `approval_handler` the response is an error carrying `confirmationRequired` and `confirmationToken`; a handler returning anything but `"approve"` rejects the ticket. Approved tickets are consumed once and bound to the tool name and arguments before `Tool.call` runs under a telemetry span. Upstream `toolCallCancellation` frames cancel matching in-flight tool scopes immediately on barge-in before their `toolResponse` is sent.
 
 [^a2ui-protocol]: `src/py/vertebra/agent/ui/a2ui.py` — A2UI v1.0 capability negotiation, renderer data model accessors, and A2A extension helpers.
 [^a2ui-builder]: `src/py/vertebra/agent/ui/builder.py::Surface` — `Surface`, `SurfaceTemplate`, component structs, and A2UI message projection.
@@ -147,7 +150,7 @@ AI Studio Build runs the project behind a proxy that expects the app on `0.0.0.0
 [^a2ui-server]: `src/py/vertebra/agent/mcp/server.py::MCPServer` — `tool(ui=...)` resource registration and `_merge_ui_meta`.
 [^a2ui-ts]: `src/ts/vertebra-client/src/agent/a2ui.ts::A2UISurfaceStore` — TypeScript A2UI surface store, projection, and HTML rendering.
 [^aistudio-exporter]: `src/py/vertebra/agent/aistudio/exporter.py::export_aistudio_app` — AI Studio Build project generation for Python and Node 22 runtimes.
-[^aistudio-cli]: `src/py/vertebra/cli/ai/export.py` — `vtb ai export aistudio` options.
+[^aistudio-cli]: `src/py/vertebra/cli/ai/export.py` — `vtb ai export` options.
 [^gemini-live]: `src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge` — Gemini Live WebSocket relay, server-side credentials, and confirmed tool dispatch.
 [^a2ui-spec]: A2UI v1.0 specification — protocol messages, MCP extension, and A2A extension.
 [^export-child]: `src/py/tests/unit/agent/test_aistudio_export.py::_node_command` — Node executable selection and server teardown.

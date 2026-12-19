@@ -13,12 +13,15 @@ from rich.console import Console
 from rich.logging import RichHandler
 
 from vertebra.telemetry.logger import (
+    _STANDARD_LOG_RECORD_ATTRS,
     VALID_LOG_FORMATS,
+    _format_extra_value,
     _has_user_handlers,
+    _json_safe_value,
     _parse_strict_bool,
     _resolve_log_level,
 )
-from vertebra.utils.serializers import encode_json, encode_json_bytes
+from vertebra.utils.serializers import encode_json
 
 __all__ = (
     "JsonFormatter",
@@ -30,9 +33,6 @@ __all__ = (
 
 _CONTEXT_FIELDS = ("request_id", "method", "path", "trace_id", "span_id")
 _DEV_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
-_STANDARD_LOG_RECORD_ATTRS: frozenset[str] = frozenset(
-    logging.LogRecord("", 0, "", 0, "", (), None).__dict__.keys()
-) | {"message", "asctime", "color_message", "taskName"}
 _JSON_RESERVED_FIELDS: frozenset[str] = frozenset({"ts", "level", "logger", "msg", "exception", "stack_info"})
 _TEXT_RESERVED_FIELDS: frozenset[str] = frozenset(
     {"timestamp", "level", "logger", "message", "exception", "stack_info"}
@@ -86,7 +86,7 @@ class JsonFormatter(logging.Formatter):
         entry.update(extract_extra_fields(record, reserved=_JSON_RESERVED_FIELDS))
         try:
             return encode_json(entry)
-        except TypeError:
+        except (TypeError, RecursionError):
             return encode_json({key: _json_safe_value(value) for key, value in entry.items()})
 
 
@@ -151,6 +151,9 @@ def configure_logging(
     root = logging.getLogger()
     if preserve_user_handlers and _has_user_handlers(root):
         return
+    for existing in tuple(root.handlers):
+        root.removeHandler(existing)
+        existing.close()
     root.handlers.clear()
     root.setLevel(log_level)
 
@@ -233,25 +236,3 @@ def _format_extra_suffix(record: logging.LogRecord) -> str:
     if not extras:
         return ""
     return " ".join(f"{key}={_format_extra_value(value)}" for key, value in extras.items())
-
-
-def _format_extra_value(value: Any) -> str:
-    """Format an extra log attribute value cleanly for single-line text logs."""
-    text = str(value)
-    if not text or any(ch.isspace() for ch in text) or "=" in text or '"' in text:
-        escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
-        return f'"{escaped}"'
-    return text
-
-
-def _json_safe_value(value: Any) -> Any:
-    """Convert unencodable values into JSON-safe representations."""
-    try:
-        encode_json_bytes(value)
-    except TypeError:
-        if isinstance(value, dict):
-            return {str(key): _json_safe_value(item) for key, item in value.items()}
-        if isinstance(value, (list, tuple)):
-            return [_json_safe_value(item) for item in value]
-        return str(value)
-    return value

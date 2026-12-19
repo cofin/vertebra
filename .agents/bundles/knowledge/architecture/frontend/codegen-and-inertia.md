@@ -83,12 +83,12 @@ sources:
 
 <!-- truth: start -->
 - `TypeExtractor` lowers `Vertebra` route signatures, `enum.Enum` values, msgspec scalar string formats (`uuid`, `date-time`, `date`, `time`, `duration`, `decimal`), defaulted optional parameters, and `msgspec.Struct` schemas into a canonical `TypeNode` IR shared across TypeScript, Zod 4, Valibot v1, OpenAPI 3.1.0, Protobuf v3, and procedure generators.
-- `CodegenPlugin.emit_all` is the single codegen path used by both `BuildOrchestrator._run_codegen` (`vtb js generate-types`, `vtb js build`, `vtb dev`) and Python callers, selecting schema targets (`zod`, `valibot`, `openapi`, `protobuf`) from `[tool.vertebra]` `codegen_targets` (default `("zod",)`) or repeatable CLI `--target` flags.
+- `CodegenPlugin.emit_all` is the single codegen path used by both `BuildOrchestrator._run_codegen` (`vtb js generate-types`, `vtb build`, `vtb dev`) and Python callers, selecting schema targets (`zod`, `valibot`, `openapi`, `protobuf`) from `[tool.vertebra]` `codegen_targets` (default `("zod",)`) or repeatable CLI `--target` flags.
 - `TypeScriptGenerator` emits ambient `types.d.ts` (`export declare const routes`, `export declare const websocketRoutes`, `export declare function wsUrl`), while `render_routes_ts` (shared with `BuildOrchestrator._render_routes_ts`) emits runtime `routes.ts`.
 - `SyncInertiaMiddleware` and `AsyncInertiaMiddleware` implement Inertia v3 (`X-Inertia`, BLAKE2b `digest_size=4` manifest version, async prop/iterable resolution, `onceProps` and `X-Inertia-Reset` metadata, `409 X-Inertia-Location` version mismatches, `Link` early hints, and `render_page_shell` SSR/CSR shell injection).
 <!-- truth: end -->
 
-[`vertebra.build.codegen`](../../../../../src/py/vertebra/build/codegen/__init__.py)[^src-build-codegen-init-py] converts handler signatures on a `Vertebra` application into a msgspec-tagged IR, then renders client artifacts through a single [`CodegenPlugin.emit_all`](../../../../../src/py/vertebra/build/codegen/plugin.py)[^src-build-codegen-plugin-py] pipeline used by both [`BuildOrchestrator`](../../../../../src/py/vertebra/build/_orchestrator.py)[^src-build-orchestrator-py] (`vtb js generate-types`, `vtb js build`, `vtb dev`; see [Bundler, HMR & SSR](bundler-hmr-and-ssr.md)) and Python callers.
+[`vertebra.build.codegen`](../../../../../src/py/vertebra/build/codegen/__init__.py)[^src-build-codegen-init-py] converts handler signatures on a `Vertebra` application into a msgspec-tagged IR, then renders client artifacts through a single [`CodegenPlugin.emit_all`](../../../../../src/py/vertebra/build/codegen/plugin.py)[^src-build-codegen-plugin-py] pipeline used by both [`BuildOrchestrator`](../../../../../src/py/vertebra/build/_orchestrator.py)[^src-build-orchestrator-py] (`vtb js generate-types`, `vtb build`, `vtb dev`; see [Bundler, HMR & SSR](bundler-hmr-and-ssr.md)) and Python callers.
 
 ```mermaid
 flowchart LR

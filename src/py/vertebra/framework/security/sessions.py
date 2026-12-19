@@ -546,6 +546,7 @@ class KVSessionStore:
 
     __slots__ = (
         "_account_locks",
+        "_account_locks_guard",
         "_clock",
         "_key_prefix",
         "_lease_backoff_base",
@@ -597,7 +598,8 @@ class KVSessionStore:
         self._lease_max_attempts = lease_max_attempts
         self._lease_backoff_base = float(lease_backoff_base)
         self._lease_backoff_max = float(lease_backoff_max)
-        self._account_locks: dict[str, _AccountLockEntry] = {}
+        self._account_locks: dict[tuple[int, str], _AccountLockEntry] = {}
+        self._account_locks_guard = threading.Lock()
 
     @property
     def store(self) -> "KeyValueStoreProtocol":
@@ -628,21 +630,31 @@ class KVSessionStore:
         return record
 
     async def list_for_account(self, account_id: str) -> tuple[AuthSession, ...]:
-        """List active unexpired sessions for ``account_id`` and prune stale index references."""
-        async with self._account_mutation_lock(account_id):
+        """List active unexpired sessions for ``account_id`` without a write lease unless pruning stale entries."""
+        has_stale = False
+        async with self._acquire_local_account_lock(account_id):
             indexed = await self._load_account_index(account_id)
             if not indexed:
                 return ()
             active: list[AuthSession] = []
-            kept: dict[str, float] = {}
             for sid in indexed:
                 record = await self.get(sid)
                 if record is not None and record.account_id == account_id:
                     active.append(record)
-                    kept[sid] = record.expires_at.timestamp()
-            if kept != indexed:
-                await self._save_account_index(account_id, kept)
-            return tuple(active)
+                else:
+                    has_stale = True
+        if has_stale:
+            async with self._account_mutation_lock(account_id):
+                current_indexed = await self._load_account_index(account_id)
+                if current_indexed:
+                    kept: dict[str, float] = {}
+                    for sid in current_indexed:
+                        record = await self.get(sid)
+                        if record is not None and record.account_id == account_id:
+                            kept[sid] = record.expires_at.timestamp()
+                    if kept != current_indexed:
+                        await self._save_account_index(account_id, kept)
+        return tuple(active)
 
     async def touch(self, session_id: str, *, now: datetime) -> AuthSession | None:
         """Update ``last_seen_at`` for an active session in the backing store."""
@@ -771,21 +783,30 @@ class KVSessionStore:
 
     @asynccontextmanager
     async def _acquire_local_account_lock(self, account_id: str) -> AsyncIterator[None]:
-        entry = self._account_locks.get(account_id)
-        if entry is None:
-            entry = _AccountLockEntry()
-            self._account_locks[account_id] = entry
-        entry.waiters += 1
+        native_loop = anyio.lowlevel.current_token().native_token
+        lock_key = (id(native_loop), account_id)
+        with self._account_locks_guard:
+            entry = self._account_locks.get(lock_key)
+            if entry is None:
+                entry = _AccountLockEntry(native_loop)
+                self._account_locks[lock_key] = entry
+            entry.waiters += 1
         try:
             async with entry.lock:
                 yield
         finally:
-            entry.waiters -= 1
-            if entry.waiters == 0 and self._account_locks.get(account_id) is entry:
-                self._account_locks.pop(account_id, None)
+            with self._account_locks_guard:
+                entry.waiters -= 1
+                if entry.waiters == 0 and self._account_locks.get(lock_key) is entry:
+                    self._account_locks.pop(lock_key, None)
 
     @asynccontextmanager
     async def _acquire_distributed_account_lease(self, account_id: str) -> AsyncIterator[None]:
+        """Acquire a short-lived distributed account lease and release via CAS when supported.
+
+        Uses ``delete_if_equal``, ``delete_if_match``, or ``cas`` when implemented by the
+        backing store; otherwise falls back to token verification followed by ``delete``.
+        """
         if not _supports_atomic_claim(self._store):
             yield
             return
@@ -815,7 +836,13 @@ class KVSessionStore:
             yield
         finally:
             with anyio.CancelScope(shield=True):
-                if await self._store.get(lease_key) == token:
+                if isinstance(self._store, _CompareAndDeleteStoreProtocol):
+                    await self._store.delete_if_equal(lease_key, token)
+                elif isinstance(self._store, _CompareAndDeleteMatchStoreProtocol):
+                    await self._store.delete_if_match(lease_key, token)
+                elif isinstance(self._store, _CompareAndSwapStoreProtocol):
+                    await self._store.cas(lease_key, token, None)
+                elif await self._store.get(lease_key) == token:
                     await self._store.delete(lease_key)
 
     async def _load_account_index(self, account_id: str) -> dict[str, float]:
@@ -1357,11 +1384,27 @@ _logger = logging.getLogger(__name__)
 
 
 class _AccountLockEntry:
-    __slots__ = ("lock", "waiters")
+    __slots__ = ("lock", "token", "waiters")
 
-    def __init__(self) -> None:
+    def __init__(self, token: object) -> None:
         self.lock = anyio.Lock()
+        self.token = token
         self.waiters = 0
+
+
+@runtime_checkable
+class _CompareAndDeleteStoreProtocol(Protocol):
+    async def delete_if_equal(self, key: str, expected: bytes) -> bool: ...
+
+
+@runtime_checkable
+class _CompareAndDeleteMatchStoreProtocol(Protocol):
+    async def delete_if_match(self, key: str, expected: bytes) -> bool: ...
+
+
+@runtime_checkable
+class _CompareAndSwapStoreProtocol(Protocol):
+    async def cas(self, key: str, expected: bytes, value: bytes | None) -> bool: ...
 
 
 def _supports_atomic_claim(store: "KeyValueStoreProtocol") -> bool:

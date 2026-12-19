@@ -7,6 +7,7 @@ from typing import Any, Literal
 import pytest
 
 from tests.unit.db._doubles import settle
+from vertebra._vertebra import SerializationFailure
 from vertebra.db.adapters.duckdb import (
     AsyncDuckDBDriver,
     AsyncDuckDBQueueStore,
@@ -303,5 +304,74 @@ async def test_duckdb_queue_store_cancel_renew_lease_and_identity(
         assert await settle(mode, store.reserve_unique_key("uk-1", ttl_seconds=60.0)) is False
         assert await settle(mode, store.release_unique_key("uk-1")) is True
         assert await settle(mode, store.reserve_unique_key("uk-1", ttl_seconds=60.0)) is True
+    finally:
+        await _close_store(mode, store)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_queue_store_claim_conflict_retry_reserve_race_and_cancel_task(
+    mode: Literal["sync", "async"],
+    tmp_path: Path,
+) -> None:
+    """Verify claim retries on DuckDB MVCC conflict, reserve_identity retries on empty read, and cancel_task."""
+    driver, store = _open_store(mode, "memory", tmp_path)
+    try:
+        await settle(mode, store.ensure_schema())
+        await settle(
+            mode,
+            store.enqueue_many(
+                [
+                    QueueEntry(job_id="d1", queue="default", task_name="t.a", payload=b"1"),
+                    QueueEntry(job_id="d2", queue="default", task_name="t.b", payload=b"2"),
+                ]
+            ),
+        )
+
+        class _ConflictProxy:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+                self.conflict_calls = 0
+                self.force_empty_select = False
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+            def transaction(self) -> Any:
+                return self._inner.transaction()
+
+            def select(self, sql: str, parameters: Any = None) -> Any:
+                if self.force_empty_select:
+                    if mode == "sync":
+                        return []
+
+                    async def _empty() -> list[Any]:
+                        return []
+
+                    return _empty()
+                if "UPDATE " in sql and self.conflict_calls == 0:
+                    self.conflict_calls += 1
+                    raise SerializationFailure("TransactionContext Error: Conflict on update")
+                return self._inner.select(sql, parameters)
+
+        proxy: Any = _ConflictProxy(driver)
+        proxy_store: Any = SyncDuckDBQueueStore(proxy) if mode == "sync" else AsyncDuckDBQueueStore(proxy)
+        claimed = await settle(mode, proxy_store.claim(["default"], limit=1, worker_id="w-1", lease_seconds=30.0))
+        assert proxy.conflict_calls == 1
+        assert [c.job_id for c in claimed] == ["d1"]
+
+        assert await settle(mode, store.cancel_task("d1", include_running=False)) is False
+        assert await settle(mode, store.get_entry_status("d1")) == "claimed"
+        assert await settle(mode, store.cancel_task("d2", include_running=False)) is True
+        assert await settle(mode, store.get_entry_status("d2")) == "cancelled"
+        assert await settle(mode, store.cancel_task("d1", include_running=True)) is True
+        assert await settle(mode, store.get_entry_status("d1")) == "cancelled"
+
+        proxy.force_empty_select = True
+        with pytest.raises(RuntimeError, match="Failed to resolve identity reservation"):
+            await settle(
+                mode,
+                proxy_store.reserve_identity("race-duck", job_id="j-race", task_name="t.race", ttl_seconds=60.0),
+            )
     finally:
         await _close_store(mode, store)

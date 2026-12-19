@@ -1004,11 +1004,14 @@ async def test_driver_pipeline_savepoints_and_error_rollback_clear_queue(mode: _
 
     in_tx = driver.in_transaction
     assert in_tx is True
+    assert len(fake.calls) == 4
+    first_sp = fake.calls[0][1]
+    assert isinstance(first_sp, str) and first_sp.startswith("_vtb_pipe_")
     assert fake.calls == [
-        ("savepoint", "_vtb_pipe_1"),
+        ("savepoint", first_sp),
         ("execute", ("INSERT INTO items VALUES (?)", (1,))),
         ("fetch_dicts", ("SELECT id, label FROM items", None)),
-        ("release_savepoint", "_vtb_pipe_1"),
+        ("release_savepoint", first_sp),
     ]
 
     fake.calls.clear()
@@ -1035,11 +1038,15 @@ async def test_driver_pipeline_savepoints_and_error_rollback_clear_queue(mode: _
 
     in_tx = driver.in_transaction
     assert in_tx is True
+    assert len(fake.calls) == 4
+    second_sp = fake.calls[0][1]
+    assert isinstance(second_sp, str) and second_sp.startswith("_vtb_pipe_")
+    assert second_sp != first_sp
     assert fake.calls == [
-        ("savepoint", "_vtb_pipe_1"),
+        ("savepoint", second_sp),
         ("execute", ("INSERT INTO items VALUES (?)", (2,))),
         ("execute", ("BAD_SQL", None)),
-        ("rollback_to_savepoint", "_vtb_pipe_1"),
+        ("rollback_to_savepoint", second_sp),
     ]
     await _maybe_await(driver.rollback())
     in_tx = driver.in_transaction

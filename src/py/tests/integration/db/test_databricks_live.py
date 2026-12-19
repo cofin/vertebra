@@ -3,6 +3,7 @@
 import os
 
 import pytest
+from sqlalchemy import create_engine, inspect, text
 
 from vertebra.db import ArrowCursor
 from vertebra.db.adapters.databricks import (
@@ -10,8 +11,9 @@ from vertebra.db.adapters.databricks import (
     DatabricksConfig,
     SyncDatabricksDriver,
 )
+from vertebra.extensions.sqlalchemy.dialects import register_sqlalchemy_dialects
 
-pytestmark = [pytest.mark.driver_engine("databricks")]
+pytestmark = [pytest.mark.driver_engine("databricks"), pytest.mark.live_cloud]
 
 _WAREHOUSE_DSN_ENV = "VERTEBRA_CONFORMANCE_DATABRICKS_DSN"
 _CLUSTER_DSN_ENV = "VERTEBRA_CONFORMANCE_DATABRICKS_CLUSTER_DSN"
@@ -89,3 +91,25 @@ def test_databricks_live_cluster_thrift_parameterized_query() -> None:
         )
         assert row["id"] == 42
         assert row["label"] == "thrift-ok"
+
+
+def test_databricks_live_warehouse_roundtrip() -> None:
+    """Verify live Databricks SQL Warehouse SQLAlchemy execution and Unity Catalog reflection when opted in."""
+    if os.environ.get("VERTEBRA_LIVE_DATABRICKS") != "1":
+        pytest.skip("Live Databricks SQLAlchemy verification requires VERTEBRA_LIVE_DATABRICKS=1")
+    pytest.importorskip("vertebra._databricks")
+    register_sqlalchemy_dialects()
+    dsn = os.environ.get(
+        "VERTEBRA_DATABRICKS_URL",
+        "databricks+vtb://token:test-token-placeholder@127.0.0.1:443/main/default",
+    )
+    engine = create_engine(dsn)
+    try:
+        with engine.connect() as conn:
+            assert conn.scalar(text("SELECT 1")) == 1
+            assert conn.connection.dbapi_connection is not None
+            assert engine.dialect.do_ping(conn.connection.dbapi_connection) is True
+            inspector = inspect(engine)
+            assert isinstance(inspector.get_schema_names(), list)
+    finally:
+        engine.dispose()

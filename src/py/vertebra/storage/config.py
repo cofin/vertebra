@@ -46,76 +46,6 @@ _EXPLICIT_GCS_CREDENTIAL_KEYS: Final[tuple[str, ...]] = (
 _VALID_TLS_PROFILES: Final[frozenset[str]] = frozenset({"compatible", "strict"})
 
 
-def _normalize_tls_profile(
-    cls_name: str,
-    value: object,
-    *,
-    allow_http: bool = False,
-    endpoint: str | None = None,
-) -> Literal["compatible", "strict"]:
-    """Validate and normalize a storage configuration `tls_profile` value."""
-    normalized = value.strip().lower() if isinstance(value, str) else ""
-    if normalized not in _VALID_TLS_PROFILES:
-        msg = f"invalid TLS profile {value!r}: expected `compatible` or `strict`"
-        raise ImproperConfigurationError(msg)
-    if normalized == "strict":
-        if allow_http:
-            msg = f"{cls_name}.tls_profile='strict' cannot be combined with allow_http=True"
-            raise ImproperConfigurationError(msg)
-        if endpoint is not None and endpoint.strip().lower().startswith("http://"):
-            msg = f"{cls_name}.tls_profile='strict' requires an https:// endpoint; http:// is not allowed"
-            raise ImproperConfigurationError(msg)
-        return "strict"
-    return "compatible"
-
-
-def _validate_timeout_seconds(cls_name: str, field_name: str, value: object) -> float | None:
-    """Validate an optional positive finite timeout duration in seconds."""
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        msg = f"{cls_name}.{field_name} must be a positive finite number of seconds, got {value!r}"
-        raise ImproperConfigurationError(msg)
-    numeric = float(value)
-    if not math.isfinite(numeric) or numeric <= 0.0:
-        msg = f"{cls_name}.{field_name} must be a positive finite number of seconds, got {value!r}"
-        raise ImproperConfigurationError(msg)
-    return numeric
-
-
-def _normalize_timeouts(
-    cfg: msgspec.Struct,
-    *,
-    request_timeout_seconds: object,
-    connect_timeout_seconds: object,
-) -> None:
-    """Validate and normalize timeout fields on a remote storage configuration."""
-    cls_name = type(cfg).__name__
-    msgspec.structs.force_setattr(
-        cfg,
-        "request_timeout_seconds",
-        _validate_timeout_seconds(cls_name, "request_timeout_seconds", request_timeout_seconds),
-    )
-    msgspec.structs.force_setattr(
-        cfg,
-        "connect_timeout_seconds",
-        _validate_timeout_seconds(cls_name, "connect_timeout_seconds", connect_timeout_seconds),
-    )
-
-
-def _apply_timeout_options(
-    opts: dict[str, str],
-    *,
-    request_timeout_seconds: float | None,
-    connect_timeout_seconds: float | None,
-) -> None:
-    """Emit configured timeout options into a store option dictionary."""
-    if request_timeout_seconds is not None:
-        opts["request_timeout_seconds"] = str(request_timeout_seconds)
-    if connect_timeout_seconds is not None:
-        opts["connect_timeout_seconds"] = str(connect_timeout_seconds)
-
-
 class LocalConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Configuration for local filesystem object storage."""
 
@@ -834,3 +764,73 @@ class ArtifactReference(msgspec.Struct, frozen=True):
     """Optional UTC timestamp recording when this version was stored."""
     signed_url: str | None = None
     """Optional time-bounded presigned URL for reading the artifact."""
+
+
+def _normalize_tls_profile(
+    cls_name: str,
+    value: object,
+    *,
+    allow_http: bool = False,
+    endpoint: str | None = None,
+) -> Literal["compatible", "strict"]:
+    """Validate and normalize a storage configuration `tls_profile` value."""
+    normalized = value.strip().lower() if isinstance(value, str) else ""
+    if normalized not in _VALID_TLS_PROFILES:
+        msg = f"invalid TLS profile {value!r}: expected `compatible` or `strict`"
+        raise ImproperConfigurationError(msg)
+    if normalized == "strict":
+        if allow_http:
+            msg = f"{cls_name}.tls_profile='strict' cannot be combined with allow_http=True"
+            raise ImproperConfigurationError(msg)
+        if endpoint is not None and endpoint.strip().lower().startswith("http://"):
+            msg = f"{cls_name}.tls_profile='strict' requires an https:// endpoint; http:// is not allowed"
+            raise ImproperConfigurationError(msg)
+        return "strict"
+    return "compatible"
+
+
+def _validate_timeout_seconds(cls_name: str, field_name: str, value: object) -> float | None:
+    """Validate an optional positive finite timeout duration in seconds."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        msg = f"{cls_name}.{field_name} must be a positive finite number of seconds, got {value!r}"
+        raise ImproperConfigurationError(msg)
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        msg = f"{cls_name}.{field_name} must be a positive finite number of seconds, got {value!r}"
+        raise ImproperConfigurationError(msg)
+    return numeric
+
+
+def _normalize_timeouts(
+    cfg: msgspec.Struct,
+    *,
+    request_timeout_seconds: object,
+    connect_timeout_seconds: object,
+) -> None:
+    """Validate and normalize timeout fields on a remote storage configuration."""
+    cls_name = type(cfg).__name__
+    msgspec.structs.force_setattr(
+        cfg,
+        "request_timeout_seconds",
+        _validate_timeout_seconds(cls_name, "request_timeout_seconds", request_timeout_seconds),
+    )
+    msgspec.structs.force_setattr(
+        cfg,
+        "connect_timeout_seconds",
+        _validate_timeout_seconds(cls_name, "connect_timeout_seconds", connect_timeout_seconds),
+    )
+
+
+def _apply_timeout_options(
+    opts: dict[str, str],
+    *,
+    request_timeout_seconds: float | None,
+    connect_timeout_seconds: float | None,
+) -> None:
+    """Emit configured timeout options into a store option dictionary."""
+    if request_timeout_seconds is not None:
+        opts["request_timeout_seconds"] = str(request_timeout_seconds)
+    if connect_timeout_seconds is not None:
+        opts["connect_timeout_seconds"] = str(connect_timeout_seconds)

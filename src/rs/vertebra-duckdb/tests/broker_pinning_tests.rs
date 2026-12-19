@@ -1,250 +1,16 @@
+use std::io::Cursor;
 use std::sync::Barrier;
 
 use _duckdb::DuckDBBrokerBackend;
+use arrow_array::Int64Array;
+use arrow_ipc::reader::StreamReader;
 use tempfile::TempDir;
-use vertebra_core::dbrpc::{DBRPC_VERSION, DbRpcHeader, DbRpcOp};
+use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_db::BrokerPoolBackend;
-
-fn mp_write_u64(buf: &mut Vec<u8>, v: u64) {
-    if v <= 0x7f {
-        buf.push(v as u8);
-    } else if v <= u64::from(u8::MAX) {
-        buf.push(0xcc);
-        buf.push(v as u8);
-    } else if v <= u64::from(u16::MAX) {
-        buf.push(0xcd);
-        buf.extend_from_slice(&(v as u16).to_be_bytes());
-    } else if v <= u64::from(u32::MAX) {
-        buf.push(0xce);
-        buf.extend_from_slice(&(v as u32).to_be_bytes());
-    } else {
-        buf.push(0xcf);
-        buf.extend_from_slice(&v.to_be_bytes());
-    }
-}
-
-fn mp_write_opt_str(buf: &mut Vec<u8>, val: Option<&str>) {
-    match val {
-        None => buf.push(0xc0),
-        Some(s) => {
-            let b = s.as_bytes();
-            if b.len() <= 31 {
-                buf.push(0xa0 | (b.len() as u8));
-            } else if b.len() <= usize::from(u8::MAX) {
-                buf.push(0xd9);
-                buf.push(b.len() as u8);
-            } else {
-                buf.push(0xda);
-                buf.extend_from_slice(&(b.len() as u16).to_be_bytes());
-            }
-            buf.extend_from_slice(b);
-        }
-    }
-}
-
-fn encode_request_frame(
-    op: DbRpcOp,
-    request_id: u64,
-    lease_slot: u32,
-    lease_generation: u64,
-    sql: Option<&str>,
-    savepoint: Option<&str>,
-) -> Vec<u8> {
-    let mut out = DbRpcHeader::new(op, request_id, lease_slot, lease_generation)
-        .encode()
-        .to_vec();
-    out.push(0x99);
-    mp_write_u64(&mut out, u64::from(DBRPC_VERSION));
-    mp_write_u64(&mut out, u64::from(op as u8));
-    mp_write_u64(&mut out, request_id);
-    mp_write_u64(&mut out, u64::from(lease_slot));
-    mp_write_u64(&mut out, lease_generation);
-    mp_write_opt_str(&mut out, sql);
-    out.push(0x90);
-    mp_write_opt_str(&mut out, savepoint);
-    mp_write_u64(&mut out, 0);
-    out
-}
-
-fn decode_mp_u64(src: &[u8], pos: &mut usize) -> u64 {
-    let tag = src[*pos];
-    *pos += 1;
-    match tag {
-        0x00..=0x7f => u64::from(tag),
-        0xcc => {
-            let v = src[*pos];
-            *pos += 1;
-            u64::from(v)
-        }
-        0xcd => {
-            let v = u16::from_be_bytes([src[*pos], src[*pos + 1]]);
-            *pos += 2;
-            u64::from(v)
-        }
-        0xce => {
-            let v = u32::from_be_bytes([src[*pos], src[*pos + 1], src[*pos + 2], src[*pos + 3]]);
-            *pos += 4;
-            u64::from(v)
-        }
-        0xcf => {
-            let v = u64::from_be_bytes(src[*pos..*pos + 8].try_into().unwrap());
-            *pos += 8;
-            v
-        }
-        other => panic!("unexpected u64 msgpack tag 0x{other:02x}"),
-    }
-}
-
-fn decode_mp_i64(src: &[u8], pos: &mut usize) -> i64 {
-    let tag = src[*pos];
-    *pos += 1;
-    match tag {
-        0x00..=0x7f => i64::from(tag),
-        0xe0..=0xff => i64::from(tag as i8),
-        0xcc => {
-            let v = src[*pos];
-            *pos += 1;
-            i64::from(v)
-        }
-        0xcd => {
-            let v = u16::from_be_bytes([src[*pos], src[*pos + 1]]);
-            *pos += 2;
-            i64::from(v)
-        }
-        0xce => {
-            let v = u32::from_be_bytes([src[*pos], src[*pos + 1], src[*pos + 2], src[*pos + 3]]);
-            *pos += 4;
-            i64::from(v)
-        }
-        0xcf => {
-            let v = u64::from_be_bytes(src[*pos..*pos + 8].try_into().unwrap());
-            *pos += 8;
-            i64::try_from(v).unwrap()
-        }
-        0xd0 => {
-            let v = src[*pos] as i8;
-            *pos += 1;
-            i64::from(v)
-        }
-        0xd1 => {
-            let v = i16::from_be_bytes([src[*pos], src[*pos + 1]]);
-            *pos += 2;
-            i64::from(v)
-        }
-        0xd2 => {
-            let v = i32::from_be_bytes([src[*pos], src[*pos + 1], src[*pos + 2], src[*pos + 3]]);
-            *pos += 4;
-            i64::from(v)
-        }
-        0xd3 => {
-            let v = i64::from_be_bytes(src[*pos..*pos + 8].try_into().unwrap());
-            *pos += 8;
-            v
-        }
-        other => panic!("unexpected i64 msgpack tag 0x{other:02x}"),
-    }
-}
-
-fn skip_mp_val(src: &[u8], pos: &mut usize) {
-    let tag = src[*pos];
-    *pos += 1;
-    match tag {
-        0x00..=0x7f | 0xc0 | 0xc2 | 0xc3 | 0xe0..=0xff => {}
-        0x80..=0x8f => {
-            for _ in 0..(tag & 0x0f) {
-                skip_mp_val(src, pos);
-                skip_mp_val(src, pos);
-            }
-        }
-        0x90..=0x9f => {
-            for _ in 0..(tag & 0x0f) {
-                skip_mp_val(src, pos);
-            }
-        }
-        0xa0..=0xbf => *pos += usize::from(tag & 0x1f),
-        0xcc | 0xd0 => *pos += 1,
-        0xcd | 0xd1 => *pos += 2,
-        0xce | 0xd2 => *pos += 4,
-        0xcf | 0xd3 => *pos += 8,
-        0xd9 => {
-            let len = usize::from(src[*pos]);
-            *pos += 1 + len;
-        }
-        0xda => {
-            let len = usize::from(u16::from_be_bytes([src[*pos], src[*pos + 1]]));
-            *pos += 2 + len;
-        }
-        other => panic!("unexpected msgpack tag 0x{other:02x}"),
-    }
-}
-
-fn decode_mp_opt_str(src: &[u8], pos: &mut usize) -> Option<String> {
-    let tag = src[*pos];
-    *pos += 1;
-    match tag {
-        0xc0 => None,
-        0xa0..=0xbf => {
-            let len = usize::from(tag & 0x1f);
-            let s = String::from_utf8(src[*pos..*pos + len].to_vec()).unwrap();
-            *pos += len;
-            Some(s)
-        }
-        0xd9 => {
-            let len = usize::from(src[*pos]);
-            *pos += 1;
-            let s = String::from_utf8(src[*pos..*pos + len].to_vec()).unwrap();
-            *pos += len;
-            Some(s)
-        }
-        0xda => {
-            let len = usize::from(u16::from_be_bytes([src[*pos], src[*pos + 1]]));
-            *pos += 2;
-            let s = String::from_utf8(src[*pos..*pos + len].to_vec()).unwrap();
-            *pos += len;
-            Some(s)
-        }
-        other => panic!("unexpected str msgpack tag 0x{other:02x}"),
-    }
-}
-
-fn decode_response_status(frame: &[u8]) -> (u64, Option<String>) {
-    assert_eq!(frame[0], 0x99);
-    let mut pos = 1;
-    let _req_id = decode_mp_u64(frame, &mut pos);
-    let status = decode_mp_u64(frame, &mut pos);
-    skip_mp_val(frame, &mut pos);
-    skip_mp_val(frame, &mut pos);
-    skip_mp_val(frame, &mut pos);
-    skip_mp_val(frame, &mut pos);
-    skip_mp_val(frame, &mut pos);
-    let _err_cls = decode_mp_opt_str(frame, &mut pos);
-    let err_msg = decode_mp_opt_str(frame, &mut pos);
-    (status, err_msg)
-}
-
-fn decode_single_int_rows(frame: &[u8]) -> Vec<i64> {
-    assert_eq!(frame[0], 0x99);
-    let mut pos = 1;
-    let _req_id = decode_mp_u64(frame, &mut pos);
-    let status = decode_mp_u64(frame, &mut pos);
-    assert_eq!(status, 0, "expected ok response");
-    skip_mp_val(frame, &mut pos);
-    skip_mp_val(frame, &mut pos);
-    let rows_tag = frame[pos];
-    pos += 1;
-    let row_count = match rows_tag {
-        0x90..=0x9f => usize::from(rows_tag & 0x0f),
-        other => panic!("expected compact rows array, got 0x{other:02x}"),
-    };
-    let mut out = Vec::with_capacity(row_count);
-    for _ in 0..row_count {
-        let row_tag = frame[pos];
-        pos += 1;
-        assert_eq!(row_tag, 0x91, "expected 1-column row");
-        out.push(decode_mp_i64(frame, &mut pos));
-    }
-    out
-}
+use vertebra_db::arrow_shm::read_shm_arrow_frame;
+use vertebra_db::dbrpc_test_codec::{
+    decode_response, decode_response_status, decode_single_int_rows, encode_request_frame,
+};
 
 fn query_i64(
     backend: &DuckDBBrokerBackend,
@@ -1032,6 +798,203 @@ fn duckdb_per_lease_cancel_isolates_pinned_slot_and_fences_stale_generation() {
                 .unwrap()
         ),
         (0, None)
+    );
+
+    backend.close_pool(pool_id);
+}
+
+#[test]
+fn duckdb_rollback_on_missing_slot_records_high_water_gen_fencing_delayed_begin() {
+    let backend = DuckDBBrokerBackend::new();
+    let pool_id = backend.open_pool(":memory:", 2).expect("open pool");
+
+    let rb = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Rollback, 1, 5, 2, None, None),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&rb), (0, None));
+
+    let stale_begin = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Begin, 2, 5, 1, None, None),
+        )
+        .unwrap();
+    let (st, msg) = decode_response_status(&stale_begin);
+    assert_ne!(st, 0);
+    assert!(msg.unwrap_or_default().contains("stale lease generation"));
+
+    backend.close_pool(pool_id);
+}
+
+#[test]
+fn duckdb_unpinned_cancel_does_not_cancel_active_pinned_transaction() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let backend = DuckDBBrokerBackend::new();
+    let pool_id = backend.open_pool(":memory:", 4).expect("open pool");
+
+    assert_eq!(
+        decode_response_status(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Begin, 1, 0, 1, None, None),
+                )
+                .unwrap()
+        ),
+        (0, None)
+    );
+
+    let unpinned_done = AtomicBool::new(false);
+    let (unpinned_res, pinned_res) = std::thread::scope(|scope| {
+        let be_unpinned = &backend;
+        let done_flag = &unpinned_done;
+        let unpinned_handle = scope.spawn(move || {
+            let resp = be_unpinned
+                .execute(
+                    pool_id,
+                    &encode_request_frame(
+                        DbRpcOp::Execute,
+                        2,
+                        0,
+                        0,
+                        Some("SELECT COUNT(*) FROM range(10000000) a, range(200) b"),
+                        None,
+                    ),
+                )
+                .unwrap();
+            done_flag.store(true, Ordering::Release);
+            decode_response_status(&resp)
+        });
+
+        let be_pinned = &backend;
+        let pinned_handle = scope.spawn(move || {
+            let resp = be_pinned
+                .execute(
+                    pool_id,
+                    &encode_request_frame(
+                        DbRpcOp::Execute,
+                        3,
+                        0,
+                        1,
+                        Some("SELECT SUM(i) FROM range(500000) t(i)"),
+                        None,
+                    ),
+                )
+                .unwrap();
+            decode_single_int_rows(&resp)
+        });
+
+        for attempt in 0u64..100 {
+            if unpinned_done.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            let c_resp = backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Cancel, 100 + attempt, 0, 0, None, None),
+                )
+                .unwrap();
+            assert_eq!(decode_response_status(&c_resp), (0, None));
+        }
+
+        (
+            unpinned_handle.join().unwrap(),
+            pinned_handle.join().unwrap(),
+        )
+    });
+
+    assert_ne!(
+        unpinned_res.0, 0,
+        "gen=0 Cancel must interrupt the unpinned query"
+    );
+    assert_eq!(
+        pinned_res,
+        vec![124_999_750_000],
+        "gen=0 Cancel must not interrupt an unrelated pinned transaction"
+    );
+    assert_eq!(
+        decode_response_status(
+            &backend
+                .execute(
+                    pool_id,
+                    &encode_request_frame(DbRpcOp::Commit, 4, 0, 1, None, None),
+                )
+                .unwrap()
+        ),
+        (0, None)
+    );
+
+    backend.close_pool(pool_id);
+}
+
+#[test]
+fn duckdb_large_result_arrow_spill_executes_statement_only_once() {
+    let backend = DuckDBBrokerBackend::new();
+    let pool_id = backend.open_pool(":memory:", 2).expect("open pool");
+
+    let create_seq = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(
+                DbRpcOp::Execute,
+                1,
+                0,
+                0,
+                Some("CREATE SEQUENCE exec_once_seq START 1"),
+                None,
+            ),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&create_seq), (0, None));
+
+    let resp_frame = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(
+                DbRpcOp::Execute,
+                2,
+                0,
+                0,
+                Some("SELECT nextval('exec_once_seq') AS v FROM range(300)"),
+                None,
+            ),
+        )
+        .unwrap();
+    let resp = decode_response(&resp_frame);
+    assert_eq!((resp.status, resp.err_msg.as_deref()), (0, None));
+    let shm_name = resp
+        .arrow_shm
+        .expect("results exceeding 256 rows must spill to Arrow SHM");
+    let ipc_bytes = read_shm_arrow_frame(&shm_name).expect("read spilled Arrow SHM frame");
+    let reader = StreamReader::try_new(Cursor::new(ipc_bytes), None).expect("arrow stream reader");
+    let mut values = Vec::new();
+    for batch in reader {
+        let batch = batch.expect("record batch");
+        let col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64 sequence column");
+        for idx in 0..batch.num_rows() {
+            values.push(col.value(idx));
+        }
+    }
+    let expected: Vec<i64> = (1..=300).collect();
+    assert_eq!(
+        values, expected,
+        "Arrow spill must convert materialized rows directly without re-executing SQL"
+    );
+
+    // Next sequence value must be 301 (not 601), proving single execution.
+    assert_eq!(
+        query_i64(&backend, pool_id, 0, 0, "SELECT nextval('exec_once_seq')"),
+        301
     );
 
     backend.close_pool(pool_id);

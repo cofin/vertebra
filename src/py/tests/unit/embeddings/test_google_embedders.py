@@ -1367,3 +1367,82 @@ def test_google_embedder_uses_vertebra_gcp_token_cache(
     resolved_cache = embedder._ensure_token_cache()
     assert isinstance(resolved_cache, CoreAsyncGcpTokenCache)
     assert embedder._ensure_token_cache() is resolved_cache
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("model_name", "should_reject"),
+    [
+        ("gemini-embedding-001", True),
+        ("text-embedding-005", True),
+        ("text-multilingual-embedding-002", True),
+        ("gemini-embedding-2-preview", False),
+        ("gemini-embedding-2-custom", False),
+        ("projects/p1/locations/us-central1/publishers/google/models/gemini-embedding-2-custom", False),
+    ],
+)
+async def test_vertex_embed_multimodal_allows_custom_models_and_rejects_predict_only(
+    model_name: str,
+    should_reject: bool,
+) -> None:
+    """Verify VertexEmbedder.embed_multimodal allows unknown/custom models via :embedContent and rejects predict-only catalog models."""
+    seen_urls: list[str] = []
+
+    async def transport(url: str, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], bytes]:
+        _ = (headers, body)
+        seen_urls.append(url)
+        return (
+            200,
+            {"content-type": "application/json"},
+            json.dumps({"embedding": {"values": [1.0, 0.0, 0.0, 0.0]}}).encode("utf-8"),
+        )
+
+    embedder = VertexEmbedder(
+        model_name,
+        dimensions=4,
+        project="p1",
+        location="us-central1",
+        token_cache=_FakeTokenCache(),
+        transport=transport,
+    )
+    part = MultimodalPart(mime_type="image/png", data=b"\x89PNG", text="logo")
+    if should_reject:
+        with pytest.raises(ValueError, match="embedContent"):
+            await embedder.embed_multimodal([part])
+        assert seen_urls == []
+    else:
+        batch = await embedder.embed_multimodal([part])
+        assert batch.count == 1
+        assert len(seen_urls) == 1
+        assert seen_urls[0].endswith(":embedContent")
+
+
+@pytest.mark.anyio
+async def test_gemini_embedder_uses_application_grpc_retries_unauthenticated_and_decodes_message() -> None:
+    """Verify GeminiEmbedder sends application/grpc, retries gRPC status 16 once, and unquotes grpc-message."""
+    calls: list[dict[str, str]] = []
+    cache = _FakeTokenCache()
+
+    async def transport(url: str, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], bytes]:
+        _ = (url, body)
+        calls.append(dict(headers))
+        if len(calls) == 1:
+            return (
+                200,
+                {"content-type": "application/grpc", "grpc-status": "16", "grpc-message": "token%20expired"},
+                b"",
+            )
+        return (
+            200,
+            {"content-type": "application/grpc", "grpc-status": "7", "grpc-message": "insufficient%20scopes"},
+            b"",
+        )
+
+    embedder = GeminiEmbedder("gemini-embedding-001", dimensions=4, token_cache=cache, transport=transport)
+    with pytest.raises(EmbeddingError, match="gRPC status 7: insufficient scopes"):
+        await embedder.embed_query("hello")
+    assert len(calls) == 2
+    assert calls[0]["content-type"] == "application/grpc"
+    assert calls[1]["content-type"] == "application/grpc"
+    assert cache._invalidated_up_to == 1
+    assert "https://www.googleapis.com/auth/generative-language" in GeminiEmbedder.DEFAULT_SCOPES

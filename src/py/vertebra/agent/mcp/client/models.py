@@ -370,6 +370,66 @@ def mcp_request_headers(
     return headers
 
 
+def sanitize_output_schema(
+    schema: Any,
+    *,
+    tool_name: str = "",
+    include_output_schema: bool = False,
+    max_chars: int = MAX_OUTPUT_SCHEMA_CHARS,
+) -> dict[str, Any] | None:
+    """Validate and optionally omit an MCP tool ``outputSchema`` exceeding ``max_chars``."""
+    require_positive_int(max_chars, "max_chars")
+    if not include_output_schema or schema is None or not isinstance(schema, Mapping):
+        return None
+    schema_dict = dict(schema)
+    serialized = encode_json(schema_dict)
+    if len(serialized) > max_chars:
+        logger.warning(
+            "Omitting oversized MCP outputSchema for tool %r (%d chars > %d max_chars)",
+            tool_name or "<unknown>",
+            len(serialized),
+            max_chars,
+        )
+        return None
+    return schema_dict
+
+
+def sanitize_tools_list_result(
+    result: dict[str, Any],
+    *,
+    include_output_schema: bool = False,
+    max_chars: int = MAX_OUTPUT_SCHEMA_CHARS,
+) -> dict[str, Any]:
+    """Strip or size-cap ``outputSchema`` entries across a ``tools/list`` response payload."""
+    require_positive_int(max_chars, "max_chars")
+    raw_tools = result.get("tools")
+    if not isinstance(raw_tools, list):
+        return result
+    sanitized_tools: list[Any] = []
+    for entry in raw_tools:
+        if not isinstance(entry, Mapping):
+            sanitized_tools.append(entry)
+            continue
+        copied = dict(entry)
+        tool_name = str(copied.get("name") or "")
+        if "outputSchema" in copied or "output_schema" in copied:
+            raw_schema = copied.pop("outputSchema", None)
+            if raw_schema is None:
+                raw_schema = copied.pop("output_schema", None)
+            else:
+                copied.pop("output_schema", None)
+            cleaned = sanitize_output_schema(
+                raw_schema,
+                tool_name=tool_name,
+                include_output_schema=include_output_schema,
+                max_chars=max_chars,
+            )
+            if cleaned is not None:
+                copied["outputSchema"] = cleaned
+        sanitized_tools.append(copied)
+    return {**result, "tools": sanitized_tools}
+
+
 def _transport_accepts_http_method(transport: Callable[..., Any] | None) -> bool:
     if transport is None:
         return False
@@ -683,63 +743,3 @@ def _response_envelope(frame: Any, status: int, req_id: str | int | None) -> dic
     ):
         raise MCPClientError("Invalid MCP JSON-RPC response", status=status)
     return result
-
-
-def sanitize_output_schema(
-    schema: Any,
-    *,
-    tool_name: str = "",
-    include_output_schema: bool = False,
-    max_chars: int = MAX_OUTPUT_SCHEMA_CHARS,
-) -> dict[str, Any] | None:
-    """Validate and optionally omit an MCP tool ``outputSchema`` exceeding ``max_chars``."""
-    require_positive_int(max_chars, "max_chars")
-    if not include_output_schema or schema is None or not isinstance(schema, Mapping):
-        return None
-    schema_dict = dict(schema)
-    serialized = encode_json(schema_dict)
-    if len(serialized) > max_chars:
-        logger.warning(
-            "Omitting oversized MCP outputSchema for tool %r (%d chars > %d max_chars)",
-            tool_name or "<unknown>",
-            len(serialized),
-            max_chars,
-        )
-        return None
-    return schema_dict
-
-
-def sanitize_tools_list_result(
-    result: dict[str, Any],
-    *,
-    include_output_schema: bool = False,
-    max_chars: int = MAX_OUTPUT_SCHEMA_CHARS,
-) -> dict[str, Any]:
-    """Strip or size-cap ``outputSchema`` entries across a ``tools/list`` response payload."""
-    require_positive_int(max_chars, "max_chars")
-    raw_tools = result.get("tools")
-    if not isinstance(raw_tools, list):
-        return result
-    sanitized_tools: list[Any] = []
-    for entry in raw_tools:
-        if not isinstance(entry, Mapping):
-            sanitized_tools.append(entry)
-            continue
-        copied = dict(entry)
-        tool_name = str(copied.get("name") or "")
-        if "outputSchema" in copied or "output_schema" in copied:
-            raw_schema = copied.pop("outputSchema", None)
-            if raw_schema is None:
-                raw_schema = copied.pop("output_schema", None)
-            else:
-                copied.pop("output_schema", None)
-            cleaned = sanitize_output_schema(
-                raw_schema,
-                tool_name=tool_name,
-                include_output_schema=include_output_schema,
-                max_chars=max_chars,
-            )
-            if cleaned is not None:
-                copied["outputSchema"] = cleaned
-        sanitized_tools.append(copied)
-    return {**result, "tools": sanitized_tools}

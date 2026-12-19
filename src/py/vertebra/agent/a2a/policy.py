@@ -151,10 +151,16 @@ class FileUriPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         result = self._sanitize_value(value, depth=0, max_depth=max_depth)
         return None if result is _DROPPED else result
 
-    def _sanitize_metadata(self, metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+    def _sanitize_metadata(
+        self,
+        metadata: dict[str, Any] | None,
+        *,
+        depth: int = 0,
+        max_depth: int = 32,
+    ) -> dict[str, Any] | None:
         if metadata is None:
             return None
-        sanitized = self.sanitize_value(metadata)
+        sanitized = self._sanitize_value(metadata, depth=depth + 1, max_depth=max_depth)
         return sanitized if isinstance(sanitized, dict) else {}
 
     def _sanitize_part(self, part: Part) -> Part | None:
@@ -193,7 +199,7 @@ class FileUriPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                     if self.disallowed_action == DisallowedAction.DROP:
                         return _DROPPED
                     return TextPart(text=self.placeholder_text)
-            metadata = self._sanitize_metadata(value.metadata)
+            metadata = self._sanitize_metadata(value.metadata, depth=depth, max_depth=max_depth)
             return msgspec.structs.replace(value, metadata=metadata) if metadata is not value.metadata else value
         if isinstance(value, FileUriPart):
             allowed, reason = self.check_uri(value.uri)
@@ -206,10 +212,10 @@ class FileUriPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             return value
         if isinstance(value, DataPart):
             data = self._sanitize_value(value.data, depth=depth + 1, max_depth=max_depth)
-            metadata = self._sanitize_metadata(value.metadata)
+            metadata = self._sanitize_metadata(value.metadata, depth=depth, max_depth=max_depth)
             return msgspec.structs.replace(value, data={} if data is _DROPPED else data, metadata=metadata)
         if isinstance(value, TextPart):
-            metadata = self._sanitize_metadata(value.metadata)
+            metadata = self._sanitize_metadata(value.metadata, depth=depth, max_depth=max_depth)
             return msgspec.structs.replace(value, metadata=metadata) if metadata is not value.metadata else value
         if isinstance(value, Mapping):
             return self._sanitize_mapping(value, depth=depth, max_depth=max_depth)
@@ -297,11 +303,16 @@ def _is_ip_literal(host: str) -> bool:
 
 
 def _has_dot_segment(path: str) -> bool:
-    for candidate in (path, urllib.parse.unquote(path)):
-        normalized = candidate.replace("\\", "/")
+    current = path
+    for _ in range(6):
+        normalized = current.replace("\\", "/")
         for segment in normalized.split("/"):
             if segment in (".", ".."):
                 return True
+        unquoted = urllib.parse.unquote(current)
+        if unquoted == current:
+            break
+        current = unquoted
     return False
 
 

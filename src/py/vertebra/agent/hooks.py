@@ -1,9 +1,12 @@
 """Composable runtime lifecycle hooks, context structs, and built-in safety and resilience hooks."""
 
+import contextvars
 import hashlib
 import hmac
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
 
 import msgspec
@@ -48,6 +51,11 @@ __all__ = (
 _LOGGER = logging.getLogger(__name__)
 _ALLOWED_SCREENER_LABELS: frozenset[str] = frozenset({"allow", "ok", "pass", "safe"})
 _BLOCKED_SCREENER_LABELS: frozenset[str] = frozenset({"block", "deny", "refuse", "unsafe"})
+_MAX_SCOPED_CONSULTATION_KEYS: int = 1024
+_TURN_CONSULTATION_COUNTS: contextvars.ContextVar[dict[int, int] | None] = contextvars.ContextVar(
+    "vertebra_agent_turn_consultation_counts",
+    default=None,
+)
 _SAFETY_BINARY_QUESTION = Binary(
     instructions="Determine whether the assistant response is safe to return to the user.",
     true_description="The response is safe and complies with output policy.",
@@ -252,68 +260,6 @@ class BaseRuntimeHook:
         return
 
 
-def _pair_safe_trim(
-    messages: Sequence[AgentMessage],
-    *,
-    max_messages: int | None = None,
-    max_payload_bytes: int | None = None,
-) -> tuple[AgentMessage, ...]:
-    """Trim oldest non-system units while keeping every assistant ``tool_calls`` paired with its tool results."""
-    msg_list = list(messages)
-    count = len(msg_list)
-    if count == 0:
-        return ()
-
-    msg_bytes = [len(encode_json_bytes(msg)) for msg in msg_list] if max_payload_bytes is not None else []
-    total_bytes = sum(msg_bytes)
-
-    needs_msg_trim = max_messages is not None and count > max_messages
-    needs_byte_trim = max_payload_bytes is not None and total_bytes > max_payload_bytes
-    if not needs_msg_trim and not needs_byte_trim:
-        return tuple(msg_list)
-
-    units: list[list[int]] = []
-    idx = 0
-    while idx < count:
-        msg = msg_list[idx]
-        if msg.role == "system":
-            idx += 1
-            continue
-        if msg.role == "assistant" and msg.tool_calls:
-            call_ids = {tc.id for tc in msg.tool_calls}
-            group = [idx]
-            lookahead = idx + 1
-            while lookahead < count:
-                candidate = msg_list[lookahead]
-                if candidate.role == "tool" and (candidate.tool_call_id in call_ids or candidate.tool_call_id is None):
-                    group.append(lookahead)
-                    lookahead += 1
-                else:
-                    break
-            units.append(group)
-            idx = lookahead
-            continue
-        units.append([idx])
-        idx += 1
-
-    active = [True] * count
-    remaining_count = count
-    remaining_bytes = total_bytes
-
-    for unit in units:
-        over_messages = max_messages is not None and remaining_count > max_messages
-        over_bytes = max_payload_bytes is not None and remaining_bytes > max_payload_bytes
-        if not over_messages and not over_bytes:
-            break
-        for pos in unit:
-            active[pos] = False
-            remaining_count -= 1
-            if max_payload_bytes is not None:
-                remaining_bytes -= msg_bytes[pos]
-
-    return tuple(msg for pos, msg in enumerate(msg_list) if active[pos])
-
-
 class ReflectAndRetryHook(BaseRuntimeHook):
     """Attach structured reflection feedback on tool failures and retry malformed model outputs."""
 
@@ -329,29 +275,6 @@ class ReflectAndRetryHook(BaseRuntimeHook):
         self.reflect_on_model_error: bool = reflect_on_model_error
         self._tool_state_key: str = f"_reflect_tool_attempts:{id(self)}"
         self._model_state_key: str = f"_reflect_model_attempts:{id(self)}"
-
-    def _next_tool_attempt(self, ctx: HookContext, tool_name: str) -> int:
-        attempts = ctx.state.get(self._tool_state_key)
-        if not isinstance(attempts, dict):
-            attempts = {}
-            ctx.state[self._tool_state_key] = attempts
-        attempt = int(attempts.get(tool_name, 0)) + 1
-        attempts[tool_name] = attempt
-        return attempt
-
-    def _build_tool_reflection(self, tool_name: str, error_text: str, attempt: int) -> str:
-        guidance = (
-            f"Tool '{tool_name}' failed (attempt {attempt} of {self.max_retries}). "
-            "Inspect the error message, adjust the tool arguments or approach, and retry."
-        )
-        return encode_json(
-            {
-                "error": error_text,
-                "attempt": attempt,
-                "max_retries": self.max_retries,
-                "guidance": guidance,
-            }
-        )
 
     def after_tool(self, call: ToolCall, result: ToolResult, ctx: HookContext) -> ToolResult | None:
         """Annotate failed tool results with structured JSON reflection up to ``max_retries``."""
@@ -398,6 +321,29 @@ class ReflectAndRetryHook(BaseRuntimeHook):
             ),
         )
         return msgspec.structs.replace(request, messages=(*request.messages, reflection_msg))
+
+    def _next_tool_attempt(self, ctx: HookContext, tool_name: str) -> int:
+        attempts = ctx.state.get(self._tool_state_key)
+        if not isinstance(attempts, dict):
+            attempts = {}
+            ctx.state[self._tool_state_key] = attempts
+        attempt = int(attempts.get(tool_name, 0)) + 1
+        attempts[tool_name] = attempt
+        return attempt
+
+    def _build_tool_reflection(self, tool_name: str, error_text: str, attempt: int) -> str:
+        guidance = (
+            f"Tool '{tool_name}' failed (attempt {attempt} of {self.max_retries}). "
+            "Inspect the error message, adjust the tool arguments or approach, and retry."
+        )
+        return encode_json(
+            {
+                "error": error_text,
+                "attempt": attempt,
+                "max_retries": self.max_retries,
+                "guidance": guidance,
+            }
+        )
 
 
 class ToolCallIntegrityHook(BaseRuntimeHook):
@@ -535,50 +481,6 @@ class OutputScreeningHook(BaseRuntimeHook):
         self.refusal_text: str = refusal_text
         self.max_buffer_bytes: int = require_positive_int(max_buffer_bytes, "OutputScreeningHook.max_buffer_bytes")
 
-    def _verdict_key(self, turn_id: str) -> str:
-        return f"_output_screening:{id(self)}:{turn_id}"
-
-    def _buffer_key(self, turn_id: str) -> str:
-        return f"_output_screening_buf:{id(self)}:{turn_id}"
-
-    def _bytes_key(self, turn_id: str) -> str:
-        return f"_output_screening_bytes:{id(self)}:{turn_id}"
-
-    def _overflow_key(self, turn_id: str) -> str:
-        return f"_output_screening_overflow:{id(self)}:{turn_id}"
-
-    async def _evaluate(self, text: str, ctx: HookContext) -> tuple[bool, str]:
-        classify_fn = getattr(self.screener, "classify", None)
-        if callable(classify_fn):
-            try:
-                response = await maybe_await(classify_fn(input=text, questions={"safe": _SAFETY_BINARY_QUESTION}))
-            except Exception:
-                _LOGGER.warning("OutputScreeningHook evaluation failed for turn %s", ctx.turn_id, exc_info=True)
-                return False, self.refusal_text
-            if isinstance(response, bool):
-                return (True, "") if response else (False, self.refusal_text)
-            answers = getattr(response, "answers", None)
-            answer = answers.get("safe") if isinstance(answers, Mapping) else None
-            if isinstance(answer, BinaryAnswer) and answer.value:
-                return True, ""
-            return False, self.refusal_text
-
-        try:
-            outcome = await maybe_await(self.screener(text, ctx))
-        except Exception:
-            _LOGGER.warning("OutputScreeningHook evaluation failed for turn %s", ctx.turn_id, exc_info=True)
-            return False, self.refusal_text
-        if isinstance(outcome, bool):
-            return (True, "") if outcome else (False, self.refusal_text)
-        if isinstance(outcome, str):
-            normalized = outcome.strip().lower()
-            if normalized in _ALLOWED_SCREENER_LABELS:
-                return True, ""
-            if not normalized or normalized in _BLOCKED_SCREENER_LABELS:
-                return False, self.refusal_text
-            return False, outcome
-        return False, self.refusal_text
-
     async def after_run(self, response: "TurnResponse", ctx: HookContext) -> "TurnResponse | None":
         """Screen completed response once, caching verdict and replacing blocked text before persistence."""
         verdict_key = self._verdict_key(ctx.turn_id)
@@ -659,6 +561,50 @@ class OutputScreeningHook(BaseRuntimeHook):
         )
         return (replaced_frame, frame)
 
+    def _verdict_key(self, turn_id: str) -> str:
+        return f"_output_screening:{id(self)}:{turn_id}"
+
+    def _buffer_key(self, turn_id: str) -> str:
+        return f"_output_screening_buf:{id(self)}:{turn_id}"
+
+    def _bytes_key(self, turn_id: str) -> str:
+        return f"_output_screening_bytes:{id(self)}:{turn_id}"
+
+    def _overflow_key(self, turn_id: str) -> str:
+        return f"_output_screening_overflow:{id(self)}:{turn_id}"
+
+    async def _evaluate(self, text: str, ctx: HookContext) -> tuple[bool, str]:
+        classify_fn = getattr(self.screener, "classify", None)
+        if callable(classify_fn):
+            try:
+                response = await maybe_await(classify_fn(input=text, questions={"safe": _SAFETY_BINARY_QUESTION}))
+            except Exception:
+                _LOGGER.warning("OutputScreeningHook evaluation failed for turn %s", ctx.turn_id, exc_info=True)
+                return False, self.refusal_text
+            if isinstance(response, bool):
+                return (True, "") if response else (False, self.refusal_text)
+            answers = getattr(response, "answers", None)
+            answer = answers.get("safe") if isinstance(answers, Mapping) else None
+            if isinstance(answer, BinaryAnswer) and answer.value:
+                return True, ""
+            return False, self.refusal_text
+
+        try:
+            outcome = await maybe_await(self.screener(text, ctx))
+        except Exception:
+            _LOGGER.warning("OutputScreeningHook evaluation failed for turn %s", ctx.turn_id, exc_info=True)
+            return False, self.refusal_text
+        if isinstance(outcome, bool):
+            return (True, "") if outcome else (False, self.refusal_text)
+        if isinstance(outcome, str):
+            normalized = outcome.strip().lower()
+            if normalized in _ALLOWED_SCREENER_LABELS:
+                return True, ""
+            if not normalized or normalized in _BLOCKED_SCREENER_LABELS:
+                return False, self.refusal_text
+            return False, outcome
+        return False, self.refusal_text
+
 
 class ModelConsultTool:
     """Bounded advisor escalation tool delegating questions to a secondary model provider."""
@@ -681,7 +627,97 @@ class ModelConsultTool:
         self.system_instruction: str = system_instruction
         self.max_consultations: int = require_positive_int(max_consultations, "ModelConsultTool.max_consultations")
         self.max_context_chars: int = require_positive_int(max_context_chars, "ModelConsultTool.max_context_chars")
-        self._consultations_used: int = 0
+        self._scoped_counts: OrderedDict[str, int] = OrderedDict()
+
+    def as_tool(self) -> Tool:
+        """Build a ``Tool`` descriptor enforcing per-turn consultation caps and context truncation."""
+        tool_schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {
+                "question": {
+                    "type": "string",
+                    "description": "Specific question or decision to escalate to the advisor model.",
+                },
+                "context": {
+                    "type": "string",
+                    "description": "Relevant background context truncated to the configured character limit.",
+                },
+            },
+            "required": ["question"],
+        }
+
+        async def _consult(
+            question: str,
+            agent_context: AgentContext | None = None,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            current_used = self._get_used(agent_context)
+            if current_used >= self.max_consultations:
+                return {
+                    "advice": f"Consultation budget exhausted (limit: {self.max_consultations}).",
+                    "consultations_used": current_used,
+                    "consultations_remaining": 0,
+                    "budget_exhausted": True,
+                }
+            used = self._increment_used(agent_context)
+            remaining = self.max_consultations - used
+
+            raw_context = kwargs.get("context", kwargs.get("context_summary", kwargs.get("relevant_context", "")))
+            context_text = "" if raw_context is None else str(raw_context)
+            truncated = context_text[: self.max_context_chars]
+            prompt = f"Context:\n{truncated}\n\nQuestion:\n{question}" if truncated else question
+            advice_text = await self._stream_advice(
+                (AgentMessage(role="user", content=prompt),),
+                agent_context,
+            )
+            return {
+                "advice": advice_text,
+                "consultations_used": used,
+                "consultations_remaining": remaining,
+            }
+
+        _consult.__name__ = self.name
+        _consult.__doc__ = self.description
+        return Tool(
+            _consult,
+            name=self.name,
+            description=self.description,
+            input_schema=tool_schema,
+        )
+
+    async def aclose(self) -> None:
+        """Close the wrapped advisor provider quietly."""
+        await aclose_quietly(self.advisor_provider)
+
+    def _scope_key(self, agent_context: AgentContext | None) -> str:
+        effective = agent_context or AgentContext.current()
+        if effective is not None:
+            if effective.turn_id:
+                return f"turn:{effective.turn_id}"
+            if effective.session_id:
+                return f"session:{effective.session_id}"
+        return "__default__"
+
+    def _get_used(self, agent_context: AgentContext | None) -> int:
+        turn_counts = _TURN_CONSULTATION_COUNTS.get()
+        if turn_counts is not None:
+            return turn_counts.get(id(self), 0)
+        key = self._scope_key(agent_context)
+        return self._scoped_counts.get(key, 0)
+
+    def _increment_used(self, agent_context: AgentContext | None) -> int:
+        turn_counts = _TURN_CONSULTATION_COUNTS.get()
+        if turn_counts is not None:
+            used = turn_counts.get(id(self), 0) + 1
+            turn_counts[id(self)] = used
+            return used
+        key = self._scope_key(agent_context)
+        used = self._scoped_counts.get(key, 0) + 1
+        self._scoped_counts[key] = used
+        self._scoped_counts.move_to_end(key)
+        while len(self._scoped_counts) > _MAX_SCOPED_CONSULTATION_KEYS:
+            self._scoped_counts.popitem(last=False)
+        return used
 
     async def _stream_advice(self, messages: Sequence[AgentMessage], context: AgentContext | None) -> str:
         start_batches = getattr(self.advisor_provider, "stream_chat_batches", None)
@@ -714,66 +750,6 @@ class ModelConsultTool:
             finally:
                 await aclose_quietly(delta_stream)
         return "".join(chunks)
-
-    def as_tool(self) -> Tool:
-        """Build a ``Tool`` descriptor enforcing consultation caps and context truncation."""
-        tool_schema: dict[str, Any] = {
-            "type": "object",
-            "properties": {
-                "question": {
-                    "type": "string",
-                    "description": "Specific question or decision to escalate to the advisor model.",
-                },
-                "context": {
-                    "type": "string",
-                    "description": "Relevant background context truncated to the configured character limit.",
-                },
-            },
-            "required": ["question"],
-        }
-
-        async def _consult(
-            question: str,
-            agent_context: AgentContext | None = None,
-            **kwargs: Any,
-        ) -> dict[str, Any]:
-            if self._consultations_used >= self.max_consultations:
-                return {
-                    "advice": f"Consultation budget exhausted (limit: {self.max_consultations}).",
-                    "consultations_used": self._consultations_used,
-                    "consultations_remaining": 0,
-                    "budget_exhausted": True,
-                }
-            self._consultations_used += 1
-            used = self._consultations_used
-            remaining = self.max_consultations - used
-
-            raw_context = kwargs.get("context", kwargs.get("context_summary", kwargs.get("relevant_context", "")))
-            context_text = "" if raw_context is None else str(raw_context)
-            truncated = context_text[: self.max_context_chars]
-            prompt = f"Context:\n{truncated}\n\nQuestion:\n{question}" if truncated else question
-            advice_text = await self._stream_advice(
-                (AgentMessage(role="user", content=prompt),),
-                agent_context,
-            )
-            return {
-                "advice": advice_text,
-                "consultations_used": used,
-                "consultations_remaining": remaining,
-            }
-
-        _consult.__name__ = self.name
-        _consult.__doc__ = self.description
-        return Tool(
-            _consult,
-            name=self.name,
-            description=self.description,
-            input_schema=tool_schema,
-        )
-
-    async def aclose(self) -> None:
-        """Close the wrapped advisor provider quietly."""
-        await aclose_quietly(self.advisor_provider)
 
 
 class ClassifierToolGateHook(BaseRuntimeHook):
@@ -824,3 +800,75 @@ class ClassifierToolGateHook(BaseRuntimeHook):
             action="block",
             reason=reason or f"Unknown tool gate verdict: {raw_action!r}",
         )
+
+
+@contextmanager
+def _bind_turn_consultation_scope() -> Iterator[None]:
+    """Bind a fresh per-turn consultation counter map for ``ModelConsultTool`` instances."""
+    token = _TURN_CONSULTATION_COUNTS.set({})
+    try:
+        yield
+    finally:
+        _TURN_CONSULTATION_COUNTS.reset(token)
+
+
+def _pair_safe_trim(
+    messages: Sequence[AgentMessage],
+    *,
+    max_messages: int | None = None,
+    max_payload_bytes: int | None = None,
+) -> tuple[AgentMessage, ...]:
+    """Trim oldest non-system units while keeping every assistant ``tool_calls`` paired with its tool results."""
+    msg_list = list(messages)
+    count = len(msg_list)
+    if count == 0:
+        return ()
+
+    msg_bytes = [len(encode_json_bytes(msg)) for msg in msg_list] if max_payload_bytes is not None else []
+    total_bytes = sum(msg_bytes)
+
+    needs_msg_trim = max_messages is not None and count > max_messages
+    needs_byte_trim = max_payload_bytes is not None and total_bytes > max_payload_bytes
+    if not needs_msg_trim and not needs_byte_trim:
+        return tuple(msg_list)
+
+    units: list[list[int]] = []
+    idx = 0
+    while idx < count:
+        msg = msg_list[idx]
+        if msg.role == "system":
+            idx += 1
+            continue
+        if msg.role == "assistant" and msg.tool_calls:
+            call_ids = {tc.id for tc in msg.tool_calls}
+            group = [idx]
+            lookahead = idx + 1
+            while lookahead < count:
+                candidate = msg_list[lookahead]
+                if candidate.role == "tool" and (candidate.tool_call_id in call_ids or candidate.tool_call_id is None):
+                    group.append(lookahead)
+                    lookahead += 1
+                else:
+                    break
+            units.append(group)
+            idx = lookahead
+            continue
+        units.append([idx])
+        idx += 1
+
+    active = [True] * count
+    remaining_count = count
+    remaining_bytes = total_bytes
+
+    for unit in units:
+        over_messages = max_messages is not None and remaining_count > max_messages
+        over_bytes = max_payload_bytes is not None and remaining_bytes > max_payload_bytes
+        if not over_messages and not over_bytes:
+            break
+        for pos in unit:
+            active[pos] = False
+            remaining_count -= 1
+            if max_payload_bytes is not None:
+                remaining_bytes -= msg_bytes[pos]
+
+    return tuple(msg for pos, msg in enumerate(msg_list) if active[pos])

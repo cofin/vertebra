@@ -26,6 +26,8 @@ pub struct ShmLeaseTable {
     partitions: *mut ShmPartitionEntry,
     max_partitions: u32,
     slots: *mut LeaseSlot,
+    #[cfg(windows)]
+    wake_sem: Option<crate::notify::WinNamedSemaphore>,
 }
 
 // SAFETY: All fields accessed via ShmLeaseHeader and LeaseSlot are atomic or immutable.
@@ -455,12 +457,25 @@ impl ShmLeaseTable {
             region_len,
         )?;
 
+        #[cfg(windows)]
+        let wake_sem = {
+            // SAFETY: `header_ptr` was validated above and `region_id` is immutable after init.
+            let region_id = unsafe { (*header_ptr).region_id };
+            crate::notify::WinNamedSemaphore::open_or_create(
+                &format!(r"Local\vtb-lease-wake-{region_id:016x}"),
+                1024,
+            )
+            .ok()
+        };
+
         Ok(Self {
             region: Arc::new(region),
             header: header_ptr,
             partitions: partitions_ptr,
             max_partitions,
             slots: slots_ptr,
+            #[cfg(windows)]
+            wake_sem,
         })
     }
 
@@ -1234,7 +1249,7 @@ impl ShmLeaseTable {
 
             let remaining = deadline - now;
             let sleep_dur = remaining.min(Duration::from_millis(25));
-            let _ = hdr.wake_seq.0.wait_timeout(seq, sleep_dur);
+            self.wait_wake_slice(seq, sleep_dur);
         }
     }
 
@@ -1290,8 +1305,43 @@ impl ShmLeaseTable {
         if after_reg != expected_seq {
             return after_reg;
         }
+        #[cfg(windows)]
+        {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let latest = hdr.wake_seq.0.load_seqcst();
+                if latest != expected_seq {
+                    return latest;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return latest;
+                }
+                self.wait_wake_slice(expected_seq, deadline - now);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = hdr.wake_seq.0.wait_timeout(expected_seq, timeout);
+            hdr.wake_seq.0.load_seqcst()
+        }
+    }
+
+    #[inline]
+    fn wait_wake_slice(&self, expected_seq: u32, timeout: Duration) {
+        let hdr = self.header();
+        #[cfg(windows)]
+        if let Some(sem) = &self.wake_sem {
+            if hdr.wake_seq.0.load_seqcst() != expected_seq {
+                return;
+            }
+            let slice = timeout
+                .min(Duration::from_millis(25))
+                .max(Duration::from_millis(1));
+            let _ = sem.wait(slice);
+            return;
+        }
         let _ = hdr.wake_seq.0.wait_timeout(expected_seq, timeout);
-        hdr.wake_seq.0.load_seqcst()
     }
 
     /// Refresh `last_heartbeat_ns` for an active lease matching `(slot_index, generation)`.
@@ -1354,7 +1404,13 @@ impl ShmLeaseTable {
     fn wake_waiters_seqcst(&self) {
         let hdr = self.header();
         hdr.wake_seq.0.fetch_add_seqcst(1);
-        if hdr.waiters.0.load(Ordering::SeqCst) > 0 {
+        let waiters = hdr.waiters.0.load(Ordering::SeqCst);
+        if waiters > 0 {
+            #[cfg(windows)]
+            if let Some(sem) = &self.wake_sem {
+                let count = waiters.clamp(1, 1024) as i32;
+                let _ = sem.release(count);
+            }
             let _ = hdr.wake_seq.0.wake_all();
         }
     }
@@ -1362,10 +1418,20 @@ impl ShmLeaseTable {
     fn wake_one_waiter_seqcst(&self) {
         let hdr = self.header();
         hdr.wake_seq.0.fetch_add_seqcst(1);
-        if hdr.waiters.0.load(Ordering::SeqCst) > 0 {
+        let waiters = hdr.waiters.0.load(Ordering::SeqCst);
+        if waiters > 0 {
             if hdr.partition_count.0.load(Ordering::Acquire) <= 1 {
+                #[cfg(windows)]
+                if let Some(sem) = &self.wake_sem {
+                    let _ = sem.release(1);
+                }
                 let _ = hdr.wake_seq.0.wake_one();
             } else {
+                #[cfg(windows)]
+                if let Some(sem) = &self.wake_sem {
+                    let count = waiters.clamp(1, 1024) as i32;
+                    let _ = sem.release(count);
+                }
                 let _ = hdr.wake_seq.0.wake_all();
             }
         }

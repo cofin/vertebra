@@ -635,11 +635,6 @@ class Vertebra:
             self._debug = new_value
             app_plugins.refresh_bound_route_metadata(self)
 
-    @property
-    def _vertebra_offload_config_json(self) -> str | None:
-        """Serialized JSON offload plan consumed by ``vertebra-http`` via ``VERTEBRA_OFFLOAD_CONFIG``."""
-        return offload.serialize_offload_config_json(self)
-
     def build_offload_plan(self) -> "OffloadPlan | None":
         """Build a framework-neutral Rust ``OffloadPlan`` from configured native offload policies."""
         return offload.build_offload_plan(self)
@@ -1342,6 +1337,11 @@ class Vertebra:
         finally:
             if self._dependency_context is not None:
                 await self._dependency_context.aclose()
+
+    @property
+    def _vertebra_offload_config_json(self) -> str | None:
+        """Serialized JSON offload plan consumed by ``vertebra-http`` via ``VERTEBRA_OFFLOAD_CONFIG``."""
+        return offload.serialize_offload_config_json(self)
 
     def _activate_discovery(self, mount_path: str, *, ancestors: "tuple[Vertebra, ...]" = ()) -> None:
         """Serve this app's discovery documents under ``mount_path`` and send the stored ones there.

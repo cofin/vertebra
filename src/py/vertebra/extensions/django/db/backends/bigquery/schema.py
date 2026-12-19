@@ -78,7 +78,14 @@ class BigQuerySchemaEditor(BaseDatabaseSchemaEditor):
             return str(value)
         if isinstance(value, (bytes, bytearray, memoryview)):
             return f"FROM_HEX('{bytes(value).hex()}')"
-        escaped = str(value).replace("\\", "\\\\").replace("'", "\\'")
+        escaped = (
+            str(value)
+            .replace("\\", "\\\\")
+            .replace("'", "\\'")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t")
+        )
         return f"'{escaped}'"
 
     def prepare_default(self, value: Any) -> str:

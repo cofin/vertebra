@@ -203,7 +203,7 @@ async def test_acp_service_mid_turn_permission_gate(
     expected_executed: bool,
     expected_stop: str,
 ) -> None:
-    """Destructive tools trigger session/request_permission backed by ConfirmationGate."""
+    """Destructive tools trigger session/request_permission backed by AsyncConfirmationGate."""
     executed: list[str] = []
 
     @tool(name="drop_table", requires_confirmation=True)

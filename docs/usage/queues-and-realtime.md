@@ -91,7 +91,7 @@ app = Vertebra(
 )
 ```
 
-One `QueuePlugin` instance serves one application; create a plugin for each app. Run workers standalone with `vtb queues run app:app` (or `vtb workers run app:app`), or alongside HTTP workers with `vtb run app:app --with-workers --queues default,io`.
+One `QueuePlugin` instance serves one application; create a plugin for each app. Run workers standalone with `vtb run app:app --worker-only`, or alongside HTTP workers with `vtb run app:app --with-workers --queues default,io`.
 
 ### Callable `@task`, DI-in-Tasks & Execution Context
 
@@ -145,7 +145,7 @@ async def send_receipt(
 - **Dead-letter queue**: `list_dlq(limit=...)` and `replay_dlq(dlq_id)`.
 - **Events & SSE**: `list_events(task_id)` and `stream_events(task_id, replay=True, stop_on_terminal=True)` paired with `format_sse_event(event)` to stream task progress and logs over Server-Sent Events.
 - **After-response enqueue**: return `BackgroundResponse(content=..., background=send_receipt.defer(order_id=42))` from any HTTP route handler to enqueue tasks immediately after the HTTP response is submitted.
-- **CLI operations**: inspect and manage queues from the terminal with `vtb queues status`, `vtb queues list`, `vtb queues inspect <TASK_ID> --events`, `vtb queues cancel <TASK_ID>`, `vtb queues retry <TASK_ID>`, `vtb queues dlq`, `vtb queues replay-dlq <DLQ_ID>`, `vtb queues purge`, and `vtb queues run`.
+- **CLI operations**: inspect and manage queues from the terminal with `vtb queues status`, `vtb queues list` (add `--dlq` for dead-letter entries), `vtb queues inspect <TASK_ID> --events`, `vtb queues cancel <TASK_ID>`, `vtb queues retry <TASK_ID>` (add `--dlq` to replay a dead-letter entry), `vtb queues purge`, and `vtb run app:app --worker-only`.
 
 ```python
 from vertebra import Vertebra, post

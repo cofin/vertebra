@@ -322,8 +322,8 @@ def test_export_aistudio_app_rejects_invalid_runtime(tmp_path: Path) -> None:
         export_aistudio_app(_make_export_app(), tmp_path / "out", runtime=cast("Any", "ruby"))
 
 
-def test_vtb_ai_export_aistudio_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """vtb ai export aistudio exports via CLI with --app, positional APP, --force, and --no-mocks."""
+def test_vtb_ai_export_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """vtb ai export exports via CLI with default and explicit --target aistudio, --app, positional APP, --force, and --no-mocks."""
     app = _make_export_app()
     mod_name = "vertebra_test_aistudio_export_cli_mod"
     fake_mod = ModuleType(mod_name)
@@ -341,7 +341,6 @@ def test_vtb_ai_export_aistudio_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: P
         [
             "ai",
             "export",
-            "aistudio",
             "--app",
             f"{mod_name}:app",
             "--runtime",
@@ -358,6 +357,7 @@ def test_vtb_ai_export_aistudio_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     assert py_summary["runtime"] == "python"
     assert py_summary["format"] == "directory"
     assert py_summary["app_name"] == "CLI Python Studio"
+    assert py_summary["include_mocks"] is True
     assert (out_dir / "app.py").is_file()
 
     rerun_blocked = runner.invoke(
@@ -365,7 +365,6 @@ def test_vtb_ai_export_aistudio_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: P
         [
             "ai",
             "export",
-            "aistudio",
             "--app",
             f"{mod_name}:app",
             "--runtime",
@@ -382,7 +381,6 @@ def test_vtb_ai_export_aistudio_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: P
         [
             "ai",
             "export",
-            "aistudio",
             f"{mod_name}:app",
             "--runtime",
             "python",
@@ -390,9 +388,13 @@ def test_vtb_ai_export_aistudio_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: P
             str(out_dir),
             "--no-mocks",
             "--force",
+            "--json",
         ],
     )
     assert rerun_forced.exit_code == 0, rerun_forced.output
+    forced_summary = decode_json(rerun_forced.output)
+    assert forced_summary["include_mocks"] is False
+    assert "mocks/tools.json" not in forced_summary["files"]
 
     web_zip = tmp_path / "web_studio.zip"
     web_res = runner.invoke(
@@ -400,6 +402,7 @@ def test_vtb_ai_export_aistudio_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: P
         [
             "ai",
             "export",
+            "--target",
             "aistudio",
             "--app",
             f"{mod_name}:app",
@@ -421,7 +424,6 @@ def test_vtb_ai_export_aistudio_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: P
         [
             "ai",
             "export",
-            "aistudio",
             f"{mod_name}:app",
             "--app",
             f"{mod_name}:app",
@@ -430,6 +432,21 @@ def test_vtb_ai_export_aistudio_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: P
         ],
     )
     assert conflict_res.exit_code == 2
+
+    bad_target_res = runner.invoke(
+        cli,
+        [
+            "ai",
+            "export",
+            "--target",
+            "unknown",
+            "--app",
+            f"{mod_name}:app",
+            "--out",
+            str(tmp_path / "bad_target"),
+        ],
+    )
+    assert bad_target_res.exit_code == 2
 
 
 class _RelayUpstream(NamedTuple):
@@ -441,10 +458,10 @@ class _RelayUpstream(NamedTuple):
 
 @pytest.fixture(scope="module")
 def node() -> list[str]:
-    """Return the Node command that runs server.ts, skipping when Node 22.6 or later is missing."""
+    """Return the Node command that runs server.ts, skipping when Node 22.6+ TypeScript support is missing."""
     command = _node_command()
     if command is None:
-        pytest.skip("Node 22.6 or later is required to run the generated server.ts")
+        pytest.skip("Node 22.6 or later with TypeScript strip-types support is required to run the generated server.ts")
     return command
 
 
@@ -729,10 +746,23 @@ def _node_command() -> list[str] | None:
     if completed.returncode or match is None or not executable:
         return None
     version = (int(match.group(1)), int(match.group(2)))
-    if version >= (23, 6):
-        return [executable]
-    if version >= (22, 6):
-        return [executable, "--experimental-strip-types"]
+    if version < (22, 6):
+        return None
+    candidates: tuple[list[str], ...] = (
+        ([executable], [executable, "--experimental-strip-types"])
+        if version >= (23, 6)
+        else ([executable, "--experimental-strip-types"],)
+    )
+    for candidate in candidates:
+        probe = subprocess.run(
+            [*candidate, "-e", "const value: number = 1; void value;"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if probe.returncode == 0:
+            return candidate
     return None
 
 

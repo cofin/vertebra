@@ -340,6 +340,14 @@ class _InMemoryMongoBackend:
                 self.collections[coll] = bucket
                 return {"n": deleted_count, "ok": 1.0}
 
+            if "killCursors" in cmd:
+                killed: list[int] = []
+                for cid in cmd.get("cursors", ()):
+                    if int(cid) in self._cursors:
+                        del self._cursors[int(cid)]
+                        killed.append(int(cid))
+                return {"cursorsKilled": killed, "ok": 1.0}
+
             msg = f"Unsupported MongoDB command in test harness: {cmd!r}"
             raise NotImplementedError(msg)
 
@@ -824,5 +832,105 @@ async def test_mongodb_queue_store_acquire_lease_single_attempt_paths(mode: Lite
         backend.commands.clear()
         assert await settle(mode, store.acquire_lease("lease-single", owner_id="w-a", ttl_seconds=30.0)) is True
         assert [next(iter(cmd)) for _, cmd in backend.commands] == ["findAndModify"]
+    finally:
+        await settle(mode, store.close() if mode == "sync" else store.aclose())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mongodb_queue_store_unlimited_find_kill_cursors_unique_key_takeover_and_cancel_task(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify unlimited find omits singleBatch, killCursors fires on early exit, takeover clears stale fields, and cancel_task respects include_running."""
+    store, _, backend = _build_store(mode, duplicate_key_as_write_error=True)
+    try:
+        await settle(mode, store.ensure_schema())
+        now_ms = int(time.time() * 1000)
+        await settle(
+            mode,
+            store.enqueue_many(
+                [
+                    QueueEntry(job_id="u1", queue="q", task_name="t", payload=b"1"),
+                    QueueEntry(job_id="u2", queue="q", task_name="t", payload=b"2"),
+                    QueueEntry(job_id="u3", queue="q", task_name="t", payload=b"3"),
+                ]
+            ),
+        )
+        claimed = await settle(mode, store.claim(["q"], limit=2, worker_id="w-1", lease_seconds=30.0))
+        assert [e.job_id for e in claimed] == ["u1", "u2"]
+
+        assert await settle(mode, store.cancel_task("u1", include_running=False)) is False
+        assert await settle(mode, store.get_entry_status("u1")) == "claimed"
+        assert await settle(mode, store.cancel_task("u3", include_running=False)) is True
+        assert await settle(mode, store.get_entry_status("u3")) == "cancelled"
+        assert await settle(mode, store.cancel_task("u1", include_running=True)) is True
+        assert await settle(mode, store.get_entry_status("u1")) == "cancelled"
+
+        await settle(mode, store.enqueue(QueueEntry(job_id="u4", queue="q", task_name="t", payload=b"4")))
+        claimed_more = await settle(mode, store.claim(["q"], limit=1, worker_id="w-1", lease_seconds=30.0))
+        assert [e.job_id for e in claimed_more] == ["u4"]
+        backend.find_batch_size = 1
+        backend.commands.clear()
+        renewal = await settle(mode, store.renew_claims(["u2", "u4"], worker_id="w-1", lease_seconds=30.0))
+        assert renewal.touched_job_ids == frozenset({"u2", "u4"})
+        find_cmds = [cmd for _, cmd in backend.commands if "find" in cmd]
+        assert len(find_cmds) == 1
+        assert "singleBatch" not in find_cmds[0]
+        assert any("getMore" in cmd for _, cmd in backend.commands)
+
+        backend.find_batch_size = 1
+        backend.command_errors["getMore"] = [{"ok": 0, "errmsg": "cursor fail"}]
+        backend.commands.clear()
+        with pytest.raises(DatabaseError):
+            await settle(mode, store.list_entries("q", limit=5))
+        assert any("killCursors" in cmd for _, cmd in backend.commands)
+        backend.find_batch_size = None
+
+        assert (
+            await settle(
+                mode,
+                store.reserve_identity("shared-k", job_id="old-job", task_name="old.task", ttl_seconds=1.0),
+            )
+            is None
+        )
+        backend.collections["vertebra_queue_unique_keys"][0]["expires_at_ms"] = now_ms - 100
+        backend.collections["vertebra_queue_unique_keys"][0]["created_at_ms"] = 123
+        assert await settle(mode, store.reserve_unique_key("shared-k", ttl_seconds=60.0)) is True
+        stored_uk = backend.collections["vertebra_queue_unique_keys"][0]
+        assert stored_uk["job_id"] is None
+        assert stored_uk["task_name"] is None
+        assert stored_uk["created_at_ms"] >= now_ms
+
+        backend.collections["vertebra_queue_unique_keys"].clear()
+        assert (
+            await settle(
+                mode,
+                store.reserve_identity("race-k", job_id="owner-1", task_name="t.run", ttl_seconds=60.0),
+            )
+            is None
+        )
+        backend.command_errors["findAndModify"] = [{"value": None, "ok": 1.0}]
+        backend.collections["vertebra_queue_unique_keys"].clear()
+        with pytest.raises(RuntimeError, match="Failed to resolve identity reservation"):
+            orig_insert = backend.execute_command
+
+            def _always_dup(command: Mapping[str, Any], *, database: str | None = None) -> dict[str, Any]:
+                if "insert" in command and command["insert"] == "vertebra_queue_unique_keys":
+                    return {
+                        "n": 0,
+                        "ok": 1.0,
+                        "writeErrors": [{"index": 0, "code": 11000, "errmsg": "E11000 duplicate key"}],
+                    }
+                return orig_insert(command, database=database)
+
+            backend_any: Any = backend
+            backend_any.execute_command = _always_dup
+            try:
+                await settle(
+                    mode,
+                    store.reserve_identity("race-k", job_id="owner-2", task_name="t.run", ttl_seconds=60.0),
+                )
+            finally:
+                backend_any.execute_command = orig_insert
     finally:
         await settle(mode, store.close() if mode == "sync" else store.aclose())

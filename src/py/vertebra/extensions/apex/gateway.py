@@ -1,4 +1,4 @@
-"""Oracle APEX & ORDS MCP tool and A2A skill gateway with ConfirmationGate."""
+"""Oracle APEX & ORDS MCP tool and A2A skill gateway with confirmation gates."""
 
 import re
 from collections.abc import Awaitable, Callable
@@ -7,7 +7,7 @@ from typing import Any
 import msgspec
 
 from vertebra.agent.a2a.models import AgentCard, AgentInterface, AgentSkill
-from vertebra.agent.confirmation import ConfirmationGate
+from vertebra.agent.confirmation import AsyncConfirmationGate, SyncConfirmationGate
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.extensions.apex.session import (
@@ -25,8 +25,9 @@ __all__ = (
     "ApexPageToolSpec",
     "ApexPolicyDecision",
     "ApexPolicyEvaluator",
-    "ConfirmationGate",
+    "AsyncConfirmationGate",
     "ORDSRestTransport",
+    "SyncConfirmationGate",
 )
 
 
@@ -166,7 +167,7 @@ class ApexGateway:
         endpoint_url: str,
         *,
         policy_evaluator: ApexPolicyEvaluator | None = None,
-        confirmation_gate: ConfirmationGate | None = None,
+        confirmation_gate: AsyncConfirmationGate | None = None,
         ords_transport: ORDSRestTransport | None = None,
         ords_base_url: str | None = None,
         http_client: AsyncHttpRequester | None = None,
@@ -174,7 +175,7 @@ class ApexGateway:
         self.agent_name = agent_name
         self.endpoint_url = endpoint_url
         self.policy_evaluator = policy_evaluator or ApexPolicyEvaluator()
-        self.confirmation_gate = confirmation_gate or ConfirmationGate()
+        self.confirmation_gate = confirmation_gate or AsyncConfirmationGate()
         self.ords_base_url = ords_base_url.rstrip("/") if ords_base_url else None
         self._http_client: AsyncHttpRequester | None = http_client
         self._owned_http_client: AsyncHttpClient | None = None
@@ -360,14 +361,14 @@ class ApexGateway:
         )
         if not decision.allowed:
             raise PermissionError(decision.reason)
-        if decision.requires_confirmation and not self.confirmation_gate.consume(
+        if decision.requires_confirmation and not await self.confirmation_gate.consume(
             confirmation_token,
             target=package_procedure,
             payload=binds,
         ):
             return {
                 "status": "confirmation_required",
-                "reason": "Human-in-the-loop ConfirmationGate approval required",
+                "reason": "Human-in-the-loop AsyncConfirmationGate approval required",
                 "package_procedure": package_procedure,
             }
 
@@ -417,7 +418,7 @@ class ApexGateway:
         )
         if not decision.allowed:
             raise PermissionError(decision.reason)
-        if decision.requires_confirmation and not self.confirmation_gate.consume(
+        if decision.requires_confirmation and not await self.confirmation_gate.consume(
             confirmation_token,
             target=service_alias,
             payload=payload,

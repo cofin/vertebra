@@ -795,11 +795,7 @@ class SharedQueueBackend:
             return False
         status_val = data.get("status")
         if status_val == "in_flight":
-            if not include_running:
-                return False
-            await self.request_cancel(task_id)
-            latest_raw = ring.get_record(rec_key)
-            if latest_raw is None or not ring.cas_record(rec_key, latest_raw, None):
+            if not include_running or not ring.cas_record(rec_key, raw, None):
                 return False
         elif status_val in {"ready", "scheduled"}:
             if not ring.cas_record(rec_key, raw, None):

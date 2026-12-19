@@ -60,6 +60,16 @@ describe("ApexRegion, reactive islands, and offline sync outbox", () => {
     expect(islands).toHaveLength(1);
     expect(islands[0]?.componentName).toBe("ApexOrderGrid");
     expect(islands[0]?.props).toEqual({ warehouseId: 204 });
+
+    const entityDesc = ApexRegion.parseIslands({
+      "data-component": "EntityCard",
+      "data-props": '{"quote":"a&#39;b","tag":"&lt;em&gt;ok&lt;/em&gt;","double":"&amp;lt;script&amp;gt; &amp;#39;"}',
+    });
+    expect(entityDesc.props).toEqual({
+      quote: "a'b",
+      tag: "<em>ok</em>",
+      double: "&lt;script&gt; &#39;",
+    });
   });
 
   it("deduplicates offline item mutations and preserves HLC ordering in ApexOfflineOutbox", () => {

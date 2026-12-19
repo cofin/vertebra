@@ -135,7 +135,7 @@ class QueuePlugin(InitPlugin):
 
     @property
     def run_app_lifespan(self) -> bool:
-        """Whether ``vtb workers run`` enters native application startup/shutdown hooks."""
+        """Whether ``vtb run --worker-only`` and ``vtb run --oneshot-job`` enter native application startup/shutdown hooks."""
         return self._run_app_lifespan
 
     def get_running_service(self) -> QueueService:

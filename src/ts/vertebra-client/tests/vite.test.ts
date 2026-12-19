@@ -256,8 +256,8 @@ describe("Vite plugin adapter", () => {
     expect(populatedDts).toContain('declare module "virtual:custom-types"');
     expect(populatedDts).toContain('readonly "users.get": { readonly method: "GET"; readonly path: "/users/{id}" };');
     expect(populatedDts).toContain('readonly "chat": { readonly method: "WS"; readonly path: "/ws/chat/{room}" };');
-    expect(populatedDts).toContain("export type VertebraRouteName = keyof typeof routes;");
-    expect(populatedDts).toContain("export type VertebraWebSocketRouteName = keyof typeof websocketRoutes;");
+    expect(populatedDts).toContain("export type RouteName = keyof typeof routes;");
+    expect(populatedDts).toContain("export type WebSocketRouteName = keyof typeof websocketRoutes;");
 
     const emptyDts = generateManifestTypes({});
     expect(emptyDts).toContain('declare module "virtual:vertebra-types"');
@@ -320,5 +320,31 @@ describe("Vite plugin adapter", () => {
         rawId: "\0virtual:vertebra-types",
       }),
     ).rejects.toThrow("Server returned 503");
+  });
+
+  it("clears polling interval on server.close() in middleware mode (httpServer: null) without double-wrapping", async () => {
+    vi.useFakeTimers();
+    const mockFetch = vi.mocked(fetch).mockResolvedValue(new Response("v1", { status: 200 }));
+    const originalClose = vi.fn().mockResolvedValue(undefined);
+    const fakeServer = {
+      moduleGraph: { getModuleById: vi.fn(), invalidateModule: vi.fn() },
+      ws: { send: vi.fn() },
+      httpServer: null,
+      close: originalClose,
+    } as unknown as ViteDevServer;
+
+    const plugin = vitePlugin({ serverUrl: "http://localhost:8000", hmr: true, pollIntervalMs: 100 });
+    callPluginHook(plugin.configureServer as Plugin["configureServer"], {}, fakeServer);
+    const wrappedClose = fakeServer.close;
+    callPluginHook(plugin.configureServer as Plugin["configureServer"], {}, fakeServer);
+    expect(fakeServer.close).toBe(wrappedClose);
+
+    await vi.advanceTimersByTimeAsync(150);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    await fakeServer.close();
+    expect(originalClose).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 });

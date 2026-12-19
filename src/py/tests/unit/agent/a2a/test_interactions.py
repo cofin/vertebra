@@ -1,4 +1,4 @@
-"""Offline WireServer tests for InteractionsApiTransport."""
+"""Offline WireServer tests for InteractionsAPITransport."""
 
 from collections.abc import Sequence
 from typing import Any, cast
@@ -13,7 +13,7 @@ from vertebra.agent.a2a import (
     FilePart,
     FileUriPolicy,
     FileUriPolicyError,
-    InteractionsApiTransport,
+    InteractionsAPITransport,
     Message,
     TaskArtifactUpdateEvent,
     TaskStatusUpdateEvent,
@@ -97,7 +97,7 @@ async def test_interactions_api_transport_send_message_and_status_mapping(
     policy = FileUriPolicy.allow_prefixes("https://cdn.example.com/public/")
     async with WireServer(handler) as server:
         client = AsyncHttpClient(follow_redirects=False, trust_env=False)
-        transport = InteractionsApiTransport(
+        transport = InteractionsAPITransport(
             vertexai=True,
             project="proj-1",
             location="global",
@@ -192,7 +192,7 @@ async def test_interactions_api_transport_send_stream_get_and_policy() -> None:
 
     cache = _FakeTokenCache()
     async with WireServer(handler) as server:
-        transport = InteractionsApiTransport(
+        transport = InteractionsAPITransport(
             vertexai=True,
             project="proj-1",
             location="global",
@@ -223,7 +223,7 @@ async def test_interactions_api_transport_send_stream_get_and_policy() -> None:
         if transport._client is not None:
             transport._client.close()
 
-    owned = InteractionsApiTransport(api_key="test-token-placeholder")
+    owned = InteractionsAPITransport(api_key="test-token-placeholder")
     assert owned._owns_client is True
     assert owned._client is not None
     assert owned._client.follow_redirects is False
@@ -246,7 +246,7 @@ async def test_interactions_api_transport_send_stream_get_and_policy() -> None:
 )
 async def test_interactions_api_transport_rejects_bad_task_ids(bad_task_id: str) -> None:
     """Reject path traversal, query, and whitespace characters in get_task task_id."""
-    transport = InteractionsApiTransport(api_key="test-token-placeholder")
+    transport = InteractionsAPITransport(api_key="test-token-placeholder")
     try:
         with pytest.raises(ValueError):
             await transport.get_task(bad_task_id)
@@ -257,14 +257,14 @@ async def test_interactions_api_transport_rejects_bad_task_ids(bad_task_id: str)
 def test_interactions_api_transport_rejects_ambient_credentials_on_non_googleapis_base_url() -> None:
     """Reject non-googleapis.com base_url when neither explicit token_cache nor api_key is provided."""
     with pytest.raises(ValueError, match="googleapis.com"):
-        InteractionsApiTransport(vertexai=True, project="proj-1", base_url="http://127.0.0.1:9999")
+        InteractionsAPITransport(vertexai=True, project="proj-1", base_url="http://127.0.0.1:9999")
 
 
 @pytest.mark.anyio
 async def test_interactions_api_transport_raises_provider_http_error_and_policy_error() -> None:
     """Raise ProviderHttpError on non-2xx responses and FileUriPolicyError on REJECT."""
     async with WireServer(lambda _: WireResponse(status=503, chunks=(b"{}",))) as server:
-        transport = InteractionsApiTransport(
+        transport = InteractionsAPITransport(
             api_key="test-token-placeholder",
             base_url=server.url,
             client=AsyncHttpClient(follow_redirects=False, trust_env=False),

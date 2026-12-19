@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 import msgspec
 
-from vertebra.agent.confirmation import ConfirmationGate
+from vertebra.agent.confirmation import SyncConfirmationGate
 from vertebra.agent.core.context import AgentContext, LoweredHeaders
 from vertebra.agent.core.jsonrpc import (
     FRAME_KIND_BATCH_REQUEST,
@@ -778,7 +778,7 @@ class HttpHandlers(CoreBase):
                 return False
             try:
                 normalized_actual = dict(actual_val) if isinstance(actual_val, Mapping) else actual_val
-                return ConfirmationGate.arguments_equal(decoded_header_val, normalized_actual)
+                return SyncConfirmationGate.arguments_equal(decoded_header_val, normalized_actual)
             except (TypeError, ValueError, msgspec.EncodeError):
                 return False
         return str(actual_val) == decoded_expected

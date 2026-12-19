@@ -1,14 +1,19 @@
 """ModelProvider-backed structured JSON fallback classifier."""
 
 import base64
-import math
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, Self, cast
 
 import msgspec
 
 from vertebra.agent.agents import AgentMessage
+from vertebra.agent.classifiers._parsing import (
+    parse_finite_float,
+    parse_optional_unit_float,
+    parse_probabilities,
+    parse_unit_float,
+)
 from vertebra.agent.classifiers.types import (
     Answer,
     Binary,
@@ -23,11 +28,12 @@ from vertebra.agent.classifiers.types import (
     ScoreAnswer,
     validate_questions,
 )
-from vertebra.agent.runtime import ModelProvider
+from vertebra.agent.core.awaitables import aclose_quietly
+from vertebra.agent.runtime import BatchedModelProvider, ModelDelta, ModelProvider
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import decode_json, encode_json
 
-__all__ = ("LlmClassifier",)
+__all__ = ("LLMClassifier",)
 
 _DEFAULT_SYSTEM_INSTRUCTION: str = (
     "You are a structured classification engine. Evaluate the input against each named question and "
@@ -41,14 +47,14 @@ _DEFAULT_SYSTEM_INSTRUCTION: str = (
 )
 
 
-class LlmClassifier:
-    """Fallback classifier backed by any ``ModelProvider`` implementation."""
+class LLMClassifier:
+    """Fallback classifier backed by any ``ModelProvider`` or ``BatchedModelProvider`` implementation."""
 
     __slots__ = ("model", "provider", "system_instruction")
 
     def __init__(
         self,
-        provider: ModelProvider,
+        provider: ModelProvider | BatchedModelProvider,
         *,
         system_instruction: str | None = None,
         model: str | None = None,
@@ -80,7 +86,7 @@ class LlmClassifier:
         input: ClassifierInput,
         questions: Mapping[str, Question],
     ) -> ClassifierResponse:
-        """Classify ``input`` against ``questions`` using ``provider.stream_chat``."""
+        """Classify ``input`` against ``questions`` using ``provider.stream_chat`` or ``stream_chat_batches``."""
         validate_questions(questions)
         system_prompt = (
             f"{self.system_instruction}\n\n{_DEFAULT_SYSTEM_INSTRUCTION}"
@@ -96,13 +102,36 @@ class LlmClassifier:
         text_parts: list[str] = []
         usage: GenAiUsage | None = None
         response_model: str | None = None
-        async for delta in self.provider.stream_chat(messages, (), system_prompt):
+
+        def _collect(delta: ModelDelta) -> None:
+            nonlocal usage, response_model
+            if delta.raw_started:
+                return
             if delta.event_type == "delta" and delta.text:
                 text_parts.append(delta.text)
             if delta.usage is not None:
                 usage = delta.usage
             if delta.response_model is not None:
                 response_model = delta.response_model
+
+        start_batches: Callable[..., AsyncIterator[Sequence[ModelDelta]]] | None = getattr(
+            self.provider, "stream_chat_batches", None
+        )
+        stream: AsyncIterator[Any] = (
+            start_batches(messages, (), system_prompt)
+            if start_batches is not None
+            else cast("ModelProvider", self.provider).stream_chat(messages, (), system_prompt)
+        )
+        try:
+            if start_batches is not None:
+                async for batch in cast("AsyncIterator[Sequence[ModelDelta]]", stream):
+                    for delta in batch:
+                        _collect(delta)
+            else:
+                async for delta in cast("AsyncIterator[ModelDelta]", stream):
+                    _collect(delta)
+        finally:
+            await aclose_quietly(stream)
 
         resolved_model = response_model or self.model or getattr(self.provider, "model", None)
         raw_text = "".join(text_parts).strip()
@@ -239,7 +268,7 @@ def _decode_question_answer(key: str, question: Question, raw_item: object) -> A
             code=str(code_raw) if code_raw is not None else None,
         )
 
-    confidence, confidence_ok = _parse_optional_unit_float(raw_item.get("confidence"))
+    confidence, confidence_ok = parse_optional_unit_float(raw_item.get("confidence"))
     if not confidence_ok:
         return RefusalAnswer(reason=f"Invalid confidence value for question '{key}'", code="invalid_confidence")
 
@@ -247,21 +276,21 @@ def _decode_question_answer(key: str, question: Question, raw_item: object) -> A
         choice_val = raw_item.get("choice")
         if not isinstance(choice_val, str) or choice_val not in question.labels():
             return RefusalAnswer(reason=f"Unknown choice label for question '{key}'", code="invalid_choice")
-        probabilities, probs_ok = _parse_probabilities(raw_item.get("probabilities"))
+        probabilities, probs_ok = parse_probabilities(raw_item.get("probabilities"))
         if not probs_ok:
             return RefusalAnswer(reason=f"Invalid probabilities for question '{key}'", code="invalid_probabilities")
         return ChoiceAnswer(choice=choice_val, probabilities=probabilities, confidence=confidence)
 
     if isinstance(question, Binary):
-        prob, prob_ok = _parse_unit_float(raw_item.get("probability"))
+        prob, prob_ok = parse_unit_float(raw_item.get("probability"))
         if not prob_ok or prob is None:
             return RefusalAnswer(reason=f"Invalid probability for binary question '{key}'", code="invalid_probability")
         return BinaryAnswer(probability=prob, confidence=confidence)
 
-    score_val, score_ok = _parse_finite_float(raw_item.get("score"))
+    score_val, score_ok = parse_finite_float(raw_item.get("score"))
     if not score_ok or score_val is None:
         return RefusalAnswer(reason=f"Invalid score for question '{key}'", code="invalid_score")
-    probabilities, probs_ok = _parse_probabilities(raw_item.get("probabilities"))
+    probabilities, probs_ok = parse_probabilities(raw_item.get("probabilities"))
     if not probs_ok:
         return RefusalAnswer(reason=f"Invalid probabilities for question '{key}'", code="invalid_probabilities")
     return ScoreAnswer(
@@ -270,41 +299,3 @@ def _decode_question_answer(key: str, question: Question, raw_item: object) -> A
         confidence=confidence,
         legend=question.levels,
     )
-
-
-def _parse_finite_float(value: object) -> tuple[float | None, bool]:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None, False
-    parsed = float(value)
-    if not math.isfinite(parsed):
-        return None, False
-    return parsed, True
-
-
-def _parse_unit_float(value: object) -> tuple[float | None, bool]:
-    parsed, ok = _parse_finite_float(value)
-    if not ok or parsed is None or not (0.0 <= parsed <= 1.0):
-        return None, False
-    return parsed, True
-
-
-def _parse_optional_unit_float(value: object) -> tuple[float | None, bool]:
-    if value is None:
-        return None, True
-    return _parse_unit_float(value)
-
-
-def _parse_probabilities(value: object) -> tuple[dict[str, float], bool]:
-    if value is None:
-        return {}, True
-    if not isinstance(value, Mapping):
-        return {}, False
-    parsed: dict[str, float] = {}
-    for label, raw_prob in value.items():
-        if not isinstance(label, str):
-            return {}, False
-        prob, ok = _parse_unit_float(raw_prob)
-        if not ok or prob is None:
-            return {}, False
-        parsed[label] = prob
-    return parsed, True

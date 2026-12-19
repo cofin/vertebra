@@ -71,6 +71,14 @@ class _BaseCacheStore:
         """Return the URL scheme of the backing tier, such as ``memory`` or ``redis``."""
         return self._scheme
 
+    def invalidate_l1(self, keys: "Iterable[str | bytes]") -> None:
+        """Evict logical or driver-prefixed keys from local memory."""
+        state = self._l1._state if self._l1 is not None else self._state
+        if state is not None:
+            for key in keys:
+                text = key.decode() if isinstance(key, bytes) else key
+                state.delete(text.removeprefix(self._key_prefix))
+
     def _init_common(
         self,
         *,
@@ -183,14 +191,6 @@ class _BaseCacheStore:
     def _driver_key(self, key: str) -> str:
         return f"{self._key_prefix}{key}"
 
-    def invalidate_l1(self, keys: "Iterable[str | bytes]") -> None:
-        """Evict logical or driver-prefixed keys from local memory."""
-        state = self._l1._state if self._l1 is not None else self._state
-        if state is not None:
-            for key in keys:
-                text = key.decode() if isinstance(key, bytes) else key
-                state.delete(text.removeprefix(self._key_prefix))
-
     def _register_shm_invalidation_listener(self) -> None:
         if self._shm is None or self._l1 is None or self._shm_name is None:
             return
@@ -265,17 +265,27 @@ class _BaseCacheStore:
         if self._l1 is None or self._shm is None:
             return
         backend = getattr(self, "_backend", None)
+        drain_fn = (
+            backend.drain_invalidations if isinstance(backend, _BaseSharedBackend) else self._shm.drain_invalidations
+        )
         with _SHM_FANOUT_LOCK:
             frames = list(self._pending_shm_invalidations)
             self._pending_shm_invalidations.clear()
-            shm_frames = (
-                backend.drain_invalidations()
-                if isinstance(backend, _BaseSharedBackend)
-                else self._shm.drain_invalidations()
-            )
-            if shm_frames:
-                _fanout_shm_frames_locked(self, shm_frames)
-                frames.extend(shm_frames)
+            overflowed = any(not frame for frame in frames)
+            if overflowed:
+                frames = [b""]
+            while True:
+                batch = drain_fn()
+                if not batch:
+                    break
+                _fanout_shm_frames_locked(self, batch)
+                if overflowed:
+                    continue
+                if any(not frame for frame in batch) or len(frames) + len(batch) > _MAX_PENDING_SHM_INVALIDATIONS:
+                    overflowed = True
+                    frames = [b""]
+                    continue
+                frames.extend(batch)
         for frame in frames:
             if not frame:
                 self._evict_l1_clear()
@@ -769,7 +779,7 @@ def _fanout_shm_frames_locked(source: _BaseCacheStore, frames: list[bytes]) -> N
             if target is None:
                 continue
             alive.append(ref)
-            if target is not source and (target._broker is source._broker or target._shm_name == source._shm_name):
+            if target is not source and target._broker is source._broker and target._shm_name == source._shm_name:
                 _enqueue_pending_shm_frames(target._pending_shm_invalidations, frames)
         if alive:
             _SHM_LISTENERS[key] = alive

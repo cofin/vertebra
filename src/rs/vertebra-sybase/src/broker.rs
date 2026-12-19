@@ -627,6 +627,17 @@ impl SybaseBrokerBackend {
     ) -> PinnedActionLookup {
         let mut guard = lock_state(&self.pinned);
         let Some(state) = guard.get_mut(&(target.pool_id, target.slot)) else {
+            if allow_missing_or_unleased && target.generation > 0 {
+                guard.insert(
+                    (target.pool_id, target.slot),
+                    PinnedSlotState {
+                        high_water_gen: target.generation,
+                        begin_seq: 1,
+                        entry: None,
+                        active_cancel: None,
+                    },
+                );
+            }
             return PinnedActionLookup::Missing {
                 allow: allow_missing_or_unleased,
             };

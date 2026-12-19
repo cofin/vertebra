@@ -1,11 +1,11 @@
-"""Unit tests for the consolidated vtb ai (models + mcp) CLI command group."""
+"""Unit tests for the consolidated vtb ai CLI command group."""
 
 import hashlib
 import importlib
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import click
@@ -25,16 +25,19 @@ from vertebra.agent.services import AgentServices
 from vertebra.cli import cli
 from vertebra.cli.ai import (
     ModelBundleManifest,
-    a2a,
     ai,
     bridge,
-    mcp,
+    call,
+    export,
+    inspect,
+    install,
     models,
+    send,
 )
-from vertebra.cli.ai.a2a import (
-    _fetch_remote_json,
-    _http_json_request,
-    _redact_url,
+from vertebra.cli.ai._helpers import (
+    fetch_remote_json,
+    http_json_request,
+    redact_url,
 )
 from vertebra.framework.app import Vertebra
 from vertebra.framework.queues import QueueConfig, QueuePlugin
@@ -49,7 +52,7 @@ def runner() -> CliRunner:
 
 
 def test_vtb_ai_help_and_mcp_removed_from_root(runner: CliRunner) -> None:
-    """Verify vtb ai, vtb ai models, and vtb ai mcp succeed and top-level vtb mcp is removed."""
+    """Verify vtb ai lists consolidated commands without legacy sub-groups and top-level vtb mcp is removed."""
     root_help = runner.invoke(cli, ["--help"])
     assert root_help.exit_code == 0, root_help.output
     assert "ai" in root_help.output
@@ -57,10 +60,11 @@ def test_vtb_ai_help_and_mcp_removed_from_root(runner: CliRunner) -> None:
 
     ai_help = runner.invoke(cli, ["ai", "--help"])
     assert ai_help.exit_code == 0, ai_help.output
-    assert "models" in ai_help.output
-    assert "mcp" in ai_help.output
-    assert "a2a" in ai_help.output
-    assert "bridge" in ai_help.output
+    for expected_cmd in ("inspect", "call", "send", "bridge", "install", "export", "models"):
+        assert expected_cmd in ai.commands
+        assert expected_cmd in ai_help.output
+    for legacy_cmd in ("mcp", "a2a", "acp", "bot"):
+        assert legacy_cmd not in ai.commands
     assert "workers" not in cli.commands
 
 
@@ -71,28 +75,34 @@ def test_vtb_ai_help_and_mcp_removed_from_root(runner: CliRunner) -> None:
         (["ai", "models", "--help"], "pull"),
         (["ai", "models", "--help"], "stage"),
         (["ai", "models", "--help"], "warm"),
-        (["ai", "mcp", "--help"], "list-tools"),
-        (["ai", "mcp", "--help"], "list-resources"),
-        (["ai", "mcp", "--help"], "list-skills"),
-        (["ai", "mcp", "--help"], "export-tool-spec"),
-        (["ai", "a2a", "--help"], "card"),
-        (["ai", "a2a", "--help"], "send"),
+        (["ai", "inspect", "--help"], "--only"),
+        (["ai", "inspect", "--help"], "--url"),
+        (["ai", "inspect", "--help"], "--protocol"),
+        (["ai", "call", "--help"], "--args"),
+        (["ai", "send", "--help"], "--tenant"),
+        (["ai", "send", "--help"], "--cwd"),
+        (["ai", "install", "--help"], "--host"),
+        (["ai", "export", "--help"], "--target"),
+        (["ai", "bridge", "--help"], "--audience"),
     ],
     ids=[
         "models-list",
         "models-pull",
         "models-stage",
         "models-warm",
-        "mcp-list-tools",
-        "mcp-list-resources",
-        "mcp-list-skills",
-        "mcp-export-tool-spec",
-        "a2a-card",
-        "a2a-send",
+        "inspect-only",
+        "inspect-url",
+        "inspect-protocol",
+        "call-args",
+        "send-tenant",
+        "send-cwd",
+        "install-host",
+        "export-target",
+        "bridge-audience",
     ],
 )
 def test_vtb_ai_subcommand_help_lists_expected_command(runner: CliRunner, args: list[str], subcmd: str) -> None:
-    """Verify vtb ai models and vtb ai mcp --help outputs list each expected subcommand."""
+    """Verify vtb ai subcommand --help outputs list each expected command or option."""
     help_result = runner.invoke(cli, args)
     assert help_result.exit_code == 0, help_result.output
     assert subcmd in help_result.output
@@ -287,7 +297,11 @@ def test_vtb_ai_bridge_and_run_stdio_commands(
 ) -> None:
     """Verify vtb ai bridge and vtb run --stdio invoke the unified stdio entrypoints."""
     assert ai.commands["models"] is models
-    assert ai.commands["mcp"] is mcp
+    assert ai.commands["inspect"] is inspect
+    assert ai.commands["call"] is call
+    assert ai.commands["send"] is send
+    assert ai.commands["install"] is install
+    assert ai.commands["export"] is export
     assert ai.commands["bridge"] is bridge
 
     headers = mcp_request_headers(b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search"}}')
@@ -358,8 +372,7 @@ def test_vtb_ai_a2a_local_card_and_send(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify ``vtb ai a2a card`` and ``vtb ai a2a send`` against a local A2AService app."""
-    assert ai.commands["a2a"] is a2a
+    """Verify ``vtb ai inspect --only a2a`` and ``vtb ai send`` against a local A2AService app."""
 
     async def echo_executor(
         message: Message,
@@ -395,36 +408,46 @@ def test_vtb_ai_a2a_local_card_and_send(
     a2a_mod.__dict__["app"] = app
     monkeypatch.setitem(sys.modules, mod_name, a2a_mod)
 
-    card_res = runner.invoke(cli, ["ai", "a2a", "card", "--app", f"{mod_name}:app"])
+    card_res = runner.invoke(cli, ["ai", "inspect", "--only", "a2a", "--app", f"{mod_name}:app"])
     assert card_res.exit_code == 0, card_res.output
     assert "Ops Agent (v1.2)" in card_res.output
     assert "status (Status Check)" in card_res.output
 
-    card_json = runner.invoke(cli, ["ai", "a2a", "card", "--app", f"{mod_name}:app", "--json"])
+    card_json = runner.invoke(cli, ["ai", "inspect", "--only", "a2a", "--app", f"{mod_name}:app", "--json"])
     assert card_json.exit_code == 0, card_json.output
     decoded_card = decode_json(card_json.output.encode("utf-8"))
-    assert decoded_card["name"] == "Ops Agent"
-    assert decoded_card["skills"][0]["id"] == "status"
+    assert decoded_card["a2a"]["name"] == "Ops Agent"
+    assert decoded_card["a2a"]["skills"][0]["id"] == "status"
 
     send_res = runner.invoke(
         cli,
-        ["ai", "a2a", "send", "ping", "--app", f"{mod_name}:app", "--context-id", "ctx-1", "--skill-id", "status"],
+        ["ai", "send", "ping", "--app", f"{mod_name}:app", "--context-id", "ctx-1", "--skill-id", "status"],
     )
     assert send_res.exit_code == 0, send_res.output
     assert "completed" in send_res.output
     assert "echo:ping" in send_res.output
 
-    send_json = runner.invoke(cli, ["ai", "a2a", "send", "ping", "--app", f"{mod_name}:app", "--json"])
+    send_json = runner.invoke(
+        cli,
+        ["ai", "send", "ping", "--app", f"{mod_name}:app", "--tenant", "acme", "--json"],
+    )
     assert send_json.exit_code == 0, send_json.output
     decoded_task = decode_json(send_json.output.encode("utf-8"))
     assert decoded_task["status"]["state"] == "completed"
+
+    cwd_rejected = runner.invoke(
+        cli,
+        ["ai", "send", "ping", "--app", f"{mod_name}:app", "--cwd", "/tmp"],
+    )
+    assert cwd_rejected.exit_code == 2
+    assert "--cwd" in cwd_rejected.output
 
 
 def test_vtb_ai_a2a_remote_card_and_send(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify ``vtb ai a2a card --url`` and ``vtb ai a2a send --url`` build proper A2A 1.0 HTTP requests."""
+    """Verify ``vtb ai inspect --only a2a --url`` and ``vtb ai send --url`` build proper A2A 1.0 HTTP requests."""
     requests_log: list[dict[str, Any]] = []
 
     class FakeHttpResponse:
@@ -475,25 +498,26 @@ def test_vtb_ai_a2a_remote_card_and_send(
         def close(self) -> None:
             return None
 
-    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai.a2a"), "AsyncHttpClient", FakeAsyncHttpClient)
+    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai.inspect"), "AsyncHttpClient", FakeAsyncHttpClient)
+    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai.send"), "AsyncHttpClient", FakeAsyncHttpClient)
 
-    card_res = runner.invoke(cli, ["ai", "a2a", "card", "--url", "https://agent.example.com"])
+    card_res = runner.invoke(cli, ["ai", "inspect", "--only", "a2a", "--url", "https://agent.example.com"])
     assert card_res.exit_code == 0, card_res.output
     assert "Remote Agent (v2.0)" in card_res.output
     assert requests_log[0]["url"] == "https://agent.example.com/.well-known/agent-card.json"
 
     direct_res = runner.invoke(
         cli,
-        ["ai", "a2a", "card", "--url", "https://agent.example.com/custom-card.json", "--json"],
+        ["ai", "inspect", "--url", "https://agent.example.com/custom-card.json", "--json"],
     )
     assert direct_res.exit_code == 0, direct_res.output
     assert requests_log[1]["url"] == "https://agent.example.com/custom-card.json"
+    assert decode_json(direct_res.output.encode("utf-8"))["a2a"]["name"] == "Remote Agent"
 
     send_res = runner.invoke(
         cli,
         [
             "ai",
-            "a2a",
             "send",
             "deploy",
             "--url",
@@ -501,7 +525,7 @@ def test_vtb_ai_a2a_remote_card_and_send(
             "--tenant",
             "acme",
             "--token",
-            "secret-tok",
+            "test-token-placeholder",
             "--context-id",
             "ctx-7",
             "--skill-id",
@@ -518,25 +542,32 @@ def test_vtb_ai_a2a_remote_card_and_send(
     assert send_req["url"] == "https://agent.example.com/a2a"
     assert send_req["headers"]["A2A-Version"] == "1.0"
     assert send_req["headers"]["X-A2A-Tenant"] == "acme"
-    assert send_req["headers"]["Authorization"] == "Bearer secret-tok"
+    assert send_req["headers"]["Authorization"] == "Bearer test-token-placeholder"
     assert send_req["body"]["method"] == "SendMessage"
     assert send_req["body"]["params"]["tenant"] == "acme"
     assert send_req["body"]["params"]["message"]["role"] == "ROLE_USER"
     assert send_req["body"]["params"]["message"]["contextId"] == "ctx-7"
     assert send_req["body"]["params"]["message"]["metadata"] == {"skill_id": "ops"}
 
+    cwd_rejected = runner.invoke(
+        cli,
+        ["ai", "send", "deploy", "--url", "https://agent.example.com/a2a", "--cwd", "/tmp"],
+    )
+    assert cwd_rejected.exit_code == 2
+    assert "--cwd" in cwd_rejected.output
+
     conflict = runner.invoke(
         cli,
-        ["ai", "a2a", "card", "--url", "https://agent.example.com", "--app", "pkg:app"],
+        ["ai", "inspect", "--only", "a2a", "--url", "https://agent.example.com", "--app", "pkg:app"],
     )
     assert conflict.exit_code != 0
 
 
-def test_vtb_ai_mcp_list_skills_awaits_async_litestar_mcp_catalog(
+def test_vtb_ai_inspect_mcp_awaits_async_litestar_mcp_catalog(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify ``vtb ai mcp list-skills`` awaits async litestar-mcp 0.22.0 SkillCatalog.list_skills()."""
+    """Verify ``vtb ai inspect --only mcp`` awaits async litestar-mcp 0.22.0 SkillCatalog.list_skills()."""
 
     class AsyncSkillCatalog:
         async def list_skills(self) -> list[Any]:
@@ -551,18 +582,21 @@ def test_vtb_ai_mcp_list_skills_awaits_async_litestar_mcp_catalog(
     fake_mod.__dict__["app"] = fake_app
     monkeypatch.setitem(sys.modules, mod_name, fake_mod)
 
-    res = runner.invoke(cli, ["ai", "mcp", "list-skills", "--app", f"{mod_name}:app", "--json"])
+    res = runner.invoke(cli, ["ai", "inspect", "--only", "mcp", "--app", f"{mod_name}:app", "--json"])
     assert res.exit_code == 0, res.output
-    skills = decode_json(res.output.encode("utf-8"))
-    assert skills == [{"name": "async-ops", "description": "Async skill guide", "files": ["SKILL.md"]}]
+    inspected = decode_json(res.output.encode("utf-8"))
+    assert inspected["mcp"]["skills"] == [
+        {"name": "async-ops", "description": "Async skill guide", "files": ["SKILL.md"]}
+    ]
 
 
 def test_a2a_http_errors_redact_url_userinfo_query_and_fragment(
+    runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify _http_json_request and _fetch_remote_json strip credentials and query params from error URLs."""
+    """Verify http_json_request, fetch_remote_json, and CLI inspect/send strip credentials and query params."""
     sensitive_url = "https://user:secret@host.test/a2a?token=xyz#frag"
-    assert _redact_url(sensitive_url) == "https://host.test/a2a"
+    assert redact_url(sensitive_url) == "https://host.test/a2a"
 
     class NonObjectHttpResponse:
         content = b"[]"
@@ -580,10 +614,8 @@ def test_a2a_http_errors_redact_url_userinfo_query_and_fragment(
         def close(self) -> None:
             return None
 
-    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai.a2a"), "AsyncHttpClient", NonObjectClient)
-
     async def _call_http() -> dict[str, Any]:
-        return await _http_json_request("POST", sensitive_url, headers={})
+        return await http_json_request("POST", sensitive_url, headers={}, client_cls=cast("Any", NonObjectClient))
 
     with pytest.raises(ValueError) as val_exc:
         anyio.run(_call_http)
@@ -602,14 +634,26 @@ def test_a2a_http_errors_redact_url_userinfo_query_and_fragment(
         def close(self) -> None:
             return None
 
-    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai.a2a"), "AsyncHttpClient", FailingClient)
-
     with pytest.raises(click.ClickException) as click_exc:
-        _fetch_remote_json("POST", sensitive_url, headers={})
+        fetch_remote_json("POST", sensitive_url, headers={}, client_cls=cast("Any", FailingClient))
     click_msg = str(click_exc.value)
     assert "https://host.test/a2a" in click_msg
     assert "secret" not in click_msg
     assert "token=xyz" not in click_msg
+
+    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai.inspect"), "AsyncHttpClient", FailingClient)
+    inspect_fail = runner.invoke(cli, ["ai", "inspect", "--only", "a2a", "--url", sensitive_url])
+    assert inspect_fail.exit_code != 0
+    assert "https://host.test/a2a" in inspect_fail.output
+    assert "secret" not in inspect_fail.output
+    assert "token=xyz" not in inspect_fail.output
+
+    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai.send"), "AsyncHttpClient", FailingClient)
+    send_fail = runner.invoke(cli, ["ai", "send", "hi", "--url", sensitive_url])
+    assert send_fail.exit_code != 0
+    assert "https://host.test/a2a" in send_fail.output
+    assert "secret" not in send_fail.output
+    assert "token=xyz" not in send_fail.output
 
 
 @pytest.mark.parametrize(
@@ -617,17 +661,19 @@ def test_a2a_http_errors_redact_url_userinfo_query_and_fragment(
     [
         ["workers", "run"],
         ["queues", "run"],
-        ["ai", "mcp", "serve"],
-        ["ai", "mcp", "bridge"],
+        ["ai", "mcp"],
+        ["ai", "a2a"],
+        ["ai", "acp"],
+        ["ai", "bot"],
     ],
-    ids=["workers-run", "queues-run", "ai-mcp-serve", "ai-mcp-bridge"],
+    ids=["workers-run", "queues-run", "ai-mcp", "ai-a2a", "ai-acp", "ai-bot"],
 )
 def test_removed_cli_commands_report_no_such_command(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
     removed_args: list[str],
 ) -> None:
-    """Removed legacy worker and MCP commands fail with Click 'No such command' and no aliases."""
+    """Removed legacy worker and AI subgroup commands fail with Click 'No such command' and no aliases."""
     monkeypatch.delenv("VERTEBRA_APP", raising=False)
     monkeypatch.delenv("LITESTAR_APP", raising=False)
     result = runner.invoke(cli, removed_args)
@@ -676,10 +722,20 @@ def test_app_options_precedence_across_commands(
 
     ai_res = runner.invoke(
         cli,
-        ["--app", f"{mod.__name__}:root_app", "ai", "mcp", "list-tools", "--app", f"{mod.__name__}:cmd_app", "--json"],
+        [
+            "--app",
+            f"{mod.__name__}:root_app",
+            "ai",
+            "inspect",
+            "--only",
+            "mcp",
+            "--app",
+            f"{mod.__name__}:cmd_app",
+            "--json",
+        ],
     )
     assert ai_res.exit_code == 0, ai_res.output
-    tools = decode_json(ai_res.output.encode("utf-8"))
+    tools = decode_json(ai_res.output.encode("utf-8"))["mcp"]["tools"]
     assert [item["name"] for item in tools] == ["cmd_only_tool"]
 
     info_res = runner.invoke(
@@ -697,6 +753,6 @@ def test_app_options_precedence_across_commands(
 
     sec_res = runner.invoke(
         cli,
-        ["--app", f"{mod.__name__}:root_app", "security", "routes", "--app", f"{mod.__name__}:cmd_app", "--json"],
+        ["--app", f"{mod.__name__}:root_app", "routes", "--security", "--app", f"{mod.__name__}:cmd_app", "--json"],
     )
     assert sec_res.exit_code == 0, sec_res.output

@@ -12,6 +12,7 @@ pub mod seps;
 pub mod types;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use pyo3::prelude::*;
@@ -307,10 +308,27 @@ enum PinnedActionLookup {
     Stale,
 }
 
+struct UnpinnedBreakGuard<'a> {
+    backend: &'a OracleBrokerBackend,
+    pool_id: u64,
+    token: u64,
+}
+
+impl Drop for UnpinnedBreakGuard<'_> {
+    fn drop(&mut self) {
+        self.backend
+            .unregister_unpinned_break(self.pool_id, self.token);
+    }
+}
+
+type UnpinnedOracleBreaks = HashMap<u64, HashMap<u64, (u32, u64, Arc<OracleBreakHandle>)>>;
+
 /// Shared-memory broker backend managing broker-hosted Oracle pools (`DIALECT_TAG_ORACLE = 4`).
 pub struct OracleBrokerBackend {
     pools: BrokerPoolRegistry<OraclePoolCore>,
     pinned: StdMutex<HashMap<(u64, u32), PinnedSlotState>>,
+    next_cancel_id: AtomicU64,
+    unpinned_breaks: StdMutex<UnpinnedOracleBreaks>,
 }
 
 impl Default for OracleBrokerBackend {
@@ -326,6 +344,44 @@ impl OracleBrokerBackend {
         Self {
             pools: BrokerPoolRegistry::new(),
             pinned: StdMutex::new(HashMap::new()),
+            next_cancel_id: AtomicU64::new(1),
+            unpinned_breaks: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn register_unpinned_break(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+        handle: Arc<OracleBreakHandle>,
+    ) -> UnpinnedBreakGuard<'_> {
+        let token = self.next_cancel_id.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self
+            .unpinned_breaks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .entry(pool_id)
+            .or_default()
+            .insert(token, (lease_slot, lease_generation, handle));
+        UnpinnedBreakGuard {
+            backend: self,
+            pool_id,
+            token,
+        }
+    }
+
+    fn unregister_unpinned_break(&self, pool_id: u64, token: u64) {
+        let mut guard = self
+            .unpinned_breaks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pool_map) = guard.get_mut(&pool_id) {
+            pool_map.remove(&token);
+            if pool_map.is_empty() {
+                guard.remove(&pool_id);
+            }
         }
     }
 
@@ -713,7 +769,14 @@ impl OracleBrokerBackend {
         }
 
         let worker = pool.acquire_sync(OracleCheckoutRequest::default())?;
+        let _unpinned_guard = self.register_unpinned_break(
+            pool_id,
+            lease_slot,
+            lease_generation,
+            Arc::clone(worker.break_handle()),
+        );
         let res = worker.dispatch_sync(cmd);
+        drop(_unpinned_guard);
         let _ = pool.release_sync(&worker, None, res.is_err());
         res
     }
@@ -724,27 +787,49 @@ impl OracleBrokerBackend {
         lease_slot: u32,
         lease_generation: u64,
     ) -> Result<(), ()> {
+        let mut handles: Vec<Arc<OracleBreakHandle>> = Vec::new();
         if lease_generation == 0 {
-            return Ok(());
-        }
-        let break_handle = {
             let guard = self
-                .pinned
+                .unpinned_breaks
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(state) = guard.get(&(pool_id, lease_slot)) else {
-                return Ok(());
-            };
-            if lease_generation < state.high_water_gen {
-                return Err(());
+            if let Some(pool_map) = guard.get(&pool_id) {
+                for (_, active_gen, bh) in pool_map.values() {
+                    if *active_gen == 0 {
+                        handles.push(Arc::clone(bh));
+                    }
+                }
             }
-            state
-                .active_break
-                .as_ref()
-                .filter(|(pinned_gen, _)| *pinned_gen == lease_generation)
-                .map(|(_, bh)| Arc::clone(bh))
-        };
-        if let Some(bh) = break_handle {
+        } else {
+            {
+                let guard = self
+                    .pinned
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(state) = guard.get(&(pool_id, lease_slot)) {
+                    if lease_generation < state.high_water_gen {
+                        return Err(());
+                    }
+                    if let Some((pinned_gen, bh)) = state.active_break.as_ref()
+                        && *pinned_gen == lease_generation
+                    {
+                        handles.push(Arc::clone(bh));
+                    }
+                }
+            }
+            let guard = self
+                .unpinned_breaks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pool_map) = guard.get(&pool_id) {
+                for (slot, active_gen, bh) in pool_map.values() {
+                    if *slot == lease_slot && *active_gen > 0 && *active_gen <= lease_generation {
+                        handles.push(Arc::clone(bh));
+                    }
+                }
+            }
+        }
+        for bh in handles {
             bh.break_execution();
         }
         Ok(())
@@ -1002,6 +1087,16 @@ impl BrokerPoolBackend for OracleBrokerBackend {
 
     fn close_pool(&self, pool_id: u64) {
         let removed = self.pools.remove(pool_id);
+        let unpinned: Vec<Arc<OracleBreakHandle>> = self
+            .unpinned_breaks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&pool_id)
+            .map(|m| m.into_values().map(|(_, _, bh)| bh).collect())
+            .unwrap_or_default();
+        for bh in unpinned {
+            bh.break_execution();
+        }
         let drained = self.drain_pool_pinned(pool_id);
         for pinned in drained {
             Self::release_pinned_entry(Some(pinned), true);
@@ -1209,5 +1304,67 @@ mod tests {
         assert!(!w2.is_in_transaction());
         assert!(w2.is_closed());
         assert!(backend.pinned.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unpinned_cancel_breaks_only_unpinned_workers_without_touching_pinned_slots() {
+        let backend = OracleBrokerBackend::new();
+        let pool_id = backend
+            .open_pool("oracle://scott:tiger@127.0.0.1:1521/FREEPDB1", 3)
+            .expect("open pool");
+        let pool = backend.pools.get(pool_id).expect("pool registered");
+
+        let pinned_worker = spawn_test_worker(&pool);
+        pinned_worker.dispatch_sync(WorkerCommand::Begin).unwrap();
+        let (seq, _) = backend.begin_pinned_slot(pool_id, 0, 1).unwrap();
+        let entry: PinnedOracleConn = Arc::new(StdMutex::new(Some((
+            1,
+            Arc::clone(&pool),
+            Arc::clone(&pinned_worker),
+        ))));
+        backend
+            .install_pinned_entry(
+                pool_id,
+                0,
+                1,
+                seq,
+                entry,
+                Arc::clone(pinned_worker.break_handle()),
+            )
+            .unwrap();
+
+        let unpinned_a = spawn_test_worker(&pool);
+        let unpinned_b = spawn_test_worker(&pool);
+        let _guard_a =
+            backend.register_unpinned_break(pool_id, 0, 0, Arc::clone(unpinned_a.break_handle()));
+        let _guard_b =
+            backend.register_unpinned_break(pool_id, 1, 0, Arc::clone(unpinned_b.break_handle()));
+
+        pinned_worker.break_handle().begin_operation();
+        unpinned_a.break_handle().begin_operation();
+        unpinned_b.break_handle().begin_operation();
+
+        assert!(backend.cancel_pinned_slot(pool_id, 0, 0).is_ok());
+        assert!(
+            unpinned_a.break_handle().is_cancelled(),
+            "unpinned worker A must be broken on gen=0 Cancel"
+        );
+        assert!(
+            unpinned_b.break_handle().is_cancelled(),
+            "unpinned worker B must be broken on gen=0 Cancel"
+        );
+        assert!(
+            !pinned_worker.break_handle().is_cancelled(),
+            "gen=0 Cancel must not disturb unrelated pinned slot"
+        );
+
+        pinned_worker.break_handle().end_operation();
+        unpinned_a.break_handle().end_operation();
+        unpinned_b.break_handle().end_operation();
+        drop(_guard_a);
+        drop(_guard_b);
+        let _ = unpinned_a.close_sync();
+        let _ = unpinned_b.close_sync();
+        backend.close_pool(pool_id);
     }
 }

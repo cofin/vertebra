@@ -10,7 +10,7 @@ Practical guides for building, scaling, testing, and deploying applications with
 | **[DI, Security & OpenAPI](framework-features.md)** | Scoped dependency injection, security guards, CSRF and rate limiting, OpenAPI 3.1 with Scalar UI, and AsyncAPI 3.0. |
 | **[Passkeys and OAuth for native webviews](native-webview-identity/index.md)** | WebAuthn, OAuth/OIDC, app-owned sessions, and Apple and Android associations. |
 | **[Queues, LiveState, Email & Telemetry](queues-and-realtime.md)** | Background job queues, cron schedules, real-time state sync and pub/sub channels, key-value stores, email delivery, and OpenTelemetry metrics. |
-| **[Migrating from Litestar](litestar-migration.md)** | Automated `vtb convert litestar` codemod, API and plugin equivalence tables, testing fixtures, and behavioral differences. |
+| **[Migrating from Litestar](litestar-migration.md)** | Automated `vtb convert` codemod, API and plugin equivalence tables, testing fixtures, and behavioral differences. |
 
 ## Server & Runtime
 

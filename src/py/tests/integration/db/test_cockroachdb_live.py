@@ -1,4 +1,4 @@
-"""CockroachDB container integration suite and offline option-contract tests (`Refs #415`)."""
+"""CockroachDB container integration suite and offline option-contract tests."""
 
 import os
 import uuid

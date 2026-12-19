@@ -6,7 +6,7 @@ import dataclasses
 import inspect
 import logging
 from collections.abc import AsyncIterable, Callable, Coroutine, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, TypeGuard
+from typing import TYPE_CHECKING, Any, Final, TypeGuard
 
 import msgspec
 
@@ -60,10 +60,11 @@ __all__ = (
     "_stream_sync_iterable",
     "submit_stream_frame",
 )
+_STREAM_SENTINEL_HEADER: Final[bytes] = b"x-vertebra-stream-sentinel"
 log = logging.getLogger(__name__)
 
 
-def _is_async_storage_response(raw: Any) -> bool:
+def _is_async_storage_response(raw: Any) -> TypeGuard[StreamingStorageResponse]:
     """Return True when raw is a StreamingStorageResponse backed by an unloaded AsyncObjectStore."""
     return (
         isinstance(raw, StreamingStorageResponse)
@@ -502,6 +503,23 @@ async def _submit_response_with_async_direct_hooks(
     submit(updated)
 
 
+async def _submit_topic_with_async_direct_hooks(
+    subscription: TopicSubscription,
+    response: Response,
+    request_id: int,
+    before_send_ctx: ExceptionDispatchContext,
+    request: "Request | _AsyncErrorStub",
+    on_status: Callable[[int], None] | None = None,
+) -> None:
+    """Run async direct header hooks on a topic-subscription carrier ``Response`` and submit."""
+    updated = await apply_direct_before_send_async(response, request, before_send_ctx.before_send)
+    final_status = int(getattr(updated, "status", response.status))
+    final_headers = _normalize_header_pairs(getattr(updated, "headers", None))
+    if on_status is not None:
+        on_status(final_status)
+    submit_topic_subscription(request_id, subscription, final_status, final_headers)
+
+
 async def _submit_async_storage_response(
     resp: StreamingStorageResponse,
     request_id: int,
@@ -529,18 +547,19 @@ def _merge_special_response_headers(
     extra_headers: list[tuple[bytes, bytes]],
 ) -> Any:
     """Attach status and header overrides onto a streaming or topic special return."""
+    filtered_extra = [(k, v) for k, v in extra_headers if k.lower() != _STREAM_SENTINEL_HEADER]
     if type(raw) is GrpcResponseStream:
         return raw
     if type(raw) is TopicSubscription:
-        return (status_code, extra_headers, raw) if extra_headers else raw
+        return (status_code, filtered_extra, raw) if filtered_extra else raw
     if type(raw) is tuple and len(raw) == 3 and type(raw[2]) is TopicSubscription:
         _, orig_hdrs, subscription = raw
-        merged = extra_headers or _normalize_header_pairs(orig_hdrs)
+        merged = filtered_extra or _normalize_header_pairs(orig_hdrs)
         return (status_code, merged, subscription)
     stream_match = _extract_streaming_response(raw, default_status=status_code)
     if stream_match is not None:
         _, orig_stream_hdrs, stream_body = stream_match
-        merged_stream = extra_headers or orig_stream_hdrs
+        merged_stream = filtered_extra or orig_stream_hdrs
         return (status_code, merged_stream, stream_body)
     return raw
 
@@ -584,15 +603,51 @@ def _dispatch_stream(
         if not raw.finished:
             raw.finish(13, "handler returned an unfinished stream")
         return True
+    has_async_direct = (
+        apply_headers
+        and before_send_ctx is not None
+        and bool(before_send_ctx.before_send)
+        and request is not None
+        and has_async_direct_before_send(before_send_ctx.before_send)
+    )
     raw_type = type(raw)
+    topic_match: tuple[int, list[tuple[bytes, bytes]] | None, TopicSubscription] | None = None
     if raw_type is TopicSubscription:
-        submit_topic_subscription(request_id, raw, status_code)
-        return True
-    if raw_type is tuple and len(raw) == 3 and type(raw[2]) is TopicSubscription:
-        hub_status, hub_headers, subscription = raw
-        if _is_response_tuple(raw):
-            submit_topic_subscription(request_id, subscription, hub_status, _normalize_header_pairs(hub_headers))
+        topic_match = (status_code, None, raw)
+    elif raw_type is tuple and len(raw) == 3 and type(raw[2]) is TopicSubscription and _is_response_tuple(raw):
+        topic_match = (raw[0], _normalize_header_pairs(raw[1]), raw[2])
+    if topic_match is not None:
+        sub_status, sub_headers, subscription = topic_match
+        if apply_headers and before_send_ctx is not None and before_send_ctx.before_send and request is not None:
+            carrier = Response(
+                status=sub_status,
+                body=b"",
+                headers=_to_str_header_pairs(sub_headers) if sub_headers else None,
+                request_id=request_id,
+            )
+            if has_async_direct:
+                return _submit_topic_with_async_direct_hooks(
+                    subscription,
+                    carrier,
+                    request_id,
+                    before_send_ctx,
+                    request,
+                    on_status=on_status,
+                )
+            updated = apply_direct_before_send_sync(carrier, request, before_send_ctx.before_send)
+            final_status = int(getattr(updated, "status", sub_status))
+            final_headers = _normalize_header_pairs(getattr(updated, "headers", None))
+            if on_status is not None:
+                on_status(final_status)
+            submit_topic_subscription(request_id, subscription, final_status, final_headers)
             return True
+        if on_status is not None:
+            on_status(sub_status)
+        if sub_headers is None:
+            submit_topic_subscription(request_id, subscription, sub_status)
+        else:
+            submit_topic_subscription(request_id, subscription, sub_status, sub_headers)
+        return True
     if _is_async_storage_response(raw):
         return _submit_async_storage_response(
             raw,
@@ -603,14 +658,6 @@ def _dispatch_stream(
             on_status=on_status,
             apply_headers=apply_headers,
         )
-
-    has_async_direct = (
-        apply_headers
-        and before_send_ctx is not None
-        and bool(before_send_ctx.before_send)
-        and request is not None
-        and has_async_direct_before_send(before_send_ctx.before_send)
-    )
 
     special = serialize_fastpath_special_result(raw, default_status=status_code)
     if special is not None:

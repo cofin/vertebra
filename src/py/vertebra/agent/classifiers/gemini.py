@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-import math
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import TracebackType
@@ -11,6 +10,11 @@ from typing import Any, Self
 import msgspec
 
 from vertebra._vertebra import AsyncGcpTokenCache, GcpTokenSnapshot
+from vertebra.agent.classifiers._parsing import (
+    parse_finite_float,
+    parse_optional_unit_float,
+    parse_unit_float,
+)
 from vertebra.agent.classifiers._transport import ClassifierHttpTransport
 from vertebra.agent.classifiers.types import (
     Answer,
@@ -27,7 +31,7 @@ from vertebra.agent.classifiers.types import (
     ScoreAnswer,
     validate_questions,
 )
-from vertebra.agent.core.validation import is_googleapis_https_url
+from vertebra.agent.core.validation import is_googleapis_https_url, validate_resource_segment
 from vertebra.agent.runtime import RetryPolicy
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
@@ -116,7 +120,9 @@ class GeminiDecisionsClassifier:
             if not resolved_project:
                 msg = "Vertex AI Decisions API requires a Google Cloud project"
                 raise ValueError(msg)
+            resolved_project = validate_resource_segment(resolved_project, "GeminiDecisionsClassifier.project")
             resolved_location = (location or os.getenv("GOOGLE_CLOUD_LOCATION") or "global").strip()
+            resolved_location = validate_resource_segment(resolved_location, "GeminiDecisionsClassifier.location")
             if resolved_location not in VERTEX_DECISIONS_LOCATIONS:
                 msg = (
                     f"Unsupported Vertex AI Decisions location {resolved_location!r}; "
@@ -508,7 +514,7 @@ def _decode_question_answer(key: str, question: Question, raw_item: object) -> A
             code=str(code_raw) if code_raw is not None else None,
         )
 
-    confidence, confidence_ok = _parse_optional_unit_float(raw_item.get("confidence"))
+    confidence, confidence_ok = parse_optional_unit_float(raw_item.get("confidence"))
     if not confidence_ok:
         return RefusalAnswer(reason=f"Invalid confidence value for question '{key}'", code="invalid_confidence")
 
@@ -523,7 +529,7 @@ def _decode_question_answer(key: str, question: Question, raw_item: object) -> A
             if isinstance(noul_val, Mapping):
                 prob_raw = noul_val.get("probability")
                 if confidence is None:
-                    confidence, confidence_ok = _parse_optional_unit_float(noul_val.get("confidence"))
+                    confidence, confidence_ok = parse_optional_unit_float(noul_val.get("confidence"))
                     if not confidence_ok:
                         return RefusalAnswer(
                             reason=f"Invalid confidence value for question '{key}'",
@@ -533,7 +539,7 @@ def _decode_question_answer(key: str, question: Question, raw_item: object) -> A
                 prob_raw = noul_val
             else:
                 prob_raw = raw_item.get("score")
-        prob, prob_ok = _parse_unit_float(prob_raw)
+        prob, prob_ok = parse_unit_float(prob_raw)
         if not prob_ok or prob is None:
             return RefusalAnswer(
                 reason=f"Invalid probability for binary question '{key}'",
@@ -566,7 +572,7 @@ def _decode_question_answer(key: str, question: Question, raw_item: object) -> A
     raw_score = raw_item.get("score")
     if raw_score is None:
         raw_score = raw_item.get("value")
-    score_val, score_ok = _parse_finite_float(raw_score)
+    score_val, score_ok = parse_finite_float(raw_score)
     if not score_ok or score_val is None:
         return RefusalAnswer(reason=f"Invalid score for question '{key}'", code="invalid_score")
     raw_probs = raw_item.get("probabilities")
@@ -583,28 +589,6 @@ def _decode_question_answer(key: str, question: Question, raw_item: object) -> A
     )
 
 
-def _parse_finite_float(value: object) -> tuple[float | None, bool]:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None, False
-    parsed = float(value)
-    if not math.isfinite(parsed):
-        return None, False
-    return parsed, True
-
-
-def _parse_unit_float(value: object) -> tuple[float | None, bool]:
-    parsed, ok = _parse_finite_float(value)
-    if not ok or parsed is None or not (0.0 <= parsed <= 1.0):
-        return None, False
-    return parsed, True
-
-
-def _parse_optional_unit_float(value: object) -> tuple[float | None, bool]:
-    if value is None:
-        return None, True
-    return _parse_unit_float(value)
-
-
 def _parse_choice_probabilities(value: object) -> tuple[dict[str, float], bool]:
     if value is None:
         return {}, True
@@ -613,7 +597,7 @@ def _parse_choice_probabilities(value: object) -> tuple[dict[str, float], bool]:
         for label, raw_prob in value.items():
             if not isinstance(label, str):
                 return {}, False
-            prob, ok = _parse_unit_float(raw_prob)
+            prob, ok = parse_unit_float(raw_prob)
             if not ok or prob is None:
                 return {}, False
             parsed[label] = prob
@@ -627,7 +611,7 @@ def _parse_choice_probabilities(value: object) -> tuple[dict[str, float], bool]:
             if not isinstance(label, str):
                 return {}, False
             raw_prob = item.get("probability") if item.get("probability") is not None else item.get("score")
-            prob, ok = _parse_unit_float(raw_prob)
+            prob, ok = parse_unit_float(raw_prob)
             if not ok or prob is None:
                 return {}, False
             parsed_seq[label] = prob
@@ -647,7 +631,7 @@ def _parse_score_probabilities(value: object, levels: tuple[str, ...]) -> tuple[
             return {}, False
         parsed: dict[str, float] = {}
         for level, raw_prob in zip(levels, value, strict=True):
-            prob, ok = _parse_unit_float(raw_prob)
+            prob, ok = parse_unit_float(raw_prob)
             if not ok or prob is None:
                 return {}, False
             parsed[level] = prob

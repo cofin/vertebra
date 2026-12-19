@@ -27,10 +27,10 @@ if TYPE_CHECKING:
     from pytest_databases.docker.mariadb import MariaDBService
     from pytest_databases.docker.mongodb import MongoDBService
     from pytest_databases.docker.mssql import MSSQLService
-    from pytest_databases.docker.mysql import MySQLReplicationService, MySQLService
+    from pytest_databases.docker.mysql import MySQLService
     from pytest_databases.docker.oracle import OracleService
     from pytest_databases.docker.pgbouncer import PgBouncerService
-    from pytest_databases.docker.postgres import PostgresReplicationService, PostgresService
+    from pytest_databases.docker.postgres import PostgresService
     from pytest_databases.docker.redis import RedisService
     from pytest_databases.docker.sybase import SybaseService
     from pytest_databases.docker.valkey import ValkeyService
@@ -194,12 +194,6 @@ def xdist_postgres_isolation_level() -> "PostgresXdistIsolationLevel":
 
 
 @pytest.fixture
-def vtb_postgres_any_config(postgres_any_service: "PostgresServiceProtocol") -> PostgreSQLConfig:
-    """Return a PostgreSQLConfig wired to the Docker or embedded PostgreSQL service."""
-    return _postgres_config_from_service(postgres_any_service)
-
-
-@pytest.fixture
 def vtb_postgres_config(postgres_service: "PostgresService") -> PostgreSQLConfig:
     """Return a PostgreSQLConfig wired to the pytest-databases PostgresService container."""
     return _postgres_config_from_service(postgres_service)
@@ -258,17 +252,6 @@ def vtb_postgres_logical_config(postgres_logical_service: "PostgresService") -> 
     return PostgreSQLConfig(dsn=dsn)
 
 
-@pytest.fixture
-def vtb_postgres_replication_configs(
-    postgres_replication_service: "PostgresReplicationService",
-) -> tuple[PostgreSQLConfig, PostgreSQLConfig]:
-    """Return ``(primary, replica)`` PostgreSQL configs wired to ``postgres_replication_service``."""
-    return (
-        _postgres_config_from_service(postgres_replication_service.primary),
-        _postgres_config_from_service(postgres_replication_service.replica),
-    )
-
-
 def _pgbouncer_config_pair_from_service(
     service: "PgBouncerService",
     pool_mode: PoolerMode,
@@ -323,17 +306,6 @@ def vtb_mysql_config(request: pytest.FixtureRequest) -> MySQLConfig:
     fixture_name = ServiceVersionMatrix.fixture_name("mysql", os.environ)
     mysql_service: MySQLService = request.getfixturevalue(fixture_name)
     return _mysql_config_from_service(mysql_service)
-
-
-@pytest.fixture
-def vtb_mysql_replication_configs(
-    mysql_replication_service: "MySQLReplicationService",
-) -> tuple[MySQLConfig, MySQLConfig]:
-    """Return ``(primary, replica)`` MySQL configs wired to ``mysql_replication_service``."""
-    return (
-        _mysql_config_from_service(mysql_replication_service.primary),
-        _mysql_config_from_service(mysql_replication_service.replica),
-    )
 
 
 @pytest.fixture

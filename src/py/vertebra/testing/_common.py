@@ -1188,12 +1188,12 @@ class _BaseTestClient:
             if pending.direct_status is not None:
                 await _notify_direct_submit_async(effective_ctx, request, pending.direct_status)
             return self._finalize_capture(pending.capture, method=method)
-        outcome, capture = pending
+        outcome, capture, status_box = pending
         try:
             await outcome
         finally:
             if effective_ctx.before_send:
-                await _notify_direct_submit_async(effective_ctx, request, _direct_submit_status(raw, status_code))
+                await _notify_direct_submit_async(effective_ctx, request, status_box[0])
         return self._finalize_capture(capture, method=method)
 
     async def _resolve_background_content_async(
@@ -1576,7 +1576,7 @@ class _BaseTestClient:
             if pending.direct_status is not None:
                 _notify_direct_submit(effective_ctx, request, pending.direct_status, coro_runner=run_coro)
             return self._finalize_capture(pending.capture, method=method)
-        outcome, capture = pending
+        outcome, capture, status_box = pending
         try:
             run_coro(outcome)
         finally:
@@ -1584,7 +1584,7 @@ class _BaseTestClient:
                 _notify_direct_submit(
                     effective_ctx,
                     request,
-                    _direct_submit_status(raw, status_code),
+                    status_box[0],
                     coro_runner=run_coro,
                 )
         return self._finalize_capture(capture, method=method)
@@ -1643,7 +1643,7 @@ class _BaseTestClient:
         status_code: int,
         effective_ctx: ExceptionDispatchContext,
         method: str,
-    ) -> "TestResponse | _CapturedDirectResult | tuple[Coroutine[Any, Any, None], _ResponseCapture]":
+    ) -> "TestResponse | _CapturedDirectResult | tuple[Coroutine[Any, Any, None], _ResponseCapture, list[int]]":
         """Materialize synchronous returns immediately or return capture/coroutine tuples for direct submits."""
         req_id = request.request_id
         if inspect.isgenerator(raw):
@@ -1688,7 +1688,7 @@ class _BaseTestClient:
                     direct_status=status_box[0] if effective_ctx.before_send else None,
                 )
             if inspect.iscoroutine(outcome):
-                return outcome, capture
+                return outcome, capture, status_box
 
         response = self._coerce_buffered_response(
             raw,

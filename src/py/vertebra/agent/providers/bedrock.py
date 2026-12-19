@@ -73,86 +73,6 @@ _BEDROCK_DOCUMENT_EXTENSIONS: dict[str, str] = {
 _BEDROCK_DOCUMENT_FORMATS: frozenset[str] = frozenset(_BEDROCK_DOCUMENT_MIME_TYPES.values())
 
 
-def _uri_or_name_extension(value: str | None) -> str:
-    if not value:
-        return ""
-    path = urlsplit(value).path if "://" in value else value
-    _, dot, ext = path.rpartition(".")
-    return f".{ext.lower()}" if dot and ext else ""
-
-
-def _resolve_bedrock_document_format(mime_type: str, name_or_uri: str | None) -> str:
-    if mime_type in _BEDROCK_DOCUMENT_MIME_TYPES:
-        return _BEDROCK_DOCUMENT_MIME_TYPES[mime_type]
-    ext = _uri_or_name_extension(name_or_uri)
-    if ext in _BEDROCK_DOCUMENT_EXTENSIONS:
-        return _BEDROCK_DOCUMENT_EXTENSIONS[ext]
-    if not mime_type:
-        return "txt"
-    if mime_type.startswith("text/"):
-        return "txt"
-    subtype = mime_type.partition("/")[2]
-    if subtype in _BEDROCK_DOCUMENT_FORMATS:
-        return subtype
-    raise ValueError(f"Unsupported Bedrock document MIME type: {mime_type!r}")
-
-
-def _bedrock_document_name(filename: str | None) -> str:
-    if filename and filename.strip():
-        return filename.strip()
-    return "document"
-
-
-def _encode_bedrock_part(part: ContentPart) -> list[dict[str, Any]]:
-    if isinstance(part, TextPart):
-        blocks: list[dict[str, Any]] = []
-        if part.text:
-            blocks.append({"text": part.text})
-        if part.cache_control == "ephemeral":
-            blocks.append({"cachePoint": {"type": "default"}})
-        return blocks
-    if isinstance(part, BinaryPart):
-        mime = part.mime_type.partition(";")[0].strip().lower()
-        encoded = base64.b64encode(part.data).decode("ascii")
-        if mime.startswith("image/"):
-            fmt = _BEDROCK_IMAGE_FORMATS.get(mime.removeprefix("image/"))
-            if fmt is None:
-                raise ValueError(f"Unsupported Bedrock image MIME type: {part.mime_type!r}")
-            return [{"image": {"format": fmt, "source": {"bytes": encoded}}}]
-        doc_fmt = _resolve_bedrock_document_format(mime, part.filename)
-        return [
-            {
-                "document": {
-                    "format": doc_fmt,
-                    "name": _bedrock_document_name(part.filename),
-                    "source": {"bytes": encoded},
-                }
-            }
-        ]
-    if not part.uri.startswith("s3://"):
-        raise ValueError("Bedrock FileUriPart requires an s3:// URI")
-    mime = part.mime_type.partition(";")[0].strip().lower() if part.mime_type else ""
-    if mime.startswith("image/"):
-        fmt = _BEDROCK_IMAGE_FORMATS.get(mime.removeprefix("image/"))
-        if fmt is None:
-            raise ValueError(f"Unsupported Bedrock image MIME type: {part.mime_type!r}")
-        return [{"image": {"format": fmt, "source": {"s3Location": {"uri": part.uri}}}}]
-    if not mime:
-        ext = _uri_or_name_extension(part.filename or part.uri)
-        if ext in _BEDROCK_IMAGE_EXTENSIONS:
-            return [{"image": {"format": _BEDROCK_IMAGE_EXTENSIONS[ext], "source": {"s3Location": {"uri": part.uri}}}}]
-    doc_fmt = _resolve_bedrock_document_format(mime, part.filename or part.uri)
-    return [
-        {
-            "document": {
-                "format": doc_fmt,
-                "name": _bedrock_document_name(part.filename),
-                "source": {"s3Location": {"uri": part.uri}},
-            }
-        }
-    ]
-
-
 class AWSCredentials(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Static AWS credentials used to sign one Bedrock request."""
 
@@ -299,6 +219,10 @@ class BedrockProvider(BatchStreamMixin):
             async for batch in batches:
                 yield batch
 
+    async def aclose(self) -> None:
+        """Release the internally owned HTTP client."""
+        await self._transport.aclose()
+
     def _generation_options(
         self,
         context: AgentContext | None,
@@ -322,10 +246,6 @@ class BedrockProvider(BatchStreamMixin):
                     if isinstance(part, TextPart):
                         blocks.extend(_encode_bedrock_part(part))
         return blocks
-
-    async def aclose(self) -> None:
-        """Release the internally owned HTTP client."""
-        await self._transport.aclose()
 
     async def _auth(self) -> tuple[dict[str, str], AWSSigV4 | None]:
         """Resolve per-request auth: bearer key, provider callable, static keys, environment, botocore chain."""
@@ -451,3 +371,83 @@ async def _default_chain_credentials(session: Any) -> AWSCredentials | None:
         )
 
     return await asyncio.to_thread(resolve)
+
+
+def _uri_or_name_extension(value: str | None) -> str:
+    if not value:
+        return ""
+    path = urlsplit(value).path if "://" in value else value
+    _, dot, ext = path.rpartition(".")
+    return f".{ext.lower()}" if dot and ext else ""
+
+
+def _resolve_bedrock_document_format(mime_type: str, name_or_uri: str | None) -> str:
+    if mime_type in _BEDROCK_DOCUMENT_MIME_TYPES:
+        return _BEDROCK_DOCUMENT_MIME_TYPES[mime_type]
+    ext = _uri_or_name_extension(name_or_uri)
+    if ext in _BEDROCK_DOCUMENT_EXTENSIONS:
+        return _BEDROCK_DOCUMENT_EXTENSIONS[ext]
+    if not mime_type:
+        return "txt"
+    if mime_type.startswith("text/"):
+        return "txt"
+    subtype = mime_type.partition("/")[2]
+    if subtype in _BEDROCK_DOCUMENT_FORMATS:
+        return subtype
+    raise ValueError(f"Unsupported Bedrock document MIME type: {mime_type!r}")
+
+
+def _bedrock_document_name(filename: str | None) -> str:
+    if filename and filename.strip():
+        return filename.strip()
+    return "document"
+
+
+def _encode_bedrock_part(part: ContentPart) -> list[dict[str, Any]]:
+    if isinstance(part, TextPart):
+        blocks: list[dict[str, Any]] = []
+        if part.text:
+            blocks.append({"text": part.text})
+        if part.cache_control == "ephemeral":
+            blocks.append({"cachePoint": {"type": "default"}})
+        return blocks
+    if isinstance(part, BinaryPart):
+        mime = part.mime_type.partition(";")[0].strip().lower()
+        encoded = base64.b64encode(part.data).decode("ascii")
+        if mime.startswith("image/"):
+            fmt = _BEDROCK_IMAGE_FORMATS.get(mime.removeprefix("image/"))
+            if fmt is None:
+                raise ValueError(f"Unsupported Bedrock image MIME type: {part.mime_type!r}")
+            return [{"image": {"format": fmt, "source": {"bytes": encoded}}}]
+        doc_fmt = _resolve_bedrock_document_format(mime, part.filename)
+        return [
+            {
+                "document": {
+                    "format": doc_fmt,
+                    "name": _bedrock_document_name(part.filename),
+                    "source": {"bytes": encoded},
+                }
+            }
+        ]
+    if not part.uri.startswith("s3://"):
+        raise ValueError("Bedrock FileUriPart requires an s3:// URI")
+    mime = part.mime_type.partition(";")[0].strip().lower() if part.mime_type else ""
+    if mime.startswith("image/"):
+        fmt = _BEDROCK_IMAGE_FORMATS.get(mime.removeprefix("image/"))
+        if fmt is None:
+            raise ValueError(f"Unsupported Bedrock image MIME type: {part.mime_type!r}")
+        return [{"image": {"format": fmt, "source": {"s3Location": {"uri": part.uri}}}}]
+    if not mime:
+        ext = _uri_or_name_extension(part.filename or part.uri)
+        if ext in _BEDROCK_IMAGE_EXTENSIONS:
+            return [{"image": {"format": _BEDROCK_IMAGE_EXTENSIONS[ext], "source": {"s3Location": {"uri": part.uri}}}}]
+    doc_fmt = _resolve_bedrock_document_format(mime, part.filename or part.uri)
+    return [
+        {
+            "document": {
+                "format": doc_fmt,
+                "name": _bedrock_document_name(part.filename),
+                "source": {"s3Location": {"uri": part.uri}},
+            }
+        }
+    ]

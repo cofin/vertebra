@@ -412,7 +412,8 @@ def test_csrf_config_repr_and_cookie_header_include_ttl_and_bind_session() -> No
         pytest.param(1060.0, True, id="at-exact-ttl-boundary"),
         pytest.param(1060.1, False, id="expired-just-past-ttl"),
         pytest.param(1120.0, False, id="expired-well-past-ttl"),
-        pytest.param(999.0, False, id="future-issued-at"),
+        pytest.param(999.0, True, id="within-future-clock-skew"),
+        pytest.param(994.9, False, id="beyond-future-clock-skew"),
     ],
 )
 def test_csrf_middleware_ttl_enforcement(verify_at: float, expected: bool) -> None:
@@ -430,7 +431,8 @@ def test_csrf_middleware_ttl_enforcement(verify_at: float, expected: bool) -> No
         pytest.param(1000.9, True, id="brand-new-at-fractional-clock"),
         pytest.param(1001.3, True, id="within-subsecond-ttl"),
         pytest.param(1001.5, False, id="expired-after-0.6s"),
-        pytest.param(1000.8, False, id="before-issued-at"),
+        pytest.param(1000.8, True, id="within-future-clock-skew"),
+        pytest.param(995.0, False, id="beyond-future-clock-skew"),
     ],
 )
 def test_csrf_middleware_subsecond_ttl_and_max_age_at_fractional_clock(

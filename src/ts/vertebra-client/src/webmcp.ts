@@ -347,6 +347,7 @@ interface ExecuteToolContext {
   readonly confirmationMode: WebMCPConfirmationMode;
   readonly fetchFn: typeof fetch;
   readonly clientFor: (endpoint: string) => MCPClient;
+  readonly sendsHeaders: (endpoint: URL) => boolean;
   readonly confirmationEndpoint: ConfirmationEndpoint;
 }
 
@@ -454,10 +455,15 @@ async function submitConfirmationDecision(
     return;
   }
 
+  const resolvedConfirmationUrl = resolveHttpEndpoint(confirmationUrl, getGlobalLocationOrigin());
+  const includeCallerHeaders =
+    resolvedConfirmationUrl !== null
+      ? ctx.sendsHeaders(resolvedConfirmationUrl)
+      : isSingleSlashRelative(confirmationUrl);
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Accept: "application/json",
-    ...(ctx.resolvedOptions.headers ?? {}),
+    ...(includeCallerHeaders ? (ctx.resolvedOptions.headers ?? {}) : {}),
   };
   const body = JSON.stringify({ decision });
 
@@ -731,16 +737,14 @@ export async function registerWebMCPTools(
     : undefined;
 
   const defaultEndpoint = manifest.mcpEndpoint || "/mcp";
-  const { clientFor, clear: clearClients } = createMcpClientResolver(
-    resolvedOptions,
-    fetchFn,
-    createHeaderTrust(manifestBase, resolvedOptions.trustedOrigins),
-  );
+  const sendsHeaders = createHeaderTrust(manifestBase, resolvedOptions.trustedOrigins);
+  const { clientFor, clear: clearClients } = createMcpClientResolver(resolvedOptions, fetchFn, sendsHeaders);
   const shared: SharedToolContext = {
     resolvedOptions,
     confirmationMode,
     fetchFn,
     clientFor,
+    sendsHeaders,
     confirmationEndpoint: resolveConfirmationEndpoint(resolvedOptions.confirmationEndpoint, manifest, manifestBase),
   };
   const candidateTools = manifest.tools.map((descriptor) =>

@@ -2,7 +2,7 @@
 
 Oxc/Rolldown frontend bundler and QuickJS SSR extension for [Vertebra](https://cofin.github.io/vertebra/).
 
-This package contains the compiled `vertebra._bundler` module. It powers `vtb js build` and Vertebra's server-side rendering. Install it through the `vertebra-core` extra so both packages stay on the same version:
+This package contains the compiled `vertebra._bundler` module. It powers `vtb build` and Vertebra's server-side rendering. Install it through the `vertebra-core` extra so both packages stay on the same version:
 
 ```bash
 pip install "vertebra-core[bundler]"
@@ -34,7 +34,7 @@ result = bundler.build()
 Or from the command line:
 
 ```bash
-vtb js build
+vtb build
 ```
 
 ## Compatibility

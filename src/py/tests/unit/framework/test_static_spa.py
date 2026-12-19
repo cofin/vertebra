@@ -1680,3 +1680,41 @@ async def test_register_middleware_stream_response_closes_iterator_outside_worke
     assert len(submitted) == 1
     assert submitted[0].status == 403
     assert "abandoned-sync-closed" in closed_events
+
+
+def test_static_eager_open_turns_vanished_file_into_404_and_closes_abandoned_handle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify eager file opening converts post-stat open OSError into 404 and closes unstarted handles on close."""
+    static_dir = tmp_path / "public"
+    static_dir.mkdir()
+    target = static_dir / "vanished.txt"
+    target.write_bytes(b"hello static world")
+
+    real_path_open = Path.open
+    opened_handles: list[Any] = []
+
+    def _vanishing_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == target.resolve():
+            raise FileNotFoundError(str(self))
+        fh = real_path_open(self, *args, **kwargs)
+        opened_handles.append(fh)
+        return fh
+
+    monkeypatch.setattr(Path, "open", _vanishing_open)
+    app = Vertebra(plugins=[StaticFilesPlugin(StaticFilesConfig(path="/static", directories=(static_dir,)))])
+
+    with SyncTestClient(app) as client:
+        assert client.get("/static/vanished.txt").status_code == 404
+        assert client.get("/static/vanished.txt", headers={"Range": "bytes=0-4"}).status_code == 404
+
+    unstarted_target = static_dir / "unstarted.txt"
+    unstarted_target.write_bytes(b"unstarted bytes")
+    opened_handles.clear()
+    unstarted_gen = _stream_file_range(unstarted_target, 0, 10)
+    assert isinstance(unstarted_gen, Generator)
+    assert len(opened_handles) == 1
+    assert not getattr(opened_handles[0], "closed", False)
+    unstarted_gen.close()
+    assert getattr(opened_handles[0], "closed", False)

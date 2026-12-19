@@ -78,7 +78,7 @@ from vertebra.server.responses import (
     submit_response_raw,
 )
 from vertebra.server.responses import _DIRECT_SUBMIT_TYPES as _DIRECT_SUBMIT_TYPES
-from vertebra.server.responses.streaming import _extract_streaming_response
+from vertebra.server.responses.streaming import _STREAM_SENTINEL_HEADER, _extract_streaming_response
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.type_guards import unwrap_type_alias
 
@@ -794,13 +794,14 @@ def _compile_worker_middleware_pipeline(
             and _is_stream_sentinel_continuation(response, special_slot[-1][0])
         )
         if is_stream_sentinel and special_slot is not None:
+            active_sentinel = special_slot[-1][0]
             if effective_ctx.before_send:
-                active_sentinel = special_slot[-1][0]
                 response = cast(
                     "Response",
                     await apply_direct_before_send_async(response, request, effective_ctx.before_send),
                 )
                 _record_stream_hook_context(active_sentinel, effective_ctx, request)
+            _stamp_stream_sentinel_marker(response, active_sentinel)
         elif effective_ctx.before_send:
             response = cast("Response", await apply_before_send_async(response, request, effective_ctx.before_send))
         return response
@@ -825,17 +826,28 @@ async def _close_abandoned_stream(special_raw: Any) -> None:
             close_fn()
 
 
+def _sentinel_marker_value(sentinel_resp: Response) -> bytes:
+    return f"{id(sentinel_resp):x}".encode("ascii")
+
+
+def _stamp_stream_sentinel_marker(response: Response, sentinel_resp: Response) -> None:
+    marker = _sentinel_marker_value(sentinel_resp)
+    for name, val in response.headers:
+        if name.lower() == _STREAM_SENTINEL_HEADER and val == marker:
+            return
+    response.append_header(_STREAM_SENTINEL_HEADER.decode("ascii"), marker.decode("ascii"))
+
+
 def _is_stream_sentinel_continuation(response: Any, sentinel_resp: Response) -> bool:
-    """Return True when middleware returned the stream sentinel or rebuilt its headers/status without replacing the body."""
+    """Return True when middleware returned the stream sentinel itself or rebuilt headers carrying its marker."""
     if response is sentinel_resp:
         return True
-    if not isinstance(response, Response):
+    if not isinstance(response, Response) or len(response.body) != 0:
         return False
-    if len(response.body) != 0:
+    if response.status != sentinel_resp.status and not (200 <= response.status < 300 and response.status != 204):
         return False
-    if response.status == sentinel_resp.status:
-        return True
-    return 200 <= response.status < 300 and response.status != 204
+    marker = _sentinel_marker_value(sentinel_resp)
+    return any(name.lower() == _STREAM_SENTINEL_HEADER and value == marker for name, value in response.headers)
 
 
 async def _run_worker_middleware_request(

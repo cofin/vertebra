@@ -463,3 +463,44 @@ async def test_mssql_change_stream_fails_closed_on_retention_gap(
         async_src = AsyncMSSQLChangeStreamSource(_RecordingAsyncMSSQLStandIn(responses), cfg)
         with pytest.raises(OperationalError, match=match):
             await async_src.poll_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mssql_stream_crash_before_ack_preserves_at_least_once_checkpoint(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Consumer exception during stream() must not commit the unconsumed batch checkpoint."""
+    cfg = MSSQLChangeConfig(table="orders", schema="dbo", start_version=10, poll_interval_seconds=0.0)
+    cp_store = MemoryMSSQLCheckpointStore()
+    batch = [{"SYS_CHANGE_VERSION": 12, "SYS_CHANGE_OPERATION": "I", "order_id": 101}]
+
+    def _responses() -> list[list[dict[str, Any]]]:
+        return [[{"current_version": 12}], [{"min_valid_version": 0}], list(batch)]
+
+    if mode == "sync":
+        src = SyncMSSQLChangeStreamSource(_RecordingSyncMSSQLStandIn(_responses()), cfg, checkpoint_store=cp_store)
+        with pytest.raises(RuntimeError, match="consumer boom"):
+            for _event in src.stream():
+                raise RuntimeError("consumer boom")
+        assert cp_store.load("dbo.orders") is None
+        resumed = SyncMSSQLChangeStreamSource(_RecordingSyncMSSQLStandIn(_responses()), cfg, checkpoint_store=cp_store)
+        replayed = resumed.poll_once()
+        assert len(replayed) == 1
+        saved = cp_store.load("dbo.orders")
+        assert saved is not None
+        assert saved.sync_version == 12
+    else:
+        asrc = AsyncMSSQLChangeStreamSource(_RecordingAsyncMSSQLStandIn(_responses()), cfg, checkpoint_store=cp_store)
+        with pytest.raises(RuntimeError, match="consumer boom"):
+            async for _event in asrc.stream():
+                raise RuntimeError("consumer boom")
+        assert cp_store.load("dbo.orders") is None
+        aresumed = AsyncMSSQLChangeStreamSource(
+            _RecordingAsyncMSSQLStandIn(_responses()), cfg, checkpoint_store=cp_store
+        )
+        replayed = await aresumed.poll_once()
+        assert len(replayed) == 1
+        saved = cp_store.load("dbo.orders")
+        assert saved is not None
+        assert saved.sync_version == 12

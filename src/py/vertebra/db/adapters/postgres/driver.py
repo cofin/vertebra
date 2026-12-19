@@ -96,51 +96,6 @@ _EXECUTE_DML = attrgetter("execute_dml")
 _U32_MAX = 0xFFFF_FFFF
 
 
-def _build_executemany_kwargs(*, parameter_oids: Any, timeout: Any) -> dict[str, Any]:
-    """Return optional keyword arguments for cursor ``executemany`` calls."""
-    exec_kwargs: dict[str, Any] = {}
-    if parameter_oids is not None:
-        exec_kwargs["parameter_oids"] = parameter_oids
-    if timeout is not None:
-        exec_kwargs["timeout"] = timeout
-    return exec_kwargs
-
-
-def _validate_empty_execute_many_options(sql: str, *, timeout: Any, parameter_oids: Any) -> None:
-    """Validate ``timeout`` and ``parameter_oids`` when ``execute_many`` receives an empty batch."""
-    if timeout is not None:
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-            msg = "expected float or int"
-            raise InterfaceError(msg)
-        timeout_f = float(timeout)
-        if not math.isfinite(timeout_f) or timeout_f <= 0.0:
-            msg = f"timeout must be a finite positive float (> 0.0), got {timeout_f}"
-            raise InterfaceError(msg)
-        if int(timeout_f * 1_000_000_000) == 0:
-            msg = f"timeout {timeout_f} rounded down to a zero Duration"
-            raise InterfaceError(msg)
-    if parameter_oids is not None:
-        if isinstance(parameter_oids, (str, bytes, bytearray, Mapping)):
-            msg = "parameter_oids must be a sequence of unsigned 32-bit integers"
-            raise InterfaceError(msg)
-        try:
-            oid_items = list(parameter_oids)
-        except TypeError as exc:
-            msg = "parameter_oids must be a sequence of unsigned 32-bit integers"
-            raise InterfaceError(msg) from exc
-        for oid in oid_items:
-            if isinstance(oid, bool) or not isinstance(oid, int):
-                msg = "parameter_oid must be an integer (not bool)"
-                raise DataError(msg)
-            if oid < 0 or oid > _U32_MAX:
-                msg = "parameter_oid is outside 0..=4294967295"
-                raise DataError(msg)
-        param_count = PostgreSQLCore.resolve_native_module().plan_param_count(sql)
-        if len(oid_items) != param_count:
-            msg = f"parameter_oids length {len(oid_items)} does not match SQL parameter count {param_count}"
-            raise DataError(msg)
-
-
 class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
     """Shared configuration, codecs, state bookkeeping, and direct async event helpers for PostgreSQL drivers."""
 
@@ -371,13 +326,6 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
             raise
         self._events.register(stream, client)
         return stream
-
-
-async def _maybe_await(value: Any) -> Any:
-    """Await ``value`` when awaitable, otherwise return it directly."""
-    if inspect.isawaitable(value):
-        return await value
-    return value
 
 
 class SyncPostgreSQLDriver(
@@ -2301,12 +2249,6 @@ class _AsyncPipelineLease:
             await _maybe_await(self._release(client, evict))
 
 
-def _release_cursor_lease(broker: "DriverBroker | None", lease: Any) -> None:
-    """Release a cursor checkout lease without raising during teardown or garbage collection."""
-    with contextlib.suppress(RuntimeError, OSError, InterfaceError):
-        _release_lease(broker, lease)
-
-
 class _LeasedSyncPostgresCursor:
     """Synchronous cursor wrapper releasing a broker checkout lease on close, exit, or GC."""
 
@@ -2396,13 +2338,6 @@ class _LeasedSyncPostgresCursor:
         """Return all remaining buffered row tuples from the underlying cursor."""
         return self._cursor.fetchall()
 
-    def _release_lease(self) -> None:
-        """Invoke the weakref finalizer at most once to return the broker lease."""
-        finalizer = self._finalizer
-        if finalizer is not None:
-            self._finalizer = None
-            finalizer()
-
     def close(self) -> None:
         """Close the underlying cursor and idempotently release the broker lease."""
         if not self._closed:
@@ -2431,6 +2366,13 @@ class _LeasedSyncPostgresCursor:
     def __getattr__(self, name: str) -> Any:
         """Delegate additional cursor attributes to the underlying cursor."""
         return getattr(self._cursor, name)
+
+    def _release_lease(self) -> None:
+        """Invoke the weakref finalizer at most once to return the broker lease."""
+        finalizer = self._finalizer
+        if finalizer is not None:
+            self._finalizer = None
+            finalizer()
 
 
 class _LeasedAsyncPostgresCursor:
@@ -2483,41 +2425,6 @@ class _LeasedAsyncPostgresCursor:
     def arraysize(self, value: int) -> None:
         """Set the default fetch batch size on the underlying native cursor."""
         self._cursor.arraysize = value
-
-    def _release_lease(self) -> None:
-        """Release any context-held broker lease at most once."""
-        self._lease = None
-        finalizer = self._lease_finalizer
-        if finalizer is not None:
-            self._lease_finalizer = None
-            finalizer()
-
-    async def _acquire_context_lease(self) -> None:
-        """Acquire and attach a context-scoped broker lease asynchronously."""
-        if self._lease is not None:
-            return
-        self._driver._ensure_open()
-        lease = await self._driver._acquire_broker_lease_async()
-        if self._closed:
-            if lease is not None:
-                self._driver._release_pid_lease(lease)
-            msg = "Cursor is closed"
-            raise InterfaceError(msg)
-        self._lease = lease
-        if lease is not None:
-            self._lease_finalizer = weakref.finalize(self, _release_cursor_lease, self._driver._broker, lease)
-
-    async def _run_leased(self, fn: "Callable[..., Awaitable[Any]]", *args: Any, **kwargs: Any) -> Any:
-        """Execute an async cursor operation under the context lease or a transient operation lease."""
-        if self._closed or self._lease is not None:
-            return await fn(*args, **kwargs)
-        self._driver._ensure_open()
-        lease = await self._driver._acquire_broker_lease_async()
-        try:
-            return await fn(*args, **kwargs)
-        finally:
-            if lease is not None:
-                self._driver._release_pid_lease(lease)
 
     async def execute(
         self,
@@ -2616,3 +2523,96 @@ class _LeasedAsyncPostgresCursor:
 
             return _leased_callproc
         return attr
+
+    def _release_lease(self) -> None:
+        """Release any context-held broker lease at most once."""
+        self._lease = None
+        finalizer = self._lease_finalizer
+        if finalizer is not None:
+            self._lease_finalizer = None
+            finalizer()
+
+    async def _acquire_context_lease(self) -> None:
+        """Acquire and attach a context-scoped broker lease asynchronously."""
+        if self._lease is not None:
+            return
+        self._driver._ensure_open()
+        lease = await self._driver._acquire_broker_lease_async()
+        if self._closed:
+            if lease is not None:
+                self._driver._release_pid_lease(lease)
+            msg = "Cursor is closed"
+            raise InterfaceError(msg)
+        self._lease = lease
+        if lease is not None:
+            self._lease_finalizer = weakref.finalize(self, _release_cursor_lease, self._driver._broker, lease)
+
+    async def _run_leased(self, fn: "Callable[..., Awaitable[Any]]", *args: Any, **kwargs: Any) -> Any:
+        """Execute an async cursor operation under the context lease or a transient operation lease."""
+        if self._closed or self._lease is not None:
+            return await fn(*args, **kwargs)
+        self._driver._ensure_open()
+        lease = await self._driver._acquire_broker_lease_async()
+        try:
+            return await fn(*args, **kwargs)
+        finally:
+            if lease is not None:
+                self._driver._release_pid_lease(lease)
+
+
+def _build_executemany_kwargs(*, parameter_oids: Any, timeout: Any) -> dict[str, Any]:
+    """Return optional keyword arguments for cursor ``executemany`` calls."""
+    exec_kwargs: dict[str, Any] = {}
+    if parameter_oids is not None:
+        exec_kwargs["parameter_oids"] = parameter_oids
+    if timeout is not None:
+        exec_kwargs["timeout"] = timeout
+    return exec_kwargs
+
+
+def _validate_empty_execute_many_options(sql: str, *, timeout: Any, parameter_oids: Any) -> None:
+    """Validate ``timeout`` and ``parameter_oids`` when ``execute_many`` receives an empty batch."""
+    if timeout is not None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            msg = "expected float or int"
+            raise InterfaceError(msg)
+        timeout_f = float(timeout)
+        if not math.isfinite(timeout_f) or timeout_f <= 0.0:
+            msg = f"timeout must be a finite positive float (> 0.0), got {timeout_f}"
+            raise InterfaceError(msg)
+        if int(timeout_f * 1_000_000_000) == 0:
+            msg = f"timeout {timeout_f} rounded down to a zero Duration"
+            raise InterfaceError(msg)
+    if parameter_oids is not None:
+        if isinstance(parameter_oids, (str, bytes, bytearray, Mapping)):
+            msg = "parameter_oids must be a sequence of unsigned 32-bit integers"
+            raise InterfaceError(msg)
+        try:
+            oid_items = list(parameter_oids)
+        except TypeError as exc:
+            msg = "parameter_oids must be a sequence of unsigned 32-bit integers"
+            raise InterfaceError(msg) from exc
+        for oid in oid_items:
+            if isinstance(oid, bool) or not isinstance(oid, int):
+                msg = "parameter_oid must be an integer (not bool)"
+                raise DataError(msg)
+            if oid < 0 or oid > _U32_MAX:
+                msg = "parameter_oid is outside 0..=4294967295"
+                raise DataError(msg)
+        param_count = PostgreSQLCore.resolve_native_module().plan_param_count(sql)
+        if len(oid_items) != param_count:
+            msg = f"parameter_oids length {len(oid_items)} does not match SQL parameter count {param_count}"
+            raise DataError(msg)
+
+
+async def _maybe_await(value: Any) -> Any:
+    """Await ``value`` when awaitable, otherwise return it directly."""
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+def _release_cursor_lease(broker: "DriverBroker | None", lease: Any) -> None:
+    """Release a cursor checkout lease without raising during teardown or garbage collection."""
+    with contextlib.suppress(RuntimeError, OSError, InterfaceError):
+        _release_lease(broker, lease)

@@ -54,25 +54,6 @@ class GrpcError(Exception):
         self.status_details = status_details
 
 
-def _decompress_gzip_frame(payload: bytes, max_message_bytes: int | None) -> bytes:
-    """Decompress a gzip-encoded gRPC LPM payload while enforcing an optional byte limit."""
-    if not payload:
-        raise GrpcError(GrpcStatus.INTERNAL, "corrupt compressed gRPC frame")
-    try:
-        if max_message_bytes is None:
-            return gzip.decompress(payload)
-        with gzip.GzipFile(fileobj=io.BytesIO(payload)) as gz:
-            decompressed = gz.read(max_message_bytes + 1)
-    except (OSError, EOFError, zlib.error) as exc:
-        raise GrpcError(GrpcStatus.INTERNAL, "corrupt compressed gRPC frame") from exc
-    if len(decompressed) > max_message_bytes:
-        raise GrpcError(
-            GrpcStatus.RESOURCE_EXHAUSTED,
-            f"gRPC decompressed frame length exceeds max_message_bytes {max_message_bytes}",
-        )
-    return decompressed
-
-
 def encode_lpm_frame(payload: bytes, *, compressed: bool = False) -> bytes:
     """Encode a message payload with a 5-byte gRPC Length-Prefixed Message header."""
     wire_payload = gzip.compress(payload) if compressed else payload
@@ -121,6 +102,25 @@ def percent_encode_grpc_message(message: str) -> bytes:
         else:
             out.extend(f"%{byte:02X}".encode("ascii"))
     return bytes(out)
+
+
+def _decompress_gzip_frame(payload: bytes, max_message_bytes: int | None) -> bytes:
+    """Decompress a gzip-encoded gRPC LPM payload while enforcing an optional byte limit."""
+    if not payload:
+        raise GrpcError(GrpcStatus.INTERNAL, "corrupt compressed gRPC frame")
+    try:
+        if max_message_bytes is None:
+            return gzip.decompress(payload)
+        with gzip.GzipFile(fileobj=io.BytesIO(payload)) as gz:
+            decompressed = gz.read(max_message_bytes + 1)
+    except (OSError, EOFError, zlib.error) as exc:
+        raise GrpcError(GrpcStatus.INTERNAL, "corrupt compressed gRPC frame") from exc
+    if len(decompressed) > max_message_bytes:
+        raise GrpcError(
+            GrpcStatus.RESOURCE_EXHAUSTED,
+            f"gRPC decompressed frame length exceeds max_message_bytes {max_message_bytes}",
+        )
+    return decompressed
 
 
 _LPM_HEADER_STRUCT = struct.Struct(">BI")

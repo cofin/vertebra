@@ -685,7 +685,12 @@ async fn run_worker_reader(
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        run_worker_reader_windows(worker_id, worker, dispatcher, shutdown, ready).await;
+    }
+
+    #[cfg(not(any(unix, windows)))]
     {
         run_worker_reader_polling(worker_id, worker, dispatcher, shutdown, ready).await;
     }
@@ -802,7 +807,104 @@ async fn run_worker_reader_async(
     }
 }
 
+/// Windows: Event-driven loop waiting on the worker's `response_notifier` Win32 Event via
+/// `spawn_blocking` with Dekker `consumer_sleeping` and cancellation wakeup.
+#[cfg(windows)]
+async fn run_worker_reader_windows(
+    worker_id: usize,
+    worker: Arc<RingPair>,
+    dispatcher: Arc<Dispatcher>,
+    shutdown: CancellationToken,
+    mut ready: Option<Arc<Notify>>,
+) {
+    let mut streams = StreamPumpTable::default();
+    let mut publications = PubSubAssembler::default();
+
+    loop {
+        let mut drained_any = false;
+        while drain_worker(
+            &worker,
+            &dispatcher,
+            &shutdown,
+            &mut streams,
+            &mut publications,
+        )
+        .await
+        {
+            drained_any = true;
+        }
+
+        if drained_any {
+            tokio::task::yield_now().await;
+            if drain_worker(
+                &worker,
+                &dispatcher,
+                &shutdown,
+                &mut streams,
+                &mut publications,
+            )
+            .await
+            {
+                continue;
+            }
+        }
+
+        if !worker.prepare_response_sleep() {
+            continue;
+        }
+
+        if let Some(signal) = ready.take() {
+            signal.notify_one();
+        }
+
+        if shutdown.is_cancelled() {
+            worker.cancel_response_sleep();
+            break;
+        }
+
+        let wait_worker = Arc::clone(&worker);
+        let mut wait_handle =
+            tokio::task::spawn_blocking(move || wait_worker.response_notifier.wait(50));
+
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                worker.cancel_response_sleep();
+                let _ = worker.response_notifier.notify();
+                let _ = wait_handle.await;
+                break;
+            }
+            wait_res = &mut wait_handle => {
+                worker.cancel_response_sleep();
+                if let Ok(Err(e)) = wait_res {
+                    error!(worker_id, error = %e, "Windows response notifier wait error; stopping worker reader");
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(signal) = ready.take() {
+        signal.notify_one();
+    }
+
+    while drain_worker(
+        &worker,
+        &dispatcher,
+        &shutdown,
+        &mut streams,
+        &mut publications,
+    )
+    .await
+    {}
+    streams.shutdown().await;
+    if let Some(shm) = dispatcher.shm_dispatcher() {
+        shm.sweep_worker(worker_id as u32);
+    }
+}
+
 /// Fallback: Periodic polling of the response rings with cancellation select.
+#[cfg(not(windows))]
 async fn run_worker_reader_polling(
     worker_id: usize,
     worker: Arc<RingPair>,

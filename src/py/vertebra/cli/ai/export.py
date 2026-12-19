@@ -1,4 +1,4 @@
-"""CLI commands for exporting Vertebra apps to external AI build targets (vtb ai export)."""
+"""CLI command for exporting Vertebra apps to external AI build targets (vtb ai export)."""
 
 from pathlib import Path
 
@@ -7,27 +7,25 @@ import click
 from vertebra.agent.aistudio.exporter import AIStudioRuntime, export_aistudio_app
 from vertebra.cli.plugin_registry import (
     VertebraEnv,
-    VertebraGroup,
     app_options,
     command_app_options_provided,
     resolve_command_env,
 )
 from vertebra.utils.serializers import format_json
 
-__all__ = (
-    "export",
-    "export_aistudio",
-)
+__all__ = ("export",)
 
 
-@click.group(cls=VertebraGroup)
-def export() -> None:
-    """Export Vertebra agent applications into turnkey external workspace bundles."""
-
-
-@export.command("aistudio")
+@click.command("export")
 @click.argument("app_target", metavar="[APP]", required=False, default=None)
 @app_options
+@click.option(
+    "--target",
+    type=click.Choice(["aistudio"], case_sensitive=False),
+    default="aistudio",
+    show_default=True,
+    help="Target external AI build platform",
+)
 @click.option(
     "--runtime",
     type=click.Choice(("python", "web"), case_sensitive=False),
@@ -73,9 +71,10 @@ def export() -> None:
     default=False,
     help="Emit export summary as JSON",
 )
-def export_aistudio(
+def export(
     ctx: click.Context,
     app_target: str | None,
+    target: str,
     runtime: str,
     output_path: Path,
     include_mocks: bool,
@@ -84,9 +83,14 @@ def export_aistudio(
     description: str | None,
     as_json: bool,
 ) -> None:
-    """Export a Vertebra application as a Google AI Studio Build directory or .zip bundle."""
+    """Export a Vertebra application as a turnkey external workspace bundle."""
     if app_target is not None and command_app_options_provided(ctx):
         msg = "Pass either positional APP or '--app'/'--app-dir', not both."
+        raise click.UsageError(msg)
+
+    normalized_target = target.strip().lower()
+    if normalized_target != "aistudio":
+        msg = f"Unsupported export target {target!r}; expected 'aistudio'."
         raise click.UsageError(msg)
 
     env = VertebraEnv.from_env(app_target) if app_target is not None else resolve_command_env(ctx)

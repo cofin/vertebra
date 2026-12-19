@@ -218,13 +218,18 @@ impl ArrowCursorReleaseGuard {
             || !self.shm_name.is_empty() && release_shm_arrow_frame(&self.shm_name);
         match &self.backing {
             Some(ArrowBacking::Region(region)) if !self.attached_by_name => {
-                release_owned_shm_arrow_region(&self.shm_name, region)
+                let removed = release_owned_shm_arrow_region(&self.shm_name, region);
+                #[cfg(windows)]
+                let unlinked = region.unlink_now();
+                #[cfg(not(windows))]
+                let unlinked = false;
+                removed || unlinked
             }
             Some(ArrowBacking::Region(region)) => {
                 let removed = release_by_name();
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 let unlinked = region.unlink_now();
-                #[cfg(not(unix))]
+                #[cfg(not(any(unix, windows)))]
                 let unlinked = {
                     let _ = region;
                     false
@@ -244,18 +249,27 @@ impl ArrowCursorReleaseGuard {
 
 impl Drop for ArrowCursorReleaseGuard {
     fn drop(&mut self) {
-        if self.attached_by_name || self.is_released() {
-            return;
+        let should_unlink_owner = !self.attached_by_name && !self.is_released();
+        if should_unlink_owner {
+            self.released.store(true, Ordering::Release);
+            match &self.backing {
+                Some(ArrowBacking::Region(region)) => {
+                    let _ = release_owned_shm_arrow_region(&self.shm_name, region);
+                    #[cfg(windows)]
+                    let _ = region.unlink_now();
+                }
+                Some(ArrowBacking::Capsule(cap)) => {
+                    let _ = cap.unlink_now();
+                }
+                Some(ArrowBacking::Bytes(_)) | None => {}
+            }
         }
-        self.released.store(true, Ordering::Release);
-        match &self.backing {
-            Some(ArrowBacking::Region(region)) => {
-                let _ = release_owned_shm_arrow_region(&self.shm_name, region);
+        #[cfg(windows)]
+        if self.is_released() {
+            self.backing.take();
+            if vertebra_core::shm::is_windows_temp_vtb_path(&self.shm_name) {
+                let _ = vertebra_core::shm::shm_unlink_named(&self.shm_name);
             }
-            Some(ArrowBacking::Capsule(cap)) => {
-                let _ = cap.unlink_now();
-            }
-            Some(ArrowBacking::Bytes(_)) | None => {}
         }
     }
 }

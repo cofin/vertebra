@@ -981,25 +981,36 @@ def test_wait_or_force_stop_escalates_from_sigint_to_sigkill(on_sigint: str, lif
 
 
 @pytest.mark.parametrize(
-    ("path", "query", "pre_start", "enable_heap_capture", "expect_active", "max_entries"),
+    ("path", "query", "pre_start", "enable_heap_capture", "expected_status", "expect_active", "max_entries"),
     [
-        ("/debug/pprof/heap", "", False, False, False, 0),
-        ("/debug/pprof/heap?capture=1&top_n=3", "", False, False, True, 3),
-        ("/debug/pprof/heap", "capture=true&limit=4", False, False, True, 4),
-        ("/debug/pprof/heap", "top_n=5", True, False, True, 5),
-        ("/debug/pprof/heap", "top_n=invalid", False, True, True, 20),
+        ("/debug/pprof/heap", "", False, False, 200, False, 0),
+        ("/debug/pprof/heap?capture=1&top_n=3", "", False, False, 403, False, 0),
+        ("/debug/pprof/heap", "capture=true&limit=4", False, False, 403, False, 0),
+        ("/debug/pprof/heap?capture=1&top_n=3", "", False, True, 200, True, 3),
+        ("/debug/pprof/heap", "capture=true&limit=4", False, True, 200, True, 4),
+        ("/debug/pprof/heap", "top_n=5", True, False, 200, True, 5),
+        ("/debug/pprof/heap", "top_n=invalid", False, True, 200, True, 20),
     ],
-    ids=["inactive-default", "query-inline-capture", "query-arg-capture", "already-tracing", "registry-enabled"],
+    ids=[
+        "inactive-default",
+        "query-inline-capture-denied",
+        "query-arg-capture-denied",
+        "query-inline-capture-allowed",
+        "query-arg-capture-allowed",
+        "already-tracing",
+        "registry-enabled",
+    ],
 )
 def test_zpages_heap_payload_tracemalloc_opt_in_and_zero_overhead(
     path: str,
     query: str,
     pre_start: bool,
     enable_heap_capture: bool,
+    expected_status: int,
     expect_active: bool,
     max_entries: int,
 ) -> None:
-    """Verify /debug/pprof/heap keeps tracemalloc off by default and captures bounded snapshots when enabled."""
+    """Verify /debug/pprof/heap keeps tracemalloc off unless enable_heap_capture is enabled."""
     was_tracing = tracemalloc.is_tracing()
     if was_tracing:
         tracemalloc.stop()
@@ -1009,16 +1020,22 @@ def test_zpages_heap_payload_tracemalloc_opt_in_and_zero_overhead(
         zpages = ZPagesRegistry("heap-test", enable_heap_capture=enable_heap_capture)
         allocations = [bytearray(4096) for _ in range(16)]
         status, raw = zpages.handle_zpage(path, query=query) if query else zpages.handle_zpage(path)
-        assert status == 200
+        assert status == expected_status
         payload = decode_json(raw)
-        assert payload["status"] == "ok"
         assert payload["service"] == "heap-test"
         assert payload["tracemalloc_active"] is expect_active
+        assert len(allocations) == 16
+
+        if expected_status == 403:
+            assert payload["error"] == "heap_capture_disabled"
+            assert tracemalloc.is_tracing() is False
+            return
+
+        assert payload["status"] == "ok"
         assert isinstance(payload["gc_count"], list)
         assert len(payload["gc_count"]) == 3
         assert isinstance(payload["allocated_blocks"], int)
         assert payload["allocated_blocks"] > 0
-        assert len(allocations) == 16
 
         if expect_active:
             assert tracemalloc.is_tracing() is True
@@ -1032,6 +1049,9 @@ def test_zpages_heap_payload_tracemalloc_opt_in_and_zero_overhead(
                 assert isinstance(entry["size_bytes"], int)
                 assert isinstance(entry["count"], int)
                 assert isinstance(entry["traceback"], list)
+                for frame_ref in entry["traceback"]:
+                    assert "/" not in frame_ref
+                    assert "\\" not in frame_ref
         else:
             assert tracemalloc.is_tracing() is False
             assert payload["current_bytes"] is None

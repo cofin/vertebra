@@ -575,6 +575,22 @@ impl RingFactory {
         self.lifecycles.push(lifecycle);
     }
 
+    /// Wake worker notifiers so workers blocked in SHM poll loops can observe shutdown promptly.
+    #[cfg(any(unix, windows))]
+    pub fn signal_shutdown(&self) {
+        for pair in &self.pairs {
+            let _ = pair.request_notifier.notify();
+            let _ = pair.control_notifier.notify();
+        }
+    }
+
+    /// Wake all workers via their SHM notifiers and wait up to `timeout` before force-killing.
+    #[cfg(any(unix, windows))]
+    pub fn shutdown(&self, children: &mut [Child], timeout: std::time::Duration) {
+        self.signal_shutdown();
+        Self::shutdown_workers(children, timeout);
+    }
+
     /// Gracefully shut down all workers.
     #[cfg(any(unix, windows))]
     pub fn shutdown_workers(children: &mut [Child], timeout: std::time::Duration) {
@@ -593,10 +609,7 @@ impl RingFactory {
             }
         }
 
-        #[cfg(unix)]
         let deadline = Instant::now() + timeout;
-        #[cfg(windows)]
-        let deadline = Instant::now() + timeout.min(Duration::from_millis(100));
 
         loop {
             let mut any_alive = false;
@@ -1118,38 +1131,28 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn factory_handles_are_inheritable() {
-        const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
-        unsafe extern "system" {
-            fn GetHandleInformation(h_object: *mut std::ffi::c_void, lpdw_flags: *mut u32) -> i32;
-        }
-
         let factory = RingFactory::new(1, RingPairConfig::default()).expect("create factory");
         let pair = factory.ring_pair(0);
         for handle in pair.all_fds() {
-            let mut flags: u32 = 0;
             // SAFETY: `handle` is an open Windows handle owned by `pair` for this test.
-            let ok = unsafe { GetHandleInformation(handle, &mut flags) };
-            assert_ne!(ok, 0, "GetHandleInformation should succeed");
-            assert_ne!(
-                flags & HANDLE_FLAG_INHERIT,
-                0,
+            let inheritable = unsafe { vertebra_core::notify::is_handle_inheritable(handle) }
+                .expect("GetHandleInformation should succeed");
+            assert!(
+                inheritable,
                 "HANDLE_FLAG_INHERIT should be set for inheritance"
             );
         }
 
         assert_ne!(factory.broker_shm_handle, 0);
-        let mut broker_flags: u32 = 0;
         // SAFETY: `factory.broker_shm_handle` is an open file mapping handle owned by `factory`.
-        let ok = unsafe {
-            GetHandleInformation(
+        let broker_inheritable = unsafe {
+            vertebra_core::notify::is_handle_inheritable(
                 factory.broker_shm_handle as *mut std::ffi::c_void,
-                &mut broker_flags,
             )
-        };
-        assert_ne!(ok, 0, "GetHandleInformation should succeed for broker SHM");
-        assert_ne!(
-            broker_flags & HANDLE_FLAG_INHERIT,
-            0,
+        }
+        .expect("GetHandleInformation should succeed for broker SHM");
+        assert!(
+            broker_inheritable,
             "broker SHM HANDLE_FLAG_INHERIT should be set"
         );
     }

@@ -1146,7 +1146,9 @@ async def test_pipeline_queues_ordered_results_handles_empty_and_clears_on_failu
             fail_pipe.execute("INSERT INTO skipped VALUES (?)", [2])
             with pytest.raises(RuntimeError, match="Simulated failure"):
                 fail_pipe.results()
+            fail_pipe.execute("INSERT INTO should_skip VALUES (?)", [3])
             assert fail_pipe.results() == []
+            assert fail_pipe._ops == []
     else:
         async with driver.pipeline() as fail_pipe:
             fail_pipe.execute("INSERT INTO ok VALUES (?)", [1])
@@ -1154,7 +1156,9 @@ async def test_pipeline_queues_ordered_results_handles_empty_and_clears_on_failu
             fail_pipe.execute("INSERT INTO skipped VALUES (?)", [2])
             with pytest.raises(RuntimeError, match="Simulated failure"):
                 await fail_pipe.results()
+            fail_pipe.execute("INSERT INTO should_skip VALUES (?)", [3])
             assert await fail_pipe.results() == []
+            assert fail_pipe._ops == []
 
     assert [payload["sql"] for name, payload in fake.calls if name == "execute_dml"] == [
         "INSERT INTO ok VALUES (?)",

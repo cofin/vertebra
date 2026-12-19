@@ -17,6 +17,8 @@ from unittest.mock import Mock, call
 import msgspec
 import pytest
 
+import vertebra.framework.queues.backends.mssql as mssql_queue_mod
+import vertebra.framework.queues.backends.mysql as mysql_queue_mod
 import vertebra.framework.queues.backends.redis as redis_queue_mod
 import vertebra.framework.queues.backends.resp as resp_queue_mod
 import vertebra.framework.queues.backends.sql as sql_queue_mod
@@ -3454,3 +3456,153 @@ async def test_shared_queue_backend_cross_process_spawn_roundtrip() -> None:
             worker.join(timeout=5)
         await producer.close()
         SharedQueue.unlink(ring_name)
+
+
+@pytest.mark.anyio
+async def test_sql_backends_ddl_parity_owned_drivers_and_zero_delay_nack() -> None:
+    """Verify MSSQL/MySQL DDL exports match store schema, caller drivers stay open on close, and delay=0.0 is preserved."""
+    assert "_SqlQueueBackendBase" not in sql_queue_mod.__all__
+
+    for ddl in (mssql_queue_mod.MSSQL_QUEUE_DDL, mysql_queue_mod.MYSQL_QUEUE_DDL):
+        for col in (
+            "job_id",
+            "queue",
+            "max_attempts",
+            "scheduled_at_ms",
+            "lease_until_ms",
+            "worker_id",
+            "headers",
+            "metadata",
+            "cancel_requested",
+            "created_at_ms",
+            "vertebra_queue_unique_keys",
+        ):
+            assert col in ddl
+    assert "UPDLOCK, READPAST, ROWLOCK" in mssql_queue_mod.CLAIM_MSSQL_JOBS_SQL
+    assert "lease_until_ms" in mssql_queue_mod.CLAIM_MSSQL_JOBS_SQL
+    assert "FOR UPDATE SKIP LOCKED" in mysql_queue_mod.CLAIM_MYSQL_JOBS_SQL
+    assert "lease_until_ms" in mysql_queue_mod.CLAIM_MYSQL_JOBS_SQL
+
+    mongo_cfg = MongoDBConfig(url="mongodb://localhost:27017/app", database="app")
+    mongo_async = AsyncMongoDBDriver(mongo_cfg)
+    mongo_sync = SyncMongoDBDriver(mongo_cfg)
+    mongo_backend = MongoDBQueueBackend(
+        QueueConfig(backend_url="mongodb://localhost:27017/app"),
+        driver=mongo_async,
+        sync_driver=mongo_sync,
+    )
+    await mongo_backend.close()
+    assert mongo_async.closed is False
+    assert mongo_sync.closed is False
+    await mongo_async.close()
+    mongo_sync.close()
+
+    mssql_cfg = MSSQLConfig.from_url("mssql://sa:pw@localhost/db")
+    mssql_async = AsyncMSSQLDriver(mssql_cfg)
+    mssql_sync = SyncMSSQLDriver(mssql_cfg)
+    mssql_backend = MSSQLQueueBackend(
+        QueueConfig(backend_url="mssql://sa:pw@localhost/db"),
+        driver=mssql_async,
+        sync_driver=mssql_sync,
+    )
+    await mssql_backend.close()
+    assert mssql_async.closed is False
+    assert mssql_sync.closed is False
+
+    mysql_cfg = MySQLConfig.from_url("mysql://user:pw@localhost/db")
+    mysql_async = AsyncMySQLDriver(mysql_cfg)
+    mysql_sync = SyncMySQLDriver(mysql_cfg)
+    mysql_backend = MySQLQueueBackend(
+        QueueConfig(backend_url="mysql://user:pw@localhost/db"),
+        driver=mysql_async,
+        sync_driver=mysql_sync,
+    )
+    await mysql_backend.close()
+    assert mysql_async.closed is False
+    assert mysql_sync.closed is False
+
+    recorded_delays: list[float | None] = []
+
+    class _ZeroDelayStore(StatefulAsyncQueueStore):
+        async def nack(
+            self,
+            job_id: str,
+            *,
+            attempt: int,
+            error: str,
+            retry_delay_s: float | None = None,
+            worker_id: str | None = None,
+        ) -> bool:
+            recorded_delays.append(retry_delay_s)
+            return await super().nack(
+                job_id, attempt=attempt, error=error, retry_delay_s=retry_delay_s, worker_id=worker_id
+            )
+
+    zero_store = _ZeroDelayStore()
+    zero_backend = MySQLQueueBackend(
+        QueueConfig(backend_url="mysql://user:pw@localhost/db"), store=cast("Any", zero_store)
+    )
+    env = TaskEnvelope(task_id="zero-nack-1", task_name="t.zero", lane="io", max_retries=3)
+    await zero_backend.enqueue(env)
+    claimed = await zero_backend.dequeue(["io"], batch_size=1)
+    assert len(claimed) == 1
+    await zero_backend.nack(claimed[0], error="retry-now", delay_seconds=0.0)
+    assert recorded_delays == [0.0]
+
+
+@pytest.mark.anyio
+async def test_resp_stream_heartbeat_xclaims_pel_validates_lease_and_avoids_xrange_scan() -> None:
+    """RESPStreamQueueBackend.heartbeat resets PEL idle via XCLAIM, validates lease_seconds, and avoids xrange scans."""
+    inner = FakeRedisStreamClient()
+
+    class _CountingClient:
+        def __init__(self, wrapped: FakeRedisStreamClient) -> None:
+            self._wrapped = wrapped
+            self.xrange_calls = 0
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._wrapped, name)
+
+        async def xrange(
+            self, stream: str, min: str = "-", max: str = "+", count: int | None = None
+        ) -> list[tuple[str, dict[str, Any]]]:
+            self.xrange_calls += 1
+            return await self._wrapped.xrange(stream, min=min, max=max, count=count)
+
+        async def xclaim(
+            self,
+            stream: str,
+            group: str,
+            consumer: str,
+            min_idle_time: int,
+            *ids: str,
+            justid: bool = False,
+        ) -> list[Any]:
+            return await self._wrapped.xclaim(stream, group, consumer, min_idle_time, *ids, justid=justid)
+
+    client = _CountingClient(inner)
+    cfg = QueueConfig(backend_url="redis://localhost:6379/0", visibility_timeout_seconds=0.05, consumer_name="w-hb")
+    backend = RedisQueueBackend(cfg, client=cast("Any", client))
+    try:
+        env = TaskEnvelope(task_id="resp-hb-xclaim", task_name="work.hb", lane="io", max_retries=2)
+        await backend.enqueue(env)
+        claimed = await backend.dequeue(["io"], batch_size=1)
+        assert len(claimed) == 1
+        stream_key = f"{backend._prefix}:lane:io"
+        pel_key = f"{stream_key}:vertebra-workers"
+        entry_id = claimed[0].receipt_handle
+        assert entry_id is not None
+        consumer, _, fields = inner._pel[pel_key][entry_id]
+        inner._pel[pel_key][entry_id] = (consumer, time.time() - 10.0, fields)
+
+        client.xrange_calls = 0
+        hb = await backend.heartbeat(claimed[0], lease_seconds=5.0)
+        assert hb == QueueHeartbeatResult(touched_job_ids=frozenset({"resp-hb-xclaim"}))
+        assert client.xrange_calls == 0
+        _, refreshed_ts, _ = inner._pel[pel_key][entry_id]
+        assert time.time() - refreshed_ts < 1.0
+
+        with pytest.raises(ImproperConfigurationError, match="lease_seconds"):
+            await backend.heartbeat(claimed[0], lease_seconds=0.0)
+    finally:
+        await backend.close()

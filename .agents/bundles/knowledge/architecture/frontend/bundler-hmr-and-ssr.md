@@ -152,7 +152,7 @@ The Python class (`SourceWatcherHandle`, exported as `SourceWatcher`) takes `(wa
 
 | Method | Callers | Stages |
 | --- | --- | --- |
-| `build()` | `vtb js build`, `vtb build --target frontend\|all` | Returns `False` without `entry`; otherwise codegen (if `codegen`), import map + wheel SDK sync, bundler. |
+| `build()` | `vtb build` (`--target frontend\|all`) | Returns `False` without `entry`; otherwise codegen (if `codegen`), import map + wheel SDK sync, bundler. |
 | `dev()` | `vtb dev` | Watches frontend changes and starts `CodegenWatcher` when code generation is enabled. Python changes regenerate artifacts in a fresh interpreter [^dev-loop]. |
 | `codegen_only(output_dir=None, targets=None)` | `vtb js generate-types` | Codegen only, optionally overriding configured `codegen_targets` with `targets`. |
 

@@ -1,10 +1,13 @@
 """Tests for route-driven TypeScript and bidirectional Protobuf v3 generation."""
 
 import asyncio
+import enum
+import importlib.util
 import re
 import runpy
 import shutil
 import subprocess
+import sys
 import textwrap
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +19,7 @@ import pytest
 from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, A2AHttpHandler, A2AService
 from vertebra.agent.mcp import MCPConfig, MCPCore, MCPHttpHandler
 from vertebra.build._orchestrator import BuildOrchestrator
-from vertebra.build.codegen._ir import PrimitiveType
+from vertebra.build.codegen._ir import NamedTypeRef, ObjectType, PrimitiveType
 from vertebra.build.codegen._manifest import ManifestGenerator
 from vertebra.build.codegen.metadata import RouteCollector, RouteMetadata
 from vertebra.build.codegen.openapi import OpenAPIGenerator
@@ -1203,3 +1206,188 @@ def test_protobuf_parser_rejects_unbalanced_braces(malformed_proto: str) -> None
     """Verify ProtobufParser raises ValueError on unbalanced braces rather than silently truncating."""
     with pytest.raises(ValueError, match="Unbalanced"):
         ProtobufParser.parse(malformed_proto)
+
+
+def _load_stub_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, source: str) -> Any:
+    """Write generated stub source to disk and import it into sys.modules for forward-ref resolution."""
+    stub_path = tmp_path / f"{name}.py"
+    stub_path.write_text(source, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location(name, stub_path)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_protobuf_stubs_and_runtime_types_enums_maps_and_keywords(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify enums, non-string map keys, and Python keyword field names work in stubs and runtime types."""
+    proto_source = """
+    syntax = "proto3";
+    package demo.v1;
+
+    enum Priority {
+      PRIORITY_UNSPECIFIED = 0;
+      HIGH = 1;
+      LOW = 2;
+    }
+
+    message Envelope {
+      string from = 1;
+      Priority priority = 2;
+      optional string class = 3;
+      repeated int32 global = 4;
+      map<int32, Priority> by_code = 5;
+      map<bool, string> flags = 6;
+      map<int64, Target> targets = 7;
+      map<uint32, string> return = 8;
+    }
+
+    message Target {
+      string label = 1;
+    }
+    """
+
+    stubs = ProtobufGenerator.generate_python_stubs(proto_source)
+    assert "class Priority(enum.StrEnum):" in stubs
+    assert stubs.index("class Priority(enum.StrEnum):") < stubs.index("class Envelope(")
+    assert "dict[int, Priority]" in stubs
+    assert "dict[bool, str]" in stubs
+    assert "'dict[int, Target]'" in stubs
+    assert "from_: str = msgspec.field(name='from')" in stubs
+    assert "class_: str | None = msgspec.field(default=None, name='class')" in stubs
+    assert "global_: list[int] = msgspec.field(default_factory=list, name='global')" in stubs
+    assert "return_: dict[int, str] = msgspec.field(default_factory=dict, name='return')" in stubs
+
+    mod = _load_stub_module(tmp_path, monkeypatch, "_test_demo_stubs", stubs)
+
+    assert issubclass(mod.Priority, enum.StrEnum)
+    assert mod.Envelope.__annotations__["priority"] is mod.Priority
+    decoded_stub = msgspec.convert(
+        {
+            "from": "alice",
+            "priority": "HIGH",
+            "class": "vip",
+            "global": [1, 2],
+            "by_code": {10: "LOW"},
+            "flags": {True: "on"},
+            "targets": {99: {"label": "west"}},
+            "return": {7: "ok"},
+        },
+        type=mod.Envelope,
+    )
+    assert decoded_stub.from_ == "alice"
+    assert decoded_stub.priority is mod.Priority.HIGH
+    assert decoded_stub.class_ == "vip"
+    assert decoded_stub.global_ == [1, 2]
+    assert decoded_stub.by_code == {10: mod.Priority.LOW}
+    assert decoded_stub.flags == {True: "on"}
+    assert decoded_stub.targets == {99: mod.Target(label="west")}
+    assert decoded_stub.return_ == {7: "ok"}
+
+    with pytest.raises(msgspec.ValidationError):
+        msgspec.convert({"from": "alice", "priority": "INVALID"}, type=mod.Envelope)
+
+    runtime = ProtobufGenerator.load_runtime_types(proto_source)
+    assert set(runtime) == {"Envelope", "Target"}
+    env_cls: Any = runtime["Envelope"]
+    target_cls: Any = runtime["Target"]
+    field_types = {f.name: f.type for f in msgspec.structs.fields(env_cls)}
+    priority_enum = field_types["priority"]
+    assert issubclass(priority_enum, enum.StrEnum)
+    assert field_types["by_code"] == dict.__class_getitem__((int, priority_enum))
+    assert field_types["flags"] == dict[bool, str]
+    assert field_types["targets"] == dict.__class_getitem__((int, target_cls))
+    assert field_types["return_"] == dict[int, str]
+
+    decoded_rt: Any = msgspec.convert(
+        {
+            "from": "bob",
+            "priority": "LOW",
+            "class": "std",
+            "global": [3],
+            "by_code": {1: "HIGH"},
+            "flags": {False: "off"},
+            "targets": {42: {"label": "east"}},
+            "return": {2: "done"},
+        },
+        type=env_cls,
+    )
+    assert decoded_rt.from_ == "bob"
+    assert decoded_rt.priority == "LOW"
+    assert decoded_rt.targets == {42: target_cls(label="east")}
+    assert decoded_rt.return_ == {2: "done"}
+
+    with pytest.raises(msgspec.ValidationError):
+        msgspec.convert({"from": "bob", "priority": "NOT_A_MEMBER"}, type=env_cls)
+
+
+def test_protobuf_transitive_forward_refs_and_cycles_in_ir_and_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify A -> B -> C forward refs resolve transitively and cyclic messages terminate cleanly."""
+    proto_source = """
+    syntax = "proto3";
+    package refs.v1;
+
+    message A {
+      B b = 1;
+    }
+
+    message B {
+      C c = 1;
+    }
+
+    message C {
+      string leaf = 1;
+    }
+
+    message CycleA {
+      optional CycleB other = 1;
+    }
+
+    message CycleB {
+      optional CycleA back = 1;
+    }
+    """
+
+    spec = ProtobufParser.parse(proto_source)
+    a_b = spec.declared_types["A"].fields["b"]
+    assert isinstance(a_b, ObjectType)
+    assert a_b.name == "B"
+    b_c = a_b.fields["c"]
+    assert isinstance(b_c, ObjectType)
+    assert b_c.name == "C"
+    assert b_c.fields["leaf"] == PrimitiveType("string")
+
+    cycle_a_other: Any = spec.declared_types["CycleA"].fields["other"]
+    cycle_b_back: Any = spec.declared_types["CycleB"].fields["back"]
+    assert any(isinstance(v, ObjectType) and v.name == "CycleB" for v in cycle_a_other.variants)
+    resolved_cycle_b = next(v for v in cycle_a_other.variants if isinstance(v, ObjectType))
+    resolved_cycle_b_back: Any = resolved_cycle_b.fields["back"]
+    assert any(isinstance(v, NamedTypeRef) and v.name == "CycleA" for v in resolved_cycle_b_back.variants)
+    assert any(isinstance(v, ObjectType) and v.name == "CycleA" for v in cycle_b_back.variants)
+
+    stubs = ProtobufGenerator.generate_python_stubs(proto_source)
+    mod = _load_stub_module(tmp_path, monkeypatch, "_test_refs_stubs", stubs)
+    decoded_stub_a = msgspec.convert({"b": {"c": {"leaf": "ok"}}}, type=mod.A)
+    assert decoded_stub_a.b.c.leaf == "ok"
+
+    runtime = ProtobufGenerator.load_runtime_types(proto_source)
+    a_fields = {f.name: f.type for f in msgspec.structs.fields(runtime["A"])}
+    b_fields = {f.name: f.type for f in msgspec.structs.fields(runtime["B"])}
+    assert a_fields["b"] is runtime["B"]
+    assert b_fields["c"] is runtime["C"]
+
+    decoded_a: Any = msgspec.convert({"b": {"c": {"leaf": "deep"}}}, type=runtime["A"])
+    assert decoded_a.b.c.leaf == "deep"
+
+    decoded_cycle: Any = msgspec.convert({"other": {"back": {"other": None}}}, type=runtime["CycleA"])
+    assert decoded_cycle.other is not None
+    assert decoded_cycle.other.back is not None
+    assert decoded_cycle.other.back.other is None

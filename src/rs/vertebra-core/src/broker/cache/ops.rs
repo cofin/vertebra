@@ -239,7 +239,10 @@ impl SharedCache {
         let hdr = self.header();
         let use_arena = value.len() > SHM_CACHE_MAX_VALUE_BYTES;
         let _arena_guard = if use_arena {
-            Some(ArenaLockGuard::acquire(&hdr.arena_lock))
+            let Some(guard) = ArenaLockGuard::try_acquire(&hdr.arena_lock) else {
+                return false;
+            };
+            Some(guard)
         } else {
             None
         };
@@ -531,8 +534,15 @@ impl SharedCache {
                 };
 
             if use_arena && prepared.is_none() {
-                let guard =
-                    _arena_guard.get_or_insert_with(|| ArenaLockGuard::acquire(&hdr.arena_lock));
+                if _arena_guard.is_none() {
+                    let Some(guard) = ArenaLockGuard::try_acquire(&hdr.arena_lock) else {
+                        return false;
+                    };
+                    _arena_guard = Some(guard);
+                    // Re-scan under `arena_lock` so a concurrent winner is observed before evicting.
+                    continue;
+                }
+                let guard = _arena_guard.as_ref().expect("arena lock acquired");
                 let Some((next_entry, evicted_live)) =
                     self.reserve_and_write_arena_inner(guard, value, None, evict)
                 else {

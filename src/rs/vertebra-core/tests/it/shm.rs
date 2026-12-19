@@ -660,7 +660,7 @@ fn stream_frame_backpressure_waits_until_the_reader_releases_a_slot() {
 #[test]
 fn wire_v2_shm_small_flags_overflow_and_custom_methods_roundtrip() {
     use std::borrow::Cow;
-    use vertebra_core::ipc::{FLAG_FINAL, FLAG_STREAMING, FLAG_TRAILERS};
+    use vertebra_core::ipc::{FLAG_FINAL, FLAG_STREAMING};
     use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
     use vertebra_core::transport::{
         BatchSnapshot, InProcessRequest, METHOD_TAG_CUSTOM, method_tag_from_str,
@@ -684,6 +684,7 @@ fn wire_v2_shm_small_flags_overflow_and_custom_methods_roundtrip() {
 
     #[cfg(unix)]
     {
+        use vertebra_core::ipc::FLAG_TRAILERS;
         let overflow_flags = FLAG_STREAMING | FLAG_TRAILERS | FLAG_FINAL;
         let overflow_body = vec![0xCDu8; pair.response_rings.xlarge.payload_capacity() + 1024];
         pair.send_response_with_flags(8, 206, overflow_flags, b"", &overflow_body)

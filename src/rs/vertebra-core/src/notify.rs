@@ -453,6 +453,147 @@ impl AsRawHandle for Notifier {
     }
 }
 
+/// Cross-process named auto-reset Win32 Event wrapper backed by `windows-sys`.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct WinNamedEvent {
+    handle: OwnedHandle,
+}
+
+#[cfg(windows)]
+impl WinNamedEvent {
+    /// Open or create a named auto-reset, initially non-signaled Win32 Event.
+    pub fn open_or_create_auto_reset(name: &str) -> io::Result<Self> {
+        use windows_sys::Win32::Foundation::FALSE;
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 object name and null attributes select default security.
+        let raw = unsafe { CreateEventW(std::ptr::null(), FALSE, FALSE, wide.as_ptr()) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a valid non-null Win32 Event handle exclusively owned here.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        Ok(Self { handle })
+    }
+
+    /// Signal the event, waking one waiting thread or process.
+    pub fn signal(&self) -> io::Result<()> {
+        use windows_sys::Win32::System::Threading::SetEvent;
+
+        // SAFETY: `self.handle` is a valid open Win32 Event handle.
+        if unsafe { SetEvent(self.handle.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Wait until the event is signaled or `timeout` elapses.
+    ///
+    /// Returns `Ok(true)` when signaled and `Ok(false)` on timeout.
+    pub fn wait(&self, timeout: Duration) -> io::Result<bool> {
+        use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        let timeout_ms = if timeout.is_zero() {
+            0
+        } else {
+            timeout.as_millis().clamp(1, u32::MAX as u128 - 1) as u32
+        };
+        // SAFETY: `self.handle` is a valid open Win32 Event handle.
+        let rc = unsafe { WaitForSingleObject(self.handle.as_raw_handle(), timeout_ms) };
+        match rc {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            WAIT_FAILED => Err(io::Error::last_os_error()),
+            other => Err(io::Error::other(format!(
+                "WaitForSingleObject returned unexpected status {other}"
+            ))),
+        }
+    }
+}
+
+/// Cross-process named Win32 Semaphore wrapper for single and broadcast wakeups.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct WinNamedSemaphore {
+    handle: OwnedHandle,
+}
+
+#[cfg(windows)]
+impl WinNamedSemaphore {
+    /// Open or create a named Win32 Semaphore with initial count `0`.
+    pub fn open_or_create(name: &str, max_count: i32) -> io::Result<Self> {
+        use windows_sys::Win32::System::Threading::CreateSemaphoreW;
+
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 object name and null attributes select default security.
+        let raw = unsafe { CreateSemaphoreW(std::ptr::null(), 0, max_count.max(1), wide.as_ptr()) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a valid non-null Win32 Semaphore handle exclusively owned here.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        Ok(Self { handle })
+    }
+
+    /// Release `count` permits, waking up to `count` waiting threads/processes.
+    pub fn release(&self, count: i32) -> io::Result<()> {
+        use windows_sys::Win32::System::Threading::ReleaseSemaphore;
+
+        if count <= 0 {
+            return Ok(());
+        }
+        // SAFETY: `self.handle` is a valid open Win32 Semaphore handle.
+        if unsafe { ReleaseSemaphore(self.handle.as_raw_handle(), count, std::ptr::null_mut()) }
+            == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Wait for one permit up to `timeout`. Returns `Ok(true)` when acquired and `Ok(false)` on timeout.
+    pub fn wait(&self, timeout: Duration) -> io::Result<bool> {
+        use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        let timeout_ms = if timeout.is_zero() {
+            0
+        } else {
+            timeout.as_millis().clamp(1, u32::MAX as u128 - 1) as u32
+        };
+        // SAFETY: `self.handle` is a valid open Win32 Semaphore handle.
+        let rc = unsafe { WaitForSingleObject(self.handle.as_raw_handle(), timeout_ms) };
+        match rc {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            WAIT_FAILED => Err(io::Error::last_os_error()),
+            other => Err(io::Error::other(format!(
+                "WaitForSingleObject returned unexpected status {other}"
+            ))),
+        }
+    }
+}
+
+/// Check whether `HANDLE_FLAG_INHERIT` is set on a Windows handle.
+///
+/// # Safety
+///
+/// Caller must pass a valid, open Win32 handle.
+#[cfg(windows)]
+pub unsafe fn is_handle_inheritable(handle: RawHandle) -> io::Result<bool> {
+    use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+
+    let mut flags: u32 = 0;
+    // SAFETY: Caller guarantees `handle` is an open Win32 handle and `&mut flags` is valid writable storage.
+    if unsafe { GetHandleInformation(handle, &mut flags) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((flags & HANDLE_FLAG_INHERIT) != 0)
+}
+
 /// Pure-Rust completion queue with coalesced wake-arming for event loop drainers.
 ///
 /// Multiple background tasks can push completed items concurrently without acquiring

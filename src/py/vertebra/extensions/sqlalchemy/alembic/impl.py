@@ -24,28 +24,6 @@ __all__ = (
 )
 
 
-def _resolve_update_ddl_target(connection: Any) -> Any:
-    if connection is None:
-        return None
-    fairy = getattr(connection, "connection", None)
-    dbapi_conn = getattr(fairy, "dbapi_connection", None) if fairy is not None else None
-    async_inner = getattr(dbapi_conn, "_connection", None) if dbapi_conn is not None else None
-    candidates = (
-        connection,
-        fairy,
-        dbapi_conn,
-        getattr(dbapi_conn, "driver", None) if dbapi_conn is not None else None,
-        getattr(dbapi_conn, "_driver", None) if dbapi_conn is not None else None,
-        async_inner,
-        getattr(async_inner, "driver", None) if async_inner is not None else None,
-        getattr(async_inner, "_driver", None) if async_inner is not None else None,
-    )
-    for candidate in candidates:
-        if candidate is not None and callable(getattr(candidate, "update_ddl", None)):
-            return candidate
-    return None
-
-
 class DuckDBAlembicImpl(DefaultImpl):
     """Alembic DefaultImpl for DuckDB dialects."""
 
@@ -147,7 +125,7 @@ class SybaseAlembicImpl(DefaultImpl):
     """Alembic DefaultImpl for SAP ASE (Sybase) dialects."""
 
     __dialect__ = "sybase"
-    transactional_ddl: bool = True
+    transactional_ddl: bool = False
 
 
 class DatabricksAlembicImpl(DefaultImpl):
@@ -155,3 +133,25 @@ class DatabricksAlembicImpl(DefaultImpl):
 
     __dialect__ = "databricks"
     transactional_ddl: bool = False
+
+
+def _resolve_update_ddl_target(connection: Any) -> Any:
+    if connection is None:
+        return None
+    fairy = getattr(connection, "connection", None)
+    dbapi_conn = getattr(fairy, "dbapi_connection", None) if fairy is not None else None
+    async_inner = getattr(dbapi_conn, "_connection", None) if dbapi_conn is not None else None
+    candidates = (
+        connection,
+        fairy,
+        dbapi_conn,
+        getattr(dbapi_conn, "driver", None) if dbapi_conn is not None else None,
+        getattr(dbapi_conn, "_driver", None) if dbapi_conn is not None else None,
+        async_inner,
+        getattr(async_inner, "driver", None) if async_inner is not None else None,
+        getattr(async_inner, "_driver", None) if async_inner is not None else None,
+    )
+    for candidate in candidates:
+        if candidate is not None and callable(getattr(candidate, "update_ddl", None)):
+            return candidate
+    return None

@@ -17,7 +17,7 @@ description: Use when reviewing Python framework architecture, server runners, L
 ## Scope
 
 - Paths: `[areas.python-framework]` in [`areas.toml`](../review-core/references/areas.toml).
-- Checklist: `PY-01`..`PY-14` in [`checklist.md`](../review-core/references/checklist.md).
+- Checklist: `PY-01`..`PY-15` in [`checklist.md`](../review-core/references/checklist.md).
 - Ledger and finding grammar: [`ledger-format.md`](../review-core/references/ledger-format.md).
 
 ## Rulebook
@@ -38,6 +38,7 @@ description: Use when reviewing Python framework architecture, server runners, L
 5. **Import discipline**: Enforce top-level imports, public `vertebra.typing` shim usage (forbidding `vertebra._typing` outside `vertebra/typing.py`), cached `vertebra.utils.module_loader` (`import_optional`, `ensure_module`) instead of raw `importlib.import_module`, and lazy PEP 562 exports in `__init__.py` files (`PY-06`, `PY-08`).
 6. **Class ordering**: Verify slots, `__init__`, properties, public methods, and private methods in sequence (`PY-09`).
 7. **Hot path execution**: Prevent loop wakeups and signature inspection on per-request paths (`PY-10`).
+8. **CLI surface discipline**: Reject new top-level commands, single-command subgroups, or framework-named groups when an existing `vtb` verb can absorb the behavior via flags or `VertebraEnv` discovery (`PY-15`).
 
 ## Suppressions Index
 

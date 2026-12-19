@@ -626,19 +626,6 @@ def normalize_oracle_transaction_priority(value: Any) -> Any:
     raise ImproperConfigurationError(msg)
 
 
-def _set_transaction_priority_attr(connection: Any, resolved: Any) -> None:
-    try:
-        connection.transaction_priority = resolved
-    except AttributeError as exc:
-        msg = "Oracle transaction priority is not supported by the underlying native Oracle connection"
-        raise DialectNotSupportedError(msg) from exc
-    except Exception as exc:
-        mapped = map_oracle_exception(exc)
-        if mapped is not None:
-            raise mapped from exc
-        raise
-
-
 def apply_oracle_transaction_priority(connection: Any, priority: Any) -> None:
     """Apply Oracle 26ai transaction priority to the underlying connection or driver."""
     resolved = normalize_oracle_transaction_priority(priority)
@@ -867,6 +854,19 @@ def apply_oracle_session_attrs(connection: Any, attrs: Mapping[str, Any]) -> Non
 _ORACLE_IDENT_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_$#]*$")
 _ORA_CODE_RE: Final[re.Pattern[str]] = re.compile(r"ORA-(\d{5})")
 _VALID_TRANSACTION_PRIORITIES: Final[frozenset[str]] = frozenset({"DEFAULT", "LOW", "MEDIUM", "HIGH"})
+
+
+def _set_transaction_priority_attr(connection: Any, resolved: Any) -> None:
+    try:
+        connection.transaction_priority = resolved
+    except AttributeError as exc:
+        msg = "Oracle transaction priority is not supported by the underlying native Oracle connection"
+        raise DialectNotSupportedError(msg) from exc
+    except Exception as exc:
+        mapped = map_oracle_exception(exc)
+        if mapped is not None:
+            raise mapped from exc
+        raise
 
 
 def _unwrap_typed_parameter(value: TypedParameter) -> Any:

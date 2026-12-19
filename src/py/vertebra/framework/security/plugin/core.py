@@ -14,7 +14,7 @@ import msgspec
 from vertebra._vertebra import Request, Response
 from vertebra.framework.di import Dependency, Provider, TypeDependency
 from vertebra.framework.exceptions import NotAuthorizedException, ServiceUnavailableException, TooManyRequestsException
-from vertebra.framework.plugins import CLIPlugin, InitPlugin, ReceiveRoutePlugin
+from vertebra.framework.plugins import InitPlugin, ReceiveRoutePlugin
 from vertebra.framework.security.config import (
     IapConfig,
     JWKSConfig,
@@ -32,7 +32,6 @@ from vertebra.framework.security.headers import (
     build_security_headers_hook,
 )
 from vertebra.framework.security.jwt import JWKSVerifier, JWTAuthGuard
-from vertebra.framework.security.plugin.cli import register_security_plugin_cli
 from vertebra.framework.security.plugin.mechanisms import (
     _PRESENTED_MECHANISMS_STATE_KEY,
     _is_async_callable,
@@ -91,8 +90,6 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    import click
-
     from vertebra.framework.app import Vertebra
     from vertebra.framework.config import AppConfig
     from vertebra.framework.routing.router import Route
@@ -106,8 +103,8 @@ _SAFE_CSRF_COOKIE_METHODS: Final[frozenset[str]] = frozenset({"GET", "HEAD", "OP
 _logger = logging.getLogger(__name__)
 
 
-class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
-    """Plugin wiring layered authentication policies, guards, CSRF, rate limiting, headers, CLI, and DI.
+class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
+    """Plugin wiring layered authentication policies, guards, CSRF, rate limiting, headers, and DI.
 
     The rate limiter, CSRF middleware, and header hooks are built once from the configuration,
     so an instance registered on several applications enforces and exposes the same objects on each.
@@ -743,10 +740,6 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             is_optional=isinstance(policy, OptionalPolicy),
         )
         route.opt[RUNTIME_PLAN_OPT_KEY] = plan
-
-    def on_cli_init(self, cli: "click.Group") -> None:
-        """Register the ``vtb security`` command group on the root Click CLI."""
-        register_security_plugin_cli(cli)
 
     async def _resolve_connect_token_context(self, context: SecurityContext, request: Request) -> SecurityContext:
         """Re-resolve a connect-token ``SecurityContext`` through this plugin's identity hooks.

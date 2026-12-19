@@ -46,19 +46,37 @@ function resolveChildIds(component: A2UIComponent): string[] {
   return ids;
 }
 
+const MAX_PROJECTED_NODES = 10_000;
+
+interface ProjectionResult {
+  readonly node: A2UIRenderNode | null;
+  readonly hasCycle: boolean;
+}
+
 function projectComponentNode(
   surface: A2UISurfaceState,
   componentId: string,
-  visited: Set<string>,
-): A2UIRenderNode | null {
-  if (visited.has(componentId)) {
-    return null;
+  ancestors: Set<string>,
+  memo: Map<string, A2UIRenderNode | null>,
+  budget: { remaining: number },
+): ProjectionResult {
+  if (ancestors.has(componentId)) {
+    return { node: null, hasCycle: true };
   }
+  if (memo.has(componentId)) {
+    return { node: memo.get(componentId) ?? null, hasCycle: false };
+  }
+  if (budget.remaining <= 0) {
+    return { node: null, hasCycle: false };
+  }
+  budget.remaining -= 1;
+
   const component = surface.components.get(componentId);
   if (!component) {
-    return null;
+    memo.set(componentId, null);
+    return { node: null, hasCycle: false };
   }
-  visited.add(componentId);
+  ancestors.add(componentId);
 
   const props: Record<string, unknown> = {};
   for (const [key, rawValue] of Object.entries(component)) {
@@ -71,22 +89,30 @@ function projectComponentNode(
     }
   }
 
+  let subtreeHasCycle = false;
   const children: A2UIRenderNode[] = [];
   for (const childId of resolveChildIds(component)) {
-    const childNode = projectComponentNode(surface, childId, visited);
-    if (childNode) {
-      children.push(childNode);
+    const childResult = projectComponentNode(surface, childId, ancestors, memo, budget);
+    if (childResult.hasCycle) {
+      subtreeHasCycle = true;
+    }
+    if (childResult.node) {
+      children.push(childResult.node);
     }
   }
-  visited.delete(componentId);
+  ancestors.delete(componentId);
 
-  return {
+  const node: A2UIRenderNode = {
     id: component.id,
     component: component.component,
     catalogId: typeof component["@catalogId"] === "string" ? component["@catalogId"] : surface.catalogId,
     props,
     children,
   };
+  if (!subtreeHasCycle && budget.remaining > 0) {
+    memo.set(componentId, node);
+  }
+  return { node, hasCycle: subtreeHasCycle };
 }
 
 /**
@@ -95,7 +121,9 @@ function projectComponentNode(
  */
 export function projectA2UISurface(surface: A2UISurfaceState, rootId?: string): A2UIRenderNode | null {
   const targetRoot = rootId ?? surface.rootId;
-  return projectComponentNode(surface, targetRoot, new Set<string>());
+  return projectComponentNode(surface, targetRoot, new Set<string>(), new Map<string, A2UIRenderNode | null>(), {
+    remaining: MAX_PROJECTED_NODES,
+  }).node;
 }
 
 function sanitizeUrl(raw: unknown): string | null {
@@ -130,7 +158,13 @@ function renderTableHtml(node: A2UIRenderNode, baseAttrs: string): string {
         return `<tr>${row.map((cell) => `<td>${escapeA2UIText(cell)}</td>`).join("")}</tr>`;
       }
       if (rpcObject(row) && columns.length > 0) {
-        return `<tr>${columns.map((col) => `<td>${escapeA2UIText(row[String(col)])}</td>`).join("")}</tr>`;
+        return `<tr>${columns
+          .map((col) => {
+            const key = String(col);
+            const cell = Object.hasOwn(row, key) ? row[key] : undefined;
+            return `<td>${escapeA2UIText(cell)}</td>`;
+          })
+          .join("")}</tr>`;
       }
       return `<tr><td>${escapeA2UIText(row)}</td></tr>`;
     })

@@ -10,13 +10,13 @@ import msgspec
 
 from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.guards import PermissionDeniedError
-from vertebra.agent.core.validation import require_positive_finite, require_positive_int
-from vertebra.agent.gcp.auth import (
-    GcpAgentIdentityAuthProvider,
-    GcpHookError,
-    _GcpJsonTransport,
-    _validate_resource_segment,
+from vertebra.agent.core.validation import (
+    require_positive_finite,
+    require_positive_int,
+    validate_resource_segment,
 )
+from vertebra.agent.gcp._transport import GcpJsonTransport
+from vertebra.agent.gcp.auth import GCPAgentIdentityAuthProvider, GCPHookError
 from vertebra.agent.hooks import BaseRuntimeHook, HookContext, ModelCallResponse
 from vertebra.agent.runtime import AgentStreamFrame, TurnRequest, TurnResponse
 from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
@@ -45,41 +45,6 @@ class ModelArmorVerdict(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Invocation status reported by Model Armor or internal fail-closed fallback."""
 
 
-def _has_nested_match_found(node: Any) -> bool:
-    if not isinstance(node, Mapping):
-        return False
-    if node.get("matchState") == "MATCH_FOUND":
-        return True
-    return any(_has_nested_match_found(val) for val in node.values() if isinstance(val, Mapping))
-
-
-def _parse_model_armor_verdict(payload: Mapping[str, Any]) -> ModelArmorVerdict:
-    sanitization = payload.get("sanitizationResult")
-    if not isinstance(sanitization, Mapping):
-        msg = "Model Armor response missing sanitizationResult object"
-        raise GcpHookError(msg, service="modelarmor")
-    filter_results = sanitization.get("filterResults")
-    matched: list[str] = []
-    if isinstance(filter_results, Mapping):
-        for key, value in filter_results.items():
-            if _has_nested_match_found(value):
-                matched.append(str(key))
-    raw_state = sanitization.get("filterMatchState")
-    if isinstance(raw_state, str) and raw_state:
-        filter_match_state = raw_state
-    else:
-        filter_match_state = "MATCH_FOUND" if matched else "NO_MATCH_FOUND"
-    raw_invocation = sanitization.get("invocationResult") or sanitization.get("invocationState")
-    invocation_state = str(raw_invocation) if isinstance(raw_invocation, str) and raw_invocation else "SUCCESS"
-    allowed = filter_match_state != "MATCH_FOUND"
-    return ModelArmorVerdict(
-        allowed=allowed,
-        filter_match_state=filter_match_state,
-        matched_filters=tuple(matched),
-        invocation_state=invocation_state,
-    )
-
-
 class ModelArmorHook(BaseRuntimeHook):
     """Screen prompts in ``before_run`` and model responses once across ``after_run`` and SSE ``on_event``."""
 
@@ -89,7 +54,7 @@ class ModelArmorHook(BaseRuntimeHook):
         project: str,
         location: str,
         template_id: str,
-        auth_provider: GcpAgentIdentityAuthProvider | None = None,
+        auth_provider: GCPAgentIdentityAuthProvider | None = None,
         http_client: AsyncHttpClient | AsyncHttpRequester | None = None,
         endpoint_base: str | None = None,
         screen_input: bool = True,
@@ -99,9 +64,9 @@ class ModelArmorHook(BaseRuntimeHook):
         max_buffer_bytes: int = 1_048_576,
         timeout_s: float = 30.0,
     ) -> None:
-        self.project: str = _validate_resource_segment(project, "ModelArmorHook.project")
-        self.location: str = _validate_resource_segment(location, "ModelArmorHook.location")
-        self.template_id: str = _validate_resource_segment(template_id, "ModelArmorHook.template_id")
+        self.project: str = validate_resource_segment(project, "ModelArmorHook.project")
+        self.location: str = validate_resource_segment(location, "ModelArmorHook.location")
+        self.template_id: str = validate_resource_segment(template_id, "ModelArmorHook.template_id")
         if endpoint_base is not None:
             cleaned_base = endpoint_base.strip().rstrip("/")
             if not cleaned_base:
@@ -118,23 +83,11 @@ class ModelArmorHook(BaseRuntimeHook):
         self.refusal_text: str = refusal_text
         self.max_buffer_bytes: int = require_positive_int(max_buffer_bytes, "ModelArmorHook.max_buffer_bytes")
         validated_timeout = require_positive_finite(timeout_s, "ModelArmorHook.timeout_s")
-        self._transport: _GcpJsonTransport = _GcpJsonTransport(
+        self._transport: GcpJsonTransport = GcpJsonTransport(
             auth_provider=auth_provider,
             http_client=http_client,
             timeout_s=validated_timeout,
         )
-
-    def _template_resource(self) -> str:
-        return f"{self.endpoint_base}/v1/projects/{self.project}/locations/{self.location}/templates/{self.template_id}"
-
-    def _buffer_key(self, turn_id: str) -> str:
-        return f"_model_armor_buf:{id(self)}:{turn_id}"
-
-    def _bytes_key(self, turn_id: str) -> str:
-        return f"_model_armor_bytes:{id(self)}:{turn_id}"
-
-    def _overflow_key(self, turn_id: str) -> str:
-        return f"_model_armor_overflow:{id(self)}:{turn_id}"
 
     async def sanitize_user_prompt(self, text: str) -> ModelArmorVerdict:
         """Call Model Armor ``sanitizeUserPrompt`` for ``text``."""
@@ -164,7 +117,7 @@ class ModelArmorHook(BaseRuntimeHook):
         if not prompt:
             return None
         try:
-            verdict = await self.sanitize_user_prompt(prompt)
+            verdict = self._apply_fail_policy(await self.sanitize_user_prompt(prompt))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -181,21 +134,6 @@ class ModelArmorHook(BaseRuntimeHook):
         if not verdict.allowed:
             raise PermissionDeniedError(self.refusal_text)
         return None
-
-    async def _evaluate_output(self, text: str, ctx: HookContext) -> ModelArmorVerdict:
-        if not text:
-            return ModelArmorVerdict(allowed=True)
-        try:
-            return await self.sanitize_model_response(text)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            _LOGGER.warning("ModelArmorHook output screening failed for turn %s", ctx.turn_id, exc_info=True)
-            return ModelArmorVerdict(
-                allowed=not self.fail_closed,
-                filter_match_state="ERROR",
-                invocation_state="ERROR",
-            )
 
     async def after_run(self, response: TurnResponse, ctx: HookContext) -> TurnResponse | None:
         """Screen model output once, cache the verdict, and replace blocked text before persistence."""
@@ -292,6 +230,43 @@ class ModelArmorHook(BaseRuntimeHook):
         """Close any internally owned HTTP client."""
         await self._transport.aclose()
 
+    def _apply_fail_policy(self, verdict: ModelArmorVerdict) -> ModelArmorVerdict:
+        if (
+            not verdict.allowed
+            and not self.fail_closed
+            and verdict.filter_match_state != "MATCH_FOUND"
+            and not verdict.matched_filters
+        ):
+            return msgspec.structs.replace(verdict, allowed=True)
+        return verdict
+
+    def _template_resource(self) -> str:
+        return f"{self.endpoint_base}/v1/projects/{self.project}/locations/{self.location}/templates/{self.template_id}"
+
+    def _buffer_key(self, turn_id: str) -> str:
+        return f"_model_armor_buf:{id(self)}:{turn_id}"
+
+    def _bytes_key(self, turn_id: str) -> str:
+        return f"_model_armor_bytes:{id(self)}:{turn_id}"
+
+    def _overflow_key(self, turn_id: str) -> str:
+        return f"_model_armor_overflow:{id(self)}:{turn_id}"
+
+    async def _evaluate_output(self, text: str, ctx: HookContext) -> ModelArmorVerdict:
+        if not text:
+            return ModelArmorVerdict(allowed=True)
+        try:
+            return self._apply_fail_policy(await self.sanitize_model_response(text))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOGGER.warning("ModelArmorHook output screening failed for turn %s", ctx.turn_id, exc_info=True)
+            return ModelArmorVerdict(
+                allowed=not self.fail_closed,
+                filter_match_state="ERROR",
+                invocation_state="ERROR",
+            )
+
 
 class GroundingCitation(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Single grounded claim span and supporting fact indices from Discovery Engine."""
@@ -332,14 +307,15 @@ class GroundingHook(BaseRuntimeHook):
         min_support_score: float = 0.5,
         block_unsupported: bool = False,
         unsupported_text: str = "Response could not be grounded against verified facts.",
-        auth_provider: GcpAgentIdentityAuthProvider | None = None,
+        max_buffer_bytes: int = 1_048_576,
+        auth_provider: GCPAgentIdentityAuthProvider | None = None,
         http_client: AsyncHttpClient | AsyncHttpRequester | None = None,
         endpoint_base: str | None = None,
         timeout_s: float = 30.0,
     ) -> None:
-        self.project: str = _validate_resource_segment(project, "GroundingHook.project")
-        self.location: str = _validate_resource_segment(location, "GroundingHook.location")
-        self.grounding_config: str = _validate_resource_segment(
+        self.project: str = validate_resource_segment(project, "GroundingHook.project")
+        self.location: str = validate_resource_segment(location, "GroundingHook.location")
+        self.grounding_config: str = validate_resource_segment(
             grounding_config,
             "GroundingHook.grounding_config",
         )
@@ -364,8 +340,9 @@ class GroundingHook(BaseRuntimeHook):
         self.min_support_score: float = float(min_support_score)
         self.block_unsupported: bool = block_unsupported
         self.unsupported_text: str = unsupported_text
+        self.max_buffer_bytes: int = require_positive_int(max_buffer_bytes, "GroundingHook.max_buffer_bytes")
         validated_timeout = require_positive_finite(timeout_s, "GroundingHook.timeout_s")
-        self._transport: _GcpJsonTransport = _GcpJsonTransport(
+        self._transport: GcpJsonTransport = GcpJsonTransport(
             auth_provider=auth_provider,
             http_client=http_client,
             timeout_s=validated_timeout,
@@ -386,7 +363,7 @@ class GroundingHook(BaseRuntimeHook):
         raw_score = decoded.get("supportScore", 0.0)
         if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)) or not math.isfinite(raw_score):
             msg = "Discovery Engine CheckGrounding response has invalid supportScore"
-            raise GcpHookError(msg, service="discoveryengine")
+            raise GCPHookError(msg, service="discoveryengine")
         support_score = float(raw_score)
 
         citations: list[GroundingCitation] = []
@@ -466,13 +443,133 @@ class GroundingHook(BaseRuntimeHook):
             ],
         }
         if not result.supported and self.block_unsupported:
+            ctx.state[self._blocked_key(ctx.turn_id)] = True
             return msgspec.structs.replace(
                 response,
                 text=self.unsupported_text,
+                tool_calls=(),
                 provider_metadata=merged_metadata,
             )
+        ctx.state[self._blocked_key(ctx.turn_id)] = False
         return msgspec.structs.replace(response, provider_metadata=merged_metadata)
+
+    async def on_event(
+        self, frame: AgentStreamFrame, ctx: HookContext
+    ) -> AgentStreamFrame | Sequence[AgentStreamFrame] | None:
+        """Buffer SSE ``delta`` frames when ``block_unsupported=True`` and flush or replace once evaluated."""
+        if not self.block_unsupported:
+            return None
+
+        buf_key = self._buffer_key(ctx.turn_id)
+        bytes_key = self._bytes_key(ctx.turn_id)
+        overflow_key = self._overflow_key(ctx.turn_id)
+        blocked_key = self._blocked_key(ctx.turn_id)
+
+        if frame.event_type == "delta":
+            current_bytes = int(ctx.state.get(bytes_key, 0)) + len(frame.text.encode("utf-8"))
+            ctx.state[bytes_key] = current_bytes
+            if current_bytes > self.max_buffer_bytes or ctx.state.get(overflow_key):
+                ctx.state[overflow_key] = True
+            else:
+                buffered = ctx.state.get(buf_key)
+                if not isinstance(buffered, list):
+                    buffered = []
+                    ctx.state[buf_key] = buffered
+                buffered.append(frame)
+            return ()
+
+        if frame.event_type == "tool_call":
+            raw_buffered = ctx.state.pop(buf_key, ())
+            buffered_frames = tuple(raw_buffered) if isinstance(raw_buffered, Sequence) else ()
+            ctx.state.pop(bytes_key, None)
+            ctx.state.pop(overflow_key, None)
+            if not buffered_frames:
+                return None
+            return (*buffered_frames, frame)
+
+        if frame.event_type != "done":
+            return None
+
+        raw_buffered = ctx.state.pop(buf_key, ())
+        buffered_frames = tuple(raw_buffered) if isinstance(raw_buffered, Sequence) else ()
+        overflow = bool(ctx.state.pop(overflow_key, False))
+        ctx.state.pop(bytes_key, None)
+        blocked = bool(ctx.state.pop(blocked_key, False))
+        cached_result = ctx.state.get("grounding_result")
+        if isinstance(cached_result, GroundingResult) and not cached_result.supported:
+            blocked = True
+
+        if blocked or overflow:
+            replaced_frame = AgentStreamFrame(
+                turn_id=frame.turn_id,
+                event_type="screening_replaced",
+                agent_name=frame.agent_name,
+                text=self.unsupported_text,
+            )
+            return (replaced_frame, frame)
+
+        flush_frame = AgentStreamFrame(
+            turn_id=frame.turn_id,
+            event_type="screening_flush",
+            agent_name=frame.agent_name,
+        )
+        return (*buffered_frames, flush_frame, frame)
 
     async def aclose(self) -> None:
         """Close any internally owned HTTP client."""
         await self._transport.aclose()
+
+    def _buffer_key(self, turn_id: str) -> str:
+        return f"_grounding_buf:{id(self)}:{turn_id}"
+
+    def _bytes_key(self, turn_id: str) -> str:
+        return f"_grounding_bytes:{id(self)}:{turn_id}"
+
+    def _overflow_key(self, turn_id: str) -> str:
+        return f"_grounding_overflow:{id(self)}:{turn_id}"
+
+    def _blocked_key(self, turn_id: str) -> str:
+        return f"_grounding_blocked:{id(self)}:{turn_id}"
+
+
+def _has_nested_match_found(node: Any) -> bool:
+    if not isinstance(node, Mapping):
+        return False
+    if node.get("matchState") == "MATCH_FOUND":
+        return True
+    return any(_has_nested_match_found(val) for val in node.values() if isinstance(val, Mapping))
+
+
+def _parse_model_armor_verdict(payload: Mapping[str, Any]) -> ModelArmorVerdict:
+    sanitization = payload.get("sanitizationResult")
+    if not isinstance(sanitization, Mapping):
+        msg = "Model Armor response missing sanitizationResult object"
+        raise GCPHookError(msg, service="modelarmor")
+    filter_results = sanitization.get("filterResults")
+    matched: list[str] = []
+    if isinstance(filter_results, Mapping):
+        for key, value in filter_results.items():
+            if _has_nested_match_found(value):
+                matched.append(str(key))
+    raw_state = sanitization.get("filterMatchState")
+    if isinstance(raw_state, str) and raw_state:
+        filter_match_state = raw_state
+    else:
+        filter_match_state = "MATCH_FOUND" if matched else "FILTER_MATCH_STATE_UNSPECIFIED"
+    raw_invocation = sanitization.get("invocationResult") or sanitization.get("invocationState")
+    if raw_invocation is None or raw_invocation == "":
+        invocation_state = "SUCCESS"
+        invocation_ok = True
+    elif isinstance(raw_invocation, str):
+        invocation_state = raw_invocation
+        invocation_ok = raw_invocation == "SUCCESS"
+    else:
+        invocation_state = str(raw_invocation)
+        invocation_ok = False
+    allowed = filter_match_state == "NO_MATCH_FOUND" and not matched and invocation_ok
+    return ModelArmorVerdict(
+        allowed=allowed,
+        filter_match_state=filter_match_state,
+        matched_filters=tuple(matched),
+        invocation_state=invocation_state,
+    )

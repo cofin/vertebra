@@ -220,6 +220,7 @@ def test_agent_import_keeps_ui_and_live_subpackages_strictly_lazy() -> None:
         text=True,
         env=env,
         check=True,
+        timeout=60,
     )
 
 
@@ -268,118 +269,46 @@ def test_removed_legacy_workflow_exports_raise_attribute_error(
         (vertebra.agent, "APP_STATE_PREFIX"),
         (vertebra.agent, "USER_STATE_PREFIX"),
         (vertebra.agent, "TEMP_STATE_PREFIX"),
-        (vertebra.agent.providers, "ServiceTier"),
-        (vertebra.agent.providers, "GenerationOptions"),
-        (vertebra.agent.providers, "ModelCapabilities"),
-        (vertebra.agent.providers, "TextPart"),
-        (vertebra.agent.providers, "BinaryPart"),
-        (vertebra.agent.providers, "FileUriPart"),
-        (vertebra.agent.providers, "ContentPart"),
-        (vertebra.agent.providers, "FallbackModelProvider"),
-    ],
-)
-def test_ch03_lazy_exports_resolve_and_cache(
-    monkeypatch: pytest.MonkeyPatch,
-    package: types.ModuleType,
-    symbol_name: str,
-) -> None:
-    """Every ch03 export on vertebra.agent and vertebra.agent.providers resolves and caches in globals."""
-    assert symbol_name in getattr(package, "__all__", ())
-    monkeypatch.delitem(package.__dict__, symbol_name, raising=False)
-    value = getattr(package, symbol_name)
-    assert value is not None
-    assert package.__dict__[symbol_name] is value
-
-
-@pytest.mark.parametrize(
-    ("package", "symbol_name"),
-    [
         (vertebra.agent, "DisallowedAction"),
         (vertebra.agent, "FileUriPolicy"),
         (vertebra.agent, "FileUriPolicyError"),
         (vertebra.agent, "GeminiLiveSession"),
-        (vertebra.agent, "InteractionsApiTransport"),
+        (vertebra.agent, "InteractionsAPITransport"),
         (vertebra.agent, "LiveContextUpdate"),
         (vertebra.agent, "a2a_to_tools"),
         (vertebra.agent, "workflow_to_mcp"),
-        (vertebra.agent.bridges, "a2a_to_tools"),
-        (vertebra.agent.bridges, "workflow_to_mcp"),
-        (vertebra.agent.mcp.client, "MAX_OUTPUT_SCHEMA_CHARS"),
-        (vertebra.agent.a2a, "DisallowedAction"),
-        (vertebra.agent.a2a, "FileUriPolicy"),
-        (vertebra.agent.a2a, "FileUriPolicyError"),
-        (vertebra.agent.a2a, "InteractionsApiTransport"),
-        (vertebra.agent.live, "GeminiLiveSession"),
-        (vertebra.agent.live, "LiveContextUpdate"),
-    ],
-)
-def test_ch04_lazy_exports_resolve_and_cache(
-    monkeypatch: pytest.MonkeyPatch,
-    package: types.ModuleType,
-    symbol_name: str,
-) -> None:
-    """Every ch04 export resolves and caches in globals across agent, bridges, mcp.client, a2a, and live."""
-    assert symbol_name in getattr(package, "__all__", ())
-    lazy_map = getattr(package, "_EXPORT_MAP", getattr(package, "_EXPORTS", ()))
-    if symbol_name in lazy_map:
-        monkeypatch.delitem(package.__dict__, symbol_name, raising=False)
-    value = getattr(package, symbol_name)
-    assert value is not None
-    assert package.__dict__[symbol_name] is value
-
-
-@pytest.mark.parametrize(
-    "symbol_name",
-    [
-        "artifacts",
-        "environments",
-        "eval",
-        "gcp",
-        "DEFAULT_ARTIFACT_PREFIX",
-        "USER_ARTIFACT_PREFIX",
-        "AgentArtifactService",
-        "ArtifactMetadata",
-        "ArtifactPayload",
-        "AgentEnvironment",
-        "EnvironmentFileEntry",
-        "EnvironmentPathError",
-        "EnvironmentScope",
-        "ExecResult",
-        "LocalEnvironment",
-        "BigQueryAgentAnalytics",
-        "BigQueryAnalyticsRecord",
-        "GcpAgentIdentityAuthProvider",
-        "GcpHookError",
-        "GroundingCitation",
-        "GroundingHook",
-        "GroundingResult",
-        "ModelArmorHook",
-        "ModelArmorVerdict",
-        "PassAtKResult",
-        "ThresholdSample",
-        "ThresholdTuneResult",
-        "ToolArgsMatchResult",
-        "ToolArgsMatcher",
-        "evaluate_pass_at_k",
-        "evaluate_pass_pow_k",
-        "tune_classifier_threshold",
-    ],
-)
-def test_ch05_lazy_exports_resolve_and_cache(
-    monkeypatch: pytest.MonkeyPatch,
-    symbol_name: str,
-) -> None:
-    """Every ch05 export on vertebra.agent resolves and caches in module globals."""
-    assert symbol_name in vertebra.agent.__all__
-    monkeypatch.delitem(vertebra.agent.__dict__, symbol_name, raising=False)
-    value = getattr(vertebra.agent, symbol_name)
-    assert value is not None
-    assert vertebra.agent.__dict__[symbol_name] is value
-
-
-@pytest.mark.parametrize(
-    ("package", "symbol_name"),
-    [
+        (vertebra.agent, "artifacts"),
+        (vertebra.agent, "environments"),
+        (vertebra.agent, "eval"),
+        (vertebra.agent, "gcp"),
+        (vertebra.agent, "DEFAULT_ARTIFACT_PREFIX"),
+        (vertebra.agent, "USER_ARTIFACT_PREFIX"),
+        (vertebra.agent, "AgentArtifactService"),
+        (vertebra.agent, "ArtifactMetadata"),
+        (vertebra.agent, "ArtifactPayload"),
+        (vertebra.agent, "AgentEnvironment"),
+        (vertebra.agent, "EnvironmentFileEntry"),
+        (vertebra.agent, "EnvironmentPathError"),
+        (vertebra.agent, "EnvironmentScope"),
+        (vertebra.agent, "ExecResult"),
+        (vertebra.agent, "LocalEnvironment"),
+        (vertebra.agent, "BigQueryAgentAnalytics"),
+        (vertebra.agent, "BigQueryAnalyticsRecord"),
+        (vertebra.agent, "GCPAgentIdentityAuthProvider"),
+        (vertebra.agent, "GCPHookError"),
+        (vertebra.agent, "GroundingCitation"),
+        (vertebra.agent, "GroundingHook"),
+        (vertebra.agent, "GroundingResult"),
+        (vertebra.agent, "ModelArmorHook"),
+        (vertebra.agent, "ModelArmorVerdict"),
+        (vertebra.agent, "PassAtKResult"),
+        (vertebra.agent, "ThresholdSample"),
+        (vertebra.agent, "ThresholdTuneResult"),
+        (vertebra.agent, "ToolArgsMatchResult"),
+        (vertebra.agent, "ToolArgsMatcher"),
+        (vertebra.agent, "evaluate_pass_at_k"),
+        (vertebra.agent, "evaluate_pass_pow_k"),
+        (vertebra.agent, "tune_classifier_threshold"),
         (vertebra.agent, "bots"),
         (vertebra.agent, "BotActionButton"),
         (vertebra.agent, "BotAdapter"),
@@ -396,6 +325,23 @@ def test_ch05_lazy_exports_resolve_and_cache(
         (vertebra.agent, "GoogleChatBotConfig"),
         (vertebra.agent, "SlackBotAdapter"),
         (vertebra.agent, "SlackBotConfig"),
+        (vertebra.agent.providers, "ServiceTier"),
+        (vertebra.agent.providers, "GenerationOptions"),
+        (vertebra.agent.providers, "ModelCapabilities"),
+        (vertebra.agent.providers, "TextPart"),
+        (vertebra.agent.providers, "BinaryPart"),
+        (vertebra.agent.providers, "FileUriPart"),
+        (vertebra.agent.providers, "ContentPart"),
+        (vertebra.agent.providers, "FallbackModelProvider"),
+        (vertebra.agent.bridges, "a2a_to_tools"),
+        (vertebra.agent.bridges, "workflow_to_mcp"),
+        (vertebra.agent.mcp.client, "MAX_OUTPUT_SCHEMA_CHARS"),
+        (vertebra.agent.a2a, "DisallowedAction"),
+        (vertebra.agent.a2a, "FileUriPolicy"),
+        (vertebra.agent.a2a, "FileUriPolicyError"),
+        (vertebra.agent.a2a, "InteractionsAPITransport"),
+        (vertebra.agent.live, "GeminiLiveSession"),
+        (vertebra.agent.live, "LiveContextUpdate"),
         (vertebra.agent.bots, "BotActionButton"),
         (vertebra.agent.bots, "BotActionKind"),
         (vertebra.agent.bots, "BotActionStyle"),
@@ -431,18 +377,29 @@ def test_ch05_lazy_exports_resolve_and_cache(
         (vertebra.agent.bots, "parse_hitl_action_id"),
     ],
 )
-def test_ch06_lazy_exports_resolve_and_cache(
+def test_agent_runtime_lazy_exports_resolve_and_cache(
     monkeypatch: pytest.MonkeyPatch,
     package: types.ModuleType,
     symbol_name: str,
 ) -> None:
-    """Every ch06 bot export on vertebra.agent and vertebra.agent.bots resolves and caches cleanly."""
+    """Every runtime export across agent subpackages resolves and caches in module globals."""
+    assert symbol_name in getattr(package, "__all__", ())
+    lazy_map = getattr(package, "_EXPORT_MAP", getattr(package, "_EXPORTS", ()))
+    if symbol_name in lazy_map:
+        monkeypatch.delitem(package.__dict__, symbol_name, raising=False)
+    value = getattr(package, symbol_name)
+    assert value is not None
+    assert package.__dict__[symbol_name] is value
+
+
+@pytest.mark.parametrize(
+    "package",
+    [vertebra.agent, vertebra.agent.bots],
+    ids=["vertebra.agent", "vertebra.agent.bots"],
+)
+def test_agent_and_bots_all_exports_are_sorted(package: types.ModuleType) -> None:
+    """Public ``__all__`` exports on ``vertebra.agent`` and ``vertebra.agent.bots`` are canonically sorted."""
     assert list(package.__all__) == sorted(
         package.__all__,
         key=lambda name: (0 if name.isupper() else (1 if name[0].isupper() else 2), name),
     )
-    assert symbol_name in package.__all__
-    monkeypatch.delitem(package.__dict__, symbol_name, raising=False)
-    value = getattr(package, symbol_name)
-    assert value is not None
-    assert package.__dict__[symbol_name] is value

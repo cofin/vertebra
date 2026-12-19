@@ -908,13 +908,14 @@ def _relocatable_runtime_reference(path: Path, target: BuildTarget, dependency: 
         commands = _run_checked(["otool", "-l", str(path)], "Unable to inspect staged Python's loader paths")
         paths = re.findall(r"cmd LC_RPATH\n\s+cmdsize [^\n]+\n\s+path ([^\n]+) \(offset \d+\)", commands)
         return bool(paths) and all(path in relative_paths for path in paths)
+    linux_relative_paths = ("$ORIGIN/../lib", "${ORIGIN}/../lib")
+    if dependency in {f"{relative}/{library}" for relative in linux_relative_paths}:
+        return True
     if dependency != library:
         return False
     commands = _run_checked(["readelf", "-W", "-d", str(path)], "Unable to inspect staged Python's loader paths")
     entries = re.findall(r"\((?:RUNPATH|RPATH)\)[^\[]*\[([^\]]+)\]", commands)
-    return bool(entries) and all(
-        part in ("$ORIGIN/../lib", "${ORIGIN}/../lib") for entry in entries for part in entry.split(":")
-    )
+    return bool(entries) and all(part in linux_relative_paths for entry in entries for part in entry.split(":"))
 
 
 def _validate_server(server: Path, library_dir: Path, target: BuildTarget) -> str:

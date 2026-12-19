@@ -30,7 +30,7 @@ from vertebra.build.spa import (
     _stage_worker,
     export_static_spa,
 )
-from vertebra.cli.js import js
+from vertebra.cli.build import build as build_cmd
 from vertebra.framework.config import CrossOriginIsolationPolicy
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -70,7 +70,7 @@ void import("./lazy").then(({ useLazy }) => useLazy());
     monkeypatch.delenv("API_BASE_URL", raising=False)
     base = "./" if asset_base == "./" else "/portal/"
 
-    result = CliRunner().invoke(js, ["build", "--target", "static", "--api-base-url", "https://api.example.test/v1"])
+    result = CliRunner().invoke(build_cmd, ["--target", "static", "--api-base-url", "https://api.example.test/v1"])
     assert result.exit_code == 0, result.output
     dist = tmp_path / "dist"
     index = (dist / "index.html").read_text()
@@ -104,7 +104,7 @@ def test_api_base_priority_escaping_and_assets_are_independent(tmp_path: Path, m
     expected = "https://configured.example/v1"
 
     def export(*args: str) -> tuple[dict[str, str], str]:
-        result = runner.invoke(js, ["build", "--target", "static", *args])
+        result = runner.invoke(build_cmd, ["--target", "static", *args])
         assert result.exit_code == 0, result.output
         output = tmp_path / "dist"
         assets = {
@@ -147,14 +147,14 @@ def test_static_requires_explicit_multi_entry_and_keeps_previous_build_on_failur
     second.write_text('document.body.dataset.page = "second";')
     monkeypatch.chdir(tmp_path)
     runner = CliRunner()
-    build = ["build", "--target", "static"]
-    unselected = runner.invoke(js, build)
+    build_args = ["--target", "static"]
+    unselected = runner.invoke(build_cmd, build_args)
     assert unselected.exit_code != 0 and "--entry" in unselected.output
-    selected = runner.invoke(js, [*build, "--entry", "src/second.ts"])
+    selected = runner.invoke(build_cmd, [*build_args, "--entry", "src/second.ts"])
     assert selected.exit_code == 0, selected.output
     previous = (tmp_path / "dist" / "index.html").read_bytes()
     second.write_text("import './missing-module'\n")
-    failed = runner.invoke(js, [*build, "--entry", "src/second.ts"])
+    failed = runner.invoke(build_cmd, [*build_args, "--entry", "src/second.ts"])
     assert failed.exit_code != 0 and "missing-module" in failed.output
     assert (tmp_path / "dist" / "index.html").read_bytes() == previous
 
@@ -170,25 +170,25 @@ def test_static_build_preserves_unowned_files_and_replaces_generated_outputs(
     user_file = site / "notes.md"
     user_file.write_bytes(b"Keep this file")
     runner = CliRunner()
-    args = ["build", "--target", "static"]
+    args = ["--target", "static"]
 
-    rejected = runner.invoke(js, args)
+    rejected = runner.invoke(build_cmd, args)
     assert rejected.exit_code != 0 and "generated static SPA output" in " ".join(rejected.output.split())
     assert user_file.read_bytes() == b"Keep this file"
     assert not (site / "index.html").exists()
 
     user_file.unlink()
-    first = runner.invoke(js, args)
+    first = runner.invoke(build_cmd, args)
     assert first.exit_code == 0, first.output
     first_entry = next(site.glob("main-*.js"))
     (tmp_path / "src" / "main.ts").write_text('document.body.dataset.ready = "changed";\n')
-    rebuilt = runner.invoke(js, args)
+    rebuilt = runner.invoke(build_cmd, args)
     assert rebuilt.exit_code == 0, rebuilt.output
     assert not first_entry.exists()
 
     user_file.write_bytes(b"Keep this file in an exported tree")
     index = (site / "index.html").read_bytes()
-    rejected = runner.invoke(js, args)
+    rejected = runner.invoke(build_cmd, args)
     assert rejected.exit_code != 0 and "generated static SPA output" in " ".join(rejected.output.split())
     assert user_file.read_bytes() == b"Keep this file in an exported tree"
     assert (site / "index.html").read_bytes() == index
@@ -200,14 +200,14 @@ def test_native_default_build_keeps_bundle_entrypoint_and_validates_static_optio
     _project(tmp_path)
     monkeypatch.chdir(tmp_path)
     runner = CliRunner()
-    invalid = runner.invoke(js, ["build", "--api-base-url", "https://example.test"])
+    invalid = runner.invoke(build_cmd, ["--api-base-url", "https://example.test"])
     assert invalid.exit_code != 0 and "--target static" in invalid.output
     for asset_base in ("//evil.example/", "/a/../b/", "https://evil.example", "/%2e%2e/"):
-        result = runner.invoke(js, ["build", "--target", "static", "--asset-base-url", asset_base])
+        result = runner.invoke(build_cmd, ["--target", "static", "--asset-base-url", asset_base])
         assert result.exit_code != 0 and "asset base" in result.output.lower()
     assert not (tmp_path / "dist").exists()
     pytest.importorskip("vertebra._bundler")
-    default_build = runner.invoke(js, ["build"])
+    default_build = runner.invoke(build_cmd, [])
     assert default_build.exit_code == 0, default_build.output
     assert (tmp_path / "dist" / "main.js").is_file()
     assert not (tmp_path / "dist" / "index.html").exists()
@@ -378,7 +378,7 @@ if (!sessionStorage.getItem(key)) {
     (source / "fixture.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
     (source / "lazy.ts").write_text('export function lazy() { return "loaded"; }')
     monkeypatch.chdir(tmp_path)
-    result = CliRunner().invoke(js, ["build", "--target", "static", "--api-base-url", "/mock-api"])
+    result = CliRunner().invoke(build_cmd, ["--target", "static", "--api-base-url", "/mock-api"])
     assert result.exit_code == 0, result.output
     dist = tmp_path / "dist"
     ready = threading.Event()
@@ -856,7 +856,7 @@ output = "sw.js"
     monkeypatch.chdir(tmp_path)
     node_path_before = os.environ.get("NODE_PATH")
 
-    result = CliRunner().invoke(js, ["build", "--target", "static"])
+    result = CliRunner().invoke(build_cmd, ["--target", "static"])
 
     assert result.exit_code == 0, result.output
     output = tmp_path / "src" / "py" / "app" / "static" / "dist"

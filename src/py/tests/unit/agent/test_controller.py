@@ -28,7 +28,7 @@ from vertebra.agent import (
     Tool,
     agent_turn_channel,
 )
-from vertebra.agent.confirmation import CacheConfirmationStore, ConfirmationGate
+from vertebra.agent.confirmation import AsyncConfirmationGate, CacheConfirmationStore
 from vertebra.agent.controller import WorkflowResumeRequest
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.providers.types import ServiceTier
@@ -1155,10 +1155,10 @@ async def test_controller_decide_confirmation_async_cache_store_and_aclose(
     """decide_confirmation uses async ConfirmationGate methods on CacheConfirmationStore and aclose cleans local tasks and flushes."""
     cache_store = SyncCacheStore("memory://")
     confirm_store = CacheConfirmationStore(cache_store)
-    gate = ConfirmationGate(store=confirm_store)
+    gate = AsyncConfirmationGate(store=confirm_store)
     owner_ctx = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
     owner_key = owner_ctx.identity.owner_key()
-    ticket = await gate.arequest_confirmation("run_cmd", "call-1", {"cmd": "ls"}, owner_id=owner_key)
+    ticket = await gate.request_confirmation("run_cmd", "call-1", {"cmd": "ls"}, owner_id=owner_key)
 
     backing = MemorySessionStore()
     buffered = BufferedSessionStore(backing)
@@ -1189,7 +1189,7 @@ async def test_controller_decide_confirmation_async_cache_store_and_aclose(
             context=owner_ctx,
         )
         assert res == {"status": "ok", "decision": decision, "token": ticket.token}
-        updated_ticket = await gate.aget_ticket(ticket.token)
+        updated_ticket = await gate.get_ticket(ticket.token)
         assert updated_ticket is not None
         assert updated_ticket.status == ("approved" if decision == "approve" else "rejected")
 

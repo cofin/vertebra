@@ -1,11 +1,13 @@
 """Pre-output failover model provider wrapping ordered fallback endpoints."""
 
-import inspect
+import contextvars
+import errno
+import socket
 from collections.abc import AsyncGenerator, AsyncIterator, Collection, Sequence
-from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 
-from vertebra.agent.core.awaitables import aclose_quietly
+from vertebra._vertebra import HttpConnectError, HttpTimeoutError
+from vertebra.agent.core.awaitables import aclose_quietly, provider_kwarg_caps
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.providers.types import ServiceTier
@@ -25,61 +27,6 @@ DEFAULT_FALLBACK_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 5
 """HTTP status codes eligible for pre-delta failover, excluding request timeout 408."""
 
 
-@lru_cache(maxsize=512)
-def _cached_provider_kwarg_caps(target: Any) -> tuple[bool, bool, bool]:
-    signature = inspect.signature(target)
-    params = signature.parameters
-    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
-        return True, True, True
-    kw_kinds = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-    return (
-        "context" in params and params["context"].kind in kw_kinds,
-        "generation_options" in params and params["generation_options"].kind in kw_kinds,
-        "service_tier" in params and params["service_tier"].kind in kw_kinds,
-    )
-
-
-def _provider_kwarg_caps(method: Any) -> tuple[bool, bool, bool]:
-    key = getattr(method, "__func__", method)
-    try:
-        return _cached_provider_kwarg_caps(key)
-    except TypeError:
-        signature = inspect.signature(method)
-        params = signature.parameters
-        if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
-            return True, True, True
-        kw_kinds = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        return (
-            "context" in params and params["context"].kind in kw_kinds,
-            "generation_options" in params and params["generation_options"].kind in kw_kinds,
-            "service_tier" in params and params["service_tier"].kind in kw_kinds,
-        )
-
-
-def _context_with_generation_options(
-    context: AgentContext | None,
-    generation_options: "GenerationOptions | None",
-) -> AgentContext | None:
-    if generation_options is None:
-        return context
-    if context is None:
-        return AgentContext(metadata={GENERATION_OPTIONS_CONTEXT_KEY: generation_options})
-    forked = context.fork()
-    forked.cancellation_token = context.cancellation_token
-    forked.metadata[GENERATION_OPTIONS_CONTEXT_KEY] = generation_options
-    return forked
-
-
-async def _iter_single_as_batches(
-    stream: "AsyncIterator[ModelDelta]",
-) -> "AsyncGenerator[tuple[ModelDelta, ...]]":
-    try:
-        async for delta in stream:
-            yield (delta,)
-    finally:
-        await aclose_quietly(stream)
-
-
 class FallbackModelProvider(BatchStreamMixin):
     """Fail over across ordered model providers before the first non-marker delta is emitted."""
 
@@ -93,29 +40,33 @@ class FallbackModelProvider(BatchStreamMixin):
             raise ValueError("FallbackModelProvider requires at least one provider")
         self._providers: tuple[ModelProvider | BatchedModelProvider, ...] = resolved
         self._fallback_status_codes: frozenset[int] = frozenset(fallback_status_codes)
-        self._active_index: int = 0
+        self._active_index_var: contextvars.ContextVar[int] = contextvars.ContextVar(
+            f"vertebra_fallback_active_index_{id(self)}",
+            default=0,
+        )
 
     @property
     def model(self) -> str:
         """Return the model identifier exposed by the currently active provider."""
-        active = self._providers[self._active_index]
+        active = self._providers[self._active_index_var.get()]
         value = getattr(active, "model", None)
         return value if isinstance(value, str) else ""
 
     @property
     def provider_name(self) -> str:
         """Return the provider system identifier for the currently active provider."""
-        active = self._providers[self._active_index]
+        active = self._providers[self._active_index_var.get()]
         value = getattr(active, "provider_name", None)
         return value if isinstance(value, str) and value else type(active).__name__
 
     @property
     def replay_key(self) -> str:
         """Return a replay key scoped to the active provider index so failover state stays isolated."""
-        active = self._providers[self._active_index]
+        active_index = self._active_index_var.get()
+        active = self._providers[active_index]
         base_key = getattr(active, "replay_key", None)
         prefix = base_key if isinstance(base_key, str) and base_key else f"{self.provider_name}:{self.model}"
-        return f"fallback:{self._active_index}:{prefix}"
+        return f"fallback:{active_index}:{prefix}"
 
     async def stream_chat_batches(
         self,
@@ -130,7 +81,7 @@ class FallbackModelProvider(BatchStreamMixin):
         """Stream delta batches, failing over only before yielding the first non-``raw_started`` delta."""
         last_index = len(self._providers) - 1
         for idx, provider in enumerate(self._providers):
-            self._active_index = idx
+            self._active_index_var.set(idx)
             emitted_delta = False
             stream: AsyncIterator[Sequence[ModelDelta]] | None = None
             try:
@@ -148,13 +99,8 @@ class FallbackModelProvider(BatchStreamMixin):
                         emitted_delta = True
                     yield batch
             except Exception as exc:
-                status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
                 can_failover = (
-                    not emitted_delta
-                    and idx < last_index
-                    and isinstance(status, int)
-                    and not isinstance(status, bool)
-                    and status in self._fallback_status_codes
+                    not emitted_delta and idx < last_index and _is_failover_error(exc, self._fallback_status_codes)
                 )
                 if not can_failover:
                     raise
@@ -183,7 +129,7 @@ class FallbackModelProvider(BatchStreamMixin):
         start_batches = getattr(provider, "stream_chat_batches", None)
         batched = callable(start_batches)
         target_method = start_batches if batched else cast("ModelProvider", provider).stream_chat
-        accepts_context, accepts_gen_opts, accepts_service_tier = _provider_kwarg_caps(target_method)
+        accepts_context, accepts_gen_opts, accepts_service_tier = provider_kwarg_caps(target_method)
         kwargs: dict[str, Any] = {}
         if accepts_gen_opts:
             kwargs["generation_options"] = generation_options
@@ -204,3 +150,57 @@ class FallbackModelProvider(BatchStreamMixin):
             cast("Any", target_method)(messages, tools, system_instruction, **kwargs),
         )
         return _iter_single_as_batches(delta_stream)
+
+
+_NETWORK_ERRNOS: frozenset[int] = frozenset(
+    code
+    for name in (
+        "ECONNABORTED",
+        "ECONNREFUSED",
+        "ECONNRESET",
+        "EHOSTDOWN",
+        "EHOSTUNREACH",
+        "ENETDOWN",
+        "ENETRESET",
+        "ENETUNREACH",
+        "EPIPE",
+        "ESHUTDOWN",
+        "ETIMEDOUT",
+    )
+    if isinstance((code := getattr(errno, name, None)), int)
+)
+
+
+def _is_failover_error(exc: Exception, status_codes: frozenset[int]) -> bool:
+    if isinstance(exc, (ConnectionError, TimeoutError, socket.gaierror, HttpConnectError, HttpTimeoutError)):
+        return True
+    if isinstance(exc, OSError) and exc.errno in _NETWORK_ERRNOS:
+        return True
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(exc, "code", None)
+    return isinstance(status, int) and not isinstance(status, bool) and status in status_codes
+
+
+def _context_with_generation_options(
+    context: AgentContext | None,
+    generation_options: "GenerationOptions | None",
+) -> AgentContext | None:
+    if generation_options is None:
+        return context
+    if context is None:
+        return AgentContext(metadata={GENERATION_OPTIONS_CONTEXT_KEY: generation_options})
+    forked = context.fork()
+    forked.cancellation_token = context.cancellation_token
+    forked.metadata[GENERATION_OPTIONS_CONTEXT_KEY] = generation_options
+    return forked
+
+
+async def _iter_single_as_batches(
+    stream: "AsyncIterator[ModelDelta]",
+) -> "AsyncGenerator[tuple[ModelDelta, ...]]":
+    try:
+        async for delta in stream:
+            yield (delta,)
+    finally:
+        await aclose_quietly(stream)

@@ -297,6 +297,8 @@ class ServerLaunchEnv(msgspec.Struct, frozen=True):
     access_log: bool | None = None
     access_log_format: str | None = None
     stream_queue_depth: int | None = None
+    bot_loops: str | None = None
+    app_dir: Path | None = None
 
     def __post_init__(self) -> None:
         """Validate server launch settings."""
@@ -320,7 +322,11 @@ class ServerLaunchEnv(msgspec.Struct, frozen=True):
         env["VERTEBRA_PYTHON_BIN"] = sys.executable
 
         cwd = os.getcwd()
-        path_entries: list[str] = [cwd]
+        path_entries: list[str] = []
+        if self.app_dir is not None:
+            path_entries.append(str(self.app_dir.resolve()))
+        if cwd not in path_entries:
+            path_entries.append(cwd)
         for key in ("purelib", "platlib"):
             candidate = sysconfig.get_path(key)
             if candidate and candidate not in path_entries:
@@ -408,5 +414,9 @@ class ServerLaunchEnv(msgspec.Struct, frozen=True):
             env["VERTEBRA_BASE_APP"] = self.base_app_path
         if self.stream_queue_depth is not None:
             env["VERTEBRA_STREAM_QUEUE_DEPTH"] = str(self.stream_queue_depth)
+        if self.bot_loops is not None:
+            trimmed_bot_loops = self.bot_loops.strip()
+            if trimmed_bot_loops:
+                env["VERTEBRA_BOT_LOOPS"] = trimmed_bot_loops
 
         return env

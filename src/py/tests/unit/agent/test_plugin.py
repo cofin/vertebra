@@ -1061,7 +1061,7 @@ async def test_agent_plugin_hooks_workflows_stores_and_shutdown_cleanup(
             assert plugin.runtime.hooks == (hook_a, hook_b)
         else:
             assert plugin.runtime.hooks == (hook_a,)
-            assert plugin.runtime.confirmation_gate._store is confirm_store
+            assert plugin.runtime.confirmation_gate.store is confirm_store
             plugin.runtime.model_provider = provider
 
         await buffered_sessions.save("anonymous", "s-shutdown", [AgentMessage(role="user", content="buffered")])
@@ -1110,8 +1110,8 @@ async def test_agent_plugin_hooks_workflows_stores_and_shutdown_cleanup(
             assert host_config.on_shutdown.index(plugin.chat_controller.aclose) < host_config.on_shutdown.index(
                 plugin.runtime.aclose
             )
-            await host_config.on_shutdown[0]()
-            await host_config.on_shutdown[1]()
+            for shutdown_hook in host_config.on_shutdown:
+                await shutdown_hook()
 
         assert events[0] == "session_store:flush"
         assert "provider:aclose" in events
@@ -1120,8 +1120,8 @@ async def test_agent_plugin_hooks_workflows_stores_and_shutdown_cleanup(
         flushed = await backing_sessions.load("anonymous", "s-shutdown")
         assert flushed is not None
         assert [m.content for m in flushed] == ["buffered"]
-        assert "confirm_store:close" not in events
-        assert "workflow_store:aclose" not in events
+        assert "confirm_store:close" in events
+        assert "workflow_store:aclose" in events
     finally:
         await wf_cache.aclose()
         confirm_cache.close()

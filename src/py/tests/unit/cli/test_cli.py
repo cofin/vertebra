@@ -5,6 +5,7 @@ import sys
 import types
 from typing import TYPE_CHECKING, Any
 
+import click
 import pytest
 from click.testing import CliRunner
 
@@ -29,6 +30,27 @@ def test_cli_help_shows_commands(runner: CliRunner) -> None:
     assert "dev" in result.output
     assert "init" in result.output
     assert "js" in result.output
+
+
+def test_cli_tree_enforces_no_single_command_groups_or_deep_nesting() -> None:
+    """Enforce PY-15 anti-sprawl invariants across the built-in ``vtb`` Click command tree."""
+    allowed_nested_groups: frozenset[tuple[str, ...]] = frozenset({("ai", "models")})
+    removed_top_level = {"flask", "security"}
+    assert removed_top_level.isdisjoint(cli.commands.keys())
+
+    def _audit(group: click.Group, path: tuple[str, ...]) -> None:
+        if path:
+            assert len(group.commands) >= 2, f"Single-command CLI group is forbidden: {' '.join(path)}"
+        for name, cmd in group.commands.items():
+            child_path = (*path, name)
+            if isinstance(cmd, click.Group):
+                if len(child_path) > 1:
+                    assert child_path in allowed_nested_groups, (
+                        f"Unexpected nested CLI subgroup {' '.join(child_path)!r}; keep vtb shallow (PY-15)."
+                    )
+                _audit(cmd, child_path)
+
+    _audit(cli, ())
 
 
 def test_cli_version(runner: CliRunner) -> None:

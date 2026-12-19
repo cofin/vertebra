@@ -8,7 +8,7 @@ import msgspec
 import pytest
 
 from tests.unit.agent._doubles import DummyMockModel
-from vertebra.agent.agents import AgentMessage
+from vertebra.agent.agents import Agent, AgentMessage
 from vertebra.agent.classifiers.gate import ToolGateDecision
 from vertebra.agent.classifiers.types import (
     BinaryAnswer,
@@ -35,7 +35,7 @@ from vertebra.agent.hooks import (
     ToolHookVerdict,
 )
 from vertebra.agent.providers.types import BinaryPart, TextPart
-from vertebra.agent.runtime import AgentStreamFrame, ModelDelta, TurnRequest, TurnResponse
+from vertebra.agent.runtime import AgentRuntime, AgentStreamFrame, ModelDelta, TurnRequest, TurnResponse
 from vertebra.utils.serializers import decode_json
 
 
@@ -720,3 +720,52 @@ async def test_classifier_tool_gate_hook_propagates_cancelled_error() -> None:
     call = ToolCall(id="call-cancel", name="run_sql", arguments={})
     with pytest.raises(asyncio.CancelledError):
         await hook.before_tool(call, None, _make_ctx())
+
+
+@pytest.mark.anyio
+async def test_model_consult_tool_scopes_budget_per_turn() -> None:
+    """ModelConsultTool resets consultation budget across distinct AgentRuntime turns."""
+    recorded_questions: list[str] = []
+
+    class _RecordingAdvisor:
+        model = "advisor"
+        replay_key = "advisor"
+
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str = "",
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            recorded_questions.append(messages[-1].text_content)
+            yield ModelDelta(event_type="delta", text=f"advice-{len(recorded_questions)}")
+
+    consult_wrapper = ModelConsultTool(_RecordingAdvisor(), max_consultations=1)
+    consult_tool = consult_wrapper.as_tool()
+    main_model = DummyMockModel(
+        [
+            [
+                ModelDelta(
+                    event_type="tool_call", call_id="c1", tool_name="consult_advisor", arguments={"question": "q1"}
+                )
+            ],
+            [ModelDelta(event_type="delta", text="turn-1-done")],
+            [
+                ModelDelta(
+                    event_type="tool_call", call_id="c2", tool_name="consult_advisor", arguments={"question": "q2"}
+                )
+            ],
+            [ModelDelta(event_type="delta", text="turn-2-done")],
+        ]
+    )
+    runtime = AgentRuntime(agent=Agent(name="worker", tools=(consult_tool,)), model_provider=main_model)
+    try:
+        resp1 = await runtime.run_turn(TurnRequest(prompt="first"))
+        resp2 = await runtime.run_turn(TurnRequest(prompt="second"))
+        assert resp1.text == "turn-1-done"
+        assert resp2.text == "turn-2-done"
+        assert len(recorded_questions) == 2
+    finally:
+        await consult_wrapper.aclose()

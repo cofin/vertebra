@@ -412,26 +412,6 @@ class LogHandler(logging.Handler):
         self._trace_context_getter = trace_context_getter or TraceContext.current
         self.log_format: Literal["json", "plain"] = _normalize_log_handler_format(log_format)
 
-    def _resolve_trace_context(self, record: logging.LogRecord) -> tuple[str | None, str | None]:
-        """Extract trace and span identifiers from context getter or record attributes."""
-        trace_id: str | None = None
-        span_id: str | None = None
-        ctx = self._trace_context_getter()
-        if isinstance(ctx, TraceContext):
-            trace_id = ctx.trace_id
-            span_id = ctx.span_id
-        elif isinstance(ctx, tuple) and len(ctx) == 2:
-            trace_id, span_id = ctx
-        if trace_id is None:
-            record_trace_id = getattr(record, "trace_id", None)
-            if isinstance(record_trace_id, str):
-                trace_id = record_trace_id
-        if span_id is None:
-            record_span_id = getattr(record, "span_id", None)
-            if isinstance(record_span_id, str):
-                span_id = record_span_id
-        return trace_id, span_id
-
     def emit(self, record: logging.LogRecord) -> None:
         """Encode record to UTF-8 JSON or plain text bytes and enqueue into self.sink."""
         if self.log_format == "plain":
@@ -468,9 +448,27 @@ class LogHandler(logging.Handler):
         payload.update(_extract_extra_fields(record))
         try:
             encoded = encode_json_bytes(payload)
-        except TypeError:
+        except (TypeError, RecursionError):
             encoded = encode_json_bytes({key: _json_safe_value(value) for key, value in payload.items()})
         self.sink.write_bytes(encoded)
+
+    def _resolve_trace_context(self, record: logging.LogRecord) -> tuple[str | None, str | None]:
+        """Extract trace and span identifiers, preferring explicit record fields over ambient context."""
+        raw_trace = getattr(record, "trace_id", None)
+        raw_span = getattr(record, "span_id", None)
+        trace_id = raw_trace if isinstance(raw_trace, str) and raw_trace else None
+        span_id = raw_span if isinstance(raw_span, str) and raw_span else None
+        if trace_id is not None and span_id is not None:
+            return trace_id, span_id
+        ctx = self._trace_context_getter()
+        ctx_trace: str | None = None
+        ctx_span: str | None = None
+        if isinstance(ctx, TraceContext):
+            ctx_trace = ctx.trace_id
+            ctx_span = ctx.span_id
+        elif isinstance(ctx, tuple) and len(ctx) == 2:
+            ctx_trace, ctx_span = ctx
+        return trace_id or ctx_trace, span_id or ctx_span
 
 
 class _CallableLogFormatter(logging.Formatter):
@@ -603,14 +601,22 @@ def _format_plain_record(
     return line
 
 
-def _json_safe_value(value: Any) -> Any:
-    """Convert unencodable values into JSON-safe representations."""
+def _json_safe_value(value: Any, *, _seen: set[int] | None = None) -> Any:
+    """Convert unencodable or cyclic values into JSON-safe representations."""
+    if isinstance(value, (dict, list, tuple)):
+        seen = set() if _seen is None else _seen
+        obj_id = id(value)
+        if obj_id in seen:
+            return "<cycle>"
+        seen.add(obj_id)
+        try:
+            if isinstance(value, dict):
+                return {str(key): _json_safe_value(item, _seen=seen) for key, item in value.items()}
+            return [_json_safe_value(item, _seen=seen) for item in value]
+        finally:
+            seen.remove(obj_id)
     try:
         encode_json_bytes(value)
     except TypeError:
-        if isinstance(value, dict):
-            return {str(key): _json_safe_value(item) for key, item in value.items()}
-        if isinstance(value, (list, tuple)):
-            return [_json_safe_value(item) for item in value]
         return str(value)
     return value

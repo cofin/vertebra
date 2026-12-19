@@ -356,6 +356,17 @@ impl SqliteBrokerBackend {
     ) -> PinnedActionLookup {
         let mut guard = self.pinned.lock();
         let Some(state) = guard.get_mut(&(target.pool_id, target.slot)) else {
+            if allow_missing_or_unleased && target.generation > 0 {
+                guard.insert(
+                    (target.pool_id, target.slot),
+                    PinnedSlotState {
+                        high_water_gen: target.generation,
+                        begin_seq: 1,
+                        entry: None,
+                        interrupt_handle: None,
+                    },
+                );
+            }
             return PinnedActionLookup::Missing {
                 allow: allow_missing_or_unleased,
             };

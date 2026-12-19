@@ -487,13 +487,18 @@ class ZPagesRegistry:
     ) -> dict[str, Any]:
         """Build a Python heap diagnostic payload with zero tracemalloc overhead when disabled."""
         limit = max(1, min(top_n, 200))
-        if (enable_if_inactive or self._enable_heap_capture) and not tracemalloc.is_tracing():
+        if (
+            self._enable_heap_capture
+            and (enable_if_inactive or not tracemalloc.is_tracing())
+            and not tracemalloc.is_tracing()
+        ):
             tracemalloc.start()
 
         is_tracing = tracemalloc.is_tracing()
         payload: dict[str, Any] = {
             "status": "ok",
             "service": self.service_name,
+            "heap_capture_enabled": self._enable_heap_capture,
             "tracemalloc_active": is_tracing,
             "gc_count": list(gc.get_count()),
             "allocated_blocks": sys.getallocatedblocks(),
@@ -508,7 +513,7 @@ class ZPagesRegistry:
                 {
                     "size_bytes": stat.size,
                     "count": stat.count,
-                    "traceback": [f"{frame.filename}:{frame.lineno}" for frame in stat.traceback],
+                    "traceback": [f"{Path(frame.filename).name}:{frame.lineno}" for frame in stat.traceback],
                 }
                 for stat in stats
             ]
@@ -553,6 +558,14 @@ class ZPagesRegistry:
             return 200, encode_json_bytes(self.get_tasks_payload())
         if clean_path == "/debug/pprof/heap":
             top_n, enable_if_inactive = self._parse_heap_query(effective_query)
+            if enable_if_inactive and not self._enable_heap_capture:
+                return 403, encode_json_bytes(
+                    {
+                        "error": "heap_capture_disabled",
+                        "service": self.service_name,
+                        "tracemalloc_active": tracemalloc.is_tracing(),
+                    }
+                )
             return 200, encode_json_bytes(self.get_heap_payload(top_n=top_n, enable_if_inactive=enable_if_inactive))
         return 404, encode_json_bytes({"error": "not_found"})
 

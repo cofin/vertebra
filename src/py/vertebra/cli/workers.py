@@ -26,30 +26,6 @@ __all__ = ("execute_worker_cli",)
 logger = logging.getLogger(__name__)
 
 
-def _run_with_worker_lifespan(app: Any, app_path: str, action: Callable[[], int]) -> int:
-    """Enter server lifespans and run a worker action, returning ``EXIT_STARTUP_FAILURE`` on startup errors."""
-    lifespan_entered = False
-    try:
-        with enter_app_server_lifespan(app, app_path=app_path):
-            lifespan_entered = True
-            try:
-                return action()
-            except (WorkerStartupError, ImproperConfigurationError) as exc:
-                cause = exc.__cause__ or exc
-                logger.error(
-                    "Worker startup failed for %r: %s",
-                    app_path,
-                    cause,
-                    exc_info=(type(cause), cause, cause.__traceback__),
-                )
-                return EXIT_STARTUP_FAILURE
-    except Exception as exc:
-        if lifespan_entered:
-            raise
-        logger.error("Worker startup failed during lifespan startup for %r: %s", app_path, exc, exc_info=True)
-        return EXIT_STARTUP_FAILURE
-
-
 def execute_worker_cli(
     app_path: str,
     *,
@@ -249,3 +225,27 @@ def _start_worker_loop_telemetry(
 
     _arm()
     return recorder, _stop
+
+
+def _run_with_worker_lifespan(app: Any, app_path: str, action: Callable[[], int]) -> int:
+    """Enter server lifespans and run a worker action, returning ``EXIT_STARTUP_FAILURE`` on startup errors."""
+    lifespan_entered = False
+    try:
+        with enter_app_server_lifespan(app, app_path=app_path):
+            lifespan_entered = True
+            try:
+                return action()
+            except (WorkerStartupError, ImproperConfigurationError) as exc:
+                cause = exc.__cause__ or exc
+                logger.error(
+                    "Worker startup failed for %r: %s",
+                    app_path,
+                    cause,
+                    exc_info=(type(cause), cause, cause.__traceback__),
+                )
+                return EXIT_STARTUP_FAILURE
+    except Exception as exc:
+        if lifespan_entered:
+            raise
+        logger.error("Worker startup failed during lifespan startup for %r: %s", app_path, exc, exc_info=True)
+        return EXIT_STARTUP_FAILURE

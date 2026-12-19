@@ -233,6 +233,11 @@ class _DatabricksConfigMixin(_AdapterLifecycleMixin):
             ),
         )
 
+    def get_signature_namespace(self) -> dict[str, Any]:
+        """Return Databricks adapter types registered in Litestar's DI signature namespace."""
+        namespace = cast("dict[str, Any]", cast("Any", super()).get_signature_namespace())
+        return self._update_signature_namespace(namespace, self._SIGNATURE_NAMESPACE_TYPES)
+
     @classmethod
     def _inherit_endpoint_fields(
         cls,
@@ -296,11 +301,6 @@ class _DatabricksConfigMixin(_AdapterLifecycleMixin):
             if key in query_params:
                 supplied.add(key)
         return supplied
-
-    def get_signature_namespace(self) -> dict[str, Any]:
-        """Return Databricks adapter types registered in Litestar's DI signature namespace."""
-        namespace = cast("dict[str, Any]", cast("Any", super()).get_signature_namespace())
-        return self._update_signature_namespace(namespace, self._SIGNATURE_NAMESPACE_TYPES)
 
     def _build_replica_spec_overrides(self, spec_input: str | bool | Mapping[str, Any]) -> dict[str, Any]:
         """Build Databricks replica overrides from ``databricks://`` URLs or explicit dictionaries."""

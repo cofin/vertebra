@@ -34,25 +34,6 @@ _ANTHROPIC_SERVICE_TIERS: dict[str, str] = {
 }
 
 
-def _encode_anthropic_part(part: ContentPart) -> dict[str, Any]:
-    if isinstance(part, TextPart):
-        block: dict[str, Any] = {"type": "text", "text": part.text}
-        if part.cache_control == "ephemeral":
-            block["cache_control"] = {"type": "ephemeral"}
-        return block
-    if isinstance(part, BinaryPart):
-        mime = part.mime_type.partition(";")[0].strip().lower()
-        encoded = base64.b64encode(part.data).decode("ascii")
-        if mime.startswith("image/"):
-            return {"type": "image", "source": {"type": "base64", "media_type": mime, "data": encoded}}
-        if mime == "application/pdf":
-            return {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": encoded}}
-        raise ValueError(f"Unsupported Anthropic binary MIME type: {part.mime_type!r}")
-    mime = part.mime_type.partition(";")[0].strip().lower() if part.mime_type else ""
-    block_type = "image" if mime.startswith("image/") else "document"
-    return {"type": block_type, "source": {"type": "url", "url": part.uri}}
-
-
 class AnthropicThinking(TypedDict, total=False):
     """Thinking configuration accepted by the selected Claude model."""
 
@@ -213,16 +194,16 @@ class AnthropicProvider(BatchStreamMixin):
             async for batch in batches:
                 yield batch
 
+    async def aclose(self) -> None:
+        """Release the internally owned HTTP client."""
+        await self._transport.aclose()
+
     def _generation_options(
         self,
         context: AgentContext | None,
         generation_options: GenerationOptions | None = None,
     ) -> GenerationOptions:
         return resolve_generation_options(context, generation_options, self._generation_defaults)
-
-    async def aclose(self) -> None:
-        """Release the internally owned HTTP client."""
-        await self._transport.aclose()
 
     def _history(self, messages: Sequence[AgentMessage]) -> list[dict[str, Any]]:
         history: list[dict[str, Any]] = []
@@ -286,3 +267,22 @@ class AnthropicProvider(BatchStreamMixin):
 class _OutputFormat(TypedDict):
     type: Literal["json_schema"]
     schema: dict[str, Any]
+
+
+def _encode_anthropic_part(part: ContentPart) -> dict[str, Any]:
+    if isinstance(part, TextPart):
+        block: dict[str, Any] = {"type": "text", "text": part.text}
+        if part.cache_control == "ephemeral":
+            block["cache_control"] = {"type": "ephemeral"}
+        return block
+    if isinstance(part, BinaryPart):
+        mime = part.mime_type.partition(";")[0].strip().lower()
+        encoded = base64.b64encode(part.data).decode("ascii")
+        if mime.startswith("image/"):
+            return {"type": "image", "source": {"type": "base64", "media_type": mime, "data": encoded}}
+        if mime == "application/pdf":
+            return {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": encoded}}
+        raise ValueError(f"Unsupported Anthropic binary MIME type: {part.mime_type!r}")
+    mime = part.mime_type.partition(";")[0].strip().lower() if part.mime_type else ""
+    block_type = "image" if mime.startswith("image/") else "document"
+    return {"type": block_type, "source": {"type": "url", "url": part.uri}}

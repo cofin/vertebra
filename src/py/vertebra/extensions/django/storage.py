@@ -326,11 +326,11 @@ class DjangoStorage(_StorageBase):
         try:
             parsed = datetime.fromisoformat(raw)
         except (ValueError, TypeError) as exc:
-            msg = f"The storage backend does not expose a {label} timestamp"
-            raise NotImplementedError(msg) from exc
+            msg = f"Invalid {label} timestamp: {raw!r}"
+            raise ValueError(msg) from exc
         if parsed.tzinfo is None:
-            msg = "The storage backend does not expose a timezone-aware timestamp"
-            raise NotImplementedError(msg)
+            msg = f"Expected a timezone-aware {label} timestamp, got {raw!r}"
+            raise ValueError(msg)
         return parsed.astimezone(UTC)
 
     @staticmethod

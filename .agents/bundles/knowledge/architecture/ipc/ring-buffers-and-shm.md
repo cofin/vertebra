@@ -27,7 +27,7 @@ verified:
     commit: f741701
 sources:
   - id: wire-frame
-    resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs::RESPONSE_FRAME_MAGIC
+    resource: repo:src/rs/vertebra-core/src/transport/ring_pair/tiered.rs::RESPONSE_FRAME_MAGIC
     title: Response encoding and overflow handling
   - id: wire-node
     resource: repo:src/rs/vertebra-core/src/transport/node.rs::TransportNode
@@ -149,6 +149,6 @@ Batch-level LZ4/Zstd compression is applied by `BatchBridge`, not by the rings; 
 [^src-vertebra-core-src-platform-windows-rs]: `src/rs/vertebra-core/src/platform/windows.rs` — Rust implementation module (src/rs/vertebra-core/src/platform/windows.rs).
 [^src-vertebra-core-src-broker-rs]: `src/rs/vertebra-core/src/broker/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/broker/mod.rs).
 [^src-vertebra-core-src-broker-statement-cache-rs]: `src/rs/vertebra-core/src/broker/statement_cache.rs` — Rust implementation module (src/rs/vertebra-core/src/broker/statement_cache.rs).
-[^wire-frame]: `src/rs/vertebra-core/src/transport/ring_pair.rs::RESPONSE_FRAME_MAGIC` — Response encoding and overflow handling.
+[^wire-frame]: `src/rs/vertebra-core/src/transport/ring_pair/tiered.rs::RESPONSE_FRAME_MAGIC` — Response encoding and overflow handling.
 [^wire-node]: `src/rs/vertebra-core/src/transport/node.rs::TransportNode` — Request descriptor and method tags.
 [^wire-events]: `src/rs/vertebra-core/src/bridge/mod.rs::BatchBridge` — Embedded sinks and SHM discovery events.

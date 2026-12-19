@@ -536,7 +536,7 @@ class _BaseSQLiteQueueStore(_BaseSqlQueueStore):
         """
         return sql, (cutoff_ms, cutoff_ms, limit)
 
-    def _cancel_task_sql(self, task_id: str, *, include_running: bool) -> tuple[str, tuple[Any, ...]]:
+    def _cancel_task_sql(self, job_id: str, *, include_running: bool = False) -> tuple[str, tuple[Any, ...]]:
         now_ms = self._now_ms()
         if include_running:
             sql = (
@@ -552,7 +552,7 @@ class _BaseSQLiteQueueStore(_BaseSqlQueueStore):
                 "completed_at_ms = ?, updated_at_ms = ? "
                 "WHERE task_id = ? AND status IN ('ready', 'scheduled')"
             )
-        return sql, (now_ms, now_ms, task_id)
+        return sql, (now_ms, now_ms, job_id)
 
     def _retry_task_ops(self, task_id: str) -> list[tuple[str, str, tuple[Any, ...]]]:
         now_ms = self._now_ms()
@@ -995,9 +995,9 @@ class SyncSQLiteQueueStore(
         """Cancel a ready, scheduled, or claimed job."""
         return self.cancel_task(job_id, include_running=True)
 
-    def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
+    def cancel_task(self, job_id: str, *, include_running: bool = False) -> bool:
         """Cancel a pending or scheduled task, optionally including currently running claims."""
-        return bool(self._driver.execute(*self._cancel_task_sql(task_id, include_running=include_running)) > 0)
+        return bool(self._driver.execute(*self._cancel_task_sql(job_id, include_running=include_running)) > 0)
 
     def retry_task(self, task_id: str) -> bytes | None:
         """Requeue a dead-lettered, cancelled, or expired task and return its payload bytes."""
@@ -1317,9 +1317,9 @@ class AsyncSQLiteQueueStore(
         """Cancel a ready, scheduled, or claimed job."""
         return await self.cancel_task(job_id, include_running=True)
 
-    async def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
+    async def cancel_task(self, job_id: str, *, include_running: bool = False) -> bool:
         """Cancel a pending or scheduled task, optionally including currently running claims."""
-        return bool((await self._driver.execute(*self._cancel_task_sql(task_id, include_running=include_running))) > 0)
+        return bool((await self._driver.execute(*self._cancel_task_sql(job_id, include_running=include_running))) > 0)
 
     async def retry_task(self, task_id: str) -> bytes | None:
         """Requeue a dead-lettered, cancelled, or expired task and return its payload bytes."""

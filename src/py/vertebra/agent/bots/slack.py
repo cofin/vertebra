@@ -1,10 +1,13 @@
 """Native Slack bot adapter with HMAC-SHA256 verification, Block Kit cards, and Socket Mode."""
 
+import asyncio
 import hashlib
 import hmac
 import inspect
+import logging
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
 from urllib.parse import parse_qs
@@ -12,6 +15,7 @@ from urllib.parse import parse_qs
 import anyio
 import msgspec
 
+from vertebra.agent.bots._http import header_value, json_webhook_response
 from vertebra.agent.bots.router import BotRouter
 from vertebra.agent.bots.types import (
     BotError,
@@ -33,7 +37,10 @@ __all__ = (
     "build_slack_blocks",
 )
 
+logger = logging.getLogger(__name__)
+
 _SLACK_MENTION_RE = re.compile(r"^(?:\s*<@[A-Za-z0-9_]+(?:\|[^>]+)?>\s*)+")
+_MAX_SEEN_EVENT_IDS = 4096
 
 
 class SlackBotConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -57,6 +64,8 @@ class SlackBotConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Maximum permitted inbound webhook body size in bytes."""
     ignore_bot_messages: bool = True
     """Whether inbound Events API messages authored by bots are ignored."""
+    dispatch_async: bool = False
+    """Whether inbound Events API callbacks are dispatched on a background task after immediate HTTP 200 ack."""
 
     def __post_init__(self) -> None:
         """Validate required tokens, webhook path prefix, API base URL, and numeric bounds."""
@@ -167,6 +176,8 @@ class SlackBotAdapter:
         self._ws_factory: Callable[[str], Any] | None = ws_factory
         self._signing_secret_bytes: bytes = config.signing_secret.encode("utf-8")
         self._api_base_url: str = config.api_base_url.rstrip("/")
+        self._seen_events: OrderedDict[str, float] = OrderedDict()
+        self._background_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def platform(self) -> Literal["slack"]:
@@ -190,8 +201,8 @@ class SlackBotAdapter:
 
     async def verify_request(self, headers: Mapping[str, str], body: bytes) -> bool:
         """Verify Slack ``X-Slack-Signature`` (``v0=...``) and replay timestamp window."""
-        signature = _header_value(headers, "x-slack-signature")
-        timestamp_raw = _header_value(headers, "x-slack-request-timestamp")
+        signature = header_value(headers, "x-slack-signature")
+        timestamp_raw = header_value(headers, "x-slack-request-timestamp")
         if not signature or not timestamp_raw:
             return False
         if not timestamp_raw.isascii() or not timestamp_raw.isdigit() or not signature.isascii():
@@ -215,17 +226,19 @@ class SlackBotAdapter:
     ) -> BotWebhookResponse:
         """Verify and dispatch an inbound Slack webhook request through ``router``."""
         if len(body) > self.config.max_body_bytes:
-            return _json_response({"ok": False, "error": "payload_too_large"}, status_code=413)
+            return json_webhook_response({"ok": False, "error": "payload_too_large"}, status_code=413)
         if not await self.verify_request(headers, body):
-            return _json_response({"ok": False, "error": "invalid_signature"}, status_code=401)
+            return json_webhook_response({"ok": False, "error": "invalid_signature"}, status_code=401)
 
-        raw_content_type = _header_value(headers, "content-type") or "application/json"
+        retry_num = header_value(headers, "x-slack-retry-num")
+        is_retry = bool(retry_num and retry_num.strip())
+        raw_content_type = header_value(headers, "content-type") or "application/json"
         content_type = raw_content_type.split(";", 1)[0].strip().lower()
         if content_type == "application/x-www-form-urlencoded":
             return await self._handle_form_webhook(body, router)
         if content_type in ("application/json", "") or content_type.endswith("+json"):
-            return await self._handle_json_webhook(body, router)
-        return _json_response({"ok": False, "error": "unsupported_content_type"}, status_code=400)
+            return await self._handle_json_webhook(body, router, is_retry=is_retry)
+        return json_webhook_response({"ok": False, "error": "unsupported_content_type"}, status_code=400)
 
     async def send_response(
         self,
@@ -278,7 +291,7 @@ class SlackBotAdapter:
         if self._ws_factory is not None:
             raw_conn = self._ws_factory(ws_url)
         else:
-            ws_mod = ensure_module("websockets", package="websockets", extra="acp")
+            ws_mod = ensure_module("websockets", package="websockets")
             raw_conn = ws_mod.connect(ws_url)
 
         if hasattr(raw_conn, "__aenter__"):
@@ -294,16 +307,30 @@ class SlackBotAdapter:
             if callable(close_fn):
                 await maybe_await(close_fn())
 
+    async def drain_pending(self) -> None:
+        """Await all currently scheduled background event dispatch tasks."""
+        while self._background_tasks:
+            pending = tuple(self._background_tasks)
+            await asyncio.gather(*pending, return_exceptions=True)
+
     async def aclose(self) -> None:
-        """Close an owned ``AsyncHttpClient`` while leaving injected clients open."""
-        if self._client is not None and self._owns_client:
-            if isinstance(self._client, AsyncHttpClient):
-                self._client.close()
-            else:
-                close_fn = getattr(self._client, "close", None)
-                if callable(close_fn):
-                    close_fn()
-            self._client = None
+        """Cancel tracked background event tasks and close owned HTTP resources."""
+        with anyio.CancelScope(shield=True):
+            tasks = tuple(self._background_tasks)
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self._background_tasks.clear()
+            if self._client is not None and self._owns_client:
+                client, self._client = self._client, None
+                if isinstance(client, AsyncHttpClient):
+                    client.close()
+                else:
+                    close_fn = getattr(client, "close", None)
+                    if callable(close_fn):
+                        close_fn()
 
     def _ensure_client(self) -> AsyncHttpClient | AsyncHttpRequester:
         if self._client is None:
@@ -393,41 +420,75 @@ class SlackBotAdapter:
             status_code=200,
         )
 
-    async def _handle_json_webhook(self, body: bytes, router: BotRouter) -> BotWebhookResponse:
+    async def _handle_json_webhook(
+        self,
+        body: bytes,
+        router: BotRouter,
+        *,
+        is_retry: bool = False,
+    ) -> BotWebhookResponse:
         try:
             payload = decode_json(body)
         except (msgspec.DecodeError, ValueError):
-            return _json_response({"ok": False, "error": "invalid_json"}, status_code=400)
+            return json_webhook_response({"ok": False, "error": "invalid_json"}, status_code=400)
         if not isinstance(payload, dict):
-            return _json_response({"ok": False, "error": "invalid_payload"}, status_code=400)
+            return json_webhook_response({"ok": False, "error": "invalid_payload"}, status_code=400)
         envelope_type = payload.get("type")
         if envelope_type == "url_verification":
-            return _json_response({"challenge": payload.get("challenge", "")}, status_code=200)
+            return json_webhook_response({"challenge": payload.get("challenge", "")}, status_code=200)
         if envelope_type == "event_callback":
-            return await self._handle_event_callback(payload, router)
-        return _json_response({"ok": False, "error": "unsupported_event_type"}, status_code=400)
+            return await self._handle_event_callback(payload, router, is_retry=is_retry)
+        return json_webhook_response({"ok": False, "error": "unsupported_event_type"}, status_code=400)
+
+    def _record_event_id(self, event_id: str) -> bool:
+        now = float(self._clock())
+        ttl = max(self.config.timestamp_tolerance_s, 300.0)
+        expired_cutoff = now - ttl
+        while self._seen_events:
+            _, oldest_ts = next(iter(self._seen_events.items()))
+            if oldest_ts < expired_cutoff:
+                self._seen_events.popitem(last=False)
+            else:
+                break
+        if event_id in self._seen_events:
+            self._seen_events.move_to_end(event_id)
+            return True
+        if len(self._seen_events) >= _MAX_SEEN_EVENT_IDS:
+            self._seen_events.popitem(last=False)
+        self._seen_events[event_id] = now
+        return False
 
     async def _handle_event_callback(
         self,
         payload: Mapping[str, Any],
         router: BotRouter,
+        *,
+        is_retry: bool = False,
     ) -> BotWebhookResponse:
         event = payload.get("event")
         if not isinstance(event, Mapping):
-            return _json_response({"ok": False, "error": "invalid_event"}, status_code=400)
+            return json_webhook_response({"ok": False, "error": "invalid_event"}, status_code=400)
         if self.config.ignore_bot_messages and (bool(event.get("bot_id")) or event.get("subtype") == "bot_message"):
-            return _json_response({"ok": True, "ignored": True}, status_code=200)
+            return json_webhook_response({"ok": True, "ignored": True}, status_code=200)
 
         event_type = event.get("type")
         if event_type not in ("app_mention", "message"):
-            return _json_response({"ok": True, "ignored": True}, status_code=200)
+            return json_webhook_response({"ok": True, "ignored": True}, status_code=200)
+
+        event_id = str(payload.get("event_id") or "").strip()
+        if is_retry:
+            if event_id:
+                self._record_event_id(event_id)
+            return json_webhook_response({"ok": True, "ignored": True, "retry": True}, status_code=200)
+        if event_id and self._record_event_id(event_id):
+            return json_webhook_response({"ok": True, "duplicate": True}, status_code=200)
 
         channel_id = str(event.get("channel") or "")
         user_id = str(event.get("user") or "")
         if not channel_id or not user_id:
             if event.get("subtype"):
-                return _json_response({"ok": True, "ignored": True}, status_code=200)
-            return _json_response({"ok": False, "error": "missing_event_fields"}, status_code=400)
+                return json_webhook_response({"ok": True, "ignored": True}, status_code=200)
+            return json_webhook_response({"ok": False, "error": "missing_event_fields"}, status_code=400)
 
         workspace_id = str(payload.get("team_id") or event.get("team") or "")
         raw_text = str(event.get("text") or "")
@@ -445,13 +506,36 @@ class SlackBotAdapter:
             message_id=ts,
             metadata={
                 "slack_type": str(event_type),
-                "event_id": str(payload.get("event_id") or ""),
+                "event_id": event_id,
                 "channel_type": str(event.get("channel_type") or ""),
             },
         )
+        if self.config.dispatch_async:
+            self._spawn_event_dispatch(channel_id, thread_id, bot_message, router)
+            return json_webhook_response({"ok": True}, status_code=200)
         bot_response = await router.handle_message(bot_message)
         await self.send_response(channel_id, bot_response, thread_id=bot_response.thread_id or thread_id)
-        return _json_response({"ok": True}, status_code=200)
+        return json_webhook_response({"ok": True}, status_code=200)
+
+    def _spawn_event_dispatch(
+        self,
+        channel_id: str,
+        thread_id: str | None,
+        bot_message: BotMessage,
+        router: BotRouter,
+    ) -> None:
+        async def _runner() -> None:
+            try:
+                bot_response = await router.handle_message(bot_message)
+                await self.send_response(channel_id, bot_response, thread_id=bot_response.thread_id or thread_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Slack background event dispatch failed")
+
+        task = asyncio.create_task(_runner())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
     async def _handle_interactive_payload(
         self,
@@ -701,14 +785,6 @@ class SlackBotAdapter:
                 await self._handle_interactive_payload(payload, router)
 
 
-def _header_value(headers: Mapping[str, str], target: str) -> str | None:
-    lowered = target.lower()
-    for key, value in headers.items():
-        if key.lower() == lowered:
-            return value
-    return None
-
-
 def _optional_str(value: Any) -> str | None:
     if value is None:
         return None
@@ -766,8 +842,4 @@ def _decode_private_metadata(raw_meta: Any) -> dict[str, Any]:
 
 
 def _json_response(payload: Mapping[str, Any], *, status_code: int) -> BotWebhookResponse:
-    return BotWebhookResponse(
-        status_code=status_code,
-        headers={"content-type": "application/json"},
-        body=encode_json_bytes(payload),
-    )
+    return json_webhook_response(payload, status_code=status_code)

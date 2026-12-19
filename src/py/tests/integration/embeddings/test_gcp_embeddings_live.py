@@ -13,6 +13,7 @@ from vertebra.embeddings import GeminiEmbedder, MultimodalPart, VertexEmbedder
 
 _OPT_IN_ENV = "VERTEBRA_LIVE_GCP_EMBEDDINGS"
 _DEFAULT_LOCATION = "us-central1"
+_DEFAULT_MULTIMODAL_LOCATION = "global"
 _DEFAULT_MODEL = "gemini-embedding-001"
 _DEFAULT_MULTIMODAL_MODEL = "gemini-embedding-2"
 _DEFAULT_DIMENSIONS = 768
@@ -31,6 +32,7 @@ class VertexLiveConfig(msgspec.Struct, frozen=True):
     quota_project_id: str | None
     target_service_account: str | None
     multimodal_model: str | None
+    multimodal_location: str
     gcs_uri: str | None
 
 
@@ -44,28 +46,6 @@ class GeminiLiveConfig(msgspec.Struct, frozen=True):
     quota_project_id: str | None
     target_service_account: str | None
     multimodal_model: str | None
-
-
-def _clean_env(environ: Mapping[str, str], key: str) -> str | None:
-    """Return a stripped non-empty environment value or ``None``."""
-    value = environ.get(key, "").strip()
-    return value or None
-
-
-def _parse_dimensions(environ: Mapping[str, str]) -> int:
-    """Parse ``VERTEBRA_LIVE_GCP_EMBEDDINGS_DIMENSIONS`` or raise ``ValueError`` on invalid input."""
-    raw = _clean_env(environ, "VERTEBRA_LIVE_GCP_EMBEDDINGS_DIMENSIONS")
-    if raw is None:
-        return _DEFAULT_DIMENSIONS
-    try:
-        parsed = int(raw)
-    except ValueError as exc:
-        msg = f"VERTEBRA_LIVE_GCP_EMBEDDINGS_DIMENSIONS must be a positive integer, got {raw!r}"
-        raise ValueError(msg) from exc
-    if parsed <= 0:
-        msg = f"VERTEBRA_LIVE_GCP_EMBEDDINGS_DIMENSIONS must be > 0, got {parsed}"
-        raise ValueError(msg)
-    return parsed
 
 
 def resolve_vertex_live_config(environ: Mapping[str, str] | None = None) -> VertexLiveConfig | None:
@@ -84,14 +64,22 @@ def resolve_vertex_live_config(environ: Mapping[str, str] | None = None) -> Vert
     multimodal_model = _clean_env(env, "VERTEBRA_LIVE_GCP_VERTEX_MULTIMODAL_MODEL")
     if multimodal_model is None and _clean_env(env, "VERTEBRA_LIVE_GCP_EMBEDDINGS_MULTIMODAL") == "1":
         multimodal_model = _DEFAULT_MULTIMODAL_MODEL
+    explicit_location = _clean_env(env, "VERTEBRA_LIVE_GCP_LOCATION")
+    location = explicit_location or _DEFAULT_LOCATION
+    multimodal_location = (
+        _clean_env(env, "VERTEBRA_LIVE_GCP_VERTEX_MULTIMODAL_LOCATION")
+        or explicit_location
+        or (_DEFAULT_MULTIMODAL_LOCATION if multimodal_model == _DEFAULT_MULTIMODAL_MODEL else location)
+    )
     return VertexLiveConfig(
         project=project,
-        location=_clean_env(env, "VERTEBRA_LIVE_GCP_LOCATION") or _DEFAULT_LOCATION,
+        location=location,
         model=_clean_env(env, "VERTEBRA_LIVE_GCP_VERTEX_MODEL") or _DEFAULT_MODEL,
         dimensions=dimensions,
         quota_project_id=_clean_env(env, "VERTEBRA_LIVE_GCP_QUOTA_PROJECT"),
         target_service_account=_clean_env(env, "VERTEBRA_LIVE_GCP_TARGET_SERVICE_ACCOUNT"),
         multimodal_model=multimodal_model,
+        multimodal_location=multimodal_location,
         gcs_uri=_clean_env(env, "VERTEBRA_LIVE_GCP_EMBEDDINGS_GCS_URI"),
     )
 
@@ -128,20 +116,17 @@ def resolve_oidc_live_audience(environ: Mapping[str, str] | None = None) -> str 
     return _clean_env(env, "VERTEBRA_LIVE_GCP_OIDC_AUDIENCE")
 
 
-def _assert_unit_vector(vec: VectorView, expected_dimensions: int) -> None:
-    """Assert ``vec`` has expected dimensionality, finite floats, and L2 norm near ``1.0``."""
-    assert vec.dimensions == expected_dimensions
-    values = vec.to_list()
-    assert len(values) == expected_dimensions
-    assert all(math.isfinite(val) for val in values)
-    assert math.isclose(vec.norm(), 1.0, rel_tol=1e-3, abs_tol=1e-3)
-
-
-def _assert_unit_batch(batch: VectorBatchView, expected_count: int, expected_dimensions: int) -> None:
-    """Assert ``batch`` has ``expected_count`` finite unit vectors of ``expected_dimensions``."""
-    assert batch.count == expected_count
-    for idx in range(batch.count):
-        _assert_unit_vector(batch[idx], expected_dimensions)
+def resolve_oidc_live_options(environ: Mapping[str, str] | None = None) -> dict[str, str] | None:
+    """Resolve optional ``target_service_account`` and ``quota_project_id`` options for OIDC ID token caches."""
+    env = os.environ if environ is None else environ
+    options: dict[str, str] = {}
+    target_service_account = _clean_env(env, "VERTEBRA_LIVE_GCP_TARGET_SERVICE_ACCOUNT")
+    if target_service_account is not None:
+        options["target_service_account"] = target_service_account
+    quota_project_id = _clean_env(env, "VERTEBRA_LIVE_GCP_QUOTA_PROJECT")
+    if quota_project_id is not None:
+        options["quota_project_id"] = quota_project_id
+    return options or None
 
 
 @pytest.mark.live_cloud
@@ -168,9 +153,7 @@ async def test_live_vertex_embedder_text_and_adc() -> None:
         ["vertebra live document one", "vertebra live document two"],
         task="document",
     )
-    assert batch.count == 2
-    _assert_unit_vector(batch[0], cfg.dimensions)
-    _assert_unit_vector(batch[1], cfg.dimensions)
+    _assert_unit_batch(batch, 2, cfg.dimensions)
 
 
 @pytest.mark.live_cloud
@@ -189,11 +172,10 @@ async def test_live_vertex_embedder_multimodal() -> None:
         model=cfg.multimodal_model,
         dimensions=cfg.dimensions,
         project=cfg.project,
-        location=cfg.location,
+        location=cfg.multimodal_location,
         quota_project_id=cfg.quota_project_id,
         target_service_account=cfg.target_service_account,
     )
-    assert isinstance(embedder, VertexEmbedder)
     parts: list[MultimodalPart] = [
         MultimodalPart(data=_TINY_PNG, mime_type="image/png", text="vertebra live test"),
     ]
@@ -227,7 +209,6 @@ async def test_live_gemini_embedder_grpc_and_multimodal(monkeypatch: pytest.Monk
         quota_project_id=cfg.quota_project_id,
         target_service_account=cfg.target_service_account,
     )
-    assert isinstance(embedder, GeminiEmbedder)
     query_vec = await embedder.embed_query("vertebra live gemini embedding query")
     _assert_unit_vector(query_vec, cfg.dimensions)
 
@@ -264,12 +245,13 @@ async def test_live_gcp_oidc_id_token_cache() -> None:
             "to run live GCP OIDC ID token tests."
         )
 
-    sync_cache = SyncGcpIdTokenCache()
+    options = resolve_oidc_live_options()
+    sync_cache = SyncGcpIdTokenCache(options=options)
     sync_snap = sync_cache.get_token(audience)
     assert sync_snap.audience == audience
     assert len(sync_snap.id_token.split(".")) == 3
 
-    async_cache = AsyncGcpIdTokenCache()
+    async_cache = AsyncGcpIdTokenCache(options=options)
     async_snap = await async_cache.get_token(audience)
     assert async_snap.audience == audience
     assert len(async_snap.id_token.split(".")) == 3
@@ -306,6 +288,7 @@ def test_resolve_vertex_live_config_returns_none_when_disabled_or_incomplete(env
                 quota_project_id=None,
                 target_service_account=None,
                 multimodal_model=None,
+                multimodal_location="us-central1",
                 gcs_uri=None,
             ),
         ),
@@ -330,7 +313,26 @@ def test_resolve_vertex_live_config_returns_none_when_disabled_or_incomplete(env
                 quota_project_id="quota-project",
                 target_service_account="embed-sa@example.iam.gserviceaccount.com",
                 multimodal_model="gemini-embedding-2",
+                multimodal_location="europe-west4",
                 gcs_uri="gs://example-bucket/sample.png",
+            ),
+        ),
+        (
+            {
+                "VERTEBRA_LIVE_GCP_EMBEDDINGS": "1",
+                "GOOGLE_CLOUD_PROJECT": "example-project",
+                "VERTEBRA_LIVE_GCP_EMBEDDINGS_MULTIMODAL": "1",
+            },
+            VertexLiveConfig(
+                project="example-project",
+                location="us-central1",
+                model="gemini-embedding-001",
+                dimensions=768,
+                quota_project_id=None,
+                target_service_account=None,
+                multimodal_model="gemini-embedding-2",
+                multimodal_location="global",
+                gcs_uri=None,
             ),
         ),
         (
@@ -347,6 +349,7 @@ def test_resolve_vertex_live_config_returns_none_when_disabled_or_incomplete(env
                 quota_project_id=None,
                 target_service_account=None,
                 multimodal_model="gemini-embedding-2-custom",
+                multimodal_location="us-central1",
                 gcs_uri=None,
             ),
         ),
@@ -491,3 +494,81 @@ def test_resolve_gemini_live_config_rejects_invalid_dimensions(raw_dimensions: s
 def test_resolve_oidc_live_audience(environ: dict[str, str], expected: str | None) -> None:
     """Verify ``resolve_oidc_live_audience`` returns the stripped audience only when opt-in is active."""
     assert resolve_oidc_live_audience(environ) == expected
+
+
+@pytest.mark.parametrize(
+    ("environ", "expected"),
+    [
+        ({}, None),
+        (
+            {
+                "VERTEBRA_LIVE_GCP_TARGET_SERVICE_ACCOUNT": "   ",
+                "VERTEBRA_LIVE_GCP_QUOTA_PROJECT": "",
+            },
+            None,
+        ),
+        (
+            {
+                "VERTEBRA_LIVE_GCP_TARGET_SERVICE_ACCOUNT": " embed-sa@example.iam.gserviceaccount.com ",
+            },
+            {"target_service_account": "embed-sa@example.iam.gserviceaccount.com"},
+        ),
+        (
+            {
+                "VERTEBRA_LIVE_GCP_QUOTA_PROJECT": " quota-proj ",
+            },
+            {"quota_project_id": "quota-proj"},
+        ),
+        (
+            {
+                "VERTEBRA_LIVE_GCP_TARGET_SERVICE_ACCOUNT": "embed-sa@example.iam.gserviceaccount.com",
+                "VERTEBRA_LIVE_GCP_QUOTA_PROJECT": "quota-proj",
+            },
+            {
+                "target_service_account": "embed-sa@example.iam.gserviceaccount.com",
+                "quota_project_id": "quota-proj",
+            },
+        ),
+    ],
+)
+def test_resolve_oidc_live_options(environ: dict[str, str], expected: dict[str, str] | None) -> None:
+    """Verify ``resolve_oidc_live_options`` builds token cache options for impersonation and quota project."""
+    assert resolve_oidc_live_options(environ) == expected
+
+
+def _clean_env(environ: Mapping[str, str], key: str) -> str | None:
+    """Return a stripped non-empty environment value or ``None``."""
+    value = environ.get(key, "").strip()
+    return value or None
+
+
+def _parse_dimensions(environ: Mapping[str, str]) -> int:
+    """Parse ``VERTEBRA_LIVE_GCP_EMBEDDINGS_DIMENSIONS`` or raise ``ValueError`` on invalid input."""
+    raw = _clean_env(environ, "VERTEBRA_LIVE_GCP_EMBEDDINGS_DIMENSIONS")
+    if raw is None:
+        return _DEFAULT_DIMENSIONS
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        msg = f"VERTEBRA_LIVE_GCP_EMBEDDINGS_DIMENSIONS must be a positive integer, got {raw!r}"
+        raise ValueError(msg) from exc
+    if parsed <= 0:
+        msg = f"VERTEBRA_LIVE_GCP_EMBEDDINGS_DIMENSIONS must be > 0, got {parsed}"
+        raise ValueError(msg)
+    return parsed
+
+
+def _assert_unit_vector(vec: VectorView, expected_dimensions: int) -> None:
+    """Assert ``vec`` has expected dimensionality, finite floats, and L2 norm near ``1.0``."""
+    assert vec.dimensions == expected_dimensions
+    values = vec.to_list()
+    assert len(values) == expected_dimensions
+    assert all(math.isfinite(val) for val in values)
+    assert math.isclose(vec.norm(), 1.0, rel_tol=1e-3, abs_tol=1e-3)
+
+
+def _assert_unit_batch(batch: VectorBatchView, expected_count: int, expected_dimensions: int) -> None:
+    """Assert ``batch`` has ``expected_count`` finite unit vectors of ``expected_dimensions``."""
+    assert batch.count == expected_count
+    for idx in range(batch.count):
+        _assert_unit_vector(batch[idx], expected_dimensions)

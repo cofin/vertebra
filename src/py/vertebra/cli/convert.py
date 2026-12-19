@@ -10,19 +10,19 @@ from vertebra.cli.errors import EXIT_USER_ERROR, CLIError
 from vertebra.cli.theme import console
 from vertebra.utils.serializers import format_json
 
-__all__ = (
-    "convert",
-    "litestar",
-)
+__all__ = ("convert",)
 
 
-@click.group()
-def convert() -> None:
-    """Convert existing applications to native Vertebra APIs."""
-
-
-@convert.command("litestar")
+@click.command("convert")
 @click.argument("path", type=click.Path(exists=True, path_type=Path))
+@click.option(
+    "--from",
+    "source_framework",
+    type=click.Choice(("litestar",), case_sensitive=False),
+    default="litestar",
+    show_default=True,
+    help="Source framework to convert from.",
+)
 @click.option(
     "--dry-run",
     is_flag=True,
@@ -69,8 +69,9 @@ def convert() -> None:
     default=False,
     help="Exit non-zero if any unconvertible constructs are detected.",
 )
-def litestar(
+def convert(
     path: Path,
+    source_framework: str,
     dry_run: bool,
     in_place: bool,
     output_dir: Path | None,
@@ -79,7 +80,8 @@ def litestar(
     exclude: tuple[str, ...],
     strict: bool,
 ) -> None:
-    """Convert Litestar source files or directories to native Vertebra code."""
+    """Convert existing application code to native Vertebra APIs."""
+    _ = source_framework
     selected_modes = int(dry_run) + int(in_place) + int(output_dir is not None)
     if selected_modes > 1:
         raise CLIError(

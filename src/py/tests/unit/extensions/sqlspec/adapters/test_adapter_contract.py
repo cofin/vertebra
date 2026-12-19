@@ -726,7 +726,7 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
                 events_drop_substrings=("BEGIN", "DROP TABLE"),
                 litestar_drop_substrings=("BEGIN", "DROP TABLE"),
                 litestar_companion_name="IX_VTB_SESSIONS_EXP",
-                litestar_companion_ddl_substrings=("CREATE INDEX IX_VTB_SESSIONS_EXP",),
+                litestar_companion_ddl_substrings=('CREATE INDEX "APP"."IX_VTB_SESSIONS_EXP"',),
             ),
         ),
     ),

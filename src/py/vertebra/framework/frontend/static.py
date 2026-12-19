@@ -3,9 +3,9 @@
 import html
 import re
 import urllib.parse
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
+from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, Final, Literal
 
 import msgspec
 
@@ -411,28 +411,67 @@ def _parse_byte_range(
     return start, min(end, file_size - 1)
 
 
+class _FileRangeStream(Generator[bytes, None, None]):
+    """Chunked binary file generator backed by an eagerly opened file handle."""
+
+    __slots__ = ("_chunk_size", "_fh", "_remaining")
+
+    def __init__(self, fh: BinaryIO, length: int, chunk_size: int = 65536) -> None:
+        self._fh = fh
+        self._remaining = length
+        self._chunk_size = chunk_size
+
+    def send(self, value: None) -> bytes:
+        del value
+        if self._remaining <= 0 or self._fh.closed:
+            self.close()
+            raise StopIteration
+        chunk = self._fh.read(min(self._chunk_size, self._remaining))
+        if not chunk:
+            self.close()
+            raise StopIteration
+        self._remaining -= len(chunk)
+        return chunk
+
+    def throw(
+        self,
+        typ: Any,
+        val: Any = None,
+        tb: Any = None,
+    ) -> bytes:
+        self.close()
+        if val is None:
+            if isinstance(typ, BaseException):
+                raise typ.with_traceback(tb) if tb is not None else typ
+            raise typ()
+        if isinstance(val, BaseException):
+            raise val.with_traceback(tb) if tb is not None else val
+        exc = typ(val)
+        raise exc.with_traceback(tb) if tb is not None else exc
+
+    def close(self) -> None:
+        if not self._fh.closed:
+            self._fh.close()
+
+
 def _stream_file_range(
     path: Path,
     start: int,
     length: int,
     chunk_size: int = 65536,
 ) -> Iterator[bytes]:
-    """Yield bounded byte chunks covering ``[start, start + length)`` from ``path``."""
-    if length <= 0:
-        return
+    """Open ``path`` eagerly and yield bounded byte chunks covering ``[start, start + length)``."""
     fh = path.open("rb")
+    if length <= 0:
+        fh.close()
+        return iter(())
     try:
         if start > 0:
             fh.seek(start)
-        remaining = length
-        while remaining > 0:
-            chunk = fh.read(min(chunk_size, remaining))
-            if not chunk:
-                break
-            remaining -= len(chunk)
-            yield chunk
-    finally:
+    except Exception:
         fh.close()
+        raise
+    return _FileRangeStream(fh, length, chunk_size=chunk_size)
 
 
 def _build_file_response(
@@ -523,35 +562,33 @@ def _build_file_response(
         ]
         return Response(416, b"", unsatisfiable_headers, request.request_id)
 
+    status_code = 200
+    range_start = 0
+    stream_length = file_size
     if isinstance(parsed_range, tuple):
-        start, end = parsed_range
-        length = end - start + 1
-        header_map["content-range"] = f"bytes {start}-{end}/{file_size}"
-        header_map["content-length"] = str(length)
-        if is_head:
-            return Response(206, b"", list(header_map.items()), request.request_id)
-        try:
-            return register_middleware_stream_response(
-                206,
-                list(header_map.items()),
-                _stream_file_range(served_path, start, length),
-                request.request_id,
-            )
-        except OSError as exc:
-            raise NotFoundException() from exc
+        range_start, end = parsed_range
+        stream_length = end - range_start + 1
+        status_code = 206
+        header_map["content-range"] = f"bytes {range_start}-{end}/{file_size}"
 
-    header_map["content-length"] = str(file_size)
+    header_map["content-length"] = str(stream_length)
     if is_head:
-        return Response(200, b"", list(header_map.items()), request.request_id)
+        return Response(status_code, b"", list(header_map.items()), request.request_id)
     try:
-        return register_middleware_stream_response(
-            200,
-            list(header_map.items()),
-            _stream_file_range(served_path, 0, file_size),
-            request.request_id,
-        )
+        stream = _stream_file_range(served_path, range_start, stream_length)
     except OSError as exc:
         raise NotFoundException() from exc
+    try:
+        return register_middleware_stream_response(
+            status_code,
+            list(header_map.items()),
+            stream,
+            request.request_id,
+        )
+    except BaseException:
+        if isinstance(stream, _FileRangeStream):
+            stream.close()
+        raise
 
 
 class _StaticFilesMiddleware:
@@ -771,20 +808,6 @@ class _SPAMiddleware:
         """Bind the owning ``Vertebra`` application's live mount registry for mount-prefix detection."""
         self._mounts = app._mounts
 
-    def _matches_registered_mount(self, request: Request, req_path: str, canonical_path: str) -> bool:
-        """Return True when ``req_path`` or ``canonical_path`` falls under any registered app mount."""
-        mounts: Sequence[tuple[str, Any, str]] = (
-            self._mounts if self._mounts is not None else getattr(getattr(request, "app", None), "mounts", ())
-        )
-        for raw_prefix, _, _ in mounts:
-            stripped = str(raw_prefix).strip("/")
-            mount_prefix = f"/{stripped}" if stripped else "/"
-            if _match_prefix(req_path, mount_prefix) is not None or (
-                canonical_path != req_path and _match_prefix(canonical_path, mount_prefix) is not None
-            ):
-                return True
-        return False
-
     async def __call__(self, request: Request, call_next: "NextHandler") -> Response:
         """Serve matching SPA static assets and the disk SPA HTML fallback.
 
@@ -864,6 +887,20 @@ class _SPAMiddleware:
             canonical_root=canonical_root,
             allow_immutable=False,
         )
+
+    def _matches_registered_mount(self, request: Request, req_path: str, canonical_path: str) -> bool:
+        """Return True when ``req_path`` or ``canonical_path`` falls under any registered app mount."""
+        mounts: Sequence[tuple[str, Any, str]] = (
+            self._mounts if self._mounts is not None else getattr(getattr(request, "app", None), "mounts", ())
+        )
+        for raw_prefix, _, _ in mounts:
+            stripped = str(raw_prefix).strip("/")
+            mount_prefix = f"/{stripped}" if stripped else "/"
+            if _match_prefix(req_path, mount_prefix) is not None or (
+                canonical_path != req_path and _match_prefix(canonical_path, mount_prefix) is not None
+            ):
+                return True
+        return False
 
 
 class SPAPlugin(InitPlugin):

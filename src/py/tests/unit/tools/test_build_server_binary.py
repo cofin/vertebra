@@ -1,7 +1,12 @@
 """Unit tests for tools.scripts server binary builder, wheel smoke checks, and CI wheel helpers."""
 
+import base64
+import csv
+import hashlib
+import io
 import json
 import subprocess
+import sysconfig
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +15,7 @@ import pytest
 from tools.scripts import build_ci_wheels as build_ci_wheels_mod
 from tools.scripts import build_server_binary as build_server_binary_mod
 from tools.scripts import smoke_vtb_run as smoke_vtb_run_mod
-from tools.scripts.build_server_binary import ServerBinaryBuilder, ServerBinaryTarget
+from tools.scripts.build_server_binary import ServerBinaryBuilder, ServerBinaryTarget, retag_server_wheel
 from tools.scripts.smoke_vtb_run import SmokeScenario, VtbRunSmoke
 
 
@@ -447,3 +452,329 @@ def test_build_ci_wheels_resolves_symlinked_interpreter_for_pyo3_python(
     interp_idx = recorded_cmds[0].index("--interpreter") + 1
     assert recorded_cmds[0][interp_idx] == str(real_py.resolve())
     assert recorded_envs[0]["PYO3_PYTHON"] == str(real_py.resolve())
+
+
+def _write_server_wheel_with_record(
+    wheel_path: Path,
+    *,
+    tag_lines: tuple[str, ...],
+    extra_entries: dict[str, bytes] | None = None,
+) -> Path:
+    """Create a synthetic wheel archive containing WHEEL, METADATA, RECORD, and server script entries."""
+    dist_info = "vertebra_server-0.12.0.dist-info"
+    wheel_text = "Wheel-Version: 1.0\nGenerator: maturin (1.8.3)\nRoot-Is-Purelib: false\n" + "".join(
+        f"Tag: {tag}\n" for tag in tag_lines
+    )
+    entries: dict[str, bytes] = {
+        "vertebra/server/__init__.py": b"",
+        "vertebra_server-0.12.0.data/scripts/vertebra-server": b"\x7fELF-SERVER",
+        f"{dist_info}/METADATA": b"Metadata-Version: 2.4\nName: vertebra-server\nVersion: 0.12.0\n",
+        f"{dist_info}/WHEEL": wheel_text.encode("utf-8"),
+    }
+    if extra_entries:
+        entries.update(extra_entries)
+
+    record_buf = io.StringIO()
+    writer = csv.writer(record_buf, lineterminator="\n")
+    for member, payload in entries.items():
+        digest = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b"=").decode("ascii")
+        writer.writerow([member, f"sha256={digest}", str(len(payload))])
+    record_name = f"{dist_info}/RECORD"
+    writer.writerow([record_name, "", ""])
+    entries[record_name] = record_buf.getvalue().encode("utf-8")
+
+    wheel_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(wheel_path, "w") as archive:
+        for member, payload in entries.items():
+            info = zipfile.ZipInfo(member)
+            if member.endswith("/vertebra-server"):
+                info.external_attr = 0o755 << 16
+            archive.writestr(info, payload)
+    return wheel_path
+
+
+@pytest.mark.parametrize(
+    ("src_name", "tag_lines", "python_tag", "abi_tag", "expected_name", "expected_tags"),
+    [
+        (
+            "vertebra_server-0.12.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+            ("py3-none-manylinux_2_17_x86_64", "py3-none-manylinux2014_x86_64"),
+            "cp312",
+            "cp312",
+            "vertebra_server-0.12.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+            ["Tag: cp312-cp312-manylinux_2_17_x86_64", "Tag: cp312-cp312-manylinux2014_x86_64"],
+        ),
+        (
+            "vertebra_server-0.12.0-py3-none-macosx_11_0_arm64.whl",
+            ("py3-none-macosx_11_0_arm64",),
+            "cp314",
+            "cp314t",
+            "vertebra_server-0.12.0-cp314-cp314t-macosx_11_0_arm64.whl",
+            ["Tag: cp314-cp314t-macosx_11_0_arm64"],
+        ),
+        (
+            "vertebra_server-0.12.0-py3-none-win_amd64.whl",
+            ("py3-none-win_amd64",),
+            "cp315",
+            "cp315t",
+            "vertebra_server-0.12.0-cp315-cp315t-win_amd64.whl",
+            ["Tag: cp315-cp315t-win_amd64"],
+        ),
+    ],
+)
+def test_retag_server_wheel_updates_filename_wheel_tags_and_record(
+    tmp_path: Path,
+    src_name: str,
+    tag_lines: tuple[str, ...],
+    python_tag: str,
+    abi_tag: str,
+    expected_name: str,
+    expected_tags: list[str],
+) -> None:
+    """Verify retag_server_wheel updates wheel filename, WHEEL Tag lines, and RECORD sha256 digests."""
+    src_wheel = _write_server_wheel_with_record(tmp_path / src_name, tag_lines=tag_lines)
+    retagged = retag_server_wheel(src_wheel, python_tag=python_tag, abi_tag=abi_tag)
+
+    assert retagged == tmp_path / expected_name
+    assert retagged.is_file()
+    assert not src_wheel.exists()
+
+    with zipfile.ZipFile(retagged) as archive:
+        wheel_bytes = archive.read("vertebra_server-0.12.0.dist-info/WHEEL")
+        wheel_lines = wheel_bytes.decode("utf-8").splitlines()
+        assert [line for line in wheel_lines if line.startswith("Tag:")] == expected_tags
+
+        expected_digest = base64.urlsafe_b64encode(hashlib.sha256(wheel_bytes).digest()).rstrip(b"=").decode("ascii")
+        record_rows = list(
+            csv.reader(io.StringIO(archive.read("vertebra_server-0.12.0.dist-info/RECORD").decode("utf-8")))
+        )
+        wheel_row = next(row for row in record_rows if row[0] == "vertebra_server-0.12.0.dist-info/WHEEL")
+        assert wheel_row == [
+            "vertebra_server-0.12.0.dist-info/WHEEL",
+            f"sha256={expected_digest}",
+            str(len(wheel_bytes)),
+        ]
+        assert record_rows[-1] == ["vertebra_server-0.12.0.dist-info/RECORD", "", ""]
+
+
+def test_verify_macos_wheel_dependencies_inspects_data_scripts_server_binary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify verify_macos_wheel_dependencies inspects .data/scripts/vertebra-server binaries."""
+    mac_target = ServerBinaryTarget.from_host(python_version="3.14t", target_platform="darwin", archflags="-arch arm64")
+    builder = ServerBinaryBuilder(repo_root=tmp_path, target=mac_target)
+    wheel = _write_server_wheel_with_record(
+        tmp_path / "vertebra_server-0.12.0-cp314-cp314t-macosx_11_0_arm64.whl",
+        tag_lines=("cp314-cp314t-macosx_11_0_arm64",),
+    )
+
+    inspected_members: list[str] = []
+
+    def _fake_otool_ok(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        inspected_members.append(Path(cmd[2]).as_posix())
+        if cmd[:2] == ["otool", "-L"]:
+            return SimpleNamespace(
+                returncode=0,
+                stdout="vertebra-server:\n\t@rpath/libpython3.14t.dylib (compatibility version 3.14.0)\n\t/usr/lib/libSystem.B.dylib\n",
+                stderr="",
+            )
+        return SimpleNamespace(returncode=0, stdout="vertebra-server:\n", stderr="")
+
+    monkeypatch.setattr("tools.scripts.build_server_binary.subprocess.run", _fake_otool_ok)
+    builder.verify_macos_wheel_dependencies(wheel)
+    assert any(item.endswith(".data/scripts/vertebra-server") for item in inspected_members)
+
+    def _fake_otool_bad(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        if cmd[:2] == ["otool", "-L"]:
+            return SimpleNamespace(
+                returncode=0,
+                stdout="vertebra-server:\n\t/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib\n",
+                stderr="",
+            )
+        return SimpleNamespace(returncode=0, stdout="vertebra-server:\n", stderr="")
+
+    monkeypatch.setattr("tools.scripts.build_server_binary.subprocess.run", _fake_otool_bad)
+    with pytest.raises(RuntimeError, match=r"libssl\.3\.dylib"):
+        builder.verify_macos_wheel_dependencies(wheel)
+
+
+def test_repair_server_wheel_platform_paths_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify repair-server-wheel handles Linux, macOS @rpath patching, and Windows with/without .pyd."""
+    linux_in = _write_server_wheel_with_record(
+        tmp_path / "in_linux" / "vertebra_server-0.12.0-py3-none-linux_x86_64.whl",
+        tag_lines=("py3-none-linux_x86_64",),
+    )
+    linux_out = tmp_path / "out_linux"
+    linux_cmds: list[list[str]] = []
+
+    def _fake_linux_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        linux_cmds.append(list(cmd))
+        dest_dir = Path(cmd[cmd.index("-w") + 1])
+        repaired_whl = dest_dir / "vertebra_server-0.12.0-py3-none-manylinux_2_17_x86_64.whl"
+        _write_server_wheel_with_record(repaired_whl, tag_lines=("py3-none-manylinux_2_17_x86_64",))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("tools.scripts.build_server_binary.subprocess.run", _fake_linux_run)
+    rc = build_server_binary_mod.main(
+        [
+            "repair-server-wheel",
+            "--repo-root",
+            str(tmp_path),
+            "--python-version",
+            "3.12",
+            "--platform",
+            "linux",
+            "-w",
+            str(linux_out),
+            str(linux_in),
+        ]
+    )
+    assert rc == 0
+    assert linux_cmds[0][:2] == ["auditwheel", "repair"]
+    assert (linux_out / "vertebra_server-0.12.0-cp312-cp312-manylinux_2_17_x86_64.whl").is_file()
+
+    mac_in = _write_server_wheel_with_record(
+        tmp_path / "in_mac" / "vertebra_server-0.12.0-py3-none-macosx_11_0_arm64.whl",
+        tag_lines=("py3-none-macosx_11_0_arm64",),
+    )
+    mac_out = tmp_path / "out_mac"
+    mac_cmds: list[list[str]] = []
+
+    def _fake_mac_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        mac_cmds.append(list(cmd))
+        if cmd[0] == "otool" and cmd[1] == "-L":
+            if Path(cmd[2]).read_bytes() == b"MACH-O-PATCHED":
+                stdout = "vertebra-server:\n\t@rpath/libpython3.14t.dylib\n\t/usr/lib/libSystem.B.dylib\n"
+            else:
+                stdout = "vertebra-server:\n\t/Library/Frameworks/PythonT.framework/Versions/3.14/PythonT\n"
+            return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+        if cmd[0] == "otool" and cmd[1] == "-D":
+            return SimpleNamespace(returncode=0, stdout="vertebra-server:\n", stderr="")
+        if cmd[0] == "install_name_tool":
+            Path(cmd[-1]).write_bytes(b"MACH-O-PATCHED")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if cmd[0] == "codesign":
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if cmd[0] == "delocate-wheel":
+            input_whl = Path(cmd[-1])
+            dest_dir = Path(cmd[cmd.index("-w") + 1])
+            with zipfile.ZipFile(input_whl) as archive:
+                assert archive.read("vertebra_server-0.12.0.data/scripts/vertebra-server") == b"MACH-O-PATCHED"
+            (dest_dir / input_whl.name).write_bytes(input_whl.read_bytes())
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        raise AssertionError(f"Unexpected macOS command: {cmd}")
+
+    monkeypatch.setattr("tools.scripts.build_server_binary.subprocess.run", _fake_mac_run)
+    mac_target = ServerBinaryTarget.from_host(python_version="3.14t", target_platform="darwin", archflags="-arch arm64")
+    mac_retagged = ServerBinaryBuilder(repo_root=tmp_path, target=mac_target).repair_server_wheel(
+        mac_in,
+        mac_out,
+        delocate_archs="arm64",
+    )
+    assert mac_retagged == mac_out / "vertebra_server-0.12.0-cp314-cp314t-macosx_11_0_arm64.whl"
+    assert mac_retagged.is_file()
+    assert any(cmd[0] == "install_name_tool" and "@rpath/libpython3.14t.dylib" in cmd for cmd in mac_cmds)
+    assert any(cmd[0] == "codesign" for cmd in mac_cmds)
+    assert any(cmd[0] == "delocate-wheel" and "--require-archs" in cmd and "arm64" in cmd for cmd in mac_cmds)
+
+    win_no_pyd = _write_server_wheel_with_record(
+        tmp_path / "in_win" / "vertebra_server-0.12.0-py3-none-win_amd64.whl",
+        tag_lines=("py3-none-win_amd64",),
+    )
+    win_out_no_pyd = tmp_path / "out_win_no_pyd"
+    win_cmds: list[list[str]] = []
+
+    def _record_win_cmd(cmd: list[str], **_kw: object) -> SimpleNamespace:
+        win_cmds.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("tools.scripts.build_server_binary.subprocess.run", _record_win_cmd)
+    win_target = ServerBinaryTarget.from_host(python_version="3.13", target_platform="windows", archflags="")
+    win_retagged = ServerBinaryBuilder(repo_root=tmp_path, target=win_target).repair_server_wheel(
+        win_no_pyd,
+        win_out_no_pyd,
+    )
+    assert win_cmds == []
+    assert win_retagged == win_out_no_pyd / "vertebra_server-0.12.0-cp313-cp313-win_amd64.whl"
+    assert win_retagged.is_file()
+
+    win_with_pyd = _write_server_wheel_with_record(
+        tmp_path / "in_win_pyd" / "vertebra_server-0.12.0-py3-none-win_amd64.whl",
+        tag_lines=("py3-none-win_amd64",),
+        extra_entries={"vertebra/_extra.cp313-win_amd64.pyd": b"MZ"},
+    )
+    win_out_pyd = tmp_path / "out_win_pyd"
+
+    def _fake_delvewheel(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        win_cmds.append(list(cmd))
+        dest_dir = Path(cmd[cmd.index("-w") + 1])
+        (dest_dir / win_with_pyd.name).write_bytes(win_with_pyd.read_bytes())
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("tools.scripts.build_server_binary.subprocess.run", _fake_delvewheel)
+    win_pyd_retagged = ServerBinaryBuilder(repo_root=tmp_path, target=win_target).repair_server_wheel(
+        win_with_pyd,
+        win_out_pyd,
+    )
+    assert win_cmds[0][:4] == ["delvewheel", "repair", "--namespace-pkg", "vertebra"]
+    assert win_pyd_retagged == win_out_pyd / "vertebra_server-0.12.0-cp313-cp313-win_amd64.whl"
+    assert win_pyd_retagged.is_file()
+
+
+def test_build_ci_wheels_retags_server_wheel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify build_ci_distributions retags vertebra_server wheels to match the active Python ABI."""
+    wheel_dir = tmp_path / "dist" / "wheels"
+    monkeypatch.setattr(build_ci_wheels_mod, "_resolve_maturin_executable", lambda _py: "maturin")
+
+    def _fake_maturin_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        wheel_dir.mkdir(parents=True, exist_ok=True)
+        _write_server_wheel_with_record(
+            wheel_dir / "vertebra_server-0.12.0-py3-none-linux_x86_64.whl",
+            tag_lines=("py3-none-linux_x86_64",),
+        )
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr("tools.scripts.build_ci_wheels.subprocess.run", _fake_maturin_run)
+
+    built = build_ci_wheels_mod.build_ci_distributions(
+        tmp_path,
+        wheel_dir=wheel_dir,
+        packages=("server",),
+    )
+    expected_ft = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+    expected_target = ServerBinaryTarget.from_host(free_threaded=expected_ft)
+    assert len(built) == 1
+    assert (
+        built[0].name
+        == f"vertebra_server-0.12.0-{expected_target.python_tag}-{expected_target.abi_tag}-linux_x86_64.whl"
+    )
+    assert built[0].is_file()
+
+
+@pytest.mark.parametrize(
+    ("python_version", "free_threaded", "expected_ft"),
+    [
+        (None, None, True),
+        ("3.12", None, False),
+        ("3.14t", None, True),
+        ("3.14", True, True),
+        ("3.14t", False, False),
+    ],
+)
+def test_from_host_explicit_python_version_ignores_host_gil_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+    python_version: str | None,
+    free_threaded: bool | None,
+    expected_ft: bool,
+) -> None:
+    """Explicit python_version without a t suffix does not inherit host Py_GIL_DISABLED."""
+    monkeypatch.setattr("tools.scripts.build_server_binary.sysconfig.get_config_var", lambda _name: 1)
+    target = ServerBinaryTarget.from_host(python_version=python_version, free_threaded=free_threaded)
+    assert target.free_threaded is expected_ft

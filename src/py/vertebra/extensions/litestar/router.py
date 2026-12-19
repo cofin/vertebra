@@ -166,11 +166,8 @@ def substitute_controller_type_params(annotation: Any, mapping: "Mapping[Any, An
     """Substitute bound ``TypeVar`` instances inside ``annotation`` while preserving wrappers and metadata."""
     if not mapping:
         return annotation
-    try:
-        if annotation in mapping:
-            return mapping[annotation]
-    except TypeError:
-        pass
+    if isinstance(annotation, TypeVar) and annotation in mapping:
+        return mapping[annotation]
 
     origin = get_origin(annotation)
     if origin is None:

@@ -41,5 +41,5 @@ All nine areas previously queued for limitation audits are now covered by dedica
 | --- | --- | --- |
 | TypeScript client | `src/ts/vertebra-client/` | [TypeScript Client SDK Limitations](frontend/typescript-client-limitations.md)[^ts-client-limits] |
 | Rust driver crates | `src/rs/vertebra-{postgres,mysql,mssql,oracle,sqlite,duckdb,bigquery,spanner,databricks,db2,mongodb,sybase,redis,valkey,resp}/` | [Rust Database Driver Crate Limitations](data/rust-driver-crate-limitations.md)[^rust-driver-limits] |
-| Agent providers, UI, and workflows | `src/py/vertebra/agent/{providers,ui}/`, `workflow.py`, `workflow_store.py` | [Agent Providers, UI, and Workflow Limitations](agent/providers-ui-and-workflow-limitations.md)[^agent-provider-limits] |
+| Agent providers, UI, and workflows | `src/py/vertebra/agent/{providers,ui}/`, `workflow/`, `workflow_store.py` | [Agent Providers, UI, and Workflow Limitations](agent/providers-ui-and-workflow-limitations.md)[^agent-provider-limits] |
 | Codegen, gRPC, APEX, and broker | `src/py/vertebra/build/codegen/`, `src/py/vertebra/extensions/{grpc,apex,broker}/` | [Codegen, gRPC, Oracle APEX, and Broker Limitations](extensions/codegen-grpc-apex-broker-limitations.md)[^ext-codegen-limits] |

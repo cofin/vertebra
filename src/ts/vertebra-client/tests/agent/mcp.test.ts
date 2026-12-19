@@ -1172,7 +1172,7 @@ describe("MCPClient _meta forwarding and cross-realm AbortSignal handling", () =
     const abortedPoll = slowPollClient.pollTask("t-2", {
       signal: pollAbortCtrl.signal,
       onTask: () => {
-        setTimeout(() => pollAbortCtrl.abort(new Error("poll stopped")), 5);
+        queueMicrotask(() => pollAbortCtrl.abort(new Error("poll stopped")));
       },
     });
     await expect(abortedPoll).rejects.toThrow("poll stopped");

@@ -336,7 +336,7 @@ jobs:
     timeout-minutes: 10
     needs: [changes, lint-ts, build-ts]
     if: >-
-      always() &&
+      !cancelled() &&
       needs.changes.result == 'success' &&
       (needs.lint-ts.result == 'success' || needs.lint-ts.result == 'skipped') &&
       needs.build-ts.result == 'success' &&
@@ -396,7 +396,7 @@ jobs:
     timeout-minutes: 45
     needs: [changes, build-ts, lint-python, lint-ts]
     if: >-
-      always() &&
+      !cancelled() &&
       needs.changes.result == 'success' &&
       needs.build-ts.result == 'success' &&
       (needs.lint-python.result == 'success' || needs.lint-python.result == 'skipped') &&
@@ -540,7 +540,7 @@ jobs:
         run: |
           uv run --no-sync pytest -n auto --dist loadscope src/py/tests/unit --cov --cov-report= -q
           uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework --cov --cov-append --cov-report= -q
-          uv run --no-sync pytest src/py/tests/integration/db src/py/tests/integration/extensions --cov --cov-append --cov-report= -q
+          uv run --no-sync pytest src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings --cov --cov-append --cov-report= -q
           uv run --no-sync coverage xml -i
       - name: Upload coverage
         uses: actions/upload-artifact@v7
@@ -699,14 +699,14 @@ jobs:
             CXXFLAGS="$(uv run --no-project --python "$PYTHON_VERSION" python -c 'import sysconfig; print(sysconfig.get_config_var("CFLAGS") or "")') -include x86gprintrin.h"
             export CXXFLAGS
           fi
-          uv sync --frozen --no-install-local --group test
+          uv sync --frozen --no-install-local --extra server --group test
       - name: Install prebuilt wheels
         run: PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
       - name: Run Python tests (excluding repo_meta already checked on canary)
         run: |
           uv run --no-sync pytest -n auto --dist loadscope -m "not repo_meta" src/py/tests/unit -q
           uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework -q
-          uv run --no-sync pytest src/py/tests/integration/db src/py/tests/integration/extensions -q
+          uv run --no-sync pytest src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings -q
 
   verify-wheels:
     runs-on: ubuntu-latest

@@ -474,3 +474,27 @@ async def test_mssql_queue_store_request_cancel_and_renew_claims(mode: Literal["
     assert renew_params["j2"] == "mssql-c3"
     assert renew_params["worker_id"] == "w-1"
     _assert_tsql_binds_complete(renew_sql, renew_params)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mssql_queue_store_cancel_task_and_reserve_identity_race_exhaustion(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify cancel_task SQL respects include_running and reserve_identity raises if delete-race persists."""
+    drv = _DRIVER_FAKES[mode]()
+    store = _STORE_CLASSES[mode](cast("Any", drv))
+
+    drv.affected_rows = 1
+    assert await settle(mode, store.cancel_task("m-1", include_running=False)) is True
+    sql_no_run, _ = drv.executed[-1]
+    assert "AND status = 'ready'" in sql_no_run
+
+    assert await settle(mode, store.cancel_task("m-1", include_running=True)) is True
+    sql_with_run, _ = drv.executed[-1]
+    assert "AND status IN ('ready', 'claimed')" in sql_with_run
+
+    drv.affected_rows = 0
+    drv.select_rows = []
+    with pytest.raises(RuntimeError, match="Failed to resolve identity reservation"):
+        await settle(mode, store.reserve_identity("race-k", job_id="j-1", task_name="t.run", ttl_seconds=60.0))

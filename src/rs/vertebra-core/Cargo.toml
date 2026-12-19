@@ -30,6 +30,7 @@ bytes = { workspace = true }
 crc32fast = { workspace = true, optional = true }
 futures = { workspace = true }
 http = { workspace = true }
+http-body-util = { workspace = true, optional = true }
 multer = { workspace = true }
 chrono = { workspace = true, optional = true }
 jsonwebtoken = { workspace = true }
@@ -45,7 +46,7 @@ zstd = { workspace = true, optional = true }
 [features]
 default = ["compression", "gcp-auth"]
 compression = ["dep:lz4_flex", "dep:zstd"]
-gcp-auth = ["dep:reqwest", "dep:url", "dep:chrono", "tokio/process", "tokio/time"]
+gcp-auth = ["dep:http-body-util", "dep:reqwest", "dep:url", "dep:chrono", "tokio/process", "tokio/time"]
 pyo3 = ["dep:pyo3", "tokio/rt", "tokio/rt-multi-thread"]
 rustls-provider = ["dep:rustls"]
 outbound-http = [

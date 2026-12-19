@@ -147,6 +147,7 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
     );
 
     let settled = false;
+    let cleanedUp = false;
     const promise = cache.getOrCreate<TOutput>(
       key,
       staleTime,
@@ -161,15 +162,20 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
     promise.then(
       () => {
         settled = true;
-        removeAbortListener?.();
+        if (!cleanedUp) {
+          removeAbortListener?.();
+        }
       },
       () => {
         settled = true;
-        removeAbortListener?.();
+        if (!cleanedUp) {
+          removeAbortListener?.();
+        }
       },
     );
 
     const cleanup = () => {
+      cleanedUp = true;
       removeAbortListener?.();
       if (!settled) {
         controller.abort();

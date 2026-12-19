@@ -1,10 +1,16 @@
 """Unit tests for ``FrontendDoctor`` and ``vtb doctor`` CLI command."""
 
+import sys
+import types
 from pathlib import Path
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
 
+from vertebra import Vertebra
+from vertebra.agent import AgentPlugin, AgentPluginConfig, MCPServer
+from vertebra.agent.bots import SlackBotAdapter, SlackBotConfig
 from vertebra.cli import cli
 from vertebra.cli.doctor import FrontendDoctor
 from vertebra.utils.serializers import decode_json, encode_json
@@ -314,3 +320,90 @@ def test_doctor_warns_and_skips_rejected_tauri_public_dir(tmp_path: Path) -> Non
         for item in exposure
     )
     assert all("src/js/src/.litestar.json" not in item.message for item in report.issues)
+
+
+def test_doctor_without_app_never_imports_user_code(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``vtb doctor`` runs only static frontend checks unless ``--app`` is explicitly supplied."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "static-only"\n\n[tool.vertebra]\napp = "exploding_doctor_app:app"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "exploding_doctor_app.py").write_text(
+        "raise RuntimeError('should not be imported without --app')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    res = runner.invoke(cli, ["doctor", "--project-dir", str(tmp_path), "--json"])
+    assert res.exit_code == 0, res.output
+    payload = decode_json(res.output.encode("utf-8"))
+    assert payload["ok"] is True
+    assert "exploding_doctor_app" not in sys.modules
+
+
+def test_doctor_with_app_checks_mcp_and_bots_and_enforces_strict(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``vtb doctor --app`` audits MCP readiness and chat bots and fails warnings under ``--strict``."""
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "agent-doctor"\n', encoding="utf-8")
+
+    mcp_server = MCPServer("inventory")
+
+    @mcp_server.tool()
+    def check_stock(sku: str) -> dict[str, Any]:
+        """Look up stock."""
+        return {"sku": sku, "available": 3}
+
+    app = Vertebra(
+        plugins=[
+            AgentPlugin(
+                AgentPluginConfig(
+                    mcp=mcp_server,
+                    bots=(
+                        SlackBotAdapter(
+                            SlackBotConfig(
+                                signing_secret="test-signing-secret",
+                                bot_token="xoxb-test-token",
+                            )
+                        ),
+                    ),
+                )
+            )
+        ]
+    )
+    mod = types.ModuleType("_doctor_agent_probe_mod")
+    mod.__dict__["app"] = app
+    monkeypatch.setitem(sys.modules, "_doctor_agent_probe_mod", mod)
+
+    res = runner.invoke(
+        cli,
+        ["doctor", "--project-dir", str(tmp_path), "--app", "_doctor_agent_probe_mod:app", "--json"],
+    )
+    assert res.exit_code == 0, res.output
+    payload = decode_json(res.output.encode("utf-8"))
+    assert payload["ok"] is True
+    assert payload["error_count"] == 0
+
+    (tmp_path / "dist").mkdir()
+    warn_ok = runner.invoke(
+        cli,
+        ["doctor", "--project-dir", str(tmp_path), "--app", "_doctor_agent_probe_mod:app", "--json"],
+    )
+    assert warn_ok.exit_code == 0, warn_ok.output
+    warn_payload = decode_json(warn_ok.output.encode("utf-8"))
+    assert warn_payload["warning_count"] >= 1
+    assert any("vtb build" in item["fix_hint"] for item in warn_payload["issues"])
+
+    strict_fail = runner.invoke(
+        cli,
+        ["doctor", "--project-dir", str(tmp_path), "--app", "_doctor_agent_probe_mod:app", "--strict", "--json"],
+    )
+    assert strict_fail.exit_code == 1
+    strict_payload = decode_json(strict_fail.output.encode("utf-8"))
+    assert strict_payload["ok"] is False

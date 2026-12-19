@@ -1215,11 +1215,11 @@ class ToolHandlers(CoreBase):
         """Return True when the confirmation gate holds an approval for this tool, caller, and arguments.
 
         The gate is consulted on every call that needs confirmation, with the ``_meta`` ticket token
-        when one is present and ``None`` otherwise, so a ``ConfirmationGate`` subclass that reads
+        when one is present and ``None`` otherwise, so an ``AsyncConfirmationGate`` subclass that reads
         approvals from the tool arguments is honored before any elicitation round starts.
         """
         token = meta.get(CONFIRMATION_TOKEN_META_KEY) if isinstance(meta, Mapping) else None
-        return await self.confirmation_gate.aconsume_call_approval(
+        return await self.confirmation_gate.consume_call_approval(
             token if isinstance(token, str) else None,
             tool_name=tool_name,
             arguments=arguments,
@@ -1235,7 +1235,7 @@ class ToolHandlers(CoreBase):
     ) -> NoReturn:
         """Issue a pending confirmation ticket and raise ``CONFIRMATION_REQUIRED`` carrying its token."""
         owner_id = self.caller_owner(context)
-        issued = await self.confirmation_gate.arequest_confirmation(
+        issued = await self.confirmation_gate.request_confirmation(
             tool_name,
             call_id,
             dict(arguments),

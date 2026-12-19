@@ -848,20 +848,23 @@ def test_worker_handle_zpage_broken_broker_returns_500_json(
 
 
 @pytest.mark.parametrize(
-    ("query", "expect_active", "max_entries"),
+    ("query", "enable_heap_capture", "expected_status", "expect_active", "max_entries"),
     [
-        (None, False, 0),
-        ("capture=1&top_n=3", True, 3),
+        (None, False, 200, False, 0),
+        ("capture=1&top_n=3", False, 403, False, 0),
+        ("capture=1&top_n=3", True, 200, True, 3),
     ],
-    ids=["disabled-default", "capture-opt-in"],
+    ids=["disabled-default", "capture-denied-when-disabled", "capture-opt-in-enabled"],
 )
 def test_worker_handle_zpage_heap_preserves_query_and_tracemalloc_opt_in(
     monkeypatch: pytest.MonkeyPatch,
     query: str | None,
+    enable_heap_capture: bool,
+    expected_status: int,
     expect_active: bool,
     max_entries: int,
 ) -> None:
-    """Verify Worker._handle_zpage_request forwards req.query for /debug/pprof/heap."""
+    """Verify Worker._handle_zpage_request forwards req.query and gates heap capture by config."""
     was_tracing = tracemalloc.is_tracing()
     if was_tracing:
         tracemalloc.stop()
@@ -891,19 +894,21 @@ def test_worker_handle_zpage_heap_preserves_query_and_tracemalloc_opt_in(
             ],
         )
         monkeypatch.setattr(worker.runner, "submit_response_raw", fake_submit_response_raw)
-        zpages = ZPagesRegistry("heap-worker")
+        zpages = ZPagesRegistry("heap-worker", enable_heap_capture=enable_heap_capture)
         w = Worker({}, zpages=zpages, max_batches=1, batch_timeout_ms=10)
         w.run()
 
         assert len(raw_submissions) == 1
         req_id, status, body, content_type = raw_submissions[0]
         assert req_id == 78
-        assert status == 200
+        assert status == expected_status
         assert content_type == _JSON_CONTENT_TYPE_COMPACT
         payload = decode_json(body)
         assert payload["tracemalloc_active"] is expect_active
         assert tracemalloc.is_tracing() is expect_active
-        if expect_active:
+        if expected_status == 403:
+            assert payload["error"] == "heap_capture_disabled"
+        elif expect_active:
             assert isinstance(payload["current_bytes"], int)
             assert isinstance(payload["peak_bytes"], int)
             assert len(payload["top_allocations"]) <= max_entries

@@ -1212,3 +1212,61 @@ async def test_google_multimodal_content_parts_encoding(
                 ],
             }
         ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"vertexai": True, "project": "bad%2fproj", "location": "global"}, "project"),
+        ({"vertexai": True, "project": "ok-proj", "location": "us:central1"}, "location"),
+    ],
+)
+async def test_google_provider_validates_resource_segments_and_ambient_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+    kwargs: dict[str, Any],
+    match: str,
+) -> None:
+    """GoogleGenAIProvider validates project/location/interaction_id and blocks ambient keys on non-Google hosts."""
+    with pytest.raises(ValueError, match=match):
+        GoogleGenAIProvider(**kwargs)
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-token-placeholder-ambient")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    seen_headers: list[tuple[str | None, str | None]] = []
+
+    def handler(req: WireRequest) -> WireResponse:
+        seen_headers.append((req.header("x-goog-api-key"), req.header("authorization")))
+        return WireResponse(
+            status=200,
+            chunks=(encode_json({"id": "../bad-id", "status": "in_progress"}).encode(),),
+        )
+
+    client = AsyncHttpClient(trust_env=False)
+    try:
+        async with WireServer(handler) as server:
+            ambient_provider = GoogleGenAIProvider(
+                "gemini-2.5-pro",
+                base_url=server.url,
+                client=client,
+            )
+            with pytest.raises(ValueError, match="api_key"):
+                async for _ in ambient_provider.stream_chat((AgentMessage(role="user", content="hi"),), (), ""):
+                    pass
+            assert seen_headers == []
+
+            explicit_provider = GoogleGenAIProvider(
+                "gemini-4-hydrogen",
+                api_key="test-token-placeholder",
+                api_mode="interactions",
+                base_url=server.url,
+                client=client,
+            )
+            with pytest.raises(ValueError, match="interaction_id"):
+                async for _ in explicit_provider.stream_chat_batches(
+                    (AgentMessage(role="user", content="hi"),), (), "", service_tier="deferred"
+                ):
+                    pass
+    finally:
+        client.close()

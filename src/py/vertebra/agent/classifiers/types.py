@@ -1,7 +1,7 @@
 """Core typed question, answer, input, validation, and protocol contracts for classifiers."""
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, cast, runtime_checkable
 
 import msgspec
 
@@ -63,7 +63,7 @@ class ClassifierInputPart(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     def __post_init__(self) -> None:
         """Validate required fields and mutual exclusivity for the part kind."""
-        raw_kind = _as_object(self.kind)
+        raw_kind = cast("object", self.kind)
         if raw_kind == "text":
             if self.text is None:
                 msg = "ClassifierInputPart with kind='text' requires text"
@@ -106,7 +106,7 @@ class Choice(msgspec.Struct, frozen=True, kw_only=True):
         if not self.instructions.strip():
             msg = "Choice.instructions must be a non-empty string"
             raise ValueError(msg)
-        raw_choices = _as_object(self.choices)
+        raw_choices = cast("object", self.choices)
         if isinstance(raw_choices, dict):
             count = len(raw_choices)
             if count < 2 or count > _MAX_CHOICES:
@@ -177,7 +177,7 @@ class Score(msgspec.Struct, frozen=True, kw_only=True):
         if not self.instructions.strip():
             msg = "Score.instructions must be a non-empty string"
             raise ValueError(msg)
-        raw_levels = _as_object(self.levels)
+        raw_levels = cast("object", self.levels)
         if not isinstance(raw_levels, tuple):
             msg = "Score.levels must be a tuple of strings"
             raise TypeError(msg)
@@ -264,7 +264,7 @@ def validate_questions(
     max_score_levels: int | None = None,
 ) -> None:
     """Validate a mapping of named classifier questions and optional provider bounds."""
-    raw_questions = _as_object(questions)
+    raw_questions = cast("object", questions)
     if not isinstance(raw_questions, Mapping) or not raw_questions:
         msg = "questions must be a non-empty mapping"
         raise ValueError(msg)
@@ -306,7 +306,3 @@ class Classifier(Protocol):
     ) -> ClassifierResponse:
         """Classify ``input`` against the named ``questions`` mapping."""
         ...
-
-
-def _as_object(value: object) -> object:
-    return value

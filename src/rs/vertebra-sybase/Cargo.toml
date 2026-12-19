@@ -42,6 +42,7 @@ pyo3-build-config = { workspace = true }
 [dev-dependencies]
 pyo3 = { workspace = true, features = ["auto-initialize"] }
 rcgen = { workspace = true }
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["test-support"] }
 
 [lints]
 workspace = true

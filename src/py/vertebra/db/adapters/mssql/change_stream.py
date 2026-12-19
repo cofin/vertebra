@@ -441,12 +441,12 @@ class _BaseMSSQLChangeStreamSource[DriverT]:
             )
             raise OperationalError(msg)
 
-    def _process_rows(
+    def _prepare_batch(
         self,
         rows: Sequence[Any],
         last_version: int,
         target_version: int,
-    ) -> list[ChangeEvent]:
+    ) -> tuple[list[ChangeEvent], int | None, int | None]:
         emitted: list[ChangeEvent] = []
         max_row_version = last_version
         for raw_row in rows:
@@ -481,21 +481,24 @@ class _BaseMSSQLChangeStreamSource[DriverT]:
         if next_sync_version > last_version:
             with self._feed._id_lock:
                 next_event_id = max(1, self._feed._next_id)
-            expected = self._checkpoint
-            if expected is None:
-                candidate = MSSQLCheckpoint(
-                    table_key=self._config.table_key,
-                    sync_version=next_sync_version,
-                    next_event_id=next_event_id,
-                    version=1,
-                )
-            else:
-                candidate = expected.advance(
-                    sync_version=next_sync_version,
-                    next_event_id=next_event_id,
-                )
-            self._checkpoint = self._checkpoint_store.save(candidate, expected=expected)
-        return emitted
+            return emitted, next_sync_version, next_event_id
+        return emitted, None, None
+
+    def _commit_checkpoint(self, next_sync_version: int, next_event_id: int) -> None:
+        expected = self._checkpoint
+        if expected is None:
+            candidate = MSSQLCheckpoint(
+                table_key=self._config.table_key,
+                sync_version=next_sync_version,
+                next_event_id=next_event_id,
+                version=1,
+            )
+        else:
+            candidate = expected.advance(
+                sync_version=next_sync_version,
+                next_event_id=next_event_id,
+            )
+        self._checkpoint = self._checkpoint_store.save(candidate, expected=expected)
 
 
 class SyncMSSQLChangeStreamSource(_BaseMSSQLChangeStreamSource[_SyncSelectDriver], SyncChangeSource):
@@ -519,27 +522,23 @@ class SyncMSSQLChangeStreamSource(_BaseMSSQLChangeStreamSource[_SyncSelectDriver
 
     def poll_once(self) -> list[ChangeEvent]:
         """Poll SQL Server Change Tracking once, publish events, and advance the checkpoint."""
-        with self._op_lock:
-            self._ensure_open()
-            self._ensure_initialized()
-            last_version = self._last_version()
-            version_row = self._driver.select_one_or_none(self.build_current_version_query())
-            target_version = self._extract_current_version(version_row)
-            if target_version <= last_version:
-                return []
-            min_valid_row = self._driver.select_one_or_none(self.build_min_valid_version_query())
-            self._validate_min_valid_version(min_valid_row, last_version)
-            rows = self._driver.select(self.build_changes_query(), (last_version, target_version))
-            return self._process_rows(rows, last_version, target_version)
+        events, next_sync_version, next_event_id = self._poll_batch()
+        if next_sync_version is not None and next_event_id is not None:
+            with self._op_lock:
+                self._commit_checkpoint(next_sync_version, next_event_id)
+        return events
 
     def stream(self) -> Iterator[ChangeEvent]:
         """Yield ``ChangeEvent`` items synchronously as Change Tracking versions advance."""
         while not self._is_closed():
-            events = self.poll_once()
+            events, next_sync_version, next_event_id = self._poll_batch()
             for event in events:
-                yield event
                 if self._is_closed():
                     return
+                yield event
+            if next_sync_version is not None and next_event_id is not None:
+                with self._op_lock:
+                    self._commit_checkpoint(next_sync_version, next_event_id)
             if self._is_closed():
                 return
             if self._config.poll_interval_seconds > 0.0:
@@ -557,6 +556,20 @@ class SyncMSSQLChangeStreamSource(_BaseMSSQLChangeStreamSource[_SyncSelectDriver
     def __exit__(self, *args: object) -> None:
         """Close the change stream source on context exit."""
         self.close()
+
+    def _poll_batch(self) -> tuple[list[ChangeEvent], int | None, int | None]:
+        with self._op_lock:
+            self._ensure_open()
+            self._ensure_initialized()
+            last_version = self._last_version()
+            version_row = self._driver.select_one_or_none(self.build_current_version_query())
+            target_version = self._extract_current_version(version_row)
+            if target_version <= last_version:
+                return [], None, None
+            min_valid_row = self._driver.select_one_or_none(self.build_min_valid_version_query())
+            self._validate_min_valid_version(min_valid_row, last_version)
+            rows = self._driver.select(self.build_changes_query(), (last_version, target_version))
+            return self._prepare_batch(rows, last_version, target_version)
 
 
 class AsyncMSSQLChangeStreamSource(_BaseMSSQLChangeStreamSource[_AsyncSelectDriver], AsyncChangeSource):
@@ -580,28 +593,24 @@ class AsyncMSSQLChangeStreamSource(_BaseMSSQLChangeStreamSource[_AsyncSelectDriv
 
     async def poll_once(self) -> list[ChangeEvent]:
         """Poll SQL Server Change Tracking once asynchronously, publish events, and advance the checkpoint."""
-        async with self._op_lock:
-            self._ensure_open()
-            self._ensure_initialized()
-            last_version = self._last_version()
-            version_row = await self._driver.select_one_or_none(self.build_current_version_query())
-            target_version = self._extract_current_version(version_row)
-            if target_version <= last_version:
-                return []
-            min_valid_row = await self._driver.select_one_or_none(self.build_min_valid_version_query())
-            self._validate_min_valid_version(min_valid_row, last_version)
-            rows = await self._driver.select(self.build_changes_query(), (last_version, target_version))
-            return self._process_rows(rows, last_version, target_version)
+        events, next_sync_version, next_event_id = await self._poll_batch()
+        if next_sync_version is not None and next_event_id is not None:
+            async with self._op_lock:
+                self._commit_checkpoint(next_sync_version, next_event_id)
+        return events
 
     async def stream(self) -> AsyncIterator[ChangeEvent]:
         """Yield ``ChangeEvent`` items asynchronously as Change Tracking versions advance."""
         stop_event = self._get_stop_event()
         while not self._is_closed():
-            events = await self.poll_once()
+            events, next_sync_version, next_event_id = await self._poll_batch()
             for event in events:
-                yield event
                 if self._is_closed():
                     return
+                yield event
+            if next_sync_version is not None and next_event_id is not None:
+                async with self._op_lock:
+                    self._commit_checkpoint(next_sync_version, next_event_id)
             if self._is_closed():
                 return
             if self._config.poll_interval_seconds > 0.0:
@@ -623,6 +632,20 @@ class AsyncMSSQLChangeStreamSource(_BaseMSSQLChangeStreamSource[_AsyncSelectDriv
     async def __aexit__(self, *args: object) -> None:
         """Close the change stream source on asynchronous context exit."""
         await self.aclose()
+
+    async def _poll_batch(self) -> tuple[list[ChangeEvent], int | None, int | None]:
+        async with self._op_lock:
+            self._ensure_open()
+            self._ensure_initialized()
+            last_version = self._last_version()
+            version_row = await self._driver.select_one_or_none(self.build_current_version_query())
+            target_version = self._extract_current_version(version_row)
+            if target_version <= last_version:
+                return [], None, None
+            min_valid_row = await self._driver.select_one_or_none(self.build_min_valid_version_query())
+            self._validate_min_valid_version(min_valid_row, last_version)
+            rows = await self._driver.select(self.build_changes_query(), (last_version, target_version))
+            return self._prepare_batch(rows, last_version, target_version)
 
     def _get_stop_event(self) -> asyncio.Event:
         if self._stop_event is None:

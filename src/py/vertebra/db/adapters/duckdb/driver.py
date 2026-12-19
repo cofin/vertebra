@@ -560,38 +560,6 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
         rows, cols = self._fetch_rows(sql, parameters)
         return self.hydrate_rows(rows, cols, schema_type)
 
-    def _fallback_fetch_point_dict(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
-        """Fallback single-dict fetch for custom `_client` doubles omitting `fetch_point_dict`."""
-        rows: list[dict[str, Any]] = self._fetch_dicts(sql, parameters)
-        return rows[0] if rows else None
-
-    def _fallback_fetch_point_row(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> tuple[tuple[Any, ...] | None, tuple[str, ...]]:
-        """Fallback single-row fetch for custom `_client` doubles omitting `fetch_point_row`."""
-        rows, cols = self._fetch_rows(sql, parameters)
-        return (rows[0] if rows else None), cols
-
-    def _select_point(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None,
-        schema_type: type[Any] | None,
-    ) -> Any | None:
-        """Fetch and optionally hydrate a single row via point-select fast paths or full-row fallback."""
-        if schema_type is None or schema_type is dict:
-            return self._fetch_point_dict(sql, parameters)
-        raw_row, cols = self._fetch_point_row(sql, parameters)
-        if raw_row is None:
-            return None
-        return self.hydrate_rows((raw_row,), cols, schema_type)[0]
-
     def select_one(
         self,
         sql: str,
@@ -735,6 +703,38 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
                 create_if_missing=create_if_missing,
             )
         )
+
+    def _fallback_fetch_point_dict(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Fallback single-dict fetch for custom `_client` doubles omitting `fetch_point_dict`."""
+        rows: list[dict[str, Any]] = self._fetch_dicts(sql, parameters)
+        return rows[0] if rows else None
+
+    def _fallback_fetch_point_row(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> tuple[tuple[Any, ...] | None, tuple[str, ...]]:
+        """Fallback single-row fetch for custom `_client` doubles omitting `fetch_point_row`."""
+        rows, cols = self._fetch_rows(sql, parameters)
+        return (rows[0] if rows else None), cols
+
+    def _select_point(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[Any] | None,
+    ) -> Any | None:
+        """Fetch and optionally hydrate a single row via point-select fast paths or full-row fallback."""
+        if schema_type is None or schema_type is dict:
+            return self._fetch_point_dict(sql, parameters)
+        raw_row, cols = self._fetch_point_row(sql, parameters)
+        if raw_row is None:
+            return None
+        return self.hydrate_rows((raw_row,), cols, schema_type)[0]
 
     if TYPE_CHECKING:
 
@@ -1091,38 +1091,6 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         rows, cols = await self._fetch_rows(sql, parameters)
         return self.hydrate_rows(rows, cols, schema_type)
 
-    async def _fallback_fetch_point_dict(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
-        """Fallback async single-dict fetch for custom `_client` doubles omitting `fetch_point_dict`."""
-        rows: list[dict[str, Any]] = await self._fetch_dicts(sql, parameters)
-        return rows[0] if rows else None
-
-    async def _fallback_fetch_point_row(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> tuple[tuple[Any, ...] | None, tuple[str, ...]]:
-        """Fallback async single-row fetch for custom `_client` doubles omitting `fetch_point_row`."""
-        rows, cols = await self._fetch_rows(sql, parameters)
-        return (rows[0] if rows else None), cols
-
-    async def _select_point(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None,
-        schema_type: type[Any] | None,
-    ) -> Any | None:
-        """Fetch and optionally hydrate a single row asynchronously via point-select fast paths or fallback."""
-        if schema_type is None or schema_type is dict:
-            return await self._fetch_point_dict(sql, parameters)
-        raw_row, cols = await self._fetch_point_row(sql, parameters)
-        if raw_row is None:
-            return None
-        return self.hydrate_rows((raw_row,), cols, schema_type)[0]
-
     async def select_one(
         self,
         sql: str,
@@ -1267,6 +1235,38 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
                 create_if_missing=create_if_missing,
             )
         )
+
+    async def _fallback_fetch_point_dict(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Fallback async single-dict fetch for custom `_client` doubles omitting `fetch_point_dict`."""
+        rows: list[dict[str, Any]] = await self._fetch_dicts(sql, parameters)
+        return rows[0] if rows else None
+
+    async def _fallback_fetch_point_row(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> tuple[tuple[Any, ...] | None, tuple[str, ...]]:
+        """Fallback async single-row fetch for custom `_client` doubles omitting `fetch_point_row`."""
+        rows, cols = await self._fetch_rows(sql, parameters)
+        return (rows[0] if rows else None), cols
+
+    async def _select_point(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[Any] | None,
+    ) -> Any | None:
+        """Fetch and optionally hydrate a single row asynchronously via point-select fast paths or fallback."""
+        if schema_type is None or schema_type is dict:
+            return await self._fetch_point_dict(sql, parameters)
+        raw_row, cols = await self._fetch_point_row(sql, parameters)
+        if raw_row is None:
+            return None
+        return self.hydrate_rows((raw_row,), cols, schema_type)[0]
 
     if TYPE_CHECKING:
 

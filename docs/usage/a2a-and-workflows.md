@@ -74,8 +74,8 @@ app = Vertebra(
 A2A task IDs, event streams, and webhook configurations are scoped to the authenticated caller and tenant. `A2AConfig.tenant_header` (default `"X-A2A-Tenant"`) applies as a fallback when neither the URL path `{tenant}` nor the request payload specifies `tenant`, and `A2AConfig.agent_card_route_opt` attaches custom route metadata (such as auth policy opts) to the published Agent Card route. Inspect cards or dispatch test turns from the CLI:
 
 ```bash
-vtb ai a2a card --app app:app --json
-vtb ai a2a send "Check order 42" --url https://orders.example.com/a2a \
+vtb ai inspect --app app:app --only a2a --json
+vtb ai send "Check order 42" --url https://orders.example.com/a2a \
   --tenant acme --json
 ```
 
@@ -171,7 +171,7 @@ and closes the client the dispatcher built. `A2AService.aclose` closes a dispatc
 ## Browser WebMCP & Protocol Bridges
 
 - **Browser WebMCP**: Use `@vertebra/client/webmcp` to register client-side tools on `document.modelContext` (falling back to `navigator.modelContext`) via `registerWebMCPTools`. Mark server tools with `@mcp_tool(webmcp=True)` to publish them in `/.well-known/webmcp.json`, including confirmation hints when `requires_confirmation=True`. The manifest also advertises the route the browser uses to approve or reject a confirmation challenge: `AgentPlugin` sets it to `{agent_base_path}/confirmations/{token}`, and `MCPConfig(webmcp=WebMCPConfig(confirmation_endpoint="/assist/confirmations/{token}"))` overrides it. The browser accepts a manifest-advertised route only on the manifest's own origin.
-- **Protocol bridges**: Expose any `Agent` or `AgentGroup` directly as an A2A service or MCP server with `agent_to_a2a`, `agent_to_mcp(agent, mode="catalog" | "tool")`, and `workflow_to_mcp(workflow, engine)`, import MCP tools onto an agent with `mcp_to_tools` or `discover_mcp_tools`, or bridge remote A2A cards and `InteractionsApiTransport` with `a2a_card_to_mcp_tools` (`dialect="0.3"` for 0.3 endpoints) and `a2a_to_tools` (sanitized by `FileUriPolicy`):
+- **Protocol bridges**: Expose any `Agent` or `AgentGroup` directly as an A2A service or MCP server with `agent_to_a2a`, `agent_to_mcp(agent, mode="catalog" | "tool")`, and `workflow_to_mcp(workflow, engine)`, import MCP tools onto an agent with `mcp_to_tools` or `discover_mcp_tools`, or bridge remote A2A cards and `InteractionsAPITransport` with `a2a_card_to_mcp_tools` (`dialect="0.3"` for 0.3 endpoints) and `a2a_to_tools` (sanitized by `FileUriPolicy`):
 
 ```python
 from vertebra.agent import Agent
@@ -306,19 +306,19 @@ await store.aclose()
 
 Pass the authenticated caller's `AgentContext` to plan execution and resume. Register MCP tools, skill actions, and A2A calls as application-owned `WorkflowAction` entries, with a visibility predicate when their availability varies by caller. A revision preserves started and completed steps. Use `plan_live_room` to resolve a LiveState room for each owner and run.
 
-Supply a `ConfirmationGate` for side-effecting actions. Use the gate that issued the token to approve it as the run owner and call `resume_plan`. If dispatch leaves the outcome uncertain, check the destination system using the action's `context.metadata["idempotency_key"]` before calling `reconcile_plan`. For a reservation left by a crashed worker, wait for its lease to expire and confirm the worker stopped. SQLite checkpoints survive process restarts.
+Supply an `AsyncConfirmationGate` for side-effecting actions. Use the gate that issued the token to approve it as the run owner and call `resume_plan`. If dispatch leaves the outcome uncertain, check the destination system using the action's `context.metadata["idempotency_key"]` before calling `reconcile_plan`. For a reservation left by a crashed worker, wait for its lease to expire and confirm the worker stopped. SQLite checkpoints survive process restarts.
 
 Steps that become ready in the same round run concurrently. `WorkflowEngine(max_concurrent_steps=16)` caps how many steps one round reserves, and each step keeps its own lease, reservation, and approval. Dependent steps start in the next round.
 
 ### Checkpoint stores
 
-`CacheWorkflowCheckpointStore` coordinates multi-host checkpoints across `memory://`, `redis://`, `valkey://`, and SQL cache URLs using atomic `claim_revision` leases, alongside `CacheConfirmationStore` for distributed single-use `ConfirmationGate` claims. `SQLiteWorkflowCheckpointStore` requires the `vertebra-core[sqlite]` extra for single-host persistence. It keeps one native SQLite client per store, which serves every event loop, so create one store per database file and close it at shutdown with `await store.aclose()`. `MemoryWorkflowCheckpointStore` serves process-local workflows.
+`CacheWorkflowCheckpointStore` coordinates multi-host checkpoints across `memory://`, `redis://`, `valkey://`, and SQL cache URLs using atomic `claim_revision` leases, alongside `CacheConfirmationStore` for distributed single-use `SyncConfirmationGate` and `AsyncConfirmationGate` claims. `SQLiteWorkflowCheckpointStore` requires the `vertebra-core[sqlite]` extra for single-host persistence. It keeps one native SQLite client per store, which serves every event loop, so create one store per database file and close it at shutdown with `await store.aclose()`. `MemoryWorkflowCheckpointStore` serves process-local workflows.
 
 A store keeps each run as a small state document with an integer store revision, the plan document, and one row per step output. A write succeeds only when the caller's revision matches, and it carries only the outputs that changed. To persist checkpoints elsewhere, implement `load` and `compare_and_swap` from `WorkflowCheckpointStore`, returning a `StoredCheckpoint` from `load`.
 
 ## Decisions API Classifiers
 
-`vertebra.agent.classifiers` defines typed `Choice`, `Binary`, and `Score` questions backed by `GeminiDecisionsClassifier`, `OpenAIDecisionsClassifier`, `TypesafeDecisionsClassifier`, or `LlmClassifier` (wrapping any `ModelProvider`). Use `ClassifierToolGate` to enforce fail-closed `"allow"`, `"confirm"`, or `"block"` tool authorization decisions:
+`vertebra.agent.classifiers` defines typed `Choice`, `Binary`, and `Score` questions backed by `GeminiDecisionsClassifier`, `OpenAIDecisionsClassifier`, `TypesafeDecisionsClassifier`, or `LLMClassifier` (wrapping any `ModelProvider`). Use `ClassifierToolGate` to enforce fail-closed `"allow"`, `"confirm"`, or `"block"` tool authorization decisions:
 
 ```python
 from vertebra.agent.classifiers import (
@@ -347,7 +347,7 @@ verdict = await gate.evaluate(
 
 ## Runtime Hooks & Buffered Sessions
 
-Attach `RuntimeHook` subclasses (`BaseRuntimeHook`) to `AgentPluginConfig(hooks=...)` or `AgentRuntime(hooks=...)` to intercept turns, model calls, tool invocations, errors, and streamed frames. Built-in hooks include `OutputScreeningHook`, `ReflectAndRetryHook`, `ToolCallIntegrityHook`, `ContextFilterHook`, `CompactionHook`, `ModelConsultTool`, and `ClassifierToolGateHook`. Wrap multiple providers in `FallbackModelProvider` for pre-delta failover on `{429, 500, 502, 503, 504, 529}`.
+Attach `RuntimeHook` subclasses (`BaseRuntimeHook`) to `AgentPluginConfig(hooks=...)` or `AgentRuntime(hooks=...)` to intercept turns, model calls, tool invocations, errors, and streamed frames. Built-in hooks include `OutputScreeningHook`, `ReflectAndRetryHook`, `ToolCallIntegrityHook`, `ContextFilterHook`, `CompactionHook`, and `ClassifierToolGateHook`, alongside the `ModelConsultTool` advisor escalation tool. Wrap multiple providers in `FallbackModelProvider` for pre-delta failover on `{429, 500, 502, 503, 504, 529}`.
 
 Wrap any `AgentSessionStore` in `BufferedSessionStore` to batch write-behind saves, partition `app:`, `user:`, and `temp:` scoped state keys, enforce `expected_revision` checks, and call `rewind()` or `flush()`:
 
@@ -377,7 +377,7 @@ plugin = AgentPlugin(
 
 ## Native Slack, Discord & Google Chat Bots
 
-Mount `SlackBotAdapter`, `DiscordBotAdapter`, and `GoogleChatBotAdapter` on `AgentPluginConfig(bots=...)` with a shared `BotRouter` to route channel threads and interactive HITL cards to `AgentRuntime`, `ConfirmationGate`, and `WorkflowEngine.resume`.
+Mount `SlackBotAdapter`, `DiscordBotAdapter`, and `GoogleChatBotAdapter` on `AgentPluginConfig(bots=...)` with a shared `BotRouter` to route channel threads and interactive HITL cards to `AgentRuntime`, `AsyncConfirmationGate`, and `WorkflowEngine.resume`.
 
 Install optional extras when using Discord Ed25519 signature verification (`cryptography`) or local Slack Socket Mode and Discord Gateway dev loops (`acp`):
 
@@ -463,7 +463,7 @@ app = Vertebra(
 )
 ```
 
-Verify bot configuration and signatures from the CLI with `vtb ai bot inspect --app app:app`, `vtb ai bot verify --app app:app --dry-run`, or start local Socket Mode and Gateway dev loops with `vtb ai bot dev --app app:app`.
+Verify bot configuration and signatures from the CLI with `vtb ai inspect --app app:app --only bots` and `vtb doctor --app app:app`, or start local Socket Mode and Gateway dev loops with `vtb dev app:app` (or `vtb run app:app --bots-only`).
 
 ## Agent Runtime, Confirmation Gates & Sessions
 
@@ -475,7 +475,7 @@ Buffered turns, SSE chat, and background turns use the same tool execution loop.
 
 For an agent turn paused at a confirmation gate, approve the ticket through `/agent/confirmations/{token}`. Submit another turn with the same `session_id`, the approved `confirmation_token`, and an empty `message` to resume the stored call.
 
-When an MCP tool sets `requires_confirmation=True`, unconfirmed calls fail and return a confirmation token. Approve the token once (for example through `/agent/confirmations/{token}` with `AgentPlugin`) and repeat the exact call with `_meta["vertebra/confirmationToken"]`. Confirmations are single-use, expire after `ttl_seconds`, and reject mismatched callers or modified arguments. `MCPCore` asks the gate (`ConfirmationGate.consume_call_approval`) before it starts an elicitation round, so a gate subclass can approve a call from its arguments. Once a call is confirmed, the tool runs with `context.metadata[CONFIRMATION_CONTEXT_KEY]` set to `True`; a handler that also confirms direct calls can read it to skip a second round.
+When an MCP tool sets `requires_confirmation=True`, unconfirmed calls fail and return a confirmation token. Approve the token once (for example through `/agent/confirmations/{token}` with `AgentPlugin`) and repeat the exact call with `_meta["vertebra/confirmationToken"]`. Confirmations are single-use, expire after `ttl_seconds`, and reject mismatched callers or modified arguments. `MCPCore` asks the gate (`AsyncConfirmationGate.consume_call_approval`) before it starts an elicitation round, so a gate subclass can approve a call from its arguments. Once a call is confirmed, the tool runs with `context.metadata[CONFIRMATION_CONTEXT_KEY]` set to `True`; a handler that also confirms direct calls can read it to skip a second round.
 
 ### Gemini and Vertex AI
 

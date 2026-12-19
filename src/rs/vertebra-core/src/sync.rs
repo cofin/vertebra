@@ -179,7 +179,7 @@ mod tests {
     use super::*;
 
     /// A waiter in another process that maps the same shared-memory word is woken by `wake_all`.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn wake_reaches_waiter_in_another_process() {
         use crate::shm::{ShmRegion, unique_test_shm_name};

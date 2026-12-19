@@ -27,6 +27,8 @@ if TYPE_CHECKING:
         def assemble_as_sql(self, fields: Any, value_rows: Any) -> tuple[list[list[str]], list[list[Any]]]: ...
         def as_sql(self) -> list[tuple[str, tuple[Any, ...]]]: ...
         def execute_sql(self, returning_fields: Any = None) -> list[Any]: ...
+        def get_converters(self, expressions: Any) -> Any: ...
+        def apply_converters(self, rows: Any, converters: Any) -> Any: ...
 else:
     _compiler_mod = ensure_module("django.db.models.sql.compiler", package="django")
     BaseSQLCompiler = _compiler_mod.SQLCompiler
@@ -94,6 +96,38 @@ class SQLInsertCompiler(BaseSQLInsertCompiler):
         table = self.quote_name(self.query.get_meta().db_table)
         return [(_wrap_identity_insert(table, sql), params) for sql, params in compiled]
 
+    def execute_sql(self, returning_fields: Any = None) -> list[Any]:
+        """Execute compiled T-SQL insert statements and collect returned rows across all rows."""
+        opts = self.query.get_meta()
+        self.returning_fields = returning_fields
+        statements = self.as_sql()
+        if not self.returning_fields:
+            with self.connection.cursor() as cursor:
+                for sql, params in statements:
+                    cursor.execute(sql, params)
+            return []
+        rows: list[Any] = []
+        with self.connection.cursor() as cursor:
+            if self.connection.features.can_return_columns_from_insert:
+                for sql, params in statements:
+                    cursor.execute(sql, params)
+                    rows.extend(self.connection.ops.fetch_returned_rows(cursor, self.returning_params))
+                cols = [field.get_col(opts.db_table) for field in self.returning_fields]
+            elif len(self.query.objs) == 1 and self.returning_fields[0].get_internal_type() in _IDENTITY_FIELD_TYPES:
+                for sql, params in statements:
+                    cursor.execute(sql, params)
+                returning_field = self.returning_fields[0]
+                cols = [returning_field.get_col(opts.db_table)]
+                rows = [(self.connection.ops.last_insert_id(cursor, opts.db_table, returning_field.column),)]
+            else:
+                for sql, params in statements:
+                    cursor.execute(sql, params)
+                return []
+        converters = self.get_converters(cols)
+        if converters:
+            rows = self.apply_converters(rows, converters)
+        return list(rows)
+
     def _compile_insert_sql(self) -> list[tuple[str, tuple[Any, ...]]]:
         """Compile raw T-SQL ``INSERT`` statements before optional ``IDENTITY_INSERT`` wrapping."""
         qn = self.quote_name
@@ -108,7 +142,8 @@ class SQLInsertCompiler(BaseSQLInsertCompiler):
             if returning_enabled:
                 r_sql, self.returning_params = self.connection.ops.returning_columns(returning_fields)
                 parts = [table_header, r_sql, "DEFAULT VALUES"] if r_sql else [table_header, "DEFAULT VALUES"]
-                return [(" ".join(parts), tuple(self.returning_params))]
+                stmt = " ".join(parts)
+                return [(stmt, tuple(self.returning_params)) for _ in self.query.objs]
             return [(f"{table_header} DEFAULT VALUES", ()) for _ in self.query.objs]
 
         if not returning_enabled:
@@ -142,12 +177,16 @@ class SQLInsertCompiler(BaseSQLInsertCompiler):
         value_rows = list(zip(*value_cols, strict=True))
         placeholder_rows, param_rows = self.assemble_as_sql(fields, value_rows)
         r_sql, self.returning_params = self.connection.ops.returning_columns(returning_fields)
-        result = [table_header, f"({', '.join(qn(cast('str', f.column)) for f in fields)})"]
+        prefix_parts = [table_header, f"({', '.join(qn(cast('str', f.column)) for f in fields)})"]
         if r_sql:
-            result.append(r_sql)
-        result.append(f"VALUES ({', '.join(placeholder_rows[0])})")
-        params = [self.returning_params, param_rows[0]] if r_sql else [param_rows[0]]
-        return [(" ".join(result), tuple(chain.from_iterable(params)))]
+            prefix_parts.append(r_sql)
+        prefix = " ".join(prefix_parts)
+        statements: list[tuple[str, tuple[Any, ...]]] = []
+        for placeholders, row_params in zip(placeholder_rows, param_rows, strict=True):
+            sql = f"{prefix} VALUES ({', '.join(placeholders)})"
+            params = tuple(chain(self.returning_params, row_params)) if r_sql else tuple(row_params)
+            statements.append((sql, params))
+        return statements
 
     def _needs_identity_insert(self) -> bool:
         """Return True when the insert supplies explicit non-null values for an identity column."""

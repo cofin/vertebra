@@ -915,10 +915,11 @@ impl DuckDBInner {
 
     pub fn interrupt_all(&self) {
         {
-            let guard = self
+            let mut guard = self
                 .active_cancels
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.retain(|f| Arc::strong_count(f) > 1);
             for flag in guard.iter() {
                 flag.store(true, Ordering::Release);
             }

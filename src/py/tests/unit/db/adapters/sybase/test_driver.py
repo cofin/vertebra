@@ -747,6 +747,8 @@ async def test_pipeline_execution_savepoints_and_rollback(
     in_tx = driver.in_transaction
     assert in_tx is True
     assert [name for name, _ in fake.calls] == ["begin", "savepoint", "execute_dml"]
+    first_sp = fake.calls[1][1]
+    assert isinstance(first_sp, str) and first_sp.startswith("_vtb_pipe_")
 
     fake.calls.clear()
     if mode == "sync":
@@ -763,11 +765,15 @@ async def test_pipeline_execution_savepoints_and_rollback(
 
     in_tx = driver.in_transaction
     assert in_tx is True
+    assert len(fake.calls) == 4
+    second_sp = fake.calls[0][1]
+    assert isinstance(second_sp, str) and second_sp.startswith("_vtb_pipe_")
+    assert second_sp != first_sp
     assert fake.calls == [
-        ("savepoint", "_vtb_pipe_1"),
+        ("savepoint", second_sp),
         ("execute_dml", ("INSERT INTO items VALUES (?)", [4])),
         ("execute_dml", ("BAD_SQL", None)),
-        ("rollback_to_savepoint", "_vtb_pipe_1"),
+        ("rollback_to_savepoint", second_sp),
     ]
     await settle(mode, driver.rollback())
     in_tx = driver.in_transaction

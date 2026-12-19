@@ -8,6 +8,7 @@ import os
 import threading
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, ClassVar, Literal, Protocol
+from urllib.parse import unquote
 
 import msgspec
 
@@ -288,7 +289,7 @@ class _GoogleEmbedder(Embedder):
             )
         grpc_status = normalized_headers.get("grpc-status")
         if grpc_status is not None and grpc_status != "0":
-            msg = normalized_headers.get("grpc-message", "unknown gRPC error")
+            msg = unquote(normalized_headers.get("grpc-message", "unknown gRPC error"))
             raise EmbeddingError(f"{self._provider_label} embedding gRPC status {grpc_status}: {msg}")
         return normalized_headers
 
@@ -316,7 +317,8 @@ class _GoogleEmbedder(Embedder):
         snap = await self._acquire_token_snapshot(cache)
         req_headers = {**headers, **self._build_auth_headers(snap.access_token, snap.quota_project_id)}
         status, resp_headers, resp_body = await self._transport(url, req_headers, body)
-        if status == 401:
+        grpc_status = next((v for k, v in resp_headers.items() if k.lower() == "grpc-status"), None)
+        if status == 401 or (status == 200 and grpc_status == "16"):
             cache.invalidate(snap.generation)
             snap2 = await self._acquire_token_snapshot(cache)
             req_headers2 = {**headers, **self._build_auth_headers(snap2.access_token, snap2.quota_project_id)}
@@ -411,8 +413,8 @@ class VertexEmbedder(_GoogleEmbedder):
         task: str = "document",
     ) -> VectorBatchView:
         """Embed multimodal parts (`inlineData`, `fileData` including `gs://`, `text`) via Vertex `:embedContent`."""
-        method, _ = self._vertex_model_spec()
-        if method != "embed_content":
+        spec = get_model_spec(self._short_model_name())
+        if spec is not None and spec.vertex_method != "embed_content":
             raise ValueError(
                 f"VertexEmbedder.embed_multimodal requires an embedContent model such as gemini-embedding-2, "
                 f"got {self._model!r}"
@@ -663,6 +665,11 @@ class VertexEmbedder(_GoogleEmbedder):
 class GeminiEmbedder(_GoogleEmbedder):
     """Gemini Developer API gRPC embedder supporting text and native multimodal protobuf parts."""
 
+    DEFAULT_SCOPES: ClassVar[tuple[str, ...]] = (
+        "https://www.googleapis.com/auth/generative-language",
+        "https://www.googleapis.com/auth/cloud-platform",
+    )
+
     def __init__(
         self,
         model: str = "gemini-embedding-001",
@@ -744,7 +751,7 @@ class GeminiEmbedder(_GoogleEmbedder):
         """Send a gRPC `BatchEmbedContents` frame via API key or ADC retry and decode results."""
         url = self._rpc_url()
         headers: dict[str, str] = {
-            "content-type": "application/grpc+proto",
+            "content-type": "application/grpc",
             "te": "trailers",
         }
         if self._api_key:

@@ -3,6 +3,7 @@ import { HttpClient } from "../src/client/client";
 import { HotReloadClient, type HotReloadOptions, initHotReload, type ServerMessage } from "../src/hmr/index";
 import { SseClient, WebSocketClient } from "../src/index";
 import { BoundedKeySet } from "../src/internal/lru_set";
+import { ReconnectScheduler } from "../src/internal/reconnect";
 import { readSseEvents, type SseEventMeta } from "../src/internal/sse_events";
 import type {
   PubSubWireFrame,
@@ -1214,6 +1215,45 @@ describe("SseClient & WebSocketClient", () => {
       await vi.waitFor(() => expect(received).toHaveLength(3));
       expect(received).toEqual([[1], [2], [3]]);
       client.close();
+    });
+
+    it("SseClient cleans up listeners and reattaches them when reconnecting after readyState CLOSED", () => {
+      const client = new SseClient("https://api.example.com/events");
+      const received: unknown[] = [];
+      client.on("msg", (data) => received.push(data));
+
+      client.connect();
+      const es1 = MockEventSource.instances[0];
+      if (!es1) throw new Error("expected first EventSource");
+      es1.emitOpen();
+      es1.emitEvent("msg", JSON.stringify({ step: 1 }));
+      expect(received).toEqual([{ step: 1 }]);
+
+      es1.readyState = 2;
+      client.connect();
+      const es2 = MockEventSource.instances[1];
+      if (!es2) throw new Error("expected second EventSource");
+
+      es1.emitEvent("msg", JSON.stringify({ step: "stale" }));
+      es2.emitOpen();
+      es2.emitEvent("msg", JSON.stringify({ step: 2 }));
+      expect(received).toEqual([{ step: 1 }, { step: 2 }]);
+      client.close();
+    });
+
+    it("ReconnectScheduler cancels any previously armed timer when schedule() is called twice", async () => {
+      vi.spyOn(Math, "random").mockReturnValue(0.5);
+      const scheduler = new ReconnectScheduler(5, 100, 1000);
+      const first = vi.fn();
+      const second = vi.fn();
+
+      expect(scheduler.schedule(first)).toBe(true);
+      expect(scheduler.schedule(second)).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(first).not.toHaveBeenCalled();
+      expect(second).toHaveBeenCalledTimes(1);
+      scheduler.cancel();
     });
   });
 });

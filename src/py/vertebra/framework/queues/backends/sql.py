@@ -28,7 +28,6 @@ if TYPE_CHECKING:
     from vertebra.db.driver.capabilities import AsyncQueueStore
 
 __all__ = (
-    "_SqlQueueBackendBase",
     "decode_entry_envelope",
     "decode_envelope_bytes",
     "decode_queue_result",
@@ -177,6 +176,7 @@ class _SqlQueueBackendBase:
 
     async def enqueue(self, envelope: TaskEnvelope) -> TaskEnvelope:
         """Insert a task envelope into the backing native queue store."""
+        await self._ensure_ready()
         await self._require_store().enqueue(envelope_to_queue_entry(envelope))
         return envelope
 
@@ -184,6 +184,7 @@ class _SqlQueueBackendBase:
         self, lanes: "Sequence[TaskLane]", *, batch_size: int = 1, timeout_seconds: float = 0.0
     ) -> list[TaskEnvelope]:
         """Claim ready task envelopes from the backing native queue store."""
+        await self._ensure_ready()
         store = self._require_store()
         lane_names = [str(lane) for lane in lanes]
         entries = await store.claim(
@@ -204,6 +205,7 @@ class _SqlQueueBackendBase:
 
     async def ack(self, envelope: TaskEnvelope) -> bool:
         """Acknowledge a claimed task envelope with attempt and worker fencing."""
+        await self._ensure_ready()
         return bool(
             await self._require_store().ack(
                 envelope.task_id,
@@ -220,6 +222,7 @@ class _SqlQueueBackendBase:
         lease_seconds: float | None = None,
     ) -> QueueHeartbeatResult:
         """Extend visibility leases for active claimed tasks and report cancel requests."""
+        await self._ensure_ready()
         store = self._require_store()
         task_ids: Sequence[str] = (
             (envelope_or_ids.task_id,) if isinstance(envelope_or_ids, TaskEnvelope) else envelope_or_ids
@@ -249,6 +252,7 @@ class _SqlQueueBackendBase:
 
     async def release(self, envelope: TaskEnvelope, *, delay_seconds: float | None = None) -> bool:
         """Return a claimed task to ready status without incrementing attempt."""
+        await self._ensure_ready()
         store = self._require_store()
         if isinstance(store, AsyncQueueReleaseCapable):
             return bool(
@@ -270,6 +274,7 @@ class _SqlQueueBackendBase:
         send_to_dlq: bool = False,
     ) -> DeadLetterEntry | None:
         """Route a failed task to dead-letter storage or reschedule with backoff."""
+        await self._ensure_ready()
         store = self._require_store()
         err_type, err_msg = error_type_and_message(error)
         if send_to_dlq or envelope.attempt >= envelope.max_retries:
@@ -293,7 +298,7 @@ class _SqlQueueBackendBase:
             envelope.task_id,
             attempt=envelope.attempt,
             error=f"{err_type}: {err_msg}",
-            retry_delay_s=delay_seconds or 1.0,
+            retry_delay_s=1.0 if delay_seconds is None else delay_seconds,
             worker_id=self._claim_id,
         )
         return None
@@ -301,10 +306,12 @@ class _SqlQueueBackendBase:
     async def promote_scheduled(self, *, now: float | None = None, batch_size: int = 100) -> int:
         """Promote due scheduled jobs in the backing native queue store."""
         del now
+        await self._ensure_ready()
         return int(await self._require_store().promote_scheduled(limit=batch_size))
 
     async def list_dlq(self, *, limit: int = 100) -> list[DeadLetterEntry]:
         """Fetch dead-letter entries from the backing native queue store."""
+        await self._ensure_ready()
         store = self._require_store()
         default_lane = str(getattr(self._config, "default_lane", "io"))
         lanes_to_scan = tuple(dict.fromkeys(("cpu", "io", "agent", default_lane)))
@@ -336,6 +343,7 @@ class _SqlQueueBackendBase:
 
     async def replay_dlq(self, dlq_id: str) -> TaskEnvelope | None:
         """Replay a dead-letter task by re-enqueuing it with reset attempt count."""
+        await self._ensure_ready()
         store = self._require_store()
         entry = await pop_dead_letter_entry(store, dlq_id)
         if entry is None:
@@ -351,6 +359,7 @@ class _SqlQueueBackendBase:
         self, lease_key: str, owner_id: str, ttl_seconds: float, *, slot: str | None = None
     ) -> CronLease | None:
         """Acquire or renew a cron leader lease in the backing native queue store."""
+        await self._ensure_ready()
         if await self._require_store().acquire_lease(lease_key, owner_id=owner_id, ttl_seconds=ttl_seconds):
             return CronLease(
                 lease_key=lease_key,
@@ -370,6 +379,7 @@ class _SqlQueueBackendBase:
 
     async def get_task(self, task_id: str) -> TaskRecord | dict[str, Any] | None:
         """Retrieve task metadata from the backing native queue store."""
+        await self._ensure_ready()
         store = self._require_store()
         get_task_fn = getattr(store, "get_task", None)
         if callable(get_task_fn):
@@ -393,6 +403,7 @@ class _SqlQueueBackendBase:
         offset: int = 0,
     ) -> tuple[list[Any], int]:
         """List task records with filtering, pagination, and exact total count."""
+        await self._ensure_ready()
         store = self._require_store()
         list_tasks_fn = getattr(store, "list_tasks", None)
         if callable(list_tasks_fn):
@@ -433,6 +444,7 @@ class _SqlQueueBackendBase:
 
     async def get_statistics(self, queue: str | None = None) -> dict[str, int]:
         """Return aggregated per-status counts and DLQ count from the backing store."""
+        await self._ensure_ready()
         store = self._require_store()
         stats_fn = getattr(store, "get_statistics", None)
         if callable(stats_fn):
@@ -452,6 +464,7 @@ class _SqlQueueBackendBase:
 
     async def request_cancel(self, task_id: str) -> bool:
         """Flag an active claimed task as cancel-requested in the backing store."""
+        await self._ensure_ready()
         store = self._require_store()
         req_cancel_fn = getattr(store, "request_cancel", None)
         if callable(req_cancel_fn):
@@ -461,6 +474,7 @@ class _SqlQueueBackendBase:
 
     async def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
         """Cancel a queued task, or request cooperative cancellation for a running task."""
+        await self._ensure_ready()
         store = self._require_store()
         cancel_task_fn = getattr(store, "cancel_task", None)
         if callable(cancel_task_fn):
@@ -481,6 +495,7 @@ class _SqlQueueBackendBase:
 
     async def retry_task(self, task_id: str) -> TaskEnvelope | None:
         """Re-enqueue a failed or dead-lettered task in the backing native queue store."""
+        await self._ensure_ready()
         store = self._require_store()
         retry_fn = getattr(store, "retry_task", None)
         if callable(retry_fn):
@@ -500,6 +515,7 @@ class _SqlQueueBackendBase:
         limit: int | None = None,
     ) -> int:
         """Purge terminal task records older than ``older_than_seconds`` up to ``limit``."""
+        await self._ensure_ready()
         store = self._require_store()
         purge_fn: Any = getattr(store, "purge_terminal", None)
         if callable(purge_fn):
@@ -514,6 +530,7 @@ class _SqlQueueBackendBase:
 
     async def astore_result(self, record: TaskResultRecord) -> None:
         """Persist a task execution result in the backing native store when supported."""
+        await self._ensure_ready()
         store = self._require_store()
         store_fn = getattr(store, "store_result", None)
         if callable(store_fn) and record.result is not None:
@@ -553,6 +570,7 @@ class _SqlQueueBackendBase:
         ttl_seconds: float | None = None,
     ) -> bool:
         """Reserve the task identity unless another job owns it."""
+        await self._ensure_ready()
         existing = await self._require_store().reserve_identity(
             key, job_id=task_id, task_name=task_name, ttl_seconds=ttl_seconds
         )
@@ -560,10 +578,12 @@ class _SqlQueueBackendBase:
 
     async def has_identity(self, key: str) -> bool:
         """Return whether a reservation is active in the backing store."""
+        await self._ensure_ready()
         return await self._require_store().get_reservation(key) is not None
 
     async def reset_identity(self, key: str, *, expected_task_id: str | None = None) -> bool:
         """Release a reservation only if the requested owner still holds it."""
+        await self._ensure_ready()
         return bool(await self._require_store().reset_identity(key, expected_job_id=expected_task_id))
 
     async def on_drain(self) -> None:
@@ -576,6 +596,9 @@ class _SqlQueueBackendBase:
             await self._store.aclose()
         if self._sync_store is not None:
             self._sync_store.close()
+
+    async def _ensure_ready(self) -> Any:
+        return self._require_store()
 
     def _require_store(self) -> Any:
         if self._store is None:
@@ -606,3 +629,7 @@ def _entry_to_task_record(entry: QueueEntry, *, status_override: str | None = No
         envelope=env,
         metadata=dict(env.metadata),
     )
+
+
+if TYPE_CHECKING:
+    _ = _SqlQueueBackendBase

@@ -45,25 +45,6 @@ class ListenerSpec(msgspec.Struct, frozen=True, kw_only=True):
     env_overrides: dict[str, str] = msgspec.field(default_factory=dict)
 
 
-def _first_non_empty_env(*names: str) -> str | None:
-    """Return the first stripped non-empty environment value among ``names``."""
-    for name in names:
-        raw = os.environ.get(name, "").strip()
-        if raw:
-            return raw
-    return None
-
-
-def _resolve_positive_int(raw: str | None, default: int) -> int:
-    """Parse a positive integer environment value with a bounded fallback."""
-    if raw is not None and raw.strip():
-        try:
-            return max(1, int(raw.strip()))
-        except ValueError:
-            return default
-    return default
-
-
 def resolve_worker_count(raw: str | None = None) -> int:
     """Resolve the worker count per listener from ``WORKERS``, ``VERTEBRA_WORKERS``, or CPU count."""
     candidate = _first_non_empty_env("WORKERS", "VERTEBRA_WORKERS") if raw is None else raw
@@ -120,37 +101,6 @@ def build_command(
     return cmd
 
 
-def _build_env(base_env: Mapping[str, str], overrides: Mapping[str, str], *, workdir: Path) -> dict[str, str]:
-    """Assemble child environment variables with listener-specific overrides."""
-    env = dict(base_env)
-    env.setdefault("VERTEBRA_ACCESS_LOG", "0")
-    broker_pool_size = _resolve_positive_int(env.get("DATABASE_MAX_CONN"), _DEFAULT_BROKER_POOL_SIZE)
-    env.setdefault("VERTEBRA_BROKER_POOL_SIZE", str(broker_pool_size))
-    existing_pythonpath = env.get("PYTHONPATH", "")
-    workdir_str = str(workdir)
-    if workdir_str not in existing_pythonpath.split(os.pathsep):
-        env["PYTHONPATH"] = f"{workdir_str}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else workdir_str
-    env.update(overrides)
-    return env
-
-
-def _terminate_children(children: list[subprocess.Popen[bytes]]) -> None:
-    """Send ``SIGTERM`` to live child processes and escalate to ``SIGKILL`` after timeout."""
-    for proc in children:
-        if proc.poll() is None:
-            proc.terminate()
-    deadline = time.monotonic() + _SHUTDOWN_GRACE_SECONDS
-    for proc in children:
-        if proc.poll() is not None:
-            continue
-        remaining = max(0.05, deadline - time.monotonic())
-        try:
-            proc.wait(timeout=remaining)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-
-
 def main() -> int:
     """Spawn all configured HttpArena ``vtb run`` listeners and forward signals."""
     workdir = Path(__file__).resolve().parent
@@ -188,6 +138,56 @@ def main() -> int:
         _terminate_children(children)
 
     return 0
+
+
+def _first_non_empty_env(*names: str) -> str | None:
+    """Return the first stripped non-empty environment value among ``names``."""
+    for name in names:
+        raw = os.environ.get(name, "").strip()
+        if raw:
+            return raw
+    return None
+
+
+def _resolve_positive_int(raw: str | None, default: int) -> int:
+    """Parse a positive integer environment value with a bounded fallback."""
+    if raw is not None and raw.strip():
+        try:
+            return max(1, int(raw.strip()))
+        except ValueError:
+            return default
+    return default
+
+
+def _build_env(base_env: Mapping[str, str], overrides: Mapping[str, str], *, workdir: Path) -> dict[str, str]:
+    """Assemble child environment variables with listener-specific overrides."""
+    env = dict(base_env)
+    env.setdefault("VERTEBRA_ACCESS_LOG", "0")
+    broker_pool_size = _resolve_positive_int(env.get("DATABASE_MAX_CONN"), _DEFAULT_BROKER_POOL_SIZE)
+    env.setdefault("VERTEBRA_BROKER_POOL_SIZE", str(broker_pool_size))
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    workdir_str = str(workdir)
+    if workdir_str not in existing_pythonpath.split(os.pathsep):
+        env["PYTHONPATH"] = f"{workdir_str}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else workdir_str
+    env.update(overrides)
+    return env
+
+
+def _terminate_children(children: list[subprocess.Popen[bytes]]) -> None:
+    """Send ``SIGTERM`` to live child processes and escalate to ``SIGKILL`` after timeout."""
+    for proc in children:
+        if proc.poll() is None:
+            proc.terminate()
+    deadline = time.monotonic() + _SHUTDOWN_GRACE_SECONDS
+    for proc in children:
+        if proc.poll() is not None:
+            continue
+        remaining = max(0.05, deadline - time.monotonic())
+        try:
+            proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
 
 if __name__ == "__main__":

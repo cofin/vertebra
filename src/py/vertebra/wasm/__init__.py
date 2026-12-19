@@ -158,80 +158,6 @@ class WASMModuleConfig(msgspec.Struct, frozen=True, kw_only=True):
         return raw
 
 
-class _EpochTicker:
-    """Advance one Wasmtime engine's epoch at a fixed tick while calls are in flight.
-
-    The ticker thread starts on the first in-flight call and exits on the first
-    tick that finds no call in flight, so idle modules hold no thread.
-
-    ``deadline_ticks`` is ``ceil(epoch_timeout_ms / _EPOCH_TICK_MS) + 1``. The first
-    increment after a call starts can land almost at once, so the extra tick
-    guarantees a call never traps before its own budget, whatever other calls
-    share the engine. The trap lands at most two ticks after the budget.
-
-    Attributes:
-        deadline_ticks: Epoch deadline that each call sets on its own store.
-    """
-
-    __slots__ = ("_active", "_engine", "_lock", "_name", "_thread", "deadline_ticks")
-
-    def __init__(self, engine: Any, name: str, epoch_timeout_ms: int) -> None:
-        """Bind the ticker to one engine and one module's timeout.
-
-        Args:
-            engine: Wasmtime engine compiled with epoch interruption enabled.
-            name: Thread name, ``vertebra-wasm-epoch-<module name>``.
-            epoch_timeout_ms: Per-call wall-clock budget of the module in milliseconds.
-        """
-        self._engine = engine
-        self._name = name
-        self.deadline_ticks = math.ceil(epoch_timeout_ms / _EPOCH_TICK_MS) + 1
-        self._lock = threading.Lock()
-        self._active = 0
-        self._thread: threading.Thread | None = None
-
-    def acquire(self) -> None:
-        """Register an in-flight call and start the ticker thread if none is running."""
-        with self._lock:
-            if self._thread is None or not self._thread.is_alive():
-                thread = threading.Thread(target=self._run, name=self._name, daemon=True)
-                thread.start()
-                self._thread = thread
-            self._active += 1
-
-    def release(self) -> None:
-        """Unregister an in-flight call."""
-        with self._lock:
-            self._active -= 1
-
-    def _run(self) -> None:
-        """Increment the engine epoch every tick until a tick finds no call in flight."""
-        tick_seconds = _EPOCH_TICK_MS / 1000
-        try:
-            while True:
-                time.sleep(tick_seconds)
-                with self._lock:
-                    if self._active == 0:
-                        self._thread = None
-                        return
-                self._engine.increment_epoch()
-        finally:
-            with self._lock:
-                if self._thread is threading.current_thread():
-                    self._thread = None
-
-
-class _CompiledArtifact(msgspec.Struct, frozen=True, kw_only=True):
-    """Compiled Wasmtime module or component together with its runtime linking metadata."""
-
-    engine: Any
-    artifact: Any
-    ticker: _EpochTicker | None
-    link_wasi: bool
-    is_component: bool
-    link_http: bool
-
-
 class WASMPluginHost:
     """Host registry and sandboxed executor for WASI 0.2 WebAssembly guest modules.
 
@@ -285,6 +211,9 @@ class WASMPluginHost:
     ) -> None:
         """Validate and register a WebAssembly module and its exported host/guest bindings.
 
+        Re-registering an existing module name replaces its prior bindings atomically after
+        validation and compilation succeed, clearing stale compiled artifacts or host exports.
+
         Args:
             config: Module configuration. A ``None`` policy inherits the host policy.
             exports: Python callables that stand in for guest exports. When given, the module
@@ -301,6 +230,7 @@ class WASMPluginHost:
         if exports is not None:
             _validate_policy_support(policy, exports_mode=True)
             self._store_module(config, policy)
+            self._clear_module_bindings(config.name)
             for export_name, fn in exports.items():
                 self._host_exports[(config.name, export_name)] = fn
             return
@@ -345,6 +275,9 @@ class WASMPluginHost:
                     f"Wasm component {config.name!r} imports wasi:sockets, which the active WASM runtime cannot enforce"
                 )
                 raise ImproperConfigurationError(msg)
+            if imports_http and not _has_component_http_runtime():
+                msg = f"Wasm component {config.name!r} imports wasi:http, which the active WASM runtime cannot enforce"
+                raise ImproperConfigurationError(msg)
             if imports_wasi and not _has_component_wasi_runtime():
                 msg = f"Wasm component {config.name!r} imports WASI, which the active WASM runtime cannot link"
                 raise ImproperConfigurationError(msg)
@@ -369,6 +302,7 @@ class WASMPluginHost:
             link_wasi = imports_wasi or bool(policy.allowed_preopen_dirs or policy.env_vars or policy.allow_network)
             artifact = module
         self._store_module(config, policy)
+        self._clear_module_bindings(config.name)
         self._compiled_modules[config.name] = _CompiledArtifact(
             engine=engine,
             artifact=artifact,
@@ -394,68 +328,6 @@ class WASMPluginHost:
             msg = f"Wasm module {name!r} is not registered"
             raise KeyError(msg)
         return self._modules[name]
-
-    def _effective_policy(self, config: WASMModuleConfig) -> WASMSandboxPolicy:
-        """Resolve the policy a module runs under and reject one that widens the host policy.
-
-        Each preopen directory is replaced with its fully resolved path, so the path checked
-        against the host ceiling is the path that ``call_export`` preopens. An inherited host
-        policy is checked too, which catches a host directory swapped for a symlink after the
-        host was created.
-
-        Args:
-            config: Module configuration being registered.
-
-        Returns:
-            The module's own policy, or the host default when it has none, with resolved
-            preopen directories.
-
-        Raises:
-            ImproperConfigurationError: If a preopen directory does not exist, or the module
-                policy widens the host policy.
-        """
-        policy = config.policy if config.policy is not None else self._default_policy
-        if policy.allowed_preopen_dirs:
-            resolved: list[str] = []
-            for directory in policy.allowed_preopen_dirs:
-                try:
-                    resolved.append(str(Path(directory).resolve(strict=True)))
-                except OSError as exc:
-                    msg = f"Wasm module {config.name!r} preopen directory {directory!r} does not exist"
-                    raise ImproperConfigurationError(msg) from exc
-            policy = msgspec.structs.replace(policy, allowed_preopen_dirs=tuple(resolved))
-        if self._ceiling is not None:
-            widened = _widened_fields(policy, self._ceiling)
-            if widened:
-                fields = ", ".join(f"WASMSandboxPolicy.{name}" for name in widened)
-                msg = f"Wasm module {config.name!r} policy widens the host policy: {fields}"
-                raise ImproperConfigurationError(msg)
-        return policy
-
-    def _store_module(self, config: WASMModuleConfig, policy: WASMSandboxPolicy) -> None:
-        """Record a registered module with the policy it runs under.
-
-        Args:
-            config: Module configuration being registered.
-            policy: Effective policy of the module.
-        """
-        self._modules[config.name] = msgspec.structs.replace(config, policy=policy)
-        self._policies[config.name] = policy
-
-    def _policy(self, name: str) -> WASMSandboxPolicy:
-        """Return the effective policy of a registered module.
-
-        Args:
-            name: Registered module name.
-
-        Returns:
-            The policy the module runs under.
-
-        Raises:
-            KeyError: If no module named ``name`` is registered.
-        """
-        self.get_module(name)
-        return self._policies[name]
 
     def call_export(
         self,
@@ -649,6 +521,75 @@ class WASMPluginHost:
         )
         return res
 
+    def _effective_policy(self, config: WASMModuleConfig) -> WASMSandboxPolicy:
+        """Resolve the policy a module runs under and reject one that widens the host policy.
+
+        Each preopen directory is replaced with its fully resolved path, so the path checked
+        against the host ceiling is the path that ``call_export`` preopens. An inherited host
+        policy is checked too, which catches a host directory swapped for a symlink after the
+        host was created.
+
+        Args:
+            config: Module configuration being registered.
+
+        Returns:
+            The module's own policy, or the host default when it has none, with resolved
+            preopen directories.
+
+        Raises:
+            ImproperConfigurationError: If a preopen directory does not exist, or the module
+                policy widens the host policy.
+        """
+        policy = config.policy if config.policy is not None else self._default_policy
+        if policy.allowed_preopen_dirs:
+            resolved: list[str] = []
+            for directory in policy.allowed_preopen_dirs:
+                try:
+                    resolved.append(str(Path(directory).resolve(strict=True)))
+                except OSError as exc:
+                    msg = f"Wasm module {config.name!r} preopen directory {directory!r} does not exist"
+                    raise ImproperConfigurationError(msg) from exc
+            policy = msgspec.structs.replace(policy, allowed_preopen_dirs=tuple(resolved))
+        if self._ceiling is not None:
+            widened = _widened_fields(policy, self._ceiling)
+            if widened:
+                fields = ", ".join(f"WASMSandboxPolicy.{name}" for name in widened)
+                msg = f"Wasm module {config.name!r} policy widens the host policy: {fields}"
+                raise ImproperConfigurationError(msg)
+        return policy
+
+    def _store_module(self, config: WASMModuleConfig, policy: WASMSandboxPolicy) -> None:
+        """Record a registered module with the policy it runs under.
+
+        Args:
+            config: Module configuration being registered.
+            policy: Effective policy of the module.
+        """
+        self._modules[config.name] = msgspec.structs.replace(config, policy=policy)
+        self._policies[config.name] = policy
+
+    def _clear_module_bindings(self, name: str) -> None:
+        """Remove any prior compiled artifact and host-export bindings registered for ``name``."""
+        self._compiled_modules.pop(name, None)
+        stale_keys = [key for key in self._host_exports if key[0] == name]
+        for key in stale_keys:
+            del self._host_exports[key]
+
+    def _policy(self, name: str) -> WASMSandboxPolicy:
+        """Return the effective policy of a registered module.
+
+        Args:
+            name: Registered module name.
+
+        Returns:
+            The policy the module runs under.
+
+        Raises:
+            KeyError: If no module named ``name`` is registered.
+        """
+        self.get_module(name)
+        return self._policies[name]
+
     def _check_preopen_dir(self, module_name: str, preopen_dir: str) -> None:
         """Refuse a preopen directory that moved since registration.
 
@@ -763,6 +704,80 @@ class WASMPluginHost:
             msg = f"Export {export_name!r} not found in Wasm component {module_name!r}"
             raise WASMExecutionError(msg)
         return export_fn
+
+
+class _EpochTicker:
+    """Advance one Wasmtime engine's epoch at a fixed tick while calls are in flight.
+
+    The ticker thread starts on the first in-flight call and exits on the first
+    tick that finds no call in flight, so idle modules hold no thread.
+
+    ``deadline_ticks`` is ``ceil(epoch_timeout_ms / _EPOCH_TICK_MS) + 1``. The first
+    increment after a call starts can land almost at once, so the extra tick
+    guarantees a call never traps before its own budget, whatever other calls
+    share the engine. The trap lands at most two ticks after the budget.
+
+    Attributes:
+        deadline_ticks: Epoch deadline that each call sets on its own store.
+    """
+
+    __slots__ = ("_active", "_engine", "_lock", "_name", "_thread", "deadline_ticks")
+
+    def __init__(self, engine: Any, name: str, epoch_timeout_ms: int) -> None:
+        """Bind the ticker to one engine and one module's timeout.
+
+        Args:
+            engine: Wasmtime engine compiled with epoch interruption enabled.
+            name: Thread name, ``vertebra-wasm-epoch-<module name>``.
+            epoch_timeout_ms: Per-call wall-clock budget of the module in milliseconds.
+        """
+        self._engine = engine
+        self._name = name
+        self.deadline_ticks = math.ceil(epoch_timeout_ms / _EPOCH_TICK_MS) + 1
+        self._lock = threading.Lock()
+        self._active = 0
+        self._thread: threading.Thread | None = None
+
+    def acquire(self) -> None:
+        """Register an in-flight call and start the ticker thread if none is running."""
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                thread = threading.Thread(target=self._run, name=self._name, daemon=True)
+                thread.start()
+                self._thread = thread
+            self._active += 1
+
+    def release(self) -> None:
+        """Unregister an in-flight call."""
+        with self._lock:
+            self._active -= 1
+
+    def _run(self) -> None:
+        """Increment the engine epoch every tick until a tick finds no call in flight."""
+        tick_seconds = _EPOCH_TICK_MS / 1000
+        try:
+            while True:
+                time.sleep(tick_seconds)
+                with self._lock:
+                    if self._active == 0:
+                        self._thread = None
+                        return
+                self._engine.increment_epoch()
+        finally:
+            with self._lock:
+                if self._thread is threading.current_thread():
+                    self._thread = None
+
+
+class _CompiledArtifact(msgspec.Struct, frozen=True, kw_only=True):
+    """Compiled Wasmtime module or component together with its runtime linking metadata."""
+
+    engine: Any
+    artifact: Any
+    ticker: _EpochTicker | None
+    link_wasi: bool
+    is_component: bool
+    link_http: bool
 
 
 def _detach_arena_view(result: Any, arena_buf: Any, return_type: Any) -> Any:
@@ -880,7 +895,7 @@ def _check_wasi_capabilities(
 def _require_wasi_support(policy: WASMSandboxPolicy) -> None:
     """Fail closed when the active runtime cannot enforce a widening field the policy grants.
 
-    ``allow_network=True`` needs either preview1 ``WasiConfig.inherit_network`` or Component Model
+    ``allow_network=True`` needs either WASI ``WasiConfig.inherit_network`` or Component Model
     WASI HTTP support; ``allowed_preopen_dirs`` needs ``WasiConfig.preopen_dir``; ``env_vars``
     needs the ``WasiConfig.env`` setter. Each also needs either preview1 WASI linking or WASI 0.2
     component linking. Without ``wasmtime`` every widening field is rejected.
@@ -896,7 +911,7 @@ def _require_wasi_support(policy: WASMSandboxPolicy) -> None:
     has_any_wasi = has_core_wasi or _has_component_wasi_runtime()
     _check_wasi_capabilities(
         policy,
-        allow_network_ok=(has_core_wasi and _has_runtime_attr(wasi_cls, "inherit_network"))
+        allow_network_ok=(has_any_wasi and _has_runtime_attr(wasi_cls, "inherit_network"))
         or _has_component_http_runtime(),
         preopen_ok=has_any_wasi and _has_runtime_attr(wasi_cls, "preopen_dir"),
         env_ok=has_any_wasi and _has_runtime_attr(wasi_cls, "env"),
@@ -946,8 +961,8 @@ def _validate_policy_support(
     ``allow_network=True``, non-empty ``allowed_preopen_dirs``, and non-empty ``env_vars`` widen
     guest privilege. ``exports_mode=True`` always rejects them because Python host-export callables
     run in-process outside any WASI sandbox. Core modules check preview1 WASI capabilities, while
-    Component Model binaries first require ``wasmtime.component`` and then check WASI 0.2 / HTTP
-    capabilities.
+    Component Model binaries first require ``wasmtime.component`` and then check WASI 0.2 sockets
+    or HTTP capabilities.
 
     ``epoch_timeout_ms`` is a resource bound. Exports mode accepts any positive value and enforces
     it as a post-return deadline. Wasmtime mode rejects a non-default value unless the runtime
@@ -990,7 +1005,8 @@ def _validate_policy_support(
         has_comp_wasi = _has_component_wasi_runtime()
         _check_wasi_capabilities(
             policy,
-            allow_network_ok=_has_component_http_runtime(),
+            allow_network_ok=(has_comp_wasi and _has_runtime_attr(wasi_cls, "inherit_network"))
+            or _has_component_http_runtime(),
             preopen_ok=has_comp_wasi and _has_runtime_attr(wasi_cls, "preopen_dir"),
             env_ok=has_comp_wasi and _has_runtime_attr(wasi_cls, "env"),
         )

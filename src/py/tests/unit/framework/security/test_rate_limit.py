@@ -5,6 +5,7 @@ import uuid
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
+import anyio
 import pytest
 
 from tests.unit.framework.security._security_doubles import _status_route
@@ -269,7 +270,7 @@ async def test_cache_rate_limit_store_shm_expires_over_real_time() -> None:
         try:
             assert (await store.hit("client-exp", limit=1, window_seconds=0.05)).allowed is True
             assert (await store.hit("client-exp", limit=1, window_seconds=0.05)).allowed is False
-            time.sleep(0.07)
+            await anyio.sleep(0.07)
             assert (await store.hit("client-exp", limit=1, window_seconds=0.05)).allowed is True
         finally:
             await store.aclose()
@@ -362,3 +363,32 @@ def test_resolve_rate_limit_store_and_validation() -> None:
             CacheRateLimitStore(bad_url)
     with pytest.raises(ValueError, match="Unsupported cache URL scheme"):
         CacheRateLimitStore("bad://default")
+
+
+@pytest.mark.anyio
+async def test_cache_rate_limit_store_avoids_repeated_remaining_ttl_lookups(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Subsequent hits in the same window avoid repeated remaining_ttl cache round trips."""
+    now = 900.0
+    store = CacheRateLimitStore("memory://", key_prefix="rl:once", clock=lambda: now)
+    remaining_calls: list[str] = []
+    real_remaining_ttl = AsyncCacheStore.remaining_ttl
+
+    async def _counting_remaining_ttl(self_cache: AsyncCacheStore, key: str) -> float | None:
+        if self_cache is store.cache:
+            remaining_calls.append(key)
+        return await real_remaining_ttl(self_cache, key)
+
+    monkeypatch.setattr(AsyncCacheStore, "remaining_ttl", _counting_remaining_ttl)
+    try:
+        for _ in range(5):
+            assert (await store.hit("client-1", limit=10, window_seconds=5.0)).allowed is True
+        assert remaining_calls == []
+
+        slot = int(now // 5.0)
+        preseeded = _hashed_bucket_key("rl:once", slot, "client-2")
+        await store.cache.incr(preseeded, 1)
+        for _ in range(5):
+            assert (await store.hit("client-2", limit=10, window_seconds=5.0)).allowed is True
+        assert remaining_calls == [preseeded]
+    finally:
+        await store.aclose()

@@ -301,3 +301,24 @@ def test_dev_invalid_logging_env_exits_config_error(
     assert result.exit_code == EXIT_CONFIG_ERROR, result.output
     assert expected_msg in " ".join(result.output.split())
     assert "env" not in dev_launch
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_bot_loops"),
+    [
+        ([], "1"),
+        (["--no-bots"], "0"),
+    ],
+    ids=["default-bots-enabled", "no-bots-disabled"],
+)
+def test_dev_sets_vertebra_bot_loops_env(
+    runner: CliRunner,
+    dev_launch: dict[str, Any],
+    extra_args: list[str],
+    expected_bot_loops: str,
+) -> None:
+    """Verify ``vtb dev`` sets ``VERTEBRA_BOT_LOOPS=1`` by default and ``0`` with ``--no-bots``."""
+    result = runner.invoke(cli, ["dev", "sample_app:app", "--no-banner", *extra_args])
+
+    assert result.exit_code == 0, result.output
+    assert dev_launch["env"]["VERTEBRA_BOT_LOOPS"] == expected_bot_loops

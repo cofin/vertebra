@@ -120,52 +120,6 @@ class _DeferredBeginAsyncCursor:
             return getattr(self._cursor, name)
         raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
-    async def _reset_cursor(self) -> None:
-        if self._cursor is not None:
-            try:
-                close_fn = getattr(self._cursor, "close", None)
-                if callable(close_fn):
-                    res = close_fn()
-                    if inspect.isawaitable(res):
-                        await res
-            finally:
-                self._cursor = None
-
-    async def _ensure_cursor(self) -> Any:
-        if self._closed:
-            raise InterfaceError("Cannot operate on a closed cursor.")
-        if self._conn.closed:
-            raise InterfaceError("Cannot operate on a closed connection.")
-        began = False
-        if self._conn.autocommit:
-            if self._conn._transaction_open():
-                await self._conn.commit()
-                await self._reset_cursor()
-        elif not self._conn._in_transaction:
-            await self._conn.begin()
-            began = True
-            await self._reset_cursor()
-        if self._cursor is None:
-            try:
-                raw = self._factory()
-                if inspect.isawaitable(raw):
-                    raw = await raw
-            except BaseException:
-                if began:
-                    try:
-                        with CancelScope(shield=True):
-                            await self._conn.rollback()
-                    except Exception:
-                        _logger.debug(
-                            "Rollback failed after cursor creation error; preserving original exception",
-                            exc_info=True,
-                        )
-                raise
-            if self._arraysize != 1 and hasattr(raw, "arraysize"):
-                raw.arraysize = self._arraysize
-            self._cursor = raw
-        return self._cursor
-
     async def execute(
         self,
         operation: str,
@@ -237,6 +191,52 @@ class _DeferredBeginAsyncCursor:
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         await self.close()
+
+    async def _reset_cursor(self) -> None:
+        if self._cursor is not None:
+            try:
+                close_fn = getattr(self._cursor, "close", None)
+                if callable(close_fn):
+                    res = close_fn()
+                    if inspect.isawaitable(res):
+                        await res
+            finally:
+                self._cursor = None
+
+    async def _ensure_cursor(self) -> Any:
+        if self._closed:
+            raise InterfaceError("Cannot operate on a closed cursor.")
+        if self._conn.closed:
+            raise InterfaceError("Cannot operate on a closed connection.")
+        began = False
+        if self._conn.autocommit:
+            if self._conn._transaction_open():
+                await self._conn.commit()
+                await self._reset_cursor()
+        elif not self._conn._in_transaction:
+            await self._conn.begin()
+            began = True
+            await self._reset_cursor()
+        if self._cursor is None:
+            try:
+                raw = self._factory()
+                if inspect.isawaitable(raw):
+                    raw = await raw
+            except BaseException:
+                if began:
+                    try:
+                        with CancelScope(shield=True):
+                            await self._conn.rollback()
+                    except Exception:
+                        _logger.debug(
+                            "Rollback failed after cursor creation error; preserving original exception",
+                            exc_info=True,
+                        )
+                raise
+            if self._arraysize != 1 and hasattr(raw, "arraysize"):
+                raw.arraysize = self._arraysize
+            self._cursor = raw
+        return self._cursor
 
 
 class AsyncDBAPIConnection(_BaseDBAPIConnection[AsyncSQLDriverProtocol]):
@@ -328,29 +328,6 @@ class AsyncDBAPIConnection(_BaseDBAPIConnection[AsyncSQLDriverProtocol]):
             if self._autocommit and not self.closed:
                 object.__setattr__(self, "cursor", self._bound_cursor())
 
-    def _bound_cursor(self) -> Callable[..., Any]:
-        """Return the callable stored in ``cursor`` for the current autocommit and transaction state."""
-        if self._autocommit and self._driver_cursor is not None and self._transaction_open():
-            return self._begin_routed_cursor
-        return super()._bound_cursor()
-
-    def _begin_routed_cursor(self, *args: Any, **kwargs: Any) -> _DeferredBeginAsyncCursor:
-        """Return a deferred-begin async cursor wrapper synchronously for begin-routed dialects."""
-        base_factory = cast("Callable[..., Any]", self._driver_cursor)
-        factory = partial(base_factory, *args, **kwargs) if (args or kwargs) else base_factory
-        return _DeferredBeginAsyncCursor(self, factory)
-
-    def _session_routed_cursor(self) -> Any:
-        """Return a transactional async cursor, deferring session pinning via ``begin()`` when unpinned."""
-        factory = cast("Callable[..., Any]", self._driver_cursor)
-        try:
-            return factory(lazy_begin=True)
-        except InterfaceError:
-            begin_fn = getattr(self._driver, "begin", None)
-            if not callable(begin_fn) or self._in_transaction:
-                raise
-            return _DeferredBeginAsyncCursor(self, partial(factory, lazy_begin=True))
-
     async def __aenter__(self) -> Self:
         """Enter asynchronous connection context."""
         self._require_open()
@@ -378,6 +355,29 @@ class AsyncDBAPIConnection(_BaseDBAPIConnection[AsyncSQLDriverProtocol]):
                     await self._driver.close()
                 self.closed = True
                 self.cursor = self._closed_cursor
+
+    def _bound_cursor(self) -> Callable[..., Any]:
+        """Return the callable stored in ``cursor`` for the current autocommit and transaction state."""
+        if self._autocommit and self._driver_cursor is not None and self._transaction_open():
+            return self._begin_routed_cursor
+        return super()._bound_cursor()
+
+    def _begin_routed_cursor(self, *args: Any, **kwargs: Any) -> _DeferredBeginAsyncCursor:
+        """Return a deferred-begin async cursor wrapper synchronously for begin-routed dialects."""
+        base_factory = cast("Callable[..., Any]", self._driver_cursor)
+        factory = partial(base_factory, *args, **kwargs) if (args or kwargs) else base_factory
+        return _DeferredBeginAsyncCursor(self, factory)
+
+    def _session_routed_cursor(self) -> Any:
+        """Return a transactional async cursor, deferring session pinning via ``begin()`` when unpinned."""
+        factory = cast("Callable[..., Any]", self._driver_cursor)
+        try:
+            return factory(lazy_begin=True)
+        except InterfaceError:
+            begin_fn = getattr(self._driver, "begin", None)
+            if not callable(begin_fn) or self._in_transaction:
+                raise
+            return _DeferredBeginAsyncCursor(self, partial(factory, lazy_begin=True))
 
     @staticmethod
     def _build_async_driver_for_config(

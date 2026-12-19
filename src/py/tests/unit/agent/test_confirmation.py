@@ -21,10 +21,11 @@ from vertebra.agent import (
     Agent,
     AgentContext,
     AgentRuntime,
+    AsyncConfirmationGate,
     CallerIdentity,
-    ConfirmationGate,
     ModelDelta,
     PermissionDeniedError,
+    SyncConfirmationGate,
     Tool,
     ToolArgumentError,
     TurnRequest,
@@ -44,7 +45,7 @@ from vertebra.typing import ToolPolicyError, VertebraError
 @pytest.mark.anyio
 async def test_confirmation_gate_pause_and_approval() -> None:
     """Verify tools requiring confirmation pause the turn until approved."""
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     executed_dangerous_tool: list[str] = []
 
     async def drop_database() -> str:
@@ -79,7 +80,7 @@ async def test_confirmation_gate_pause_and_approval() -> None:
     assert resp1.status == "confirmation_required"
 
     token = resp1.confirmation_token
-    approved = gate.approve(token)
+    approved = await gate.approve(token)
     assert approved is True
 
     step_after_confirm = [
@@ -125,7 +126,7 @@ class _ConfirmedToolProvider:
 async def test_provider_confirmation_binds_arguments_defaults_and_trusted_owner() -> None:
     """Approval binds deep-copied canonical arguments and injected caller identity."""
     provider = _ConfirmedToolProvider()
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     tool = build_tools(provider, confirmation_gate=gate)["query"]
     owner = AgentContext(CallerIdentity(user_id="alice"))
     other = AgentContext(CallerIdentity(user_id="bob"))
@@ -136,15 +137,15 @@ async def test_provider_confirmation_binds_arguments_defaults_and_trusted_owner(
     with pytest.raises(PermissionDeniedError) as exc:
         await tool.invoke({"sql": "UPDATE t", "params": params}, context=owner)
     token = str(exc.value).split("ticket=", 1)[1].rstrip(")")
-    ticket = gate.get_ticket(token)
+    ticket = await gate.get_ticket(token)
     assert ticket is not None
     assert ticket.arguments == {"sql": "UPDATE t", "params": {"ids": [1]}, "limit": 10}
     assert ticket.owner_id == "default:alice"
     assert ticket.call_id == "call-query"
     params["ids"].append(2)
     assert ticket.arguments["params"] == {"ids": [1]}
-    assert gate.approve(token) is False
-    assert gate.approve(token, owner_id="default:alice") is True
+    assert await gate.approve(token) is False
+    assert await gate.approve(token, owner_id="default:alice") is True
 
     with pytest.raises(PermissionDeniedError):
         await tool.invoke(
@@ -175,7 +176,7 @@ async def test_provider_confirmation_binds_arguments_defaults_and_trusted_owner(
     assert result == ticket.arguments
     assert len(provider.calls) == 2
 
-    consumed_ticket = gate.get_ticket(token)
+    consumed_ticket = await gate.get_ticket(token)
     assert consumed_ticket is not None
     assert consumed_ticket.status == "consumed"
 
@@ -194,21 +195,21 @@ async def test_provider_confirmation_binds_arguments_defaults_and_trusted_owner(
 async def test_provider_confirmation_denies_invalid_tickets(token_kind: str) -> None:
     """Only actual approved tickets for the same operation and arguments execute."""
     provider = _ConfirmedToolProvider()
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     token: str | None = None
     if token_kind == "unknown":
         token = "unknown-token"
     elif token_kind != "missing":
-        ticket = gate.request_confirmation(
+        ticket = await gate.request_confirmation(
             "other" if token_kind == "wrong-tool" else "query",
             "call-query",
             {"sql": "UPDATE other" if token_kind == "wrong-arguments" else "UPDATE t", "params": None, "limit": 10},
         )
         token = ticket.token
         if token_kind == "rejected":
-            gate.reject(token)
+            await gate.reject(token)
         elif token_kind != "pending":
-            gate.approve(token)
+            await gate.approve(token)
     with pytest.raises(PermissionDeniedError):
         await build_tools(provider, confirmation_gate=gate)["query"].invoke(
             {"sql": "UPDATE t", "confirmation_token": token}
@@ -260,13 +261,13 @@ async def test_provider_execution_uses_isolated_approved_arguments() -> None:
             await resume.wait()
             return {"sql": sql, "params": params, "limit": limit}
 
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     tool = build_tools(PausedProvider(), confirmation_gate=gate)["query"]
     params = {"ids": [1]}
     with pytest.raises(PermissionDeniedError) as exc:
         await tool.invoke({"sql": "UPDATE t", "params": params})
     token = str(exc.value).split("ticket=", 1)[1].rstrip(")")
-    gate.approve(token)
+    await gate.approve(token)
     task = asyncio.create_task(tool.invoke({"sql": "UPDATE t", "params": params, "confirmation_token": token}))
     try:
         async with asyncio.timeout(5):
@@ -277,7 +278,7 @@ async def test_provider_execution_uses_isolated_approved_arguments() -> None:
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-    ticket = gate.get_ticket(token)
+    ticket = await gate.get_ticket(token)
     assert ticket is not None
     assert ticket.arguments["params"] == {"ids": [1]}
 
@@ -287,13 +288,13 @@ async def test_provider_execution_uses_isolated_approved_arguments() -> None:
 async def test_provider_confirmation_distinguishes_nested_scalar_types(approved: Any, replacement: Any) -> None:
     """Equal Python scalars with different native bind types require separate approval."""
     provider = _ConfirmedToolProvider()
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     tool = build_tools(provider, confirmation_gate=gate)["query"]
     original = {"sql": "UPDATE t", "params": {"group": [{"value": approved}], "other": 2}}
     with pytest.raises(PermissionDeniedError) as exc:
         await tool.invoke(original)
     token = str(exc.value).split("ticket=", 1)[1].rstrip(")")
-    gate.approve(token)
+    await gate.approve(token)
     with pytest.raises(PermissionDeniedError):
         await tool.invoke(
             {"sql": "UPDATE t", "params": {"other": 2, "group": [{"value": replacement}]}, "confirmation_token": token}
@@ -347,13 +348,13 @@ async def test_provider_confirmation_compares_converted_record_fields(
 ) -> None:
     """Converted records retain recursive field types when binding approval."""
     provider = _RecordConfirmedProvider(record_type)
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     tool = build_tools(provider, confirmation_gate=gate)["query"]
     original = {"sql": "UPDATE t", "record": {"values": {"items": [{"value": approved}], "other": 2}}}
     with pytest.raises(PermissionDeniedError) as exc:
         await tool.invoke(original)
     token = str(exc.value).split("ticket=", 1)[1].rstrip(")")
-    gate.approve(token)
+    await gate.approve(token)
     with pytest.raises(PermissionDeniedError):
         await tool.invoke(
             {
@@ -374,12 +375,12 @@ async def test_provider_confirmation_compares_converted_record_fields(
 async def test_provider_confirmation_compares_container_element_types(container: Any, replacement: Any) -> None:
     """Approval distinguishes scalar types inside ordered and unordered containers."""
     provider = _ConfirmedToolProvider()
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     tool = build_tools(provider, confirmation_gate=gate)["query"]
     with pytest.raises(PermissionDeniedError) as exc:
         await tool.invoke({"sql": "UPDATE t", "params": {"values": container([1, 2])}})
     token = str(exc.value).split("ticket=", 1)[1].rstrip(")")
-    gate.approve(token)
+    await gate.approve(token)
     with pytest.raises(PermissionDeniedError):
         await tool.invoke(
             {"sql": "UPDATE t", "params": {"values": container([replacement, 2])}, "confirmation_token": token}
@@ -393,8 +394,8 @@ async def test_provider_confirmation_compares_container_element_types(container:
 
 
 def test_confirmation_gate_removes_is_call_approved_and_enforces_exact_owner() -> None:
-    """ConfirmationGate rejects owner_id=None on owned tickets."""
-    gate = ConfirmationGate()
+    """SyncConfirmationGate rejects owner_id=None on owned tickets."""
+    gate = SyncConfirmationGate()
     ticket = gate.request_confirmation("drop_db", "call_1", {"db": "prod"}, owner_id="acme:alice")
 
     assert gate.approve(ticket.token, owner_id=None) is False
@@ -452,7 +453,7 @@ def test_confirmation_gate_pending_only_immutability(
     expected_status: str,
 ) -> None:
     """Only pending tickets accept approve or reject transitions."""
-    gate = ConfirmationGate()
+    gate = SyncConfirmationGate()
     ticket = gate.request_confirmation("drop_db", "call_1", {"db": "prod"}, owner_id="acme:alice")
     if initial_action == "reject":
         assert gate.reject(ticket.token, owner_id="acme:alice", reason="denied") is True
@@ -484,7 +485,7 @@ def test_confirmation_gate_pending_only_immutability(
 def test_confirmation_gate_ttl_expiry_with_injected_clock(approve_before_expiry: bool) -> None:
     """Injected clock advances past ttl_seconds and transitions tickets to expired."""
     now = [1_700_000_000.0]
-    gate = ConfirmationGate(ttl_seconds=30.0, clock=lambda: now[0])
+    gate = SyncConfirmationGate(ttl_seconds=30.0, clock=lambda: now[0])
     ticket = gate.request_confirmation("drop_db", "call_1", {"db": "prod"}, owner_id="acme:alice")
     assert ticket.expires_at_unix_ms == 1_700_000_030_000
 
@@ -513,7 +514,7 @@ def test_confirmation_gate_ttl_expiry_with_injected_clock(approve_before_expiry:
 def test_confirmation_gate_max_tickets_pruning_and_capacity_error(prune_kind: str) -> None:
     """Inactive entries are pruned at capacity before raising ConfirmationCapacityError on live tickets."""
     now = [1_700_000_000.0]
-    gate = ConfirmationGate(ttl_seconds=60.0, max_tickets=2, clock=lambda: now[0])
+    gate = SyncConfirmationGate(ttl_seconds=60.0, max_tickets=2, clock=lambda: now[0])
     first = gate.request_confirmation("op", "c1", {"id": 1})
     second = gate.request_confirmation("op", "c2", {"id": 2})
 
@@ -554,7 +555,7 @@ def _run_gate_threads(worker: Any, thread_count: int = 8) -> None:
 @pytest.mark.parametrize("method", ["consume", "consume_call_approval"])
 def test_confirmation_gate_consumes_each_approval_once_across_threads(method: str) -> None:
     """Each approved ticket is consumed by exactly one of the threads racing for it."""
-    gate = ConfirmationGate()
+    gate = SyncConfirmationGate()
     tokens: list[str] = []
     for index in range(200):
         ticket = gate.request_confirmation("op", f"c{index}", {"id": index})
@@ -579,7 +580,7 @@ def test_confirmation_gate_consumes_each_approval_once_across_threads(method: st
 
 def test_confirmation_gate_capacity_holds_across_threads() -> None:
     """Concurrent requests never issue more live tickets than ``max_tickets``."""
-    gate = ConfirmationGate(max_tickets=50)
+    gate = SyncConfirmationGate(max_tickets=50)
     outcomes: list[list[str | None]] = [[] for _ in range(8)]
 
     def worker(thread_index: int) -> None:
@@ -617,7 +618,7 @@ def test_confirmation_gate_single_use_holds_under_thread_stress(method: str) -> 
     On 3.14t and 3.15t the threads run in parallel. On GIL builds the forced
     switch interval interleaves them between the ticket check and the write.
     """
-    gate = ConfirmationGate()
+    gate = SyncConfirmationGate()
     rounds, thread_count = 300, 8
     tokens: list[str] = []
     for index in range(rounds):
@@ -648,7 +649,7 @@ def test_confirmation_gate_single_use_holds_under_thread_stress(method: str) -> 
 
 def test_confirmation_gate_batch_consume_is_all_or_nothing() -> None:
     """A batch with one stale or repeated token consumes nothing; a fully valid batch consumes all."""
-    gate = ConfirmationGate()
+    gate = SyncConfirmationGate()
 
     def approved(call_id: str, value: int) -> str:
         ticket = gate.request_confirmation("op", call_id, {"id": value})
@@ -749,8 +750,9 @@ def test_confirmation_gate_arguments_equal_uses_struct_inspection(
     right: Any,
     expected: bool,
 ) -> None:
-    """ConfirmationGate.arguments_equal handles msgspec.Struct values recursively."""
-    assert ConfirmationGate.arguments_equal(left, right) is expected
+    """SyncConfirmationGate.arguments_equal handles msgspec.Struct values recursively."""
+    assert SyncConfirmationGate.arguments_equal(left, right) is expected
+    assert AsyncConfirmationGate.arguments_equal(left, right) is expected
 
 
 def _build_cache_confirmation_store(
@@ -772,8 +774,8 @@ def test_confirmation_gate_shared_cache_store_cross_gate_lifecycle(
     cache, store = _build_cache_confirmation_store(tmp_path, backend, key_prefix)
     try:
         assert isinstance(store, CacheConfirmationStore)
-        gate_a = ConfirmationGate(ttl_seconds=60.0, store=store)
-        gate_b = ConfirmationGate(ttl_seconds=60.0, store=store)
+        gate_a = SyncConfirmationGate(ttl_seconds=60.0, store=store)
+        gate_b = SyncConfirmationGate(ttl_seconds=60.0, store=store)
 
         pending = gate_a.request_confirmation(
             "drop_db",
@@ -819,7 +821,7 @@ def test_confirmation_gate_shared_cache_store_cross_gate_lifecycle(
         )
         assert cache.get(f"{'' if key_prefix == 'vtb:confirm:' else 'vtb:confirm:'}{pending.token}:consumed") == b"1"
 
-        gate_restarted = ConfirmationGate(ttl_seconds=60.0, store=store)
+        gate_restarted = SyncConfirmationGate(ttl_seconds=60.0, store=store)
         consumed_view = gate_restarted.get_ticket(pending.token)
         assert consumed_view is not None
         assert consumed_view.status == "consumed"
@@ -870,8 +872,8 @@ def test_confirmation_gate_shared_cache_store_persists_wildcard_payload_across_g
     """Wildcard-payload approvals survive across gates and remain single-use."""
     cache, store = _build_cache_confirmation_store(tmp_path, backend, "vtb:confirm:")
     try:
-        gate_a = ConfirmationGate(ttl_seconds=60.0, store=store)
-        gate_b = ConfirmationGate(ttl_seconds=60.0, store=store)
+        gate_a = SyncConfirmationGate(ttl_seconds=60.0, store=store)
+        gate_b = SyncConfirmationGate(ttl_seconds=60.0, store=store)
         token = "test-token-placeholder"
         assert gate_a.approve(token, owner_id="acme:alice", target="*") is True
         assert gate_b.is_approved(token, owner_id="acme:alice", target="DELETE", payload={"id": 99}) is True
@@ -909,8 +911,8 @@ def test_confirmation_gate_shared_store_claim_blocks_replay_when_record_write_la
     cache = SyncCacheStore("memory://", key_prefix="vtb:confirm:")
     try:
         store = CacheConfirmationStore(cache)
-        gate_a = ConfirmationGate(ttl_seconds=60.0, store=_LaggyWriteStore(store))
-        gate_b = ConfirmationGate(ttl_seconds=60.0, store=store)
+        gate_a = SyncConfirmationGate(ttl_seconds=60.0, store=_LaggyWriteStore(store))
+        gate_b = SyncConfirmationGate(ttl_seconds=60.0, store=store)
 
         rounds, thread_count = 120, 8
         tokens: list[str] = []
@@ -942,7 +944,7 @@ def test_confirmation_gate_consume_call_approvals_rolls_back_claimed_tokens_on_f
     cache = SyncCacheStore("memory://", key_prefix="vtb:confirm:")
     try:
         store = CacheConfirmationStore(cache)
-        gate = ConfirmationGate(ttl_seconds=60.0, store=store)
+        gate = SyncConfirmationGate(ttl_seconds=60.0, store=store)
         ticket_1 = gate.request_confirmation("op", "c1", {"id": 1})
         ticket_2 = gate.request_confirmation("op", "c2", {"id": 2})
         assert gate.approve(ticket_1.token) is True
@@ -965,24 +967,24 @@ def test_confirmation_gate_consume_call_approvals_rolls_back_claimed_tokens_on_f
 
 
 @pytest.mark.parametrize(
-    ("sync_name", "async_name"),
+    "method_name",
     [
-        ("request_confirmation", "arequest_confirmation"),
-        ("approve", "aapprove"),
-        ("reject", "areject"),
-        ("is_approved", "ais_approved"),
-        ("consume", "aconsume"),
-        ("can_consume_call_approval", "acan_consume_call_approval"),
-        ("consume_call_approval", "aconsume_call_approval"),
-        ("consume_call_approvals", "aconsume_call_approvals"),
-        ("get_ticket", "aget_ticket"),
+        "request_confirmation",
+        "approve",
+        "reject",
+        "is_approved",
+        "consume",
+        "can_consume_call_approval",
+        "consume_call_approval",
+        "consume_call_approvals",
+        "get_ticket",
     ],
 )
-def test_confirmation_gate_async_methods_preserve_sync_signatures(sync_name: str, async_name: str) -> None:
-    """Each async ConfirmationGate method matches its sync counterpart signature and defaults."""
-    sync_sig = inspect.signature(getattr(ConfirmationGate, sync_name))
-    async_sig = inspect.signature(getattr(ConfirmationGate, async_name))
-    assert inspect.iscoroutinefunction(getattr(ConfirmationGate, async_name))
+def test_confirmation_gate_async_methods_preserve_sync_signatures(method_name: str) -> None:
+    """Each AsyncConfirmationGate method matches its SyncConfirmationGate counterpart signature and defaults."""
+    sync_sig = inspect.signature(getattr(SyncConfirmationGate, method_name))
+    async_sig = inspect.signature(getattr(AsyncConfirmationGate, method_name))
+    assert inspect.iscoroutinefunction(getattr(AsyncConfirmationGate, method_name))
     assert sync_sig == async_sig
 
 
@@ -997,8 +999,8 @@ async def test_confirmation_gate_async_local_fallback_runs_directly_and_enforces
         clock_threads.append(threading.get_ident())
         return now[0]
 
-    gate = ConfirmationGate(ttl_seconds=60.0, max_tickets=1, clock=tracking_clock)
-    ticket = await gate.arequest_confirmation(
+    gate = AsyncConfirmationGate(ttl_seconds=60.0, max_tickets=1, clock=tracking_clock)
+    ticket = await gate.request_confirmation(
         "drop_db",
         "call_1",
         {"db": "prod"},
@@ -1007,15 +1009,15 @@ async def test_confirmation_gate_async_local_fallback_runs_directly_and_enforces
         session_id="sess_1",
     )
     assert clock_threads == [caller_thread]
-    assert await gate.aget_ticket(ticket.token) == ticket
+    assert await gate.get_ticket(ticket.token) == ticket
 
     with pytest.raises(ConfirmationCapacityError):
-        await gate.arequest_confirmation("drop_db", "call_2", {"db": "staging"}, owner_id="acme:alice")
+        await gate.request_confirmation("drop_db", "call_2", {"db": "staging"}, owner_id="acme:alice")
 
-    assert await gate.aapprove(ticket.token, owner_id="acme:alice") is True
-    assert await gate.ais_approved(ticket.token, owner_id="acme:alice") is True
+    assert await gate.approve(ticket.token, owner_id="acme:alice") is True
+    assert await gate.is_approved(ticket.token, owner_id="acme:alice") is True
     assert (
-        await gate.acan_consume_call_approval(
+        await gate.can_consume_call_approval(
             ticket.token,
             tool_name="drop_db",
             arguments={"db": "prod"},
@@ -1025,7 +1027,7 @@ async def test_confirmation_gate_async_local_fallback_runs_directly_and_enforces
         is True
     )
     assert (
-        await gate.aconsume_call_approval(
+        await gate.consume_call_approval(
             ticket.token,
             tool_name="drop_db",
             arguments={"db": "prod"},
@@ -1035,7 +1037,7 @@ async def test_confirmation_gate_async_local_fallback_runs_directly_and_enforces
         is True
     )
     assert (
-        await gate.aconsume_call_approval(
+        await gate.consume_call_approval(
             ticket.token,
             tool_name="drop_db",
             arguments={"db": "prod"},
@@ -1063,11 +1065,13 @@ async def test_confirmation_gate_mixed_sync_and_async_decisions_across_handles(
     """Mixed sync and async operations on separate handles enforce owner, arguments, and scope."""
     cache, store = _build_cache_confirmation_store(tmp_path, backend, "vtb:confirm:")
     try:
-        gate_a = ConfirmationGate(ttl_seconds=60.0, store=store)
-        gate_b = ConfirmationGate(ttl_seconds=60.0, store=store)
+        sync_gate_a = SyncConfirmationGate(ttl_seconds=60.0, store=store)
+        sync_gate_b = SyncConfirmationGate(ttl_seconds=60.0, store=store)
+        gate_a = AsyncConfirmationGate(ttl_seconds=60.0, store=store)
+        gate_b = AsyncConfirmationGate(ttl_seconds=60.0, store=store)
 
         if decision_mode == "sync":
-            ticket = gate_a.request_confirmation(
+            ticket = sync_gate_a.request_confirmation(
                 "drop_db",
                 "call_1",
                 {"db": "prod", "count": 1},
@@ -1075,10 +1079,10 @@ async def test_confirmation_gate_mixed_sync_and_async_decisions_across_handles(
                 agent_name="planner",
                 session_id="sess_1",
             )
-            assert gate_b.approve(ticket.token, owner_id="acme:wrong") is False
-            assert gate_b.approve(ticket.token, owner_id="acme:alice") is True
+            assert sync_gate_b.approve(ticket.token, owner_id="acme:wrong") is False
+            assert sync_gate_b.approve(ticket.token, owner_id="acme:alice") is True
         else:
-            ticket = await gate_a.arequest_confirmation(
+            ticket = await gate_a.request_confirmation(
                 "drop_db",
                 "call_1",
                 {"db": "prod", "count": 1},
@@ -1086,11 +1090,11 @@ async def test_confirmation_gate_mixed_sync_and_async_decisions_across_handles(
                 agent_name="planner",
                 session_id="sess_1",
             )
-            assert await gate_b.aapprove(ticket.token, owner_id="acme:wrong") is False
-            assert await gate_b.aapprove(ticket.token, owner_id="acme:alice") is True
+            assert await gate_b.approve(ticket.token, owner_id="acme:wrong") is False
+            assert await gate_b.approve(ticket.token, owner_id="acme:alice") is True
 
         assert (
-            await gate_a.acan_consume_call_approval(
+            await gate_a.can_consume_call_approval(
                 ticket.token,
                 tool_name="drop_db",
                 arguments={"db": "prod", "count": True},
@@ -1100,7 +1104,7 @@ async def test_confirmation_gate_mixed_sync_and_async_decisions_across_handles(
             is False
         )
         assert (
-            await gate_a.acan_consume_call_approval(
+            await gate_a.can_consume_call_approval(
                 ticket.token,
                 tool_name="drop_db",
                 arguments={"db": "prod", "count": 1},
@@ -1110,7 +1114,7 @@ async def test_confirmation_gate_mixed_sync_and_async_decisions_across_handles(
             is False
         )
         assert (
-            await gate_a.acan_consume_call_approval(
+            await gate_a.can_consume_call_approval(
                 ticket.token,
                 tool_name="drop_db",
                 arguments={"db": "prod", "count": 1},
@@ -1119,12 +1123,12 @@ async def test_confirmation_gate_mixed_sync_and_async_decisions_across_handles(
             )
             is False
         )
-        assert await gate_b.ais_approved(ticket.token, owner_id="acme:alice") is True
-        assert await gate_b.ais_approved(ticket.token, owner_id="acme:alice", target="drop_db") is False
+        assert await gate_b.is_approved(ticket.token, owner_id="acme:alice") is True
+        assert await gate_b.is_approved(ticket.token, owner_id="acme:alice", target="drop_db") is False
 
         if consume_mode == "sync":
             assert (
-                gate_b.consume_call_approval(
+                sync_gate_b.consume_call_approval(
                     ticket.token,
                     tool_name="drop_db",
                     arguments={"db": "prod", "count": 1},
@@ -1135,7 +1139,7 @@ async def test_confirmation_gate_mixed_sync_and_async_decisions_across_handles(
             )
         else:
             assert (
-                await gate_b.aconsume_call_approval(
+                await gate_b.consume_call_approval(
                     ticket.token,
                     tool_name="drop_db",
                     arguments={"db": "prod", "count": 1},
@@ -1146,7 +1150,7 @@ async def test_confirmation_gate_mixed_sync_and_async_decisions_across_handles(
             )
 
         assert (
-            await gate_a.aconsume_call_approval(
+            await gate_a.consume_call_approval(
                 ticket.token,
                 tool_name="drop_db",
                 arguments={"db": "prod", "count": 1},
@@ -1155,22 +1159,22 @@ async def test_confirmation_gate_mixed_sync_and_async_decisions_across_handles(
             )
             is False
         )
-        final_ticket = await gate_a.aget_ticket(ticket.token)
+        final_ticket = await gate_a.get_ticket(ticket.token)
         assert final_ticket is not None
         assert final_ticket.status == "consumed"
 
         wildcard_token = "test-token-placeholder"
-        assert await gate_a.aapprove(wildcard_token, owner_id="acme:alice", target="*") is True
+        assert await gate_a.approve(wildcard_token, owner_id="acme:alice", target="*") is True
         assert (
-            await gate_b.ais_approved(wildcard_token, owner_id="acme:alice", target="DELETE", payload={"id": 9}) is True
+            await gate_b.is_approved(wildcard_token, owner_id="acme:alice", target="DELETE", payload={"id": 9}) is True
         )
-        assert await gate_b.aconsume(wildcard_token, owner_id="acme:alice", target="DELETE", payload={"id": 9}) is True
-        assert await gate_a.aconsume(wildcard_token, owner_id="acme:alice", target="DELETE", payload={"id": 9}) is False
+        assert await gate_b.consume(wildcard_token, owner_id="acme:alice", target="DELETE", payload={"id": 9}) is True
+        assert await gate_a.consume(wildcard_token, owner_id="acme:alice", target="DELETE", payload={"id": 9}) is False
 
-        rejected = await gate_a.arequest_confirmation("drop_db", "call_2", {"db": "dev"}, owner_id="acme:alice")
-        assert await gate_b.areject(rejected.token, owner_id="acme:alice", reason="denied") is True
-        assert await gate_a.aapprove(rejected.token, owner_id="acme:alice") is False
-        rejected_view = await gate_a.aget_ticket(rejected.token)
+        rejected = await gate_a.request_confirmation("drop_db", "call_2", {"db": "dev"}, owner_id="acme:alice")
+        assert await gate_b.reject(rejected.token, owner_id="acme:alice", reason="denied") is True
+        assert await gate_a.approve(rejected.token, owner_id="acme:alice") is False
+        rejected_view = await gate_a.get_ticket(rejected.token)
         assert rejected_view is not None
         assert rejected_view.status == "rejected"
         assert rejected_view.reason == "denied"
@@ -1181,8 +1185,8 @@ async def test_confirmation_gate_mixed_sync_and_async_decisions_across_handles(
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "method",
-    ["aconsume", "aconsume_call_approval", "aconsume_call_approvals"],
-    ids=["aconsume", "aconsume-call-approval", "aconsume-call-approvals"],
+    ["consume", "consume_call_approval", "consume_call_approvals"],
+    ids=["consume", "consume-call-approval", "consume-call-approvals"],
 )
 async def test_confirmation_gate_async_barrier_single_consumption_and_delayed_write(method: str) -> None:
     """Two async consumers behind a barrier yield one success, and delayed record writes cannot replay."""
@@ -1216,24 +1220,24 @@ async def test_confirmation_gate_async_barrier_single_consumption_and_delayed_wr
     try:
         inner_store = CacheConfirmationStore(cache)
         delayed_store = _DelayedPutStore(inner_store)
-        gate_a = ConfirmationGate(ttl_seconds=60.0, store=delayed_store)
-        gate_b = ConfirmationGate(ttl_seconds=60.0, store=inner_store)
+        gate_a = AsyncConfirmationGate(ttl_seconds=60.0, store=delayed_store)
+        gate_b = AsyncConfirmationGate(ttl_seconds=60.0, store=inner_store)
 
-        ticket = await gate_a.arequest_confirmation("op", "c1", {"id": 1})
-        assert await gate_b.aapprove(ticket.token) is True
+        ticket = await gate_a.request_confirmation("op", "c1", {"id": 1})
+        assert await gate_b.approve(ticket.token) is True
 
         ready = 0
         both_ready = anyio.Event()
         barrier_results: list[bool] = []
 
-        async def _consume(gate: ConfirmationGate) -> bool:
-            if method == "aconsume":
-                return await gate.aconsume(ticket.token, target="op", payload={"id": 1})
-            if method == "aconsume_call_approval":
-                return await gate.aconsume_call_approval(ticket.token, tool_name="op", arguments={"id": 1})
-            return await gate.aconsume_call_approvals([(ticket.token, "op", {"id": 1}, None)])
+        async def _consume(gate: AsyncConfirmationGate) -> bool:
+            if method == "consume":
+                return await gate.consume(ticket.token, target="op", payload={"id": 1})
+            if method == "consume_call_approval":
+                return await gate.consume_call_approval(ticket.token, tool_name="op", arguments={"id": 1})
+            return await gate.consume_call_approvals([(ticket.token, "op", {"id": 1}, None)])
 
-        async def _racer(gate: ConfirmationGate) -> None:
+        async def _racer(gate: AsyncConfirmationGate) -> None:
             nonlocal ready
             ready += 1
             if ready == 2:
@@ -1248,31 +1252,31 @@ async def test_confirmation_gate_async_barrier_single_consumption_and_delayed_wr
         assert sorted(barrier_results) == [False, True]
         assert cache.get(f"{ticket.token}:consumed") == b"1"
 
-        lag_ticket = await gate_a.arequest_confirmation("op", "c2", {"id": 2})
-        assert await gate_b.aapprove(lag_ticket.token) is True
+        lag_ticket = await gate_a.request_confirmation("op", "c2", {"id": 2})
+        assert await gate_b.approve(lag_ticket.token) is True
         delayed_store.delay_puts = True
         lag_outcomes: dict[str, bool] = {}
 
         async def _delayed_winner() -> None:
-            if method == "aconsume":
-                lag_outcomes["a"] = await gate_a.aconsume(lag_ticket.token, target="op", payload={"id": 2})
-            elif method == "aconsume_call_approval":
-                lag_outcomes["a"] = await gate_a.aconsume_call_approval(
+            if method == "consume":
+                lag_outcomes["a"] = await gate_a.consume(lag_ticket.token, target="op", payload={"id": 2})
+            elif method == "consume_call_approval":
+                lag_outcomes["a"] = await gate_a.consume_call_approval(
                     lag_ticket.token, tool_name="op", arguments={"id": 2}
                 )
             else:
-                lag_outcomes["a"] = await gate_a.aconsume_call_approvals([(lag_ticket.token, "op", {"id": 2}, None)])
+                lag_outcomes["a"] = await gate_a.consume_call_approvals([(lag_ticket.token, "op", {"id": 2}, None)])
 
         async def _challenger() -> None:
             await anyio.to_thread.run_sync(delayed_store.put_entered.wait, 5.0)
-            if method == "aconsume":
-                lag_outcomes["b"] = await gate_b.aconsume(lag_ticket.token, target="op", payload={"id": 2})
-            elif method == "aconsume_call_approval":
-                lag_outcomes["b"] = await gate_b.aconsume_call_approval(
+            if method == "consume":
+                lag_outcomes["b"] = await gate_b.consume(lag_ticket.token, target="op", payload={"id": 2})
+            elif method == "consume_call_approval":
+                lag_outcomes["b"] = await gate_b.consume_call_approval(
                     lag_ticket.token, tool_name="op", arguments={"id": 2}
                 )
             else:
-                lag_outcomes["b"] = await gate_b.aconsume_call_approvals([(lag_ticket.token, "op", {"id": 2}, None)])
+                lag_outcomes["b"] = await gate_b.consume_call_approvals([(lag_ticket.token, "op", {"id": 2}, None)])
             delayed_store.put_release.set()
 
         async with anyio.create_task_group() as tg:
@@ -1292,40 +1296,40 @@ async def test_confirmation_gate_async_batch_duplicates_conflicts_and_empty(use_
     cache = SyncCacheStore("memory://", key_prefix="vtb:confirm:") if use_store else None
     try:
         store = CacheConfirmationStore(cache) if cache is not None else None
-        gate = ConfirmationGate(ttl_seconds=60.0, store=store)
+        gate = AsyncConfirmationGate(ttl_seconds=60.0, store=store)
 
-        assert await gate.aconsume_call_approvals([]) is True
+        assert await gate.consume_call_approvals([]) is True
 
-        t1 = await gate.arequest_confirmation("op", "c1", {"id": 1})
-        t2 = await gate.arequest_confirmation("op", "c2", {"id": 2})
-        assert await gate.aapprove(t1.token) is True
-        assert await gate.aapprove(t2.token) is True
+        t1 = await gate.request_confirmation("op", "c1", {"id": 1})
+        t2 = await gate.request_confirmation("op", "c2", {"id": 2})
+        assert await gate.approve(t1.token) is True
+        assert await gate.approve(t2.token) is True
 
         assert (
-            await gate.aconsume_call_approvals([(t1.token, "op", {"id": 1}, None), (t1.token, "op", {"id": 1}, None)])
+            await gate.consume_call_approvals([(t1.token, "op", {"id": 1}, None), (t1.token, "op", {"id": 1}, None)])
             is False
         )
-        assert await gate.ais_approved(t1.token) is True
+        assert await gate.is_approved(t1.token) is True
 
         if store is not None:
             assert store.claim_consumed(t2.token, 60.0) is True
             assert (
-                await gate.aconsume_call_approvals(
+                await gate.consume_call_approvals(
                     [(t1.token, "op", {"id": 1}, None), (t2.token, "op", {"id": 2}, None)]
                 )
                 is False
             )
-            assert await gate.aconsume_call_approval(t1.token, tool_name="op", arguments={"id": 1}) is True
-            assert await gate.aconsume_call_approval(t1.token, tool_name="op", arguments={"id": 1}) is False
+            assert await gate.consume_call_approval(t1.token, tool_name="op", arguments={"id": 1}) is True
+            assert await gate.consume_call_approval(t1.token, tool_name="op", arguments={"id": 1}) is False
         else:
             assert (
-                await gate.aconsume_call_approvals(
+                await gate.consume_call_approvals(
                     [(t1.token, "op", {"id": 1}, None), (t2.token, "op", {"id": 2}, None)]
                 )
                 is True
             )
-            assert await gate.aconsume_call_approval(t1.token, tool_name="op", arguments={"id": 1}) is False
-            assert await gate.aconsume_call_approval(t2.token, tool_name="op", arguments={"id": 2}) is False
+            assert await gate.consume_call_approval(t1.token, tool_name="op", arguments={"id": 1}) is False
+            assert await gate.consume_call_approval(t2.token, tool_name="op", arguments={"id": 2}) is False
     finally:
         if cache is not None:
             cache.close()
@@ -1346,47 +1350,47 @@ async def test_confirmation_gate_async_expired_or_evicted_ticket_never_revives(
     if backend != "local":
         cache, store = _build_cache_confirmation_store(tmp_path, backend, "vtb:confirm:")
     try:
-        gate = ConfirmationGate(ttl_seconds=30.0, clock=lambda: now[0], store=store)
-        ticket = await gate.arequest_confirmation("drop_db", "call_1", {"db": "prod"}, owner_id="acme:alice")
+        gate = AsyncConfirmationGate(ttl_seconds=30.0, clock=lambda: now[0], store=store)
+        ticket = await gate.request_confirmation("drop_db", "call_1", {"db": "prod"}, owner_id="acme:alice")
         if approve_first:
-            assert await gate.aapprove(ticket.token, owner_id="acme:alice") is True
+            assert await gate.approve(ticket.token, owner_id="acme:alice") is True
 
         now[0] += 30.0
-        assert await gate.aapprove(ticket.token, owner_id="acme:alice") is False
-        assert await gate.areject(ticket.token, owner_id="acme:alice") is False
-        assert await gate.ais_approved(ticket.token, owner_id="acme:alice") is False
+        assert await gate.approve(ticket.token, owner_id="acme:alice") is False
+        assert await gate.reject(ticket.token, owner_id="acme:alice") is False
+        assert await gate.is_approved(ticket.token, owner_id="acme:alice") is False
         assert (
-            await gate.aconsume(ticket.token, target="drop_db", payload={"db": "prod"}, owner_id="acme:alice") is False
+            await gate.consume(ticket.token, target="drop_db", payload={"db": "prod"}, owner_id="acme:alice") is False
         )
         assert (
-            await gate.acan_consume_call_approval(
+            await gate.can_consume_call_approval(
                 ticket.token, tool_name="drop_db", arguments={"db": "prod"}, owner_id="acme:alice"
             )
             is False
         )
         assert (
-            await gate.aconsume_call_approval(
+            await gate.consume_call_approval(
                 ticket.token, tool_name="drop_db", arguments={"db": "prod"}, owner_id="acme:alice"
             )
             is False
         )
         assert (
-            await gate.aconsume_call_approvals([(ticket.token, "drop_db", {"db": "prod"}, None)], owner_id="acme:alice")
+            await gate.consume_call_approvals([(ticket.token, "drop_db", {"db": "prod"}, None)], owner_id="acme:alice")
             is False
         )
-        expired = await gate.aget_ticket(ticket.token)
+        expired = await gate.get_ticket(ticket.token)
         assert expired is not None
         assert expired.status == "expired"
 
         if store is not None:
-            evicted = await gate.arequest_confirmation("drop_db", "call_2", {"db": "staging"}, owner_id="acme:alice")
-            assert await gate.aapprove(evicted.token, owner_id="acme:alice") is True
+            evicted = await gate.request_confirmation("drop_db", "call_2", {"db": "staging"}, owner_id="acme:alice")
+            assert await gate.approve(evicted.token, owner_id="acme:alice") is True
             assert store.delete(evicted.token) is True
-            assert await gate.aget_ticket(evicted.token) is None
-            assert await gate.ais_approved(evicted.token, owner_id="acme:alice") is False
-            assert await gate.aapprove(evicted.token, owner_id="acme:alice") is False
+            assert await gate.get_ticket(evicted.token) is None
+            assert await gate.is_approved(evicted.token, owner_id="acme:alice") is False
+            assert await gate.approve(evicted.token, owner_id="acme:alice") is False
             assert (
-                await gate.aconsume_call_approval(
+                await gate.consume_call_approval(
                     evicted.token, tool_name="drop_db", arguments={"db": "staging"}, owner_id="acme:alice"
                 )
                 is False
@@ -1443,13 +1447,13 @@ async def test_confirmation_gate_async_blocked_store_keeps_event_loop_alive_and_
             clock_threads.append(threading.get_ident())
             return 1_700_000_000.0
 
-        gate = ConfirmationGate(
+        gate = AsyncConfirmationGate(
             ttl_seconds=60.0,
             clock=_tracking_clock,
             store=blocking_store,
         )
-        ticket = await gate.arequest_confirmation("op", "c1", {"id": 1})
-        assert await gate.aapprove(ticket.token) is True
+        ticket = await gate.request_confirmation("op", "c1", {"id": 1})
+        assert await gate.approve(ticket.token) is True
         assert all(tid != loop_thread for tid in clock_threads)
 
         heartbeat_ticks = 0
@@ -1459,7 +1463,7 @@ async def test_confirmation_gate_async_blocked_store_keeps_event_loop_alive_and_
         async def _run_consume() -> None:
             nonlocal consume_result, caught
             try:
-                consume_result = await gate.aconsume_call_approval(ticket.token, tool_name="op", arguments={"id": 1})
+                consume_result = await gate.consume_call_approval(ticket.token, tool_name="op", arguments={"id": 1})
             except RuntimeError as exc:
                 caught = exc
 

@@ -11,7 +11,7 @@ if TYPE_CHECKING:
         ToolGateDecision,
     )
     from vertebra.agent.classifiers.gemini import GeminiDecisionsClassifier
-    from vertebra.agent.classifiers.llm import LlmClassifier
+    from vertebra.agent.classifiers.llm import LLMClassifier
     from vertebra.agent.classifiers.openai import OpenAIDecisionsClassifier
     from vertebra.agent.classifiers.types import (
         Answer,
@@ -44,7 +44,7 @@ __all__ = (
     "ClassifierResponse",
     "ClassifierToolGate",
     "GeminiDecisionsClassifier",
-    "LlmClassifier",
+    "LLMClassifier",
     "OpenAIDecisionsClassifier",
     "Question",
     "RefusalAnswer",
@@ -68,7 +68,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "ClassifierResponse": ("vertebra.agent.classifiers.types", "ClassifierResponse"),
     "ClassifierToolGate": ("vertebra.agent.classifiers.gate", "ClassifierToolGate"),
     "GeminiDecisionsClassifier": ("vertebra.agent.classifiers.gemini", "GeminiDecisionsClassifier"),
-    "LlmClassifier": ("vertebra.agent.classifiers.llm", "LlmClassifier"),
+    "LLMClassifier": ("vertebra.agent.classifiers.llm", "LLMClassifier"),
     "OpenAIDecisionsClassifier": ("vertebra.agent.classifiers.openai", "OpenAIDecisionsClassifier"),
     "Question": ("vertebra.agent.classifiers.types", "Question"),
     "RefusalAnswer": ("vertebra.agent.classifiers.types", "RefusalAnswer"),

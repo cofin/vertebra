@@ -894,8 +894,8 @@ async def test_jwt_and_jwks_revocation_identity_and_authorization_resolvers() ->
         assert ok.json() == {"id": "alice", "email": "alice@example.com", "roles": ["admin"]}
 
 
-def test_vtb_security_routes_cli_table_json_and_excluded_guards_warning(monkeypatch: pytest.MonkeyPatch) -> None:
-    """vtb security routes prints Path/Method/Policy/Auth/CSRF/Guards, --json, and excluded-with-guards warning."""
+def test_vtb_routes_security_cli_table_json_and_excluded_guards_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """vtb routes --security prints Path/Method/Policy/Auth/CSRF/Guards, --json, and excluded-with-guards warning."""
     csrf_cfg = CsrfConfig(secret=_CSRF_SECRET, secure=False, allow_insecure=True)
     header_mech = AuthenticationMechanism(
         name="api_key",
@@ -943,7 +943,7 @@ def test_vtb_security_routes_cli_table_json_and_excluded_guards_warning(monkeypa
     monkeypatch.setitem(sys.modules, "_vtb_sec_cli_test_app", mod)
 
     runner = CliRunner()
-    table_result = runner.invoke(cli, ["security", "routes", "--app", "_vtb_sec_cli_test_app:app"])
+    table_result = runner.invoke(cli, ["routes", "--security", "--app", "_vtb_sec_cli_test_app:app"])
     assert table_result.exit_code == 0, table_result.output
     for heading in ("Path", "Method", "Policy", "Auth", "CSRF", "Guards"):
         assert heading in table_result.output
@@ -954,10 +954,17 @@ def test_vtb_security_routes_cli_table_json_and_excluded_guards_warning(monkeypa
     assert "1 inherited (still denied)" in table_result.output
     assert "Warning: 1 excluded route carries inherited guards" in table_result.output
 
-    json_result = runner.invoke(cli, ["security", "routes", "--app", "_vtb_sec_cli_test_app:app", "--json"])
+    json_result = runner.invoke(cli, ["routes", "--security", "--app", "_vtb_sec_cli_test_app:app", "--json"])
     assert json_result.exit_code == 0, json_result.output
     payload = json.loads(json_result.output)
     assert payload["total"] == 5
+
+    tree_err = runner.invoke(cli, ["routes", "--security", "--format", "tree", "--app", "_vtb_sec_cli_test_app:app"])
+    assert tree_err.exit_code != 0
+    assert "tree" in tree_err.output.lower()
+
+    removed_res = runner.invoke(cli, ["security", "routes"])
+    assert removed_res.exit_code != 0
     assert payload["excluded"] == 2
     assert payload["excluded_with_guards"] == 1
     by_path = {entry["path"]: entry for entry in payload["routes"]}
@@ -971,7 +978,7 @@ def test_vtb_security_routes_cli_table_json_and_excluded_guards_warning(monkeypa
 
     env_result = runner.invoke(
         cli,
-        ["security", "routes", "--json"],
+        ["routes", "--security", "--json"],
         obj=VertebraEnv(app_path="_vtb_sec_cli_test_app:app", app=demo_app, cwd=Path.cwd()),
     )
     assert env_result.exit_code == 0

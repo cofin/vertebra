@@ -5,7 +5,7 @@ import inspect
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
 
@@ -70,13 +70,9 @@ def bind_active_provider(provider: Any) -> Iterator[Any]:
         _ACTIVE_PROVIDER.reset(token)
 
 
-def _as_object(value: object) -> object:
-    return value
-
-
 def resolve_json_schema(schema: SchemaInput | None) -> dict[str, Any] | None:
     """Convert a ``msgspec.Struct`` subclass or JSON Schema mapping into a JSON Schema dict."""
-    raw_schema = _as_object(schema)
+    raw_schema = cast("object", schema)
     if raw_schema is None:
         return None
     if isinstance(raw_schema, Mapping):
@@ -99,17 +95,6 @@ def resolve_json_schema(schema: SchemaInput | None) -> dict[str, Any] | None:
     raise TypeError(msg)
 
 
-def _schema_expects_json_value(schema: Mapping[str, Any]) -> bool:
-    raw_type = schema.get("type")
-    if raw_type == "string":
-        return False
-    if isinstance(raw_type, str) and raw_type in _JSON_DECODE_TYPES:
-        return True
-    if isinstance(raw_type, list) and "string" not in raw_type:
-        return True
-    return raw_type is None and any(key in schema for key in ("properties", "items", "$ref", "anyOf", "oneOf", "const"))
-
-
 def validate_schema_payload(
     payload: Any,
     schema: SchemaInput | None,
@@ -122,13 +107,13 @@ def validate_schema_payload(
         ToolArgumentError: When ``payload`` fails schema validation or JSON decoding.
         TypeError: When ``schema`` is neither ``None``, a ``Mapping``, nor a ``msgspec.Struct``.
     """
-    raw_schema = _as_object(schema)
+    raw_schema = cast("object", schema)
     if raw_schema is None:
         return payload
     if isinstance(raw_schema, type) and issubclass(raw_schema, msgspec.Struct):
         try:
             if isinstance(payload, str):
-                return msgspec.json.decode(payload, type=raw_schema)
+                return decode_json(payload, type=raw_schema)
             return msgspec.convert(payload, type=raw_schema, strict=True)
         except (msgspec.DecodeError, msgspec.ValidationError, TypeError) as exc:
             raise ToolArgumentError(
@@ -158,120 +143,6 @@ def validate_schema_payload(
             ) from exc
         return candidate
     msg = f"Expected msgspec.Struct subclass or JSON Schema mapping, got {type(schema).__name__}"
-    raise TypeError(msg)
-
-
-def _is_object_json_schema(schema: Mapping[str, Any] | None) -> bool:
-    if schema is None:
-        return False
-    return schema.get("type") == "object" or "properties" in schema
-
-
-def _wrap_workflow_as_tool(wf: Any) -> Tool:
-    wf_name = str(wf.name)
-    wf_description = str(getattr(wf, "description", "") or f"Run workflow '{wf_name}'")
-    raw_input_schema = getattr(wf, "input_schema", None)
-    resolved_input_schema = resolve_json_schema(raw_input_schema)
-    tool_input_schema = resolved_input_schema or dict(_DEFAULT_FLEXIBLE_INPUT_SCHEMA)
-
-    async def _run_workflow(context: AgentContext | None = None, **kwargs: Any) -> Any:
-        if raw_input_schema is not None:
-            has_input_prop = resolved_input_schema is not None and "input" in (
-                resolved_input_schema.get("properties") or {}
-            )
-            raw_input = (
-                kwargs["input"] if len(kwargs) == 1 and "input" in kwargs and not has_input_prop else dict(kwargs)
-            )
-            wf_input = validate_schema_payload(raw_input, raw_input_schema, param_name=wf_name)
-        elif len(kwargs) == 1 and "input" in kwargs:
-            wf_input = kwargs["input"]
-        elif not kwargs:
-            wf_input = None
-        else:
-            wf_input = dict(kwargs)
-
-        if isinstance(wf, GraphWorkflow):
-            engine_mod = import_module("vertebra.agent.workflow.engine")
-            ctx = await engine_mod.WorkflowEngine().run(wf, input=wf_input, context=context)
-        else:
-            ctx = WorkflowContext(
-                run_id=f"tool_{uuid.uuid4().hex[:12]}",
-                workflow_name=wf_name,
-                agent_context=context,
-                input=wf_input,
-            )
-            outcome = await wf.run(ctx, wf_input)
-            if not isinstance(outcome, WorkflowContext):
-                return outcome
-            ctx = outcome
-
-        if ctx.status == "paused":
-            return {
-                "status": "paused",
-                "run_id": ctx.run_id,
-                "pending_interrupts": [to_json_builtins(intr) for intr in ctx.pending_interrupts.values()],
-            }
-        return ctx.last_output
-
-    _run_workflow.__name__ = wf_name
-    _run_workflow.__doc__ = wf_description
-    return Tool(
-        _run_workflow,
-        name=wf_name,
-        description=wf_description,
-        input_schema=tool_input_schema,
-        skip_summarization=True,
-    )
-
-
-def _wrap_node_as_tool(node_obj: Any) -> Tool:
-    node_name = str(node_obj.name)
-    raw_doc = inspect.getdoc(getattr(node_obj, "fn", None)) or ""
-    node_description = str(getattr(node_obj, "description", "") or raw_doc or f"Run workflow node '{node_name}'")
-
-    async def _run_node(context: AgentContext | None = None, **kwargs: Any) -> Any:
-        if len(kwargs) == 1 and "input" in kwargs:
-            node_input = kwargs["input"]
-        elif len(kwargs) == 1 and "node_input" in kwargs:
-            node_input = kwargs["node_input"]
-        elif not kwargs:
-            node_input = None
-        else:
-            node_input = dict(kwargs)
-        ctx = WorkflowContext(
-            run_id=f"tool_{uuid.uuid4().hex[:12]}",
-            workflow_name=node_name,
-            agent_context=context,
-            input=node_input,
-        )
-        return await node_obj.run(ctx, node_input)
-
-    _run_node.__name__ = node_name
-    _run_node.__doc__ = node_description
-    return Tool(
-        _run_node,
-        name=node_name,
-        description=node_description,
-        input_schema=dict(_DEFAULT_FLEXIBLE_INPUT_SCHEMA),
-        skip_summarization=True,
-    )
-
-
-def _coerce_agent_tool(entry: Any, *, agent_name: str) -> Tool:
-    if isinstance(entry, Tool):
-        return entry
-    entry_name = getattr(entry, "name", None)
-    entry_run = getattr(entry, "run", None)
-    if (
-        isinstance(entry_name, str)
-        and entry_name.strip()
-        and callable(entry_run)
-        and inspect.iscoroutinefunction(entry_run)
-    ):
-        if hasattr(entry, "edges"):
-            return _wrap_workflow_as_tool(entry)
-        return _wrap_node_as_tool(entry)
-    msg = f"Agent '{agent_name}' tools entries must be Tool, Workflow, or Node instances, got {type(entry).__name__}"
     raise TypeError(msg)
 
 
@@ -345,6 +216,8 @@ class Agent(msgspec.Struct, frozen=True, kw_only=True):
     """Progressive MCP skills attached to this agent."""
     metadata: dict[str, Any] = msgspec.field(default_factory=dict)
     """Custom configuration metadata associated with the agent."""
+    workflow_engine: Any = None
+    """Optional persistent ``WorkflowEngine`` shared by wrapped graph workflow tools."""
 
     if TYPE_CHECKING:
 
@@ -361,6 +234,7 @@ class Agent(msgspec.Struct, frozen=True, kw_only=True):
             tools: Sequence[Tool | GraphWorkflow | Node | Callable[..., Any]] = (),
             skills: tuple[Any, ...] = (),
             metadata: dict[str, Any] = ...,
+            workflow_engine: Any = None,
         ) -> None: ...
 
     def __post_init__(self) -> None:
@@ -370,10 +244,16 @@ class Agent(msgspec.Struct, frozen=True, kw_only=True):
         resolve_json_schema(self.input_schema)
         resolve_json_schema(self.output_schema)
 
+        shared_engine = self.workflow_engine
+        if shared_engine is None and any(isinstance(entry, GraphWorkflow) for entry in self.tools):
+            engine_mod = import_module("vertebra.agent.workflow.engine")
+            shared_engine = engine_mod.WorkflowEngine()
+            msgspec.structs.force_setattr(self, "workflow_engine", shared_engine)
+
         normalized: list[Tool] = []
         names: set[str] = set()
         for entry in self.tools:
-            t = _coerce_agent_tool(entry, agent_name=self.name)
+            t = _coerce_agent_tool(entry, agent_name=self.name, workflow_engine=shared_engine)
             if t.name in (TRANSFER_TOOL_NAME, FINISH_TASK_TOOL_NAME):
                 msg = f"Cannot manually register reserved tool '{t.name}' on agent '{self.name}'"
                 raise ValueError(msg)
@@ -382,7 +262,7 @@ class Agent(msgspec.Struct, frozen=True, kw_only=True):
                 raise ValueError(msg)
             names.add(t.name)
             normalized.append(t)
-        if not isinstance(_as_object(self.tools), tuple) or any(
+        if not isinstance(cast("object", self.tools), tuple) or any(
             orig is not norm for orig, norm in zip(self.tools, normalized, strict=True)
         ):
             msgspec.structs.force_setattr(self, "tools", tuple(normalized))
@@ -600,3 +480,135 @@ class AgentGroup:
             description="Transfer conversation control to another specialist agent in the group.",
             input_schema=schema,
         )
+
+
+def _schema_expects_json_value(schema: Mapping[str, Any]) -> bool:
+    raw_type = schema.get("type")
+    if raw_type == "string":
+        return False
+    if isinstance(raw_type, str) and raw_type in _JSON_DECODE_TYPES:
+        return True
+    if isinstance(raw_type, list) and "string" not in raw_type:
+        return True
+    return raw_type is None and any(key in schema for key in ("properties", "items", "$ref", "anyOf", "oneOf", "const"))
+
+
+def _is_object_json_schema(schema: Mapping[str, Any] | None) -> bool:
+    if schema is None:
+        return False
+    return schema.get("type") == "object" or "properties" in schema
+
+
+def _wrap_workflow_as_tool(wf: Any, *, workflow_engine: Any = None) -> Tool:
+    wf_name = str(wf.name)
+    wf_description = str(getattr(wf, "description", "") or f"Run workflow '{wf_name}'")
+    raw_input_schema = getattr(wf, "input_schema", None)
+    resolved_input_schema = resolve_json_schema(raw_input_schema)
+    tool_input_schema = resolved_input_schema or dict(_DEFAULT_FLEXIBLE_INPUT_SCHEMA)
+    bound_engine: Any = workflow_engine
+
+    async def _run_workflow(context: AgentContext | None = None, **kwargs: Any) -> Any:
+        nonlocal bound_engine
+        if raw_input_schema is not None:
+            has_input_prop = resolved_input_schema is not None and "input" in (
+                resolved_input_schema.get("properties") or {}
+            )
+            raw_input = (
+                kwargs["input"] if len(kwargs) == 1 and "input" in kwargs and not has_input_prop else dict(kwargs)
+            )
+            wf_input = validate_schema_payload(raw_input, raw_input_schema, param_name=wf_name)
+        elif len(kwargs) == 1 and "input" in kwargs:
+            wf_input = kwargs["input"]
+        elif not kwargs:
+            wf_input = None
+        else:
+            wf_input = dict(kwargs)
+
+        if isinstance(wf, GraphWorkflow):
+            ctx_engine = context.metadata.get("workflow_engine") if context is not None else None
+            engine = ctx_engine if ctx_engine is not None else bound_engine
+            if engine is None:
+                engine_mod = import_module("vertebra.agent.workflow.engine")
+                bound_engine = engine_mod.WorkflowEngine()
+                engine = bound_engine
+            ctx = await engine.run(wf, input=wf_input, context=context)
+        else:
+            ctx = WorkflowContext(
+                run_id=f"tool_{uuid.uuid4().hex[:12]}",
+                workflow_name=wf_name,
+                agent_context=context,
+                input=wf_input,
+            )
+            outcome = await wf.run(ctx, wf_input)
+            if not isinstance(outcome, WorkflowContext):
+                return outcome
+            ctx = outcome
+
+        if ctx.status == "paused":
+            return {
+                "status": "paused",
+                "run_id": ctx.run_id,
+                "pending_interrupts": [to_json_builtins(intr) for intr in ctx.pending_interrupts.values()],
+            }
+        return ctx.last_output
+
+    _run_workflow.__name__ = wf_name
+    _run_workflow.__doc__ = wf_description
+    return Tool(
+        _run_workflow,
+        name=wf_name,
+        description=wf_description,
+        input_schema=tool_input_schema,
+        skip_summarization=True,
+    )
+
+
+def _wrap_node_as_tool(node_obj: Any) -> Tool:
+    node_name = str(node_obj.name)
+    raw_doc = inspect.getdoc(getattr(node_obj, "fn", None)) or ""
+    node_description = str(getattr(node_obj, "description", "") or raw_doc or f"Run workflow node '{node_name}'")
+
+    async def _run_node(context: AgentContext | None = None, **kwargs: Any) -> Any:
+        if len(kwargs) == 1 and "input" in kwargs:
+            node_input = kwargs["input"]
+        elif len(kwargs) == 1 and "node_input" in kwargs:
+            node_input = kwargs["node_input"]
+        elif not kwargs:
+            node_input = None
+        else:
+            node_input = dict(kwargs)
+        ctx = WorkflowContext(
+            run_id=f"tool_{uuid.uuid4().hex[:12]}",
+            workflow_name=node_name,
+            agent_context=context,
+            input=node_input,
+        )
+        return await node_obj.run(ctx, node_input)
+
+    _run_node.__name__ = node_name
+    _run_node.__doc__ = node_description
+    return Tool(
+        _run_node,
+        name=node_name,
+        description=node_description,
+        input_schema=dict(_DEFAULT_FLEXIBLE_INPUT_SCHEMA),
+        skip_summarization=True,
+    )
+
+
+def _coerce_agent_tool(entry: Any, *, agent_name: str, workflow_engine: Any = None) -> Tool:
+    if isinstance(entry, Tool):
+        return entry
+    entry_name = getattr(entry, "name", None)
+    entry_run = getattr(entry, "run", None)
+    if (
+        isinstance(entry_name, str)
+        and entry_name.strip()
+        and callable(entry_run)
+        and inspect.iscoroutinefunction(entry_run)
+    ):
+        if hasattr(entry, "edges"):
+            return _wrap_workflow_as_tool(entry, workflow_engine=workflow_engine)
+        return _wrap_node_as_tool(entry)
+    msg = f"Agent '{agent_name}' tools entries must be Tool, Workflow, or Node instances, got {type(entry).__name__}"
+    raise TypeError(msg)

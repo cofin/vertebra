@@ -14,6 +14,7 @@ from vertebra.extensions.sqlspec.adapters.db2.core import (
     db2_table_ref,
     escape_sql_literal,
     is_db2_table_missing,
+    quote_db2_identifier,
     split_db2_table_name,
 )
 from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore
@@ -38,7 +39,12 @@ class DB2LitestarStore(AdapterLitestarStore):
         schema_name, bare_table = split_db2_table_name(self._table_name)
         table_ref = db2_table_ref(self._table_name)
         raw_index_name = f"IX_{bare_table}_EXP"
-        ddl = f"CREATE INDEX {raw_index_name} ON {table_ref} (expires_at)"
+        index_ref = (
+            f"{quote_db2_identifier(schema_name)}.{quote_db2_identifier(raw_index_name)}"
+            if schema_name is not None
+            else quote_db2_identifier(raw_index_name)
+        )
+        ddl = f"CREATE INDEX {index_ref} ON {table_ref} (expires_at)"
         return [CompanionIndex(name=raw_index_name, table=bare_table, schema=schema_name, ddl=ddl)]
 
     @staticmethod

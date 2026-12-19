@@ -41,8 +41,14 @@ function pickCallOptions(options?: ClientCallOptions, signalOverride?: AbortSign
 }
 
 export function provideClient(configOrClient: ClientConfig | HttpClient): HttpClient {
-  const client = configOrClient instanceof HttpClient ? configOrClient : new HttpClient(configOrClient);
+  const isExternal = configOrClient instanceof HttpClient;
+  const client = isExternal ? configOrClient : new HttpClient(configOrClient);
   provide(VERTEBRA_SYMBOL, client);
+  if (!isExternal && getCurrentScope()) {
+    onScopeDispose(() => {
+      client.close();
+    });
+  }
   return client;
 }
 

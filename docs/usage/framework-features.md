@@ -504,8 +504,8 @@ Audit the compiled authentication policy, mechanism requirements, CSRF status,
 and guards of every registered route before deployment:
 
 ```bash
-vtb security routes --app app:app
-vtb security routes --app app:app --json
+vtb routes --security --app app:app
+vtb routes --security --app app:app --json
 ```
 
 The CSRF column reads `issue-cookie`, `required`, `required (header-exempt)`
@@ -604,7 +604,7 @@ Pass built-in plugins directly to `Vertebra(plugins=[...])`:
 | `AsyncAPIPlugin` | `vertebra.framework.asyncapi` | Registers AsyncAPI 3.0 schema builder and documentation endpoints. |
 | `ProblemDetailsPlugin` | `vertebra.framework.problem_details` | Emits RFC 9457 `application/problem+json` error responses. |
 | `AutowirePlugin` | `vertebra.framework.autowire` | Discovers controllers, routers, and services across domain packages. |
-| `SecurityPlugin` | `vertebra.framework.security` | Wires layered auth policies, JWT/JWKS/IAP/session mechanisms, DI-in-Guards, CSRF, headers/CSP nonces, revocation, rate limits, and `vtb security routes`. |
+| `SecurityPlugin` | `vertebra.framework.security` | Wires layered auth policies, JWT/JWKS/IAP/session mechanisms, DI-in-Guards, CSRF, headers/CSP nonces, revocation, rate limits, and `vtb routes --security`. |
 | `SessionPlugin` | `vertebra.framework.sessions` | Manages HKDF-signed server-side sessions backed by `KeyValueStoreProtocol` with `Session` DI and key rotation. |
 | `LocalAuthPlugin` | `vertebra.framework.auth` | Registers `LocalAuthService` for local password accounts, purpose tokens, and lifecycle flows in DI. |
 | `PasskeyPlugin` | `vertebra.framework.auth` | Registers `PasskeyService` WebAuthn ceremonies and DI providers. |

@@ -294,3 +294,40 @@ async def test_local_environment_missing_root_and_invalid_limits(tmp_path: Path)
         LocalEnvironment(tmp_path, default_timeout_seconds=-1.0)
     with pytest.raises(ValueError, match="positive integer"):
         LocalEnvironment(tmp_path, default_max_output_bytes=False)
+
+
+async def test_local_environment_aclose_and_timeout_kills_process_group(tmp_path: Path) -> None:
+    """LocalEnvironment.aclose releases owned roots and timed-out exec kills child process groups."""
+    owned = LocalEnvironment()
+    owned_root = owned.root
+    assert owned_root.exists()
+    await owned.aclose()
+    assert owned.released is True
+    assert not owned_root.exists()
+
+    if os.name == "nt":
+        return
+
+    env = LocalEnvironment(tmp_path)
+    grandchild_pid_file = tmp_path / "grandchild.pid"
+    script = (
+        "import os, pathlib, subprocess, sys, time; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(p.pid)); "
+        "time.sleep(30)"
+    )
+    try:
+        result = await env.exec([sys.executable, "-c", script], timeout_seconds=0.6)
+        assert result.timed_out is True
+        if grandchild_pid_file.exists():
+            grandchild_pid = int(grandchild_pid_file.read_text().strip())
+            await asyncio.sleep(0.1)
+            stat_path = Path(f"/proc/{grandchild_pid}/stat")
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                assert stat_path.exists() and ") Z " in stat_path.read_text()
+    finally:
+        await env.aclose()

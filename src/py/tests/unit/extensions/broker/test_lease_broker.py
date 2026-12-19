@@ -1283,3 +1283,11 @@ def test_broker_host_open_multi_url_pool_closes_opened_pools_on_failure(tmp_path
     finally:
         if host.started:
             host.stop(timeout=2.0)
+
+
+def test_broker_plugin_declares_explicit_all() -> None:
+    """Verify vertebra.extensions.broker.plugin exports BrokerPlugin in __all__."""
+    from vertebra.extensions.broker import plugin as broker_plugin
+
+    assert broker_plugin.__all__ == ("BrokerPlugin",)
+    assert hasattr(broker_plugin, "BrokerPlugin")

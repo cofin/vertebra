@@ -1,6 +1,5 @@
 """Unit tests for SAP ASE / Sybase SQLAlchemy compilers, reflection, and dialects."""
 
-import os
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, cast
@@ -44,7 +43,6 @@ from sqlalchemy import (
     insert,
     inspect,
     select,
-    text,
     update,
 )
 from sqlalchemy import cast as sa_cast
@@ -352,8 +350,9 @@ def test_sybase_ddl_compiler_identity_bit_drop_index_and_alter() -> None:
     idx = Index("ix_orders_active", orders.c.is_active)
 
     ddl_sql = str(CreateTable(orders).compile(dialect=dialect))
-    assert "id INT IDENTITY NOT NULL" in ddl_sql
-    assert "seq_id BIGINT IDENTITY NOT NULL" in ddl_sql
+    assert "id INT IDENTITY," in ddl_sql
+    assert "seq_id BIGINT IDENTITY," in ddl_sql
+    assert "IDENTITY NOT NULL" not in ddl_sql
     assert "is_active BIT NOT NULL" in ddl_sql
     assert "is_opt TINYINT NULL" in ddl_sql
     assert "bit_col BIT DEFAULT 0 NOT NULL" in ddl_sql
@@ -1242,12 +1241,14 @@ async def test_sybase_isolation_level_switching(
         ("sybase+vtb_async", AsyncSybaseDialect, AsyncAdaptedQueuePool, AsyncBrokerPool),
     ],
 )
+@pytest.mark.parametrize("query_param", ["broker=true", "broker_pool=true"])
 def test_sybase_pool_selection_and_connect_args(
     monkeypatch: pytest.MonkeyPatch,
     scheme: str,
     dialect_cls: type[Any],
     default_pool: type[Any],
     broker_base: type[SyncBrokerPool],
+    query_param: str,
 ) -> None:
     """Verify Sybase dialects select QueuePool, NullPool on shm_broker, and bound Sync/AsyncBrokerPool."""
     base_url = f"{scheme}://sa:test-token-placeholder@127.0.0.1:5000/master"
@@ -1262,10 +1263,9 @@ def test_sybase_pool_selection_and_connect_args(
     fake_broker = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
     try:
         monkeypatch.setattr(DatabaseRegistry, "default_broker", classmethod(lambda cls: fake_broker))
-        for query_param in ("broker=true", "broker_pool=true"):
-            bound_cls = dialect_cls.get_pool_class(make_url(f"{base_url}?{query_param}"))
-            assert issubclass(bound_cls, broker_base)
-            assert bound_cls._bound_broker is fake_broker
+        bound_cls = dialect_cls.get_pool_class(make_url(f"{base_url}?{query_param}"))
+        assert issubclass(bound_cls, broker_base)
+        assert bound_cls._bound_broker is fake_broker
 
         monkeypatch.setattr(DatabaseRegistry, "default_broker", classmethod(lambda cls: None))
         with pytest.raises(ImproperConfigurationError, match="default broker"):
@@ -1321,26 +1321,3 @@ def test_sybase_is_disconnect_codes_and_sqlstates(
     dialect = dialect_cls(dbapi=cast("Any", _StubDBAPI))
     conn = SimpleNamespace(closed=closed_conn)
     assert dialect.is_disconnect(exc_factory(), connection=conn) is expected
-
-
-@pytest.mark.skipif(
-    os.environ.get("VERTEBRA_LIVE_SYBASE") != "1",
-    reason="Live SAP ASE / Sybase verification requires VERTEBRA_LIVE_SYBASE=1 (Refs #410)",
-)
-def test_sybase_live_server_roundtrip(register_sybase_dialects: None) -> None:
-    """Verify live SAP ASE execution and reflection when VERTEBRA_LIVE_SYBASE=1 (Refs #410)."""
-    _ = register_sybase_dialects
-    dsn = os.environ.get(
-        "VERTEBRA_SYBASE_URL",
-        "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master",
-    )
-    engine = create_engine(dsn)
-    try:
-        with engine.connect() as conn:
-            assert conn.scalar(text("SELECT 1")) == 1
-            assert conn.connection.dbapi_connection is not None
-            assert engine.dialect.do_ping(conn.connection.dbapi_connection) is True
-            inspector = inspect(engine)
-            assert isinstance(inspector.get_schema_names(), list)
-    finally:
-        engine.dispose()

@@ -20,17 +20,47 @@ _RICH_TAG_PATTERN = re.compile(
     r"\[/?(?:dim|bold|italic|underline|cyan|green|yellow|red|blue|magenta|white)(?:\s+[a-z]+)?\]"
 )
 _ENV_HINT_PATTERN = re.compile(r"\(env:\s*([A-Z0-9_]+)\)")
-_LIFECYCLE_COMMANDS: tuple[str, ...] = ("run", "dev", "init", "build", "doctor", "convert litestar")
+_LIFECYCLE_COMMANDS: tuple[str, ...] = (
+    "run",
+    "dev",
+    "init",
+    "build",
+    "doctor",
+    "info",
+    "routes",
+    "schema",
+    "shell",
+    "convert",
+)
 _JS_COMMANDS: tuple[str, ...] = (
     "js add",
     "js remove",
     "js list",
     "js install",
-    "js build",
     "js generate-types",
     "js typecheck",
     "js test",
     "js exec",
+)
+_AI_COMMANDS: tuple[str, ...] = (
+    "ai inspect",
+    "ai call",
+    "ai send",
+    "ai bridge",
+    "ai install",
+    "ai export",
+    "ai models list",
+    "ai models pull",
+    "ai models stage",
+    "ai models warm",
+)
+_QUEUE_COMMANDS: tuple[str, ...] = (
+    "queues status",
+    "queues list",
+    "queues inspect",
+    "queues cancel",
+    "queues retry",
+    "queues purge",
 )
 
 
@@ -51,7 +81,7 @@ def render_cli_reference(group: click.Group | None = None) -> str:
         "from vertebra.cli import cli",
         "```",
         "",
-        "Command-line interface (`vtb`) for running Vertebra applications, hot-reload development, frontend asset and TypeScript client generation, standalone PyApp binary builds, MCP stdio-to-HTTP bridges, and background task queue workers. See the [CLI Guide](../getting-started/cli.md) for interactive usage examples.",
+        "Command-line interface (`vtb`) for running Vertebra applications, hot-reload development, frontend asset and TypeScript client generation, standalone PyApp binary builds, agent protocol inspection and bridging, and background task queue operations. See the [CLI Guide](../getting-started/cli.md) for interactive usage examples.",
         "",
         "## Global Usage",
         "",
@@ -74,23 +104,24 @@ def render_cli_reference(group: click.Group | None = None) -> str:
     command_map = dict(flat_commands)
     rendered_names: set[str] = set()
 
-    lines.extend(["## Application Lifecycle & Packaging", ""])
-    for short_name in _LIFECYCLE_COMMANDS:
-        full_name = f"vtb {short_name}"
-        if full_name in command_map:
+    sections: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("## Application Lifecycle & Inspection", _LIFECYCLE_COMMANDS),
+        ("## JavaScript & Frontend Tooling", _JS_COMMANDS),
+        ("## AI & Agent Protocols", _AI_COMMANDS),
+        ("## Background Queues", _QUEUE_COMMANDS),
+    )
+    for heading, names in sections:
+        present = [(f"vtb {short}", command_map[f"vtb {short}"]) for short in names if f"vtb {short}" in command_map]
+        if not present:
+            continue
+        lines.extend([heading, ""])
+        for full_name, cmd in present:
             rendered_names.add(full_name)
-            lines.extend(_render_command_section(full_name, command_map[full_name]))
-
-    lines.extend(["## JavaScript & Frontend Tooling", ""])
-    for short_name in _JS_COMMANDS:
-        full_name = f"vtb {short_name}"
-        if full_name in command_map:
-            rendered_names.add(full_name)
-            lines.extend(_render_command_section(full_name, command_map[full_name]))
+            lines.extend(_render_command_section(full_name, cmd))
 
     remaining = [(full_name, cmd) for full_name, cmd in flat_commands if full_name not in rendered_names]
     if remaining:
-        lines.extend(["## Agent MCP & Background Workers", ""])
+        lines.extend(["## Additional Commands", ""])
         for full_name, cmd in remaining:
             lines.extend(_render_command_section(full_name, cmd))
 

@@ -3,8 +3,10 @@
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, SyncMSSQLDriver
 from vertebra.db.adapters.mssql.config import MSSQLConfig
 from vertebra.db.adapters.mssql.queue import (
+    _INSERTED_ENTRY_COLUMNS,
     AsyncMSSQLQueueStore,
     SyncMSSQLQueueStore,
+    _BaseMSSQLQueueStore,
 )
 from vertebra.framework.queues.backends.sql import (
     _SqlQueueBackendBase,
@@ -24,82 +26,44 @@ __all__ = (
     "MSSQLQueueBackend",
 )
 
-MSSQL_QUEUE_DDL = """
-IF OBJECT_ID(N'vertebra_queue_jobs', N'U') IS NULL
-CREATE TABLE vertebra_queue_jobs (
-    task_id NVARCHAR(64) NOT NULL PRIMARY KEY,
-    task_name NVARCHAR(256) NOT NULL,
-    lane NVARCHAR(32) NOT NULL,
-    payload NVARCHAR(MAX) NOT NULL,
-    attempt INT NOT NULL DEFAULT 1,
-    max_retries INT NOT NULL DEFAULT 3,
-    status NVARCHAR(32) NOT NULL DEFAULT N'pending',
-    enqueued_at FLOAT NOT NULL,
-    scheduled_at FLOAT NULL,
-    locked_until FLOAT NULL,
-    consumer_name NVARCHAR(128) NULL,
-    receipt_handle NVARCHAR(64) NULL,
-    idempotency_key NVARCHAR(128) NULL UNIQUE,
-    traceparent NVARCHAR(128) NULL
-);
+MSSQL_QUEUE_DDL = "\n".join(stmt.strip() for stmt in _BaseMSSQLQueueStore._schema_statements("vertebra_queue_jobs"))
 
-IF NOT EXISTS (
-    SELECT 1 FROM sys.indexes
-    WHERE name = N'idx_vtb_queue_ready'
-      AND object_id = OBJECT_ID(N'vertebra_queue_jobs', N'U')
-)
-CREATE INDEX idx_vtb_queue_ready ON vertebra_queue_jobs (lane, status, scheduled_at);
-
-IF OBJECT_ID(N'vertebra_queue_dlq', N'U') IS NULL
-CREATE TABLE vertebra_queue_dlq (
-    dlq_id NVARCHAR(64) NOT NULL PRIMARY KEY,
-    task_id NVARCHAR(64) NOT NULL,
-    task_name NVARCHAR(256) NOT NULL,
-    lane NVARCHAR(32) NOT NULL,
-    payload NVARCHAR(MAX) NOT NULL,
-    error_type NVARCHAR(128) NOT NULL,
-    error_message NVARCHAR(MAX) NOT NULL,
-    failed_at FLOAT NOT NULL
-);
-
-IF OBJECT_ID(N'vertebra_queue_leases', N'U') IS NULL
-CREATE TABLE vertebra_queue_leases (
-    lease_key NVARCHAR(128) NOT NULL PRIMARY KEY,
-    owner_id NVARCHAR(128) NOT NULL,
-    expires_at FLOAT NOT NULL,
-    last_slot NVARCHAR(64) NULL
-);
-"""
-
-CLAIM_MSSQL_JOBS_SQL = """
-WITH claimed AS (
-    SELECT TOP (@P3) task_id
+CLAIM_MSSQL_JOBS_SQL = f"""
+WITH next_jobs AS (
+    SELECT TOP (@limit_val) job_id
     FROM vertebra_queue_jobs WITH (UPDLOCK, READPAST, ROWLOCK)
-    WHERE lane IN (@P1)
+    WHERE queue IN (@q0)
       AND (
-          (status = N'pending' AND (scheduled_at IS NULL OR scheduled_at <= @P2))
-          OR (status = N'running' AND locked_until <= @P2)
+          (status = 'ready' AND (scheduled_at_ms IS NULL OR scheduled_at_ms <= @now_ms))
+          OR (status = 'claimed' AND lease_until_ms <= @now_ms AND attempt < max_attempts)
       )
-    ORDER BY COALESCE(scheduled_at, enqueued_at) ASC, enqueued_at ASC
+    ORDER BY priority DESC, created_at_ms ASC
 )
-UPDATE j
-SET status = N'running',
-    locked_until = @P4,
-    consumer_name = @P5,
-    receipt_handle = @P6
-OUTPUT INSERTED.task_id, INSERTED.task_name, INSERTED.lane, INSERTED.payload,
-       INSERTED.attempt, INSERTED.max_retries, INSERTED.enqueued_at,
-       INSERTED.scheduled_at, INSERTED.idempotency_key, INSERTED.traceparent,
-       INSERTED.receipt_handle
-FROM vertebra_queue_jobs j
-INNER JOIN claimed ON j.task_id = claimed.task_id;
+UPDATE u
+SET status = 'claimed',
+    worker_id = @worker_id,
+    lease_until_ms = @lease_until_ms,
+    attempt = CASE WHEN u.status = 'claimed' THEN u.attempt + 1 ELSE u.attempt END,
+    cancel_requested = 0,
+    updated_at_ms = @now_ms
+OUTPUT {_INSERTED_ENTRY_COLUMNS}
+FROM vertebra_queue_jobs u
+INNER JOIN next_jobs ON u.job_id = next_jobs.job_id;
 """
 
 
 class MSSQLQueueBackend(_SqlQueueBackendBase):
     """SQL Server queue backend using UPDLOCK/READPAST/ROWLOCK over native stores."""
 
-    __slots__ = ("_claim_id", "_config", "_mssql_config", "_store", "_sync_store")
+    __slots__ = (
+        "_claim_id",
+        "_config",
+        "_mssql_config",
+        "_owned_driver",
+        "_owned_sync_driver",
+        "_store",
+        "_sync_store",
+    )
 
     _async_store_label = "AsyncMSSQLQueueStore"
     _sync_store_label = "SyncMSSQLQueueStore"
@@ -119,6 +83,8 @@ class MSSQLQueueBackend(_SqlQueueBackendBase):
         self._config = config or QueueConfig()
         self._claim_id = make_claim_id(self._config.consumer_name)
         self._mssql_config = mssql_config
+        self._owned_driver: AsyncMSSQLDriver | None = None
+        self._owned_sync_driver: SyncMSSQLDriver | None = None
         if store is not None or sync_store is not None:
             self._store: AsyncMSSQLQueueStore | None = store
             self._sync_store: SyncMSSQLQueueStore | None = sync_store
@@ -138,6 +104,8 @@ class MSSQLQueueBackend(_SqlQueueBackendBase):
             resolved_cfg = self._mssql_config or MSSQLConfig.from_url(dsn)
             async_drv = AsyncMSSQLDriver(resolved_cfg)
             sync_drv = SyncMSSQLDriver(resolved_cfg)
+            self._owned_driver = async_drv
+            self._owned_sync_driver = sync_drv
             self._store = AsyncMSSQLQueueStore(async_drv)
             self._sync_store = SyncMSSQLQueueStore(sync_drv)
 
@@ -155,3 +123,14 @@ class MSSQLQueueBackend(_SqlQueueBackendBase):
     def sync_store(self) -> SyncMSSQLQueueStore | None:
         """Active synchronous native SQL Server queue store, or ``None`` if unset."""
         return self._sync_store
+
+    async def close(self) -> None:
+        """Close SQL Server drivers owned by this backend, leaving caller-owned resources open."""
+        owned = self._owned_driver
+        owned_sync = self._owned_sync_driver
+        self._owned_driver = None
+        self._owned_sync_driver = None
+        if owned is not None:
+            await owned.close()
+        if owned_sync is not None:
+            owned_sync.close()

@@ -15,7 +15,7 @@ from tests.unit.agent.mcp._doubles import (
     _stateless_request,
 )
 from vertebra.agent.agents import Agent
-from vertebra.agent.confirmation import ConfirmationGate
+from vertebra.agent.confirmation import AsyncConfirmationGate, SyncConfirmationGate
 from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
@@ -133,7 +133,7 @@ async def test_mcp_service_tools_list_and_call() -> None:
 @pytest.mark.anyio
 async def test_mcp_tool_call_requires_approved_confirmation_token() -> None:
     """A confirmation-gated tool runs only with an approved ticket issued for that tool."""
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     service = MCPCore(confirmation_gate=gate)
     calls: list[str] = []
 
@@ -168,7 +168,7 @@ async def test_mcp_tool_call_requires_approved_confirmation_token() -> None:
     assert unapproved.value.error.code == CONFIRMATION_REQUIRED
     assert calls == []
 
-    assert gate.approve(token) is True
+    assert await gate.approve(token) is True
     with pytest.raises(JSONRPCException) as wrong_tool:
         await service.handle_tool_call(
             {
@@ -197,7 +197,7 @@ async def test_mcp_tool_call_requires_approved_confirmation_token() -> None:
     assert result["content"][0]["text"] == "dropped:w1"
     assert calls == ["w1"]
 
-    consumed = gate.get_ticket(token)
+    consumed = await gate.get_ticket(token)
     assert consumed is not None
     assert consumed.status == "consumed"
 
@@ -217,7 +217,7 @@ async def test_mcp_tool_call_requires_approved_confirmation_token() -> None:
 @pytest.mark.anyio
 async def test_mcp_confirmation_rejects_approval_by_another_owner() -> None:
     """A failed approval by another owner changes no gate state and leaves the call blocked."""
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     service = MCPCore(confirmation_gate=gate)
     calls: list[str] = []
 
@@ -233,17 +233,17 @@ async def test_mcp_confirmation_rejects_approval_by_another_owner() -> None:
     with pytest.raises(JSONRPCException) as first:
         await service.handle_tool_call(call, context=alice)
     token = first.value.error.data["confirmationToken"]
-    ticket = gate.get_ticket(token)
+    ticket = await gate.get_ticket(token)
     assert ticket is not None
     assert ticket.owner_id == "default:alice"
 
-    assert gate.approve(token) is False
-    assert gate.reject(token) is False
-    assert gate.approve(token, owner_id="default:mallory") is False
-    ticket_after = gate.get_ticket(token)
+    assert await gate.approve(token) is False
+    assert await gate.reject(token) is False
+    assert await gate.approve(token, owner_id="default:mallory") is False
+    ticket_after = await gate.get_ticket(token)
     assert ticket_after is not None
     assert ticket_after.status == "pending"
-    assert gate.is_approved(token, owner_id="default:alice") is False
+    assert await gate.is_approved(token, owner_id="default:alice") is False
 
     with pytest.raises(JSONRPCException) as blocked:
         await service.handle_tool_call({**call, "_meta": {CONFIRMATION_TOKEN_META_KEY: token}}, context=alice)
@@ -253,7 +253,7 @@ async def test_mcp_confirmation_rejects_approval_by_another_owner() -> None:
 
 def test_confirmation_gate_rejects_unknown_tokens() -> None:
     """Approving or rejecting an unknown token fails without recording the token."""
-    gate = ConfirmationGate()
+    gate = SyncConfirmationGate()
     assert gate.approve("unknown-token") is False
     assert gate.is_approved("unknown-token") is False
     assert gate.reject("unknown-token") is False
@@ -386,7 +386,7 @@ async def test_conditional_requires_confirmation_predicates_and_serialization(
             else:
                 yield ModelDelta(event_type="delta", text="done")
 
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     runtime = AgentRuntime(
         agent=Agent(name="ops", tools=(purge_records,)),
         model_provider=_SingleCallModel(),
@@ -401,10 +401,10 @@ async def test_conditional_requires_confirmation_predicates_and_serialization(
         assert run_result.text == "done"
 
 
-class _ArgumentApprovalGate(ConfirmationGate):
+class _ArgumentApprovalGate(AsyncConfirmationGate):
     """Confirmation gate that also accepts a pre-shared approval value carried in the tool arguments."""
 
-    def consume_call_approval(
+    async def consume_call_approval(
         self,
         token: str | None,
         *,
@@ -415,7 +415,7 @@ class _ArgumentApprovalGate(ConfirmationGate):
     ) -> bool:
         if arguments.get("approval") == "pre-approved":
             return True
-        return super().consume_call_approval(
+        return await super().consume_call_approval(
             token, tool_name=tool_name, arguments=arguments, owner_id=owner_id, scope=scope
         )
 
@@ -899,7 +899,7 @@ async def test_mcp_tool_guard_errors_map_to_typed_codes_before_confirmation_and_
     expected_reason: str,
 ) -> None:
     """Guard failures return -32004 or -32005 before issuing confirmation tickets or creating tasks."""
-    gate = ConfirmationGate()
+    gate = AsyncConfirmationGate()
     core = MCPCore(confirmation_gate=gate)
     executed: list[str] = []
 

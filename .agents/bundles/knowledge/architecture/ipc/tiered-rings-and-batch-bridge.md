@@ -39,7 +39,7 @@ sources:
     resource: repo:src/rs/vertebra-core/src/transport/node.rs::TransportNode
     title: Request descriptor and method tags
   - id: wire-frame
-    resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs::RESPONSE_FRAME_MAGIC
+    resource: repo:src/rs/vertebra-core/src/transport/ring_pair/tiered.rs::RESPONSE_FRAME_MAGIC
     title: Response encoding and overflow handling
   - id: wire-events
     resource: repo:src/rs/vertebra-core/src/bridge/mod.rs::BatchBridge
@@ -145,7 +145,7 @@ Provenance sources: [^src-vertebra-core-src-protocol-codec-rs].
 [^src-vertebra-py-src-webtransport-rs]: `src/rs/vertebra-py/src/webtransport.rs` — Rust implementation module (src/rs/vertebra-py/src/webtransport.rs).
 [^src-vertebra-http-src-dispatcher-streams-rs]: `src/rs/vertebra-http/src/dispatcher/streams.rs` — Bounded native response delivery and worker lifecycle cleanup.
 [^wire-node]: `src/rs/vertebra-core/src/transport/node.rs::TransportNode` — Request descriptor and method tags.
-[^wire-frame]: `src/rs/vertebra-core/src/transport/ring_pair.rs::RESPONSE_FRAME_MAGIC` — Response encoding and overflow handling.
+[^wire-frame]: `src/rs/vertebra-core/src/transport/ring_pair/tiered.rs::RESPONSE_FRAME_MAGIC` — Response encoding and overflow handling.
 [^wire-events]: `src/rs/vertebra-core/src/bridge/mod.rs::BatchBridge` — Embedded sinks and SHM discovery events.
 [^router-core]: `src/rs/vertebra-core/src/router.rs::Router` — Request path and mount matching.
 [^wire-streams]: `src/rs/vertebra-py/src/transport/stream.rs::submit_stream_frame` — Stream delivery.

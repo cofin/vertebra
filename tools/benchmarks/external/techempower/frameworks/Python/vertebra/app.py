@@ -449,7 +449,7 @@ class _TfbRepository:
         if self.config.db_adapter == "sqlspec":
             cfg = await self._ensure_sqlspec_config()
             async with cfg.provide_session() as session:
-                rec = await session.select_one(_SELECT_WORLD_SQL, (row_id,))
+                rec = await session.select_one(_SELECT_WORLD_SQL, row_id)
             return _mapping_to_world_row(rec)
         driver = await self._ensure_native_driver()
         rec = await driver.select_one(_SELECT_WORLD_SQL, (row_id,))
@@ -467,7 +467,7 @@ class _TfbRepository:
             rows: list[WorldRow] = []
             async with cfg.provide_session() as session:
                 for row_id in row_ids:
-                    rec = await session.select_one(_SELECT_WORLD_SQL, (row_id,))
+                    rec = await session.select_one(_SELECT_WORLD_SQL, row_id)
                     rows.append(_mapping_to_world_row(rec))
             return rows
         driver = await self._ensure_native_driver()
@@ -495,9 +495,9 @@ class _TfbRepository:
             sorted_row_ids = sorted(row_ids)
             async with cfg.provide_session() as session:
                 for row_id in sorted_row_ids:
-                    rec = await session.select_one(_SELECT_WORLD_SQL, (row_id,))
+                    rec = await session.select_one(_SELECT_WORLD_SQL, row_id)
                     new_value = _next_different_random_number(rng, int(rec["randomnumber"]))
-                    await session.execute(_UPDATE_WORLD_SQL, (new_value, row_id))
+                    await session.execute(_UPDATE_WORLD_SQL, new_value, row_id)
                     updated.append(WorldRow(id=row_id, randomNumber=new_value))
                 await session.commit()
         else:
@@ -544,7 +544,7 @@ class _TfbRepository:
                 cfg = await self._ensure_sqlspec_config()
                 async with cfg.provide_session() as session:
                     for row_id in unique_missing:
-                        rec = await session.select_one(_SELECT_WORLD_SQL, (row_id,))
+                        rec = await session.select_one(_SELECT_WORLD_SQL, row_id)
                         fetched_map[row_id] = _mapping_to_world_row(rec)
             else:
                 driver = await self._ensure_native_driver()
