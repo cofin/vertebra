@@ -129,8 +129,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/broker src/py/tests/unit/
 
 All work is pending. Chapter 4 starts after these checks and review.
 
-- [ ] t01 Reject incompatible native headers
-- [ ] t02 Validate native request arrays and encode complete responses
+- [x] [d503bf43] t01 Reject incompatible native headers
+- [x] [d503bf43] t02 Validate native request arrays and encode complete responses
 - [ ] t03 Validate positional Python frames and correlate replies
 - [ ] t04 PostgreSQL capsule transaction controls
 - [ ] t05 MySQL capsule transaction controls
@@ -148,8 +148,8 @@ All work is pending. Chapter 4 starts after these checks and review.
 - [ ] t17 Honor explicit attachment settings and pool limits
 - [ ] t18 Renew only active lease generations
 - [ ] t19 Wake only eligible partition waiters
-- [ ] t20 Evict a dialect or an exact native plan
-- [ ] t21 Expose selective eviction through the native binding
+- [x] [d503bf43] t20 Evict a dialect or an exact native plan
+- [x] [d503bf43] t21 Expose selective eviction through the native binding
 - [ ] t22 Keep unrelated compiled statements warm
 - [ ] t23 Fail host startup before advertising readiness
 - [ ] t24 Count only completed rollback and disposal actions
